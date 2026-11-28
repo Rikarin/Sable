@@ -1624,6 +1624,15 @@ SIMD already). The rest, by the first of LLVM's reasons in this order:
 | 16 | control flow cannot be substituted for a select | a branch in the body that is not a choice of values |
 | 17 | the rest | an unsupported switch, a recurrence, an early exit's shape, or no reason given |
 
+Run again once a lazy filter over an array became one counted loop (above),
+over the same tests, the counts are these again, loop for loop, with the same
+reasons: those tests reach no lazy filter in a loop whose count was unknown.
+Of the loops whose count is not known, the ones with the most weight in the
+benchmarks were Linq's chain (1.41G of its 1.86G instructions, three times
+its hand-written twin) and PriorityQueue's sifts (all of its 0.82G); a sift
+goes down or up a chain of indices each read decides, which no count bounds
+usefully and no vector does in parallel, so it is left as it is.
+
 Most of it is not the loop vectoriser's to change: loops that retain or
 release (the atomic read is of an object's flags), walk trees and lists,
 parse, or call. The atomic reads are of three kinds: a retain's or a

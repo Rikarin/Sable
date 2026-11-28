@@ -18,17 +18,6 @@ public struct Hmac<H: HashFunction>: Sendable {
     /// A code begun under the key, of any length; RFC 2104 asks for at least
     /// a digest's.
     public init(key: SymmetricKey) {
-        self.init(key, [])
-    }
-
-    /// A code begun under a key that is not secret, as HKDF-Extract's salt
-    /// is: its bytes are not copied into a key of their own.
-    init(keyBytes bytes: U8[:]) {
-        self.init(none, bytes)
-    }
-
-    /// A code begun under the key, or under the bytes where there is none.
-    init(_ key: SymmetricKey?, _ bytes: U8[:]) {
         var inner = H()
         var outer = H()
         // The pad in the frame for every hash of the library, whose blocks
@@ -38,47 +27,62 @@ public struct Hmac<H: HashFunction>: Sendable {
             while pad.count < H.blockByteCount {
                 pad.append(0)
             }
-            Hmac<H>.hashPads(key, bytes, &pad, &inner, &outer)
-            pad.zeroSecurely()
+            Hmac<H>.padKey(key, &pad)
+            Hmac<H>.hashPads(&pad, &inner, &outer)
         } else {
             var pad = U8[>..](repeating: 0, count: H.blockByteCount)
-            Hmac<H>.hashPads(key, bytes, &pad, &inner, &outer)
-            pad.zeroSecurely()
+            Hmac<H>.padKey(key, &pad)
+            Hmac<H>.hashPads(&pad, &inner, &outer)
         }
         self.inner = inner
         self.outer = outer
     }
 
-    /// The key put in a block's bytes of zeros — hashed first if it is
-    /// longer than a block — and the pad made of it hashed into each state.
-    static fn hashPads(_ key: SymmetricKey?, _ bytes: U8[:], _ pad: inout U8[:], _ inner: inout H, _ outer: inout H) {
-        let byteCount = key?.byteCount ?? bytes.count
-        if byteCount > H.blockByteCount {
-            // A key longer than a block is hashed: a secret one a block's
-            // bytes at a time through the pad, which the digest is then
-            // written over, zeros after it.
-            var hash = H()
-            if let key = key {
-                var at = 0
-                while at < byteCount {
-                    let n = byteCount - at < pad.count ? byteCount - at : pad.count
-                    unsafe {
-                        let address = key.memory.address
-                        var i = 0
-                        while i < n {
-                            pad[i] = RawPtr<U8>(address: address).load(at: at + i)
-                            i += 1
-                        }
-                    }
-                    hash.update(pad[0..<n])
-                    at += n
-                }
-                pad.zeroSecurely()
-            } else {
-                hash.update(bytes)
+    /// A code begun under a key that is not secret, as HKDF-Extract's salt
+    /// is: its bytes are not copied into a key of their own.
+    init(keyBytes bytes: U8[:]) {
+        var inner = H()
+        var outer = H()
+        if H.blockByteCount <= 144 {
+            var pad: U8[..144] = []
+            while pad.count < H.blockByteCount {
+                pad.append(0)
             }
+            Hmac<H>.padBytes(bytes, &pad)
+            Hmac<H>.hashPads(&pad, &inner, &outer)
+        } else {
+            var pad = U8[>..](repeating: 0, count: H.blockByteCount)
+            Hmac<H>.padBytes(bytes, &pad)
+            Hmac<H>.hashPads(&pad, &inner, &outer)
+        }
+        self.inner = inner
+        self.outer = outer
+    }
+
+    /// The key put in a block's bytes of zeros, hashed first if it is longer
+    /// than a block: a block's bytes at a time through the pad, which the
+    /// digest is then written over, zeros after it.
+    static fn padKey(_ key: SymmetricKey, _ pad: inout U8[:]) {
+        let byteCount = key.byteCount
+        if byteCount > H.blockByteCount {
+            var hash = H()
+            var at = 0
+            while at < byteCount {
+                let n = byteCount - at < pad.count ? byteCount - at : pad.count
+                unsafe {
+                    let address = key.memory.address
+                    var i = 0
+                    while i < n {
+                        pad[i] = RawPtr<U8>(address: address).load(at: at + i)
+                        i += 1
+                    }
+                }
+                hash.update(pad[0..<n])
+                at += n
+            }
+            pad.zeroSecurely()
             hash.finalizeAndReset(into: &pad)
-        } else if let key = key {
+        } else {
             unsafe {
                 let address = key.memory.address
                 var i = 0
@@ -87,13 +91,28 @@ public struct Hmac<H: HashFunction>: Sendable {
                     i += 1
                 }
             }
+        }
+    }
+
+    /// The bytes put in a block's bytes of zeros, hashed first if they are
+    /// longer than a block.
+    static fn padBytes(_ bytes: U8[:], _ pad: inout U8[:]) {
+        if bytes.count > H.blockByteCount {
+            var hash = H()
+            hash.update(bytes)
+            hash.finalizeAndReset(into: &pad)
         } else {
             var i = 0
-            while i < byteCount {
+            while i < bytes.count {
                 pad[i] = bytes[i]
                 i += 1
             }
         }
+    }
+
+    /// The pad made of the padded key hashed into each state, and then
+    /// zeroed.
+    static fn hashPads(_ pad: inout U8[:], _ inner: inout H, _ outer: inout H) {
         var i = 0
         while i < pad.count {
             pad[i] = pad[i] ^ 0x36
@@ -106,6 +125,7 @@ public struct Hmac<H: HashFunction>: Sendable {
             i += 1
         }
         outer.update(pad)
+        pad.zeroSecurely()
     }
 
     /// Authenticates the bytes after those already given.

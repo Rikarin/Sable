@@ -10,7 +10,10 @@ namespace Sable.SIL;
 /// <remarks>
 ///     <para>
 ///         The binding's slot is stored once, with a copy loaded from storage
-///         or of a borrowed parameter, and otherwise only read and destroyed.
+///         or of a borrowed parameter, and otherwise only read and destroyed
+///         — or emptied, as <c>for x in array</c> lets go of its copy of the
+///         array when the loop ends: so a loop over a parameter iterates the
+///         caller's array, with no retain before it and no release after.
 ///         A parameter the caller lends outlives the call, and nothing the
 ///         function does can release it. Storage must stay as it is wherever
 ///         the slot may hold the copy — followed from the store along every
@@ -44,9 +47,16 @@ public sealed class BorrowLets : ISilPass {
             }
 
             StoreInst? store = null;
+            List<StoreInst> emptied = [];
             var fits = true;
             foreach (var user in uses.Of(slot)) {
                 switch (user) {
+                    // A loop's copy of an array, let go as the loop ends: the
+                    // empty array, which an unmanaged slot holds as well.
+                    case StoreInst { Kind: StoreKind.Assign, Value: BuiltinInst { Name: "array_empty" } empty } emptying
+                        when ReferenceEquals(emptying.Address, slot) && uses.Of(empty).Count == 1:
+                        emptied.Add(emptying);
+                        break;
                     case StoreInst stored when ReferenceEquals(stored.Address, slot) && store is null:
                         store = stored;
                         break;
@@ -58,7 +68,8 @@ public sealed class BorrowLets : ISilPass {
                 }
             }
 
-            if (!fits || store is null || uses.Of(store.Value).Count != 1 || store.Value is not SilInstruction copied || copied.Block != store.Block) {
+            if (!fits || store is null || uses.Of(store.Value).Count != 1 || store.Value is not SilInstruction copied || copied.Block != store.Block
+                || !emptied.All(e => Unread(e, store, slot))) {
                 continue;
             }
 
@@ -89,9 +100,56 @@ public sealed class BorrowLets : ISilPass {
 
     static void Unmanage(AllocStackInst slot, Uses uses) {
         slot.Unmanaged = true;
+        // What owns nothing need not be emptied: the stores go, and the
+        // empty arrays they stored.
+        foreach (var emptying in uses.Of(slot).OfType<StoreInst>().Where(s => s.Value is BuiltinInst { Name: "array_empty" } && ReferenceEquals(s.Address, slot)).ToList()) {
+            var instructions = emptying.Block.Instructions;
+            instructions.Remove(emptying);
+            instructions.Remove((SilInstruction) emptying.Value);
+        }
         foreach (var destroy in uses.Of(slot).OfType<DestroyAddrInst>().ToList()) {
             destroy.Block.Instructions.Remove(destroy);
         }
+    }
+
+    /// <summary>
+    ///     True when what an emptying store leaves in the slot is never read:
+    ///     no read of the slot follows it but after the binding's store again.
+    /// </summary>
+    static bool Unread(StoreInst emptying, StoreInst store, AllocStackInst slot) {
+        var seen = new HashSet<SilBlock>();
+        var pending = new Queue<SilBlock>();
+        bool Walk(SilBlock block, int start) {
+            for (var i = start; i < block.Instructions.Count; i++) {
+                switch (block.Instructions[i]) {
+                    case var instruction when instruction == store:
+                        return true;
+                    case LoadBorrowInst { Address: var address } when ReferenceEquals(address, slot):
+                    case LoadInst { Address: var loaded } when ReferenceEquals(loaded, slot):
+                        return false;
+                }
+            }
+
+            foreach (var successor in block.Successors) {
+                if (seen.Add(successor)) {
+                    pending.Enqueue(successor);
+                }
+            }
+
+            return true;
+        }
+
+        if (!Walk(emptying.Block, emptying.Block.Instructions.IndexOf(emptying) + 1)) {
+            return false;
+        }
+
+        while (pending.TryDequeue(out var next)) {
+            if (!Walk(next, 0)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>

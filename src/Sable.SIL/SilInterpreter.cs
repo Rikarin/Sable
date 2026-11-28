@@ -1595,7 +1595,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
             case SilBuiltins.BlackBox:
                 return null;
 
-            case "value_barrier":
+            case "value_barrier" or "unlikely":
                 return operands[0];
 
             case "string_count":

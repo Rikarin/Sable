@@ -883,7 +883,9 @@ whose body branches, and a local function's context, allocate nothing.
       where it is, array
       count, element access and append are emitted inline, a loop that only
       reads an array and writes its elements makes it unique once before
-      the loop (`HoistUniqueness`), an array passed to a mutating member of
+      the loop (`HoistUniqueness`), writes one after another with nothing
+      between that could share the array look at its count of references
+      once (`KeepsSole`), an array passed to a mutating member of
       `Element[:]` (`bytes.writeU64(…)`) is made unique once, inline, and
       moved into a view of itself and back with nothing retained, its
       writes, the member inlined, one store each, string equality decides by identity and

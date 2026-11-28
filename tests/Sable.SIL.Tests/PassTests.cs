@@ -655,10 +655,10 @@ public sealed class PassTests {
 
         SilPassManager.Run(module, SilPassManager.Default);
 
-        // What is left is the loop's own copy of the array it walks.
+        // Nor does the loop copy the array it walks, which the caller lends.
         var bump = module.Find("M.bump")!;
         Assert.DoesNotContain(Instructions(bump).OfType<LoadInst>(), static l => l.Kind == LoadKind.Copy);
-        Assert.Single(Instructions(bump).OfType<CopyValueInst>());
+        Assert.Empty(Instructions(bump).OfType<CopyValueInst>());
         Assert.Equal(21L, new SilInterpreter(module).Run("M.run"));
 
         // Borrowed for the getter's call before the getter is inlined: after,
@@ -2028,6 +2028,44 @@ public sealed class PassTests {
         Assert.True(Instructions(function).OfType<AllocStackInst>().ElementAt(1).Unmanaged, SilPrinter.Print(function));
         Assert.DoesNotContain(Instructions(function), static i => i is LoadInst { Kind: LoadKind.Copy });
         Assert.Equal(3L, new SilInterpreter(module).Run("f"));
+    }
+
+    /// <summary>
+    ///     <c>for x in a</c> over an array a caller lends iterates the
+    ///     caller's array: the loop's slot is not given a copy, so there is no
+    ///     retain before the loop and no release after it, though the loop
+    ///     still lets go of its slot, with the empty array, as it ends.
+    /// </summary>
+    [Fact]
+    public void ALoopOverALentArrayIteratesItWithoutACopy() {
+        var module = Lowered(
+            """
+            fn total(_ a: String[>..], _ b: String[>..]) -> Int {
+                if a.count != b.count {
+                    return -1
+                }
+                var n = 0
+                for s in a {
+                    if !b.contains(s) {
+                        return -2
+                    }
+                    n = n + s.count
+                }
+                return n
+            }
+            fn run() -> Int {
+                let a: String[>..] = ["ab", "c"]
+                return total(a, ["c", "ab"]) * 10 + total(a, ["x", "y"]) + 2
+            }
+            """
+        );
+
+        SilPassManager.Run(module, SilPassManager.Optimising);
+        var total = module.Find("M.total")!;
+        var loop = Instructions(total).OfType<AllocStackInst>().Single(static s => s.ElementType is ArrayType);
+        Assert.True(loop.Unmanaged, SilPrinter.Print(total));
+        Assert.DoesNotContain(Instructions(total), static i => i is CopyValueInst { Type: ArrayType } or DestroyAddrInst { Address.Type: AddressType { Pointee: ArrayType } });
+        Assert.Equal(30L, new SilInterpreter(module).Run("M.run"));
     }
 
     /// <summary>

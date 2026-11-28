@@ -31,6 +31,18 @@ public struct Hkdf<H: HashFunction> {
         var bytes = secret.bytes()
         code.update(bytes)
         bytes.zeroSecurely()
+        // The key in the frame for every hash of the library, whose
+        // digests are 64 bytes at most.
+        if H.digestByteCount <= 64 {
+            var key: U8[..64] = []
+            while key.count < H.digestByteCount {
+                key.append(0)
+            }
+            code.spend(into: &key)
+            let extracted = SymmetricKey(key)
+            key.zeroSecurely()
+            return extracted
+        }
         var key = U8[>..](repeating: 0, count: H.digestByteCount)
         code.spend(into: &key)
         let extracted = SymmetricKey(key)
@@ -46,10 +58,30 @@ public struct Hkdf<H: HashFunction> {
         }
         var keyed = Hmac<H>(key: key)
         let derived = SecretMemory(count: byteCount)
+        // Each block made in the one before's room, its counter after it:
+        // in the frame for every hash of the library, whose digests are 64
+        // bytes at most.
+        if H.digestByteCount <= 64 {
+            var block: U8[..65] = []
+            while block.count <= H.digestByteCount {
+                block.append(0)
+            }
+            Hkdf<H>.expand(&keyed, into: derived, &block, info: info)
+            block.zeroSecurely()
+        } else {
+            var block = U8[>..](repeating: 0, count: H.digestByteCount + 1)
+            Hkdf<H>.expand(&keyed, into: derived, &block, info: info)
+            block.zeroSecurely()
+        }
+        return SymmetricKey(memory: derived)
+    }
+
+    /// The blocks of HKDF-Expand written into 'derived', each made in
+    /// 'block', a digest's bytes and one for the counter; the last in the
+    /// keyed code itself, which is not needed after.
+    static fn expand(_ keyed: inout Hmac<H>, into derived: SecretMemory, _ block: inout U8[:], info: U8[:]) {
         let digest = H.digestByteCount
-        // Each block made in the one before's room, its counter after it,
-        // and the last in the keyed code itself, which is not needed after.
-        var block = U8[>..](repeating: 0, count: digest + 1)
+        let byteCount = derived.count
         var at = 0
         var counter = 1
         while at < byteCount {
@@ -67,8 +99,6 @@ public struct Hkdf<H: HashFunction> {
             at += taken
             counter += 1
         }
-        block.zeroSecurely()
-        return SymmetricKey(memory: derived)
     }
 
     /// A block of HKDF-Expand: the code of the block before, the first

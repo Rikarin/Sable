@@ -18,40 +18,58 @@ public struct Hmac<H: HashFunction>: Sendable {
     /// A code begun under the key, of any length; RFC 2104 asks for at least
     /// a digest's.
     public init(key: SymmetricKey) {
-        // Room for a block first, so that the key is in no array let go of
-        // as it grows.
-        var pad: U8[>..] = []
-        pad.reserveCapacity(H.blockByteCount)
+        var inner = H()
+        var outer = H()
+        // The pad in the frame for every hash of the library, whose blocks
+        // are 144 bytes at most; in an array of its own for any other.
+        if H.blockByteCount <= 144 {
+            var pad: U8[..144] = []
+            while pad.count < H.blockByteCount {
+                pad.append(0)
+            }
+            Hmac<H>.hashPads(key, &pad, &inner, &outer)
+            pad.zeroSecurely()
+        } else {
+            var pad = U8[>..](repeating: 0, count: H.blockByteCount)
+            Hmac<H>.hashPads(key, &pad, &inner, &outer)
+            pad.zeroSecurely()
+        }
+        self.inner = inner
+        self.outer = outer
+    }
+
+    /// The key put in a block's bytes of zeros — hashed first if it is
+    /// longer than a block — and the pad made of it hashed into each state.
+    static fn hashPads(_ key: SymmetricKey, _ pad: inout U8[:], _ inner: inout H, _ outer: inout H) {
         if key.byteCount > H.blockByteCount {
             // A key longer than a block is hashed.
             var secret = key.bytes()
-            var digest = H.hash(secret).bytes
-            pad.append(contentsOf: digest)
-            digest.zeroSecurely()
+            var hash = H()
+            hash.update(secret)
+            hash.finalizeAndReset(into: &pad)
             secret.zeroSecurely()
         } else {
+            var i = 0
             unsafe {
-                appendBytes(to: &pad, from: key.memory.address, count: key.byteCount)
+                let address = key.memory.address
+                while i < key.byteCount {
+                    pad[i] = RawPtr<U8>(address: address).load(at: i)
+                    i += 1
+                }
             }
         }
-        pad.append(repeating: 0, count: H.blockByteCount - pad.count)
         var i = 0
         while i < pad.count {
             pad[i] = pad[i] ^ 0x36
             i += 1
         }
-        var inner = H()
         inner.update(pad)
         i = 0
         while i < pad.count {
             pad[i] = pad[i] ^ 0x36 ^ 0x5C
             i += 1
         }
-        var outer = H()
         outer.update(pad)
-        pad.zeroSecurely()
-        self.inner = inner
-        self.outer = outer
     }
 
     /// Authenticates the bytes after those already given.

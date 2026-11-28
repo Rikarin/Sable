@@ -1639,6 +1639,44 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     <c>for x in a</c> over an array a caller lends iterates the
+    ///     caller's array: the loop's slot is not given a copy, so there is no
+    ///     retain before the loop and no release after it, though the loop
+    ///     still lets go of its slot, with the empty array, as it ends.
+    /// </summary>
+    [Fact]
+    public void ALoopOverALentArrayIteratesItWithoutACopy() {
+        var module = Lowered(
+            """
+            fn total(_ a: String[>..], _ b: String[>..]) -> Int {
+                if a.count != b.count {
+                    return -1
+                }
+                var n = 0
+                for s in a {
+                    if !b.contains(s) {
+                        return -2
+                    }
+                    n = n + s.count
+                }
+                return n
+            }
+            fn run() -> Int {
+                let a: String[>..] = ["ab", "c"]
+                return total(a, ["c", "ab"]) * 10 + total(a, ["x", "y"]) + 2
+            }
+            """
+        );
+
+        SilPassManager.Run(module, SilPassManager.Optimising);
+        var total = module.Find("M.total")!;
+        var loop = Instructions(total).OfType<AllocStackInst>().Single(static s => s.ElementType is ArrayType);
+        Assert.True(loop.Unmanaged, SilPrinter.Print(total));
+        Assert.DoesNotContain(Instructions(total), static i => i is CopyValueInst { Type: ArrayType } or DestroyAddrInst { Address.Type: AddressType { Pointee: ArrayType } });
+        Assert.Equal(30L, new SilInterpreter(module).Run("M.run"));
+    }
+
+    /// <summary>
     ///     An object's fields are initialised where its allocation is in
     ///     view, with nothing to destroy there and nothing to share it into;
     ///     a field stored again is assigned, and so is one stored once the

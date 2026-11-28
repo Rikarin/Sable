@@ -72,6 +72,54 @@ public sealed class ArcTests {
             ).Stdout
         );
 
+    /// <summary>
+    ///     A loop over an array a caller lends iterates the caller's array,
+    ///     copying nothing: the caller keeps its elements alive through the
+    ///     loop, even one that lets go of a global the caller passed, and
+    ///     they go when the caller lets go of them.
+    /// </summary>
+    [Fact]
+    public void ALoopOverALentArrayKeepsItsElementsAliveWithoutACopy() =>
+        Assert.Equal(
+            "true\nbye x\nbye y\nfalse\nab\nbye a\nbye b\n",
+            AssertAgree(
+                Program(
+                    Declarations + """
+
+                                   var shared: Box[>..] = []
+
+                                   fn same(_ a: Box[>..], _ b: Box[>..]) -> Bool {
+                                       if a.count != b.count {
+                                           return false
+                                       }
+                                       for box in a {
+                                           if find(b, box.name) < 0 {
+                                               return false
+                                           }
+                                       }
+                                       return true
+                                   }
+
+                                   fn names(_ a: Box[>..]) -> String {
+                                       var all = ""
+                                       for box in a {
+                                           shared = []
+                                           all = all + box.name
+                                       }
+                                       return all
+                                   }
+                                   """,
+                    """
+                        let a: Box[>..] = [Box("a", none), Box("b", none)]
+                        print("\(same(a, [a[1], a[0]]))")
+                        print("\(same(a, [Box("x", none), Box("y", none)]))")
+                        shared = a
+                        print(names(shared))
+                    """
+                )
+            ).Stdout
+        );
+
     [Fact]
     public void TheCountTrafficIsGoneFromTheCommonShapes() {
         // No deinit: a release here can run nothing that writes the heap.

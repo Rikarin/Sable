@@ -1,21 +1,24 @@
 module Sable.Core
 
-/// A dictionary's entry: a key, its value, and the key's hash, kept so that
-/// growing, or merging into another dictionary, never hashes a key again.
+/// A dictionary's entry: a key and its value. The key's hash is kept beside
+/// it, in an array of their own, so that growing, or merging into another
+/// dictionary, never hashes a key again.
 struct DictionaryEntry<Key, Value> {
     var key: Key
     var value: Value
-    var hash: Int
 }
 
 /// Keys to values, by hash: what `[Key: Value]` names, and what
 /// `["a": 1, "b": 2]` makes.
 ///
-/// Iteration goes through the keys in the order they were first added, and
-/// that order is kept as keys are removed; setting a key that is already
-/// there changes its value, not its place. A key is added, found and
-/// removed in constant time on average, whatever the keys: each hash is
-/// seeded per run (Hasher), so keys cannot be chosen to collide.
+/// Iteration goes through the keys in the order they were first added, as
+/// long as none is removed: a key added after one was removed takes the
+/// place the removed one left (the last left first), as .NET's Dictionary
+/// does; setting a key that is already there changes its value, not its
+/// place. OrderedDictionary keeps the order whatever is removed. A key is
+/// added, found and removed in constant time on average, whatever the
+/// keys: each hash is seeded per run (Hasher), so keys cannot be chosen to
+/// collide.
 ///
 /// It is a value, as an array is: a copy is a dictionary of its own, and
 /// the two share their storage until one of them changes.
@@ -30,21 +33,28 @@ struct DictionaryEntry<Key, Value> {
 /// assert(ages.count == 1)
 /// ```
 ///
-/// The entries are kept in an array in the order they were added, a removed
-/// one leaving none in its place until the table is next rebuilt. Beside it
-/// is the index: a power of two of slots of four bytes, at most half of
-/// them used, each empty (-1), left by a removed entry (-2), or holding an
-/// entry's position with bits of its key's hash above it, as many as the
-/// position leaves of 31 — a thousand keys' positions take ten bits and
-/// leave twenty-one. A lookup starts at the slot the hash's bottom bits
-/// pick and goes forward one slot at a time (linear probing), comparing the
-/// hash bits a slot holds before it compares keys — SwissTable's idea,
-/// without its SIMD groups — so that a miss rarely looks at the entries at
-/// all.
+/// The entries are kept in an array, a removed one leaving a hole that the
+/// next key added fills. Beside them are their keys' hashes, 32 bits each
+/// with the top one set; a hole's has it clear, and says which hole is to
+/// be filled after it, so that the holes are a list with nothing of its own.
+/// Then the index: a power of two of slots of four bytes, at most half of
+/// them used, each empty (-1) or holding an entry's position with the
+/// hash's bits above those that pick the slot, as many as the position
+/// leaves of 31. A lookup starts at the slot the hash's bottom bits pick
+/// and goes forward one slot at a time (linear probing), comparing the hash
+/// bits a slot holds before it compares keys — SwissTable's idea, without
+/// its SIMD groups — so that a miss rarely looks at the entries at all. A
+/// removed key's slot is filled by those after it that were kept from it,
+/// so that no mark is left to probe past. The entries are given room for
+/// half as many as the slots when the index grows, and never grow by
+/// themselves: removing and adding keys allocates nothing.
 public struct Dictionary<Key: Hashable, Value>: Sequence {
-    var entries: DictionaryEntry<Key, Value>?[>..] = []
+    var entries: DictionaryEntry<Key, Value>[>..] = []
+    var hashes: U32[>..] = []
     var slots: I32[>..] = []
     var live: Int = 0
+    // The hole to fill first, or -1 when there is none.
+    var free: Int = -1
 
     /// An empty dictionary.
     public init() { }
@@ -121,11 +131,27 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     /// what removed keys left behind.
     public mutating fn shrinkToFit() {
         if live == 0 {
-            entries = []
-            slots = []
+            removeAll()
             return
         }
-        rebuild(Dictionary.sizeFor(live))
+        let size = Dictionary.sizeFor(live)
+        compact()
+        if entries.capacity > size / 2 {
+            var fewer: DictionaryEntry<Key, Value>[>..] = []
+            fewer.reserveCapacity(size / 2)
+            var their: U32[>..] = []
+            their.reserveCapacity(size / 2)
+            for i in 0..<entries.count {
+                fewer.append(entries.take(at: i))
+                their.append(hashes[i])
+            }
+            entries = fewer
+            hashes = their
+        }
+        if slots.count > size {
+            slots = []
+        }
+        rebuild(size)
     }
 
     // ---- Looking up and changing --------------------------------------------
@@ -134,11 +160,11 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     /// value; setting none removes it.
     public subscript(key: Key) -> Value? {
         get {
-            let at = find(key, Dictionary.hashOf(key))
-            if at < 0 {
+            let index = entry(key, Dictionary.hashOf(key))
+            if index < 0 {
                 return none
             }
-            return entries[position(at)]!.value
+            return entries[index].value
         }
         set {
             if let value = newValue {
@@ -162,7 +188,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
 
     /// Whether the key has a value.
     public fn contains(_ key: Key) -> Bool {
-        return find(key, Dictionary.hashOf(key)) >= 0
+        return entry(key, Dictionary.hashOf(key)) >= 0
     }
 
     /// Sets the key's value, adding the key if it is new; gives the value it
@@ -173,8 +199,8 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         let at = place(key, hash)
         if slots[at] >= 0 {
             let index = position(at)
-            let old = entries[index]!.value
-            entries[index]!.value = value
+            let old = entries[index].value
+            entries[index].value = value
             return old
         }
         add(at, key, value, hash)
@@ -201,23 +227,49 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         if at < 0 {
             return none
         }
-        let removed = entries[position(at)]!.value
-        removeEntry(at)
-        return removed
+        return removeEntry(at).value
     }
 
-    /// The entry in the slot taken out, its place left empty.
-    mutating fn removeEntry(_ at: Int) {
-        entries[position(at)] = none
-        slots[at] = -2
+    /// The entry in the slot taken out, its place left a hole, the first to
+    /// fill.
+    mutating fn removeEntry(_ at: Int) -> DictionaryEntry<Key, Value> {
+        let index = position(at)
+        closeGap(at)
+        hashes[index] = (free &+ 1) unchecked as U32
+        free = index
         live = live - 1
+        return entries.take(at: index)
+    }
+
+    /// The slot emptied, the slots after it that it kept from their own
+    /// moved back over it, so that every key is still found from its own.
+    mutating fn closeGap(_ at: Int) {
+        let mask = slots.count &- 1
+        let indexMask = mask >> 1
+        var hole = at
+        var next = (at &+ 1) & mask
+        while true {
+            let slot = slots[next]
+            if slot == -1 {
+                break
+            }
+            let home = Int(hashes[Int(slot) & indexMask]) & mask
+            if ((next &- home) & mask) >= ((next &- hole) & mask) {
+                slots[hole] = slot
+                hole = next
+            }
+            next = (next &+ 1) & mask
+        }
+        slots[hole] = -1
     }
 
     /// Every key and its value, taken out, and the room they took given back.
     public mutating fn removeAll() {
         entries = []
+        hashes = []
         slots = []
         live = 0
+        free = -1
     }
 
     /// Every key and its value, taken out; with `keepingCapacity: true` the
@@ -228,9 +280,12 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
             return
         }
         let size = slots.count
-        entries = []
+        entries.removeAll(keepingCapacity: true)
+        hashes.removeAll(keepingCapacity: true)
         live = 0
-        slots = I32[>..](repeating: -1, count: size)
+        free = -1
+        slots.removeAll(keepingCapacity: true)
+        slots.append(repeating: -1, count: size)
     }
 
     // ---- Entries --------------------------------------------------------------
@@ -244,7 +299,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         let hash = Dictionary.hashOf(key)
         let at = place(key, hash)
         if slots[at] >= 0 {
-            return entries[position(at)]!.value
+            return entries[position(at)].value
         }
         add(at, key, value, hash)
         return value
@@ -256,7 +311,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         let hash = Dictionary.hashOf(key)
         let at = place(key, hash)
         if slots[at] >= 0 {
-            return entries[position(at)]!.value
+            return entries[position(at)].value
         }
         let value = make()
         add(at, key, value, hash)
@@ -302,9 +357,10 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     /// this one's value and the other's, in that order.
     public mutating fn merge(_ other: [Key: Value], uniquingKeysWith combine: (Value, Value) -> Value) {
         reserveCapacity(live + other.count)
-        for entry in other.entries {
-            if let entry = entry {
-                mergeOne(place(entry.key, entry.hash), entry, combine)
+        for i in 0..<other.hashes.count {
+            let hash = Int(other.hashes[i])
+            if Dictionary.holds(other.hashes[i]) {
+                mergeOne(place(other.entries[i].key, hash), other.entries[i], hash, combine)
             }
         }
     }
@@ -319,65 +375,59 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     /// The same keys, in the same order, each with its value transformed.
     /// No key is hashed again: the index is shared as it is.
     public fn mapValues<T>(_ transform: (Value) -> T) -> [Key: T] {
-        var mapped: DictionaryEntry<Key, T>?[>..] = []
-        for entry in entries {
-            if let entry = entry {
-                mapped.append(DictionaryEntry { key: entry.key, value: transform(entry.value), hash: entry.hash })
+        var mapped: DictionaryEntry<Key, T>[>..] = []
+        mapped.reserveCapacity(entries.capacity)
+        for i in 0..<hashes.count {
+            if Dictionary.holds(hashes[i]) {
+                mapped.append(DictionaryEntry { key: entries[i].key, value: transform(entries[i].value) })
             } else {
-                mapped.append(none)
+                mapped.append(holes: 1)
             }
         }
-        return Dictionary<Key, T> { entries: mapped, slots: slots, live: live }
+        return Dictionary<Key, T> { entries: mapped, hashes: hashes, slots: slots, live: live, free: free }
     }
 
     /// The keys whose values `transform` makes something of, in the same
     /// order, each with what it made; the rest are left out.
     public fn compactMapValues<T>(_ transform: (Value) -> T?) -> [Key: T] {
-        var kept: DictionaryEntry<Key, T>?[>..] = []
-        for entry in entries {
-            if let entry = entry {
-                if let value = transform(entry.value) {
-                    kept.append(DictionaryEntry { key: entry.key, value: value, hash: entry.hash })
+        var result = Dictionary<Key, T>()
+        for i in 0..<hashes.count {
+            if Dictionary.holds(hashes[i]) {
+                if let value = transform(entries[i].value) {
+                    result.keep(DictionaryEntry { key: entries[i].key, value: value }, hashes[i])
                 }
             }
         }
-        var result = Dictionary<Key, T> { entries: kept, slots: [], live: kept.count }
-        result.rebuild(Dictionary<Key, T>.sizeFor(kept.count))
+        result.rebuild(Dictionary<Key, T>.sizeFor(result.live))
         return result
     }
 
     /// The keys and values `isIncluded` says to keep, in the same order.
     public fn filter(_ isIncluded: (Key, Value) -> Bool) -> [Key: Value] {
-        var kept: DictionaryEntry<Key, Value>?[>..] = []
-        for entry in entries {
-            if let entry = entry {
-                if isIncluded(entry.key, entry.value) {
-                    kept.append(entry)
-                }
+        var result = Dictionary<Key, Value>()
+        for i in 0..<hashes.count {
+            if Dictionary.holds(hashes[i]) && isIncluded(entries[i].key, entries[i].value) {
+                result.keep(entries[i], hashes[i])
             }
         }
-        var result = Dictionary<Key, Value> { entries: kept, slots: [], live: kept.count }
-        result.rebuild(Dictionary.sizeFor(kept.count))
+        result.rebuild(Dictionary.sizeFor(result.live))
         return result
     }
 
     /// Keeps the keys and values `keep` says to keep, in the order they were;
     /// the rest are removed.
     public mutating fn retain(where keep: (Key, Value) -> Bool) {
-        var kept: DictionaryEntry<Key, Value>?[>..] = []
-        for entry in entries {
-            if let entry = entry {
-                if keep(entry.key, entry.value) {
-                    kept.append(entry)
-                }
+        let before = live
+        for i in 0..<hashes.count {
+            if Dictionary.holds(hashes[i]) && !keep(entries[i].key, entries[i].value) {
+                _ = entries.take(at: i)
+                hashes[i] = 0
+                live = live - 1
             }
         }
-        if kept.count == live {
-            return
+        if live != before {
+            rebuild(slots.count)
         }
-        entries = kept
-        live = kept.count
-        rebuild(slots.count)
     }
 
     // ---- Iteration ------------------------------------------------------------
@@ -385,7 +435,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     /// An iterator over each key with its value, in the order the keys were
     /// first added: what `for (key, value) in dictionary` goes through.
     public fn makeIterator() -> DictionaryIterator<Key, Value> {
-        return DictionaryIterator { entries: entries, position: 0 }
+        return DictionaryIterator { entries: entries, hashes: hashes, position: 0 }
     }
 
     // ---- Sets ------------------------------------------------------------------
@@ -395,11 +445,12 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
 
     /// Adds the other's keys that are not here, after these, in their order.
     package mutating fn formUnion(_ other: [Key: Value]) {
-        for entry in other.entries {
-            if let entry = entry {
-                let at = place(entry.key, entry.hash)
+        for i in 0..<other.hashes.count {
+            let hash = Int(other.hashes[i])
+            if Dictionary.holds(other.hashes[i]) {
+                let at = place(other.entries[i].key, hash)
                 if slots[at] < 0 {
-                    add(at, entry)
+                    add(at, other.entries[i], hash)
                 }
             }
         }
@@ -408,28 +459,27 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     /// The entries whose keys the other has, or with `present: false` those
     /// whose keys it does not have, in the order they are here.
     package fn entries(whoseKeysIn other: [Key: Value], present: Bool) -> [Key: Value] {
-        var kept: DictionaryEntry<Key, Value>?[>..] = []
-        kept.reserveCapacity(present && other.live < live ? other.live : live)
-        for entry in entries {
-            if let entry = entry {
-                if (other.find(entry.key, entry.hash) >= 0) == present {
-                    kept.append(entry)
-                }
+        var result = Dictionary<Key, Value>()
+        let most = present && other.live < live ? other.live : live
+        result.entries.reserveCapacity(most)
+        result.hashes.reserveCapacity(most)
+        for i in 0..<hashes.count {
+            let hash = hashes[i]
+            if Dictionary.holds(hash) && (other.find(entries[i].key, Int(hash)) >= 0) == present {
+                result.keep(entries[i], hash)
             }
         }
-        var result = Dictionary<Key, Value> { entries: kept, slots: [], live: kept.count }
-        result.rebuild(Dictionary.sizeFor(kept.count))
+        result.rebuild(Dictionary.sizeFor(result.live))
         return result
     }
 
     /// Whether any of the keys is one of the other's, or with `present:
     /// false` whether any is not.
     package fn hasKey(in other: [Key: Value], present: Bool) -> Bool {
-        for entry in entries {
-            if let entry = entry {
-                if (other.find(entry.key, entry.hash) >= 0) == present {
-                    return true
-                }
+        for i in 0..<hashes.count {
+            let hash = hashes[i]
+            if Dictionary.holds(hash) && (other.find(entries[i].key, Int(hash)) >= 0) == present {
+                return true
             }
         }
         return false
@@ -442,25 +492,36 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         if at < 0 {
             return none
         }
-        let held = entries[position(at)]!.key
-        removeEntry(at)
-        return held
+        return removeEntry(at).key
     }
 
     // ---- The table ------------------------------------------------------------
 
-    /// The key's hash, under this run's seed.
+    /// The key's hash, under this run's seed, as the table keeps it.
     static fn hashOf(_ key: Key) -> Int {
         var hasher = Hasher()
         key.hash(into: &hasher)
-        return hasher.finalize()
+        return Dictionary.narrow(hasher.finalize())
     }
 
-    /// The bits of a hash a slot may keep, its top 31, where the slot a
-    /// probe starts at is picked by its bottom ones. A slot keeps those above
-    /// the bits its entry's position needs, `indexMask`.
+    /// The bottom 32 bits of a hash, which are what the table keeps of it,
+    /// the top one of them set: a hole's is clear.
+    static fn narrow(_ hash: Int) -> Int {
+        return (hash & 4294967295) | 2147483648
+    }
+
+    /// Whether what `hashes` keeps for a position is an entry's hash, not
+    /// a hole's link to the next.
+    static fn holds(_ hash: U32) -> Bool {
+        return hash >= 2147483648
+    }
+
+    /// The bits of a hash a slot may keep: those above its bottom one,
+    /// where the slot a probe starts at is picked by its bottom ones. A slot
+    /// keeps those above the bits its entry's position needs, `indexMask`,
+    /// which are as many as pick the slot, less one.
     static fn tagOf(_ hash: Int) -> Int {
-        return (hash >> 33) & 2147483647
+        return hash >> 1
     }
 
     /// The bits of a slot that are its entry's position: entries are at most
@@ -482,12 +543,14 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
         return size
     }
 
-    /// The slot holding the key, or -1 when no slot does.
-    fn find(_ key: Key, _ hash: Int) -> Int {
+    /// The position of the key's entry, or -1 when it has none: `find`,
+    /// for what reads the entry and not its slot.
+    fn entry(_ key: Key, _ hash: Int) -> Int {
         if live == 0 {
             return -1
         }
         let mask = slots.count &- 1
+        let indexMask = mask >> 1
         let tagMask = -1 ^ indexMask
         let tag = Dictionary.tagOf(hash) & tagMask
         var at = hash & mask
@@ -496,38 +559,53 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
             if slot == -1 {
                 return -1
             }
-            // A removed entry's slot, negative, has no tag.
-            if (slot & tagMask) == tag && entries[slot & indexMask]!.key == key {
+            if (slot & tagMask) == tag && entries[slot & indexMask].key == key {
+                return slot & indexMask
+            }
+            at = (at &+ 1) & mask
+        }
+    }
+
+    /// The slot holding the key, or -1 when no slot does.
+    fn find(_ key: Key, _ hash: Int) -> Int {
+        if live == 0 {
+            return -1
+        }
+        let mask = slots.count &- 1
+        let tagMask = -1 ^ (mask >> 1)
+        let tag = Dictionary.tagOf(hash) & tagMask
+        var at = hash & mask
+        while true {
+            let slot = Int(slots[at])
+            if slot == -1 {
+                return -1
+            }
+            if (slot & tagMask) == tag && entries[slot & indexMask].key == key {
                 return at
             }
             at = (at &+ 1) & mask
         }
     }
 
-    /// The slot holding the key, or, when no slot does, the one it would be
-    /// added in — the first a removed entry left that the probe passed, else
-    /// the empty one that ended it. The table is first made big enough for
-    /// one more entry, so the slot given is still the one to fill.
+    /// The slot holding the key, or, when no slot does, the empty one it
+    /// would be added in. The table is first made big enough for one more
+    /// entry, so the slot given is still the one to fill.
     mutating fn place(_ key: Key, _ hash: Int) -> Int {
-        if (entries.count + 1) * 2 > slots.count {
+        if free < 0 && entries.count * 2 >= slots.count {
             grow()
         }
         let mask = slots.count &- 1
+        let indexMask = mask >> 1
         let tagMask = -1 ^ indexMask
         let tag = Dictionary.tagOf(hash) & tagMask
         var at = hash & mask
-        var reuse = -1
         while true {
             let slot = Int(slots[at])
             if slot == -1 {
-                return reuse >= 0 ? reuse : at
+                return at
             }
-            if slot >= 0 {
-                if (slot & tagMask) == tag && entries[slot & indexMask]!.key == key {
-                    return at
-                }
-            } else if reuse < 0 {
-                reuse = at
+            if (slot & tagMask) == tag && entries[slot & indexMask].key == key {
+                return at
             }
             at = (at &+ 1) & mask
         }
@@ -535,91 +613,130 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
 
     /// Adds a new entry in the slot `place` gave for it.
     mutating fn add(_ at: Int, _ key: Key, _ value: Value, _ hash: Int) {
-        add(at, DictionaryEntry { key: key, value: value, hash: hash })
+        add(at, DictionaryEntry { key: key, value: value }, hash)
     }
 
-    mutating fn add(_ at: Int, _ entry: DictionaryEntry<Key, Value>) {
-        slots[at] = ((Dictionary.tagOf(entry.hash) & (-1 ^ indexMask)) | entries.count) unchecked as I32
+    mutating fn add(_ at: Int, _ entry: DictionaryEntry<Key, Value>, _ hash: Int) {
+        let index = free
+        if index < 0 {
+            slots[at] = ((Dictionary.tagOf(hash) & (-1 ^ indexMask)) | entries.count) unchecked as I32
+            entries.append(entry)
+            hashes.append(hash unchecked as U32)
+        } else {
+            slots[at] = ((Dictionary.tagOf(hash) & (-1 ^ indexMask)) | index) unchecked as I32
+            free = Int(hashes[index]) &- 1
+            entries[index] = entry
+            hashes[index] = hash unchecked as U32
+        }
+        live = live + 1
+    }
+
+    /// An entry added at the end with no slot yet: for a table that is
+    /// rebuilt once they are all there.
+    mutating fn keep(_ entry: DictionaryEntry<Key, Value>, _ hash: U32) {
         entries.append(entry)
+        hashes.append(hash)
         live = live + 1
     }
 
     /// The value in the slot replaced by what `change` makes of it, where
     /// it is in the array, which nothing else refers to the value from.
     mutating fn changeValue(_ at: Int, _ change: (inout Value) -> Void) {
-        change(&entries[position(at)]!.value)
+        change(&entries[position(at)].value)
     }
 
     /// One of another dictionary's entries merged in, at the slot `place`
     /// gave for its key.
-    mutating fn mergeOne(_ at: Int, _ entry: DictionaryEntry<Key, Value>, _ combine: (Value, Value) -> Value) {
+    mutating fn mergeOne(_ at: Int, _ entry: DictionaryEntry<Key, Value>, _ hash: Int, _ combine: (Value, Value) -> Value) {
         if slots[at] < 0 {
-            add(at, entry)
+            add(at, entry, hash)
             return
         }
         let index = position(at)
-        entries[index]!.value = combine(entries[index]!.value, entry.value)
+        entries[index].value = combine(entries[index].value, entry.value)
     }
 
-    /// Room for the next entry. Removed entries are dropped first; the table
-    /// then doubles if the keys it holds would fill more than a quarter of
-    /// it, so that what was dropped, or the doubling, leaves room for as
-    /// many keys again before the next rebuild.
+    /// Room for the next entry, when there is no hole to fill: the table
+    /// doubles if the keys it holds would fill more than three eighths of
+    /// it, so that the doubling leaves room for as many again. Out of line,
+    /// as it is seldom called.
+    @inline(never)
     mutating fn grow() {
         var size = slots.count < 8 ? 8 : slots.count
-        while live * 4 > size {
+        while live * 8 > size * 3 {
             size = size * 2
         }
         rebuild(size)
     }
 
-    /// The index built again with this many slots, from the hashes the
-    /// entries keep, and what removed entries left dropped from the array.
-    mutating fn rebuild(_ size: Int) {
-        if live < entries.count {
-            var kept: DictionaryEntry<Key, Value>?[>..] = []
-            for entry in entries {
-                if let entry = entry {
-                    kept.append(entry)
-                }
-            }
-            entries = kept
+    /// The entries moved down over the holes removed ones left, in their
+    /// order, in the arrays they are in.
+    mutating fn compact() {
+        free = -1
+        if live == entries.count {
+            return
         }
+        var kept = 0
+        for i in 0..<hashes.count {
+            let hash = hashes[i]
+            if Dictionary.holds(hash) {
+                if kept != i {
+                    entries[kept] = entries.take(at: i)
+                    hashes[kept] = hash
+                }
+                kept = kept + 1
+            }
+        }
+        entries.truncate(kept)
+        hashes.truncate(kept)
+    }
 
+    /// The index built again with this many slots, from the hashes the
+    /// entries keep, what removed entries left dropped first, and the
+    /// entries given room for as many as the index takes: half its slots.
+    /// An index of as many slots as before, held by nothing else, is built
+    /// where it is.
+    mutating fn rebuild(_ size: Int) {
         // A position must leave a slot's sign alone.
         if size > 4294967296 {
             fatalError("a Dictionary holds at most 2147483648 keys")
         }
-        var fresh = I32[>..](repeating: -1, count: size)
+        compact()
+        entries.reserveCapacity(size / 2)
+        hashes.reserveCapacity(size / 2)
+        if slots.count == size && slots.isUniquelyReferenced() {
+            slots.removeAll(keepingCapacity: true)
+            slots.append(repeating: -1, count: size)
+        } else {
+            slots = I32[>..](repeating: -1, count: size)
+        }
         let mask = size &- 1
         let tagMask = -1 ^ (mask >> 1)
-        var index = 0
-        for entry in entries {
-            let hash = entry!.hash
+        for index in 0..<hashes.count {
+            let hash = Int(hashes[index])
             var at = hash & mask
-            while fresh[at] != -1 {
+            while slots[at] != -1 {
                 at = (at &+ 1) & mask
             }
-            fresh[at] = ((Dictionary.tagOf(hash) & tagMask) | index) unchecked as I32
-            index = index + 1
+            slots[at] = ((Dictionary.tagOf(hash) & tagMask) | index) unchecked as I32
         }
-        slots = fresh
     }
 }
 
 /// Goes through a dictionary's keys with their values, in the order the
 /// keys were first added.
 public struct DictionaryIterator<Key, Value>: Iterator {
-    let entries: DictionaryEntry<Key, Value>?[>..]
+    let entries: DictionaryEntry<Key, Value>[>..]
+    let hashes: U32[>..]
     var position: Int
 
     /// The next key with its value, or none after the last.
     public mutating fn next() -> (Key, Value)? {
-        while position < entries.count {
-            let entry = entries[position]
-            position = position + 1
-            if let entry = entry {
-                return (entry.key, entry.value)
+        while position < hashes.count {
+            let at = position
+            position = at + 1
+            if Dictionary.holds(hashes[at]) {
+                return (entries[at].key, entries[at].value)
             }
         }
         return none

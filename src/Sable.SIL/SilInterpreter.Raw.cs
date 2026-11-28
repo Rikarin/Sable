@@ -425,7 +425,7 @@ public sealed partial class SilInterpreter {
 
     readonly Dictionary<long, long> _readers = [];
 
-    const int LockRoom = 24;
+    const int LockRoom = 40;
 
     long _nextLock = 1;
 

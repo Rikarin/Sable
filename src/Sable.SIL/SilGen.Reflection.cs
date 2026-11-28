@@ -446,25 +446,26 @@ public sealed partial class SilGen {
 
     /// <summary>
     ///     A loop over a dictionary's keys and values in their order — its
-    ///     <c>entries</c>, passing over the none a removed one left — each
-    ///     borrowed, with how many came before it; <paramref name="body" />
-    ///     appends to whatever block is current. Leaves the exit block current.
+    ///     <c>entries</c>, passing over the hole a removed one left, whose
+    ///     word in <c>hashes</c> has its top bit clear — each borrowed, with how many came
+    ///     before it; <paramref name="body" /> appends to whatever block is
+    ///     current. Leaves the exit block current.
     /// </summary>
     static void EachEntry(Synthesis s, SilValue dictionary, Action<SilValue, SilValue, SilValue> body) {
         var layout = (StructType)dictionary.Type;
         var entries = s.Emit(new StructExtractInst(dictionary, layout.FieldIndex("entries")));
-        var optional = (EnumType)ArrayType.ElementOf(entries.Type)!;
-        var some = optional.CaseIndex("Some");
-        var entry = (StructType)optional.Cases[some].Payload!;
+        var hashes = s.Emit(new StructExtractInst(dictionary, layout.FieldIndex("hashes")));
+        var entry = (StructType)ArrayType.ElementOf(entries.Type)!;
         var shown = s.Slot(SilType.Int, s.Int(0));
-        s.Loop(entries, (_, item) => {
+        s.Loop(hashes, (at, hash) => {
             var present = s.Function.AddBlock();
             var next = s.Function.AddBlock();
-            var payload = present.AddArgument(entry, !entry.IsTrivial);
-            s.Emit(new SwitchEnumInst(item, [(some, present)], next));
+            var removed = s.Emit(new BuiltinInst("cmp_lt_U32", SilType.Bool, hash, s.Emit(new IntegerLiteralInst(SilType.U32, 2147483648))));
+            s.Emit(new CondBranchInst(removed, next, [], present, []));
             s.Block = present;
+            var item = s.Emit(new BuiltinInst("array_get_borrowed", entry, entries, at));
             var index = s.Emit(new LoadInst(shown));
-            body(index, s.Emit(new StructExtractInst(payload, entry.FieldIndex("key"))), s.Emit(new StructExtractInst(payload, entry.FieldIndex("value"))));
+            body(index, s.Emit(new StructExtractInst(item, entry.FieldIndex("key"))), s.Emit(new StructExtractInst(item, entry.FieldIndex("value"))));
             s.Emit(new StoreInst(s.Emit(new BuiltinInst("add_Int", SilType.Int, index, s.Int(1))), shown, StoreKind.Assign));
             s.Emit(new BranchInst(next));
             s.Block = next;

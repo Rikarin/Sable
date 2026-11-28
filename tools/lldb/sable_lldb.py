@@ -67,7 +67,9 @@ DEPTH_LIMIT = 12
 
 # What a dictionary's type is called: '[Key: Value]' is Sable.Core's
 # Dictionary, a struct of its entries (in the order the keys were added,
-# none where one was removed) and the index beside them.
+# a hole where one was removed), their hashes (the top bit clear for a
+# hole) and the index
+# beside them.
 DICTIONARY = "^Sable\\.Core\\.Dictionary<.*>$"
 
 
@@ -955,12 +957,14 @@ class InlineProvider(object):
 
 def _dictionary_entries(value):
     """A dictionary's values, in the order their keys were added, each named by its key."""
-    elements = _list_elements(_raw(value).GetChildMemberWithName("entries"))
+    raw = _raw(value)
+    elements = _list_elements(raw.GetChildMemberWithName("entries"))
+    hashes = _list_elements(raw.GetChildMemberWithName("hashes"))
     children = []
-    for i in range(min(elements.count, ENTRY_LIMIT)):
-        slot = elements.child("[%d]" % i, i)
-        case, entry = _active_case(slot) if slot is not None else (None, None)
-        if case != "Some" or entry is None:
+    for i in range(min(elements.count, hashes.count, ENTRY_LIMIT)):
+        hash = hashes.child("[%d]" % i, i)
+        entry = elements.child("[%d]" % i, i)
+        if hash is None or entry is None or hash.GetValueAsUnsigned(0) < 0x80000000:
             continue
         key = _describe(entry.GetChildMemberWithName("key"))
         children.append(entry.GetChildMemberWithName("value").Clone("[%s]" % key))

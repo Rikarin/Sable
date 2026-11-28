@@ -236,6 +236,14 @@ sealed class Specialiser(SilModule module, bool forSize) {
             return null;
         }
 
+        if (Endless(plan) is { } endless) {
+            if (Environment.GetEnvironmentVariable("SABLE_SPECIALISE_TRACE") is not null) {
+                Console.Error.WriteLine($"not specialised {plan.Key}: {endless}");
+            }
+
+            return null;
+        }
+
         var start = _made.Count;
         var cloner = new SpecialisedCopy(this, plan);
         if (cloner.Shell() is not { } copy) {
@@ -247,7 +255,15 @@ sealed class Specialiser(SilModule module, bool forSize) {
         _made.Add((plan.Key, copy, plan.Generic.Name));
         _copiesOf[plan.Generic.Name] = _copiesOf.GetValueOrDefault(plan.Generic.Name) + 1;
         module.Add(copy);
-        if (!cloner.Fill()) {
+        _filling.Add(plan);
+        bool filled;
+        try {
+            filled = cloner.Fill();
+        } finally {
+            _filling.RemoveAt(_filling.Count - 1);
+        }
+
+        if (!filled) {
             // Taken back with every copy made for it, which may call it.
             foreach (var (key, taken, generic) in _made.Skip(start)) {
                 _copies.Remove(key);
@@ -262,6 +278,66 @@ sealed class Specialiser(SilModule module, bool forSize) {
 
         return copy;
     }
+
+    /// <summary>The copies being filled, outermost first: those whose calls are specialised as they are made.</summary>
+    readonly List<Plan> _filling = [];
+
+    /// <summary>
+    ///     Why a copy would be one of an endless series, or null: polymorphic
+    ///     recursion, as <c>SilGen.EndlessInstances</c> finds it in a
+    ///     specialised build — a copy being filled of the same function
+    ///     calls it, directly or through others, with a type built from its
+    ///     own, as <c>deep((x, x), n - 1)</c> in <c>deep&lt;T&gt;</c> does.
+    ///     Each copy would ask for a larger one; with the types doubling,
+    ///     their names would outgrow memory long before
+    ///     <see cref="Specialise.MaxCopies" />. The copy that asks is not
+    ///     made, so its caller calls the generic function, which serves
+    ///     every type.
+    /// </summary>
+    string? Endless(Plan plan) {
+        foreach (var outer in _filling) {
+            if (!ReferenceEquals(outer.Generic, plan.Generic)) {
+                continue;
+            }
+
+            foreach (var (parameter, after) in plan.Types) {
+                if (outer.Types.TryGetValue(parameter, out var before) && Grows(before, after)) {
+                    return $"{parameter} = {before} leads to {parameter} = {after}, a larger type again, without end";
+                }
+            }
+
+            for (var i = 0; i < Math.Min(outer.Tables.Count, plan.Tables.Count); i++) {
+                if (Grows(outer.Tables[i].Conformer, plan.Tables[i].Conformer)) {
+                    return $"{outer.Tables[i].Conformer}: {outer.Tables[i].Protocol} leads to {plan.Tables[i].Conformer}, a larger type again, without end";
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>True when <paramref name="after" /> is made of <paramref name="before" /> and more.</summary>
+    static bool Grows(SilType before, SilType after) {
+        var part = before.ToString();
+        return after.ToString() != part && Occurs(part, after);
+    }
+
+    /// <summary>True when the type written <paramref name="part" /> is <paramref name="type" />, or one of the types it is made of.</summary>
+    static bool Occurs(string part, SilType type) =>
+        type.ToString() == part
+        || type switch {
+            NominalType nominal => nominal.TypeArguments.Any(a => Occurs(part, a)),
+            ArrayType array => Occurs(part, array.Element),
+            SliceType slice => Occurs(part, slice.Element),
+            FixedArrayType array => Occurs(part, array.Element),
+            InlineArrayType array => Occurs(part, array.Element),
+            AddressType address => Occurs(part, address.Pointee),
+            TupleType tuple => tuple.Elements.Any(e => Occurs(part, e)),
+            ThickFunctionType function => Occurs(part, function.Signature),
+            FunctionType function => function.Parameters.Any(p => Occurs(part, p)) || Occurs(part, function.Result)
+                                     || function.Thrown is { } thrown && Occurs(part, thrown),
+            _ => false,
+        };
 
     /// <summary>A name for a new function, not yet taken.</summary>
     internal string FreshName(string name) {

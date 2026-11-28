@@ -103,4 +103,36 @@ public sealed class SpecialisationTests {
             print(describe(Square { side: 4 }) + " " + describe(Circle(r: 2)))
             """));
     }
+
+    /// <summary>
+    ///     Polymorphic recursion, each call's type built from its caller's —
+    ///     a tuple of two, so doubling, and an array — is not specialised
+    ///     without end: the pass stops at the first copy whose call grows
+    ///     its type, and the generic function serves every type. Before, it
+    ///     copied on until the types' names overflowed.
+    /// </summary>
+    [Fact]
+    public void PolymorphicRecursionIsNotSpecialisedWithoutEnd() {
+        PrintsTheSameEachWay("3\n4\n7\n", Program("""
+            fn deep<T>(_ x: T, _ n: Int) -> Int {
+                if n == 0 {
+                    return 0
+                }
+                return 1 + deep((x, x), n - 1)
+            }
+
+            fn count<T>(_ xs: T, _ n: Int) -> Int {
+                if n == 0 {
+                    return 0
+                }
+                return 1 + count([xs, xs], n - 1)
+            }
+
+            fn plain<T>(_ x: T) -> T => x
+            """, """
+            print(deep(1, 3))
+            print(count("s", 4))
+            print(plain(7))
+            """));
+    }
 }

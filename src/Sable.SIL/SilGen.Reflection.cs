@@ -65,6 +65,8 @@ public sealed partial class SilGen {
             (TupleTypeSymbol, TupleType) => Shape.Tuple,
             (ArrayTypeSymbol, ArrayType or SliceType or FixedArrayType) => Shape.Array,
             (NamedTypeSymbol named, StructType { IsInline: false }) when Core.IsDictionary(named) => Shape.Dictionary,
+            // Its values are an array with holes, which nothing but the pool may read.
+            (NamedTypeSymbol named, StructType) when Core.IsSlabPool(named) => Shape.Opaque,
             (NamedTypeSymbol { TypeKind: TypeKind.Struct }, StructType { IsInline: false }) => Shape.Struct,
             (NamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Actor } named, ClassType) when !named.OriginalDefinition.Equals(Core.Task) => Shape.Class,
             (NamedTypeSymbol { TypeKind: TypeKind.Union }, EnumType) => Shape.Union,

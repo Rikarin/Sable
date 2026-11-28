@@ -96,6 +96,32 @@ public sealed class ReflectionTests {
             """
         );
 
+    // A dictionary a key was removed from, and one added in its place, and a
+    // pool with an empty slot: their arrays have holes, which are passed over
+    // or not read at all.
+    [Fact]
+    public void HolesAreNotWrittenOut() =>
+        Prints(
+            "[\"x\": 1, \"z\": 3]\n[\"x\": 1, \"w\": 4, \"z\": 3]\n[:]\n<SlabPool<String>> 1 0\n",
+            "",
+            """
+                var d: [String: Int] = ["x": 1, "y": 2, "z": 3]
+                d["y"] = none
+                print(Reflect.describe(d))
+                d["w"] = 4
+                print(Reflect.describe(d))
+                d["x"] = none
+                d["w"] = none
+                d["z"] = none
+                print(Reflect.describe(d))
+                var pool = SlabPool<String>()
+                let a = pool.insert("a")
+                _ = pool.insert("b")
+                _ = pool.remove(a)
+                print("\(Reflect.describe(pool)) \(pool.count) \(Mirror(of: pool).count)")
+            """
+        );
+
     [Fact]
     public void ObjectsAreFollowedAndACycleStops() =>
         Prints(

@@ -2284,7 +2284,7 @@ public static class SilBuiltins {
     ///     count work on an array alone.
     /// </summary>
     public static readonly ImmutableArray<string> ArrayOperations =
-        ["array_empty", "array_count", "array_get", "array_get_borrowed", "array_append", "array_set_unique", "array_element_addr", "array_element_addr_unique", "array_make_unique", "array_set", "array_remove_last", "array_clear", "array_truncate", "array_slice", "slice_of", "slice_of_borrowed", "array_of_slice", "slice_of_take", "array_of_slice_take", "array_capacity", "array_reserve", "array_rotate", "array_store_slice", "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_append_all", "array_mismatch", "array_shares", "region_alloc", "fixed_repeating", "fixed_lend", "fixed_lend_slice", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore"];
+        ["array_empty", "array_count", "array_get", "array_get_borrowed", "array_get_in_bounds", "array_append", "array_set_unique", "array_element_addr", "array_element_addr_unique", "array_make_unique", "array_set", "array_remove_last", "array_clear", "array_truncate", "array_slice", "slice_of", "slice_of_borrowed", "array_of_slice", "slice_of_take", "array_of_slice_take", "array_capacity", "array_reserve", "array_rotate", "array_store_slice", "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_append_all", "array_mismatch", "array_shares", "region_alloc", "fixed_repeating", "fixed_lend", "fixed_lend_slice", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore"];
 
     /// <summary>
     ///     The prefix of the wrapping forms of integer arithmetic
@@ -2606,8 +2606,10 @@ public static class SilBuiltins {
                 return new([operands[0]], SilType.Int);
 
             // A borrowed read leaves the element where it is: no copy, for as
-            // long as the array it is in is alive and unchanged.
-            case "array_get" or "array_get_borrowed" when Element(0, false) is { } element:
+            // long as the array it is in is alive and unchanged. In bounds: an
+            // 'array_get' whose index its caller has checked (SilGen's
+            // ApplyBuiltin makes it one, marked so), for the library alone.
+            case "array_get" or "array_get_borrowed" or "array_get_in_bounds" when Element(0, false) is { } element:
                 return new([operands[0], SilType.Int], element);
 
             case "array_append" when Growing(true) is { } element:

@@ -420,7 +420,10 @@ public sealed partial class SilGen {
             }
 
             var result = signature.Result;
-            var applied = Emit(new BuiltinInst(name, result, [..borrowed]));
+            // A read the library has checked the index of: an 'array_get' whose check the emitter leaves out.
+            var applied = Emit(name == "array_get_in_bounds"
+                ? new BuiltinInst("array_get", result, [..borrowed]) { InBounds = true }
+                : new BuiltinInst(name, result, [..borrowed]));
             EndAll(borrowed);
             return result == SilType.Unit ? UnitValue.Instance : applied;
         }

@@ -73,6 +73,16 @@ public static class AsyncLowering {
     /// <summary>What a drop function is: given a frame suspended part-way, it destroys what the frame holds.</summary>
     internal static readonly FunctionType DropType = new([SilType.Object], SilType.Unit);
 
+    static bool IsAsyncCallee(SilValue callee) =>
+        callee.Type is FunctionType { IsAsync: true } or ThickFunctionType { Signature.IsAsync: true };
+
+    static bool IsWait(SilInstruction instruction) =>
+        instruction is BuiltinInst { Name: "task_yield" or "task_sleep" or "task_wait" or "task_group_wait" or "task_hop" or "task_park" or "task_park_cancellable" or "task_io_wait" or "task_blocking" };
+
+    /// <summary>Where an async function may suspend: a call of an async function, or a wait of the task's own.</summary>
+    internal static bool IsSuspension(SilInstruction instruction) =>
+        IsWait(instruction) || instruction is ApplyInst apply && IsAsyncCallee(apply.Callee) || instruction is TryApplyInst tryApply && IsAsyncCallee(tryApply.Callee);
+
     /// <summary>Makes the module's async functions coroutines, once.</summary>
     public static void Run(SilModule module) {
         if (module.AsyncLowered) {
@@ -126,14 +136,8 @@ public static class AsyncLowering {
         FunctionType StartType(FunctionType type) =>
             new(type.Parameters, Head(type.Result, type.Thrown), null, type.Owned.IsEmpty ? default : type.Owned);
 
-        static bool IsAsyncCallee(SilValue callee) =>
-            callee.Type is FunctionType { IsAsync: true } or ThickFunctionType { Signature.IsAsync: true };
-
         static FunctionType Signature(SilValue callee) =>
             callee.Type as FunctionType ?? ((ThickFunctionType)callee.Type).Signature;
-
-        static bool IsWait(SilInstruction instruction) =>
-            instruction is BuiltinInst { Name: "task_yield" or "task_sleep" or "task_wait" or "task_group_wait" or "task_hop" or "task_park" or "task_park_cancellable" or "task_io_wait" or "task_blocking" };
 
         /// <summary>
         ///     Whether an object promoted to the stack is gone before the
@@ -173,9 +177,6 @@ public static class AsyncLowering {
 
             return !block.Function.Blocks.Where(b => b != block).SelectMany(static b => b.Instructions).Any(i => i.Operands.Any(held.Contains));
         }
-
-        static bool IsSuspension(SilInstruction instruction) =>
-            IsWait(instruction) || instruction is ApplyInst apply && IsAsyncCallee(apply.Callee) || instruction is TryApplyInst tryApply && IsAsyncCallee(tryApply.Callee);
 
         public void Run() {
             Demote();

@@ -1542,7 +1542,10 @@ call and no trap in the body.
   inlines its iterator's `next()`. `SplitSlots` first gives each field
   of the iterator's slot (`$iterator`) a slot of its own, so that its
   position, trivial, is a value (`PromoteSlots`) where the struct, holding the
-  array, could not be. The Optional `next()` makes on each of its two paths
+  array, could not be — but not in an async function where a suspension
+  comes between the slot's uses (a `for await`), whose slots are its frame's
+  fields: a value there is one more field stored and loaded across every
+  suspension (AsyncSequenceBench's zip, 0.2 % more). The Optional `next()` makes on each of its two paths
   then meets a `switch_enum` in a block that carries the position too: each
   path branches to its case's block instead, which takes the position
   (jump threading over a just-made enum). Only an array iterator's switch is

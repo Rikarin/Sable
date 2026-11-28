@@ -20,25 +20,23 @@ namespace Sable.SIL;
 ///         debugger shows it by.
 ///     </para>
 ///     <para>
-///         An async function is left alone: its slots are fields of its
-///         frame, where a field promoted to a value is one more field, stored
-///         and loaded again across every suspension — the zip of
-///         AsyncSequenceBench ran 0.2 % more instructions so.
+///         In an async function a slot is left whole where it is held across
+///         a suspension: its slots are fields of its frame, and a field
+///         promoted to a value is then one more, stored and loaded again
+///         across every suspension — the zip of AsyncSequenceBench, a
+///         <c>for await</c>, ran 0.2 % more instructions so. A slot used
+///         only between suspensions is split, as in any function.
 ///     </para>
 /// </remarks>
 public sealed class SplitSlots : ISilPass {
     public string Name => "split-slots";
 
     public void Run(SilFunction function) {
-        if (function.Type.IsAsync) {
-            return;
-        }
-
         for (var changed = true; changed;) {
             changed = false;
             var uses = new Uses(function);
             foreach (var slot in function.Blocks.SelectMany(static b => b.Instructions).OfType<AllocStackInst>().ToList()) {
-                if (Splittable(slot, uses) is { } fields) {
+                if (Splittable(slot, uses) is { } fields && !(function.Type.IsAsync && HeldAcrossSuspension(slot, uses))) {
                     Split(function, slot, fields, uses);
                     changed = true;
                 }
@@ -68,6 +66,42 @@ public sealed class SplitSlots : ISilPass {
         }
 
         return structType;
+    }
+
+    /// <summary>
+    ///     Whether a suspension may come between two uses of the slot: one in
+    ///     a block both reached from a use and reaching one — a loop with an
+    ///     <c>await</c> in it, as <c>for await</c> is.
+    /// </summary>
+    static bool HeldAcrossSuspension(AllocStackInst slot, Uses uses) {
+        var used = uses.Of(slot).Select(static u => u.Block!).Append(slot.Block!).ToHashSet();
+        var after = Closure(used, static b => b.Successors);
+        var predecessors = slot.Block!.Function.Blocks.ToDictionary(static b => b, static _ => new List<SilBlock>());
+        foreach (var block in slot.Block.Function.Blocks) {
+            foreach (var successor in block.Successors) {
+                if (predecessors.TryGetValue(successor, out var list)) {
+                    list.Add(block);
+                }
+            }
+        }
+
+        var before = Closure(used, b => predecessors[b]);
+        return after.Where(before.Contains).Any(static b => b.Instructions.Any(AsyncLowering.IsSuspension));
+    }
+
+    static HashSet<SilBlock> Closure(IEnumerable<SilBlock> from, Func<SilBlock, IEnumerable<SilBlock>> next) {
+        var seen = new HashSet<SilBlock>();
+        var pending = new Stack<SilBlock>(from);
+        while (pending.Count > 0) {
+            var block = pending.Pop();
+            if (seen.Add(block)) {
+                foreach (var other in next(block)) {
+                    pending.Push(other);
+                }
+            }
+        }
+
+        return seen;
     }
 
     static void Split(SilFunction function, AllocStackInst slot, StructType type, Uses uses) {

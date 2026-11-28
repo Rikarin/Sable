@@ -1774,19 +1774,27 @@ public sealed class PassTests {
 
     /// <summary>
     ///     A temporary's slot of a struct reached a field at a time is a slot
-    ///     a field — but not in an async function, whose slots are its frame's
-    ///     fields, where a field promoted to a value is one more stored and
-    ///     loaded across every suspension.
+    ///     a field — but not in an async function where a suspension comes
+    ///     between its uses: its slots are its frame's fields, and a field
+    ///     promoted to a value is then one more, stored and loaded across
+    ///     every suspension.
     /// </summary>
     [Theory]
-    [InlineData("", 3)]
-    [InlineData("async ", 1)]
-    public void ATemporarysSlotIsSplitByFieldOutsideAnAsyncFunction(string effect, int slots) {
+    [InlineData("", "", 3)]
+    [InlineData("async ", "", 3)]
+    [InlineData("async ", "apply %11() : $()", 1)]
+    public void ATemporarysSlotIsSplitByFieldUnlessHeldAcrossASuspension(string effect, string between, int slots) {
         var module = SilParser.Parse(
             $$"""
             sil_struct P { position: $Int, end: $Int, items: $[Int] }
+            sil @wait : $() async -> () {
+            bb0:
+              %0 = tuple $() ()
+              return %0
+            }
             sil @f : $([Int]) {{effect}}-> Int {
             bb0(%0 : $[Int]):
+              %11 = function_ref @wait : $() async -> ()
               %1 = alloc_stack $P, var "$iterator"
               %2 = integer_literal $Int, 1
               %3 = integer_literal $Int, 2
@@ -1795,6 +1803,7 @@ public sealed class PassTests {
               store %4 to [init] %1
               %5 = struct_element_addr %1, #position
               %6 = load [trivial] %5
+              {{between}}
               %7 = struct_element_addr %1, #end
               %8 = load [trivial] %7
               %9 = builtin "add_Int"(%6, %8) : $Int

@@ -22,7 +22,7 @@ public sealed class InteropTests {
     }
 
     static FunctionSymbol Function(Compilation compilation, string name) =>
-        (FunctionSymbol)compilation.GetDeclaredSymbol(compilation.SyntaxTrees.SelectMany(static t => t.Root.DescendantNodes())
+        (FunctionSymbol)compilation.GetDeclaredSymbol(compilation.SyntaxTrees.Where(static t => t.Text.FileName.StartsWith("file", StringComparison.Ordinal)).SelectMany(static t => t.Root.DescendantNodes())
             .OfType<FunctionDeclarationSyntax>().Single(f => f.Identifier.Text == name))!;
 
     [Fact]

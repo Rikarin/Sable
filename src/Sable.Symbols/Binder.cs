@@ -10605,11 +10605,9 @@ public sealed partial class Binder {
             return null;
         }
 
-        foreach (var owner in new[] { left, right }) {
-            if (owner is not NamedTypeSymbol named) {
-                continue;
-            }
-
+        // A class's operands are its superclasses' too: '==' declared on a
+        // base class compares two values of a subclass.
+        foreach (var named in new[] { left, right }.SelectMany(OperatorOwners)) {
             // Of the operators that fit, the first, unless a later one is
             // more specific: 'extension Tensor where T == F32' over 'where
             // T: Numeric', as a call's overloads are chosen (MoreSpecific).
@@ -10695,6 +10693,30 @@ public sealed partial class Binder {
         }
 
         return null;
+    }
+
+    /// <summary>
+    ///     The types whose operators an operand of a type may be passed to: a
+    ///     named type, and a class's superclasses after it, with its type
+    ///     arguments read into them.
+    /// </summary>
+    static IEnumerable<NamedTypeSymbol> OperatorOwners(TypeSymbol type) {
+        if (type is not NamedTypeSymbol named) {
+            yield break;
+        }
+
+        yield return named;
+        var seen = new HashSet<NamedTypeSymbol>(ReferenceEqualityComparer.Instance) { named.OriginalDefinition };
+        for (var at = named; at is { TypeKind: TypeKind.Class or TypeKind.Actor };) {
+            var arguments = TypeSubstitution.For(at);
+            if (at.OriginalDefinition.BaseTypes.Select(arguments.Apply).OfType<NamedTypeSymbol>().FirstOrDefault(static b => b.TypeKind is TypeKind.Class or TypeKind.Actor) is not { } superclass
+                || !seen.Add(superclass.OriginalDefinition)) {
+                yield break;
+            }
+
+            yield return superclass;
+            at = superclass;
+        }
     }
 
     /// <summary>Every protocol the type conforms to, and every one those refine.</summary>

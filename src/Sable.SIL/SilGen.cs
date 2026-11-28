@@ -9450,6 +9450,17 @@ public sealed partial class SilGen {
                 owner = theirs;
             }
 
+            // A superclass's operator, met for a subclass's operands: the
+            // operands passed as the class it takes, of the type arguments
+            // the subclass gives it.
+            if (OwnerOf(callee) is { TypeKind: TypeKind.Class or TypeKind.Actor } declaring && owner is NamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Actor } subclass
+                && !ReferenceEquals(subclass.OriginalDefinition, declaring.OriginalDefinition) && InstanceOf(subclass, declaring) is { } inherited) {
+                owner = inherited;
+                var seen = TypeSubstitution.For(inherited);
+                first = AsSuperclass(first, seen.Apply(callee.Parameters[0].Type));
+                second = AsSuperclass(second, seen.Apply(callee.Parameters[1].Type));
+            }
+
             // An array extension's operator: its element is the operands',
             // which it takes as slices of them, whatever kind they are.
             if (OwnerOf(callee) is { ExtendedArray: not null } carrier) {
@@ -9476,6 +9487,12 @@ public sealed partial class SilGen {
 
             return negate ? Emit(new BuiltinInst("not_Bool", SilType.Bool, result)) : result;
         }
+
+        /// <summary>An object passed where one of its superclasses is wanted: upcast to it.</summary>
+        BoundExpression AsSuperclass(BoundExpression operand, TypeSymbol wanted) =>
+            Sub(operand.Type) is NamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Actor } held && wanted is NamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Actor } && !held.Equals(wanted)
+                ? new BoundConversion(operand.Syntax, wanted, operand, ConversionKind.Upcast)
+                : operand;
 
         /// <summary>An existential of protocols, which keeps its value in a box: not <c>any Error</c>, which is an object of its own.</summary>
         bool IsExistential(TypeSymbol type) =>

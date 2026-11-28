@@ -1257,4 +1257,72 @@ public sealed class LanguageGapTests {
                 print("\(c.m()) \(c.label) \(Ints().held(10))")
             }
             """).Stdout);
+
+    /// <summary>
+    ///     A class's <c>==</c> and <c>hash(into:)</c>, declared on a base class,
+    ///     are its subclasses' too: two values of a subclass compare, key a
+    ///     dictionary and a set, and compare through Optional's and an
+    ///     array's <c>==</c> and a generic function's, a generic base's too.
+    /// </summary>
+    [Fact]
+    public void ASubclassComparesAndHashesByItsBaseClass() =>
+        Assert.Equal(
+            """
+            true true 1 2
+            true false false true
+            true 1 false
+            true false
+
+            """,
+            Programs.AssertAgree("""
+            module Keys
+
+            import Sable.Collections
+            import Sable.IO
+
+            open class Symbol: Equatable, Hashable {
+                let id: Int
+                init(id: Int) { self.id = id }
+                operator == (lhs: Symbol, rhs: Symbol) -> Bool { return lhs.id == rhs.id }
+                fn hash(into hasher: inout Hasher) { hasher.combine(id) }
+            }
+
+            final class Local: Symbol {
+                override init(id: Int) { super.init(id: id) }
+            }
+
+            open class Node<T: Equatable>: Equatable {
+                let value: T
+                init(value: T) { self.value = value }
+                operator == (lhs: Node<T>, rhs: Node<T>) -> Bool { return lhs.value == rhs.value }
+            }
+
+            final class Leaf: Node<String> {
+                override init(value: String) { super.init(value: value) }
+            }
+
+            fn same<T: Equatable>(_ a: T, _ b: T) -> Bool { return a == b }
+
+            @main
+            fn main() {
+                let a = Local(id: 1)
+                let b = Local(id: 1)
+                let c = Local(id: 2)
+                var seen: [Local: Int] = [:]
+                seen[a] = 1
+                seen[c] = 2
+                print("\(a == b) \(a != c) \(seen[b] ?? 0) \(seen.count)")
+                let x: Local? = a
+                let y: Local? = b
+                let empty: Local? = none
+                print("\(x == y) \(x == empty) \(same(a, c)) \(same(x, y))")
+                let xs: Local[>..] = [a, c]
+                let ys: Local[>..] = [b, c]
+                var locals = Set<Local>()
+                locals.insert(a)
+                locals.insert(b)
+                print("\(xs == ys) \(locals.count) \(locals.contains(c))")
+                print("\(Leaf(value: "x") == Leaf(value: "x")) \(same(Leaf(value: "x"), Leaf(value: "y")))")
+            }
+            """).Stdout);
 }

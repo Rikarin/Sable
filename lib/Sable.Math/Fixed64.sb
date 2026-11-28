@@ -1,0 +1,472 @@
+module Sable.Math
+
+// Fixed64: Q32.32 in an I64, for lockstep simulation, where every machine
+// must compute the same bits. Its arithmetic is the integer instructions',
+// and its square root, sine, cosine and atan2 are worked in integers too
+// (FixedPoint.sb), so a value is the same on arm64, x86-64 and WASM. A
+// float's elementary functions are libm's and are not.
+
+/// A number with 32 bits before the point and 32 after: Q32.32, an I64
+/// counting 2^-32. From -2147483648 to 2147483647.99999999977, every value
+/// a whole number of 2^-32 (about 2.3e-10) apart. Every operation, the
+/// square root and the trigonometric functions included, is integer
+/// arithmetic, so its result is the same bits on every target — what
+/// lockstep simulation and replays need, and what a float's `sin` from
+/// libm cannot promise. `Fixed32` is the narrower Q16.16.
+///
+/// `+`, `-` and `*` trap where the result does not fit, as an integer's
+/// do; `checkedAdd` and its kin give none instead, and `wrappingAdd` (and
+/// `&+`, `&-`, `&*`) keep the low 64 bits. A product or quotient is rounded
+/// to nearest, ties to even. The value writes itself with the fewest
+/// digits that read back as it, and `parse` reads it so.
+///
+/// ```sable
+/// let a = Fixed64(3)
+/// let b = try! Fixed64.parse("0.25")
+/// assert(a * b == try! Fixed64.parse("0.75"))
+/// assert("\(a / Fixed64(8))" == "0.375")
+/// assert(Fixed64(2).squareRoot().bits == 6074001000)
+/// assert((a + b).bits == 13958643712)
+/// ```
+public struct Fixed64: SignedNumeric, Comparable, Hashable {
+    /// The value in counts of 2^-32.
+    var raw: I64
+
+    /// The number `bits` / 2^32: every I64 is one.
+    ///
+    /// ```sable
+    /// assert(Fixed64(bits: 1 << 31) == try! Fixed64.parse("0.5"))
+    /// ```
+    public init(bits: I64) {
+        self.raw = bits
+    }
+
+    /// The integer as a Q32.32 number; one outside -2^31 through 2^31 - 1
+    /// traps, and `Fixed64.exactly` gives none for it.
+    ///
+    /// ```sable
+    /// assert(Fixed64(-5).bits == -5 << 32)
+    /// ```
+    public init<T: BinaryInteger>(_ value: T) {
+        if let fixed = Fixed64.exactly(value) {
+            self.raw = fixed.raw
+        } else {
+            preconditionFailure("\(value) does not fit a Fixed64")
+        }
+    }
+
+    /// The Q16.16 number, which every Q32.32 one holds exactly.
+    ///
+    /// ```sable
+    /// assert(Fixed64(Fixed32(bits: 1)) == Fixed64(bits: 1 << 16))
+    /// ```
+    public init(_ value: Fixed32) {
+        self.raw = I64.truncating(value.bits) << 16
+    }
+
+    /// The value in counts of 2^-32: what `init(bits:)` takes.
+    public var bits: I64 => self.raw
+
+    /// How many of the bits are after the point: 32.
+    public static var fractionBits: Int => 32
+
+    /// 0.
+    public static var zero: Fixed64 => Fixed64 { raw: 0 }
+
+    /// 1.
+    public static var one: Fixed64 => Fixed64 { raw: 1 << 32 }
+
+    /// The least value: -2147483648.
+    public static var min: Fixed64 => Fixed64 { raw: I64.min }
+
+    /// The greatest value: 2147483648 less 2^-32.
+    public static var max: Fixed64 => Fixed64 { raw: I64.max }
+
+    /// The least value above zero, and the step between any two: 2^-32.
+    public static var ulp: Fixed64 => Fixed64 { raw: 1 }
+
+    /// pi to nearest: 3.14159265346825122833251953125.
+    ///
+    /// ```sable
+    /// assert(Fixed64.pi.bits == 13493037705)
+    /// ```
+    public static var pi: Fixed64 => Fixed64 { raw: 13493037705 }
+
+    /// The integer as a Q32.32 number, or none where it is outside -2^31
+    /// through 2^31 - 1.
+    ///
+    /// ```sable
+    /// assert(Fixed64.exactly(1 << 31) == none)
+    /// assert(Fixed64.exactly(-7) == Fixed64(-7))
+    /// ```
+    public static fn exactly<T: BinaryInteger>(_ value: T) -> Fixed64? {
+        if let whole = I32.exactly(value) {
+            return Fixed64 { raw: I64(whole) << 32 }
+        }
+        return none
+    }
+
+    /// The float's exact value, or none where it is not finite, not a whole
+    /// number of 2^-32 or outside the range.
+    ///
+    /// ```sable
+    /// assert(Fixed64.exactly(0.375) == Fixed64(3) / Fixed64(8))
+    /// assert(Fixed64.exactly(0.1) == none)
+    /// ```
+    public static fn exactly<T: BinaryFloatingPoint>(_ value: T) -> Fixed64? {
+        let scaled = value.wideValue * 4294967296.0
+        if let raw = I64.exactly(scaled) {
+            return Fixed64 { raw: raw }
+        }
+        return none
+    }
+
+    /// The Q32.32 number nearest the float, ties to even. One that is not
+    /// finite or is outside the range traps.
+    ///
+    /// ```sable
+    /// assert(Fixed64.converting(0.1).bits == 429496730)
+    /// assert(Fixed64.converting(-2.5) == Fixed64(-5) / Fixed64(2))
+    /// ```
+    public static fn converting<T: BinaryFloatingPoint>(_ value: T) -> Fixed64 {
+        let scaled = (value.wideValue * 4294967296.0).rounded(.ToNearestOrEven)
+        if let raw = I64.exactly(scaled) {
+            return Fixed64 { raw: raw }
+        }
+        preconditionFailure("\(value) does not fit a Fixed64")
+    }
+
+    /// Whether the value is below zero.
+    public var isNegative: Bool => self.raw < 0
+
+    /// The value's distance from zero. `Fixed64.min`'s does not fit, and traps.
+    ///
+    /// ```sable
+    /// assert(Fixed64(-3).abs() == Fixed64(3))
+    /// ```
+    public fn abs() -> Fixed64 {
+        return self.raw < 0 ? -self : self
+    }
+
+    // ---- Arithmetic ----------------------------------------------------------
+
+    /// The sum, or none where it does not fit.
+    ///
+    /// ```sable
+    /// assert(Fixed64.max.checkedAdd(Fixed64.ulp) == none)
+    /// ```
+    public fn checkedAdd(_ other: Fixed64) -> Fixed64? {
+        if let raw = self.raw.checkedAdd(other.raw) {
+            return Fixed64 { raw: raw }
+        }
+        return none
+    }
+
+    /// The difference, or none where it does not fit.
+    public fn checkedSub(_ other: Fixed64) -> Fixed64? {
+        if let raw = self.raw.checkedSub(other.raw) {
+            return Fixed64 { raw: raw }
+        }
+        return none
+    }
+
+    /// The product rounded to nearest, ties to even, or none where it does
+    /// not fit.
+    ///
+    /// ```sable
+    /// assert(Fixed64(65536).checkedMul(Fixed64(32768)) == none)
+    /// ```
+    public fn checkedMul(_ other: Fixed64) -> Fixed64? {
+        return Fixed64.fitting(Fixed64.product(self, other))
+    }
+
+    /// The quotient rounded to nearest, ties to even, or none where the
+    /// divisor is zero or the quotient does not fit.
+    ///
+    /// ```sable
+    /// assert(Fixed64.one.checkedDiv(Fixed64.zero) == none)
+    /// ```
+    public fn checkedDiv(_ divisor: Fixed64) -> Fixed64? {
+        if divisor.raw == 0 {
+            return none
+        }
+        return Fixed64.fitting(Fixed64.quotient(self, divisor))
+    }
+
+    /// The sum's low 64 bits: it never traps.
+    ///
+    /// ```sable
+    /// assert(Fixed64.max.wrappingAdd(Fixed64.ulp) == Fixed64.min)
+    /// ```
+    public fn wrappingAdd(_ other: Fixed64) -> Fixed64 => Fixed64 { raw: self.raw &+ other.raw }
+
+    /// The difference's low 64 bits: it never traps.
+    public fn wrappingSub(_ other: Fixed64) -> Fixed64 => Fixed64 { raw: self.raw &- other.raw }
+
+    /// The rounded product's low 64 bits: it never traps.
+    public fn wrappingMul(_ other: Fixed64) -> Fixed64 => Fixed64 { raw: I64.truncating(Fixed64.product(self, other)) }
+
+    /// The sum's low 64 bits, as `wrappingAdd`.
+    public operator &+ (lhs: Fixed64, rhs: Fixed64) -> Fixed64 => lhs.wrappingAdd(rhs)
+
+    /// The difference's low 64 bits, as `wrappingSub`.
+    public operator &- (lhs: Fixed64, rhs: Fixed64) -> Fixed64 => lhs.wrappingSub(rhs)
+
+    /// The rounded product's low 64 bits, as `wrappingMul`.
+    public operator &* (lhs: Fixed64, rhs: Fixed64) -> Fixed64 => lhs.wrappingMul(rhs)
+
+    /// The sum. Traps where it does not fit.
+    public operator + (lhs: Fixed64, rhs: Fixed64) -> Fixed64 => Fixed64 { raw: lhs.raw + rhs.raw }
+
+    /// The difference. Traps where it does not fit.
+    public operator - (lhs: Fixed64, rhs: Fixed64) -> Fixed64 => Fixed64 { raw: lhs.raw - rhs.raw }
+
+    /// The product, rounded to nearest with ties to even. Traps where it
+    /// does not fit.
+    ///
+    /// ```sable
+    /// assert((Fixed64.ulp * Fixed64(bits: 1 << 31)).bits == 0)
+    /// assert((Fixed64.ulp * Fixed64(bits: 3 << 31)).bits == 2)
+    /// ```
+    public operator * (lhs: Fixed64, rhs: Fixed64) -> Fixed64 {
+        if let result = Fixed64.fitting(Fixed64.product(lhs, rhs)) {
+            return result
+        }
+        preconditionFailure("Fixed64 overflow")
+    }
+
+    /// The quotient, rounded to nearest with ties to even. A zero divisor
+    /// traps, and so does a quotient that does not fit.
+    ///
+    /// ```sable
+    /// assert((Fixed64(1) / Fixed64(3)).bits == 1431655765)
+    /// ```
+    public operator / (lhs: Fixed64, rhs: Fixed64) -> Fixed64 {
+        if rhs.raw == 0 {
+            preconditionFailure("division by zero")
+        }
+        if let result = Fixed64.fitting(Fixed64.quotient(lhs, rhs)) {
+            return result
+        }
+        preconditionFailure("Fixed64 overflow")
+    }
+
+    /// The remainder of dividing toward zero, exactly: the dividend's sign.
+    /// A zero divisor traps.
+    ///
+    /// ```sable
+    /// assert(Fixed64(-7) % Fixed64(2) == Fixed64(-1))
+    /// ```
+    public operator % (lhs: Fixed64, rhs: Fixed64) -> Fixed64 {
+        if rhs.raw == 0 {
+            preconditionFailure("division by zero")
+        }
+        return Fixed64 { raw: rhs.raw == -1 ? 0 : lhs.raw % rhs.raw }
+    }
+
+    /// The value with its sign turned over. `Fixed64.min`'s does not fit,
+    /// and traps.
+    public prefix operator - (operand: Fixed64) -> Fixed64 => Fixed64 { raw: 0 - operand.raw }
+
+    /// Whether the two are the same number.
+    public operator == (lhs: Fixed64, rhs: Fixed64) -> Bool => lhs.raw == rhs.raw
+
+    /// Whether the left is the smaller number.
+    public operator < (lhs: Fixed64, rhs: Fixed64) -> Bool => lhs.raw < rhs.raw
+
+    /// Feeds the bits to the hasher.
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(self.raw)
+    }
+
+    // ---- Rounding and functions ----------------------------------------------
+
+    /// The value rounded to an integer by the rule: to nearest with ties to
+    /// even when none is said. One that rounds past the range traps.
+    ///
+    /// ```sable
+    /// let x = try! Fixed64.parse("2.5")
+    /// assert(x.rounded() == Fixed64(2))
+    /// assert(x.rounded(.ToNearestOrAwayFromZero) == Fixed64(3))
+    /// assert((-x).rounded(.Down) == Fixed64(-3))
+    /// assert((-x).rounded(.TowardZero) == Fixed64(-2))
+    /// ```
+    public fn rounded(_ rule: RoundingRule = .ToNearestOrEven) -> Fixed64 {
+        let whole = shiftedRounding(I128(self.raw), 32, rule)
+        if let result = Fixed64.fitting(whole << 32) {
+            return result
+        }
+        preconditionFailure("Fixed64 overflow")
+    }
+
+    /// The greatest integer not above the value.
+    public fn floor() -> Fixed64 => self.rounded(.Down)
+
+    /// The least integer not below the value. One past the range traps.
+    public fn ceiling() -> Fixed64 => self.rounded(.Up)
+
+    /// The integer part: the value rounded toward zero.
+    public fn truncated() -> Fixed64 => self.rounded(.TowardZero)
+
+    /// The square root, rounded to nearest. A negative value traps: a
+    /// Q32.32 number has no NaN to give.
+    ///
+    /// ```sable
+    /// assert(Fixed64(9).squareRoot() == Fixed64(3))
+    /// assert(Fixed64.ulp.squareRoot().bits == 65536)
+    /// ```
+    public fn squareRoot() -> Fixed64 {
+        if self.raw < 0 {
+            preconditionFailure("the square root of a negative Fixed64")
+        }
+        return Fixed64 { raw: I64.truncating(fixedSquareRoot(I128(self.raw), 32)) }
+    }
+
+    /// The sine of an angle in radians, the same bits on every target.
+    ///
+    /// ```sable
+    /// assert(Fixed64.sin(Fixed64.pi / Fixed64(6)).bits == 2147483649)
+    /// ```
+    public static fn sin(_ x: Fixed64) -> Fixed64 => Fixed64.ofQ60(q60SinCos(I128(x.raw), 32).sin)
+
+    /// The cosine of an angle in radians, the same bits on every target.
+    ///
+    /// ```sable
+    /// assert(Fixed64.cos(Fixed64.zero) == Fixed64.one)
+    /// ```
+    public static fn cos(_ x: Fixed64) -> Fixed64 => Fixed64.ofQ60(q60SinCos(I128(x.raw), 32).cos)
+
+    /// The sine and the cosine of an angle in radians, together: one
+    /// reduction of the angle for both.
+    public static fn sinCos(_ x: Fixed64) -> (sin: Fixed64, cos: Fixed64) {
+        let (s, c) = q60SinCos(I128(x.raw), 32)
+        return (sin: Fixed64.ofQ60(s), cos: Fixed64.ofQ60(c))
+    }
+
+    /// The angle in [-pi, pi] from the positive x axis to the point (x, y),
+    /// its quadrant taken from both signs; 0 at the origin. The same bits
+    /// on every target.
+    ///
+    /// ```sable
+    /// assert(Fixed64.atan2(y: Fixed64.one, x: Fixed64.one) == Fixed64.pi / Fixed64(4))
+    /// assert(Fixed64.atan2(y: Fixed64.zero, x: Fixed64(-1)) == Fixed64.pi)
+    /// ```
+    public static fn atan2(y: Fixed64, x: Fixed64) -> Fixed64 => Fixed64.ofQ60(q60Atan2(I128(y.raw), I128(x.raw)))
+
+    // ---- The operations ------------------------------------------------------
+
+    /// The Q60 number rounded to 32 places, which always fits.
+    static fn ofQ60(_ value: I64) -> Fixed64 => Fixed64 { raw: I64.truncating(shiftedRounding(I128(value), 28, .ToNearestOrEven)) }
+
+    /// The number of counts of 2^-32, where it fits.
+    static fn fitting(_ raw: I128) -> Fixed64? {
+        if let bits = I64.exactly(raw) {
+            return Fixed64 { raw: bits }
+        }
+        return none
+    }
+
+    /// The product in counts of 2^-32, rounded, at full width.
+    static fn product(_ a: Fixed64, _ b: Fixed64) -> I128 => shiftedRounding(I128(a.raw) * I128(b.raw), 32, .ToNearestOrEven)
+
+    /// The quotient in counts of 2^-32, rounded, at full width: b is not zero.
+    static fn quotient(_ a: Fixed64, _ b: Fixed64) -> I128 => dividedNearest(I128(a.raw) << 32, I128(b.raw))
+}
+
+/// The sine of a Q32.32 angle in radians: `Fixed64.sin`.
+public fn sin(_ x: Fixed64) -> Fixed64 => Fixed64.sin(x)
+
+/// The cosine of a Q32.32 angle in radians: `Fixed64.cos`.
+public fn cos(_ x: Fixed64) -> Fixed64 => Fixed64.cos(x)
+
+/// The sine and the cosine of a Q32.32 angle in radians: `Fixed64.sinCos`.
+public fn sinCos(_ x: Fixed64) -> (sin: Fixed64, cos: Fixed64) => Fixed64.sinCos(x)
+
+/// The angle from the positive x axis to (x, y): `Fixed64.atan2`.
+///
+/// ```sable
+/// assert(atan2(Fixed64(1), Fixed64(0)) == Fixed64.pi / Fixed64(2))
+/// ```
+public fn atan2(_ y: Fixed64, _ x: Fixed64) -> Fixed64 => Fixed64.atan2(y: y, x: x)
+
+extension Fixed64: Formattable {
+    /// The number with the fewest digits that read back as it: "0.375",
+    /// "-2", "0.1" for the Q32.32 number nearest 0.1. A precision writes
+    /// that many places of its exact value, rounded to nearest with ties to
+    /// even; `e`, `g` and `%` write it as they write a float.
+    ///
+    /// ```sable
+    /// let x = Fixed64.converting(0.1)
+    /// assert("\(x)" == "0.1")
+    /// assert("\(x:.12)" == "0.100000000093")
+    /// assert("\(Fixed64(-2))" == "-2")
+    /// assert("\(Fixed64(1234567):,)" == "1,234,567")
+    /// ```
+    public fn format(_ spec: FormatSpec) -> String {
+        let negative = self.raw < 0
+        let wide = I128(self.raw)
+        return fixedText(negative, U128.truncating(negative ? 0 - wide : wide), 32, spec)
+    }
+}
+
+extension Fixed64: Debug {
+    /// The number as it writes itself.
+    public fn debugDescription() -> String => self.format(FormatSpec())
+}
+
+extension Fixed64: Parsable {
+    /// The Q32.32 number nearest the text's, ties to even: digits with a
+    /// point if it likes, `12.25`, `.5`, `5.`, with a sign before them.
+    /// `.Overflow` past `Fixed64.max`, `.Underflow` past `Fixed64.min`.
+    ///
+    /// ```sable
+    /// assert(try! Fixed64.parse("-1.5") == Fixed64(-3) / Fixed64(2))
+    /// assert(try! Fixed64.parse("0.1") == Fixed64.converting(0.1))
+    /// assert((try? Fixed64.parse("2147483648")) == none)
+    /// ```
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> Fixed64 {
+        let (negative, magnitude) = try fixedOfText(text, 32, U128(I64.max))
+        let wide = I128(magnitude)
+        return Fixed64 { raw: I64.truncating(negative ? 0 - wide : wide) }
+    }
+}
+
+extension F64 {
+    /// The F64 nearest the Q32.32 number, ties to even: the number itself
+    /// where it has 53 significant bits or fewer.
+    ///
+    /// ```sable
+    /// assert(F64.converting(try! Fixed64.parse("-2.75")) == -2.75)
+    /// ```
+    public static fn converting(_ value: Fixed64) -> F64 => F64.converting(value.bits) * 2.3283064365386963e-10
+}
+
+extension F32 {
+    /// The F32 nearest the Q32.32 number, ties to even: rounded once, from
+    /// the number's bits.
+    public static fn converting(_ value: Fixed64) -> F32 => F32.converting(value.bits) * 2.3283064365386963e-10
+}
+
+extension FixedWidthInteger {
+    /// The integer the Q32.32 number is, or none where it has a fraction or
+    /// does not fit the type.
+    ///
+    /// ```sable
+    /// assert(Int.exactly(Fixed64(42)) == 42)
+    /// assert(Int.exactly(try! Fixed64.parse("4.5")) == none)
+    /// ```
+    public static fn exactly(_ value: Fixed64) -> Self? {
+        if (value.bits & 0xFFFF_FFFF) != 0 {
+            return none
+        }
+        return Self.exactly(value.bits >> 32)
+    }
+
+    /// The Q32.32 number's integer part, toward zero, or the bound it is past.
+    ///
+    /// ```sable
+    /// assert(Int.clamping(try! Fixed64.parse("-2.9")) == -2)
+    /// assert(U8.clamping(Fixed64(300)) == 255)
+    /// ```
+    public static fn clamping(_ value: Fixed64) -> Self => Self.clamping(value.truncated().bits >> 32)
+}

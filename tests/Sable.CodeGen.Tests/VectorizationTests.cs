@@ -401,6 +401,13 @@ public sealed class VectorizationTests {
     [InlineData("print(dot32(long([3, -4, 5]), long([7, 6, 5])))", "22\n", null)]
     [InlineData("var c = long([0, 0, 0])\n    product32(long([1, 65536, 2]), long([1, 65536, 2]), &c)\n    print(c[0])", "", "test.sb:25:16")]
     [InlineData("var c = long([0, 0, 0])\n    product32(long([3, -4, 5]), long([7, 6, 5]), &c)\n    print(\"\\(c[0]) \\(c[1]) \\(c[2]) \\(c[19])\")", "21 -24 25 0\n", null)]
+    // The edges of an I32 product, its overflow kept as the bits of its high half: -2^31 fits, 2^31 and -46341 * 46341 do not.
+    [InlineData("var c = long([0, 0])\n    product32(long([-32768, 32767]), long([65536, 65537]), &c)\n    print(\"\\(c[0]) \\(c[1])\")", "-2147483648 2147450879\n", null)]
+    [InlineData("var c = long([0, 0])\n    product32(long([1, 32768]), long([1, 65536]), &c)\n    print(c[0])", "", "test.sb:25:16")]
+    [InlineData("var c = long([0, 0])\n    product32(long([1, -46341]), long([1, 46341]), &c)\n    print(c[0])", "", "test.sb:25:16")]
+    // Terms of -2^14, within the bound, and of 2^14, the loop as written again.
+    [InlineData("print(dot32(long([-128, -128]), long([128, 128])))", "-32768\n", null)]
+    [InlineData("print(dot32(long([128, 128]), long([128, 128])))", "32768\n", null)]
     public void AnI32TotalOrProductTrapsWhereItAlwaysDid(string body, string output, string? trap) {
         var execution = Programs.AssertAgree(Programs.Program(Products, "    " + body));
         Assert.Equal(output, execution.Stdout);
@@ -516,8 +523,9 @@ public sealed class VectorizationTests {
     ///     an I32 dot product vectorises, an F64 dot product added in order
     ///     does not (only with <c>@reassociate</c>), 'map' of an Int or F64
     ///     array into a new one does, and so does a total added to in a choice.
-    ///     (Products of I32s into a third array do not there: the copy keeps a
-    ///     call LLVM cannot widen.) Checked by building for x86_64-apple-darwin
+    ///     (Products of I32s into a third array do not there: the cost model
+    ///     finds the copy's 64-bit overflow check and running minimum not worth
+    ///     widening for SSE2.) Checked by building for x86_64-apple-darwin
     ///     from arm64; run where the host is x86-64 (CI's Linux x64), skipped elsewhere.
     /// </summary>
     [X64Fact("the loop vectoriser's choices are the target's, and this host builds for its own")]
@@ -530,6 +538,7 @@ public sealed class VectorizationTests {
             "    let one = blackBox(1)\n    let f = F64(one)\n    let h = I32(one)\n    var c: I32[>..] = [h]\n    product32([h], [h + 1], &c)\n    print(\"\\(dot([f], [f])) \\(dot32([h, h], [h, h])) \\(c[0])\")"));
         Assert.False(products.Any(l => l.Line is >= 4 and <= 8 && l.Vectorized), VectorizationReport.Format(products)); // F64, in order
         Assert.True(products.Any(l => l.Line is >= 14 and <= 18 && l.Vectorized), VectorizationReport.Format(products)); // I32 dot
+        Assert.True(products.Any(l => l.Line is >= 23 and <= 27 && l.Vectorized), VectorizationReport.Format(products)); // I32 products into a third array
         var choices = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(positives([one, -one, one + 1]))"));
         Assert.True(choices.Any(l => l.Line is >= 3 and <= 7 && l.Vectorized), VectorizationReport.Format(choices)); // a total in a choice
 
@@ -617,6 +626,10 @@ public sealed class VectorizationTests {
                                }
                                return b
                            }
+
+                           fn over(_ a: Int[>..], _ k: Int) -> Int => a.lazy.filter { $0 > k }.reduce(0) { $0 + $1 }
+
+                           fn keptChained(_ a: Int[>..], _ m: Int) -> Int => a.lazy.filter { $0 % m != 0 }.map { $0 * 2 }.reduce(0) { $0 + $1 }
                            """;
 
     /// <summary>
@@ -632,6 +645,26 @@ public sealed class VectorizationTests {
 
         var loops = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(positives([one, -one, one + 1]))"));
         Assert.True(loops.Any(l => l.Line is >= 3 and <= 7 && l.Vectorized), VectorizationReport.Format(loops));
+    }
+
+    /// <summary>
+    ///     A lazy filter reduced is the same loop: the filter's closure and
+    ///     the reduce's, held in the sequence and given to <c>reduce</c>, are
+    ///     called directly in the copy of it made for them, and inlined, what
+    ///     the filter captured read once before the loop; the filter's loop
+    ///     and the reduce's are one, with one header and one block going
+    ///     round, versioned, and its total vectorises.
+    /// </summary>
+    [Fact]
+    public void ALazyFilterReducedVectorizes() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
+        var loops = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(\"\\(over([one, -one, one + 1], 0)) \\(keptChained([one, one + 1], 3))\")"));
+        var reduced = loops.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal)).ToList();
+        Assert.True(reduced.Any(static l => l.Vectorized), VectorizationReport.Format(loops));
     }
 
     /// <summary>
@@ -652,6 +685,14 @@ public sealed class VectorizationTests {
     [InlineData("print(kept(long([1, 2, 3]), -1))", "0\n", null)]
     [InlineData("print(kept(long([1, 4611686018427387904, 3]), 5))", "", "test.sb:16:29")]
     [InlineData("print(kept(long([4611686018427387903, 4611686018427387903]), 5))", "", "test.sb:16:21")]
+    [InlineData("print(over(long([5, -2, 7]), 0))", "12\n", null)]
+    [InlineData("print(over(long([5, -2, 7]), 6))", "7\n", null)]
+    [InlineData("print(over(long([4611686018427387904, -1, 4611686018427387904]), 0))", "", "integer overflow")]
+    [InlineData("print(over([4611686018427387904, 4611686018427387904], 0))", "", "integer overflow")]
+    [InlineData("print(keptChained(long([1, 2, 3, 4, 5, 6]), 3))", "24\n", null)]
+    [InlineData("print(keptChained(long([1, 2, 3]), 0))", "", "division by zero")]
+    [InlineData("print(keptChained(long([1, 2, -9223372036854775807 - 1]), -1))", "", "integer overflow")]
+    [InlineData("print(keptChained(long([1, 4611686018427387904, 3]), 5))", "", "integer overflow")]
     public void AChoicesTotalAndADivisionTrapWhereTheyAlwaysDid(string body, string output, string? trap) {
         var execution = Programs.AssertAgree(Programs.Program(Choices, "    " + body));
         Assert.Equal(output, execution.Stdout);

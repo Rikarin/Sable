@@ -1649,10 +1649,10 @@ call and no trap in the body.
   integer overflow checked after the loop, as above (#179). The body may be
   one block, or a choice of one or two arms meeting in the block that goes
   round: `if x > 0 { total = total + x }`, a filter written out. An arm
-  starts from nothing and hands what it found (the first turn an operation
-  overflowed in, whether a term was large) to where the arms meet, which
-  combines it with the turn's value from before the choice, so that LLVM sees
-  a running minimum and a running `or` that every turn makes; the total itself
+  starts from nothing and hands what it found (whether an operation
+  overflowed, or which turn first did, whether a term was large) to where the
+  arms meet, which combines it with the turn's value from before the choice,
+  so that LLVM sees a running `or` or minimum that every turn makes; the total itself
   is a conditional sum, which it knows. A division or remainder by what the
   loop does not change checks its divisor once before it, neither 0 nor -1:
   in the copy it is `[in_bounds]` and cannot trap, and with either the loop
@@ -1661,9 +1661,29 @@ call and no trap in the body.
   not vectorise, and checks after the loop cost more than the traps they
   replace (Linq's loops, 1.48G instructions to 1.88G). So Linq's hand-written
   loop is no faster (1.48G both ways: LLVM had already unswitched the divisor's
-  test and the loop's own bounds), and its chain no nearer: the reduce, not
-  inlined, calls the filter's and the map's closures, which reach it in its
-  argument, and a loop that calls is not versioned.
+  test and the loop's own bounds).
+- **Closures held in a struct** (`SpecialiseClosures`). A loop too big to
+  inline that is given closures as fields of the structs it is given (a lazy
+  filter's and map's, in the sequence `reduce` is given), as it is one given
+  a closure with no context, is called as a copy made for their code, found
+  through the caller's `struct`s and the callee's fields, copies and local
+  slots stored once: the copy calls each directly and inlines it. A closure
+  held so with a context is given its
+  context, borrowed as the copy starts (`closure_context_borrowed`), and the
+  trivial fields its inlined code reads are read once there — nothing writes
+  a context's field once it is made — so a divisor it captured is one the
+  loop does not change. Where `ThreadSwitches` threaded the filter's
+  Optional, the two headers it leaves (the reduce's, which only branches on,
+  and the filter's test) are made one, and the turns going round from the
+  filter and from the reduce go round through one block (`OneHeader`,
+  `OneLatch` in `CanonicalLoops`): the loop has the shape of the hand-written
+  one beside it, and is versioned as it is. Linq's chain: 1.02G instructions
+  to 0.456G, its hand-written twin's count; `filter { $0 > k }.reduce`
+  vectorises, as the hand-written loop does. (A map's `$0 * 2` in one arm
+  does not, by hand or chained: the copy keeps early exits.) A closure with a
+  context given as the argument itself (a sort's comparison) is not copied
+  for: the copies cost FrozenCreate 1.5 %, Collate 0.4 % and OffsetAllocators
+  0.3 % more instructions.
 - **Float sums** reassociate only when asked: `@reassociate` on a function
   (spec/SYNTAX.md §22, the compiler's attribute table) marks its F32 and F64
   additions, subtractions, multiplications and divisions `[reassoc]` in SIL,
@@ -1675,18 +1695,26 @@ call and no trap in the body.
 What vectorises, checked by `VectorizationTests` on the host (arm64): copy,
 element-wise F64 arithmetic into a third array, a strided copy, a max search,
 Int sums, differences and multiply-adds, a total of the elements a test lets
-through, I32 dot products and products into a third array, F64 dot products
+through (by hand, or a lazy filter reduced), I32 dot products and products into a third array, F64 dot products
 (in order, on arm64), `map` of an Int or F64 array to a new one, and a float
 sum with `@reassociate`. An Int dot product does not: NEON has no 64-bit
 multiply. `contains` and a byte search are the library's own vector code
 (`Array+VectorSearch.sb`, the runtime's byte search), as their early exits
 are not LLVM's to take over an array whose end it cannot see. On x86-64
 (`OnX64TheGoldensVectorizeAsThatTargetCan`, run where the host is x86-64, as
-CI's Linux x64 is, and checked here by building for `x86_64-apple-darwin`):
-the I32 dot product, `map` and the total of a choice vectorise; an F64 dot
-product in order does not; and products of I32s into a third array do not
-either, the copy keeping a call LLVM cannot widen ("call instruction cannot
-be vectorized").
+CI's Linux x64 is):
+the I32 dot product, products of I32s into a third array, `map` and the
+total of a choice vectorise; an F64 dot product in order does not. The
+deferred check keeps whether an operation overflowed as a running `or`, in
+the operation's own width, of the bits that say so (a sum's sign, a product's
+high half xor its low half's sign): with a 64-bit running minimum of the turn,
+LLVM's cost model found the copy of an I32 product not worth widening for
+baseline x86-64 (SSE2), and with a running `or` of Bools it packed 128 of
+them to a vector, the I32 dot product's loop spilling. A running minimum is
+kept only where it is wanted, several operations of a turn that overflow and
+nothing run again, to trap at the first. Checked by building for
+`x86_64-unknown-linux-gnu` (baseline SSE2), `x86_64-apple-darwin` and
+`x86_64-pc-windows-msvc` with `--vectorize-report`.
 
 **Against C and .NET.** The goldens as benchmarks (`dot-f64`, `dot-i32`,
 `map-array`, `array-contains`, and `byte-search`), with their ports,

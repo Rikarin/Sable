@@ -412,8 +412,16 @@ public sealed class VersionLoops : ISilPass {
     /// </summary>
     /// <remarks>
     ///     <para>
-    ///         An operation on values of one iteration keeps the first
-    ///         iteration it overflowed in: a running minimum, which vectorises.
+    ///         An operation on values of one iteration keeps whether it
+    ///         overflowed: a running <c>or</c>, in its own width, of the bits
+    ///         that say so (a sum's or a difference's sign, a product's high
+    ///         half xor its low half's sign). Where there are several and
+    ///         nothing runs again it keeps the first iteration it overflowed
+    ///         in instead, a running minimum of the 64-bit iteration. Both
+    ///         vectorise, but an I32's 64-bit lanes cost SSE2 enough that the
+    ///         copy of an I32 product is not worth widening on x86-64; nor
+    ///         are a Bool's, of which LLVM packs so many to a vector (128)
+    ///         that a loop spills.
     ///         On the way out the earliest traps, an earlier operation in the
     ///         body first where two overflowed in one iteration: the trap the
     ///         loop as written would have stopped at, with its message and
@@ -431,7 +439,9 @@ public sealed class VersionLoops : ISilPass {
     ///         A running total, <c>sum = sum + x</c>, overflows on a partial
     ///         sum, which a vectorised loop does not have. In a loop that reads
     ///         and writes nothing, the copy instead notes any term of 2^30 or
-    ///         more either way; when there is none, the loop ran fewer than
+    ///         more, or below -2^30 (a running <c>or</c> of each term plus
+    ///         2^30, in the total's own width: a bit at 2^31 or the sign says
+    ///         one was); when there is none, the loop ran fewer than
     ///         2^31 times and the total started below 2^62, no partial sum can
     ///         have overflowed. Of a total of n bits the same holds with
     ///         2^(n/2-2), 2^(n/2-1) and 2^(n-2): 2^14, 2^15 and 2^30 of an I32.
@@ -489,48 +499,48 @@ public sealed class VersionLoops : ISilPass {
         SilValue ExitOf(Kept kept, SilBlock block) =>
             kept.Out.GetValueOrDefault(block) ?? EntryOf(kept, block);
 
-        // Per operation of one iteration, the first iteration it overflowed in, carried round the loop.
+        // Per operation of one iteration, the first iteration it overflowed in, carried round the loop; or, where
+        // which overflowed first does not matter (one operation, or the loop run again), whether it did: a running
+        // 'or' of its overflow bits in the operation's own width (overflowed_), as a 64-bit minimum of the
+        // iteration costs an I32's lanes too much on x86-64's SSE2 for the copy to vectorise there.
         var firsts = new List<(BuiltinInst Site, SilArgument First)>();
-        foreach (var site in sites.Where(s => !totals.ContainsKey(s))) {
-            var kept = Carry(SilType.Int, long.MaxValue, "min_Int");
+        var ofOneTurn = sites.Where(s => !totals.ContainsKey(s)).ToList();
+        var byTurn = totals.Count == 0 && ofOneTurn.Count > 1;
+        foreach (var site in ofOneTurn) {
+            var type = site.Operands[0].Type;
+            var kept = byTurn ? Carry(SilType.Int, long.MaxValue, "min_Int") : Carry(type, 0, $"or_{type}");
             firsts.Add((site, kept.Head));
             var block = site.Block!;
-            var overflow = new BuiltinInst($"overflow_at_{site.Name}", SilType.Int, site.Operands[0], site.Operands[1], index, EntryOf(kept, block)) {
-                Block = block, Location = site.Location, InlinedSite = site.InlinedSite,
-            };
+            var overflow = byTurn
+                ? new BuiltinInst($"overflow_at_{site.Name}", SilType.Int, site.Operands[0], site.Operands[1], index, EntryOf(kept, block)) {
+                    Block = block, Location = site.Location, InlinedSite = site.InlinedSite,
+                }
+                : new BuiltinInst($"overflowed_{site.Name}", type, site.Operands[0], site.Operands[1], EntryOf(kept, block)) {
+                    Block = block, Location = site.Location, InlinedSite = site.InlinedSite,
+                };
             block.Instructions.Insert(block.Instructions.IndexOf(site), overflow);
             kept.Out[block] = overflow;
         }
 
-        // For the running totals, whether any term was large.
-        SilArgument? large = null;
-        if (totals.Count > 0) {
-            var kept = Carry(SilType.Bool, 0, "or_Bool");
-            large = kept.Head;
-
-            // A term's bound, either way, for each type of total: 2^30 of an Int, 2^14 of an I32.
-            var bounds = new Dictionary<SilType, (IntegerLiteralInst Above, IntegerLiteralInst Below)>();
-            foreach (var type in totals.Values.Select(static t => t.Type).Distinct()) {
-                var term = 1L << (Bits(type) / 2 - 2);
-                var bound = new IntegerLiteralInst(type, term) { Block = first };
-                var negative = new IntegerLiteralInst(type, -term) { Block = first };
-                first.Instructions.InsertRange(0, [bound, negative]);
-                bounds[type] = (bound, negative);
-            }
-
-            foreach (var (site, total) in totals) {
+        // For the running totals, whether any term was large: of each type of total, a running 'or' in its own
+        // width of each term plus its bound, 2^30 of an Int, 2^14 of an I32. A term within the bound either way
+        // leaves no bit at or above twice the bound, nor the sign.
+        var large = new List<(SilType Type, SilArgument Bits)>();
+        foreach (var type in totals.Values.Select(static t => t.Type).Distinct()) {
+            var kept = Carry(type, 0, $"or_{type}");
+            large.Add((type, kept.Head));
+            var bound = new IntegerLiteralInst(type, 1L << (Bits(type) / 2 - 2)) { Block = first };
+            first.Instructions.Insert(0, bound);
+            foreach (var (site, total) in totals.Where(t => t.Value.Type == type)) {
                 var block = site.Block!;
                 var term = ReferenceEquals(site.Operands[0], total) ? site.Operands[1] : site.Operands[0];
                 var at = block.Instructions.IndexOf(site);
-                var (bound, negative) = bounds[total.Type];
-                var above = new BuiltinInst($"cmp_ge_{total.Type}", SilType.Bool, term, bound) { Block = block, Location = site.Location };
-                var below = new BuiltinInst($"cmp_le_{total.Type}", SilType.Bool, term, negative) { Block = block, Location = site.Location };
-                var either = new BuiltinInst("or_Bool", SilType.Bool, above, below) { Block = block, Location = site.Location };
-                var anyNext = new BuiltinInst("or_Bool", SilType.Bool, ExitOf(kept, block), either) { Block = block, Location = site.Location };
+                var biased = new BuiltinInst($"{SilBuiltins.WrappingPrefix}add_{type}", type, term, bound) { Block = block, Location = site.Location };
+                var anyNext = new BuiltinInst($"or_{type}", type, ExitOf(kept, block), biased) { Block = block, Location = site.Location };
                 // After the addition, not before: the vectorised body then adds
                 // each register in before testing it, and keeps fewer live at once
                 // (arm64's Int sum spilled four registers the other way).
-                block.Instructions.InsertRange(at + 1, [above, below, either, anyNext]);
+                block.Instructions.InsertRange(at + 1, [biased, anyNext]);
                 kept.Out[block] = anyNext;
             }
         }
@@ -571,8 +581,24 @@ public sealed class VersionLoops : ISilPass {
             return check.Append(instruction);
         }
 
-        var none = Add(new IntegerLiteralInst(SilType.Int, long.MaxValue));
-        if (large is null) {
+        // Whether an operation overflowed, from its running 'or': an addition's or a subtraction's sign, a
+        // multiplication's bits at all. The site wraps by now.
+        SilValue Overflowed(BuiltinInst site, SilValue bits) {
+            var type = site.Operands[0].Type;
+            var zero = Add(new IntegerLiteralInst(type, 0));
+            var product = site.Name == $"{SilBuiltins.WrappingPrefix}mul_{type}";
+            return Add(new BuiltinInst(product ? $"cmp_ne_{type}" : $"cmp_lt_{type}", SilType.Bool, bits, zero) {
+                Location = site.Location,
+            });
+        }
+
+        if (large.Count == 0 && !byTurn) {
+            // One operation: it traps if it ever overflowed.
+            var (site, bits) = firsts[0];
+            Add(new CondFailInst(Overflowed(site, bits), "integer overflow") { Location = site.Location, InlinedSite = site.InlinedSite });
+            Add(new BranchInst(test.WhenFalse, [..test.FalseArguments]));
+        } else if (large.Count == 0) {
+            var none = Add(new IntegerLiteralInst(SilType.Int, long.MaxValue));
             // Every overflow of one iteration: the earliest traps.
             SilValue earliest = firsts[0].First;
             foreach (var (_, first2) in firsts.Skip(1)) {
@@ -589,16 +615,23 @@ public sealed class VersionLoops : ISilPass {
             Add(new BranchInst(test.WhenFalse, [..test.FalseArguments]));
         } else {
             // Anything that might have overflowed: the loop as written, again.
-            SilValue again = large;
-            foreach (var (_, at) in firsts) {
-                again = Add(new BuiltinInst("or_Bool", SilType.Bool, again, Add(new BuiltinInst("cmp_ne_Int", SilType.Bool, at, none))));
+            SilValue? again = null;
+            SilValue Or(SilValue value) => again = again is null ? value : Add(new BuiltinInst("or_Bool", SilType.Bool, again, value));
+            foreach (var (type, bits) in large) {
+                var outside = Add(new IntegerLiteralInst(type, -(1L << (Bits(type) / 2 - 1))));
+                var zero = Add(new IntegerLiteralInst(type, 0));
+                Or(Add(new BuiltinInst($"cmp_ne_{type}", SilType.Bool, Add(new BuiltinInst($"and_{type}", type, bits, outside)), zero)));
+            }
+
+            foreach (var (site, bits) in firsts) {
+                Or(Overflowed(site, bits));
             }
 
             // Fewer turns than 2^31 for an Int total, 2^15 for an I32, and a start within 2^62 or 2^30 either way.
             var trips = Add(new BuiltinInst("wrapping_sub_Int", SilType.Int, limit, start));
             var turns = 1L << (totals.Values.Min(static t => Bits(t.Type)) / 2 - 1);
             var many = Add(new BuiltinInst("cmp_ge_Int", SilType.Bool, trips, Add(new IntegerLiteralInst(SilType.Int, turns))));
-            again = Add(new BuiltinInst("or_Bool", SilType.Bool, again, many));
+            Or(many);
             foreach (var total in totals.Values) {
                 var from = entry[header.Arguments.IndexOf(total)];
                 var reach = 1L << (Bits(total.Type) - 2);
@@ -606,10 +639,10 @@ public sealed class VersionLoops : ISilPass {
                 var low = Add(new IntegerLiteralInst(total.Type, -reach));
                 var above = Add(new BuiltinInst($"cmp_ge_{total.Type}", SilType.Bool, from, high));
                 var below = Add(new BuiltinInst($"cmp_le_{total.Type}", SilType.Bool, from, low));
-                again = Add(new BuiltinInst("or_Bool", SilType.Bool, again, Add(new BuiltinInst("or_Bool", SilType.Bool, above, below))));
+                Or(Add(new BuiltinInst("or_Bool", SilType.Bool, above, below)));
             }
 
-            Add(new CondBranchInst(again, original, [..entry], test.WhenFalse, [..test.FalseArguments]));
+            Add(new CondBranchInst(again!, original, [..entry], test.WhenFalse, [..test.FalseArguments]));
         }
 
         header.Instructions[^1] = new CondBranchInst(test.Condition, test.WhenTrue, [..test.TrueArguments], check, []) { Block = header, Location = test.Location };

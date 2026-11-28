@@ -1476,6 +1476,9 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
             case "function_is":
                 return (operands[0] is ClosureValue closure ? closure.Function : operands[0] as string) == (string?)operands[1];
 
+            case "closure_context_borrowed":
+                return ((ClosureValue)operands[0]!).Context;
+
             case "closure_context": {
                 var context = ((ClosureValue)operands[0]!).Context;
                 Retain(SilType.Object, context);
@@ -2978,6 +2981,26 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
             var exact = name[12..15] switch { "add" => left + right, "sub" => left - right, _ => left * right };
             var (at, first) = ((long)operands[2]!, (long)operands[3]!);
             return InRange(exact, width, true) ? first : Math.Min(first, at);
+        }
+
+        // Whether an operation has overflowed so far, as a running 'or' of bits (VersionLoops.DeferOverflow), the
+        // bits the native code has: of a sum or a difference, those whose sign says it overflowed; of a product,
+        // its high half xor its low half's sign.
+        if (name.StartsWith("overflowed_", StringComparison.Ordinal) && Find(name[15..]) is { } wrapped) {
+            var (width, _) = SilType.IntegerInfo(wrapped)!.Value;
+            var (left, right) = (Big(operands[0]), Big(operands[1]));
+            BigInteger overflowBits;
+            if (name[11..14] == "mul") {
+                var exact = left * right;
+                var low = Wrapped(exact, width, true);
+                overflowBits = Wrapped(exact >> width, width, true) ^ (low < 0 ? BigInteger.MinusOne : BigInteger.Zero);
+            } else {
+                var add = name[11..14] == "add";
+                var result = Wrapped(add ? left + right : left - right, width, true);
+                overflowBits = (left ^ result) & (add ? right ^ result : left ^ right);
+            }
+
+            return NarrowBig(Wrapped(Big(operands[2]) | overflowBits, width, true), wrapped);
         }
 
         var separator = name.LastIndexOf('_');

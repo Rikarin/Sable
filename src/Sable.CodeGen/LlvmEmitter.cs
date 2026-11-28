@@ -3371,6 +3371,21 @@ public sealed partial class LlvmEmitter {
         string Fresh() => $"%t{_temporaries++}";
 
         /// <summary>
+        ///     Bits of a signed sum or difference whose sign is set where it
+        ///     overflowed: a sum overflowed when it has the sign of neither
+        ///     operand, a difference when the operands' signs differ and it
+        ///     has the second's.
+        /// </summary>
+        string OverflowBits(bool add, string type, string left, string right) {
+            var (result, first, second, both) = (Fresh(), Fresh(), Fresh(), Fresh());
+            Line($"{result} = {(add ? "add" : "sub")} {type} {left}, {right}");
+            Line($"{first} = xor {type} {left}, {result}");
+            Line($"{second} = xor {type} {(add ? right : left)}, {(add ? result : right)}");
+            Line($"{both} = and {type} {first}, {second}");
+            return both;
+        }
+
+        /// <summary>
         ///     Declares, where the function starts, a variable whose type only
         ///     metadata knows: a slot holding the value's address and its
         ///     type's metadata, so that a debugger reads both at any place in
@@ -5620,6 +5635,10 @@ public sealed partial class LlvmEmitter {
                     Line($"{Result()} = icmp eq ptr {Code(builtin.Operands[0], operands[0])}, {operands[1]}");
                     return;
 
+                case "closure_context_borrowed":
+                    Line($"{Result()} = extractvalue {{ ptr, ptr }} {operands[0]}, 1");
+                    return;
+
                 case "closure_context": {
                     var context = Result();
                     Line($"{context} = extractvalue {{ ptr, ptr }} {operands[0]}, 1");
@@ -5787,7 +5806,6 @@ public sealed partial class LlvmEmitter {
                 // 128 bits and must fit back in 64; an I32's in 64 bits, back in 32.
                 case var overflowAt when overflowAt.StartsWith("overflow_at_", StringComparison.Ordinal): {
                     var overflowed = Fresh();
-                    var at = Fresh();
                     var t = Type(builtin.Operands[0].Type);
                     if (builtin.Name[12..15] == "mul") {
                         var w = $"i{SilType.IntegerInfo(builtin.Operands[0].Type)!.Value.Bits * 2}";
@@ -5799,17 +5817,42 @@ public sealed partial class LlvmEmitter {
                         Line($"{back} = sext {t} {narrow} to {w}");
                         Line($"{overflowed} = icmp ne {w} {back}, {wide}");
                     } else {
-                        var add = builtin.Name[12..15] == "add";
-                        var (result, first, second, both) = (Fresh(), Fresh(), Fresh(), Fresh());
-                        Line($"{result} = {(add ? "add" : "sub")} {t} {operands[0]}, {operands[1]}");
-                        Line($"{first} = xor {t} {operands[0]}, {result}");
-                        Line($"{second} = xor {t} {(add ? operands[1] : operands[0])}, {(add ? result : operands[1])}");
-                        Line($"{both} = and {t} {first}, {second}");
-                        Line($"{overflowed} = icmp slt {t} {both}, 0");
+                        Line($"{overflowed} = icmp slt {t} {OverflowBits(builtin.Name[12..15] == "add", t, operands[0], operands[1])}, 0");
                     }
 
+                    var at = Fresh();
                     Line($"{at} = select i1 {overflowed}, i64 {operands[2]}, i64 9223372036854775807");
                     Line($"{Result()} = call i64 @llvm.smin.i64(i64 {operands[3]}, i64 {at})");
+                    return;
+                }
+
+                // Whether an operation overflowed so far, as a running 'or' in
+                // its own width, which vectorises in lanes no wider than the
+                // operation's: of a sum or a difference, the bits whose sign
+                // says so (above); of a product, its high half made in twice
+                // the width, which is its low half's sign where it fits, xor
+                // that sign: not zero where it overflowed.
+                case var running when running.StartsWith("overflowed_", StringComparison.Ordinal): {
+                    var t = Type(builtin.Operands[0].Type);
+                    string bits;
+                    if (builtin.Name[11..14] == "mul") {
+                        var n = SilType.IntegerInfo(builtin.Operands[0].Type)!.Value.Bits;
+                        var w = $"i{n * 2}";
+                        var (left, right, wide, shifted, high, low, sign) = (Fresh(), Fresh(), Fresh(), Fresh(), Fresh(), Fresh(), Fresh());
+                        bits = Fresh();
+                        Line($"{left} = sext {t} {operands[0]} to {w}");
+                        Line($"{right} = sext {t} {operands[1]} to {w}");
+                        Line($"{wide} = mul {w} {left}, {right}");
+                        Line($"{shifted} = lshr {w} {wide}, {n}");
+                        Line($"{high} = trunc {w} {shifted} to {t}");
+                        Line($"{low} = trunc {w} {wide} to {t}");
+                        Line($"{sign} = ashr {t} {low}, {n - 1}");
+                        Line($"{bits} = xor {t} {high}, {sign}");
+                    } else {
+                        bits = OverflowBits(builtin.Name[11..14] == "add", t, operands[0], operands[1]);
+                    }
+
+                    Line($"{Result()} = or {t} {operands[2]}, {bits}");
                     return;
                 }
 

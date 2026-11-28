@@ -843,6 +843,7 @@ public sealed class Simplify : ISilPass {
         name.StartsWith("cmp_", StringComparison.Ordinal)
         || name.StartsWith("wrapping_", StringComparison.Ordinal)
         || name.StartsWith("overflow_at_", StringComparison.Ordinal)
+        || name.StartsWith("overflowed_", StringComparison.Ordinal)
         || name.StartsWith("and_", StringComparison.Ordinal)
         || name.StartsWith("or_", StringComparison.Ordinal)
         || name.StartsWith("xor_", StringComparison.Ordinal)

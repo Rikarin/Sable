@@ -1773,6 +1773,43 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     A temporary's slot of a struct reached a field at a time is a slot
+    ///     a field — but not in an async function, whose slots are its frame's
+    ///     fields, where a field promoted to a value is one more stored and
+    ///     loaded across every suspension.
+    /// </summary>
+    [Theory]
+    [InlineData("", 3)]
+    [InlineData("async ", 1)]
+    public void ATemporarysSlotIsSplitByFieldOutsideAnAsyncFunction(string effect, int slots) {
+        var module = SilParser.Parse(
+            $$"""
+            sil_struct P { position: $Int, end: $Int, items: $[Int] }
+            sil @f : $([Int]) {{effect}}-> Int {
+            bb0(%0 : $[Int]):
+              %1 = alloc_stack $P, var "$iterator"
+              %2 = integer_literal $Int, 1
+              %3 = integer_literal $Int, 2
+              %10 = copy_value %0
+              %4 = struct $P (%2, %3, %10)
+              store %4 to [init] %1
+              %5 = struct_element_addr %1, #position
+              %6 = load [trivial] %5
+              %7 = struct_element_addr %1, #end
+              %8 = load [trivial] %7
+              %9 = builtin "add_Int"(%6, %8) : $Int
+              destroy_addr %1
+              dealloc_stack %1
+              return %9
+            }
+            """
+        );
+
+        SilPassManager.Run(module, [new SplitSlots()]);
+        Assert.Equal(slots, Instructions(module.Find("f")!).OfType<AllocStackInst>().Count());
+    }
+
+    /// <summary>
     ///     A <c>let</c> in a loop that borrows what stays put is held in an
     ///     unmanaged slot, stored each turn and never destroyed: the slot owns
     ///     nothing, so the store of the next turn, <c>[init]</c> as the slot

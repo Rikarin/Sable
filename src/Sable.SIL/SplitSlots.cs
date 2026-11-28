@@ -19,11 +19,21 @@ namespace Sable.SIL;
 ///         compiler's own, <c>$iterator</c>): a variable's slot is what a
 ///         debugger shows it by.
 ///     </para>
+///     <para>
+///         An async function is left alone: its slots are fields of its
+///         frame, where a field promoted to a value is one more field, stored
+///         and loaded again across every suspension — the zip of
+///         AsyncSequenceBench ran 0.2 % more instructions so.
+///     </para>
 /// </remarks>
 public sealed class SplitSlots : ISilPass {
     public string Name => "split-slots";
 
     public void Run(SilFunction function) {
+        if (function.Type.IsAsync) {
+            return;
+        }
+
         for (var changed = true; changed;) {
             changed = false;
             var uses = new Uses(function);

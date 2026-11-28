@@ -1476,4 +1476,37 @@ public sealed class LanguageGapTests {
                 print(chosen([prim]))
             }
             """).Stdout);
+
+    /// <summary>
+    ///     A computed variable at the top level of a module is read and written
+    ///     through its accessors, the module's own: one written <c>=&gt; e</c>,
+    ///     and one with a getter and a setter.
+    /// </summary>
+    [Fact]
+    public void AModulesComputedVariableIsReadAndWritten() =>
+        Assert.Equal(
+            """
+            yes 4
+            10 5
+
+            """,
+            Programs.AssertAgree("""
+            module Globals
+
+            import Sable.IO
+
+            var counter = 2
+            public var ready: Bool => counter + counter == 4
+            var twice: Int {
+                get { return counter * 2 }
+                set { counter = newValue / 2 }
+            }
+
+            @main
+            fn main() {
+                print("\(ready ? "yes" : "no") \(twice)")
+                twice = 10
+                print("\(twice) \(counter)")
+            }
+            """).Stdout);
 }

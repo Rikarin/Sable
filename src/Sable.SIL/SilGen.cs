@@ -1773,7 +1773,7 @@ public sealed partial class SilGen {
     ///     take part in inheritance wait for closures and dynamic dispatch.
     /// </summary>
     static bool IsLowerable(FunctionSymbol symbol) =>
-        symbol.ContainingSymbol is ModuleSymbol
+        symbol.ContainingSymbol is ModuleSymbol or FieldSymbol { ContainingSymbol: ModuleSymbol }
         || Owner(symbol) switch {
             { TypeKind: TypeKind.Struct or TypeKind.Union or TypeKind.Enum } => true,
 
@@ -2036,8 +2036,10 @@ public sealed partial class SilGen {
     ///     <c>M.area$Int$Int</c>.
     /// </summary>
     static string Mangle(FunctionSymbol symbol, bool overloaded) {
+        // A module's computed variable's accessor is the module's: 'M.ready.get'.
         var owner = Owner(symbol) is { } type
             ? QualifiedName(type)
+            : symbol.ContainingSymbol is FieldSymbol { ContainingSymbol: ModuleSymbol module } ? module.Name
             : symbol.ContainingSymbol?.Name;
 
         var name = symbol switch {
@@ -7942,10 +7944,11 @@ public sealed partial class SilGen {
                         or ExtensionSymbol { ExtendedType: NamedTypeSymbol { TypeKind: TypeKind.Protocol } }:
                     return StaticPropertyWitness(access, on);
 
-                // 'F64.pi': a static property's getter, called with nothing.
-                // On a generic type named with its arguments, 'MemoryLayout<Int>.size',
-                // the getter is the instance for them.
-                case BoundFieldAccess { Field: { IsComputed: true, IsStatic: true } } access when generator.GetterOf(access.Field) is { } staticGetter:
+                // 'F64.pi': a static property's getter, called with nothing, as a
+                // module's computed variable's is. On a generic type named with
+                // its arguments, 'MemoryLayout<Int>.size', the getter is the instance for them.
+                case BoundFieldAccess { Field: { IsComputed: true } } access when (access.Field.IsStatic || access.Field.ContainingSymbol is ModuleSymbol)
+                                                                               && generator.GetterOf(access.Field) is { } staticGetter:
                     return Expression(new BoundCall(access.Syntax, null, staticGetter, [], access.Type) {
                         Substitution = access.Substitution,
                     });

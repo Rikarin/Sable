@@ -1,0 +1,186 @@
+module Sable.Drawing
+
+/// The Quite OK Image format (qoiformat.org, specification 1.0): lossless
+/// 8-bit RGB or RGBA, simple and fast to read and write.
+///
+/// ```sable
+/// let img = Image<Rgba8>(width: 2, height: 2) { x, y in Rgba8(r: U8(x * 100), g: U8(y * 100), b: 7, a: 255) }
+/// let bytes = Qoi.encode(img)
+/// assert(bytes[0] == 0x71 && (try! Qoi.decode(bytes) as Image<Rgba8>) == img)
+/// ```
+public struct Qoi {
+    /// The image the bytes hold, each pixel converted to the kind asked for.
+    /// Throws `.TooLarge` where it is larger than the limits, before any
+    /// pixel is made.
+    public static fn decode<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits()) throws(ImageError) -> Image<P> {
+        if bytes.count < 14 || bytes[0] != 0x71 || bytes[1] != 0x6F || bytes[2] != 0x69 || bytes[3] != 0x66 {
+            throw bytes.count < 14 && isPrefix(bytes, of: [0x71, 0x6F, 0x69, 0x66]) ? .Truncated : .UnknownFormat
+        }
+        let width = Int(readU32BigEndian(bytes, 4))
+        let height = Int(readU32BigEndian(bytes, 8))
+        let channels = bytes[12]
+        if channels != 3 && channels != 4 {
+            throw .Corrupt("\(channels) channels")
+        }
+        if bytes[13] > 1 {
+            throw .Corrupt("colour space \(bytes[13])")
+        }
+        try limits.check(width: width, height: height, bytesPerPixel: MemoryLayout<P>.stride)
+        let count = width * height
+        var pixels: P[>..] = []
+        pixels.reserveCapacity(count)
+        var index = Rgba8[>..](repeating: Rgba8(r: 0, g: 0, b: 0, a: 0), count: 64)
+        var px = Rgba8(r: 0, g: 0, b: 0, a: 255)
+        var at = 14
+        let end = bytes.count - 8
+        while pixels.count < count {
+            if at >= end {
+                throw .Truncated
+            }
+            let op = bytes[at]
+            at += 1
+            if op == 0xFE {
+                if at + 3 > end {
+                    throw .Truncated
+                }
+                px.r = bytes[at]
+                px.g = bytes[at + 1]
+                px.b = bytes[at + 2]
+                at += 3
+            } else if op == 0xFF {
+                if at + 4 > end {
+                    throw .Truncated
+                }
+                px = Rgba8(r: bytes[at], g: bytes[at + 1], b: bytes[at + 2], a: bytes[at + 3])
+                at += 4
+            } else if op < 0x40 {
+                px = index[Int(op)]
+            } else if op < 0x80 {
+                px.r = px.r &+ (op >> 4 & 3) &- 2
+                px.g = px.g &+ (op >> 2 & 3) &- 2
+                px.b = px.b &+ (op & 3) &- 2
+            } else if op < 0xC0 {
+                if at >= end {
+                    throw .Truncated
+                }
+                let next = bytes[at]
+                at += 1
+                let dg = (op & 0x3F) &- 32
+                px.r = px.r &+ dg &- 8 &+ (next >> 4)
+                px.g = px.g &+ dg
+                px.b = px.b &+ dg &- 8 &+ (next & 0x0F)
+            } else {
+                var run = Int(op & 0x3F) + 1
+                if run > count - pixels.count {
+                    throw .Corrupt("a run past the last pixel")
+                }
+                let pixel = P(rgba8: px)
+                while run > 1 {
+                    pixels.append(pixel)
+                    run -= 1
+                }
+            }
+            index[qoiHash(px)] = px
+            pixels.append(P(rgba8: px))
+        }
+        return Image(width: width, height: height, pixels: pixels)
+    }
+
+    /// The image in QOI: RGBA where its pixels have alpha, RGB where they
+    /// have not, in sRGB; a premultiplied image is written straight.
+    public static fn encode<P: Pixel>(_ image: Image<P>) -> U8[>..] {
+        let source = image.unpremultiplied()
+        let channels: U8 = P.hasAlpha ? 4 : 3
+        var output = ByteBuffer(endian: .Big)
+        output.reserveCapacity(14 + source.pixelCount * (Int(channels) + 1) + 8)
+        output.write(bytes: [0x71, 0x6F, 0x69, 0x66])
+        output.writeU32(U32(source.width))
+        output.writeU32(U32(source.height))
+        output.writeU8(channels)
+        output.writeU8(0)
+        var index = Rgba8[>..](repeating: Rgba8(r: 0, g: 0, b: 0, a: 0), count: 64)
+        var previous = Rgba8(r: 0, g: 0, b: 0, a: 255)
+        var run = 0
+        for y in 0..<source.height {
+            for p in source.row(y) {
+                let px = p.rgba8
+                if px == previous {
+                    run += 1
+                    if run == 62 {
+                        output.writeU8(0xC0 | U8(run - 1))
+                        run = 0
+                    }
+                    continue
+                }
+                if run > 0 {
+                    output.writeU8(0xC0 | U8(run - 1))
+                    run = 0
+                }
+                let slot = qoiHash(px)
+                if index[slot] == px {
+                    output.writeU8(U8(slot))
+                } else {
+                    index[slot] = px
+                    if px.a == previous.a {
+                        let dr = I32(px.r) - I32(previous.r)
+                        let dg = I32(px.g) - I32(previous.g)
+                        let db = I32(px.b) - I32(previous.b)
+                        let vr = wrapSigned(dr)
+                        let vg = wrapSigned(dg)
+                        let vb = wrapSigned(db)
+                        let rg = vr - vg
+                        let bg = vb - vg
+                        if vr >= -2 && vr <= 1 && vg >= -2 && vg <= 1 && vb >= -2 && vb <= 1 {
+                            output.writeU8(0x40 | U8(vr + 2) << 4 | U8(vg + 2) << 2 | U8(vb + 2))
+                        } else if vg >= -32 && vg <= 31 && rg >= -8 && rg <= 7 && bg >= -8 && bg <= 7 {
+                            output.writeU8(0x80 | U8(vg + 32))
+                            output.writeU8(U8(rg + 8) << 4 | U8(bg + 8))
+                        } else {
+                            output.write(bytes: [0xFE, px.r, px.g, px.b])
+                        }
+                    } else {
+                        output.write(bytes: [0xFF, px.r, px.g, px.b, px.a])
+                    }
+                }
+                previous = px
+            }
+        }
+        if run > 0 {
+            output.writeU8(0xC0 | U8(run - 1))
+        }
+        output.write(bytes: [0, 0, 0, 0, 0, 0, 0, 1])
+        return output.takeBytes()
+    }
+}
+
+@inline(always)
+fn qoiHash(_ p: Rgba8) -> Int => (Int(p.r) * 3 + Int(p.g) * 5 + Int(p.b) * 7 + Int(p.a) * 11) & 63
+
+/// A difference of two bytes as the signed byte it wraps to.
+@inline(always)
+fn wrapSigned(_ d: I32) -> I32 => d > 127 ? d - 256 : (d < -128 ? d + 256 : d)
+
+fn readU32BigEndian(_ bytes: U8[:], _ at: Int) -> U32 {
+    return U32(bytes[at]) << 24 | U32(bytes[at + 1]) << 16 | U32(bytes[at + 2]) << 8 | U32(bytes[at + 3])
+}
+
+fn readU16BigEndian(_ bytes: U8[:], _ at: Int) -> U16 => U16(bytes[at]) << 8 | U16(bytes[at + 1])
+
+fn readU32LittleEndian(_ bytes: U8[:], _ at: Int) -> U32 {
+    return U32(bytes[at]) | U32(bytes[at + 1]) << 8 | U32(bytes[at + 2]) << 16 | U32(bytes[at + 3]) << 24
+}
+
+fn readU16LittleEndian(_ bytes: U8[:], _ at: Int) -> U16 => U16(bytes[at]) | U16(bytes[at + 1]) << 8
+
+/// Whether the bytes, all of them, are where the signature starts.
+fn isPrefix(_ bytes: U8[:], of signature: U8[:]) -> Bool {
+    if bytes.count > signature.count {
+        return false
+    }
+    for i in 0..<bytes.count {
+        if bytes[i] != signature[i] {
+            return false
+        }
+    }
+    return true
+}

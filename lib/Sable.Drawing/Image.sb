@@ -1,0 +1,306 @@
+module Sable.Drawing
+
+/// Whether the colour channels of an image's pixels are multiplied by their
+/// alpha. Codecs read and write straight alpha; compositing and filtering
+/// want premultiplied. An image says which it holds, and converts only when
+/// asked.
+@derive(Equatable, Hashable, Debug)
+public enum AlphaMode {
+    /// The colour channels are the colour, whatever the alpha.
+    Straight
+
+    /// The colour channels are the colour times the alpha.
+    Premultiplied
+}
+
+/// A raster of pixels, row after row from the top, each row left to right,
+/// in one contiguous buffer: row `y` starts at `y * stride`, and a stride
+/// longer than the width leaves padding after each row.
+///
+/// ```sable
+/// var img = Image<Rgba8>(width: 3, height: 2, fill: Rgba8(r: 0, g: 0, b: 0))
+/// img[2, 1] = Rgba8(r: 255, g: 0, b: 0)
+/// assert(img[2, 1].r == 255 && img.pixelCount == 6)
+/// let grey = Image<L8>(converting: img)
+/// assert(grey[2, 1].value == 54 && grey[0, 0].value == 0)
+/// ```
+public struct Image<P: Pixel> {
+    /// How many pixels wide.
+    public let width: Int
+
+    /// How many pixels high.
+    public let height: Int
+
+    /// How many pixels from the start of one row to the start of the next:
+    /// at least the width.
+    public let stride: Int
+
+    /// Whether the pixels' colour is multiplied by their alpha.
+    public var alphaMode: AlphaMode
+
+    /// Every pixel, row after row, `stride` a row.
+    public var pixels: P[>..]
+
+    /// An image of the size, every pixel the one given.
+    public init(width: Int, height: Int, fill: P, stride: Int = 0, alphaMode: AlphaMode = .Straight) {
+        let rowLength = stride == 0 ? width : stride
+        precondition(width >= 0 && height >= 0 && rowLength >= width, "an image of \(width) by \(height), \(rowLength) a row")
+        self.width = width
+        self.height = height
+        self.stride = rowLength
+        self.alphaMode = alphaMode
+        pixels = P[>..](repeating: fill, count: rowLength * height)
+    }
+
+    /// The image of the pixels, `stride` a row (the width, if 0): there must
+    /// be as many as that many rows hold.
+    ///
+    /// ```sable
+    /// let img = Image<L8>(width: 2, height: 1, pixels: [L8(value: 1), L8(value: 2)])
+    /// assert(img[1, 0].value == 2)
+    /// ```
+    public init(width: Int, height: Int, pixels: P[>..], stride: Int = 0, alphaMode: AlphaMode = .Straight) {
+        let rowLength = stride == 0 ? width : stride
+        precondition(width >= 0 && height >= 0 && rowLength >= width, "an image of \(width) by \(height), \(rowLength) a row")
+        precondition(pixels.count == rowLength * height, "\(pixels.count) pixels for \(height) rows of \(rowLength)")
+        self.width = width
+        self.height = height
+        self.stride = rowLength
+        self.alphaMode = alphaMode
+        self.pixels = pixels
+    }
+
+    /// The image of the size, each pixel what the function gives for its
+    /// place.
+    ///
+    /// ```sable
+    /// let ramp = Image<L8>(width: 4, height: 1) { x, _ in L8(value: U8(x * 64)) }
+    /// assert(ramp[3, 0].value == 192)
+    /// ```
+    public init(width: Int, height: Int, _ pixel: (Int, Int) -> P) {
+        precondition(width >= 0 && height >= 0, "an image of \(width) by \(height)")
+        self.width = width
+        self.height = height
+        stride = width
+        alphaMode = .Straight
+        var all: P[>..] = []
+        all.reserveCapacity(width * height)
+        for y in 0..<height {
+            for x in 0..<width {
+                all.append(pixel(x, y))
+            }
+        }
+        pixels = all
+    }
+
+    /// The image converted, pixel by pixel, to another kind of pixel, its
+    /// alpha mode kept. It goes through F32, which holds an 8-bit or a 16-bit
+    /// channel exactly enough to come back to it.
+    public init<Q: Pixel>(converting other: Image<Q>) {
+        width = other.width
+        height = other.height
+        stride = other.width
+        alphaMode = other.alphaMode
+        var all: P[>..] = []
+        all.reserveCapacity(width * height)
+        for y in 0..<height {
+            let start = y * other.stride
+            for x in 0..<width {
+                all.append(P(rgbaF32: other.pixels[start + x].rgbaF32))
+            }
+        }
+        pixels = all
+    }
+
+    /// The width and the height.
+    public var size: Size => Size(width: width, height: height)
+
+    /// The rectangle of every pixel.
+    public var bounds: Rect => Rect(x: 0, y: 0, width: width, height: height)
+
+    /// How many pixels it shows: width times height.
+    public var pixelCount: Int => width * height
+
+    /// The pixel at the column and the row; outside the image traps.
+    public subscript(x: Int, y: Int) -> P {
+        get => pixels[place(x, y)]
+        set { pixels[place(x, y)] = newValue }
+    }
+
+    @inline(always)
+    fn place(_ x: Int, _ y: Int) -> Int {
+        if x < 0 || x >= width || y < 0 || y >= height {
+            preconditionFailure("(\(x), \(y)) is outside an image of \(width) by \(height)")
+        }
+        return y * stride + x
+    }
+
+    /// The pixels of a row, left to right, without the padding.
+    ///
+    /// ```sable
+    /// let img = Image<L8>(width: 2, height: 2, fill: L8(value: 9), stride: 3)
+    /// assert(img.row(1).count == 2 && img.pixels.count == 6)
+    /// ```
+    public fn row(_ y: Int) -> P[:] {
+        precondition(y >= 0 && y < height, "row \(y) of an image \(height) high")
+        return pixels[y * stride..<y * stride + width]
+    }
+
+    /// The whole image, borrowed.
+    public var view: ImageView<P> => ImageView(storage: pixels, offset: 0, width: width, height: height, stride: stride, alphaMode: alphaMode)
+
+    /// The pixels of the rectangle, borrowed: no pixel is copied. The
+    /// rectangle must lie in the image.
+    ///
+    /// ```sable
+    /// let img = Image<L8>(width: 4, height: 4) { x, y in L8(value: U8(y * 4 + x)) }
+    /// let part = img.view(of: Rect(x: 1, y: 2, width: 2, height: 2))
+    /// assert(part[0, 0].value == 9 && part[1, 1].value == 14)
+    /// ```
+    public fn view(of rect: Rect) -> ImageView<P> {
+        precondition(bounds.contains(rect), "\(rect) is not inside an image of \(width) by \(height)")
+        return ImageView(storage: pixels, offset: rect.y * stride + rect.x, width: rect.width, height: rect.height, stride: stride, alphaMode: alphaMode)
+    }
+
+    /// The pixels of the rectangle, copied to an image of their own.
+    public fn cropped(_ rect: Rect) -> Image<P> => view(of: rect).toImage()
+
+    /// Every pixel converted to another kind.
+    ///
+    /// ```sable
+    /// let img = Image<Rgb8>(width: 1, height: 1, fill: Rgb8(r: 1, g: 2, b: 3))
+    /// assert(img.converted(to: Bgra8.self)[0, 0] == Bgra8(b: 3, g: 2, r: 1, a: 255))
+    /// ```
+    public fn converted<Q: Pixel>(to kind: Q.Type) -> Image<Q> => Image<Q>(converting: self)
+
+    /// The image with its colour multiplied by its alpha: itself if it is
+    /// already.
+    ///
+    /// ```sable
+    /// let img = Image<Rgba8>(width: 1, height: 1, fill: Rgba8(r: 255, g: 255, b: 255, a: 51))
+    /// let pre = img.premultiplied()
+    /// assert(pre.alphaMode == .Premultiplied && pre[0, 0].r == 51)
+    /// assert(pre.unpremultiplied()[0, 0] == img[0, 0])
+    /// ```
+    public fn premultiplied() -> Image<P> {
+        if alphaMode == .Premultiplied || !P.hasAlpha {
+            var same = self
+            same.alphaMode = .Premultiplied
+            return same
+        }
+        return mapped(.Premultiplied) { $0.premultiplied() }
+    }
+
+    /// The image with its colour divided by its alpha: itself if it is
+    /// already straight.
+    public fn unpremultiplied() -> Image<P> {
+        if alphaMode == .Straight || !P.hasAlpha {
+            var same = self
+            same.alphaMode = .Straight
+            return same
+        }
+        return mapped(.Straight) { $0.unpremultiplied() }
+    }
+
+    fn mapped(_ mode: AlphaMode, _ change: (P) -> P) -> Image<P> {
+        var result = self
+        result.alphaMode = mode
+        for y in 0..<height {
+            let start = y * stride
+            for x in 0..<width {
+                result.pixels[start + x] = change(pixels[start + x])
+            }
+        }
+        return result
+    }
+
+    /// Whether the two show the same pixels in the same alpha mode, whatever
+    /// their strides.
+    public operator == (lhs: Image<P>, rhs: Image<P>) -> Bool => lhs.view == rhs.view
+}
+
+/// A rectangle of an image's pixels, borrowed: it copies nothing, and, as a
+/// slice does (docs/02), it shares the image's buffer the way a second copy
+/// of the image would, so what is written to the image after it was made is
+/// not seen in it.
+///
+/// ```sable
+/// let img = Image<Rgba8>(width: 8, height: 8, fill: Rgba8(r: 1, g: 2, b: 3))
+/// let corner = img.view(of: Rect(x: 4, y: 4, width: 4, height: 4))
+/// assert(corner.width == 4 && corner.toImage().pixels.count == 16)
+/// assert(corner.view(of: Rect(x: 1, y: 1, width: 2, height: 2)).toImage() == img.cropped(Rect(x: 5, y: 5, width: 2, height: 2)))
+/// ```
+public struct ImageView<P: Pixel> {
+    let storage: P[:]
+    let offset: Int
+
+    /// How many pixels wide.
+    public let width: Int
+
+    /// How many pixels high.
+    public let height: Int
+
+    /// How many pixels of the buffer from the start of one row to the next.
+    public let stride: Int
+
+    /// Whether the pixels' colour is multiplied by their alpha.
+    public let alphaMode: AlphaMode
+
+    init(storage: P[:], offset: Int, width: Int, height: Int, stride: Int, alphaMode: AlphaMode) {
+        self.storage = storage
+        self.offset = offset
+        self.width = width
+        self.height = height
+        self.stride = stride
+        self.alphaMode = alphaMode
+    }
+
+    /// The width and the height.
+    public var size: Size => Size(width: width, height: height)
+
+    /// The pixel at the column and the row of the view; outside it traps.
+    public subscript(x: Int, y: Int) -> P {
+        get {
+            if x < 0 || x >= width || y < 0 || y >= height {
+                preconditionFailure("(\(x), \(y)) is outside a view of \(width) by \(height)")
+            }
+            return storage[offset + y * stride + x]
+        }
+    }
+
+    /// The pixels of a row of the view, left to right.
+    public fn row(_ y: Int) -> P[:] {
+        precondition(y >= 0 && y < height, "row \(y) of a view \(height) high")
+        let start = offset + y * stride
+        return storage[start..<start + width]
+    }
+
+    /// A rectangle of the view, borrowed in its turn.
+    public fn view(of rect: Rect) -> ImageView<P> {
+        precondition(Rect(x: 0, y: 0, width: width, height: height).contains(rect), "\(rect) is not inside a view of \(width) by \(height)")
+        return ImageView(storage: storage, offset: offset + rect.y * stride + rect.x, width: rect.width, height: rect.height, stride: stride, alphaMode: alphaMode)
+    }
+
+    /// The pixels copied to an image of their own, as wide as the view.
+    public fn toImage() -> Image<P> {
+        var all: P[>..] = []
+        all.reserveCapacity(width * height)
+        for y in 0..<height {
+            all.append(contentsOf: row(y))
+        }
+        return Image(width: width, height: height, pixels: all, alphaMode: alphaMode)
+    }
+
+    /// Whether the two show the same pixels in the same alpha mode.
+    public operator == (lhs: ImageView<P>, rhs: ImageView<P>) -> Bool {
+        if lhs.width != rhs.width || lhs.height != rhs.height || lhs.alphaMode != rhs.alphaMode {
+            return false
+        }
+        for y in 0..<lhs.height {
+            if lhs.row(y) != rhs.row(y) {
+                return false
+            }
+        }
+        return true
+    }
+}

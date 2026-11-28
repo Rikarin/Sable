@@ -1,0 +1,559 @@
+module Sable.Drawing
+
+/// What an `Image` holds at each place: a colour in some layout of channels.
+/// Every pixel converts to and from 8-bit, 16-bit and F32 RGBA, which is how
+/// an image of one converts to an image of another and how the codecs fill
+/// an image of any. A pixel without alpha is opaque; a grey one made from a
+/// colour takes its luma (Rec. 709's weights, in sRGB-encoded values).
+///
+/// ```sable
+/// let p = L8(rgba8: Rgba8(r: 255, g: 255, b: 255, a: 255))
+/// assert(p.value == 255 && p.rgba8 == Rgba8(r: 255, g: 255, b: 255, a: 255))
+/// assert(Rgba16(rgba8: Rgba8(r: 1, g: 2, b: 3, a: 255)).rgba8 == Rgba8(r: 1, g: 2, b: 3, a: 255))
+/// ```
+public protocol Pixel: Equatable, Sendable {
+    /// How many channels a pixel has.
+    static var channelCount: Int { get }
+
+    /// Whether a pixel has an alpha channel.
+    static var hasAlpha: Bool { get }
+
+    /// How many bits a channel has: 8, 16, or 32 for F32.
+    static var bitDepth: Int { get }
+
+    /// The pixel nearest the 8-bit colour.
+    init(rgba8: Rgba8)
+
+    /// The pixel nearest the 16-bit colour.
+    init(rgba16: Rgba16)
+
+    /// The pixel nearest the colour of F32 components.
+    init(rgbaF32: RgbaF32)
+
+    /// The pixel as an 8-bit colour.
+    var rgba8: Rgba8 { get }
+
+    /// The pixel as a 16-bit colour.
+    var rgba16: Rgba16 { get }
+
+    /// The pixel as a colour of F32 components.
+    var rgbaF32: RgbaF32 { get }
+
+    /// Its colour channels multiplied by its alpha: itself, without one.
+    fn premultiplied() -> Self
+
+    /// Its colour channels divided by its alpha, from premultiplied to
+    /// straight: itself, without one.
+    fn unpremultiplied() -> Self
+}
+
+fn widen(_ v: U8) -> U16 => U16(v) * 257
+
+fn narrow(_ v: U16) -> U8 => U8((U32(v) * 255 + 32895) >> 16)
+
+fn toUnit8(_ v: F32) -> U8 => U8((v.maximum(0).minimum(1) * 255).rounded())
+
+fn toUnit16(_ v: F32) -> U16 => U16((v.maximum(0).minimum(1) * 65535).rounded())
+
+fn luma8(_ r: U8, _ g: U8, _ b: U8) -> U8 => U8((U32(r) * 54 + U32(g) * 183 + U32(b) * 19 + 128) >> 8)
+
+fn luma16(_ r: U16, _ g: U16, _ b: U16) -> U16 => U16((U64(r) * 13933 + U64(g) * 46871 + U64(b) * 4732 + 32768) >> 16)
+
+fn lumaF(_ r: F32, _ g: F32, _ b: F32) -> F32 => 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+fn premultiply8(_ c: U8, _ a: U8) -> U8 {
+    let t = U32(c) * U32(a) + 128
+    return U8((t + (t >> 8)) >> 8)
+}
+
+fn unpremultiply8(_ c: U8, _ a: U8) -> U8 {
+    if a == 0 {
+        return 0
+    }
+    let v = (U32(c) * 255 + U32(a) / 2) / U32(a)
+    return U8(v > 255 ? 255 : v)
+}
+
+fn premultiply16(_ c: U16, _ a: U16) -> U16 => U16((U64(c) * U64(a) + 32767) / 65535)
+
+fn unpremultiply16(_ c: U16, _ a: U16) -> U16 {
+    if a == 0 {
+        return 0
+    }
+    let v = (U64(c) * 65535 + U64(a) / 2) / U64(a)
+    return U16(v > 65535 ? 65535 : v)
+}
+
+/// Red, green, blue and alpha, a byte each, in that order: what most codecs
+/// and GPUs take.
+///
+/// ```sable
+/// let p = Rgba8(r: 200, g: 100, b: 0, a: 128).premultiplied()
+/// assert(p == Rgba8(r: 100, g: 50, b: 0, a: 128) && p.unpremultiplied().r == 199)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct Rgba8: Pixel {
+    /// Red.
+    public var r: U8
+
+    /// Green.
+    public var g: U8
+
+    /// Blue.
+    public var b: U8
+
+    /// Alpha: 0 transparent, 255 opaque.
+    public var a: U8
+
+    /// The pixel of the channels.
+    public init(r: U8, g: U8, b: U8, a: U8 = 255) {
+        self.r = r
+        self.g = g
+        self.b = b
+        self.a = a
+    }
+
+    /// Four.
+    public static var channelCount: Int => 4
+
+    /// It has.
+    public static var hasAlpha: Bool => true
+
+    /// Eight.
+    public static var bitDepth: Int => 8
+
+    /// The same.
+    public init(rgba8: Rgba8) {
+        self = rgba8
+    }
+
+    /// Each channel rounded to 8 bits.
+    public init(rgba16: Rgba16) {
+        self.init(r: narrow(rgba16.r), g: narrow(rgba16.g), b: narrow(rgba16.b), a: narrow(rgba16.a))
+    }
+
+    /// Each channel clamped and rounded to 8 bits.
+    public init(rgbaF32: RgbaF32) {
+        self.init(r: toUnit8(rgbaF32.r), g: toUnit8(rgbaF32.g), b: toUnit8(rgbaF32.b), a: toUnit8(rgbaF32.a))
+    }
+
+    /// Itself.
+    public var rgba8: Rgba8 => self
+
+    /// Each channel times 257.
+    public var rgba16: Rgba16 => Rgba16(r: widen(r), g: widen(g), b: widen(b), a: widen(a))
+
+    /// Each channel over 255.
+    public var rgbaF32: RgbaF32 => RgbaF32(r: F32(r) / 255, g: F32(g) / 255, b: F32(b) / 255, a: F32(a) / 255)
+
+    /// Red, green and blue times alpha, rounded.
+    public fn premultiplied() -> Rgba8 => Rgba8(r: premultiply8(r, a), g: premultiply8(g, a), b: premultiply8(b, a), a: a)
+
+    /// Red, green and blue over alpha, rounded: black where alpha is 0.
+    public fn unpremultiplied() -> Rgba8 => Rgba8(r: unpremultiply8(r, a), g: unpremultiply8(g, a), b: unpremultiply8(b, a), a: a)
+}
+
+/// Blue, green, red and alpha, a byte each, in that order: what Windows'
+/// bitmaps, Cairo and many frame buffers hold, read as a little-endian
+/// 0xAARRGGBB.
+///
+/// ```sable
+/// let p = Bgra8(rgba8: Rgba8(r: 1, g: 2, b: 3, a: 4))
+/// assert(p.b == 3 && p.r == 1 && p.rgba8 == Rgba8(r: 1, g: 2, b: 3, a: 4))
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct Bgra8: Pixel {
+    /// Blue.
+    public var b: U8
+
+    /// Green.
+    public var g: U8
+
+    /// Red.
+    public var r: U8
+
+    /// Alpha: 0 transparent, 255 opaque.
+    public var a: U8
+
+    /// The pixel of the channels.
+    public init(b: U8, g: U8, r: U8, a: U8 = 255) {
+        self.b = b
+        self.g = g
+        self.r = r
+        self.a = a
+    }
+
+    /// Four.
+    public static var channelCount: Int => 4
+
+    /// It has.
+    public static var hasAlpha: Bool => true
+
+    /// Eight.
+    public static var bitDepth: Int => 8
+
+    /// The channels, reordered.
+    public init(rgba8: Rgba8) {
+        self.init(b: rgba8.b, g: rgba8.g, r: rgba8.r, a: rgba8.a)
+    }
+
+    /// Each channel rounded to 8 bits.
+    public init(rgba16: Rgba16) {
+        self.init(rgba8: Rgba8(rgba16: rgba16))
+    }
+
+    /// Each channel clamped and rounded to 8 bits.
+    public init(rgbaF32: RgbaF32) {
+        self.init(rgba8: Rgba8(rgbaF32: rgbaF32))
+    }
+
+    /// The channels, reordered.
+    public var rgba8: Rgba8 => Rgba8(r: r, g: g, b: b, a: a)
+
+    /// Each channel times 257.
+    public var rgba16: Rgba16 => rgba8.rgba16
+
+    /// Each channel over 255.
+    public var rgbaF32: RgbaF32 => rgba8.rgbaF32
+
+    /// Red, green and blue times alpha, rounded.
+    public fn premultiplied() -> Bgra8 => Bgra8(rgba8: rgba8.premultiplied())
+
+    /// Red, green and blue over alpha, rounded: black where alpha is 0.
+    public fn unpremultiplied() -> Bgra8 => Bgra8(rgba8: rgba8.unpremultiplied())
+}
+
+/// Red, green and blue, a byte each, and no alpha: opaque.
+///
+/// ```sable
+/// let p = Rgb8(rgba8: Rgba8(r: 9, g: 8, b: 7, a: 0))
+/// assert(p == Rgb8(r: 9, g: 8, b: 7) && p.rgba8.a == 255)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct Rgb8: Pixel {
+    /// Red.
+    public var r: U8
+
+    /// Green.
+    public var g: U8
+
+    /// Blue.
+    public var b: U8
+
+    /// The pixel of the channels.
+    public init(r: U8, g: U8, b: U8) {
+        self.r = r
+        self.g = g
+        self.b = b
+    }
+
+    /// Three.
+    public static var channelCount: Int => 3
+
+    /// It has not.
+    public static var hasAlpha: Bool => false
+
+    /// Eight.
+    public static var bitDepth: Int => 8
+
+    /// The colour, its alpha dropped.
+    public init(rgba8: Rgba8) {
+        self.init(r: rgba8.r, g: rgba8.g, b: rgba8.b)
+    }
+
+    /// The colour rounded to 8 bits, its alpha dropped.
+    public init(rgba16: Rgba16) {
+        self.init(r: narrow(rgba16.r), g: narrow(rgba16.g), b: narrow(rgba16.b))
+    }
+
+    /// The colour clamped and rounded to 8 bits, its alpha dropped.
+    public init(rgbaF32: RgbaF32) {
+        self.init(r: toUnit8(rgbaF32.r), g: toUnit8(rgbaF32.g), b: toUnit8(rgbaF32.b))
+    }
+
+    /// The colour, opaque.
+    public var rgba8: Rgba8 => Rgba8(r: r, g: g, b: b, a: 255)
+
+    /// The colour times 257, opaque.
+    public var rgba16: Rgba16 => Rgba16(r: widen(r), g: widen(g), b: widen(b), a: 65535)
+
+    /// The colour over 255, opaque.
+    public var rgbaF32: RgbaF32 => RgbaF32(r: F32(r) / 255, g: F32(g) / 255, b: F32(b) / 255, a: 1)
+
+    /// Itself: it is opaque.
+    public fn premultiplied() -> Rgb8 => self
+
+    /// Itself: it is opaque.
+    public fn unpremultiplied() -> Rgb8 => self
+}
+
+/// A grey, a byte of luma, and no alpha: opaque.
+///
+/// ```sable
+/// assert(L8(rgba8: Rgba8(r: 255, g: 0, b: 0)).value == 54)
+/// assert(L8(value: 7).rgba8 == Rgba8(r: 7, g: 7, b: 7))
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct L8: Pixel {
+    /// How light: 0 black, 255 white.
+    public var value: U8
+
+    /// The grey.
+    public init(value: U8) {
+        self.value = value
+    }
+
+    /// One.
+    public static var channelCount: Int => 1
+
+    /// It has not.
+    public static var hasAlpha: Bool => false
+
+    /// Eight.
+    public static var bitDepth: Int => 8
+
+    /// The colour's luma; its alpha dropped.
+    public init(rgba8: Rgba8) {
+        self.init(value: luma8(rgba8.r, rgba8.g, rgba8.b))
+    }
+
+    /// The colour's luma rounded to 8 bits; its alpha dropped.
+    public init(rgba16: Rgba16) {
+        self.init(value: narrow(luma16(rgba16.r, rgba16.g, rgba16.b)))
+    }
+
+    /// The colour's luma clamped and rounded to 8 bits; its alpha dropped.
+    public init(rgbaF32: RgbaF32) {
+        self.init(value: toUnit8(lumaF(rgbaF32.r, rgbaF32.g, rgbaF32.b)))
+    }
+
+    /// The grey, opaque.
+    public var rgba8: Rgba8 => Rgba8(r: value, g: value, b: value, a: 255)
+
+    /// The grey times 257, opaque.
+    public var rgba16: Rgba16 => Rgba16(r: widen(value), g: widen(value), b: widen(value), a: 65535)
+
+    /// The grey over 255, opaque.
+    public var rgbaF32: RgbaF32 {
+        get {
+            let v = F32(value) / 255
+            return RgbaF32(r: v, g: v, b: v, a: 1)
+        }
+    }
+
+    /// Itself: it is opaque.
+    public fn premultiplied() -> L8 => self
+
+    /// Itself: it is opaque.
+    public fn unpremultiplied() -> L8 => self
+}
+
+/// A grey and an alpha, a byte each.
+///
+/// ```sable
+/// let p = La8(rgba8: Rgba8(r: 10, g: 10, b: 10, a: 20))
+/// assert(p == La8(value: 10, a: 20) && p.rgba8 == Rgba8(r: 10, g: 10, b: 10, a: 20))
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct La8: Pixel {
+    /// How light: 0 black, 255 white.
+    public var value: U8
+
+    /// Alpha: 0 transparent, 255 opaque.
+    public var a: U8
+
+    /// The grey, so opaque.
+    public init(value: U8, a: U8 = 255) {
+        self.value = value
+        self.a = a
+    }
+
+    /// Two.
+    public static var channelCount: Int => 2
+
+    /// It has.
+    public static var hasAlpha: Bool => true
+
+    /// Eight.
+    public static var bitDepth: Int => 8
+
+    /// The colour's luma, and its alpha.
+    public init(rgba8: Rgba8) {
+        self.init(value: luma8(rgba8.r, rgba8.g, rgba8.b), a: rgba8.a)
+    }
+
+    /// The colour's luma and its alpha, rounded to 8 bits.
+    public init(rgba16: Rgba16) {
+        self.init(value: narrow(luma16(rgba16.r, rgba16.g, rgba16.b)), a: narrow(rgba16.a))
+    }
+
+    /// The colour's luma and its alpha, clamped and rounded to 8 bits.
+    public init(rgbaF32: RgbaF32) {
+        self.init(value: toUnit8(lumaF(rgbaF32.r, rgbaF32.g, rgbaF32.b)), a: toUnit8(rgbaF32.a))
+    }
+
+    /// The grey and the alpha.
+    public var rgba8: Rgba8 => Rgba8(r: value, g: value, b: value, a: a)
+
+    /// The grey and the alpha times 257.
+    public var rgba16: Rgba16 => Rgba16(r: widen(value), g: widen(value), b: widen(value), a: widen(a))
+
+    /// The grey and the alpha over 255.
+    public var rgbaF32: RgbaF32 => rgba8.rgbaF32
+
+    /// The grey times alpha, rounded.
+    public fn premultiplied() -> La8 => La8(value: premultiply8(value, a), a: a)
+
+    /// The grey over alpha, rounded: black where alpha is 0.
+    public fn unpremultiplied() -> La8 => La8(value: unpremultiply8(value, a), a: a)
+}
+
+/// Red, green, blue and alpha, 16 bits each: what a 16-bit PNG holds.
+///
+/// ```sable
+/// let p = Rgba16(r: 65535, g: 0, b: 0, a: 32768).premultiplied()
+/// assert(p.r == 32768 && Rgba16(rgba8: Rgba8(r: 255, g: 0, b: 0)).r == 65535)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct Rgba16: Pixel {
+    /// Red.
+    public var r: U16
+
+    /// Green.
+    public var g: U16
+
+    /// Blue.
+    public var b: U16
+
+    /// Alpha: 0 transparent, 65535 opaque.
+    public var a: U16
+
+    /// The pixel of the channels.
+    public init(r: U16, g: U16, b: U16, a: U16 = 65535) {
+        self.r = r
+        self.g = g
+        self.b = b
+        self.a = a
+    }
+
+    /// Four.
+    public static var channelCount: Int => 4
+
+    /// It has.
+    public static var hasAlpha: Bool => true
+
+    /// Sixteen.
+    public static var bitDepth: Int => 16
+
+    /// Each channel times 257.
+    public init(rgba8: Rgba8) {
+        self = rgba8.rgba16
+    }
+
+    /// The same.
+    public init(rgba16: Rgba16) {
+        self = rgba16
+    }
+
+    /// Each channel clamped and rounded to 16 bits.
+    public init(rgbaF32: RgbaF32) {
+        self.init(r: toUnit16(rgbaF32.r), g: toUnit16(rgbaF32.g), b: toUnit16(rgbaF32.b), a: toUnit16(rgbaF32.a))
+    }
+
+    /// Each channel rounded to 8 bits.
+    public var rgba8: Rgba8 => Rgba8(rgba16: self)
+
+    /// Itself.
+    public var rgba16: Rgba16 => self
+
+    /// Each channel over 65535.
+    public var rgbaF32: RgbaF32 => RgbaF32(r: F32(r) / 65535, g: F32(g) / 65535, b: F32(b) / 65535, a: F32(a) / 65535)
+
+    /// Red, green and blue times alpha, rounded.
+    public fn premultiplied() -> Rgba16 => Rgba16(r: premultiply16(r, a), g: premultiply16(g, a), b: premultiply16(b, a), a: a)
+
+    /// Red, green and blue over alpha, rounded: black where alpha is 0.
+    public fn unpremultiplied() -> Rgba16 => Rgba16(r: unpremultiply16(r, a), g: unpremultiply16(g, a), b: unpremultiply16(b, a), a: a)
+}
+
+/// Red, green, blue and alpha as F32s, nominally from 0 to 1 though not
+/// held to it: for processing, and for HDR.
+///
+/// ```sable
+/// let p = RgbaF32(r: 1, g: 0.5, b: 0, a: 0.5).premultiplied()
+/// assert(p == RgbaF32(r: 0.5, g: 0.25, b: 0, a: 0.5) && p.unpremultiplied().g == 0.5)
+/// ```
+@derive(Equatable, Debug)
+public struct RgbaF32: Pixel {
+    /// Red.
+    public var r: F32
+
+    /// Green.
+    public var g: F32
+
+    /// Blue.
+    public var b: F32
+
+    /// Alpha: 0 transparent, 1 opaque.
+    public var a: F32
+
+    /// The pixel of the channels.
+    public init(r: F32, g: F32, b: F32, a: F32 = 1) {
+        self.r = r
+        self.g = g
+        self.b = b
+        self.a = a
+    }
+
+    /// The pixel of the colour's components.
+    public init(_ color: Color) {
+        self.init(r: color.r, g: color.g, b: color.b, a: color.a)
+    }
+
+    /// Four.
+    public static var channelCount: Int => 4
+
+    /// It has.
+    public static var hasAlpha: Bool => true
+
+    /// Thirty-two, of F32.
+    public static var bitDepth: Int => 32
+
+    /// Each channel over 255.
+    public init(rgba8: Rgba8) {
+        self = rgba8.rgbaF32
+    }
+
+    /// Each channel over 65535.
+    public init(rgba16: Rgba16) {
+        self = rgba16.rgbaF32
+    }
+
+    /// The same.
+    public init(rgbaF32: RgbaF32) {
+        self = rgbaF32
+    }
+
+    /// Each channel clamped and rounded to 8 bits.
+    public var rgba8: Rgba8 => Rgba8(rgbaF32: self)
+
+    /// Each channel clamped and rounded to 16 bits.
+    public var rgba16: Rgba16 => Rgba16(rgbaF32: self)
+
+    /// Itself.
+    public var rgbaF32: RgbaF32 => self
+
+    /// The colour of its channels.
+    public var color: Color => Color(r: r, g: g, b: b, a: a)
+
+    /// Red, green and blue times alpha.
+    public fn premultiplied() -> RgbaF32 => RgbaF32(r: r * a, g: g * a, b: b * a, a: a)
+
+    /// Red, green and blue over alpha: black where alpha is 0.
+    public fn unpremultiplied() -> RgbaF32 {
+        if a == 0 {
+            return RgbaF32(r: 0, g: 0, b: 0, a: 0)
+        }
+        return RgbaF32(r: r / a, g: g / a, b: b / a, a: a)
+    }
+}

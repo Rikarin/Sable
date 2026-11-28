@@ -178,7 +178,7 @@ public struct TlsClientConnection: Sendable {
                 if try readServerHello(&body) {
                     try retry(message)
                 } else {
-                    transcript.append(contentsOf: message)
+                    addToTranscript(message)
                     try startHandshakeKeys()
                     state = .WaitEncryptedExtensions
                 }
@@ -186,13 +186,13 @@ public struct TlsClientConnection: Sendable {
             case .WaitEncryptedExtensions => {
                 try expect(type, 8, "EncryptedExtensions")
                 try readEncryptedExtensions(&body)
-                transcript.append(contentsOf: message)
+                addToTranscript(message)
                 state = isResumed ? .WaitFinished : .WaitCertificate
             }
             case .WaitCertificate => {
                 if type == 13 && requestContext == none {
                     try readCertificateRequest(&body)
-                    transcript.append(contentsOf: message)
+                    addToTranscript(message)
                     return
                 }
                 try expect(type, 11, "Certificate")
@@ -201,20 +201,20 @@ public struct TlsClientConnection: Sendable {
                     throw TlsError.Failed(.decodeError, reason: "a server with no certificate")
                 }
                 peerCertificates = certificates
-                transcript.append(contentsOf: message)
+                addToTranscript(message)
                 try checkTrust()
                 state = .WaitCertificateVerify
             }
             case .WaitCertificateVerify => {
                 try expect(type, 15, "CertificateVerify")
                 try readCertificateVerify(&body, of: peerCertificates[0], server: true, transcriptHash: transcriptHash())
-                transcript.append(contentsOf: message)
+                addToTranscript(message)
                 state = .WaitFinished
             }
             case .WaitFinished => {
                 try expect(type, 20, "Finished")
                 try readFinished(&body)
-                transcript.append(contentsOf: message)
+                addToTranscript(message)
                 try finishHandshake()
                 state = .Connected
             }
@@ -226,6 +226,18 @@ public struct TlsClientConnection: Sendable {
                 }
             }
         }
+    }
+
+    /// A message of the server's added to the transcript: where it must
+    /// grow, by room for the messages already come after it and the
+    /// client's Finished as well, so that a flight is one growth, not one
+    /// for each of its messages.
+    mutating fn addToTranscript(_ message: U8[:]) {
+        let count = transcript.count + message.count
+        if transcript.capacity < count {
+            transcript.reserveCapacity(count + records.handshakeBytes.count + 4 + 48)
+        }
+        transcript.append(contentsOf: message)
     }
 
     fn expect(_ type: Int, _ wanted: Int, _ name: String) throws(TlsError) {

@@ -15,41 +15,58 @@ struct AesKey: Sendable {
 
     static var hashOffset: Int => 976
 
-    /// The round keys of a key of 16, 24 or 32 bytes; with 'hashing', GHASH's too.
-    init(_ key: SymmetricKey, hashing: Bool = false) throws(CryptoError) {
-        let count = key.byteCount
-        if count != 16 && count != 24 && count != 32 {
-            throw CryptoError.InvalidParameter(reason: "an AES key has 16, 24 or 32 bytes, not \(count)")
+    /// The round keys of a key of 16, 24 or 32 bytes.
+    init(_ key: SymmetricKey) throws(CryptoError) {
+        try AesKey.check(key)
+        memory = SecretMemory(count: 1024)
+        unsafe {
+            _ = AesKey.expand(key, at: memory.address)
         }
-        // GCM decrypts by the cipher too: a kernel's needs no inverse.
-        if hashing {
-            let made = SecretMemory(count: 768)
-            unsafe {
-                if Native.cipher(Native.aesEncryptingKey, made.address, 0, from: key.memory.address, to: 0, count: count) {
-                    _ = Native.cipher(Native.gcmKey, made.address, 0, from: 0, to: 0, count: 0)
-                    memory = made
-                    return
-                }
+    }
+
+    /// The same for GCM, with what GHASH multiplies by: a kernel's without
+    /// the inverse cipher's round keys, as GCM decrypts by the cipher too.
+    init(hashing key: SymmetricKey) throws(CryptoError) {
+        try AesKey.check(key)
+        let made = SecretMemory(count: 768)
+        unsafe {
+            if Native.cipher(Native.aesEncryptingKey, made.address, 0, from: key.memory.address, to: 0, count: key.byteCount) {
+                _ = Native.cipher(Native.gcmKey, made.address, 0, from: 0, to: 0, count: 0)
+                memory = made
+                return
             }
         }
         memory = SecretMemory(count: 1024)
         let address = memory.address
         unsafe {
-            if Native.cipher(Native.aesKey, address, 0, from: key.memory.address, to: 0, count: count) {
-                if hashing {
-                    _ = Native.cipher(Native.gcmKey, address, 0, from: 0, to: 0, count: 0)
-                }
-                return
-            }
-            store64((count / 4 + 6) unchecked as U64, address)
-            BitslicedAes.expand(key.memory.address, byteCount: count, to: address &+ AesKey.portableOffset, rounds: count / 4 + 6)
-            if hashing {
+            if AesKey.expand(key, at: address) {
+                _ = Native.cipher(Native.gcmKey, address, 0, from: 0, to: 0, count: 0)
+            } else {
                 // The zero block's cipher.
                 let blocks = SecretMemory(count: 64)
                 PortableModes.encrypt(address, blocks.address)
                 PortableModes.copyBlock(blocks.address, to: address &+ AesKey.hashOffset)
             }
         }
+    }
+
+    static fn check(_ key: SymmetricKey) throws(CryptoError) {
+        let count = key.byteCount
+        if count != 16 && count != 24 && count != 32 {
+            throw CryptoError.InvalidParameter(reason: "an AES key has 16, 24 or 32 bytes, not \(count)")
+        }
+    }
+
+    /// The round keys written at the address, 1024 bytes: true for a
+    /// kernel's, false for the portable code's.
+    unsafe static fn expand(_ key: SymmetricKey, at address: Int) -> Bool {
+        let count = key.byteCount
+        if Native.cipher(Native.aesKey, address, 0, from: key.memory.address, to: 0, count: count) {
+            return true
+        }
+        store64((count / 4 + 6) unchecked as U64, address)
+        BitslicedAes.expand(key.memory.address, byteCount: count, to: address &+ AesKey.portableOffset, rounds: count / 4 + 6)
+        return false
     }
 
     var address: Int => memory.address

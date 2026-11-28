@@ -403,6 +403,13 @@ public struct TlsServerConnection: Sendable {
         }
         endVector(&serverHello, extensions, 2)
         endVector(&serverHello, message, 3)
+
+        // Room for the flight, and for it in the transcript (and the
+        // client's Finished) and in the records sent, made at once: what
+        // its messages can come to.
+        let room = flightRoom(hello, suite)
+        transcript.reserveCapacity(transcript.count + serverHello.count + room + 4 + suite.hashAlgorithm.digestByteCount)
+        records.outgoing.reserveCapacity(records.outgoing.count + 5 + serverHello.count + 6 + room + (room / TlsRecordCipher.maximumContentByteCount + 1) * 22)
         try records.send(serverHello)
         if !hello.sessionId.isEmpty && retriedGroup == 0 {
             records.outgoing.append(contentsOf: [20, 3, 3, 0, 1, 1])
@@ -418,15 +425,6 @@ public struct TlsServerConnection: Sendable {
         let helloHash = transcriptHash()
         records.useKeys(own: schedule.deriveSecret("s hs traffic", transcriptHash: helloHash), peer: schedule.deriveSecret("c hs traffic", transcriptHash: helloHash))
 
-        // Room for the flight, and for it in the transcript, made at once:
-        // its certificates and a few hundred bytes more.
-        var room = 512
-        if !isResumed {
-            for certificate in options.certificateChain {
-                room += certificate.der.count + 5
-            }
-        }
-        transcript.reserveCapacity(transcript.count + room)
         // Each message written in the flight, its lengths filled in after,
         // and then added to the transcript.
         var flight: U8[>..] = []
@@ -505,6 +503,35 @@ public struct TlsServerConnection: Sendable {
         records.useOwnKey(schedule.deriveSecret("s ap traffic", transcriptHash: finishedHash))
         self.schedule = schedule
         return true
+    }
+
+    /// The most the flight after ServerHello can come to for the hello:
+    /// EncryptedExtensions, the certificates and their CertificateVerify
+    /// unless resumed, and Finished. A CertificateRequest, which is rare,
+    /// is not counted: the flight grows for it.
+    fn flightRoom(_ hello: ClientHello, _ suite: TlsCipherSuite) -> Int {
+        var room = 4 + 2 + 4 + 4 + suite.hashAlgorithm.digestByteCount
+        if let name = applicationProtocol {
+            room += 9 + name.utf8Count
+        }
+        if !isResumed {
+            room += 8 + 8 + TlsServerConnection.signatureRoom(options.privateKey)
+            for certificate in options.certificateChain {
+                room += certificate.der.count + 5
+            }
+        }
+        return room
+    }
+
+    /// The most bytes a signature of the key can have.
+    static fn signatureRoom(_ key: PrivateKey) -> Int {
+        return match key {
+            case .P256(_)      => 72
+            case .P384(_)      => 104
+            case .Ed25519(_)   => 64
+            case .Rsa(let own) => own.publicKey.signatureByteCount
+            default            => 139
+        }
     }
 
     /// The message added to the transcript and to the flight to send.

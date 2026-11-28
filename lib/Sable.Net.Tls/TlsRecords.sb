@@ -14,6 +14,10 @@ struct TlsRecords: Sendable {
     var handshakeBytes: U8[>..] = []
     var outgoing: U8[>..] = []
     var received: U8[>..] = []
+    /// The records' application data come after 'received' while it was
+    /// not taken, from 'receivedNext' on: each its own array, as opened.
+    var receivedAfter: U8[>..][>..] = []
+    var receivedNext = 0
     var reader: TlsRecordCipher? = none
     var writer: TlsRecordCipher? = none
 
@@ -44,9 +48,42 @@ struct TlsRecords: Sendable {
         }
     }
 
+    /// All the application data come, in one array.
     mutating fn takeReceived() -> U8[>..] {
-        let taken = received
+        if receivedNext == receivedAfter.count {
+            return takeReceivedRecord()
+        }
+        var count = received.count
+        for i in receivedNext..<receivedAfter.count {
+            count += receivedAfter[i].count
+        }
+        var all: U8[>..] = []
+        all.reserveCapacity(count)
+        all.append(contentsOf: received)
+        for i in receivedNext..<receivedAfter.count {
+            all.append(contentsOf: receivedAfter[i])
+        }
         received = []
+        receivedAfter.removeAll(keepingCapacity: true)
+        receivedNext = 0
+        return all
+    }
+
+    /// The application data of the first record come that is not taken:
+    /// each record's array as it was opened, none copied to join them.
+    mutating fn takeReceivedRecord() -> U8[>..] {
+        let taken = received
+        if receivedNext < receivedAfter.count {
+            received = receivedAfter[receivedNext]
+            receivedAfter[receivedNext] = []
+            receivedNext += 1
+            if receivedNext == receivedAfter.count {
+                receivedAfter.removeAll(keepingCapacity: true)
+                receivedNext = 0
+            }
+        } else {
+            received = []
+        }
         return taken
     }
 
@@ -190,6 +227,11 @@ struct TlsRecords: Sendable {
             return
         }
         let (type, content) = try reader!.open(record)
+        if type == .Handshake && handshakeBytes.isEmpty && !content.isEmpty {
+            // The record's messages read where it was opened, not copied.
+            handshakeBytes = content
+            return
+        }
         if type != .ApplicationData {
             try readContent(type, content)
             return
@@ -199,8 +241,8 @@ struct TlsRecords: Sendable {
         }
         if received.isEmpty {
             received = content
-        } else {
-            received.append(contentsOf: content)
+        } else if !content.isEmpty {
+            receivedAfter.append(content)
         }
     }
 

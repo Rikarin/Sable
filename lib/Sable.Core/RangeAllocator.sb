@@ -2,13 +2,19 @@ module Sable.Core
 
 /// Ranges of offsets handed out of a span the allocator does not own — a GPU
 /// heap, a file, a buffer shared with another process: the bookkeeping of
-/// what is in use, not memory. A request is given the first free run, from
-/// the low end, that holds it aligned; what it leaves before and after stays
-/// free, and a range given back is joined with the free runs on either side,
-/// so the span does not fragment into pieces too small to use.
+/// what is in use, not memory. Each request is the size asked, not rounded,
+/// unlike a BuddyAllocator's; what it leaves of the free run it is cut from
+/// stays free, and a range given back is joined with the free runs on either
+/// side, so the span does not fragment into pieces too small to use.
 ///
-/// Each request is the size asked, not rounded, unlike a BuddyAllocator's;
-/// the cost is a walk of the free runs to find one, and to give one back.
+/// The free runs are kept by size, two-level segregated fit (TLSF): in
+/// classes of a power of two each, cut in sixteen, with a bit for each class
+/// that has a run. A request is given a run of the smallest class sure to
+/// hold it, the one put there last: a good fit, not first fit nor best fit,
+/// found and given back in a few steps however many runs there are. Only when
+/// no class is sure to hold it, aligned, are the runs of the classes that
+/// may hold it walked, so that none is the answer only where no free run
+/// holds the request.
 ///
 /// Giving back a range that is not out — twice, or never handed out — traps.
 /// With 'checksLeaks', which SABLE_CHECK_LEAKS sets, an allocator that goes
@@ -26,16 +32,31 @@ module Sable.Core
 /// assert(heap.allocatedBytes == 0)
 /// ```
 public final class RangeAllocator {
-    // The free runs, by where they start, none touching another.
-    var free: Range<Int>[>..]
-    // Each range out: its end, by its start.
-    var allocations: [Int: Int]
+    // The span's pieces, free and out, none overlapping and together the
+    // whole span, each linked to its neighbours. A free one is also in its
+    // class's list. Nodes no longer used are a list of their own, by
+    // 'next', from 'spare'.
+    var nodes: RangePiece[>..]
+    var spare: Int
+    // The first node of each class's list, -1 where it has none; a bit for
+    // each first level with a run, and for each of its sixteen classes.
+    var heads: Int[>..]
+    var levels: U64
+    var classes: U64[>..]
+    // The node of each range out, by its start: a table of a power of two
+    // of slots, at most half of them used, each a node or -1, a start's
+    // slot picked by the top bits of a multiple of it, then the next free.
+    var slots: Int[>..]
+    var slotBits: Int
 
     /// How many offsets there are to hand out, from 0.
     public let capacity: Int
 
     /// How many offsets are handed out.
     public private(set) var allocatedBytes: Int
+
+    /// How many ranges are out.
+    public private(set) var allocationCount: Int
 
     /// Whether the allocator traps if it goes with ranges still out.
     public let checksLeaks: Bool
@@ -45,32 +66,46 @@ public final class RangeAllocator {
         precondition(capacity >= 0, "a range allocator cannot have \(capacity) offsets")
         self.capacity = capacity
         self.checksLeaks = checksLeaks
-        free = capacity > 0 ? [0..<capacity] : []
-        allocations = [:]
+        nodes = []
+        spare = -1
+        heads = Int[>..](repeating: -1, count: 64 * 16)
+        levels = 0
+        classes = U64[>..](repeating: 0, count: 64)
+        slots = Int[>..](repeating: -1, count: 16)
+        slotBits = 4
+        allocationCount = 0
         allocatedBytes = 0
+        if capacity > 0 {
+            push(piece(0, capacity, prev: -1, next: -1))
+        }
     }
 
     deinit {
-        if checksLeaks && !allocations.isEmpty {
-            fatalError("a RangeAllocator went with \(allocations.count) range(s) still allocated: \(outstanding())")
+        if checksLeaks && allocationCount > 0 {
+            fatalError("a RangeAllocator went with \(allocationCount) range(s) still allocated: \(outstanding())")
         }
     }
 
     /// How many offsets are free.
     public var freeBytes: Int => capacity - allocatedBytes
 
-    /// How many ranges are out.
-    public var allocationCount: Int => allocations.count
-
     /// The largest request that can be met now, with no alignment. Below
     /// 'freeBytes' when the free offsets are in pieces.
     public var largestFreeRange: Int {
         get {
+            if levels == 0 {
+                return 0
+            }
+
+            let level = 63 - levels.leadingZeroCount
+            var i = heads[(level << 4) | (63 - classes[level].leadingZeroCount)]
             var largest = 0
-            for run in free {
-                if run.count > largest {
-                    largest = run.count
+            while i >= 0 {
+                if nodes[i].end - nodes[i].start > largest {
+                    largest = nodes[i].end - nodes[i].start
                 }
+
+                i = nodes[i].nextFree
             }
             return largest
         }
@@ -81,64 +116,112 @@ public final class RangeAllocator {
     public fn allocate(_ size: Int, alignment: Int = 1) -> Range<Int>? {
         precondition(size >= 1, "cannot allocate \(size) offsets")
         precondition(alignment >= 1 && alignment.isPowerOfTwo, "an alignment is a power of two, not \(alignment)")
-        var i = 0
-        while i < free.count {
-            let run = free[i]
-            let start = (run.lowerBound + alignment - 1) & ~(alignment - 1)
-            if start <= run.upperBound - size {
-                let end = start + size
-                // What the range leaves of the run, before it and after it.
-                if start > run.lowerBound && end < run.upperBound {
-                    free[i] = run.lowerBound..<start
-                    insertFree(end..<run.upperBound, at: i + 1)
-                } else if start > run.lowerBound {
-                    free[i] = run.lowerBound..<start
-                } else if end < run.upperBound {
-                    free[i] = end..<run.upperBound
-                } else {
-                    removeFree(at: i)
-                }
-
-                allocations[start] = end
-                allocatedBytes += size
-                return start..<end
-            }
-
-            i += 1
+        if size > capacity {
+            return none
         }
 
-        return none
+        let mask = alignment - 1
+        // The last run put in the smallest class sure to hold the size, if
+        // it holds it aligned; else one of the class sure to hold it with
+        // the most the alignment can waste; else any that does.
+        var c = firstClass(from: roundedClass(size))
+        if c >= 0 && !holds(heads[c], size, mask) {
+            c = alignment > 1 && size <= capacity - mask ? firstClass(from: roundedClass(size + mask)) : -1
+        }
+
+        let i = c >= 0 ? heads[c] : walk(size, mask)
+        if i < 0 {
+            return none
+        }
+
+        let run = nodes[i]
+        let start = (run.start + mask) & ~mask
+        let end = start + size
+        // The run becomes the range; what it leaves before and after, runs
+        // of their own.
+        unlink(i)
+        nodes[i].start = start
+        nodes[i].end = end
+        nodes[i].isFree = false
+        if start > run.start {
+            let before = piece(run.start, start, prev: run.prev, next: i)
+            if run.prev >= 0 {
+                nodes[run.prev].next = before
+            }
+
+            nodes[i].prev = before
+            push(before)
+        }
+
+        if end < run.end {
+            let after = piece(end, run.end, prev: i, next: run.next)
+            if run.next >= 0 {
+                nodes[run.next].prev = after
+            }
+
+            nodes[i].next = after
+            push(after)
+        }
+
+        if (allocationCount + 1) * 2 > slots.count {
+            grow()
+        }
+
+        slots[slot(start)] = i
+        allocationCount += 1
+        allocatedBytes += size
+        return start..<end
     }
 
     /// The range that starts at 'offset' given back, joined with the free
     /// runs it touches. Traps unless a range starting there is out.
     public fn free(at offset: Int) {
-        guard let end = allocations.remove(offset) else {
+        let s = slot(offset)
+        let i = slots[s]
+        if i < 0 {
             fatalError("no range starting at \(offset) is allocated: given back twice, or never handed out")
         }
 
-        allocatedBytes -= end - offset
-        // The first run after the range.
-        let i = free.partitionPoint { $0.lowerBound < offset }
-        let joinsBefore = i > 0 && free[i - 1].upperBound == offset
-        let joinsAfter = i < free.count && free[i].lowerBound == end
-        if joinsBefore && joinsAfter {
-            free[i - 1] = free[i - 1].lowerBound..<free[i].upperBound
-            removeFree(at: i)
-        } else if joinsBefore {
-            free[i - 1] = free[i - 1].lowerBound..<end
-        } else if joinsAfter {
-            free[i] = offset..<free[i].upperBound
-        } else {
-            insertFree(offset..<end, at: i)
+        vacate(s)
+        allocationCount -= 1
+
+        allocatedBytes -= nodes[i].end - offset
+        nodes[i].isFree = true
+        let p = nodes[i].prev
+        if p >= 0 && nodes[p].isFree {
+            let before = nodes[p]
+            unlink(p)
+            nodes[i].start = before.start
+            nodes[i].prev = before.prev
+            if before.prev >= 0 {
+                nodes[before.prev].next = i
+            }
+
+            release(p)
         }
+
+        let n = nodes[i].next
+        if n >= 0 && nodes[n].isFree {
+            let after = nodes[n]
+            unlink(n)
+            nodes[i].end = after.end
+            nodes[i].next = after.next
+            if after.next >= 0 {
+                nodes[after.next].prev = i
+            }
+
+            release(n)
+        }
+
+        push(i)
     }
 
     /// The range out that starts at 'offset'; none if no range starting
     /// there is.
     public fn allocation(at offset: Int) -> Range<Int>? {
-        if let end = allocations[offset] {
-            return offset..<end
+        let i = slots[slot(offset)]
+        if i >= 0 {
+            return offset..<nodes[i].end
         }
 
         return none
@@ -146,33 +229,210 @@ public final class RangeAllocator {
 
     /// Every range given back at once: the whole span free.
     public fn reset() {
-        allocations.removeAll()
-        free = capacity > 0 ? [0..<capacity] : []
+        nodes.removeAll(keepingCapacity: true)
+        spare = -1
+        heads.fill(-1)
+        levels = 0
+        classes.fill(0)
+        slots.fill(-1)
+        allocationCount = 0
         allocatedBytes = 0
-    }
-
-    fn insertFree(_ run: Range<Int>, at index: Int) {
-        free.append(run)
-        var i = free.count - 1
-        while i > index {
-            free.swapAt(i, i - 1)
-            i -= 1
+        if capacity > 0 {
+            push(piece(0, capacity, prev: -1, next: -1))
         }
     }
 
-    fn removeFree(at index: Int) {
-        var i = index
-        while i + 1 < free.count {
-            free.swapAt(i, i + 1)
-            i += 1
+    // A node for a free piece, in no class's list yet.
+    fn piece(_ start: Int, _ end: Int, prev: Int, next: Int) -> Int {
+        let node = RangePiece(start: start, end: end, isFree: true, prev: prev, next: next, previousFree: -1, nextFree: -1)
+        if spare >= 0 {
+            let i = spare
+            spare = nodes[i].next
+            nodes[i] = node
+            return i
         }
 
-        _ = free.removeLast()
+        nodes.append(node)
+        return nodes.count - 1
     }
 
+    fn release(_ i: Int) {
+        nodes[i].next = spare
+        spare = i
+    }
+
+    // Whether the free piece holds 'size' offsets aligned by the mask.
+    fn holds(_ i: Int, _ size: Int, _ mask: Int) -> Bool {
+        return ((nodes[i].start + mask) & ~mask) <= nodes[i].end - size
+    }
+
+    // The first free piece, by class from the size's own up and by list,
+    // that holds 'size' offsets aligned by the mask; -1 if none does.
+    fn walk(_ size: Int, _ mask: Int) -> Int {
+        var c = firstClass(from: classOf(size))
+        while c >= 0 {
+            var i = heads[c]
+            while i >= 0 {
+                if holds(i, size, mask) {
+                    return i
+                }
+
+                i = nodes[i].nextFree
+            }
+
+            c = c == 64 * 16 - 1 ? -1 : firstClass(from: c + 1)
+        }
+        return -1
+    }
+
+    // A free piece put first in its class's list.
+    fn push(_ i: Int) {
+        let c = classOf(nodes[i].end - nodes[i].start)
+        let head = heads[c]
+        nodes[i].previousFree = -1
+        nodes[i].nextFree = head
+        if head >= 0 {
+            nodes[head].previousFree = i
+        }
+
+        heads[c] = i
+        levels = levels | (U64(1) << U64(c >> 4))
+        classes[c >> 4] = classes[c >> 4] | (U64(1) << U64(c & 15))
+    }
+
+    // A free piece taken out of its class's list.
+    fn unlink(_ i: Int) {
+        let previous = nodes[i].previousFree
+        let next = nodes[i].nextFree
+        if next >= 0 {
+            nodes[next].previousFree = previous
+        }
+
+        if previous >= 0 {
+            nodes[previous].nextFree = next
+            return
+        }
+
+        let c = classOf(nodes[i].end - nodes[i].start)
+        heads[c] = next
+        if next < 0 {
+            classes[c >> 4] = classes[c >> 4] & ~(U64(1) << U64(c & 15))
+            if classes[c >> 4] == 0 {
+                levels = levels & ~(U64(1) << U64(c >> 4))
+            }
+        }
+    }
+
+    // The slot a start's search begins at.
+    fn home(_ offset: Int) -> Int {
+        return Int((U64(offset) &* 0x9E3779B97F4A7C15) >> U64(64 - slotBits))
+    }
+
+    // The slot of the range out that starts at 'offset', or the free one
+    // where it would go.
+    fn slot(_ offset: Int) -> Int {
+        let mask = slots.count - 1
+        var s = home(offset)
+        while slots[s] >= 0 && nodes[slots[s]].start != offset {
+            s = (s + 1) & mask
+        }
+        return s
+    }
+
+    // The slot emptied, and those after it that would be found from it
+    // moved back into it, so that no search stops short of its range.
+    fn vacate(_ at: Int) {
+        let mask = slots.count - 1
+        var hole = at
+        var s = (at + 1) & mask
+        while slots[s] >= 0 {
+            if ((s - home(nodes[slots[s]].start)) & mask) >= ((s - hole) & mask) {
+                slots[hole] = slots[s]
+                hole = s
+            }
+
+            s = (s + 1) & mask
+        }
+
+        slots[hole] = -1
+    }
+
+    // The table twice as big, each range out put in it again.
+    fn grow() {
+        let old = slots
+        slots = Int[>..](repeating: -1, count: old.count * 2)
+        slotBits += 1
+        for i in old {
+            if i >= 0 {
+                slots[slot(nodes[i].start)] = i
+            }
+        }
+    }
+
+    // The ranges out, by where they start, as text.
     fn outstanding() -> String {
-        return outstandingRanges(allocations)
+        var ranges: [Int: Int] = [:]
+        for i in slots {
+            if i >= 0 {
+                ranges[nodes[i].start] = nodes[i].end
+            }
+        }
+        return outstandingRanges(ranges)
     }
+
+    // The class of a free run of 'size' offsets: below 16, the size; above,
+    // the first level (from 1, for 16 to 31) and which sixteenth of it, as
+    // level * 16 + sixteenth.
+    fn classOf(_ size: Int) -> Int {
+        if size < 16 {
+            return size
+        }
+
+        let bit = size.log2()
+        return ((bit - 3) << 4) | ((size >> (bit - 4)) - 16)
+    }
+
+    // The smallest class whose every run holds 'size' offsets.
+    fn roundedClass(_ size: Int) -> Int {
+        if size < 16 {
+            return size
+        }
+
+        return classOf(size + (1 << (size.log2() - 4)) - 1)
+    }
+
+    // The first class from 'c' up with a free run; -1 if none has.
+    fn firstClass(from c: Int) -> Int {
+        let level = c >> 4
+        let here = classes[level] & (~U64(0) << U64(c & 15))
+        if here != 0 {
+            return (level << 4) | here.trailingZeroCount
+        }
+
+        if level == 63 {
+            return -1
+        }
+
+        let above = levels & (~U64(0) << U64(level + 1))
+        if above == 0 {
+            return -1
+        }
+
+        let next = above.trailingZeroCount
+        return (next << 4) | classes[next].trailingZeroCount
+    }
+}
+
+// A piece of a RangeAllocator's span: a node of the list of pieces by
+// offset, and of its class's list where it is free.
+struct RangePiece {
+    var start: Int
+    var end: Int
+    var isFree: Bool
+    var prev: Int
+    var next: Int
+    var previousFree: Int
+    var nextFree: Int
 }
 
 // The ranges out, by where they start, as text: at most eight of them.

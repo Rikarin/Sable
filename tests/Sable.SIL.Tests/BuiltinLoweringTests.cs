@@ -226,8 +226,10 @@ public sealed class BuiltinLoweringTests {
 
     /// <summary>
     ///     The interpreter runs the runtime's calls it can — a descriptor
-    ///     duplicated and closed, closures given to C numbered — and says of
-    ///     one only the runtime has that it is the runtime's.
+    ///     duplicated and closed, and closed again, which fails (on Windows
+    ///     too, whose C runtime would otherwise end the process), closures
+    ///     given to C numbered — and says of one only the runtime has that it
+    ///     is the runtime's.
     /// </summary>
     [Fact]
     public void TheInterpreterRunsTheRuntimesCalls() {

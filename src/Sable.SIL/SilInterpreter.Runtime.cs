@@ -23,10 +23,10 @@ public sealed partial class SilInterpreter {
     object? RuntimeCall(string name, object?[] operands) {
         switch (name) {
             case "fd_close":
-                return (OperatingSystem.IsWindows() ? Ucrt.Close(Convert.ToInt32(operands[0])) : Libc.Close(Convert.ToInt32(operands[0]))) == 0;
+                return (OperatingSystem.IsWindows() ? Ucrt.Guarded(Ucrt.Close, Convert.ToInt32(operands[0])) : Libc.Close(Convert.ToInt32(operands[0]))) == 0;
 
             case "fd_duplicate":
-                return (long)(OperatingSystem.IsWindows() ? Ucrt.Duplicate(Convert.ToInt32(operands[0])) : RuntimeLibc.Duplicate(Convert.ToInt32(operands[0])));
+                return (long)(OperatingSystem.IsWindows() ? Ucrt.Guarded(Ucrt.Duplicate, Convert.ToInt32(operands[0])) : RuntimeLibc.Duplicate(Convert.ToInt32(operands[0])));
 
             case "handle_close" when OperatingSystem.IsWindows():
                 return Kernel32.CloseHandle((nint)(long)operands[0]!);
@@ -129,6 +129,34 @@ public sealed partial class SilInterpreter {
 
         [DllImport("ucrtbase", EntryPoint = "_dup")]
         public static extern int Duplicate(int descriptor);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void InvalidParameter(nint expression, nint function, nint file, uint line, nuint reserved);
+
+        [DllImport("ucrtbase", EntryPoint = "_set_thread_local_invalid_parameter_handler")]
+        static extern nint SetThreadLocalInvalidParameterHandler(nint handler);
+
+        /// <summary>Kept, so that the pointer to it C is given stays callable.</summary>
+        static readonly InvalidParameter Ignored = static (_, _, _, _, _) => { };
+
+        static readonly nint IgnoredPointer = Marshal.GetFunctionPointerForDelegate(Ignored);
+
+        /// <summary>
+        ///     A call on a descriptor with the C runtime's invalid parameter
+        ///     handler, on this thread, doing nothing: to <c>_close</c> and
+        ///     <c>_dup</c> a descriptor not open is one, and the default
+        ///     handler ends the process at once, with nothing said (the test
+        ///     host, closing a descriptor twice). The call fails with EBADF
+        ///     instead, as the runtime's does (platform_win32.c).
+        /// </summary>
+        public static int Guarded(Func<int, int> call, int descriptor) {
+            var before = SetThreadLocalInvalidParameterHandler(IgnoredPointer);
+            try {
+                return call(descriptor);
+            } finally {
+                SetThreadLocalInvalidParameterHandler(before);
+            }
+        }
     }
 
     static class Kernel32 {

@@ -1921,8 +1921,23 @@ static void descriptor_failed(FileError *error) {
     error->code = errno;
 }
 
+// A descriptor that is not open is, to the C runtime's _close and _dup, an
+// invalid parameter: its handler ends the process at once, with nothing said.
+// On this thread, for the call, the handler does nothing, and the call fails
+// with EBADF as POSIX's would.
+static void descriptor_invalid(const wchar_t *expression, const wchar_t *function, const wchar_t *file, unsigned int line, uintptr_t reserved) {
+    (void)expression;
+    (void)function;
+    (void)file;
+    (void)line;
+    (void)reserved;
+}
+
 static bool descriptor_close(int descriptor, FileError *error) {
-    if (_close(descriptor) != 0) {
+    _invalid_parameter_handler before = _set_thread_local_invalid_parameter_handler(descriptor_invalid);
+    int closed = _close(descriptor);
+    _set_thread_local_invalid_parameter_handler(before);
+    if (closed != 0) {
         descriptor_failed(error);
         return false;
     }
@@ -1931,7 +1946,9 @@ static bool descriptor_close(int descriptor, FileError *error) {
 }
 
 static int descriptor_duplicate(int descriptor, FileError *error) {
+    _invalid_parameter_handler before = _set_thread_local_invalid_parameter_handler(descriptor_invalid);
     int made = _dup(descriptor);
+    _set_thread_local_invalid_parameter_handler(before);
     if (made < 0) {
         descriptor_failed(error);
     } else {

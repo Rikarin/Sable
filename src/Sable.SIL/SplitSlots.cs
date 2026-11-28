@@ -21,11 +21,15 @@ namespace Sable.SIL;
 ///     </para>
 ///     <para>
 ///         In an async function a slot is left whole where it is held across
-///         a suspension: its slots are fields of its frame, and a field
-///         promoted to a value is then one more, stored and loaded again
-///         across every suspension — the zip of AsyncSequenceBench, a
-///         <c>for await</c>, ran 0.2 % more instructions so. A slot used
-///         only between suspensions is split, as in any function.
+///         a suspension and a field of it is trivial: its slots are fields of
+///         its frame, and a trivial field is promoted to a value, which is
+///         then one more field, stored and loaded again across every
+///         suspension — the zip of AsyncSequenceBench, a <c>for await</c>,
+///         ran 0.2 % more instructions so. A slot used only between
+///         suspensions is split, as in any function; and so is one whose
+///         fields are none of them trivial, as a task group's iterator is,
+///         which stay fields of the frame, one each, and give a field
+///         initialised from a borrowed reference its borrow.
 ///     </para>
 /// </remarks>
 public sealed class SplitSlots : ISilPass {
@@ -36,7 +40,7 @@ public sealed class SplitSlots : ISilPass {
             changed = false;
             var uses = new Uses(function);
             foreach (var slot in function.Blocks.SelectMany(static b => b.Instructions).OfType<AllocStackInst>().ToList()) {
-                if (Splittable(slot, uses) is { } fields && !(function.Type.IsAsync && HeldAcrossSuspension(slot, uses))) {
+                if (Splittable(slot, uses) is { } fields && !(function.Type.IsAsync && fields.Fields.Any(static f => f.Type.IsTrivial) && HeldAcrossSuspension(slot, uses))) {
                     Split(function, slot, fields, uses);
                     changed = true;
                 }

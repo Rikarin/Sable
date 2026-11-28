@@ -1819,6 +1819,50 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     A slot whose fields are none of them trivial is split in an async
+    ///     function even where a suspension comes between its uses: no field
+    ///     of it can be promoted to a value, so its fields stay fields of the
+    ///     frame, one each — a task group's <c>for await</c> iterator keeps
+    ///     the borrow of its group so.
+    /// </summary>
+    [Fact]
+    public void ASlotOfNoTrivialFieldIsSplitAcrossASuspension() {
+        var module = SilParser.Parse(
+            """
+            sil_struct Q { first: $[Int], second: $[Int] }
+            sil @wait : $() async -> () {
+            bb0:
+              %0 = tuple $() ()
+              return %0
+            }
+            sil @f : $([Int]) async -> () {
+            bb0(%0 : $[Int]):
+              %1 = function_ref @wait : $() async -> ()
+              %2 = alloc_stack $Q, var "$iterator"
+              %3 = copy_value %0
+              %4 = copy_value %0
+              %5 = struct $Q (%3, %4)
+              store %5 to [init] %2
+              %6 = struct_element_addr %2, #first
+              %7 = load_borrow %6
+              end_borrow %7
+              apply %1() : $()
+              %9 = struct_element_addr %2, #second
+              %10 = load_borrow %9
+              end_borrow %10
+              destroy_addr %2
+              dealloc_stack %2
+              %11 = tuple $() ()
+              return %11
+            }
+            """
+        );
+
+        SilPassManager.Run(module, [new SplitSlots()]);
+        Assert.Equal(2, Instructions(module.Find("f")!).OfType<AllocStackInst>().Count());
+    }
+
+    /// <summary>
     ///     A <c>let</c> in a loop that borrows what stays put is held in an
     ///     unmanaged slot, stored each turn and never destroyed: the slot owns
     ///     nothing, so the store of the next turn, <c>[init]</c> as the slot

@@ -1543,9 +1543,12 @@ call and no trap in the body.
   of the iterator's slot (`$iterator`) a slot of its own, so that its
   position, trivial, is a value (`PromoteSlots`) where the struct, holding the
   array, could not be — but not in an async function where a suspension
-  comes between the slot's uses (a `for await`), whose slots are its frame's
-  fields: a value there is one more field stored and loaded across every
-  suspension (AsyncSequenceBench's zip, 0.2 % more). The Optional `next()` makes on each of its two paths
+  comes between the slot's uses (a `for await`) and a field of the slot is
+  trivial, whose slots are its frame's fields: a value there is one more
+  field stored and loaded across every suspension (AsyncSequenceBench's zip,
+  0.2 % more). A slot of no trivial field is split there too, its fields
+  staying fields of the frame, one each: a task group's iterator so keeps
+  the borrow of its group (one retain a run less in SemaphoreBench). The Optional `next()` makes on each of its two paths
   then meets a `switch_enum` in a block that carries the position too: each
   path branches to its case's block instead, which takes the position
   (jump threading over a just-made enum). Only an array iterator's switch is

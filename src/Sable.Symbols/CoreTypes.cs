@@ -12,7 +12,7 @@ namespace Sable.Symbols;
 ///     a string's representation. Their members are not: those are Sable, in
 ///     <c>lib/Sable.Core</c> (<see cref="CoreLibrary" />): every one of them,
 ///     the array family's included (<c>Array.sb</c>, through array
-///     extensions), with <c>@builtin</c> and <c>@intrinsic</c> bodies where
+///     extensions), with <c>@builtin</c> bodies (a builtin's, or the compiler's) where
 ///     only the compiler can write one. What is declared here is the types
 ///     themselves, and the shells the binder desugars to.
 /// </remarks>
@@ -81,7 +81,7 @@ public sealed class CoreTypes {
     public ModuleSymbol Module { get; }
 
     // Declared in Sable, in lib/Sable.Core, and known here by name, since
-    // lowering gives their '@intrinsic' members bodies. Null before the core
+    // lowering gives their '@builtin' members bodies. Null before the core
     // is declared, or when a Sable.Core read from disk lacks them.
 
     /// <summary><c>Task&lt;Success&gt;</c>: a task and, once it finishes, its result (<c>Task.sb</c>).</summary>

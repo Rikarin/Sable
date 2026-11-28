@@ -33,7 +33,7 @@ namespace Sable.Symbols;
 /// </remarks>
 public static class SymbolInterface {
     /// <summary>The section's own version: bump when what is written, or what it means, changes.</summary>
-    public const int Version = 3;
+    public const int Version = 4;
 
     enum Entry : byte {
         Module = 1,

@@ -4,7 +4,9 @@ namespace Sable.Symbols;
 
 /// <summary>
 ///     <c>@builtin("name")</c>: how the standard library declares, in Sable, a
-///     member whose body is one of SIL's builtins.
+///     member whose body is one of SIL's builtins; and <c>@builtin</c>, naming
+///     none, one whose body the compiler writes for each type or call it is
+///     used with.
 /// </summary>
 /// <remarks>
 ///     <para>
@@ -35,9 +37,22 @@ namespace Sable.Symbols;
 ///         says and nothing checks it at run time, so anywhere else it would
 ///         be a way round the type system.
 ///     </para>
+///     <para>
+///         <c>@builtin</c> with no name is for what no one signature says:
+///         <c>type(of:)</c>, <c>compileError</c>, <c>blackBox</c>,
+///         <c>Reflect</c>'s members, <c>Region.alloc</c>, <c>Task.spawn</c>,
+///         <c>InlineLayout.of</c>, <c>cFunction</c>. SilGen writes the body
+///         of each where it is used (SilGen.Reflection.cs,
+///         <c>IsCompilerWritten</c>), so it may be generic or async, and only
+///         <c>Sable.Core</c> and <c>Sable.Interop</c>, whose declarations
+///         SilGen knows, may declare one (S3081).
+///     </para>
 /// </remarks>
 public sealed partial class Compilation {
-    const string BuiltinAttribute = "builtin";
+    public const string BuiltinAttribute = "builtin";
+
+    /// <summary>The modules whose <c>@builtin</c> declarations may name no builtin: those whose bodies SilGen writes.</summary>
+    public static bool IsCompilerWritten(string? module) => module is CoreLibrary.ModuleName or "Sable.Interop";
 
     /// <summary>
     ///     The builtin a function declaration names, or null — reporting a
@@ -150,7 +165,8 @@ public sealed partial class Compilation {
             found = attribute;
         }
 
-        if (found is null) {
+        // One naming none is the compiler's to write (CheckAttributes).
+        if (found is null || found.ArgumentList is null) {
             return null;
         }
 
@@ -171,7 +187,7 @@ public sealed partial class Compilation {
         attribute.ArgumentList is { Arguments: [{ NameToken.IsNone: true, Expression: LiteralExpressionSyntax { Token: { Kind: SyntaxKind.StringLiteralToken, Value: string name } } }] }
         && name.Length > 0
             ? name
-            : Malformed(attribute, "'@builtin' takes the builtin's name as one string literal: '@builtin(\"string_trimmed\")'");
+            : Malformed(attribute, "'@builtin' takes the builtin's name as one string literal, '@builtin(\"string_trimmed\")', or nothing for a body the compiler writes");
 
     /// <summary>A SIMD builtin (<c>simd_…</c>), whose signature follows the vectors it is given.</summary>
     static bool IsSimdBuiltin(AttributeSyntax attribute) =>

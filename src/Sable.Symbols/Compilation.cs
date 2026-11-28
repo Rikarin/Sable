@@ -1329,14 +1329,14 @@ public sealed partial class Compilation {
 
         if (container is NamedTypeSymbol { TypeKind: TypeKind.Protocol }
             || modifiers.Any(SyntaxKind.AbstractKeyword)
-            || attributes.Any(static a => a.Name.ToString().Trim() is "builtin" or "intrinsic" or "extern")) {
+            || attributes.Any(static a => a.Name.ToString().Trim() is "builtin" or "extern")) {
             return;
         }
 
         ReportDeclaration(
             ErrorCode.ERR_MissingBody,
             at,
-            $"{what} needs a body: only a protocol's requirements, 'abstract' methods and '@builtin', '@intrinsic' or '@extern' declarations go without"
+            $"{what} needs a body: only a protocol's requirements, 'abstract' methods and '@builtin' or '@extern' declarations go without"
         );
     }
 

@@ -8,7 +8,7 @@ namespace Sable.SIL;
 ///     tables of the conformances existentials need, which the conformance
 ///     registry finds a cast's witnesses in; a type as a value,
 ///     <c>metadata $T</c>, and a value's dynamic type, <c>type(of:)</c>; and
-///     <c>Type</c>'s <c>@intrinsic</c> members (lib/Sable.Core/Type.sb) — its
+///     <c>Type</c>'s <c>@builtin</c> members (lib/Sable.Core/Type.sb) — its
 ///     value witnesses applied to a value, as code that knows a type only by
 ///     its metadata applies them.
 /// </summary>
@@ -316,7 +316,7 @@ public sealed partial class SilGen {
             }
 
             if (call.Arguments is not [var operand] || call.Function.Name is not ("copy" or "move" or "destroyCopy")) {
-                return Missing(call, $"the intrinsic 'Type.{call.Function.Name}'");
+                return Missing(call, $"the builtin 'Type.{call.Function.Name}'");
             }
 
             if (Borrow(receiver) is not { } metadata) {

@@ -978,8 +978,8 @@ depth limit does, and exits as a trap does.
 #### Reflection, as implemented
 
 A first slice, in `lib/Sable.Core` (`Reflect.sb`, `Mirror.sb`, `TypeInfo.sb`) over `Reflect`, a struct
-of `@intrinsic` members whose bodies the compiler writes, per type (unlike
-`@builtin`, which names one SIL builtin; see "Sable.Core in Sable")
+of `@builtin` members naming no builtin, whose bodies the compiler writes, per type (unlike
+`@builtin("name")`, which names one SIL builtin; see "Sable.Core in Sable")
 (`src/Sable.SIL/SilGen.Reflection.cs`; tests in
 `tests/Sable.CodeGen.Tests/ReflectionTests.cs` and
 `tests/Sable.Symbols.Tests/ReflectionTests.cs`):
@@ -1223,11 +1223,13 @@ one string literal, a body, a generic, a property other than a lone bodiless
 `SilBuiltins` does not have and S7002 for a declaration whose receiver,
 parameters and result do not lower to the builtin's operands and result
 (`tests/Sable.Symbols.Tests/BuiltinTests.cs`,
-`tests/Sable.SIL.Tests/BuiltinLoweringTests.cs`). `@intrinsic`, which
-reflection uses, stays apart: its body is synthesised per type, not one
-builtin.
+`tests/Sable.SIL.Tests/BuiltinLoweringTests.cs`).
 
-`@intrinsic` also declares what is one builtin for no single signature, or
+`@builtin` with no name is the other kind: a body the compiler writes per
+type or per call, not one builtin — reflection's, `type(of:)`,
+`compileError`, `blackBox`. Only `Sable.Core` and `Sable.Interop` may
+declare one (S3081), as SilGen knows their declarations alone; it may be
+generic or async. It declares what is one builtin for no single signature, or
 more than one: `Region.alloc<T>(_ value: T) -> T&` (room bumped, the value
 stored, for any `T`); `Task<Success>` in `Task.sb`, a class whose
 `static fn spawn<T>(_ body: async () -> T) -> Task<T>` builds the task object
@@ -1977,7 +1979,7 @@ or a closure does; the lazy views' iterators throw their base's Failure.
       `value`, `yield`), `Decoded`, `Bytes.of` and the `InlineLayout`
       protocol `fromBytes` comes from, in `Runtime.sb`,
       `Task.sb` and `InlineLayout.sb`, their bodies the compiler's
-      (`@intrinsic`, and `fromBytes` synthesised per `@inline_layout`
+      (`@builtin` naming no builtin, and `fromBytes` synthesised per `@inline_layout`
       struct as `@derive` synthesises `==`; see "Sable.Core in Sable").
       And `Range` and `ClosedRange` — what the binder
       makes of `a..<b` and `a...b` — are Sable (`lib/Sable.Core/Range.sb` and `ClosedRange.sb`:
@@ -2150,7 +2152,7 @@ Full design in [05-toolchain.md](05-toolchain.md).
   and `Bencher.iterateAsync` times a body that awaits, each iteration
   awaited before the next (one with no Bencher is timed whole so).
   `blackBox(value)` (Sable.Core, `BlackBox.sb`) keeps the optimiser from
-  deleting or folding a benchmark's work: an `@intrinsic` SilGen lowers to
+  deleting or folding a benchmark's work: a `@builtin` SilGen lowers to
   the value stored in a slot, the builtin `black_box` given the slot's
   address, and the value taken out again; natively the builtin is an empty
   `asm sideeffect` that may read and write any memory, so LLVM must store

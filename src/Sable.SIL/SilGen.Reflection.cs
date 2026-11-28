@@ -6,7 +6,7 @@ namespace Sable.SIL;
 
 /// <summary>
 ///     Reflection (docs/06 §6.3): <c>Mirror(of:)</c> and <c>TypeInfo.of</c>,
-///     written in <c>Sable.Core</c> over <c>Reflect</c>'s <c>@intrinsic</c>
+///     written in <c>Sable.Core</c> over <c>Reflect</c>'s <c>@builtin</c>
 ///     members, which are expanded here for the type each is called with.
 /// </summary>
 /// <remarks>
@@ -35,9 +35,12 @@ public sealed partial class SilGen {
     /// <summary>The functions synthesised so far, by question and type.</summary>
     readonly Dictionary<(string Question, TypeSymbol Type), string> _reflectors = [];
 
-    /// <summary>True for a member <c>Sable.Core</c> declares <c>@intrinsic</c>: its body is the compiler's to give.</summary>
-    internal static bool IsIntrinsic(FunctionSymbol function) {
-        if (function.FunctionKind is FunctionKind.Accessor || function.GetAttribute("intrinsic") is not { FromExtension: false }) {
+    /// <summary>
+    ///     True for a member <c>Sable.Core</c> or <c>Sable.Interop</c> declares
+    ///     <c>@builtin</c> with no builtin named: its body is the compiler's to give.
+    /// </summary>
+    internal static bool IsCompilerWritten(FunctionSymbol function) {
+        if (function.FunctionKind is FunctionKind.Accessor || function.GetAttribute(Compilation.BuiltinAttribute) is not { FromExtension: false, ArgumentList: null }) {
             return false;
         }
 
@@ -46,7 +49,7 @@ public sealed partial class SilGen {
             container = container.ContainingSymbol;
         }
 
-        return container is ModuleSymbol { Name: "Sable.Core" or "Sable.Interop" };
+        return Compilation.IsCompilerWritten((container as ModuleSymbol)?.Name);
     }
 
     // -----------------------------------------------------------------------
@@ -805,14 +808,14 @@ public sealed partial class SilGen {
 
     sealed partial class FunctionLowering {
         /// <summary>
-        ///     A call to one of <c>Sable.Core</c>'s <c>@intrinsic</c> members:
+        ///     A call to one of <c>Sable.Core</c>'s <c>@builtin</c> members that name no builtin:
         ///     <c>Reflect</c>'s questions and <c>TypeInfo.of</c>, answered for
         ///     the type the argument has here. A type named with <c>.self</c>
         ///     is not evaluated; a value is borrowed for the call.
         /// </summary>
         SilValue? Intrinsic(BoundCall call) {
             if (call.Arguments.Length != 1) {
-                return Missing(call, $"the intrinsic '{call.Function.Name}'");
+                return Missing(call, $"the builtin '{call.Function.Name}'");
             }
 
             var argument = call.Arguments[0];
@@ -847,7 +850,7 @@ public sealed partial class SilGen {
             }
 
             if (owner != "Reflect") {
-                return Missing(call, $"the intrinsic '{owner}.{call.Function.Name}'");
+                return Missing(call, $"the builtin '{owner}.{call.Function.Name}'");
             }
 
             // Questions about the type alone are answered here and now.
@@ -870,7 +873,7 @@ public sealed partial class SilGen {
             };
 
             if (question is null) {
-                return Missing(call, $"the intrinsic 'Reflect.{call.Function.Name}'");
+                return Missing(call, $"the builtin 'Reflect.{call.Function.Name}'");
             }
 
             if (argument is BoundTypeExpression or BoundMetatype) {

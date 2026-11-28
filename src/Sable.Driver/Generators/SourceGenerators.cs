@@ -84,7 +84,7 @@ public static class SourceGenerators {
     static readonly HashSet<string> BuiltInAttributes = new(StringComparer.Ordinal) {
         "inline", "inlinable", "vectorised", "inline_layout", "noncopy", "reflectable", "immutable", "immortal", "flags", "escaping", "polymorphic",
         "deprecated", "available", "extern", "export", "packed", "align", "test", "suite", "bench", "fuzz", "main", "discardable",
-        "MainActor", "frozen", "derive", "generator", "builtin", "comptime", "allow", "warn", "deny", "indirect", "intrinsic",
+        "MainActor", "frozen", "derive", "generator", "builtin", "comptime", "allow", "warn", "deny", "indirect",
     };
 
     const char FieldSeparator = '\u001f';

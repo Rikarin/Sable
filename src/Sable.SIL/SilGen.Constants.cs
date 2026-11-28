@@ -331,7 +331,7 @@ public sealed partial class SilGen {
 
             foreach (var name in wanted) {
                 if (_module.Find(name) is not null || !evaluation.Demanded.Add(name)
-                    || !evaluation.ByName.TryGetValue(name, out var symbol) || IsGeneric(symbol) || IsIntrinsic(symbol)
+                    || !evaluation.ByName.TryGetValue(name, out var symbol) || IsGeneric(symbol) || IsCompilerWritten(symbol)
                     || !_declarations.TryGetValue(symbol, out var declaration)) {
                     continue;
                 }

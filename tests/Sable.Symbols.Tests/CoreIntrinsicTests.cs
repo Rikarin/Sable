@@ -3,7 +3,7 @@ namespace Sable.Symbols.Tests;
 /// <summary>
 ///     <c>Task</c>, <c>Region.alloc</c>, <c>Decoded</c>, <c>Bytes.of</c> and
 ///     <c>InlineLayout</c>: declared in Sable (<c>lib/Sable.Core</c>), their
-///     bodies the compiler's — <c>@intrinsic</c>, or, for <c>fromBytes</c>,
+///     bodies the compiler's — <c>@builtin</c> naming no builtin, or, for <c>fromBytes</c>,
 ///     synthesised per <c>@inline_layout</c> struct.
 /// </summary>
 public sealed class CoreIntrinsicTests {

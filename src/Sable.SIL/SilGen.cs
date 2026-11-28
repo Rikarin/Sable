@@ -669,9 +669,9 @@ public sealed partial class SilGen {
         // What is not generic is lowered as it is; what is, once for each set
         // of type arguments something calls it with.
         foreach (var source in functions) {
-            // A Sable.Core '@intrinsic' has the body each use is lowered to.
+            // A Sable.Core '@builtin' naming no builtin has the body each use is lowered to.
             var (symbol, model) = (source.Symbol, source.Model);
-            if (IsGeneric(symbol) || IsIntrinsic(symbol)) {
+            if (IsGeneric(symbol) || IsCompilerWritten(symbol)) {
                 continue;
             }
 
@@ -738,7 +738,7 @@ public sealed partial class SilGen {
         if (_unit is { CompilesGenerics: true } && _generics == GenericsMode.Unspecialised) {
             foreach (var source in functions) {
                 var symbol = source.Symbol;
-                if (!IsGeneric(symbol) || IsIntrinsic(symbol) || symbol.ForeignName is not null || !_unit.Owns(source.Model.SyntaxTree)
+                if (!IsGeneric(symbol) || IsCompilerWritten(symbol) || symbol.ForeignName is not null || !_unit.Owns(source.Model.SyntaxTree)
                     || !_declarations.ContainsKey(symbol) || InsideBody(source.Syntax)) {
                     continue;
                 }
@@ -7877,7 +7877,7 @@ public sealed partial class SilGen {
                     return Emit(new TupleInst(new TupleType([])));
                 }
 
-                // 'task.value', Sable.Core's @intrinsic async getter.
+                // 'task.value', Sable.Core's @builtin async getter.
                 case BoundFieldAccess { Field: { Name: "value", IsAsyncGetter: true, ContainingSymbol: var task } } taskValue
                     when task is not null && ReferenceEquals(task, Core.Task):
                     return TaskValue(taskValue);
@@ -11445,16 +11445,16 @@ public sealed partial class SilGen {
                 return LocalFunctionCall(call);
             }
 
-            // Sable.Core's @intrinsic members: the compiler writes their bodies.
-            if (IsIntrinsic(callee) && callee is { Name: "blackBox", ContainingSymbol: ModuleSymbol }) {
+            // Sable.Core's @builtin members that name no builtin: the compiler writes their bodies.
+            if (IsCompilerWritten(callee) && callee is { Name: "blackBox", ContainingSymbol: ModuleSymbol }) {
                 return BlackBox(call);
             }
 
-            if (IsIntrinsic(callee) && callee is { Name: "compileError", ContainingSymbol: ModuleSymbol }) {
+            if (IsCompilerWritten(callee) && callee is { Name: "compileError", ContainingSymbol: ModuleSymbol }) {
                 return CompileError(call);
             }
 
-            if (IsIntrinsic(callee)) {
+            if (IsCompilerWritten(callee)) {
                 var owner = Owner(callee)?.OriginalDefinition;
 
                 // 'Runtime.waitForSocket(socket, writable:)': a place the task
@@ -13015,7 +13015,7 @@ public sealed partial class SilGen {
         }
 
         /// <summary>
-        ///     <c>arena.alloc(value)</c>, Sable.Core's <c>@intrinsic</c>: room in
+        ///     <c>arena.alloc(value)</c>, Sable.Core's <c>@builtin</c>: room in
         ///     the region, the value moved there, its address back.
         /// </summary>
         SilValue? RegionAlloc(BoundCall call) {
@@ -13041,7 +13041,7 @@ public sealed partial class SilGen {
 
         /// <summary>
         ///     <c>RawMemory.load(address)</c> and the rest, Sable.Core's
-        ///     <c>@intrinsic</c>s under <c>RawPtr</c>: a value of the call's
+        ///     <c>@builtin</c>s under <c>RawPtr</c>: a value of the call's
         ///     type copied out of the memory at an address, moved out of it,
         ///     or moved into it — the builtins <c>raw_load</c>, <c>raw_take</c>
         ///     and <c>raw_init</c>, of that type.
@@ -13117,7 +13117,7 @@ public sealed partial class SilGen {
                 _ => null,
             };
             if (builtin is null || call.Arguments.Length != (builtin.StartsWith("raw_init", StringComparison.Ordinal) ? 2 : 1)) {
-                return Missing(call, $"the intrinsic 'RawMemory.{name}'");
+                return Missing(call, $"the builtin 'RawMemory.{name}'");
             }
 
             if (Expression(call.Arguments[0]) is not { } address) {

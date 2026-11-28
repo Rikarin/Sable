@@ -121,7 +121,7 @@ public sealed partial class SilGen {
 
     sealed partial class FunctionLowering {
         /// <summary>
-        ///     Sable.Interop's <c>@intrinsic</c>s: <c>cFunction(function)</c>, the C function pointer of a function that
+        ///     Sable.Interop's <c>@builtin</c>s that name no builtin: <c>cFunction(function)</c>, the C function pointer of a function that
         ///     captures nothing; and on <c>CFunction&lt;F&gt;</c>, <c>contextFirst()</c> and <c>contextLast()</c>,
         ///     that of the entry a closure is called through by its context;
         ///     <c>closure(target)</c>, the function value that calls the

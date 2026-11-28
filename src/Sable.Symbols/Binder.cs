@@ -4649,7 +4649,9 @@ public sealed partial class Binder {
     ///     sequence's 'count' property and its 'count(where:)' are both
     ///     there, as are a lazy view's 'prefix(while:)' and every sequence's
     ///     'prefix(_:)'; a member of the type's own, or of a more refined
-    ///     protocol, hides one with the same labels.
+    ///     protocol, hides one with the same labels. A superclass's are
+    ///     there too, but its initialisers: a class that overrides one
+    ///     overload of a method has the others it inherits.
     /// </summary>
     MemberLookup WithProtocolOverloads(
         MemberLookup found,
@@ -4663,7 +4665,7 @@ public sealed partial class Binder {
         var members = found.Members.ToList();
         var substitution = found.Substitution;
         foreach (var baseType in bases) {
-            if (baseType is not NamedTypeSymbol { TypeKind: TypeKind.Protocol }
+            if (baseType is not NamedTypeSymbol { TypeKind: TypeKind.Protocol or TypeKind.Class or TypeKind.Actor }
                 || LookupMemberCore(baseType, name, outer, visited, selfType, wanted) is not { } inherited) {
                 continue;
             }
@@ -4673,6 +4675,10 @@ public sealed partial class Binder {
             var nearer = members.Count;
             var added = false;
             foreach (var member in inherited.Members) {
+                if (member is FunctionSymbol { FunctionKind: FunctionKind.Initializer } && baseType is NamedTypeSymbol { TypeKind: not TypeKind.Protocol }) {
+                    continue;
+                }
+
                 if (!members.Take(nearer).Any(own => Hides(own, member))) {
                     members.Add(member);
                     added = true;

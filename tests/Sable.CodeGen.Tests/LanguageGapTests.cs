@@ -1153,4 +1153,58 @@ public sealed class LanguageGapTests {
                 print("\(box.value) \(box.name)")
             }
             """).Stdout);
+
+    /// <summary>
+    ///     A class that overrides one overload of a method still has the others
+    ///     it inherits, which dispatch to the override.
+    /// </summary>
+    [Fact]
+    public void AnOverrideDoesNotHideTheOtherOverloads() =>
+        Assert.Equal(
+            """
+            1 1 2
+            derived x
+            7
+
+            """,
+            Programs.AssertAgree("""
+            module Overloads
+
+            import Sable.IO
+
+            open class Base {
+                init() { }
+                open fn members() -> Int[>..] { return [] }
+                open fn members(_ name: String) -> Int[>..] { return members() }
+                open fn members(_ name: String, _ more: Int) -> Int[>..] { return [more, more] }
+                open fn named(_ value: Int) -> String { return "base \(value)" }
+                open fn named(_ value: String) -> String { return "base \(value)" }
+            }
+
+            open class Generic<T> {
+                init() { }
+                open fn take(_ value: T) -> Int { return 0 }
+                open fn take(_ value: T, times: Int) -> Int { return take(value) * times }
+            }
+
+            final class Derived: Base {
+                override init() { super.init() }
+                override fn members() -> Int[>..] { return [1] }
+                override fn named(_ value: String) -> String { return "derived \(value)" }
+            }
+
+            final class Ints: Generic<Int> {
+                override init() { super.init() }
+                override fn take(_ value: Int) -> Int { return value }
+            }
+
+            @main
+            fn main() {
+                let derived = Derived()
+                print("\(derived.members().count) \(derived.members("x").count) \(derived.members("x", 3).count)")
+                let base: Base = derived
+                print(base.named("x"))
+                print(Ints().take(7, times: 1))
+            }
+            """).Stdout);
 }

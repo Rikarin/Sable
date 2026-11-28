@@ -410,6 +410,107 @@ public sealed class VectorizationTests {
         }
     }
 
+    const string Maps = """
+                        fn doubled(_ a: Int[>..]) -> Int[>..] => a.map { $0 * 2 + 1 }
+
+                        fn halves(_ a: F64[:]) -> F64[>..] => a.map { $0 * 0.5 }
+
+                        fn names(_ a: Int[>..]) -> String[>..] => a.map { "\($0)" }
+
+                        fn evens(_ a: Int[>..]) -> Int[>..] => a.filter { $0 % 2 == 0 }
+
+                        fn checked(_ a: Int[>..]) throws -> Int[>..] =>
+                            try a.map { x in
+                                if x < 0 {
+                                    throw Refusal("negative")
+                                }
+                                return x + 1
+                            }
+
+                        struct Refusal: Error {
+                            let message: String
+                            init(_ message: String) {
+                                self.message = message
+                            }
+                        }
+
+                        // Zeros after: long enough for the copy whose overflow is checked after it.
+                        fn long(_ a: Int[>..]) -> Int[>..] {
+                            var b = a
+                            while b.count < 20 {
+                                b.append(blackBox(0))
+                            }
+                            return b
+                        }
+                        """;
+
+    /// <summary>
+    ///     'map' over an array of trivial elements into one of trivial results
+    ///     vectorises: generic code going through a Sequence's iterator, its
+    ///     position promoted out of the iterator's slot, the inlined 'next()''s
+    ///     Optional switched on where it is made, and the result made with its
+    ///     count up front and written by index.
+    /// </summary>
+    [Fact]
+    public void MapOverAnArrayVectorizes() {
+        if (!Programs.CanBuild || System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.Arm64) {
+            return;
+        }
+
+        // Of 'map' specialised for the array, as a default build has it: compiled once, it goes through witnesses.
+        using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
+        var loops = Report(Programs.Program(Maps,
+            "    let one = blackBox(1)\n    let f = F64(one)\n    print(\"\\(doubled([one, one + 1])[1]) \\(halves([f])[0]) \\(names([one])[0]) \\(evens([one + 1])[0])\")"));
+        var mapped = loops.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) && l.Line == 23).ToList();
+        Assert.True(mapped.Count(static l => l.Vectorized) >= 2, VectorizationReport.Format(loops));
+    }
+
+    /// <summary>
+    ///     The array a map writes is new, made before the loop, and nothing in
+    ///     the loop but the write has it: its writes are in a scope of their
+    ///     own, and the loop's reads of the array mapped are not in it.
+    /// </summary>
+    [Fact]
+    public void AMapsWritesAreScopedApartFromItsReads() {
+        using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
+        var directory = Directory.CreateTempSubdirectory("sable-vectorize-");
+        try {
+            var source = Programs.Program(Maps, "    print(doubled([blackBox(1)])[0])");
+            var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "test.sb"))], directory.FullName, checkExclusivity: false, optimised: true);
+            Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+            var ir = result.LlvmIr!;
+            var scope = System.Text.RegularExpressions.Regex.Match(ir, @"store i64 %\w+, ptr %\w+, !tbaa !\d+, !alias\.scope (!\d+)");
+            Assert.True(scope.Success, "no write in a scope");
+            Assert.Matches(@"load i64, ptr %\w+, !tbaa !\d+, !noalias " + scope.Groups[1].Value + @"[,\n]", ir);
+            Assert.Matches(scope.Groups[1].Value + @" = !\{!\d+\}", ir);
+            Assert.Contains("!\"Sable arrays\"", ir, StringComparison.Ordinal);
+        } finally {
+            directory.Delete(true);
+        }
+    }
+
+    /// <summary>A map's results, and its traps and errors, where the loop as written has them.</summary>
+    [Theory]
+    [InlineData("print(doubled([1, 2, 3]))", "[3, 5, 7]\n", null)]
+    [InlineData("print(doubled([]))", "[]\n", null)]
+    [InlineData("print(doubled(long([1, 2, 3])).count)", "20\n", null)]
+    [InlineData("print(doubled(long([1, 2, 3]))[19])", "1\n", null)]
+    [InlineData("print(halves([1.0, 3.0]))", "[0.5, 1.5]\n", null)]
+    [InlineData("print(names([4, 5]))", "[\"4\", \"5\"]\n", null)]
+    [InlineData("print(evens([1, 2, 3, 4]))", "[2, 4]\n", null)]
+    [InlineData("print(doubled([1, 4611686018427387904, 3]))", "", "integer overflow")]
+    [InlineData("print(doubled(long([1, 4611686018427387904, 3])))", "", "integer overflow")]
+    [InlineData("do {\n        print(try checked([1, 2]))\n        print(try checked([1, -2, 3]))\n    } catch let error as Refusal {\n        print(error.message)\n    } catch {\n        print(\"other\")\n    }", "[2, 3]\nnegative\n", null)]
+    [InlineData("var a = long([5])\n    let b = doubled(a)\n    a[0] = 9\n    print(\"\\(a[0]) \\(b[0]) \\(b.count)\")", "9 11 20\n", null)]
+    public void MapGivesWhatTheLoopAsWrittenDoes(string body, string output, string? trap) {
+        var execution = Programs.AssertAgree(Programs.Program(Maps, "    " + body));
+        Assert.Equal(output, execution.Stdout);
+        if (trap is not null) {
+            Assert.Contains(trap, execution.Stderr, StringComparison.Ordinal);
+            Assert.Contains("test.sb:2:", execution.Stderr, StringComparison.Ordinal);
+        }
+    }
+
     /// <summary>
     ///     'contains' and a byte search have early exits LLVM's loop
     ///     vectoriser does not take over an array it cannot see the end of

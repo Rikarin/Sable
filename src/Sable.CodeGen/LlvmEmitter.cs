@@ -124,6 +124,37 @@ public sealed partial class LlvmEmitter {
             _ => false,
         };
 
+    /// <summary>
+    ///     The scoped-noalias metadata of the arrays loops write that nothing
+    ///     else in them reads (<see cref="BuiltinInst.AliasScope" />): a scope
+    ///     for each such array of each function, in one domain.
+    /// </summary>
+    readonly StringBuilder _aliasScopes = new();
+
+    readonly Dictionary<(SilFunction Function, int Scope), string> _aliasScopeLists = [];
+
+    // Numbered clear of the alias types' and the debug information's nodes.
+    int _nextAliasNode = 9100000;
+
+    /// <summary>The list of one scope, a written array's in a function, for <c>!alias.scope</c> and <c>!noalias</c> alike.</summary>
+    string AliasScopeList(SilFunction function, int scope) {
+        if (_aliasScopeLists.TryGetValue((function, scope), out var list)) {
+            return list;
+        }
+
+        if (_aliasScopes.Length == 0) {
+            _aliasScopes.Append($"!{_nextAliasNode} = distinct !{{!{_nextAliasNode}, !\"Sable arrays\"}}\n");
+            _nextAliasNode++;
+        }
+
+        var node = _nextAliasNode++;
+        _aliasScopes.Append($"!{node} = distinct !{{!{node}, !9100000}}\n");
+        list = $"!{_nextAliasNode++}";
+        _aliasScopes.Append($"{list} = !{{!{node}}}\n");
+        _aliasScopeLists[(function, scope)] = list;
+        return list;
+    }
+
     SilModule? _module;
     HashSet<string>? _reachable;
     HashSet<ClassType>? _inherited;
@@ -284,6 +315,7 @@ public sealed partial class LlvmEmitter {
         output.Append(RetainAndRelease(module.CheckArc));
         output.Append('\n');
         output.Append(functions);
+        output.Append(_aliasScopes);
         output.Append(ForeignFunctions(module));
         output.Append(ExportedFunctions(module));
         output.Append(_helpers);
@@ -2212,6 +2244,10 @@ public sealed partial class LlvmEmitter {
 
         /// <summary>Whether an object made with no header is its fields alone: not when a callee is handed it, which expects the object whole.</summary>
         bool FieldsAlone(AllocRefInst alloc) => Headerless.Objects.TryGetValue(alloc, out var lent) && !lent && CanBeFieldsAlone(alloc.ClassType);
+
+        /// <summary>What a read in a loop is told of the array the loop writes, which it is not: <c>, !noalias</c> and the array's scope, or nothing.</summary>
+        string NoAlias(BuiltinInst read) =>
+            read.AliasScope > 0 ? $", !noalias {module.AliasScopeList(function, read.AliasScope)}" : "";
 
         /// <summary>The uncounted destroy of a closure: of the object its context is, which nothing else holds.</summary>
         void DestroyContext(SilInstruction destroy, string closure) {
@@ -6854,7 +6890,7 @@ public sealed partial class LlvmEmitter {
                     }
 
                     var value = Result();
-                    Line($"{value} = load {Type(builtin.Type)}, ptr {element}, !tbaa {TbaaOf(Type(builtin.Type))}");
+                    Line($"{value} = load {Type(builtin.Type)}, ptr {element}, !tbaa {TbaaOf(Type(builtin.Type))}{NoAlias(builtin)}");
                     if (builtin.Name == "array_get") {
                         Own(true, builtin.Type, value);
                     }
@@ -6961,8 +6997,9 @@ public sealed partial class LlvmEmitter {
                     }
 
                     var old = Fresh();
-                    Line($"{old} = load {elementType}, ptr {element}, !tbaa {TbaaOf(elementType)}");
-                    Line($"store {elementType} {operands[2]}, ptr {element}, !tbaa {TbaaOf(elementType)}");
+                    var scope = builtin.AliasScope > 0 ? $", !alias.scope {module.AliasScopeList(function, builtin.AliasScope)}" : "";
+                    Line($"{old} = load {elementType}, ptr {element}, !tbaa {TbaaOf(elementType)}{scope}");
+                    Line($"store {elementType} {operands[2]}, ptr {element}, !tbaa {TbaaOf(elementType)}{scope}");
                     Own(false, arrayType.Element, old);
                     return;
                 }

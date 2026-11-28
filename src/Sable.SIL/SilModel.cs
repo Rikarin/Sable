@@ -1044,6 +1044,17 @@ public sealed class BuiltinInst(string name, SilType type, params SilValue[] ope
     /// </summary>
     public bool NoOverflow { get; set; }
 
+    /// <summary>
+    ///     An element access in a loop that writes one array only, made in the
+    ///     function just before the loop and seen by nothing else in it
+    ///     (<see cref="CanonicalLoops" />): on that array's <c>array_set_unique</c>,
+    ///     the array's number, from 1; on an <c>array_get</c> in the loop, the
+    ///     number of the array it is not. LLVM is told so (scoped noalias
+    ///     metadata), and checks no overlap at run time. Zero for any other
+    ///     access. Known within a build alone; SIL read as text does not say so.
+    /// </summary>
+    public int AliasScope { get; set; }
+
     public override SilType Type { get; } = type;
     public override bool HasResult => Type != SilType.Unit;
     public override string Opcode => "builtin";

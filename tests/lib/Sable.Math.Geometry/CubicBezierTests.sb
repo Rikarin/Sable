@@ -1,0 +1,184 @@
+module CubicBezierTests
+
+// CubicBezier, and what PiecewiseCubic works out for any curve, on one
+// segment: analytic cases (a line, a parabola, a quarter circle) and
+// properties over generated curves, against brute force.
+
+import Sable.Math.Geometry
+import Sable.Testing
+
+const tolerance: F32 = 0.001
+
+fn scalars(_ low: F64, _ high: F64) -> Gen<F32> => Gen.float(in: low...high).map { F32($0) }
+
+let points: Gen<Vector2> = scalars(-10, 10).array(count: 2...2).map { Vector2($0[0], $0[1]) }
+let curves: Gen<CubicBezier<Vector2>> = points.array(count: 4...4).map { CubicBezier($0[0], $0[1], $0[2], $0[3]) }
+let parameters: Gen<F32> = scalars(0, 1)
+
+// y = 4t(1 - t), x = 2t: the quadratic of (0, 0), (1, 2), (2, 0), raised to a cubic.
+let parabola: CubicBezier<Vector2> = CubicBezier(Vector2(0, 0), Vector2(2.0 / 3.0, 4.0 / 3.0), Vector2(4.0 / 3.0, 4.0 / 3.0), Vector2(2, 0))
+
+// The usual quarter of the unit circle, its controls 0.5523 along the tangents.
+let quarter: CubicBezier<Vector2> = CubicBezier(Vector2(1, 0), Vector2(1, 0.5522847), Vector2(0.5522847, 1), Vector2(0, 1))
+
+// A line whose controls bunch towards the start, so its speed changes.
+let uneven: CubicBezier<Vector3> = CubicBezier(Vector3.zero, Vector3(1, 0, 0), Vector3(2, 0, 0), Vector3(10, 0, 0))
+
+@test
+fn itStartsAtTheStartAndEndsAtTheEnd() {
+    forAll(curves) { c in
+        expect(c.point(at: 0) == c.start)
+        expect(c.point(at: 1) == c.end)
+        expect(c.derivative(at: 0).nearEqual((c.control1 - c.start) * 3, tolerance: tolerance))
+        expect(c.derivative(at: 1).nearEqual((c.end - c.control2) * 3, tolerance: tolerance))
+    }
+}
+
+@test
+fn evenlySpacedControlsDrawALineAtAnEvenSpeed() {
+    let line = CubicBezier(Vector3.zero, Vector3(1, 2, 0), Vector3(2, 4, 0), Vector3(3, 6, 0))
+    for k in 0...10 {
+        let t = F32(k) / 10
+        expect(line.point(at: t).nearEqual(Vector3(3, 6, 0) * t, tolerance: tolerance))
+        expect(line.derivative(at: t).nearEqual(Vector3(3, 6, 0), tolerance: tolerance))
+        expect(line.secondDerivative(at: t).nearEqual(Vector3.zero, tolerance: tolerance))
+        expect(line.curvature(at: t).abs() < tolerance)
+    }
+    expect(nearEqual(line.length, Vector3(3, 6, 0).length, tolerance: 0.00001))
+}
+
+@test
+fn aParabolaHasItsAnalyticVertexCurvatureAndBounds() {
+    expect(parabola.point(at: 0.5).nearEqual(Vector2(1, 1)))
+    // x' = 2, y'' = -8: 16 over a speed of 2, cubed.
+    expect(nearEqual(parabola.curvature(at: 0.5), 2, tolerance: tolerance))
+    let (low, high) = parabola.bounds
+    expect(low.nearEqual(Vector2.zero) && high.nearEqual(Vector2(2, 1)))
+    // ∫ √(4 + (4 - 8t)²) dt over 0...1 = √5 + asinh(2) / 2.
+    expect(nearEqual(parabola.length, 2.9578857, tolerance: 0.00001))
+}
+
+@test
+fn aQuarterCircleIsNearlyOfRadiusOne() {
+    for k in 0...8 {
+        let t = F32(k) / 8
+        expect(nearEqual(quarter.point(at: t).length, 1, tolerance: 0.0003))
+        expect(nearEqual(quarter.curvature(at: t), 1, tolerance: 0.05))
+    }
+    expect(nearEqual(quarter.length, F32.pi / 2, tolerance: 0.0003))
+    let (low, high) = quarter.bounds
+    expect(low.nearEqual(Vector2.zero) && high.nearEqual(Vector2.one))
+}
+
+@test
+fn aStopHasNoCurvature() {
+    let still = CubicBezier(Vector2.one, Vector2.one, Vector2.one, Vector2.one)
+    expect(still.curvature(at: 0.5) == 0)
+    expect(still.length == 0)
+    let (low, high) = still.bounds
+    expect(low == Vector2.one && high == Vector2.one)
+}
+
+@test
+fn theDerivativesAreTheSlopesOfThePoints() {
+    let h: F32 = 0.001
+    forAll(curves, scalars(0.01, 0.99)) { (c, t) in
+        let slope = (c.point(at: t + h) - c.point(at: t - h)) * (1 / (2 * h))
+        expect(slope.nearEqual(c.derivative(at: t), tolerance: 0.05))
+        let bend = (c.derivative(at: t + h) - c.derivative(at: t - h)) * (1 / (2 * h))
+        expect(bend.nearEqual(c.secondDerivative(at: t), tolerance: 0.05))
+    }
+}
+
+@test
+fn aHermiteCurveHasItsEndsAndTangents() {
+    let c = CubicBezier(hermite: Vector3(1, 2, 3), Vector3(3, 0, 0), Vector3(4, 5, 6), Vector3(0, 0, -3))
+    expect(c.point(at: 0) == Vector3(1, 2, 3) && c.point(at: 1) == Vector3(4, 5, 6))
+    expect(c.derivative(at: 0).nearEqual(Vector3(3, 0, 0), tolerance: tolerance))
+    expect(c.derivative(at: 1).nearEqual(Vector3(0, 0, -3), tolerance: tolerance))
+}
+
+@test
+fn eachHalfOfASplitIsThatPartOfTheCurve() {
+    forAll(curves, scalars(0.05, 0.95), parameters) { (c, at, u) in
+        let (left, right) = c.split(at: at)
+        let scale = c.bounds.maximum.max(-c.bounds.minimum).dot(Vector2.one).maximum(1)
+        expect(left.point(at: u).nearEqual(c.point(at: u * at), tolerance: tolerance * scale))
+        expect(right.point(at: u).nearEqual(c.point(at: at + u * (1 - at)), tolerance: tolerance * scale))
+        let middle = c.part(from: at * 0.5, to: at)
+        expect(middle.point(at: u).nearEqual(c.point(at: at * 0.5 + u * at * 0.5), tolerance: tolerance * scale))
+    }
+    let nothing = parabola.part(from: 0, to: 0)
+    expect(nothing.start == parabola.start && nothing.end == parabola.start)
+}
+
+@test
+fn theBoundsHoldEverySampleAndAreReached() {
+    forAll(curves) { c in
+        let (low, high) = c.bounds
+        var least = c.start
+        var greatest = c.start
+        for k in 0...400 {
+            let p = c.point(at: F32(k) / 400)
+            expect(p.x >= low.x - tolerance && p.y >= low.y - tolerance && p.x <= high.x + tolerance && p.y <= high.y + tolerance)
+            least = least.min(p)
+            greatest = greatest.max(p)
+        }
+        expect(least.nearEqual(low, tolerance: 0.01) && greatest.nearEqual(high, tolerance: 0.01))
+    }
+}
+
+@test
+fn aComponentThatTurnsNowhereKeepsTheEndsBounds() {
+    // x has a turn of no real root; y is linear in t; z is constant.
+    let c = CubicBezier(Vector3(0, 0, 5), Vector3(1, 1, 5), Vector3(2, 2, 5), Vector3(3.5, 3, 5))
+    let (low, high) = c.bounds
+    expect(low == Vector3(0, 0, 5) && high == Vector3(3.5, 3, 5))
+}
+
+@test
+fn theClosestPointIsNoFurtherThanAnySample() {
+    forAll(curves, points) { (c, q) in
+        let nearest = c.closestPoint(to: q)
+        expect(nearest.parameter >= 0 && nearest.parameter <= 1)
+        expect(nearest.point.nearEqual(c.point(at: nearest.parameter)))
+        let found = (nearest.point - q).lengthSquared.squareRoot()
+        var best = F32.infinity
+        for k in 0...2000 {
+            best = best.minimum((c.point(at: F32(k) / 2000) - q).lengthSquared.squareRoot())
+        }
+        expect(found <= best + tolerance)
+    }
+}
+
+@test
+fn theClosestPointOfALineIsTheFootOfThePerpendicular() {
+    let nearest = uneven.closestPoint(to: Vector3(7, 3, -4))
+    expect(nearest.point.nearEqual(Vector3(7, 0, 0), tolerance: 0.0001))
+    expect(uneven.closestPoint(to: Vector3(-5, 1, 0)).parameter == 0)
+    expect(uneven.closestPoint(to: Vector3(15, 1, 0)).parameter == 1)
+}
+
+@test
+fn evaluatingAllocatesNothing() {
+    let target = Vector2(0.5, 3)
+    let curve = parabola
+    var sum = Vector2.zero
+    assertNoAllocations {
+        sum = sum + curve.point(at: 0.3) + curve.derivative(at: 0.3) + curve.secondDerivative(at: 0.3)
+        sum = sum + curve.bounds.maximum + curve.closestPoint(to: target).point
+        sum = sum * (curve.curvature(at: 0.3) + curve.length)
+        let (left, _) = curve.split(at: 0.25)
+        sum = sum + left.end
+    }
+    expect(sum.isFinite)
+}
+
+@test
+fn aBezierIsItsOnlySegment() {
+    expect(parabola.segmentCount == 1 && parabola.segment(0) == parabola)
+    expect(parabola != quarter)
+    expectPanic("a Bézier curve is one segment") {
+        _ = parabola.segment(1)
+    }
+}

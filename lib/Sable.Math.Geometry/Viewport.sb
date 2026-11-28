@@ -1,0 +1,133 @@
+module Sable.Math.Geometry
+
+/// The rectangle of pixels a camera draws to, and the depths it writes:
+/// from the world to the screen through a view and projection, and back.
+/// Pixels are from the top left corner, y down, as `Matrix4x4.viewport` has
+/// them. 24 bytes.
+///
+/// ```sable
+/// let screen = Viewport(width: 640, height: 480)
+/// let camera = Matrix4x4.lookAt(eye: Vector3(0, 0, 5), target: Vector3.zero, up: Vector3.up) * Matrix4x4.perspectiveFieldOfView(1, aspectRatio: screen.aspectRatio, near: 0.1, far: 100)
+/// let pixel = screen.project(Vector3.zero, by: camera)
+/// assert(pixel.xy.nearEqual(Vector2(320, 240)))
+/// assert(screen.unproject(pixel, by: camera)!.nearEqual(Vector3.zero, tolerance: 0.001))
+/// ```
+public struct Viewport: Hashable, Sendable {
+    /// The left edge, in pixels.
+    public var x: F32
+
+    /// The top edge, in pixels.
+    public var y: F32
+
+    /// How wide it is, in pixels.
+    public var width: F32
+
+    /// How high it is, in pixels.
+    public var height: F32
+
+    /// The depth the projection's 0 is written as.
+    public var minDepth: F32
+
+    /// The depth the projection's 1 is written as.
+    public var maxDepth: F32
+
+    /// The rectangle and the depths.
+    public init(x: F32 = 0, y: F32 = 0, width: F32, height: F32, minDepth: F32 = 0, maxDepth: F32 = 1) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.minDepth = minDepth
+        self.maxDepth = maxDepth
+    }
+
+    /// Width over height: what a projection wants to keep circles round.
+    public var aspectRatio: F32 => height == 0 ? 0 : width / height
+
+    /// From the projected cube to pixels and depths: `Matrix4x4.viewport`.
+    public var matrix: Matrix4x4 => Matrix4x4.viewport(x: x, y: y, width: width, height: height, minDepth: minDepth, maxDepth: maxDepth)
+
+    /// Whether the pixel is inside, the top and left edges included.
+    public fn contains(_ pixel: Vector2) -> Bool {
+        return pixel.x >= x && pixel.x < x + width && pixel.y >= y && pixel.y < y + height
+    }
+
+    /// The pixel and depth of a point of the world, through the view and
+    /// projection. A point behind the camera comes out mirrored: a test of
+    /// the depth, or of `BoundingFrustum`, tells.
+    public fn project(_ point: Vector3, by viewProjection: Matrix4x4) -> Vector3 {
+        let clip = Vector4(point, 1) * viewProjection
+        let ndc = clip.w == 0 ? clip.xyz : clip.xyz / clip.w
+        return Vector3(x + (ndc.x + 1) * 0.5 * width, y + (1 - ndc.y) * 0.5 * height, minDepth + ndc.z * (maxDepth - minDepth))
+    }
+
+    /// The point of the world at the pixel and depth, through the view and
+    /// projection: none where the matrix has no inverse, or the depth is of
+    /// a point at infinity.
+    public fn unproject(_ pixel: Vector3, by viewProjection: Matrix4x4) -> Vector3? {
+        guard let inverse = viewProjection.inverted() else {
+            return none
+        }
+        return unprojected(pixel, inverse)
+    }
+
+    /// The ray from the camera's near plane through the pixel, for picking:
+    /// none where the matrix has no inverse. The depths of the projection
+    /// say which end of 0...1 is near.
+    ///
+    /// ```sable
+    /// let screen = Viewport(width: 100, height: 100)
+    /// let camera = Matrix4x4.lookAt(eye: Vector3(0, 0, 5), target: Vector3.zero, up: Vector3.up) * Matrix4x4.perspectiveFieldOfView(1, aspectRatio: 1, near: 1, far: 100)
+    /// let ray = screen.ray(through: Vector2(50, 50), by: camera)!
+    /// assert(ray.direction.nearEqual(Vector3.forward, tolerance: 0.0001))
+    /// assert(nearEqual(ray.origin.z, 4, tolerance: 0.0001))
+    /// ```
+    public fn ray(through pixel: Vector2, by viewProjection: Matrix4x4, depth: DepthMapping = DepthMapping.Reversed) -> Ray? {
+        guard let inverse = viewProjection.inverted() else {
+            return none
+        }
+        // Halfway is finite even where the far plane is at infinity.
+        let nearDepth: F32 = depth == .Reversed ? 1 : 0
+        guard let near = unprojected(Vector3(pixel, minDepth + nearDepth * (maxDepth - minDepth)), inverse), let further = unprojected(Vector3(pixel, minDepth + 0.5 * (maxDepth - minDepth)), inverse) else {
+            return none
+        }
+        return Ray(near, further - near)
+    }
+
+    fn unprojected(_ pixel: Vector3, _ inverse: Matrix4x4) -> Vector3? {
+        let range = maxDepth - minDepth
+        let ndc = Vector3(width == 0 ? 0 : (pixel.x - x) / width * 2 - 1, height == 0 ? 0 : 1 - (pixel.y - y) / height * 2, range == 0 ? 0 : (pixel.z - minDepth) / range)
+        let world = Vector4(ndc, 1) * inverse
+        if isNearZero(world.w) {
+            return none
+        }
+        return world.xyz / world.w
+    }
+
+    /// Whether the six are near the other's.
+    public fn nearEqual(_ other: Viewport, tolerance: F32 = 0.000001) -> Bool {
+        return Sable.Math.Geometry.nearEqual(x, other.x, tolerance: tolerance) && Sable.Math.Geometry.nearEqual(y, other.y, tolerance: tolerance) && Sable.Math.Geometry.nearEqual(width, other.width, tolerance: tolerance) && Sable.Math.Geometry.nearEqual(height, other.height, tolerance: tolerance) && Sable.Math.Geometry.nearEqual(minDepth, other.minDepth, tolerance: tolerance) && Sable.Math.Geometry.nearEqual(maxDepth, other.maxDepth, tolerance: tolerance)
+    }
+
+    /// Whether the six are exactly equal, as IEEE has it.
+    public operator == (lhs: Viewport, rhs: Viewport) -> Bool {
+        return lhs.x == rhs.x && lhs.y == rhs.y && lhs.width == rhs.width && lhs.height == rhs.height && lhs.minDepth == rhs.minDepth && lhs.maxDepth == rhs.maxDepth
+    }
+
+    /// The six's hashes.
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(x)
+        hasher.combine(y)
+        hasher.combine(width)
+        hasher.combine(height)
+        hasher.combine(minDepth)
+        hasher.combine(maxDepth)
+    }
+}
+
+extension Viewport: Debug {
+    /// As source writes it.
+    public fn debugDescription() -> String {
+        return "Viewport(x: \(x.debugDescription()), y: \(y.debugDescription()), width: \(width.debugDescription()), height: \(height.debugDescription()), minDepth: \(minDepth.debugDescription()), maxDepth: \(maxDepth.debugDescription()))"
+    }
+}

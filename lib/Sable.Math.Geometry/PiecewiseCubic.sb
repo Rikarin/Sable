@@ -1,0 +1,210 @@
+module Sable.Math.Geometry
+
+/// A curve made of cubic Bézier segments end to end: segment `i` is drawn as
+/// the parameter goes over `i...i + 1`, so that the whole is over
+/// `0...segmentCount`. `CubicBezier` is one segment; `CatmullRomSpline`,
+/// `HermiteSpline` and `BSpline` are many. What it is to be one is to say
+/// how many segments there are and what each is; the rest is worked out from
+/// them, and evaluating it allocates nothing.
+///
+/// ```sable
+/// let path = CatmullRomSpline([Vector2(0, 0), Vector2(1, 1), Vector2(2, 0)])
+/// assert(path.segmentCount == 2)
+/// assert(path.point(at: 1) == Vector2(1, 1))
+/// let nearest = path.closestPoint(to: Vector2(1, 5))
+/// assert(nearEqual(nearest.parameter, 1, tolerance: 0.001))
+/// ```
+public protocol PiecewiseCubic {
+    /// What the curve is drawn through: `Vector2`, `Vector3` or `Vector4`.
+    associatedtype Point: EuclideanVector
+
+    /// How many segments there are: the parameter's greatest value.
+    var segmentCount: Int { get }
+
+    /// The segment of the index, 0..<segmentCount, over 0...1 of its own.
+    fn segment(_ index: Int) -> CubicBezier<Point>
+}
+
+extension PiecewiseCubic {
+    /// Which segment the parameter is on, and where on it: before 0 the
+    /// first segment's cubic goes on, and beyond `segmentCount` the last's.
+    public fn locate(_ t: F32) -> (segment: Int, t: F32) {
+        let last = segmentCount - 1
+        if t >= F32(last) {
+            return (segment: last, t: t - F32(last))
+        }
+        if !(t > 0) {
+            return (segment: 0, t: t)
+        }
+        let index = Int(t.rounded(.Down))
+        return (segment: index, t: t - F32(index))
+    }
+
+    /// The point at the parameter, over `0...segmentCount`.
+    public fn point(at t: F32) -> Point {
+        let (index, local) = locate(t)
+        return segment(index).point(at: local)
+    }
+
+    /// The velocity at the parameter. Where two segments meet it is the
+    /// later one's.
+    public fn derivative(at t: F32) -> Point {
+        let (index, local) = locate(t)
+        return segment(index).derivative(at: local)
+    }
+
+    /// The acceleration at the parameter.
+    public fn secondDerivative(at t: F32) -> Point {
+        let (index, local) = locate(t)
+        return segment(index).secondDerivative(at: local)
+    }
+
+    /// How sharply the curve turns at the parameter: 1 over the radius of the
+    /// circle that fits it there, |v|²|a|² - (v·a)² over |v|⁶, rooted. Where
+    /// the curve stops (no velocity) it has no direction, and this gives 0.
+    ///
+    /// ```sable
+    /// let line = CubicBezier(Vector3.zero, Vector3.unitX, Vector3.unitX * 2, Vector3.unitX * 3)
+    /// assert(line.curvature(at: 0.5) == 0)
+    /// ```
+    public fn curvature(at t: F32) -> F32 {
+        let velocity = derivative(at: t)
+        let acceleration = secondDerivative(at: t)
+        let speedSquared = velocity.lengthSquared
+        if speedSquared == 0 {
+            return 0
+        }
+        let along = velocity.dot(acceleration)
+        let across = (speedSquared * acceleration.lengthSquared - along * along).maximum(0)
+        return across.squareRoot() / (speedSquared * speedSquared.squareRoot())
+    }
+
+    /// The least and the greatest corner of the box the curve fits exactly,
+    /// over `0...segmentCount`.
+    public var bounds: (minimum: Point, maximum: Point) {
+        get {
+            var (least, greatest) = segment(0).bounds
+            for i in 1..<segmentCount {
+                let (low, high) = segment(i).bounds
+                least = least.min(low)
+                greatest = greatest.max(high)
+            }
+            return (minimum: least, maximum: greatest)
+        }
+    }
+
+    /// The length of the curve over `0...segmentCount`, by Gauss and
+    /// Legendre's rule: exact for a line, and within a few millionths of it
+    /// for a curve that does not double back sharply. `ArcLengthTable` keeps
+    /// the lengths along it.
+    ///
+    /// ```sable
+    /// let line = CubicBezier(Vector2.zero, Vector2(1, 0), Vector2(2, 0), Vector2(3, 4))
+    /// assert(line.length > 5)
+    /// ```
+    public var length: F32 {
+        get {
+            var total: F32 = 0
+            for i in 0..<segmentCount {
+                let piece = segment(i)
+                for quarter in 0..<4 {
+                    total += arcLength(piece, from: F32(quarter) * 0.25, to: F32(quarter + 1) * 0.25)
+                }
+            }
+            return total
+        }
+    }
+
+    /// The point of the curve, over `0...segmentCount`, nearest the other
+    /// point, and its parameter: each sample along a segment that is nearer
+    /// than its neighbours, made exact by Newton's method, and the nearest of
+    /// those. A point as near two places of the curve gets either.
+    ///
+    /// ```sable
+    /// let line = CubicBezier(Vector2.zero, Vector2(1, 0), Vector2(2, 0), Vector2(3, 0))
+    /// let nearest = line.closestPoint(to: Vector2(1.5, 2))
+    /// assert(nearest.point.nearEqual(Vector2(1.5, 0), tolerance: 0.0001))
+    /// ```
+    public fn closestPoint(to target: Point) -> (parameter: F32, point: Point) {
+        var bestParameter: F32 = 0
+        var bestPoint = segment(0).start
+        var bestDistance = F32.infinity
+        let step = 1 / F32(closestPointSamples)
+        for i in 0..<segmentCount {
+            let piece = segment(i)
+            // Each sample nearer than both its neighbours is in a basin of
+            // its own, and is refined; the nearest of what they come to wins.
+            var before = F32.infinity
+            var here = (piece.start - target).lengthSquared
+            for k in 0...closestPointSamples {
+                let after = k == closestPointSamples ? F32.infinity : (piece.point(at: F32(k + 1) * step) - target).lengthSquared
+                if here <= before && here <= after {
+                    let t = refinedClosest(piece, target, k == closestPointSamples ? 1 : F32(k) * step)
+                    let p = piece.point(at: t)
+                    let distance = (p - target).lengthSquared
+                    if distance < bestDistance {
+                        bestDistance = distance
+                        bestParameter = F32(i) + t
+                        bestPoint = p
+                    }
+                }
+                before = here
+                here = after
+            }
+        }
+        return (parameter: bestParameter, point: bestPoint)
+    }
+}
+
+extension CubicBezier: PiecewiseCubic {
+    /// One.
+    public var segmentCount: Int => 1
+
+    /// The curve itself.
+    public fn segment(_ index: Int) -> CubicBezier<Point> {
+        precondition(index == 0, "a Bézier curve is one segment")
+        return self
+    }
+}
+
+// How many samples along a segment closestPoint starts from: a cubic has at
+// most two turns of distance in a segment, and this keeps each apart.
+const closestPointSamples = 16
+
+// Five points of Gauss and Legendre's rule over -1...1, and their weights.
+const gaussNode1: F32 = 0.5384693101056831
+const gaussNode2: F32 = 0.9061798459386640
+const gaussWeight0: F32 = 0.5688888888888889
+const gaussWeight1: F32 = 0.4786286704993665
+const gaussWeight2: F32 = 0.2369268850561891
+
+// Newton's method on (C(t) - q)·C'(t), the derivative of half the squared
+// distance, from a sample, held within the segment; the sample itself where
+// that comes to nothing nearer.
+fn refinedClosest<Point: EuclideanVector>(_ piece: CubicBezier<Point>, _ target: Point, _ sample: F32) -> F32 {
+    var t = sample
+    for _ in 0..<8 {
+        let offset = piece.point(at: t) - target
+        let velocity = piece.derivative(at: t)
+        let slope = velocity.lengthSquared + offset.dot(piece.secondDerivative(at: t))
+        if !(slope > 0) {
+            break
+        }
+        let next = (t - offset.dot(velocity) / slope).maximum(0).minimum(1)
+        if next == t {
+            break
+        }
+        t = next
+    }
+    return (piece.point(at: t) - target).lengthSquared <= (piece.point(at: sample) - target).lengthSquared ? t : sample
+}
+
+// The length of the segment between two of its parameters: ∫|C'(t)| dt.
+fn arcLength<Point: EuclideanVector>(_ piece: CubicBezier<Point>, from a: F32, to b: F32) -> F32 {
+    let half = (b - a) * 0.5
+    let middle = a + half
+    let speed0 = piece.derivative(at: middle).lengthSquared.squareRoot()
+    let speed1 = piece.derivative(at: middle - half * gaussNode1).lengthSquared.squareRoot() + piece.derivative(at: middle + half * gaussNode1).lengthSquared.squareRoot()
+    let speed2 = piece.derivative(at: middle - half * gaussNode2).lengthSquared.squareRoot() + piece.derivative(at: middle + half * gaussNode2).lengthSquared.squareRoot()
+    return half * (gaussWeight0 * speed0 + gaussWeight1 * speed1 + gaussWeight2 * speed2)
+}

@@ -15,7 +15,7 @@ module Sable.Math.Geometry
 ///
 /// ```sable
 /// let boxes = [BoundingBox(Vector3.zero, Vector3.one), BoundingBox(Vector3(5, 0, 0), Vector3(6, 1, 1))]
-/// let tree = BoundingVolumeHierarchy([0, 1], bounds: { boxes[$0] }, leafSize: 1)
+/// let tree = BoundingVolumeHierarchy([0, 1], bounds: boxes, leafSize: 1)
 /// let query = BoundingBox(Vector3(4, 0, 0), Vector3(7, 1, 1))
 /// var seen: Int[>..] = []
 /// _ = tree.visit(overlapping: query) { item in
@@ -39,30 +39,36 @@ public struct BoundingVolumeHierarchy<Payload> {
     /// The most things a leaf holds where splitting it would cost more.
     public let leafSize: Int
 
-    /// The tree of the things, each of the box the function gives it. A
-    /// node of no more than `leafSize` things is a leaf; so is one the
-    /// heuristic finds no better split of, up to four times as many.
-    public init(_ payloads: Payload[>..], bounds: (Payload) -> BoundingBox, leafSize: Int = 4) {
+    /// The tree of the things, each of the box of its index. A node of no
+    /// more than `leafSize` things is a leaf; so is one the heuristic finds
+    /// no better split of, up to four times as many.
+    public init(_ payloads: Payload[>..], bounds: BoundingBox[:], leafSize: Int = 4) {
         precondition(leafSize >= 1, "a leaf holds a thing at least")
+        precondition(bounds.count == payloads.count, "a thing has a box")
         self.leafSize = leafSize
         let count = payloads.count
+        // The boxes, their middles and their things' numbers, reordered together.
         var boxes: BoundingBox[>..] = []
         boxes.reserveCapacity(count)
         var centroids: Vector3[>..] = []
         centroids.reserveCapacity(count)
         var order: Int[>..] = []
         order.reserveCapacity(count)
+        var all = BoundingBox.empty
+        var middles = BoundingBox.empty
         for i in 0..<count {
-            let box = bounds(payloads[i])
+            let box = bounds[i]
             boxes.append(box)
             centroids.append(box.center)
             order.append(i)
+            all = all.merged(with: box)
+            middles = middles.merged(with: box.center)
         }
         var built: BvhNode[>..] = []
         built.reserveCapacity(2 * count + 1)
-        built.append(BvhNode(bounds: BoundingBox.empty, first: 0, count: I32(count)))
+        built.append(BvhNode(bounds: all, first: 0, count: I32(count)))
         if count > 0 {
-            buildBvh(&built, &order, boxes, centroids, leafSize)
+            buildBvh(&built, &order, &boxes, &centroids, middles, leafSize)
         }
         nodes = built
         var ordered: Payload[>..] = []
@@ -130,7 +136,8 @@ public struct BoundingVolumeHierarchy<Payload> {
     /// is the query: the others are this.
     ///
     /// ```sable
-    /// let tree = BoundingVolumeHierarchy([1, 2, 3], bounds: { BoundingBox(Vector3(repeating: F32($0)), Vector3(repeating: F32($0) + 0.5)) })
+    /// let boxes = [1, 2, 3].map { BoundingBox(Vector3(repeating: F32($0)), Vector3(repeating: F32($0) + 0.5)) }
+    /// let tree = BoundingVolumeHierarchy([1, 2, 3], bounds: boxes)
     /// var first = 0
     /// let finished = tree.visit(where: { _ in true }) { first = $0; return false }
     /// assert(!finished && first != 0)
@@ -344,59 +351,66 @@ fn halfArea(_ box: BoundingBox) -> F32 {
 
 // Builds the tree below the root, which holds every thing: each node is
 // split where the surface area heuristic over binned centroids prices it
-// least, or left a leaf where that is no cheaper than its things.
-fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: BoundingBox[:], _ centroids: Vector3[:], _ leafSize: Int) {
-    // (node, depth) of what is still to be split.
-    var pending: (Int, Int)[>..] = [(0, 1)]
-    var binCounts = Int[>..](repeating: 0, count: bvhBins)
-    var binBoxes = BoundingBox[>..](repeating: BoundingBox.empty, count: bvhBins)
+// least, or left a leaf where that is no cheaper than its things. The boxes
+// and centroids are reordered with their numbers, so that a node's are side
+// by side; a node's box and its centroids' are its parent's work.
+fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: inout BoundingBox[>..], _ centroids: inout Vector3[>..], _ rootMiddles: BoundingBox, _ leafSize: Int) {
+    // (node, depth, the box of its centroids) of what is still to be split.
+    var pending: (Int, Int, BoundingBox)[>..] = [(0, 1, rootMiddles)]
+    // Three axes of bins, one after another.
+    var binCounts = Int[>..](repeating: 0, count: 3 * bvhBins)
+    var binBoxes = BoundingBox[>..](repeating: BoundingBox.empty, count: 3 * bvhBins)
     var rightAreas = F32[>..](repeating: 0, count: bvhBins)
     while !pending.isEmpty {
-        let (at, depth) = pending.removeLast()
+        let (at, depth, middles) = pending.removeLast()
         let start = Int(nodes[at].first)
         let count = Int(nodes[at].count)
-        var box = BoundingBox.empty
-        var middles = BoundingBox.empty
-        for k in start..<(start + count) {
-            box = box.merged(with: boxes[order[k]])
-            middles = middles.merged(with: centroids[order[k]])
-        }
-        nodes[at].bounds = box
+        let box = nodes[at].bounds
         if count <= leafSize || depth >= bvhMaxDepth - 2 {
             continue
+        }
+        let low = middles.minimum
+        let extent = middles.size
+        let scale = Vector3(extent.x > 0 ? F32(bvhBins) / extent.x : 0, extent.y > 0 ? F32(bvhBins) / extent.y : 0, extent.z > 0 ? F32(bvhBins) / extent.z : 0)
+        for b in 0..<(3 * bvhBins) {
+            binCounts[b] = 0
+            binBoxes[b] = BoundingBox.empty
+        }
+        // One pass bins every axis.
+        for k in start..<(start + count) {
+            let middle = centroids[k]
+            let thing = boxes[k]
+            let bx = binOf(middle.x, low.x, scale.x)
+            binCounts[bx] += 1
+            binBoxes[bx] = binBoxes[bx].merged(with: thing)
+            let by = bvhBins + binOf(middle.y, low.y, scale.y)
+            binCounts[by] += 1
+            binBoxes[by] = binBoxes[by].merged(with: thing)
+            let bz = 2 * bvhBins + binOf(middle.z, low.z, scale.z)
+            binCounts[bz] += 1
+            binBoxes[bz] = binBoxes[bz].merged(with: thing)
         }
         // The cheapest split: by axis, and the bins left of it.
         var bestCost = F32.infinity
         var bestAxis = -1
         var bestBin = 0
-        let extent = middles.size
         for axis in 0..<3 {
-            if !(extent[axis] > 0) {
+            if !(scale[axis] > 0) {
                 continue
             }
-            let low = middles.minimum[axis]
-            let scale = F32(bvhBins) / extent[axis]
-            for b in 0..<bvhBins {
-                binCounts[b] = 0
-                binBoxes[b] = BoundingBox.empty
-            }
-            for k in start..<(start + count) {
-                let b = binOf(centroids[order[k]][axis], low, scale)
-                binCounts[b] += 1
-                binBoxes[b] = binBoxes[b].merged(with: boxes[order[k]])
-            }
+            let base = axis * bvhBins
             var right = BoundingBox.empty
             var b = bvhBins - 1
             while b > 0 {
-                right = right.merged(with: binBoxes[b])
+                right = right.merged(with: binBoxes[base + b])
                 rightAreas[b] = halfArea(right)
                 b -= 1
             }
             var left = BoundingBox.empty
             var leftCount = 0
             for split in 1..<bvhBins {
-                left = left.merged(with: binBoxes[split - 1])
-                leftCount += binCounts[split - 1]
+                left = left.merged(with: binBoxes[base + split - 1])
+                leftCount += binCounts[base + split - 1]
                 let rightCount = count - leftCount
                 if leftCount == 0 || rightCount == 0 {
                     continue
@@ -409,39 +423,50 @@ fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: Bound
                 }
             }
         }
+        if bestAxis < 0 && count <= 4 * leafSize {
+            // Every centroid is one point, and they are few.
+            continue
+        }
+        // A traversal step costs about what a thing's own test does.
+        if bestAxis >= 0 && bestCost >= halfArea(box) * (F32(count) - 1) && count <= 4 * leafSize {
+            continue
+        }
+        // Partition: what is left of the split first, and the boxes of each side's things and centroids.
         var middle = start
-        if bestAxis < 0 {
-            // Every centroid is one point: halves, by order.
-            if count <= 4 * leafSize {
-                continue
-            }
-            middle = start + count / 2
-        } else {
-            // A traversal step costs about what a thing's own test does.
-            if bestCost >= halfArea(box) * (F32(count) - 1) && count <= 4 * leafSize {
-                continue
-            }
-            let low = middles.minimum[bestAxis]
-            let scale = F32(bvhBins) / extent[bestAxis]
-            var end = start + count - 1
-            while middle <= end {
-                if binOf(centroids[order[middle]][bestAxis], low, scale) < bestBin {
-                    middle += 1
-                } else {
-                    let held = order[middle]
-                    order[middle] = order[end]
-                    order[end] = held
-                    end -= 1
-                }
+        var end = start + count - 1
+        var leftBox = BoundingBox.empty
+        var rightBox = BoundingBox.empty
+        var leftMiddles = BoundingBox.empty
+        var rightMiddles = BoundingBox.empty
+        while middle <= end {
+            // Where every centroid is one point: halves, by order.
+            let goesLeft = bestAxis < 0 ? middle < start + count / 2 : binOf(centroids[middle][bestAxis], low[bestAxis], scale[bestAxis]) < bestBin
+            if goesLeft {
+                leftBox = leftBox.merged(with: boxes[middle])
+                leftMiddles = leftMiddles.merged(with: centroids[middle])
+                middle += 1
+            } else {
+                let heldOrder = order[middle]
+                order[middle] = order[end]
+                order[end] = heldOrder
+                let heldBox = boxes[middle]
+                boxes[middle] = boxes[end]
+                boxes[end] = heldBox
+                let heldMiddle = centroids[middle]
+                centroids[middle] = centroids[end]
+                centroids[end] = heldMiddle
+                rightBox = rightBox.merged(with: boxes[end])
+                rightMiddles = rightMiddles.merged(with: centroids[end])
+                end -= 1
             }
         }
         let first = nodes.count
-        nodes.append(BvhNode(bounds: BoundingBox.empty, first: I32(start), count: I32(middle - start)))
-        nodes.append(BvhNode(bounds: BoundingBox.empty, first: I32(middle), count: I32(start + count - middle)))
+        nodes.append(BvhNode(bounds: leftBox, first: I32(start), count: I32(middle - start)))
+        nodes.append(BvhNode(bounds: rightBox, first: I32(middle), count: I32(start + count - middle)))
         nodes[at].first = I32(first)
         nodes[at].count = 0
-        pending.append((first + 1, depth + 1))
-        pending.append((first, depth + 1))
+        pending.append((first + 1, depth + 1, rightMiddles))
+        pending.append((first, depth + 1, leftMiddles))
     }
 }
 

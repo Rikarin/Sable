@@ -1437,8 +1437,9 @@ less well, for a small set of first bytes; and on `\w+`, where each of the
 
 What runs at each opt-level is docs/05 §5.2.11's table. At `-O2` and `-O3`,
 in order (`SilPassManager.Optimising`): devirtualisation, speculative
-devirtualisation, borrowing loads, inlining, simplification, the ARC passes,
-loop versioning, simplification again (#179).
+devirtualisation, borrowing loads, inlining, simplification, splitting
+temporaries' slots, the ARC passes, iterator loops brought to a counted shape,
+loop versioning, simplification again (#179, #228).
 
 - **Devirtualisation.** A `class_method` every possible class answers with
   one function is a direct call (`Devirtualise`). One that can reach one or
@@ -1529,6 +1530,92 @@ array or inline block in the frame, which the runtime's operations on them
 read; a copy of an upcast of an object made
 in the function (shapes' boxes); and devirtualising a speculative call by
 profile rather than by class shape.
+
+### Vectorisation, as implemented
+
+Loops over arrays are left to LLVM's loop vectoriser (#228), which the SIL
+passes give loops it can take: one way out, a count it can work out, no
+call and no trap in the body.
+
+- **Iterator loops** (`CanonicalLoops`, before loop versioning). Generic code
+  over a Sequence going through an array (`map`, `filter`, `toArray`)
+  inlines its iterator's `next()`. `SplitSlots` first gives each field
+  of the iterator's slot (`$iterator`) a slot of its own, so that its
+  position, trivial, is a value (`PromoteSlots`) where the struct, holding the
+  array, could not be. The Optional `next()` makes on each of its two paths
+  then meets a `switch_enum` in a block that carries the position too: each
+  path branches to its case's block instead, which takes the position
+  (jump threading over a just-made enum). Only an array iterator's switch is
+  threaded — in a loop, deciding whether it goes round again, carrying more
+  than the enum, its payload an array's element, and not a `try?`'s — as
+  threading others (a string's, a tree's, a `try?`'s) moved what LLVM
+  inlined and versioned and cost instructions (format-locale, sorted-set and
+  immutable-list 0.3–0.6 % more). The header's `i >= n` leaving the loop becomes `i < n`
+  entering it, the shape loop versioning knows.
+- **Results by index.** A loop of one block from 0 while the index is below
+  an array's count that appends to an array of trivial elements, empty
+  before it, once a turn, with no other way out, gives the array its count of
+  holes before the loop (`array_append_holes`) and writes each element at the
+  index (`array_set_unique`): no call a turn, one allocation of the size
+  wanted (SortBench's allocations fall from 29 to 21 MiB). A loop known to be short
+  — a branch on the count against a literal below 16 before it, as sort's
+  `items.count <= 1` — is left as written, as its check before would cost
+  more than it saves.
+- **Scoped noalias.** The array so written is new, and nothing in the loop
+  has it but the write: its loads and stores are in a scope of their own
+  (`!alias.scope`) and the loop's reads of other arrays are not in it
+  (`!noalias`), so LLVM needs no overlap check at run time. Arrays the loop
+  was given (inout, a field) are not marked: a borrow without a count of its
+  own could share a buffer the uniqueness check counted once, so nothing
+  short of the exclusivity checker's results would make it provably correct.
+- **Loop versioning and overflow** (`VersionLoops`, `ProveNoOverflow`): one
+  bounds check before the loop, the unchecked copy run when it passes, and
+  integer overflow checked after the loop, as above (#179).
+- **Float sums** reassociate only when asked: `@reassociate` on a function
+  (spec/SYNTAX.md §22, the compiler's attribute table) marks its F32 and F64
+  additions, subtractions, multiplications and divisions `[reassoc]` in SIL,
+  kept on each instruction where it is inlined, and `fadd reassoc` in LLVM,
+  so that a sum vectorises with lanes of partial sums. Without it the order
+  is the order written: on arm64 LLVM still vectorises an F64 sum or dot
+  product strictly in order; on x86-64 it does not.
+
+What vectorises, checked by `VectorizationTests` on the host (arm64; x86-64
+runs only in CI): copy, element-wise F64 arithmetic into a third array, a
+strided copy, a max search, Int sums, differences and multiply-adds, I32 dot
+products and products into a third array, F64 dot products (in order, on
+arm64), `map` of an Int or F64 array to a new one, and a float sum with
+`@reassociate`. An Int dot product does not: NEON has no 64-bit multiply.
+`contains` and a byte search are the library's own vector code
+(`Array+VectorSearch.sb`, the runtime's byte search), as their early exits
+are not LLVM's to take over an array whose end it cannot see.
+
+**The report over the library.** `sable test <module> --vectorize-report`
+(and `sable bench`) report the loops of the optimised harness, the library's
+among them: run over the tests of Sable.Core's, Sable.Collections', Sable.Text's, Sable.Math's, Sable.IO.Compression's and Sable.Crypto's, it saw 1,489 of lib/'s loops
+reached from them; 6 vectorise (Array+Aggregates.sb's sum,
+Array+VectorSearch.sb's tail and Sable.Math's vector kernels, which are
+SIMD already). The rest, by the first of LLVM's reasons in this order:
+
+| Loops | LLVM's reason | What it is |
+|---|---|---|
+| 545 | read with atomic ordering or volatile read | a retain or release in the loop: the object's flags are read atomically (ArrayVec, the collections' element copies, string building) |
+| 305 | could not determine number of loop iterations | a walk whose end the loop finds: trees, lists, cursors, `while let` (BTree, the parsers) |
+| 180 | cannot vectorize uncountable loop | the same, the loop's exit not a count (iterators over hashed and linked structures) |
+| 170 | call instruction cannot be vectorized | a call that is not inlined: hashing, comparing through a witness, the runtime's string and array operations |
+| 83 | early exit loop with more than one early exit | a search that returns from inside, or `break`s two ways (BTree's lookups) |
+| 74 | value that could not be identified as reduction is used outside the loop | a running state that is no sum or minimum: hash rounds, checksums, decoders' bit buffers |
+| 45 | cannot identify array bounds | indices LLVM cannot bound: computed from data (Argon2's blocks, table lookups) |
+| 32 | potentially faulting early exit loop | an early exit over an array whose end LLVM cannot see (`allSatisfy`, `firstIndex`) |
+| 16 | early exit loop with writes to memory | a loop that stores and may leave early |
+| 16 | control flow cannot be substituted for a select | a branch in the body that is not a choice of values |
+| 17 | the rest | an unsupported switch, a recurrence, an early exit's shape, or no reason given |
+
+Most of it is not the loop vectoriser's to change: loops that retain or
+release (the atomic read is of an object's flags), walk trees and lists,
+parse, or call. What could still move: loops whose only obstacle is an
+early exit with several ways out (a search returning from inside), which
+want the library's vector searches; and the ARC traffic of loops over
+arrays of references, #228's borrowed element access.
 
 ### Async, as implemented
 

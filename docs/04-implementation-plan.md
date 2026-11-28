@@ -610,7 +610,13 @@ struct's field (`Box<T>`) and a call that may throw too. An array of
 references holds what is appended, set or lent to it, in a variable or a
 part of one; one in an object's or a region's memory holds what is put in
 it there, held to rule 4 as a store is, and a variable's address lent to a
-call that keeps what it is given is kept. A closure given to a callee not
+call that keeps what it is given is kept. An `inout` parameter is the
+caller's storage — a variable, an object's field or a region's memory — so
+what the heap holds, put there, is checked where the caller lends it: each
+function is summarised (to a fixed point) by the parameters it may put it in,
+itself or through a call it passes them on to; a region's memory lent to one
+is rejected at the call, a variable lent to one holds it after, and a callee
+not known may put it in whatever it is lent. A closure given to a callee not
 known — a closure value, a protocol requirement, a method an override may
 change, a function without a body — is kept unless the callee's type says
 its parameter is not `@escaping`: `@escaping` is part of the function type

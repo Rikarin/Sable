@@ -986,6 +986,103 @@ public sealed partial class UnspecialisedGenericTests {
         Assert.Contains(compiled, static f => f.StartsWith("Test.occurrences$generic$closure", StringComparison.Ordinal));
     }
 
+    /// <summary>
+    ///     A generic union keeps a function of its type parameters' values in
+    ///     the generic convention, whatever its instance: matched where its
+    ///     types are known, the payload is given at the concrete type, through
+    ///     a thunk — one that throws 'E' with E = Never as one that does not
+    ///     throw, one that throws an error of its own, an optional one, an
+    ///     async one.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AGenericUnionsFunctionIsMatchedAtItsConcreteType(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        Assert.Equal(
+            "1\n42\n42\nran 1\nfailed 3\nmaybe 2\nnone\nlater 4\n",
+            AssertAgree(
+                """
+                module Test
+
+                struct Bad: Error {
+                    let code: Int
+                }
+
+                union Answer<A, R, E: Error> {
+                    Value(R)
+                    Failure(E)
+                    Run((A) throws(E) -> R)
+                    Maybe(((A) -> R)?)
+                    Later(async (A) -> R)
+                }
+
+                final class Stub<A, R, E: Error> {
+                    let matches: (A) -> Bool
+                    var answers: Answer<A, R, E>[>..]
+                    var at: Int
+
+                    init(_ matches: @escaping (A) -> Bool) {
+                        self.matches = matches
+                        answers = []
+                        at = 0
+                    }
+
+                    fn next() -> Answer<A, R, E> {
+                        let answer = answers[at < answers.count ? at : answers.count - 1]
+                        at += 1
+                        return answer
+                    }
+                }
+
+                @main
+                fn main() async {
+                    let stub = Stub<Int, Int, Never>({ _ in true })
+                    stub.answers.append(.Value(1))
+                    stub.answers.append(.Run({ x in x + 1 }))
+                    for _ in 0..<3 {
+                        match stub.next() {
+                            case .Value(let value) => { print(value) }
+                            case .Failure(_) => { print("failed") }
+                            case .Run(let body) => { print(body(41)) }
+                            case .Maybe(_) => { print("maybe") }
+                            case .Later(_) => { print("later") }
+                        }
+                    }
+
+                    let other = Stub<Int, String, Bad>({ _ in true })
+                    let checked = { (x: Int) throws(Bad) -> String in
+                        if x > 2 {
+                            throw Bad { code: x }
+                        }
+                        return "ran \(x)"
+                    }
+                    other.answers.append(.Run(checked))
+                    other.answers.append(.Run(checked))
+                    other.answers.append(.Maybe({ x in "maybe \(x)" }))
+                    other.answers.append(.Maybe(none))
+                    other.answers.append(.Later({ x in "later \(x)" }))
+                    for x in 0..<5 {
+                        match other.next() {
+                            case .Value(let value) => { print(value) }
+                            case .Failure(let error) => { print("failed \(error.code)") }
+                            case .Run(let body) => {
+                                do {
+                                    print(try body(x * 2 + 1))
+                                } catch {
+                                    print("failed \(error.code)")
+                                }
+                            }
+                            case .Maybe(let body) => { print(body?(x) ?? "none") }
+                            case .Later(let body) => { print(await body(x)) }
+                        }
+                    }
+                }
+                """
+            ).Stdout
+        );
+    }
+
     [Fact]
     public void AnErrorOfAnAssociatedTypeIsThrownOnAsAnyError() {
         Prints(

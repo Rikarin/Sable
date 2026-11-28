@@ -7169,8 +7169,8 @@ public sealed partial class SilGen {
 
                 case BoundBindingPattern binding:
                     if (SlotFor(binding.Local, binding.Syntax) is not null) {
-                        // A function a generic union keeps in its own convention, as the one it has here.
-                        if (value.Type is ThickFunctionType && LowerType(binding.Local.Type) is ThickFunctionType here && here != value.Type) {
+                        // A function a generic union keeps in its own convention, as the one it has here: an optional one too.
+                        if (value.Type is ThickFunctionType or EnumType { Cases: [("Some", ThickFunctionType), ("None", null)] } && LowerType(binding.Local.Type) is { } here && here != value.Type) {
                             BindLocal(binding.Local, AsFunction(value, here), binding.Syntax);
                             Branch(matched);
                             return;

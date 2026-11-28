@@ -3109,8 +3109,13 @@ public sealed partial class SilGen {
         var taken = source.Parameters.Length - (inError ? 1 : 0);
         var outResult = WritesResult(target) && own == taken + 1;
         var inResult = !outResult && WritesResult(source) && taken == own + 1;
+
+        // One that throws a type parameter's error, called where it is
+        // 'Never' ('throws(E)' with E = Never, which the type has as not
+        // throwing): it cannot throw, and its error has nowhere to go.
+        var never = source.Thrown is { } thrown && SilType.MentionsOpaque(thrown) && target.Thrown is null;
         if (own - (outResult ? 1 : 0) != taken - (inResult ? 1 : 0) || target.IsAsync != source.IsAsync
-            || source.Thrown is not null && source.Thrown != target.Thrown && (target.Thrown is null || !outError && !inError)) {
+            || source.Thrown is not null && source.Thrown != target.Thrown && !never && (target.Thrown is null || !outError && !inError)) {
             return null;
         }
 
@@ -3177,7 +3182,7 @@ public sealed partial class SilGen {
         // Where the closure writes its error: where this one's caller says, or a slot it is taken from.
         AllocStackInst? failure = null;
         if (inError) {
-            SilValue at = outError ? given[own] : failure = Slot(target.Thrown!, unmanaged: false);
+            SilValue at = outError ? given[own] : failure = Slot(target.Thrown ?? SilType.Unit, unmanaged: false);
             arguments.Add(at.Type == source.Parameters[^1] ? at : entry.Append(new BuiltinInst("opaque_cast", source.Parameters[^1], at)));
         }
 
@@ -3242,19 +3247,24 @@ public sealed partial class SilGen {
                 failed.Append(new EndBorrowInst(function));
             }
 
-            SilValue raised = error;
-            if (outError) {
-                if (!inError) {
-                    failed.Append(new StoreInst(error, failed.Append(new BuiltinInst("opaque_cast", SilType.Address(error.Type), given[own])), StoreKind.Init));
+            if (never) {
+                Free(failed);
+                failed.Append(new UnreachableInst());
+            } else {
+                SilValue raised = error;
+                if (outError) {
+                    if (!inError) {
+                        failed.Append(new StoreInst(error, failed.Append(new BuiltinInst("opaque_cast", SilType.Address(error.Type), given[own])), StoreKind.Init));
+                    }
+
+                    raised = given[own];
+                } else if (failure is not null) {
+                    raised = failed.Append(new LoadInst(failure, failure.ElementType.IsTrivial ? LoadKind.Trivial : LoadKind.Take));
                 }
 
-                raised = given[own];
-            } else if (failure is not null) {
-                raised = failed.Append(new LoadInst(failure, failure.ElementType.IsTrivial ? LoadKind.Trivial : LoadKind.Take));
+                Free(failed);
+                failed.Append(new ThrowInst(raised));
             }
-
-            Free(failed);
-            failed.Append(new ThrowInst(raised));
         }
 
         module.Add(thunk);

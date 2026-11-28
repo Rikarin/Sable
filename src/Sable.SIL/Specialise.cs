@@ -236,6 +236,14 @@ sealed class Specialiser(SilModule module, bool forSize) {
             return null;
         }
 
+        if (Endless(plan) is { } endless) {
+            if (Environment.GetEnvironmentVariable("SABLE_SPECIALISE_TRACE") is not null) {
+                Console.Error.WriteLine($"not specialised {plan.Key}: {endless}");
+            }
+
+            return null;
+        }
+
         var start = _made.Count;
         var cloner = new SpecialisedCopy(this, plan);
         if (cloner.Shell() is not { } copy) {
@@ -247,7 +255,15 @@ sealed class Specialiser(SilModule module, bool forSize) {
         _made.Add((plan.Key, copy, plan.Generic.Name));
         _copiesOf[plan.Generic.Name] = _copiesOf.GetValueOrDefault(plan.Generic.Name) + 1;
         module.Add(copy);
-        if (!cloner.Fill()) {
+        _filling.Add(plan);
+        bool filled;
+        try {
+            filled = cloner.Fill();
+        } finally {
+            _filling.RemoveAt(_filling.Count - 1);
+        }
+
+        if (!filled) {
             // Taken back with every copy made for it, which may call it.
             foreach (var (key, taken, generic) in _made.Skip(start)) {
                 _copies.Remove(key);
@@ -262,6 +278,66 @@ sealed class Specialiser(SilModule module, bool forSize) {
 
         return copy;
     }
+
+    /// <summary>The copies being filled, outermost first: those whose calls are specialised as they are made.</summary>
+    readonly List<Plan> _filling = [];
+
+    /// <summary>
+    ///     Why a copy would be one of an endless series, or null: polymorphic
+    ///     recursion, as <c>SilGen.EndlessInstances</c> finds it in a
+    ///     specialised build — a copy being filled of the same function
+    ///     calls it, directly or through others, with a type built from its
+    ///     own, as <c>deep((x, x), n - 1)</c> in <c>deep&lt;T&gt;</c> does.
+    ///     Each copy would ask for a larger one; with the types doubling,
+    ///     their names would outgrow memory long before
+    ///     <see cref="Specialise.MaxCopies" />. The copy that asks is not
+    ///     made, so its caller calls the generic function, which serves
+    ///     every type.
+    /// </summary>
+    string? Endless(Plan plan) {
+        foreach (var outer in _filling) {
+            if (!ReferenceEquals(outer.Generic, plan.Generic)) {
+                continue;
+            }
+
+            foreach (var (parameter, after) in plan.Types) {
+                if (outer.Types.TryGetValue(parameter, out var before) && Grows(before, after)) {
+                    return $"{parameter} = {before} leads to {parameter} = {after}, a larger type again, without end";
+                }
+            }
+
+            for (var i = 0; i < Math.Min(outer.Tables.Count, plan.Tables.Count); i++) {
+                if (Grows(outer.Tables[i].Conformer, plan.Tables[i].Conformer)) {
+                    return $"{outer.Tables[i].Conformer}: {outer.Tables[i].Protocol} leads to {plan.Tables[i].Conformer}, a larger type again, without end";
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>True when <paramref name="after" /> is made of <paramref name="before" /> and more.</summary>
+    static bool Grows(SilType before, SilType after) {
+        var part = before.ToString();
+        return after.ToString() != part && Occurs(part, after);
+    }
+
+    /// <summary>True when the type written <paramref name="part" /> is <paramref name="type" />, or one of the types it is made of.</summary>
+    static bool Occurs(string part, SilType type) =>
+        type.ToString() == part
+        || type switch {
+            NominalType nominal => nominal.TypeArguments.Any(a => Occurs(part, a)),
+            ArrayType array => Occurs(part, array.Element),
+            SliceType slice => Occurs(part, slice.Element),
+            FixedArrayType array => Occurs(part, array.Element),
+            InlineArrayType array => Occurs(part, array.Element),
+            AddressType address => Occurs(part, address.Pointee),
+            TupleType tuple => tuple.Elements.Any(e => Occurs(part, e)),
+            ThickFunctionType function => Occurs(part, function.Signature),
+            FunctionType function => function.Parameters.Any(p => Occurs(part, p)) || Occurs(part, function.Result)
+                                     || function.Thrown is { } thrown && Occurs(part, thrown),
+            _ => false,
+        };
 
     /// <summary>A name for a new function, not yet taken.</summary>
     internal string FreshName(string name) {
@@ -1052,11 +1128,31 @@ sealed partial class SpecialisedCopy(Specialiser specialiser, Specialiser.Plan p
 
     void Body() {
         var order = SilVerifier.ReversePostorder(_generic);
+
+        // A case block whose payload the copy's enum does not carry — the
+        // 'Some' of a 'T?' with T Never or Void, which is 'Void?' — takes
+        // nothing: its payload is the unit value.
+        var carriesNothing = new HashSet<SilBlock>(ReferenceEqualityComparer.Instance);
+        foreach (var switchEnum in order.SelectMany(static b => b.Instructions).OfType<SwitchEnumInst>()) {
+            if (switchEnum.Value.Type is EnumType generic) {
+                foreach (var (caseIndex, target) in switchEnum.Cases) {
+                    if (CarriesNothing(generic, caseIndex)) {
+                        carriesNothing.Add(target);
+                    }
+                }
+            }
+        }
+
         foreach (var block in order) {
             var copy = _copy.AddBlock();
             copy.Outcome = block.Outcome;
             _blocks[block] = copy;
             if (block == _generic.Entry) {
+                continue;
+            }
+
+            if (carriesNothing.Contains(block) && block.Arguments is [var payload]) {
+                _values[payload] = copy.Append(new TupleInst(new TupleType([])) { Location = block.Instructions.FirstOrDefault()?.Location });
                 continue;
             }
 
@@ -1179,9 +1275,14 @@ sealed partial class SpecialisedCopy(Specialiser specialiser, Specialiser.Plan p
                 Map(instruction, Emit(new StructInst(AsStruct(Substitute(structInst.StructType)), [..structInst.Operands.Select(Value)]), instruction));
                 return;
 
+            // The unit value a 'T?' with T Never or Void would carry is not carried: the copy's 'Some' has no payload.
             case EnumInst enumInst:
-                Map(instruction, Emit(new EnumInst(AsEnum(Substitute(enumInst.EnumType)), enumInst.Case, enumInst.Payload is { } payload ? Value(payload) : null), instruction));
+                Map(instruction, Emit(new EnumInst(AsEnum(Substitute(enumInst.EnumType)), enumInst.Case,
+                    enumInst.Payload is { } payload && !CarriesNothing(enumInst.EnumType, enumInst.Case) ? Value(payload) : null), instruction));
                 return;
+
+            case EnumPayloadAddrInst payloadAddress when CarriesNothing(payloadAddress.EnumType, payloadAddress.Case):
+                throw new Refused($"the address of a payload {Substitute(payloadAddress.EnumType)} does not carry in #{payloadAddress.EnumType.Cases[payloadAddress.Case].Name}");
 
             case TupleInst tupleInst:
                 Map(instruction, Emit(new TupleInst(Substitute(tupleInst.TupleType) as TupleType ?? throw new Refused("a tuple that is not one"), [..tupleInst.Operands.Select(Value)]), instruction));
@@ -1609,6 +1710,17 @@ sealed partial class SpecialisedCopy(Specialiser specialiser, Specialiser.Plan p
     static bool IsStored(SilType type) => type is ThickFunctionType && (type.ToString().Contains($"@opaque({Symbols.TypeParameterSymbol.StoredPrefix}", StringComparison.Ordinal)
                                                                         || type.ToString().Contains($"$opaque${Symbols.TypeParameterSymbol.StoredPrefix}", StringComparison.Ordinal));
 
+    /// <summary>
+    ///     True for the 'Some' of a generic body's 'T?' whose T the copy has
+    ///     as a value of no bytes, Never or Void: the copy's optional is
+    ///     'Void?', which carries nothing (<see cref="SubstituteNominal" />).
+    ///     Asked without making the copy's type, which a body's every switch
+    ///     asks of.
+    /// </summary>
+    bool CarriesNothing(EnumType generic, int caseIndex) =>
+        TypeMetadata.IsOptional(generic) && !generic.IsUnion && caseIndex < generic.Cases.Count
+        && generic.Cases[caseIndex].Payload is OpaqueType { Name: var name } && Associated(name) == SilType.Unit;
+
     static StructType AsStruct(SilType type) => type as StructType ?? throw new Refused($"{type} is not a struct");
     static EnumType AsEnum(SilType type) => type as EnumType ?? throw new Refused($"{type} is not an enum");
     static ClassType AsClass(SilType type) => type as ClassType ?? throw new Refused($"{type} is not a class");
@@ -1691,8 +1803,11 @@ sealed partial class SpecialisedCopy(Specialiser specialiser, Specialiser.Plan p
                 copy.ConditionalConformances.AddRange(enumType.ConditionalConformances);
                 copy.TypeArguments = [..enumType.TypeArguments.Select(Substitute)];
                 _module.MeetConditionalConformances(copy);
+                // An optional of a value of no bytes, Never or Void, is 'Void?', whose 'Some' carries nothing (SilGen.Lower).
+                var optional = TypeMetadata.IsOptional(enumType) && !enumType.IsUnion;
                 foreach (var (caseName, payload) in enumType.Cases) {
-                    copy.Cases.Add((caseName, payload is null ? null : Substitute(payload)));
+                    var substituted = payload is null ? null : Substitute(payload);
+                    copy.Cases.Add((caseName, optional && substituted == SilType.Unit ? null : substituted));
                 }
 
                 foreach (var (caseName, labels) in enumType.PayloadLabels) {

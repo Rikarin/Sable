@@ -198,6 +198,24 @@ public static partial class RootChecker {
             }
         }
 
+        // The caller's storage each function may put what the heap holds in, to a fixed point.
+        var heapStores = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
+        var lending = module.Functions.Where(static f => f.Blocks.Count > 0 && f.Entry.Arguments.Any(static a => a.Type is AddressType)).ToList();
+        for (var round = 0; round < lending.Count + 2; round++) {
+            var changed = false;
+            foreach (var function in lending) {
+                var into = HeapStores(function, Anchors(function, summaries, localResults, heapStores: heapStores), heapStores);
+                if (into.Count > 0 && (!heapStores.TryGetValue(function.Name, out var old) || !old.SetEquals(into))) {
+                    heapStores[function.Name] = into;
+                    changed = true;
+                }
+            }
+
+            if (!changed) {
+                break;
+            }
+        }
+
         foreach (var function in module.Functions) {
             if (summaries.TryGetValue(function.Name, out var summary) && HoldsReference(function.Type.Result, bare: true)) {
                 function.ResultRoots = [..summary.Order()];
@@ -209,14 +227,14 @@ public static partial class RootChecker {
 
             var before = diagnostics.Count;
             var contents = new Dictionary<AllocStackInst, HashSet<Anchor>>();
-            var anchors = Anchors(function, summaries, localResults, contents);
+            var anchors = Anchors(function, summaries, localResults, contents, heapStores: heapStores);
             CheckReturns(function, anchors, source, diagnostics);
             CheckGenericResults(function, localResults, source, diagnostics);
             CheckEscapingClosures(function, anchors, contents, escaping, source, diagnostics);
-            CheckStores(function, anchors, source, diagnostics);
+            CheckStores(function, anchors, heapStores, source, diagnostics);
             // A closure that captured a region, not what it held, is not stale after a reset.
             var resetAnchors = function.Blocks.Any(static b => b.Instructions.Any(static i => i is BuiltinInst { Name: "region_reset" }))
-                ? Anchors(function, summaries, localResults, regionCaptures: false)
+                ? Anchors(function, summaries, localResults, regionCaptures: false, heapStores: heapStores)
                 : anchors;
             CheckLiveness(function, anchors, resetAnchors, source, diagnostics);
             CheckExclusive(function, anchors, summaries, source, diagnostics);
@@ -228,8 +246,14 @@ public static partial class RootChecker {
     // Anchors
     // =======================================================================
 
+    /// <param name="heapStores">
+    ///     What each function may put of the heap's in the caller's storage
+    ///     it is given (<see cref="HeapStores" />): a variable lent to one
+    ///     holds it after the call. Null where it is not yet known.
+    /// </param>
     static Dictionary<SilValue, HashSet<Anchor>> Anchors(SilFunction function, Dictionary<string, HashSet<int>> summaries,
-        Dictionary<string, string>? localResults = null, Dictionary<AllocStackInst, HashSet<Anchor>>? contents = null, bool regionCaptures = true) {
+        Dictionary<string, string>? localResults = null, Dictionary<AllocStackInst, HashSet<Anchor>>? contents = null, bool regionCaptures = true,
+        Dictionary<string, HashSet<int>>? heapStores = null) {
         var anchors = new Dictionary<SilValue, HashSet<Anchor>>();
         var stored = contents ?? new Dictionary<AllocStackInst, HashSet<Anchor>>();
 
@@ -267,9 +291,12 @@ public static partial class RootChecker {
             return grew;
         }
 
-        // A variable lent to a call ('inout', '&') may be given any reference the call is given.
-        bool Lent(IEnumerable<SilValue> arguments) {
+        // A variable lent to a call ('inout', '&') may be given any reference the call is given,
+        // and what the heap holds where the callee may put it there.
+        bool Lent(SilInstruction call, IEnumerable<SilValue> arguments) {
             List<SilValue> list = [..arguments];
+            var grew = heapStores is not null
+                       && Hold([HeapAnchor.Instance], [..GivenTheHeap(call, function, heapStores).Select(static g => RootSlot(g.Argument)).OfType<AllocStackInst>().Distinct()]);
             var parts = list.Where(static a => a.Type is AddressType { Pointee: var p } && HoldsReference(p) && RootSlot(a) is not null).ToList();
             var slots = parts.Select(static a => RootSlot(a)!).Concat(list.OfType<AllocStackInst>().Where(static s => HoldsReference(s.ElementType))).Distinct().ToList();
             return slots.Count > 0 && Hold(
@@ -278,7 +305,7 @@ public static partial class RootChecker {
                     ..slots.SelectMany(s => stored.GetValueOrDefault(s) ?? []),
                 ],
                 slots
-            );
+            ) | grew;
         }
 
         // What a call gives back through an address, in the generic convention.
@@ -502,7 +529,7 @@ public static partial class RootChecker {
                                 changed |= Add(apply, CallResult(apply.Callee, [..apply.Arguments], apply.Type, summaries, Of, Contents));
                             }
 
-                            changed |= Lent(apply.Arguments);
+                            changed |= Lent(apply, apply.Arguments);
                             changed |= GenericResults(apply, apply.Callee, [..apply.Arguments]);
                             break;
 
@@ -552,7 +579,7 @@ public static partial class RootChecker {
                                 changed |= Add(result, CallResult(tryApply.Callee, [..tryApply.Arguments], result.Type, summaries, Of, Contents));
                             }
 
-                            changed |= Lent(tryApply.Arguments);
+                            changed |= Lent(tryApply, tryApply.Arguments);
                             changed |= GenericResults(tryApply, tryApply.Callee, [..tryApply.Arguments]);
                             break;
                     }
@@ -992,58 +1019,165 @@ public static partial class RootChecker {
     ///     only into the heap. A local, a parameter, another region would
     ///     each be gone while the stored reference still could be read.
     /// </summary>
-    static void CheckStores(SilFunction function, Dictionary<SilValue, HashSet<Anchor>> anchors, SourceText source, DiagnosticBag diagnostics) {
+    /// <remarks>
+    ///     The caller's storage, given by address ('inout', '&amp;'), may be
+    ///     a variable or a region's memory: what the heap holds, put there,
+    ///     is checked where the caller lends it (<see cref="HeapStores" />).
+    /// </remarks>
+    static void CheckStores(SilFunction function, Dictionary<SilValue, HashSet<Anchor>> anchors, Dictionary<string, HashSet<int>> heapStores,
+        SourceText source, DiagnosticBag diagnostics) {
         // What a closure captures is held to where the closure goes, not to the heap its context is in.
         var contexts = Contexts(function);
-        var result = function.ParameterNames.IndexOf("$out");
-        foreach (var block in function.Blocks) {
-            foreach (var (instruction, address, value) in block.Instructions.SelectMany(i => Puts(i, contexts))) {
+        void Report(SilInstruction at, string root, string into, string through = "") =>
+            diagnostics.Error(
+                ErrorCode.ERR_ReferenceOutlivesRoot,
+                SpanOf(at, source),
+                $"cannot store a reference rooted in {root} into {into}{through}: what is stored there may refer only into the same region. "
+                + "To fix it: allocate what it refers to in that region too (r.alloc(…)); or store a copy of the value instead of a reference to it"
+            );
+
+        foreach (var instruction in function.Blocks.SelectMany(static b => b.Instructions)) {
+            foreach (var (at, address, value) in Puts(instruction, contexts)) {
                 var destination = anchors.GetValueOrDefault(address) ?? [];
 
                 // The indirect result is the caller's variable, given back as a
                 // result is: no region's memory. What is stored there is held
                 // to rule 3 (LocalGenericResult), and to rule 4 where the
                 // caller puts it.
-                if (destination.Count > 0 && destination.All(a => a is ParameterAnchor { Index: var i } && i == result)) {
+                if (IsResult(destination, function)) {
                     continue;
                 }
 
-                var heap = destination.Contains(HeapAnchor.Instance);
-                var captured = destination.Count > 0 && destination.All(static a => a is CapturesAnchor);
+                var lent = IsCallersStorage(destination, function);
                 foreach (var anchor in anchors.GetValueOrDefault(value) ?? []) {
-                    // A closure parameter kept is the caller's to check, and what a
-                    // closure captured is checked where it is made (CheckEscapingClosures).
-                    // A variable it captured outlives its call, as the heap does.
-                    if (destination.Contains(anchor) && !(heap && anchor is not HeapAnchor) || IsClosureParameter(anchor, function)
-                        || anchor is CapturesAnchor && heap || captured && anchor is HeapAnchor) {
+                    if (lent && anchor is HeapAnchor || Refused(destination, anchor, function) is not { } into) {
                         continue;
                     }
 
-                    var into = heap
-                        ? "an object's field, which may outlive it"
-                        : captured
-                        ? "a variable the closure captured, which outlives its call"
-                        : destination.OfType<LocalAnchor>().FirstOrDefault() is { } region
-                            ? Describe(region.Slot, function)
-                            : destination.OfType<ParameterAnchor>().FirstOrDefault() is { } lent
-                                ? $"region '{(lent.Index < function.ParameterNames.Count ? function.ParameterNames[lent.Index] : "?")}', passed in"
-                                : "storage that outlives it";
-                    var root = anchor switch {
+                    Report(at, anchor switch {
                         LocalAnchor local => Describe(local.Slot, function),
-                        ParameterAnchor parameter => $"parameter '{(parameter.Index < function.ParameterNames.Count ? function.ParameterNames[parameter.Index] : "?")}'",
+                        ParameterAnchor parameter => $"parameter '{ParameterName(function, parameter.Index)}'",
                         CapturesAnchor => "what the closure captured",
                         _ => "the heap",
-                    };
-                    diagnostics.Error(
-                        ErrorCode.ERR_ReferenceOutlivesRoot,
-                        SpanOf(instruction, source),
-                        $"cannot store a reference rooted in {root} into {into}: what is stored there may refer only into the same region. "
-                        + "To fix it: allocate what it refers to in that region too (r.alloc(…)); or store a copy of the value instead of a reference to it"
-                    );
+                    }, into);
                     break;
                 }
             }
+
+            // What a call may put of the heap's in what it is lent: a variable
+            // holds it after (Anchors), the caller's storage is its caller's
+            // to check, and other memory is held to rule 4 here.
+            foreach (var (argument, parameter) in GivenTheHeap(instruction, function, heapStores)) {
+                var destination = anchors.GetValueOrDefault(argument) ?? [];
+                if (RootSlot(argument) is not null || destination.Count == 0 || IsResult(destination, function) || IsCallersStorage(destination, function)
+                    || Refused(destination, HeapAnchor.Instance, function) is not { } into) {
+                    continue;
+                }
+
+                Report(instruction, "the heap", into, parameter is var (callee, name)
+                    ? $", as '{callee}' may through its parameter '{name}'"
+                    : ", as the function called here, whose body is not seen, may through what it is lent");
+            }
         }
+    }
+
+    static string ParameterName(SilFunction function, int index) => index < function.ParameterNames.Count ? function.ParameterNames[index] : "?";
+
+    /// <summary>The indirect result alone: the caller's variable, given back as a result is.</summary>
+    static bool IsResult(HashSet<Anchor> destination, SilFunction function) =>
+        destination.Count > 0 && function.ParameterNames.IndexOf("$out") is var result and >= 0
+                              && destination.All(a => a is ParameterAnchor { Index: var i } && i == result);
+
+    /// <summary>Only the caller's storage, given by address.</summary>
+    static bool IsCallersStorage(HashSet<Anchor> destination, SilFunction function) =>
+        destination.Count > 0 && destination.All(a => IsStorageParameter(a, function));
+
+    /// <summary>
+    ///     Rule 4 for one anchor of what is put in memory of the destination's
+    ///     anchors: null when it may be put there, else what the memory is.
+    /// </summary>
+    static string? Refused(HashSet<Anchor> destination, Anchor anchor, SilFunction function) {
+        var heap = destination.Contains(HeapAnchor.Instance);
+        var captured = destination.Count > 0 && destination.All(static a => a is CapturesAnchor);
+
+        // A closure parameter kept is the caller's to check, and what a
+        // closure captured is checked where it is made (CheckEscapingClosures).
+        // A variable it captured outlives its call, as the heap does.
+        if (destination.Contains(anchor) && !(heap && anchor is not HeapAnchor) || IsClosureParameter(anchor, function)
+            || anchor is CapturesAnchor && heap || captured && anchor is HeapAnchor) {
+            return null;
+        }
+
+        return heap
+            ? "an object's field, which may outlive it"
+            : captured
+            ? "a variable the closure captured, which outlives its call"
+            : destination.OfType<LocalAnchor>().FirstOrDefault() is { } region
+                ? Describe(region.Slot, function)
+                : destination.OfType<ParameterAnchor>().FirstOrDefault() is { } lent
+                    ? IsStorageParameter(lent, function)
+                        ? $"the caller's storage, given as parameter '{ParameterName(function, lent.Index)}'"
+                        : $"region '{ParameterName(function, lent.Index)}', passed in"
+                    : "storage that outlives it";
+    }
+
+    /// <summary>
+    ///     The caller's storage, given by address, that a function may put
+    ///     what the heap holds in: by a store, or by lending it to a call
+    ///     that may (<see cref="GivenTheHeap" />). Not the indirect result.
+    /// </summary>
+    static HashSet<int> HeapStores(SilFunction function, Dictionary<SilValue, HashSet<Anchor>> anchors, Dictionary<string, HashSet<int>> heapStores) {
+        var into = new HashSet<int>();
+        var result = function.ParameterNames.IndexOf("$out");
+        void Mark(HashSet<Anchor>? destination) {
+            if (destination is not null && IsCallersStorage(destination, function)) {
+                into.UnionWith(destination.OfType<ParameterAnchor>().Select(static p => p.Index).Where(i => i != result));
+            }
+        }
+
+        var contexts = Contexts(function);
+        foreach (var instruction in function.Blocks.SelectMany(static b => b.Instructions)) {
+            foreach (var (_, address, value) in Puts(instruction, contexts)) {
+                if ((anchors.GetValueOrDefault(value) ?? []).Contains(HeapAnchor.Instance)) {
+                    Mark(anchors.GetValueOrDefault(address));
+                }
+            }
+
+            foreach (var (argument, _) in GivenTheHeap(instruction, function, heapStores)) {
+                if (RootSlot(argument) is null) {
+                    Mark(anchors.GetValueOrDefault(argument));
+                }
+            }
+        }
+
+        return into;
+    }
+
+    /// <summary>
+    ///     The addresses a call is given that it may put what the heap holds
+    ///     in, with the callee and its parameter: for a function of the
+    ///     module, those its summary says (<see cref="HeapStores" />); for any
+    ///     other callee — a closure, a method or requirement dispatched to, a
+    ///     function without a body — each that may hold a reference.
+    /// </summary>
+    static IEnumerable<(SilValue Argument, (string Callee, string Parameter)? Parameter)> GivenTheHeap(SilInstruction instruction, SilFunction function,
+        Dictionary<string, HashSet<int>> heapStores) {
+        (SilValue? callee, List<SilValue> arguments) = instruction switch {
+            ApplyInst apply => (apply.Callee, apply.Arguments.ToList()),
+            TryApplyInst tryApply => (tryApply.Callee, tryApply.Arguments.ToList()),
+            _ => ((SilValue?)null, []),
+        };
+        if (callee is null) {
+            return [];
+        }
+
+        if (callee is FunctionRefInst { Function: var name } && function.Module?.Find(name) is { Blocks.Count: > 0 } known) {
+            return heapStores.TryGetValue(name, out var into)
+                ? [..into.Order().Where(i => i < arguments.Count).Select(i => (arguments[i], ((string, string)?)(known.DisplayName ?? known.Name, ParameterName(known, i))))]
+                : [];
+        }
+
+        return [..arguments.Where(static a => a.Type is AddressType { Pointee: var p } && HoldsReference(p)).Select(static a => (a, ((string, string)?)null))];
     }
 
     /// <summary>

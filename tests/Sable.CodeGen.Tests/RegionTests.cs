@@ -394,6 +394,73 @@ public sealed class RegionTests {
         );
     }
 
+    // An 'inout' parameter is the caller's storage: a variable, an object's
+    // field or a region's memory. What the heap holds, put there, is checked
+    // where the caller lends it, through the functions it is passed on to.
+    const string Lending = """
+                           final class Keeper {
+                               var f: () -> Int
+                               init() {
+                                   f = { 1 }
+                               }
+                           }
+
+                           struct Cell {
+                               var g: () -> Int
+                           }
+
+                           fn put(_ x: inout () -> Int, _ o: Keeper) {
+                               x = o.f
+                           }
+
+                           fn putVia(_ x: inout () -> Int, _ o: Keeper) {
+                               put(&x, o)
+                           }
+                           """;
+
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void WhatTheHeapHoldsIsPutInTheCallersStorage(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        Assert.Equal(
+            "1\n1\n1\n",
+            AssertAgree(
+                Program(
+                    Declarations + "\n" + Lending,
+                    """
+                        let k = Keeper()
+                        var g: () -> Int = { 2 }
+                        put(&g, k)
+                        print(g())
+                        var c = Cell { g: { 3 } }
+                        putVia(&c.g, k)
+                        print(c.g())
+                        let other = Keeper()
+                        other.f = { 4 }
+                        putVia(&other.f, k)
+                        print(other.f())
+                    """
+                )
+            ).Stdout
+        );
+    }
+
+    [Theory]
+    [InlineData(GenericsMode.Specialised, "region a {\n    let c = a.alloc(Cell { g: { 2 } })\n    put(&c.g, k)\n    print(c.g())\n}", "into region 'a', as 'Test.put' may through its parameter 'x'")]
+    [InlineData(GenericsMode.Unspecialised, "region a {\n    let c = a.alloc(Cell { g: { 2 } })\n    put(&c.g, k)\n    print(c.g())\n}", "into region 'a', as 'Test.put' may through its parameter 'x'")]
+    [InlineData(GenericsMode.Specialised, "region a {\n    let c = a.alloc(Cell { g: { 2 } })\n    putVia(&c.g, k)\n    print(c.g())\n}", "into region 'a', as 'Test.putVia' may through its parameter 'x'")]
+    [InlineData(GenericsMode.Unspecialised, "region a {\n    let c = a.alloc(Cell { g: { 2 } })\n    putVia(&c.g, k)\n    print(c.g())\n}", "into region 'a', as 'Test.putVia' may through its parameter 'x'")]
+    // A variable given what the heap holds holds it after the call.
+    [InlineData(GenericsMode.Specialised, "var g: () -> Int = { 2 }\nput(&g, k)\nregion a {\n    let c = a.alloc(Cell { g: g })\n    print(c.g())\n}", "cannot store a reference rooted in the heap into region 'a'")]
+    [InlineData(GenericsMode.Unspecialised, "var g: () -> Int = { 2 }\nput(&g, k)\nregion a {\n    let c = a.alloc(Cell { g: g })\n    print(c.g())\n}", "cannot store a reference rooted in the heap into region 'a'")]
+    public void WhatTheHeapHoldsCannotBePutInARegionThroughACall(GenericsMode mode, string body, string message) {
+        using var _ = SilGen.UseGenerics(mode);
+        var errors = Pipeline.Compile(new SourceText(Program(Declarations + "\n" + Lending, "    let k = Keeper()\n" + body), "test.sb")).Errors;
+        var error = Assert.Single(errors);
+        Assert.Contains(message, error, StringComparison.Ordinal);
+    }
+
     // What a closure, a generic passed on, an array in a part of a variable
     // or a reset leaves a closure holding is followed too (#312).
     const string Routes = """

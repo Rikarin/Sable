@@ -732,6 +732,51 @@ public sealed class RegionTests {
         );
     }
 
+    // A copy of a region array handed to another thread is shared
+    // (runtime/tasks.c's sable_share): its elements move to the heap first
+    // (arrays.c's region_array_share), so the other thread reads them as
+    // the region goes on, and they outlive a reset that poisons the
+    // region's memory and the region's end. Until it is shared, a copy keeps
+    // the elements where they are. Native only: where the elements are is
+    // the runtime's.
+    const string RegionArrayShared = """
+                                     region pool {
+                                         let numbers = pool.alloc(Int[>..]())
+                                         fill(&numbers, 1000)
+                                         let before = numbers.withPointer { $0.address }
+                                         let copy: Int[>..] = numbers
+                                         let copied = numbers.withPointer { $0.address }
+                                         let total = Thread.spawn { sum(copy) }.join()
+                                         let shared = numbers.withPointer { $0.address }
+                                         numbers.append(1000)
+                                         print("\(before == copied) \(before == shared)")
+                                         print("\(total) \(numbers.count) \(sum(numbers)) \(copy.count)")
+                                         pool.reset()
+                                         let again = pool.alloc(Int[>..]())
+                                         fill(&again, 2000)
+                                         print("\(sum(copy)) \(sum(again)) \(Thread.spawn { sum(copy) }.join())")
+                                         kept = copy
+                                     }
+                                     print("\(kept.count) \(sum(kept))")
+                                 """;
+
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void ARegionArraySharedWithAnotherThreadMovesToTheHeapAndStaysCorrect(GenericsMode mode) {
+        if (!CanBuild) {
+            return;
+        }
+
+        using var _ = SilGen.UseGenerics(mode);
+        var source = Program("import Sable.Concurrency\n" + RegionArrays, "    var kept: Int[>..] = []\n" + RegionArrayShared);
+        foreach (var environment in new[] { null, CheckingRegions }) {
+            var run = BuildAndRun(source, environment: environment);
+            Assert.Equal("true false\n499500 1001 500500 1000\n499500 1999000 499500\n1000 499500\n", run.Stdout);
+            Assert.Equal(0, run.ExitCode);
+        }
+    }
+
     // With SABLE_CHECK_REGIONS (runtime/references.c): what a reset gives
     // back is poisoned, and a value's guard bytes are checked as it goes.
     // Native only: the interpreter's region has no bytes to poison, and

@@ -306,6 +306,8 @@ public sealed class ExclusivityTests {
     [Theory]
     [InlineData("var values: Int[>..] = [1, 2, 3]\nswapRuns(&values[0..<2], &values[1..<3])")]
     [InlineData("var values: Int[>..] = [1, 2, 3, 4]\nswapRuns(&values[0..<2], &values[^2...])")]
+    [InlineData("var values: Int[4] = [1, 2, 3, 4]\nswapRuns(&values[0..<2], &values[2...])")]
+    [InlineData("var values: Int[..4] = [1, 2, 3]\nswapRuns(&values[0..<2], &values[1..<3])")]
     public void TwoRangesOfOneArrayInOneCallAreRejected(string body) {
         var errors = Pipeline.Compile(new SourceText(Program(Ranges, body), "test.sb")).Errors;
         Assert.Contains(errors, e => e.Contains("S3062", StringComparison.Ordinal) && e.Contains("overlapping accesses to 'values[…]'", StringComparison.Ordinal));
@@ -315,6 +317,30 @@ public sealed class ExclusivityTests {
     [Fact]
     public void TwoRangesOfOneObjectsArrayTrapAsTheProgramRuns() {
         var execution = AssertAgree(Program(Ranges, "    let rows = Rows()\n    runs(rows, Rows())\n    print(\"\\(rows.items)\")\n    runs(rows, rows)\n    print(\"unreachable\")"));
+        Assert.Equal("[3, 2, 3, 4]\n", execution.Stdout);
+        Assert.StartsWith("fatal error: overlapping accesses to the same storage\n", execution.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>An inline array's ranges, lent where they are (#355), are accesses to it as a heap array's are.</summary>
+    [Fact]
+    public void TwoRangesOfOneObjectsInlineArrayTrapAsTheProgramRuns() {
+        var execution = AssertAgree(Program(
+            """
+            class Cells {
+                var items: Int[4] = [1, 2, 3, 4]
+            }
+
+            fn swapRuns(_ a: inout Int[:], _ b: inout Int[:]) {
+                let first = a[0]
+                a[0] = b[0]
+                b[0] = first
+            }
+
+            fn runs(_ one: Cells, _ two: Cells) {
+                swapRuns(&one.items[0..<2], &two.items[2...])
+            }
+            """,
+            "    let cells = Cells()\n    runs(cells, Cells())\n    print(\"\\(cells.items.toArray())\")\n    runs(cells, cells)\n    print(\"unreachable\")"));
         Assert.Equal("[3, 2, 3, 4]\n", execution.Stdout);
         Assert.StartsWith("fatal error: overlapping accesses to the same storage\n", execution.Stderr, StringComparison.Ordinal);
     }

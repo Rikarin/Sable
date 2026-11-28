@@ -263,6 +263,99 @@ public sealed class InlineArrayTests {
             """
         );
 
+    /// <summary>
+    ///     A range of an inline array, <c>&amp;xs[1..&lt;3]</c>, is lent inout
+    ///     where it is, as the whole array is, and a view of one is lent to a
+    ///     callee that only slices it or writes through it (#355): nothing
+    ///     allocated. A callee that keeps a copy, or puts another slice in
+    ///     the view's place, still sees and leaves the right elements, and the
+    ///     header it lets go of is not counted as freed.
+    /// </summary>
+    [Fact]
+    public void ARangeIsLentInoutWhereItIs() =>
+        Prints(
+            "0 0 0 0\n[1, 7, 9, 4] [0, 0, 0, 0, 0, 0, 0, 42] 30 21\n3 [5, 6, 7, 4] [7, 2, 7, 9] 1\n",
+            """
+            fn touch(_ xs: inout Int[:]) {
+                xs[0] = 7
+                xs[xs.count - 1] = 9
+            }
+
+            fn total(_ xs: Int[:]) -> Int {
+                return part(xs[1...]) + xs[0]
+            }
+
+            fn part(_ xs: Int[:]) -> Int {
+                var t = 0
+                for x in xs {
+                    t += x
+                }
+                return t
+            }
+
+            fn stamp(_ bytes: inout U8[:]) {
+                bytes.writeU32(42, at: 0, endian: .Big)
+            }
+
+            fn keepAndTouch(_ xs: inout Int[:]) -> Int {
+                let kept = xs
+                xs[0] = 7
+                return kept[0]
+            }
+
+            fn replace(_ xs: inout Int[:]) {
+                let other: Int[>..] = [5, 6]
+                xs = other[0...]
+            }
+            """,
+            """
+                var xs: Int[4] = [1, 2, 3, 4]
+                var bytes: U8[..16] = [0, 0, 0, 0, 0, 0, 0, 0]
+                var n = Runtime.allocationCount()
+                touch(&xs[1..<3])
+                let a = Runtime.allocationCount() - n
+                n = Runtime.allocationCount()
+                stamp(&bytes[4..<8])
+                let b = Runtime.allocationCount() - n
+                n = Runtime.allocationCount()
+                let t = total(xs[0..<3]) + total(xs[2...])
+                let c = Runtime.allocationCount() - n
+                n = Runtime.allocationCount()
+                let u = total(xs)
+                let d = Runtime.allocationCount() - n
+                print("\(a) \(b) \(c) \(d)")
+                print("\(xs.toArray()) \(bytes.toArray()) \(t) \(u)")
+                var ys: Int[..4] = [1, 2, 3, 4]
+                let old = keepAndTouch(&ys[2..<4])
+                replace(&ys[0..<2])
+                var zs: Int[4] = [1, 2, 3, 4]
+                touch(&zs[2...])
+                let first = keepAndTouch(&zs)
+                print("\(old) \(ys.toArray()) \(zs.toArray()) \(first)")
+            """
+        );
+
+    /// <summary>A range of an inline array lent inout is checked against its count, and must come back of the range's.</summary>
+    [Theory]
+    [InlineData("var xs: Int[..4] = [1, 2]\ntouch(&xs[1..<3])", "array slice out of range")]
+    [InlineData("var xs: Int[4] = [1, 2, 3, 4]\ngrow(&xs[1..<3])", "a slice of count 3 stored over a range of count 2")]
+    public void ARangeLentInoutIsChecked(string body, string message) {
+        var execution = AssertAgree(Program(
+            """
+            fn touch(_ xs: inout Int[:]) {
+                xs[0] = 7
+            }
+
+            fn grow(_ xs: inout Int[:]) {
+                let other: Int[>..] = [5, 6, 7]
+                xs = other[0...]
+            }
+            """,
+            body + "\nprint(\"unreachable\")"));
+        Assert.DoesNotContain("unreachable", execution.Stdout, StringComparison.Ordinal);
+        Assert.Contains($"fatal error: {message}", execution.Stderr, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AFullBoundedArrayTraps() {
         var execution = AssertAgree(Program("", """

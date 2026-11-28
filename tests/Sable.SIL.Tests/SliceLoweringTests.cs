@@ -433,6 +433,67 @@ public sealed class SliceLoweringTests {
     }
 
     /// <summary>
+    ///     A range of an inline array passed inout is lent where it is
+    ///     (<c>fixed_lend_mut</c> of the range, #355), as the whole is; a
+    ///     view of one given to a callee that slices its parameter, or
+    ///     writes its bytes, and keeps nothing is lent too (the callee's
+    ///     escape summary follows the slices it takes). A callee that keeps
+    ///     the view gets a copy, and gives back what is right.
+    /// </summary>
+    [Fact]
+    public void ARangeOfAnInlineArrayPassedInoutIsLent() {
+        var module = Lower(
+            """
+            fn touch(_ bytes: inout Int[:]) { bytes[0] = 1 }
+
+            fn stamp(_ bytes: inout U8[:]) { bytes.writeU32(7, at: 0, endian: .Little) }
+
+            fn tail(_ xs: Int[:]) -> Int { return head(xs[1...]) }
+
+            fn head(_ xs: Int[:]) -> Int { return xs[0] }
+
+            var kept: Int[:] = []
+
+            fn keep(_ bytes: inout Int[:]) { kept = bytes }
+
+            fn inPlace() -> Int {
+                var xs: Int[4] = [0, 0, 0, 0]
+                var bytes: U8[..8] = [0, 0, 0, 0, 0, 0]
+                var k = 0
+                while k < 3 {
+                    touch(&xs[1..<3])
+                    stamp(&bytes[2..<6])
+                    k = k + 1
+                }
+                return xs[0] * 100 + xs[1] * 10 + Int(bytes[2]) + tail(xs[1...])
+            }
+
+            fn kept() -> Int {
+                var xs: Int[..4] = [1, 2, 3, 4]
+                keep(&xs[2..<4])
+                xs[2] = 9
+                return xs[2] * 10 + kept[0]
+            }
+            """
+        );
+
+        var text = SilPrinter.Print(module.Functions.Single(static f => f.Name == "M.inPlace"));
+        Assert.Contains("builtin \"fixed_lend_mut\"", text, StringComparison.Ordinal);
+        Assert.Contains("builtin \"fixed_lend_slice\"", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("fixed_lend_mut_copy", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("builtin \"array_slice\"", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("builtin \"array_store_slice\"", text, StringComparison.Ordinal);
+
+        var interpreter = new SilInterpreter(module);
+        Assert.Equal(17L, interpreter.Run("M.inPlace"));
+        Assert.Equal(0, interpreter.Allocations);
+        Assert.Equal(0, interpreter.LiveObjects);
+
+        Assert.Contains("fixed_lend_mut_copy", SilPrinter.Print(module.Functions.Single(static f => f.Name == "M.kept")), StringComparison.Ordinal);
+        Assert.Equal(93L, new SilInterpreter(module).Run("M.kept"));
+    }
+
+    /// <summary>
     ///     The member inlined, a write through the view of an array made
     ///     unique and moved into it stores in place, with no check of its own
     ///     (<c>bytes_store_unique_</c>, <c>array_set_unique</c>); a view that

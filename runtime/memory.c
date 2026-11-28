@@ -579,6 +579,7 @@ void sable_retain(void *pointer) {
 
 void sable_release_last(void *pointer);
 static bool array_kept_for_lender(SableObject *object);
+extern const SableMetadata sable_lent_array_metadata;
 
 // With a profile's arc-checks, compiled code's retain and release call this
 // for an object whose count is already zero: its deinit has run, and the
@@ -687,6 +688,15 @@ void sable_release_last(void *pointer) {
     // An array's buffer lent with a range of it (sable_array_lend_range) is
     // kept, elements and all, for the array it was lent from to take back.
     if (__builtin_expect(object_flags(object) >= SABLE_UNOWNED_ONE, 0) && array_kept_for_lender(object)) {
+        return;
+    }
+
+    // A header compiled code made in its frame to lend an inline array's
+    // elements to change, its count one (fixed_lend_mut): a callee that let
+    // go of the view — put another slice in its place, or copied a run it
+    // shared — let go of nothing that was made. The elements are the
+    // array's, which has them back.
+    if (object->type == &sable_lent_array_metadata) {
         return;
     }
 

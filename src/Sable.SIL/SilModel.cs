@@ -1462,7 +1462,7 @@ public static class SharedStorage {
             LoadUnownedInst unowned => (unowned.Address, false),
             StoreUnownedInst unowned => (unowned.Address, true),
             // An array changed where it is: its count, its buffer, an element.
-            BuiltinInst { Name: "array_append" or "array_set" or "array_set_unique" or "array_make_unique" or "array_remove_last" or "array_clear" or "array_truncate" or "array_reserve" or "array_rotate" or "array_store_slice" or "array_lend_range" or "array_return_range" or "array_append_utf8" or "array_append_repeating" or "array_append_holes" or "array_take" or "array_append_all" or "array_element_addr" or "array_element_addr_unique" } array
+            BuiltinInst { Name: "array_append" or "array_set" or "array_set_unique" or "array_make_unique" or "array_remove_last" or "array_clear" or "array_truncate" or "array_reserve" or "array_rotate" or "array_store_slice" or "array_lend_range" or "array_return_range" or "fixed_lend_mut" or "fixed_lend_mut_copy" or "fixed_restore" or "array_append_utf8" or "array_append_repeating" or "array_append_holes" or "array_take" or "array_append_all" or "array_element_addr" or "array_element_addr_unique" } array
                 => (array.Operands[0], true),
             BuiltinInst { Name: var name } stored when name.StartsWith("bytes_store_array_", StringComparison.Ordinal) => (stored.Operands[0], true),
             _ => null,
@@ -2354,14 +2354,26 @@ public static class SilBuiltins {
         // not. 'fixed_lend_mut' views the storage itself where
         // LendInlineArrays proves the slice goes nowhere; otherwise
         // ('fixed_lend_mut_copy', the default) its elements are copied out.
+        // Given positions [from, to) after the place — 'f(&xs[1..<3])' —
+        // each is of that range alone, checked against the count (#355).
         if (name is "fixed_lend_mut" or "fixed_lend_mut_copy") {
-            return operands is [AddressType { Pointee: FixedArrayType lentPlace }] ? new([operands[0]], new SliceType(lentPlace.Element)) : null;
+            return operands switch {
+                [AddressType { Pointee: FixedArrayType lentPlace }] => new([operands[0]], new SliceType(lentPlace.Element)),
+                [AddressType { Pointee: FixedArrayType lentRange }, var from, var to] when from == SilType.Int && to == SilType.Int
+                    => new([operands[0], SilType.Int, SilType.Int], new SliceType(lentRange.Element)),
+                _ => null,
+            };
         }
 
         if (name == "fixed_restore") {
-            return operands is [AddressType { Pointee: FixedArrayType restored }, SliceType back] && back.Element == restored.Element
-                ? new([operands[0], back], SilType.Unit) { Consumed = [1] }
-                : null;
+            return operands switch {
+                [AddressType { Pointee: FixedArrayType restored }, SliceType back] when back.Element == restored.Element
+                    => new([operands[0], back], SilType.Unit) { Consumed = [1] },
+                [AddressType { Pointee: FixedArrayType restoredRange }, var from, var to, SliceType backRange]
+                    when from == SilType.Int && to == SilType.Int && backRange.Element == restoredRange.Element
+                    => new([operands[0], SilType.Int, SilType.Int, backRange], SilType.Unit) { Consumed = [3] },
+                _ => null,
+            };
         }
 
         if (name.StartsWith("inline_", StringComparison.Ordinal)) {

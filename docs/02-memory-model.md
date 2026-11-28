@@ -507,8 +507,10 @@ promotion"), not by anything written. A write through such a view copies the
 run first, as one through a shared buffer does: the array lent to read is
 never changed. A `mutating` member of `T[:]` — `sort()`, `reverse()`,
 `swapAt` — is lent the array whole, under an access for the call, so it
-changes the elements where they are; whatever the callee leaves in the view's
-place is stored back over them after (of the same count, or a trap). Where
+changes the elements where they are, and a range passed inout,
+`f(&xs[1..<3])`, is lent the same way, that range alone; whatever the callee
+leaves in the view's place is stored back over them after (of the same count,
+or a trap). Where
 the proof fails — a slice stored, returned, captured, given to a callee that
 keeps it — the view is the elements copied into a buffer of their own, as
 `toArray()` always is: correct, and one allocation. (Within a build compiled

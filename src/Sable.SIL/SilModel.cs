@@ -1032,7 +1032,9 @@ public sealed class BuiltinInst(string name, SilType type, params SilValue[] ope
     ///     <c>builtin [in_bounds]</c>: an element access whose index a pass has
     ///     proved in range — once, before a loop (<see cref="VersionLoops" />)
     ///     — so that it is not checked again: no compare, no trap, nothing to
-    ///     stop LLVM vectorising the loop.
+    ///     stop LLVM vectorising the loop. On a division or remainder of an
+    ///     integer, its divisor checked so before the loop: neither 0 nor, if
+    ///     signed, -1, so that it cannot trap.
     /// </summary>
     public bool InBounds { get; set; }
 

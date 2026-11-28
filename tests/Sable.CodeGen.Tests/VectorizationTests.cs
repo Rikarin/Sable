@@ -559,6 +559,78 @@ public sealed class VectorizationTests {
         }
     }
 
+    const string Choices = """
+                           fn positives(_ a: Int[:]) -> Int {
+                               var total = 0
+                               for x in a {
+                                   if x > 0 {
+                                       total = total + x
+                                   }
+                               }
+                               return total
+                           }
+
+                           fn kept(_ a: Int[:], _ m: Int) -> Int {
+                               var total = 0
+                               for x in a {
+                                   if x % m != 0 {
+                                       total = total + x * 2
+                                   }
+                               }
+                               return total
+                           }
+
+                           // Zeros after: a loop of 16 turns or more runs as the copy whose overflow is checked after it.
+                           fn long(_ a: Int[>..]) -> Int[>..] {
+                               var b = a
+                               while b.count < 20 {
+                                   b.append(blackBox(0))
+                               }
+                               return b
+                           }
+                           """;
+
+    /// <summary>
+    ///     A total added to in one arm of a choice vectorises, its overflow
+    ///     checked after the loop: the arm hands where the arms meet what it
+    ///     found, and that block keeps the running total and the running checks.
+    /// </summary>
+    [Fact]
+    public void ATotalAddedToInAChoiceVectorizes() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        var loops = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(positives([one, -one, one + 1]))"));
+        Assert.True(loops.Any(l => l.Line is >= 3 and <= 7 && l.Vectorized), VectorizationReport.Format(loops));
+    }
+
+    /// <summary>
+    ///     Totals of a choice, and a remainder by a divisor the loop does not
+    ///     change, checked once before the loop: they trap where the loop as
+    ///     written does, with the same message, and a divisor of zero or -1
+    ///     runs the loop as written.
+    /// </summary>
+    [Theory]
+    [InlineData("print(positives(long([5, -2, 7])))", "12\n", null)]
+    [InlineData("print(positives(long([4611686018427387904, -1, 4611686018427387904])))", "", "test.sb:6:21")]
+    [InlineData("print(positives(long([9223372036854775807, -5])))", "9223372036854775807\n", null)]
+    [InlineData("print(positives([4611686018427387904, 4611686018427387904]))", "", "test.sb:6:21")]
+    [InlineData("print(kept(long([1, 2, 3, 4, 5, 6]), 3))", "24\n", null)]
+    [InlineData("print(kept(long([1, 2, 3]), 0))", "", "division by zero")]
+    [InlineData("print(kept([], 0))", "0\n", null)]
+    [InlineData("print(kept(long([1, 2, -9223372036854775807 - 1]), -1))", "", "integer overflow")]
+    [InlineData("print(kept(long([1, 2, 3]), -1))", "0\n", null)]
+    [InlineData("print(kept(long([1, 4611686018427387904, 3]), 5))", "", "test.sb:16:29")]
+    [InlineData("print(kept(long([4611686018427387903, 4611686018427387903]), 5))", "", "test.sb:16:21")]
+    public void AChoicesTotalAndADivisionTrapWhereTheyAlwaysDid(string body, string output, string? trap) {
+        var execution = Programs.AssertAgree(Programs.Program(Choices, "    " + body));
+        Assert.Equal(output, execution.Stdout);
+        if (trap is not null) {
+            Assert.Contains(trap, execution.Stderr, StringComparison.Ordinal);
+        }
+    }
+
     const string FloatSums = """
                              @reassociate
                              @inline(never)

@@ -5763,6 +5763,11 @@ public sealed partial class LlvmEmitter {
                     return;
                 }
 
+                // [in_bounds]: the divisor was checked before the loop, neither 0 nor -1 (VersionLoops).
+                case "div_Int" or "rem_Int" when builtin.InBounds:
+                    Line($"{Result()} = {(builtin.Name.StartsWith("div", StringComparison.Ordinal) ? "sdiv" : "srem")} i64 {operands[0]}, {operands[1]}");
+                    return;
+
                 case "div_Int" or "rem_Int": {
                     var zero = Fresh();
                     Line($"{zero} = icmp eq i64 {operands[1]}, 0");
@@ -8064,6 +8069,12 @@ public sealed partial class LlvmEmitter {
                     return true;
 
                 case "div" or "rem": {
+                    // [in_bounds]: the divisor was checked before the loop, neither 0 nor -1 (VersionLoops).
+                    if (builtin.InBounds) {
+                        Line($"{result} = {s}{op} {t} {operands[0]}, {operands[1]}");
+                        return true;
+                    }
+
                     var zero = Fresh();
                     Line($"{zero} = icmp eq {t} {operands[1]}, 0");
                     TrapIf(zero, "division by zero");

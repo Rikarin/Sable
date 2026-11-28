@@ -1584,7 +1584,24 @@ call and no trap in the body.
   short of the exclusivity checker's results would make it provably correct.
 - **Loop versioning and overflow** (`VersionLoops`, `ProveNoOverflow`): one
   bounds check before the loop, the unchecked copy run when it passes, and
-  integer overflow checked after the loop, as above (#179).
+  integer overflow checked after the loop, as above (#179). The body may be
+  one block, or a choice of one or two arms meeting in the block that goes
+  round: `if x > 0 { total = total + x }`, a filter written out. An arm
+  starts from nothing and hands what it found (the first turn an operation
+  overflowed in, whether a term was large) to where the arms meet, which
+  combines it with the turn's value from before the choice, so that LLVM sees
+  a running minimum and a running `or` that every turn makes; the total itself
+  is a conditional sum, which it knows. A division or remainder by what the
+  loop does not change checks its divisor once before it, neither 0 nor -1:
+  in the copy it is `[in_bounds]` and cannot trap, and with either the loop
+  as written runs, to trap where it did. A copy that divides keeps its
+  overflow checks in the loop: no vector unit divides integers, so it would
+  not vectorise, and checks after the loop cost more than the traps they
+  replace (Linq's loops, 1.48G instructions to 1.88G). So Linq's hand-written
+  loop is no faster (1.48G both ways: LLVM had already unswitched the divisor's
+  test and the loop's own bounds), and its chain no nearer: the reduce, not
+  inlined, calls the filter's and the map's closures, which reach it in its
+  argument, and a loop that calls is not versioned.
 - **Float sums** reassociate only when asked: `@reassociate` on a function
   (spec/SYNTAX.md §22, the compiler's attribute table) marks its F32 and F64
   additions, subtractions, multiplications and divisions `[reassoc]` in SIL,
@@ -1593,13 +1610,13 @@ call and no trap in the body.
   is the order written: on arm64 LLVM still vectorises an F64 sum or dot
   product strictly in order; on x86-64 it does not.
 
-What vectorises, checked by `VectorizationTests` on the host (arm64; x86-64
-runs only in CI): copy, element-wise F64 arithmetic into a third array, a
-strided copy, a max search, Int sums, differences and multiply-adds, I32 dot
-products and products into a third array, F64 dot products (in order, on
-arm64), `map` of an Int or F64 array to a new one, and a float sum with
-`@reassociate`. An Int dot product does not: NEON has no 64-bit multiply.
-`contains` and a byte search are the library's own vector code
+What vectorises, checked by `VectorizationTests` on the host (arm64): copy,
+element-wise F64 arithmetic into a third array, a strided copy, a max search,
+Int sums, differences and multiply-adds, a total of the elements a test lets
+through, I32 dot products and products into a third array, F64 dot products
+(in order, on arm64), `map` of an Int or F64 array to a new one, and a float
+sum with `@reassociate`. An Int dot product does not: NEON has no 64-bit
+multiply. `contains` and a byte search are the library's own vector code
 (`Array+VectorSearch.sb`, the runtime's byte search), as their early exits
 are not LLVM's to take over an array whose end it cannot see.
 

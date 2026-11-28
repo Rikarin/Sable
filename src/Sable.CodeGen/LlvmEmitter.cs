@@ -5813,7 +5813,7 @@ public sealed partial class LlvmEmitter {
                     return;
 
                 case "add_F64" or "sub_F64" or "mul_F64" or "div_F64" or "rem_F64":
-                    Line($"{Result()} = f{builtin.Name[..3]} double {operands[0]}, {operands[1]}");
+                    Line($"{Result()} = f{builtin.Name[..3]}{(builtin.Reassociate ? " reassoc" : "")} double {operands[0]}, {operands[1]}");
                     return;
 
                 case "neg_F64":
@@ -8014,7 +8014,7 @@ public sealed partial class LlvmEmitter {
                 var suffix = $"f{floatBits}";
                 switch (op) {
                     case "add" or "sub" or "mul" or "div" or "rem":
-                        Line($"{result} = f{op} {t} {operands[0]}, {operands[1]}");
+                        Line($"{result} = f{op}{(builtin.Reassociate ? " reassoc" : "")} {t} {operands[0]}, {operands[1]}");
                         return true;
                     case "neg":
                         Line($"{result} = fneg {t} {operands[0]}");

@@ -807,7 +807,7 @@ public sealed class Simplify : ISilPass {
             TupleInst made => $"t {made.Type} {operands}",
             EnumInst made => $"e {made.Type} {made.Case} {operands}",
             BuiltinInst builtin when Pure(builtin.Name) || OnlyTraps(builtin.Name) =>
-                $"b {builtin.Name} {builtin.InBounds} {builtin.Type} {operands}",
+                $"b {builtin.Name} {builtin.InBounds} {builtin.Reassociate} {builtin.Type} {operands}",
             _ => null,
         };
     }

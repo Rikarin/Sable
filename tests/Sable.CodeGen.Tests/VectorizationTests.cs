@@ -511,6 +511,76 @@ public sealed class VectorizationTests {
         }
     }
 
+    const string FloatSums = """
+                             @reassociate
+                             @inline(never)
+                             fn loose(_ a: F64[:]) -> F64 {
+                                 var s = 0.0
+                                 for x in a {
+                                     s = s + x
+                                 }
+                                 return s
+                             }
+
+                             @inline(never)
+                             fn strict(_ a: F64[:]) -> F64 {
+                                 var s = 0.0
+                                 for x in a {
+                                     s = s + x
+                                 }
+                                 return s
+                             }
+
+                             // 1e16, 1, -1e16, 1 over and over: in order, each 1 after 1e16 is lost, and the total is 1.
+                             fn terms() -> F64[>..] {
+                                 var a: F64[>..] = []
+                                 while a.count < 64 {
+                                     let big = F64(blackBox(10000000000000000))
+                                     a.append(big)
+                                     a.append(1.0)
+                                     a.append(-big)
+                                     a.append(1.0)
+                                 }
+                                 return a
+                             }
+                             """;
+
+    /// <summary>
+    ///     A float sum in a function marked '@reassociate' may add in another
+    ///     order: its additions are 'reassoc', and it vectorises with lanes of
+    ///     partial sums. Without it, the additions are in order, and the
+    ///     total is the one the loop as written makes.
+    /// </summary>
+    [Fact]
+    public void AFloatSumReassociatesOnlyWhenAskedTo() {
+        var directory = Directory.CreateTempSubdirectory("sable-vectorize-");
+        try {
+            var source = Programs.Program(FloatSums, "    print(\"\\(loose(terms())) \\(strict(terms()))\")");
+            var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "test.sb"))], directory.FullName, checkExclusivity: false, optimised: true);
+            Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+            var ir = result.LlvmIr!;
+            string Body(string name) {
+                var start = ir.IndexOf($"@\"sable.Test.{name}\"(", StringComparison.Ordinal);
+                Assert.True(start >= 0, name);
+                start = ir.LastIndexOf("define", start, StringComparison.Ordinal);
+                return ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+            }
+
+            Assert.Contains("fadd reassoc double", Body("loose"), StringComparison.Ordinal);
+            Assert.Contains("fadd double", Body("strict"), StringComparison.Ordinal);
+            Assert.DoesNotContain("reassoc", Body("strict"), StringComparison.Ordinal);
+        } finally {
+            directory.Delete(true);
+        }
+
+        if (Programs.CanBuild) {
+            var loops = Report(Programs.Program(FloatSums, "    print(\"\\(loose(terms())) \\(strict(terms()))\")"));
+            Assert.True(loops.Any(static l => l.Line is >= 5 and <= 8 && l.Vectorized), VectorizationReport.Format(loops));
+        }
+
+        Assert.Equal("1.0\n", Programs.AssertAgree(Programs.Program(FloatSums, "    print(strict(terms()))")).Stdout);
+    }
+
     /// <summary>
     ///     'contains' and a byte search have early exits LLVM's loop
     ///     vectoriser does not take over an array it cannot see the end of

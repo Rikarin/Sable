@@ -1055,6 +1055,20 @@ public sealed class BuiltinInst(string name, SilType type, params SilValue[] ope
     /// </summary>
     public int AliasScope { get; set; }
 
+    /// <summary>
+    ///     <c>builtin [reassoc]</c>: a floating-point addition, subtraction,
+    ///     multiplication or division written in a function marked
+    ///     <c>@reassociate</c>, which may be regrouped (LLVM's <c>reassoc</c>):
+    ///     a float sum then vectorises, adding in another order, with results
+    ///     that may differ in their last bits. Kept on the instruction, so
+    ///     that it goes with it where it is inlined, and no further.
+    /// </summary>
+    public bool Reassociate { get; set; }
+
+    /// <summary>Whether a builtin is the floating-point arithmetic <c>@reassociate</c> lets regroup.</summary>
+    public static bool Reassociable(string name) =>
+        name is "add_F64" or "sub_F64" or "mul_F64" or "div_F64" or "add_F32" or "sub_F32" or "mul_F32" or "div_F32";
+
     public override SilType Type { get; } = type;
     public override bool HasResult => Type != SilType.Unit;
     public override string Opcode => "builtin";

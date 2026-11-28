@@ -15,6 +15,7 @@ python3 -I tools/conformance/yaml/run.py data/yaml-test-suite
 python3 -I tools/conformance/xml/run.py data/xmlconf
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
+python3 -I tools/conformance/drawing/run.py data/pngsuite
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
@@ -100,6 +101,15 @@ of https://github.com/google/brotli v1.0.9, file by file, as its archives leave
 it out: MIT. Python's zlib is the third. Corpus files (Silesia's, say) are
 compressed at every level and read by the `gzip`, `zstd` and `brotli` commands
 that are there, and theirs here.
+
+## drawing: PngSuite
+
+`data/pngsuite/`, http://www.schaik.com/pngsuite/PngSuite-2017jul19.tgz
+unpacked (SHA-256 `0294b244…37bfdc8`): Willem van Schaik's images of every
+colour type, bit depth, interlacing, filter, chunk order and size, and 14
+corrupt ones; free to use. Each good image is decoded and compared with what a
+small PNG reader in `run.py`, on Python's zlib, makes of it, and encoded again
+as PNG, QOI and BMP; each corrupt one must be refused.
 
 ## hashing: xxHash's sanity vectors, and the CRC catalogue
 

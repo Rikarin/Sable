@@ -1509,4 +1509,62 @@ public sealed class LanguageGapTests {
                 print("\(twice) \(counter)")
             }
             """).Stdout);
+
+    /// <summary>
+    ///     A binding of a class that an <c>is</c> test narrows to a subclass is
+    ///     that subclass's object where the test holds: in an <c>if</c>, after
+    ///     a <c>guard</c>, on the right of <c>&amp;&amp;</c>, and in an
+    ///     <c>assert</c>'s condition, which is a closure; a parameter too.
+    /// </summary>
+    [Fact]
+    public void AnIsTestNarrowsAClassBinding() =>
+        Assert.Equal(
+            """
+            if 7 1
+            and true
+            assert
+            guard 7
+            other
+
+            """,
+            Programs.AssertAgree("""
+            module Narrowing
+
+            import Sable.IO
+
+            open class Base {
+                init() { }
+                open fn kind() -> Int { return 0 }
+            }
+
+            final class Derived: Base {
+                override init() { super.init() }
+                override fn kind() -> Int { return 1 }
+                fn only() -> Int { return 7 }
+            }
+
+            fn make() -> Base[>..] { return [Derived(), Base()] }
+
+            fn guarded(_ item: Base) -> String {
+                guard item is Derived else {
+                    return "other"
+                }
+                return "guard \(item.only())"
+            }
+
+            @main
+            fn main() {
+                let items = make()
+                let item = items[0]
+                if item is Derived {
+                    print("if \(item.only()) \(item.kind())")
+                }
+                let both = item is Derived && item.only() == 7
+                print("and \(both)")
+                assert(item is Derived && item.only() == 7 && item.kind() == 1)
+                print("assert")
+                print(guarded(item))
+                print(guarded(items[1]))
+            }
+            """).Stdout);
 }

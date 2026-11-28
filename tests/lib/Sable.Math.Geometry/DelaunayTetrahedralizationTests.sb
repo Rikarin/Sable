@@ -1,0 +1,186 @@
+module DelaunayTetrahedralizationTests
+
+// DelaunayTetrahedralization (Sable.Math.Geometry): every result checked
+// whole — each tetrahedron positively oriented, each face in at most two
+// tetrahedra and those two opposite ways, the faces in one only making a
+// convex hull with every point on or inside it, every distinct point a
+// vertex, and the empty-sphere test passed by every tetrahedron against
+// every point, all in BigInt (ExactArithmetic) — on degenerate input:
+// points in a plane, on a sphere, on a grid, repeated, and a few ulps
+// apart. Run with
+//     tools/stdlib-coverage.sh Sable.Math.Geometry
+
+import ExactArithmetic
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+/// A face's key: its vertices in order, from the least, keeping the turn.
+fn faceKey(_ a: Int, _ b: Int, _ c: Int, _ n: Int) -> Int {
+    if a < b && a < c {
+        return (a * n + b) * n + c
+    }
+    if b < a && b < c {
+        return (b * n + c) * n + a
+    }
+    return (c * n + a) * n + b
+}
+
+/// Whether the tetrahedralisation is a Delaunay one of its points'
+/// distinct ones, by exact arithmetic throughout.
+fn expectDelaunay(_ mesh: DelaunayTetrahedralization, distinct: Int, file: String = #file, line: Int = #line) {
+    let points = mesh.points
+    let vertices = mesh.vertices
+    let n = points.count
+    expect(vertices.count == distinct, "every distinct point is a vertex", file: file, line: line)
+    // Each oriented face once; a tetrahedron's faces turned outward.
+    var faces = Set<Int>()
+    for (a, b, c, d) in mesh.tetrahedra {
+        expect(exactOrient3D(points[a], points[b], points[c], points[d]) > 0, "a tetrahedron is positive", file: file, line: line)
+        for (u, v, w) in [(b, d, c), (a, c, d), (a, d, b), (a, b, c)] {
+            let key = faceKey(u, v, w, n)
+            expect(!faces.contains(key), "a face is in one tetrahedron each way", file: file, line: line)
+            faces.insert(key)
+        }
+    }
+    // The faces without their reverse: the hull, every point on its inner side.
+    for (a, b, c, d) in mesh.tetrahedra {
+        for (u, v, w) in [(b, d, c), (a, c, d), (a, d, b), (a, b, c)] {
+            if !faces.contains(faceKey(v, u, w, n)) {
+                for p in vertices {
+                    expect(exactOrient3D(points[u], points[v], points[w], points[p]) >= 0, "the hull is convex", file: file, line: line)
+                }
+            }
+        }
+    }
+    // The empty-sphere test, exactly.
+    for (a, b, c, d) in mesh.tetrahedra {
+        for p in vertices {
+            expect(exactInSphere(points[a], points[b], points[c], points[d], points[p]) <= 0, "no point is inside a circumsphere", file: file, line: line)
+        }
+    }
+}
+
+@test
+fn fewerThanFourPointsOrAPlaneHaveNoTetrahedra() {
+    expect(DelaunayTetrahedralization([]).tetrahedra.isEmpty)
+    expect(DelaunayTetrahedralization([Vector3D(0, 0, 0), Vector3D(1, 0, 0), Vector3D(0, 1, 0)]).tetrahedra.isEmpty)
+    expect(DelaunayTetrahedralization([Vector3D(1, 1, 1), Vector3D(1, 1, 1), Vector3D(1, 1, 1), Vector3D(1, 1, 1)]).tetrahedra.isEmpty)
+    let line = [Vector3D(0, 0, 0), Vector3D(1, 2, 3), Vector3D(2, 4, 6), Vector3D(-1, -2, -3), Vector3D(3, 6, 9)]
+    expect(DelaunayTetrahedralization(line).tetrahedra.isEmpty)
+    var plane: Vector3D[>..] = []
+    var i = 0
+    while i < 20 {
+        plane.append(Vector3D(F64(i % 5), F64(i / 5), F64(i % 5) + F64(i / 5)))
+        i += 1
+    }
+    let flat = DelaunayTetrahedralization(plane)
+    expect(flat.tetrahedra.isEmpty)
+    expect(flat.vertices.isEmpty)
+}
+
+@test
+fn aPlaneOfPointsThenOneOffIt() {
+    // A collinear start, then a plane, then a point off it.
+    var points: Vector3D[>..] = [Vector3D(0, 0, 0), Vector3D(1, 0, 0), Vector3D(2, 0, 0)]
+    var i = 0
+    while i < 16 {
+        points.append(Vector3D(F64(i % 4), F64(i / 4), 0))
+        i += 1
+    }
+    points.append(Vector3D(1.5, 1.5, 1))
+    let mesh = DelaunayTetrahedralization(points)
+    expectDelaunay(mesh, distinct: 17)
+}
+
+@test
+fn repeatedPointsAreKeptOnce() {
+    let points = [
+        Vector3D(0, 0, 0), Vector3D(1, 0, 0), Vector3D(0, 0, 0), Vector3D(0, 1, 0), Vector3D(0, 0, 1),
+        Vector3D(1, 0, 0), Vector3D(0.2, 0.2, 0.2), Vector3D(0.2, 0.2, 0.2), Vector3D(0, 0, 1),
+    ]
+    let mesh = DelaunayTetrahedralization(points)
+    expect(mesh.vertices == [0, 1, 3, 4, 6])
+    expect(mesh.tetrahedra.count == 4)
+    expectDelaunay(mesh, distinct: 5)
+}
+
+@test
+fn cosphericalPointsAreSplit() {
+    // The integer points of the sphere of radius 5 with a zero coordinate:
+    // (±5, 0, 0) and the (0, ±3, ±4) of each order, thirty in all; then its centre.
+    var points: Vector3D[>..] = [Vector3D(5, 0, 0), Vector3D(-5, 0, 0), Vector3D(0, 5, 0), Vector3D(0, -5, 0), Vector3D(0, 0, 5), Vector3D(0, 0, -5)]
+    for (p, q) in [(3.0, 4.0), (4.0, 3.0)] {
+        for (s, t) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            points.append(Vector3D(0, s * p, t * q))
+            points.append(Vector3D(s * p, 0, t * q))
+            points.append(Vector3D(s * p, t * q, 0))
+        }
+    }
+    let ball = DelaunayTetrahedralization(points)
+    expectDelaunay(ball, distinct: 30)
+    points.append(Vector3D(0, 0, 0))
+    let centred = DelaunayTetrahedralization(points)
+    expectDelaunay(centred, distinct: 31)
+}
+
+@test(arguments: [1, 2, 4])
+fn aGridIsSplit(_ size: Int) {
+    // Each cube's eight corners on one sphere, in an order that turns back.
+    var points: Vector3D[>..] = []
+    var i = 0
+    while i <= size {
+        var j = 0
+        while j <= size {
+            var k = 0
+            while k <= size {
+                points.append(Vector3D(F64(i), F64(i % 2 == 0 ? j : size - j), F64(j % 2 == 0 ? k : size - k)))
+                k += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let mesh = DelaunayTetrahedralization(points)
+    expectDelaunay(mesh, distinct: points.count)
+}
+
+@test
+fn pointsAFewUlpsApartAreSplit() {
+    var points: Vector3D[>..] = [Vector3D(12, 12, 12), Vector3D(24, 24, 24), Vector3D(24, 0, 12), Vector3D(0, 24, 12)]
+    var x = 0.5
+    var i = 0
+    while i < 3 {
+        var y = 0.5
+        var j = 0
+        while j < 3 {
+            var z = 0.5
+            var k = 0
+            while k < 3 {
+                points.append(Vector3D(x, y, z))
+                z = z.nextUp
+                k += 1
+            }
+            y = y.nextUp
+            j += 1
+        }
+        x = x.nextUp
+        i += 1
+    }
+    let mesh = DelaunayTetrahedralization(points)
+    expectDelaunay(mesh, distinct: 31)
+}
+
+@test(arguments: [4, 5, 12, 40])
+fn randomPointsAreSplit(_ count: Int) {
+    var stream = Stream(seed: U64(count) + 100)
+    var points: Vector3D[>..] = []
+    var i = 0
+    while i < count {
+        points.append(Vector3D(stream.next(), stream.next(), stream.next()))
+        i += 1
+    }
+    let mesh = DelaunayTetrahedralization(points)
+    expectDelaunay(mesh, distinct: count)
+}

@@ -304,6 +304,18 @@ public sealed class CoreTypes {
         type is NamedTypeSymbol named && Dictionary is { } dictionary && named.OriginalDefinition.Equals(dictionary);
 
     /// <summary>
+    ///     <c>SlabPool&lt;T&gt;</c>, declared in <c>lib/Sable.Core/SlabPool.sb</c>,
+    ///     whose array of values has holes where slots are empty.
+    /// </summary>
+    public NamedTypeSymbol? SlabPool => _slabPool ??= DeclaredStruct("SlabPool");
+
+    NamedTypeSymbol? _slabPool;
+
+    /// <summary>True for a <c>SlabPool&lt;T&gt;</c> of some value.</summary>
+    public bool IsSlabPool(TypeSymbol type) =>
+        type is NamedTypeSymbol named && SlabPool is { } pool && named.OriginalDefinition.Equals(pool);
+
+    /// <summary>
     ///     <c>SIMD&lt;Scalar, N&gt;</c> and <c>SIMDMask&lt;N&gt;</c>, declared in
     ///     <c>lib/Sable.Core/SIMD.sb</c> and lowered to vectors of N lanes:
     ///     null in a compilation whose Sable.Core has none.

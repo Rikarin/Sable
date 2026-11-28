@@ -711,15 +711,32 @@ restored. `r.toOwned()` copies what a reference refers to out into a
 value of its own (`OwnedCopy` in the binder); what `alloc` gives writes,
 so a growable array or any container is held in a region —
 `let tokens = arena.alloc(Token[>..]())`, appended to, passed `inout`,
-refused past the region's end or a reset — though its elements' buffer is
-still the heap's, freed as the region ends. `FrameAllocator` (#312) keeps
+refused past the region's end or a reset — and its elements are in the
+region's memory (runtime/arrays.c's region arrays, #312): an array moved
+into a region by `alloc` is made the region's, its header still counted on
+the heap and marked `SABLE_REGION_ELEMENTS` (a flag only the slow paths
+test: growing, the last release, sharing, so a heap array's paths and the
+inline append are unchanged), its elements bumped into the region and grown
+there — in place while they are the last thing bumped, else into a new
+block, the old one left — and never freed but by the region. Its last
+release destroys its elements as any array's does. A copy of it is
+copy-on-write as any array's: written to while shared, the copy is a heap
+array; still held as the region ends, resets or a nested block ends (a
+`toOwned()` copy, a slice), its elements are moved to the heap first. One
+grown inside a nested block opened after it was made, or shared with
+another thread, moves to the heap too. A region keeps the newest chunk it
+ends with, zeroed, as its thread's spare for the next region (up to 1 MiB).
+An array assigned anew in a region's memory (`tokens = []`, `removeAll()`)
+or a struct holding one is a heap array: only what `alloc` is given
+directly is made the region's. `FrameAllocator` (#312) keeps
 regions of no block, one a frame in flight, each reset as its frame comes
 round; a reference into one is rooted in the local holding the region,
 and a frame still held when it comes round traps rather than being reset
 under it. `SABLE_CHECK_REGIONS` poisons what a reset, a block's end or the
 region's end gives back, and puts guard bytes after every value, checked
-as it is given back. Deferred: element storage in the region itself, and
-thread affinity, which waits for threads.
+as it is given back, a region array's blocks among them (a block it grew
+out of is poisoned as it grows). Deferred: thread affinity, which waits for
+threads.
 
 ### 3.6 Inline layout (~6 weeks)
 

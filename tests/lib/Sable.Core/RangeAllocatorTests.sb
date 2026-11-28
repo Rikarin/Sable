@@ -1,12 +1,12 @@
 module RangeAllocatorTests
 
-// RangeAllocator (Sable.Core): offsets handed out first fit, aligned, and
-// joined again as they come back; misuse and leaks caught.
+// RangeAllocator (Sable.Core): offsets handed out by two-level segregated
+// fit, aligned, and joined again as they come back; misuse and leaks caught.
 
 import Sable.Testing
 
 @test
-fn requestsAreGivenTheFirstRunThatHoldsThemAligned() {
+fn requestsAreGivenARunOfTheSmallestClassThatHoldsThemAligned() {
     let heap = RangeAllocator(capacity: 1000)
     expect(heap.allocate(10) == 0..<10)
     expect(heap.allocate(20, alignment: 16) == 16..<36)
@@ -142,5 +142,89 @@ fn allocatingAndFreeingAtRandomNeverOverlaps() {
         }
 
         expect(heap.largestFreeRange == 400)
+    }
+}
+
+@test
+fn aRequestIsGivenTheSmallerOfTwoRunsThatHoldIt() {
+    let heap = RangeAllocator(capacity: 1 << 20)
+    let a = heap.allocate(4096)!
+    _ = heap.allocate(64)!
+    let c = heap.allocate(100_000)!
+    _ = heap.allocate(64)!
+    heap.free(at: c.lowerBound)
+    heap.free(at: a.lowerBound)
+    // The run of 100 000 is put back last, and the one of 4096 is smaller.
+    expect(heap.allocate(3000) == 0..<3000)
+    expect(heap.allocate(5000) == c.lowerBound..<c.lowerBound + 5000)
+    heap.reset()
+    expect(heap.largestFreeRange == 1 << 20 && heap.allocationCount == 0)
+}
+
+@test
+fn aRunInTheRequestsOwnClassIsFoundWhenNoneAboveIs() {
+    // 40 and 41 share a class: no class above it is sure to hold 41.
+    let heap = RangeAllocator(capacity: 81)
+    _ = heap.allocate(40)!
+    expect(heap.allocate(41) == 40..<81)
+    expect(heap.allocate(1) == none)
+    heap.reset()
+}
+
+@test
+fn manyRangesOutAreEachFoundAndGivenBack() {
+    let heap = RangeAllocator(capacity: 1 << 16, checksLeaks: false)
+    var held: Range<Int>[>..] = []
+    for n in 0..<300 {
+        held.append(heap.allocate(1 + n % 37, alignment: 1 << (n % 3))!)
+    }
+
+    // Given back from the middle out, each found where it starts.
+    var order: Int[>..] = []
+    for n in 0..<150 {
+        order.append(149 - n)
+        order.append(150 + n)
+    }
+
+    for n in order {
+        expect(heap.allocation(at: held[n].lowerBound) == held[n])
+        heap.free(at: held[n].lowerBound)
+        expect(heap.allocation(at: held[n].lowerBound) == none)
+    }
+
+    expect(heap.allocationCount == 0 && heap.largestFreeRange == 1 << 16)
+}
+
+@test
+fn noneIsTheAnswerOnlyWhenNoFreeRunHoldsTheRequest() {
+    forAll(Gen.number(in: 1...90).array(count: 0...60), cases: 150) { (sizes: Int[>..]) in
+        let heap = RangeAllocator(capacity: 600, checksLeaks: false)
+        var held: Range<Int>[>..] = []
+        for (step, size) in sizes.enumerated() {
+            let alignment = 1 << (size % 5)
+            if step % 4 == 3 && !held.isEmpty {
+                held.swapAt((size * 7) % held.count, held.count - 1)
+                heap.free(at: held.removeLast().lowerBound)
+            } else if let range = heap.allocate(size, alignment: alignment) {
+                held.append(range)
+            } else {
+                // Each gap between the ranges out is too small, aligned.
+                var starts = held.map { $0.lowerBound }
+                starts.sort()
+                var from = 0
+                for start in starts {
+                    expect(((from + alignment - 1) & ~(alignment - 1)) + size > start)
+                    from = heap.allocation(at: start)!.upperBound
+                }
+
+                expect(((from + alignment - 1) & ~(alignment - 1)) + size > 600)
+            }
+        }
+
+        for range in held {
+            heap.free(at: range.lowerBound)
+        }
+
+        expect(heap.largestFreeRange == 600)
     }
 }

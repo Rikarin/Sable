@@ -41,6 +41,7 @@ typedef struct SableThread {
     struct OsThread *os;      // what Thread.current is, once asked for; counted
     bool attached;            // its thread is one C may call into: foreign.c
     bool ends;                // its thread may end while the program runs on (foreign.c)
+    struct SableChunk *spare_chunk; // a region's chunk, zero, kept for the next region (references.c)
 } SableThread;
 
 static SableThread *all_threads;

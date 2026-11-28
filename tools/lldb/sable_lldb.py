@@ -66,8 +66,9 @@ ARGUMENT_LIMIT = 256
 DEPTH_LIMIT = 12
 
 # What a dictionary's type is called: '[Key: Value]' is Sable.Core's
-# Dictionary, a struct of its entries (in the order the keys were added,
-# none where one was removed) and the index beside them.
+# Dictionary, a struct of its entries (in the order the keys
+# were added, a hole where one was removed) and its table: the index's 2^n
+# slots, then the entries' hashes, a hole's not negative.
 DICTIONARY = "^Sable\\.Core\\.Dictionary<.*>$"
 
 
@@ -955,12 +956,15 @@ class InlineProvider(object):
 
 def _dictionary_entries(value):
     """A dictionary's values, in the order their keys were added, each named by its key."""
-    elements = _list_elements(_raw(value).GetChildMemberWithName("entries"))
+    raw = _raw(value)
+    elements = _list_elements(raw.GetChildMemberWithName("entries"))
+    table = _list_elements(raw.GetChildMemberWithName("table"))
+    base = table.count & (table.count << 1)
     children = []
     for i in range(min(elements.count, ENTRY_LIMIT)):
-        slot = elements.child("[%d]" % i, i)
-        case, entry = _active_case(slot) if slot is not None else (None, None)
-        if case != "Some" or entry is None:
+        hash = table.child("[%d]" % (base + i), base + i)
+        entry = elements.child("[%d]" % i, i)
+        if hash is None or entry is None or hash.GetValueAsSigned(0) >= 0:
             continue
         key = _describe(entry.GetChildMemberWithName("key"))
         children.append(entry.GetChildMemberWithName("value").Clone("[%s]" % key))
@@ -1000,7 +1004,8 @@ class DictionaryProvider(object):
 def dictionary_summary(valobj, internal_dict):
     raw = _raw(valobj)
     marker = _list_elements(raw.GetChildMemberWithName("entries")).marker
-    return marker or "count = %d" % raw.GetChildMemberWithName("live").GetValueAsSigned(0)
+    return marker or "count = %d" % (raw.GetChildMemberWithName("tally").GetValueAsSigned(0) & 0xFFFFFFFF)
+
 
 
 def object_summary(valobj, internal_dict):

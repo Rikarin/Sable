@@ -8,12 +8,12 @@ namespace Sable.CodeGen.Tests;
 [Native]
 public sealed class VectorizationTests {
     /// <summary>What LLVM's loop vectoriser made of the program's loops, optimised as a build would be.</summary>
-    static IReadOnlyList<VectorizationReport.Loop> Report(string source) {
+    static IReadOnlyList<VectorizationReport.Loop> Report(string source, NativeTarget? target = null) {
         var directory = Directory.CreateTempSubdirectory("sable-vectorize-");
         try {
-            var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "test.sb"))], directory.FullName, checkExclusivity: false, optimised: true);
+            var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "test.sb"))], directory.FullName, checkExclusivity: false, optimised: true, target: target);
             Assert.True(result.Succeeded, string.Join("\n", result.Errors));
-            var remarks = NativeBuild.Remarks(result.LlvmIr!, NativeOptions.Of(optimise: true, debug: false), VectorizationReport.Flags);
+            var remarks = NativeBuild.Remarks(result.LlvmIr!, NativeOptions.Of(optimise: true, debug: false) with { Target = target }, VectorizationReport.Flags);
             Assert.True(remarks.Succeeded, remarks.Output);
             return VectorizationReport.Parse(remarks.Output);
         } finally {
@@ -460,16 +460,26 @@ public sealed class VectorizationTests {
     /// </summary>
     [Fact]
     public void MapOverAnArrayVectorizes() {
-        if (!Programs.CanBuild || System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.Arm64) {
+        if (!Programs.CanBuild) {
             return;
         }
 
+        AssertMapsVectorize(target: null);
+    }
+
+    /// <summary>
+    ///     'map' of an Int array and of an F64 array, each a program of its
+    ///     own: the two maps are one line of the library, and a report of the
+    ///     same place said the same way twice is kept once (an inlined loop's
+    ///     copies), so in one program two maps vectorised alike count as one.
+    /// </summary>
+    static void AssertMapsVectorize(NativeTarget? target) {
         // Of 'map' specialised for the array, as a default build has it: compiled once, it goes through witnesses.
         using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
-        var loops = Report(Programs.Program(Maps,
-            "    let one = blackBox(1)\n    let f = F64(one)\n    print(\"\\(doubled([one, one + 1])[1]) \\(halves([f])[0]) \\(names([one])[0]) \\(evens([one + 1])[0])\")"));
-        var mapped = loops.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) && l.Line == 23).ToList();
-        Assert.True(mapped.Count(static l => l.Vectorized) >= 2, VectorizationReport.Format(loops));
+        foreach (var call in new[] { "print(doubled([one, one + 1])[1])", "print(halves([f])[0])" }) {
+            var loops = Report(Programs.Program(Maps, $"    let one = blackBox(1)\n    let f = F64(one)\n    {call}"), target);
+            Assert.True(loops.Any(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) && l.Line == 23 && l.Vectorized), call + "\n" + VectorizationReport.Format(loops));
+        }
     }
 
     /// <summary>
@@ -519,34 +529,32 @@ public sealed class VectorizationTests {
     }
 
     /// <summary>
-    ///     The goldens as x86-64 has them, where they differ from arm64's:
-    ///     an I32 dot product vectorises, an F64 dot product added in order
-    ///     does not (only with <c>@reassociate</c>), 'map' of an Int or F64
-    ///     array into a new one does, and so does a total added to in a choice.
-    ///     (Products of I32s into a third array do not there: the cost model
-    ///     finds the copy's 64-bit overflow check and running minimum not worth
-    ///     widening for SSE2.) Checked by building for x86_64-apple-darwin
-    ///     from arm64; run where the host is x86-64 (CI's Linux x64), skipped elsewhere.
+    ///     The goldens as x86-64 has them, built for x86_64-unknown-linux-gnu
+    ///     from any host: the baseline x86-64 (SSE2) that CI's Linux and
+    ///     Windows machines build for, not x86_64-apple-darwin's newer one. An
+    ///     F64 dot product added in order does not vectorise (only with
+    ///     <c>@reassociate</c>); an I32 dot product does, and so do products
+    ///     of I32s into a third array, their overflow kept as a running 'or'
+    ///     in 32 bits; 'map' of an Int or F64 array into a new one does, and so
+    ///     does a total added to in a choice, its terms' bound checked with
+    ///     64-bit additions and 'or's, which SSE2 has.
     /// </summary>
-    [X64Fact("the loop vectoriser's choices are the target's, and this host builds for its own")]
+    [Fact]
     public void OnX64TheGoldensVectorizeAsThatTargetCan() {
         if (!Programs.CanBuild) {
             return;
         }
 
+        var x64 = NativeTarget.Parse("x86_64-unknown-linux-gnu", out var error) ?? throw new InvalidOperationException(error);
         var products = Report(Programs.Program(Products,
-            "    let one = blackBox(1)\n    let f = F64(one)\n    let h = I32(one)\n    var c: I32[>..] = [h]\n    product32([h], [h + 1], &c)\n    print(\"\\(dot([f], [f])) \\(dot32([h, h], [h, h])) \\(c[0])\")"));
+            "    let one = blackBox(1)\n    let f = F64(one)\n    let h = I32(one)\n    var c: I32[>..] = [h]\n    product32([h], [h + 1], &c)\n    print(\"\\(dot([f], [f])) \\(dot32([h, h], [h, h])) \\(c[0])\")"), x64);
+        Assert.Contains(products, static l => l.Line is >= 4 and <= 8);
         Assert.False(products.Any(l => l.Line is >= 4 and <= 8 && l.Vectorized), VectorizationReport.Format(products)); // F64, in order
         Assert.True(products.Any(l => l.Line is >= 14 and <= 18 && l.Vectorized), VectorizationReport.Format(products)); // I32 dot
         Assert.True(products.Any(l => l.Line is >= 23 and <= 27 && l.Vectorized), VectorizationReport.Format(products)); // I32 products into a third array
-        var choices = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(positives([one, -one, one + 1]))"));
+        var choices = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(positives([one, -one, one + 1]))"), x64);
         Assert.True(choices.Any(l => l.Line is >= 3 and <= 7 && l.Vectorized), VectorizationReport.Format(choices)); // a total in a choice
-
-        using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
-        var maps = Report(Programs.Program(Maps,
-            "    let one = blackBox(1)\n    let f = F64(one)\n    print(\"\\(doubled([one, one + 1])[1]) \\(halves([f])[0]) \\(names([one])[0]) \\(evens([one + 1])[0])\")"));
-        var mapped = maps.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) && l.Line == 23).ToList();
-        Assert.True(mapped.Count(static l => l.Vectorized) >= 2, VectorizationReport.Format(maps));
+        AssertMapsVectorize(x64);
     }
 
     const string Filters = """
@@ -568,6 +576,14 @@ public sealed class VectorizationTests {
     ///     Optionals the filter and the map make in a loop through an array are
     ///     switched on where they are made.
     /// </summary>
+    /// <remarks>
+    ///     The loop has ways out besides its end (the filter's element found,
+    ///     a trap). LLVM 20 and later count a loop by its latch and name such
+    ///     exits early exits, so "could not determine number of loop
+    ///     iterations" there means the latch is not counted; LLVM 19 and
+    ///     before (Apple's clang 17) say it of any loop with an exit they
+    ///     cannot count, and cannot tell the two apart. There, the loop is one.
+    /// </remarks>
     [Fact]
     public void ALazyFilterOverAnArrayIsOneCountedLoop() {
         if (!Programs.CanBuild) {
@@ -577,8 +593,15 @@ public sealed class VectorizationTests {
         using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
         var loops = Report(Programs.Program(Filters, "    print(kept([1, 2, 3, blackBox(4)], 3))"));
         var reduced = loops.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) || l.File.EndsWith("LazyFilterSequence.sb", StringComparison.Ordinal)).ToList();
-        Assert.NotEmpty(reduced);
-        Assert.DoesNotContain(reduced, static l => l.Reasons.Any(static r => r.Text.Contains("could not determine number of loop iterations", StringComparison.Ordinal) || r.Text.Contains("uncountable", StringComparison.Ordinal)));
+        // One loop, the reduce's, the filter's own inlined into it.
+        Assert.True(reduced.Select(static l => l.Place).Distinct().Count() == 1, VectorizationReport.Format(loops));
+        Assert.All(reduced, static l => Assert.EndsWith("Sequence+Algorithms.sb", l.File, StringComparison.Ordinal));
+        if (NativeBuild.CompilerVersion is (var major, var apple) && major >= (apple ? 18 : 20)) {
+            Assert.DoesNotContain(reduced, static l => l.Reasons.Any(static r =>
+                r.Text.Contains("could not determine number of loop iterations", StringComparison.Ordinal)
+                || r.Text.Contains("exact exit count for latch", StringComparison.Ordinal)
+                || r.Text.Contains("uncountable", StringComparison.Ordinal)));
+        }
     }
 
     /// <summary>A filter's results, and its traps, where the loops as written have them.</summary>

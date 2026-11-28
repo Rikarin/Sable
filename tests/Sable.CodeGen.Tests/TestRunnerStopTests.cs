@@ -48,9 +48,28 @@ public sealed class TestRunnerStopTests {
             Parallel.For(0, results.Length, new ParallelOptions { MaxDegreeOfParallelism = 8 },
                 i => results[i] = TestRunner.Capture(harness, ["--run-test", "Spin.spins"], TimeSpan.FromMilliseconds(500), null));
             Assert.All(results, static r => Assert.True(r.TimedOut && !r.Stuck, r.ToString()));
-            Assert.Empty(Process.GetProcessesByName(name));
+            // Each has exited (the runner waited for it). Windows lists an
+            // exited process until the last handle to it is closed, by
+            // whoever holds one (an antivirus scan of a new executable), so
+            // the list is given a bounded while to catch up.
+            var left = Process.GetProcessesByName(name);
+            for (var attempt = 0; attempt < 100 && left.Length > 0 && left.All(static p => HasExited(p)); attempt++) {
+                Thread.Sleep(100);
+                left = Process.GetProcessesByName(name);
+            }
+
+            Assert.True(left.Length == 0, string.Join(", ", left.Select(static p => $"{p.Id} exited: {HasExited(p)}")));
         } finally {
             Platform.DeleteExecutable(harness);
+        }
+    }
+
+    /// <summary>Whether a listed process has exited; one that cannot be asked (gone, or out of reach) has.</summary>
+    static bool HasExited(Process process) {
+        try {
+            return process.HasExited;
+        } catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) {
+            return true;
         }
     }
 

@@ -525,6 +525,9 @@ public sealed class VersionLoops : ISilPass {
         // For the running totals, whether any term was large: of each type of total, a running 'or' in its own
         // width of each term plus its bound, 2^30 of an Int, 2^14 of an I32. A term within the bound either way
         // leaves no bit at or above twice the bound, nor the sign.
+        // An addition and an 'or' of the total's own type, which every vector unit has: two comparisons either
+        // way are of 64-bit lanes for an Int, which x86-64's baseline (SSE2) has not, and LLVM 18 to 20's cost
+        // model then kept the loop scalar.
         var large = new List<(SilType Type, SilArgument Bits)>();
         foreach (var type in totals.Values.Select(static t => t.Type).Distinct()) {
             var kept = Carry(type, 0, $"or_{type}");

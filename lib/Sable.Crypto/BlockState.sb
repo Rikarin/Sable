@@ -62,22 +62,25 @@ struct BlockState<Hash: BlockHash>: Sendable {
         if bytes.count == 0 {
             return
         }
-        let state = box.mutableAddress()
-        let block = state + Hash.stateBytes
         length = length &+ (bytes.count unchecked as U64)
+        buffered = BlockState<Hash>.absorb(box.mutableAddress(), bytes, buffered: buffered)
+    }
+
+    /// The bytes worked into the state at an address, after so many
+    /// buffered in its block: how many are buffered after them.
+    static fn absorb(_ state: Int, _ bytes: U8[:], buffered: Int) -> Int {
+        let block = state + Hash.stateBytes
         var at = 0
         if buffered > 0 {
             let taken = Hash.blockBytes - buffered < bytes.count ? Hash.blockBytes - buffered : bytes.count
             unsafe {
                 store(bytes[..<taken], at: block + buffered)
             }
-            buffered += taken
             at = taken
-            if buffered < Hash.blockBytes {
-                return
+            if buffered + taken < Hash.blockBytes {
+                return buffered + taken
             }
             BlockState<Hash>.compressBlock(state)
-            buffered = 0
         }
         let whole = (bytes.count - at) / Hash.blockBytes * Hash.blockBytes
         if whole > 0 {
@@ -98,8 +101,9 @@ struct BlockState<Hash: BlockHash>: Sendable {
             unsafe {
                 store(bytes[at...], at: block)
             }
-            buffered = bytes.count - at
+            return bytes.count - at
         }
+        return 0
     }
 
     /// The state after the message's padding and its length, in memory of
@@ -225,6 +229,106 @@ struct BlockState<Hash: BlockHash>: Sendable {
             let block = state + Hash.stateBytes
             if Hash.kernel == 0 || !Native.blocks(Hash.kernel, state, at: block, count: Hash.blockBytes) {
                 Hash.compress(state: state, block: block)
+            }
+        }
+    }
+}
+
+extension BlockState {
+    /// HashFunction's 'hmac', for a hash whose digest is the start of its
+    /// state's big-endian 32-bit words: its two states and a block in one
+    /// allocation of raw memory, which is zeroed before it is freed, and no
+    /// object.
+    static fn hmac(_ words: U32[:], keyBlock pad: U8[:], _ message: U8[:], into code: inout U8[:], digest size: Int) {
+        unsafe {
+            let room = BlockState<Hash>.room()
+            let state = room + Hash.stateBytes
+            BlockState<Hash>.start(state, words)
+            BlockState<Hash>.keyBlock(state, pad, 0x5C)
+            NativeMemory.copy(from: RawPtr<U8>(address: state), to: RawPtr<U8>(address: room), byteCount: Hash.stateBytes)
+            BlockState<Hash>.start(state, words)
+            BlockState<Hash>.hmac(room, keyed: pad, message, into: &code, digest: size)
+        }
+    }
+
+    /// The same for a hash of big-endian 64-bit words.
+    static fn hmac(_ words: U64[:], keyBlock pad: U8[:], _ message: U8[:], into code: inout U8[:], digest size: Int) {
+        unsafe {
+            let room = BlockState<Hash>.room()
+            let state = room + Hash.stateBytes
+            BlockState<Hash>.start(state, words)
+            BlockState<Hash>.keyBlock(state, pad, 0x5C)
+            NativeMemory.copy(from: RawPtr<U8>(address: state), to: RawPtr<U8>(address: room), byteCount: Hash.stateBytes)
+            BlockState<Hash>.start(state, words)
+            BlockState<Hash>.hmac(room, keyed: pad, message, into: &code, digest: size)
+        }
+    }
+
+    /// Room for the outer state, then the state worked in, its block and a
+    /// block's room to work in, zero.
+    unsafe static fn room() -> Int {
+        return NativeMemory.allocate(byteCount: 2 * Hash.stateBytes + 2 * Hash.blockBytes, alignment: 16, zeroed: true).address
+    }
+
+    /// The initial words written at the state's address.
+    unsafe static fn start(_ state: Int, _ words: U32[:]) {
+        var i = 0
+        while i < words.count {
+            store32(words[i], state &+ 4 &* i)
+            i += 1
+        }
+    }
+
+    unsafe static fn start(_ state: Int, _ words: U64[:]) {
+        var i = 0
+        while i < words.count {
+            store64(words[i], state &+ 8 &* i)
+            i += 1
+        }
+    }
+
+    /// The key's block, each byte XOR the mask, worked into the state.
+    unsafe static fn keyBlock(_ state: Int, _ pad: U8[:], _ mask: U8) {
+        let block = state + Hash.stateBytes
+        var i = 0
+        while i < Hash.blockBytes {
+            store8(pad[i] ^ mask, block &+ i)
+            i += 1
+        }
+        BlockState<Hash>.compressBlock(state)
+    }
+
+    /// The inner hash, of the key's block XOR 0x36 and the message, then
+    /// the outer, of its digest, from the outer state at the room's start:
+    /// the code written into 'code', and the room zeroed and freed.
+    unsafe static fn hmac(_ room: Int, keyed pad: U8[:], _ message: U8[:], into code: inout U8[:], digest size: Int) {
+        let state = room + Hash.stateBytes
+        BlockState<Hash>.keyBlock(state, pad, 0x36)
+        let buffered = BlockState<Hash>.absorb(state, message, buffered: 0)
+        BlockState<Hash>.end(state, buffered: buffered, length: (Hash.blockBytes + message.count) unchecked as U64)
+        BlockState<Hash>.storeDigest(state)
+        NativeMemory.copy(from: RawPtr<U8>(address: room), to: RawPtr<U8>(address: state), byteCount: Hash.stateBytes)
+        BlockState<Hash>.end(state, buffered: size, length: (Hash.blockBytes + size) unchecked as U64)
+        BlockState<Hash>.storeDigest(state)
+        NativeMemory.copy(from: RawPtr<U8>(address: state + Hash.stateBytes), to: &code, at: 0, byteCount: size)
+        Native.zero(room, 2 * Hash.stateBytes + 2 * Hash.blockBytes)
+        NativeMemory.deallocate(RawPtr<U8>(address: room))
+    }
+
+    /// The state's big-endian words written at the start of the block: the
+    /// digest is the first of them.
+    unsafe static fn storeDigest(_ state: Int) {
+        let block = state + Hash.stateBytes
+        var i = 0
+        if Hash.lengthBytes == 16 {
+            while i < Hash.stateBytes {
+                store64(load64(state &+ i).byteSwapped, block &+ i)
+                i += 8
+            }
+        } else {
+            while i < Hash.stateBytes {
+                store32(load32(state &+ i).byteSwapped, block &+ i)
+                i += 4
             }
         }
     }

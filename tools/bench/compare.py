@@ -158,7 +158,9 @@ class Runner:
         out = self.scratch / "sable.json"
         run_command([benchmark.harness, "--exact", benchmark.harness_name, "--json", out, "--metric", "processor", *self.options], cwd=self.scratch)
         (result,) = json.loads(out.read_text())["benchmarks"]
-        return result["processor"], result["wall"], (result["allocatedBytes"], result["allocations"]), result["check"]
+        # Raw memory (NativeMemory) is counted apart by the harness, and is in Sable's bytes and count here.
+        allocated = result["allocatedBytes"] + result.get("nativeBytes", 0), result["allocations"] + result.get("nativeAllocations", 0)
+        return result["processor"], result["wall"], allocated, result["check"]
 
     def executable(self, benchmark, language, counting=False):
         """The port's command, or that of it which counts: built the first time, as every case of it is one executable."""
@@ -434,11 +436,11 @@ def main():
     def allocations(language):
         return lambda b: count(b.allocations[language]) if language in b.allocations else "—"
 
-    counted = [(title, allocations(language)) for language, title in (("sable", "Sable objects"), ("rust", "Rust allocations"), ("c", "C allocations"), ("go", "Go allocations")) if language in ["sable", *languages]]
+    counted = [(title, allocations(language)) for language, title in (("sable", "Sable objects and raw blocks"), ("rust", "Rust allocations"), ("c", "C allocations"), ("go", "Go allocations")) if language in ["sable", *languages]]
     note = (
         "What an operation allocates, of every thread: bytes, and how many objects or allocations, which .NET does not say. 'vs' is Sable's bytes over the other's, "
         f"so under 1 Sable allocates less; a dash where the other allocates nothing. The means are of those where both allocate more than {size(LEAST_BYTES)}. "
-        "Sable's and .NET's bytes have an object's header in them; Rust's and C's are those asked for, and C's without what its library allocates for itself; Go's are its runtime's count, goroutines' stacks not among them. Sable's objects are without their buffers, which are in the bytes alone."
+        "Sable's and .NET's bytes have an object's header in them; Rust's and C's are those asked for, and C's without what its library allocates for itself; Go's are its runtime's count, goroutines' stacks not among them. Sable's objects are without their buffers, which are in the bytes alone; its raw memory's blocks (NativeMemory's), as malloc is asked for them, are in both."
     )
     for group, title in SETS.items():
         if chosen := [b for b in benchmarks if b.group == group and b.bytes]:

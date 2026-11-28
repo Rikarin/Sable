@@ -177,8 +177,11 @@ static inline void thread_count(int64_t *count, int64_t by) {
 // add, so that a program that does not ask shares no counter between cores.
 bool sable_counting;
 int64_t sable_retains, sable_releases;
-// Counted while sable_counting: the bytes asked for, objects' and buffers'.
+// Counted while sable_counting: the bytes asked for, objects' and buffers';
+// and raw memory's (NativeMemory, RawPtr), blocks and bytes as malloc is
+// asked for them, which no object holds.
 static int64_t bytes_allocated;
+static int64_t native_allocations, native_bytes;
 
 static inline void count_retain(void) {
     if (sable_counting) {
@@ -188,6 +191,11 @@ static inline void count_retain(void) {
 
 __attribute__((noinline)) static void count_allocated(int64_t size) {
     __atomic_fetch_add(&bytes_allocated, size, __ATOMIC_RELAXED);
+}
+
+__attribute__((noinline)) static void count_native(int64_t size) {
+    __atomic_fetch_add(&native_allocations, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&native_bytes, size, __ATOMIC_RELAXED);
 }
 
 static inline void count_release(void) {

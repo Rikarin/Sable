@@ -61,7 +61,10 @@ which do what the harness does and print their samples for `compare.py`.
   mercy of what else the machine does; and what only waits costs nothing.
 - The table has the median, of an operation: what the body does, once.
 - What an operation allocates is counted of every thread, apart from the
-  samples: for Sable, objects and buffers as the allocator rounds them; for
+  samples: for Sable, objects and buffers as the allocator rounds them, and
+  apart from them raw memory's blocks (`NativeMemory`, `RawPtr`) and their
+  bytes as malloc is asked for them, which `sable bench` shows as `native`
+  and `compare.py` adds to Sable's bytes and count; for
   .NET, `GC.GetTotalAllocatedBytes`; for Rust, by a global allocator, and for C,
   by `malloc` and its like as the port calls them, of the sizes asked for, in a
   build of the port that is not timed; for Go, by `runtime.ReadMemStats`, in a
@@ -85,7 +88,8 @@ which do what the harness does and print their samples for `compare.py`.
 
 `### Memory: Standard library` and `### Memory: Programs` have the bytes an operation
 allocates, in the same columns, and how many allocations Sable's, Rust's, Go's and
-C's are (.NET does not say; Sable's are objects, without their buffers). A dash under *vs* is where the other allocates
+C's are (.NET does not say; Sable's are objects, without their buffers, and raw
+memory's blocks). A dash under *vs* is where the other allocates
 nothing; the means are of those where both allocate more than 1 KB, as less is
 mostly the line the benchmark returns.
 

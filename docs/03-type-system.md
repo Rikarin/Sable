@@ -400,6 +400,7 @@ The subtyping relation is deliberately small:
 ```
   T            <: T?                      (optional promotion)
   Derived      <: Base                    (class inheritance)
+  Derived?     <: Base?                   (an optional of a subclass: none stays none)
   T            <: any P        when T: P  (existential erasure, boxes)
   T.Type       <: Type                    (metatype erasure)
   T            <: A | B        when T ∈ {A, B}   (union injection)

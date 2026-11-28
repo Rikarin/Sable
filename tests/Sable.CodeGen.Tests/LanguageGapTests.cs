@@ -1325,4 +1325,49 @@ public sealed class LanguageGapTests {
                 print("\(Leaf(value: "x") == Leaf(value: "x")) \(same(Leaf(value: "x"), Leaf(value: "y")))")
             }
             """).Stdout);
+
+    /// <summary>
+    ///     An optional of a subclass is an optional of its base, returned,
+    ///     passed, stored and written <c>as Base?</c>: what it holds upcast,
+    ///     and none still none.
+    /// </summary>
+    [Fact]
+    public void AnOptionalOfASubclassIsAnOptionalOfItsBase() =>
+        Assert.Equal(
+            """
+            derived derived none
+            derived none derived
+
+            """,
+            Programs.AssertAgree("""
+            module Optionals
+
+            import Sable.IO
+
+            open class Base {
+                init() { }
+                open fn name() -> String { return "base" }
+            }
+
+            final class Derived: Base {
+                override init() { super.init() }
+                override fn name() -> String { return "derived" }
+            }
+
+            fn maybe(_ present: Bool) -> Derived? { return present ? Derived() : none }
+            fn widened(_ present: Bool) -> Base? { return maybe(present) }
+            fn named(_ base: Base?) -> String { return base?.name() ?? "none" }
+
+            @main
+            fn main() {
+                let cast = maybe(true) as Base?
+                print("\(named(widened(true))) \(named(cast)) \(named(maybe(false)))")
+                var held: Base? = none
+                held = maybe(true)
+                let first = named(held)
+                held = maybe(false)
+                let wanted: Base? = maybe(true)
+                print("\(first) \(named(held)) \(named(wanted))")
+            }
+            """).Stdout);
 }

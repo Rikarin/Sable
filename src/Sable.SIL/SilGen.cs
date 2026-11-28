@@ -7753,6 +7753,9 @@ public sealed partial class SilGen {
                 case BoundConversion { ConversionKind: ConversionKind.Upcast } functionConversion when Sub(functionConversion.Type) is FunctionTypeSymbol:
                     return FunctionConversion(functionConversion);
 
+                case BoundConversion { ConversionKind: ConversionKind.Upcast, Operand.Type: OptionalTypeSymbol } optionalUpcast when Sub(optionalUpcast.Type) is OptionalTypeSymbol:
+                    return OptionalUpcast(optionalUpcast);
+
                 case BoundConversion { ConversionKind: ConversionKind.Upcast } conversion: {
                     if (LowerType(conversion.Type) is not ClassType target || Expression(conversion.Operand) is not { Type: ClassType } value) {
                         return Missing(conversion, $"the conversion to '{conversion.Type.ToDisplayString()}'");

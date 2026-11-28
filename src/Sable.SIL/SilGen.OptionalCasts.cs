@@ -33,6 +33,16 @@ public sealed partial class SilGen {
             return Expression(HeldMatch(at, conversion.Operand, local, result, new BoundConversion(at, result, read, kind), new BoundLiteral(at, result, null)));
         }
 
+        /// <summary>A <c>Derived?</c> as a <c>Base?</c>: what it holds upcast and wrapped again, and none as none.</summary>
+        SilValue? OptionalUpcast(BoundConversion conversion) {
+            var held = ((OptionalTypeSymbol)conversion.Operand.Type).UnderlyingType;
+            var result = (OptionalTypeSymbol)conversion.Type;
+            var at = conversion.Syntax;
+            var local = LocalSymbol.Synthesised("$held", Core.Module, held);
+            var upcast = new BoundConversion(at, result.UnderlyingType, new BoundLocalAccess(at, local), ConversionKind.Upcast);
+            return Expression(HeldMatch(at, conversion.Operand, local, result, new BoundConversion(at, result, upcast, ConversionKind.OptionalWrap), new BoundLiteral(at, result, null)));
+        }
+
         SilValue? OptionalTest(BoundTypeTest test) {
             var held = ((OptionalTypeSymbol)test.Operand.Type).UnderlyingType;
             var at = test.Syntax;

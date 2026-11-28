@@ -17,17 +17,41 @@ struct DeterministicNonces {
         self.mix(1, secret, digest, added)
     }
 
-    fn code(_ message: U8[:]) -> U8[>..] {
-        let key = SymmetricKey(key)
-        return match hash {
-            case .Sha1     => Hmac<Insecure.Sha1>.authenticationCode(for: message, using: key).bytes
-            case .Sha256   => Hmac<Sha256>.authenticationCode(for: message, using: key).bytes
-            case .Sha384   => Hmac<Sha384>.authenticationCode(for: message, using: key).bytes
-            case .Sha512   => Hmac<Sha512>.authenticationCode(for: message, using: key).bytes
-            case .Sha3_256 => Hmac<Sha3_256>.authenticationCode(for: message, using: key).bytes
-            case .Sha3_384 => Hmac<Sha3_384>.authenticationCode(for: message, using: key).bytes
-            case .Sha3_512 => Hmac<Sha3_512>.authenticationCode(for: message, using: key).bytes
+    /// The HMAC of the message under the key, written into 'made', a
+    /// digest's bytes in the caller's frame: no key, digest or array is
+    /// made for it.
+    fn code(_ message: U8[:], _ made: inout U8[:]) {
+        match hash {
+            case .Sha1     => DeterministicNonces.code(Insecure.Sha1.self, key, message, &made)
+            case .Sha256   => DeterministicNonces.code(Sha256.self, key, message, &made)
+            case .Sha384   => DeterministicNonces.code(Sha384.self, key, message, &made)
+            case .Sha512   => DeterministicNonces.code(Sha512.self, key, message, &made)
+            case .Sha3_256 => DeterministicNonces.code(Sha3_256.self, key, message, &made)
+            case .Sha3_384 => DeterministicNonces.code(Sha3_384.self, key, message, &made)
+            case .Sha3_512 => DeterministicNonces.code(Sha3_512.self, key, message, &made)
         }
+    }
+
+    /// HMAC in one call of the hash's own, the key's block in the frame and
+    /// zeroed after: the key is a digest's bytes, which fit a block of every
+    /// hash of the library.
+    static fn code<H: HashFunction>(_ function: H.Type, _ key: U8[:], _ message: U8[:], _ code: inout U8[:]) {
+        var pad: U8[..144] = []
+        while pad.count < H.blockByteCount {
+            pad.append(0)
+        }
+        Hmac<H>.padBytes(key, &pad)
+        H.hmac(keyBlock: &pad, message, into: &code)
+        pad.zeroSecurely()
+    }
+
+    /// A digest's bytes of zeros in the frame, for 'code' to write into.
+    fn room() -> U8[..64] {
+        var made: U8[..64] = []
+        while made.count < hash.digestByteCount {
+            made.append(0)
+        }
+        return made
     }
 
     /// The generator's state made another, by the byte and what follows it.
@@ -39,13 +63,13 @@ struct DeterministicNonces {
         message.append(contentsOf: secret)
         message.append(contentsOf: digest)
         message.append(contentsOf: added)
-        let nextKey = self.code(message)
+        var made = self.room()
+        self.code(message, &made)
         message.zeroSecurely()
-        key.zeroSecurely()
-        key = nextKey
-        let nextValue = self.code(value)
-        value.zeroSecurely()
-        value = nextValue
+        DeterministicNonces.copy(made, into: &key)
+        self.code(value, &made)
+        DeterministicNonces.copy(made, into: &value)
+        made.zeroSecurely()
     }
 
     /// So many bytes, the next nonce there might be. What made them is then
@@ -53,13 +77,25 @@ struct DeterministicNonces {
     mutating fn next(count: Int) -> U8[>..] {
         var bytes: U8[>..] = []
         bytes.reserveCapacity(count + value.count)
+        var made = self.room()
         while bytes.count < count {
-            value = self.code(value)
+            self.code(value, &made)
+            DeterministicNonces.copy(made, into: &value)
             bytes.append(contentsOf: value)
         }
+        made.zeroSecurely()
         let nonce = bytes[..<count].toArray()
         bytes.zeroSecurely()
         self.mix(0, [], [], [])
         return nonce
+    }
+
+    /// The bytes written over those of 'target', which has as many.
+    static fn copy(_ bytes: U8[:], into target: inout U8[>..]) {
+        var i = 0
+        while i < bytes.count {
+            target[i] = bytes[i]
+            i += 1
+        }
     }
 }

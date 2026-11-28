@@ -29,15 +29,17 @@ enum {
     SABLE_CIPHER_POLY_SEAL = 17,    // 'work' is the nonce's 12 bytes; the tag is made 16 bytes on
     SABLE_CIPHER_POLY_OPEN = 18,
     SABLE_CIPHER_CHACHA = 19,       // 'work' is the first block's number, 4 bytes, and the nonce's 12
+    SABLE_CIPHER_AES_ENCRYPTING_KEY = 20, // the encryption's round keys alone, for GCM: 'key' has no room for the inverse's
 };
 
-// What the memory at 'key' has. Sable.Crypto's AesKey leaves 1024 bytes for it.
+// What the memory at 'key' has. Sable.Crypto's AesKey leaves 1024 bytes for
+// it; for GCM, 768, as the inverse cipher's round keys, last, are not made.
 typedef struct {
     int64_t rounds;
-    int64_t unused;
+    int64_t nonces;            // Sable.Crypto's AeadState's count of random nonces
     uint8_t encrypt[240];
-    uint8_t decrypt[240];      // the inverse cipher's, in its order
     uint8_t powers[16 * 32];   // H^32 to H^1, for GCM
+    uint8_t decrypt[240];      // the inverse cipher's, in its order
 } AesKey;
 
 void sable_secure_zero(void *bytes, int64_t count);
@@ -187,7 +189,7 @@ SABLE_TARGET_AES SABLE_INLINE Block counter_block(Block counter) { return block_
 // ---- AES --------------------------------------------------------------------------
 
 // FIPS 197's key expansion, and the inverse cipher's keys of it.
-SABLE_TARGET_AES static void aes_key(AesKey *key, const uint8_t *bytes, int64_t count) {
+SABLE_TARGET_AES static void aes_key(AesKey *key, const uint8_t *bytes, int64_t count, bool inverse) {
     int words = (int)count / 4, rounds = words + 6;
     uint32_t w[60];
     memcpy(w, bytes, (size_t)count);
@@ -206,7 +208,7 @@ SABLE_TARGET_AES static void aes_key(AesKey *key, const uint8_t *bytes, int64_t 
 
     key->rounds = rounds;
     memcpy(key->encrypt, w, 16 * (size_t)(rounds + 1));
-    for (int i = 0; i <= rounds; i++) {
+    for (int i = 0; inverse && i <= rounds; i++) {
         Block round = block_load(key->encrypt + 16 * (rounds - i));
         block_store(key->decrypt + 16 * i, i == 0 || i == rounds ? round : block_unmix(round));
     }
@@ -1104,12 +1106,13 @@ static void chacha_poly(const uint8_t *key, bool open, uint8_t *work, const uint
 // no kernel for it here.
 bool sable_cipher(int64_t kind, void *key, uint8_t *work, const uint8_t *ad, int64_t ad_count, const uint8_t *in, uint8_t *out, int64_t count) {
 #if defined(SABLE_CRYPTO_ARM64) || defined(SABLE_CRYPTO_X64)
-    if (!(crypto_available() & (kind >= SABLE_CIPHER_POLY_SEAL ? CRYPTO_VECTORS : CRYPTO_AES))) {
+    if (!(crypto_available() & (kind >= SABLE_CIPHER_POLY_SEAL && kind <= SABLE_CIPHER_CHACHA ? CRYPTO_VECTORS : CRYPTO_AES))) {
         return false;
     }
 
     switch (kind) {
-        case SABLE_CIPHER_AES_KEY: aes_key(key, in, count); return true;
+        case SABLE_CIPHER_AES_KEY: aes_key(key, in, count, true); return true;
+        case SABLE_CIPHER_AES_ENCRYPTING_KEY: aes_key(key, in, count, false); return true;
         case SABLE_CIPHER_GCM_KEY: ghash_key(key); return true;
         case SABLE_CIPHER_ECB_ENCRYPT: aes_ecb(key, false, in, out, count); return true;
         case SABLE_CIPHER_ECB_DECRYPT: aes_ecb(key, true, in, out, count); return true;

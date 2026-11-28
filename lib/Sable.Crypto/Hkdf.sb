@@ -181,6 +181,40 @@ public struct Hkdf<H: HashFunction> {
     /// HKDF-Expand of a block or less, the code of the info and the counter
     /// in one call: the key's block, the message and the code in the frame.
     static fn expandBlock(_ key: SymmetricKey, info: U8[:], byteCount: Int) -> SymmetricKey {
+        var code: U8[..64] = []
+        while code.count < H.digestByteCount {
+            code.append(0)
+        }
+        Hkdf<H>.expandBlock(key, info: info, code: &code)
+        let derived = SecretMemory(count: byteCount)
+        unsafe {
+            store(code[0..<byteCount], at: derived.address)
+        }
+        code.zeroSecurely()
+        return SymmetricKey(memory: derived)
+    }
+
+    /// HKDF-Expand of a block or less written into 'derived', as many bytes
+    /// as it has, with no key made of them: for what is not kept as a key,
+    /// as TLS 1.3's IVs and finished keys are (RFC 8446 §7.3, §4.4.4). The
+    /// hash's digest is 64 bytes at most, its block 144, the info under 256.
+    package static fn expand(_ key: SymmetricKey, info: U8[:], into derived: inout U8[:]) {
+        precondition(derived.count <= H.digestByteCount && H.digestByteCount <= 64 && H.blockByteCount <= 144 && info.count < 256, "HKDF-Expand of one call is of a block or less")
+        var code: U8[..64] = []
+        while code.count < H.digestByteCount {
+            code.append(0)
+        }
+        Hkdf<H>.expandBlock(key, info: info, code: &code)
+        var i = 0
+        while i < derived.count {
+            derived[i] = code[i]
+            i += 1
+        }
+        code.zeroSecurely()
+    }
+
+    /// The first block of HKDF-Expand written into 'code', a digest's bytes.
+    static fn expandBlock(_ key: SymmetricKey, info: U8[:], code: inout U8[:]) {
         var message: U8[..256] = []
         var i = 0
         while i < info.count {
@@ -193,18 +227,8 @@ public struct Hkdf<H: HashFunction> {
             pad.append(0)
         }
         Hmac<H>.padKey(key, &pad)
-        var code: U8[..64] = []
-        while code.count < H.digestByteCount {
-            code.append(0)
-        }
         H.hmac(keyBlock: &pad, message, into: &code)
         pad.zeroSecurely()
-        let derived = SecretMemory(count: byteCount)
-        unsafe {
-            store(code[0..<byteCount], at: derived.address)
-        }
-        code.zeroSecurely()
-        return SymmetricKey(memory: derived)
     }
 
     /// The blocks of HKDF-Expand written into 'derived', each made in

@@ -1,0 +1,61 @@
+module Sable.Crypto
+
+/// Zeroed memory for a computation of the curves' arithmetic to work in: the
+/// next bytes of the thread's own stack of it, given back zeroed as the
+/// computation ends, or memory of their own where they do not fit. A key
+/// exchange or a signature takes no memory from the system for its work.
+///
+/// Each is given back by 'done', in the order opposite to that in which they
+/// were taken (a `defer` right after): what is taken inside a computation is
+/// given back before it is. Nothing in one is awaited, so no other task of
+/// the thread is in the stack meanwhile.
+struct WorkMemory {
+    /// Where the bytes are.
+    let address: Int
+    /// How many were taken from the stack, rounded to 16; none for memory
+    /// of their own.
+    let taken: Int
+    let own: SecretMemory?
+
+    init(count: Int) {
+        let rounded = (count + 15) & ~15
+        unsafe {
+            let stack = threadRoom(workStackKey, workStackBytes)
+            let used = load64(stack) unchecked as Int
+            if workStackHeader + used + rounded <= workStackBytes {
+                address = stack + workStackHeader + used
+                taken = rounded
+                own = none
+                store64((used + rounded) unchecked as U64, stack)
+                return
+            }
+        }
+        let memory = SecretMemory(count: count)
+        address = memory.address
+        taken = 0
+        own = memory
+    }
+
+    /// The bytes zeroed and given back to the stack; memory of their own is
+    /// zeroed as it is freed.
+    fn done() {
+        if taken == 0 {
+            return
+        }
+        unsafe {
+            let stack = threadRoom(workStackKey, workStackBytes)
+            Native.zero(address, taken)
+            store64(((load64(stack) unchecked as Int) - taken) unchecked as U64, stack)
+        }
+    }
+}
+
+/// The bytes of each thread's stack of work memory: the count in use, then
+/// room for P-256's and X25519's work, nested, with more to spare.
+let workStackBytes = 4096
+
+/// The count in use, in the stack's first bytes.
+let workStackHeader = 16
+
+/// The key of each thread's stack of work memory.
+let workStackKey: Int = Runtime.threadLocalKey()

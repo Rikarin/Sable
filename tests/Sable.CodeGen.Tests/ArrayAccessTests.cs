@@ -154,6 +154,41 @@ public sealed class ArrayAccessTests {
     public void AWriteInARunStillTraps() =>
         Assert.Contains("array index out of range", AssertAgree(Program(Writes, "    var a: Int[>..] = [0, 0, 0]\n    three(&a, 0, 5)")).Stderr, StringComparison.Ordinal);
 
+    const string Small = """
+                         import Sable.Collections
+
+                         @inline(never)
+                         fn made(_ n: Int) -> Int {
+                             var total = 0
+                             for i in 0..<n {
+                                 var small = SmallVec<Int, 4>()
+                                 small.append(i)
+                                 if i % 3 == 0 {
+                                     small.append(n)
+                                 }
+                                 total = total &+ small.count
+                             }
+                             return total
+                         }
+                         """;
+
+    /// <summary>
+    ///     A heap array's count on one arm and an inline count on the other
+    ///     (SmallVec's count) are not merged into one load through a select of
+    ///     the two addresses, which would read from memory the inline count
+    ///     LLVM knows (small-vec).
+    /// </summary>
+    [Fact]
+    public void AnArraysCountIsNotOneLoadWithAnotherArms() {
+        if (!CanBuild) {
+            return;
+        }
+
+        var made = Optimised(Program(Small, "    print(made(5))"), "made");
+        Assert.Equal(0, Count(made, @"= select i1 %\S+, ptr %\S+, ptr %\S+"));
+        Assert.Equal("7\n", AssertAgree(Program(Small, "    print(made(5))")).Stdout);
+    }
+
     /// <summary>Dictionary's probes read their table with no check: a masked index into a power-of-two table is in range.</summary>
     [Fact]
     public void ADictionarysProbeReadsItsTableInBounds() {

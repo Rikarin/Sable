@@ -8400,12 +8400,22 @@ public sealed partial class LlvmEmitter {
         /// </summary>
         string Count(string array) => CountOf(Headed(array));
 
-        /// <summary>The count in the header <see cref="Headed" /> gave.</summary>
+        /// <summary>
+        ///     The count in the header <see cref="Headed" /> gave, frozen: a
+        ///     plain load would be merged with a load on another arm — the
+        ///     inline count of <c>if spilled { heap.count } else { inline.count }</c>
+        ///     — into one load through a select of the two addresses, which
+        ///     reads from memory a count LLVM knew on that arm (small-vec,
+        ///     #366). A freeze costs no instruction and is the same value
+        ///     for every read of the same count.
+        /// </summary>
         string CountOf(string headed) {
             var field = Fresh();
+            var stored = Fresh();
             var count = Fresh();
             Line($"{field} = getelementptr inbounds %SableArrayHeader, ptr {headed}, i32 0, i32 1");
-            Line($"{count} = load i64, ptr {field}, !tbaa {TbaaHeader}");
+            Line($"{stored} = load i64, ptr {field}, !tbaa {TbaaHeader}");
+            Line($"{count} = freeze i64 {stored}");
             return count;
         }
 

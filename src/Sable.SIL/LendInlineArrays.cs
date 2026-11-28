@@ -78,7 +78,7 @@ public sealed class LendInlineArrays : ISilPass {
                     continue;
                 }
 
-                if (BorrowHeld.Keepers(view.Operands[0], function, switches) is not { } keepers || !Alive(view, used, keepers)) {
+                if (Keepers(view.Operands[0], function, switches) is not { } keepers || !Alive(view, used, keepers)) {
                     continue;
                 }
 
@@ -120,6 +120,18 @@ public sealed class LendInlineArrays : ISilPass {
             }
         }
     }
+
+    /// <summary>
+    ///     What keeps what a read views alive (<see cref="BorrowHeld.Keepers" />).
+    ///     A field's inline array of trivial elements read whole — through
+    ///     <c>self</c>, an inout struct or a class reference, as the other
+    ///     arguments of a call that changes a field are (#356) — is loaded into
+    ///     storage of its own, which nothing ends and nothing else can reach:
+    ///     a write to the field, by the callee or anyone, is to the field, not
+    ///     to it, so it needs no keeper.
+    /// </summary>
+    static List<SilValue>? Keepers(SilValue array, SilFunction function, Dictionary<SilBlock, SwitchEnumInst?> switches) =>
+        array is LoadInst && array.Type.IsTrivial ? [] : BorrowHeld.Keepers(array, function, switches);
 
     /// <summary>The inline array a view is of: its value's type, or its place's.</summary>
     static FixedArrayType? Viewed(BuiltinInst view) =>

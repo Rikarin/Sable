@@ -570,8 +570,14 @@ public sealed class PromoteToStack : ISilPass {
         }
 
         // A slice ('array_slice', 'slice_of') keeps the buffer it views, so
-        // it is not one of these.
+        // it is not one of these. The run a slice views, copied into another
+        // array — appended, or stored over a range — is copied element by
+        // element (arrays.c): the slice's buffer is not kept.
         return builtin.Name switch {
+            "array_append_all" when ReferenceEquals(builtin.Operands[1], value) => !ReferenceEquals(builtin.Operands[0], value),
+            "array_store_slice" when ReferenceEquals(builtin.Operands[3], value) => !builtin.Operands.Take(3).Any(o => ReferenceEquals(o, value)),
+            // A cipher's kernel reads the associated data and the input; it writes the bytes of the place alone.
+            "crypto_cipher" or "crypto_cipher_in_place" => !ReferenceEquals(builtin.Operands[0], value),
             // The runtime keeps the hook it is given, for as long as the program runs.
             "trap_hook_set" or "trap_hook_take" => false,
             "string_count" or "string_at" or "string_slice" or "string_contains" or "string_index_of" or "string_trimmed"

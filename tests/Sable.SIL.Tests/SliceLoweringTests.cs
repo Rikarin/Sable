@@ -494,6 +494,97 @@ public sealed class SliceLoweringTests {
     }
 
     /// <summary>
+    ///     An inline array that is a field — of a struct through <c>self</c>,
+    ///     <c>mutating</c> or not, of a struct passed inout, of a class — is
+    ///     lent to a callee that keeps nothing, as a local is (#356), also as
+    ///     an argument read beside a field passed inout, which is a copy of
+    ///     its own, and when its elements are appended to another array. A
+    ///     write to the class's field during the call is not seen by the view.
+    /// </summary>
+    [Fact]
+    public void AnInlineArrayFieldIsLent() {
+        var module = Lower(
+            """
+            fn sum(_ xs: Int[:]) -> Int {
+                var t = 0
+                for x in xs { t = t + x }
+                return t
+            }
+
+            fn both(_ xs: Int[:], _ sink: inout Int[:]) -> Int {
+                sink[0] = xs[0] + xs[1]
+                return xs.count
+            }
+
+            fn bump(_ xs: inout Int[:]) { xs[0] = xs[0] + 1 }
+
+            fn change(_ holder: Holder, _ xs: Int[:], _ sink: inout Int[:]) -> Int {
+                holder.xs[0] = 100
+                sink[0] = 1
+                return xs[0]
+            }
+
+            struct Box {
+                var xs: Int[4] = [1, 2, 3, 4]
+                var ys: Int[2] = [0, 0]
+
+                fn read() -> Int { return sum(xs[1..<3]) + sum(xs) }
+
+                mutating fn write() -> Int {
+                    bump(&xs[1..<3])
+                    var all: Int[>..] = []
+                    all.reserveCapacity(8)
+                    all.append(contentsOf: xs)
+                    return both(xs, &ys) + all.count
+                }
+            }
+
+            fn viaInout(_ box: inout Box) -> Int {
+                bump(&box.xs)
+                return both(box.xs[0..<2], &box.ys) + sum(box.xs)
+            }
+
+            class Holder {
+                var xs: Int[4] = [1, 2, 3, 4]
+                var ys: Int[2] = [0, 0]
+
+                init() {}
+
+                fn read() -> Int { return sum(xs[1..<3]) + sum(xs) }
+
+                fn write() -> Int { return both(xs, &ys) }
+            }
+
+            fn run(_ box: inout Box, _ holder: Holder) -> Int {
+                return box.read() + box.write() + viaInout(&box) + holder.read() + holder.write()
+            }
+
+            fn fields() -> Int {
+                var box = Box()
+                let holder = Holder()
+                let lent = run(&box, holder)
+                let seen = change(holder, holder.xs, &holder.ys)
+                return lent * 1000 + seen
+            }
+            """
+        );
+
+        foreach (var name in new[] { "M.Box.read", "M.Box.write", "M.viaInout", "M.Holder.read", "M.Holder.write", "M.fields" }) {
+            var text = SilPrinter.Print(module.Functions.Single(f => f.Name == name));
+            Assert.DoesNotContain("builtin \"slice_of\"", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("builtin \"array_slice\"", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("fixed_lend_mut_copy", text, StringComparison.Ordinal);
+        }
+
+        // The holder, and the array appended to where the interpreter counts
+        // it: no view copied.
+        var interpreter = new SilInterpreter(module);
+        Assert.Equal(56001L, interpreter.Run("M.fields"));
+        Assert.InRange(interpreter.Allocations, 1, 2);
+        Assert.Equal(0, interpreter.LiveObjects);
+    }
+
+    /// <summary>
     ///     The member inlined, a write through the view of an array made
     ///     unique and moved into it stores in place, with no check of its own
     ///     (<c>bytes_store_unique_</c>, <c>array_set_unique</c>); a view that

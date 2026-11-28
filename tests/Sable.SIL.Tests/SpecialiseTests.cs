@@ -356,6 +356,98 @@ public sealed class SpecialiseTests {
         Assert.Equal(expected, Run(Optimised(Predicates)));
     }
 
+    const string Uninhabited = """
+                               union Poll<E, F> {
+                                   Value(E)
+                                   Failed(F)
+                                   Empty
+                               }
+
+                               union Nothing {
+                               }
+
+                               struct Holder<F> {
+                                   var failure: F? = none
+
+                                   init() { }
+
+                                   mutating fn poll() -> Poll<Int, F> {
+                                       if let failure = failure {
+                                           self.failure = none
+                                           return .Failed(failure)
+                                       }
+                                       return .Empty
+                                   }
+                               }
+
+                               fn wrap<T>(_ value: T) -> T? {
+                                   return value
+                               }
+
+                               fn has<T>(_ value: T?) -> Bool {
+                                   if let _ = value {
+                                       return true
+                                   }
+                                   return false
+                               }
+
+                               fn describe<F>(_ poll: Poll<Int, F>) -> String {
+                                   return match poll {
+                                       case .Value(let v) => "\(v)"
+                                       case .Failed(_) => "failed"
+                                       case .Empty => "empty"
+                                   }
+                               }
+
+                               fn main() {
+                                   var never = Holder<Never>()
+                                   print(describe(never.poll()))
+                                   var nothing = Holder<Nothing>()
+                                   print(describe(nothing.poll()))
+                                   var void = Holder<Void>()
+                                   void.failure = ()
+                                   print(describe(void.poll()))
+                                   print(describe(void.poll()))
+                                   print(has(wrap(())))
+                                   let absent: Never? = none
+                                   print(has(absent))
+                                   let empty: Nothing? = none
+                                   print(has(empty))
+                               }
+                               """;
+
+    /// <summary>
+    ///     A 'T?' copied for a T of no bytes — Never or Void — is 'Void?',
+    ///     whose 'Some' carries nothing: the copy's case block takes no
+    ///     payload, and the 'Some' it makes is given none. A union's case of
+    ///     one still carries it, and an optional of a union with no cases
+    ///     carries that union.
+    /// </summary>
+    [Fact]
+    public void AnOptionalOfNothingIsCopiedAsOneWhoseSomeCarriesNothing() {
+        var module = Specialised(Uninhabited);
+        Assert.DoesNotContain(module.Functions, static f => f.IsUnspecialised && f.Name.StartsWith("M.", StringComparison.Ordinal));
+        var copies = module.Functions.Where(static f => f.Name.StartsWith("M.", StringComparison.Ordinal) && f.Name.Contains("$specialised$", StringComparison.Ordinal)).ToList();
+        foreach (var copy in copies) {
+            AssertNothingGeneric(copy);
+        }
+
+        var voidOptional = Assert.IsType<EnumType>(module.FindType("Optional$" + SilGen.Sanitise(SilType.Unit.ToString())));
+        Assert.Null(voidOptional.Cases[voidOptional.CaseIndex("Some")].Payload);
+        var has = copies.Single(f => f.Name.StartsWith("M.has$", StringComparison.Ordinal) && f.Type.Parameters is [var p] && p == voidOptional);
+        var some = Instructions(has).OfType<SwitchEnumInst>().Single().Cases.Single(c => c.Case == voidOptional.CaseIndex("Some")).Target;
+        Assert.Empty(some.Arguments);
+        var wrap = copies.Single(f => f.Name.StartsWith("M.wrap$", StringComparison.Ordinal) && f.Type.Result == voidOptional);
+        Assert.Contains(Instructions(wrap), i => i is EnumInst { Payload: null } made && made.EnumType == voidOptional && made.Case == voidOptional.CaseIndex("Some"));
+        Assert.Contains(copies, static f => f.Name.StartsWith("M.describe$", StringComparison.Ordinal) && f.Type.Parameters is [EnumType { Cases: var cases }]
+                                            && cases.Exists(static c => c.Name == "Failed" && c.Payload == SilType.Unit));
+
+        const string expected = "empty\nempty\nfailed\nempty\ntrue\nfalse\nfalse\n";
+        Assert.Equal(expected, Run(Lower(Uninhabited, GenericsMode.Specialised)));
+        Assert.Equal(expected, Run(module));
+        Assert.Equal(expected, Run(Optimised(Uninhabited)));
+    }
+
     /// <summary>A module lowered specialised has nothing for the pass to do but drop the library's entries nothing reaches.</summary>
     [Fact]
     public void AModuleWithNothingGenericIsLeftAsItIs() {

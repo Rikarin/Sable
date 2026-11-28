@@ -511,6 +511,7 @@ public sealed partial class LlvmEmitter {
         }
 
         text.Append("declare i64 @llvm.smax.i64(i64, i64)\n");
+        text.Append("declare i1 @llvm.expect.i1(i1, i1)\n");
 
         foreach (var t in new[] { "half", "float", "double" }) {
             var suffix = t switch { "half" => "f16", "float" => "f32", _ => "f64" };
@@ -5870,6 +5871,12 @@ public sealed partial class LlvmEmitter {
                 // register: nothing is stored, and LLVM knows nothing of it.
                 case "value_barrier":
                     Line($"{Result()} = call i64 asm \"\", \"=r,0\"(i64 {operands[0]})");
+                    return;
+
+                // The condition, expected false: LLVM weights the branches on
+                // it, so that what it guards is laid out and allocated cold.
+                case "unlikely":
+                    Line($"{Result()} = call i1 @llvm.expect.i1(i1 {operands[0]}, i1 false)");
                     return;
 
                 // An array's buffer, the only reference to it: the empty

@@ -8455,12 +8455,14 @@ public sealed partial class LlvmEmitter {
 
             // The empty array, null, is the runtime's, by a branch LLVM folds
             // where it knows the array (a new one, empty, appended to at
-            // once: shapes, date-time) and marked unlikely, so that the
-            // append to an array that has elements stays the straight path.
+            // once: shapes, date-time) and weighted 1 in 11, so that the
+            // append to an array that has elements stays the straight path
+            // (stack). A heavier weight, 1 in 1001, laid out text-search's
+            // split worse (+0.47%); none at all, small-vec's appends (#366).
             var isNull = Fresh();
             var check = NewLabel("room");
             Line($"{isNull} = icmp eq ptr {loaded}, null");
-            Line($"br i1 {isNull}, label %{slow}, label %{check}, !prof !{{!\"branch_weights\", i32 1, i32 1000}}");
+            Line($"br i1 {isNull}, label %{slow}, label %{check}, !prof !{{!\"branch_weights\", i32 1, i32 10}}");
             Continue(check);
 
             // The count read as every count is (Count), through the header Headed gives, which LLVM folds to the array's own here.

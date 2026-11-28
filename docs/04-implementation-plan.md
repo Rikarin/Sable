@@ -1556,7 +1556,15 @@ call and no trap in the body.
   than the enum, its payload an array's element, and not a `try?`'s — as
   threading others (a string's, a tree's, a `try?`'s) moved what LLVM
   inlined and versioned and cost instructions (format-locale, sorted-set and
-  immutable-list 0.3–0.6 % more). The header's `i >= n` leaving the loop becomes `i < n`
+  immutable-list 0.3–0.6 % more) — but in a loop through an array, one that
+  makes an Optional of an array's element, every Optional made and switched
+  on at once is threaded. That is a lazy filter's: an iterator adaptor's
+  `next()` (of an iterator holding another, whose loop pulls from it) is
+  inlined for all its loop, and `values.lazy.filter { … }.map { … }.reduce`
+  is then one loop through the array, counted, where it was the filter's
+  loop inside the reduce's, its count unknown (Linq's chain: 1.41G to 1.02G
+  instructions; what is left in its way is the overflow and division checks
+  of the hand-written loop beside it). The header's `i >= n` leaving the loop becomes `i < n`
   entering it, the shape loop versioning knows.
 - **Results by index.** A loop of one block from 0 while the index is below
   an array's count that appends to an array of trivial elements, empty

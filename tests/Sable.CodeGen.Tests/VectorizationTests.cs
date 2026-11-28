@@ -511,6 +511,54 @@ public sealed class VectorizationTests {
         }
     }
 
+    const string Filters = """
+                           fn kept(_ a: Int[>..], _ m: Int) -> Int =>
+                               a.lazy.filter { $0 % m != 0 }.map { $0 * 2 }.reduce(0) { $0 + $1 }
+
+                           fn firstKept(_ a: Int[>..], _ m: Int) -> Int? {
+                               for x in a.lazy.filter({ $0 % m == 0 }) {
+                                   return x
+                               }
+                               return none
+                           }
+                           """;
+
+    /// <summary>
+    ///     A lazy filter over an array, mapped and reduced, is one loop through
+    ///     the array, counted: the filter's <c>next()</c>, whose loop pulls from
+    ///     the array's iterator, is inlined into the reduce's, and the
+    ///     Optionals the filter and the map make in a loop through an array are
+    ///     switched on where they are made.
+    /// </summary>
+    [Fact]
+    public void ALazyFilterOverAnArrayIsOneCountedLoop() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
+        var loops = Report(Programs.Program(Filters, "    print(kept([1, 2, 3, blackBox(4)], 3))"));
+        var reduced = loops.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) || l.File.EndsWith("LazyFilterSequence.sb", StringComparison.Ordinal)).ToList();
+        Assert.NotEmpty(reduced);
+        Assert.DoesNotContain(reduced, static l => l.Reasons.Any(static r => r.Text.Contains("could not determine number of loop iterations", StringComparison.Ordinal) || r.Text.Contains("uncountable", StringComparison.Ordinal)));
+    }
+
+    /// <summary>A filter's results, and its traps, where the loops as written have them.</summary>
+    [Theory]
+    [InlineData("print(kept([1, 2, 3, 4, 5, 6], 3))", "24\n", null)]
+    [InlineData("print(kept([], 3))", "0\n", null)]
+    [InlineData("print(kept([3, 6, 9], 3))", "0\n", null)]
+    [InlineData("print(kept([1, 2, 3], 0))", "", "division by zero")]
+    [InlineData("print(kept([3, 4611686018427387904, 1], 3))", "", "integer overflow")]
+    [InlineData("print(\"\\(firstKept([1, 2, 6, 9], 3) ?? -1) \\(firstKept([1, 2], 3) ?? -1)\")", "6 -1\n", null)]
+    public void AFilterGivesWhatTheLoopAsWrittenDoes(string body, string output, string? trap) {
+        var execution = Programs.AssertAgree(Programs.Program(Filters, "    " + body));
+        Assert.Equal(output, execution.Stdout);
+        if (trap is not null) {
+            Assert.Contains(trap, execution.Stderr, StringComparison.Ordinal);
+        }
+    }
+
     const string FloatSums = """
                              @reassociate
                              @inline(never)

@@ -848,6 +848,76 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     A callee with a loop is inlined when it is an iterator adaptor's
+    ///     <c>next()</c> — of an iterator holding another, whose loop pulls
+    ///     from it — and not when it is any other iterator's.
+    /// </summary>
+    [Fact]
+    public void AnAdaptorsNextIsInlinedForAllItsLoop() {
+        var module = Lowered(
+            """
+            struct Counter: Iterator {
+                var at: Int
+                let end: Int
+                mutating fn next() -> Int? {
+                    if at >= end {
+                        return none
+                    }
+                    at += 1
+                    return at
+                }
+            }
+            struct Odd: Iterator {
+                var base: Counter
+                mutating fn next() -> Int? {
+                    while let x = base.next() {
+                        if x % 2 == 1 {
+                            return x
+                        }
+                    }
+                    return none
+                }
+            }
+            struct Skipping: Iterator {
+                var at: Int
+                let end: Int
+                mutating fn next() -> Int? {
+                    while at < end {
+                        at += 1
+                        if at % 3 == 0 {
+                            return at
+                        }
+                    }
+                    return none
+                }
+            }
+            fn odd(_ n: Int) -> Int {
+                var it = Odd { base: Counter { at: 0, end: n } }
+                var t = 0
+                while let x = it.next() {
+                    t += x
+                }
+                return t
+            }
+            fn skipping(_ n: Int) -> Int {
+                var it = Skipping { at: 0, end: n }
+                var t = 0
+                while let x = it.next() {
+                    t += x
+                }
+                return t
+            }
+            """
+        );
+
+        SilPassManager.Run(module, SilPassManager.Optimising);
+        Assert.False(Calls(module.Find("M.odd")!, "M.Odd.next"));
+        Assert.True(Calls(module.Find("M.skipping")!, "M.Skipping.next"));
+        Assert.Equal(25L, new SilInterpreter(module).Run("M.odd", 10L));
+        Assert.Equal(18L, new SilInterpreter(module).Run("M.skipping", 10L));
+    }
+
+    /// <summary>
     ///     A struct built in a slot field by field and read whole costs
     ///     nothing beyond what makes its fields (#329): an operator on a
     ///     wide struct, named in two places, is still inlined in both.

@@ -14,8 +14,9 @@ namespace Sable.SIL;
 ///         decides at once (<see cref="ThreadSwitches" />): each path branches
 ///         straight to its case instead, the case blocks taking what the
 ///         block took besides — only an array iterator's, its payload an
-///         element, in a loop it decides the end of: others, threaded, moved
-///         what LLVM inlined to no gain. A loop header's <c>i &gt;= n</c> leaving the loop
+///         element, in a loop it decides the end of, and in a loop through an
+///         array any other's too (a lazy filter's and a map's, inlined round
+///         the array's): others, threaded, moved what LLVM inlined to no gain. A loop header's <c>i &gt;= n</c> leaving the loop
 ///         when true becomes <c>i &lt; n</c> entering it.
 ///     </para>
 ///     <para>
@@ -93,6 +94,10 @@ public sealed class CanonicalLoops : ISilPass {
                 continue;
             }
 
+            // A loop through an array: an array iterator's Optional made in it. Then an adaptor's Optional too
+            // (a filter's, a map's, inlined round the array's) is threaded, as the loop is the array's, counted.
+            var overArray = OverArray(block, round);
+
             var position = block.Arguments.IndexOf(switched);
             var incoming = predecessors[block];
             if (incoming.Count == 0 || incoming.Any(p => p.Terminator is not BranchInst branch || branch.Operands[position] is not EnumInst)) {
@@ -121,8 +126,9 @@ public sealed class CanonicalLoops : ISilPass {
                     || payload && made.Payload is null
                     || !payload && target!.Arguments.Count != 0
                     || !payload && made.Payload is { Type.IsTrivial: false }
-                    // An array's element: the iterator is an array's, whose loop can be counted.
-                    || made.Payload is not (null or BuiltinInst { Name: "array_get" or "array_get_borrowed" })) {
+                    // An array's element: the iterator is an array's, whose loop can be counted; or any, in a loop
+                    // through an array.
+                    || !overArray && made.Payload is not (null or BuiltinInst { Name: "array_get" or "array_get_borrowed" })) {
                     break;
                 }
 
@@ -369,6 +375,31 @@ public sealed class CanonicalLoops : ISilPass {
     }
 
     /// <summary>The blocks from which the header can be reached, the header among them.</summary>
+    /// <summary>
+    ///     Whether the loop through a block makes an Optional of an array's element: the blocks it reaches that
+    ///     reach it again, one of which makes <c>.Some</c> of an <c>array_get</c>.
+    /// </summary>
+    static bool OverArray(SilBlock block, HashSet<SilBlock> reaching) {
+        var seen = new HashSet<SilBlock>();
+        var pending = new Stack<SilBlock>([block]);
+        while (pending.Count > 0) {
+            var next = pending.Pop();
+            if (!reaching.Contains(next) || !seen.Add(next)) {
+                continue;
+            }
+
+            if (next.Instructions.Any(static i => i is EnumInst { Payload: BuiltinInst { Name: "array_get" or "array_get_borrowed" } })) {
+                return true;
+            }
+
+            foreach (var successor in next.Successors) {
+                pending.Push(successor);
+            }
+        }
+
+        return false;
+    }
+
     static HashSet<SilBlock> Reaching(SilBlock header, Dictionary<SilBlock, List<SilBlock>> predecessors) {
         var reaching = new HashSet<SilBlock>();
         var pending = new Stack<SilBlock>([header]);

@@ -417,6 +417,12 @@ public sealed class PromoteToStack : ISilPass {
                 pending.Push(user);
                 return false;
 
+            // A closure's context, copied for its code called directly (SpecialiseClosures): followed as the
+            // closure is.
+            case BuiltinInst { Name: "closure_context" or "closure_context_borrowed" }:
+                pending.Push(user);
+                return false;
+
             // The same value or place, seen as unspecialised code's (#297).
             case BuiltinInst { Name: "opaque_cast" or "opaque_borrow_as" } seenAs when ReferenceEquals(seenAs.Operands[0], value):
                 pending.Push(user);

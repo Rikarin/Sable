@@ -1112,7 +1112,7 @@ public sealed class PassTests {
     ///     A loop given a closure with no context calls a copy of itself made
     ///     for that code, which calls it directly and inlines it; one given
     ///     the same code elsewhere calls the same copy; a closure with a
-    ///     context is still called through.
+    ///     context given as the argument itself is still called through.
     /// </summary>
     [Fact]
     public void ALoopGivenAClosureIsCopiedForItsCode() {
@@ -1190,6 +1190,57 @@ public sealed class PassTests {
         Assert.All(copies, static c => Assert.Equal(0, Indirect(c)));
         Assert.Equal(10L, new SilInterpreter(module).Run("M.added"));
         Assert.Equal(-1L, new SilInterpreter(module).Run("M.thrown"));
+    }
+
+    /// <summary>
+    ///     Closures a loop is given as fields of a struct — its own, or a lazy
+    ///     filter's and map's — are called directly in the copy made for
+    ///     them, and inlined: what they captured is read from their contexts
+    ///     once, before the loop, and the chain is one loop that calls nothing.
+    /// </summary>
+    [Fact]
+    public void ClosuresHeldInAStructArgumentAreCalledDirectly() {
+        var module = Lowered(
+            """
+            struct Rule {
+                let keep: (Int) -> Bool
+                let scale: (Int) -> Int
+            }
+            fn total(_ n: Int, _ rule: Rule) -> Int {
+                var total = 0
+                var i = 0
+                while i < n {
+                    if rule.keep(i) {
+                        total += rule.scale(i)
+                    }
+                    i += 1
+                }
+                return total
+            }
+            fn ruled(_ m: Int) -> Int { return total(10, Rule(keep: { $0 % m != 0 }, scale: { $0 * 2 })) }
+            fn chained(_ values: Int[>..], _ m: Int) -> Int {
+                return values.lazy.filter { $0 % m != 0 }.map { $0 * 2 }.reduce(0) { $0 + $1 }
+            }
+            fn run(_ m: Int) -> Int { return chained([1, 2, 3, 4, 5, 6], m) }
+            """
+        );
+
+        SilPassManager.Run(module, SilPassManager.Optimising);
+
+        var rules = module.Functions.Where(static f => f.Name.StartsWith("M.total$closures$", StringComparison.Ordinal)).ToList();
+        var reduces = module.Functions.Where(static f => f.Name.Contains(".reduce$", StringComparison.Ordinal) && f.Name.Contains("$closures$", StringComparison.Ordinal)).ToList();
+        Assert.Single(rules);
+        Assert.Single(reduces);
+        foreach (var copy in rules.Concat(reduces)) {
+            Assert.Equal(0, Indirect(copy));
+            Assert.DoesNotContain(Instructions(copy), static i => i is ApplyInst or TryApplyInst);
+            // The captured divisor, read once from the context before the loop.
+            Assert.True(copy.Entry.Instructions.Any(static i => i is LoadInst { Address: RefElementAddrInst }), SilPrinter.Print(copy));
+        }
+
+        Assert.Equal(54L, new SilInterpreter(module).Run("M.ruled", 3L));
+        Assert.Equal(24L, new SilInterpreter(module).Run("M.run", 3L));
+        Assert.Equal(34L, new SilInterpreter(module).Run("M.run", 4L));
     }
 
     const string Shapes = """

@@ -516,8 +516,9 @@ public sealed class VectorizationTests {
     ///     an I32 dot product vectorises, an F64 dot product added in order
     ///     does not (only with <c>@reassociate</c>), 'map' of an Int or F64
     ///     array into a new one does, and so does a total added to in a choice.
-    ///     (Products of I32s into a third array do not there: the copy keeps a
-    ///     call LLVM cannot widen.) Checked by building for x86_64-apple-darwin
+    ///     (Products of I32s into a third array do not there: the cost model
+    ///     finds the copy's 64-bit overflow check and running minimum not worth
+    ///     widening for SSE2.) Checked by building for x86_64-apple-darwin
     ///     from arm64; run where the host is x86-64 (CI's Linux x64), skipped elsewhere.
     /// </summary>
     [X64Fact("the loop vectoriser's choices are the target's, and this host builds for its own")]
@@ -617,6 +618,10 @@ public sealed class VectorizationTests {
                                }
                                return b
                            }
+
+                           fn over(_ a: Int[>..], _ k: Int) -> Int => a.lazy.filter { $0 > k }.reduce(0) { $0 + $1 }
+
+                           fn keptChained(_ a: Int[>..], _ m: Int) -> Int => a.lazy.filter { $0 % m != 0 }.map { $0 * 2 }.reduce(0) { $0 + $1 }
                            """;
 
     /// <summary>
@@ -632,6 +637,26 @@ public sealed class VectorizationTests {
 
         var loops = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(positives([one, -one, one + 1]))"));
         Assert.True(loops.Any(l => l.Line is >= 3 and <= 7 && l.Vectorized), VectorizationReport.Format(loops));
+    }
+
+    /// <summary>
+    ///     A lazy filter reduced is the same loop: the filter's closure and
+    ///     the reduce's, held in the sequence and given to <c>reduce</c>, are
+    ///     called directly in the copy of it made for them, and inlined, what
+    ///     the filter captured read once before the loop; the filter's loop
+    ///     and the reduce's are one, with one header and one block going
+    ///     round, versioned, and its total vectorises.
+    /// </summary>
+    [Fact]
+    public void ALazyFilterReducedVectorizes() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
+        var loops = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(\"\\(over([one, -one, one + 1], 0)) \\(keptChained([one, one + 1], 3))\")"));
+        var reduced = loops.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal)).ToList();
+        Assert.True(reduced.Any(static l => l.Vectorized), VectorizationReport.Format(loops));
     }
 
     /// <summary>
@@ -652,6 +677,14 @@ public sealed class VectorizationTests {
     [InlineData("print(kept(long([1, 2, 3]), -1))", "0\n", null)]
     [InlineData("print(kept(long([1, 4611686018427387904, 3]), 5))", "", "test.sb:16:29")]
     [InlineData("print(kept(long([4611686018427387903, 4611686018427387903]), 5))", "", "test.sb:16:21")]
+    [InlineData("print(over(long([5, -2, 7]), 0))", "12\n", null)]
+    [InlineData("print(over(long([5, -2, 7]), 6))", "7\n", null)]
+    [InlineData("print(over(long([4611686018427387904, -1, 4611686018427387904]), 0))", "", "integer overflow")]
+    [InlineData("print(over([4611686018427387904, 4611686018427387904], 0))", "", "integer overflow")]
+    [InlineData("print(keptChained(long([1, 2, 3, 4, 5, 6]), 3))", "24\n", null)]
+    [InlineData("print(keptChained(long([1, 2, 3]), 0))", "", "division by zero")]
+    [InlineData("print(keptChained(long([1, 2, -9223372036854775807 - 1]), -1))", "", "integer overflow")]
+    [InlineData("print(keptChained(long([1, 4611686018427387904, 3]), 5))", "", "integer overflow")]
     public void AChoicesTotalAndADivisionTrapWhereTheyAlwaysDid(string body, string output, string? trap) {
         var execution = Programs.AssertAgree(Programs.Program(Choices, "    " + body));
         Assert.Equal(output, execution.Stdout);

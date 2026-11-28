@@ -1465,6 +1465,9 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
             case "function_is":
                 return (operands[0] is ClosureValue closure ? closure.Function : operands[0] as string) == (string?)operands[1];
 
+            case "closure_context_borrowed":
+                return ((ClosureValue)operands[0]!).Context;
+
             case "closure_context": {
                 var context = ((ClosureValue)operands[0]!).Context;
                 Retain(SilType.Object, context);

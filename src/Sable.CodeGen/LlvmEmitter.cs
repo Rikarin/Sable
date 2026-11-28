@@ -5592,6 +5592,10 @@ public sealed partial class LlvmEmitter {
                     Line($"{Result()} = icmp eq ptr {Code(builtin.Operands[0], operands[0])}, {operands[1]}");
                     return;
 
+                case "closure_context_borrowed":
+                    Line($"{Result()} = extractvalue {{ ptr, ptr }} {operands[0]}, 1");
+                    return;
+
                 case "closure_context": {
                     var context = Result();
                     Line($"{context} = extractvalue {{ ptr, ptr }} {operands[0]}, 1");

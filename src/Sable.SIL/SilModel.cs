@@ -2443,6 +2443,11 @@ public static class SilBuiltins {
             // is called directly.
             case "closure_context" when operands is [ThickFunctionType]:
                 return new([..operands], SilType.Object);
+            // The same, borrowed for as long as the closure is: what a copy of a
+            // function made for a closure it is given calls its code with
+            // (SpecialiseClosures).
+            case "closure_context_borrowed" when operands is [ThickFunctionType]:
+                return new([..operands], SilType.Object);
             // A block ran, for 'sable test --coverage' (Coverage.cs): its counter's number.
             case Coverage.Builtin when operands is [var counter] && counter == SilType.Int:
                 return new([SilType.Int], SilType.Unit);
@@ -2749,7 +2754,7 @@ public static class SilBuiltins {
     }
 
     public static IEnumerable<string> Names =>
-        Table.Keys.Concat(ArrayOperations).Concat(["access_begin_read", "access_begin_modify", "access_end", "access_check_read", "access_check_modify", "task_spawn", "task_wait", "task_release", "task_cancel", "task_yield", "task_sleep", "task_drain", "task_handler_push", "task_blocking", "thread_start", "thread_loop", "thread_local_set", "task_local_push", "no_context", "profile_count", "function_is", "closure_context", "object_unmade", Coverage.Builtin]);
+        Table.Keys.Concat(ArrayOperations).Concat(["access_begin_read", "access_begin_modify", "access_end", "access_check_read", "access_check_modify", "task_spawn", "task_wait", "task_release", "task_cancel", "task_yield", "task_sleep", "task_drain", "task_handler_push", "task_blocking", "thread_start", "thread_loop", "thread_local_set", "task_local_push", "no_context", "profile_count", "function_is", "closure_context", "closure_context_borrowed", "object_unmade", Coverage.Builtin]);
 
     /// <summary>
     ///     True of a builtin that runs code of the program's — a loop's work, a

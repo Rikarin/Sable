@@ -17,7 +17,9 @@ namespace Sable.SIL;
 ///         element, in a loop it decides the end of, and in a loop through an
 ///         array any other's too (a lazy filter's and a map's, inlined round
 ///         the array's): others, threaded, moved what LLVM inlined to no gain. A loop header's <c>i &gt;= n</c> leaving the loop
-///         when true becomes <c>i &lt; n</c> entering it.
+///         when true becomes <c>i &lt; n</c> entering it. Where threading leaves a reduce's header that only
+///         branches on to the filter's test, the two are one (<see cref="OneHeader" />), and the turns going round
+///         from the filter and from the reduce go round through one block (<see cref="OneLatch" />).
 ///     </para>
 ///     <para>
 ///         A loop of one block after its header, from 0 while the index is
@@ -49,6 +51,13 @@ public sealed class CanonicalLoops : ISilPass {
         }
 
         TestBelow(function);
+        if (threaded) {
+            while (OneHeader(function)) {
+            }
+
+            OneLatch(function);
+        }
+
         CountAppends(function);
     }
 
@@ -177,6 +186,138 @@ public sealed class CanonicalLoops : ISilPass {
         }
 
         return false;
+    }
+
+    /// <summary>
+    ///     The two headers threading leaves a filter's loop inside a reduce's
+    ///     made one: a block that only branches on to a loop's test, from
+    ///     before the loop and from the turns its test let in, passing on
+    ///     some of what it takes (<c>bb1(%total, %i): br bb2(%i)</c>). The
+    ///     test's block takes the rest too, which the turns that go round to
+    ///     it hand on unchanged, and the block goes.
+    /// </summary>
+    static bool OneHeader(SilFunction function) {
+        var predecessors = Predecessors(function);
+        var dominators = SilVerifier.Dominators(function);
+        foreach (var block in function.Blocks) {
+            if (block == function.Entry || block.Instructions is not [BranchInst { Target: var header } forward] || header == block
+                || block.Arguments.Count == 0 || block.Arguments.Any(static a => !a.Type.IsTrivial)
+                || Test(header) is not { } test || predecessors[block].Any(p => p.Terminator is not BranchInst)) {
+                continue;
+            }
+
+            // The block's turns come round from those the test lets in; the header's other ways in, from the turns
+            // it let in too.
+            var turns = predecessors[block].Where(p => dominators[p].Contains(block)).ToList();
+            var others = predecessors[header].Where(p => p != block).ToList();
+            if (turns.Count == 0 || others.Count == 0 || predecessors[header].Count(p => p == block) != 1 || predecessors[test.WhenTrue] is not [_]
+                || turns.Concat(others).Any(p => !dominators[p].Contains(test.WhenTrue))
+                || others.Any(p => p.Terminator is not (BranchInst or CondBranchInst) || p.Terminator is CondBranchInst c && c.WhenTrue == c.WhenFalse)) {
+                continue;
+            }
+
+            // Each of the block's arguments used past it, taken by the header after its own and handed round
+            // unchanged; one only passed on to the header is what the header takes already.
+            var uses = new Uses(function);
+            var kept = block.Arguments.Where(a => uses.Of(a).Any(u => u != forward)).ToList();
+            var taken = kept.Select(a => header.AddArgument(a.Type, a.IsGuaranteed)).ToList();
+            for (var i = 0; i < kept.Count; i++) {
+                foreach (var user in uses.Of(kept[i]).Where(u => u != forward)) {
+                    for (var o = 0; o < user.Operands.Count; o++) {
+                        if (ReferenceEquals(user.Operands[o], kept[i])) {
+                            user.SetOperand(o, taken[i]);
+                        }
+                    }
+                }
+            }
+
+            foreach (var other in others) {
+                Retarget(other, header, header, passed => [..passed, ..taken]);
+            }
+
+            // What branched to the block branches to the header, passing what the block would have.
+            SilValue[] onward = [..forward.Operands, ..kept];
+            foreach (var predecessor in predecessors[block].Distinct().ToList()) {
+                Retarget(predecessor, block, header, passed => [..onward.Select(v => v is SilArgument a && a.Block == block ? passed[block.Arguments.IndexOf(a)] : v)]);
+            }
+
+            function.Blocks.Remove(block);
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    ///     The turns of a counted loop that go round to its header from more
+    ///     than one block, each with the same next index — a filter's that
+    ///     lets an element by, and the reduce's after it adds one — made to go
+    ///     round through one block, which takes what they hand round
+    ///     differently: the block that goes round of a loop whose body is a
+    ///     choice (<see cref="VersionLoops" />).
+    /// </summary>
+    static void OneLatch(SilFunction function) {
+        var predecessors = Predecessors(function);
+        var dominators = SilVerifier.Dominators(function);
+        foreach (var header in function.Blocks.ToList()) {
+            if (Test(header) is not { Condition: BuiltinInst { Operands: [SilArgument index, _] } } test || index.Block != header || test.WhenTrue == header) {
+                continue;
+            }
+
+            var turns = predecessors[header].Where(p => dominators[p].Contains(header)).ToList();
+            if (turns.Count < 2 || turns.Distinct().Count() != turns.Count || predecessors[header].Count - turns.Count != 1
+                || turns.Any(p => !dominators[p].Contains(test.WhenTrue) || p.Terminator is not (BranchInst or CondBranchInst) || p.Terminator is CondBranchInst { WhenTrue: var t, WhenFalse: var f } && t == f)) {
+                continue;
+            }
+
+            var passed = turns.Select(p => Passed(p.Terminator!, header)).ToList();
+            var position = header.Arguments.IndexOf(index);
+            if (passed.Any(p => !ReferenceEquals(p[position], passed[0][position]))) {
+                continue;
+            }
+
+            // The latch takes what the turns hand round differently, and passes the rest as they all do.
+            var latch = function.AddBlock();
+            var differing = Enumerable.Range(0, header.Arguments.Count).Where(i => passed.Any(p => !ReferenceEquals(p[i], passed[0][i]))).ToList();
+            var arguments = differing.ToDictionary(i => i, i => latch.AddArgument(header.Arguments[i].Type, header.Arguments[i].IsGuaranteed));
+            latch.Append(new BranchInst(header, [..Enumerable.Range(0, header.Arguments.Count).Select(i => arguments.TryGetValue(i, out var a) ? a : passed[0][i])]) {
+                Location = turns[0].Terminator!.Location,
+            });
+            foreach (var turn in turns) {
+                Retarget(turn, header, latch, values => [..differing.Select(i => values[i])]);
+            }
+        }
+    }
+
+    /// <summary>A loop header's test, <c>i &lt; n</c>, of its own argument against a bound, that stays in the loop when true.</summary>
+    static CondBranchInst? Test(SilBlock header) =>
+        header.Terminator is CondBranchInst { Condition: BuiltinInst { Name: "cmp_lt_Int", Operands: [SilArgument index, _] } less, TrueArgumentCount: 0 } test
+        && less.Block == header && index.Block == header && test.WhenTrue != test.WhenFalse
+            ? test
+            : null;
+
+    /// <summary>What a terminator passes to a block it branches to (on one edge alone).</summary>
+    static List<SilValue> Passed(SilInstruction terminator, SilBlock to) =>
+        terminator switch {
+            BranchInst branch => [..branch.Operands],
+            CondBranchInst c when c.WhenTrue == to => [..c.TrueArguments],
+            CondBranchInst c => [..c.FalseArguments],
+            _ => throw new InvalidOperationException(),
+        };
+
+    /// <summary>A block's branch to one block made a branch to another, passing what <paramref name="arguments" /> makes of what it passed.</summary>
+    static void Retarget(SilBlock from, SilBlock to, SilBlock target, Func<List<SilValue>, SilValue[]> arguments) {
+        var terminator = from.Terminator!;
+        SilInstruction replacement = terminator switch {
+            BranchInst branch => new BranchInst(target, arguments([..branch.Operands])),
+            CondBranchInst c when c.WhenTrue == to => new CondBranchInst(c.Condition, target, arguments([..c.TrueArguments]), c.WhenFalse, [..c.FalseArguments]),
+            CondBranchInst c => new CondBranchInst(c.Condition, c.WhenTrue, [..c.TrueArguments], target, arguments([..c.FalseArguments])),
+            _ => throw new InvalidOperationException(),
+        };
+
+        replacement.Block = from;
+        replacement.Location = terminator.Location;
+        from.Instructions[^1] = replacement;
     }
 
     /// <summary>A loop header's <c>i &gt;= n</c> that leaves when true, as <c>i &lt; n</c> that stays.</summary>

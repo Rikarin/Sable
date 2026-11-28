@@ -31,8 +31,10 @@ namespace Sable.SIL.Tests;
 ///     </para>
 ///     <para>
 ///         Settings are the parser fuzzer's: <c>SABLE_FUZZ_SEED</c> moves the
-///         seed, <c>SABLE_FUZZ_SCALE</c> multiplies the case count (each build
-///         runs a few dozen; the nightly run, thousands). When
+///         seed (0 when unset; a failure names the seed, the scale and the
+///         case, which a run with the two reaches again),
+///         <c>SABLE_FUZZ_SCALE</c> multiplies the case count (each build runs
+///         a few dozen; the nightly run, thousands). When
 ///         <c>SABLE_FUZZ_CRASH_DIR</c> is set, each input is written there
 ///         before it runs, so that one that takes the process down — a stack
 ///         overflow cannot be caught — is still on disk afterwards.
@@ -40,21 +42,29 @@ namespace Sable.SIL.Tests;
 /// </remarks>
 public sealed class CompilerFuzzTests(Xunit.Abstractions.ITestOutputHelper output) {
     /// <summary>
-    ///     How long one input may take through every stage: a mutant that is
-    ///     slower than this has found a hang, or something close. An input
-    ///     takes 2–3s warm, but with every test project running at once a
-    ///     seed has gone past 20s, so the limit leaves room for a loaded machine.
+    ///     How much processor time one input may use through every stage: a
+    ///     mutant that uses more has found a hang, or something close. An
+    ///     input takes 2–3s warm. It is the compiler thread's own time, not
+    ///     the clock's (<see cref="ThreadCpuClock" />), so a machine busy with
+    ///     other work, which stretches wall time many times over, does not
+    ///     make a hang of a slow input (#365).
     /// </summary>
     static readonly TimeSpan Limit = TimeSpan.FromSeconds(Setting("SABLE_FUZZ_CASE_SECONDS") ?? 60);
 
     /// <summary>
-    ///     How long the first input may take: it pays for the whole compiler
-    ///     being JIT-compiled and Sable.Core being bound for the first time,
-    ///     which on a CI runner shared with the other test projects can take
-    ///     <see cref="Limit" /> by itself (a seed that type-checks takes about
-    ///     7s cold on a fast machine, and 2–3s warm).
+    ///     How much the first input may use: it pays for the compiler being
+    ///     JIT-compiled and Sable.Core being bound for the first time (a seed
+    ///     that type-checks takes about 7s cold on a fast machine).
     /// </summary>
     static readonly TimeSpan ColdLimit = Limit * 4;
+
+    /// <summary>
+    ///     How many times its limit an input may wait in wall time without
+    ///     having used it: what catches a compiler stuck without using the
+    ///     processor (a deadlock), which processor time never would, and
+    ///     long enough that load alone does not reach it.
+    /// </summary>
+    const int StuckFactor = 20;
 
     /// <summary>The stack an input runs on: the 8 MB a process's main thread gets, so that a recursion too deep here is too deep for 'sable'.</summary>
     const int StackSize = 8 * 1024 * 1024;
@@ -69,8 +79,11 @@ public sealed class CompilerFuzzTests(Xunit.Abstractions.ITestOutputHelper outpu
     [Fact]
     [Trait("Category", "Fuzz")]
     public void MutatedProgramsNeverCrashTheCompiler() {
-        var random = new Random(Setting("SABLE_FUZZ_SEED") is { } night ? unchecked(20261121 * 31 + night) : 20261121);
-        var cases = 24 * Math.Max(1, Setting("SABLE_FUZZ_SCALE") ?? 1);
+        // Unset, the seed is 0: a failure says which, and the run is the same again with it.
+        var seed = Setting("SABLE_FUZZ_SEED") ?? 0;
+        var scale = Math.Max(1, Setting("SABLE_FUZZ_SCALE") ?? 1);
+        var random = new Random(unchecked(20261121 * 31 + seed));
+        var cases = 24 * scale;
         var crashDirectory = Environment.GetEnvironmentVariable("SABLE_FUZZ_CRASH_DIR");
 
         var seeds = Seeds().Select(Pieces).Where(static t => t.Count > 0).ToList();
@@ -86,7 +99,7 @@ public sealed class CompilerFuzzTests(Xunit.Abstractions.ITestOutputHelper outpu
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var stages = new Dictionary<string, int>(StringComparer.Ordinal);
 
-        void Try(List<Piece> input, TimeSpan limit) {
+        void Try(List<Piece> input, TimeSpan limit, string origin) {
             var source = string.Concat(input.Select(static p => p.Text));
             if (crashDirectory is not null) {
                 Directory.CreateDirectory(crashDirectory);
@@ -96,7 +109,7 @@ public sealed class CompilerFuzzTests(Xunit.Abstractions.ITestOutputHelper outpu
             var (features, failure) = Run(source, limit);
             if (failure is not null) {
                 var smallest = failure.StartsWith("hang", StringComparison.Ordinal) ? input : Minimise(input, Signature(failure));
-                Assert.Fail($"{failure}\n{Reproduce(source)}\n\nminimised to:\n{string.Concat(smallest.Select(static p => p.Text))}");
+                Assert.Fail($"{failure}\n{Reproduce(seed, scale, origin, source)}\n\nminimised to:\n{string.Concat(smallest.Select(static p => p.Text))}");
             }
 
             ArgumentNullException.ThrowIfNull(features);
@@ -115,13 +128,15 @@ public sealed class CompilerFuzzTests(Xunit.Abstractions.ITestOutputHelper outpu
         // The seeds themselves first: they set the features a mutant has to
         // beat. The first of them runs on a cold compiler, so it has longer.
         for (var i = 0; i < seeds.Count; i++) {
-            Try(seeds[i], i == 0 ? ColdLimit : Limit);
+            Try(seeds[i], i == 0 ? ColdLimit : Limit, $"seed program {i + 1} of {seeds.Count}, unmutated");
         }
 
         var fromSeeds = stages.ToDictionary();
         for (var i = 0; i < cases; i++) {
             var parents = checkedPool.Count > 0 && random.Next(2) == 0 ? checkedPool : pool;
-            Try(Mutate(random, parents[random.Next(parents.Count)], pool, vocabulary), Limit);
+            var parent = random.Next(parents.Count);
+            var mutant = Mutate(random, parents[parent], pool, vocabulary, out var edit);
+            Try(mutant, Limit, $"mutant {i + 1} of {cases}, of {(parents == checkedPool ? "type-checking " : "")}pool input {parent + 1} by {edit}");
         }
 
         output.WriteLine($"{seeds.Count} seeds ({Stages(fromSeeds)}), then {cases} mutants: {seen.Count} features, a pool of {pool.Count} ({checkedPool.Count} type-checking); "
@@ -138,7 +153,11 @@ public sealed class CompilerFuzzTests(Xunit.Abstractions.ITestOutputHelper outpu
     static (HashSet<string>? Features, string? Failure) Run(string source, TimeSpan limit) {
         HashSet<string>? features = null;
         Exception? failure = null;
+        ThreadCpuClock? clock = null;
+        using var started = new ManualResetEventSlim();
         var thread = new Thread(() => {
+            clock = ThreadCpuClock.ForCurrentThread();
+            started.Set();
             try {
                 features = FrontEndCheck.Compile(source);
             } catch (Exception e) {
@@ -146,8 +165,21 @@ public sealed class CompilerFuzzTests(Xunit.Abstractions.ITestOutputHelper outpu
             }
         }, StackSize) { IsBackground = true };
         thread.Start();
-        if (!thread.Join(limit)) {
-            return (null, $"hang: the compiler took over {limit.TotalSeconds}s");
+        started.Wait();
+        using (clock) {
+            // Wall time is counted in turns of the wait, and only matters where processor time cannot be asked, or for what uses none.
+            var slice = TimeSpan.FromMilliseconds(250);
+            for (var waited = TimeSpan.Zero; !thread.Join(slice);) {
+                waited += slice;
+                var used = clock!.Used;
+                if (used is { } cpu ? cpu > limit : waited > limit) {
+                    return (null, $"hang: the compiler used over {limit.TotalSeconds}s of {(used is null ? "wall" : "processor")} time");
+                }
+
+                if (waited > limit * StuckFactor) {
+                    return (null, $"hang: the compiler is stuck, {used?.TotalSeconds:0.#}s of processor time used in over {waited.TotalSeconds}s");
+                }
+            }
         }
 
         return failure is null ? (features, null) : (null, $"the compiler threw {failure}");
@@ -195,12 +227,15 @@ public sealed class CompilerFuzzTests(Xunit.Abstractions.ITestOutputHelper outpu
     ///     type-checks), delete a run, duplicate a run, splice in a run from
     ///     another program, or swap two tokens.
     /// </summary>
-    static List<Piece> Mutate(Random random, List<Piece> parent, List<List<Piece>> pool, Dictionary<SyntaxKind, Piece[]> vocabulary) {
+    static List<Piece> Mutate(Random random, List<Piece> parent, List<List<Piece>> pool, Dictionary<SyntaxKind, Piece[]> vocabulary, out string edit) {
         if (random.Next(2) == 0) {
-            var mutant = Mutator.Value.Mutate(string.Concat(parent.Select(static p => p.Text)), (ulong)random.NextInt64());
+            var nodeSeed = (ulong)random.NextInt64();
+            var mutant = Mutator.Value.Mutate(string.Concat(parent.Select(static p => p.Text)), nodeSeed);
+            edit = $"a mutation of whole nodes (SyntaxMutator seed {nodeSeed})";
             return Pieces(mutant) is { Count: > 0 } pieces ? pieces : parent;
         }
 
+        var done = new List<string>();
         var tokens = new List<Piece>(parent);
         var edits = random.Next(4) == 0 ? random.Next(2, 5) : 1;
         for (; edits > 0; edits--) {
@@ -209,24 +244,31 @@ public sealed class CompilerFuzzTests(Xunit.Abstractions.ITestOutputHelper outpu
             switch (random.Next(8)) {
                 case 0 or 1 or 2 when at < tokens.Count && vocabulary.TryGetValue(tokens[at].Kind, out var kin):
                     // Keep this token's trivia: only the token's own text changes.
+                    var was = tokens[at].Core;
                     tokens[at] = tokens[at] with { Core = kin[random.Next(kin.Length)].Core };
+                    done.Add($"token {at} '{was}' traded for '{tokens[at].Core}'");
                     break;
                 case 3 when length > 0:
                     tokens.RemoveRange(at, length);
+                    done.Add($"{length} tokens at {at} deleted");
                     break;
                 case 4 when length > 0:
                     tokens.InsertRange(at, tokens.GetRange(at, length));
+                    done.Add($"{length} tokens at {at} duplicated");
                     break;
                 case 5: {
                     var donor = pool[random.Next(pool.Count)];
                     var from = random.Next(donor.Count);
-                    tokens.InsertRange(at, donor.GetRange(from, Math.Min(random.Next(1, 25), donor.Count - from)));
+                    var count = Math.Min(random.Next(1, 25), donor.Count - from);
+                    tokens.InsertRange(at, donor.GetRange(from, count));
+                    done.Add($"{count} tokens of another input spliced in at {at}");
                     break;
                 }
                 case 6 when tokens.Count > 1: {
                     var other = random.Next(tokens.Count);
                     var here = Math.Min(at, tokens.Count - 1);
                     (tokens[here], tokens[other]) = (tokens[other], tokens[here]);
+                    done.Add($"tokens {here} and {other} swapped");
                     break;
                 }
                 case 7 when at < tokens.Count: {
@@ -234,6 +276,7 @@ public sealed class CompilerFuzzTests(Xunit.Abstractions.ITestOutputHelper outpu
                     var kinds = vocabulary.Keys.ToArray();
                     var kin = vocabulary[kinds[random.Next(kinds.Length)]];
                     tokens.Insert(at, kin[random.Next(kin.Length)]);
+                    done.Add($"'{tokens[at].Core}' inserted at {at}");
                     break;
                 }
             }
@@ -243,6 +286,7 @@ public sealed class CompilerFuzzTests(Xunit.Abstractions.ITestOutputHelper outpu
             }
         }
 
+        edit = done.Count > 0 ? string.Join("; ", done) : "no edit that applied";
         return tokens;
     }
 
@@ -312,8 +356,9 @@ public sealed class CompilerFuzzTests(Xunit.Abstractions.ITestOutputHelper outpu
         Assert.Contains(seeds, static tree => tree.Root.DescendantNodes().OfType<DiscardExpressionSyntax>().Any());
     }
 
-    static string Reproduce(string source) =>
-        $"SABLE_FUZZ_SEED={Environment.GetEnvironmentVariable("SABLE_FUZZ_SEED") ?? "(unset)"}; input:\n{source}";
+    /// <summary>How to run a failing case again: the seed and scale it ran with (the same cases, in the same order, up to it), what it was, and its text.</summary>
+    static string Reproduce(int seed, int scale, string origin, string source) =>
+        $"SABLE_FUZZ_SEED={seed} SABLE_FUZZ_SCALE={scale} runs it again: {origin}; input:\n{source}";
 
     static string Root {
         get {

@@ -401,6 +401,13 @@ public sealed class VectorizationTests {
     [InlineData("print(dot32(long([3, -4, 5]), long([7, 6, 5])))", "22\n", null)]
     [InlineData("var c = long([0, 0, 0])\n    product32(long([1, 65536, 2]), long([1, 65536, 2]), &c)\n    print(c[0])", "", "test.sb:25:16")]
     [InlineData("var c = long([0, 0, 0])\n    product32(long([3, -4, 5]), long([7, 6, 5]), &c)\n    print(\"\\(c[0]) \\(c[1]) \\(c[2]) \\(c[19])\")", "21 -24 25 0\n", null)]
+    // The edges of an I32 product, its overflow kept as the bits of its high half: -2^31 fits, 2^31 and -46341 * 46341 do not.
+    [InlineData("var c = long([0, 0])\n    product32(long([-32768, 32767]), long([65536, 65537]), &c)\n    print(\"\\(c[0]) \\(c[1])\")", "-2147483648 2147450879\n", null)]
+    [InlineData("var c = long([0, 0])\n    product32(long([1, 32768]), long([1, 65536]), &c)\n    print(c[0])", "", "test.sb:25:16")]
+    [InlineData("var c = long([0, 0])\n    product32(long([1, -46341]), long([1, 46341]), &c)\n    print(c[0])", "", "test.sb:25:16")]
+    // Terms of -2^14, within the bound, and of 2^14, the loop as written again.
+    [InlineData("print(dot32(long([-128, -128]), long([128, 128])))", "-32768\n", null)]
+    [InlineData("print(dot32(long([128, 128]), long([128, 128])))", "32768\n", null)]
     public void AnI32TotalOrProductTrapsWhereItAlwaysDid(string body, string output, string? trap) {
         var execution = Programs.AssertAgree(Programs.Program(Products, "    " + body));
         Assert.Equal(output, execution.Stdout);
@@ -531,6 +538,7 @@ public sealed class VectorizationTests {
             "    let one = blackBox(1)\n    let f = F64(one)\n    let h = I32(one)\n    var c: I32[>..] = [h]\n    product32([h], [h + 1], &c)\n    print(\"\\(dot([f], [f])) \\(dot32([h, h], [h, h])) \\(c[0])\")"));
         Assert.False(products.Any(l => l.Line is >= 4 and <= 8 && l.Vectorized), VectorizationReport.Format(products)); // F64, in order
         Assert.True(products.Any(l => l.Line is >= 14 and <= 18 && l.Vectorized), VectorizationReport.Format(products)); // I32 dot
+        Assert.True(products.Any(l => l.Line is >= 23 and <= 27 && l.Vectorized), VectorizationReport.Format(products)); // I32 products into a third array
         var choices = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(positives([one, -one, one + 1]))"));
         Assert.True(choices.Any(l => l.Line is >= 3 and <= 7 && l.Vectorized), VectorizationReport.Format(choices)); // a total in a choice
 

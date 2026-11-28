@@ -2937,6 +2937,26 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
             return InRange(exact, width, true) ? first : Math.Min(first, at);
         }
 
+        // Whether an operation has overflowed so far, as a running 'or' of bits (VersionLoops.DeferOverflow), the
+        // bits the native code has: of a sum or a difference, those whose sign says it overflowed; of a product,
+        // its high half xor its low half's sign.
+        if (name.StartsWith("overflowed_", StringComparison.Ordinal) && Find(name[15..]) is { } wrapped) {
+            var (width, _) = SilType.IntegerInfo(wrapped)!.Value;
+            var (left, right) = (Big(operands[0]), Big(operands[1]));
+            BigInteger overflowBits;
+            if (name[11..14] == "mul") {
+                var exact = left * right;
+                var low = Wrapped(exact, width, true);
+                overflowBits = Wrapped(exact >> width, width, true) ^ (low < 0 ? BigInteger.MinusOne : BigInteger.Zero);
+            } else {
+                var add = name[11..14] == "add";
+                var result = Wrapped(add ? left + right : left - right, width, true);
+                overflowBits = (left ^ result) & (add ? right ^ result : left ^ right);
+            }
+
+            return NarrowBig(Wrapped(Big(operands[2]) | overflowBits, width, true), wrapped);
+        }
+
         var separator = name.LastIndexOf('_');
         if (separator < 0 || Find(name[(separator + 1)..]) is not { } type || type == SilType.Int || type == SilType.F64) {
             return null;

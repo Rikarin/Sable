@@ -3102,9 +3102,14 @@ public static class SilBuiltins {
         // given the operands, the iteration and the first iteration that
         // overflowed so far (Int.max for none), that first iteration. The
         // result is the operation's wrapping form.
+        // overflowed_: given the operands and the bits of the operations so
+        // far, those or'ed with this one's, which say it overflowed (a sum's
+        // or a difference's sign, a product's bits at all): a running 'or' in
+        // the operands' own width, where only whether one did is wanted.
         foreach (var integer in SilType.Integers.Where(static t => SilType.IntegerInfo(t) is (<= 64, true))) {
             foreach (var op in new[] { "add", "sub", "mul" }) {
                 Add($"overflow_at_{op}_{integer}", SilType.Int, integer, integer, SilType.Int, SilType.Int);
+                Add($"overflowed_{op}_{integer}", integer, integer, integer, integer);
             }
         }
 

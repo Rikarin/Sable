@@ -1587,10 +1587,10 @@ call and no trap in the body.
   integer overflow checked after the loop, as above (#179). The body may be
   one block, or a choice of one or two arms meeting in the block that goes
   round: `if x > 0 { total = total + x }`, a filter written out. An arm
-  starts from nothing and hands what it found (the first turn an operation
-  overflowed in, whether a term was large) to where the arms meet, which
-  combines it with the turn's value from before the choice, so that LLVM sees
-  a running minimum and a running `or` that every turn makes; the total itself
+  starts from nothing and hands what it found (whether an operation
+  overflowed, or which turn first did, whether a term was large) to where the
+  arms meet, which combines it with the turn's value from before the choice,
+  so that LLVM sees a running `or` or minimum that every turn makes; the total itself
   is a conditional sum, which it knows. A division or remainder by what the
   loop does not change checks its divisor once before it, neither 0 nor -1:
   in the copy it is `[in_bounds]` and cannot trap, and with either the loop
@@ -1640,15 +1640,19 @@ multiply. `contains` and a byte search are the library's own vector code
 (`Array+VectorSearch.sb`, the runtime's byte search), as their early exits
 are not LLVM's to take over an array whose end it cannot see. On x86-64
 (`OnX64TheGoldensVectorizeAsThatTargetCan`, run where the host is x86-64, as
-CI's Linux x64 is, and checked here by building for `x86_64-apple-darwin`):
-the I32 dot product, `map` and the total of a choice vectorise; an F64 dot
-product in order does not; and products of I32s into a third array do not
-either: LLVM's cost model finds the copy not worth widening for the baseline
-x86-64 (SSE2), as its deferred overflow check multiplies in 64 bits and keeps a
-64-bit running minimum of the turn, neither of which SSE2 has an instruction
-for. The copy has no call; "call instruction cannot be vectorized" is the
-remark of the loop as written, of its checked multiply
-(`llvm.smul.with.overflow`), reported at the same place.
+CI's Linux x64 is):
+the I32 dot product, products of I32s into a third array, `map` and the
+total of a choice vectorise; an F64 dot product in order does not. The
+deferred check keeps whether an operation overflowed as a running `or`, in
+the operation's own width, of the bits that say so (a sum's sign, a product's
+high half xor its low half's sign): with a 64-bit running minimum of the turn,
+LLVM's cost model found the copy of an I32 product not worth widening for
+baseline x86-64 (SSE2), and with a running `or` of Bools it packed 128 of
+them to a vector, the I32 dot product's loop spilling. A running minimum is
+kept only where it is wanted, several operations of a turn that overflow and
+nothing run again, to trap at the first. Checked by building for
+`x86_64-unknown-linux-gnu` (baseline SSE2), `x86_64-apple-darwin` and
+`x86_64-pc-windows-msvc` with `--vectorize-report`.
 
 **Against C and .NET.** The goldens as benchmarks (`dot-f64`, `dot-i32`,
 `map-array`, `array-contains`, and `byte-search`), with their ports,

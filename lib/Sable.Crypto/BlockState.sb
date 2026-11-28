@@ -265,9 +265,60 @@ extension BlockState {
     }
 
     /// Room for the outer state, then the state worked in, its block and a
-    /// block's room to work in, zero.
+    /// block's room to work in, zero: the thread's own, made once, for every
+    /// hash of the library; of its own for any other.
     unsafe static fn room() -> Int {
-        return NativeMemory.allocate(byteCount: 2 * Hash.stateBytes + 2 * Hash.blockBytes, alignment: 16, zeroed: true).address
+        let count = 2 * Hash.stateBytes + 2 * Hash.blockBytes
+        if count <= hmacRoomBytes {
+            let found = Runtime.threadLocalFind(hmacRoomKey)
+            return found != 0 ? found : madeHmacRoom()
+        }
+        return NativeMemory.allocate(byteCount: count, alignment: 16, zeroed: true).address
+    }
+
+    /// HashFunction's 'hash' of a hash of big-endian 32-bit words, in the
+    /// thread's room: no state of its own.
+    static fn hash(_ words: U32[:], _ bytes: U8[:], digest size: Int) -> Digest {
+        var digest = U8[>..](repeating: 0, count: size)
+        unsafe {
+            let room = BlockState<Hash>.room()
+            let state = room + Hash.stateBytes
+            BlockState<Hash>.start(state, words)
+            BlockState<Hash>.digest(room, bytes, into: &digest)
+        }
+        return Digest(taking: digest)
+    }
+
+    /// The same of big-endian 64-bit words.
+    static fn hash(_ words: U64[:], _ bytes: U8[:], digest size: Int) -> Digest {
+        var digest = U8[>..](repeating: 0, count: size)
+        unsafe {
+            let room = BlockState<Hash>.room()
+            let state = room + Hash.stateBytes
+            BlockState<Hash>.start(state, words)
+            BlockState<Hash>.digest(room, bytes, into: &digest)
+        }
+        return Digest(taking: digest)
+    }
+
+    /// The bytes hashed from the state begun after the room's first, their
+    /// digest written into all of 'digest', and the room released.
+    unsafe static fn digest(_ room: Int, _ bytes: U8[:], into digest: inout U8[:]) {
+        let state = room + Hash.stateBytes
+        let buffered = BlockState<Hash>.absorb(state, bytes, buffered: 0)
+        BlockState<Hash>.end(state, buffered: buffered, length: bytes.count unchecked as U64)
+        BlockState<Hash>.storeDigest(state)
+        NativeMemory.copy(from: RawPtr<U8>(address: state + Hash.stateBytes), to: &digest, at: 0, byteCount: digest.count)
+        BlockState<Hash>.release(room)
+    }
+
+    /// The room zeroed, and freed if it is not the thread's.
+    unsafe static fn release(_ room: Int) {
+        let count = 2 * Hash.stateBytes + 2 * Hash.blockBytes
+        Native.zero(room, count)
+        if count > hmacRoomBytes {
+            NativeMemory.deallocate(RawPtr<U8>(address: room))
+        }
     }
 
     /// The initial words written at the state's address.
@@ -311,8 +362,7 @@ extension BlockState {
         BlockState<Hash>.end(state, buffered: size, length: (Hash.blockBytes + size) unchecked as U64)
         BlockState<Hash>.storeDigest(state)
         NativeMemory.copy(from: RawPtr<U8>(address: state + Hash.stateBytes), to: &code, at: 0, byteCount: size)
-        Native.zero(room, 2 * Hash.stateBytes + 2 * Hash.blockBytes)
-        NativeMemory.deallocate(RawPtr<U8>(address: room))
+        BlockState<Hash>.release(room)
     }
 
     /// The state's big-endian words written at the start of the block: the
@@ -331,6 +381,30 @@ extension BlockState {
                 i += 4
             }
         }
+    }
+}
+
+/// The bytes of each thread's room for HMAC in one call (BlockState's
+/// 'room'): SHA-512's two states and two blocks, the most of the library's.
+let hmacRoomBytes = 384
+
+/// The key of each thread's room for HMAC, which is zero but while an HMAC
+/// is in it: nothing in it is awaited, so no other task is in it meanwhile.
+let hmacRoomKey: Int = Runtime.threadLocalKey()
+
+/// This thread's room for HMAC, made zero; zeroed and freed as the thread
+/// ends.
+@inline(never)
+fn madeHmacRoom() -> Int {
+    unsafe {
+        let room = NativeMemory.allocate(byteCount: hmacRoomBytes, alignment: 16, zeroed: true)
+        Runtime.setThreadLocal(hmacRoomKey, room.address) {
+            unsafe {
+                Native.zero(room.address, hmacRoomBytes)
+                NativeMemory.deallocate(room)
+            }
+        }
+        return room.address
     }
 }
 

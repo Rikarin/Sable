@@ -3,21 +3,35 @@ module Sable.Net.Tls
 // Reading and writing the presentation language of RFC 8446 §3: numbers
 // big-endian, vectors after their lengths.
 
-/// Bytes read from the front, each read a decode_error if they run out.
+/// Bytes read from the front, each read a decode_error if they run out:
+/// those of 'bytes' from 'at' to 'end', which a vector's reader shares with
+/// the reader it is in.
 struct TlsReader {
     let bytes: U8[>..]
     var at: Int = 0
+    let end: Int
     let what: String
 
     init(_ bytes: U8[:], _ what: String) {
         self.bytes = bytes.toArray()
+        end = self.bytes.count
         self.what = what
     }
 
-    var isAtEnd: Bool => at == bytes.count
+    init(sharing bytes: U8[>..], from at: Int, to end: Int, _ what: String) {
+        self.bytes = bytes
+        self.at = at
+        self.end = end
+        self.what = what
+    }
+
+    var isAtEnd: Bool => at == end
+
+    /// How many bytes are left to read.
+    var remaining: Int => end - at
 
     mutating fn number(_ count: Int) throws(TlsError) -> Int {
-        if bytes.count - at < count {
+        if end - at < count {
             throw TlsError.Failed(.decodeError, reason: "\(what) is cut short")
         }
         var value = 0
@@ -29,12 +43,31 @@ struct TlsReader {
     }
 
     mutating fn take(_ count: Int) throws(TlsError) -> U8[>..] {
-        if count < 0 || bytes.count - at < count {
+        if count < 0 || end - at < count {
             throw TlsError.Failed(.decodeError, reason: "\(what) is cut short")
         }
         let taken = bytes[at..<at + count].toArray()
         at += count
         return taken
+    }
+
+    /// So many bytes read past.
+    mutating fn skip(_ count: Int) throws(TlsError) {
+        if count < 0 || end - at < count {
+            throw TlsError.Failed(.decodeError, reason: "\(what) is cut short")
+        }
+        at += count
+    }
+
+    /// A reader of the vector whose length is so many bytes, of the same
+    /// bytes: none copied.
+    mutating fn reader(_ lengthBytes: Int, _ what: String) throws(TlsError) -> TlsReader {
+        let count = try number(lengthBytes)
+        if end - at < count {
+            throw TlsError.Failed(.decodeError, reason: "\(self.what) is cut short")
+        }
+        at += count
+        return TlsReader(sharing: bytes, from: at - count, to: at, what)
     }
 
     /// A vector whose length is so many bytes.
@@ -63,6 +96,25 @@ fn appendNumber(_ bytes: inout U8[>..], _ value: Int, _ count: Int) {
 fn appendVector(_ bytes: inout U8[>..], _ vector: U8[:], _ lengthBytes: Int) {
     appendNumber(&bytes, vector.count, lengthBytes)
     bytes.append(contentsOf: vector)
+}
+
+/// Room for a vector's length in so many bytes at the end of the bytes,
+/// where it begins: 'endVector' fills it in once the vector is written after.
+fn beginVector(_ bytes: inout U8[>..], _ lengthBytes: Int) -> Int {
+    let at = bytes.count
+    appendNumber(&bytes, 0, lengthBytes)
+    return at
+}
+
+/// The length of the vector begun at 'at', all that follows its room.
+fn endVector(_ bytes: inout U8[>..], _ at: Int, _ lengthBytes: Int) {
+    let count = bytes.count - at - lengthBytes
+    precondition(count < 1 << (8 * lengthBytes), "a vector of \(count) bytes is too long for a length of \(lengthBytes)")
+    var i = 0
+    while i < lengthBytes {
+        bytes[at + i] = U8(count >> (8 * (lengthBytes - 1 - i)) & 0xFF)
+        i += 1
+    }
 }
 
 /// A handshake message of the type and body.

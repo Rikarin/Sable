@@ -579,6 +579,7 @@ void sable_retain(void *pointer) {
 
 void sable_release_last(void *pointer);
 static bool array_kept_for_lender(SableObject *object);
+extern const SableMetadata sable_lent_array_metadata;
 
 // With a profile's arc-checks, compiled code's retain and release call this
 // for an object whose count is already zero: its deinit has run, and the
@@ -690,6 +691,15 @@ void sable_release_last(void *pointer) {
         return;
     }
 
+    // A header compiled code made in its frame to lend an inline array's
+    // elements to change, its count one (fixed_lend_mut): a callee that let
+    // go of the view — put another slice in its place, or copied a run it
+    // shared — let go of nothing that was made. The elements are the
+    // array's, which has them back.
+    if (object->type == &sable_lent_array_metadata) {
+        return;
+    }
+
     if (object_flags(object) & SABLE_HAS_SIDE) {
         sable_weak_object_died(object);
     }
@@ -740,7 +750,8 @@ void sable_release_last(void *pointer) {
 // RawPtr's and NativeMemory's (lib/Sable.Core/RawPtr.sb): room of any size
 // at any power-of-two alignment, from malloc, with the block malloc gave
 // recorded just before the room so that it can be given back. Not an object:
-// counted by no one, and freed only when the program says so.
+// counted apart from objects (count_native, while counting), and freed only
+// when the program says so.
 
 void *sable_raw_alloc(int64_t size, int64_t alignment) {
     if (size < 0) {
@@ -765,12 +776,18 @@ void *sable_raw_alloc(int64_t size, int64_t alignment) {
 
     void *place = (char *)start + alignment;
     ((void **)place)[-1] = start;
+    if (__builtin_expect(sable_counting, 0)) {
+        count_native(alignment + size);
+    }
     return place;
 #endif
 
     char *block = malloc((size_t)(size + alignment + (int64_t)sizeof(void *)));
     if (block == NULL) {
         sable_trap("out of memory");
+    }
+    if (__builtin_expect(sable_counting, 0)) {
+        count_native(size + alignment + (int64_t)sizeof(void *));
     }
 
     uintptr_t room = ((uintptr_t)block + sizeof(void *) + (uintptr_t)alignment - 1) & ~((uintptr_t)alignment - 1);

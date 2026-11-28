@@ -231,6 +231,20 @@ public sealed partial class LlvmEmitter {
                 && builtin.Operands[0].Type is AddressType { Pointee: FixedArrayType lentPlace }) {
                 var elements = FixedElements(operands[0], lentPlace);
                 var count = FixedCount(operands[0], lentPlace);
+                // Of a range, 'f(&xs[1..<3])': its elements alone, checked as a lend begins.
+                var ranged = builtin.Name == "fixed_restore" ? builtin.Operands.Count == 4 : builtin.Operands.Count == 3;
+                if (ranged) {
+                    if (builtin.Name != "fixed_restore") {
+                        RangeTraps(operands[1], operands[2], count);
+                    }
+
+                    var start = Fresh();
+                    var length = Fresh();
+                    Line($"{start} = getelementptr inbounds {PartType(lentPlace.Element)}, ptr {elements}, i64 {operands[1]}");
+                    Line($"{length} = sub nsw i64 {operands[2]}, {operands[1]}");
+                    (elements, count) = (start, length);
+                }
+
                 switch (builtin.Name) {
                     case "fixed_lend_mut":
                         _names[builtin] = MakeSlice((SliceType)builtin.Type, LendHeader(elements, count, change: true), "0", count);
@@ -246,8 +260,9 @@ public sealed partial class LlvmEmitter {
                     // Nothing to do, inline, when what comes back is still the
                     // view of the elements where they are; the runtime else.
                     default: {
-                        var back = (SliceType)builtin.Operands[1].Type;
-                        var (buffer, start, backCount) = (SlicePart(operands[1], back, 0), SlicePart(operands[1], back, 1), SlicePart(operands[1], back, 2));
+                        var backAt = ranged ? 3 : 1;
+                        var back = (SliceType)builtin.Operands[backAt].Type;
+                        var (buffer, start, backCount) = (SlicePart(operands[backAt], back, 0), SlicePart(operands[backAt], back, 1), SlicePart(operands[backAt], back, 2));
                         var isNull = Fresh();
                         var check = NewLabel("lent");
                         var store = NewLabel("restore");

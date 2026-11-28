@@ -196,23 +196,34 @@ public sealed partial class SilInterpreter {
 
                 // Lent to change: a buffer of the elements, the frame's; what
                 // comes back is stored over them, as natively.
+                // Of a range, 'f(&xs[1..<3])': its elements alone (#355).
                 case "fixed_lend_mut" or "fixed_lend_mut_copy": {
                     var value = InlineAt(placeType, address);
-                    var count = InlineCount(placeType, value);
-                    result = count == 0 ? SliceValue.Empty : new SliceValue(InlineBuffer(placeType, value, 0, count, builtin.Name == "fixed_lend_mut"), 0, count);
+                    var (from, count) = (0, InlineCount(placeType, value));
+                    if (operands.Length == 3) {
+                        var (start, end) = ((long)operands[1]!, (long)operands[2]!);
+                        if (start < 0 || end > count || start > end) {
+                            throw new SilTrap("array slice out of range");
+                        }
+
+                        (from, count) = ((int)start, (int)(end - start));
+                    }
+
+                    result = count == 0 ? SliceValue.Empty : new SliceValue(InlineBuffer(placeType, value, from, count, builtin.Name == "fixed_lend_mut"), 0, count);
                     return true;
                 }
 
                 case "fixed_restore": {
                     var value = InlineAt(placeType, address);
-                    var count = InlineCount(placeType, value);
-                    var (source, sourceStart, sourceCount) = ElementsOf(operands[1]);
+                    var back = operands.Length - 1;
+                    var (from, count) = operands.Length == 4 ? ((int)(long)operands[1]!, (int)((long)operands[2]! - (long)operands[1]!)) : (0, InlineCount(placeType, value));
+                    var (source, sourceStart, sourceCount) = ElementsOf(operands[back]);
                     if (sourceCount != count) {
                         throw new SilTrap($"a slice of count {sourceCount} stored over a range of count {count}");
                     }
 
-                    StoreRun(placeType, address, value, 0, source, sourceStart, sourceCount, depth);
-                    Release(builtin.Operands[1].Type, operands[1], depth);
+                    StoreRun(placeType, address, value, from, source, sourceStart, sourceCount, depth);
+                    Release(builtin.Operands[back].Type, operands[back], depth);
                     return true;
                 }
             }

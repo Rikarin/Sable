@@ -433,6 +433,190 @@ public sealed class SliceLoweringTests {
     }
 
     /// <summary>
+    ///     A range of an inline array passed inout is lent where it is
+    ///     (<c>fixed_lend_mut</c> of the range, #355), as the whole is; a
+    ///     view of one given to a callee that slices its parameter, or
+    ///     writes its bytes, and keeps nothing is lent too (the callee's
+    ///     escape summary follows the slices it takes). A callee that keeps
+    ///     the view gets a copy, and gives back what is right.
+    /// </summary>
+    [Fact]
+    public void ARangeOfAnInlineArrayPassedInoutIsLent() {
+        var module = Lower(
+            """
+            fn touch(_ bytes: inout Int[:]) { bytes[0] = 1 }
+
+            fn stamp(_ bytes: inout U8[:]) { bytes.writeU32(7, at: 0, endian: .Little) }
+
+            fn tail(_ xs: Int[:]) -> Int { return head(xs[1...]) }
+
+            fn head(_ xs: Int[:]) -> Int { return xs[0] }
+
+            var kept: Int[:] = []
+
+            fn keep(_ bytes: inout Int[:]) { kept = bytes }
+
+            fn inPlace() -> Int {
+                var xs: Int[4] = [0, 0, 0, 0]
+                var bytes: U8[..8] = [0, 0, 0, 0, 0, 0]
+                var k = 0
+                while k < 3 {
+                    touch(&xs[1..<3])
+                    stamp(&bytes[2..<6])
+                    k = k + 1
+                }
+                return xs[0] * 100 + xs[1] * 10 + Int(bytes[2]) + tail(xs[1...])
+            }
+
+            fn kept() -> Int {
+                var xs: Int[..4] = [1, 2, 3, 4]
+                keep(&xs[2..<4])
+                xs[2] = 9
+                return xs[2] * 10 + kept[0]
+            }
+            """
+        );
+
+        var text = SilPrinter.Print(module.Functions.Single(static f => f.Name == "M.inPlace"));
+        Assert.Contains("builtin \"fixed_lend_mut\"", text, StringComparison.Ordinal);
+        Assert.Contains("builtin \"fixed_lend_slice\"", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("fixed_lend_mut_copy", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("builtin \"array_slice\"", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("builtin \"array_store_slice\"", text, StringComparison.Ordinal);
+
+        var interpreter = new SilInterpreter(module);
+        Assert.Equal(17L, interpreter.Run("M.inPlace"));
+        Assert.Equal(0, interpreter.Allocations);
+        Assert.Equal(0, interpreter.LiveObjects);
+
+        Assert.Contains("fixed_lend_mut_copy", SilPrinter.Print(module.Functions.Single(static f => f.Name == "M.kept")), StringComparison.Ordinal);
+        Assert.Equal(93L, new SilInterpreter(module).Run("M.kept"));
+    }
+
+    /// <summary>
+    ///     An inline array passed inout to a callee that copies raw memory
+    ///     over its bytes (<c>bytes_from_raw</c>, NativeMemory's copy) and
+    ///     keeps nothing is lent where it is, as one whose bytes are zeroed is.
+    /// </summary>
+    [Fact]
+    public void AnInlineArrayFilledFromRawMemoryIsLent() {
+        var module = Lower(
+            """
+            fn fill(_ bytes: inout U8[:]) {
+                unsafe {
+                    let memory = NativeMemory.allocate(byteCount: 4)
+                    defer { NativeMemory.deallocate(memory) }
+                    NativeMemory.copy(from: [5, 6, 7, 8], to: memory)
+                    NativeMemory.copy(from: memory, to: &bytes, at: 1, byteCount: 4)
+                }
+            }
+
+            fn filled() -> Int {
+                var bytes: U8[..8] = [0, 0, 0, 0, 0, 0]
+                fill(&bytes)
+                return Int(bytes[1]) * 10 + Int(bytes[4])
+            }
+            """
+        );
+
+        var text = SilPrinter.Print(module.Functions.Single(static f => f.Name == "M.filled"));
+        Assert.Contains("builtin \"fixed_lend_mut\"", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("fixed_lend_mut_copy", text, StringComparison.Ordinal);
+        Assert.Equal(58L, new SilInterpreter(module).Run("M.filled"));
+    }
+
+    /// <summary>
+    ///     An inline array that is a field — of a struct through <c>self</c>,
+    ///     <c>mutating</c> or not, of a struct passed inout, of a class — is
+    ///     lent to a callee that keeps nothing, as a local is (#356), also as
+    ///     an argument read beside a field passed inout, which is a copy of
+    ///     its own, and when its elements are appended to another array. A
+    ///     write to the class's field during the call is not seen by the view.
+    /// </summary>
+    [Fact]
+    public void AnInlineArrayFieldIsLent() {
+        var module = Lower(
+            """
+            fn sum(_ xs: Int[:]) -> Int {
+                var t = 0
+                for x in xs { t = t + x }
+                return t
+            }
+
+            fn both(_ xs: Int[:], _ sink: inout Int[:]) -> Int {
+                sink[0] = xs[0] + xs[1]
+                return xs.count
+            }
+
+            fn bump(_ xs: inout Int[:]) { xs[0] = xs[0] + 1 }
+
+            fn change(_ holder: Holder, _ xs: Int[:], _ sink: inout Int[:]) -> Int {
+                holder.xs[0] = 100
+                sink[0] = 1
+                return xs[0]
+            }
+
+            struct Box {
+                var xs: Int[4] = [1, 2, 3, 4]
+                var ys: Int[2] = [0, 0]
+
+                fn read() -> Int { return sum(xs[1..<3]) + sum(xs) }
+
+                mutating fn write() -> Int {
+                    bump(&xs[1..<3])
+                    var all: Int[>..] = []
+                    all.reserveCapacity(8)
+                    all.append(contentsOf: xs)
+                    return both(xs, &ys) + all.count
+                }
+            }
+
+            fn viaInout(_ box: inout Box) -> Int {
+                bump(&box.xs)
+                return both(box.xs[0..<2], &box.ys) + sum(box.xs)
+            }
+
+            class Holder {
+                var xs: Int[4] = [1, 2, 3, 4]
+                var ys: Int[2] = [0, 0]
+
+                init() {}
+
+                fn read() -> Int { return sum(xs[1..<3]) + sum(xs) }
+
+                fn write() -> Int { return both(xs, &ys) }
+            }
+
+            fn run(_ box: inout Box, _ holder: Holder) -> Int {
+                return box.read() + box.write() + viaInout(&box) + holder.read() + holder.write()
+            }
+
+            fn fields() -> Int {
+                var box = Box()
+                let holder = Holder()
+                let lent = run(&box, holder)
+                let seen = change(holder, holder.xs, &holder.ys)
+                return lent * 1000 + seen
+            }
+            """
+        );
+
+        foreach (var name in new[] { "M.Box.read", "M.Box.write", "M.viaInout", "M.Holder.read", "M.Holder.write", "M.fields" }) {
+            var text = SilPrinter.Print(module.Functions.Single(f => f.Name == name));
+            Assert.DoesNotContain("builtin \"slice_of\"", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("builtin \"array_slice\"", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("fixed_lend_mut_copy", text, StringComparison.Ordinal);
+        }
+
+        // The holder, and the array appended to where the interpreter counts
+        // it: no view copied.
+        var interpreter = new SilInterpreter(module);
+        Assert.Equal(56001L, interpreter.Run("M.fields"));
+        Assert.InRange(interpreter.Allocations, 1, 2);
+        Assert.Equal(0, interpreter.LiveObjects);
+    }
+
+    /// <summary>
     ///     The member inlined, a write through the view of an array made
     ///     unique and moved into it stores in place, with no check of its own
     ///     (<c>bytes_store_unique_</c>, <c>array_set_unique</c>); a view that

@@ -40,12 +40,13 @@ public sealed partial class SilGen {
                 return null;
             }
 
-            if (array.Type is not ArrayType arrayType) {
+            // An inline array (#304), lent where nothing keeps the slice (LendInlineArrays).
+            if (ArrayType.ElementOf(array.Type) is not { } element || array.Type is SliceType) {
                 End(array);
                 return Missing(view, $"'{view.Operand.Type.ToDisplayString()}' as a slice");
             }
 
-            var slice = Emit(new BuiltinInst("slice_of", new SliceType(arrayType.Element), array));
+            var slice = Emit(new BuiltinInst("slice_of", new SliceType(element), array));
             End(array);
             return slice;
         }
@@ -324,7 +325,10 @@ public sealed partial class SilGen {
         ///     it changes the array where it is, with no copy; given back
         ///     (<c>array_return_range</c>), the view is the array's reference
         ///     again, and anything the callee put in its place is stored over
-        ///     the range. Of an inline array or a slice, the range is read out
+        ///     the range. An inline array lends the range as it lends itself
+        ///     whole (<c>fixed_lend_mut_copy</c> of the range, a view of its
+        ///     elements where LendInlineArrays proves it, and
+        ///     <c>fixed_restore</c>). Of a slice, the range is read out
         ///     as a view sharing the storage, which a write copies, and stored
         ///     back over the range (<c>array_store_slice</c>); a slice nothing
         ///     wrote is still the view, and is not stored. The slice must come
@@ -382,6 +386,25 @@ public sealed partial class SilGen {
                 borrows.Add(new WriteBack(() => Builtin("array_return_range", SilType.Unit, place, from, to, Emit(new LoadInst(lent, LoadKind.Take)))));
                 BeginAccess(place, modify: true, borrows);
                 return lent;
+            }
+
+            // An inline array lends the range as it lends itself whole
+            // (LendForChange): a view of its elements where they are, where
+            // nothing keeps it longer than the call (LendInlineArrays), else
+            // a copy; given back over the range after.
+            if (place.Type is AddressType { Pointee: FixedArrayType }) {
+                var sliceType = new SliceType(element);
+                var lentInline = NewSlot(sliceType, "$slice");
+                void LendInline() => Emit(new StoreInst(Builtin("fixed_lend_mut_copy", sliceType, place, from, to), lentInline, StoreKind.Init));
+                if (asCallBegins) {
+                    borrows.Add(new DeferredStep(LendInline));
+                } else {
+                    LendInline();
+                }
+
+                borrows.Add(new WriteBack(() => Builtin("fixed_restore", SilType.Unit, place, from, to, Emit(new LoadInst(lentInline, LoadKind.Take)))));
+                BeginAccess(place, modify: true, borrows);
+                return lentInline;
             }
 
             var array = Emit(new LoadInst(place));

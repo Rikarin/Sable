@@ -74,6 +74,39 @@ public sealed class BenchRunnerTests {
     ///     <c>iterateAsync</c>; without, it is timed whole, each iteration
     ///     awaited. What one computes is kept with <c>blackBox</c>.
     /// </summary>
+    /// <summary>
+    ///     Raw memory is counted apart from objects: a block of NativeMemory
+    ///     an iteration, of the bytes malloc is asked for.
+    /// </summary>
+    [Fact]
+    public void NativeMemoryIsCountedApart() {
+        if (!CanBuild) {
+            return;
+        }
+
+        var run = Native("""
+            module Raw
+
+            import Sable.Testing
+
+            fn block() -> Int {
+                unsafe {
+                    let bytes = NativeMemory.allocate(byteCount: 1000)
+                    NativeMemory.deallocate(bytes)
+                }
+                return 1
+            }
+
+            @bench
+            fn blocks(_ b: Bencher) {
+                b.check("\(b.iterate { block() })")
+            }
+            """, TestKind.Bench, ["--quick"]);
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal("", run.Stderr);
+        Assert.Matches(@"bench Raw\.blocks \.\.\. .*, releases [0-9.]+, native 1 \(1\.00 KiB\)\n", run.Stdout);
+    }
+
     [Fact]
     public void AnAsyncBenchmarkIsAwaited() {
         if (!CanBuild) {

@@ -368,7 +368,7 @@ public sealed class PromoteToStack : ISilPass {
 
                 var summary = summaries[function.Name];
                 for (var i = 0; i < summary.Length && i < function.Entry.Arguments.Count; i++) {
-                    if (!summary[i] && Escapes(function.Entry.Arguments[i], uses[function], summaries)) {
+                    if (!summary[i] && Escapes(function.Entry.Arguments[i], uses[function], summaries, followViews: true)) {
                         summary[i] = true;
                         changed = true;
                     }
@@ -379,8 +379,16 @@ public sealed class PromoteToStack : ISilPass {
         return summaries;
     }
 
-    /// <summary>True when the value, or a copy of it, may outlive the function.</summary>
-    static bool Escapes(SilValue value, Uses uses, Dictionary<string, bool[]> summaries, HashSet<SilValue>? holders = null) {
+    /// <summary>
+    ///     True when the value, or a copy of it, may outlive the function.
+    ///     With <paramref name="followViews" />, a slice of it is followed as
+    ///     a copy is, rather than taken to escape: a parameter is not kept by
+    ///     a callee that only views a run of it (<c>bytes[..&lt;n]</c> read
+    ///     and let go), which a caller lending an inline array relies on
+    ///     (LendInlineArrays, #355). What is made in the frame is not promoted
+    ///     on that, as a view of it is a reference counted apart from it.
+    /// </summary>
+    static bool Escapes(SilValue value, Uses uses, Dictionary<string, bool[]> summaries, HashSet<SilValue>? holders = null, bool followViews = false) {
         var seen = new HashSet<SilValue>();
         var pending = new Stack<SilValue>();
         pending.Push(value);
@@ -394,7 +402,7 @@ public sealed class PromoteToStack : ISilPass {
             holders?.Add(current);
 
             foreach (var user in uses.Of(current)) {
-                if (Escapes(user, current, pending, uses, summaries)) {
+                if (Escapes(user, current, pending, uses, summaries, followViews)) {
                     return true;
                 }
             }
@@ -404,7 +412,7 @@ public sealed class PromoteToStack : ISilPass {
     }
 
     /// <summary>True when this use lets the value escape; values it flows on into are pushed to be followed.</summary>
-    static bool Escapes(SilInstruction user, SilValue value, Stack<SilValue> pending, Uses uses, Dictionary<string, bool[]> summaries) {
+    static bool Escapes(SilInstruction user, SilValue value, Stack<SilValue> pending, Uses uses, Dictionary<string, bool[]> summaries, bool followViews) {
         switch (user) {
             case DestroyValueInst or DestroyAddrInst or DeallocStackInst or EndBorrowInst:
                 return false;
@@ -419,6 +427,12 @@ public sealed class PromoteToStack : ISilPass {
 
             // The same value or place, seen as unspecialised code's (#297).
             case BuiltinInst { Name: "opaque_cast" or "opaque_borrow_as" } seenAs when ReferenceEquals(seenAs.Operands[0], value):
+                pending.Push(user);
+                return false;
+
+            // A view of it holds it, as a copy does.
+            case BuiltinInst { Name: "slice_of" or "slice_of_borrowed" or "array_slice" or "slice_reinterpret" } view when followViews && ReferenceEquals(view.Operands[0], value)
+                                                                                                                     && !view.Operands.Skip(1).Any(o => ReferenceEquals(o, value)):
                 pending.Push(user);
                 return false;
 
@@ -540,7 +554,8 @@ public sealed class PromoteToStack : ISilPass {
         instruction is BuiltinInst builtin
         && (builtin.Name is "array_append" or "array_set" or "array_set_unique" or "array_make_unique" or "array_remove_last" or "array_clear" or "array_truncate" or "array_reserve"
                 or "array_rotate" or "array_store_slice" or "array_append_utf8" or "array_append_repeating" or "array_append_holes" or "array_take" or "array_append_all"
-            || builtin.Name.StartsWith("bytes_store_array_", StringComparison.Ordinal)
+                or "bytes_secure_zero" or "bytes_random" or "bytes_from_raw"
+            || builtin.Name.StartsWith("bytes_store_", StringComparison.Ordinal)
             || SimdBuiltins.Is(builtin.Name) && SimdBuiltins.Op(builtin.Name) is "store" or "store_unique")
         && value.Type is AddressType
         && ReferenceEquals(builtin.Operands[0], value)
@@ -555,8 +570,14 @@ public sealed class PromoteToStack : ISilPass {
         }
 
         // A slice ('array_slice', 'slice_of') keeps the buffer it views, so
-        // it is not one of these.
+        // it is not one of these. The run a slice views, copied into another
+        // array — appended, or stored over a range — is copied element by
+        // element (arrays.c): the slice's buffer is not kept.
         return builtin.Name switch {
+            "array_append_all" when ReferenceEquals(builtin.Operands[1], value) => !ReferenceEquals(builtin.Operands[0], value),
+            "array_store_slice" when ReferenceEquals(builtin.Operands[3], value) => !builtin.Operands.Take(3).Any(o => ReferenceEquals(o, value)),
+            // A cipher's kernel reads the associated data and the input; it writes the bytes of the place alone.
+            "crypto_cipher" or "crypto_cipher_in_place" => !ReferenceEquals(builtin.Operands[0], value),
             // The runtime keeps the hook it is given, for as long as the program runs.
             "trap_hook_set" or "trap_hook_take" => false,
             "string_count" or "string_at" or "string_slice" or "string_contains" or "string_index_of" or "string_trimmed"

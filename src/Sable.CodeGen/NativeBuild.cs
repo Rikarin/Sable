@@ -383,6 +383,15 @@ public static class NativeBuild {
                 return new(false, output);
             }
 
+            // An archiver that cannot read an object can leave it out and
+            // still succeed: Apple's ar, given the bitcode of a newer LLVM
+            // than its own, warns and writes only the symbol table. An
+            // archive holds its members whole, so one smaller than they are
+            // lacks one.
+            if (IsShort(temporary, objects)) {
+                return new(false, $"{archiver} left an object out of {Path.GetFileName(outputPath)}{(output.Length > 0 ? ": " + output.Trim() : "")}");
+            }
+
             File.Move(temporary, outputPath, overwrite: true);
             return new(true, output);
         } catch (System.ComponentModel.Win32Exception failure) {
@@ -473,12 +482,40 @@ public static class NativeBuild {
         }
 
         if (target.Platform != NativePlatform.Windows) {
-            return ("ar", ["rcs", output, ..objects]);
+            return (LlvmArchiver.Value ?? "ar", ["rcs", output, ..objects]);
         }
 
         var builtins = NativeTarget.Host.Platform == NativePlatform.Windows && CompilerRtBuiltins.Value is { } found ? [found] : Array.Empty<string>();
         return ("llvm-lib", ["/out:" + output, ..objects, ..builtins]);
     }
+
+    /// <summary>
+    ///     The <c>llvm-ar</c> of the C compiler's own installation, when it
+    ///     has one (<c>clang -print-prog-name</c>): it reads the bitcode that
+    ///     compiler writes for link-time optimisation, where the system's
+    ///     <c>ar</c> reads only its own LLVM's — on macOS, a Homebrew clang's
+    ///     bitcode is newer than Apple's ar can read. Asked once.
+    /// </summary>
+    static readonly Lazy<string?> LlvmArchiver = new(static () => {
+        try {
+            var (exitCode, output) = Run(CompilerPath, ["-print-prog-name=llvm-ar"]);
+            return exitCode == 0 ? ArchiverIn(output) : null;
+        } catch (System.ComponentModel.Win32Exception) {
+            return null;
+        }
+    });
+
+    /// <summary>
+    ///     The archiver <c>clang -print-prog-name=llvm-ar</c> answered with,
+    ///     <paramref name="answer" />: a path to one that is there, or none
+    ///     (clang names the program alone when its installation has none).
+    /// </summary>
+    public static string? ArchiverIn(string answer) =>
+        answer.Trim() is var path && Path.IsPathRooted(path) && File.Exists(path) ? path : null;
+
+    /// <summary>Whether the archive at <paramref name="archive" /> is smaller than <paramref name="objects" /> together: one is not in it.</summary>
+    public static bool IsShort(string archive, IReadOnlyList<string> objects) =>
+        new FileInfo(archive).Length < objects.Sum(static o => new FileInfo(o).Length);
 
     /// <summary>Why an executable cannot be linked for <paramref name="target" />.</summary>
     public static string NoRuntime(NativeTarget target) =>

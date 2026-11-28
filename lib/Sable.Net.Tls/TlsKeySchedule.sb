@@ -24,8 +24,9 @@ public struct TlsKeySchedule: Sendable {
     /// The early secret, from a pre-shared key or, with none, from zeros.
     public init(_ suite: TlsCipherSuite, preSharedKey: SymmetricKey? = none) {
         self.suite = suite
-        let zeros = U8[>..](repeating: 0, count: suite.hashAlgorithm.digestByteCount)
-        self.secret = TlsKeySchedule.extract(suite, salt: zeros, secret: preSharedKey ?? SymmetricKey(zeros))
+        // A salt of a digest's zeros is the HMAC key of none; a secret of
+        // none is a digest's zeros.
+        self.secret = TlsKeySchedule.extract(suite, saltKey: none, secret: preSharedKey)
     }
 
     /// The next stage: the handshake secret from the early one and the key
@@ -33,10 +34,7 @@ public struct TlsKeySchedule: Sendable {
     /// handshake one.
     public mutating fn advance(sharedSecret: SymmetricKey? = none) {
         let derived = deriveSecret("derived", transcriptHash: suite.hashAlgorithm.digest(of: []).bytes)
-        let zeros = U8[>..](repeating: 0, count: suite.hashAlgorithm.digestByteCount)
-        var salt = derived.bytes()
-        secret = TlsKeySchedule.extract(suite, salt: salt, secret: sharedSecret ?? SymmetricKey(zeros))
-        secureZero(&salt)
+        secret = TlsKeySchedule.extract(suite, saltKey: derived, secret: sharedSecret)
     }
 
     /// Derive-Secret: the stage's secret expanded for the label, prefixed
@@ -53,30 +51,61 @@ public struct TlsKeySchedule: Sendable {
     /// assert(TlsKeySchedule.expandLabel(.Aes128GcmSha256, secret, "key", context: [], byteCount: 16).byteCount == 16)
     /// ```
     public static fn expandLabel(_ suite: TlsCipherSuite, _ secret: SymmetricKey, _ label: String, context: U8[:], byteCount: Int) -> SymmetricKey {
-        // Made once, at its size.
-        var info: U8[>..] = []
-        info.reserveCapacity(10 + label.utf8Count + context.count)
-        info.append(U8(byteCount >> 8 & 0xFF))
-        info.append(U8(byteCount & 0xFF))
-        info.append(U8(6 + label.utf8Count))
-        info.append(utf8: "tls13 ")
-        info.append(utf8: label)
-        info.append(U8(context.count))
-        info.append(contentsOf: context)
+        // In the frame: a label and a context have 255 bytes at most.
+        var info: U8[..514] = []
+        TlsKeySchedule.labelInfo(label, context: context, byteCount: byteCount, &info)
         return match suite.hashAlgorithm {
             case .Sha384 => try! Hkdf<Sha384>.expand(secret, info: info, byteCount: byteCount)
             default      => try! Hkdf<Sha256>.expand(secret, info: info, byteCount: byteCount)
         }
     }
 
-    /// The verify_data of a Finished (RFC 8446 §4.4.4): an HMAC of the
-    /// transcript's hash under the finished key of the traffic secret.
-    public static fn finishedData(_ suite: TlsCipherSuite, trafficSecret: SymmetricKey, transcriptHash: U8[:]) -> U8[>..] {
-        let key = TlsKeySchedule.expandLabel(suite, trafficSecret, "finished", context: [], byteCount: suite.hashAlgorithm.digestByteCount)
-        return match suite.hashAlgorithm {
-            case .Sha384 => Hmac<Sha384>.authenticationCode(for: transcriptHash, using: key).bytes
-            default      => Hmac<Sha256>.authenticationCode(for: transcriptHash, using: key).bytes
+    /// HKDF-Expand-Label of a digest's bytes or fewer, with no context,
+    /// written into 'derived': an IV, a finished key, which is not kept.
+    static fn expandLabel(_ suite: TlsCipherSuite, _ secret: SymmetricKey, _ label: String, into derived: inout U8[:]) {
+        var info: U8[..514] = []
+        TlsKeySchedule.labelInfo(label, context: [], byteCount: derived.count, &info)
+        match suite.hashAlgorithm {
+            case .Sha384 => Hkdf<Sha384>.expand(secret, info: info, into: &derived)
+            default      => Hkdf<Sha256>.expand(secret, info: info, into: &derived)
         }
+    }
+
+    /// The HkdfLabel (§7.1): the length, the label after "tls13 ", and the
+    /// context, each with its length.
+    static fn labelInfo(_ label: String, context: U8[:], byteCount: Int, _ info: inout U8[..514]) {
+        info.append(U8(byteCount >> 8 & 0xFF))
+        info.append(U8(byteCount & 0xFF))
+        info.append(U8(6 + label.utf8Count))
+        for byte in "tls13 ".utf8 {
+            info.append(byte)
+        }
+        for byte in label.utf8 {
+            info.append(byte)
+        }
+        info.append(U8(context.count))
+        for byte in context {
+            info.append(byte)
+        }
+    }
+
+    /// The verify_data of a Finished (RFC 8446 §4.4.4): an HMAC of the
+    /// transcript's hash under the finished key of the traffic secret. The
+    /// key is written into the HMAC's key block, in the frame, zeroed after.
+    public static fn finishedData(_ suite: TlsCipherSuite, trafficSecret: SymmetricKey, transcriptHash: U8[:]) -> U8[>..] {
+        let digest = suite.hashAlgorithm.digestByteCount
+        var pad: U8[..128] = []
+        while pad.count < 128 {
+            pad.append(0)
+        }
+        TlsKeySchedule.expandLabel(suite, trafficSecret, "finished", into: &pad[0..<digest])
+        var code = U8[>..](repeating: 0, count: digest)
+        match suite.hashAlgorithm {
+            case .Sha384 => Sha384.hmac(keyBlock: &pad[0..<Sha384.blockByteCount], transcriptHash, into: &code)
+            default      => Sha256.hmac(keyBlock: &pad[0..<Sha256.blockByteCount], transcriptHash, into: &code)
+        }
+        secureZero(&pad)
+        return code
     }
 
     /// The traffic secret after a KeyUpdate (RFC 8446 §7.2).
@@ -84,10 +113,10 @@ public struct TlsKeySchedule: Sendable {
         return TlsKeySchedule.expandLabel(suite, secret, "traffic upd", context: [], byteCount: suite.hashAlgorithm.digestByteCount)
     }
 
-    static fn extract(_ suite: TlsCipherSuite, salt: U8[:], secret: SymmetricKey) -> SymmetricKey {
+    static fn extract(_ suite: TlsCipherSuite, saltKey: SymmetricKey?, secret: SymmetricKey?) -> SymmetricKey {
         return match suite.hashAlgorithm {
-            case .Sha384 => Hkdf<Sha384>.extract(secret, salt: salt)
-            default      => Hkdf<Sha256>.extract(secret, salt: salt)
+            case .Sha384 => Hkdf<Sha384>.extract(secret, saltKey: saltKey)
+            default      => Hkdf<Sha256>.extract(secret, saltKey: saltKey)
         }
     }
 }

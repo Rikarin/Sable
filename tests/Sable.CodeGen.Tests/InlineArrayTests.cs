@@ -263,6 +263,207 @@ public sealed class InlineArrayTests {
             """
         );
 
+    /// <summary>
+    ///     A range of an inline array, <c>&amp;xs[1..&lt;3]</c>, is lent inout
+    ///     where it is, as the whole array is, and a view of one is lent to a
+    ///     callee that only slices it or writes through it (#355): nothing
+    ///     allocated. A callee that keeps a copy, or puts another slice in
+    ///     the view's place, still sees and leaves the right elements, and the
+    ///     header it lets go of is not counted as freed.
+    /// </summary>
+    [Fact]
+    public void ARangeIsLentInoutWhereItIs() =>
+        Prints(
+            "0 0 0 0\n[1, 7, 9, 4] [0, 0, 0, 0, 0, 0, 0, 42] 30 21\n3 [5, 6, 7, 4] [7, 2, 7, 9] 1\n",
+            """
+            fn touch(_ xs: inout Int[:]) {
+                xs[0] = 7
+                xs[xs.count - 1] = 9
+            }
+
+            fn total(_ xs: Int[:]) -> Int {
+                return part(xs[1...]) + xs[0]
+            }
+
+            fn part(_ xs: Int[:]) -> Int {
+                var t = 0
+                for x in xs {
+                    t += x
+                }
+                return t
+            }
+
+            fn stamp(_ bytes: inout U8[:]) {
+                bytes.writeU32(42, at: 0, endian: .Big)
+            }
+
+            fn keepAndTouch(_ xs: inout Int[:]) -> Int {
+                let kept = xs
+                xs[0] = 7
+                return kept[0]
+            }
+
+            fn replace(_ xs: inout Int[:]) {
+                let other: Int[>..] = [5, 6]
+                xs = other[0...]
+            }
+            """,
+            """
+                var xs: Int[4] = [1, 2, 3, 4]
+                var bytes: U8[..16] = [0, 0, 0, 0, 0, 0, 0, 0]
+                var n = Runtime.allocationCount()
+                touch(&xs[1..<3])
+                let a = Runtime.allocationCount() - n
+                n = Runtime.allocationCount()
+                stamp(&bytes[4..<8])
+                let b = Runtime.allocationCount() - n
+                n = Runtime.allocationCount()
+                let t = total(xs[0..<3]) + total(xs[2...])
+                let c = Runtime.allocationCount() - n
+                n = Runtime.allocationCount()
+                let u = total(xs)
+                let d = Runtime.allocationCount() - n
+                print("\(a) \(b) \(c) \(d)")
+                print("\(xs.toArray()) \(bytes.toArray()) \(t) \(u)")
+                var ys: Int[..4] = [1, 2, 3, 4]
+                let old = keepAndTouch(&ys[2..<4])
+                replace(&ys[0..<2])
+                var zs: Int[4] = [1, 2, 3, 4]
+                touch(&zs[2...])
+                let first = keepAndTouch(&zs)
+                print("\(old) \(ys.toArray()) \(zs.toArray()) \(first)")
+            """
+        );
+
+    /// <summary>
+    ///     An inline array that is a field is lent as a local is (#356): of a
+    ///     struct through <c>self</c>, <c>mutating</c> or not, and passed
+    ///     inout, and of a class; read beside another field passed inout, to
+    ///     a call that throws, and appended to an array. A view of a class's
+    ///     field is not changed by a write to the field during the call.
+    /// </summary>
+    [Fact]
+    public void AFieldIsLentWhereItIs() =>
+        Prints(
+            "0 0 0 0 0 0\n18 20 9 4 4 1 [9, 2, 3, 4] [100, 2, 4, 4] [1, 0] 33\n",
+            """
+            fn sum(_ xs: Int[:]) -> Int {
+                var t = 0
+                for x in xs {
+                    t += x
+                }
+                return t
+            }
+
+            fn both(_ xs: Int[:], _ sink: inout Int[:]) -> Int {
+                sink[0] = xs[0] + xs[1]
+                return xs.count
+            }
+
+            fn stamp(_ header: U8[:], _ tag: inout U8[:], fail: Bool) throws(String) -> Int {
+                if fail {
+                    throw "failed"
+                }
+                tag[0] = header[0] &+ 1
+                return header.count
+            }
+
+            fn change(_ holder: Holder, _ xs: Int[:], _ sink: inout Int[:]) -> Int {
+                holder.xs[0] = 100
+                sink[0] = 1
+                return xs[0]
+            }
+
+            struct Box {
+                var xs: Int[4] = [1, 2, 3, 4]
+                var ys: Int[2] = [0, 0]
+                var header: U8[5] = [23, 3, 3, 0, 0]
+                var tag: U8[..16] = [0, 0, 0, 0]
+
+                fn read() -> Int {
+                    return sum(xs[1..<3]) + sum(xs) + 3
+                }
+
+                mutating fn write(into records: inout U8[>..]) -> Int {
+                    xs[0] = 9
+                    records.append(contentsOf: header)
+                    let n = (try? stamp(header, &tag, fail: false)) ?? -1
+                    records.append(contentsOf: tag)
+                    _ = try? stamp(header, &tag, fail: true)
+                    return both(xs, &ys) + n + sum(ys)
+                }
+            }
+
+            fn viaInout(_ box: inout Box) -> Int {
+                box.xs[1] = 2
+                return both(box.xs[1..<3], &box.ys) + sum(box.xs[2...])
+            }
+
+            class Holder {
+                var xs: Int[4] = [1, 2, 3, 4]
+                var ys: Int[2] = [0, 0]
+
+                init() {}
+
+                fn read() -> Int {
+                    return sum(xs[1..<3]) + sum(xs[..<1]) - 2
+                }
+
+                fn write() -> Int {
+                    xs[2] = 4
+                    return both(xs, &ys) + sum(ys) - 3
+                }
+            }
+            """,
+            """
+                var box = Box()
+                let holder = Holder()
+                var records: U8[>..] = []
+                records.reserveCapacity(64)
+                var n = Runtime.allocationCount()
+                let a = box.read()
+                let ac = Runtime.allocationCount() - n
+                n = Runtime.allocationCount()
+                let b = box.write(into: &records)
+                let bc = Runtime.allocationCount() - n
+                n = Runtime.allocationCount()
+                let c = viaInout(&box)
+                let cc = Runtime.allocationCount() - n
+                n = Runtime.allocationCount()
+                let d = holder.read()
+                let dc = Runtime.allocationCount() - n
+                n = Runtime.allocationCount()
+                let e = holder.write()
+                let ec = Runtime.allocationCount() - n
+                n = Runtime.allocationCount()
+                let seen = change(holder, holder.xs, &holder.ys)
+                let fc = Runtime.allocationCount() - n
+                print("\(ac) \(bc) \(cc) \(dc) \(ec) \(fc)")
+                print("\(a) \(b) \(c) \(d) \(e) \(seen) \(box.xs.toArray()) \(holder.xs.toArray()) \(holder.ys.toArray()) \(records.count + Int(records[5]))")
+            """
+        );
+
+    /// <summary>A range of an inline array lent inout is checked against its count, and must come back of the range's.</summary>
+    [Theory]
+    [InlineData("var xs: Int[..4] = [1, 2]\ntouch(&xs[1..<3])", "array slice out of range")]
+    [InlineData("var xs: Int[4] = [1, 2, 3, 4]\ngrow(&xs[1..<3])", "a slice of count 3 stored over a range of count 2")]
+    public void ARangeLentInoutIsChecked(string body, string message) {
+        var execution = AssertAgree(Program(
+            """
+            fn touch(_ xs: inout Int[:]) {
+                xs[0] = 7
+            }
+
+            fn grow(_ xs: inout Int[:]) {
+                let other: Int[>..] = [5, 6, 7]
+                xs = other[0...]
+            }
+            """,
+            body + "\nprint(\"unreachable\")"));
+        Assert.DoesNotContain("unreachable", execution.Stdout, StringComparison.Ordinal);
+        Assert.Contains($"fatal error: {message}", execution.Stderr, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AFullBoundedArrayTraps() {
         var execution = AssertAgree(Program("", """

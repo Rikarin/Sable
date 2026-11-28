@@ -27,10 +27,121 @@ public struct Hkdf<H: HashFunction> {
 
     /// The first step: the secret made a key of a digest's length.
     public static fn extract(_ secret: SymmetricKey, salt: U8[:] = []) -> SymmetricKey {
-        var code = Hmac<H>(key: SymmetricKey(salt))
-        var bytes = secret.bytes()
-        code.update(bytes)
-        bytes.zeroSecurely()
+        if Hkdf<H>.extractsInOneCall(secret) {
+            var pad: U8[..144] = []
+            while pad.count < H.blockByteCount {
+                pad.append(0)
+            }
+            Hmac<H>.padBytes(salt, &pad)
+            return Hkdf<H>.extractBlock(&pad, secret)
+        }
+        var code = Hmac<H>(keyBytes: salt)
+        return Hkdf<H>.extract(&code, secret)
+    }
+
+    /// The first step under a salt that is a key, none for no salt, of the
+    /// secret, or of a digest's zeros where there is none, as TLS 1.3's key
+    /// schedule has it (RFC 8446 §7.1): neither copied into an array.
+    package static fn extract(_ secret: SymmetricKey?, saltKey: SymmetricKey?) -> SymmetricKey {
+        if Hkdf<H>.extractsInOneCall(secret) {
+            var pad: U8[..144] = []
+            while pad.count < H.blockByteCount {
+                pad.append(0)
+            }
+            if let saltKey = saltKey {
+                Hmac<H>.padKey(saltKey, &pad)
+            }
+            return Hkdf<H>.extractBlock(&pad, secret)
+        }
+        if let saltKey = saltKey {
+            var code = Hmac<H>(key: saltKey)
+            return Hkdf<H>.extract(&code, secret)
+        }
+        var code = Hmac<H>(keyBytes: [])
+        return Hkdf<H>.extract(&code, secret)
+    }
+
+    /// Whether the secret, or a digest's zeros, fits the frame's message
+    /// for the hash's own HMAC in one call: every key exchange's and every
+    /// hash's of the library.
+    static fn extractsInOneCall(_ secret: SymmetricKey?) -> Bool {
+        return H.blockByteCount <= 144 && H.digestByteCount <= 64 && (secret?.byteCount ?? H.digestByteCount) <= 256
+    }
+
+    /// HKDF-Extract in one call of the hash's HMAC: the salt's key block,
+    /// the secret (or a digest's zeros) and the code in the frame, each
+    /// zeroed after.
+    static fn extractBlock(_ pad: inout U8[:], _ secret: SymmetricKey?) -> SymmetricKey {
+        var message: U8[..256] = []
+        if let secret = secret {
+            let count = secret.byteCount
+            unsafe {
+                let address = secret.memory.address
+                var i = 0
+                while i < count {
+                    message.append(RawPtr<U8>(address: address).load(at: i))
+                    i += 1
+                }
+            }
+        } else {
+            while message.count < H.digestByteCount {
+                message.append(0)
+            }
+        }
+        var code: U8[..64] = []
+        while code.count < H.digestByteCount {
+            code.append(0)
+        }
+        H.hmac(keyBlock: &pad, message, into: &code)
+        pad.zeroSecurely()
+        message.zeroSecurely()
+        let derived = SecretMemory(count: H.digestByteCount)
+        unsafe {
+            store(code[0..<H.digestByteCount], at: derived.address)
+        }
+        code.zeroSecurely()
+        return SymmetricKey(memory: derived)
+    }
+
+    /// The secret, or a digest's zeros, authenticated by the code begun
+    /// under the salt, and the code made the key.
+    static fn extract(_ code: inout Hmac<H>, _ secret: SymmetricKey?) -> SymmetricKey {
+        // Given through the frame, 64 bytes at a time: not copied into an
+        // array of its own.
+        var chunk: U8[..64] = []
+        while chunk.count < 64 {
+            chunk.append(0)
+        }
+        let count = secret?.byteCount ?? H.digestByteCount
+        var at = 0
+        while at < count {
+            let n = count - at < 64 ? count - at : 64
+            if let secret = secret {
+                unsafe {
+                    let address = secret.memory.address
+                    var i = 0
+                    while i < n {
+                        chunk[i] = RawPtr<U8>(address: address).load(at: at + i)
+                        i += 1
+                    }
+                }
+            }
+            code.update(chunk[0..<n])
+            at += n
+        }
+        chunk.zeroSecurely()
+        // The key in the frame for every hash of the library, whose
+        // digests are 64 bytes at most.
+        if H.digestByteCount <= 64 {
+            var key: U8[..64] = []
+            while key.count < H.digestByteCount {
+                key.append(0)
+            }
+            code.spend(into: &key)
+            let extracted = SymmetricKey(key)
+            key.zeroSecurely()
+            return extracted
+        }
         var key = U8[>..](repeating: 0, count: H.digestByteCount)
         code.spend(into: &key)
         let extracted = SymmetricKey(key)
@@ -44,12 +155,88 @@ public struct Hkdf<H: HashFunction> {
         if byteCount < 0 || byteCount > 255 * H.digestByteCount {
             throw CryptoError.InvalidParameter(reason: "HKDF derives at most \(255 * H.digestByteCount) bytes with this hash, not \(byteCount)")
         }
+        if byteCount <= H.digestByteCount && H.digestByteCount <= 64 && H.blockByteCount <= 144 && info.count < 256 {
+            return Hkdf<H>.expandBlock(key, info: info, byteCount: byteCount)
+        }
         var keyed = Hmac<H>(key: key)
         let derived = SecretMemory(count: byteCount)
+        // Each block made in the one before's room, its counter after it:
+        // in the frame for every hash of the library, whose digests are 64
+        // bytes at most.
+        if H.digestByteCount <= 64 {
+            var block: U8[..65] = []
+            while block.count <= H.digestByteCount {
+                block.append(0)
+            }
+            Hkdf<H>.expand(&keyed, into: derived, &block, info: info)
+            block.zeroSecurely()
+        } else {
+            var block = U8[>..](repeating: 0, count: H.digestByteCount + 1)
+            Hkdf<H>.expand(&keyed, into: derived, &block, info: info)
+            block.zeroSecurely()
+        }
+        return SymmetricKey(memory: derived)
+    }
+
+    /// HKDF-Expand of a block or less, the code of the info and the counter
+    /// in one call: the key's block, the message and the code in the frame.
+    static fn expandBlock(_ key: SymmetricKey, info: U8[:], byteCount: Int) -> SymmetricKey {
+        var code: U8[..64] = []
+        while code.count < H.digestByteCount {
+            code.append(0)
+        }
+        Hkdf<H>.expandBlock(key, info: info, code: &code)
+        let derived = SecretMemory(count: byteCount)
+        unsafe {
+            store(code[0..<byteCount], at: derived.address)
+        }
+        code.zeroSecurely()
+        return SymmetricKey(memory: derived)
+    }
+
+    /// HKDF-Expand of a block or less written into 'derived', as many bytes
+    /// as it has, with no key made of them: for what is not kept as a key,
+    /// as TLS 1.3's IVs and finished keys are (RFC 8446 §7.3, §4.4.4). The
+    /// hash's digest is 64 bytes at most, its block 144, the info under 256.
+    package static fn expand(_ key: SymmetricKey, info: U8[:], into derived: inout U8[:]) {
+        precondition(derived.count <= H.digestByteCount && H.digestByteCount <= 64 && H.blockByteCount <= 144 && info.count < 256, "HKDF-Expand of one call is of a block or less")
+        var code: U8[..64] = []
+        while code.count < H.digestByteCount {
+            code.append(0)
+        }
+        Hkdf<H>.expandBlock(key, info: info, code: &code)
+        var i = 0
+        while i < derived.count {
+            derived[i] = code[i]
+            i += 1
+        }
+        code.zeroSecurely()
+    }
+
+    /// The first block of HKDF-Expand written into 'code', a digest's bytes.
+    static fn expandBlock(_ key: SymmetricKey, info: U8[:], code: inout U8[:]) {
+        var message: U8[..256] = []
+        var i = 0
+        while i < info.count {
+            message.append(info[i])
+            i += 1
+        }
+        message.append(1)
+        var pad: U8[..144] = []
+        while pad.count < H.blockByteCount {
+            pad.append(0)
+        }
+        Hmac<H>.padKey(key, &pad)
+        H.hmac(keyBlock: &pad, message, into: &code)
+        pad.zeroSecurely()
+    }
+
+    /// The blocks of HKDF-Expand written into 'derived', each made in
+    /// 'block', a digest's bytes and one for the counter; the last in the
+    /// keyed code itself, which is not needed after.
+    static fn expand(_ keyed: inout Hmac<H>, into derived: SecretMemory, _ block: inout U8[:], info: U8[:]) {
         let digest = H.digestByteCount
-        // Each block made in the one before's room, its counter after it,
-        // and the last in the keyed code itself, which is not needed after.
-        var block = U8[>..](repeating: 0, count: digest + 1)
+        let byteCount = derived.count
         var at = 0
         var counter = 1
         while at < byteCount {
@@ -67,8 +254,6 @@ public struct Hkdf<H: HashFunction> {
             at += taken
             counter += 1
         }
-        block.zeroSecurely()
-        return SymmetricKey(memory: derived)
     }
 
     /// A block of HKDF-Expand: the code of the block before, the first

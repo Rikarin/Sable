@@ -455,6 +455,55 @@ public sealed class BuildCacheTests {
         }
     }
 
+    /// <summary>
+    ///     An archive smaller than its objects together lacks one, and is not
+    ///     kept: Apple's ar, given a newer LLVM's bitcode than its own, warns,
+    ///     writes the symbol table alone and succeeds, and every program linked
+    ///     against that runtime then lacked all of it.
+    /// </summary>
+    [Fact]
+    public void AnArchiveThatLeftAnObjectOutIsRefused() {
+        var directory = Directory.CreateTempSubdirectory("sable-archive-test-");
+        try {
+            var objects = new[] { Path.Combine(directory.FullName, "a.o"), Path.Combine(directory.FullName, "b.o") };
+            foreach (var path in objects) {
+                File.WriteAllBytes(path, new byte[300]);
+            }
+
+            var archive = Path.Combine(directory.FullName, "lib.a");
+            File.WriteAllBytes(archive, new byte[96]);
+            Assert.True(NativeBuild.IsShort(archive, objects));
+            File.WriteAllBytes(archive, new byte[700]);
+            Assert.False(NativeBuild.IsShort(archive, objects));
+
+            // The llvm-ar clang names, when it names a path to one.
+            Assert.Null(NativeBuild.ArchiverIn("llvm-ar\n"));
+            Assert.Null(NativeBuild.ArchiverIn(Path.Combine(directory.FullName, "llvm-ar")));
+            Assert.Equal(objects[0], NativeBuild.ArchiverIn(objects[0] + "\n"));
+        } finally {
+            directory.Delete(true);
+        }
+    }
+
+    /// <summary>The runtime of an optimised build, its bitcode where the link takes it, is whole in its archive.</summary>
+    [Fact]
+    public void TheRuntimesArchiveHoldsItsObjects() {
+        if (!CanBuild) {
+            return;
+        }
+
+        var root = Directory.CreateTempSubdirectory("sable-build-cache-");
+        try {
+            var options = new NativeOptions { OptLevel = "2" };
+            var lto = NativeBuild.LtoFlags(options, NativeTarget.Host.Platform, NativeBuild.LinksBitcode);
+            var runtime = NativeBuild.Runtime(options, lto, new BuildCache(root.FullName));
+            Assert.True(runtime.Result.Succeeded, runtime.Result.Output);
+            Assert.False(NativeBuild.IsShort(runtime.Archive, runtime.Objects));
+        } finally {
+            root.Delete(true);
+        }
+    }
+
     /// <summary>Builds a package's binary with timings; what it printed, and how many units it compiled and reused.</summary>
     static (string Output, int Compiled, int Reused) Build(PackageFixture fixture, string directory) {
         fixture.Errors.GetStringBuilder().Clear();

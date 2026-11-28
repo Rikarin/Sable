@@ -7,12 +7,13 @@ final class AeadState {
     let sealing: Cipher
     let opening: Cipher
 
-    // AES's key, or ChaCha20's.
+    // AES's key, or ChaCha20's. The count of random nonces given is in
+    // the key's memory, eight bytes at 'nonceCounter', not an atomic object
+    // and a cell of its own.
     let aes: AesKey?
     let secret: SecretMemory?
     let nonceByteCount: Int
     let tagByteCount: Int
-    let randomNonces: Atomic<U64>
 
     init(sealing: Cipher, opening: Cipher, aes: AesKey?, secret: SecretMemory?, nonceByteCount: Int, tagByteCount: Int) {
         self.sealing = sealing
@@ -21,15 +22,24 @@ final class AeadState {
         self.secret = secret
         self.nonceByteCount = nonceByteCount
         self.tagByteCount = tagByteCount
-        randomNonces = Atomic<U64>(0)
     }
+
+    /// Where the count of random nonces is: the eight bytes an AES key
+    /// leaves after its number of rounds (AesKey), or those after
+    /// ChaCha20's key in this cipher's copy of it. Zeros to begin with.
+    var nonceCounter: Int => aes != none ? aes!.address &+ 8 : secret!.address &+ 32
 
     /// ChaCha20's, of a key of 32 bytes.
     static fn chaCha(_ key: SymmetricKey, nonceByteCount: Int) throws(CryptoError) -> AeadState {
         if key.byteCount != 32 {
             throw CryptoError.InvalidParameter(reason: "a ChaCha20 key has 32 bytes, not \(key.byteCount)")
         }
-        return AeadState(sealing: .PolySeal, opening: .PolyOpen, aes: none, secret: key.memory, nonceByteCount: nonceByteCount, tagByteCount: 16)
+        // The key copied, with room for the count after it.
+        let secret = SecretMemory(count: 40)
+        unsafe {
+            NativeMemory.copy(from: RawPtr<U8>(address: key.memory.address), to: RawPtr<U8>(address: secret.address), byteCount: 32)
+        }
+        return AeadState(sealing: .PolySeal, opening: .PolyOpen, aes: none, secret: secret, nonceByteCount: nonceByteCount, tagByteCount: 16)
     }
 
     /// How many random nonces there may be: with n bits of nonce, 2^((n - 32) / 2)
@@ -43,8 +53,8 @@ final class AeadState {
 
     /// A random nonce, while there may be more.
     fn randomNonce() throws(CryptoError) -> U8[>..] {
-        if randomNonces.add(1, ordering: .Relaxed) >= randomNonceLimit {
-            _ = randomNonces.subtract(1, ordering: .Relaxed)
+        if U64.atomicAdd(nonceCounter, 1, MemoryOrdering.Relaxed.code) >= randomNonceLimit {
+            _ = U64.atomicSub(nonceCounter, 1, MemoryOrdering.Relaxed.code)
             throw CryptoError.LimitExceeded(reason: "this key has had \(randomNonceLimit) random nonces of \(nonceByteCount) bytes, and one more could be one it has had")
         }
         return SecureRandom.bytes(nonceByteCount)
@@ -79,7 +89,9 @@ final class AeadState {
                     store(nonce, at: work)
                     store32((1 as U32).byteSwapped, work &+ 12)
                 } else {
-                    var copied = nonce.toArray()
+                    // Its bytes copied, so that a nonce lent is not kept.
+                    var copied: U8[>..] = []
+                    copied.append(contentsOf: nonce)
                     Cipher.Ghash.run(key, work, inPlace: &copied)
                     PortableModes.copyBlock(work &+ 16, to: work)
                 }
@@ -113,14 +125,14 @@ final class AeadState {
         }
     }
 
-    /// The work's memory, taken from and given back to the system for each message.
+    /// The work's memory: each thread's own, zeroed after each message.
     static var workBytes: Int => 80
 
     fn seal(_ plaintext: U8[:], into ciphertext: inout U8[:], nonce: U8[:], associatedData: U8[:], tag: inout U8[:]) throws(CryptoError) {
         try check(nonce, text: plaintext.count, room: ciphertext.count)
         try checkTag(tag.count)
         unsafe {
-            let work = NativeMemory.allocate(byteCount: AeadState.workBytes).address
+            let work = threadRoom(aeadWorkKey, AeadState.workBytes)
             defer {
                 AeadState.release(work)
             }
@@ -134,7 +146,7 @@ final class AeadState {
         try check(nonce, text: text.count, room: text.count)
         try checkTag(tag.count)
         unsafe {
-            let work = NativeMemory.allocate(byteCount: AeadState.workBytes).address
+            let work = threadRoom(aeadWorkKey, AeadState.workBytes)
             defer {
                 AeadState.release(work)
             }
@@ -155,7 +167,7 @@ final class AeadState {
         var right = false
         if tag.count == tagByteCount {
             unsafe {
-                let work = NativeMemory.allocate(byteCount: AeadState.workBytes).address
+                let work = threadRoom(aeadWorkKey, AeadState.workBytes)
                 defer {
                     AeadState.release(work)
                 }
@@ -175,7 +187,7 @@ final class AeadState {
         var right = false
         if tag.count == tagByteCount {
             unsafe {
-                let work = NativeMemory.allocate(byteCount: AeadState.workBytes).address
+                let work = threadRoom(aeadWorkKey, AeadState.workBytes)
                 defer {
                     AeadState.release(work)
                 }
@@ -192,7 +204,6 @@ final class AeadState {
 
     unsafe static fn release(_ work: Int) {
         Native.zero(work, workBytes)
-        NativeMemory.deallocate(RawPtr<U8>(address: work))
     }
 
     /// Whether the bytes are those at an address, in constant time.
@@ -206,3 +217,7 @@ final class AeadState {
         return difference == 0
     }
 }
+
+/// The key of each thread's room for an authenticated cipher's work on a
+/// message (AeadState's 'workBytes'), which awaits nothing while it is in it.
+let aeadWorkKey: Int = Runtime.threadLocalKey()

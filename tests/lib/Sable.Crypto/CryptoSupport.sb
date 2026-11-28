@@ -59,3 +59,65 @@ public struct Published: Debug {
 
     public fn debugDescription() -> String => "\"\(name)\""
 }
+
+/// A hash of a block and a digest longer than any of the library's, whose
+/// HMAC and HKDF take the paths no library hash does: two SHA-512s, of the
+/// message after a byte of 0 and of 1, 96 bytes of them.
+public struct WideHash: HashFunction {
+    var first: Sha512
+    var second: Sha512
+
+    public static var digestByteCount: Int => 96
+
+    public static var blockByteCount: Int => 200
+
+    public init() {
+        first = Sha512()
+        second = Sha512()
+        first.update([0])
+        second.update([1])
+    }
+
+    public mutating fn update(_ bytes: U8[:]) {
+        first.update(bytes)
+        second.update(bytes)
+    }
+
+    public fn finalize() -> Digest {
+        var bytes = first.finalize().bytes
+        bytes.append(contentsOf: second.finalize().bytes[..<32])
+        return Digest(bytes)
+    }
+}
+
+/// HMAC as RFC 2104 writes it, by the hash's 'update' and 'finalize' alone.
+public fn referenceHmac<H: HashFunction>(_ function: H.Type, key: U8[:], _ message: U8[:]) -> U8[>..] {
+    var pad = key.count > H.blockByteCount ? H.hash(key).bytes : key.toArray()
+    while pad.count < H.blockByteCount {
+        pad.append(0)
+    }
+    var inner = H()
+    inner.update(U8[>..](pad.map { $0 ^ 0x36 }))
+    inner.update(message)
+    var outer = H()
+    outer.update(U8[>..](pad.map { $0 ^ 0x5C }))
+    outer.update(inner.finalize().bytes)
+    return outer.finalize().bytes
+}
+
+/// HKDF as RFC 5869 writes it, by 'referenceHmac'.
+public fn referenceHkdf<H: HashFunction>(_ function: H.Type, secret: U8[:], salt: U8[:], info: U8[:], byteCount: Int) -> U8[>..] {
+    let key = referenceHmac(H.self, key: salt, secret)
+    var derived: U8[>..] = []
+    var block: U8[>..] = []
+    var counter = 1
+    while derived.count < byteCount {
+        var input = block
+        input.append(contentsOf: info)
+        input.append(U8(counter))
+        block = referenceHmac(H.self, key: key, input)
+        derived.append(contentsOf: block)
+        counter += 1
+    }
+    return derived[..<byteCount].toArray()
+}

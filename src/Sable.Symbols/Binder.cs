@@ -7597,6 +7597,15 @@ public sealed partial class Binder {
             _ => false,
         };
 
+    /// <summary>An array literal's element typed by the others where nothing else types it: an expression of literals alone, or a member of the element type named alone, as <c>.High</c> or <c>.some(1)</c>.</summary>
+    static bool TakesOthersType(ExpressionSyntax syntax) =>
+        syntax switch {
+            ParenthesizedExpressionSyntax parenthesized => TakesOthersType(parenthesized.Expression),
+            ImplicitMemberAccessExpressionSyntax => true,
+            InvocationExpressionSyntax invocation => invocation.Expression is ImplicitMemberAccessExpressionSyntax,
+            _ => IsLiteralOnly(syntax),
+        };
+
     /// <summary>
     ///     An expression of literals alone — <c>29 &lt;&lt; 112</c>, <c>-(1 + 2)</c> —
     ///     which, like a literal, has the type its context asks for.
@@ -8153,15 +8162,17 @@ public sealed partial class Binder {
             ? expectedArray.ElementType
             : null;
 
-        // With no type asked for, the literals take the others' type, as they
-        // would one the context gave: '[0x54, 0x5A, version]' of a U8 is a
-        // U8 array. The others are bound first to say what it is.
+        // With no type asked for, the literals and the implicit members take
+        // the others' type, as they would one the context gave:
+        // '[0x54, 0x5A, version]' of a U8 is a U8 array, and
+        // '[Level.Low, .High]' a Level array. The others are bound first to
+        // say what it is.
         var literalElements = expectedElement is null
-                              && syntax.Elements.Any(IsLiteralOnly)
-                              && !syntax.Elements.All(IsLiteralOnly);
+                              && syntax.Elements.Any(TakesOthersType)
+                              && !syntax.Elements.All(TakesOthersType);
         var bound = new BoundExpression?[syntax.Elements.Count];
         for (var i = 0; i < bound.Length; i++) {
-            if (!literalElements || !IsLiteralOnly(syntax.Elements[i])) {
+            if (!literalElements || !TakesOthersType(syntax.Elements[i])) {
                 bound[i] = BindExpression(syntax.Elements[i], expectedElement);
             }
         }

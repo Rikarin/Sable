@@ -905,6 +905,67 @@ public sealed class LanguageGapTests {
             }
             """).Stdout);
 
+    /// <summary>
+    ///     With no type asked for, an array literal's implicit members take the
+    ///     type of the elements that name one, as its literals do: wherever
+    ///     they are, with or without a payload.
+    /// </summary>
+    [Fact]
+    public void AnArrayLiteralsImplicitMembersTakeTheOthersType() =>
+        Assert.Equal(
+            """
+            1 2
+            2 1 1
+            3 4
+            7 1
+            all 2
+
+            """,
+            Programs.AssertAgree("""
+            module ImplicitMembers
+
+            enum Level {
+                Low
+                High
+            }
+
+            union Shape {
+                Circle(radius: Int)
+                Square(side: Int)
+            }
+
+            struct Weight {
+                let grams: Int
+
+                static let light = Weight { grams: 7 }
+                static let heavy = Weight { grams: 1 }
+            }
+
+            fn size(_ shape: Shape) -> Int {
+                return match shape {
+                    case .Circle(let radius) => radius
+                    case .Square(let side)   => side
+                }
+            }
+
+            fn all(_ levels: Level[]) -> String {
+                return "all \(levels.count)"
+            }
+
+            @main
+            fn main() {
+                let first = [Level.Low, .High].map({ $0 == .Low ? 1 : 2 })
+                print("\(first[0]) \(first[1])")
+                let later = [.High, (.Low), Level.Low].map({ $0 == .Low ? 1 : 2 })
+                print("\(later[0]) \(later[1]) \(later[2])")
+                let shapes = [Shape.Circle(radius: 3), .Square(side: 4)]
+                print("\(size(shapes[0])) \(size(shapes[1]))")
+                let weights = [Weight.light, .heavy]
+                print("\(weights[0].grams) \(weights[1].grams)")
+                print(all([Level.Low, .High]))
+            }
+            """).Stdout);
+
     /// <summary>A leading dot is for the overload whose parameter has a member of its name: an Int has no '.All'.</summary>
     [Fact]
     public void ALeadingDotIsForTheOverloadWhoseTypeHasTheMember() =>

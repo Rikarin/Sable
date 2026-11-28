@@ -2284,24 +2284,6 @@ public sealed partial class LlvmEmitter {
             return code;
         }
 
-        /// <summary>
-        ///     Whether an index was worked out from the count of the array at
-        ///     the address — a ring's mask, <c>count - 1</c> — by integer
-        ///     arithmetic: then the count is read once for both, if it is
-        ///     read in the same words (<see cref="MutableElement" />).
-        /// </summary>
-        static bool FromCount(SilValue index, SilValue address, int depth) =>
-            depth < 4
-            && index switch {
-                BuiltinInst { Name: "array_count", Operands: [var read] } when read is LoadBorrowInst or LoadInst { Kind: not LoadKind.Take } =>
-                    SameAddress(((SilInstruction)read).Operands[0], address),
-                BuiltinInst { Type: var type } arithmetic when type == SilType.Int && IntegerArithmetic.Any(arithmetic.Name.StartsWith) =>
-                    arithmetic.Operands.Any(o => FromCount(o, address, depth + 1)),
-                _ => false,
-            };
-
-        static readonly string[] IntegerArithmetic = ["add_", "sub_", "mul_", "and_", "or_", "xor_", "shl_", "shr_", "wrapping_"];
-
         /// <summary>The same storage: the same address, or the same field of the same object or of the same storage.</summary>
         static bool SameAddress(SilValue first, SilValue second) =>
             ReferenceEquals(first, second)
@@ -3162,6 +3144,7 @@ public sealed partial class LlvmEmitter {
                 _currentLabel = _labels[block];
                 for (var i = 0; i < block.Instructions.Count; i++) {
                     _next = i + 1 < block.Instructions.Count ? block.Instructions[i + 1] : null;
+
                     if (!_folded.Remove(block.Instructions[i])) {
                         Instruction(block.Instructions[i]);
                     }
@@ -6976,7 +6959,7 @@ public sealed partial class LlvmEmitter {
                 case "array_set": {
                     var arrayType = (ArrayType)((AddressType)builtin.Operands[0].Type).Pointee;
                     var elementType = Type(arrayType.Element);
-                    var element = MutableElement(operands[0], operands[1], arrayType, ShareAfterSlowPath(builtin.Operands[0]), counted: FromCount(builtin.Operands[1], builtin.Operands[0], 0));
+                    var element = MutableElement(operands[0], operands[1], arrayType, ShareAfterSlowPath(builtin.Operands[0]));
                     ShareIntoArray(operands[0], arrayType.Element, operands[2]);
                     if (arrayType.Element is var replaced && Held(replaced)) {
                         OpaqueWitness(replaced, AssignWithTakeWitness, element, operands[2]);
@@ -7115,7 +7098,7 @@ public sealed partial class LlvmEmitter {
                 // destroys one, and no one reads a hole.
                 case "array_take": {
                     var arrayType = (ArrayType)((AddressType)builtin.Operands[0].Type).Pointee;
-                    var element = MutableElement(operands[0], operands[1], arrayType, ShareAfterSlowPath(builtin.Operands[0]), counted: FromCount(builtin.Operands[1], builtin.Operands[0], 0));
+                    var element = MutableElement(operands[0], operands[1], arrayType, ShareAfterSlowPath(builtin.Operands[0]));
                     if (arrayType.Element is var taken && Held(taken)) {
                         var buffer = OpaqueBuffer(taken);
                         _names[builtin] = buffer;
@@ -8358,18 +8341,22 @@ public sealed partial class LlvmEmitter {
             return Hex(Math.Abs(value) > largest ? value < 0 ? double.NegativeInfinity : double.PositiveInfinity : value);
         }
 
-        /// <summary>An array's count: none for the empty array, which is null; else read from its header.</summary>
-        string Count(string array) {
-            var safe = Headed(array);
+        /// <summary>
+        ///     An array's count, read through <see cref="Headed" />: the empty
+        ///     array's, null, is its constant header's 0, which LLVM folds
+        ///     where it knows the array is empty. Every count of an array — a
+        ///     test's, a write's, an append's, a pop's — is read in these
+        ///     words, so that LLVM reads it once and knows an index a probe
+        ///     checked is in range for the write after it (#366).
+        /// </summary>
+        string Count(string array) => CountOf(Headed(array));
+
+        /// <summary>The count in the header <see cref="Headed" /> gave.</summary>
+        string CountOf(string headed) {
             var field = Fresh();
-            var stored = Fresh();
-            var isNull = Fresh();
             var count = Fresh();
-            Line($"{field} = getelementptr inbounds %SableArrayHeader, ptr {safe}, i32 0, i32 1");
-            Line($"{stored} = load i64, ptr {field}, !tbaa {TbaaHeader}");
-            // Said again, so that LLVM knows the empty array's count is 0 without reading it.
-            Line($"{isNull} = icmp eq ptr {array}, null");
-            Line($"{count} = select i1 {isNull}, i64 0, i64 {stored}");
+            Line($"{field} = getelementptr inbounds %SableArrayHeader, ptr {headed}, i32 0, i32 1");
+            Line($"{count} = load i64, ptr {field}, !tbaa {TbaaHeader}");
             return count;
         }
 
@@ -8401,25 +8388,21 @@ public sealed partial class LlvmEmitter {
         ///     the runtime's: the room is then not returned.
         /// </summary>
         string AppendSlot(string slot, ArrayType arrayType, Action<string>? place, Action? afterGrowing) {
-            var array = Fresh();
-            var isNull = Fresh();
-            Line($"{array} = load ptr, ptr {slot}, !tbaa {TbaaReference}");
-            Line($"{isNull} = icmp eq ptr {array}, null");
-            var check = NewLabel("room");
+            var loaded = Fresh();
+            Line($"{loaded} = load ptr, ptr {slot}, !tbaa {TbaaReference}");
             var fast = NewLabel("append");
             var slow = NewLabel("grow");
             var done = NewLabel("appended");
-            Line($"br i1 {isNull}, label %{slow}, label %{check}");
 
-            Continue(check);
+            // The empty array's constant header has no room: the runtime's.
+            var array = Headed(loaded);
+            var count = CountOf(array);
             var countField = Fresh();
-            var count = Fresh();
             var capacityField = Fresh();
             var capacity = Fresh();
             var strongField = Fresh();
             var room = Fresh();
             Line($"{countField} = getelementptr inbounds %SableArrayHeader, ptr {array}, i32 0, i32 1");
-            Line($"{count} = load i64, ptr {countField}, !tbaa {TbaaHeader}");
             Line($"{capacityField} = getelementptr inbounds %SableArrayHeader, ptr {array}, i32 0, i32 2");
             Line($"{capacity} = load i64, ptr {capacityField}, !tbaa {TbaaHeader}");
             Line($"{room} = icmp ult i64 {count}, {capacity}");
@@ -8464,23 +8447,19 @@ public sealed partial class LlvmEmitter {
         ///     instructions, as an append is.
         /// </summary>
         string LastSlot(string slot, ArrayType arrayType, Action? share = null) {
-            var array = Fresh();
-            var isNull = Fresh();
-            Line($"{array} = load ptr, ptr {slot}, !tbaa {TbaaReference}");
-            Line($"{isNull} = icmp eq ptr {array}, null");
-            var check = NewLabel("last");
+            var loaded = Fresh();
+            Line($"{loaded} = load ptr, ptr {slot}, !tbaa {TbaaReference}");
             var fast = NewLabel("pop");
             var slow = NewLabel("popslow");
             var done = NewLabel("popped");
-            Line($"br i1 {isNull}, label %{slow}, label %{check}");
 
-            Continue(check);
+            // The empty array's constant header holds none: the runtime's, which traps.
+            var array = Headed(loaded);
+            var count = CountOf(array);
             var countField = Fresh();
-            var count = Fresh();
             var strongField = Fresh();
             var some = Fresh();
             Line($"{countField} = getelementptr inbounds %SableArrayHeader, ptr {array}, i32 0, i32 1");
-            Line($"{count} = load i64, ptr {countField}, !tbaa {TbaaHeader}");
             Line($"{some} = icmp sgt i64 {count}, 0");
             Line($"{strongField} = getelementptr inbounds %SableObjectHeader, ptr {array}, i32 0, i32 1");
             BranchIfSole(some, strongField, fast, slow, shared: false);
@@ -8627,36 +8606,20 @@ public sealed partial class LlvmEmitter {
         /// <summary>
         ///     An element's address to write: in place when the array is the
         ///     only reference to its buffer and the index is in range, the
-        ///     runtime's copy-on-write otherwise. <paramref name="counted" />:
-        ///     the count read as <c>array_count</c> reads it, through the
-        ///     empty array's constant header rather than after a branch on
-        ///     null — for a set or a take whose index was made from the count
-        ///     (<see cref="FromCount" />), so that LLVM reads it once. Anywhere
-        ///     else the branch is the cheaper.
+        ///     runtime's copy-on-write otherwise. The count is read as
+        ///     <c>array_count</c> reads it (<see cref="Count" />), through the
+        ///     empty array's constant header, whose strong count of 0 no fast
+        ///     path takes, so that LLVM reads it once for a probe and the write
+        ///     after it, and knows the probe's index is in range.
         /// </summary>
-        string MutableElement(string slot, string index, ArrayType arrayType, Action? share = null, bool counted = false) {
+        string MutableElement(string slot, string index, ArrayType arrayType, Action? share = null) {
             var loaded = Fresh();
             Line($"{loaded} = load ptr, ptr {slot}, !tbaa {TbaaReference}");
             var fast = NewLabel("inplace");
             var slow = NewLabel("cow");
             var done = NewLabel("element");
-            var array = loaded;
-            string count;
-            if (counted) {
-                array = Headed(loaded);
-                count = Count(loaded);
-            } else {
-                var isNull = Fresh();
-                var check = NewLabel("unique");
-                var countField = Fresh();
-                count = Fresh();
-                Line($"{isNull} = icmp eq ptr {loaded}, null");
-                Line($"br i1 {isNull}, label %{slow}, label %{check}");
-                Continue(check);
-                Line($"{countField} = getelementptr inbounds %SableArrayHeader, ptr {array}, i32 0, i32 1");
-                Line($"{count} = load i64, ptr {countField}, !tbaa {TbaaHeader}");
-            }
-
+            var array = Headed(loaded);
+            var count = CountOf(array);
             var strongField = Fresh();
             var inRange = Fresh();
             Line($"{inRange} = icmp ult i64 {index}, {count}");

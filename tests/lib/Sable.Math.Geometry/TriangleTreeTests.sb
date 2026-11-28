@@ -1,0 +1,317 @@
+module TriangleTreeTests
+
+// TriangleTree: rays, closest points and overlaps agree with asking every
+// triangle, over random soups and over degenerate ones (triangles of no
+// area, all in one place); rays through shared edges and vertices never slip
+// through; and the winding number tells inside from out.
+
+import Sable.Math.Geometry
+import Sable.Testing
+
+const tolerance: F32 = 0.0001
+
+fn scalars(_ low: F64, _ high: F64) -> Gen<F32> => Gen.float(in: low...high).map { F32($0) }
+
+let points: Gen<Vector3> = scalars(-20, 20).array(count: 3...3).map { Vector3($0[0], $0[1], $0[2]) }
+let directions: Gen<Vector3> = scalars(-1, 1).array(count: 3...3).map { Vector3($0[0], $0[1], $0[2]) }.filter { $0.lengthSquared > 0.01 }
+
+// Triangles of random corners near one another; some of no area: a corner
+// repeated, or three on a line.
+let soups: Gen<TriangleTree> = points.array(count: 0...120).map { (corners: Vector3[>..]) in
+    var vertices: Vector3[>..] = []
+    var indices: Int[>..] = []
+    for (i, corner) in corners.enumerated() {
+        vertices.append(corner)
+        vertices.append(corner + Vector3(F32(i % 3), 1, 0.5))
+        switch i % 5 {
+            case 0: vertices.append(corner)
+            case 1: vertices.append(corner + Vector3(F32(i % 3), 1, 0.5) * 2)
+            default: vertices.append(corner + Vector3(-1, F32(i % 4), 2))
+        }
+        indices.append(3 * i)
+        indices.append(3 * i + 1)
+        indices.append(3 * i + 2)
+    }
+    return TriangleTree(vertices: vertices, indices: indices)
+}
+
+// A cube of side 2 about the origin, its twelve triangles facing out.
+fn cube() -> TriangleTree {
+    var vertices: Vector3[>..] = []
+    for i in 0..<8 {
+        let x: F32 = (i & 4) == 0 ? -1 : 1
+        let y: F32 = (i & 2) == 0 ? -1 : 1
+        let z: F32 = (i & 1) == 0 ? -1 : 1
+        vertices.append(Vector3(x, y, z))
+    }
+    let faces: Int[>..] = [0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3]
+    return TriangleTree(vertices: vertices, indices: faces)
+}
+
+// A grid of n by n squares in z = 0, two triangles each.
+fn grid(_ n: Int) -> TriangleTree {
+    var vertices: Vector3[>..] = []
+    for y in 0...n {
+        for x in 0...n {
+            vertices.append(Vector3(F32(x), F32(y), 0))
+        }
+    }
+    var indices: Int[>..] = []
+    for y in 0..<n {
+        for x in 0..<n {
+            let corner = y * (n + 1) + x
+            indices.append(contentsOf: [corner, corner + 1, corner + n + 2, corner, corner + n + 2, corner + n + 1])
+        }
+    }
+    return TriangleTree(vertices: vertices, indices: indices)
+}
+
+// The same mesh as one leaf: every query asks every triangle.
+fn brute(_ mesh: TriangleTree) -> TriangleTree => TriangleTree(vertices: mesh.vertices, indices: mesh.indices, leafSize: Int.max)
+
+// The corners' weights at the point of the triangle nearest the point.
+fn closestOnTriangle(_ point: Vector3, _ a: Vector3, _ b: Vector3, _ c: Vector3) -> Vector3 {
+    return TriangleTree(vertices: [a, b, c], indices: [0, 1, 2]).closestPoint(to: point)!.barycentric
+}
+
+@test
+fn aRayFindsTheNearestTriangleItMeets() {
+    forAll(soups, points, directions) { (mesh, origin, direction) in
+        let ray = Ray(origin, direction)
+        let expected = brute(mesh).raycast(ray)?.distance
+        let hit = mesh.raycast(ray)
+        expect((hit == none) == (expected == none))
+        if let hit, let expected {
+            expect(nearEqual(hit.distance, expected, tolerance: tolerance))
+            let (a, b, c) = mesh.triangle(hit.triangle)
+            let w = hit.barycentric
+            expect(nearEqual(w.sum, 1, tolerance: tolerance))
+            expect((a * w.x + b * w.y + c * w.z).nearEqual(ray.point(at: hit.distance), tolerance: 0.001))
+            expect(mesh.intersects(ray) && mesh.intersects(ray, within: expected * 1.001 + 0.001))
+            expect(!mesh.intersects(ray, within: expected * 0.5 - 0.01) || expected < 0.03)
+        } else {
+            expect(!mesh.intersects(ray))
+        }
+    }
+}
+
+@test
+fn theClosestPointIsNoFurtherThanAnyTriangles() {
+    forAll(soups, points) { (mesh, point) in
+        let nearest = mesh.closestPoint(to: point)
+        var best = F32.infinity
+        for i in 0..<mesh.triangleCount {
+            let (a, b, c) = mesh.triangle(i)
+            let w = closestOnTriangle(point, a, b, c)
+            best = best.minimum(point.distanceSquared(to: a * w.x + b * w.y + c * w.z))
+        }
+        expect(brute(mesh).closestPoint(to: point)?.distanceSquared == (mesh.triangleCount == 0 ? none : best))
+        if let nearest {
+            expect(nearEqual(nearest.distanceSquared, best, tolerance: tolerance))
+            expect(nearEqual(nearest.barycentric.sum, 1, tolerance: tolerance))
+            expect(nearEqual(nearest.point.distanceSquared(to: point), best, tolerance: 0.001))
+        } else {
+            expect(mesh.triangleCount == 0)
+        }
+    }
+}
+
+@test
+fn overlapsAgreeWithAskingEachTriangle() {
+    forAll(soups, points, scalars(0.5, 8)) { (mesh, center, reach) in
+        let box = BoundingBox(center - Vector3(repeating: reach), center + Vector3(repeating: reach))
+        var inBox: Int[>..] = []
+        _ = mesh.visit(overlapping: box) {
+            inBox.append($0);
+            return true
+        }
+        inBox.sort()
+        let sphere = BoundingSphere(center, reach)
+        var inSphere: Int[>..] = []
+        _ = mesh.visit(overlapping: sphere) {
+            inSphere.append($0);
+            return true
+        }
+        inSphere.sort()
+        var boxExpected: Int[>..] = []
+        _ = brute(mesh).visit(overlapping: box) {
+            boxExpected.append($0);
+            return true
+        }
+        boxExpected.sort()
+        var sphereExpected: Int[>..] = []
+        for i in 0..<mesh.triangleCount {
+            let (a, b, c) = mesh.triangle(i)
+            let w = closestOnTriangle(center, a, b, c)
+            if center.distanceSquared(to: a * w.x + b * w.y + c * w.z) <= reach * reach {
+                sphereExpected.append(i)
+            }
+        }
+        expect(inBox == boxExpected)
+        expect(inSphere == sphereExpected)
+        // Every triangle with a corner in the box overlaps it.
+        for i in 0..<mesh.triangleCount {
+            let (a, b, c) = mesh.triangle(i)
+            if box.contains(a) || box.contains(b) || box.contains(c) {
+                expect(inBox.contains(i))
+            }
+        }
+    }
+}
+
+@test
+fn aTriangleThroughABoxWithNoCornerInItOverlapsIt() {
+    let big = TriangleTree(vertices: [Vector3(-10, -10, 0), Vector3(10, -10, 0), Vector3(0, 10, 0)], indices: [0, 1, 2])
+    var count = 0
+    _ = big.visit(overlapping: BoundingBox(Vector3(-1, -1, -1), Vector3.one)) { _ in
+        count += 1;
+        return true
+    }
+    expect(count == 1)
+    // Beside its edge, by the edge's own axis.
+    _ = big.visit(overlapping: BoundingBox(Vector3(8, 8, -1), Vector3(9, 9, 1))) { _ in
+        count += 1;
+        return true
+    }
+    expect(count == 1)
+    // Above its plane.
+    _ = big.visit(overlapping: BoundingBox(Vector3(-1, -1, 1), Vector3(1, 1, 2))) { _ in
+        count += 1;
+        return true
+    }
+    expect(count == 1)
+}
+
+@test
+fn raysThroughSharedEdgesAndVerticesNeverSlipThrough() {
+    let mesh = grid(8)
+    // Every quarter inside the grid's border, the edges and vertices two
+    // triangles share among them, straight down and slanted. (On the border
+    // a slanted ray's rounding may truly pass outside.)
+    for y in 1...31 {
+        for x in 1...31 {
+            let target = Vector3(F32(x) * 0.25, F32(y) * 0.25, 0)
+            for origin in [target + Vector3(0, 0, 3), target + Vector3(0.75, -0.5, 2)] as Vector3[2] {
+                let ray = Ray(origin, target - origin)
+                let hit = mesh.raycast(ray)
+                expect(hit != none, "the ray to \(target) slipped through")
+            }
+        }
+    }
+    // And just outside, it misses.
+    expect(mesh.raycast(Ray(Vector3(-0.001, 4, 1), Vector3.forward)) == none)
+}
+
+@test
+fn aFaceMetFromBehindIsABackface() {
+    let square = grid(1)
+    let front = square.raycast(Ray(Vector3(0.3, 0.6, 2), Vector3.forward))!
+    expect(!front.isBackface && nearEqual(front.distance, 2))
+    let back = square.raycast(Ray(Vector3(0.3, 0.6, -2), Vector3.backward))!
+    expect(back.isBackface && back.triangle == front.triangle)
+    // Along the plane, nothing.
+    expect(square.raycast(Ray(Vector3(-1, 0.5, 0), Vector3.unitX)) == none)
+    // Behind the origin, nothing; within too short a limit, nothing.
+    expect(square.raycast(Ray(Vector3(0.5, 0.5, 2), Vector3.backward)) == none)
+    expect(square.raycast(Ray(Vector3(0.5, 0.5, 2), Vector3.forward), within: 1) == none)
+}
+
+@test
+fn theWindingNumberIsOneInsideAClosedMeshAndNoneOutside() {
+    let box = cube()
+    forAll(points) { p in
+        let inside = p.x.abs() < 1 && p.y.abs() < 1 && p.z.abs() < 1
+        let winding = box.windingNumber(at: p)
+        if p.abs().maxComponent > 1.01 || p.abs().maxComponent < 0.99 {
+            let expected: F32 = inside ? 1 : 0
+            expect(nearEqual(winding, expected, tolerance: 0.001))
+            expect(box.contains(p) == inside)
+        }
+    }
+    expect(nearEqual(box.windingNumber(at: Vector3(0.5, -0.2, 0.9)), 1, tolerance: 0.001))
+    // Without its top it winds five sixths about its middle.
+    let topless = TriangleTree(vertices: box.vertices, indices: box.indices[0..<30].toArray())
+    expect(nearEqual(topless.windingNumber(at: Vector3.zero), 5.0 / 6.0, tolerance: 0.001))
+    expect(topless.contains(Vector3.zero))
+}
+
+@test
+fn theClosestPointOfEachRegionOfATriangle() {
+    let (a, b, c) = (Vector3(0, 0, 0), Vector3(4, 0, 0), Vector3(0, 4, 0))
+    expect(closestOnTriangle(Vector3(-1, -1, 3), a, b, c) == Vector3(1, 0, 0))
+    expect(closestOnTriangle(Vector3(5, -1, 3), a, b, c) == Vector3(0, 1, 0))
+    expect(closestOnTriangle(Vector3(-1, 5, 3), a, b, c) == Vector3(0, 0, 1))
+    expect(closestOnTriangle(Vector3(1, -1, 3), a, b, c).nearEqual(Vector3(0.75, 0.25, 0)))
+    expect(closestOnTriangle(Vector3(-1, 1, 3), a, b, c).nearEqual(Vector3(0.75, 0, 0.25)))
+    expect(closestOnTriangle(Vector3(3, 3, 3), a, b, c).nearEqual(Vector3(0, 0.5, 0.5)))
+    expect(closestOnTriangle(Vector3(1, 1, 3), a, b, c).nearEqual(Vector3(0.5, 0.25, 0.25)))
+    // Of no area: the weights still sum to 1.
+    for point in [Vector3(1, 1, 1), Vector3(-3, 0, 0), Vector3(9, 0, 0), Vector3(2, 0, 0)] as Vector3[4] {
+        let still = closestOnTriangle(point, a, a, a)
+        expect(still.sum == 1)
+        let line = closestOnTriangle(point, a, b, b * 2)
+        expect(nearEqual(line.sum, 1, tolerance: tolerance) && line.isFinite)
+        let doubled = closestOnTriangle(point, a, b, a)
+        expect(nearEqual(doubled.sum, 1, tolerance: tolerance) && doubled.isFinite)
+    }
+}
+
+@test
+fn aMovedMeshIsAskedWhereItIsNow() {
+    var mesh = grid(4)
+    var raised: Vector3[>..] = []
+    for v in mesh.vertices {
+        raised.append(v + Vector3(0, 0, 5))
+    }
+    mesh.move(to: raised)
+    expect(nearEqual(mesh.bounds.minimum.z, 5) && nearEqual(mesh.bounds.maximum.z, 5))
+    let hit = mesh.raycast(Ray(Vector3(1.5, 1.5, 10), Vector3.forward))!
+    expect(nearEqual(hit.distance, 5, tolerance: tolerance))
+    expect(nearEqual(mesh.closestPoint(to: Vector3(2, 2, 0))!.distanceSquared, 25, tolerance: tolerance))
+    expectPanic("a mesh moves each vertex it has") {
+        var copy = grid(1)
+        copy.move(to: [Vector3.zero])
+    }
+}
+
+@test
+fn anEmptyMeshMeetsNothing() {
+    let empty = TriangleTree(vertices: [], indices: [])
+    expect(empty.triangleCount == 0 && empty.bounds.isEmpty)
+    expect(empty.raycast(Ray(Vector3.zero, Vector3.unitX)) == none)
+    expect(!empty.intersects(Ray(Vector3.zero, Vector3.unitX)))
+    expect(empty.closestPoint(to: Vector3.zero) == none)
+    expect(empty.windingNumber(at: Vector3.zero) == 0)
+}
+
+@test
+fn askingAllocatesNothing() throws {
+    // Unspecialised, a closure handed to a generic's method is reabstracted
+    // into a context of its own, which allocates.
+    try skip(if: Runtime.environment(name: "SABLE_GENERICS") == "unspecialised", "unspecialised generics box a closure's context")
+    let mesh = grid(16)
+    let ray = Ray(Vector3(3.3, 7.7, 4), Vector3(0.1, -0.2, -1))
+    var total: F32 = 0
+    assertNoAllocations {
+        if let hit = mesh.raycast(ray) {
+            total += hit.distance
+        }
+        if let near = mesh.closestPoint(to: Vector3(5, 5, 1)) {
+            total += near.distanceSquared
+        }
+        _ = mesh.visit(overlapping: BoundingSphere(Vector3(8, 8, 0), 2)) { _ in true }
+        _ = mesh.visit(overlapping: BoundingBox(Vector3(1, 1, -1), Vector3(3, 3, 1))) { _ in true }
+        total += mesh.windingNumber(at: Vector3(8, 8, 1))
+    }
+    expect(total > 0)
+}
+
+@test
+fn aMeshHasThreeIndicesATriangleEachOfAVertex() {
+    expectPanic("a mesh has three indices a triangle") {
+        _ = TriangleTree(vertices: [Vector3.zero], indices: [0, 0])
+    }
+    expectPanic("an index is of a vertex") {
+        _ = TriangleTree(vertices: [Vector3.zero], indices: [0, 0, 1])
+    }
+}

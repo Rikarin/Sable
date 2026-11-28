@@ -1,0 +1,282 @@
+module BoundingVolumeHierarchyTests
+
+// BoundingVolumeHierarchy: every query agrees with asking each box, over
+// random boxes and over boxes all in one place; visitors stop it; a refit
+// follows the boxes; and asking allocates nothing.
+
+import Sable.Math.Geometry
+import Sable.Testing
+
+const tolerance: F32 = 0.0001
+
+fn scalars(_ low: F64, _ high: F64) -> Gen<F32> => Gen.float(in: low...high).map { F32($0) }
+
+let corners: Gen<Vector3> = scalars(-50, 50).array(count: 3...3).map { Vector3($0[0], $0[1], $0[2]) }
+let sizes: Gen<Vector3> = scalars(0, 6).array(count: 3...3).map { Vector3($0[0], $0[1], $0[2]) }
+let boxes: Gen<BoundingBox> = corners.zip(sizes).map { BoundingBox($0.0, $0.0 + $0.1) }
+let scenes: Gen<BoundingBox[>..]> = boxes.array(count: 0...200)
+let directions: Gen<Vector3> = scalars(-1, 1).array(count: 3...3).map { Vector3($0[0], $0[1], $0[2]) }.filter { $0.lengthSquared > 0.01 }
+
+fn tree(_ scene: BoundingBox[>..], leafSize: Int = 4) -> BoundingVolumeHierarchy<Int> {
+    var numbers: Int[>..] = []
+    for i in 0..<scene.count {
+        numbers.append(i)
+    }
+    return BoundingVolumeHierarchy(numbers, bounds: { scene[$0] }, leafSize: leafSize)
+}
+
+// The numbers of the boxes the test passes, asked of the tree, sorted.
+fn found(_ hierarchy: BoundingVolumeHierarchy<Int>, _ scene: BoundingBox[>..], _ query: BoundingBox) -> Int[>..] {
+    var seen: Int[>..] = []
+    _ = hierarchy.visit(overlapping: query) { i in
+        if scene[i].intersects(query) {
+            seen.append(i)
+        }
+        return true
+    }
+    seen.sort()
+    return seen
+}
+
+fn brute(_ scene: BoundingBox[>..], _ query: BoundingBox) -> Int[>..] {
+    var seen: Int[>..] = []
+    for i in 0..<scene.count {
+        if scene[i].intersects(query) {
+            seen.append(i)
+        }
+    }
+    return seen
+}
+
+@test
+fn itHoldsEveryThingOnceInFewerThanTwiceTheNodes() {
+    forAll(scenes, Gen.element(of: [1, 2, 4, 8])) { (scene, leafSize) in
+        let hierarchy = tree(scene, leafSize: leafSize)
+        expect(hierarchy.count == scene.count && hierarchy.isEmpty == scene.isEmpty)
+        expect(hierarchy.leafSize == leafSize)
+        expect(hierarchy.nodeCount <= (scene.count > 0 ? 2 * scene.count - 1 : 1))
+        expect(hierarchy.depth <= 64)
+        var all = hierarchy.payloads
+        all.sort()
+        expect(all == (0..<scene.count).map { $0 })
+        expect(hierarchy.bounds == BoundingBox(containing: scene.flatMap { $0.corners }))
+    }
+}
+
+@test
+fn overlapsAgreeWithAskingEachBox() {
+    forAll(scenes, boxes) { (scene, query) in
+        let hierarchy = tree(scene)
+        expect(found(hierarchy, scene, query) == brute(scene, query))
+        let sphere = BoundingSphere(query.center, query.extent.length)
+        var seen: Int[>..] = []
+        _ = hierarchy.visit(overlapping: sphere) { i in
+            if scene[i].intersects(sphere) {
+                seen.append(i)
+            }
+            return true
+        }
+        seen.sort()
+        var expected: Int[>..] = []
+        for i in 0..<scene.count {
+            if scene[i].intersects(sphere) {
+                expected.append(i)
+            }
+        }
+        expect(seen == expected)
+    }
+}
+
+@test
+fn aFrustumSeesWhatItsBoxesDo() {
+    let camera = BoundingFrustum(Matrix4x4.lookAt(eye: Vector3(0, 0, 60), target: Vector3.zero, up: Vector3.up) * Matrix4x4.perspectiveFieldOfView(0.8, aspectRatio: 1, near: 1, far: 200))
+    forAll(scenes) { scene in
+        let hierarchy = tree(scene)
+        var seen: Int[>..] = []
+        _ = hierarchy.visit(inside: camera) { i in
+            if camera.intersects(scene[i]) {
+                seen.append(i)
+            }
+            return true
+        }
+        seen.sort()
+        var expected: Int[>..] = []
+        for i in 0..<scene.count {
+            if camera.intersects(scene[i]) {
+                expected.append(i)
+            }
+        }
+        expect(seen == expected)
+    }
+}
+
+@test
+fn aRayFindsTheNearestBoxItEnters() {
+    forAll(scenes, corners, directions) { (scene, origin, direction) in
+        let ray = Ray(origin * 1.5, direction)
+        let hierarchy = tree(scene)
+        let hit = hierarchy.cast(ray) { (i, _) in ray.intersection(with: scene[i]) }
+        var nearest = F32.infinity
+        for box in scene {
+            if let distance = ray.intersection(with: box) {
+                nearest = nearest.minimum(distance)
+            }
+        }
+        if nearest == F32.infinity {
+            expect(hit == none)
+        } else {
+            if let h = hit {
+                expect(nearEqual(h.distance, nearest, tolerance: tolerance))
+                expect(nearEqual(ray.intersection(with: scene[h.payload])!, nearest, tolerance: tolerance))
+            } else {
+                expect(false, "the ray meets a box")
+            }
+        }
+        // Within a bound short of it, nothing.
+        if nearest > 1 && nearest != F32.infinity {
+            expect(hierarchy.cast(ray, within: nearest * 0.5) { (i, _) in ray.intersection(with: scene[i]) } == none)
+        }
+    }
+}
+
+@test
+fn theNearestBoxIsTheNearest() {
+    forAll(scenes, corners) { (scene, point) in
+        let hierarchy = tree(scene)
+        let nearest = hierarchy.nearest(to: point) { (i, _) in point.distanceSquared(to: point.clamped(lower: scene[i].minimum, upper: scene[i].maximum)) }
+        var best = F32.infinity
+        for box in scene {
+            best = best.minimum(point.distanceSquared(to: point.clamped(lower: box.minimum, upper: box.maximum)))
+        }
+        if scene.isEmpty {
+            expect(nearest == none)
+        } else {
+            if let n = nearest {
+                expect(nearEqual(n.distanceSquared, best, tolerance: tolerance))
+            } else {
+                expect(false, "a box is nearest")
+            }
+        }
+    }
+}
+
+@test
+fn boxesAllInOnePlaceStillMakeATree() {
+    let same = BoundingBox(Vector3.one, Vector3(2, 2, 2))
+    let scene = BoundingBox[>..](repeating: same, count: 100)
+    let hierarchy = tree(scene)
+    expect(hierarchy.count == 100 && hierarchy.depth > 1)
+    expect(found(hierarchy, scene, BoundingBox(Vector3.zero, Vector3.one)) == (0..<100).map { $0 })
+    expect(found(hierarchy, scene, BoundingBox(Vector3(3, 3, 3), Vector3(4, 4, 4))).isEmpty)
+    // A few in one place stay a leaf.
+    expect(tree(BoundingBox[>..](repeating: same, count: 10)).nodeCount == 1)
+    // Flat boxes, of no thickness.
+    var flat: BoundingBox[>..] = []
+    for i in 0..<50 {
+        flat.append(BoundingBox(Vector3(F32(i), 0, 0), Vector3(F32(i) + 0.5, 1, 0)))
+    }
+    expect(found(tree(flat), flat, BoundingBox(Vector3(10, 0, 0), Vector3(12, 1, 0))) == [10, 11, 12])
+}
+
+@test
+fn aVisitorStopsTheQuery() {
+    var scene: BoundingBox[>..] = []
+    for i in 0..<64 {
+        scene.append(BoundingBox(Vector3(F32(i), 0, 0), Vector3(F32(i) + 1, 1, 1)))
+    }
+    let hierarchy = tree(scene)
+    var visited = 0
+    let finished = hierarchy.visit(overlapping: hierarchy.bounds) { _ in
+        visited += 1
+        return visited < 3
+    }
+    expect(!finished && visited == 3)
+    expect(hierarchy.visit(overlapping: hierarchy.bounds) { _ in true })
+    // Any hit: the first the ray meets stops it.
+    let ray = Ray(Vector3(-1, 0.5, 0.5), Vector3.unitX)
+    var asked = 0
+    let first = hierarchy.cast(ray) { (_, _) in
+        asked += 1
+        return 0
+    }
+    expect(first != none && asked == 1)
+}
+
+@test
+fn aRefitFollowsTheBoxes() {
+    forAll(scenes, corners) { (scene, offset) in
+        var hierarchy = tree(scene)
+        var moved: BoundingBox[>..] = []
+        for box in scene {
+            moved.append(BoundingBox(box.minimum + offset * 0.1, box.maximum + offset * 0.1))
+        }
+        hierarchy.refit(bounds: { moved[$0] })
+        let query = BoundingBox(Vector3(repeating: -10), Vector3(repeating: 10))
+        expect(found(hierarchy, moved, query) == brute(moved, query))
+        if !scene.isEmpty {
+            expect(hierarchy.bounds.nearEqual(BoundingBox(containing: moved.flatMap { $0.corners }), tolerance: tolerance))
+        }
+    }
+}
+
+@test
+fn anEmptyTreeAnswersNothing() {
+    let empty = tree([])
+    expect(empty.isEmpty && empty.nodeCount == 1 && empty.depth == 1 && empty.bounds.isEmpty)
+    expect(empty.visit(overlapping: BoundingBox(Vector3.zero, Vector3.one)) { _ in false })
+    expect(empty.cast(Ray(Vector3.zero, Vector3.unitX)) { (_, _) in 0 } == none)
+    expect(empty.nearest(to: Vector3.zero) { (_, _) in 0 } == none)
+    var refitted = empty
+    refitted.refit(bounds: { _ in BoundingBox.empty })
+    expect(refitted.bounds.isEmpty)
+}
+
+@test
+fn aRayThatMissesTheWholeTreeFindsNothing() {
+    let hierarchy = tree([BoundingBox(Vector3.zero, Vector3.one), BoundingBox(Vector3(4, 0, 0), Vector3(5, 1, 1))], leafSize: 1)
+    expect(hierarchy.cast(Ray(Vector3(0, 5, 0), Vector3.unitX)) { (_, _) in 0 } == none)
+    // Along a face of both, from outside them.
+    let along = hierarchy.cast(Ray(Vector3(-2, 1, 0.5), Vector3.unitX)) { (i, _) in F32(i == 0 ? 2 : 6) }
+    expect(along!.payload == 0 && along!.distance == 2)
+    // From the far side, the nearer child is the second.
+    let back = hierarchy.cast(Ray(Vector3(8, 0.5, 0.5), -Vector3.unitX)) { (i, _) in F32(i == 0 ? 7 : 3) }
+    expect(back!.payload == 1)
+    let near = hierarchy.nearest(to: Vector3(6, 0.5, 0.5)) { (i, _) in F32(i == 0 ? 25 : 1) }
+    expect(near!.payload == 1)
+}
+
+@test
+fn askingAllocatesNothing() throws {
+    // Unspecialised, a closure handed to a generic's method is reabstracted
+    // into a context of its own, which allocates.
+    try skip(if: Runtime.environment(name: "SABLE_GENERICS") == "unspecialised", "unspecialised generics box a closure's context")
+    var scene: BoundingBox[>..] = []
+    for i in 0..<300 {
+        scene.append(BoundingBox(Vector3(F32(i % 17), F32(i % 13), F32(i % 7)), Vector3(F32(i % 17) + 1, F32(i % 13) + 1, F32(i % 7) + 1)))
+    }
+    let hierarchy = tree(scene)
+    let ray = Ray(Vector3(-1, 0.5, 0.5), Vector3(1, 0.3, 0.2))
+    var total = 0
+    assertNoAllocations {
+        _ = hierarchy.visit(overlapping: BoundingBox(Vector3.zero, Vector3(4, 4, 4))) { _ in
+            total += 1
+            return true
+        }
+        let hit = hierarchy.cast(ray) { (i, _) in ray.intersection(with: scene[i]) }
+        if let hit {
+            total += hit.payload
+        }
+        let near = hierarchy.nearest(to: Vector3(30, 30, 30)) { (i, _) in scene[i].center.distanceSquared(to: Vector3(30, 30, 30)) }
+        if let near {
+            total += near.payload
+        }
+    }
+    expect(total > 0)
+}
+
+@test
+fn aLeafHoldsAThingAtLeast() {
+    expectPanic("a leaf holds a thing at least") {
+        _ = tree([], leafSize: 0)
+    }
+}

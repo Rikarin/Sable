@@ -812,6 +812,9 @@ public sealed class Simplify : ISilPass {
         };
     }
 
+    /// <summary>A builtin that computes its result from its operands alone, and does nothing else but perhaps trap.</summary>
+    public static bool OnlyComputes(string name) => Pure(name) || OnlyTraps(name);
+
     /// <summary>A builtin that computes its result from its operands alone, but may trap: checked arithmetic and conversion.</summary>
     static bool OnlyTraps(string name) =>
         name.StartsWith("add_", StringComparison.Ordinal)

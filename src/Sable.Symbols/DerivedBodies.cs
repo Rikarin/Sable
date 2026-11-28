@@ -158,6 +158,10 @@ internal sealed partial class DerivedBodies(CoreTypes core, Func<string, string,
 
     /// <summary>The case's position, fed to the hasher.</summary>
     List<BoundStatement>? EnumHash(NamedTypeSymbol type, NamedTypeSymbol self) {
+        if (type.IsFlags) {
+            return Feed([Raw(type, new BoundSelfAccess(_at, self))]);
+        }
+
         var cases = type.Members.OfType<EnumCaseSymbol>().ToList();
         var position = new BoundMatch(
             _at,
@@ -201,6 +205,25 @@ internal sealed partial class DerivedBodies(CoreTypes core, Func<string, string,
         BoundPattern Case(int i) => new BoundEnumCasePattern(_at, self, cases[i]);
         var (lhs, rhs) = Operands(self);
 
+        // A '@flags' enum's value is the integer it is: equal when that is,
+        // described as the case it is exactly, 'Permissions.Read', or else
+        // as the integer, 'Permissions(3)'.
+        if (type.IsFlags) {
+            var raw = compilation.EnumRawType(type);
+            if (member == DerivedMember.Equals) {
+                return Equal(raw, Raw(type, lhs()), Raw(type, rhs()));
+            }
+
+            if (Describe(type.Name, [(null, raw, Raw(type, new BoundSelfAccess(_at, self)))]) is not { } otherwise) {
+                return null;
+            }
+
+            return new BoundMatch(_at, core.String, new BoundSelfAccess(_at, self), [
+                ..cases.DistinctBy(static c => c.RawValue).Select(c => Arm(new BoundEnumCasePattern(_at, self, c), Literal($"{type.Name}.{c.Name}"))),
+                new BoundMatchArm(_at, [], null, otherwise),
+            ]);
+        }
+
         BoundExpression ByCase(BoundExpression subject, TypeSymbol result, Func<int, BoundExpression> arm) =>
             new BoundMatch(_at, result, subject, [..cases.Select((_, i) => Arm(Case(i), arm(i)))]);
 
@@ -210,6 +233,10 @@ internal sealed partial class DerivedBodies(CoreTypes core, Func<string, string,
             _ => ByCase(new BoundSelfAccess(_at, self), core.String, i => Literal($"{type.Name}.{cases[i].Name}")),
         };
     }
+
+    /// <summary>A '@flags' enum's value as the integer it is: <c>value as U32</c>.</summary>
+    BoundExpression Raw(NamedTypeSymbol type, BoundExpression value) =>
+        new BoundConversion(_at, compilation.EnumRawType(type), value, ConversionKind.Explicit);
 
     /// <summary><c>case .A(let a0, let a1)</c>, with the locals it binds.</summary>
     (BoundPattern Pattern, ImmutableArray<LocalSymbol> Locals) Bind(NamedTypeSymbol self, UnionCaseSymbol unionCase, string prefix) {

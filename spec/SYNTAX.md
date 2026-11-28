@@ -842,7 +842,9 @@ Outside `@flags` no two cases share a value (S3142).
   exactly, or else its integer. A `match` on one needs a `default`.
 - `@derive(Equatable, Hashable, Comparable, Debug)` on an enum compares cases,
   orders them as they are declared, and describes one as `Direction.East`.
-  A `@flags` enum derives nothing: its values are compared as integers.
+  A `@flags` enum derives `Equatable`, `Hashable` and `Debug` by the
+  integer its value is, described as the case it is exactly,
+  `Permissions.Read`, or else as `Permissions(3)`; it is never ordered.
 
 `enum` is a distinct declaration from `union` deliberately: an enum is a named
 integer, a union is a tagged sum. Conflating them (as Rust and Swift do) makes

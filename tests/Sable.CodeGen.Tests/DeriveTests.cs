@@ -312,4 +312,55 @@ public sealed class DeriveTests {
                 }
                 """).Stdout
         );
+
+    /// <summary>
+    ///     A '@flags' enum derives Equatable, Hashable and Debug by the integer
+    ///     it is, so a struct holding one derives them, and is a key (#376).
+    /// </summary>
+    [Fact]
+    public void AFlagsEnumDerivesByItsInteger() =>
+        Assert.Equal(
+            "true\nfalse\ntrue\nHolder(stages: Stages.Both)\nHolder(stages: Stages.Vertex)\nStages(9)\nStages.None\ntrue\n2\n",
+            AssertAgree("""
+                module F
+
+                @flags
+                @derive(Equatable, Hashable, Debug)
+                public enum Stages: U32 {
+                    None = 0
+                    Vertex = 1
+                    Fragment = 2
+                    Both = Vertex | Fragment
+                }
+
+                @derive(Equatable, Hashable, Debug)
+                public struct Holder { public let stages: Stages }
+
+                @main
+                fn main() {
+                    let a = Holder(stages: [.Vertex, .Fragment])
+                    let b = Holder(stages: .Both)
+                    let c = Holder(stages: .Vertex)
+                    print(a == b)
+                    print(a == c)
+                    print(a.stages == b.stages)
+                    print(a.debugDescription())
+                    print(c.debugDescription())
+                    let odd = 9 as Stages
+                    print(odd.debugDescription())
+                    let empty: Stages = []
+                    print(empty.debugDescription())
+                    var h1 = Hasher()
+                    a.hash(into: &h1)
+                    var h2 = Hasher()
+                    b.hash(into: &h2)
+                    print(h1.finalize() == h2.finalize())
+                    var seen: [Holder: Int] = [:]
+                    seen[a] = 1
+                    seen[b] = 2
+                    seen[c] = 3
+                    print(seen.count)
+                }
+                """).Stdout
+        );
 }

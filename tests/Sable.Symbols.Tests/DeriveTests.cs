@@ -254,9 +254,43 @@ public sealed class DeriveTests {
             """
         );
 
+    /// <summary>
+    ///     A '@flags' enum derives Equatable, Hashable and Debug, by the
+    ///     integer it is, so a struct holding one derives them too; it is
+    ///     never ordered (#376).
+    /// </summary>
     [Fact]
-    public void AFlagsEnumCannotDerive() {
-        var error = Single("@derive(Equatable) @flags enum Mode { Read, Write }", ErrorCode.ERR_CannotDerive);
+    public void AFlagsEnumDerivesEquatableHashableAndDebug() {
+        AssertClean(
+            """
+            @flags
+            @derive(Equatable, Hashable, Debug)
+            public enum Stages {
+                None = 0
+                Vertex = 1
+            }
+            @derive(Equatable, Hashable, Debug)
+            public struct Holder { public let stages: Stages }
+            fn probe(_ a: Holder, _ b: Holder) -> Bool { return a == b && a.stages.hashValue == b.stages.hashValue }
+            """
+        );
+        var error = Single("@derive(Equatable, Comparable) @flags enum Mode { Read, Write }", ErrorCode.ERR_CannotDerive);
         Assert.Contains("@flags", error.Message);
+        Assert.Contains("'Comparable'", error.Message);
+    }
+
+    /// <summary>Without '@derive', a '@flags' enum conforms to nothing, as any enum, and a struct holding one cannot derive (#376).</summary>
+    [Fact]
+    public void AFlagsEnumWithoutDeriveIsNotEquatable() {
+        var error = Single(
+            """
+            @flags
+            enum Stages { None = 0, Vertex = 1 }
+            @derive(Equatable)
+            struct Holder { let stages: Stages }
+            """,
+            ErrorCode.ERR_DerivedFieldDoesNotConform
+        );
+        Assert.Contains("'Stages'", error.Message);
     }
 }

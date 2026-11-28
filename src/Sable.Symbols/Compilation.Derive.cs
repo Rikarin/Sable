@@ -271,16 +271,14 @@ public sealed partial class Compilation {
             return;
         }
 
-        if (type.TypeKind is not (TypeKind.Struct or TypeKind.Union or TypeKind.Enum) || type.IsFlags) {
+        if (type.TypeKind is not (TypeKind.Struct or TypeKind.Union or TypeKind.Enum)) {
             ReportDeclaration(
                 ErrorCode.ERR_CannotDerive,
                 attribute.Span,
                 type.TypeKind is TypeKind.Class or TypeKind.Actor
                     ? $"'@derive' is for structs, unions and enums; '{type.Name}' is a {(type.TypeKind == TypeKind.Class ? "class" : "actor")}, "
                       + "whose objects have identity, so equality and hashing by its fields would be wrong — write '==' and 'hash(into:)' for it"
-                    : type.IsFlags
-                        ? $"'{type.Name}' is a '@flags' enum, compared as the integer it is; '@derive' is for structs, unions and other enums"
-                        : $"'@derive' is for structs, unions and enums, not '{type.Name}'"
+                    : $"'@derive' is for structs, unions and enums, not '{type.Name}'"
             );
             return;
         }
@@ -319,6 +317,17 @@ public sealed partial class Compilation {
                     ErrorCode.ERR_UnknownDerivation,
                     argument.Span,
                     $"'{name}' cannot be derived; '@derive' knows Equatable, Hashable, Comparable, Debug, Serializable, Arbitrary, Validatable and Copy"
+                );
+                continue;
+            }
+
+            // A '@flags' enum's values are sets of its cases, the integer
+            // each is: compared, hashed and described as that, never ordered.
+            if (type.IsFlags && name is not ("Equatable" or "Hashable" or "Debug")) {
+                ReportDeclaration(
+                    ErrorCode.ERR_CannotDerive,
+                    argument.Span,
+                    $"'{type.Name}' is a '@flags' enum, whose values are sets of its cases: it derives Equatable, Hashable and Debug, not '{name}'"
                 );
                 continue;
             }

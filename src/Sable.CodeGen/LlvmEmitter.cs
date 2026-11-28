@@ -8453,7 +8453,17 @@ public sealed partial class LlvmEmitter {
             var slow = NewLabel("grow");
             var done = NewLabel("appended");
 
-            // The empty array's constant header has no room: the runtime's.
+            // The empty array, null, is the runtime's, by a branch LLVM folds
+            // where it knows the array (a new one, empty, appended to at
+            // once: shapes, date-time) and marked unlikely, so that the
+            // append to an array that has elements stays the straight path.
+            var isNull = Fresh();
+            var check = NewLabel("room");
+            Line($"{isNull} = icmp eq ptr {loaded}, null");
+            Line($"br i1 {isNull}, label %{slow}, label %{check}, !prof !{{!\"branch_weights\", i32 1, i32 1000}}");
+            Continue(check);
+
+            // The count read as every count is (Count), through the header Headed gives, which LLVM folds to the array's own here.
             var array = Headed(loaded);
             var count = CountOf(array);
             var countField = Fresh();

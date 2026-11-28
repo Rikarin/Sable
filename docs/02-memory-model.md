@@ -45,6 +45,11 @@ fn parse(src: String) -> Ast.Module {
 }
 ```
 
+A growable array given to `alloc` keeps its elements in the region's memory,
+grown there and freed with it; a copy of it kept past the region is moved
+to the heap as the region ends, and one written to is copied there, as any
+copy-on-write array's is.
+
 Values allocated in a region are referenced with `&` references whose **root is
 inferred** — see §2.4. A region reference may not outlive its region, and the
 compiler proves that statically with no annotations in the signature. `toOwned()`

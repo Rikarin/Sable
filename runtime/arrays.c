@@ -416,7 +416,8 @@ static void region_arrays_leave(SableRegion *region, int64_t depth) {
 }
 
 // A region array about to be reached by another thread: on the heap first.
-static void region_array_share(SableObject *object) {
+// (tasks.c's, which a minimal runtime leaves out.)
+__attribute__((unused)) static void region_array_share(SableObject *object) {
     if ((object_flags(object) & SABLE_REGION_ELEMENTS) && object->type->destroy == sable_array_destroy) {
         RegionArray *held = (RegionArray *)(void *)object;
         region_array_move_out(held);

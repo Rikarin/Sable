@@ -655,10 +655,10 @@ public sealed class PassTests {
 
         SilPassManager.Run(module, SilPassManager.Default);
 
-        // What is left is the loop's own copy of the array it walks.
+        // Nor does the loop copy the array it walks, which the caller lends.
         var bump = module.Find("M.bump")!;
         Assert.DoesNotContain(Instructions(bump).OfType<LoadInst>(), static l => l.Kind == LoadKind.Copy);
-        Assert.Single(Instructions(bump).OfType<CopyValueInst>());
+        Assert.Empty(Instructions(bump).OfType<CopyValueInst>());
         Assert.Equal(21L, new SilInterpreter(module).Run("M.run"));
 
         // Borrowed for the getter's call before the getter is inlined: after,

@@ -10015,9 +10015,10 @@ public sealed partial class Binder {
             left = AsValue(left);
         }
 
-        // The right side of '??' is typed by the left's unwrapped type.
+        // The right side of '??' is typed by the left's unwrapped type, or,
+        // 'a ?? none', the left's own.
         TypeSymbol? expected = syntax.OperatorToken.Kind == SyntaxKind.QuestionQuestionToken
-            ? (left.Type as OptionalTypeSymbol)?.UnderlyingType
+            ? IsNoneLiteral(syntax.Right) && left.Type is OptionalTypeSymbol ? left.Type : (left.Type as OptionalTypeSymbol)?.UnderlyingType
             : left.Type;
 
         // The right side of 'a && b' is evaluated only when 'a' holds, and
@@ -10166,6 +10167,13 @@ public sealed partial class Binder {
                     + $"'{left.Type.ToDisplayString()}'"
                 );
                 return new BoundError(syntax, left, right);
+            }
+
+            // 'a ?? b' with b an optional too, where it is not the value the
+            // left holds: an optional, the left's if it holds one, else b.
+            if (right.Type is OptionalTypeSymbol && !_conversions.HasImplicitConversion(right.Type, optional.UnderlyingType, IsLiteral(right))
+                && _conversions.HasImplicitConversion(right.Type, optional, IsLiteral(right))) {
+                return new BoundBinaryOperator(syntax, optional, kind, left, Convert(right, optional, right.Syntax));
             }
 
             var result = Convert(right, optional.UnderlyingType, right.Syntax);

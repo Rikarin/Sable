@@ -10567,10 +10567,11 @@ public sealed partial class SilGen {
             var result = after.AddArgument(type);
             Jump(new SwitchEnumInst(value, [(some, present)], absent));
 
+            // 'a ?? b' of two optionals is an optional: what the left holds, wrapped again.
             _current = present;
             var unwrapped = Owned(payload);
             Destroy(value);
-            Branch(after, unwrapped);
+            Branch(after, type == optional ? Emit(new EnumInst(optional, some, Carried(unwrapped))) : unwrapped);
 
             _current = absent;
             Destroy(value);

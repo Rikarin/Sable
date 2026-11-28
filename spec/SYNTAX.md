@@ -1585,6 +1585,7 @@ the protocol is compiled once: opening another as a constrained `T` traps.
 
 ```sable
 user?.address?.city ?? "unknown"
+cached ?? fetched          // both String?: an optional, 'cached' if it holds one
 array?[0]
 closure?()
 value!                    // force-unwrap; traps on None

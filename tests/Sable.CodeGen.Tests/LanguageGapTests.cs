@@ -1370,4 +1370,43 @@ public sealed class LanguageGapTests {
                 print("\(first) \(named(held)) \(named(wanted))")
             }
             """).Stdout);
+
+    /// <summary>
+    ///     <c>a ?? b</c> with an optional <c>b</c> is an optional, as in Swift:
+    ///     the left's value if it holds one, else <c>b</c>; <c>??=</c> and
+    ///     <c>?? none</c> too, and a chain ending in a value is a value.
+    /// </summary>
+    [Fact]
+    public void CoalescingWithAnOptionalGivesAnOptional() =>
+        Assert.Equal(
+            """
+            a b none
+            c c none
+            [1] none
+
+            """,
+            Programs.AssertAgree("""
+            module Coalescing
+
+            import Sable.IO
+
+            fn either(_ a: String?, _ b: String?) -> String? { return a ?? b }
+            fn shown(_ s: String?) -> String { return s ?? "none" }
+
+            @main
+            fn main() {
+                print("\(shown(either("a", "b"))) \(shown(either(none, "b"))) \(shown(either(none, none)))")
+                let missing: String? = none
+                let chained: String = missing ?? missing ?? "c"
+                var assigned: String? = none
+                assigned ??= either(none, "c")
+                let kept = missing ?? missing
+                print("\(chained) \(shown(assigned)) \(shown(kept))")
+                let xs: Int[>..]? = none
+                let ys: Int[>..]? = [1]
+                let zs = xs ?? ys
+                let empty = xs ?? none
+                print("\(zs ?? []) \(empty == none ? "none" : "some")")
+            }
+            """).Stdout);
 }

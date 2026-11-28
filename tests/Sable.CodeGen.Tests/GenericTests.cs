@@ -732,6 +732,59 @@ public sealed class GenericTests {
         );
 
     /// <summary>
+    ///     A requirement's operator of Self and another type, 'v * 0.5' on a
+    ///     T, the literal taking the other type; and a witness of a generic
+    ///     conformer that gives a generic type of the associated type,
+    ///     'Pair<Q>' for the requirement's 'Pair<P>'.
+    /// </summary>
+    [Fact]
+    public void ARequirementsMixedOperatorAndAGenericOfAnAssociatedType() =>
+        Assert.Equal(
+            "5.0\n3.0\n4.0\n",
+            AssertAgree(
+                Program(
+                    """
+                    protocol Scalable: AdditiveArithmetic {
+                        operator * (lhs: Self, rhs: F32) -> Self
+                    }
+
+                    struct V: Scalable {
+                        var x: F32
+                        static var zero: V => V(x: 0)
+                        operator + (lhs: V, rhs: V) -> V => V(x: lhs.x + rhs.x)
+                        operator - (lhs: V, rhs: V) -> V => V(x: lhs.x - rhs.x)
+                        operator * (lhs: V, rhs: F32) -> V => V(x: lhs.x * rhs)
+                        operator == (lhs: V, rhs: V) -> Bool => lhs.x == rhs.x
+                    }
+
+                    struct Pair<P> {
+                        var a: P
+                    }
+
+                    protocol Pieces {
+                        associatedtype P
+                        fn piece(_ i: Int) -> Pair<P>
+                    }
+
+                    struct Many<Q>: Pieces {
+                        var a: Q
+                        fn piece(_ i: Int) -> Pair<Q> => Pair(a: a)
+                    }
+
+                    fn scaled<T: Scalable>(_ v: T) -> T => v * 2 + v * (3 as F32)
+
+                    fn first<S: Pieces>(_ s: S) -> S.P => s.piece(0).a
+                    """,
+                    """
+                        print(scaled(V(x: 1)).x)
+                        print((V(x: 6) * 0.5).x)
+                        print(first(Many(a: F32(4))))
+                    """
+                )
+            ).Stdout
+        );
+
+    /// <summary>
     ///     A generic type's parameters, inferred where its initialiser's
     ///     argument types do not name them: from a 'where S.Element == (K, V)'
     ///     once S is known, and from what a closure gives back (#296).

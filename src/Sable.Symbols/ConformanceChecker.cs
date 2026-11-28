@@ -1191,12 +1191,31 @@ internal static class ConformanceChecker {
                     function.ThrownType is null ? null : SubstituteSelf(function.ThrownType, protocol, conformer)
                 ) { IsRethrows = function.IsRethrows, InOutParameters = function.InOutParameters, EscapingParameters = function.EscapingParameters },
 
-            // 'Decoded<Self>': Self as a type argument, or deeper.
-            NamedTypeSymbol { IsConstructed: true } constructed when protocol.SelfTypeParameter is { } selfParameter =>
-                new TypeSubstitution(new() { [selfParameter] = asItself }).Apply(constructed),
+            // 'Decoded<Self>', 'Segment<Point>': Self or an associated type
+            // as a type argument, or deeper.
+            NamedTypeSymbol { IsConstructed: true } constructed => SubstituteArguments(constructed, protocol, conformer, asItself),
 
             _ => type,
         };
+    }
+
+    /// <summary>
+    ///     A constructed type of the requirement's, with Self and each
+    ///     associated type its arguments mention as the conformer has them.
+    /// </summary>
+    static TypeSymbol SubstituteArguments(NamedTypeSymbol constructed, NamedTypeSymbol protocol, NamedTypeSymbol conformer, TypeSymbol asItself) {
+        var map = new Dictionary<TypeParameterSymbol, TypeSymbol>();
+        if (protocol.SelfTypeParameter is { } selfParameter) {
+            map[selfParameter] = asItself;
+        }
+
+        foreach (var associated in AssociatedTypes.All(protocol)) {
+            if (TypeSubstitution.Mentions(constructed, associated) && ResolveAssociated(conformer, associated) is { } bound) {
+                map[associated] = bound;
+            }
+        }
+
+        return map.Count == 0 ? constructed : new TypeSubstitution(map).Apply(constructed);
     }
 
     /// <summary>

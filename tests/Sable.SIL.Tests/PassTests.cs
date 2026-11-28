@@ -2089,6 +2089,72 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     An array that is a field of a mutating method's <c>self</c> — a
+    ///     collection that is a struct of arrays — is made unique once before
+    ///     a loop that only reads it and writes its elements, whatever the
+    ///     loop does with the other fields; one copied in the loop, which
+    ///     shares its buffer, or lent whole to a call, is checked at each
+    ///     write, and a copy made before keeps what it had. A loop that may
+    ///     leave before it writes the array checks at the write, as it may
+    ///     never reach it.
+    /// </summary>
+    [Theory]
+    [InlineData("", "", true)]
+    [InlineData("", "kept = keys", false)]
+    [InlineData("", "touch(&self)", false)]
+    [InlineData("", "touch(&self.keys)", false)]
+    [InlineData("", "_ = describe(self)", false)]
+    [InlineData("", "touch(&self.values)", true)]
+    [InlineData("if turns > 100 { return kept }", "", false)]
+    [InlineData("", "if turns > 100 { return kept }", true)]
+    public void AFieldsArrayIsMadeUniqueOnceBeforeALoop(string before, string extra, bool hoisted) {
+        var module = Lowered(
+            $$"""
+            struct Table {
+                var keys: Int[>..]
+                var values: Int[>..]
+                var turns: Int
+                mutating fn shift(_ by: Int) -> Int[>..] {
+                    var kept: Int[>..] = []
+                    var i = 0
+                    while i < keys.count {
+                        {{before}}
+                        keys[i] = keys[i] + by + values[i]
+                        values[i] = turns
+                        turns = turns + 1
+                        {{extra}}
+                        i = i + 1
+                    }
+                    return kept
+                }
+            }
+            @inline(never)
+            fn touch(_ table: inout Table) { table.turns = table.turns + 10 }
+            @inline(never)
+            fn touch(_ keys: inout Int[>..]) { keys[0] = keys[0] + 1000 }
+            @inline(never)
+            fn describe(_ table: Table) -> Int { return table.keys.count }
+            fn run() -> Int {
+                var table = Table { keys: [1, 2, 3], values: [10, 20, 30], turns: 0 }
+                let before = table
+                let kept = table.shift(100)
+                return table.keys[2] * 1000 + table.values[2] + before.keys[2] + kept.count
+            }
+            """
+        );
+
+        var expected = new SilInterpreter(module).Run("M.run");
+        SilPassManager.Run(module, SilPassManager.Optimising);
+        var shift = module.Find("M.Table.shift")!;
+        var writes = Instructions(shift).OfType<BuiltinInst>()
+            .Where(static b => b.Name.StartsWith("array_set", StringComparison.Ordinal) && b.Operands[0] is StructElementAddrInst { Field: 0 })
+            .Select(static b => b.Name).ToList();
+        Assert.NotEmpty(writes);
+        Assert.True(writes.All(name => name == (hoisted ? "array_set_unique" : "array_set")), SilPrinter.Print(shift));
+        Assert.Equal(expected, new SilInterpreter(module).Run("M.run"));
+    }
+
+    /// <summary>
     ///     A field lent to a call is looked at once the call is done, whichever
     ///     way it ends; a store whose owner is in sight shares the value first;
     ///     and a global's is tested for.

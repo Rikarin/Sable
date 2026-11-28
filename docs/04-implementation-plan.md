@@ -1615,7 +1615,26 @@ SIMD already). The rest, by the first of LLVM's reasons in this order:
 
 Most of it is not the loop vectoriser's to change: loops that retain or
 release (the atomic read is of an object's flags), walk trees and lists,
-parse, or call. What could still move: loops whose only obstacle is an
+parse, or call. The atomic reads are of three kinds: a retain's or a
+release's look at an object's flags; copy on write's look at a buffer's
+count and flags before an element is written; and a store's look at
+whether its owner is shared. A loop over an array of references that only
+reads its elements already borrows them (`array_get_borrowed`, the slot
+`[unmanaged]`), and a constant table's retains and releases are folded by
+LLVM, the table being read-only: what is left retains because it copies —
+an element appended to another array, a node made, a string built. The
+second kind moved: `HoistUniqueness` made an array unique once before a loop
+only where the array was a slot or an inout parameter, and now does so for
+an array that is a field of one, `self.children[i] = moved` in a mutating
+method of a collection that is a struct of arrays, so long as the loop
+neither copies the struct nor lends it whole, nor can leave, but by its
+test at the top, before it writes the array — MessagePackParser's loop that
+closes what is open returns at its first turn nearly always, and a check
+before it would cost 1 % (BTree's `split`, `merge` and `insert`, List's
+`removeAll`). Over Sable.Collections' and
+Sable.IO.Compression's tests the count of lib/'s loops with an atomic read
+stayed as it was (239 and 100; the loops it reaches also take an element
+out, `array_take`, which checks as a write does, or call). What could still move: loops whose only obstacle is an
 early exit with several ways out (a search returning from inside), which
 want the library's vector searches; and the ARC traffic of loops over
 arrays of references, #228's borrowed element access.

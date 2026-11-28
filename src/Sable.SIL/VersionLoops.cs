@@ -43,9 +43,15 @@ namespace Sable.SIL;
 ///     </para>
 ///     <para>
 ///         Integer overflow is the other way out of a loop. In the copy of a
-///         loop whose body is one block, it is checked after the loop instead
+///         loop whose body is one block, or a choice of arms meeting in the
+///         block that goes round, it is checked after the loop instead
 ///         (DeferOverflow), so that sums, differences and element-wise
-///         arithmetic over Int arrays vectorise too.
+///         arithmetic over Int arrays vectorise too, and a total of the
+///         elements a test lets through. A division or remainder by what the
+///         loop does not change checks its divisor once before it too,
+///         neither 0 nor, if signed, -1: in the copy it cannot trap
+///         (<c>[in_bounds]</c>), and the loop as written runs otherwise, to
+///         trap where it did.
 ///     </para>
 ///     <para>
 ///         Values the loop works out and the code after it uses (a sum, an
@@ -295,8 +301,10 @@ public sealed class VersionLoops : ISilPass {
         // Found only once handed-round values are gone, a loop of the shape versioned before (none of the
         // above) or one that calls is left as it is: a short tail after a vector loop would pay more for the
         // check before than it saves, and a call costs more than a comparison.
+        // Of such a loop, one whose overflow would be checked after it is versioned all the same, as its copy can
+        // vectorise; and one that divides by what it does not change, as its copy checks the divisor once.
         if (accesses.Count == 0
-            || strict && !extended
+            || strict && !extended && !Divides(body) && Plan(header, body, test.WhenTrue, index, accesses.Contains) is not { Sites.Count: > 0 }
             || (strict || extended) && body.SelectMany(static b => b.Instructions).Any(i => Checked(i) && !accesses.Contains((BuiltinInst)i))
             || strict && body.SelectMany(static b => b.Instructions).Any(static i => i is ApplyInst or TryApplyInst)) {
             return null;
@@ -393,8 +401,10 @@ public sealed class VersionLoops : ISilPass {
     }
 
     /// <summary>
-    ///     In the checked-once copy of a loop of one block after its header,
-    ///     the additions, subtractions and multiplications of Ints and of the
+    ///     In the checked-once copy of a loop whose body after its header is
+    ///     one block, or a choice of one or two arms that meet in the block
+    ///     going round (<c>if x % m != 0 { total = total + x * 2 }</c>), the
+    ///     additions, subtractions and multiplications of Ints and of the
     ///     other signed integers up to 64 bits (<see cref="Deferrable" />) check for
     ///     overflow after the loop rather than in it, so that their traps are
     ///     no way out of it either. Each wraps instead, and what the loop as
@@ -410,7 +420,12 @@ public sealed class VersionLoops : ISilPass {
     ///         place. What the copy did after it (stores of wrapped values)
     ///         nothing can see, as the program stops; so the body may do
     ///         nothing else that is seen, or that traps: no call, no other
-    ///         store, no unchecked index.
+    ///         store, no unchecked index, and no division: no vector unit
+    ///         divides integers, so a copy that divides would not vectorise,
+    ///         and its checks after cost more than the traps they replace
+    ///         (Linq's loop, 1.48G to 1.88G instructions). An arm starts from
+    ///         nothing, and hands what it found to the block the arms meet in,
+    ///         which combines it with the turn's value from before the choice.
     ///     </para>
     ///     <para>
     ///         A running total, <c>sum = sum + x</c>, overflows on a partial
@@ -420,7 +435,9 @@ public sealed class VersionLoops : ISilPass {
     ///         2^31 times and the total started below 2^62, no partial sum can
     ///         have overflowed. Of a total of n bits the same holds with
     ///         2^(n/2-2), 2^(n/2-1) and 2^(n-2): 2^14, 2^15 and 2^30 of an I32.
-    ///         Otherwise, or when anything overflowed, the
+    ///         A total added to in an arm is one too, the arms meeting with it
+    ///         added to one way and as it was the other: a filter's total,
+    ///         written out. Otherwise, or when anything overflowed, the
     ///         loop as written runs again from its start: it has done nothing
     ///         to undo, and finds the overflow, if there is one, as it always did.
     ///     </para>
@@ -429,7 +446,8 @@ public sealed class VersionLoops : ISilPass {
     static List<SilValue> DeferOverflow(
         SilFunction function,
         SilBlock header,
-        SilBlock block,
+        HashSet<SilBlock> body,
+        SilBlock first,
         SilArgument index,
         SilBlock original,
         IReadOnlyList<SilValue> entry,
@@ -437,112 +455,113 @@ public sealed class VersionLoops : ISilPass {
         SilValue limit,
         Func<SilInstruction, SilValue> before
     ) {
-        if (block.Terminator is not BranchInst { Target: var target } latch || target != header) {
+        if (Plan(header, body, first, index, static b => b.InBounds) is not { Sites.Count: > 0 } plan) {
             return [];
         }
 
-        var sites = new List<BuiltinInst>();
-        var writes = false;
-        foreach (var instruction in header.Instructions.Concat(block.Instructions)) {
-            switch (instruction) {
-                // The induction step: one more than an index below the bound, which cannot overflow.
-                case BuiltinInst { Name: "add_Int" } step when ReferenceEquals(step.Operands[0], index) && step.Operands[1] is IntegerLiteralInst:
-                    break;
-                case BuiltinInst site when instruction.Block == block && Deferrable(site.Name) is not null:
-                    sites.Add(site);
-                    break;
-                // An exclusivity check is left out too: it can trap, and must not after an overflow.
-                case BuiltinInst { InBounds: true, Name: "array_set_unique" } write when ArrayType.ElementOf(((AddressType)write.Operands[0].Type).Pointee)!.IsTrivial:
-                    writes = true;
-                    break;
-                case BuiltinInst { InBounds: true, Name: "array_get" or "array_get_borrowed" } read when read.Type.IsTrivial:
-                case BuiltinInst { Name: "array_count" }:
-                case BuiltinInst builtin when Simplify.Pure(builtin.Name):
-                case IntegerLiteralInst or FloatLiteralInst or StructExtractInst or TupleExtractInst or LoadBorrowInst or EndBorrowInst:
-                case LoadInst { Kind: LoadKind.Trivial }:
-                case BranchInst or CondBranchInst:
-                    break;
-                default:
-                    return [];
-            }
-        }
-
-        // Running totals: an addition or subtraction of a header argument
-        // that only it uses in the loop, handed round as that argument's next
-        // value; the header may hand it on out of the loop.
-        var totals = new Dictionary<BuiltinInst, SilArgument>();
-        if (!writes && header.Arguments.All(static a => a.Type.IsTrivial)) {
-            foreach (var site in sites.Where(static s => Deferrable(s.Name)!.Value.Op is "add" or "sub")) {
-                foreach (var side in Deferrable(site.Name)!.Value.Op == "add" ? [0, 1] : new[] { 0 }) {
-                    if (site.Operands[side] is SilArgument total && total.Block == header && !ReferenceEquals(total, index)
-                        && ReferenceEquals(latch.Operands[header.Arguments.IndexOf(total)], site)
-                        && header.Instructions.SkipLast(1).Concat(block.Instructions).Count(i => i.Operands.Any(o => ReferenceEquals(o, total))) == 1) {
-                        totals[site] = total;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (sites.Count == 0) {
-            return [];
-        }
+        var (arms, latch, back, sites, totals) = plan;
 
         var initial = new List<SilValue>();
-        var next = new List<SilValue>();
+
+        // What the copy keeps from one turn to the next, a running minimum or a running 'or': a new argument of
+        // the header. An arm starts from nothing (the operation's identity) and hands what it found to where the
+        // arms meet, which combines it with what the turn had before the choice: a reduction LLVM sees whole, not
+        // one made in one arm and not the other ("could not be identified as reduction").
+        var carried = new List<Kept>();
+        Kept Carry(SilType type, long identity, string combine) {
+            var kept = new Kept(header.AddArgument(type), []);
+            if (latch != first) {
+                kept.Identity = new IntegerLiteralInst(type, identity) { Block = first };
+                first.Instructions.Insert(0, kept.Identity);
+                kept.Joined = latch.AddArgument(type);
+                kept.Combined = new BuiltinInst(combine, type, kept.Head, kept.Joined) { Block = latch, Location = back.Location };
+                latch.Instructions.Insert(0, kept.Combined);
+            }
+
+            carried.Add(kept);
+            initial.Add(before(new IntegerLiteralInst(type, identity)));
+            return kept;
+        }
+
+        SilValue EntryOf(Kept kept, SilBlock block) =>
+            block == first ? kept.Head : arms.Contains(block) ? kept.Identity! : (SilValue?)kept.Combined ?? kept.Head;
+
+        SilValue ExitOf(Kept kept, SilBlock block) =>
+            kept.Out.GetValueOrDefault(block) ?? EntryOf(kept, block);
 
         // Per operation of one iteration, the first iteration it overflowed in, carried round the loop.
         var firsts = new List<(BuiltinInst Site, SilArgument First)>();
         foreach (var site in sites.Where(s => !totals.ContainsKey(s))) {
-            var first = header.AddArgument(SilType.Int);
-            firsts.Add((site, first));
-            initial.Add(before(new IntegerLiteralInst(SilType.Int, long.MaxValue)));
-            var overflow = new BuiltinInst($"overflow_at_{site.Name}", SilType.Int, site.Operands[0], site.Operands[1], index, first) {
+            var kept = Carry(SilType.Int, long.MaxValue, "min_Int");
+            firsts.Add((site, kept.Head));
+            var block = site.Block!;
+            var overflow = new BuiltinInst($"overflow_at_{site.Name}", SilType.Int, site.Operands[0], site.Operands[1], index, EntryOf(kept, block)) {
                 Block = block, Location = site.Location, InlinedSite = site.InlinedSite,
             };
             block.Instructions.Insert(block.Instructions.IndexOf(site), overflow);
-            next.Add(overflow);
+            kept.Out[block] = overflow;
         }
 
         // For the running totals, whether any term was large.
         SilArgument? large = null;
         if (totals.Count > 0) {
-            large = header.AddArgument(SilType.Bool);
-            initial.Add(before(new IntegerLiteralInst(SilType.Bool, 0)));
-            SilValue any = large;
+            var kept = Carry(SilType.Bool, 0, "or_Bool");
+            large = kept.Head;
+
             // A term's bound, either way, for each type of total: 2^30 of an Int, 2^14 of an I32.
             var bounds = new Dictionary<SilType, (IntegerLiteralInst Above, IntegerLiteralInst Below)>();
             foreach (var type in totals.Values.Select(static t => t.Type).Distinct()) {
                 var term = 1L << (Bits(type) / 2 - 2);
-                var bound = new IntegerLiteralInst(type, term) { Block = block };
-                var negative = new IntegerLiteralInst(type, -term) { Block = block };
-                block.Instructions.InsertRange(0, [bound, negative]);
+                var bound = new IntegerLiteralInst(type, term) { Block = first };
+                var negative = new IntegerLiteralInst(type, -term) { Block = first };
+                first.Instructions.InsertRange(0, [bound, negative]);
                 bounds[type] = (bound, negative);
             }
 
             foreach (var (site, total) in totals) {
+                var block = site.Block!;
                 var term = ReferenceEquals(site.Operands[0], total) ? site.Operands[1] : site.Operands[0];
                 var at = block.Instructions.IndexOf(site);
                 var (bound, negative) = bounds[total.Type];
                 var above = new BuiltinInst($"cmp_ge_{total.Type}", SilType.Bool, term, bound) { Block = block, Location = site.Location };
                 var below = new BuiltinInst($"cmp_le_{total.Type}", SilType.Bool, term, negative) { Block = block, Location = site.Location };
                 var either = new BuiltinInst("or_Bool", SilType.Bool, above, below) { Block = block, Location = site.Location };
-                var anyNext = new BuiltinInst("or_Bool", SilType.Bool, any, either) { Block = block, Location = site.Location };
+                var anyNext = new BuiltinInst("or_Bool", SilType.Bool, ExitOf(kept, block), either) { Block = block, Location = site.Location };
                 // After the addition, not before: the vectorised body then adds
                 // each register in before testing it, and keeps fewer live at once
                 // (arm64's Int sum spilled four registers the other way).
                 block.Instructions.InsertRange(at + 1, [above, below, either, anyNext]);
-                any = anyNext;
+                kept.Out[block] = anyNext;
             }
-
-            next.Add(any);
         }
 
         foreach (var site in sites) {
             site.Rename(SilBuiltins.WrappingPrefix + site.Name);
         }
 
-        block.Instructions[^1] = new BranchInst(header, [..latch.Operands, ..next]) { Block = block, Location = latch.Location };
+        // Where the arms meet, each way in hands on what its way found: the choice's own way, nothing.
+        if (latch != first) {
+            foreach (var kept in carried) {
+                kept.Combined!.SetOperand(0, ExitOf(kept, first));
+            }
+
+            foreach (var from in arms.Prepend(first)) {
+                var extra = carried.Select(k => from == first ? k.Identity! : ExitOf(k, from)).ToArray();
+                from.Instructions[^1] = from.Terminator switch {
+                    BranchInst branch => new BranchInst(latch, [..branch.Operands, ..extra]) { Block = from, Location = branch.Location },
+                    CondBranchInst choice => new CondBranchInst(
+                        choice.Condition,
+                        choice.WhenTrue,
+                        choice.WhenTrue == latch ? [..choice.TrueArguments, ..extra] : [..choice.TrueArguments],
+                        choice.WhenFalse,
+                        choice.WhenFalse == latch ? [..choice.FalseArguments, ..extra] : [..choice.FalseArguments]
+                    ) { Block = from, Location = choice.Location },
+                    var other => other!,
+                };
+            }
+        }
+
+        latch.Instructions[^1] = new BranchInst(header, [..back.Operands, ..carried.Select(k => ExitOf(k, latch))]) { Block = latch, Location = back.Location };
 
         // On the way out, before anything else, what the loop as written would have done.
         var test = (CondBranchInst)header.Terminator!;
@@ -556,13 +575,13 @@ public sealed class VersionLoops : ISilPass {
         if (large is null) {
             // Every overflow of one iteration: the earliest traps.
             SilValue earliest = firsts[0].First;
-            foreach (var (_, first) in firsts.Skip(1)) {
-                earliest = Add(new BuiltinInst("min_Int", SilType.Int, earliest, first));
+            foreach (var (_, first2) in firsts.Skip(1)) {
+                earliest = Add(new BuiltinInst("min_Int", SilType.Int, earliest, first2));
             }
 
             var overflowed = Add(new BuiltinInst("cmp_ne_Int", SilType.Bool, earliest, none));
-            foreach (var (site, first) in firsts) {
-                var here = Add(new BuiltinInst("cmp_eq_Int", SilType.Bool, first, earliest) { Location = site.Location });
+            foreach (var (site, at) in firsts) {
+                var here = Add(new BuiltinInst("cmp_eq_Int", SilType.Bool, at, earliest) { Location = site.Location });
                 var fails = Add(new BuiltinInst("and_Bool", SilType.Bool, overflowed, here) { Location = site.Location });
                 Add(new CondFailInst(fails, "integer overflow") { Location = site.Location, InlinedSite = site.InlinedSite });
             }
@@ -571,8 +590,8 @@ public sealed class VersionLoops : ISilPass {
         } else {
             // Anything that might have overflowed: the loop as written, again.
             SilValue again = large;
-            foreach (var (_, first) in firsts) {
-                again = Add(new BuiltinInst("or_Bool", SilType.Bool, again, Add(new BuiltinInst("cmp_ne_Int", SilType.Bool, first, none))));
+            foreach (var (_, at) in firsts) {
+                again = Add(new BuiltinInst("or_Bool", SilType.Bool, again, Add(new BuiltinInst("cmp_ne_Int", SilType.Bool, at, none))));
             }
 
             // Fewer turns than 2^31 for an Int total, 2^15 for an I32, and a start within 2^62 or 2^30 either way.
@@ -595,6 +614,165 @@ public sealed class VersionLoops : ISilPass {
 
         header.Instructions[^1] = new CondBranchInst(test.Condition, test.WhenTrue, [..test.TrueArguments], check, []) { Block = header, Location = test.Location };
         return initial;
+    }
+
+    /// <summary>A value <see cref="DeferOverflow" /> carries round the copy: the header's argument, and where arms meet, what they found and its combination with it.</summary>
+    sealed class Kept(SilArgument head, Dictionary<SilBlock, SilValue> @out) {
+        public SilArgument Head { get; } = head;
+        public Dictionary<SilBlock, SilValue> Out { get; } = @out;
+        public IntegerLiteralInst? Identity { get; set; }
+        public SilArgument? Joined { get; set; }
+        public BuiltinInst? Combined { get; set; }
+    }
+
+    /// <summary>
+    ///     What <see cref="DeferOverflow" /> would do to a loop: the arms of its
+    ///     body, the block going round and its branch back, the operations whose
+    ///     overflow it would check after the loop, and of those the running
+    ///     totals, each with the header's argument it adds to. Null when the
+    ///     body is not of that shape or does what the copy may not.
+    /// </summary>
+    /// <param name="unchecked">Whether an access cannot trap: in the copy, one marked so; asked of the loop before it is copied, one that will be.</param>
+    static (List<SilBlock> Arms, SilBlock Latch, BranchInst Back, List<BuiltinInst> Sites, Dictionary<BuiltinInst, SilArgument> Totals)? Plan(
+        SilBlock header,
+        HashSet<SilBlock> body,
+        SilBlock first,
+        SilArgument index,
+        Func<BuiltinInst, bool> @unchecked
+    ) {
+        // One block going round, or a choice of one or two arms, of no arguments, meeting in the block that does.
+        static SilBlock? Through(SilBlock arm) => arm.Terminator is BranchInst { Target: var to } && arm.Arguments.Count == 0 ? to : null;
+        List<SilBlock> arms = [];
+        SilBlock latch;
+        switch (first.Terminator) {
+            case BranchInst { Target: var target } when target == header:
+                latch = first;
+                break;
+            case CondBranchInst { WhenTrue: var a, WhenFalse: var b } choice when a != b && a != header && b != header && choice.TrueArgumentCount == 0:
+                if (Through(a) == b) {
+                    (arms, latch) = ([a], b);
+                } else if (Through(b) == a && !choice.FalseArguments.Any()) {
+                    (arms, latch) = ([b], a);
+                } else if (Through(a) is { } meet && meet == Through(b) && !choice.FalseArguments.Any() && meet != header) {
+                    (arms, latch) = ([a, b], meet);
+                } else {
+                    return null;
+                }
+
+                break;
+            default:
+                return null;
+        }
+
+        if (latch.Terminator is not BranchInst { Target: var back } latchBranch || back != header
+            || body.Count != 2 + arms.Count + (latch == first ? 0 : 1) || arms.Any(a => !body.Contains(a)) || !body.Contains(latch)) {
+            return null;
+        }
+
+        var blocks = new List<SilBlock> { first };
+        blocks.AddRange(arms);
+        if (latch != first) {
+            blocks.Add(latch);
+        }
+
+        var sites = new List<BuiltinInst>();
+        var writes = false;
+        foreach (var instruction in header.Instructions.Concat(blocks.SelectMany(static b => b.Instructions))) {
+            switch (instruction) {
+                // The induction step: one more than an index below the bound, which cannot overflow.
+                case BuiltinInst { Name: "add_Int" } step when ReferenceEquals(step.Operands[0], index) && step.Operands[1] is IntegerLiteralInst:
+                    break;
+                case BuiltinInst site when instruction.Block != header && Deferrable(site.Name) is not null:
+                    sites.Add(site);
+                    break;
+                // An exclusivity check is left out too: it can trap, and must not after an overflow.
+                case BuiltinInst { Name: "array_set_unique" } write when @unchecked(write) && ArrayType.ElementOf(((AddressType)write.Operands[0].Type).Pointee)!.IsTrivial:
+                    writes = true;
+                    break;
+                case BuiltinInst { Name: "array_get" or "array_get_borrowed" } read when @unchecked(read) && read.Type.IsTrivial:
+                case BuiltinInst { Name: "array_count" }:
+                case BuiltinInst builtin when Simplify.Pure(builtin.Name):
+                case IntegerLiteralInst or FloatLiteralInst or StructExtractInst or TupleExtractInst or LoadBorrowInst or EndBorrowInst:
+                case LoadInst { Kind: LoadKind.Trivial }:
+                case BranchInst or CondBranchInst:
+                    break;
+                default:
+                    return null;
+            }
+        }
+
+        // Each way into the block the arms meet in, and what it hands that block's argument.
+        List<(SilBlock From, SilValue Value)> Incoming(SilArgument joined) {
+            var at = latch.Arguments.IndexOf(joined);
+            var edges = new List<(SilBlock, SilValue)>();
+            foreach (var from in arms.Prepend(first)) {
+                switch (from.Terminator) {
+                    case BranchInst branch when branch.Target == latch:
+                        edges.Add((from, branch.Operands[at]));
+                        break;
+                    case CondBranchInst choice:
+                        if (choice.WhenTrue == latch) {
+                            edges.Add((from, choice.TrueArguments.ElementAt(at)));
+                        }
+
+                        if (choice.WhenFalse == latch) {
+                            edges.Add((from, choice.FalseArguments.ElementAt(at)));
+                        }
+
+                        break;
+                }
+            }
+
+            return edges;
+        }
+
+        // Running totals: an addition or subtraction of a header argument
+        // that only it uses in the loop, handed round as that argument's next
+        // value — or, made in an arm, handed to where the arms meet, the
+        // total as it was the other way; the header may hand it on out of the loop.
+        var totals = new Dictionary<BuiltinInst, SilArgument>();
+        if (!writes && header.Arguments.All(static a => a.Type.IsTrivial)) {
+            var instructions = header.Instructions.SkipLast(1).Concat(blocks.SelectMany(static b => b.Instructions)).ToList();
+            int Uses(SilValue value) => instructions.Sum(i => i.Operands.Count(o => ReferenceEquals(o, value)));
+            foreach (var site in sites.Where(static s => Deferrable(s.Name)!.Value.Op is "add" or "sub")) {
+                foreach (var side in Deferrable(site.Name)!.Value.Op == "add" ? [0, 1] : new[] { 0 }) {
+                    if (site.Operands[side] is not SilArgument total || total.Block != header || ReferenceEquals(total, index)) {
+                        continue;
+                    }
+
+                    var next = latchBranch.Operands[header.Arguments.IndexOf(total)];
+                    var handed = false;
+                    if (ReferenceEquals(next, site)) {
+                        handed = (site.Block == first || site.Block == latch) && Uses(total) == 1;
+                    } else if (next is SilArgument joined && joined.Block == latch && latch != first && arms.Contains(site.Block!) && Uses(joined) == 1) {
+                        var edges = Incoming(joined);
+                        handed = edges.All(e => e.From == site.Block ? ReferenceEquals(e.Value, site) : ReferenceEquals(e.Value, total))
+                            && Uses(total) == 1 + edges.Count(e => e.From != site.Block);
+                    }
+
+                    if (handed) {
+                        totals[site] = total;
+                        break;
+                    }
+                }
+            }
+        }
+
+        return (arms, latch, latchBranch, sites, totals);
+    }
+
+    /// <summary>Whether a loop divides by what it does not change: a divisor its copy checks once, before it.</summary>
+    static bool Divides(HashSet<SilBlock> body) =>
+        body.SelectMany(static b => b.Instructions).Any(i => i is BuiltinInst division && Division(division.Name) is not null && !Inside(division.Operands[1], body));
+
+    /// <summary>A division or remainder of an integer, and whether it is signed: what traps on a divisor of 0, or of -1 for a signed one.</summary>
+    internal static bool? Division(string name) {
+        if (name.Length < 5 || name[3] != '_' || name[..3] is not ("div" or "rem")) {
+            return null;
+        }
+
+        var type = SilType.Integers.FirstOrDefault(t => t.ToString() == name[4..]);
+        return type is not null && SilType.IntegerInfo(type) is (<= 64, var signed) ? signed : null;
     }
 
     /// <summary>
@@ -630,12 +808,21 @@ public sealed class VersionLoops : ISilPass {
         }
 
         var copied = new List<SilInstruction>();
+        var divisions = new List<BuiltinInst>();
         foreach (var original in originals) {
             foreach (var instruction in original.Instructions) {
                 var copy = instruction.Clone(static v => v, b => blocks.GetValueOrDefault(b) ?? b);
                 copy.InlinedSite = instruction.InlinedSite;
                 if (copy is BuiltinInst builtin && instruction is BuiltinInst access && accesses.Contains(access)) {
                     builtin.InBounds = true;
+                }
+
+                // A division by what the loop does not change, its divisor checked before the loop.
+                if (copy is BuiltinInst divided && Division(divided.Name) is not null && !Inside(instruction.Operands[1], body)) {
+                    divided.InBounds = true;
+                    if (!divisions.Any(d => ReferenceEquals(d.Operands[1], instruction.Operands[1]) && d.Name[4..] == divided.Name[4..])) {
+                        divisions.Add((BuiltinInst)instruction);
+                    }
                 }
 
                 // An index at an offset is in range there, so cannot have overflowed.
@@ -725,9 +912,17 @@ public sealed class VersionLoops : ISilPass {
             ok = Add(new BuiltinInst("and_Bool", SilType.Bool, ok, fits));
         }
 
-        List<SilValue> deferred = body.Count == 2
-            ? DeferOverflow(function, blocks[header], blocks[test.WhenTrue], (SilArgument)values[index], header, entry.Operands, start, limit, i => Add(i))
-            : [];
+        // A division by what the loop does not change is checked once too: in the copy it cannot trap.
+        foreach (var division in divisions) {
+            var divisor = division.Operands[1];
+            var type = divisor.Type;
+            ok = Add(new BuiltinInst("and_Bool", SilType.Bool, ok, Add(new BuiltinInst($"cmp_ne_{type}", SilType.Bool, divisor, Add(new IntegerLiteralInst(type, 0))))));
+            if (Division(division.Name) == true) {
+                ok = Add(new BuiltinInst("and_Bool", SilType.Bool, ok, Add(new BuiltinInst($"cmp_ne_{type}", SilType.Bool, divisor, Add(new IntegerLiteralInst(type, -1))))));
+            }
+        }
+
+        var deferred = DeferOverflow(function, blocks[header], [..body.Select(b => blocks[b])], blocks[test.WhenTrue], (SilArgument)values[index], header, entry.Operands, start, limit, i => Add(i));
 
         // A loop of a few turns runs as written: the copy whose overflow is
         // checked after it pays for that check on the way out however few

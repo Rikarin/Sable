@@ -848,6 +848,76 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     A callee with a loop is inlined when it is an iterator adaptor's
+    ///     <c>next()</c> — of an iterator holding another, whose loop pulls
+    ///     from it — and not when it is any other iterator's.
+    /// </summary>
+    [Fact]
+    public void AnAdaptorsNextIsInlinedForAllItsLoop() {
+        var module = Lowered(
+            """
+            struct Counter: Iterator {
+                var at: Int
+                let end: Int
+                mutating fn next() -> Int? {
+                    if at >= end {
+                        return none
+                    }
+                    at += 1
+                    return at
+                }
+            }
+            struct Odd: Iterator {
+                var base: Counter
+                mutating fn next() -> Int? {
+                    while let x = base.next() {
+                        if x % 2 == 1 {
+                            return x
+                        }
+                    }
+                    return none
+                }
+            }
+            struct Skipping: Iterator {
+                var at: Int
+                let end: Int
+                mutating fn next() -> Int? {
+                    while at < end {
+                        at += 1
+                        if at % 3 == 0 {
+                            return at
+                        }
+                    }
+                    return none
+                }
+            }
+            fn odd(_ n: Int) -> Int {
+                var it = Odd { base: Counter { at: 0, end: n } }
+                var t = 0
+                while let x = it.next() {
+                    t += x
+                }
+                return t
+            }
+            fn skipping(_ n: Int) -> Int {
+                var it = Skipping { at: 0, end: n }
+                var t = 0
+                while let x = it.next() {
+                    t += x
+                }
+                return t
+            }
+            """
+        );
+
+        SilPassManager.Run(module, SilPassManager.Optimising);
+        Assert.False(Calls(module.Find("M.odd")!, "M.Odd.next"));
+        Assert.True(Calls(module.Find("M.skipping")!, "M.Skipping.next"));
+        Assert.Equal(25L, new SilInterpreter(module).Run("M.odd", 10L));
+        Assert.Equal(18L, new SilInterpreter(module).Run("M.skipping", 10L));
+    }
+
+    /// <summary>
     ///     A struct built in a slot field by field and read whole costs
     ///     nothing beyond what makes its fields (#329): an operator on a
     ///     wide struct, named in two places, is still inlined in both.
@@ -1773,6 +1843,96 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     A temporary's slot of a struct reached a field at a time is a slot
+    ///     a field — but not in an async function where a suspension comes
+    ///     between its uses: its slots are its frame's fields, and a field
+    ///     promoted to a value is then one more, stored and loaded across
+    ///     every suspension.
+    /// </summary>
+    [Theory]
+    [InlineData("", "", 3)]
+    [InlineData("async ", "", 3)]
+    [InlineData("async ", "apply %11() : $()", 1)]
+    public void ATemporarysSlotIsSplitByFieldUnlessHeldAcrossASuspension(string effect, string between, int slots) {
+        var module = SilParser.Parse(
+            $$"""
+            sil_struct P { position: $Int, end: $Int, items: $[Int] }
+            sil @wait : $() async -> () {
+            bb0:
+              %0 = tuple $() ()
+              return %0
+            }
+            sil @f : $([Int]) {{effect}}-> Int {
+            bb0(%0 : $[Int]):
+              %11 = function_ref @wait : $() async -> ()
+              %1 = alloc_stack $P, var "$iterator"
+              %2 = integer_literal $Int, 1
+              %3 = integer_literal $Int, 2
+              %10 = copy_value %0
+              %4 = struct $P (%2, %3, %10)
+              store %4 to [init] %1
+              %5 = struct_element_addr %1, #position
+              %6 = load [trivial] %5
+              {{between}}
+              %7 = struct_element_addr %1, #end
+              %8 = load [trivial] %7
+              %9 = builtin "add_Int"(%6, %8) : $Int
+              destroy_addr %1
+              dealloc_stack %1
+              return %9
+            }
+            """
+        );
+
+        SilPassManager.Run(module, [new SplitSlots()]);
+        Assert.Equal(slots, Instructions(module.Find("f")!).OfType<AllocStackInst>().Count());
+    }
+
+    /// <summary>
+    ///     A slot whose fields are none of them trivial is split in an async
+    ///     function even where a suspension comes between its uses: no field
+    ///     of it can be promoted to a value, so its fields stay fields of the
+    ///     frame, one each — a task group's <c>for await</c> iterator keeps
+    ///     the borrow of its group so.
+    /// </summary>
+    [Fact]
+    public void ASlotOfNoTrivialFieldIsSplitAcrossASuspension() {
+        var module = SilParser.Parse(
+            """
+            sil_struct Q { first: $[Int], second: $[Int] }
+            sil @wait : $() async -> () {
+            bb0:
+              %0 = tuple $() ()
+              return %0
+            }
+            sil @f : $([Int]) async -> () {
+            bb0(%0 : $[Int]):
+              %1 = function_ref @wait : $() async -> ()
+              %2 = alloc_stack $Q, var "$iterator"
+              %3 = copy_value %0
+              %4 = copy_value %0
+              %5 = struct $Q (%3, %4)
+              store %5 to [init] %2
+              %6 = struct_element_addr %2, #first
+              %7 = load_borrow %6
+              end_borrow %7
+              apply %1() : $()
+              %9 = struct_element_addr %2, #second
+              %10 = load_borrow %9
+              end_borrow %10
+              destroy_addr %2
+              dealloc_stack %2
+              %11 = tuple $() ()
+              return %11
+            }
+            """
+        );
+
+        SilPassManager.Run(module, [new SplitSlots()]);
+        Assert.Equal(2, Instructions(module.Find("f")!).OfType<AllocStackInst>().Count());
+    }
+
+    /// <summary>
     ///     A <c>let</c> in a loop that borrows what stays put is held in an
     ///     unmanaged slot, stored each turn and never destroyed: the slot owns
     ///     nothing, so the store of the next turn, <c>[init]</c> as the slot
@@ -2040,6 +2200,72 @@ public sealed class PassTests {
         Assert.DoesNotContain("array_set", builtins);
         Assert.DoesNotContain("array_set_unique", builtins);
         Assert.Equal(231L, new SilInterpreter(module).Run("M.run"));
+    }
+
+    /// <summary>
+    ///     An array that is a field of a mutating method's <c>self</c> — a
+    ///     collection that is a struct of arrays — is made unique once before
+    ///     a loop that only reads it and writes its elements, whatever the
+    ///     loop does with the other fields; one copied in the loop, which
+    ///     shares its buffer, or lent whole to a call, is checked at each
+    ///     write, and a copy made before keeps what it had. A loop that may
+    ///     leave before it writes the array checks at the write, as it may
+    ///     never reach it.
+    /// </summary>
+    [Theory]
+    [InlineData("", "", true)]
+    [InlineData("", "kept = keys", false)]
+    [InlineData("", "touch(&self)", false)]
+    [InlineData("", "touch(&self.keys)", false)]
+    [InlineData("", "_ = describe(self)", false)]
+    [InlineData("", "touch(&self.values)", true)]
+    [InlineData("if turns > 100 { return kept }", "", false)]
+    [InlineData("", "if turns > 100 { return kept }", true)]
+    public void AFieldsArrayIsMadeUniqueOnceBeforeALoop(string before, string extra, bool hoisted) {
+        var module = Lowered(
+            $$"""
+            struct Table {
+                var keys: Int[>..]
+                var values: Int[>..]
+                var turns: Int
+                mutating fn shift(_ by: Int) -> Int[>..] {
+                    var kept: Int[>..] = []
+                    var i = 0
+                    while i < keys.count {
+                        {{before}}
+                        keys[i] = keys[i] + by + values[i]
+                        values[i] = turns
+                        turns = turns + 1
+                        {{extra}}
+                        i = i + 1
+                    }
+                    return kept
+                }
+            }
+            @inline(never)
+            fn touch(_ table: inout Table) { table.turns = table.turns + 10 }
+            @inline(never)
+            fn touch(_ keys: inout Int[>..]) { keys[0] = keys[0] + 1000 }
+            @inline(never)
+            fn describe(_ table: Table) -> Int { return table.keys.count }
+            fn run() -> Int {
+                var table = Table { keys: [1, 2, 3], values: [10, 20, 30], turns: 0 }
+                let before = table
+                let kept = table.shift(100)
+                return table.keys[2] * 1000 + table.values[2] + before.keys[2] + kept.count
+            }
+            """
+        );
+
+        var expected = new SilInterpreter(module).Run("M.run");
+        SilPassManager.Run(module, SilPassManager.Optimising);
+        var shift = module.Find("M.Table.shift")!;
+        var writes = Instructions(shift).OfType<BuiltinInst>()
+            .Where(static b => b.Name.StartsWith("array_set", StringComparison.Ordinal) && b.Operands[0] is StructElementAddrInst { Field: 0 })
+            .Select(static b => b.Name).ToList();
+        Assert.NotEmpty(writes);
+        Assert.True(writes.All(name => name == (hoisted ? "array_set_unique" : "array_set")), SilPrinter.Print(shift));
+        Assert.Equal(expected, new SilInterpreter(module).Run("M.run"));
     }
 
     /// <summary>

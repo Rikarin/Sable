@@ -45,6 +45,8 @@ public sealed class TestCommand : HarnessCommand {
           --attachments <d>  keep the files tests attach in d (default: target/test-attachments)
           --in-process       run the tests one after another in one process, the first failure ending it
           --harness-out <p>  build the harness to p, with '-g' to debug it ('<p> --run-test <name>'), and run nothing
+          --vectorize-report say, for each loop of the optimised harness (the library's too), whether LLVM
+                             vectorised it, and if not, why not, as 'sable build --vectorize-report' does; run nothing
           --coverage         count the lines and branches of the package's code the tests run: a
                              summary per file, and target/coverage/lcov.info for a coverage viewer
           --cover <module>   count coverage in a standard library module instead (implies --coverage):

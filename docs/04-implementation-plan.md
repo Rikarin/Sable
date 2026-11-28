@@ -1487,8 +1487,9 @@ less well, for a small set of first bytes; and on `\w+`, where each of the
 
 What runs at each opt-level is docs/05 §5.2.11's table. At `-O2` and `-O3`,
 in order (`SilPassManager.Optimising`): devirtualisation, speculative
-devirtualisation, borrowing loads, inlining, simplification, the ARC passes,
-loop versioning, simplification again (#179).
+devirtualisation, borrowing loads, inlining, simplification, splitting
+temporaries' slots, the ARC passes, iterator loops brought to a counted shape,
+loop versioning, simplification again (#179, #228).
 
 - **Devirtualisation.** A `class_method` every possible class answers with
   one function is a direct call (`Devirtualise`). One that can reach one or
@@ -1579,6 +1580,178 @@ array or inline block in the frame, which the runtime's operations on them
 read; a copy of an upcast of an object made
 in the function (shapes' boxes); and devirtualising a speculative call by
 profile rather than by class shape.
+
+### Vectorisation, as implemented
+
+Loops over arrays are left to LLVM's loop vectoriser (#228), which the SIL
+passes give loops it can take: one way out, a count it can work out, no
+call and no trap in the body.
+
+- **Iterator loops** (`CanonicalLoops`, before loop versioning). Generic code
+  over a Sequence going through an array (`map`, `filter`, `toArray`)
+  inlines its iterator's `next()`. `SplitSlots` first gives each field
+  of the iterator's slot (`$iterator`) a slot of its own, so that its
+  position, trivial, is a value (`PromoteSlots`) where the struct, holding the
+  array, could not be — but not in an async function where a suspension
+  comes between the slot's uses (a `for await`) and a field of the slot is
+  trivial, whose slots are its frame's fields: a value there is one more
+  field stored and loaded across every suspension (AsyncSequenceBench's zip,
+  0.2 % more). A slot of no trivial field is split there too, its fields
+  staying fields of the frame, one each: a task group's iterator so keeps
+  the borrow of its group (one retain a run less in SemaphoreBench). The Optional `next()` makes on each of its two paths
+  then meets a `switch_enum` in a block that carries the position too: each
+  path branches to its case's block instead, which takes the position
+  (jump threading over a just-made enum). Only an array iterator's switch is
+  threaded — in a loop, deciding whether it goes round again, carrying more
+  than the enum, its payload an array's element, and not a `try?`'s — as
+  threading others (a string's, a tree's, a `try?`'s) moved what LLVM
+  inlined and versioned and cost instructions (format-locale, sorted-set and
+  immutable-list 0.3–0.6 % more) — but in a loop through an array, one that
+  makes an Optional of an array's element, every Optional made and switched
+  on at once is threaded. That is a lazy filter's: an iterator adaptor's
+  `next()` (of an iterator holding another, whose loop pulls from it) is
+  inlined for all its loop, and `values.lazy.filter { … }.map { … }.reduce`
+  is then one loop through the array, counted, where it was the filter's
+  loop inside the reduce's, its count unknown (Linq's chain: 1.41G to 1.02G
+  instructions; what is left in its way is the overflow and division checks
+  of the hand-written loop beside it). The header's `i >= n` leaving the loop becomes `i < n`
+  entering it, the shape loop versioning knows.
+- **Results by index.** A loop of one block from 0 while the index is below
+  an array's count that appends to an array of trivial elements, empty
+  before it, once a turn, with no other way out, gives the array its count of
+  holes before the loop (`array_append_holes`) and writes each element at the
+  index (`array_set_unique`): no call a turn, one allocation of the size
+  wanted (SortBench's allocations fall from 29 to 21 MiB). A loop known to be short
+  — a branch on the count against a literal below 16 before it, as sort's
+  `items.count <= 1` — is left as written, as its check before would cost
+  more than it saves.
+- **Scoped noalias.** The array so written is new, and nothing in the loop
+  has it but the write: its loads and stores are in a scope of their own
+  (`!alias.scope`) and the loop's reads of other arrays are not in it
+  (`!noalias`), so LLVM needs no overlap check at run time. Arrays the loop
+  was given (inout, a field) are not marked: a borrow without a count of its
+  own could share a buffer the uniqueness check counted once, so nothing
+  short of the exclusivity checker's results would make it provably correct.
+- **Loop versioning and overflow** (`VersionLoops`, `ProveNoOverflow`): one
+  bounds check before the loop, the unchecked copy run when it passes, and
+  integer overflow checked after the loop, as above (#179). The body may be
+  one block, or a choice of one or two arms meeting in the block that goes
+  round: `if x > 0 { total = total + x }`, a filter written out. An arm
+  starts from nothing and hands what it found (the first turn an operation
+  overflowed in, whether a term was large) to where the arms meet, which
+  combines it with the turn's value from before the choice, so that LLVM sees
+  a running minimum and a running `or` that every turn makes; the total itself
+  is a conditional sum, which it knows. A division or remainder by what the
+  loop does not change checks its divisor once before it, neither 0 nor -1:
+  in the copy it is `[in_bounds]` and cannot trap, and with either the loop
+  as written runs, to trap where it did. A copy that divides keeps its
+  overflow checks in the loop: no vector unit divides integers, so it would
+  not vectorise, and checks after the loop cost more than the traps they
+  replace (Linq's loops, 1.48G instructions to 1.88G). So Linq's hand-written
+  loop is no faster (1.48G both ways: LLVM had already unswitched the divisor's
+  test and the loop's own bounds), and its chain no nearer: the reduce, not
+  inlined, calls the filter's and the map's closures, which reach it in its
+  argument, and a loop that calls is not versioned.
+- **Float sums** reassociate only when asked: `@reassociate` on a function
+  (spec/SYNTAX.md §22, the compiler's attribute table) marks its F32 and F64
+  additions, subtractions, multiplications and divisions `[reassoc]` in SIL,
+  kept on each instruction where it is inlined, and `fadd reassoc` in LLVM,
+  so that a sum vectorises with lanes of partial sums. Without it the order
+  is the order written: on arm64 LLVM still vectorises an F64 sum or dot
+  product strictly in order; on x86-64 it does not.
+
+What vectorises, checked by `VectorizationTests` on the host (arm64): copy,
+element-wise F64 arithmetic into a third array, a strided copy, a max search,
+Int sums, differences and multiply-adds, a total of the elements a test lets
+through, I32 dot products and products into a third array, F64 dot products
+(in order, on arm64), `map` of an Int or F64 array to a new one, and a float
+sum with `@reassociate`. An Int dot product does not: NEON has no 64-bit
+multiply. `contains` and a byte search are the library's own vector code
+(`Array+VectorSearch.sb`, the runtime's byte search), as their early exits
+are not LLVM's to take over an array whose end it cannot see. On x86-64
+(`OnX64TheGoldensVectorizeAsThatTargetCan`, run where the host is x86-64, as
+CI's Linux x64 is, and checked here by building for `x86_64-apple-darwin`):
+the I32 dot product, `map` and the total of a choice vectorise; an F64 dot
+product in order does not; and products of I32s into a third array do not
+either, the copy keeping a call LLVM cannot widen ("call instruction cannot
+be vectorized").
+
+**Against C and .NET.** The goldens as benchmarks (`dot-f64`, `dot-i32`,
+`map-array`, `array-contains`, and `byte-search`), with their ports,
+`tools/bench/compare.py` on an M1 Max (arm64, Apple clang 21 at `-O2`, .NET
+11), processor time an operation and what it allocates. Rust was not run:
+no `rustc` on that machine; its ports are there for CI's table.
+
+| benchmark | Sable | .NET | C | vs .NET | vs C | Sable bytes | .NET bytes | C bytes |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|
+| array-contains | 21.7 ms | 24.9 ms | 43.7 ms | 0.87× | 0.50× | 48 B | 40 B | 0 B |
+| byte-search | 38 ms | 57.9 ms | 195 ms | 0.66× | 0.19× | 48 B | 48 B | 0 B |
+| dot-f64 | 32.2 ms | 32.3 ms | 32.2 ms | 1.00× | 1.00× | 48 B | 40 B | 0 B |
+| dot-i32 | 23.8 ms | 38.9 ms | 38 ms | 0.61× | 0.63× | 48 B | 40 B | 0 B |
+| map-array | 23.9 ms | 41.7 ms | 19 ms | 0.57× | 1.26× | 250 MB | 250 MB | 250 MB |
+| geometric mean | | | | 0.72× | 0.60× | | | |
+
+Sable is within 20 % of C in all but `map-array`, 26 % slower: C's loop
+writes a buffer `malloc` gives it, uninitialised, where Sable's array is made
+with its count of holes and written by index, through the array's header. C's
+`contains` and byte count are plain loops (`memchr` finds the byte), which
+clang does not vectorise for their early exit; the library's are vector code.
+
+**The report over the library.** `sable test <module> --vectorize-report`
+(and `sable bench`) report the loops of the optimised harness, the library's
+among them: run over the tests of Sable.Core's, Sable.Collections', Sable.Text's, Sable.Math's, Sable.IO.Compression's and Sable.Crypto's, it saw 1,489 of lib/'s loops
+reached from them; 6 vectorise (Array+Aggregates.sb's sum,
+Array+VectorSearch.sb's tail and Sable.Math's vector kernels, which are
+SIMD already). The rest, by the first of LLVM's reasons in this order:
+
+| Loops | LLVM's reason | What it is |
+|---|---|---|
+| 545 | read with atomic ordering or volatile read | a retain or release in the loop: the object's flags are read atomically (ArrayVec, the collections' element copies, string building) |
+| 305 | could not determine number of loop iterations | a walk whose end the loop finds: trees, lists, cursors, `while let` (BTree, the parsers) |
+| 180 | cannot vectorize uncountable loop | the same, the loop's exit not a count (iterators over hashed and linked structures) |
+| 170 | call instruction cannot be vectorized | a call that is not inlined: hashing, comparing through a witness, the runtime's string and array operations |
+| 83 | early exit loop with more than one early exit | a search that returns from inside, or `break`s two ways (BTree's lookups) |
+| 74 | value that could not be identified as reduction is used outside the loop | a running state that is no sum or minimum: hash rounds, checksums, decoders' bit buffers |
+| 45 | cannot identify array bounds | indices LLVM cannot bound: computed from data (Argon2's blocks, table lookups) |
+| 32 | potentially faulting early exit loop | an early exit over an array whose end LLVM cannot see (`allSatisfy`, `firstIndex`) |
+| 16 | early exit loop with writes to memory | a loop that stores and may leave early |
+| 16 | control flow cannot be substituted for a select | a branch in the body that is not a choice of values |
+| 17 | the rest | an unsupported switch, a recurrence, an early exit's shape, or no reason given |
+
+Run again once a lazy filter over an array became one counted loop (above),
+over the same tests, the counts are these again, loop for loop, with the same
+reasons: those tests reach no lazy filter in a loop whose count was unknown.
+Of the loops whose count is not known, the ones with the most weight in the
+benchmarks were Linq's chain (1.41G of its 1.86G instructions, three times
+its hand-written twin) and PriorityQueue's sifts (all of its 0.82G); a sift
+goes down or up a chain of indices each read decides, which no count bounds
+usefully and no vector does in parallel, so it is left as it is.
+
+Most of it is not the loop vectoriser's to change: loops that retain or
+release (the atomic read is of an object's flags), walk trees and lists,
+parse, or call. The atomic reads are of three kinds: a retain's or a
+release's look at an object's flags; copy on write's look at a buffer's
+count and flags before an element is written; and a store's look at
+whether its owner is shared. A loop over an array of references that only
+reads its elements already borrows them (`array_get_borrowed`, the slot
+`[unmanaged]`), and a constant table's retains and releases are folded by
+LLVM, the table being read-only: what is left retains because it copies —
+an element appended to another array, a node made, a string built. The
+second kind moved: `HoistUniqueness` made an array unique once before a loop
+only where the array was a slot or an inout parameter, and now does so for
+an array that is a field of one, `self.children[i] = moved` in a mutating
+method of a collection that is a struct of arrays, so long as the loop
+neither copies the struct nor lends it whole, nor can leave, but by its
+test at the top, before it writes the array — MessagePackParser's loop that
+closes what is open returns at its first turn nearly always, and a check
+before it would cost 1 % (BTree's `split`, `merge` and `insert`, List's
+`removeAll`). Over Sable.Collections' and
+Sable.IO.Compression's tests the count of lib/'s loops with an atomic read
+stayed as it was (239 and 100; the loops it reaches also take an element
+out, `array_take`, which checks as a write does, or call). What could still move: loops whose only obstacle is an
+early exit with several ways out (a search returning from inside), which
+want the library's vector searches; and the ARC traffic of loops over
+arrays of references, #228's borrowed element access.
 
 ### Async, as implemented
 

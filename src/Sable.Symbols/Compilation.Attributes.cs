@@ -47,6 +47,7 @@ public sealed partial class Compilation {
         ["inline"] = (AttributeTargets.Callable, "a function"),
         ["inlinable"] = (AttributeTargets.Callable, "a function"),
         ["vectorised"] = (AttributeTargets.Callable, "a function"),
+        ["reassociate"] = (AttributeTargets.Callable, "a function"),
         ["inline_layout"] = (AttributeTargets.Struct | AttributeTargets.Union, "a struct or a union"),
         ["noncopy"] = (AttributeTargets.Struct | AttributeTargets.Union, "a struct or a union"),
         ["reflectable"] = (AttributeTargets.Type, "a type"),
@@ -820,7 +821,7 @@ public sealed partial class Compilation {
                 return;
 
             case "packed" or "discardable" or "frozen" or "immutable" or "immortal" or "polymorphic" or "noncopy" or "escaping" or "Sendable" or "flags" or "MainActor"
-                or "inline_layout" or "indirect" or "main" or "intrinsic" or "inlinable" or "vectorised"
+                or "inline_layout" or "indirect" or "main" or "intrinsic" or "inlinable" or "vectorised" or "reassociate"
                 when attribute.ArgumentList is not null:
                 Malformed($"'@{name}' takes no arguments");
                 return;

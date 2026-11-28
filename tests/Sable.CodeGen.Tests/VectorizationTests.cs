@@ -410,6 +410,326 @@ public sealed class VectorizationTests {
         }
     }
 
+    const string Maps = """
+                        fn doubled(_ a: Int[>..]) -> Int[>..] => a.map { $0 * 2 + 1 }
+
+                        fn halves(_ a: F64[:]) -> F64[>..] => a.map { $0 * 0.5 }
+
+                        fn names(_ a: Int[>..]) -> String[>..] => a.map { "\($0)" }
+
+                        fn evens(_ a: Int[>..]) -> Int[>..] => a.filter { $0 % 2 == 0 }
+
+                        fn checked(_ a: Int[>..]) throws -> Int[>..] =>
+                            try a.map { x in
+                                if x < 0 {
+                                    throw Refusal("negative")
+                                }
+                                return x + 1
+                            }
+
+                        struct Refusal: Error {
+                            let message: String
+                            init(_ message: String) {
+                                self.message = message
+                            }
+                        }
+
+                        // Zeros after: long enough for the copy whose overflow is checked after it.
+                        fn long(_ a: Int[>..]) -> Int[>..] {
+                            var b = a
+                            while b.count < 20 {
+                                b.append(blackBox(0))
+                            }
+                            return b
+                        }
+                        """;
+
+    /// <summary>
+    ///     'map' over an array of trivial elements into one of trivial results
+    ///     vectorises: generic code going through a Sequence's iterator, its
+    ///     position promoted out of the iterator's slot, the inlined 'next()''s
+    ///     Optional switched on where it is made, and the result made with its
+    ///     count up front and written by index.
+    /// </summary>
+    [Fact]
+    public void MapOverAnArrayVectorizes() {
+        if (!Programs.CanBuild || System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.Arm64) {
+            return;
+        }
+
+        // Of 'map' specialised for the array, as a default build has it: compiled once, it goes through witnesses.
+        using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
+        var loops = Report(Programs.Program(Maps,
+            "    let one = blackBox(1)\n    let f = F64(one)\n    print(\"\\(doubled([one, one + 1])[1]) \\(halves([f])[0]) \\(names([one])[0]) \\(evens([one + 1])[0])\")"));
+        var mapped = loops.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) && l.Line == 23).ToList();
+        Assert.True(mapped.Count(static l => l.Vectorized) >= 2, VectorizationReport.Format(loops));
+    }
+
+    /// <summary>
+    ///     The array a map writes is new, made before the loop, and nothing in
+    ///     the loop but the write has it: its writes are in a scope of their
+    ///     own, and the loop's reads of the array mapped are not in it.
+    /// </summary>
+    [Fact]
+    public void AMapsWritesAreScopedApartFromItsReads() {
+        using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
+        var directory = Directory.CreateTempSubdirectory("sable-vectorize-");
+        try {
+            var source = Programs.Program(Maps, "    print(doubled([blackBox(1)])[0])");
+            var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "test.sb"))], directory.FullName, checkExclusivity: false, optimised: true);
+            Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+            var ir = result.LlvmIr!;
+            var scope = System.Text.RegularExpressions.Regex.Match(ir, @"store i64 %\w+, ptr %\w+, !tbaa !\d+, !alias\.scope (!\d+)");
+            Assert.True(scope.Success, "no write in a scope");
+            Assert.Matches(@"load i64, ptr %\w+, !tbaa !\d+, !noalias " + scope.Groups[1].Value + @"[,\n]", ir);
+            Assert.Matches(scope.Groups[1].Value + @" = !\{!\d+\}", ir);
+            Assert.Contains("!\"Sable arrays\"", ir, StringComparison.Ordinal);
+        } finally {
+            directory.Delete(true);
+        }
+    }
+
+    /// <summary>A map's results, and its traps and errors, where the loop as written has them.</summary>
+    [Theory]
+    [InlineData("print(doubled([1, 2, 3]))", "[3, 5, 7]\n", null)]
+    [InlineData("print(doubled([]))", "[]\n", null)]
+    [InlineData("print(doubled(long([1, 2, 3])).count)", "20\n", null)]
+    [InlineData("print(doubled(long([1, 2, 3]))[19])", "1\n", null)]
+    [InlineData("print(halves([1.0, 3.0]))", "[0.5, 1.5]\n", null)]
+    [InlineData("print(names([4, 5]))", "[\"4\", \"5\"]\n", null)]
+    [InlineData("print(evens([1, 2, 3, 4]))", "[2, 4]\n", null)]
+    [InlineData("print(doubled([1, 4611686018427387904, 3]))", "", "integer overflow")]
+    [InlineData("print(doubled(long([1, 4611686018427387904, 3])))", "", "integer overflow")]
+    [InlineData("do {\n        print(try checked([1, 2]))\n        print(try checked([1, -2, 3]))\n    } catch let error as Refusal {\n        print(error.message)\n    } catch {\n        print(\"other\")\n    }", "[2, 3]\nnegative\n", null)]
+    [InlineData("var a = long([5])\n    let b = doubled(a)\n    a[0] = 9\n    print(\"\\(a[0]) \\(b[0]) \\(b.count)\")", "9 11 20\n", null)]
+    public void MapGivesWhatTheLoopAsWrittenDoes(string body, string output, string? trap) {
+        var execution = Programs.AssertAgree(Programs.Program(Maps, "    " + body));
+        Assert.Equal(output, execution.Stdout);
+        if (trap is not null) {
+            Assert.Contains(trap, execution.Stderr, StringComparison.Ordinal);
+            Assert.Contains("test.sb:2:", execution.Stderr, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
+    ///     The goldens as x86-64 has them, where they differ from arm64's:
+    ///     an I32 dot product vectorises, an F64 dot product added in order
+    ///     does not (only with <c>@reassociate</c>), 'map' of an Int or F64
+    ///     array into a new one does, and so does a total added to in a choice.
+    ///     (Products of I32s into a third array do not there: the copy keeps a
+    ///     call LLVM cannot widen.) Checked by building for x86_64-apple-darwin
+    ///     from arm64; run where the host is x86-64 (CI's Linux x64), skipped elsewhere.
+    /// </summary>
+    [X64Fact("the loop vectoriser's choices are the target's, and this host builds for its own")]
+    public void OnX64TheGoldensVectorizeAsThatTargetCan() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        var products = Report(Programs.Program(Products,
+            "    let one = blackBox(1)\n    let f = F64(one)\n    let h = I32(one)\n    var c: I32[>..] = [h]\n    product32([h], [h + 1], &c)\n    print(\"\\(dot([f], [f])) \\(dot32([h, h], [h, h])) \\(c[0])\")"));
+        Assert.False(products.Any(l => l.Line is >= 4 and <= 8 && l.Vectorized), VectorizationReport.Format(products)); // F64, in order
+        Assert.True(products.Any(l => l.Line is >= 14 and <= 18 && l.Vectorized), VectorizationReport.Format(products)); // I32 dot
+        var choices = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(positives([one, -one, one + 1]))"));
+        Assert.True(choices.Any(l => l.Line is >= 3 and <= 7 && l.Vectorized), VectorizationReport.Format(choices)); // a total in a choice
+
+        using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
+        var maps = Report(Programs.Program(Maps,
+            "    let one = blackBox(1)\n    let f = F64(one)\n    print(\"\\(doubled([one, one + 1])[1]) \\(halves([f])[0]) \\(names([one])[0]) \\(evens([one + 1])[0])\")"));
+        var mapped = maps.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) && l.Line == 23).ToList();
+        Assert.True(mapped.Count(static l => l.Vectorized) >= 2, VectorizationReport.Format(maps));
+    }
+
+    const string Filters = """
+                           fn kept(_ a: Int[>..], _ m: Int) -> Int =>
+                               a.lazy.filter { $0 % m != 0 }.map { $0 * 2 }.reduce(0) { $0 + $1 }
+
+                           fn firstKept(_ a: Int[>..], _ m: Int) -> Int? {
+                               for x in a.lazy.filter({ $0 % m == 0 }) {
+                                   return x
+                               }
+                               return none
+                           }
+                           """;
+
+    /// <summary>
+    ///     A lazy filter over an array, mapped and reduced, is one loop through
+    ///     the array, counted: the filter's <c>next()</c>, whose loop pulls from
+    ///     the array's iterator, is inlined into the reduce's, and the
+    ///     Optionals the filter and the map make in a loop through an array are
+    ///     switched on where they are made.
+    /// </summary>
+    [Fact]
+    public void ALazyFilterOverAnArrayIsOneCountedLoop() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
+        var loops = Report(Programs.Program(Filters, "    print(kept([1, 2, 3, blackBox(4)], 3))"));
+        var reduced = loops.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) || l.File.EndsWith("LazyFilterSequence.sb", StringComparison.Ordinal)).ToList();
+        Assert.NotEmpty(reduced);
+        Assert.DoesNotContain(reduced, static l => l.Reasons.Any(static r => r.Text.Contains("could not determine number of loop iterations", StringComparison.Ordinal) || r.Text.Contains("uncountable", StringComparison.Ordinal)));
+    }
+
+    /// <summary>A filter's results, and its traps, where the loops as written have them.</summary>
+    [Theory]
+    [InlineData("print(kept([1, 2, 3, 4, 5, 6], 3))", "24\n", null)]
+    [InlineData("print(kept([], 3))", "0\n", null)]
+    [InlineData("print(kept([3, 6, 9], 3))", "0\n", null)]
+    [InlineData("print(kept([1, 2, 3], 0))", "", "division by zero")]
+    [InlineData("print(kept([3, 4611686018427387904, 1], 3))", "", "integer overflow")]
+    [InlineData("print(\"\\(firstKept([1, 2, 6, 9], 3) ?? -1) \\(firstKept([1, 2], 3) ?? -1)\")", "6 -1\n", null)]
+    public void AFilterGivesWhatTheLoopAsWrittenDoes(string body, string output, string? trap) {
+        var execution = Programs.AssertAgree(Programs.Program(Filters, "    " + body));
+        Assert.Equal(output, execution.Stdout);
+        if (trap is not null) {
+            Assert.Contains(trap, execution.Stderr, StringComparison.Ordinal);
+        }
+    }
+
+    const string Choices = """
+                           fn positives(_ a: Int[:]) -> Int {
+                               var total = 0
+                               for x in a {
+                                   if x > 0 {
+                                       total = total + x
+                                   }
+                               }
+                               return total
+                           }
+
+                           fn kept(_ a: Int[:], _ m: Int) -> Int {
+                               var total = 0
+                               for x in a {
+                                   if x % m != 0 {
+                                       total = total + x * 2
+                                   }
+                               }
+                               return total
+                           }
+
+                           // Zeros after: a loop of 16 turns or more runs as the copy whose overflow is checked after it.
+                           fn long(_ a: Int[>..]) -> Int[>..] {
+                               var b = a
+                               while b.count < 20 {
+                                   b.append(blackBox(0))
+                               }
+                               return b
+                           }
+                           """;
+
+    /// <summary>
+    ///     A total added to in one arm of a choice vectorises, its overflow
+    ///     checked after the loop: the arm hands where the arms meet what it
+    ///     found, and that block keeps the running total and the running checks.
+    /// </summary>
+    [Fact]
+    public void ATotalAddedToInAChoiceVectorizes() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        var loops = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(positives([one, -one, one + 1]))"));
+        Assert.True(loops.Any(l => l.Line is >= 3 and <= 7 && l.Vectorized), VectorizationReport.Format(loops));
+    }
+
+    /// <summary>
+    ///     Totals of a choice, and a remainder by a divisor the loop does not
+    ///     change, checked once before the loop: they trap where the loop as
+    ///     written does, with the same message, and a divisor of zero or -1
+    ///     runs the loop as written.
+    /// </summary>
+    [Theory]
+    [InlineData("print(positives(long([5, -2, 7])))", "12\n", null)]
+    [InlineData("print(positives(long([4611686018427387904, -1, 4611686018427387904])))", "", "test.sb:6:21")]
+    [InlineData("print(positives(long([9223372036854775807, -5])))", "9223372036854775807\n", null)]
+    [InlineData("print(positives([4611686018427387904, 4611686018427387904]))", "", "test.sb:6:21")]
+    [InlineData("print(kept(long([1, 2, 3, 4, 5, 6]), 3))", "24\n", null)]
+    [InlineData("print(kept(long([1, 2, 3]), 0))", "", "division by zero")]
+    [InlineData("print(kept([], 0))", "0\n", null)]
+    [InlineData("print(kept(long([1, 2, -9223372036854775807 - 1]), -1))", "", "integer overflow")]
+    [InlineData("print(kept(long([1, 2, 3]), -1))", "0\n", null)]
+    [InlineData("print(kept(long([1, 4611686018427387904, 3]), 5))", "", "test.sb:16:29")]
+    [InlineData("print(kept(long([4611686018427387903, 4611686018427387903]), 5))", "", "test.sb:16:21")]
+    public void AChoicesTotalAndADivisionTrapWhereTheyAlwaysDid(string body, string output, string? trap) {
+        var execution = Programs.AssertAgree(Programs.Program(Choices, "    " + body));
+        Assert.Equal(output, execution.Stdout);
+        if (trap is not null) {
+            Assert.Contains(trap, execution.Stderr, StringComparison.Ordinal);
+        }
+    }
+
+    const string FloatSums = """
+                             @reassociate
+                             @inline(never)
+                             fn loose(_ a: F64[:]) -> F64 {
+                                 var s = 0.0
+                                 for x in a {
+                                     s = s + x
+                                 }
+                                 return s
+                             }
+
+                             @inline(never)
+                             fn strict(_ a: F64[:]) -> F64 {
+                                 var s = 0.0
+                                 for x in a {
+                                     s = s + x
+                                 }
+                                 return s
+                             }
+
+                             // 1e16, 1, -1e16, 1 over and over: in order, each 1 after 1e16 is lost, and the total is 1.
+                             fn terms() -> F64[>..] {
+                                 var a: F64[>..] = []
+                                 while a.count < 64 {
+                                     let big = F64(blackBox(10000000000000000))
+                                     a.append(big)
+                                     a.append(1.0)
+                                     a.append(-big)
+                                     a.append(1.0)
+                                 }
+                                 return a
+                             }
+                             """;
+
+    /// <summary>
+    ///     A float sum in a function marked '@reassociate' may add in another
+    ///     order: its additions are 'reassoc', and it vectorises with lanes of
+    ///     partial sums. Without it, the additions are in order, and the
+    ///     total is the one the loop as written makes.
+    /// </summary>
+    [Fact]
+    public void AFloatSumReassociatesOnlyWhenAskedTo() {
+        var directory = Directory.CreateTempSubdirectory("sable-vectorize-");
+        try {
+            var source = Programs.Program(FloatSums, "    print(\"\\(loose(terms())) \\(strict(terms()))\")");
+            var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "test.sb"))], directory.FullName, checkExclusivity: false, optimised: true);
+            Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+            var ir = result.LlvmIr!;
+            string Body(string name) {
+                var start = ir.IndexOf($"@\"sable.Test.{name}\"(", StringComparison.Ordinal);
+                Assert.True(start >= 0, name);
+                start = ir.LastIndexOf("define", start, StringComparison.Ordinal);
+                return ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+            }
+
+            Assert.Contains("fadd reassoc double", Body("loose"), StringComparison.Ordinal);
+            Assert.Contains("fadd double", Body("strict"), StringComparison.Ordinal);
+            Assert.DoesNotContain("reassoc", Body("strict"), StringComparison.Ordinal);
+        } finally {
+            directory.Delete(true);
+        }
+
+        if (Programs.CanBuild) {
+            var loops = Report(Programs.Program(FloatSums, "    print(\"\\(loose(terms())) \\(strict(terms()))\")"));
+            Assert.True(loops.Any(static l => l.Line is >= 5 and <= 8 && l.Vectorized), VectorizationReport.Format(loops));
+        }
+
+        Assert.Equal("1.0\n", Programs.AssertAgree(Programs.Program(FloatSums, "    print(strict(terms()))")).Stdout);
+    }
+
     /// <summary>
     ///     'contains' and a byte search have early exits LLVM's loop
     ///     vectoriser does not take over an array it cannot see the end of

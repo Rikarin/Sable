@@ -1059,10 +1059,12 @@ public sealed class SilParser {
                 break;
 
             case "builtin": {
-                var (inBounds, noOverflow) = (false, false);
+                var (inBounds, noOverflow, reassociate) = (false, false, false);
                 if (Accept("[")) {
                     if (Accept("no_overflow")) {
                         noOverflow = true;
+                    } else if (Accept("reassoc")) {
+                        reassociate = true;
                     } else {
                         Expect("in_bounds");
                         inBounds = true;
@@ -1074,7 +1076,7 @@ public sealed class SilParser {
                 var name = Expect(TokenKind.String, "a builtin name").Text;
                 var arguments = OperandList(0);
                 Expect(":");
-                instruction = new BuiltinInst(name, ParseType(), [..arguments]) { InBounds = inBounds, NoOverflow = noOverflow };
+                instruction = new BuiltinInst(name, ParseType(), [..arguments]) { InBounds = inBounds, NoOverflow = noOverflow, Reassociate = reassociate };
                 break;
             }
 

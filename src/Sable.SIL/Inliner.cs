@@ -35,7 +35,9 @@ namespace Sable.SIL;
 ///         since its body is then moved rather than copied; and each literal
 ///         argument the callee branches on adds <see cref="ConstantBonus" />,
 ///         since the branch it decides folds away with what it skips. A
-///         callee with a loop is not inlined, nor one that never returns,
+///         callee with a loop is not inlined — but an iterator adaptor's
+///         <c>next()</c>, a lazy filter's, whose loop is its caller's loop's
+///         way through the iterator it holds — nor one that never returns,
 ///         which is cold and whose frame a trap's backtrace shows, nor, into
 ///         a loop, one that allocates something it does not return: in its
 ///         own frame that can be on the stack, but in the caller's loop only
@@ -165,8 +167,17 @@ public sealed class Inliner : ISilPass {
 
         var budget = references is not null && references.GetValueOrDefault(callee.Name) == 1 ? SingleCallerThreshold : Threshold;
         budget += ConstantBonus * DecidingConstants(callee, call);
-        return Cost(callee, budget) <= budget && !Loops(callee);
+        return Cost(callee, budget) <= budget && (!Loops(callee) || Adaptor(callee));
     }
+
+    /// <summary>
+    ///     Whether a function is an iterator adaptor's <c>next()</c>: of an iterator that holds another, as a
+    ///     filter's does, whose loop pulls from the other until an element will do. Its loop is the caller's
+    ///     loop's, which, inlined, can go through the other's elements as one loop (an array's, counted).
+    /// </summary>
+    static bool Adaptor(SilFunction function) =>
+        function.Type.Parameters is [AddressType { Pointee: StructType iterator }, ..] && iterator.Conformances.Contains("Sable.Core.Iterator")
+        && iterator.Fields.Exists(static f => f.Type is StructType held && held.Conformances.Contains("Sable.Core.Iterator"));
 
     /// <summary>
     ///     Whether the function is a witness of a type the program knows,

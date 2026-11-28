@@ -1349,6 +1349,12 @@ public sealed partial class SilGen {
 
         new FunctionLowering(this, symbol, function, source, substitution).Lower(body);
         function.RemoveUnreachableBlocks();
+        if (symbol.GetAttribute("reassociate") is not null) {
+            foreach (var arithmetic in function.Blocks.SelectMany(static b => b.Instructions).OfType<BuiltinInst>().Where(static b => BuiltinInst.Reassociable(b.Name))) {
+                arithmetic.Reassociate = true;
+            }
+        }
+
         _module.Add(function);
 
         if (symbol.FunctionKind == FunctionKind.Deinitializer && !_unspecialised.ContainsKey(name)) {

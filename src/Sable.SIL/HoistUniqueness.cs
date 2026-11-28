@@ -14,7 +14,10 @@ namespace Sable.SIL;
 ///     and <c>simd_store_unique</c> for a vector's),
 ///     with no call that could change the variable — which lets LLVM keep the
 ///     buffer and its count in registers. The variable is a local slot or an
-///     inout parameter, which exclusivity keeps unshared for the call.
+///     inout parameter, which exclusivity keeps unshared for the call, or an
+///     array field of one (<c>self.keys</c> in a mutating method): then the
+///     loop may do anything with the other fields, but must neither copy the
+///     struct nor lend it whole, either of which could share the buffer.
 /// </remarks>
 public sealed class HoistUniqueness : ISilPass {
     public string Name => "hoist-uniqueness";
@@ -64,25 +67,36 @@ public sealed class HoistUniqueness : ISilPass {
 
         // Outermost first: a whole nest made unique once, before all of it.
         foreach (var (header, body) in loops.OrderByDescending(static l => l.Value.Count)) {
-            var addresses = body.SelectMany(static b => b.Instructions)
+            var places = body.SelectMany(static b => b.Instructions)
                 .OfType<BuiltinInst>()
                 .Where(static b => IsCheckedWrite(b.Name))
-                .Select(static b => b.Operands[0])
+                .Select(static b => PlaceOf(b.Operands[0]))
+                .OfType<Place>()
                 .Distinct()
                 .ToList();
 
-            foreach (var address in addresses) {
-                if (address is not (AllocStackInst or SilArgument { Type: AddressType }) || !OnlyReadAndWritten(address, body, uses)) {
+            foreach (var place in places) {
+                var outsides = predecessors[header].Where(p => !body.Contains(p)).ToList();
+                if (!OnlyFieldReadAndWritten(place.Root, place.Fields, 0, body, uses)
+                    || place.Path.Length > 0 && !WrittenBeforeLeaving(place, header, body, dominators)
+                    || place.Root is AllocStackInst { Block: var made } && outsides.Any(o => !dominators.TryGetValue(o, out var over) || !over.Contains(made!))) {
                     continue;
                 }
 
-                foreach (var outside in predecessors[header].Where(p => !body.Contains(p))) {
-                    var unique = new BuiltinInst("array_make_unique", SilType.Unit, address) { Block = outside, Location = outside.Terminator?.Location };
+                foreach (var outside in outsides) {
+                    var at = place.Root;
+                    foreach (var field in place.Fields) {
+                        var projection = new StructElementAddrInst(at, field) { Block = outside, Location = outside.Terminator?.Location };
+                        outside.Instructions.Insert(outside.Instructions.Count - 1, projection);
+                        at = projection;
+                    }
+
+                    var unique = new BuiltinInst("array_make_unique", SilType.Unit, at) { Block = outside, Location = outside.Terminator?.Location };
                     outside.Instructions.Insert(outside.Instructions.Count - 1, unique);
                 }
 
                 foreach (var write in body.SelectMany(static b => b.Instructions).OfType<BuiltinInst>()
-                             .Where(b => IsCheckedWrite(b.Name) && ReferenceEquals(b.Operands[0], address)).ToList()) {
+                             .Where(b => IsCheckedWrite(b.Name) && place.Equals(PlaceOf(b.Operands[0]))).ToList()) {
                     write.Rename(InPlace(write.Name));
                 }
 
@@ -90,6 +104,109 @@ public sealed class HoistUniqueness : ISilPass {
             }
         }
     }
+
+    /// <summary>
+    ///     A place an array is in: a local slot or an inout parameter, or a
+    ///     field of one, through the fields named — <c>self.keys</c> of a
+    ///     collection that is a struct of arrays.
+    /// </summary>
+    sealed record Place(SilValue Root, string Path) {
+        public int[] Fields => Path.Length == 0 ? [] : [..Path.Split('.').Select(int.Parse)];
+
+        public bool Equals(Place? other) => other is not null && ReferenceEquals(Root, other.Root) && Path == other.Path;
+
+        public override int GetHashCode() => HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(Root), Path);
+    }
+
+    /// <summary>
+    ///     Whether every way out of the loop but its test at the top comes
+    ///     after a write of the place: a field's array is made unique before
+    ///     a loop only where the loop goes on to write it, not where it
+    ///     mostly leaves first — MessagePackParser's loop closing what is
+    ///     open returns at its first turn, nearly always, before it writes.
+    /// </summary>
+    static bool WrittenBeforeLeaving(Place place, SilBlock header, HashSet<SilBlock> body, Dictionary<SilBlock, HashSet<SilBlock>> dominators) {
+        var writes = body.Where(b => b.Instructions.OfType<BuiltinInst>().Any(w => IsCheckedWrite(w.Name) && place.Equals(PlaceOf(w.Operands[0])))).ToList();
+        foreach (var exit in body.Where(b => b != header && b.Successors.Any(s => !body.Contains(s)))) {
+            if (!dominators.TryGetValue(exit, out var over) || !writes.Any(over.Contains)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>The place an address is, or null where it is not a slot or an inout parameter, or an array field of one.</summary>
+    static Place? PlaceOf(SilValue address) {
+        if (address is StructElementAddrInst && address.Type is not AddressType { Pointee: ArrayType }) {
+            return null;
+        }
+
+        var fields = new List<int>();
+        while (address is StructElementAddrInst field) {
+            fields.Insert(0, field.Field);
+            address = field.Address;
+        }
+
+        return address is AllocStackInst or SilArgument { Type: AddressType } ? new Place(address, string.Join('.', fields)) : null;
+    }
+
+    /// <summary>
+    ///     True when, inside the loop, the array at the fields below the
+    ///     address is only read and its elements written: the address is
+    ///     only projected to a field — another field is another place,
+    ///     whatever is done with it — or borrowed to read the fields on the
+    ///     way, never copied, stored or lent whole, which could share the
+    ///     array's buffer.
+    /// </summary>
+    static bool OnlyFieldReadAndWritten(SilValue address, int[] fields, int depth, HashSet<SilBlock> body, Uses uses) {
+        if (depth == fields.Length) {
+            return OnlyReadAndWritten(address, body, uses);
+        }
+
+        foreach (var user in uses.Of(address)) {
+            if (!body.Contains(user.Block)) {
+                continue;
+            }
+
+            var fine = user switch {
+                StructElementAddrInst other when other.Field != fields[depth] => true,
+                StructElementAddrInst on => OnlyFieldReadAndWritten(on, fields, depth + 1, body, uses),
+                LoadBorrowInst borrowed => FieldOnlyRead(borrowed, fields, depth, uses),
+                _ => false,
+            };
+
+            if (!fine) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>A borrow of a struct on the way to the array: its other fields used anyhow, and the array only read.</summary>
+    static bool FieldOnlyRead(SilValue value, int[] fields, int depth, Uses uses) {
+        foreach (var user in uses.Of(value)) {
+            var fine = user switch {
+                EndBorrowInst => true,
+                StructExtractInst other when other.Field != fields[depth] => true,
+                StructExtractInst on when depth + 1 == fields.Length => uses.Of(on).All(static reader => IsRead(reader)),
+                StructExtractInst on => FieldOnlyRead(on, fields, depth + 1, uses),
+                _ => false,
+            };
+
+            if (!fine) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>A read of an array that keeps nothing of its buffer.</summary>
+    static bool IsRead(SilInstruction reader) =>
+        reader is BuiltinInst { Name: "array_get" or "array_get_borrowed" or "array_count" or "simd_load" }
+        || reader is BuiltinInst read && read.Name.StartsWith("bytes_load_", StringComparison.Ordinal);
 
     /// <summary>A write that first makes its array the only reference to its buffer: an element, or an integer as bytes.</summary>
     static bool IsCheckedWrite(string name) =>
@@ -270,8 +387,7 @@ public sealed class HoistUniqueness : ISilPass {
 
                 case LoadBorrowInst borrowed:
                     foreach (var reader in uses.Of(borrowed)) {
-                        if (reader is not (EndBorrowInst or BuiltinInst { Name: "array_get" or "array_get_borrowed" or "array_count" or "simd_load" })
-                            && !(reader is BuiltinInst read && read.Name.StartsWith("bytes_load_", StringComparison.Ordinal))) {
+                        if (reader is not EndBorrowInst && !IsRead(reader)) {
                             return false;
                         }
                     }

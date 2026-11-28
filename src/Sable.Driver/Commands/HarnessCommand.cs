@@ -66,6 +66,14 @@ public abstract class HarnessCommand : Command {
         /// <summary>'--harness-out': where to write the harness, built and not run (to debug a test with).</summary>
         public string? Output { get; init; }
 
+        /// <summary>
+        ///     '--vectorize-report': what LLVM's loop vectoriser made of the
+        ///     loops of the harness, optimised, the library's among them —
+        ///     what 'sable build --vectorize-report' says of a program — and
+        ///     nothing run.
+        /// </summary>
+        public bool VectorizeReport { get; init; }
+
         /// <summary>'-O1' and the like, for a benchmark: clang's level and the SIL passes'; null for the command's own.</summary>
         public string? OptLevel { get; init; }
 
@@ -83,6 +91,7 @@ public abstract class HarnessCommand : Command {
         bool? exclusivity = null;
         string? output = null;
         string? level = null;
+        var report = false;
         for (var i = 0; i < args.Count; i++) {
             var argument = args[i];
             switch (argument) {
@@ -101,6 +110,10 @@ public abstract class HarnessCommand : Command {
                     level = argument[2..];
                     break;
                 case "--release": optimise = true; break;
+                case "--vectorize-report":
+                    report = true;
+                    optimise = true;
+                    break;
                 case "-g": debug = true; break;
                 case "--exclusivity=checked": exclusivity = true; break;
                 case "--exclusivity=unchecked": exclusivity = false; break;
@@ -145,7 +158,7 @@ public abstract class HarnessCommand : Command {
 
         // A benchmark is of the code 'sable build' makes: every pass of its level.
         level ??= Kind != TestKind.Bench ? null : optimise && !debug ? "2" : "0";
-        return new(files, harness, doc, optimise, debug, exclusivity, bless) { Output = output, OptLevel = level };
+        return new(files, harness, doc, optimise, debug, exclusivity, bless) { Output = output, OptLevel = level, VectorizeReport = report };
     }
 
     public override int Run(IReadOnlyList<string> arguments) {
@@ -272,7 +285,7 @@ public abstract class HarnessCommand : Command {
         string? kept = null, record = null, key = null;
 
         // A build measured for coverage is not kept: its counters are this build's.
-        if (cache is not null && !options.Debug && !MeasureCoverage && KeepsHarness) {
+        if (cache is not null && !options.Debug && !options.VectorizeReport && !MeasureCoverage && KeepsHarness) {
             kept = Path.Combine(cache, Name);
             record = kept + ".json";
             key = ResultCache.Key(trees, $"{Name}|{Kind}|doc={options.DocExamples}|opt={options.Optimise}{options.OptLevel}|exclusivity={options.Exclusivity}|link={string.Join(' ', link)}|{linkInputs}");
@@ -292,7 +305,7 @@ public abstract class HarnessCommand : Command {
             Kind,
             out _,
             options.DocExamples,
-            options.Debug ? directory : null,
+            options.Debug || options.VectorizeReport ? directory : null,
             options.Exclusivity ?? (options.Debug || !options.Optimise),
             MeasureCoverage && CoveredLibrary is null ? file => IsUnder(file, directory) : null,
             MeasureCoverage ? CoveredLibrary : null,
@@ -320,6 +333,18 @@ public abstract class HarnessCommand : Command {
         if (!NativeBuild.IsAvailable()) {
             Console.Error.WriteLine($"sable: cannot run '{NativeBuild.CompilerPath}'; set CC to a clang that can link for this platform");
             return 1;
+        }
+
+        if (options.VectorizeReport) {
+            var remarks = NativeBuild.Remarks(result.LlvmIr!, options.Native with { DebugInfo = false }, VectorizationReport.Flags);
+            if (!remarks.Succeeded) {
+                Console.Error.WriteLine("internal error: the native build failed:");
+                Console.Error.Write(remarks.Output);
+                return 1;
+            }
+
+            Console.Write(VectorizationReport.Format(VectorizationReport.Parse(remarks.Output)));
+            return 0;
         }
 
         var build = NativeBuild.Build(result.LlvmIr!, executable, options.Native with { LinkArguments = link });

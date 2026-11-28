@@ -1042,7 +1042,9 @@ public sealed class BuiltinInst(string name, SilType type, params SilValue[] ope
     ///     <c>builtin [in_bounds]</c>: an element access whose index a pass has
     ///     proved in range — once, before a loop (<see cref="VersionLoops" />)
     ///     — so that it is not checked again: no compare, no trap, nothing to
-    ///     stop LLVM vectorising the loop.
+    ///     stop LLVM vectorising the loop. On a division or remainder of an
+    ///     integer, its divisor checked so before the loop: neither 0 nor, if
+    ///     signed, -1, so that it cannot trap.
     /// </summary>
     public bool InBounds { get; set; }
 
@@ -1053,6 +1055,31 @@ public sealed class BuiltinInst(string name, SilType type, params SilValue[] ope
     ///     what it knew of an index's range it keeps.
     /// </summary>
     public bool NoOverflow { get; set; }
+
+    /// <summary>
+    ///     An element access in a loop that writes one array only, made in the
+    ///     function just before the loop and seen by nothing else in it
+    ///     (<see cref="CanonicalLoops" />): on that array's <c>array_set_unique</c>,
+    ///     the array's number, from 1; on an <c>array_get</c> in the loop, the
+    ///     number of the array it is not. LLVM is told so (scoped noalias
+    ///     metadata), and checks no overlap at run time. Zero for any other
+    ///     access. Known within a build alone; SIL read as text does not say so.
+    /// </summary>
+    public int AliasScope { get; set; }
+
+    /// <summary>
+    ///     <c>builtin [reassoc]</c>: a floating-point addition, subtraction,
+    ///     multiplication or division written in a function marked
+    ///     <c>@reassociate</c>, which may be regrouped (LLVM's <c>reassoc</c>):
+    ///     a float sum then vectorises, adding in another order, with results
+    ///     that may differ in their last bits. Kept on the instruction, so
+    ///     that it goes with it where it is inlined, and no further.
+    /// </summary>
+    public bool Reassociate { get; set; }
+
+    /// <summary>Whether a builtin is the floating-point arithmetic <c>@reassociate</c> lets regroup.</summary>
+    public static bool Reassociable(string name) =>
+        name is "add_F64" or "sub_F64" or "mul_F64" or "div_F64" or "add_F32" or "sub_F32" or "mul_F32" or "div_F32";
 
     public override SilType Type { get; } = type;
     public override bool HasResult => Type != SilType.Unit;

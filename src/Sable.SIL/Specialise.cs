@@ -1701,7 +1701,7 @@ sealed partial class SpecialisedCopy(Specialiser specialiser, Specialiser.Plan p
                 throw new Refused($"{name}, which needs the value boxed");
         }
 
-        Map(builtin, Emit(new BuiltinInst(name, Substitute(builtin.Type), [..builtin.Operands.Select(Value)]) { InBounds = builtin.InBounds }, builtin));
+        Map(builtin, Emit(new BuiltinInst(name, Substitute(builtin.Type), [..builtin.Operands.Select(Value)]) { InBounds = builtin.InBounds, Reassociate = builtin.Reassociate }, builtin));
     }
 
     // ---- Types --------------------------------------------------------------

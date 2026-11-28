@@ -1620,6 +1620,27 @@ multiply. `contains` and a byte search are the library's own vector code
 (`Array+VectorSearch.sb`, the runtime's byte search), as their early exits
 are not LLVM's to take over an array whose end it cannot see.
 
+**Against C and .NET.** The goldens as benchmarks (`dot-f64`, `dot-i32`,
+`map-array`, `array-contains`, and `byte-search`), with their ports,
+`tools/bench/compare.py` on an M1 Max (arm64, Apple clang 21 at `-O2`, .NET
+11), processor time an operation and what it allocates. Rust was not run:
+no `rustc` on that machine; its ports are there for CI's table.
+
+| benchmark | Sable | .NET | C | vs .NET | vs C | Sable bytes | .NET bytes | C bytes |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|
+| array-contains | 21.7 ms | 24.9 ms | 43.7 ms | 0.87× | 0.50× | 48 B | 40 B | 0 B |
+| byte-search | 38 ms | 57.9 ms | 195 ms | 0.66× | 0.19× | 48 B | 48 B | 0 B |
+| dot-f64 | 32.2 ms | 32.3 ms | 32.2 ms | 1.00× | 1.00× | 48 B | 40 B | 0 B |
+| dot-i32 | 23.8 ms | 38.9 ms | 38 ms | 0.61× | 0.63× | 48 B | 40 B | 0 B |
+| map-array | 23.9 ms | 41.7 ms | 19 ms | 0.57× | 1.26× | 250 MB | 250 MB | 250 MB |
+| geometric mean | | | | 0.72× | 0.60× | | | |
+
+Sable is within 20 % of C in all but `map-array`, 26 % slower: C's loop
+writes a buffer `malloc` gives it, uninitialised, where Sable's array is made
+with its count of holes and written by index, through the array's header. C's
+`contains` and byte count are plain loops (`memchr` finds the byte), which
+clang does not vectorise for their early exit; the library's are vector code.
+
 **The report over the library.** `sable test <module> --vectorize-report`
 (and `sable bench`) report the loops of the optimised harness, the library's
 among them: run over the tests of Sable.Core's, Sable.Collections', Sable.Text's, Sable.Math's, Sable.IO.Compression's and Sable.Crypto's, it saw 1,489 of lib/'s loops

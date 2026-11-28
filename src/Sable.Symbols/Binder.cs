@@ -8124,17 +8124,28 @@ public sealed partial class Binder {
     }
 
     /// <summary>
-    ///     The element type of an array of an existential, of an optional, or of
-    ///     such arrays: what an argument's literal is converted to element by
-    ///     element, as no conversion makes a <c>G[]</c> a <c>G?[]</c>.
+    ///     The element type of an array of an existential, of an optional, of
+    ///     a class, of a tuple of one, or of such arrays: what an argument's
+    ///     literal is converted to element by element, as no conversion makes
+    ///     a <c>G[]</c> a <c>G?[]</c>, or a <c>Derived[]</c> a <c>Base[]</c>.
     /// </summary>
     static TypeSymbol? BoxedElement(TypeSymbol target) =>
         (target is OptionalTypeSymbol optional ? optional.UnderlyingType : target) is ArrayTypeSymbol { ElementType: var element }
-        && (element is ExistentialTypeSymbol or OptionalTypeSymbol || BoxedElement(element) is not null)
+        && (Widens(element) || BoxedElement(element) is not null)
             ? element
             : null;
 
-    /// <summary>Whether a call's array literal, each element converted, is an array of an existential or an optional: <c>[1, "a"]</c> an <c>(any Any)[]</c>, <c>[a, b]</c> a <c>G?[]</c>.</summary>
+    /// <summary>An element type that values of other types become, each by a conversion of its own: an existential, an optional, a class, or a tuple of one.</summary>
+    static bool Widens(TypeSymbol element) =>
+        element is ExistentialTypeSymbol or OptionalTypeSymbol or NamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Actor }
+        || element is TupleTypeSymbol { ElementTypes: var parts } && parts.Any(Widens);
+
+    /// <summary>
+    ///     Whether a call's array literal, each element converted, is an array
+    ///     of an existential, an optional, a class or a tuple of one: <c>[1, "a"]</c>
+    ///     an <c>(any Any)[]</c>, <c>[a, b]</c> a <c>G?[]</c>, <c>[circle, square]</c>
+    ///     a <c>Shape[]</c>, <c>[("uv", float2)]</c> a <c>(String, TypeSymbol)[]</c>.
+    /// </summary>
     bool FitsBoxed(BoundExpression argument, TypeSymbol target) =>
         argument is BoundArray { AsWritten.IsDefaultOrEmpty: false } array && BoxedElement(target) is { } element
         && array.AsWritten.All(e => e is BoundArray && BoxedElement(element) is not null
@@ -8142,7 +8153,29 @@ public sealed partial class Binder {
             : TypeSubstitution.ContainsError(e.Type)
                 // Its error has been reported, but for a literal's of no one type.
                 ? e is not BoundArray
-                : _conversions.Classify(e.Type, element, IsLiteral(e)) is not null);
+                : _conversions.Classify(e.Type, element, IsLiteral(e)) is not null || WrittenTuple(e, element) is not null);
+
+    /// <summary>
+    ///     A tuple literal's elements, where each converts to its own element
+    ///     of a tuple type though the tuple does not: <c>("uv", float2)</c>
+    ///     for a <c>(String, TypeSymbol)</c>. Null for anything else.
+    /// </summary>
+    ImmutableArray<TypeSymbol>? WrittenTuple(BoundExpression expression, TypeSymbol target) =>
+        expression is BoundTuple { Syntax: TupleExpressionSyntax } tuple && Expand(target) is TupleTypeSymbol { ElementTypes: var parts }
+        && parts.Length == tuple.Elements.Length
+        && tuple.Elements.Zip(parts).All(p => _conversions.Classify(p.First.Type, p.Second, IsLiteral(p.First)) is not null || WrittenTuple(p.First, p.Second) is not null)
+            ? parts
+            : null;
+
+    /// <summary>An element of an argument's array literal as the element the parameter's array holds: a tuple literal element by element.</summary>
+    BoundExpression ConvertElement(BoundExpression element, TypeSymbol target) {
+        if (_conversions.Classify(element.Type, target, IsLiteral(element)) is null && WrittenTuple(element, target) is { } parts) {
+            var tuple = (BoundTuple)element;
+            return new BoundTuple(tuple.Syntax, Expand(target)!, [..tuple.Elements.Select((e, k) => ConvertElement(e, parts[k]))]);
+        }
+
+        return Convert(IsLiteralOnly(element.Syntax) ? BindExpression((ExpressionSyntax)element.Syntax, target) : element, target, element.Syntax);
+    }
 
     /// <summary>A <c>none</c> no context gave a type: an optional of nothing yet.</summary>
     static bool IsUntypedNone(BoundExpression expression) =>
@@ -10763,7 +10796,7 @@ public sealed partial class Binder {
             var made = new BoundArray(
                 writtenArray.Syntax,
                 target is OptionalTypeSymbol { UnderlyingType: var held } ? held : target,
-                [..writtenArray.AsWritten.Select(e => Convert(IsLiteralOnly(e.Syntax) ? BindExpression((ExpressionSyntax)e.Syntax, boxed) : e, boxed, e.Syntax))]
+                [..writtenArray.AsWritten.Select(e => ConvertElement(e, boxed))]
             );
             _bound[writtenArray.Syntax] = made;
             expression = made;

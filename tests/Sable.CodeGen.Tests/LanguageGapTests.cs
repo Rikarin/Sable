@@ -1409,4 +1409,71 @@ public sealed class LanguageGapTests {
                 print("\(zs ?? []) \(empty == none ? "none" : "some")")
             }
             """).Stdout);
+
+    /// <summary>
+    ///     An argument's array literal of subclass values is an array of the
+    ///     parameter's base class, of one subclass or several, and so is one
+    ///     of tuples holding them, each tuple converted element by element; an
+    ///     overload that takes the subclass's array is still the nearer one.
+    /// </summary>
+    [Fact]
+    public void AnArgumentsArrayLiteralTakesTheParametersBaseClass() =>
+        Assert.Equal(
+            """
+            prim prim
+            named prim
+            uv:prim
+            sampler:named uv:prim 2:prim
+            exact 1
+
+            """,
+            Programs.AssertAgree("""
+            module Literals
+
+            import Sable.IO
+
+            open class TypeSymbol {
+                init() { }
+                open fn name() -> String { return "type" }
+            }
+
+            final class Prim: TypeSymbol {
+                override init() { super.init() }
+                override fn name() -> String { return "prim" }
+            }
+
+            final class Named: TypeSymbol {
+                override init() { super.init() }
+                override fn name() -> String { return "named" }
+            }
+
+            fn types(_ types: TypeSymbol[:]) {
+                var names: String[>..] = []
+                for type in types {
+                    names.append(type.name())
+                }
+                print(names.joined(separator: " "))
+            }
+
+            fn parameters(_ parameters: (String, TypeSymbol)[:]) {
+                var names: String[>..] = []
+                for (name, type) in parameters {
+                    names.append("\(name):\(type.name())")
+                }
+                print(names.joined(separator: " "))
+            }
+
+            fn chosen(_ types: TypeSymbol[:]) -> String { return "base \(types.count)" }
+            fn chosen(_ types: Prim[:]) -> String { return "exact \(types.count)" }
+
+            @main
+            fn main() {
+                let prim = Prim()
+                types([prim, Prim()])
+                types([Named(), prim])
+                parameters([("uv", prim)])
+                parameters([("sampler", Named()), ("uv", prim), ("\(2)", prim)])
+                print(chosen([prim]))
+            }
+            """).Stdout);
 }

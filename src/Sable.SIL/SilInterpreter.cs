@@ -2636,6 +2636,10 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
             }
         }
 
+        if (SilBuiltins.RuntimeCall(builtin.Name) is not null) {
+            return RuntimeCall(builtin.Name, operands);
+        }
+
         if (builtin.Name.EndsWith("_Char", StringComparison.Ordinal) && operands is [Rune left, Rune right]) {
             return Builtin(builtin.Name.Replace("_Char", "_Int", StringComparison.Ordinal), [(long)left.Value, (long)right.Value]);
         }

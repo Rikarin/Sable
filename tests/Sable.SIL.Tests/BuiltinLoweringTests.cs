@@ -212,4 +212,61 @@ public sealed class BuiltinLoweringTests {
         );
         Assert.Contains("meets none", error.Message);
     }
+
+    /// <summary>
+    ///     A call into the runtime is a builtin like any other: its signature
+    ///     is C's, an <c>int32_t</c> an I32, and a declaration that says
+    ///     otherwise is reported.
+    /// </summary>
+    [Fact]
+    public void ARuntimeCallIsCheckedAgainstItsCFunction() {
+        var error = Single(ErrorCode.ERR_BuiltinSignatureMismatch, "@builtin(\"fd_close\")\nfn close(_ descriptor: Int) -> Bool");
+        Assert.Contains("(I32) -> Bool", error.Message);
+    }
+
+    /// <summary>
+    ///     The interpreter runs the runtime's calls it can — a descriptor
+    ///     duplicated and closed, closures given to C numbered — and says of
+    ///     one only the runtime has that it is the runtime's.
+    /// </summary>
+    [Fact]
+    public void TheInterpreterRunsTheRuntimesCalls() {
+        var (module, diagnostics) = Lower(
+            """
+            module Sable.Core
+            @builtin("fd_duplicate")
+            fn duplicateDescriptor(_ descriptor: I32) -> I32
+            @builtin("fd_close")
+            fn closeDescriptor(_ descriptor: I32) -> Bool
+            @builtin("callback_begin")
+            fn callbackBegin(_ closure: Int, _ confined: Bool) -> Int
+            @builtin("callback_end")
+            fn callbackEnd(_ context: Int)
+            @builtin("ipc_lock")
+            fn lockTry(_ path: Int, _ length: Int) -> Int
+            public fn probeDescriptor() -> Bool {
+                let copy = duplicateDescriptor(2)
+                return copy > 2 && closeDescriptor(copy) && !closeDescriptor(copy)
+            }
+            public fn probeCallbacks() -> Int {
+                let first = callbackBegin(0, true)
+                let second = callbackBegin(0, false)
+                callbackEnd(first)
+                callbackEnd(second)
+                return second - first
+            }
+            public fn probeLock() -> Int {
+                return lockTry(0, 0)
+            }
+            """,
+            "module M"
+        );
+        Assert.Empty(diagnostics);
+        Assert.Contains(module.Find("Sable.Core.probeLock")!.Blocks.SelectMany(static b => b.Instructions).OfType<BuiltinInst>(), static b => b.Name == "ipc_lock");
+
+        Assert.Equal(true, new SilInterpreter(module).Run("Sable.Core.probeDescriptor"));
+        Assert.Equal(1L, new SilInterpreter(module).Run("Sable.Core.probeCallbacks"));
+        var trap = Assert.Throws<SilTrap>(() => new SilInterpreter(module).Run("Sable.Core.probeLock"));
+        Assert.Contains("'sable_ipc_lock' is the runtime's", trap.Message);
+    }
 }

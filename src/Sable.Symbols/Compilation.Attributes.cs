@@ -82,7 +82,6 @@ public sealed partial class Compilation {
         ["allow"] = (AttributeTargets.Any, "a declaration"),
         ["warn"] = (AttributeTargets.Any, "a declaration"),
         ["builtin"] = (AttributeTargets.Any, "a declaration"),
-        ["intrinsic"] = (AttributeTargets.Any, "a declaration"),
     };
 
     /// <summary>What a declaration is, as an attribute's place: null for a node no attribute is written on.</summary>
@@ -200,13 +199,15 @@ public sealed partial class Compilation {
                 continue;
             }
 
-            // A Sable.Core '@intrinsic' has the body each use is lowered to;
-            // anywhere else there is none, and the declaration would be empty.
-            if (name == "intrinsic" && CoreLibrary.ModuleOf(tree) is not (CoreLibrary.ModuleName or "Sable.Interop")) {
+            // A '@builtin' that names no builtin has the body each use is
+            // lowered to, which SilGen writes for Sable.Core's and
+            // Sable.Interop's alone; anywhere else there is none, and the
+            // declaration would be empty.
+            if (name == BuiltinAttribute && attribute.ArgumentList is null && !IsCompilerWritten(CoreLibrary.ModuleOf(tree))) {
                 ReportDeclaration(
                     ErrorCode.ERR_BuiltinOutsideCore,
                     attribute.Span,
-                    "only Sable.Core and Sable.Interop may declare an '@intrinsic': its body is the compiler's, for each type it is used with"
+                    "only Sable.Core and Sable.Interop may declare a '@builtin' that names no builtin: its body is the compiler's, written for each type or call it is used with"
                 );
                 continue;
             }
@@ -821,7 +822,7 @@ public sealed partial class Compilation {
                 return;
 
             case "packed" or "discardable" or "frozen" or "immutable" or "immortal" or "polymorphic" or "noncopy" or "escaping" or "Sendable" or "flags" or "MainActor"
-                or "inline_layout" or "indirect" or "main" or "intrinsic" or "inlinable" or "vectorised" or "reassociate"
+                or "inline_layout" or "indirect" or "main" or "inlinable" or "vectorised" or "reassociate"
                 when attribute.ArgumentList is not null:
                 Malformed($"'@{name}' takes no arguments");
                 return;

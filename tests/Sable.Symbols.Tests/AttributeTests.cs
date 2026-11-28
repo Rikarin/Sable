@@ -86,9 +86,26 @@ public sealed class AttributeTests {
         Assert.Equal($"{name} is written twice on one declaration", error.Message);
     }
 
+    /// <summary>
+    ///     A '@builtin' that names no builtin is one whose body SilGen writes,
+    ///     which it does for Sable.Core's and Sable.Interop's alone: in any
+    ///     other module, the standard library's included, it is an error.
+    /// </summary>
+    [Theory]
+    [InlineData("M")]
+    [InlineData("Sable.Math")]
+    public void OnlySableCoreAndInteropDeclareABuiltinTheCompilerWrites(string module) {
+        var error = Assert.Single(Errors($"module {module}\nstruct S {{\n    @builtin\n    static fn name() -> String\n}}"));
+        Assert.Equal(ErrorCode.ERR_BuiltinOutsideCore, error.Code);
+        Assert.Contains("a '@builtin' that names no builtin", error.Message);
+    }
+
     [Fact]
-    public void OnlySableCoreDeclaresAnIntrinsic() =>
-        Assert.Equal(ErrorCode.ERR_BuiltinOutsideCore, Assert.Single(Errors("module M\nstruct S {\n    @intrinsic\n    static fn name() -> String\n}")).Code);
+    public void ABuiltinWithEmptyParenthesesNamesNone() {
+        var error = Assert.Single(Errors("module Sable.Core\nstruct S {\n    @builtin()\n    static fn name() -> String\n}"));
+        Assert.Equal(ErrorCode.ERR_MalformedBuiltin, error.Code);
+        Assert.Contains("or nothing for a body the compiler writes", error.Message);
+    }
 
     /// <summary>'@main' marks a function the process can call with nothing, one per module.</summary>
     [Theory]

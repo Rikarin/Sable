@@ -2228,6 +2228,7 @@ an optimised one; never both. A package's profile may choose with
 | `@deprecated("use X")` | any | Warning at use site |
 | `@available(macos, linux)` | any | Platform gate: a use in a build for another platform is S3096 |
 | `@extern("c", "name")` | fn | Foreign import |
+| `@builtin("name")`, `@builtin` | fn, var | The standard library's alone: a body that is the SIL builtin named (a runtime call among them), or, with no name, one the compiler writes per type or call (`Sable.Core` and `Sable.Interop`) |
 | `@export("name")` | fn, var | Foreign export |
 | `@packed` / `@align(16)` | struct | Layout control |
 | `@test` / `@bench` | fn | Collected by `sable test` / `sable bench`; `@test` may say `arguments: [...]`, `tags: [...]`, `timeout: .seconds(5)` and `traps` (docs/05 §5.1) |

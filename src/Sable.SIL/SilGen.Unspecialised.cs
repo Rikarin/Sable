@@ -1926,7 +1926,7 @@ public sealed partial class SilGen {
             }
 
             // Raw memory's values, and one shared between tasks: copied, moved and shared by its value witnesses.
-            if (IsIntrinsic(callee) && callee.ContainingSymbol is NamedTypeSymbol { Name: "RawMemory" or "Runtime", ContainingSymbol: ModuleSymbol { Name: "Sable.Core" } } intrinsic
+            if (IsCompilerWritten(callee) && callee.ContainingSymbol is NamedTypeSymbol { Name: "RawMemory" or "Runtime", ContainingSymbol: ModuleSymbol { Name: "Sable.Core" } } intrinsic
                 && (intrinsic.Name == "RawMemory" || callee.Name == "share")) {
                 return Simple(call.Type) && call.Arguments.All(a => Simple(a.Type));
             }
@@ -1937,7 +1937,7 @@ public sealed partial class SilGen {
             }
 
             // A task's, which the compiler writes: its class is one for every result.
-            if (IsIntrinsic(callee) && ReferenceEquals(callee.ContainingSymbol, generator.Core.Task)) {
+            if (IsCompilerWritten(callee) && ReferenceEquals(callee.ContainingSymbol, generator.Core.Task)) {
                 return TasksCompiledOnce && Simple(call.Type) && call.Arguments.All(a => Simple(a.Type)) && call.Receiver is null or BoundTypeExpression or { Type: NamedTypeSymbol } || No();
             }
 

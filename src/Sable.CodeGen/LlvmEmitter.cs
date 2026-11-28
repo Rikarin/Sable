@@ -308,6 +308,7 @@ public sealed partial class LlvmEmitter {
         output.Append(MetadataDeclarations);
         output.Append(IntrinsicDeclarations);
         output.Append(MathDeclarations);
+        output.Append(RuntimeCallDeclarations);
         foreach (var declaration in _simdDeclarations) {
             output.Append(declaration).Append('\n');
         }
@@ -521,6 +522,22 @@ public sealed partial class LlvmEmitter {
     ///     arithmetic, and the floats' IEEE operations.
     /// </summary>
     static readonly string IntrinsicDeclarations = BuildIntrinsicDeclarations();
+
+    /// <summary>The runtime's C function behind each of <see cref="SilBuiltins.RuntimeCall" />, declared as C has it.</summary>
+    static readonly string RuntimeCallDeclarations = string.Concat(
+        SilBuiltins.RuntimeCalls.Where(static n => !Declarations.Contains($"@sable_{n}(", StringComparison.Ordinal)).Select(static n => {
+            var (result, parameters) = SilBuiltins.RuntimeCall(n)!.Value;
+            return $"declare {(result == 'v' ? "void" : RuntimeCallType(result))} @sable_{n}({string.Join(", ", parameters.Select(static k => RuntimeCallType(k, parameter: true)))})\n";
+        }));
+
+    /// <summary>The LLVM type a runtime call passes (its attribute after it) or gives (before it) a value of the kind as.</summary>
+    static string RuntimeCallType(char kind, bool parameter = false) =>
+        kind switch {
+            'b' => parameter ? "i1 zeroext" : "zeroext i1",
+            'w' => "i32",
+            'p' => "ptr",
+            _ => "i64",
+        };
 
     static string BuildIntrinsicDeclarations() {
         var text = new StringBuilder();
@@ -5615,6 +5632,28 @@ public sealed partial class LlvmEmitter {
                     Line($"store i64 0, ptr {ThreadLocalCache().Key}");
                     Line($"call void @sable_thread_local_free(i64 {operands[0]})");
                     return;
+
+                // A call into the runtime and no more: its C function, given
+                // the operands, an address as a pointer.
+                case var runtimeCall when SilBuiltins.RuntimeCall(runtimeCall) is (var callResult, var callParameters): {
+                    var passed = callParameters.Select((kind, i) => kind == 'p' ? $"ptr {RawAddress(operands[i])}" : $"{RuntimeCallType(kind, parameter: true)} {operands[i]}").ToList();
+                    var call = $"@sable_{runtimeCall}({string.Join(", ", passed)})";
+                    switch (callResult) {
+                        case 'v':
+                            Line($"call void {call}");
+                            break;
+                        case 'p':
+                            var pointer = Fresh();
+                            Line($"{pointer} = call ptr {call}");
+                            Line($"{Result()} = ptrtoint ptr {pointer} to i64");
+                            break;
+                        default:
+                            Line($"{Result()} = call {RuntimeCallType(callResult)} {call}");
+                            break;
+                    }
+
+                    return;
+                }
 
                 case var net when net.StartsWith("net_", StringComparison.Ordinal) || net.StartsWith("thread_", StringComparison.Ordinal)
                                   || net.StartsWith("task_local_", StringComparison.Ordinal): {

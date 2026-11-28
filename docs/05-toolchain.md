@@ -864,7 +864,7 @@ read of another unit's declaration is now a fact on its symbol (#182, stage
 `contains`) rather than an empty `DeclaringSyntax`; `Symbol.Attributes`,
 each attribute's name and argument list as written, with those of the
 extension a member is declared in — `@inline(always|never)`, `@main`,
-`@intrinsic`, `@indirect`, `@MainActor` and a type's reflected attribute
+`@builtin`, `@indirect`, `@MainActor` and a type's reflected attribute
 names are read there; `IsNonisolated`; `FunctionSymbol.HasBody`; and a
 type's const-generic predicates, bound once as `ValuePredicate`s that are
 evaluated without syntax. Enum raw values were facts already. Lowering's

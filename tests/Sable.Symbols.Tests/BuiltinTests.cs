@@ -88,7 +88,7 @@ public sealed class BuiltinTests {
         );
 
     [Theory]
-    [InlineData("@builtin public fn a() -> String", "one string literal")]
+    [InlineData("@builtin() public fn a() -> String", "one string literal")]
     [InlineData("@builtin(\"string_trimmed\", \"string_count\") public fn a() -> String", "one string literal")]
     [InlineData("@builtin(trimmed) public fn a() -> String", "one string literal")]
     [InlineData("@builtin(\"\") public fn a() -> String", "one string literal")]

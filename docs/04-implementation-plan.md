@@ -1618,7 +1618,13 @@ through, I32 dot products and products into a third array, F64 dot products
 sum with `@reassociate`. An Int dot product does not: NEON has no 64-bit
 multiply. `contains` and a byte search are the library's own vector code
 (`Array+VectorSearch.sb`, the runtime's byte search), as their early exits
-are not LLVM's to take over an array whose end it cannot see.
+are not LLVM's to take over an array whose end it cannot see. On x86-64
+(`OnX64TheGoldensVectorizeAsThatTargetCan`, run where the host is x86-64, as
+CI's Linux x64 is, and checked here by building for `x86_64-apple-darwin`):
+the I32 dot product, `map` and the total of a choice vectorise; an F64 dot
+product in order does not; and products of I32s into a third array do not
+either, the copy keeping a call LLVM cannot widen ("call instruction cannot
+be vectorized").
 
 **Against C and .NET.** The goldens as benchmarks (`dot-f64`, `dot-i32`,
 `map-array`, `array-contains`, and `byte-search`), with their ports,

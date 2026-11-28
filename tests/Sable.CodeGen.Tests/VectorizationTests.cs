@@ -511,6 +511,35 @@ public sealed class VectorizationTests {
         }
     }
 
+    /// <summary>
+    ///     The goldens as x86-64 has them, where they differ from arm64's:
+    ///     an I32 dot product vectorises, an F64 dot product added in order
+    ///     does not (only with <c>@reassociate</c>), 'map' of an Int or F64
+    ///     array into a new one does, and so does a total added to in a choice.
+    ///     (Products of I32s into a third array do not there: the copy keeps a
+    ///     call LLVM cannot widen.) Checked by building for x86_64-apple-darwin
+    ///     from arm64; run where the host is x86-64 (CI's Linux x64), skipped elsewhere.
+    /// </summary>
+    [X64Fact("the loop vectoriser's choices are the target's, and this host builds for its own")]
+    public void OnX64TheGoldensVectorizeAsThatTargetCan() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        var products = Report(Programs.Program(Products,
+            "    let one = blackBox(1)\n    let f = F64(one)\n    let h = I32(one)\n    var c: I32[>..] = [h]\n    product32([h], [h + 1], &c)\n    print(\"\\(dot([f], [f])) \\(dot32([h, h], [h, h])) \\(c[0])\")"));
+        Assert.False(products.Any(l => l.Line is >= 4 and <= 8 && l.Vectorized), VectorizationReport.Format(products)); // F64, in order
+        Assert.True(products.Any(l => l.Line is >= 14 and <= 18 && l.Vectorized), VectorizationReport.Format(products)); // I32 dot
+        var choices = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(positives([one, -one, one + 1]))"));
+        Assert.True(choices.Any(l => l.Line is >= 3 and <= 7 && l.Vectorized), VectorizationReport.Format(choices)); // a total in a choice
+
+        using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
+        var maps = Report(Programs.Program(Maps,
+            "    let one = blackBox(1)\n    let f = F64(one)\n    print(\"\\(doubled([one, one + 1])[1]) \\(halves([f])[0]) \\(names([one])[0]) \\(evens([one + 1])[0])\")"));
+        var mapped = maps.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) && l.Line == 23).ToList();
+        Assert.True(mapped.Count(static l => l.Vectorized) >= 2, VectorizationReport.Format(maps));
+    }
+
     const string Filters = """
                            fn kept(_ a: Int[>..], _ m: Int) -> Int =>
                                a.lazy.filter { $0 % m != 0 }.map { $0 * 2 }.reduce(0) { $0 + $1 }

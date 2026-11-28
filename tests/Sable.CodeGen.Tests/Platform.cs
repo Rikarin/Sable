@@ -66,3 +66,15 @@ public sealed class PosixTheoryAttribute : TheoryAttribute {
         }
     }
 }
+
+/// <summary>
+///     A fact about what x86-64 code does — the loop vectoriser's choices for
+///     that target — run where the host is x86-64, skipped elsewhere with why.
+/// </summary>
+public sealed class X64FactAttribute : FactAttribute {
+    public X64FactAttribute(string why) {
+        if (System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64) {
+            Skip = "Only on x86-64: " + why;
+        }
+    }
+}

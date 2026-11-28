@@ -1049,4 +1049,108 @@ public sealed class LanguageGapTests {
                 print(Box<F32>(value: 2).kind())
             }
             """).Stdout);
+
+    /// <summary>
+    ///     An overriding property is read through the object's class: one written
+    ///     <c>=&gt; e</c>, one through a class in between, and an abstract class's
+    ///     abstract property, read and written, in a generic class too.
+    /// </summary>
+    [Fact]
+    public void PropertyOverridesDispatchThroughTheClass() =>
+        Assert.Equal(
+            """
+            derived derived
+            derived derived
+            7 9
+            test base
+            25 square
+            5 int
+
+            """,
+            Programs.AssertAgree("""
+            module Overriding
+
+            import Sable.IO
+
+            open class Base {
+                init() { }
+                open var block: String {
+                    get {
+                        return "base"
+                    }
+                }
+                open var arrow: String => "base"
+                fn both() -> String { return "\(block) \(arrow)" }
+            }
+
+            abstract class Middle: Base {
+                abstract var kind: Int { get }
+            }
+
+            final class Derived: Middle {
+                override init() { super.init() }
+                override var block: String {
+                    get {
+                        return "derived"
+                    }
+                }
+                override var arrow: String => "derived"
+                override var kind: Int => 7
+            }
+
+            final class Other: Middle {
+                override init() { super.init() }
+                override var block: String => "test"
+                override var kind: Int { get { return 9 } }
+            }
+
+            abstract class Shape {
+                init() { }
+                abstract var area: Int { get set }
+                abstract var name: String { get }
+            }
+
+            final class Square: Shape {
+                var side = 1
+                override init() { super.init() }
+                override var area: Int {
+                    get { return side * side }
+                    set { side = newValue }
+                }
+                override var name: String => "square"
+            }
+
+            abstract class Box<T> {
+                init() { }
+                abstract var value: T { get set }
+                abstract var name: String { get }
+            }
+
+            final class IntBox: Box<Int> {
+                var stored = 0
+                override init() { super.init() }
+                override var value: Int {
+                    get { return stored }
+                    set { stored = newValue }
+                }
+                override var name: String => "int"
+            }
+
+            @main
+            fn main() {
+                let base: Base = Derived()
+                print("\(base.block) \(base.arrow)")
+                print(base.both())
+                let middle: Middle = Derived()
+                let other: Middle = Other()
+                print("\(middle.kind) \(other.kind)")
+                print(other.both())
+                let shape: Shape = Square()
+                shape.area = 5
+                print("\(shape.area) \(shape.name)")
+                let box: Box<Int> = IntBox()
+                box.value = 5
+                print("\(box.value) \(box.name)")
+            }
+            """).Stdout);
 }

@@ -451,7 +451,11 @@ public sealed partial class SilGen {
 
         foreach (var field in declarations.OfType<FieldSymbol>()) {
             foreach (var (accessor, isRequirement) in _compilation.InterfaceAccessors(field)) {
-                if (isRequirement) {
+                // An abstract class's abstract property, as one from source.
+                if (isRequirement && field.ContainingSymbol is NamedTypeSymbol { TypeKind: TypeKind.Class }) {
+                    (accessor.IsMutating ? _setters : _getters)[field] = accessor;
+                    functions.Add(new(accessor, null, model));
+                } else if (isRequirement) {
                     if (accessor.IsMutating) {
                         _setters[field] = accessor;
                     }
@@ -534,8 +538,16 @@ public sealed partial class SilGen {
             // which the setter the compiler writes for it calls.
             foreach (var accessor in Declarations(tree).OfType<AccessorSyntax>()) {
                 // A protocol's settable property's setter: what a witness table's entry for it is (#297), with no body to lower.
-                if (accessor.Keyword.Kind == SyntaxKind.SetKeyword && model.GetRequirementAccessor(accessor) is { ContainingSymbol: FieldSymbol required } requirementSetter) {
+                if (accessor.Keyword.Kind == SyntaxKind.SetKeyword && model.GetRequirementAccessor(accessor) is { ContainingSymbol: FieldSymbol { ContainingSymbol: NamedTypeSymbol { TypeKind: TypeKind.Protocol } } required } requirementSetter) {
                     _setters[required] = requirementSetter;
+                    continue;
+                }
+
+                // An abstract class's abstract property: accessors with no body, whose slots its overrides fill.
+                if (accessor.Keyword.Kind is SyntaxKind.GetKeyword or SyntaxKind.SetKeyword
+                    && model.GetRequirementAccessor(accessor) is { ContainingSymbol: FieldSymbol { ContainingSymbol: NamedTypeSymbol { TypeKind: TypeKind.Class } } held } slot) {
+                    (accessor.Keyword.Kind == SyntaxKind.GetKeyword ? _getters : _setters)[held] = slot;
+                    functions.Add(new(slot, accessor, model));
                     continue;
                 }
 
@@ -1069,7 +1081,7 @@ public sealed partial class SilGen {
         do {
             while (_pending.Count > 0) {
                 var (symbol, name, type, substitution) = _pending.Dequeue();
-                if (symbol is { IsAbstract: true, FunctionKind: FunctionKind.Ordinary }) {
+                if (symbol is { IsAbstract: true, FunctionKind: FunctionKind.Ordinary } or { FunctionKind: FunctionKind.Accessor, ContainingSymbol: FieldSymbol { IsAbstract: true } }) {
                     AbstractStub(symbol, name, type);
                 } else if (_localGenerics.TryGetValue(symbol, out var local)) {
                     LowerLocalFunction(symbol, local.Body, name, type, local.Source, substitution, _localGenericClosures.GetValueOrDefault(name));
@@ -1912,7 +1924,8 @@ public sealed partial class SilGen {
                 .SelectMany(f => new[] { GetterOf(f), SetterOf(f) })
                 .OfType<FunctionSymbol>();
             foreach (var method in symbol.OriginalDefinition.Members.OfType<FunctionSymbol>().Concat(accessors)) {
-                if (method is { FunctionKind: FunctionKind.Ordinary, IsStatic: false, IsAbstract: true } && method.ContainingSymbol is NamedTypeSymbol && !IsGeneric(method)) {
+                if (method is { FunctionKind: FunctionKind.Ordinary, IsStatic: false, IsAbstract: true } && method.ContainingSymbol is NamedTypeSymbol && !IsGeneric(method)
+                    || method is { FunctionKind: FunctionKind.Accessor, ContainingSymbol: FieldSymbol { IsAbstract: true } } && !IsGeneric(method)) {
                     AbstractStub(method);
                 }
 

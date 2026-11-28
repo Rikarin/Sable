@@ -1567,4 +1567,81 @@ public sealed class LanguageGapTests {
                 print(guarded(items[1]))
             }
             """).Stdout);
+
+    /// <summary>
+    ///     <c>catch let error</c> and <c>catch _</c> take every error, as a bare
+    ///     <c>catch</c> does: around a call that throws another type than the
+    ///     function, nothing is left to convert to the function's; a guarded
+    ///     one still passes on what it does not take.
+    /// </summary>
+    [Fact]
+    public void ACatchThatBindsTheErrorTakesEveryError() =>
+        Assert.Equal(
+            """
+            outer: inner
+            wildcard
+            passed on: inner
+
+            """,
+            Programs.AssertAgree("""
+            module Catches
+
+            import Sable.IO
+
+            @derive(Debug)
+            struct Outer: Error {
+                let message: String
+                fn description() -> String { return message }
+            }
+
+            @derive(Debug)
+            struct Inner: Error {
+                fn description() -> String { return "inner" }
+            }
+
+            fn openIt() throws(Inner) -> Int {
+                throw Inner()
+            }
+
+            fn load() throws(Outer) -> Int {
+                do {
+                    var n = 0
+                    n = try openIt()
+                    return n
+                } catch let error {
+                    throw Outer(message: "outer: \(error.description())")
+                }
+            }
+
+            fn quiet() throws(Outer) -> Int {
+                do {
+                    return try openIt()
+                } catch _ {
+                    return -1
+                }
+            }
+
+            fn guarded() throws(Inner) -> Int {
+                do {
+                    return try openIt()
+                } catch let error where error.description() == "other" {
+                    return 0
+                }
+            }
+
+            @main
+            fn main() {
+                do {
+                    _ = try load()
+                } catch let error {
+                    print(error.message)
+                }
+                print(try! quiet() == -1 ? "wildcard" : "no")
+                do {
+                    _ = try guarded()
+                } catch let error {
+                    print("passed on: \(error.description())")
+                }
+            }
+            """).Stdout);
 }

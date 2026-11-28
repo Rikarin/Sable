@@ -7062,8 +7062,9 @@ public sealed partial class SilGen {
             // the last catch takes everything, when nothing gets this far.
             // Where nothing outside could take it, the binder has checked
             // that the catches cover every error.
+            // 'catch let error' and 'catch _' take everything, as a bare 'catch' does.
             var last = doStatement.Catches[^1];
-            if (last.Pattern is null && last.Guard is null || _handlers.Count == 0 && function.Type.Thrown is null) {
+            if (last.Pattern is null or BoundBindingPattern or BoundWildcardPattern && last.Guard is null || _handlers.Count == 0 && function.Type.Thrown is null) {
                 Jump(new UnreachableInst());
             } else {
                 RouteError(error, doStatement.Syntax);

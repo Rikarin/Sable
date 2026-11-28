@@ -222,7 +222,7 @@ public sealed class LendInlineArrays : ISilPass {
                                                                     && inPlace.Operands.Skip(1).All(o => !ReferenceEquals(o, holder))
                                                                     && (name is "array_count" or "array_get" or "array_get_borrowed" or "array_make_unique"
                                                                         || change && name is "array_set" or "array_set_unique" or "array_element_addr" or "array_element_addr_unique"
-                                                                            or "array_rotate" or "array_store_slice" or "bytes_secure_zero" or "bytes_random"
+                                                                            or "array_rotate" or "array_store_slice" or "bytes_secure_zero" or "bytes_random" or "bytes_from_raw"
                                                                         || change && name.StartsWith("bytes_store_", StringComparison.Ordinal)
                                                                         || change && SimdBuiltins.Is(name) && SimdBuiltins.Op(name) is "store" or "store_unique"):
                         if (inPlace.Name == "array_get_borrowed" && !inPlace.Type.IsTrivial) {

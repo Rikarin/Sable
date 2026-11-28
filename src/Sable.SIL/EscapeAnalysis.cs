@@ -554,7 +554,7 @@ public sealed class PromoteToStack : ISilPass {
         instruction is BuiltinInst builtin
         && (builtin.Name is "array_append" or "array_set" or "array_set_unique" or "array_make_unique" or "array_remove_last" or "array_clear" or "array_truncate" or "array_reserve"
                 or "array_rotate" or "array_store_slice" or "array_append_utf8" or "array_append_repeating" or "array_append_holes" or "array_take" or "array_append_all"
-                or "bytes_secure_zero" or "bytes_random"
+                or "bytes_secure_zero" or "bytes_random" or "bytes_from_raw"
             || builtin.Name.StartsWith("bytes_store_", StringComparison.Ordinal)
             || SimdBuiltins.Is(builtin.Name) && SimdBuiltins.Op(builtin.Name) is "store" or "store_unique")
         && value.Type is AddressType

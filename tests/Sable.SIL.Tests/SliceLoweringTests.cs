@@ -494,6 +494,38 @@ public sealed class SliceLoweringTests {
     }
 
     /// <summary>
+    ///     An inline array passed inout to a callee that copies raw memory
+    ///     over its bytes (<c>bytes_from_raw</c>, NativeMemory's copy) and
+    ///     keeps nothing is lent where it is, as one whose bytes are zeroed is.
+    /// </summary>
+    [Fact]
+    public void AnInlineArrayFilledFromRawMemoryIsLent() {
+        var module = Lower(
+            """
+            fn fill(_ bytes: inout U8[:]) {
+                unsafe {
+                    let memory = NativeMemory.allocate(byteCount: 4)
+                    defer { NativeMemory.deallocate(memory) }
+                    NativeMemory.copy(from: [5, 6, 7, 8], to: memory)
+                    NativeMemory.copy(from: memory, to: &bytes, at: 1, byteCount: 4)
+                }
+            }
+
+            fn filled() -> Int {
+                var bytes: U8[..8] = [0, 0, 0, 0, 0, 0]
+                fill(&bytes)
+                return Int(bytes[1]) * 10 + Int(bytes[4])
+            }
+            """
+        );
+
+        var text = SilPrinter.Print(module.Functions.Single(static f => f.Name == "M.filled"));
+        Assert.Contains("builtin \"fixed_lend_mut\"", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("fixed_lend_mut_copy", text, StringComparison.Ordinal);
+        Assert.Equal(58L, new SilInterpreter(module).Run("M.filled"));
+    }
+
+    /// <summary>
     ///     An inline array that is a field — of a struct through <c>self</c>,
     ///     <c>mutating</c> or not, of a struct passed inout, of a class — is
     ///     lent to a callee that keeps nothing, as a local is (#356), also as

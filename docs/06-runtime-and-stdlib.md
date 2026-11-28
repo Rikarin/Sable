@@ -1138,7 +1138,7 @@ Sable.Math.Geometry Vector2, Vector3, Vector4, Matrix3x2, Matrix3x3, Matrix4x4,
 Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     OpenOptions (positional reads and writes, metadata,
                     setLength, sync), BufferedReader BufferedWriter
-                    MemoryStream TextReader TextWriter, File (bytes, text,
+                    MemoryStream TextReader EncodingWriter, File (bytes, text,
                     lazy lines, copied, renamed, moved, linked, metadata,
                     permissions and times), Directory (create, list, lazy
                     entries, walk, glob, copy, remove, recursively too),

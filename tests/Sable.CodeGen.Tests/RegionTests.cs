@@ -610,6 +610,128 @@ public sealed class RegionTests {
         );
     }
 
+    // A growable array held in a region keeps its elements in the region's
+    // memory (runtime/arrays.c's region arrays): grown there many times,
+    // its elements destroyed as the region ends, moved to the heap where a
+    // copy is kept past the region, a nested block or a reset, and copied
+    // to the heap where a copy of it is written to.
+    const string RegionArrays = """
+                                fn fill(_ numbers: inout Int[>..], _ n: Int) {
+                                    for i in 0..<n {
+                                        numbers.append(i)
+                                    }
+                                }
+
+                                fn sum(_ numbers: Int[>..]) -> Int {
+                                    var total = 0
+                                    for value in numbers {
+                                        total += value
+                                    }
+                                    return total
+                                }
+                                """;
+
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void ARegionArrayGrowsInTheRegionAndIsMovedOutWhereACopyOutlivesIt(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        Assert.Equal(
+            "5000 12497500\n100 5002 5\n5002 7\nfirst released with the region\nsecond released with the region\n1000 499500\n"
+            + "after\n5001 12497501 300 w299 100 4950 5 10 2000 1999000\n",
+            AssertAgree(
+                Program(
+                    Declarations + "\n" + RegionArrays,
+                    """
+                        var owned: Int[>..] = []
+                        var words: String[>..] = []
+                        var inner: Int[>..] = []
+                        var grown: Int[>..] = []
+                        var kept: Int[>..] = []
+                        region pool {
+                            let numbers = pool.alloc(Int[>..]())
+                            fill(&numbers, 5000)
+                            print("\(numbers.count) \(sum(numbers))")
+                            owned = numbers.toOwned()
+                            numbers.append(-1)
+                            let labels = pool.alloc(String[>..]())
+                            for i in 0..<300 {
+                                labels.append("w\(i)")
+                            }
+                            words = labels.toOwned()
+                            let noisy = pool.alloc(Noisy[>..]())
+                            noisy.append(Noisy("first"))
+                            noisy.append(Noisy("second"))
+                            let four = pool.alloc(Int[>..]())
+                            fill(&four, 4)
+                            region frame = pool {
+                                let local = frame.alloc(Int[>..]())
+                                fill(&local, 100)
+                                numbers.append(7)
+                                four.append(4)
+                                inner = local.toOwned()
+                                print("\(local.count) \(numbers.count) \(four.count)")
+                            }
+                            grown = four.toOwned()
+                            print("\(numbers.count) \(numbers[5001])")
+                            pool.reset()
+                            let again = pool.alloc(Int[>..]())
+                            fill(&again, 1000)
+                            print("\(again.count) \(sum(again))")
+                            let more = pool.alloc(Int[>..]())
+                            fill(&more, 2000)
+                            kept = more
+                        }
+                        print("after")
+                        owned.append(1)
+                        print("\(owned.count) \(sum(owned)) \(words.count) \(words[299]) \(inner.count) \(sum(inner)) \(grown.count) \(sum(grown)) \(kept.count) \(sum(kept))")
+                    """
+                )
+            ).Stdout
+        );
+    }
+
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void ARegionArrayOfAGenericElementIsTheRegions(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        Assert.Equal(
+            "3 c\n200 x199\n",
+            AssertAgree(
+                Program(
+                    """
+                    fn collect<T>(in r: Region, _ values: T[>..], times: Int) -> Int {
+                        let held = r.alloc(T[>..]())
+                        for _ in 0..<times {
+                            for value in values {
+                                held.append(value)
+                            }
+                        }
+                        return held.count
+                    }
+
+                    fn last<T>(_ values: T[>..]) -> T {
+                        return values[values.count - 1]
+                    }
+                    """,
+                    """
+                        var copied: String[>..] = []
+                        region arena {
+                            print("\(collect(in: arena, ["a", "b", "c"], times: 1)) c")
+                            let names = arena.alloc(String[>..]())
+                            for i in 0..<200 {
+                                names.append("x\(i)")
+                            }
+                            copied = names
+                        }
+                        print("\(copied.count) \(last(copied))")
+                    """
+                )
+            ).Stdout
+        );
+    }
+
     // With SABLE_CHECK_REGIONS (runtime/references.c): what a reset gives
     // back is poisoned, and a value's guard bytes are checked as it goes.
     // Native only: the interpreter's region has no bytes to poison, and
@@ -678,6 +800,68 @@ public sealed class RegionTests {
         var run = BuildAndRun(Program(RawCell, body), environment: CheckingRegions);
         Assert.NotEqual(0, run.ExitCode);
         Assert.Contains("a write ran past a value of 8 bytes in a region: the guard bytes after it were overwritten", run.Stderr);
+        Assert.DoesNotContain("after", run.Stdout);
+    }
+
+    [Theory]
+    [InlineData(false, "0\n")]
+    [InlineData(true, "222\n")]
+    public void WhatAResetGivesBackOfARegionArrayIsPoisonedWhenRegionsAreChecked(bool checking, string expected) {
+        if (!CanBuild) {
+            return;
+        }
+
+        var run = BuildAndRun(
+            Program(
+                "",
+                """
+                    region pool {
+                        let numbers = pool.alloc(Int[>..]())
+                        for i in 0..<100 {
+                            numbers.append(i + 1)
+                        }
+                        var address = 0
+                        Memory.withPointer(to: &numbers[50]) { address = $0.address }
+                        pool.reset()
+                        unsafe {
+                            print(RawPtr<U8>(address: address).load())
+                        }
+                    }
+                """
+            ),
+            environment: checking ? CheckingRegions : null
+        );
+        Assert.Equal(expected, run.Stdout);
+        Assert.Equal(0, run.ExitCode);
+    }
+
+    [Fact]
+    public void AWritePastARegionArraysElementsInACheckedRegionIsCaught() {
+        if (!CanBuild) {
+            return;
+        }
+
+        var body = """
+                       region pool {
+                           let numbers = pool.alloc(Int[>..]())
+                           numbers.reserveCapacity(4)
+                           for i in 0..<4 {
+                               numbers.append(i)
+                           }
+                           var address = 0
+                           Memory.withPointer(to: &numbers[3]) { address = $0.address }
+                           unsafe {
+                               RawPtr<U8>(address: address + 8).store(7)
+                           }
+                           print("written")
+                       }
+                       print("after")
+                   """;
+        var plain = BuildAndRun(Program("", body));
+        Assert.Equal("written\nafter\n", plain.Stdout);
+        var run = BuildAndRun(Program("", body), environment: CheckingRegions);
+        Assert.NotEqual(0, run.ExitCode);
+        Assert.Contains("a write ran past a value of 32 bytes in a region: the guard bytes after it were overwritten", run.Stderr);
         Assert.DoesNotContain("after", run.Stdout);
     }
 }

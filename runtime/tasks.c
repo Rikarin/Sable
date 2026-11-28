@@ -335,6 +335,7 @@ static void share_push(void *pointer) {
         return;
     }
 
+    region_array_share(object);
     flags_set(object, SABLE_SHARED);
     if (share_count == share_capacity) {
         share_capacity = share_capacity < 64 ? 64 : share_capacity * 2;

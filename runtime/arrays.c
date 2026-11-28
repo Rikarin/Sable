@@ -340,10 +340,200 @@ void sable_array_foreign_end(int64_t at) {
     sable_release(array);
 }
 
+// ---- Region arrays --------------------------------------------------------
+
+// A growable array held in a region ('arena.alloc(Token[>..]())', docs/02
+// §2.1): compiled code hands the array it moved into the region's memory to
+// sable_region_array, which makes it one of these. Its header is counted on
+// the heap as any array's is — a copy of the array, a slice of it, may be
+// kept past the region — and its elements are in the region's memory,
+// bumped there: growing takes a new block of the region and leaves the old
+// one (poisoned under SABLE_CHECK_REGIONS, and guarded as any value in the
+// region is), and nothing but the region frees them, as it ends, resets or
+// a nested block of it ends. The header says so by SABLE_REGION_ELEMENTS,
+// which only the slow paths test — growing, the last release, sharing — so
+// that a heap array's are as they were and the fast paths compiled code
+// takes inline are the same for both. Its last release destroys its
+// elements, as any array's does (a loop that trivially destructible
+// elements skip), and takes its entry out of the region's list.
+//
+// What is still held as its memory is given back — a copy kept outside the
+// region, a slice — is moved to the heap then (region_arrays_leave), and is
+// an array as any other from then on. A copy written to while shared is
+// copied to the heap, as any array's is (copy-on-write), as is one grown in
+// a nested block of its region, which gives its memory back first, or
+// shared with another thread, as a region is the thread's that made it.
+typedef struct RegionArray {
+    SableArray array;
+    SableRegion *region;
+    struct RegionArray *older, *newer; // the region's list of them
+    int64_t depth;                     // how many nested blocks of the region were open when it was made
+} RegionArray;
+
+static bool uniquely_held(const SableArray *array);
+static void share_copy(SableArray *copy, const SableArray *array);
+
+static inline bool in_region(const SableArray *array) {
+    return (object_flags(&array->header) & SABLE_REGION_ELEMENTS) != 0;
+}
+
+// Out of its region's list: no longer the region's to move out.
+static void region_array_forget(RegionArray *held) {
+    if (held->newer != NULL) {
+        held->newer->older = held->older;
+    } else {
+        held->region->arrays = held->older;
+    }
+
+    if (held->older != NULL) {
+        held->older->newer = held->newer;
+    }
+
+    flags_clear(&held->array.header, SABLE_REGION_ELEMENTS);
+}
+
+// The elements moved to the heap's memory, kept as they are.
+static void region_array_move_out(RegionArray *held) {
+    SableArray *array = &held->array;
+    int64_t size = array->header.type->element_size;
+    char *own = array->capacity == 0 ? NULL : buffer_alloc(array->capacity * size);
+    if (array->count > 0 && size > 0) {
+        memcpy(own, array->elements, (size_t)(array->count * size));
+    }
+
+    array->elements = own;
+}
+
+// Those made in the blocks being closed are the newest: a block's arrays
+// are made after its encloser's, and those of a block closed before it have
+// left already.
+static void region_arrays_leave(SableRegion *region, int64_t depth) {
+    while (region->arrays != NULL && region->arrays->depth > depth) {
+        RegionArray *held = region->arrays;
+        region_array_move_out(held);
+        region_array_forget(held);
+    }
+}
+
+// A region array about to be reached by another thread: on the heap first.
+static void region_array_share(SableObject *object) {
+    if ((object_flags(object) & SABLE_REGION_ELEMENTS) && object->type->destroy == sable_array_destroy) {
+        RegionArray *held = (RegionArray *)(void *)object;
+        region_array_move_out(held);
+        region_array_forget(held);
+    }
+}
+
+// Room for 'size' bytes of elements in the region: none for none.
+static char *region_elements(SableRegion *region, int64_t size) {
+    return size == 0 ? NULL : sable_region_alloc(region, size, NULL);
+}
+
+// An array of the region, empty, with room for 'capacity' elements.
+static SableArray *region_array_make(SableRegion *region, const SableMetadata *type, int64_t capacity) {
+    RegionArray *held = sable_alloc(type, (int64_t)sizeof(RegionArray));
+    held->array.header.flags |= SABLE_REGION_ELEMENTS;
+    held->region = region;
+    held->depth = region->mark_count;
+    held->older = region->arrays;
+    if (held->older != NULL) {
+        held->older->newer = held;
+    }
+    region->arrays = held;
+    held->array.capacity = capacity;
+    held->array.elements = region_elements(region, capacity * type->element_size);
+    return &held->array;
+}
+
+// The array at '*slot', which 'arena.alloc' has just moved into the region's
+// memory, made the region's: its elements moved to the region — or copied,
+// where another reference shares its buffer — and from then on grown there.
+void sable_region_array(void *pointer, SableArray **slot, const SableMetadata *type) {
+    SableRegion *region = pointer;
+    SableArray *array = *slot;
+    if (array != NULL && in_region(array)) {
+        return;
+    }
+
+    int64_t count = array == NULL ? 0 : array->count;
+    SableArray *made = region_array_make(region, type, count);
+    if (array != NULL) {
+        if (uniquely_held(array)) {
+            if (count > 0 && type->element_size > 0) {
+                memcpy(made->elements, array->elements, (size_t)(count * type->element_size));
+            }
+
+            // Moved: the old buffer goes with nothing left in it to destroy.
+            array->count = 0;
+        } else {
+            elements_copy(type, made->elements, array->elements, count);
+        }
+
+        made->count = count;
+        share_copy(made, array);
+        sable_release(array);
+    }
+
+    *slot = made;
+}
+
+// Whether the block of 'old' bytes at 'at' is the last the region bumped and
+// has room after it to be 'size': it is then made so, as nothing follows it.
+// (Not where regions are checked, which puts guard bytes after it.)
+static bool region_grow_in_place(SableRegion *region, char *at, int64_t old, int64_t size) {
+    SableChunk *chunk = region->chunk;
+    if (at == NULL || region->checking || chunk == NULL) {
+        return false;
+    }
+
+    size_t from = ((size_t)old + 15) & ~(size_t)15, to = ((size_t)size + 15) & ~(size_t)15;
+    if (at + from != chunk->bytes + chunk->used || chunk->used - from + to > chunk->size) {
+        return false;
+    }
+
+    chunk->used = chunk->used - from + to;
+    return true;
+}
+
+// A region array's elements given room for 'size' bytes, keeping the first
+// 'old': where it is, when it is the last thing in the region and there is
+// room after it; else a new block of the region, the old one left to it; or, in a nested
+// block opened since the array was made, the heap's, as the block gives
+// back its memory before the array goes.
+static char *region_array_grow(SableArray *array, int64_t old, int64_t size) {
+    RegionArray *held = (RegionArray *)array;
+    SableRegion *region = held->region;
+    int64_t kept = old < size ? old : size;
+    char *grown;
+    if (region->mark_count != held->depth) {
+        grown = buffer_alloc(size);
+        region_array_forget(held);
+    } else if (region_grow_in_place(region, array->elements, old, size)) {
+        return array->elements;
+    } else {
+        grown = region_elements(region, size);
+    }
+
+    if (kept > 0) {
+        memcpy(grown, array->elements, (size_t)kept);
+    }
+
+    if (region->checking && old > 0) {
+        memset(array->elements, REGION_POISON, (size_t)old);
+    }
+
+    return grown;
+}
+
 // The elements given room for 'size' bytes, keeping the first 'old': out of
 // the frame, the first time an array made there grows; out of C's memory,
-// the first time a foreign one does.
+// the first time a foreign one does; into a new block of its region, for a
+// region array.
 static char *resize_elements(SableArray *array, int64_t old, int64_t size) {
+    if (in_region(array)) {
+        return region_array_grow(array, old, size);
+    }
+
     if (is_foreign(array) && !((ForeignArray *)array)->owned) {
         ForeignArray *foreign = (ForeignArray *)array;
         char *own = buffer_alloc(size);
@@ -405,9 +595,20 @@ void sable_array_destroy(void *pointer) {
         }
     }
 
-    if (!elements_in_frame(array)) {
-        buffer_free(array->elements, array->capacity * type->element_size);
+    // A frame's elements or a region's are not the heap's to free.
+    uint32_t flags = object_flags(&array->header);
+    if (__builtin_expect((flags & (SABLE_STACK | SABLE_REGION_ELEMENTS)) != 0, 0)) {
+        if (flags & SABLE_REGION_ELEMENTS) {
+            region_array_forget((RegionArray *)array);
+            return;
+        }
+
+        if (elements_in_frame(array)) {
+            return;
+        }
     }
+
+    buffer_free(array->elements, array->capacity * type->element_size);
 }
 
 int64_t sable_array_count(const SableArray *array) {

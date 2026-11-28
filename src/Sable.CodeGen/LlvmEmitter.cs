@@ -750,6 +750,7 @@ public sealed partial class LlvmEmitter {
                                 declare void @sable_region_push(ptr)
                                 declare void @sable_region_pop(ptr)
                                 declare ptr @sable_region_alloc(ptr, i64, ptr)
+                                declare void @sable_region_array(ptr, ptr nocapture, ptr) cold
                                 declare double @llvm.fabs.f64(double)
                                 declare double @llvm.minnum.f64(double, double)
                                 declare double @llvm.maxnum.f64(double, double)
@@ -3872,6 +3873,13 @@ public sealed partial class LlvmEmitter {
                     Line($"store {Type(store.Value.Type)} {Name(store.Value)}, ptr {Name(store.Address)}{AccessAlign(store.Address, store.Value.Type)}{TbaaAt(store.Address, store.Value.Type)}");
                     if (old is not null) {
                         Own(false, store.Value.Type, old);
+                    }
+
+                    // An array moved into a region ('arena.alloc(T[>..]())'):
+                    // made the region's, its elements kept in the region's
+                    // memory from now on (arrays.c's region arrays).
+                    if (store is { Kind: StoreKind.Init, Address: BuiltinInst { Name: "region_alloc", Operands: [var region] } room, Value.Type: ArrayType regionArray }) {
+                        Line($"call void @sable_region_array(ptr {Name(region)}, ptr {Name(room)}, ptr {ArrayMetadataOf(regionArray)})");
                     }
 
                     return;

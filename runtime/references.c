@@ -62,7 +62,60 @@ typedef struct SableRegion {
     bool checking;
     SableRegionGuard *guards;
     int64_t guard_count, guard_capacity;
+    // The newest of the arrays whose elements are in its memory (arrays.c's
+    // region arrays), linked newest first: one leaves the list as it goes,
+    // and those still held as their memory is given back are moved out.
+    struct RegionArray *arrays;
 } SableRegion;
+
+// Defined with the arrays (arrays.c): the region arrays made with more than
+// 'depth' nested blocks open (all, for -1), still held as their memory is
+// given back, moved to the heap.
+static void region_arrays_leave(SableRegion *region, int64_t depth);
+
+// A chunk of at least 'capacity' bytes, zero: the thread's spare, if it is
+// as large — the last region's newest, kept as it went, so that a region
+// made and ended each frame bumps into memory already the program's and in
+// the cache — else a new one.
+static SableChunk *chunk_take(size_t capacity) {
+    SableThread *thread = this_thread_get();
+    SableChunk *spare = thread == NULL ? NULL : thread->spare_chunk;
+    if (spare != NULL && spare->size >= capacity) {
+        thread->spare_chunk = NULL;
+        return spare;
+    }
+
+    SableChunk *fresh = calloc(1, sizeof(SableChunk) + capacity);
+    if (fresh == NULL) {
+        sable_trap("out of memory");
+    }
+
+    fresh->size = capacity;
+    return fresh;
+}
+
+// The spare's most: a larger chunk goes back to malloc.
+#define REGION_SPARE_MOST ((size_t)1 << 20)
+
+// A chunk the region is done with: kept as the thread's spare, zeroed, when
+// it is larger than the one kept and not too large; else freed. Checking,
+// it is poisoned and freed, so that what kept its address reads the poison.
+static void chunk_give_back(SableRegion *region, SableChunk *chunk) {
+    SableThread *thread = this_thread_get();
+    if (region->checking) {
+        memset(chunk->bytes, REGION_POISON, chunk->size);
+    } else if (thread != NULL && chunk->size <= REGION_SPARE_MOST
+               && (thread->spare_chunk == NULL || thread->spare_chunk->size < chunk->size)) {
+        memset(chunk->bytes, 0, chunk->used);
+        chunk->used = 0;
+        chunk->next = NULL;
+        free(thread->spare_chunk);
+        thread->spare_chunk = chunk;
+        return;
+    }
+
+    free(chunk);
+}
 
 // Traps unless every guard from 'count' on is as it was put.
 static void region_check_guards(SableRegion *region, int64_t count) {
@@ -86,6 +139,7 @@ static void sable_region_destroy(void *pointer) {
         region->cleanups[i].destroy(region->cleanups[i].value);
     }
 
+    region_arrays_leave(region, -1);
     if (region->checking) {
         region_check_guards(region, 0);
     }
@@ -95,11 +149,7 @@ static void sable_region_destroy(void *pointer) {
     free(region->guards);
     for (SableChunk *chunk = region->chunk; chunk != NULL;) {
         SableChunk *next = chunk->next;
-        if (region->checking) {
-            memset(chunk->bytes, REGION_POISON, chunk->size);
-        }
-
-        free(chunk);
+        chunk_give_back(region, chunk);
         chunk = next;
     }
 }
@@ -128,17 +178,14 @@ void *sable_region_alloc(void *pointer, int64_t size, void (*destroy)(void *valu
     size_t rounded = ((size_t)size + (region->checking ? REGION_GUARD_SIZE : 0) + 15) & ~(size_t)15;
     SableChunk *chunk = region->chunk;
     if (chunk == NULL || chunk->used + rounded > chunk->size) {
+        // Twice the value at least: what grows where it is (a region
+        // array's elements, arrays.c) then has room to, once.
         size_t capacity = chunk == NULL ? 4096 : chunk->size * 2;
-        if (capacity < rounded) {
-            capacity = rounded;
+        if (capacity < rounded * 2) {
+            capacity = rounded * 2;
         }
 
-        SableChunk *fresh = calloc(1, sizeof(SableChunk) + capacity);
-        if (fresh == NULL) {
-            sable_trap("out of memory");
-        }
-
-        fresh->size = capacity;
+        SableChunk *fresh = chunk_take(capacity);
         fresh->next = chunk;
         region->chunk = chunk = fresh;
     }
@@ -173,27 +220,25 @@ void *sable_region_alloc(void *pointer, int64_t size, void (*destroy)(void *valu
     return value;
 }
 
-// Destroys what was allocated since cleanup 'count', last first, and frees
-// the chunks begun since 'chunk', bumping back to 'used' in it.
+// Destroys what was allocated since cleanup 'count', last first, moves the
+// arrays made deeper than 'depth' and still held out of its memory, and
+// frees the chunks begun since 'chunk', bumping back to 'used' in it.
 // Checking, the guards put since 'guards' are looked at first, and what is
 // given back is poisoned rather than zeroed.
-static void region_back_to(SableRegion *region, SableChunk *chunk, size_t used, int64_t count, int64_t guards) {
+static void region_back_to(SableRegion *region, SableChunk *chunk, size_t used, int64_t count, int64_t guards, int64_t depth) {
     for (int64_t i = region->cleanup_count - 1; i >= count; i--) {
         region->cleanups[i].destroy(region->cleanups[i].value);
     }
 
     region->cleanup_count = count;
+    region_arrays_leave(region, depth);
     if (region->checking) {
         region_check_guards(region, guards);
     }
 
     while (region->chunk != chunk) {
         SableChunk *next = region->chunk->next;
-        if (region->checking) {
-            memset(region->chunk->bytes, REGION_POISON, region->chunk->size);
-        }
-
-        free(region->chunk);
+        chunk_give_back(region, region->chunk);
         region->chunk = next;
     }
 
@@ -208,15 +253,11 @@ static void region_back_to(SableRegion *region, SableChunk *chunk, size_t used, 
 void sable_region_reset(void *pointer) {
     SableRegion *region = pointer;
     SableChunk *newest = region->chunk;
-    region_back_to(region, newest, 0, 0, 0);
+    region_back_to(region, newest, 0, 0, 0, -1);
     if (newest != NULL) {
         for (SableChunk *older = newest->next; older != NULL;) {
             SableChunk *next = older->next;
-            if (region->checking) {
-                memset(older->bytes, REGION_POISON, older->size);
-            }
-
-            free(older);
+            chunk_give_back(region, older);
             older = next;
         }
 
@@ -248,7 +289,7 @@ void sable_region_pop(void *pointer) {
     }
 
     SableRegionMark mark = region->marks[--region->mark_count];
-    region_back_to(region, mark.chunk, mark.used, mark.cleanup_count, mark.guard_count);
+    region_back_to(region, mark.chunk, mark.used, mark.cleanup_count, mark.guard_count, region->mark_count);
 }
 
 // ---- Unowned references --------------------------------------------------

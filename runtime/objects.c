@@ -621,6 +621,11 @@ enum {
     // changes size without walking itself for references to measure again.
     SABLE_LINKED = 16u,
 
+    // The same bit on an array, which is never an inline block: its elements
+    // are in a region's memory (arrays.c's region arrays), never freed by
+    // it. Tested only where a buffer is grown, copied or let go of.
+    SABLE_REGION_ELEMENTS = SABLE_LINKED,
+
     // Bits 5 to 8: the size class the object's memory came from (see
     // Memory, below); zero for memory from malloc.
     SABLE_CLASS_SHIFT = 5,

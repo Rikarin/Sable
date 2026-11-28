@@ -1,9 +1,12 @@
-// Port of region.sb: .NET has no region, so each case is the chain of
-// records the collector allocates, a class a record, as "heap" is.
+// Port of region.sb: .NET has no region, so each chain case is the chain of
+// records the collector allocates, a class a record, as "heap" is, and each
+// array case a List<long> grown from empty, as "array-heap" is.
 
 [Benchmark("library/region", "heap")]
 [Benchmark("library/region", "region")]
 [Benchmark("library/region", "frames")]
+[Benchmark("library/region", "array-heap")]
+[Benchmark("library/region", "array-region")]
 static class LibraryRegion {
     sealed class Node(long value, Node? next) {
         public readonly long Value = value;
@@ -29,15 +32,42 @@ static class LibraryRegion {
         }
     }
 
-    public static Func<string> Setup(string how) =>
-        () => {
-            checked {
-                long total = 0;
-                for (long frame = 0; frame < Frames; frame++) {
-                    total += Frame(frame);
-                }
-
-                return total.ToString();
+    static long Fill(long frame) {
+        checked {
+            var numbers = new List<long>();
+            for (long i = 0; i < Records; i++) {
+                numbers.Add(i + frame);
             }
-        };
+
+            long total = 0;
+            foreach (var value in numbers) {
+                total += value;
+            }
+
+            return total;
+        }
+    }
+
+    public static Func<string> Setup(string how) =>
+        how.StartsWith("array-", StringComparison.Ordinal)
+            ? () => {
+                checked {
+                    long total = 0;
+                    for (long frame = 0; frame < Frames; frame++) {
+                        total += Fill(frame);
+                    }
+
+                    return total.ToString();
+                }
+            }
+            : () => {
+                checked {
+                    long total = 0;
+                    for (long frame = 0; frame < Frames; frame++) {
+                        total += Frame(frame);
+                    }
+
+                    return total.ToString();
+                }
+            };
 }

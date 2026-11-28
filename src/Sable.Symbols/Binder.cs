@@ -3972,6 +3972,11 @@ public sealed partial class Binder {
                 );
             }
 
+            // A member the superclass inherits rather than declares: its own superclass's, as through a value of it.
+            if (name != "init" && LookupMember(super.BaseType, name) is { Members.Count: > 0 } inherited) {
+                return BindMemberGroup(syntax, receiver, inherited.Members, inherited.Owner, inherited.Substitution);
+            }
+
             _diagnostics.Error(
                 ErrorCode.ERR_NameNotFound,
                 syntax.Name.Span,

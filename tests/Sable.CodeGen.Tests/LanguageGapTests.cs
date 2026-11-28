@@ -1207,4 +1207,54 @@ public sealed class LanguageGapTests {
                 print(Ints().take(7, times: 1))
             }
             """).Stdout);
+
+    /// <summary>
+    ///     <c>super.m()</c> finds a member the superclass inherits rather than
+    ///     declares, and runs that one, not the override: a method, one of a
+    ///     generic superclass, and a property.
+    /// </summary>
+    [Fact]
+    public void SuperReachesAnInheritedMember() =>
+        Assert.Equal(
+            """
+            2 base+ 11
+
+            """,
+            Programs.AssertAgree("""
+            module Supers
+
+            import Sable.IO
+
+            open class A {
+                init() { }
+                open fn m() -> Int { return 1 }
+                open var label: String { get { return "base" } }
+            }
+
+            open class B: A { }
+
+            final class C: B {
+                override init() { super.init() }
+                override fn m() -> Int { return super.m() + 1 }
+                override var label: String { get { return super.label + "+" } }
+            }
+
+            open class Holder<T> {
+                init() { }
+                open fn held(_ value: T) -> T { return value }
+            }
+
+            open class Middle<T>: Holder<T> { }
+
+            final class Ints: Middle<Int> {
+                override init() { super.init() }
+                override fn held(_ value: Int) -> Int { return super.held(value) + 1 }
+            }
+
+            @main
+            fn main() {
+                let c: A = C()
+                print("\(c.m()) \(c.label) \(Ints().held(10))")
+            }
+            """).Stdout);
 }

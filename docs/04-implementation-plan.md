@@ -1206,8 +1206,18 @@ LTO inlines. Writing them in Sable gave real bodies to members the compiler
 used to declare and could not lower: `toI8`…`toUInt`, `abs`/`min`/`max` on
 every width, `Char.code`.
 
+The library's calls into its own runtime are builtins too, not `@extern`:
+`@builtin("ipc_lock")` is `sable_ipc_lock` called as it is
+(`SilBuiltins.RuntimeCall`, each operand by its C kind: `int64_t` an Int,
+`int32_t` an I32, `bool`, and a pointer an Int that is the address), so the
+interpreter runs it (`SilInterpreter.Runtime.cs`: descriptors and handles
+closed and duplicated, libraries opened, closures given to C counted; a
+trap saying so for what only the runtime has) and its declaration is checked
+as any builtin's. `@extern` is the FFI for C that is not the runtime's
+(`strlen`, `getuid`).
+
 Misuse is caught where it is written: S3081 for `@builtin` outside
-`Sable.Core` (a builtin trusts its operands); S3082 for a malformed one (not
+the standard library (a builtin trusts its operands); S3082 for a malformed one (not
 one string literal, a body, a generic, a property other than a lone bodiless
 `get`); and, from SIL lowering, which owns the table, S7001 for a name
 `SilBuiltins` does not have and S7002 for a declaration whose receiver,

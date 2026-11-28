@@ -2253,6 +2253,93 @@ public static class SilBuiltins {
         public ImmutableArray<int> Consumed { get; init; } = [];
     }
 
+    /// <summary>
+    ///     The library's calls into the runtime that are C functions and no
+    ///     more: <c>@builtin("ipc_lock")</c> calls <c>sable_ipc_lock</c>, as it
+    ///     is, with the operands it is given. Each is its result's kind, a
+    ///     colon, and its parameters' — <c>i</c> an <c>int64_t</c> (an Int),
+    ///     <c>w</c> an <c>int32_t</c> (an I32), <c>b</c> a <c>bool</c>,
+    ///     <c>p</c> a pointer (an Int, the address) and <c>v</c> nothing.
+    ///     Natively each is the call (LlvmEmitter); interpreted, what the
+    ///     interpreter can do of it (SilInterpreter.Runtime.cs).
+    /// </summary>
+    static readonly Dictionary<string, string> RuntimeCallKinds = new(StringComparer.Ordinal) {
+        // Sable.Interop: descriptors and handles owned, closures given to C,
+        // libraries opened by path.
+        ["fd_close"] = "b:w",
+        ["fd_duplicate"] = "w:w",
+        ["handle_close"] = "b:p",
+        ["handle_duplicate"] = "p:p",
+        ["callback_begin"] = "i:ib",
+        ["callback_end"] = "v:i",
+        ["library_open"] = "p:pw",
+        ["library_symbol"] = "b:ppp",
+        ["library_close"] = "v:p",
+        ["library_error"] = "p:",
+        // Sable.Core: an array over memory C owns, and its end.
+        ["array_foreign"] = "v:iiiiiii",
+        ["array_foreign_end"] = "v:i",
+        // Sable.Math.Tensors: a tensor lent as a DLPack capsule.
+        ["dlpack_export"] = "i:iiiiiiib",
+        ["dlpack_delete"] = "v:ib",
+        // Sable.IO and Sable.IO.Ipc: pipes, FIFOs, local sockets, shared
+        // memory, named semaphores and lock files; Sable.IO.Ports: serial ports.
+        ["ipc_pipe"] = "b:ip",
+        ["ipc_handle_close"] = "v:i",
+        ["ipc_fifo_make"] = "b:pii",
+        ["ipc_fifo_open"] = "i:pib",
+        ["ipc_directory"] = "i:bpi",
+        ["ipc_local_listen"] = "i:piipib",
+        ["ipc_local_share"] = "b:pipi",
+        ["ipc_local_accept"] = "i:i",
+        ["ipc_local_writer"] = "i:i",
+        ["ipc_local_connect"] = "i:pii",
+        ["ipc_local_peer"] = "i:ib",
+        ["ipc_shared_open"] = "i:piibp",
+        ["ipc_shared_remove"] = "b:pi",
+        ["ipc_semaphore_open"] = "i:piib",
+        ["ipc_semaphore_try"] = "i:i",
+        ["ipc_semaphore_release"] = "b:ii",
+        ["ipc_semaphore_close"] = "v:i",
+        ["ipc_semaphore_remove"] = "b:pi",
+        ["ipc_lock"] = "i:pi",
+        ["ipc_serial_open"] = "b:piiiiiip",
+        ["ipc_serial_configure"] = "i:iiiiii",
+        ["ipc_serial_lines"] = "i:i",
+        ["ipc_serial_set_line"] = "i:iib",
+        ["ipc_serial_break"] = "i:ib",
+        ["ipc_serial_discard"] = "i:ibb",
+        ["ipc_serial_queued"] = "i:ib",
+        ["ipc_serial_names"] = "i:pi",
+        // Sable.Net: raw sockets and ICMP, the system's ping, changes to its
+        // interfaces, its connections and its protocols' counters.
+        ["net_raw"] = "i:iib",
+        ["net_icmp_error"] = "i:ippi",
+        ["net_ping"] = "b:iiiiiibpip",
+        ["net_changes_open"] = "i:",
+        ["net_changes_event"] = "i:i",
+        ["net_changes_drain"] = "v:i",
+        ["net_changes_close"] = "v:i",
+        ["net_connections"] = "i:i",
+        ["net_connection"] = "i:ii",
+        ["net_counters"] = "b:ip",
+    };
+
+    /// <summary>The kinds of a runtime call's result and parameters (<see cref="RuntimeCallKinds" />), or null for a builtin that is not one.</summary>
+    public static (char Result, string Parameters)? RuntimeCall(string name) =>
+        RuntimeCallKinds.TryGetValue(name, out var kinds) ? (kinds[0], kinds[2..]) : null;
+
+    /// <summary>The runtime calls, by name.</summary>
+    public static IEnumerable<string> RuntimeCalls => RuntimeCallKinds.Keys;
+
+    static SilType RuntimeCallType(char kind) =>
+        kind switch {
+            'v' => SilType.Unit,
+            'b' => SilType.Bool,
+            'w' => SilType.I32,
+            _ => SilType.Int,
+        };
+
     static readonly Dictionary<string, Signature> Table = Build();
 
     /// <summary>
@@ -3200,6 +3287,12 @@ public static class SilBuiltins {
         // at an address, or 0; and the block freed.
         Add("trust_load", SilType.Int);
         Add("trust_free", SilType.Unit, SilType.Int);
+        // The rest of the library's calls into the runtime, each its C
+        // function of the same name after 'sable_' (RuntimeCall).
+        foreach (var (name, kinds) in RuntimeCallKinds) {
+            table[name] = new([..kinds[2..].Select(RuntimeCallType)], RuntimeCallType(kinds[0]));
+        }
+
         // Sable.IO.Hashing's CRCs by carry-less multiplication and the CRC
         // instructions, where the processor has them: whether it has, and of a
         // kind, from a state, the state after the bytes at an address.

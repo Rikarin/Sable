@@ -12,7 +12,7 @@
 // different locks would still pass it between their cores. Before the mutex,
 // on the same line, is room for what it guards, the maker's to use
 // (Runtime.lockRoom): whoever takes the lock has that line already.
-enum { LOCK_ALIGNMENT = 128, LOCK_ROOM = 40 };
+enum { LOCK_ALIGNMENT = 128, LOCK_ROOM = 24 };
 
 static void *lock_memory(size_t size) {
     return sable_raw_alloc(((int64_t)size + LOCK_ALIGNMENT - 1) / LOCK_ALIGNMENT * LOCK_ALIGNMENT, LOCK_ALIGNMENT);

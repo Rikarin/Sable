@@ -297,7 +297,16 @@ public sealed partial class SilGen {
         ///     appends to whatever block is current. Leaves the exit block current.
         /// </summary>
         public void Loop(SilValue array, Action<SilValue, SilValue> body) {
-            var count = Emit(new BuiltinInst("array_count", SilType.Int, array));
+            Count(Emit(new BuiltinInst("array_count", SilType.Int, array)), index =>
+                body(index, Emit(new BuiltinInst("array_get_borrowed", ArrayType.ElementOf(array.Type)!, array, index))));
+        }
+
+        /// <summary>
+        ///     A loop over the indices from 0 up to <paramref name="count" />;
+        ///     <paramref name="body" /> appends to whatever block is current.
+        ///     Leaves the exit block current.
+        /// </summary>
+        public void Count(SilValue count, Action<SilValue> body) {
             var header = Function.AddBlock();
             var index = header.AddArgument(SilType.Int);
             var each = Function.AddBlock();
@@ -306,8 +315,7 @@ public sealed partial class SilGen {
             Block = header;
             Emit(new CondBranchInst(Emit(new BuiltinInst("cmp_lt_Int", SilType.Bool, index, count)), each, [], exit, []));
             Block = each;
-            var element = Emit(new BuiltinInst("array_get_borrowed", ArrayType.ElementOf(array.Type)!, array, index));
-            body(index, element);
+            body(index);
             Emit(new BranchInst(header, Emit(new BuiltinInst("add_Int", SilType.Int, index, Int(1)))));
             Block = exit;
         }
@@ -447,20 +455,25 @@ public sealed partial class SilGen {
     /// <summary>
     ///     A loop over a dictionary's keys and values in their order — its
     ///     <c>entries</c>, passing over the hole a removed one left, whose
-    ///     word in <c>hashes</c> has its top bit clear — each borrowed, with how many came
-    ///     before it; <paramref name="body" /> appends to whatever block is
-    ///     current. Leaves the exit block current.
+    ///     word among the hashes after the slots of its <c>table</c> is not
+    ///     negative — each borrowed, with how many came before it;
+    ///     <paramref name="body" /> appends to whatever block is current.
+    ///     Leaves the exit block current.
     /// </summary>
     static void EachEntry(Synthesis s, SilValue dictionary, Action<SilValue, SilValue, SilValue> body) {
         var layout = (StructType)dictionary.Type;
         var entries = s.Emit(new StructExtractInst(dictionary, layout.FieldIndex("entries")));
-        var hashes = s.Emit(new StructExtractInst(dictionary, layout.FieldIndex("hashes")));
+        var table = s.Emit(new StructExtractInst(dictionary, layout.FieldIndex("table")));
         var entry = (StructType)ArrayType.ElementOf(entries.Type)!;
+        // The table is 3 × 2ⁿ⁻¹ words, of which the first 2ⁿ are slots.
+        var words = s.Emit(new BuiltinInst("array_count", SilType.Int, table));
+        var slots = s.Emit(new BuiltinInst("and_Int", SilType.Int, words, s.Emit(new BuiltinInst("shl_Int", SilType.Int, words, s.Int(1)))));
         var shown = s.Slot(SilType.Int, s.Int(0));
-        s.Loop(hashes, (at, hash) => {
+        s.Count(s.Emit(new BuiltinInst("array_count", SilType.Int, entries)), at => {
             var present = s.Function.AddBlock();
             var next = s.Function.AddBlock();
-            var removed = s.Emit(new BuiltinInst("cmp_lt_U32", SilType.Bool, hash, s.Emit(new IntegerLiteralInst(SilType.U32, 2147483648))));
+            var hash = s.Emit(new BuiltinInst("array_get_borrowed", ArrayType.ElementOf(table.Type)!, table, s.Emit(new BuiltinInst("add_Int", SilType.Int, slots, at))));
+            var removed = s.Emit(new BuiltinInst("cmp_ge_I32", SilType.Bool, hash, s.Emit(new IntegerLiteralInst(SilType.I32, 0))));
             s.Emit(new CondBranchInst(removed, next, [], present, []));
             s.Block = present;
             var item = s.Emit(new BuiltinInst("array_get_borrowed", entry, entries, at));
@@ -522,7 +535,10 @@ public sealed partial class SilGen {
             // '[:]' for an empty one, as it is written.
             var empty = s.Function.AddBlock();
             var full = s.Function.AddBlock();
-            var count = s.Emit(new StructExtractInst(value, ((StructType)value.Type).FieldIndex("live")));
+            // The count is the tally's bottom 32 bits.
+            var tally = s.Emit(new StructExtractInst(value, ((StructType)value.Type).FieldIndex("tally")));
+            var count = s.Emit(new BuiltinInst("and_Int", SilType.Int, tally, s.Int(4294967295)));
+
             s.Emit(new CondBranchInst(s.Emit(new BuiltinInst("cmp_eq_Int", SilType.Bool, count, s.Int(0))), empty, [], full, []));
             s.Block = empty;
             s.Append(slot, s.Text(":"));

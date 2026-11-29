@@ -631,7 +631,7 @@ extension Font {
             path.verbs.reserveCapacity((end - start) / 4 + 4)
             path.points.reserveCapacity((end - start) / 2 + 8)
         }
-        if let seac = try execute(fd.subrs, c.globalSubrs, start, end, &path, &run, 0) {
+        if let seac = try cffExecute(bytes, fd.subrs, c.globalSubrs, start, end, &path, &run, 0) {
             if !accents {
                 throw .Corrupt("a seac's glyph is itself a seac")
             }
@@ -652,445 +652,445 @@ extension Font {
             throw .Corrupt("glyph \(glyph)'s charstring without endchar")
         }
     }
+}
 
-    /// Runs the charstring from `start` to `end`, a subroutine `depth`
-    /// deep, until its return or endchar, its local subroutines `subrs`:
-    /// the seac's operands where its endchar is one.
-    fn execute(_ subrs: CffIndex, _ gsubrs: CffIndex, _ start: Int, _ end: Int, _ path: inout Path2D, _ run: inout CharStringRun, _ depth: Int) throws(FontError) -> (F64, F64, Int, Int)? {
-        if depth > 10 {
-            throw .Corrupt("subroutines nested more than 10 deep")
-        }
-        var at = start
-        while true {
-            // The numbers before the next operator, pushed in a loop of
-            // their own: it calls nothing, so the stack is made unique once
-            // before it, and each number is a store into one of its slots.
-            var count = run.count
-            let room = run.stack.count
-            var b0 = -1
-            while at < end {
-                let b = Int(bytes[at])
-                if b < 32 && b != 28 {
-                    at += 1
-                    b0 = b
-                    break
-                }
-                if count == room {
-                    break
-                }
+/// Runs the charstring of the font's bytes from `start` to `end`, a
+/// subroutine `depth` deep, until its return or endchar, its local subroutines `subrs`:
+/// the seac's operands where its endchar is one.
+fn cffExecute(_ bytes: U8[:], _ subrs: CffIndex, _ gsubrs: CffIndex, _ start: Int, _ end: Int, _ path: inout Path2D, _ run: inout CharStringRun, _ depth: Int) throws(FontError) -> (F64, F64, Int, Int)? {
+    if depth > 10 {
+        throw .Corrupt("subroutines nested more than 10 deep")
+    }
+    var at = start
+    while true {
+        // The numbers before the next operator, pushed in a loop of
+        // their own: it calls nothing, so the stack is made unique once
+        // before it, and each number is a store into one of its slots.
+        var count = run.count
+        let room = run.stack.count
+        var b0 = -1
+        while at < end {
+            let b = Int(bytes[at])
+            if b < 32 && b != 28 {
                 at += 1
-                if b >= 32 && b <= 246 {
-                    run.stack[count] = F64(b - 139)
-                } else if b == 28 || b == 255 {
-                    let size = b == 28 ? 2 : 4
-                    if at + size > end {
-                        throw .Corrupt("a charstring's number past its end")
-                    }
-                    run.stack[count] = b == 28 ? F64(fontI16(bytes, at)) : F64(fontI32(bytes, at)) / 65536
-                    at += size
-                } else {
-                    if at >= end {
-                        throw .Corrupt("a charstring's number past its end")
-                    }
-                    // b is 247 to 254 and b1 a byte: within ±1131.
-                    let b1 = Int(bytes[at])
-                    at += 1
-                    run.stack[count] = F64(b <= 250 ? (b &- 247) &* 256 &+ b1 &+ 108 : (251 &- b) &* 256 &- b1 &- 108)
-                }
-                count += 1
+                b0 = b
+                break
             }
-            run.count = count
-            if b0 < 0 && at < end {
-                // A number for a stack whose slots are full: they are grown
-                // to the 48 a charstring may have, or it is thrown past them.
-                if room >= 48 {
-                    throw .Corrupt("a charstring's stack of more than 48")
-                }
-                run.stack.append(contentsOf: F64[>..](repeating: 0, count: 48 - room))
-                continue
+            if count == room {
+                break
             }
-            if b0 < 0 {
-                // A subroutine's end returns as its return does; a glyph's
-                // charstring must have ended with endchar, which runGlyph
-                // checks.
-                return none
+            at += 1
+            if b >= 32 && b <= 246 {
+                run.stack[count] = F64(b - 139)
+            } else if b == 28 || b == 255 {
+                let size = b == 28 ? 2 : 4
+                if at + size > end {
+                    throw .Corrupt("a charstring's number past its end")
+                }
+                run.stack[count] = b == 28 ? F64(fontI16(bytes, at)) : F64(fontI32(bytes, at)) / 65536
+                at += size
+            } else {
+                if at >= end {
+                    throw .Corrupt("a charstring's number past its end")
+                }
+                // b is 247 to 254 and b1 a byte: within ±1131.
+                let b1 = Int(bytes[at])
+                at += 1
+                run.stack[count] = F64(b <= 250 ? (b &- 247) &* 256 &+ b1 &+ 108 : (251 &- b) &* 256 &- b1 &- 108)
             }
-            let n = count
-            // The two operators of a case are told apart by a bit or an
-            // order, not by another `b0 == ` of a case's value: LLVM would
-            // reuse that comparison and make the match a chain of them
-            // rather than one jump table.
-            match b0 {
-                case 1, 3, 18, 23 => {
-                    // hstem, vstem, hstemhm, vstemhm.
-                    run.width(n % 2 == 1)
-                    run.stems += run.count / 2
-                    run.count = 0
-                }
-                case 19, 20 => {
-                    // hintmask, cntrmask: the stems before it are vstems,
-                    // and its mask a bit a stem.
-                    run.width(n % 2 == 1)
-                    run.stems += run.count / 2
-                    run.count = 0
-                    at += (run.stems + 7) / 8
-                    if at > end {
-                        throw .Corrupt("a hintmask past its charstring's end")
-                    }
-                }
-                case 21 => {
-                    run.width(n > 2)
-                    if run.count < 2 {
-                        throw .Corrupt("rmoveto of \(run.count) operands")
-                    }
-                    run.moveTo(run.stack[0], run.stack[1], &path)
-                    run.count = 0
-                }
-                case 22, 4 => {
-                    run.width(n > 1)
-                    if run.count == 0 {
-                        throw .Corrupt("hmoveto or vmoveto of no operand")
-                    }
-                    if b0 > 4 {
-                        run.moveTo(run.stack[0], 0, &path)
-                    } else {
-                        run.moveTo(0, run.stack[0], &path)
-                    }
-                    run.count = 0
-                }
-                case 5 => {
-                    // rlineto: dx dy pairs.
-                    if n < 2 || n % 2 != 0 {
-                        throw .Corrupt("rlineto of \(n) operands")
-                    }
-                    var k = 0
-                    while k < n {
-                        try run.lineTo(run.stack[k], run.stack[k + 1], &path)
-                        k += 2
-                    }
-                    run.count = 0
-                }
-                case 6, 7 => {
-                    // hlineto, vlineto: alternating, from across or down.
-                    if n < 1 {
-                        throw .Corrupt("hlineto or vlineto of no operand")
-                    }
-                    var across = (b0 & 1) == 0
-                    for k in 0..<n {
-                        if across {
-                            try run.lineTo(run.stack[k], 0, &path)
-                        } else {
-                            try run.lineTo(0, run.stack[k], &path)
-                        }
-                        across = !across
-                    }
-                    run.count = 0
-                }
-                case 8 => {
-                    // rrcurveto: six at a time.
-                    if n < 6 || n % 6 != 0 {
-                        throw .Corrupt("rrcurveto of \(n) operands")
-                    }
-                    try curves(&run, 0, n, &path)
-                    run.count = 0
-                }
-                case 24 => {
-                    // rcurveline: curves, then a line.
-                    if n < 8 || (n - 2) % 6 != 0 {
-                        throw .Corrupt("rcurveline of \(n) operands")
-                    }
-                    try curves(&run, 0, n - 2, &path)
-                    try run.lineTo(run.stack[n - 2], run.stack[n - 1], &path)
-                    run.count = 0
-                }
-                case 25 => {
-                    // rlinecurve: lines, then a curve.
-                    if n < 8 || (n - 6) % 2 != 0 {
-                        throw .Corrupt("rlinecurve of \(n) operands")
-                    }
-                    var k = 0
-                    while k < n - 6 {
-                        try run.lineTo(run.stack[k], run.stack[k + 1], &path)
-                        k += 2
-                    }
-                    try curves(&run, n - 6, n, &path)
-                    run.count = 0
-                }
-                case 26, 27 => {
-                    // vvcurveto, hhcurveto: four at a time, each curve
-                    // leaving and arriving down (or across), the first
-                    // given a sideways start by an odd operand first.
-                    if n < 4 || n % 4 > 1 {
-                        throw .Corrupt("vvcurveto or hhcurveto of \(n) operands")
-                    }
-                    var k = n % 4
-                    var side: F64 = k == 1 ? run.stack[0] : 0
-                    while k < n {
-                        if (b0 & 1) == 0 {
-                            try run.curveTo(side, run.stack[k], run.stack[k + 1], run.stack[k + 2], 0, run.stack[k + 3], &path)
-                        } else {
-                            try run.curveTo(run.stack[k], side, run.stack[k + 1], run.stack[k + 2], run.stack[k + 3], 0, &path)
-                        }
-                        side = 0
-                        k += 4
-                    }
-                    run.count = 0
-                }
-                case 30, 31 => {
-                    // vhcurveto, hvcurveto: four at a time, alternating
-                    // which way a curve leaves, the last given a fifth.
-                    if n < 4 || n % 4 > 1 {
-                        throw .Corrupt("vhcurveto or hvcurveto of \(n) operands")
-                    }
-                    var across = (b0 & 1) == 1
-                    var k = 0
-                    while k + 4 <= n {
-                        let last: F64 = k + 5 == n ? run.stack[k + 4] : 0
-                        if across {
-                            try run.curveTo(run.stack[k], 0, run.stack[k + 1], run.stack[k + 2], last, run.stack[k + 3], &path)
-                        } else {
-                            try run.curveTo(0, run.stack[k], run.stack[k + 1], run.stack[k + 2], run.stack[k + 3], last, &path)
-                        }
-                        across = !across
-                        k += 4
-                    }
-                    run.count = 0
-                }
-                case 10, 29 => {
-                    // callsubr, callgsubr.
-                    if n < 1 {
-                        throw .Corrupt("a call of no subroutine")
-                    }
-                    let called = b0 < 29 ? subrs : gsubrs
-                    run.count -= 1
-                    let index = try charStringIndex(run.stack[run.count]) + cffBias(called.count)
-                    if index < 0 || index >= called.count {
-                        throw .Corrupt("a call of subroutine \(index) of \(called.count)")
-                    }
-                    let (a, b) = try called.item(bytes, index)
-                    if let seac = try execute(subrs, gsubrs, a, b, &path, &run, depth + 1) {
-                        return seac
-                    }
-                    if run.ended {
-                        return none
-                    }
-                }
-                case 11 => {
-                    if depth == 0 {
-                        throw .Corrupt("a return from no subroutine")
-                    }
-                    return none
-                }
-                case 14 => {
-                    // endchar, or a seac: adx ady bchar achar.
-                    run.width(n == 1 || n == 5)
-                    if run.count == 4 {
-                        let base = try charStringIndex(run.stack[2])
-                        let accent = try charStringIndex(run.stack[3])
-                        run.count = 0
-                        if run.drawing {
-                            throw .Corrupt("a seac after an outline")
-                        }
-                        run.ended = true
-                        return (run.stack[0], run.stack[1], base, accent)
-                    }
-                    if run.count != 0 {
-                        throw .Corrupt("endchar of \(run.count) operands")
-                    }
-                    run.finish(&path)
-                    return none
-                }
-                case 12 => {
-                    if at >= end {
-                        throw .Corrupt("an escaped operator past its charstring's end")
-                    }
-                    let op = Int(bytes[at])
-                    at += 1
-                    try escaped(op, &run, &path)
-                }
-                case _ => throw .Corrupt("charstring operator \(b0)")
-            }
+            count += 1
         }
-    }
-
-    /// rrcurveto's sextuples of the stack from `from` to `to`.
-    fn curves(_ run: inout CharStringRun, _ from: Int, _ to: Int, _ path: inout Path2D) throws(FontError) {
-        var k = from
-        while k < to {
-            try run.curveTo(run.stack[k], run.stack[k + 1], run.stack[k + 2], run.stack[k + 3], run.stack[k + 4], run.stack[k + 5], &path)
-            k += 6
+        run.count = count
+        if b0 < 0 && at < end {
+            // A number for a stack whose slots are full: they are grown
+            // to the 48 a charstring may have, or it is thrown past them.
+            if room >= 48 {
+                throw .Corrupt("a charstring's stack of more than 48")
+            }
+            run.stack.append(contentsOf: F64[>..](repeating: 0, count: 48 - room))
+            continue
         }
-    }
-
-    /// The operators after an escape (12): flex and the arithmetic.
-    fn escaped(_ op: Int, _ run: inout CharStringRun, _ path: inout Path2D) throws(FontError) {
-        let n = run.count
-        match op {
-            case 35 => {
-                // flex: two curves, and a depth for hinting.
-                if n != 13 {
-                    throw .Corrupt("flex of \(n) operands")
-                }
-                try run.curveTo(run.stack[0], run.stack[1], run.stack[2], run.stack[3], run.stack[4], run.stack[5], &path)
-                try run.curveTo(run.stack[6], run.stack[7], run.stack[8], run.stack[9], run.stack[10], run.stack[11], &path)
+        if b0 < 0 {
+            // A subroutine's end returns as its return does; a glyph's
+            // charstring must have ended with endchar, which runGlyph
+            // checks.
+            return none
+        }
+        let n = count
+        // The two operators of a case are told apart by a bit or an
+        // order, not by another `b0 == ` of a case's value: LLVM would
+        // reuse that comparison and make the match a chain of them
+        // rather than one jump table.
+        match b0 {
+            case 1, 3, 18, 23 => {
+                // hstem, vstem, hstemhm, vstemhm.
+                run.width(n % 2 == 1)
+                run.stems += run.count / 2
                 run.count = 0
             }
-            case 34 => {
-                // hflex: dx1 dx2 dy2 dx3 dx4 dx5 dx6, back to the start's y.
-                if n != 7 {
-                    throw .Corrupt("hflex of \(n) operands")
-                }
-                try run.curveTo(run.stack[0], 0, run.stack[1], run.stack[2], run.stack[3], 0, &path)
-                try run.curveTo(run.stack[4], 0, run.stack[5], -run.stack[2], run.stack[6], 0, &path)
+            case 19, 20 => {
+                // hintmask, cntrmask: the stems before it are vstems,
+                // and its mask a bit a stem.
+                run.width(n % 2 == 1)
+                run.stems += run.count / 2
                 run.count = 0
-            }
-            case 36 => {
-                // hflex1: dx1 dy1 dx2 dy2 dx3 dx4 dx5 dy5 dx6.
-                if n != 9 {
-                    throw .Corrupt("hflex1 of \(n) operands")
+                at += (run.stems + 7) / 8
+                if at > end {
+                    throw .Corrupt("a hintmask past its charstring's end")
                 }
-                try run.curveTo(run.stack[0], run.stack[1], run.stack[2], run.stack[3], run.stack[4], 0, &path)
-                try run.curveTo(run.stack[5], 0, run.stack[6], run.stack[7], run.stack[8], -(run.stack[1] + run.stack[3] + run.stack[7]), &path)
-                run.count = 0
-            }
-            case 37 => {
-                // flex1: five points, the sixth's larger move d6 and the
-                // other back to the start.
-                if n != 11 {
-                    throw .Corrupt("flex1 of \(n) operands")
-                }
-                let dx = run.stack[0] + run.stack[2] + run.stack[4] + run.stack[6] + run.stack[8]
-                let dy = run.stack[1] + run.stack[3] + run.stack[5] + run.stack[7] + run.stack[9]
-                let wide = dx.abs() > dy.abs()
-                try run.curveTo(run.stack[0], run.stack[1], run.stack[2], run.stack[3], run.stack[4], run.stack[5], &path)
-                try run.curveTo(run.stack[6], run.stack[7], run.stack[8], run.stack[9], wide ? run.stack[10] : -dx, wide ? -dy : run.stack[10], &path)
-                run.count = 0
-            }
-            case 3, 4, 10, 11, 12, 15, 24 => {
-                // and, or, add, sub, div, eq, mul.
-                if n < 2 {
-                    throw .Corrupt("charstring operator 12 \(op) of \(n) operands")
-                }
-                let a = run.stack[n - 2]
-                let b = run.stack[n - 1]
-                run.stack[n - 2] = match op {
-                    case 3  => a != 0 && b != 0 ? 1.0 : 0.0
-                    case 4  => a != 0 || b != 0 ? 1.0 : 0.0
-                    case 10 => a + b
-                    case 11 => a - b
-                    case 12 => a / b
-                    case 15 => a == b ? 1.0 : 0.0
-                    case _  => a * b
-                }
-                run.count = n - 1
-            }
-            case 5, 9, 14, 26, 27 => {
-                // not, abs, neg, sqrt, dup.
-                if n < 1 {
-                    throw .Corrupt("charstring operator 12 \(op) of no operand")
-                }
-                let a = run.stack[n - 1]
-                if op == 27 {
-                    try cffPush(&run.stack, &run.count, a)
-                } else {
-                    run.stack[n - 1] = match op {
-                        case 5  => a == 0 ? 1.0 : 0.0
-                        case 9  => a.abs()
-                        case 14 => -a
-                        case _  => a.squareRoot()
-                    }
-                }
-            }
-            case 18 => {
-                // drop.
-                if n < 1 {
-                    throw .Corrupt("drop of no operand")
-                }
-                run.count = n - 1
-            }
-            case 28 => {
-                // exch.
-                if n < 2 {
-                    throw .Corrupt("exch of \(n) operands")
-                }
-                let top = run.stack[n - 1]
-                run.stack[n - 1] = run.stack[n - 2]
-                run.stack[n - 2] = top
-            }
-            case 29 => {
-                // index: the i-th from the top, the top for a negative i.
-                if n < 1 {
-                    throw .Corrupt("index of no operand")
-                }
-                var i = try charStringIndex(run.stack[n - 1])
-                if i < 0 {
-                    i = 0
-                }
-                if i >= n - 1 {
-                    throw .Corrupt("index \(i) of a stack of \(n - 1)")
-                }
-                run.stack[n - 1] = run.stack[n - 2 - i]
-            }
-            case 30 => {
-                // roll: the top `count` rolled by `shift`.
-                if n < 2 {
-                    throw .Corrupt("roll of \(n) operands")
-                }
-                let count = try charStringIndex(run.stack[n - 2])
-                let shift = try charStringIndex(run.stack[n - 1])
-                if count < 0 || count > n - 2 {
-                    throw .Corrupt("roll of \(count) of a stack of \(n - 2)")
-                }
-                run.count = n - 2
-                if count > 0 {
-                    let first = n - 2 - count
-                    var rolled: F64[>..] = []
-                    for k in 0..<count {
-                        rolled.append(run.stack[first + k])
-                    }
-                    let j = ((shift % count) + count) % count
-                    for k in 0..<count {
-                        run.stack[first + (k + j) % count] = rolled[k]
-                    }
-                }
-            }
-            case 20 => {
-                // put: val i, into the transient array of 32.
-                if n < 2 {
-                    throw .Corrupt("put of \(n) operands")
-                }
-                let i = try charStringIndex(run.stack[n - 1])
-                if i < 0 || i >= 32 {
-                    throw .Corrupt("put at \(i)")
-                }
-                while run.transient.count <= i {
-                    run.transient.append(0)
-                }
-                run.transient[i] = run.stack[n - 2]
-                run.count = n - 2
             }
             case 21 => {
-                // get.
+                run.width(n > 2)
+                if run.count < 2 {
+                    throw .Corrupt("rmoveto of \(run.count) operands")
+                }
+                run.moveTo(run.stack[0], run.stack[1], &path)
+                run.count = 0
+            }
+            case 22, 4 => {
+                run.width(n > 1)
+                if run.count == 0 {
+                    throw .Corrupt("hmoveto or vmoveto of no operand")
+                }
+                if b0 > 4 {
+                    run.moveTo(run.stack[0], 0, &path)
+                } else {
+                    run.moveTo(0, run.stack[0], &path)
+                }
+                run.count = 0
+            }
+            case 5 => {
+                // rlineto: dx dy pairs.
+                if n < 2 || n % 2 != 0 {
+                    throw .Corrupt("rlineto of \(n) operands")
+                }
+                var k = 0
+                while k < n {
+                    try run.lineTo(run.stack[k], run.stack[k + 1], &path)
+                    k += 2
+                }
+                run.count = 0
+            }
+            case 6, 7 => {
+                // hlineto, vlineto: alternating, from across or down.
                 if n < 1 {
-                    throw .Corrupt("get of no operand")
+                    throw .Corrupt("hlineto or vlineto of no operand")
                 }
-                let i = try charStringIndex(run.stack[n - 1])
-                if i < 0 || i >= 32 {
-                    throw .Corrupt("get at \(i)")
+                var across = (b0 & 1) == 0
+                for k in 0..<n {
+                    if across {
+                        try run.lineTo(run.stack[k], 0, &path)
+                    } else {
+                        try run.lineTo(0, run.stack[k], &path)
+                    }
+                    across = !across
                 }
-                run.stack[n - 1] = i < run.transient.count ? run.transient[i] : 0
+                run.count = 0
             }
-            case 22 => {
-                // ifelse: s1 s2 v1 v2, s1 if v1 <= v2 and s2 if not.
-                if n < 4 {
-                    throw .Corrupt("ifelse of \(n) operands")
+            case 8 => {
+                // rrcurveto: six at a time.
+                if n < 6 || n % 6 != 0 {
+                    throw .Corrupt("rrcurveto of \(n) operands")
                 }
-                let chosen = run.stack[n - 2] <= run.stack[n - 1] ? run.stack[n - 4] : run.stack[n - 3]
-                run.stack[n - 4] = chosen
-                run.count = n - 3
+                try cffCurves(&run, 0, n, &path)
+                run.count = 0
             }
-            case 23 => throw .Unsupported("the charstring operator random")
-            case _  => throw .Corrupt("charstring operator 12 \(op)")
+            case 24 => {
+                // rcurveline: curves, then a line.
+                if n < 8 || (n - 2) % 6 != 0 {
+                    throw .Corrupt("rcurveline of \(n) operands")
+                }
+                try cffCurves(&run, 0, n - 2, &path)
+                try run.lineTo(run.stack[n - 2], run.stack[n - 1], &path)
+                run.count = 0
+            }
+            case 25 => {
+                // rlinecurve: lines, then a curve.
+                if n < 8 || (n - 6) % 2 != 0 {
+                    throw .Corrupt("rlinecurve of \(n) operands")
+                }
+                var k = 0
+                while k < n - 6 {
+                    try run.lineTo(run.stack[k], run.stack[k + 1], &path)
+                    k += 2
+                }
+                try cffCurves(&run, n - 6, n, &path)
+                run.count = 0
+            }
+            case 26, 27 => {
+                // vvcurveto, hhcurveto: four at a time, each curve
+                // leaving and arriving down (or across), the first
+                // given a sideways start by an odd operand first.
+                if n < 4 || n % 4 > 1 {
+                    throw .Corrupt("vvcurveto or hhcurveto of \(n) operands")
+                }
+                var k = n % 4
+                var side: F64 = k == 1 ? run.stack[0] : 0
+                while k < n {
+                    if (b0 & 1) == 0 {
+                        try run.curveTo(side, run.stack[k], run.stack[k + 1], run.stack[k + 2], 0, run.stack[k + 3], &path)
+                    } else {
+                        try run.curveTo(run.stack[k], side, run.stack[k + 1], run.stack[k + 2], run.stack[k + 3], 0, &path)
+                    }
+                    side = 0
+                    k += 4
+                }
+                run.count = 0
+            }
+            case 30, 31 => {
+                // vhcurveto, hvcurveto: four at a time, alternating
+                // which way a curve leaves, the last given a fifth.
+                if n < 4 || n % 4 > 1 {
+                    throw .Corrupt("vhcurveto or hvcurveto of \(n) operands")
+                }
+                var across = (b0 & 1) == 1
+                var k = 0
+                while k + 4 <= n {
+                    let last: F64 = k + 5 == n ? run.stack[k + 4] : 0
+                    if across {
+                        try run.curveTo(run.stack[k], 0, run.stack[k + 1], run.stack[k + 2], last, run.stack[k + 3], &path)
+                    } else {
+                        try run.curveTo(0, run.stack[k], run.stack[k + 1], run.stack[k + 2], run.stack[k + 3], last, &path)
+                    }
+                    across = !across
+                    k += 4
+                }
+                run.count = 0
+            }
+            case 10, 29 => {
+                // callsubr, callgsubr.
+                if n < 1 {
+                    throw .Corrupt("a call of no subroutine")
+                }
+                let called = b0 < 29 ? subrs : gsubrs
+                run.count -= 1
+                let index = try charStringIndex(run.stack[run.count]) + cffBias(called.count)
+                if index < 0 || index >= called.count {
+                    throw .Corrupt("a call of subroutine \(index) of \(called.count)")
+                }
+                let (a, b) = try called.item(bytes, index)
+                if let seac = try cffExecute(bytes, subrs, gsubrs, a, b, &path, &run, depth + 1) {
+                    return seac
+                }
+                if run.ended {
+                    return none
+                }
+            }
+            case 11 => {
+                if depth == 0 {
+                    throw .Corrupt("a return from no subroutine")
+                }
+                return none
+            }
+            case 14 => {
+                // endchar, or a seac: adx ady bchar achar.
+                run.width(n == 1 || n == 5)
+                if run.count == 4 {
+                    let base = try charStringIndex(run.stack[2])
+                    let accent = try charStringIndex(run.stack[3])
+                    run.count = 0
+                    if run.drawing {
+                        throw .Corrupt("a seac after an outline")
+                    }
+                    run.ended = true
+                    return (run.stack[0], run.stack[1], base, accent)
+                }
+                if run.count != 0 {
+                    throw .Corrupt("endchar of \(run.count) operands")
+                }
+                run.finish(&path)
+                return none
+            }
+            case 12 => {
+                if at >= end {
+                    throw .Corrupt("an escaped operator past its charstring's end")
+                }
+                let op = Int(bytes[at])
+                at += 1
+                try cffEscaped(op, &run, &path)
+            }
+            case _ => throw .Corrupt("charstring operator \(b0)")
         }
+    }
+}
+
+/// rrcurveto's sextuples of the stack from `from` to `to`.
+fn cffCurves(_ run: inout CharStringRun, _ from: Int, _ to: Int, _ path: inout Path2D) throws(FontError) {
+    var k = from
+    while k < to {
+        try run.curveTo(run.stack[k], run.stack[k + 1], run.stack[k + 2], run.stack[k + 3], run.stack[k + 4], run.stack[k + 5], &path)
+        k += 6
+    }
+}
+
+/// The operators after an escape (12): flex and the arithmetic.
+fn cffEscaped(_ op: Int, _ run: inout CharStringRun, _ path: inout Path2D) throws(FontError) {
+    let n = run.count
+    match op {
+        case 35 => {
+            // flex: two curves, and a depth for hinting.
+            if n != 13 {
+                throw .Corrupt("flex of \(n) operands")
+            }
+            try run.curveTo(run.stack[0], run.stack[1], run.stack[2], run.stack[3], run.stack[4], run.stack[5], &path)
+            try run.curveTo(run.stack[6], run.stack[7], run.stack[8], run.stack[9], run.stack[10], run.stack[11], &path)
+            run.count = 0
+        }
+        case 34 => {
+            // hflex: dx1 dx2 dy2 dx3 dx4 dx5 dx6, back to the start's y.
+            if n != 7 {
+                throw .Corrupt("hflex of \(n) operands")
+            }
+            try run.curveTo(run.stack[0], 0, run.stack[1], run.stack[2], run.stack[3], 0, &path)
+            try run.curveTo(run.stack[4], 0, run.stack[5], -run.stack[2], run.stack[6], 0, &path)
+            run.count = 0
+        }
+        case 36 => {
+            // hflex1: dx1 dy1 dx2 dy2 dx3 dx4 dx5 dy5 dx6.
+            if n != 9 {
+                throw .Corrupt("hflex1 of \(n) operands")
+            }
+            try run.curveTo(run.stack[0], run.stack[1], run.stack[2], run.stack[3], run.stack[4], 0, &path)
+            try run.curveTo(run.stack[5], 0, run.stack[6], run.stack[7], run.stack[8], -(run.stack[1] + run.stack[3] + run.stack[7]), &path)
+            run.count = 0
+        }
+        case 37 => {
+            // flex1: five points, the sixth's larger move d6 and the
+            // other back to the start.
+            if n != 11 {
+                throw .Corrupt("flex1 of \(n) operands")
+            }
+            let dx = run.stack[0] + run.stack[2] + run.stack[4] + run.stack[6] + run.stack[8]
+            let dy = run.stack[1] + run.stack[3] + run.stack[5] + run.stack[7] + run.stack[9]
+            let wide = dx.abs() > dy.abs()
+            try run.curveTo(run.stack[0], run.stack[1], run.stack[2], run.stack[3], run.stack[4], run.stack[5], &path)
+            try run.curveTo(run.stack[6], run.stack[7], run.stack[8], run.stack[9], wide ? run.stack[10] : -dx, wide ? -dy : run.stack[10], &path)
+            run.count = 0
+        }
+        case 3, 4, 10, 11, 12, 15, 24 => {
+            // and, or, add, sub, div, eq, mul.
+            if n < 2 {
+                throw .Corrupt("charstring operator 12 \(op) of \(n) operands")
+            }
+            let a = run.stack[n - 2]
+            let b = run.stack[n - 1]
+            run.stack[n - 2] = match op {
+                case 3  => a != 0 && b != 0 ? 1.0 : 0.0
+                case 4  => a != 0 || b != 0 ? 1.0 : 0.0
+                case 10 => a + b
+                case 11 => a - b
+                case 12 => a / b
+                case 15 => a == b ? 1.0 : 0.0
+                case _  => a * b
+            }
+            run.count = n - 1
+        }
+        case 5, 9, 14, 26, 27 => {
+            // not, abs, neg, sqrt, dup.
+            if n < 1 {
+                throw .Corrupt("charstring operator 12 \(op) of no operand")
+            }
+            let a = run.stack[n - 1]
+            if op == 27 {
+                try cffPush(&run.stack, &run.count, a)
+            } else {
+                run.stack[n - 1] = match op {
+                    case 5  => a == 0 ? 1.0 : 0.0
+                    case 9  => a.abs()
+                    case 14 => -a
+                    case _  => a.squareRoot()
+                }
+            }
+        }
+        case 18 => {
+            // drop.
+            if n < 1 {
+                throw .Corrupt("drop of no operand")
+            }
+            run.count = n - 1
+        }
+        case 28 => {
+            // exch.
+            if n < 2 {
+                throw .Corrupt("exch of \(n) operands")
+            }
+            let top = run.stack[n - 1]
+            run.stack[n - 1] = run.stack[n - 2]
+            run.stack[n - 2] = top
+        }
+        case 29 => {
+            // index: the i-th from the top, the top for a negative i.
+            if n < 1 {
+                throw .Corrupt("index of no operand")
+            }
+            var i = try charStringIndex(run.stack[n - 1])
+            if i < 0 {
+                i = 0
+            }
+            if i >= n - 1 {
+                throw .Corrupt("index \(i) of a stack of \(n - 1)")
+            }
+            run.stack[n - 1] = run.stack[n - 2 - i]
+        }
+        case 30 => {
+            // roll: the top `count` rolled by `shift`.
+            if n < 2 {
+                throw .Corrupt("roll of \(n) operands")
+            }
+            let count = try charStringIndex(run.stack[n - 2])
+            let shift = try charStringIndex(run.stack[n - 1])
+            if count < 0 || count > n - 2 {
+                throw .Corrupt("roll of \(count) of a stack of \(n - 2)")
+            }
+            run.count = n - 2
+            if count > 0 {
+                let first = n - 2 - count
+                var rolled: F64[>..] = []
+                for k in 0..<count {
+                    rolled.append(run.stack[first + k])
+                }
+                let j = ((shift % count) + count) % count
+                for k in 0..<count {
+                    run.stack[first + (k + j) % count] = rolled[k]
+                }
+            }
+        }
+        case 20 => {
+            // put: val i, into the transient array of 32.
+            if n < 2 {
+                throw .Corrupt("put of \(n) operands")
+            }
+            let i = try charStringIndex(run.stack[n - 1])
+            if i < 0 || i >= 32 {
+                throw .Corrupt("put at \(i)")
+            }
+            while run.transient.count <= i {
+                run.transient.append(0)
+            }
+            run.transient[i] = run.stack[n - 2]
+            run.count = n - 2
+        }
+        case 21 => {
+            // get.
+            if n < 1 {
+                throw .Corrupt("get of no operand")
+            }
+            let i = try charStringIndex(run.stack[n - 1])
+            if i < 0 || i >= 32 {
+                throw .Corrupt("get at \(i)")
+            }
+            run.stack[n - 1] = i < run.transient.count ? run.transient[i] : 0
+        }
+        case 22 => {
+            // ifelse: s1 s2 v1 v2, s1 if v1 <= v2 and s2 if not.
+            if n < 4 {
+                throw .Corrupt("ifelse of \(n) operands")
+            }
+            let chosen = run.stack[n - 2] <= run.stack[n - 1] ? run.stack[n - 4] : run.stack[n - 3]
+            run.stack[n - 4] = chosen
+            run.count = n - 3
+        }
+        case 23 => throw .Unsupported("the charstring operator random")
+        case _  => throw .Corrupt("charstring operator 12 \(op)")
     }
 }

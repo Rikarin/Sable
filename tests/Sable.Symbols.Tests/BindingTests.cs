@@ -169,6 +169,59 @@ public sealed class BindingTests {
             static e => e.Code == ErrorCode.ERR_InconsistentArrayElements
         );
 
+    // ---- An argument's parts typed by the parameter's (#387, #388, #391) ----
+
+    const string Parts = """
+                         enum Rule { NonZero, EvenOdd }
+                         enum Mode { Fast, Slow }
+                         fn mark(_ t: (String, Rule)) -> Int { return 1 }
+                         fn mark(_ t: (String, Mode)) -> String { return "mode" }
+                         fn marks(_ ts: (String, Rule)[:]) -> Int { return ts.count }
+                         fn byte(_ x: U8) -> U8 { return x }
+                         fn twice(_ x: Int) -> Int { return x * 2 }
+                         fn twice(_ x: U128) -> U128 { return x * 2 }
+                         fn rows(_ xs: U8[>..][>..]) -> U8 { return xs[0][0] }
+                         fn rows(_ xs: String[:][:]) -> String { return xs[0][0] }
+                         fn cube(_ xs: U8[>..][>..][>..]) -> Int { return xs.count }
+                         """;
+
+    [Theory]
+    // #387: an implicit member in a tuple takes its element's type.
+    [InlineData("let name = \"a\"\nvar shapes: (String, Rule)[>..] = []\nshapes.append((name, .NonZero))\nlet v = shapes[0].1", "Rule")]
+    [InlineData("let name = \"a\"\nlet v = mark((name, .EvenOdd))", "Int")]
+    [InlineData("let name = \"a\"\nlet v = mark((name, .Slow))", "String")]
+    [InlineData("let name = \"a\"\nlet v = marks([(name, .NonZero), (name, .EvenOdd)])", "Int")]
+    // #388: a conditional of literals takes the type wanted.
+    [InlineData("let c = 1\nvar bytes: U8[>..] = []\nbytes.append(contentsOf: [U8(c + 1), c == 0 ? 0x00 : 0x11])\nlet v = bytes", "U8[>..]")]
+    [InlineData("let c = 1\nlet v = byte(c == 0 ? 7 : 9)", "U8")]
+    [InlineData("let c = 1\nlet v = twice(c == 0 ? 7 : 9)", "Int")]
+    [InlineData("let c = 1\nlet v: U8 = c == 0 ? 0xF0 : 0x0F", "U8")]
+    [InlineData("let c = 1\nlet v: U8[>..] = [c == 0 ? 1 : 2, 3]", "U8[>..]")]
+    // #391: an array literal of array literals, at every depth.
+    [InlineData("let v = rows([[0x42, 0x43]])", "U8")]
+    [InlineData("let v = rows([[\"a\"]])", "String")]
+    [InlineData("let v = cube([[[1, 2], [3]], [[4]]])", "Int")]
+    [InlineData("let v: U8[>..][>..] = [[1, 2], [3]]", "U8[>..][>..]")]
+    [InlineData("let v: U8[>..][>..][>..] = [[[1]], [[2, 3]]]", "U8[>..][>..][>..]")]
+    public void AnArgumentsPartsTakeTheirTypesFromTheParameters(string body, string expected) =>
+        Assert.Equal(expected, TypeOfLast(body, Parts));
+
+    [Theory]
+    [InlineData("let v = byte(true ? 1 : 300)")]
+    [InlineData("let v = rows([[300]])")]
+    [InlineData("let v = cube([[[1, 256]]])")]
+    public void APartTypedByTheParameterStillHasToFitIt(string body) =>
+        Assert.Contains(ErrorsIn(body, Parts), static e => e.Code == ErrorCode.ERR_IntegerDoesNotFit);
+
+    [Theory]
+    [InlineData("let x = 1\nlet v = byte(true ? x : 1)")]
+    [InlineData("let x = 1\nlet v = rows([[x, 1]])")]
+    [InlineData("let name = \"a\"\nlet v = marks([(name, .Fast)])")]
+    [InlineData("let name = \"a\"\nlet v = mark((name, .Missing))")]
+    [InlineData("let name = \"a\"\nlet v = mark((name, .NonZero, 1))")]
+    public void APartOfAnotherTypeIsStillRefused(string body) =>
+        Assert.NotEmpty(ErrorsIn(body, Parts));
+
     [Fact]
     public void AComparisonsOperandsDoNotTakeItsContextsType() =>
         Assert.Equal("Bool", TypeOfLast("let v: Bool = 1 < 2"));
@@ -362,7 +415,9 @@ public sealed class BindingTests {
         const string extra = "fn bytes(_ items: U8[:]) -> Int { return items.count }";
         AssertClean("let n = bytes([1, 2 + 3, -0])", extra);
         AssertClean("let x: U8 = 1\nlet n = bytes([x, 2])", extra);
-        foreach (var literal in (string[])["[x]", "[x, 1]", "[1, x]", "[x > 2 ? 1 : 0]"]) {
+        // A conditional of literals is typed by the element, as a literal is (#388).
+        AssertClean("let x = \"a\".count\nlet n = bytes([x > 2 ? 1 : 0])", extra);
+        foreach (var literal in (string[])["[x]", "[x, 1]", "[1, x]", "[x > 2 ? x : 0]"]) {
             Assert.Contains(
                 ErrorsIn($"let x = \"a\".count\nlet n = bytes({literal})", extra),
                 static e => e.Code == ErrorCode.ERR_NoMatchingOverload

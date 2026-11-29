@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Sable.Drawing's PNG decoder against Willem van Schaik's PngSuite, its
 APNG decoder and encoder against Philip Taylor's APNG tests, its GIF
-decoder and encoder against Robert Ancell's GIF test suite, and its JPEG
-decoder and encoder against libjpeg-turbo's test images.
+decoder and encoder against Robert Ancell's GIF test suite, its JPEG
+decoder and encoder against libjpeg-turbo's test images, and its WebP
+decoder and encoder against libwebp's test data.
 
-    python3 -I tools/conformance/drawing/run.py [<data> [<apng>]] [--gif <gif>] [--jpeg <testimages>]
+    python3 -I tools/conformance/drawing/run.py [<data> [<apng>]] [--gif <gif>] [--jpeg <testimages>] [--webp <webp>]
 
 <gif> is the GIF suite's test-suite directory: each test's frames, delays
 and loop count must be what the small GIF reader below makes of them, and
@@ -35,7 +36,14 @@ cjpeg's own scans, of test.scan's, and of the successive approximations of
 BITS below), and each decoded to exactly what djpeg makes of it; and
 testorig.ppm, and a PGM of its luma, are encoded by Jpeg.encode in each way
 ENCODINGS says, each of which must be byte for byte what `cjpeg -dct int
--baseline` writes with the same options."""
+-baseline` writes with the same options.
+
+<webp> is libwebp's test data (README.md says where it is from). Where
+libwebp's dwebp is on PATH, each lossless WebP (VP8L, simple or extended)
+must decode to exactly what `dwebp -pam` makes of it, and come back the same
+from the WebP encoder; each lossy one (VP8) must be refused as unsupported,
+and each that dwebp refuses must be refused. Without dwebp they are
+skipped."""
 
 import configparser
 import lzma
@@ -627,6 +635,63 @@ def jpeg(program, data, tally, scratch):
         tally.check(part, len(made) == len(pixels) and worst == 0, f"{path.name}: {worst} from djpeg")
 
 
+def webp_kind(data):
+    """"lossless", "lossy" or "broken", by the image chunks the RIFF has."""
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return "broken"
+    at = 12
+    kinds = set()
+    while at + 8 <= len(data):
+        kind = data[at:at + 4]
+        size = struct.unpack("<I", data[at + 4:at + 8])[0]
+        if kind == b"ANMF":
+            inner = at + 8 + 16
+            while inner + 8 <= at + 8 + size:
+                inner_kind = data[inner:inner + 4]
+                inner_size = struct.unpack("<I", data[inner + 4:inner + 8])[0]
+                kinds.add(inner_kind)
+                inner += 8 + inner_size + (inner_size & 1)
+        kinds.add(kind)
+        at += 8 + size + (size & 1)
+    return "lossy" if b"VP8 " in kinds else ("lossless" if b"VP8L" in kinds else "broken")
+
+
+def webp(program, data, tally, scratch):
+    """libwebp's test data, against dwebp."""
+    if shutil.which("dwebp") is None:
+        tally.skip("WebP lossless", "no dwebp on PATH")
+        tally.skip("WebP lossy refused", "no dwebp on PATH")
+        return
+    paths = sorted(data.glob("*.webp"))
+    if not paths:
+        sys.exit(f"no WebP in {data}")
+    expected = {}
+    for path in paths:
+        reference = scratch / (path.stem + ".pam")
+        done = subprocess.run(["dwebp", "-quiet", "-pam", str(path), "-o", str(reference)], stderr=subprocess.DEVNULL)
+        expected[path] = reference.read_bytes() if done.returncode == 0 else None
+    replies = ask(program, [f"webp\t{path}\t{scratch / (path.stem + '.rgba')}" for path in paths])
+    for path, reply in zip(paths, replies):
+        kind = webp_kind(path.read_bytes())
+        reference = expected[path]
+        if reference is None:
+            tally.check("WebP refused as dwebp refuses", reply.startswith("error ImageError."), f"{path.name}: {reply}")
+            continue
+        if kind == "lossy":
+            tally.check("WebP lossy refused", reply.startswith("error ImageError.Unsupported"), f"{path.name}: {reply}")
+            continue
+        if reply.startswith("error") or reply.startswith("other"):
+            tally.check("WebP lossless", False, f"{path.name}: {reply}")
+            continue
+        end = reference.index(b"ENDHDR\n") + 7
+        header = reference[:end].decode()
+        width = int(header.split("WIDTH ")[1].split()[0])
+        height = int(header.split("HEIGHT ")[1].split()[0])
+        made = (scratch / (path.stem + ".rgba")).read_bytes()
+        same = reply.split()[1:3] == [str(width), str(height)] and made[:width * height * 4] == reference[end:]
+        tally.check("WebP lossless", same, f"{path.name}: {reply}, {'the same' if same else 'other'} pixels")
+
+
 def main():
     arguments = sys.argv[1:]
     gifs = None
@@ -639,12 +704,17 @@ def main():
         at = arguments.index("--jpeg")
         jpeg_data = pathlib.Path(arguments[at + 1])
         del arguments[at:at + 2]
+    webp_data = None
+    if "--webp" in arguments:
+        at = arguments.index("--webp")
+        webp_data = pathlib.Path(arguments[at + 1])
+        del arguments[at:at + 2]
     sys.argv[1:] = arguments
     data = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else None
     images = sorted(data.glob("*.png")) if data is not None else []
     if data is not None and not images:
         sys.exit(f"no PNG in {data}")
-    if data is None and gifs is None and jpeg_data is None:
+    if data is None and gifs is None and jpeg_data is None and webp_data is None:
         sys.exit(__doc__)
     program = build(pathlib.Path(__file__).with_name("answer.sb"))
     tally = Tally()
@@ -656,6 +726,8 @@ def main():
             apng(program, pathlib.Path(sys.argv[2]), tally, scratch)
         if jpeg_data is not None:
             jpeg(program, jpeg_data, tally, scratch)
+        if webp_data is not None:
+            webp(program, webp_data, tally, scratch)
         requests = [f"decode\t{path}\t{scratch / (path.stem + '.rgba')}" for path in images]
         for path, reply in zip(images, ask(program, requests)):
             if path.name.startswith("x"):

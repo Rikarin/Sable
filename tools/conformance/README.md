@@ -15,7 +15,7 @@ python3 -I tools/conformance/yaml/run.py data/yaml-test-suite
 python3 -I tools/conformance/xml/run.py data/xmlconf
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
-python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif --jpeg data/libjpeg-turbo
+python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif --jpeg data/libjpeg-turbo --webp data/libwebp-test-data
 python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check]
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
@@ -103,7 +103,7 @@ it out: MIT. Python's zlib is the third. Corpus files (Silesia's, say) are
 compressed at every level and read by the `gzip`, `zstd` and `brotli` commands
 that are there, and theirs here.
 
-## drawing: PngSuite, the APNG tests and the GIF test suite
+## drawing: PngSuite, the APNG tests, the GIF test suite, libjpeg-turbo's and libwebp's images
 
 `data/pngsuite/`, http://www.schaik.com/pngsuite/PngSuite-2017jul19.tgz
 unpacked (SHA-256 `0294b244…37bfdc8`): Willem van Schaik's images of every
@@ -164,6 +164,23 @@ always, every one where the counts agree), size and loop count, and encoded
 again as GIF where its frames can be kept exactly. Those the suite shows no
 frame of must be refused or have no pixels; two tests whose expectations the
 suite's own runner does not hold to are compared with the reader alone.
+
+`data/libwebp-test-data/` (after `--webp`), Google's libwebp test data,
+https://chromium.googlesource.com/webm/libwebp-test-data at commit
+`06ddd96e276c2c638a72d39d3c0f340afd61978c`, its archive
+`+archive/06ddd96e276c2c638a72d39d3c0f340afd61978c.tar.gz` unpacked (SHA-256
+`c24210fd76f34cee6d2e6c1a93c8a95fb966bb3d1517a1945ed6ae64ad2795ae` when it
+was fetched; googlesource makes its archives as they are asked for, so the
+commit is what counts); its scripts are not run. It needs libwebp's `dwebp`
+on PATH (1.6.0, Homebrew, macOS, when it was run), and is skipped without it:
+each of its 43 lossless WebPs (`lossless_vec_*`, `grid`, `peak`, the colour
+cache's, the transforms' and the small ones) must decode to exactly what
+`dwebp -pam` makes of it, and come back the same from `WebP.encode`; each of
+its 88 lossy ones must be refused as unsupported, and any dwebp refuses must
+be refused. The small WebPs of `tests/lib/Sable.Drawing/images/` are made by
+`drawing/webp-fixtures.py`, with cwebp, img2webp and webpmux, and
+decoded by dwebp; an animation's frames are put together there from
+`webpmux -info` and dwebp's decoding of each, as `WebPAnimDecoder` does.
 
 ## drawing: the canvas's golden images
 

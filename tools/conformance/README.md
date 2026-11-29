@@ -169,11 +169,13 @@ context before or after the text, ranges of features, CFF glyph names. A
 CFF font's case is shaped from a TrueType-flavoured copy, its outlines left
 out (shaping reads none).
 
-Of 5,923 cases, 337 pass, 25 fail and 5,561 are skipped. The failures:
-fonts `Font` reads otherwise than HarfBuzz (cmap 4's glyph ids past the
-glyph count, 17; a `kern` table of format 2, 2), fallback mark positioning
-in a font without GPOS (2), automatic fractions (1), `rand` (1), an emoji
-tag sequence (1) and a language HarfBuzz maps otherwise (1). `shape.py
+Of 5,923 cases, 356 pass, 6 fail and 5,561 are skipped. The failures:
+fallback mark positioning in a font without GPOS (2), automatic fractions
+(1), `rand`'s random alternates (1), an emoji tag sequence (1) and a
+language HarfBuzz maps otherwise (1). `Font` keeps a glyph a cmap names
+past the glyph count, as HarfBuzz does (FreeType drops it), reads a Mac
+cmap as Mac Roman or, where its language is Turkish, Mac Turkish, and reads
+`kern` tables of Apple's version and format 2. `shape.py
 --pick` wrote `tests/lib/Sable.Drawing/shaping/cases.txt`, 170 of the AOTS
 and text-rendering-tests cases that pass, with their fonts (`LICENSE-aots`,
 `LICENSE-text-rendering-tests`), which `ShapingTests` reads.

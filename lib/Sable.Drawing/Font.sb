@@ -123,15 +123,19 @@ public struct Font: Sendable {
     var glyfLength: Int
 
     // The cmap subtable read: its offset, its format, where the cmap
-    // ends, and whether it is the Mac's Roman, of which ASCII is kept.
+    // ends, and of the Mac's: none (0), Roman (1), Turkish (2), or a
+    // language of another encoding, of which ASCII alone is read (3).
     var cmapAt: Int
     var cmapFormat: Int
     var cmapEnd: Int
-    var macRoman: Bool
+    var macEncoding: Int
 
-    // The kern pairs, sorted: left << 16 | right, and the value.
+    // The kern pairs, sorted: left << 16 | right, and the value; and of
+    // each subtable of classes (format 2) where it starts, where it ends
+    // and how long its header is.
     var kernKeys: U32[>..]
     var kernValues: Int[>..]
+    var kernClasses: Int[>..]
 
     /// The font in the file.
     public static fn load(_ path: some PathLike) throws(FontError) -> Font {
@@ -233,12 +237,13 @@ public struct Font: Sendable {
         let chosen = try chooseCmap(bytes, cmap.offset, cmap.length)
         cmapAt = chosen.0
         cmapFormat = chosen.1
-        macRoman = chosen.2
+        macEncoding = chosen.2
         cmapEnd = cmap.offset + cmap.length
 
         let kern = try readKern(bytes, directory.find("kern"))
         kernKeys = kern.0
         kernValues = kern.1
+        kernClasses = kern.2
 
         let names = try readNames(bytes, directory.find("name"))
         family = names.0
@@ -246,14 +251,23 @@ public struct Font: Sendable {
     }
 
     /// The glyph the font draws the character with: none where its cmap
-    /// has none.
+    /// has none. A glyph past `glyphCount` that the cmap names is kept, as
+    /// HarfBuzz keeps it (FreeType drops it): it has no advance and no
+    /// outline. A cmap of the Mac's is read in its Roman or Turkish
+    /// encoding, as its language says, or ASCII alone for another.
     ///
     /// ```sable
     /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
     /// assert(font.glyph(for: 'S') != none && font.glyph(for: '\u{1F600}') == none)
     /// ```
     public fn glyph(for character: Char) -> GlyphID? {
-        let c = character.codePoint
+        var c = character.codePoint
+        if macEncoding != 0 && c >= 128 {
+            c = macCode(c, macEncoding)
+            if c == 0 {
+                return none
+            }
+        }
         var g = 0
         let at = cmapAt
         if cmapFormat == 4 {
@@ -274,10 +288,7 @@ public struct Font: Sendable {
                 g = fontU16(bytes, at + 10 + 2 * (c - first))
             }
         }
-        if macRoman && c >= 128 {
-            return none
-        }
-        if g == 0 || g >= glyphCount {
+        if g == 0 || g > 0xFFFF {
             return none
         }
         return GlyphID(U16(g))
@@ -369,8 +380,9 @@ public struct Font: Sendable {
 
     /// How much closer (negative) or further apart the two glyphs are,
     /// the left before the right, in font units: the `kern` table's
-    /// horizontal pairs, 0 for a pair it has not. GPOS's pair adjustments
-    /// are a shaper's, not this.
+    /// horizontal pairs and classes (formats 0 and 2, of Microsoft's table
+    /// and Apple's), 0 for a pair it has not. GPOS's pair adjustments are
+    /// a shaper's, not this.
     ///
     /// ```sable
     /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
@@ -378,8 +390,14 @@ public struct Font: Sendable {
     /// assert(font.kerning(t, font.glyph(for: 'o')!) < 0 && font.kerning(t, t) == 0)
     /// ```
     public fn kerning(_ left: GlyphID, _ right: GlyphID) -> Int {
+        var sum = 0
+        var k = 0
+        while k < kernClasses.count {
+            sum += classKerning(kernClasses[k], kernClasses[k + 1], kernClasses[k + 2], Int(left.value), Int(right.value))
+            k += 3
+        }
         if kernKeys.isEmpty {
-            return 0
+            return sum
         }
         let key = U32(left.value) << 16 | U32(right.value)
         var low = 0
@@ -392,11 +410,29 @@ public struct Font: Sendable {
                 high = mid
             }
         }
-        return low < kernKeys.count && kernKeys[low] == key ? kernValues[low] : 0
+        return low < kernKeys.count && kernKeys[low] == key ? sum + kernValues[low] : sum
+    }
+
+    /// A format 2 subtable's value of the pair: at the sum of the left
+    /// glyph's class (the offset of its row) and the right's (of its
+    /// column) from the subtable's start; 0 where that is not in the
+    /// subtable's array, as for a glyph of neither class table.
+    fn classKerning(_ at: Int, _ end: Int, _ header: Int, _ left: Int, _ right: Int) -> Int {
+        let place = at + kernClass(at + fontU16(bytes, at + header + 2), left) + kernClass(at + fontU16(bytes, at + header + 4), right)
+        if place < at + fontU16(bytes, at + header + 6) || place + 2 > end {
+            return 0
+        }
+        return fontI16(bytes, place)
+    }
+
+    /// A format 2 class table's class of the glyph, 0 for one it has not.
+    fn kernClass(_ table: Int, _ glyph: Int) -> Int {
+        let k = glyph - fontU16(bytes, table)
+        return k >= 0 && k < fontU16(bytes, table + 2) ? fontU16(bytes, table + 4 + 2 * k) : 0
     }
 
     /// Whether the font has a `kern` pair at all.
-    public var hasKerning: Bool => !kernKeys.isEmpty
+    public var hasKerning: Bool => !kernKeys.isEmpty || !kernClasses.isEmpty
 }
 
 /// A table of the directory: where it is in the bytes.
@@ -461,9 +497,9 @@ struct FontDirectory {
 
 /// The cmap subtable to read, by its platform and encoding: Unicode's full
 /// repertoire first, then the BMP's, then the Mac's Roman. Its offset,
-/// format, and whether it is the Mac's; thrown unless its structure is in
-/// the table.
-fn chooseCmap(_ bytes: U8[:], _ offset: Int, _ length: Int) throws(FontError) -> (Int, Int, Bool) {
+/// format, and its Mac encoding (`Font.macEncoding`) by the subtable's
+/// language; thrown unless its structure is in the table.
+fn chooseCmap(_ bytes: U8[:], _ offset: Int, _ length: Int) throws(FontError) -> (Int, Int, Int) {
     if length < 4 {
         throw .Corrupt("a cmap table too short")
     }
@@ -508,43 +544,118 @@ fn chooseCmap(_ bytes: U8[:], _ offset: Int, _ length: Int) throws(FontError) ->
             if needed > end - at {
                 throw .Corrupt("cmap's format \(format) subtable past its end")
             }
-            return (at, format, platform == 1)
+            var mac = 0
+            if platform == 1 {
+                // The language is the Mac's code plus one, 0 for any;
+                // Turkish is 17.
+                let language = format == 12 ? fontU32(bytes, at + 8) : fontU16(bytes, at + 4)
+                mac = language == 0 || language == 1 ? 1 : (language == 18 ? 2 : 3)
+            }
+            return (at, format, mac)
         }
     }
     throw .Unsupported("a cmap of no Unicode encoding")
 }
 
+/// The byte of the Mac's encoding (`Font.macEncoding`, not 0) that a code
+/// point of 128 or more is, or 0 where the encoding has none.
+fn macCode(_ c: Int, _ encoding: Int) -> Int {
+    if encoding == 3 || c > 0xFFFF {
+        return 0
+    }
+    for k in 0..<128 {
+        var u = Int(macRomanCodes[k])
+        if encoding == 2 {
+            if k >= 0x5A && k <= 0x5F {
+                u = Int(macTurkishCodes[k - 0x5A])
+            } else if k == 0x75 {
+                u = 0
+            }
+        }
+        if u == c {
+            return 128 + k
+        }
+    }
+    return 0
+}
+
+// The code points of the Mac's Roman bytes 128 to 255, and of the Turkish
+// bytes 0xDA to 0xDF, which are Roman's but for those and 0xF5 (none).
+let macRomanCodes: U16[128] = [
+    0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1, 0x00E0, 0x00E2, 0x00E4, 0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8,
+    0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3, 0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC,
+    0x2020, 0x00B0, 0x00A2, 0x00A3, 0x00A7, 0x2022, 0x00B6, 0x00DF, 0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8,
+    0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211, 0x220F, 0x03C0, 0x222B, 0x00AA, 0x00BA, 0x03A9, 0x00E6, 0x00F8,
+    0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB, 0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153,
+    0x2013, 0x2014, 0x201C, 0x201D, 0x2018, 0x2019, 0x00F7, 0x25CA, 0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02,
+    0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1, 0x00CB, 0x00C8, 0x00CD, 0x00CE, 0x00CF, 0x00CC, 0x00D3, 0x00D4,
+    0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC, 0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7,
+]
+
+let macTurkishCodes: U16[6] = [0x011E, 0x011F, 0x0130, 0x0131, 0x015E, 0x015F]
+
 /// The `kern` table's horizontal format 0 pairs, sorted by key, the pairs
-/// of each key summed.
-fn readKern(_ bytes: U8[:], _ table: FontTable?) throws(FontError) -> (U32[>..], Int[>..]) {
+/// of each key summed, and of each horizontal format 2 subtable where it
+/// starts, where it ends and how long its header is: of Microsoft's table
+/// (version 0, its subtables' lengths and coverage of 16 bits, the format
+/// in the high byte) or Apple's (version 1, lengths of 32 bits, the format
+/// in the coverage's low byte).
+fn readKern(_ bytes: U8[:], _ table: FontTable?) throws(FontError) -> (U32[>..], Int[>..], Int[>..]) {
     var keys: U32[>..] = []
     var values: Int[>..] = []
-    guard let t = table else { return (keys, values) }
-    if t.length < 4 || fontU16(bytes, t.offset) != 0 {
-        return (keys, values)
+    var classes: Int[>..] = []
+    guard let t = table else { return (keys, values, classes) }
+    if t.length < 4 {
+        return (keys, values, classes)
+    }
+    let apple = t.length >= 8 && fontU32(bytes, t.offset) == 0x10000
+    if !apple && fontU16(bytes, t.offset) != 0 {
+        return (keys, values, classes)
     }
     let end = t.offset + t.length
-    let count = fontU16(bytes, t.offset + 2)
-    var at = t.offset + 4
+    let count = apple ? fontU32(bytes, t.offset + 4) : fontU16(bytes, t.offset + 2)
+    let header = apple ? 8 : 6
+    var at = t.offset + (apple ? 8 : 4)
     var pairs: (U32, Int)[>..] = []
     for _ in 0..<count {
-        if at + 6 > end {
+        if at + header > end {
             throw .Corrupt("a kern subtable past its end")
         }
-        let length = fontU16(bytes, at + 2)
+        let length = apple ? fontU32(bytes, at) : fontU16(bytes, at + 2)
         let coverage = fontU16(bytes, at + 4)
-        if coverage >> 8 == 0 && (coverage & 7) == 1 {
-            if at + 14 > end {
+        // Horizontal, neither minimum nor cross-stream, no variation.
+        let format = apple ? coverage & 0xFF : coverage >> 8
+        let horizontal = apple ? (coverage & 0xE000) == 0 : (coverage & 7) == 1
+        if horizontal && format == 0 {
+            if at + header + 8 > end {
                 throw .Corrupt("a kern subtable past its end")
             }
-            let n = fontU16(bytes, at + 6)
-            if at + 14 + 6 * n > end {
+            let n = fontU16(bytes, at + header)
+            let first = at + header + 8
+            if first + 6 * n > end {
                 throw .Corrupt("kern pairs past their table's end")
             }
             for k in 0..<n {
-                let p = at + 14 + 6 * k
+                let p = first + 6 * k
                 pairs.append((U32(fontU16(bytes, p)) << 16 | U32(fontU16(bytes, p + 2)), fontI16(bytes, p + 4)))
             }
+        } else if horizontal && format == 2 {
+            let stop = at + length
+            if length < header + 8 || stop > end {
+                throw .Corrupt("a kern subtable past its end")
+            }
+            for side in 1...2 {
+                let classTable = at + fontU16(bytes, at + header + 2 * side)
+                if classTable + 4 > stop || classTable + 4 + 2 * fontU16(bytes, classTable + 2) > stop {
+                    throw .Corrupt("a kern class table past its subtable's end")
+                }
+            }
+            classes.append(at)
+            classes.append(stop)
+            classes.append(header)
+        }
+        if length == 0 {
+            break
         }
         at += length
     }
@@ -557,7 +668,7 @@ fn readKern(_ bytes: U8[:], _ table: FontTable?) throws(FontError) -> (U32[>..],
             values.append(value)
         }
     }
-    return (keys, values)
+    return (keys, values, classes)
 }
 
 /// The family and the style the `name` table names: the typographic names

@@ -1,0 +1,238 @@
+module TextRenderBench
+
+// Canvas.drawText against .NET: 30 lines of 60 characters drawn on a canvas
+// of 512 by 512, at 8 to 24 pixels to the em, in a TrueType font made here
+// as font-outline makes it (600 glyphs, every fifth a composite, kern
+// pairs). Each line is shaped as SimpleShaper does (cmap, advances, kern
+// pairs), its glyphs' outlines put in place as one path, flattened and
+// filled by the exact-area rasteriser. .NET has no cross-platform font
+// rasteriser of its own, so its port is the same algorithm in C#.
+
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn put16(_ b: inout U8[>..], _ v: Int) {
+    b.append(U8((v >> 8) & 0xFF))
+    b.append(U8(v & 0xFF))
+}
+
+fn put32(_ b: inout U8[>..], _ v: Int) {
+    put16(&b, (v >> 16) & 0xFFFF)
+    put16(&b, v & 0xFFFF)
+}
+
+/// The font both make, from a linear congruential sequence.
+fn makeFont() -> U8[>..] {
+    var state: U32 = 5
+    var next: () -> Int = {
+        state = state &* 1103515245 &+ 12345
+        return Int(state >> 16)
+    }
+    let count = 600
+    var glyf: U8[>..] = []
+    var loca: Int[>..] = [0]
+    for g in 0..<count {
+        if g == 0 {
+            loca.append(0)
+            continue
+        }
+        if g % 5 == 0 {
+            put16(&glyf, -1 & 0xFFFF)
+            for _ in 0..<4 {
+                put16(&glyf, 0)
+            }
+            put16(&glyf, 0x0001 | 0x0002 | 0x0020)
+            put16(&glyf, g - 1)
+            put16(&glyf, 40)
+            put16(&glyf, -30 & 0xFFFF)
+            put16(&glyf, 0x0001 | 0x0002 | 0x0008)
+            put16(&glyf, g - 2)
+            put16(&glyf, 300)
+            put16(&glyf, 200)
+            put16(&glyf, 8192)
+        } else {
+            let contours = 1 + next() % 3
+            put16(&glyf, contours)
+            for _ in 0..<4 {
+                put16(&glyf, 0)
+            }
+            var total = 0
+            for _ in 0..<contours {
+                total += 6 + next() % 12
+                put16(&glyf, total - 1)
+            }
+            put16(&glyf, 0)
+            for _ in 0..<total {
+                glyf.append(U8(next() % 3 == 0 ? 0 : 1))
+            }
+            for _ in 0..<2 {
+                var last = 0
+                for _ in 0..<total {
+                    let v = 100 + next() % 1600
+                    put16(&glyf, (v - last) & 0xFFFF)
+                    last = v
+                }
+            }
+        }
+        while glyf.count % 4 != 0 {
+            glyf.append(0)
+        }
+        loca.append(glyf.count)
+    }
+    var tables: (String, U8[>..])[>..] = []
+
+    var cmap: U8[>..] = []
+    put16(&cmap, 0)
+    put16(&cmap, 1)
+    put16(&cmap, 3)
+    put16(&cmap, 1)
+    put32(&cmap, 12)
+    // Format 4: 32 to 126 as glyphs 1 to 95, then 0xFFFF.
+    put16(&cmap, 4)
+    put16(&cmap, 32)
+    put16(&cmap, 0)
+    put16(&cmap, 4)
+    put16(&cmap, 4)
+    put16(&cmap, 1)
+    put16(&cmap, 0)
+    put16(&cmap, 126)
+    put16(&cmap, 0xFFFF)
+    put16(&cmap, 0)
+    put16(&cmap, 32)
+    put16(&cmap, 0xFFFF)
+    put16(&cmap, -31 & 0xFFFF)
+    put16(&cmap, 1)
+    put16(&cmap, 0)
+    put16(&cmap, 0)
+    tables.append(("cmap", cmap))
+
+    tables.append(("glyf", glyf))
+
+    var head: U8[>..] = []
+    put32(&head, 0x00010000)
+    put32(&head, 0)
+    put32(&head, 0)
+    put32(&head, 0x5F0F3CF5)
+    put16(&head, 0)
+    put16(&head, 2048)
+    while head.count < 50 {
+        head.append(0)
+    }
+    put16(&head, 1)
+    put16(&head, 0)
+    tables.append(("head", head))
+
+    var hhea: U8[>..] = []
+    put32(&hhea, 0x00010000)
+    put16(&hhea, 1854)
+    put16(&hhea, -434 & 0xFFFF)
+    put16(&hhea, 67)
+    while hhea.count < 34 {
+        hhea.append(0)
+    }
+    put16(&hhea, count)
+    tables.append(("hhea", hhea))
+
+    var hmtx: U8[>..] = []
+    for g in 0..<count {
+        put16(&hmtx, 500 + g % 700)
+        put16(&hmtx, 0)
+    }
+    tables.append(("hmtx", hmtx))
+
+    var pairs: U8[>..] = []
+    var n = 0
+    for l in 1..<96 {
+        for r in 1..<96 {
+            if (l * 7 + r * 3) % 9 == 0 {
+                put16(&pairs, l)
+                put16(&pairs, r)
+                put16(&pairs, -(next() % 200) & 0xFFFF)
+                n += 1
+            }
+        }
+    }
+    var kern: U8[>..] = []
+    put16(&kern, 0)
+    put16(&kern, 1)
+    put16(&kern, 0)
+    put16(&kern, 14 + 6 * n)
+    put16(&kern, 1)
+    put16(&kern, n)
+    put16(&kern, 0)
+    put16(&kern, 0)
+    put16(&kern, 0)
+    kern.append(contentsOf: pairs)
+    tables.append(("kern", kern))
+
+    var locaTable: U8[>..] = []
+    for v in loca {
+        put32(&locaTable, v)
+    }
+    tables.append(("loca", locaTable))
+
+    var maxp: U8[>..] = []
+    put32(&maxp, 0x00005000)
+    put16(&maxp, count)
+    tables.append(("maxp", maxp))
+
+    var font: U8[>..] = []
+    put32(&font, 0x00010000)
+    put16(&font, tables.count)
+    put16(&font, 0)
+    put16(&font, 0)
+    put16(&font, 0)
+    var at = 12 + 16 * tables.count
+    for (tag, data) in tables {
+        for b in tag.utf8 {
+            font.append(b)
+        }
+        put32(&font, 0)
+        put32(&font, at)
+        put32(&font, data.count)
+        at += (data.count + 3) / 4 * 4
+    }
+    for (_, data) in tables {
+        font.append(contentsOf: data)
+        while font.count % 4 != 0 {
+            font.append(0)
+        }
+    }
+    return font
+}
+
+/// The lines both draw: characters 32 to 126 of the sequence.
+fn lines() -> String[>..] {
+    var state: U32 = 9
+    var result: String[>..] = []
+    for _ in 0..<30 {
+        var line = ""
+        for _ in 0..<60 {
+            state = state &* 1103515245 &+ 12345
+            line += "\(Char.fromCodePoint(value: 32 + Int(state >> 16) % 95)!)"
+        }
+        result.append(line)
+    }
+    return result
+}
+
+fn run(_ font: Font, _ text: String[>..]) -> String {
+    var canvas = Canvas(width: 512, height: 512, background: Color.white)
+    for (i, line) in text.enumerated() {
+        let size = F32(8 + (i % 5) * 4)
+        canvas.drawText(line, at: PointF(x: 2, y: F32(14 + i * 16)), font: font, size: size, color: Color.black)
+    }
+    var check = 0
+    for p in canvas.premultipliedImage.pixels {
+        check += Int(p.r) + 3 * Int(p.g) + 7 * Int(p.b)
+    }
+    return "\(check)"
+}
+
+@bench
+fn measure(_ b: Bencher) {
+    let font = try! Font(makeFont())
+    let text = lines()
+    b.check(b.iterate { run(font, text) })
+}

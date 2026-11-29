@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Sable.Drawing's PNG decoder against Willem van Schaik's PngSuite, its
-APNG decoder and encoder against Philip Taylor's APNG tests, and its GIF
-decoder and encoder against Robert Ancell's GIF test suite.
+APNG decoder and encoder against Philip Taylor's APNG tests, its GIF
+decoder and encoder against Robert Ancell's GIF test suite, and its JPEG
+decoder and encoder against libjpeg-turbo's test images.
 
-    python3 -I tools/conformance/drawing/run.py [<data> [<apng>]] [--gif <gif>]
+    python3 -I tools/conformance/drawing/run.py [<data> [<apng>]] [--gif <gif>] [--jpeg <testimages>]
 
 <gif> is the GIF suite's test-suite directory: each test's frames, delays
 and loop count must be what the small GIF reader below makes of them, and
@@ -21,11 +22,27 @@ gamma or colour profiles, as the decoder does not.
 frames must be what the reader, putting them together as APNG says, makes
 of them, within 1.5/255, come back the same from the APNG encoder, and its
 last frame be what the tests' page says it shows; each invalid one's frames
-must be refused, and its default image still read."""
+must be refused, and its default image still read.
+
+<testimages> is libjpeg-turbo's testimages/ (README.md says which files).
+testorig.jpg and testimgint.jpg must decode to exactly what libjpeg-turbo
+3.2.1's `djpeg -dct int` makes of them, which jpeg/<name>.residual.xz holds
+as its difference from testorig.ppm, byte by byte, modulo 256;
+testimgari.jpg (arithmetic-coded) and monkey12.jpg (12-bit) must be refused
+as unsupported. Where cjpeg and djpeg are on PATH, testorig.ppm is also
+encoded by cjpeg in each way VARIANTS says, baseline and progressive (of
+cjpeg's own scans, of test.scan's, and of the successive approximations of
+BITS below), and each decoded to exactly what djpeg makes of it; and
+testorig.ppm, and a PGM of its luma, are encoded by Jpeg.encode in each way
+ENCODINGS says, each of which must be byte for byte what `cjpeg -dct int
+-baseline` writes with the same options."""
 
 import configparser
+import lzma
 import pathlib
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import zlib
@@ -471,6 +488,145 @@ def gif(program, data, tally, scratch):
             tally.skip("GIF frames and delays as the suite has them", f"{count} frames where the suite has {len(expected)} (images without delays drawn together)")
 
 
+# cjpeg's options for each variant of testorig.ppm the JPEG part makes.
+VARIANTS = {
+    "444": ["-sample", "1x1"], "422": ["-sample", "2x1"], "440": ["-sample", "1x2"], "420": ["-sample", "2x2"],
+    "411": ["-sample", "4x1"], "410": ["-sample", "4x2"], "grey": ["-grayscale"], "rgb": ["-rgb"],
+    "restart": ["-restart", "1"], "restart-blocks": ["-restart", "3B", "-sample", "2x1"],
+    "optimized": ["-optimize", "-quality", "95"], "q100": ["-quality", "100", "-sample", "1x1"], "q5": ["-quality", "5"],
+    "scans": ["-scans", "SCANS", "-sample", "1x1"], "scans-420": ["-scans", "SCANS"],
+    "progressive": ["-progressive"], "progressive-444": ["-progressive", "-sample", "1x1"],
+    "progressive-422": ["-progressive", "-sample", "2x1"], "progressive-410": ["-progressive", "-sample", "4x2"],
+    "progressive-grey": ["-progressive", "-grayscale"], "progressive-rgb": ["-progressive", "-rgb"],
+    "progressive-restart": ["-progressive", "-restart", "1"],
+    "progressive-restart-blocks": ["-progressive", "-restart", "5B", "-sample", "2x1"],
+    "progressive-q100": ["-progressive", "-quality", "100"], "progressive-q5": ["-progressive", "-quality", "5"],
+    "progressive-test-scan": ["-scans", "TESTSCAN"], "progressive-test-scan-444": ["-scans", "TESTSCAN", "-sample", "1x1"],
+    "progressive-bits": ["-scans", "BITS"], "progressive-bits-restart": ["-scans", "BITS", "-restart", "2"],
+    "progressive-bits-grey": ["-scans", "BITS-GREY", "-grayscale"],
+}
+
+# Scan scripts of every kind of scan: DC first and refined twice, AC of
+# bands first and refined down to their last bit, a component at a time.
+BITS = """0 1 2: 0 0 0 2;
+0: 1 5 0 3;
+1: 1 63 0 1;
+2: 1 63 0 1;
+0: 6 63 0 2;
+0 1 2: 0 0 2 1;
+0: 1 5 3 2;
+0: 1 5 2 1;
+0: 6 63 2 1;
+0 1 2: 0 0 1 0;
+1: 1 63 1 0;
+0: 1 63 1 0;
+2: 1 63 1 0;
+"""
+BITS_GREY = """0: 0 0 0 1;
+0: 1 2 0 4;
+0: 3 63 0 2;
+0: 1 2 4 3;
+0: 1 2 3 2;
+0: 1 2 2 1;
+0: 3 63 2 1;
+0: 0 0 1 0;
+0: 1 63 1 0;
+"""
+
+
+# What Jpeg.encode is asked of testorig.ppm, and of a PGM of its luma: each
+# quality, 4:4:4 and 4:2:0 (the PGM grey), T.81's Huffman tables or ones
+# made for the image, and no restart markers or one each 7 MCUs.
+ENCODINGS = [(q, sampling, optimized, restart) for q in (1, 5, 25, 50, 75, 90, 95, 100)
+             for sampling in ("444", "420") for optimized in (0, 1) for restart in (0, 7)]
+
+
+def luma(width, height, pixels):
+    """A PGM of the RGB pixels' Y, as libjpeg's rgb_gray_convert makes it."""
+    grey = bytes((19595 * pixels[i] + 38470 * pixels[i + 1] + 7471 * pixels[i + 2] + 32768) >> 16 for i in range(0, width * height * 3, 3))
+    return b"P5\n%d %d\n255\n" % (width, height) + grey
+
+
+def encodings(program, data, tally, scratch):
+    """Jpeg.encode of testorig.ppm and its luma against cjpeg."""
+    width, height, pixels = netpbm((data / "testorig.ppm").read_bytes())
+    grey = scratch / "testorig-grey.pgm"
+    grey.write_bytes(luma(width, height, pixels))
+    cases = []
+    for source in (data / "testorig.ppm", grey):
+        for q, sampling, optimized, restart in ENCODINGS:
+            if source == grey and sampling == "444":
+                continue
+            options = ["-quality", str(q)] + (["-grayscale"] if source == grey else ["-sample", "1x1" if sampling == "444" else "2x2"])
+            options += (["-optimize"] if optimized else []) + (["-restart", f"{restart}B"] if restart else [])
+            name = f"encoded-{source.stem}-q{q}-{sampling}-{optimized}-{restart}"
+            cases.append((source, name, options, f"encode\t{source}\t{scratch / (name + '.jpg')}\t{q}\t{sampling}\t{optimized}\t{restart}"))
+    replies = ask(program, [request for _, _, _, request in cases])
+    for (source, name, options, _), reply in zip(cases, replies):
+        if reply != f"{width} {height}":
+            tally.check("JPEG encoded as cjpeg", False, f"{name}: {reply}")
+            continue
+        expected = subprocess.run(["cjpeg", "-dct", "int", "-baseline", *options, str(source)], check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+        made = (scratch / (name + ".jpg")).read_bytes()
+        first = next((i for i, (a, b) in enumerate(zip(made, expected)) if a != b), min(len(made), len(expected)))
+        tally.check("JPEG encoded as cjpeg", made == expected, f"{name}: {len(made)} bytes where cjpeg writes {len(expected)}, the first apart at {first}")
+
+
+def netpbm(data):
+    """A PPM's or a PGM's width, height and pixels as 8-bit RGB."""
+    magic, width, height, _, pixels = data.split(maxsplit=4)
+    width, height = int(width), int(height)
+    if magic == b"P5":
+        pixels = bytes(v for g in pixels[:width * height] for v in (g, g, g))
+    return width, height, pixels[:width * height * 3]
+
+
+def narrowed(made):
+    """16-bit RGBA, big-endian, as 8-bit RGB."""
+    values = struct.unpack(">%dH" % (len(made) // 2), made)
+    return bytes(narrow(values[i]) for i in range(len(values)) if i % 4 != 3)
+
+
+def jpeg(program, data, tally, scratch):
+    """libjpeg-turbo's test images, and cjpeg's variants of testorig.ppm."""
+    here = pathlib.Path(__file__).with_name("jpeg")
+    original = netpbm((data / "testorig.ppm").read_bytes())
+    expected = {}
+    for name in ("testorig", "testimgint"):
+        residual = lzma.decompress((here / f"{name}.residual.xz").read_bytes())
+        expected[data / f"{name}.jpg"] = (original[0], original[1], bytes((a + b) & 255 for a, b in zip(original[2], residual)))
+    refused = {data / "testimgari.jpg": "arithmetic-coded", data / "monkey12.jpg": "12-bit"}
+    if shutil.which("cjpeg") and shutil.which("djpeg"):
+        (scratch / "scans.txt").write_text("0;\n1;\n2;\n")
+        (scratch / "bits.txt").write_text(BITS)
+        (scratch / "bits-grey.txt").write_text(BITS_GREY)
+        scripts = {"SCANS": scratch / "scans.txt", "TESTSCAN": data / "test.scan", "BITS": scratch / "bits.txt", "BITS-GREY": scratch / "bits-grey.txt"}
+        for name, options in VARIANTS.items():
+            path = scratch / f"variant-{name}.jpg"
+            options = [str(scripts.get(o, o)) for o in options]
+            subprocess.run(["cjpeg", *options, "-outfile", str(path), str(data / "testorig.ppm")], check=True, stderr=subprocess.DEVNULL)
+            decoded = subprocess.run(["djpeg", "-dct", "int", "-ppm", str(path)], check=True, stdout=subprocess.PIPE).stdout
+            expected[path] = netpbm(decoded)
+        encodings(program, data, tally, scratch)
+    else:
+        tally.skip("JPEG variants", "no cjpeg and djpeg on PATH")
+        tally.skip("JPEG encoded as cjpeg", "no cjpeg and djpeg on PATH")
+    paths = list(expected) + list(refused)
+    replies = ask(program, [f"decode\t{path}\t{scratch / (path.stem + '.rgba')}" for path in paths])
+    for path, reply in zip(paths, replies):
+        part = "JPEG variants" if path.name.startswith("variant-") else "JPEG test images"
+        if path in refused:
+            tally.check(part, reply.startswith("error ImageError.Unsupported") and refused[path] in reply, f"{path.name}: {reply}")
+            continue
+        width, height, pixels = expected[path]
+        if reply != f"{width} {height}":
+            tally.check(part, False, f"{path.name}: {reply}")
+            continue
+        made = narrowed((scratch / (path.stem + ".rgba")).read_bytes())
+        worst = max(abs(a - b) for a, b in zip(made, pixels))
+        tally.check(part, len(made) == len(pixels) and worst == 0, f"{path.name}: {worst} from djpeg")
+
+
 def main():
     arguments = sys.argv[1:]
     gifs = None
@@ -478,11 +634,17 @@ def main():
         at = arguments.index("--gif")
         gifs = pathlib.Path(arguments[at + 1])
         del arguments[at:at + 2]
-    data = pathlib.Path(arguments[0]) if arguments else None
-    images = sorted(data.glob("*.png")) if data else []
-    if data and not images:
+    jpeg_data = None
+    if "--jpeg" in arguments:
+        at = arguments.index("--jpeg")
+        jpeg_data = pathlib.Path(arguments[at + 1])
+        del arguments[at:at + 2]
+    sys.argv[1:] = arguments
+    data = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    images = sorted(data.glob("*.png")) if data is not None else []
+    if data is not None and not images:
         sys.exit(f"no PNG in {data}")
-    if not data and not gifs:
+    if data is None and gifs is None and jpeg_data is None:
         sys.exit(__doc__)
     program = build(pathlib.Path(__file__).with_name("answer.sb"))
     tally = Tally()
@@ -490,8 +652,10 @@ def main():
         scratch = pathlib.Path(directory)
         if gifs:
             gif(program, gifs, tally, scratch)
-        if len(arguments) > 1:
-            apng(program, pathlib.Path(arguments[1]), tally, scratch)
+        if len(sys.argv) > 2:
+            apng(program, pathlib.Path(sys.argv[2]), tally, scratch)
+        if jpeg_data is not None:
+            jpeg(program, jpeg_data, tally, scratch)
         requests = [f"decode\t{path}\t{scratch / (path.stem + '.rgba')}" for path in images]
         for path, reply in zip(images, ask(program, requests)):
             if path.name.startswith("x"):

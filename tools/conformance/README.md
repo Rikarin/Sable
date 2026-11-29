@@ -15,7 +15,7 @@ python3 -I tools/conformance/yaml/run.py data/yaml-test-suite
 python3 -I tools/conformance/xml/run.py data/xmlconf
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
-python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif
+python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif --jpeg data/libjpeg-turbo
 python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check]
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
@@ -119,6 +119,36 @@ each fetched beside the page (the 61 files, concatenated in order, SHA-256
 frames of each valid image are compared with what the reader in `run.py`
 makes of them, put together by the frame controls, with their delays, and
 encoded again as APNG; the last frame must show what the page says it does.
+
+`data/libjpeg-turbo/` (after `--jpeg`), five files of libjpeg-turbo's
+`testimages/` at commit `5b2e0e9269f1fff760d867be97b7ba5f79188227`, each from
+`https://raw.githubusercontent.com/libjpeg-turbo/libjpeg-turbo/<commit>/testimages/<file>`
+(LICENSE.txt there says whose each is):
+
+| file | SHA-256 |
+|---|---|
+| `testorig.jpg` | `acc6ec555d41d15b368320edaa3b20958ee6fa97cb6e4a18d1213d5ae8bec73b` |
+| `testimgint.jpg` | `491679b8057739b3c8e5bacd1e918efb1691d271cbbd69820ff8d480dcb90963` |
+| `testimgari.jpg` | `4672c7f08864cd0a8c73a4fa4b66ca32b635d38464551c1ecf06564ae8c89b38` |
+| `monkey12.jpg` | `a3cb218412cecfa877a4adee520aa3d58ac0d6d0f36a7a2541e598324ce481e3` |
+| `testorig.ppm` | `4afe49cb62ba87be1a958d7fd29b822a2ba1a0e966d1136f616ee5353691a002` |
+
+Python has no JPEG decoder of its own, so what libjpeg-turbo makes of the two
+baseline images is kept here: `drawing/jpeg/<name>.residual.xz` is, byte by
+byte modulo 256, what `djpeg -dct int -ppm` of libjpeg-turbo 3.2.1 (Homebrew,
+macOS) wrote less `testorig.ppm`'s pixels, compressed by Python's lzma.
+Sable's decode must be within 1 of it in every channel (it is the same). The
+arithmetic-coded and the 12-bit image must be refused as unsupported. Where
+`cjpeg` and `djpeg` are on PATH, `testorig.ppm` is also encoded by cjpeg with
+each sampling (4:4:4, 4:2:2, 4:4:0, 4:2:0, 4:1:1, 4:1:0), as grey and as RGB,
+with restart intervals, optimised tables, qualities of 5 and 100 and a scan a
+component, and each decode compared with djpeg's; and `testorig.ppm` and a
+PGM of its luma are encoded by `Jpeg.encode` at qualities of 1 to 100, 4:4:4
+and 4:2:0, with T.81's Huffman tables and with optimised ones, with and
+without restart markers, each of which must be byte for byte what
+`cjpeg -dct int -baseline` writes with the same options (96 of them). The
+small JPEGs of `tests/lib/Sable.Drawing/images/` are made the same way, by
+`drawing/jpeg-fixtures.py`, and the encoder's tests compare with them.
 Each invalid one's frames must be refused, and its default image still read.
 
 `data/gif/` (after `--gif`), the `test-suite/` directory of Robert Ancell's

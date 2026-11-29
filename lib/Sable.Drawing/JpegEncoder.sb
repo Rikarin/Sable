@@ -1,0 +1,693 @@
+module Sable.Drawing
+
+/// How a JPEG's chroma is sampled where it is written: in full (4:4:4),
+/// or halved each way (4:2:0), as cameras and cjpeg write it.
+///
+/// ```sable
+/// let img = Image<Rgb8>(width: 16, height: 16, fill: Rgb8(r: 200, g: 30, b: 90))
+/// let full = Jpeg.encode(img, subsampling: .Full)
+/// let halved = Jpeg.encode(img, subsampling: .Halved)
+/// assert(halved.count < full.count)
+/// ```
+@derive(Equatable, Debug)
+public enum JpegSubsampling {
+    /// Each pixel's Cb and Cr kept: 4:4:4.
+    Full
+
+    /// A Cb and a Cr of each 2 by 2 pixels: 4:2:0.
+    Halved
+}
+
+extension Jpeg {
+    /// The image as a baseline JFIF JPEG, as libjpeg-turbo's
+    /// `cjpeg -dct int -baseline -quality <quality>` writes one: T.81's
+    /// quantisation tables scaled to `quality` (1 to 100, what is outside
+    /// taken to the nearer end) as libjpeg scales them, libjpeg's accurate
+    /// integer forward DCT (`jpeg_fdct_islow`), its colour conversion and
+    /// downsampling, and T.81's Huffman tables, or else, where
+    /// `optimizedHuffman`, tables made for the image in a pass before the
+    /// one that writes it (`cjpeg -optimize`). A grey pixel type (one of
+    /// fewer than 3 channels) is written of one component; colour as YCbCr,
+    /// its chroma as `subsampling` says. Alpha is not kept; a premultiplied
+    /// image is written straight.
+    ///
+    /// A `restartInterval` of more than 0 puts a restart marker between
+    /// each so many MCUs. An `orientation` other than `.Normal` is written
+    /// as EXIF's (APP1), and an `iccProfile` in APP2 chunks, as
+    /// `Jpeg.decode` and `ImageInfo.read` read them.
+    ///
+    /// ```sable
+    /// let img = Image<Rgb8>(width: 16, height: 16) { x, y in Rgb8(r: U8(x * 15), g: U8(y * 15), b: 128) }
+    /// let bytes = Jpeg.encode(img, quality: 90, subsampling: .Full)
+    /// let back = try! Jpeg.decode(bytes) as Image<Rgb8>
+    /// assert(back.width == 16 && back[15, 0].r > 200 && back[0, 15].g > 200)
+    /// let turned = Jpeg.encode(img, orientation: .Rotated90, iccProfile: [1, 2, 3])
+    /// let info = try! ImageInfo.read(turned)
+    /// assert(info.orientation == .Rotated90 && info.iccProfile == [1, 2, 3])
+    /// ```
+    public static fn encode<P: Pixel>(_ image: Image<P>, quality: Int = 75, subsampling: JpegSubsampling = .Halved, optimizedHuffman: Bool = false, restartInterval: Int = 0, orientation: ImageOrientation = .Normal, iccProfile: U8[:] = []) -> U8[>..] {
+        precondition(image.width >= 1 && image.width <= 65535 && image.height >= 1 && image.height <= 65535, "a JPEG is of 1 to 65535 pixels each way")
+        precondition(restartInterval >= 0 && restartInterval <= 65535, "a restart interval is of 0 to 65535 MCUs")
+        let source = image.alphaMode == .Premultiplied ? image.unpremultiplied() : image
+        var encoder = JpegEncoder(width: image.width, height: image.height, grey: P.channelCount < 3, halved: subsampling == .Halved, quality: quality, restartInterval: restartInterval, optimized: optimizedHuffman)
+        encoder.writeHeaders(orientation, iccProfile)
+        if optimizedHuffman {
+            for my in 0..<encoder.mcusY {
+                encoder.fill(source, my)
+                encoder.transform(my, my * encoder.stripBlocks * 64)
+                encoder.code(my * encoder.stripBlocks * 64, true)
+            }
+            encoder.optimizeTables()
+            encoder.writeTablesAndScan()
+            encoder.mcuCount = 0
+            encoder.predictions = [0, 0, 0]
+            for my in 0..<encoder.mcusY {
+                encoder.code(my * encoder.stripBlocks * 64, false)
+            }
+        } else {
+            encoder.writeTablesAndScan()
+            for my in 0..<encoder.mcusY {
+                encoder.fill(source, my)
+                encoder.transform(my, 0)
+                encoder.code(0, false)
+            }
+        }
+        return encoder.finish()
+    }
+}
+
+/// What the encoder holds: the samples of an MCU row (a strip) at a time,
+/// their quantised coefficients (of the whole image where the Huffman
+/// tables are made for it), the tables and the bytes written.
+struct JpegEncoder {
+    let width: Int
+    let height: Int
+    /// 1 (grey) or 3 (YCbCr).
+    let components: Int
+    /// Luma's sampling factor each way: 2 where chroma is halved.
+    let factor: Int
+    let mcusX: Int
+    let mcusY: Int
+    /// Luma's blocks across and down; blocks of an MCU beyond them are
+    /// libjpeg's dummy blocks.
+    let blocksX: Int
+    let blocksY: Int
+    /// Samples a full-resolution row of the strip holds: MCUs' worth.
+    let rowLength: Int
+    /// Blocks of an MCU, and of a strip.
+    let mcuBlocks: Int
+    let stripBlocks: Int
+    let restartInterval: Int
+    /// Quantisation steps, luminance then chrominance, natural order.
+    var steps: Int[>..]
+    /// Their reciprocals, as libjpeg-turbo's compute_reciprocal makes them
+    /// of 8 times each: the multiplier, the correction and the shift, each
+    /// 128 of them.
+    var divisors: Int[>..] = Int[>..](repeating: 0, count: 3 * 128)
+    /// The strip at full resolution, and chroma halved.
+    var luma: U8[>..]
+    var cb: U8[>..]
+    var cr: U8[>..]
+    var cbHalf: U8[>..]
+    var crHalf: U8[>..]
+    /// Quantised coefficients, a block's in natural order.
+    var coefficients: I16[>..]
+    var work: Int[64] = jpegZeroBlock
+    /// Each table's code and length of each symbol: DC 0, AC 0, DC 1, AC 1.
+    var codes: Int[>..] = Int[>..](repeating: 0, count: 4 * 256)
+    var lengths: Int[>..] = Int[>..](repeating: 0, count: 4 * 256)
+    /// The tables' DHT bodies, the same order.
+    var tables: U8[>..][>..] = []
+    /// How often each symbol of each table is used, where they are made.
+    var counts: Int[>..] = Int[>..](repeating: 0, count: 4 * 257)
+    var predictions: Int[3] = [0, 0, 0]
+    var mcuCount: Int = 0
+    var bytes: U8[>..] = []
+    var buffer: Int = 0
+    var bits: Int = 0
+
+    init(width: Int, height: Int, grey: Bool, halved: Bool, quality: Int, restartInterval: Int, optimized: Bool) {
+        self.width = width
+        self.height = height
+        components = grey ? 1 : 3
+        factor = !grey && halved ? 2 : 1
+        mcusX = (width + 8 * factor - 1) / (8 * factor)
+        mcusY = (height + 8 * factor - 1) / (8 * factor)
+        blocksX = (width + 7) / 8
+        blocksY = (height + 7) / 8
+        rowLength = mcusX * 8 * factor
+        mcuBlocks = factor * factor + components - 1
+        stripBlocks = mcuBlocks * mcusX
+        self.restartInterval = restartInterval
+        // libjpeg's jpeg_quality_scaling, and steps of 1 to 255.
+        let q = quality < 1 ? 1 : (quality > 100 ? 100 : quality)
+        let scale = q < 50 ? 5000 / q : 200 - 2 * q
+        steps = Int[>..](repeating: 0, count: 128)
+        for i in 0..<128 {
+            steps[i] = ((Int(jpegBaseQuantisation[i]) * scale + 50) / 100).max(1).min(255)
+            let divisor = steps[i] << 3
+            var r = 16 + divisor.log2()
+            var multiplier = (1 << r) / divisor
+            let fraction = (1 << r) % divisor
+            var correction = divisor / 2
+            if fraction == 0 {
+                multiplier = multiplier >> 1
+                r -= 1
+            } else if fraction <= divisor / 2 {
+                correction += 1
+            } else {
+                multiplier += 1
+            }
+            divisors[i] = multiplier
+            divisors[128 + i] = correction
+            divisors[256 + i] = r
+        }
+        let rows = 8 * factor
+        luma = U8[>..](repeating: 0, count: rowLength * rows)
+        cb = U8[>..](repeating: 0, count: grey ? 0 : rowLength * rows)
+        cr = U8[>..](repeating: 0, count: grey ? 0 : rowLength * rows)
+        cbHalf = U8[>..](repeating: 0, count: factor == 2 ? mcusX * 64 : 0)
+        crHalf = U8[>..](repeating: 0, count: factor == 2 ? mcusX * 64 : 0)
+        coefficients = I16[>..](repeating: 0, count: stripBlocks * 64 * (optimized ? mcusY : 1))
+        bytes.reserveCapacity(width * height / 4 + 1024)
+        var at = 0
+        while at < jpegStandardHuffman.count {
+            var n = 0
+            for i in 0..<16 {
+                n += Int(jpegStandardHuffman[at + i])
+            }
+            tables.append(U8[>..](jpegStandardHuffman[at..<(at + 16 + n)]))
+            at += 16 + n
+        }
+    }
+
+    /// SOI, JFIF's APP0, EXIF's and the ICC profile's, and the DQTs and the
+    /// frame, as libjpeg writes them.
+    mutating fn writeHeaders(_ orientation: ImageOrientation, _ icc: U8[:]) {
+        bytes.append(contentsOf: [0xFF, 0xD8])
+        segment(0xE0, [0x4A, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0])
+        if orientation != .Normal {
+            // "Exif", a big-endian TIFF of one IFD of one entry: 0x0112, a
+            // SHORT, one of it.
+            segment(0xE1, [0x45, 0x78, 0x69, 0x66, 0, 0, 0x4D, 0x4D, 0, 0x2A, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, U8(orientation.exif), 0, 0, 0, 0, 0, 0])
+        }
+        // libjpeg's jpeg_write_icc_profile: chunks of at most 65519 bytes.
+        let chunk = 65519
+        let chunks = (icc.count + chunk - 1) / chunk
+        for k in 0..<chunks {
+            var body: U8[>..] = [0x49, 0x43, 0x43, 0x5F, 0x50, 0x52, 0x4F, 0x46, 0x49, 0x4C, 0x45, 0, U8(k + 1), U8(chunks)]
+            body.append(contentsOf: icc[k * chunk..<(icc.count.min((k + 1) * chunk))])
+            segment(0xE2, body)
+        }
+        for t in 0..<(components == 1 ? 1 : 2) {
+            var dqt: U8[>..] = [U8(t)]
+            for k in 0..<64 {
+                dqt.append(U8(steps[t * 64 + Int(jpegZigzag[k])]))
+            }
+            segment(0xDB, dqt)
+        }
+        var sof: U8[>..] = [8, U8(height >> 8), U8(height & 0xFF), U8(width >> 8), U8(width & 0xFF), U8(components), 1, U8(factor << 4 | factor), 0]
+        if components == 3 {
+            sof.append(contentsOf: [2, 0x11, 1, 3, 0x11, 1])
+        }
+        segment(0xC0, sof)
+    }
+
+    /// The DHTs of the tables the scan uses, the DRI, and the SOS; and the
+    /// tables' codes.
+    mutating fn writeTablesAndScan() {
+        for t in 0..<(components == 1 ? 2 : 4) {
+            var body: U8[>..] = [U8((t & 1) << 4 | t >> 1)]
+            body.append(contentsOf: tables[t])
+            segment(0xC4, body)
+            var code = 0
+            var k = 0
+            for length in 1...16 {
+                for _ in 0..<Int(tables[t][length - 1]) {
+                    let v = Int(tables[t][16 + k])
+                    codes[t * 256 + v] = code
+                    lengths[t * 256 + v] = length
+                    code += 1
+                    k += 1
+                }
+                code = code << 1
+            }
+        }
+        if restartInterval > 0 {
+            segment(0xDD, [U8(restartInterval >> 8), U8(restartInterval & 0xFF)])
+        }
+        var sos: U8[>..] = [U8(components), 1, 0x00]
+        if components == 3 {
+            sos.append(contentsOf: [2, 0x11, 3, 0x11])
+        }
+        sos.append(contentsOf: [0, 63, 0])
+        segment(0xDA, sos)
+    }
+
+    mutating fn segment(_ marker: U8, _ body: U8[:]) {
+        bytes.append(contentsOf: [0xFF, marker, U8((body.count + 2) >> 8), U8((body.count + 2) & 0xFF)])
+        bytes.append(contentsOf: body)
+    }
+
+    /// The strip of MCU row `my` as YCbCr (libjpeg's rgb_ycc_convert),
+    /// each row taken to the MCUs' width with its last pixel and the rows
+    /// below the image copies of its last; chroma halved as libjpeg's
+    /// h2v2_downsample does, its rows below the image's halved ones copies
+    /// of the last of those.
+    mutating fn fill<P: Pixel>(_ image: Image<P>, _ my: Int) {
+        let rows = 8 * factor
+        for r in 0..<rows {
+            let y = my * rows + r
+            let at = r * rowLength
+            if y >= height {
+                for x in 0..<rowLength {
+                    luma[at + x] = luma[at - rowLength + x]
+                }
+                if components == 3 {
+                    for x in 0..<rowLength {
+                        cb[at + x] = cb[at - rowLength + x]
+                        cr[at + x] = cr[at - rowLength + x]
+                    }
+                }
+                continue
+            }
+            let row = image.row(y)
+            if components == 1 {
+                for x in 0..<width {
+                    luma[at + x] = row[x].rgba8.r
+                }
+            } else {
+                for x in 0..<width {
+                    let p = row[x].rgba8
+                    let red = Int(p.r)
+                    let green = Int(p.g)
+                    let blue = Int(p.b)
+                    luma[at + x] = ((19595 * red + 38470 * green + 7471 * blue + 32768) >> 16) unchecked as U8
+                    cb[at + x] = ((-11059 * red - 21709 * green + 32768 * blue + 8421375) >> 16) unchecked as U8
+                    cr[at + x] = ((32768 * red - 27439 * green - 5329 * blue + 8421375) >> 16) unchecked as U8
+                }
+            }
+            for x in width..<rowLength {
+                luma[at + x] = luma[at + width - 1]
+                if components == 3 {
+                    cb[at + x] = cb[at + width - 1]
+                    cr[at + x] = cr[at + width - 1]
+                }
+            }
+        }
+        if factor == 2 {
+            let half = mcusX * 8
+            // The last row of chroma the image has.
+            let last = (height + 1) / 2 - 1 - my * 8
+            for r in 0..<8 {
+                let from = 2 * r.min(last) * rowLength
+                var bias = 1
+                for x in 0..<half {
+                    let at = from + 2 * x
+                    cbHalf[r * half + x] = ((Int(cb[at]) + Int(cb[at + 1]) + Int(cb[at + rowLength]) + Int(cb[at + rowLength + 1]) + bias) >> 2) unchecked as U8
+                    crHalf[r * half + x] = ((Int(cr[at]) + Int(cr[at + 1]) + Int(cr[at + rowLength]) + Int(cr[at + rowLength + 1]) + bias) >> 2) unchecked as U8
+                    bias = bias ^ 3
+                }
+            }
+        }
+    }
+
+    /// The strip's blocks, MCU by MCU, quantised to the coefficients at
+    /// `at`; luma's blocks beyond the image (where chroma is halved)
+    /// libjpeg's dummy blocks: no AC, and the DC of the block before.
+    mutating fn transform(_ my: Int, _ at: Int) {
+        var o = at
+        for mx in 0..<mcusX {
+            for by in 0..<factor {
+                for bx in 0..<factor {
+                    if mx * factor + bx < blocksX && my * factor + by < blocksY {
+                        jpegForwardDct(luma, by * 8 * rowLength + (mx * factor + bx) * 8, rowLength, &work)
+                        jpegQuantise(&work, divisors, 0, &coefficients, o)
+                    } else {
+                        for i in 0..<64 {
+                            coefficients[o + i] = 0
+                        }
+                        coefficients[o] = coefficients[o - 64]
+                    }
+                    o += 64
+                }
+            }
+            if components == 3 {
+                if factor == 2 {
+                    jpegForwardDct(cbHalf, mx * 8, mcusX * 8, &work)
+                    jpegQuantise(&work, divisors, 64, &coefficients, o)
+                    jpegForwardDct(crHalf, mx * 8, mcusX * 8, &work)
+                    jpegQuantise(&work, divisors, 64, &coefficients, o + 64)
+                } else {
+                    jpegForwardDct(cb, mx * 8, rowLength, &work)
+                    jpegQuantise(&work, divisors, 64, &coefficients, o)
+                    jpegForwardDct(cr, mx * 8, rowLength, &work)
+                    jpegQuantise(&work, divisors, 64, &coefficients, o + 64)
+                }
+                o += 128
+            }
+        }
+    }
+
+    /// The strip's coefficients at `at` coded: counted, where `gather`, as
+    /// libjpeg's encode_mcu_gather counts them, or else written as its
+    /// encode_one_block writes them, with restart markers where they fall.
+    mutating fn code(_ at: Int, _ gather: Bool) {
+        var o = at
+        for _ in 0..<mcusX {
+            if restartInterval > 0 && mcuCount > 0 && mcuCount % restartInterval == 0 {
+                if !gather {
+                    restart(mcuCount / restartInterval - 1)
+                }
+                predictions = [0, 0, 0]
+            }
+            mcuCount += 1
+            for b in 0..<mcuBlocks {
+                let c = b < factor * factor ? 0 : b - factor * factor + 1
+                let table = c == 0 ? 0 : 2
+                let dc = Int(coefficients[o])
+                let diff = dc - predictions[c]
+                predictions[c] = dc
+                let size = jpegSize(diff)
+                if gather {
+                    counts[table * 257 + size] += 1
+                } else {
+                    put(codes[table * 256 + size] << size | ((diff < 0 ? diff - 1 : diff) & ((1 << size) - 1)), lengths[table * 256 + size] + size)
+                }
+                let ac = (table + 1) * 256
+                var run = 0
+                for k in 1..<64 {
+                    let v = Int(coefficients[o + Int(jpegZigzag[k])])
+                    if v == 0 {
+                        run += 1
+                        continue
+                    }
+                    while run > 15 {
+                        if gather {
+                            counts[(table + 1) * 257 + 0xF0] += 1
+                        } else {
+                            put(codes[ac + 0xF0], lengths[ac + 0xF0])
+                        }
+                        run -= 16
+                    }
+                    let s = jpegSize(v)
+                    let symbol = run << 4 | s
+                    if gather {
+                        counts[(table + 1) * 257 + symbol] += 1
+                    } else {
+                        put(codes[ac + symbol] << s | ((v < 0 ? v - 1 : v) & ((1 << s) - 1)), lengths[ac + symbol] + s)
+                    }
+                    run = 0
+                }
+                if run > 0 {
+                    if gather {
+                        counts[(table + 1) * 257] += 1
+                    } else {
+                        put(codes[ac], lengths[ac])
+                    }
+                }
+                o += 64
+            }
+        }
+    }
+
+    /// The low `n` bits of `value` (at most 32), after those before.
+    @inline(always)
+    mutating fn put(_ value: Int, _ n: Int) {
+        buffer = buffer << n | value
+        bits += n
+        if bits >= 32 {
+            bits -= 32
+            let word = buffer >> bits
+            emit((word >> 24) unchecked as U8)
+            emit((word >> 16) unchecked as U8)
+            emit((word >> 8) unchecked as U8)
+            emit(word unchecked as U8)
+            buffer = buffer & ((1 << bits) - 1)
+        }
+    }
+
+    /// A byte of the entropy-coded data, a zero stuffed after 0xFF.
+    @inline(always)
+    mutating fn emit(_ byte: U8) {
+        bytes.append(byte)
+        if byte == 0xFF {
+            bytes.append(0)
+        }
+    }
+
+    /// What is left of the bits, ones to the end of the byte.
+    mutating fn flush() {
+        while bits >= 8 {
+            bits -= 8
+            emit(U8((buffer >> bits) & 0xFF))
+        }
+        if bits > 0 {
+            emit(U8(((buffer << (8 - bits)) | ((1 << (8 - bits)) - 1)) & 0xFF))
+        }
+        buffer = 0
+        bits = 0
+    }
+
+    /// RST `n` modulo 8, after the bits before it.
+    mutating fn restart(_ n: Int) {
+        flush()
+        bytes.append(contentsOf: [0xFF, U8(0xD0 + n % 8)])
+    }
+
+    /// The tables made of the counts, as libjpeg's jpeg_gen_optimal_table
+    /// makes them; the chroma's only where there is chroma.
+    mutating fn optimizeTables() {
+        for t in 0..<(components == 1 ? 2 : 4) {
+            tables[t] = jpegOptimalTable(counts[t * 257..<(t * 257 + 257)])
+        }
+    }
+
+    mutating fn finish() -> U8[>..] {
+        flush()
+        bytes.append(contentsOf: [0xFF, 0xD9])
+        return bytes
+    }
+}
+
+/// How many bits the magnitude of `v` is.
+@inline(always)
+fn jpegSize(_ v: Int) -> Int => 64 - (v < 0 ? -v : v).leadingZeroCount
+
+/// The block's DCT (8 times T.81's) quantised as libjpeg-turbo's quantize
+/// rounds it, by the reciprocals of the steps at `table`, to `target` at
+/// `at`, in natural order.
+@inline(always)
+fn jpegQuantise(_ d: inout Int[64], _ divisors: Int[:], _ table: Int, _ target: inout I16[>..], _ at: Int) {
+    for i in 0..<64 {
+        let v = d[i]
+        let magnitude = (((v < 0 ? -v : v) + divisors[128 + table + i]) * divisors[table + i]) >> divisors[256 + table + i]
+        target[at + i] = (v < 0 ? -magnitude : magnitude) unchecked as I16
+    }
+}
+
+/// libjpeg's accurate integer forward DCT (`jpeg_fdct_islow`) of the 8 by
+/// 8 samples at `at`, `stride` a row, less 128: 13 bits of fraction to the
+/// constants, 2 more kept between the passes, the rows first; the result
+/// 8 times the DCT's.
+fn jpegForwardDct(_ samples: U8[:], _ at: Int, _ stride: Int, _ d: inout Int[64]) {
+    for row in 0..<8 {
+        let s = at + row * stride
+        let p = row * 8
+        let d0 = Int(samples[s]) - 128
+        let d1 = Int(samples[s + 1]) - 128
+        let d2 = Int(samples[s + 2]) - 128
+        let d3 = Int(samples[s + 3]) - 128
+        let d4 = Int(samples[s + 4]) - 128
+        let d5 = Int(samples[s + 5]) - 128
+        let d6 = Int(samples[s + 6]) - 128
+        let d7 = Int(samples[s + 7]) - 128
+        let tmp0 = d0 + d7
+        let tmp7 = d0 - d7
+        let tmp1 = d1 + d6
+        let tmp6 = d1 - d6
+        let tmp2 = d2 + d5
+        let tmp5 = d2 - d5
+        let tmp3 = d3 + d4
+        let tmp4 = d3 - d4
+        let tmp10 = tmp0 + tmp3
+        let tmp13 = tmp0 - tmp3
+        let tmp11 = tmp1 + tmp2
+        let tmp12 = tmp1 - tmp2
+        d[p] = (tmp10 + tmp11) << 2
+        d[p + 4] = (tmp10 - tmp11) << 2
+        let z1 = (tmp12 + tmp13) * 4433
+        d[p + 2] = (z1 + tmp13 * 6270 + 1024) >> 11
+        d[p + 6] = (z1 - tmp12 * 15137 + 1024) >> 11
+        let z5 = (tmp4 + tmp6 + tmp5 + tmp7) * 9633
+        let o1 = (tmp4 + tmp7) * -7373
+        let o2 = (tmp5 + tmp6) * -20995
+        let o3 = (tmp4 + tmp6) * -16069 + z5
+        let o4 = (tmp5 + tmp7) * -3196 + z5
+        d[p + 7] = (tmp4 * 2446 + o1 + o3 + 1024) >> 11
+        d[p + 5] = (tmp5 * 16819 + o2 + o4 + 1024) >> 11
+        d[p + 3] = (tmp6 * 25172 + o2 + o3 + 1024) >> 11
+        d[p + 1] = (tmp7 * 12299 + o1 + o4 + 1024) >> 11
+    }
+    for col in 0..<8 {
+        let tmp0 = d[col] + d[56 + col]
+        let tmp7 = d[col] - d[56 + col]
+        let tmp1 = d[8 + col] + d[48 + col]
+        let tmp6 = d[8 + col] - d[48 + col]
+        let tmp2 = d[16 + col] + d[40 + col]
+        let tmp5 = d[16 + col] - d[40 + col]
+        let tmp3 = d[24 + col] + d[32 + col]
+        let tmp4 = d[24 + col] - d[32 + col]
+        let tmp10 = tmp0 + tmp3
+        let tmp13 = tmp0 - tmp3
+        let tmp11 = tmp1 + tmp2
+        let tmp12 = tmp1 - tmp2
+        d[col] = (tmp10 + tmp11 + 2) >> 2
+        d[32 + col] = (tmp10 - tmp11 + 2) >> 2
+        let z1 = (tmp12 + tmp13) * 4433
+        d[16 + col] = (z1 + tmp13 * 6270 + 16384) >> 15
+        d[48 + col] = (z1 - tmp12 * 15137 + 16384) >> 15
+        let z5 = (tmp4 + tmp6 + tmp5 + tmp7) * 9633
+        let o1 = (tmp4 + tmp7) * -7373
+        let o2 = (tmp5 + tmp6) * -20995
+        let o3 = (tmp4 + tmp6) * -16069 + z5
+        let o4 = (tmp5 + tmp7) * -3196 + z5
+        d[56 + col] = (tmp4 * 2446 + o1 + o3 + 16384) >> 15
+        d[40 + col] = (tmp5 * 16819 + o2 + o4 + 16384) >> 15
+        d[24 + col] = (tmp6 * 25172 + o2 + o3 + 16384) >> 15
+        d[8 + col] = (tmp7 * 12299 + o1 + o4 + 16384) >> 15
+    }
+}
+
+/// A Huffman table's counts of codes of each length, 1 to 16, and its
+/// symbols, as libjpeg's jpeg_gen_optimal_table makes them of how often
+/// each symbol is used: a code put aside (the 257th symbol) so that no
+/// code is all ones, the two least used put together until one is left,
+/// lengths over 16 cut as T.81's Annex K.2 says, and the one put aside
+/// taken out.
+fn jpegOptimalTable(_ used: Int[:]) -> U8[>..] {
+    var freq = Int[>..](repeating: 0, count: 257)
+    for i in 0..<256 {
+        freq[i] = used[i]
+    }
+    freq[256] = 1
+    var sizes = Int[>..](repeating: 0, count: 257)
+    var others = Int[>..](repeating: -1, count: 257)
+    while true {
+        var c1 = -1
+        var v = 1000000000
+        for i in 0...256 {
+            if freq[i] != 0 && freq[i] <= v {
+                v = freq[i]
+                c1 = i
+            }
+        }
+        var c2 = -1
+        v = 1000000000
+        for i in 0...256 {
+            if freq[i] != 0 && freq[i] <= v && i != c1 {
+                v = freq[i]
+                c2 = i
+            }
+        }
+        if c2 < 0 {
+            break
+        }
+        freq[c1] += freq[c2]
+        freq[c2] = 0
+        sizes[c1] += 1
+        while others[c1] >= 0 {
+            c1 = others[c1]
+            sizes[c1] += 1
+        }
+        others[c1] = c2
+        sizes[c2] += 1
+        while others[c2] >= 0 {
+            c2 = others[c2]
+            sizes[c2] += 1
+        }
+    }
+    var lengths = Int[>..](repeating: 0, count: 33)
+    for i in 0...256 {
+        if sizes[i] != 0 {
+            lengths[sizes[i]] += 1
+        }
+    }
+    var i = 32
+    while i > 16 {
+        while lengths[i] > 0 {
+            var j = i - 2
+            while lengths[j] == 0 {
+                j -= 1
+            }
+            lengths[i] -= 2
+            lengths[i - 1] += 1
+            lengths[j + 1] += 2
+            lengths[j] -= 1
+        }
+        i -= 1
+    }
+    while lengths[i] == 0 {
+        i -= 1
+    }
+    lengths[i] -= 1
+    var table: U8[>..] = []
+    for n in 1...16 {
+        table.append(U8(lengths[n]))
+    }
+    for n in 1...32 {
+        for symbol in 0..<256 {
+            if sizes[symbol] == n {
+                table.append(U8(symbol))
+            }
+        }
+    }
+    return table
+}
+
+/// T.81's quantisation tables (Annex K.1), luminance and chrominance, in
+/// natural order.
+let jpegBaseQuantisation: U8[128] = [
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99,
+    24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+]
+
+/// T.81's Huffman tables (Annex K.3), each its 16 counts of codes of each
+/// length and its symbols: DC and AC of luminance, then DC and AC of
+/// chrominance.
+let jpegStandardHuffman: U8[>..] = [
+    0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+    0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125,
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+    0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5,
+    0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2,
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA,
+    0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+    0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119,
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52, 0xF0,
+    0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26,
+    0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5,
+    0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3,
+    0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA,
+    0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA,
+]

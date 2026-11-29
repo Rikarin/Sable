@@ -23,6 +23,10 @@ public enum ImageFormat {
     /// The Graphics Interchange Format, GIF87a and GIF89a.
     Gif
 
+    /// JPEG (ITU-T T.81) in JFIF or EXIF: read baseline, extended and
+    /// progressive, written baseline.
+    Jpeg
+
     /// The format whose signature the bytes start with: none for none known.
     public static fn detect(_ bytes: U8[:]) -> ImageFormat? {
         if bytes.count >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A {
@@ -37,6 +41,9 @@ public enum ImageFormat {
         if bytes.count >= 2 && bytes[0] == 0x42 && bytes[1] == 0x4D {
             return .Bmp
         }
+        if bytes.count >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+            return .Jpeg
+        }
         return none
     }
 
@@ -44,11 +51,12 @@ public enum ImageFormat {
     /// known.
     public static fn forExtension(_ ext: String) -> ImageFormat? {
         return match ext.lowercased() {
-            case "png", "apng" => .Png
-            case "qoi"         => .Qoi
-            case "bmp", "dib"  => .Bmp
-            case "gif"         => .Gif
-            case _             => none
+            case "png", "apng"                => .Png
+            case "qoi"                        => .Qoi
+            case "bmp", "dib"                 => .Bmp
+            case "jpg", "jpeg", "jpe", "jfif" => .Jpeg
+            case "gif"                        => .Gif
+            case _                            => none
         }
     }
 
@@ -56,10 +64,11 @@ public enum ImageFormat {
     public var fileExtension: String {
         get {
             return match self {
-                case .Png => "png"
-                case .Qoi => "qoi"
-                case .Bmp => "bmp"
-                case .Gif => "gif"
+                case .Png  => "png"
+                case .Qoi  => "qoi"
+                case .Bmp  => "bmp"
+                case .Gif  => "gif"
+                case .Jpeg => "jpg"
             }
         }
     }
@@ -67,7 +76,8 @@ public enum ImageFormat {
 
 extension Image {
     /// The image the bytes hold, in whichever format their header says,
-    /// each pixel converted to the kind asked for.
+    /// each pixel converted to the kind asked for, and turned as a JPEG's
+    /// EXIF orientation says unless `applyOrientation` is false.
     ///
     /// ```sable
     /// let img = Image<Rgb8>(width: 3, height: 1, fill: Rgb8(r: 1, g: 2, b: 3))
@@ -75,41 +85,54 @@ extension Image {
     ///     assert(try! Image<Rgb8>.decode(img.encoded(as: format)) == img)
     /// }
     /// ```
-    public static fn decode(_ bytes: U8[:], limits: ImageLimits = ImageLimits()) throws(ImageError) -> Image<P> {
+    public static fn decode(_ bytes: U8[:], limits: ImageLimits = ImageLimits(), applyOrientation: Bool = true) throws(ImageError) -> Image<P> {
         guard let format = ImageFormat.detect(bytes) else {
             throw .UnknownFormat
         }
         return match format {
-            case .Png => try Png.decode(bytes, limits: limits)
-            case .Qoi => try Qoi.decode(bytes, limits: limits)
-            case .Bmp => try Bmp.decode(bytes, limits: limits)
-            case .Gif => try Gif.decode(bytes, limits: limits)
+            case .Png  => try Png.decode(bytes, limits: limits)
+            case .Qoi  => try Qoi.decode(bytes, limits: limits)
+            case .Bmp  => try Bmp.decode(bytes, limits: limits)
+            case .Gif  => try Gif.decode(bytes, limits: limits)
+            case .Jpeg => try Jpeg.decode(bytes, limits: limits, applyOrientation: applyOrientation)
         }
     }
 
-    /// The image in the file, in whichever format its header says.
-    public static fn load(_ path: some PathLike, limits: ImageLimits = ImageLimits()) throws(ImageError) -> Image<P> {
+    /// The image in the file, in whichever format its header says, turned
+    /// as `decode` turns it.
+    public static fn load(_ path: some PathLike, limits: ImageLimits = ImageLimits(), applyOrientation: Bool = true) throws(ImageError) -> Image<P> {
         var bytes: U8[>..] = []
         do {
             bytes = try File.readBytes(path)
         } catch {
             throw .Io(error.description())
         }
-        return try decode(bytes, limits: limits)
+        return try decode(bytes, limits: limits, applyOrientation: applyOrientation)
     }
 
-    /// The image in the format, written as its codec's defaults say.
-    public fn encoded(as format: ImageFormat) -> U8[>..] {
+    /// The image in the format, written as its codec's defaults say, but
+    /// for `quality`, 1 to 100, which a lossy format (JPEG) is written of
+    /// and a lossless one passes over: `Jpeg.encode` with its chroma halved.
+    ///
+    /// ```sable
+    /// let img = Image<Rgb8>(width: 32, height: 32) { x, y in Rgb8(r: U8(x * 8), g: U8(y * 8), b: 90) }
+    /// assert(img.encoded(as: .Jpeg) == Jpeg.encode(img, quality: 75))
+    /// assert(img.encoded(as: .Jpeg, quality: 30).count < img.encoded(as: .Jpeg, quality: 95).count)
+    /// assert(img.encoded(as: .Png, quality: 30) == Png.encode(img))
+    /// ```
+    public fn encoded(as format: ImageFormat, quality: Int = 75) -> U8[>..] {
         return match format {
-            case .Png => Png.encode(self)
-            case .Qoi => Qoi.encode(self)
-            case .Bmp => Bmp.encode(self)
-            case .Gif => Gif.encode(self)
+            case .Png  => Png.encode(self)
+            case .Qoi  => Qoi.encode(self)
+            case .Bmp  => Bmp.encode(self)
+            case .Gif  => Gif.encode(self)
+            case .Jpeg => Jpeg.encode(self, quality: quality)
         }
     }
 
     /// The image written to the file, in the format given, or else the one
-    /// its extension says; with neither, `.Unsupported`.
+    /// its extension says, as `encoded(as:quality:)` writes it; with
+    /// neither, `.Unsupported`.
     ///
     /// ```sable
     /// let img = Image<La8>(width: 2, height: 2, fill: La8(value: 100, a: 50))
@@ -117,7 +140,7 @@ extension Image {
     /// try! img.save(dir.path.appending("grey.png"))
     /// assert(try! Image<La8>.load(dir.path.appending("grey.png")) == img)
     /// ```
-    public fn save(_ path: FilePath, format: ImageFormat? = none) throws(ImageError) {
+    public fn save(_ path: FilePath, format: ImageFormat? = none, quality: Int = 75) throws(ImageError) {
         var chosen = format
         if chosen == none {
             chosen = ImageFormat.forExtension(path.pathExtension ?? "")
@@ -126,7 +149,7 @@ extension Image {
             throw .Unsupported("an image format for \(path)")
         }
         do {
-            try File.writeBytes(path, encoded(as: known))
+            try File.writeBytes(path, encoded(as: known, quality: quality))
         } catch {
             throw .Io(error.description())
         }

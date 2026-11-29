@@ -1,0 +1,1211 @@
+module Sable.Drawing
+
+/// JPEG (ITU-T T.81, JFIF, Adobe's APP14): it reads baseline, extended
+/// sequential and progressive Huffman-coded images of 8-bit samples, in
+/// scans interleaved or not, with restart markers; grey, YCbCr and RGB, and Adobe's CMYK and
+/// YCCK; and chroma subsampled 4:4:4, 4:2:2, 4:4:0, 4:2:0 and 4:1:1, or in
+/// any other whole ratio. Its inverse DCT is libjpeg's accurate integer one
+/// (`jpeg_idct_islow`), and its chroma is upsampled as libjpeg's default
+/// ("fancy") does, triangularly where the ratio is 2, so that it decodes as
+/// libjpeg-turbo's `djpeg -dct int` does. A progressive image's
+/// coefficients are kept for the whole image until its last scan, and then
+/// made samples; where its scans leave coefficients 1 to 9 of a component
+/// short of their last bit, libjpeg smooths its blocks, and this does not.
+/// Arithmetic-coded, lossless, hierarchical and 12-bit images are
+/// `.Unsupported`.
+///
+/// EXIF's orientation (APP1) is applied unless asked not to be; an ICC
+/// profile (APP2) is kept, and `ImageInfo.read` gives both.
+///
+/// `encode` writes baseline JFIF, byte for byte as libjpeg-turbo's
+/// `cjpeg -dct int -baseline` does with the same options.
+///
+/// ```sable
+/// // A grey image of 8 by 8, all of it 128 + 8 * 4: one block, whose DC
+/// // difference is 4 (size 3, bits 100) and whose AC is at once the end.
+/// var bytes: U8[>..] = [0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0]
+/// bytes.append(contentsOf: U8[>..](repeating: 8, count: 64))
+/// bytes.append(contentsOf: [0xFF, 0xC0, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0])
+/// // DC: one code of 1 bit for size 3. AC: one code of 1 bit for 0x00.
+/// let huffman: U8[>..] = [0x00, 3, 0x10, 0]
+/// for t in 0..<2 {
+///     bytes.append(contentsOf: [0xFF, 0xC4, 0, 20, huffman[2 * t], 1])
+///     bytes.append(contentsOf: U8[>..](repeating: 0, count: 15))
+///     bytes.append(huffman[2 * t + 1])
+/// }
+/// bytes.append(contentsOf: [0xFF, 0xDA, 0, 8, 1, 1, 0x00, 0, 63, 0])
+/// // 0 (size 3), 100 (4), 0 (end of block), and ones to the byte.
+/// bytes.append(contentsOf: [0b0100_0111, 0xFF, 0xD9])
+/// let img = try! Jpeg.decode(bytes) as Image<L8>
+/// assert(img.width == 8 && img[3, 5].value == 132)
+/// ```
+public struct Jpeg {
+    /// The image the bytes hold, each pixel converted to the kind asked for
+    /// through `init(rgba8:)`, and turned as its EXIF orientation says unless
+    /// `applyOrientation` is false. Throws `.TooLarge` where it, or what the
+    /// decoder holds while it decodes, is larger than the limits, before any
+    /// pixel is made.
+    public static fn decode<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits(), applyOrientation: Bool = true) throws(ImageError) -> Image<P> {
+        var decoder = JpegDecoder()
+        try decoder.read(bytes, limits: limits, pixelSize: MemoryLayout<P>.stride, headersOnly: false)
+        let image: Image<P> = decoder.output()
+        return applyOrientation ? image.oriented(decoder.orientation) : image
+    }
+}
+
+/// A JPEG's colour space, as its components, its JFIF or Adobe marker and
+/// their identifiers say.
+@derive(Equatable)
+enum JpegColour {
+    Grey
+    YCbCr
+    Rgb
+    Cmyk
+    Ycck
+}
+
+/// A frame's component: its sampling, its tables, and where its samples are
+/// in the decoder's planes.
+struct JpegComponent {
+    var id: Int = 0
+    var h: Int = 1
+    var v: Int = 1
+    var quant: Int = 0
+    var dc: Int = 0
+    var ac: Int = 0
+    /// Its samples a row and a column: the image's, divided as it is
+    /// subsampled, rounded up.
+    var width: Int = 0
+    var height: Int = 0
+    /// Where its plane starts in the planes, and how many samples a row of
+    /// it is: whole blocks of whole MCUs. A progressive image's
+    /// coefficients are at the same places, a block's 64 together.
+    var offset: Int = 0
+    var stride: Int = 0
+    /// Whether its quantisation table is latched: a progressive image's
+    /// is, at the component's first scan, as libjpeg does.
+    var latched: Bool = false
+}
+
+/// The bits of a scan's entropy-coded data, most significant first, its
+/// stuffed zero bytes taken out. At a marker, or at the end, it reads
+/// zeros, counting them, so that a scan that reads them is found
+/// truncated.
+struct JpegBits {
+    let data: U8[:]
+    var at: Int
+    /// The bits not yet read are the low `count` of `buffer`.
+    var buffer: Int = 0
+    var count: Int = 0
+    /// How many zero bits were made up at a marker or at the end.
+    var invented: Int = 0
+
+    init(data: U8[:], at: Int) {
+        self.data = data
+        self.at = at
+    }
+
+    /// At least 49 bits ready.
+    @inline(always)
+    mutating fn fill() {
+        while count <= 48 {
+            var byte = 0
+            if at < data.count {
+                let b = data[at]
+                if b != 0xFF {
+                    byte = Int(b)
+                    at += 1
+                } else if at + 1 < data.count && data[at + 1] == 0 {
+                    byte = 0xFF
+                    at += 2
+                } else {
+                    invented += 8
+                }
+            } else {
+                invented += 8
+            }
+            buffer = (buffer & ((1 << count) - 1)) << 8 | byte
+            count += 8
+        }
+    }
+
+    /// The next `n` bits, 1 to 16, not taken; `fill` must have made them
+    /// ready.
+    @inline(always)
+    fn peek(_ n: Int) -> Int => (buffer >> (count - n)) & ((1 << n) - 1)
+
+    /// The next `n` bits, 1 to 16, taken.
+    @inline(always)
+    mutating fn take(_ n: Int) -> Int {
+        if count < n {
+            fill()
+        }
+        let v = peek(n)
+        count -= n
+        return v
+    }
+
+    /// The next bit, taken.
+    @inline(always)
+    mutating fn bit() -> Int {
+        if count == 0 {
+            fill()
+        }
+        count -= 1
+        return (buffer >> count) & 1
+    }
+
+    /// Whether a bit made up was read: the data ended before the scan.
+    var overran: Bool => invented > count
+
+    /// The marker of the restart interval `n` (0 to 7) read, and the bits
+    /// started again after it.
+    mutating fn restart(_ n: Int) throws(ImageError) {
+        if overran {
+            throw at >= data.count ? .Truncated : .Corrupt("a restart interval's data ends before its last MCU")
+        }
+        buffer = 0
+        count = 0
+        invented = 0
+        while at + 1 < data.count && data[at] == 0xFF && data[at + 1] == 0xFF {
+            at += 1
+        }
+        if at + 1 >= data.count {
+            throw .Truncated
+        }
+        if data[at] != 0xFF || Int(data[at + 1]) != 0xD0 + n {
+            throw .Corrupt("no restart marker \(n) where one is due")
+        }
+        at += 2
+    }
+}
+
+struct JpegDecoder {
+    var width: Int = 0
+    var height: Int = 0
+    var precision: Int = 8
+    var components: JpegComponent[>..] = []
+    var hMax: Int = 1
+    var vMax: Int = 1
+    var mcusX: Int = 0
+    var mcusY: Int = 0
+    /// Why the frame cannot be decoded, where it cannot: progressive,
+    /// arithmetic-coded and so on.
+    var unsupported: String? = none
+    var frameSeen: Bool = false
+    var scans: Int = 0
+    var progressive: Bool = false
+
+    /// Four tables, each 64 steps in zigzag order.
+    var quant: Int[>..] = Int[>..](repeating: 0, count: 256)
+    var quantDefined: Bool[>..] = Bool[>..](repeating: false, count: 4)
+
+    /// Eight Huffman tables, the DC ones 0 to 3 and the AC ones 4 to 7:
+    /// of codes of 9 bits or fewer, `length << 8 | value` for each 9 bits
+    /// they start; of each length, the greatest code (-1 for none) and what
+    /// to add to a code for its value's place.
+    var fast: U16[>..] = U16[>..](repeating: 0, count: 8 * 512)
+    var maxCode: Int[>..] = Int[>..](repeating: -1, count: 8 * 18)
+    var valueOffset: Int[>..] = Int[>..](repeating: 0, count: 8 * 18)
+    var values: U8[>..] = U8[>..](repeating: 0, count: 8 * 256)
+    var tableDefined: Bool[>..] = Bool[>..](repeating: false, count: 8)
+
+    var restartInterval: Int = 0
+    var jfif: Bool = false
+    var adobe: Bool = false
+    var adobeTransform: Int = -1
+    var orientation: ImageOrientation = .Normal
+    var iccChunks: U8[>..][>..] = []
+    var iccCount: Int = 0
+    var planes: U8[>..] = []
+    /// A progressive image's coefficients, in natural order, until its last
+    /// scan; and its components' quantisation tables, latched at their
+    /// first scan, in natural order.
+    var coefficients: I16[>..] = []
+    var latchedQuant: Int[>..] = []
+
+    /// The markers read, and the scans decoded unless only the headers are
+    /// wanted, which stops at the first scan.
+    mutating fn read(_ bytes: U8[:], limits: ImageLimits, pixelSize: Int, headersOnly: Bool) throws(ImageError) {
+        if bytes.count < 3 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+            throw bytes.count < 3 && isPrefix(bytes, of: [0xFF, 0xD8, 0xFF]) ? .Truncated : .UnknownFormat
+        }
+        var at = 2
+        while true {
+            // Bytes between segments are passed over, as libjpeg does,
+            // and a marker may be preceded by any number of 0xFF.
+            while at < bytes.count && bytes[at] != 0xFF {
+                at += 1
+            }
+            while at < bytes.count && bytes[at] == 0xFF {
+                at += 1
+            }
+            if at >= bytes.count {
+                // An image whose EOI is missing, but whose scans are not.
+                if scans > 0 && !headersOnly {
+                    break
+                }
+                throw .Truncated
+            }
+            let marker = Int(bytes[at])
+            at += 1
+            if marker == 0xD9 {
+                break
+            }
+            if marker == 0xD8 {
+                throw .Corrupt("a second start of image")
+            }
+            // A stuffed 0xFF of data a scan left unread, a restart marker
+            // and TEM have no segment.
+            if marker == 0x00 || (marker >= 0xD0 && marker <= 0xD7) || marker == 0x01 {
+                continue
+            }
+            if at + 2 > bytes.count {
+                throw .Truncated
+            }
+            let length = Int(readU16BigEndian(bytes, at))
+            if length < 2 {
+                throw .Corrupt("a segment of \(length) bytes")
+            }
+            if at + length > bytes.count {
+                throw .Truncated
+            }
+            let segment = bytes[at + 2..<at + length]
+            let next = at + length
+            if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+                try readFrame(segment, marker, limits, pixelSize)
+            } else if marker == 0xC4 {
+                try readHuffman(segment)
+            } else if marker == 0xDB {
+                try readQuantisation(segment)
+            } else if marker == 0xDD {
+                if segment.count != 2 {
+                    throw .Corrupt("a DRI of \(segment.count) bytes")
+                }
+                restartInterval = Int(readU16BigEndian(segment, 0))
+            } else if marker == 0xDA {
+                if headersOnly {
+                    if !frameSeen {
+                        throw .Corrupt("a scan before the frame header")
+                    }
+                    finishIcc()
+                    return
+                }
+                at = try decodeScan(bytes, segment, next)
+                scans += 1
+                continue
+            } else if marker == 0xE0 {
+                jfif = jfif || jpegStartsWith(segment, [0x4A, 0x46, 0x49, 0x46, 0])
+            } else if marker == 0xE1 {
+                readExif(segment)
+            } else if marker == 0xE2 {
+                readIcc(segment)
+            } else if marker == 0xEE {
+                if segment.count >= 12 && jpegStartsWith(segment, [0x41, 0x64, 0x6F, 0x62, 0x65]) {
+                    adobe = true
+                    adobeTransform = Int(segment[11])
+                }
+            }
+            at = next
+        }
+        if !frameSeen {
+            throw .Corrupt("no frame header")
+        }
+        if scans == 0 && !headersOnly {
+            throw .Corrupt("no scan")
+        }
+        if progressive && !headersOnly {
+            finishProgressive()
+        }
+        finishIcc()
+    }
+
+    /// SOF0 to SOF15: the size, the components and their sampling; what is
+    /// not baseline or extended sequential Huffman of 8 bits is noted, and
+    /// refused at the scan.
+    mutating fn readFrame(_ s: U8[:], _ marker: Int, _ limits: ImageLimits, _ pixelSize: Int) throws(ImageError) {
+        if frameSeen {
+            throw .Corrupt("a second frame header")
+        }
+        if s.count < 6 {
+            throw .Corrupt("a frame header of \(s.count) bytes")
+        }
+        precision = Int(s[0])
+        height = Int(readU16BigEndian(s, 1))
+        width = Int(readU16BigEndian(s, 3))
+        let n = Int(s[5])
+        if n == 0 || s.count < 6 + 3 * n {
+            throw .Corrupt("a frame header of \(s.count) bytes for \(n) components")
+        }
+        progressive = marker == 0xC2
+        if marker == 0xC6 {
+            unsupported = "hierarchical JPEG"
+        } else if marker == 0xC3 || marker == 0xC7 || marker == 0xCB || marker == 0xCF {
+            unsupported = "lossless JPEG"
+        } else if marker >= 0xC9 {
+            unsupported = "arithmetic-coded JPEG"
+        } else if marker == 0xC5 {
+            unsupported = "hierarchical JPEG"
+        } else if precision != 8 {
+            unsupported = "\(precision)-bit samples"
+        } else if n != 1 && n != 3 && n != 4 {
+            unsupported = "\(n) components"
+        }
+        if width == 0 {
+            throw .Corrupt("a width of 0")
+        }
+        if height == 0 {
+            unsupported = unsupported ?? "a height given by a DNL marker"
+        }
+        components = []
+        for i in 0..<n {
+            let at = 6 + 3 * i
+            var c = JpegComponent()
+            c.id = Int(s[at])
+            c.h = Int(s[at + 1] >> 4)
+            c.v = Int(s[at + 1] & 15)
+            c.quant = Int(s[at + 2])
+            if c.h < 1 || c.h > 4 || c.v < 1 || c.v > 4 {
+                throw .Corrupt("sampling factors of \(c.h) by \(c.v)")
+            }
+            if c.quant > 3 {
+                throw .Corrupt("quantisation table \(c.quant)")
+            }
+            for other in components {
+                if other.id == c.id {
+                    throw .Corrupt("two components \(c.id)")
+                }
+            }
+            hMax = hMax.max(c.h)
+            vMax = vMax.max(c.v)
+            components.append(c)
+        }
+        frameSeen = true
+        for c in components {
+            if hMax % c.h != 0 || vMax % c.v != 0 {
+                unsupported = unsupported ?? "sampling factors of \(c.h) by \(c.v) in \(hMax) by \(vMax)"
+            }
+        }
+        try limits.check(width: width, height: height, bytesPerPixel: pixelSize)
+        mcusX = (width + 8 * hMax - 1) / (8 * hMax)
+        mcusY = (height + 8 * vMax - 1) / (8 * vMax)
+        var total = 0
+        for i in 0..<components.count {
+            components[i].width = (width * components[i].h + hMax - 1) / hMax
+            components[i].height = (height * components[i].v + vMax - 1) / vMax
+            components[i].stride = mcusX * components[i].h * 8
+            components[i].offset = total
+            total += components[i].stride * mcusY * components[i].v * 8
+        }
+        // The planes are held with the pixels made of them, and a
+        // progressive image's coefficients, two bytes each, with the
+        // planes.
+        if progressive {
+            total = total > limits.maximumBytes / 3 ? limits.maximumBytes + 1 : total * 3
+        }
+        if total > limits.maximumBytes || width * height > (limits.maximumBytes - total) / pixelSize {
+            throw .TooLarge(width: width, height: height)
+        }
+    }
+
+    /// DHT: tables, each its class and place, its 16 counts and its values.
+    mutating fn readHuffman(_ s: U8[:]) throws(ImageError) {
+        var at = 0
+        while at < s.count {
+            if at + 17 > s.count {
+                throw .Corrupt("a Huffman table cut short")
+            }
+            let kind = Int(s[at] >> 4)
+            let place = Int(s[at] & 15)
+            if kind > 1 || place > 3 {
+                throw .Corrupt("Huffman table \(kind) \(place)")
+            }
+            let table = kind * 4 + place
+            var total = 0
+            for i in 0..<16 {
+                total += Int(s[at + 1 + i])
+            }
+            if total > 256 || at + 17 + total > s.count {
+                throw .Corrupt("a Huffman table of \(total) codes")
+            }
+            for i in 0..<512 {
+                fast[table * 512 + i] = 0
+            }
+            var code = 0
+            var k = 0
+            for length in 1..<17 {
+                let n = Int(s[at + length])
+                valueOffset[table * 18 + length] = k - code
+                for _ in 0..<n {
+                    let value = s[at + 17 + k]
+                    if kind == 0 && value > 15 {
+                        throw .Corrupt("a DC difference of \(value) bits")
+                    }
+                    values[table * 256 + k] = value
+                    if length <= 9 {
+                        let first = code << (9 - length)
+                        for j in 0..<(1 << (9 - length)) {
+                            fast[table * 512 + first + j] = U16(length << 8) | U16(value)
+                        }
+                    }
+                    code += 1
+                    k += 1
+                }
+                maxCode[table * 18 + length] = n == 0 ? -1 : code - 1
+                // A code of all ones is not allowed, as it is padding.
+                if code > (1 << length) || (code == (1 << length) && n > 0) {
+                    throw .Corrupt("a Huffman table of more codes than its lengths allow")
+                }
+                code = code << 1
+            }
+            tableDefined[table] = true
+            at += 17 + total
+        }
+    }
+
+    /// DQT: tables of 8-bit or 16-bit steps.
+    mutating fn readQuantisation(_ s: U8[:]) throws(ImageError) {
+        var at = 0
+        while at < s.count {
+            let wide = s[at] >> 4
+            let place = Int(s[at] & 15)
+            if wide > 1 || place > 3 {
+                throw .Corrupt("quantisation table \(wide) \(place)")
+            }
+            let size = wide == 1 ? 128 : 64
+            if at + 1 + size > s.count {
+                throw .Corrupt("a quantisation table cut short")
+            }
+            for k in 0..<64 {
+                quant[place * 64 + k] = wide == 1 ? Int(readU16BigEndian(s, at + 1 + 2 * k)) : Int(s[at + 1 + k])
+            }
+            quantDefined[place] = true
+            at += 1 + size
+        }
+    }
+
+    /// APP1: EXIF's orientation, of the first IFD; what is broken in it is
+    /// passed over, as it is not the image.
+    mutating fn readExif(_ s: U8[:]) {
+        if s.count < 14 || !jpegStartsWith(s, [0x45, 0x78, 0x69, 0x66, 0, 0]) {
+            return
+        }
+        let tiff = s[6..<s.count]
+        let little = tiff[0] == 0x49 && tiff[1] == 0x49
+        if !little && !(tiff[0] == 0x4D && tiff[1] == 0x4D) {
+            return
+        }
+        let ifd = Int(little ? readU32LittleEndian(tiff, 4) : readU32BigEndian(tiff, 4))
+        if ifd < 8 || ifd > tiff.count - 2 {
+            return
+        }
+        let entries = exifU16(tiff, little, ifd)
+        for i in 0..<entries {
+            let entry = ifd + 2 + 12 * i
+            if entry + 12 > tiff.count {
+                return
+            }
+            if exifU16(tiff, little, entry) == 0x0112 && exifU16(tiff, little, entry + 2) == 3 {
+                if let found = ImageOrientation.fromExif(exifU16(tiff, little, entry + 8)) {
+                    orientation = found
+                }
+                return
+            }
+        }
+    }
+
+    /// APP2: a chunk of an ICC profile, its number and how many there are.
+    mutating fn readIcc(_ s: U8[:]) {
+        let tag: U8[>..] = [0x49, 0x43, 0x43, 0x5F, 0x50, 0x52, 0x4F, 0x46, 0x49, 0x4C, 0x45, 0]
+        if s.count < 14 || !jpegStartsWith(s, tag) {
+            return
+        }
+        let number = Int(s[12])
+        let count = Int(s[13])
+        if number == 0 || count == 0 || number > count || (iccCount != 0 && count != iccCount) {
+            iccCount = -1
+            return
+        }
+        if iccCount == 0 {
+            iccCount = count
+            iccChunks = U8[>..][>..](repeating: [], count: count)
+        }
+        if iccCount > 0 {
+            var chunk: U8[>..] = []
+            chunk.append(contentsOf: s[14..<s.count])
+            iccChunks[number - 1] = chunk
+        }
+    }
+
+    /// The ICC profile, its chunks in order; none where one is missing.
+    var iccProfile: U8[>..] {
+        get {
+            var all: U8[>..] = []
+            if iccCount <= 0 {
+                return all
+            }
+            for chunk in iccChunks {
+                all.append(contentsOf: chunk)
+            }
+            return all
+        }
+    }
+
+    /// Where a chunk is missing or empty, there is no profile.
+    mutating fn finishIcc() {
+        for chunk in iccChunks {
+            if chunk.count == 0 {
+                iccCount = -1
+            }
+        }
+    }
+
+    /// The colour space, as libjpeg reads it.
+    var colour: JpegColour {
+        get {
+            if components.count == 1 {
+                return .Grey
+            }
+            if components.count == 4 {
+                return adobe && adobeTransform == 2 ? .Ycck : .Cmyk
+            }
+            if jfif {
+                return .YCbCr
+            }
+            if adobe {
+                return adobeTransform == 0 ? .Rgb : .YCbCr
+            }
+            if components[0].id == 0x52 && components[1].id == 0x47 && components[2].id == 0x42 {
+                return .Rgb
+            }
+            return .YCbCr
+        }
+    }
+
+    /// SOS and its scan: the entropy-coded data from `start` decoded into
+    /// the planes. Where the data after it starts.
+    mutating fn decodeScan(_ bytes: U8[:], _ s: U8[:], _ start: Int) throws(ImageError) -> Int {
+        if !frameSeen {
+            throw .Corrupt("a scan before the frame header")
+        }
+        if let why = unsupported {
+            throw .Unsupported(why)
+        }
+        if s.count < 1 {
+            throw .Corrupt("an empty scan header")
+        }
+        let n = Int(s[0])
+        if n < 1 || n > 4 || s.count != 4 + 2 * n {
+            throw .Corrupt("a scan header of \(s.count) bytes for \(n) components")
+        }
+        var scan: Int[>..] = []
+        var blocks = 0
+        for i in 0..<n {
+            let id = Int(s[1 + 2 * i])
+            var found = -1
+            for (k, c) in components.enumerated() {
+                if c.id == id {
+                    found = k
+                }
+            }
+            if found < 0 || scan.contains(found) {
+                throw .Corrupt("a scan of component \(id)")
+            }
+            components[found].dc = Int(s[2 + 2 * i] >> 4)
+            components[found].ac = Int(s[2 + 2 * i] & 15)
+            blocks += components[found].h * components[found].v
+            scan.append(found)
+        }
+        let ss = Int(s[1 + 2 * n])
+        let se = Int(s[2 + 2 * n])
+        let ah = Int(s[3 + 2 * n] >> 4)
+        let al = Int(s[3 + 2 * n] & 15)
+        if progressive {
+            // DC alone or a band of AC of one component, each scan of a
+            // coefficient a bit fewer than the one before.
+            if (ss == 0 ? se != 0 : se < ss || se > 63 || n != 1) || (ah != 0 && al != ah - 1) || al > 13 {
+                throw .Corrupt("a progressive scan of coefficients \(ss) to \(se), bits \(ah) to \(al)")
+            }
+        } else if ss != 0 || se != 63 || ah != 0 || al != 0 {
+            throw .Corrupt("a sequential scan of coefficients \(ss) to \(se)")
+        }
+        // A progressive scan's DC refinement is of no table, and its AC
+        // scans of no DC table.
+        let needsDc = !progressive || (ss == 0 && ah == 0)
+        let needsAc = !progressive || ss > 0
+        for found in scan {
+            let c = components[found]
+            if c.dc > 3 || c.ac > 3 || (needsDc && !tableDefined[c.dc]) || (needsAc && !tableDefined[4 + c.ac]) {
+                throw .Corrupt("a scan of Huffman tables not defined")
+            }
+            if !quantDefined[c.quant] {
+                throw .Corrupt("a component of a quantisation table not defined")
+            }
+        }
+        if n > 1 && blocks > 10 {
+            throw .Corrupt("an MCU of \(blocks) blocks")
+        }
+        if progressive {
+            return try decodeProgressiveScan(bytes, start, scan, ss, se, ah, al)
+        }
+        if planes.count == 0 {
+            let last = components[components.count - 1]
+            planes = U8[>..](repeating: 0, count: last.offset + last.stride * mcusY * last.v * 8)
+        }
+        var bits = JpegBits(data: bytes, at: start)
+        let single = n == 1
+        let first = components[scan[0]]
+        let across = single ? (first.width + 7) / 8 : mcusX
+        let down = single ? (first.height + 7) / 8 : mcusY
+        var predictions = Int[>..](repeating: 0, count: n)
+        var block = jpegZeroBlock
+        var work = jpegZeroBlock
+        var left = restartInterval
+        var marker = 0
+        for my in 0..<down {
+            for mx in 0..<across {
+                if restartInterval > 0 {
+                    if left == 0 {
+                        try bits.restart(marker)
+                        marker = (marker + 1) & 7
+                        left = restartInterval
+                        for i in 0..<n {
+                            predictions[i] = 0
+                        }
+                    }
+                    left -= 1
+                }
+                for i in 0..<n {
+                    let c = components[scan[i]]
+                    let h = single ? 1 : c.h
+                    let v = single ? 1 : c.v
+                    for by in 0..<v {
+                        for bx in 0..<h {
+                            try decodeBlock(&bits, c.dc, 4 + c.ac, &predictions[i], c.quant * 64, &block)
+                            let at = c.offset + ((my * v + by) * c.stride + (mx * h + bx)) * 8
+                            jpegIdct(&block, &work, &planes, at, c.stride)
+                        }
+                    }
+                }
+            }
+            if bits.overran {
+                throw bits.at >= bytes.count ? .Truncated : .Corrupt("a scan's data ends before its last MCU")
+            }
+        }
+        return bits.at
+    }
+
+    /// A progressive scan's data from `start` decoded into the
+    /// coefficients: of DC or a band of AC, its first bits or a refinement
+    /// of them by one. Where the data after it starts.
+    mutating fn decodeProgressiveScan(_ bytes: U8[:], _ start: Int, _ scan: Int[>..], _ ss: Int, _ se: Int, _ ah: Int, _ al: Int) throws(ImageError) -> Int {
+        if coefficients.count == 0 {
+            let last = components[components.count - 1]
+            coefficients = I16[>..](repeating: 0, count: last.offset + last.stride * mcusY * last.v * 8)
+            latchedQuant = Int[>..](repeating: 0, count: 64 * components.count)
+        }
+        for i in scan {
+            if !components[i].latched {
+                components[i].latched = true
+                for k in 0..<64 {
+                    latchedQuant[i * 64 + Int(jpegZigzag[k])] = quant[components[i].quant * 64 + k]
+                }
+            }
+        }
+        let n = scan.count
+        var bits = JpegBits(data: bytes, at: start)
+        let single = n == 1
+        let first = components[scan[0]]
+        let across = single ? (first.width + 7) / 8 : mcusX
+        let down = single ? (first.height + 7) / 8 : mcusY
+        var predictions = Int[>..](repeating: 0, count: n)
+        var eobRun = 0
+        // Held here while the scan is read, so that what is read of self
+        // is not read again after each coefficient is written.
+        var coefs = Memory.replace(&coefficients, with: [])
+        var left = restartInterval
+        var marker = 0
+        for my in 0..<down {
+            for mx in 0..<across {
+                if restartInterval > 0 {
+                    if left == 0 {
+                        try bits.restart(marker)
+                        marker = (marker + 1) & 7
+                        left = restartInterval
+                        eobRun = 0
+                        for i in 0..<n {
+                            predictions[i] = 0
+                        }
+                    }
+                    left -= 1
+                }
+                for i in 0..<n {
+                    let c = components[scan[i]]
+                    let h = single ? 1 : c.h
+                    let v = single ? 1 : c.v
+                    for by in 0..<v {
+                        for bx in 0..<h {
+                            let at = c.offset + ((my * v + by) * (c.stride / 8) + (mx * h + bx)) * 64
+                            if ss == 0 {
+                                if ah == 0 {
+                                    let size = try decodeHuffman(&bits, c.dc)
+                                    predictions[i] += receive(&bits, size)
+                                    coefs[at] = (predictions[i] << al) unchecked as I16
+                                } else if bits.bit() != 0 {
+                                    coefs[at] = (Int(coefs[at]) | (1 << al)) unchecked as I16
+                                }
+                            } else if ah == 0 {
+                                try decodeAcFirst(&bits, &coefs[at..<at + 64], 4 + c.ac, ss, se, al, &eobRun)
+                            } else {
+                                try decodeAcRefinement(&bits, &coefs[at..<at + 64], 4 + c.ac, ss, se, al, &eobRun)
+                            }
+                        }
+                    }
+                }
+            }
+            if bits.overran {
+                throw bits.at >= bytes.count ? .Truncated : .Corrupt("a scan's data ends before its last MCU")
+            }
+        }
+        coefficients = coefs
+        return bits.at
+    }
+
+    /// A block's first bits of the coefficients `ss` to `se`, or none where
+    /// a run of ends of block goes on.
+    fn decodeAcFirst(_ bits: inout JpegBits, _ block: inout I16[:], _ table: Int, _ ss: Int, _ se: Int, _ al: Int, _ eobRun: inout Int) throws(ImageError) {
+        if eobRun > 0 {
+            eobRun -= 1
+            return
+        }
+        var k = ss
+        while k <= se {
+            let rs = try decodeHuffman(&bits, table)
+            let run = rs >> 4
+            let s = rs & 15
+            if s == 0 {
+                if run != 15 {
+                    // The end of this block and of 2^run - 1 + bits more.
+                    eobRun = (1 << run) - 1 + (run == 0 ? 0 : bits.take(run))
+                    return
+                }
+                k += 16
+                continue
+            }
+            k += run
+            if k > se {
+                throw .Corrupt("a band of more coefficients than its scan's")
+            }
+            block[Int(jpegZigzag[k])] = (receive(&bits, s) << al) unchecked as I16
+            k += 1
+        }
+    }
+
+    /// A bit more of the block's coefficients `ss` to `se`: one for each
+    /// that is not zero, and those that become ±1 at this bit, each after
+    /// its run of zeros (T.81 G.1.2.3, as libjpeg's decode_mcu_AC_refine).
+    fn decodeAcRefinement(_ bits: inout JpegBits, _ block: inout I16[:], _ table: Int, _ ss: Int, _ se: Int, _ al: Int, _ eobRun: inout Int) throws(ImageError) {
+        let p1 = 1 << al
+        var k = ss
+        if eobRun == 0 {
+            while k <= se {
+                let rs = try decodeHuffman(&bits, table)
+                var run = rs >> 4
+                var s = rs & 15
+                if s != 0 {
+                    // A size other than 1 is bad, but read as 1, as libjpeg
+                    // reads it.
+                    s = bits.bit() != 0 ? p1 : -p1
+                } else if run != 15 {
+                    eobRun = (1 << run) + (run == 0 ? 0 : bits.take(run))
+                    break
+                }
+                // Past `run` zeros, refining what is not zero on the way.
+                while k <= se {
+                    let place = Int(jpegZigzag[k])
+                    let coefficient = Int(block[place])
+                    if coefficient != 0 {
+                        if bits.bit() != 0 && (coefficient & p1) == 0 {
+                            block[place] = (coefficient + (coefficient >= 0 ? p1 : -p1)) unchecked as I16
+                        }
+                    } else {
+                        run -= 1
+                        if run < 0 {
+                            break
+                        }
+                    }
+                    k += 1
+                }
+                if s != 0 {
+                    if k > se {
+                        throw .Corrupt("a band of more coefficients than its scan's")
+                    }
+                    block[Int(jpegZigzag[k])] = s unchecked as I16
+                }
+                k += 1
+            }
+        }
+        if eobRun > 0 {
+            // In a run of ends of block: what is not zero refined alone.
+            while k <= se {
+                let place = Int(jpegZigzag[k])
+                let coefficient = Int(block[place])
+                if coefficient != 0 && bits.bit() != 0 && (coefficient & p1) == 0 {
+                    block[place] = (coefficient + (coefficient >= 0 ? p1 : -p1)) unchecked as I16
+                }
+                k += 1
+            }
+            eobRun -= 1
+        }
+    }
+
+    /// A progressive image's coefficients, after its last scan,
+    /// dequantised and made samples in the planes.
+    mutating fn finishProgressive() {
+        let last = components[components.count - 1]
+        var samples = U8[>..](repeating: 0, count: last.offset + last.stride * mcusY * last.v * 8)
+        let coefs = Memory.replace(&coefficients, with: [])
+        let steps = latchedQuant
+        var block = jpegZeroBlock
+        var work = jpegZeroBlock
+        for (i, c) in components.enumerated() {
+            let q = i * 64
+            for by in 0..<(c.height + 7) / 8 {
+                for bx in 0..<(c.width + 7) / 8 {
+                    let at = c.offset + (by * (c.stride / 8) + bx) * 64
+                    for k in 0..<64 {
+                        block[k] = Int(coefs[at + k]) * steps[q + k]
+                    }
+                    jpegIdct(&block, &work, &samples, c.offset + by * 8 * c.stride + bx * 8, c.stride)
+                }
+            }
+        }
+        planes = samples
+    }
+
+    /// The next Huffman code of the table, as its value.
+    @inline(always)
+    fn decodeHuffman(_ bits: inout JpegBits, _ table: Int) throws(ImageError) -> Int {
+        if bits.count < 16 {
+            bits.fill()
+        }
+        let entry = Int(fast[table * 512 + bits.peek(9)])
+        if entry != 0 {
+            bits.count -= entry >> 8
+            return entry & 0xFF
+        }
+        var length = 10
+        while length <= 16 {
+            let code = bits.peek(length)
+            if code <= maxCode[table * 18 + length] {
+                bits.count -= length
+                return Int(values[table * 256 + valueOffset[table * 18 + length] + code])
+            }
+            length += 1
+        }
+        throw .Corrupt("a Huffman code of none of the table's")
+    }
+
+    /// The next `n` bits (0 to 16), as the signed number they code.
+    @inline(always)
+    fn receive(_ bits: inout JpegBits, _ n: Int) -> Int {
+        if n == 0 {
+            return 0
+        }
+        if bits.count < n {
+            bits.fill()
+        }
+        let v = bits.peek(n)
+        bits.count -= n
+        return v < (1 << (n - 1)) ? v - (1 << n) + 1 : v
+    }
+
+    /// A block's coefficients decoded and dequantised into `block`, in their
+    /// natural order.
+    fn decodeBlock(_ bits: inout JpegBits, _ dc: Int, _ ac: Int, _ prediction: inout Int, _ q: Int, _ block: inout Int[64]) throws(ImageError) {
+        let size = try decodeHuffman(&bits, dc)
+        prediction += receive(&bits, size)
+        block[0] = prediction * quant[q]
+        var k = 1
+        while k < 64 {
+            let rs = try decodeHuffman(&bits, ac)
+            let run = rs >> 4
+            let s = rs & 15
+            if s == 0 {
+                if run != 15 {
+                    return
+                }
+                k += 16
+                continue
+            }
+            k += run
+            if k > 63 {
+                throw .Corrupt("a block of more than 64 coefficients")
+            }
+            block[Int(jpegZigzag[k])] = receive(&bits, s) * quant[q + k]
+            k += 1
+        }
+    }
+
+    /// The pixels of the planes, each component upsampled to the image's
+    /// size and the colour converted to RGB.
+    fn output<P: Pixel>() -> Image<P> {
+        let kind = colour
+        let n = components.count
+        let rowLength = mcusX * hMax * 8
+        var rows = U8[>..](repeating: 0, count: rowLength * n)
+        var pixels = P[>..](repeating: P(rgba8: Rgba8(r: 0, g: 0, b: 0, a: 255)), count: width * height)
+        for y in 0..<height {
+            for c in 0..<n {
+                upsample(components[c], y, &rows[c * rowLength..<(c + 1) * rowLength])
+            }
+            let base = y * width
+            jpegConvert(kind, rows, rowLength, n, &pixels[base..<base + width])
+        }
+        return Image(width: width, height: height, pixels: pixels)
+    }
+
+    /// The component's samples of the image's row `y`, at the image's
+    /// resolution: as libjpeg's upsampling makes them.
+    fn upsample(_ c: JpegComponent, _ y: Int, _ target: inout U8[:]) {
+        let hr = hMax / c.h
+        let vr = vMax / c.v
+        let w = c.width
+        let row = y / vr
+        let at = c.offset + row * c.stride
+        if hr == 1 && vr == 1 {
+            for x in 0..<w {
+                target[x] = planes[at + x]
+            }
+            return
+        }
+        if vr == 2 && (hr == 1 || (hr == 2 && w > 2)) {
+            // The nearer row thrice and the further once: the row above for
+            // the upper of the two rows made, below for the lower, the
+            // first and the last row standing for what is past them.
+            let near = planes[at..<at + w]
+            let otherRow = y % 2 == 0 ? (row - 1).max(0) : (row + 1).min(c.height - 1)
+            let other = planes[c.offset + otherRow * c.stride..<c.offset + otherRow * c.stride + w]
+            if hr == 1 {
+                let bias = y % 2 == 0 ? 1 : 2
+                for x in 0..<w {
+                    target[x] = U8((Int(near[x]) * 3 + Int(other[x]) + bias) >> 2)
+                }
+                return
+            }
+            var last = Int(near[0]) * 3 + Int(other[0])
+            var this = last
+            var next = Int(near[1]) * 3 + Int(other[1])
+            target[0] = U8((this * 4 + 8) >> 4)
+            target[1] = U8((this * 3 + next + 7) >> 4)
+            for x in 1..<w - 1 {
+                last = this
+                this = next
+                next = Int(near[x + 1]) * 3 + Int(other[x + 1])
+                target[2 * x] = U8((this * 3 + last + 8) >> 4)
+                target[2 * x + 1] = U8((this * 3 + next + 7) >> 4)
+            }
+            target[2 * w - 2] = U8((next * 3 + this + 8) >> 4)
+            target[2 * w - 1] = U8((next * 4 + 7) >> 4)
+            return
+        }
+        let line = planes[at..<at + w]
+        if hr == 2 && vr == 1 && w > 2 {
+            target[0] = line[0]
+            target[1] = U8((Int(line[0]) * 3 + Int(line[1]) + 2) >> 2)
+            for x in 1..<w - 1 {
+                let v = Int(line[x]) * 3
+                target[2 * x] = U8((v + Int(line[x - 1]) + 1) >> 2)
+                target[2 * x + 1] = U8((v + Int(line[x + 1]) + 2) >> 2)
+            }
+            target[2 * w - 2] = U8((Int(line[w - 1]) * 3 + Int(line[w - 2]) + 1) >> 2)
+            target[2 * w - 1] = line[w - 1]
+            return
+        }
+        // Any other whole ratio: each sample repeated.
+        for x in 0..<w {
+            let v = line[x]
+            for k in 0..<hr {
+                target[x * hr + k] = v
+            }
+        }
+    }
+}
+
+/// The row's samples, `rowLength` a component, as pixels.
+fn jpegConvert<P: Pixel>(_ kind: JpegColour, _ rows: U8[:], _ rowLength: Int, _ n: Int, _ target: inout P[:]) {
+    let w = target.count
+    if kind == .Grey {
+        for x in 0..<w {
+            let v = rows[x]
+            target[x] = P(rgba8: Rgba8(r: v, g: v, b: v, a: 255))
+        }
+        return
+    }
+    let a = rows[0..<w]
+    let b = rows[rowLength..<rowLength + w]
+    let c = rows[2 * rowLength..<2 * rowLength + w]
+    if kind == .Rgb {
+        for x in 0..<w {
+            target[x] = P(rgba8: Rgba8(r: a[x], g: b[x], b: c[x], a: 255))
+        }
+        return
+    }
+    if kind == .YCbCr {
+        for x in 0..<w {
+            let (r, g, bl) = jpegYcc(Int(a[x]), Int(b[x]) - 128, Int(c[x]) - 128)
+            target[x] = P(rgba8: Rgba8(r: r, g: g, b: bl, a: 255))
+        }
+        return
+    }
+    // Adobe's CMYK, inverted as Photoshop writes it: the more of a value,
+    // the less ink. YCCK is its C, M and Y made YCbCr.
+    let k = rows[3 * rowLength..<3 * rowLength + w]
+    for x in 0..<w {
+        var cy = a[x]
+        var ma = b[x]
+        var ye = c[x]
+        if kind == .Ycck {
+            let (r, g, bl) = jpegYcc(Int(a[x]), Int(b[x]) - 128, Int(c[x]) - 128)
+            cy = 255 - r
+            ma = 255 - g
+            ye = 255 - bl
+        }
+        target[x] = P(rgba8: Rgba8(r: jpegInk(cy, k[x]), g: jpegInk(ma, k[x]), b: jpegInk(ye, k[x]), a: 255))
+    }
+}
+
+/// YCbCr to RGB, Cb and Cr centred on 0, as libjpeg's tables round it:
+/// 1.402, 0.34414, 0.71414 and 1.772, in sixteen bits of fraction.
+@inline(always)
+fn jpegYcc(_ y: Int, _ cb: Int, _ cr: Int) -> (U8, U8, U8) {
+    let r = y + ((91881 * cr + 32768) >> 16)
+    let g = y + ((-22554 * cb + 32768 - 46802 * cr) >> 16)
+    let b = y + ((116130 * cb + 32768) >> 16)
+    return (jpegClamp(r), jpegClamp(g), jpegClamp(b))
+}
+
+/// The product of two inverted inks, as a value of 255.
+@inline(always)
+fn jpegInk(_ v: U8, _ k: U8) -> U8 {
+    let t = Int(v) * Int(k) + 128
+    return U8((t + (t >> 8)) >> 8)
+}
+
+@inline(always)
+fn jpegClamp(_ v: Int) -> U8 => U8(v < 0 ? 0 : (v > 255 ? 255 : v))
+
+/// EXIF's 16-bit number at the place, in the byte order it says.
+fn exifU16(_ tiff: U8[:], _ little: Bool, _ at: Int) -> Int => little ? Int(readU16LittleEndian(tiff, at)) : Int(readU16BigEndian(tiff, at))
+
+/// Whether the bytes start with the others.
+fn jpegStartsWith(_ bytes: U8[:], _ start: U8[:]) -> Bool {
+    if bytes.count < start.count {
+        return false
+    }
+    for i in 0..<start.count {
+        if bytes[i] != start[i] {
+            return false
+        }
+    }
+    return true
+}
+
+/// Where each coefficient of zigzag order is in natural order.
+let jpegZigzag: U8[64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// A block of coefficients, or of the inverse DCT's work, held where it is.
+let jpegZeroBlock: Int[64] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// libjpeg's accurate integer inverse DCT (`jpeg_idct_islow`, after Loeffler,
+/// Ligtenberg and Moschytz): 13 bits of fraction to the constants, 2 more
+/// kept between the passes, the columns first. The block's dequantised
+/// coefficients become 64 samples at `at`, `stride` a row, and the block is
+/// left zero.
+fn jpegIdct(_ block: inout Int[64], _ work: inout Int[64], _ target: inout U8[>..], _ at: Int, _ stride: Int) {
+    for col in 0..<8 {
+        let d0 = block[col]
+        let d1 = block[8 + col]
+        let d2 = block[16 + col]
+        let d3 = block[24 + col]
+        let d4 = block[32 + col]
+        let d5 = block[40 + col]
+        let d6 = block[48 + col]
+        let d7 = block[56 + col]
+        if d1 == 0 && d2 == 0 && d3 == 0 && d4 == 0 && d5 == 0 && d6 == 0 && d7 == 0 {
+            let dc = d0 << 2
+            for k in 0..<8 {
+                work[k * 8 + col] = dc
+            }
+            continue
+        }
+        let z1 = (d2 + d6) * 4433
+        let t2 = z1 - d6 * 15137
+        let t3 = z1 + d2 * 6270
+        let t0 = (d0 + d4) << 13
+        let t1 = (d0 - d4) << 13
+        let t10 = t0 + t3
+        let t13 = t0 - t3
+        let t11 = t1 + t2
+        let t12 = t1 - t2
+        let (o0, o1, o2, o3) = jpegIdctOdd(d7, d5, d3, d1)
+        let round = 1 << 10
+        work[col] = (t10 + o3 + round) >> 11
+        work[56 + col] = (t10 - o3 + round) >> 11
+        work[8 + col] = (t11 + o2 + round) >> 11
+        work[48 + col] = (t11 - o2 + round) >> 11
+        work[16 + col] = (t12 + o1 + round) >> 11
+        work[40 + col] = (t12 - o1 + round) >> 11
+        work[24 + col] = (t13 + o0 + round) >> 11
+        work[32 + col] = (t13 - o0 + round) >> 11
+    }
+    for row in 0..<8 {
+        let w = row * 8
+        let place = at + row * stride
+        let z1 = (work[w + 2] + work[w + 6]) * 4433
+        let t2 = z1 - work[w + 6] * 15137
+        let t3 = z1 + work[w + 2] * 6270
+        let t0 = (work[w] + work[w + 4]) << 13
+        let t1 = (work[w] - work[w + 4]) << 13
+        let t10 = t0 + t3
+        let t13 = t0 - t3
+        let t11 = t1 + t2
+        let t12 = t1 - t2
+        let (o0, o1, o2, o3) = jpegIdctOdd(work[w + 7], work[w + 5], work[w + 3], work[w + 1])
+        // 128 added, and the rounding, before the 18 bits are dropped.
+        let round = (1 << 17) + (128 << 18)
+        target[place] = jpegClamp((t10 + o3 + round) >> 18)
+        target[place + 7] = jpegClamp((t10 - o3 + round) >> 18)
+        target[place + 1] = jpegClamp((t11 + o2 + round) >> 18)
+        target[place + 6] = jpegClamp((t11 - o2 + round) >> 18)
+        target[place + 2] = jpegClamp((t12 + o1 + round) >> 18)
+        target[place + 5] = jpegClamp((t12 - o1 + round) >> 18)
+        target[place + 3] = jpegClamp((t13 + o0 + round) >> 18)
+        target[place + 4] = jpegClamp((t13 - o0 + round) >> 18)
+    }
+    for k in 0..<64 {
+        block[k] = 0
+    }
+}
+
+/// The odd part of a pass of the inverse DCT, of the coefficients 7, 5, 3
+/// and 1.
+@inline(always)
+fn jpegIdctOdd(_ a0: Int, _ a1: Int, _ a2: Int, _ a3: Int) -> (Int, Int, Int, Int) {
+    let z5 = (a0 + a2 + a1 + a3) * 9633
+    let z1 = (a0 + a3) * -7373
+    let z2 = (a1 + a2) * -20995
+    let z3 = (a0 + a2) * -16069 + z5
+    let z4 = (a1 + a3) * -3196 + z5
+    return (a0 * 2446 + z1 + z3, a1 * 16819 + z2 + z4, a2 * 25172 + z2 + z3, a3 * 12299 + z1 + z4)
+}

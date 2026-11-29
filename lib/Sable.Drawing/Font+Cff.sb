@@ -457,9 +457,9 @@ fn readFdSelect(_ bytes: U8[:], _ at: Int, _ limit: Int, _ glyphs: Int, _ fonts:
 /// The subroutine bias: what a callsubr's operand is from the index.
 fn cffBias(_ count: Int) -> Int => count < 1240 ? 107 : (count < 33900 ? 1131 : 32768)
 
-/// A charstring's machine: its operand stack (`count` of its numbers in
-/// use, 48 at most), its transient array, the hints seen, the point and where the
-/// outline goes.
+/// A charstring's machine: its operand stack (16 slots made by the first
+/// glyph it runs, grown to 48, `count` of its numbers in use), its
+/// transient array, the hints seen, the point and where the outline goes.
 struct CharStringRun {
     var stack: F64[>..] = []
     var count: Int = 0
@@ -612,8 +612,11 @@ extension Font {
             throw .Corrupt("glyph \(glyph) of \(c.charStrings.count)")
         }
         run.reset(scaleX, scaleY, x, y)
-        // Room for what most operators take (flex's 13), grown past it.
-        run.stack.reserveCapacity(16)
+        // The stack's slots, made once for the run's glyphs: room for what
+        // most operators take (flex's 13), grown to 48 past it.
+        if run.stack.isEmpty {
+            run.stack = F64[>..](repeating: 0, count: 16)
+        }
         try runGlyph(c, glyph, &path, &run, true)
     }
 
@@ -658,35 +661,65 @@ extension Font {
             throw .Corrupt("subroutines nested more than 10 deep")
         }
         var at = start
-        // The stack's count, kept here while numbers are pushed and given
-        // to the run for each operator.
-        var count = run.count
-        while at < end {
-            let b0 = Int(bytes[at])
-            at += 1
-            if b0 >= 32 || b0 == 28 {
-                // A number.
-                if b0 >= 32 && b0 <= 246 {
-                    try cffPush(&run.stack, &count, F64(b0 - 139))
-                } else if b0 == 28 || b0 == 255 {
-                    let size = b0 == 28 ? 2 : 4
+        while true {
+            // The numbers before the next operator, pushed in a loop of
+            // their own: it calls nothing, so the stack is made unique once
+            // before it, and each number is a store into one of its slots.
+            var count = run.count
+            let room = run.stack.count
+            var b0 = -1
+            while at < end {
+                let b = Int(bytes[at])
+                if b < 32 && b != 28 {
+                    at += 1
+                    b0 = b
+                    break
+                }
+                if count == room {
+                    break
+                }
+                at += 1
+                if b >= 32 && b <= 246 {
+                    run.stack[count] = F64(b - 139)
+                } else if b == 28 || b == 255 {
+                    let size = b == 28 ? 2 : 4
                     if at + size > end {
                         throw .Corrupt("a charstring's number past its end")
                     }
-                    try cffPush(&run.stack, &count, b0 == 28 ? F64(fontI16(bytes, at)) : F64(fontI32(bytes, at)) / 65536)
+                    run.stack[count] = b == 28 ? F64(fontI16(bytes, at)) : F64(fontI32(bytes, at)) / 65536
                     at += size
                 } else {
                     if at >= end {
                         throw .Corrupt("a charstring's number past its end")
                     }
+                    // b is 247 to 254 and b1 a byte: within ±1131.
                     let b1 = Int(bytes[at])
                     at += 1
-                    try cffPush(&run.stack, &count, F64(b0 <= 250 ? (b0 - 247) * 256 + b1 + 108 : -(b0 - 251) * 256 - b1 - 108))
+                    run.stack[count] = F64(b <= 250 ? (b &- 247) &* 256 &+ b1 &+ 108 : (251 &- b) &* 256 &- b1 &- 108)
                 }
-                continue
+                count += 1
             }
             run.count = count
+            if b0 < 0 && at < end {
+                // A number for a stack whose slots are full: they are grown
+                // to the 48 a charstring may have, or it is thrown past them.
+                if room >= 48 {
+                    throw .Corrupt("a charstring's stack of more than 48")
+                }
+                run.stack.append(contentsOf: F64[>..](repeating: 0, count: 48 - room))
+                continue
+            }
+            if b0 < 0 {
+                // A subroutine's end returns as its return does; a glyph's
+                // charstring must have ended with endchar, which runGlyph
+                // checks.
+                return none
+            }
             let n = count
+            // The two operators of a case are told apart by a bit or an
+            // order, not by another `b0 == ` of a case's value: LLVM would
+            // reuse that comparison and make the match a chain of them
+            // rather than one jump table.
             match b0 {
                 case 1, 3, 18, 23 => {
                     // hstem, vstem, hstemhm, vstemhm.
@@ -718,7 +751,7 @@ extension Font {
                     if run.count == 0 {
                         throw .Corrupt("hmoveto or vmoveto of no operand")
                     }
-                    if b0 == 22 {
+                    if b0 > 4 {
                         run.moveTo(run.stack[0], 0, &path)
                     } else {
                         run.moveTo(0, run.stack[0], &path)
@@ -742,7 +775,7 @@ extension Font {
                     if n < 1 {
                         throw .Corrupt("hlineto or vlineto of no operand")
                     }
-                    var across = b0 == 6
+                    var across = (b0 & 1) == 0
                     for k in 0..<n {
                         if across {
                             try run.lineTo(run.stack[k], 0, &path)
@@ -793,7 +826,7 @@ extension Font {
                     var k = n % 4
                     var side: F64 = k == 1 ? run.stack[0] : 0
                     while k < n {
-                        if b0 == 26 {
+                        if (b0 & 1) == 0 {
                             try run.curveTo(side, run.stack[k], run.stack[k + 1], run.stack[k + 2], 0, run.stack[k + 3], &path)
                         } else {
                             try run.curveTo(run.stack[k], side, run.stack[k + 1], run.stack[k + 2], run.stack[k + 3], 0, &path)
@@ -809,7 +842,7 @@ extension Font {
                     if n < 4 || n % 4 > 1 {
                         throw .Corrupt("vhcurveto or hvcurveto of \(n) operands")
                     }
-                    var across = b0 == 31
+                    var across = (b0 & 1) == 1
                     var k = 0
                     while k + 4 <= n {
                         let last: F64 = k + 5 == n ? run.stack[k + 4] : 0
@@ -828,7 +861,7 @@ extension Font {
                     if n < 1 {
                         throw .Corrupt("a call of no subroutine")
                     }
-                    let called = b0 == 10 ? subrs : gsubrs
+                    let called = b0 < 29 ? subrs : gsubrs
                     run.count -= 1
                     let index = try charStringIndex(run.stack[run.count]) + cffBias(called.count)
                     if index < 0 || index >= called.count {
@@ -877,11 +910,7 @@ extension Font {
                 }
                 case _ => throw .Corrupt("charstring operator \(b0)")
             }
-            count = run.count
         }
-        // A subroutine's end returns as its return does; a glyph's
-        // charstring must have ended with endchar, which runGlyph checks.
-        return none
     }
 
     /// rrcurveto's sextuples of the stack from `from` to `to`.

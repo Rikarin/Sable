@@ -1,14 +1,18 @@
 module Sable.Drawing
 
-/// JPEG (ITU-T T.81, JFIF, Adobe's APP14): it reads baseline and extended
-/// sequential Huffman-coded images of 8-bit samples, in scans interleaved or
-/// not, with restart markers; grey, YCbCr and RGB, and Adobe's CMYK and
+/// JPEG (ITU-T T.81, JFIF, Adobe's APP14): it reads baseline, extended
+/// sequential and progressive Huffman-coded images of 8-bit samples, in
+/// scans interleaved or not, with restart markers; grey, YCbCr and RGB, and Adobe's CMYK and
 /// YCCK; and chroma subsampled 4:4:4, 4:2:2, 4:4:0, 4:2:0 and 4:1:1, or in
 /// any other whole ratio. Its inverse DCT is libjpeg's accurate integer one
 /// (`jpeg_idct_islow`), and its chroma is upsampled as libjpeg's default
 /// ("fancy") does, triangularly where the ratio is 2, so that it decodes as
-/// libjpeg-turbo's `djpeg -dct int` does. Progressive, arithmetic-coded,
-/// lossless, hierarchical and 12-bit images are `.Unsupported`.
+/// libjpeg-turbo's `djpeg -dct int` does. A progressive image's
+/// coefficients are kept for the whole image until its last scan, and then
+/// made samples; where its scans leave coefficients 1 to 9 of a component
+/// short of their last bit, libjpeg smooths its blocks, and this does not.
+/// Arithmetic-coded, lossless, hierarchical and 12-bit images are
+/// `.Unsupported`.
 ///
 /// EXIF's orientation (APP1) is applied unless asked not to be; an ICC
 /// profile (APP2) is kept, and `ImageInfo.read` gives both.
@@ -71,9 +75,13 @@ struct JpegComponent {
     var width: Int = 0
     var height: Int = 0
     /// Where its plane starts in the planes, and how many samples a row of
-    /// it is: whole blocks of whole MCUs.
+    /// it is: whole blocks of whole MCUs. A progressive image's
+    /// coefficients are at the same places, a block's 64 together.
     var offset: Int = 0
     var stride: Int = 0
+    /// Whether its quantisation table is latched: a progressive image's
+    /// is, at the component's first scan, as libjpeg does.
+    var latched: Bool = false
 }
 
 /// The bits of a scan's entropy-coded data, most significant first, its
@@ -123,6 +131,17 @@ struct JpegBits {
     @inline(always)
     fn peek(_ n: Int) -> Int => (buffer >> (count - n)) & ((1 << n) - 1)
 
+    /// The next `n` bits, 1 to 16, taken.
+    @inline(always)
+    mutating fn take(_ n: Int) -> Int {
+        if count < n {
+            fill()
+        }
+        let v = peek(n)
+        count -= n
+        return v
+    }
+
     /// Whether a bit made up was read: the data ended before the scan.
     var overran: Bool => invented > count
 
@@ -162,6 +181,7 @@ struct JpegDecoder {
     var unsupported: String? = none
     var frameSeen: Bool = false
     var scans: Int = 0
+    var progressive: Bool = false
 
     /// Four tables, each 64 steps in zigzag order.
     var quant: Int[>..] = Int[>..](repeating: 0, count: 256)
@@ -185,6 +205,11 @@ struct JpegDecoder {
     var iccChunks: U8[>..][>..] = []
     var iccCount: Int = 0
     var planes: U8[>..] = []
+    /// A progressive image's coefficients, in natural order, until its last
+    /// scan; and its components' quantisation tables, latched at their
+    /// first scan, in natural order.
+    var coefficients: I16[>..] = []
+    var latchedQuant: Int[>..] = []
 
     /// The markers read, and the scans decoded unless only the headers are
     /// wanted, which stops at the first scan.
@@ -276,6 +301,9 @@ struct JpegDecoder {
         if scans == 0 && !headersOnly {
             throw .Corrupt("no scan")
         }
+        if progressive && !headersOnly {
+            finishProgressive()
+        }
         finishIcc()
     }
 
@@ -296,8 +324,9 @@ struct JpegDecoder {
         if n == 0 || s.count < 6 + 3 * n {
             throw .Corrupt("a frame header of \(s.count) bytes for \(n) components")
         }
-        if marker == 0xC2 || marker == 0xC6 {
-            unsupported = "progressive JPEG"
+        progressive = marker == 0xC2
+        if marker == 0xC6 {
+            unsupported = "hierarchical JPEG"
         } else if marker == 0xC3 || marker == 0xC7 || marker == 0xCB || marker == 0xCF {
             unsupported = "lossless JPEG"
         } else if marker >= 0xC9 {
@@ -355,7 +384,12 @@ struct JpegDecoder {
             components[i].offset = total
             total += components[i].stride * mcusY * components[i].v * 8
         }
-        // The planes are held with the pixels made of them.
+        // The planes are held with the pixels made of them, and a
+        // progressive image's coefficients, two bytes each, with the
+        // planes.
+        if progressive {
+            total = total > limits.maximumBytes / 3 ? limits.maximumBytes + 1 : total * 3
+        }
         if total > limits.maximumBytes || width * height > (limits.maximumBytes - total) / pixelSize {
             throw .TooLarge(width: width, height: height)
         }
@@ -566,21 +600,40 @@ struct JpegDecoder {
             }
             components[found].dc = Int(s[2 + 2 * i] >> 4)
             components[found].ac = Int(s[2 + 2 * i] & 15)
+            blocks += components[found].h * components[found].v
+            scan.append(found)
+        }
+        let ss = Int(s[1 + 2 * n])
+        let se = Int(s[2 + 2 * n])
+        let ah = Int(s[3 + 2 * n] >> 4)
+        let al = Int(s[3 + 2 * n] & 15)
+        if progressive {
+            // DC alone or a band of AC of one component, each scan of a
+            // coefficient a bit fewer than the one before.
+            if (ss == 0 ? se != 0 : se < ss || se > 63 || n != 1) || (ah != 0 && al != ah - 1) || al > 13 {
+                throw .Corrupt("a progressive scan of coefficients \(ss) to \(se), bits \(ah) to \(al)")
+            }
+        } else if ss != 0 || se != 63 || ah != 0 || al != 0 {
+            throw .Corrupt("a sequential scan of coefficients \(ss) to \(se)")
+        }
+        // A progressive scan's DC refinement is of no table, and its AC
+        // scans of no DC table.
+        let needsDc = !progressive || (ss == 0 && ah == 0)
+        let needsAc = !progressive || ss > 0
+        for found in scan {
             let c = components[found]
-            if c.dc > 3 || c.ac > 3 || !tableDefined[c.dc] || !tableDefined[4 + c.ac] {
+            if c.dc > 3 || c.ac > 3 || (needsDc && !tableDefined[c.dc]) || (needsAc && !tableDefined[4 + c.ac]) {
                 throw .Corrupt("a scan of Huffman tables not defined")
             }
             if !quantDefined[c.quant] {
                 throw .Corrupt("a component of a quantisation table not defined")
             }
-            blocks += c.h * c.v
-            scan.append(found)
-        }
-        if s[1 + 2 * n] != 0 || s[2 + 2 * n] != 63 || s[3 + 2 * n] != 0 {
-            throw .Corrupt("a sequential scan of coefficients \(s[1 + 2 * n]) to \(s[2 + 2 * n])")
         }
         if n > 1 && blocks > 10 {
             throw .Corrupt("an MCU of \(blocks) blocks")
+        }
+        if progressive {
+            return try decodeProgressiveScan(bytes, start, scan, ss, se, ah, al)
         }
         if planes.count == 0 {
             let last = components[components.count - 1]
@@ -627,6 +680,188 @@ struct JpegDecoder {
             }
         }
         return bits.at
+    }
+
+    /// A progressive scan's data from `start` decoded into the
+    /// coefficients: of DC or a band of AC, its first bits or a refinement
+    /// of them by one. Where the data after it starts.
+    mutating fn decodeProgressiveScan(_ bytes: U8[:], _ start: Int, _ scan: Int[>..], _ ss: Int, _ se: Int, _ ah: Int, _ al: Int) throws(ImageError) -> Int {
+        if coefficients.count == 0 {
+            let last = components[components.count - 1]
+            coefficients = I16[>..](repeating: 0, count: last.offset + last.stride * mcusY * last.v * 8)
+            latchedQuant = Int[>..](repeating: 0, count: 64 * components.count)
+        }
+        for i in scan {
+            if !components[i].latched {
+                components[i].latched = true
+                for k in 0..<64 {
+                    latchedQuant[i * 64 + Int(jpegZigzag[k])] = quant[components[i].quant * 64 + k]
+                }
+            }
+        }
+        let n = scan.count
+        var bits = JpegBits(data: bytes, at: start)
+        let single = n == 1
+        let first = components[scan[0]]
+        let across = single ? (first.width + 7) / 8 : mcusX
+        let down = single ? (first.height + 7) / 8 : mcusY
+        var predictions = Int[>..](repeating: 0, count: n)
+        var eobRun = 0
+        var left = restartInterval
+        var marker = 0
+        for my in 0..<down {
+            for mx in 0..<across {
+                if restartInterval > 0 {
+                    if left == 0 {
+                        try bits.restart(marker)
+                        marker = (marker + 1) & 7
+                        left = restartInterval
+                        eobRun = 0
+                        for i in 0..<n {
+                            predictions[i] = 0
+                        }
+                    }
+                    left -= 1
+                }
+                for i in 0..<n {
+                    let c = components[scan[i]]
+                    let h = single ? 1 : c.h
+                    let v = single ? 1 : c.v
+                    for by in 0..<v {
+                        for bx in 0..<h {
+                            let at = c.offset + ((my * v + by) * (c.stride / 8) + (mx * h + bx)) * 64
+                            if ss == 0 {
+                                if ah == 0 {
+                                    let size = try decodeHuffman(&bits, c.dc)
+                                    predictions[i] += receive(&bits, size)
+                                    coefficients[at] = (predictions[i] << al) unchecked as I16
+                                } else if bits.take(1) != 0 {
+                                    coefficients[at] = (Int(coefficients[at]) | (1 << al)) unchecked as I16
+                                }
+                            } else if ah == 0 {
+                                try decodeAcFirst(&bits, 4 + c.ac, at, ss, se, al, &eobRun)
+                            } else {
+                                try decodeAcRefinement(&bits, 4 + c.ac, at, ss, se, al, &eobRun)
+                            }
+                        }
+                    }
+                }
+            }
+            if bits.overran {
+                throw bits.at >= bytes.count ? .Truncated : .Corrupt("a scan's data ends before its last MCU")
+            }
+        }
+        return bits.at
+    }
+
+    /// A block's first bits of the coefficients `ss` to `se`, or none where
+    /// a run of ends of block goes on.
+    mutating fn decodeAcFirst(_ bits: inout JpegBits, _ table: Int, _ at: Int, _ ss: Int, _ se: Int, _ al: Int, _ eobRun: inout Int) throws(ImageError) {
+        if eobRun > 0 {
+            eobRun -= 1
+            return
+        }
+        var k = ss
+        while k <= se {
+            let rs = try decodeHuffman(&bits, table)
+            let run = rs >> 4
+            let s = rs & 15
+            if s == 0 {
+                if run != 15 {
+                    // The end of this block and of 2^run - 1 + bits more.
+                    eobRun = (1 << run) - 1 + (run == 0 ? 0 : bits.take(run))
+                    return
+                }
+                k += 16
+                continue
+            }
+            k += run
+            if k > se {
+                throw .Corrupt("a band of more coefficients than its scan's")
+            }
+            coefficients[at + Int(jpegZigzag[k])] = (receive(&bits, s) << al) unchecked as I16
+            k += 1
+        }
+    }
+
+    /// A bit more of the block's coefficients `ss` to `se`: one for each
+    /// that is not zero, and those that become ±1 at this bit, each after
+    /// its run of zeros (T.81 G.1.2.3, as libjpeg's decode_mcu_AC_refine).
+    mutating fn decodeAcRefinement(_ bits: inout JpegBits, _ table: Int, _ at: Int, _ ss: Int, _ se: Int, _ al: Int, _ eobRun: inout Int) throws(ImageError) {
+        let p1 = 1 << al
+        var k = ss
+        if eobRun == 0 {
+            while k <= se {
+                let rs = try decodeHuffman(&bits, table)
+                var run = rs >> 4
+                var s = rs & 15
+                if s != 0 {
+                    // A size other than 1 is bad, but read as 1, as libjpeg
+                    // reads it.
+                    s = bits.take(1) != 0 ? p1 : -p1
+                } else if run != 15 {
+                    eobRun = (1 << run) + (run == 0 ? 0 : bits.take(run))
+                    break
+                }
+                // Past `run` zeros, refining what is not zero on the way.
+                while k <= se {
+                    let place = at + Int(jpegZigzag[k])
+                    let coefficient = Int(coefficients[place])
+                    if coefficient != 0 {
+                        if bits.take(1) != 0 && (coefficient & p1) == 0 {
+                            coefficients[place] = (coefficient + (coefficient >= 0 ? p1 : -p1)) unchecked as I16
+                        }
+                    } else {
+                        run -= 1
+                        if run < 0 {
+                            break
+                        }
+                    }
+                    k += 1
+                }
+                if s != 0 {
+                    if k > se {
+                        throw .Corrupt("a band of more coefficients than its scan's")
+                    }
+                    coefficients[at + Int(jpegZigzag[k])] = s unchecked as I16
+                }
+                k += 1
+            }
+        }
+        if eobRun > 0 {
+            // In a run of ends of block: what is not zero refined alone.
+            while k <= se {
+                let place = at + Int(jpegZigzag[k])
+                let coefficient = Int(coefficients[place])
+                if coefficient != 0 && bits.take(1) != 0 && (coefficient & p1) == 0 {
+                    coefficients[place] = (coefficient + (coefficient >= 0 ? p1 : -p1)) unchecked as I16
+                }
+                k += 1
+            }
+            eobRun -= 1
+        }
+    }
+
+    /// A progressive image's coefficients, after its last scan,
+    /// dequantised and made samples in the planes.
+    mutating fn finishProgressive() {
+        let last = components[components.count - 1]
+        planes = U8[>..](repeating: 0, count: last.offset + last.stride * mcusY * last.v * 8)
+        var block = Int[>..](repeating: 0, count: 64)
+        var work = Int[>..](repeating: 0, count: 64)
+        for (i, c) in components.enumerated() {
+            let q = i * 64
+            for by in 0..<(c.height + 7) / 8 {
+                for bx in 0..<(c.width + 7) / 8 {
+                    let at = c.offset + (by * (c.stride / 8) + bx) * 64
+                    for k in 0..<64 {
+                        block[k] = Int(coefficients[at + k]) * latchedQuant[q + k]
+                    }
+                    jpegIdct(&block, &work, &planes, c.offset + by * 8 * c.stride + bx * 8, c.stride)
+                }
+            }
+        }
+        coefficients = []
     }
 
     /// The next Huffman code of the table, as its value.

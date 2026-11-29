@@ -20,13 +20,14 @@ last frame be what the tests' page says it shows; each invalid one's frames
 must be refused, and its default image still read.
 
 <testimages> is libjpeg-turbo's testimages/ (README.md says which files).
-testorig.jpg and testimgint.jpg must decode to within 1 of what libjpeg-turbo
+testorig.jpg and testimgint.jpg must decode to exactly what libjpeg-turbo
 3.2.1's `djpeg -dct int` makes of them, which jpeg/<name>.residual.xz holds
 as its difference from testorig.ppm, byte by byte, modulo 256;
 testimgari.jpg (arithmetic-coded) and monkey12.jpg (12-bit) must be refused
 as unsupported. Where cjpeg and djpeg are on PATH, testorig.ppm is also
-encoded by cjpeg in each way VARIANTS says, and each decoded to within 1 of
-what djpeg makes of it."""
+encoded by cjpeg in each way VARIANTS says, baseline and progressive (of
+cjpeg's own scans, of test.scan's, and of the successive approximations of
+BITS below), and each decoded to exactly what djpeg makes of it."""
 
 import lzma
 import pathlib
@@ -282,7 +283,43 @@ VARIANTS = {
     "restart": ["-restart", "1"], "restart-blocks": ["-restart", "3B", "-sample", "2x1"],
     "optimized": ["-optimize", "-quality", "95"], "q100": ["-quality", "100", "-sample", "1x1"], "q5": ["-quality", "5"],
     "scans": ["-scans", "SCANS", "-sample", "1x1"], "scans-420": ["-scans", "SCANS"],
+    "progressive": ["-progressive"], "progressive-444": ["-progressive", "-sample", "1x1"],
+    "progressive-422": ["-progressive", "-sample", "2x1"], "progressive-410": ["-progressive", "-sample", "4x2"],
+    "progressive-grey": ["-progressive", "-grayscale"], "progressive-rgb": ["-progressive", "-rgb"],
+    "progressive-restart": ["-progressive", "-restart", "1"],
+    "progressive-restart-blocks": ["-progressive", "-restart", "5B", "-sample", "2x1"],
+    "progressive-q100": ["-progressive", "-quality", "100"], "progressive-q5": ["-progressive", "-quality", "5"],
+    "progressive-test-scan": ["-scans", "TESTSCAN"], "progressive-test-scan-444": ["-scans", "TESTSCAN", "-sample", "1x1"],
+    "progressive-bits": ["-scans", "BITS"], "progressive-bits-restart": ["-scans", "BITS", "-restart", "2"],
+    "progressive-bits-grey": ["-scans", "BITS-GREY", "-grayscale"],
 }
+
+# Scan scripts of every kind of scan: DC first and refined twice, AC of
+# bands first and refined down to their last bit, a component at a time.
+BITS = """0 1 2: 0 0 0 2;
+0: 1 5 0 3;
+1: 1 63 0 1;
+2: 1 63 0 1;
+0: 6 63 0 2;
+0 1 2: 0 0 2 1;
+0: 1 5 3 2;
+0: 1 5 2 1;
+0: 6 63 2 1;
+0 1 2: 0 0 1 0;
+1: 1 63 1 0;
+0: 1 63 1 0;
+2: 1 63 1 0;
+"""
+BITS_GREY = """0: 0 0 0 1;
+0: 1 2 0 4;
+0: 3 63 0 2;
+0: 1 2 4 3;
+0: 1 2 3 2;
+0: 1 2 2 1;
+0: 3 63 2 1;
+0: 0 0 1 0;
+0: 1 63 1 0;
+"""
 
 
 def netpbm(data):
@@ -311,9 +348,12 @@ def jpeg(program, data, tally, scratch):
     refused = {data / "testimgari.jpg": "arithmetic-coded", data / "monkey12.jpg": "12-bit"}
     if shutil.which("cjpeg") and shutil.which("djpeg"):
         (scratch / "scans.txt").write_text("0;\n1;\n2;\n")
+        (scratch / "bits.txt").write_text(BITS)
+        (scratch / "bits-grey.txt").write_text(BITS_GREY)
+        scripts = {"SCANS": scratch / "scans.txt", "TESTSCAN": data / "test.scan", "BITS": scratch / "bits.txt", "BITS-GREY": scratch / "bits-grey.txt"}
         for name, options in VARIANTS.items():
             path = scratch / f"variant-{name}.jpg"
-            options = [str(scratch / "scans.txt") if o == "SCANS" else o for o in options]
+            options = [str(scripts.get(o, o)) for o in options]
             subprocess.run(["cjpeg", *options, "-outfile", str(path), str(data / "testorig.ppm")], check=True, stderr=subprocess.DEVNULL)
             decoded = subprocess.run(["djpeg", "-dct", "int", "-ppm", str(path)], check=True, stdout=subprocess.PIPE).stdout
             expected[path] = netpbm(decoded)
@@ -332,7 +372,7 @@ def jpeg(program, data, tally, scratch):
             continue
         made = narrowed((scratch / (path.stem + ".rgba")).read_bytes())
         worst = max(abs(a - b) for a, b in zip(made, pixels))
-        tally.check(part, len(made) == len(pixels) and worst <= 1, f"{path.name}: {worst} from djpeg")
+        tally.check(part, len(made) == len(pixels) and worst == 0, f"{path.name}: {worst} from djpeg")
 
 
 def main():

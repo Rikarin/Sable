@@ -17,6 +17,7 @@ python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
 python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng
 python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check]
+python3 -I tools/conformance/drawing/font.py check data/fonts/*.ttf
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
@@ -133,6 +134,21 @@ row cut exactly at their crossings. `--resvg` renders each as an SVG with the
 writes nothing and prints each scene's worst pixel against the PNG there. The
 committed goldens are the reference renderer's; they have not been compared
 with resvg, which was not installed where they were made.
+
+## drawing: fonts
+
+`data/fonts/`, any TrueType fonts; those checked are Liberation 2.1.5's twelve
+(https://github.com/liberationfonts/liberation-fonts/files/7261482/liberation-fonts-ttf-2.1.5.tar.gz,
+SHA-256 `7191c669…68f25d0`, SIL OFL 1.1), unpacked. `font.py check
+data/fonts/*.ttf` reads each with a TrueType reader of its own, written apart
+from Sable's from Apple's and Microsoft's specifications, and asks
+`fontanswer.sb` for what Sable reads: the metrics, names and `post` values,
+every code point's glyph, every glyph's advance, bearing and outline (each
+element, within 1/1000 of a unit) and every `kern` pair. All 66,761 checks
+of the twelve and the committed subset agree. `font.py subset` made
+`tests/lib/Sable.Drawing/fonts/SableTestSans.ttf` from Liberation Sans,
+`font.py expect` its `.expected`, which `FontTests` reads, and `font.py
+golden` the text goldens of `golden/text.txt` with `canvas.py`'s renderer.
 
 ## hashing: xxHash's sanity vectors, and the CRC catalogue
 

@@ -16,6 +16,7 @@ python3 -I tools/conformance/xml/run.py data/xmlconf
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
 python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng
+python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check]
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
@@ -119,6 +120,19 @@ frames of each valid image are compared with what the reader in `run.py`
 makes of them, put together by the frame controls, with their delays, and
 encoded again as APNG; the last frame must show what the page says it does.
 Each invalid one's frames must be refused, and its default image still read.
+
+## drawing: the canvas's golden images
+
+`canvas.py` needs no data: it makes `tests/lib/Sable.Drawing/golden/*.png`
+from `golden/scenes.txt`, which `CanvasTests` draws and compares with them.
+Without an option it renders each scene with a reference renderer of its own,
+written apart from Sable's: path data read and curves flattened to 1/100 of a
+pixel, SVG's arcs on the ellipse itself, coverage from 256 scanlines a pixel
+row cut exactly at their crossings. `--resvg` renders each as an SVG with the
+`resvg` on `PATH` (or `$RESVG`) instead, the reference #250 names; `--check`
+writes nothing and prints each scene's worst pixel against the PNG there. The
+committed goldens are the reference renderer's; they have not been compared
+with resvg, which was not installed where they were made.
 
 ## hashing: xxHash's sanity vectors, and the CRC catalogue
 

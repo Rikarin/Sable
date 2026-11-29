@@ -337,18 +337,18 @@ public sealed class SpecialiseTests {
 
     /// <summary>
     ///     A closure reabstracted to take a type parameter's value where it
-    ///     is: given to the copy with its reabstraction copied for the types,
-    ///     which takes the value as it is.
+    ///     is, given to a copy that takes it borrowed as it was made: the
+    ///     closure itself is given, and its reabstraction is gone (#386).
     /// </summary>
     [Fact]
-    public void AReabstractionIsCopiedForTheTypesOfTheCopyItIsGivenTo() {
+    public void AReabstractedClosureIsGivenToTheCopyAsItWasMade() {
         var module = Specialised(Predicates);
         var holds = module.Find("M.holds$specialised$Int")!;
         AssertNothingGeneric(holds);
         Assert.Equal("(Int, @thick (Int) -> Bool) -> Bool", holds.Type.ToString());
         var main = Instructions(module.Find("M.main")!);
         Assert.DoesNotContain(main, static i => i is FunctionRefInst { Type: var type } && SilType.MentionsOpaque(type));
-        Assert.Contains(main, static i => i is FunctionRefInst { Function: var f } && f.StartsWith("$reabstract$", StringComparison.Ordinal) && f.Contains("$specialised$", StringComparison.Ordinal));
+        Assert.DoesNotContain(main, static i => i is FunctionRefInst { Function: var f } && f.StartsWith("$reabstract$", StringComparison.Ordinal));
 
         const string expected = "true\nfalse\n";
         Assert.Equal(expected, Run(Lower(Predicates, GenericsMode.Specialised)));

@@ -1,0 +1,365 @@
+module Sable.Math.Geometry
+
+// The Delaunay triangulation of points in the plane, by Bowyer and Watson's
+// insertion: each point found by a walk from the last triangle made, the
+// triangles whose circumcircles hold it strictly taken out, and the hole
+// filled with triangles to it. The hull is closed by ghost triangles, each
+// a hull edge and a vertex at infinity, so a point outside it is inserted as
+// one inside is. Every decision is an exact predicate (ExactPredicates.sb):
+// no input, however degenerate, makes it fail or loop.
+
+/// The Delaunay triangulation of points in the plane: triangles over them
+/// whose circumcircles hold none of the points inside, which of all the
+/// triangulations has the greatest least angle. Built by inserting the
+/// points one by one, each choice made by an exact predicate, so the
+/// triangles pass the empty-circle test exactly, for any input: points
+/// that repeat are kept once (the first), and four or more on one circle
+/// are triangulated one of the ways that are all Delaunay. Points all on
+/// one line, or fewer than three, have no triangles.
+///
+/// ```sable
+/// let square = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.25, 0.5)]
+/// let mesh = DelaunayTriangulation(square)
+/// assert(mesh.triangles.count == 4)
+/// for (a, b, c) in mesh.triangles {
+///     assert(orient2D(square[a], square[b], square[c]) > 0.0)
+/// }
+/// assert(DelaunayTriangulation([(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)]).triangles.isEmpty)
+/// ```
+public struct DelaunayTriangulation {
+    /// The points, as given: what the triangles' indices are into.
+    public let points: (F64, F64)[>..]
+
+    /// The triangles, each three indices into `points`, counterclockwise.
+    public let triangles: (Int, Int, Int)[>..]
+
+    /// The triangulation of the points. Each is found by a walk from the
+    /// triangle made last, so points that come near the one before them
+    /// (sorted along a curve, or as a mesh gives them) are inserted fastest.
+    public init(_ points: (F64, F64)[:]) {
+        self.points = points.toArray()
+        var mesh = TriangleMesh(points)
+        mesh.build()
+        self.triangles = mesh.finiteTriangles()
+    }
+
+    /// The indices of the points the triangulation has as vertices: each
+    /// point but those that repeat an earlier one, and, where every point
+    /// is on one line, none.
+    ///
+    /// ```sable
+    /// let mesh = DelaunayTriangulation([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 0.0)])
+    /// assert(mesh.vertices == [0, 1, 2])
+    /// ```
+    public var vertices: Int[>..] {
+        get {
+            var used: Bool[>..] = []
+            used.append(repeating: false, count: self.points.count)
+            for (a, b, c) in self.triangles {
+                used[a] = true
+                used[b] = true
+                used[c] = true
+            }
+            var result: Int[>..] = []
+            var i = 0
+            while i < used.count {
+                if used[i] {
+                    result.append(i)
+                }
+                i += 1
+            }
+            return result
+        }
+    }
+}
+
+/// Triangles as they are built: three vertices and three neighbours each,
+/// the neighbour i across the edge opposite vertex i. A vertex of `infinite`
+/// is the one at infinity, always the third of a ghost triangle.
+struct TriangleMesh {
+    var points: (F64, F64)[>..]
+    var vertex: Int[>..]
+    var neighbour: Int[>..]
+    var alive: Bool[>..]
+    // The triangles in conflict with the point being inserted, and when each
+    // was last looked at, by the insertion's number.
+    var seen: Int[>..]
+    var conflict: Bool[>..]
+    var insertion: Int
+    // The new triangle each vertex of the hole's boundary starts and ends.
+    var starting: Int[>..]
+    var ending: Int[>..]
+    var last: Int
+
+    init(_ points: (F64, F64)[:]) {
+        self.points = points.toArray()
+        self.vertex = []
+        self.neighbour = []
+        self.alive = []
+        self.seen = []
+        self.conflict = []
+        self.insertion = 0
+        self.starting = []
+        self.ending = []
+        self.starting.append(repeating: -1, count: points.count + 1)
+        self.ending.append(repeating: -1, count: points.count + 1)
+        self.last = 0
+    }
+
+    var infinite: Int => self.points.count
+
+    /// Builds the triangulation: a first triangle of three points not on
+    /// one line, then every other point inserted.
+    mutating fn build() {
+        let n = self.points.count
+        if n < 3 {
+            return
+        }
+        // The first point, the first other one, and the first off their line.
+        var second = -1
+        var i = 1
+        while i < n && second < 0 {
+            if self.points[i] != self.points[0] {
+                second = i
+            }
+            i += 1
+        }
+        if second < 0 {
+            return
+        }
+        var third = -1
+        i = second + 1
+        while i < n && third < 0 {
+            if orient2D(self.points[0], self.points[second], self.points[i]) != 0.0 {
+                third = i
+            }
+            i += 1
+        }
+        if third < 0 {
+            return
+        }
+        self.start(0, second, third)
+        i = 1
+        while i < n {
+            if i != second && i != third {
+                self.insert(i)
+            }
+            i += 1
+        }
+    }
+
+    /// The first triangle, counterclockwise, and its three ghosts.
+    mutating fn start(_ a: Int, _ b: Int, _ c: Int) {
+        let ccw = orient2D(self.points[a], self.points[b], self.points[c]) > 0.0
+        let p = a
+        let q = ccw ? b : c
+        let r = ccw ? c : b
+        let inf = self.infinite
+        // 0: (p, q, r); 1: ghost (q, p, ∞); 2: ghost (r, q, ∞); 3: ghost (p, r, ∞).
+        let t = self.add(p, q, r)
+        let gpq = self.add(q, p, inf)
+        let gqr = self.add(r, q, inf)
+        let grp = self.add(p, r, inf)
+        // Across each edge of the triangle, the ghost on it.
+        self.neighbour[3 * t] = gqr
+        self.neighbour[3 * t + 1] = grp
+        self.neighbour[3 * t + 2] = gpq
+        // A ghost (u, v, ∞): across (v, ∞) the ghost from v, across (∞, u)
+        // the ghost to u, across (u, v) the triangle.
+        self.neighbour[3 * gpq] = grp
+        self.neighbour[3 * gpq + 1] = gqr
+        self.neighbour[3 * gpq + 2] = t
+        self.neighbour[3 * gqr] = gpq
+        self.neighbour[3 * gqr + 1] = grp
+        self.neighbour[3 * gqr + 2] = t
+        self.neighbour[3 * grp] = gqr
+        self.neighbour[3 * grp + 1] = gpq
+        self.neighbour[3 * grp + 2] = t
+        self.last = t
+    }
+
+    /// A new triangle of the three vertices, its neighbours unset.
+    mutating fn add(_ a: Int, _ b: Int, _ c: Int) -> Int {
+        let t = self.alive.count
+        self.vertex.append(a)
+        self.vertex.append(b)
+        self.vertex.append(c)
+        self.neighbour.append(-1)
+        self.neighbour.append(-1)
+        self.neighbour.append(-1)
+        self.alive.append(true)
+        self.seen.append(-1)
+        self.conflict.append(false)
+        return t
+    }
+
+    fn isGhost(_ t: Int) -> Bool => self.vertex[3 * t + 2] == self.infinite
+
+    /// Whether the point is strictly inside the triangle's circumcircle —
+    /// for a ghost, strictly outside its hull edge, or on the edge's line
+    /// between its ends.
+    fn inConflict(_ t: Int, _ p: Int) -> Bool {
+        let a = self.points[self.vertex[3 * t]]
+        let b = self.points[self.vertex[3 * t + 1]]
+        let point = self.points[p]
+        if self.isGhost(t) {
+            let side = orient2D(a, b, point)
+            if side != 0.0 {
+                return side > 0.0
+            }
+            let (ax, ay) = a
+            let (bx, by) = b
+            let (px, py) = point
+            // On the line: between the ends, by the coordinates' order.
+            let along = ax != bx ? (ax < px) == (px < bx) && px != ax && px != bx : (ay < py) == (py < by) && py != ay && py != by
+            return along
+        }
+        return inCircle(a, b, self.points[self.vertex[3 * t + 2]], point) > 0.0
+    }
+
+    /// The triangle holding the point, or the ghost of the hull edge it is
+    /// outside, by a walk from the last triangle made toward it.
+    fn locate(_ p: Int) -> Int {
+        let point = self.points[p]
+        var t = self.last
+        while true {
+            if self.isGhost(t) {
+                return t
+            }
+            var moved = false
+            var i = 0
+            while i < 3 && !moved {
+                let u = self.points[self.vertex[3 * t + (i + 1) % 3]]
+                let v = self.points[self.vertex[3 * t + (i + 2) % 3]]
+                if orient2D(u, v, point) < 0.0 {
+                    t = self.neighbour[3 * t + i]
+                    moved = true
+                }
+                i += 1
+            }
+            if !moved {
+                return t
+            }
+        }
+    }
+
+    /// Inserts the point: the triangles in conflict with it found from the
+    /// one it is in, and the hole they leave filled with triangles to it.
+    /// A point the same as a vertex is left out.
+    mutating fn insert(_ p: Int) {
+        let start = self.locate(p)
+        let point = self.points[p]
+        var k = 0
+        while k < 3 {
+            let v = self.vertex[3 * start + k]
+            if v != self.infinite && self.points[v] == point {
+                return
+            }
+            k += 1
+        }
+        self.insertion += 1
+        let stamp = self.insertion
+
+        // The triangles in conflict, by a search from the first, and the
+        // edges of the hole: a conflicting triangle's edge to one that is not.
+        var stack: Int[>..] = [start]
+        var cavity: Int[>..] = [start]
+        self.seen[start] = stamp
+        self.conflict[start] = true
+        var boundary: (Int, Int, Int)[>..] = []
+        while !stack.isEmpty {
+            let t = stack.removeLast()
+            var i = 0
+            while i < 3 {
+                let n = self.neighbour[3 * t + i]
+                if self.seen[n] != stamp {
+                    self.seen[n] = stamp
+                    self.conflict[n] = self.inConflict(n, p)
+                    if self.conflict[n] {
+                        stack.append(n)
+                        cavity.append(n)
+                    }
+                }
+                if !self.conflict[n] {
+                    boundary.append((self.vertex[3 * t + (i + 1) % 3], self.vertex[3 * t + (i + 2) % 3], n))
+                }
+                i += 1
+            }
+        }
+        for t in cavity {
+            self.alive[t] = false
+        }
+
+        // A triangle (u, v, p) on each edge of the hole, its ∞ put last.
+        var made: Int[>..] = []
+        for (u, v, outside) in boundary {
+            var t = 0
+            if u == self.infinite {
+                t = self.add(v, p, u)
+            } else if v == self.infinite {
+                t = self.add(p, u, v)
+            } else {
+                t = self.add(u, v, p)
+            }
+            made.append(t)
+            self.starting[u] = t
+            self.ending[v] = t
+            // The neighbour across (u, v), and its side back.
+            self.neighbour[3 * t + self.opposite(t, p)] = outside
+            var j = 0
+            while j < 3 {
+                let w = self.vertex[3 * outside + j]
+                if w != u && w != v {
+                    self.neighbour[3 * outside + j] = t
+                }
+                j += 1
+            }
+        }
+        // Across (v, p) the triangle starting at v; across (p, u) the one
+        // ending at u.
+        for t in made {
+            let pi = self.opposite(t, p)
+            var u = 0
+            var v = 0
+            if pi == 0 {
+                u = self.vertex[3 * t + 1]
+                v = self.vertex[3 * t + 2]
+            } else if pi == 1 {
+                u = self.vertex[3 * t + 2]
+                v = self.vertex[3 * t]
+            } else {
+                u = self.vertex[3 * t]
+                v = self.vertex[3 * t + 1]
+            }
+            self.neighbour[3 * t + self.opposite(t, u)] = self.starting[v]
+            self.neighbour[3 * t + self.opposite(t, v)] = self.ending[u]
+            if !self.isGhost(t) {
+                self.last = t
+            }
+        }
+    }
+
+    /// The position of the vertex in the triangle.
+    fn opposite(_ t: Int, _ v: Int) -> Int {
+        if self.vertex[3 * t] == v {
+            return 0
+        }
+        if self.vertex[3 * t + 1] == v {
+            return 1
+        }
+        return 2
+    }
+
+    /// The finite triangles left.
+    fn finiteTriangles() -> (Int, Int, Int)[>..] {
+        var result: (Int, Int, Int)[>..] = []
+        var t = 0
+        while t < self.alive.count {
+            if self.alive[t] && !self.isGhost(t) {
+                result.append((self.vertex[3 * t], self.vertex[3 * t + 1], self.vertex[3 * t + 2]))
+            }
+            t += 1
+        }
+        return result
+    }
+}

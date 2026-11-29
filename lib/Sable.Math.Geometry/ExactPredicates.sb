@@ -1,0 +1,430 @@
+module Sable.Math.Geometry
+
+// Shewchuk's robust geometric predicates ("Adaptive Precision Floating-Point
+// Arithmetic and Fast Robust Geometric Predicates", 1997): orient2D,
+// orient3D, inCircle and inSphere of F64 points, each the sign of a
+// determinant, exactly. The determinant is first worked in floats with his
+// bound on its error; where the bound cannot vouch for the sign — near a
+// degenerate case — it is worked again exactly, in expansions: sums of
+// floats that do not overlap, whose arithmetic (two-sum, two-product by
+// Dekker's split) is exact. It rests on IEEE 754's rounding to nearest,
+// ties to even, and on no product and sum being fused into one: Sable
+// never contracts to FMA by itself. The intermediate stages of his
+// adaptive versions are left out: the exact path is only taken where the
+// float one fails, which is rare but for degenerate input.
+//
+// Each predicate gives a value whose sign is the exact determinant's: the
+// float determinant where that is certain, and otherwise the greatest
+// component of the exact one. The bounds hold where nothing overflows or
+// underflows to subnormal on the way.
+
+/// Whether c is left of the line from a to b, on it or right of it: a
+/// positive value where a, b and c turn counterclockwise, negative where
+/// clockwise, and zero where they are collinear, exactly. The value is
+/// twice the signed area of the triangle, near enough; its sign is never
+/// wrong, however near the points are to a line.
+///
+/// ```sable
+/// assert(orient2D((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)) > 0.0)
+/// assert(orient2D((0.0, 0.0), (1.0, 0.0), (0.0, -1.0)) < 0.0)
+/// assert(orient2D((0.5, 0.5), (12.0, 12.0), (24.0, 24.0)) == 0.0)
+/// ```
+public fn orient2D(_ a: (F64, F64), _ b: (F64, F64), _ c: (F64, F64)) -> F64 {
+    let (ax, ay) = a
+    let (bx, by) = b
+    let (cx, cy) = c
+    let left = (ax - cx) * (by - cy)
+    let right = (ay - cy) * (bx - cx)
+    let det = left - right
+    var sum = 0.0
+    if left > 0.0 {
+        if right <= 0.0 {
+            return det
+        }
+        sum = left + right
+    } else if left < 0.0 {
+        if right >= 0.0 {
+            return det
+        }
+        sum = 0.0 - left - right
+    } else {
+        return det
+    }
+    let bound = ErrorBounds.orient2D * sum
+    if det >= bound || 0.0 - det >= bound {
+        return det
+    }
+    let acx = exactDifference(ax, cx)
+    let acy = exactDifference(ay, cy)
+    let bcx = exactDifference(bx, cx)
+    let bcy = exactDifference(by, cy)
+    return mostSignificant(expansionDifference(expansionProduct(acx, bcy), expansionProduct(acy, bcx)))
+}
+
+/// Where d is against the plane through a, b and c: a positive value
+/// where d is below it — a, b and c counterclockwise seen from above —
+/// negative where above, and zero where the four are coplanar, exactly.
+/// The value is six times the signed volume of the tetrahedron, near
+/// enough; its sign is never wrong. Shewchuk's `orient3d`, and his sign.
+///
+/// ```sable
+/// let a = Vector3D(0, 0, 0)
+/// let b = Vector3D(1, 0, 0)
+/// let c = Vector3D(0, 1, 0)
+/// assert(orient3D(a, b, c, Vector3D(0, 0, -1)) > 0.0)
+/// assert(orient3D(a, b, c, Vector3D(0, 0, 1)) < 0.0)
+/// assert(orient3D(a, b, c, Vector3D(3, 7, 0)) == 0.0)
+/// ```
+public fn orient3D(_ a: Vector3D, _ b: Vector3D, _ c: Vector3D, _ d: Vector3D) -> F64 {
+    let adx = a.x - d.x
+    let bdx = b.x - d.x
+    let cdx = c.x - d.x
+    let ady = a.y - d.y
+    let bdy = b.y - d.y
+    let cdy = c.y - d.y
+    let adz = a.z - d.z
+    let bdz = b.z - d.z
+    let cdz = c.z - d.z
+    let bdxcdy = bdx * cdy
+    let cdxbdy = cdx * bdy
+    let cdxady = cdx * ady
+    let adxcdy = adx * cdy
+    let adxbdy = adx * bdy
+    let bdxady = bdx * ady
+    let det = adz * (bdxcdy - cdxbdy) + bdz * (cdxady - adxcdy) + cdz * (adxbdy - bdxady)
+    let permanent = (bdxcdy.abs() + cdxbdy.abs()) * adz.abs() + (cdxady.abs() + adxcdy.abs()) * bdz.abs()
+        + (adxbdy.abs() + bdxady.abs()) * cdz.abs()
+    let bound = ErrorBounds.orient3D * permanent
+    if det > bound || 0.0 - det > bound {
+        return det
+    }
+    let ex = exactDifference(a.x, d.x)
+    let ey = exactDifference(a.y, d.y)
+    let ez = exactDifference(a.z, d.z)
+    let fx = exactDifference(b.x, d.x)
+    let fy = exactDifference(b.y, d.y)
+    let fz = exactDifference(b.z, d.z)
+    let gx = exactDifference(c.x, d.x)
+    let gy = exactDifference(c.y, d.y)
+    let gz = exactDifference(c.z, d.z)
+    let first = expansionProduct(ez, minor(fx, fy, gx, gy))
+    let second = expansionProduct(fz, minor(gx, gy, ex, ey))
+    let third = expansionProduct(gz, minor(ex, ey, fx, fy))
+    return mostSignificant(expansionSum(expansionSum(first, second), third))
+}
+
+/// Where d is against the circle through a, b and c, which turn
+/// counterclockwise: a positive value where d is inside it, negative where
+/// outside, and zero where the four are cocircular, exactly; the signs
+/// turn over where a, b and c turn clockwise. Its sign is never wrong.
+/// Shewchuk's `incircle`, what a Delaunay triangulation is tested by.
+///
+/// ```sable
+/// let a = (0.0, 0.0)
+/// let b = (2.0, 0.0)
+/// let c = (0.0, 2.0)
+/// assert(inCircle(a, b, c, (1.0, 1.0)) > 0.0)
+/// assert(inCircle(a, b, c, (3.0, 3.0)) < 0.0)
+/// assert(inCircle(a, b, c, (2.0, 2.0)) == 0.0)
+/// ```
+public fn inCircle(_ a: (F64, F64), _ b: (F64, F64), _ c: (F64, F64), _ d: (F64, F64)) -> F64 {
+    let (ax, ay) = a
+    let (bx, by) = b
+    let (cx, cy) = c
+    let (dx, dy) = d
+    let adx = ax - dx
+    let bdx = bx - dx
+    let cdx = cx - dx
+    let ady = ay - dy
+    let bdy = by - dy
+    let cdy = cy - dy
+    let bdxcdy = bdx * cdy
+    let cdxbdy = cdx * bdy
+    let alift = adx * adx + ady * ady
+    let cdxady = cdx * ady
+    let adxcdy = adx * cdy
+    let blift = bdx * bdx + bdy * bdy
+    let adxbdy = adx * bdy
+    let bdxady = bdx * ady
+    let clift = cdx * cdx + cdy * cdy
+    let det = alift * (bdxcdy - cdxbdy) + blift * (cdxady - adxcdy) + clift * (adxbdy - bdxady)
+    let permanent = (bdxcdy.abs() + cdxbdy.abs()) * alift + (cdxady.abs() + adxcdy.abs()) * blift
+        + (adxbdy.abs() + bdxady.abs()) * clift
+    let bound = ErrorBounds.inCircle * permanent
+    if det > bound || 0.0 - det > bound {
+        return det
+    }
+    let ex = exactDifference(ax, dx)
+    let ey = exactDifference(ay, dy)
+    let fx = exactDifference(bx, dx)
+    let fy = exactDifference(by, dy)
+    let gx = exactDifference(cx, dx)
+    let gy = exactDifference(cy, dy)
+    let first = expansionProduct(lift(ex, ey), minor(fx, fy, gx, gy))
+    let second = expansionProduct(lift(fx, fy), minor(gx, gy, ex, ey))
+    let third = expansionProduct(lift(gx, gy), minor(ex, ey, fx, fy))
+    return mostSignificant(expansionSum(expansionSum(first, second), third))
+}
+
+/// Where e is against the sphere through a, b, c and d, of which
+/// `orient3D(a, b, c, d)` is positive: a positive value where e is inside
+/// it, negative where outside, and zero where the five are cospherical,
+/// exactly; the signs turn over where the orientation is negative.
+/// Shewchuk's `insphere`, what a Delaunay tetrahedralisation is tested by.
+///
+/// ```sable
+/// let a = Vector3D(1, 0, 0)
+/// let b = Vector3D(0, 1, 0)
+/// let c = Vector3D(-1, 0, 0)
+/// let d = Vector3D(0, 0, -1)
+/// assert(orient3D(a, b, c, d) > 0.0)
+/// assert(inSphere(a, b, c, d, Vector3D(0, 0, 0)) > 0.0)
+/// assert(inSphere(a, b, c, d, Vector3D(0, 0, 2)) < 0.0)
+/// assert(inSphere(a, b, c, d, Vector3D(0, 0, 1)) == 0.0)
+/// ```
+public fn inSphere(_ a: Vector3D, _ b: Vector3D, _ c: Vector3D, _ d: Vector3D, _ e: Vector3D) -> F64 {
+    let aex = a.x - e.x
+    let bex = b.x - e.x
+    let cex = c.x - e.x
+    let dex = d.x - e.x
+    let aey = a.y - e.y
+    let bey = b.y - e.y
+    let cey = c.y - e.y
+    let dey = d.y - e.y
+    let aez = a.z - e.z
+    let bez = b.z - e.z
+    let cez = c.z - e.z
+    let dez = d.z - e.z
+    let aexbey = aex * bey
+    let bexaey = bex * aey
+    let ab = aexbey - bexaey
+    let bexcey = bex * cey
+    let cexbey = cex * bey
+    let bc = bexcey - cexbey
+    let cexdey = cex * dey
+    let dexcey = dex * cey
+    let cd = cexdey - dexcey
+    let dexaey = dex * aey
+    let aexdey = aex * dey
+    let da = dexaey - aexdey
+    let aexcey = aex * cey
+    let cexaey = cex * aey
+    let ac = aexcey - cexaey
+    let bexdey = bex * dey
+    let dexbey = dex * bey
+    let bd = bexdey - dexbey
+    let abc = aez * bc - bez * ac + cez * ab
+    let bcd = bez * cd - cez * bd + dez * bc
+    let cda = cez * da + dez * ac + aez * cd
+    let dab = dez * ab + aez * bd + bez * da
+    let alift = aex * aex + aey * aey + aez * aez
+    let blift = bex * bex + bey * bey + bez * bez
+    let clift = cex * cex + cey * cey + cez * cez
+    let dlift = dex * dex + dey * dey + dez * dez
+    let det = (dlift * abc - clift * dab) + (blift * cda - alift * bcd)
+    let aezplus = aez.abs()
+    let bezplus = bez.abs()
+    let cezplus = cez.abs()
+    let dezplus = dez.abs()
+    let aexbeyplus = aexbey.abs()
+    let bexaeyplus = bexaey.abs()
+    let bexceyplus = bexcey.abs()
+    let cexbeyplus = cexbey.abs()
+    let cexdeyplus = cexdey.abs()
+    let dexceyplus = dexcey.abs()
+    let dexaeyplus = dexaey.abs()
+    let aexdeyplus = aexdey.abs()
+    let aexceyplus = aexcey.abs()
+    let cexaeyplus = cexaey.abs()
+    let bexdeyplus = bexdey.abs()
+    let dexbeyplus = dexbey.abs()
+    let permanent = ((cexdeyplus + dexceyplus) * bezplus + (dexbeyplus + bexdeyplus) * cezplus + (bexceyplus + cexbeyplus) * dezplus) * alift
+        + ((dexaeyplus + aexdeyplus) * cezplus + (aexceyplus + cexaeyplus) * dezplus + (cexdeyplus + dexceyplus) * aezplus) * blift
+        + ((aexbeyplus + bexaeyplus) * dezplus + (bexdeyplus + dexbeyplus) * aezplus + (dexaeyplus + aexdeyplus) * bezplus) * clift
+        + ((bexceyplus + cexbeyplus) * aezplus + (cexaeyplus + aexceyplus) * bezplus + (aexbeyplus + bexaeyplus) * cezplus) * dlift
+    let bound = ErrorBounds.inSphere * permanent
+    if det > bound || 0.0 - det > bound {
+        return det
+    }
+
+    // Exactly: the coordinates less e's, the 2×2 minors of x and y, the
+    // 3×3 ones with z, and the lifts.
+    let px = [exactDifference(a.x, e.x), exactDifference(b.x, e.x), exactDifference(c.x, e.x), exactDifference(d.x, e.x)]
+    let py = [exactDifference(a.y, e.y), exactDifference(b.y, e.y), exactDifference(c.y, e.y), exactDifference(d.y, e.y)]
+    let pz = [exactDifference(a.z, e.z), exactDifference(b.z, e.z), exactDifference(c.z, e.z), exactDifference(d.z, e.z)]
+    let xab = minor(px[0], py[0], px[1], py[1])
+    let xbc = minor(px[1], py[1], px[2], py[2])
+    let xcd = minor(px[2], py[2], px[3], py[3])
+    let xda = minor(px[3], py[3], px[0], py[0])
+    let xac = minor(px[0], py[0], px[2], py[2])
+    let xbd = minor(px[1], py[1], px[3], py[3])
+    let xabc = expansionSum(expansionDifference(expansionProduct(pz[0], xbc), expansionProduct(pz[1], xac)), expansionProduct(pz[2], xab))
+    let xbcd = expansionSum(expansionDifference(expansionProduct(pz[1], xcd), expansionProduct(pz[2], xbd)), expansionProduct(pz[3], xbc))
+    let xcda = expansionSum(expansionSum(expansionProduct(pz[2], xda), expansionProduct(pz[3], xac)), expansionProduct(pz[0], xcd))
+    let xdab = expansionSum(expansionSum(expansionProduct(pz[3], xab), expansionProduct(pz[0], xbd)), expansionProduct(pz[1], xda))
+    let la = expansionSum(lift(px[0], py[0]), expansionProduct(pz[0], pz[0]))
+    let lb = expansionSum(lift(px[1], py[1]), expansionProduct(pz[1], pz[1]))
+    let lc = expansionSum(lift(px[2], py[2]), expansionProduct(pz[2], pz[2]))
+    let ld = expansionSum(lift(px[3], py[3]), expansionProduct(pz[3], pz[3]))
+    let left = expansionDifference(expansionProduct(ld, xabc), expansionProduct(lc, xdab))
+    let right = expansionDifference(expansionProduct(lb, xcda), expansionProduct(la, xbcd))
+    return mostSignificant(expansionSum(left, right))
+}
+
+// ---- Error bounds ------------------------------------------------------------
+
+/// Shewchuk's bounds on the error of each float determinant, relative to
+/// its permanent, in terms of epsilon = 2^-53, half an ulp of one.
+struct ErrorBounds {
+    /// Half an ulp of one: 2^-53.
+    static var epsilon: F64 => 1.1102230246251565e-16
+
+    /// orient2D's: (3 + 16 epsilon) epsilon.
+    static var orient2D: F64 => (3.0 + 16.0 * ErrorBounds.epsilon) * ErrorBounds.epsilon
+
+    /// orient3D's: (7 + 56 epsilon) epsilon.
+    static var orient3D: F64 => (7.0 + 56.0 * ErrorBounds.epsilon) * ErrorBounds.epsilon
+
+    /// inCircle's: (10 + 96 epsilon) epsilon.
+    static var inCircle: F64 => (10.0 + 96.0 * ErrorBounds.epsilon) * ErrorBounds.epsilon
+
+    /// inSphere's: (16 + 224 epsilon) epsilon.
+    static var inSphere: F64 => (16.0 + 224.0 * ErrorBounds.epsilon) * ErrorBounds.epsilon
+}
+
+// ---- Expansions --------------------------------------------------------------
+//
+// An expansion is a sum of floats, smallest magnitude first, no two of which
+// overlap, with no zero but the one of an expansion of zero: its value is
+// exact, and its sign the last component's.
+
+/// a + b as the float nearest it and what that lacks: Knuth's two-sum.
+fn twoSum(_ a: F64, _ b: F64) -> (F64, F64) {
+    let x = a + b
+    let bVirtual = x - a
+    let aVirtual = x - bVirtual
+    let bRound = b - bVirtual
+    let aRound = a - aVirtual
+    return (x, aRound + bRound)
+}
+
+/// a split into two halves of 26 bits, high + low: Dekker's.
+fn split(_ a: F64) -> (F64, F64) {
+    let c = 134217729.0 * a
+    let big = c - a
+    let high = c - big
+    return (high, a - high)
+}
+
+/// a × b as the float nearest it and what that lacks: Dekker's two-product.
+fn twoProduct(_ a: F64, _ b: F64) -> (F64, F64) {
+    let x = a * b
+    let (ah, al) = split(a)
+    let (bh, bl) = split(b)
+    let e1 = x - ah * bh
+    let e2 = e1 - al * bh
+    let e3 = e2 - ah * bl
+    return (x, al * bl - e3)
+}
+
+/// a - b exactly, as an expansion.
+fn exactDifference(_ a: F64, _ b: F64) -> F64[>..] {
+    let (x, y) = twoSum(a, 0.0 - b)
+    if y == 0.0 {
+        return [x]
+    }
+    return [y, x]
+}
+
+/// e + f: Shewchuk's fast expansion sum, with zero elimination — the two
+/// merged by magnitude, and summed from the least.
+fn expansionSum(_ e: F64[:], _ f: F64[:]) -> F64[>..] {
+    var h: F64[>..] = []
+    var i = 0
+    var j = 0
+    var q = 0.0
+    var started = false
+    while i < e.count || j < f.count {
+        var next = 0.0
+        if j >= f.count || i < e.count && (f[j] > e[i]) == (f[j] > 0.0 - e[i]) {
+            next = e[i]
+            i += 1
+        } else {
+            next = f[j]
+            j += 1
+        }
+        if !started {
+            q = next
+            started = true
+        } else {
+            let (sum, rest) = twoSum(q, next)
+            q = sum
+            if rest != 0.0 {
+                h.append(rest)
+            }
+        }
+    }
+    if q != 0.0 || h.isEmpty {
+        h.append(q)
+    }
+    return h
+}
+
+/// -e.
+fn expansionNegated(_ e: F64[:]) -> F64[>..] {
+    var h: F64[>..] = []
+    for x in e {
+        h.append(0.0 - x)
+    }
+    return h
+}
+
+/// e - f.
+fn expansionDifference(_ e: F64[:], _ f: F64[:]) -> F64[>..] => expansionSum(e, expansionNegated(f))
+
+/// e × b: Shewchuk's scale expansion, with zero elimination.
+fn expansionScaled(_ e: F64[:], _ b: F64) -> F64[>..] {
+    var h: F64[>..] = []
+    var (q, low) = twoProduct(e[0], b)
+    if low != 0.0 {
+        h.append(low)
+    }
+    var i = 1
+    while i < e.count {
+        let (high, product) = twoProduct(e[i], b)
+        let (sum, rest) = twoSum(q, product)
+        if rest != 0.0 {
+            h.append(rest)
+        }
+        let (total, lost) = twoSum(high, sum)
+        q = total
+        if lost != 0.0 {
+            h.append(lost)
+        }
+        i += 1
+    }
+    if q != 0.0 || h.isEmpty {
+        h.append(q)
+    }
+    return h
+}
+
+/// e × f: the sum of e scaled by each component of f.
+fn expansionProduct(_ e: F64[:], _ f: F64[:]) -> F64[>..] {
+    var h = expansionScaled(e, f[0])
+    var i = 1
+    while i < f.count {
+        h = expansionSum(h, expansionScaled(e, f[i]))
+        i += 1
+    }
+    return h
+}
+
+/// The 2×2 determinant ax by - bx ay, exactly.
+fn minor(_ ax: F64[:], _ ay: F64[:], _ bx: F64[:], _ by: F64[:]) -> F64[>..] => expansionDifference(expansionProduct(ax, by), expansionProduct(bx, ay))
+
+/// x² + y², exactly.
+fn lift(_ x: F64[:], _ y: F64[:]) -> F64[>..] => expansionSum(expansionProduct(x, x), expansionProduct(y, y))
+
+/// The expansion's greatest component, which has its sign.
+fn mostSignificant(_ e: F64[:]) -> F64 => e[e.count - 1]

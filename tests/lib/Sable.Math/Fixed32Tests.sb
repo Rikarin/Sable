@@ -1,0 +1,251 @@
+module Fixed32Tests
+
+// Fixed32 (Sable.Math): exact bit patterns, the same on every target, as
+// Fixed64Tests has them for Q32.32. Run with
+//     tools/stdlib-coverage.sh Sable.Math
+//
+// The expected bits of sin, cos and atan2 are the correctly rounded values,
+// round(f(x / 2^16) × 2^16) with ties to even, worked to 70 digits with
+// Python's decimal module; the rest exactly with Python's fractions.
+
+import Sable.Math
+import Sable.Testing
+
+fn fx(_ text: String) -> Fixed32 => try! Fixed32.parse(text)
+
+fn raw(_ bits: I32) -> Fixed32 => Fixed32(bits: bits)
+
+// ---- Values ------------------------------------------------------------------
+
+@test
+fn theConstantsHaveTheirBits() {
+    expect(Fixed32.zero.bits == 0)
+    expect(Fixed32.one.bits == 65536)
+    expect(Fixed32.min.bits == I32.min)
+    expect(Fixed32.max.bits == I32.max)
+    expect(Fixed32.ulp.bits == 1)
+    expect(Fixed32.pi.bits == 205887)
+    expect(Fixed32.fractionBits == 16)
+}
+
+@test
+fn integersConvertExactlyOrNotAtAll() {
+    expect(Fixed32(-5).bits == -5 << 16)
+    expect(Fixed32(32767).bits == 32767 << 16)
+    expect(Fixed32.exactly(-32768) == Fixed32.min)
+    expect(Fixed32.exactly(1 << 15) == none)
+    expect(Int.exactly(Fixed32(-42)) == -42)
+    expect(Int.exactly(fx("4.5")) == none)
+    expect(Int.clamping(fx("-2.9")) == -2)
+    expect(I8.clamping(Fixed32(300)) == 127)
+}
+
+@test(traps: "40000 does not fit a Fixed32")
+fn anIntegerPastTheRangeTraps() {
+    _ = Fixed32(40000)
+}
+
+@test
+fn floatsAndFixed64ConvertToTheNearest() {
+    expect(Fixed32.converting(0.1).bits == 6554)
+    expect(Fixed32.converting(-0.1 as F32).bits == -6554)
+    expect(Fixed32.exactly(0.375) == Fixed32(3) / Fixed32(8))
+    expect(Fixed32.exactly(0.1) == none)
+    expect(F64.converting(raw(-3)) == -3.0 / 65536.0)
+    expect(F32.converting(fx("1.5")) == 1.5)
+    // Q32.32 to Q16.16: 2^-17 is a tie, to the even count; 3 × 2^-17 too.
+    expect(Fixed32.exactly(Fixed64(bits: 1 << 15)) == Fixed32.zero)
+    expect(Fixed32.exactly(Fixed64(bits: 3 << 15)) == raw(2))
+    expect(Fixed32.exactly(Fixed64(-40000)) == none)
+    expect(Fixed64(Fixed32.min) == Fixed64(-32768))
+}
+
+@test(traps: "does not fit a Fixed32")
+fn aFloatPastTheRangeTraps() {
+    _ = Fixed32.converting(32768.0)
+}
+
+// ---- Arithmetic --------------------------------------------------------------
+
+@test(arguments: [
+    // (a, b, a × b, a / b), as counts of 2^-16.
+    (205887, 205887, 646812, 65536),
+    (205887, 131072, 411774, 102944),
+    (65536, 205887, 205887, 20861),
+    (2, 3, 0, 43691),
+    (-2, 3, 0, -43691),
+    (-123456, 98765, -186052, -81920),
+])
+fn productsAndQuotientsRoundToNearest(_ a: I32, _ b: I32, _ product: I32, _ quotient: I32) {
+    expect((raw(a) * raw(b)).bits == product)
+    expect((raw(a) / raw(b)).bits == quotient)
+    expect(raw(a).checkedMul(raw(b)) == raw(product))
+    expect(raw(a).checkedDiv(raw(b)) == raw(quotient))
+    expect(raw(a).wrappingMul(raw(b)) == raw(product))
+}
+
+@test
+fn aProductTieGoesToTheEvenCount() {
+    let half = raw(1 << 15)
+    expect((raw(1) * half).bits == 0)
+    expect((raw(3) * half).bits == 2)
+    expect((raw(-3) * half).bits == -2)
+}
+
+@test
+fn sumsDifferencesAndRemaindersAreExact() {
+    expect(fx("1.5") + fx("-0.25") == fx("1.25"))
+    expect(fx("1.5") - fx("2") == fx("-0.5"))
+    expect(-fx("1.5") == fx("-1.5"))
+    expect(fx("5.5") % fx("2") == fx("1.5"))
+    expect(Fixed32.min % raw(-1) == Fixed32.zero)
+    expect(fx("-0.5") < fx("0.25"))
+    expect(fx("-1.25").abs() == fx("1.25"))
+    expect(fx("-1").isNegative && !Fixed32.one.isNegative)
+    var hasher = Hasher()
+    hasher.combine(fx("1.5"))
+    var other = Hasher()
+    other.combine(Fixed32(3) / Fixed32(2))
+    expect(hasher.finalize() == other.finalize())
+}
+
+@test
+fn theCheckedAndWrappingFormsAtTheBounds() {
+    expect(Fixed32.max.checkedAdd(Fixed32.ulp) == none)
+    expect(Fixed32.min.checkedSub(Fixed32.ulp) == none)
+    expect(Fixed32.one.checkedAdd(Fixed32.one) == Fixed32(2))
+    expect(Fixed32.one.checkedSub(Fixed32.one) == Fixed32.zero)
+    expect(Fixed32(256).checkedMul(Fixed32(128)) == none)
+    expect(Fixed32.one.checkedDiv(Fixed32.zero) == none)
+    expect(Fixed32.max.checkedDiv(Fixed32.ulp) == none)
+    expect((Fixed32.max &+ Fixed32.ulp) == Fixed32.min)
+    expect((Fixed32.min &- Fixed32.ulp) == Fixed32.max)
+    expect((Fixed32(256) &* Fixed32(128)) == Fixed32.min)
+}
+
+@test(traps: "Fixed32 overflow")
+fn anOverflowingProductTraps() {
+    _ = Fixed32(256) * Fixed32(128)
+}
+
+@test(traps: "Fixed32 overflow")
+fn anOverflowingQuotientTraps() {
+    _ = Fixed32.max / Fixed32.ulp
+}
+
+@test(traps: "division by zero")
+fn aZeroDivisorTraps() {
+    _ = Fixed32.one / Fixed32.zero
+}
+
+@test(traps: "division by zero")
+fn aZeroDivisorOfTheRemainderTraps() {
+    _ = Fixed32.one % Fixed32.zero
+}
+
+// ---- Rounding and functions --------------------------------------------------
+
+@test(arguments: [
+    // (x, nearest-even, nearest-away, up, down, toward zero, away from zero)
+    ("2.5", "2", "3", "3", "2", "2", "3"),
+    ("-2.5", "-2", "-3", "-2", "-3", "-2", "-3"),
+    ("-2.25", "-2", "-2", "-2", "-3", "-2", "-3"),
+])
+fn roundingFollowsEachRule(_ x: String, _ even: String, _ away: String, _ up: String, _ down: String, _ toward: String, _ outward: String) {
+    let v = fx(x)
+    expect(v.rounded() == fx(even))
+    expect(v.rounded(.ToNearestOrAwayFromZero) == fx(away))
+    expect(v.ceiling() == fx(up))
+    expect(v.floor() == fx(down))
+    expect(v.truncated() == fx(toward))
+    expect(v.rounded(.AwayFromZero) == fx(outward))
+}
+
+@test(traps: "Fixed32 overflow")
+fn roundingPastTheRangeTraps() {
+    _ = Fixed32.max.rounded()
+}
+
+@test(arguments: [(0, 0), (1, 256), (2, 362), (131072, 92682), (205887, 116159), (I32.max, 11863283)])
+fn theSquareRootIsTheNearest(_ x: I32, _ root: I32) {
+    expect(raw(x).squareRoot().bits == root)
+}
+
+@test(traps: "the square root of a negative Fixed32")
+fn theSquareRootOfANegativeTraps() {
+    _ = Fixed32(-1).squareRoot()
+}
+
+@test(arguments: [
+    // (x, sin x, cos x, atan2(x, 40000 × 2^-16)), as counts of 2^-16.
+    (0, 0, 65536, 0),
+    (1, 1, 65536, 2),
+    (-1, -1, 65536, -2),
+    (34315, 32768, 56756, 46468),
+    (51472, 46341, 46341, 59648),
+    (102944, 65536, 0, 78656),
+    (205887, 0, -65536, 90368),
+    (65536, 55147, 35409, 67030),
+    (-65536, -55147, 35409, -67030),
+    (2147483647, 60808, 24442, 102942),
+    (-2147483648, -60808, 24441, -102942),
+    (98304, 65372, 4636, 77618),
+    (6553600, -33185, 56513, 102544),
+    (12345, 12272, 64377, 19618),
+    (-1234567, 757, 65532, -100821),
+])
+fn theFunctionsAreCorrectlyRounded(_ x: I32, _ sine: I32, _ cosine: I32, _ angle: I32) {
+    expect(Fixed32.sin(raw(x)).bits == sine)
+    expect(Fixed32.cos(raw(x)).bits == cosine)
+    let both = sinCos(raw(x))
+    expect(both.sin.bits == sine && both.cos.bits == cosine)
+    expect(sin(raw(x)).bits == sine && cos(raw(x)).bits == cosine)
+    expect(Fixed32.atan2(y: raw(x), x: raw(40000)).bits == angle)
+    expect(atan2(raw(x), raw(40000)).bits == angle)
+}
+
+// ---- Text --------------------------------------------------------------------
+
+@test(arguments: [
+    (0, "0"), (65536, "1"), (1, "0.00002"), (-1, "-0.00002"), (6554, "0.1"), (205887, "3.14159"),
+    (65535, "0.99998"), (21845, "0.33333"), (43691, "0.66667"), (I32.max, "32767.99998"), (I32.min, "-32768"),
+])
+fn aValueWritesTheFewestDigitsThatReadBack(_ bits: I32, _ text: String) {
+    expect("\(raw(bits))" == text)
+    expect(raw(bits).debugDescription() == text)
+    expect(fx(text).bits == bits)
+}
+
+@test
+fn aPrecisionWritesTheExactDigits() {
+    expect("\(Fixed32.converting(0.1):.6)" == "0.100006")
+    expect("\(Fixed32.ulp:.16)" == "0.0000152587890625")
+}
+
+@test(arguments: [
+    ("0.00000762939453125", 0),
+    ("0.000007629394531250000000000001", 1),
+    ("0.00002288818359375", 2),
+    ("3.14159265358979", 205887),
+    ("-32768", I32.min),
+])
+fn parsingRoundsToTheNearest(_ text: String, _ bits: I32) {
+    expect(fx(text).bits == bits)
+}
+
+@test(arguments: [("", ParseError.Empty), ("x", ParseError.InvalidDigit(at: 0)), ("32768", ParseError.Overflow), ("-32768.00001", ParseError.Underflow)])
+fn badTextIsRefused(_ text: String, _ error: ParseError) {
+    expectThrows(error) {
+        _ = try Fixed32.parse(text)
+    }
+}
+
+@test
+fn everyValueReadsBackFromItsText() {
+    forAll { (bits: I32) in
+        expect(fx("\(raw(bits))").bits == bits)
+        expect(fx("\(raw(bits):.16)").bits == bits)
+        expect(Fixed32.exactly(Fixed64(raw(bits))) == raw(bits))
+        expect(Fixed32.exactly(F64.converting(raw(bits))) == raw(bits))
+    }
+}

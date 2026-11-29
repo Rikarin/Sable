@@ -1,0 +1,419 @@
+module Sable.Math
+
+// Fixed32: Q16.16 in an I32, Fixed64's narrower kin (Fixed64.sb says why
+// these types are), worked by the same integer kernels (FixedPoint.sb).
+
+/// A number with 16 bits before the point and 16 after: Q16.16, an I32
+/// counting 2^-16. From -32768 to 32767.9999847, every value a whole
+/// number of 2^-16 (about 1.5e-5) apart. As `Fixed64` is, it is integer
+/// arithmetic throughout — the square root and the trigonometric functions
+/// too — so its results are the same bits on every target.
+///
+/// `+`, `-` and `*` trap where the result does not fit; `checkedAdd` and
+/// its kin give none instead, and `wrappingAdd` (and `&+`, `&-`, `&*`) keep
+/// the low 32 bits. A product or quotient is rounded to nearest, ties to
+/// even. The value writes itself with the fewest digits that read back as
+/// it, and `parse` reads it so.
+///
+/// ```sable
+/// let a = Fixed32(3)
+/// let b = try! Fixed32.parse("0.25")
+/// assert((a + b).bits == 212992)
+/// assert("\(a / Fixed32(8))" == "0.375")
+/// assert(Fixed32(2).squareRoot().bits == 92682)
+/// ```
+public struct Fixed32: SignedNumeric, Comparable, Hashable {
+    /// The value in counts of 2^-16.
+    var raw: I32
+
+    /// The number `bits` / 2^16: every I32 is one.
+    ///
+    /// ```sable
+    /// assert(Fixed32(bits: 1 << 15) == try! Fixed32.parse("0.5"))
+    /// ```
+    public init(bits: I32) {
+        self.raw = bits
+    }
+
+    /// The integer as a Q16.16 number; one outside -2^15 through 2^15 - 1
+    /// traps, and `Fixed32.exactly` gives none for it.
+    ///
+    /// ```sable
+    /// assert(Fixed32(-5).bits == -5 << 16)
+    /// ```
+    public init<T: BinaryInteger>(_ value: T) {
+        if let fixed = Fixed32.exactly(value) {
+            self.raw = fixed.raw
+        } else {
+            preconditionFailure("\(value) does not fit a Fixed32")
+        }
+    }
+
+    /// The value in counts of 2^-16: what `init(bits:)` takes.
+    public var bits: I32 => self.raw
+
+    /// How many of the bits are after the point: 16.
+    public static var fractionBits: Int => 16
+
+    /// 0.
+    public static var zero: Fixed32 => Fixed32 { raw: 0 }
+
+    /// 1.
+    public static var one: Fixed32 => Fixed32 { raw: 1 << 16 }
+
+    /// The least value: -32768.
+    public static var min: Fixed32 => Fixed32 { raw: I32.min }
+
+    /// The greatest value: 32768 less 2^-16.
+    public static var max: Fixed32 => Fixed32 { raw: I32.max }
+
+    /// The least value above zero, and the step between any two: 2^-16.
+    public static var ulp: Fixed32 => Fixed32 { raw: 1 }
+
+    /// pi to nearest: 3.1415863037109375.
+    ///
+    /// ```sable
+    /// assert(Fixed32.pi.bits == 205887)
+    /// ```
+    public static var pi: Fixed32 => Fixed32 { raw: 205887 }
+
+    /// The integer as a Q16.16 number, or none where it is outside -2^15
+    /// through 2^15 - 1.
+    ///
+    /// ```sable
+    /// assert(Fixed32.exactly(1 << 15) == none)
+    /// assert(Fixed32.exactly(-7) == Fixed32(-7))
+    /// ```
+    public static fn exactly<T: BinaryInteger>(_ value: T) -> Fixed32? {
+        if let whole = I16.exactly(value) {
+            return Fixed32 { raw: I32.truncating(whole) << 16 }
+        }
+        return none
+    }
+
+    /// The Q32.32 number rounded to nearest, ties to even, or none where
+    /// that is outside the range.
+    ///
+    /// ```sable
+    /// assert(Fixed32.exactly(Fixed64.converting(0.1)) == Fixed32.converting(0.1))
+    /// assert(Fixed32.exactly(Fixed64(40000)) == none)
+    /// ```
+    public static fn exactly(_ value: Fixed64) -> Fixed32? {
+        return Fixed32.fitting(shiftedRounding(I128.truncating(value.bits), 16, .ToNearestOrEven))
+    }
+
+    /// The float's exact value, or none where it is not finite, not a whole
+    /// number of 2^-16 or outside the range.
+    ///
+    /// ```sable
+    /// assert(Fixed32.exactly(0.375) == Fixed32(3) / Fixed32(8))
+    /// assert(Fixed32.exactly(0.1) == none)
+    /// ```
+    public static fn exactly<T: BinaryFloatingPoint>(_ value: T) -> Fixed32? {
+        let scaled = value.wideValue * 65536.0
+        if let raw = I32.exactly(scaled) {
+            return Fixed32 { raw: raw }
+        }
+        return none
+    }
+
+    /// The Q16.16 number nearest the float, ties to even. One that is not
+    /// finite or is outside the range traps.
+    ///
+    /// ```sable
+    /// assert(Fixed32.converting(0.1).bits == 6554)
+    /// ```
+    public static fn converting<T: BinaryFloatingPoint>(_ value: T) -> Fixed32 {
+        let scaled = (value.wideValue * 65536.0).rounded(.ToNearestOrEven)
+        if let raw = I32.exactly(scaled) {
+            return Fixed32 { raw: raw }
+        }
+        preconditionFailure("\(value) does not fit a Fixed32")
+    }
+
+    /// Whether the value is below zero.
+    public var isNegative: Bool => self.raw < 0
+
+    /// The value's distance from zero. `Fixed32.min`'s does not fit, and traps.
+    public fn abs() -> Fixed32 {
+        return self.raw < 0 ? -self : self
+    }
+
+    // ---- Arithmetic ----------------------------------------------------------
+
+    /// The sum, or none where it does not fit.
+    ///
+    /// ```sable
+    /// assert(Fixed32.max.checkedAdd(Fixed32.ulp) == none)
+    /// ```
+    public fn checkedAdd(_ other: Fixed32) -> Fixed32? {
+        if let raw = self.raw.checkedAdd(other.raw) {
+            return Fixed32 { raw: raw }
+        }
+        return none
+    }
+
+    /// The difference, or none where it does not fit.
+    public fn checkedSub(_ other: Fixed32) -> Fixed32? {
+        if let raw = self.raw.checkedSub(other.raw) {
+            return Fixed32 { raw: raw }
+        }
+        return none
+    }
+
+    /// The product rounded to nearest, ties to even, or none where it does
+    /// not fit.
+    public fn checkedMul(_ other: Fixed32) -> Fixed32? {
+        return Fixed32.fitting(Fixed32.product(self, other))
+    }
+
+    /// The quotient rounded to nearest, ties to even, or none where the
+    /// divisor is zero or the quotient does not fit.
+    public fn checkedDiv(_ divisor: Fixed32) -> Fixed32? {
+        if divisor.raw == 0 {
+            return none
+        }
+        return Fixed32.fitting(Fixed32.quotient(self, divisor))
+    }
+
+    /// The sum's low 32 bits: it never traps.
+    public fn wrappingAdd(_ other: Fixed32) -> Fixed32 => Fixed32 { raw: self.raw &+ other.raw }
+
+    /// The difference's low 32 bits: it never traps.
+    public fn wrappingSub(_ other: Fixed32) -> Fixed32 => Fixed32 { raw: self.raw &- other.raw }
+
+    /// The rounded product's low 32 bits: it never traps.
+    public fn wrappingMul(_ other: Fixed32) -> Fixed32 => Fixed32 { raw: I32.truncating(Fixed32.product(self, other)) }
+
+    /// The sum's low 32 bits, as `wrappingAdd`.
+    public operator &+ (lhs: Fixed32, rhs: Fixed32) -> Fixed32 => lhs.wrappingAdd(rhs)
+
+    /// The difference's low 32 bits, as `wrappingSub`.
+    public operator &- (lhs: Fixed32, rhs: Fixed32) -> Fixed32 => lhs.wrappingSub(rhs)
+
+    /// The rounded product's low 32 bits, as `wrappingMul`.
+    public operator &* (lhs: Fixed32, rhs: Fixed32) -> Fixed32 => lhs.wrappingMul(rhs)
+
+    /// The sum. Traps where it does not fit.
+    public operator + (lhs: Fixed32, rhs: Fixed32) -> Fixed32 => Fixed32 { raw: lhs.raw + rhs.raw }
+
+    /// The difference. Traps where it does not fit.
+    public operator - (lhs: Fixed32, rhs: Fixed32) -> Fixed32 => Fixed32 { raw: lhs.raw - rhs.raw }
+
+    /// The product, rounded to nearest with ties to even. Traps where it
+    /// does not fit.
+    public operator * (lhs: Fixed32, rhs: Fixed32) -> Fixed32 {
+        if let result = Fixed32.fitting(Fixed32.product(lhs, rhs)) {
+            return result
+        }
+        preconditionFailure("Fixed32 overflow")
+    }
+
+    /// The quotient, rounded to nearest with ties to even. A zero divisor
+    /// traps, and so does a quotient that does not fit.
+    ///
+    /// ```sable
+    /// assert((Fixed32(1) / Fixed32(3)).bits == 21845)
+    /// ```
+    public operator / (lhs: Fixed32, rhs: Fixed32) -> Fixed32 {
+        if rhs.raw == 0 {
+            preconditionFailure("division by zero")
+        }
+        if let result = Fixed32.fitting(Fixed32.quotient(lhs, rhs)) {
+            return result
+        }
+        preconditionFailure("Fixed32 overflow")
+    }
+
+    /// The remainder of dividing toward zero, exactly: the dividend's sign.
+    /// A zero divisor traps.
+    public operator % (lhs: Fixed32, rhs: Fixed32) -> Fixed32 {
+        if rhs.raw == 0 {
+            preconditionFailure("division by zero")
+        }
+        return Fixed32 { raw: rhs.raw == -1 ? 0 : lhs.raw % rhs.raw }
+    }
+
+    /// The value with its sign turned over. `Fixed32.min`'s does not fit,
+    /// and traps.
+    public prefix operator - (operand: Fixed32) -> Fixed32 => Fixed32 { raw: 0 - operand.raw }
+
+    /// Whether the two are the same number.
+    public operator == (lhs: Fixed32, rhs: Fixed32) -> Bool => lhs.raw == rhs.raw
+
+    /// Whether the left is the smaller number.
+    public operator < (lhs: Fixed32, rhs: Fixed32) -> Bool => lhs.raw < rhs.raw
+
+    /// Feeds the bits to the hasher.
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(self.raw)
+    }
+
+    // ---- Rounding and functions ----------------------------------------------
+
+    /// The value rounded to an integer by the rule: to nearest with ties to
+    /// even when none is said. One that rounds past the range traps.
+    ///
+    /// ```sable
+    /// let x = try! Fixed32.parse("-1.5")
+    /// assert(x.rounded() == Fixed32(-2))
+    /// assert(x.rounded(.Up) == Fixed32(-1))
+    /// ```
+    public fn rounded(_ rule: RoundingRule = .ToNearestOrEven) -> Fixed32 {
+        let whole = shiftedRounding(I128.truncating(self.raw), 16, rule)
+        if let result = Fixed32.fitting(whole << 16) {
+            return result
+        }
+        preconditionFailure("Fixed32 overflow")
+    }
+
+    /// The greatest integer not above the value.
+    public fn floor() -> Fixed32 => self.rounded(.Down)
+
+    /// The least integer not below the value. One past the range traps.
+    public fn ceiling() -> Fixed32 => self.rounded(.Up)
+
+    /// The integer part: the value rounded toward zero.
+    public fn truncated() -> Fixed32 => self.rounded(.TowardZero)
+
+    /// The square root, rounded to nearest. A negative value traps.
+    ///
+    /// ```sable
+    /// assert(Fixed32(16).squareRoot() == Fixed32(4))
+    /// ```
+    public fn squareRoot() -> Fixed32 {
+        if self.raw < 0 {
+            preconditionFailure("the square root of a negative Fixed32")
+        }
+        return Fixed32 { raw: I32.truncating(fixedSquareRoot(I128.truncating(self.raw), 16)) }
+    }
+
+    /// The sine of an angle in radians, the same bits on every target.
+    ///
+    /// ```sable
+    /// assert(Fixed32.sin(Fixed32.zero) == Fixed32.zero)
+    /// ```
+    public static fn sin(_ x: Fixed32) -> Fixed32 => Fixed32.ofQ60(q60SinCos(I128.truncating(x.raw), 16).sin)
+
+    /// The cosine of an angle in radians, the same bits on every target.
+    public static fn cos(_ x: Fixed32) -> Fixed32 => Fixed32.ofQ60(q60SinCos(I128.truncating(x.raw), 16).cos)
+
+    /// The sine and the cosine of an angle in radians, together.
+    public static fn sinCos(_ x: Fixed32) -> (sin: Fixed32, cos: Fixed32) {
+        let (s, c) = q60SinCos(I128.truncating(x.raw), 16)
+        return (sin: Fixed32.ofQ60(s), cos: Fixed32.ofQ60(c))
+    }
+
+    /// The angle in [-pi, pi] from the positive x axis to the point (x, y);
+    /// 0 at the origin. The same bits on every target.
+    ///
+    /// ```sable
+    /// assert(Fixed32.atan2(y: Fixed32.zero, x: Fixed32(-1)) == Fixed32.pi)
+    /// ```
+    public static fn atan2(y: Fixed32, x: Fixed32) -> Fixed32 => Fixed32.ofQ60(q60Atan2(I128.truncating(y.raw), I128.truncating(x.raw)))
+
+    // ---- The operations ------------------------------------------------------
+
+    /// The Q60 number rounded to 16 places, which always fits.
+    static fn ofQ60(_ value: I64) -> Fixed32 => Fixed32 { raw: I32.truncating(shiftedRounding(I128.truncating(value), 44, .ToNearestOrEven)) }
+
+    /// The number of counts of 2^-16, where it fits.
+    static fn fitting(_ raw: I128) -> Fixed32? {
+        if let bits = I32.exactly(raw) {
+            return Fixed32 { raw: bits }
+        }
+        return none
+    }
+
+    /// The product in counts of 2^-16, rounded, at full width.
+    static fn product(_ a: Fixed32, _ b: Fixed32) -> I128 => shiftedRounding(I128.truncating(a.raw) * I128.truncating(b.raw), 16, .ToNearestOrEven)
+
+    /// The quotient in counts of 2^-16, rounded, at full width: b is not zero.
+    static fn quotient(_ a: Fixed32, _ b: Fixed32) -> I128 => dividedNearest(I128.truncating(a.raw) << 16, I128.truncating(b.raw))
+}
+
+/// The sine of a Q16.16 angle in radians: `Fixed32.sin`.
+public fn sin(_ x: Fixed32) -> Fixed32 => Fixed32.sin(x)
+
+/// The cosine of a Q16.16 angle in radians: `Fixed32.cos`.
+public fn cos(_ x: Fixed32) -> Fixed32 => Fixed32.cos(x)
+
+/// The sine and the cosine of a Q16.16 angle in radians: `Fixed32.sinCos`.
+public fn sinCos(_ x: Fixed32) -> (sin: Fixed32, cos: Fixed32) => Fixed32.sinCos(x)
+
+/// The angle from the positive x axis to (x, y): `Fixed32.atan2`.
+public fn atan2(_ y: Fixed32, _ x: Fixed32) -> Fixed32 => Fixed32.atan2(y: y, x: x)
+
+extension Fixed32: Formattable {
+    /// The number with the fewest digits that read back as it: "0.1" for
+    /// the Q16.16 number nearest 0.1. A precision writes that many places
+    /// of its exact value, rounded to nearest with ties to even.
+    ///
+    /// ```sable
+    /// let x = Fixed32.converting(0.1)
+    /// assert("\(x)" == "0.1")
+    /// assert("\(x:.6)" == "0.100006")
+    /// ```
+    public fn format(_ spec: FormatSpec) -> String {
+        let negative = self.raw < 0
+        let wide = I128.truncating(self.raw)
+        return fixedText(negative, U128.truncating(negative ? 0 - wide : wide), 16, spec)
+    }
+}
+
+extension Fixed32: Debug {
+    /// The number as it writes itself.
+    public fn debugDescription() -> String => self.format(FormatSpec())
+}
+
+extension Fixed32: Parsable {
+    /// The Q16.16 number nearest the text's, ties to even, read as
+    /// `Fixed64.parse` reads. `.Overflow` past `Fixed32.max`, `.Underflow`
+    /// past `Fixed32.min`.
+    ///
+    /// ```sable
+    /// assert(try! Fixed32.parse("-0.5") == Fixed32(bits: -32768))
+    /// assert((try? Fixed32.parse("-32769")) == none)
+    /// ```
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> Fixed32 {
+        let (negative, magnitude) = try fixedOfText(text, 16, U128.truncating(I32.max))
+        let wide = I128.truncating(magnitude)
+        return Fixed32 { raw: I32.truncating(negative ? 0 - wide : wide) }
+    }
+}
+
+extension F64 {
+    /// The Q16.16 number as an F64, which holds every one exactly.
+    ///
+    /// ```sable
+    /// assert(F64.converting(Fixed32(bits: 1)) == 1.0 / 65536.0)
+    /// ```
+    public static fn converting(_ value: Fixed32) -> F64 => F64.converting(value.bits) * 0.0000152587890625
+}
+
+extension F32 {
+    /// The F32 nearest the Q16.16 number, ties to even.
+    public static fn converting(_ value: Fixed32) -> F32 => F32.converting(value.bits) * 0.0000152587890625
+}
+
+extension FixedWidthInteger {
+    /// The integer the Q16.16 number is, or none where it has a fraction or
+    /// does not fit the type.
+    ///
+    /// ```sable
+    /// assert(Int.exactly(Fixed32(42)) == 42)
+    /// ```
+    public static fn exactly(_ value: Fixed32) -> Self? {
+        if (value.bits & 0xFFFF) != 0 {
+            return none
+        }
+        return Self.exactly(value.bits >> 16)
+    }
+
+    /// The Q16.16 number's integer part, toward zero, or the bound it is past.
+    ///
+    /// ```sable
+    /// assert(I8.clamping(Fixed32(300)) == 127)
+    /// ```
+    public static fn clamping(_ value: Fixed32) -> Self => Self.clamping(value.truncated().bits >> 16)
+}

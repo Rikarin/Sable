@@ -1,0 +1,407 @@
+module Sable.Math.Geometry
+
+// The Delaunay tetrahedralisation of points in space, as
+// DelaunayTriangulation.sb builds the triangulation of the plane, one
+// dimension up: Bowyer and Watson's insertion, each point found by a walk,
+// the hull closed by ghost tetrahedra of a hull face and a vertex at
+// infinity, every decision an exact predicate. A point in the plane of a
+// hull face is in conflict with the face's ghost where it is strictly inside
+// the face's circumcircle, which is inSphere with the tetrahedron behind the
+// face: any sphere through a triangle meets its plane in its circumcircle.
+
+/// The Delaunay tetrahedralisation of points in space: tetrahedra over
+/// them whose circumspheres hold none of the points inside. Built by
+/// inserting the points one by one, each choice made by an exact predicate,
+/// so the tetrahedra pass the empty-sphere test exactly for any input:
+/// points that repeat are kept once (the first), and five or more on one
+/// sphere are split one of the ways that are all Delaunay. Points all in
+/// one plane, or fewer than four, have no tetrahedra.
+///
+/// ```sable
+/// let cube = [
+///     Vector3D(0, 0, 0), Vector3D(1, 0, 0), Vector3D(0, 1, 0), Vector3D(1, 1, 0),
+///     Vector3D(0, 0, 1), Vector3D(1, 0, 1), Vector3D(0, 1, 1), Vector3D(1, 1, 1),
+/// ]
+/// let mesh = DelaunayTetrahedralization(cube)
+/// for (a, b, c, d) in mesh.tetrahedra {
+///     assert(orient3D(cube[a], cube[b], cube[c], cube[d]) > 0.0)
+/// }
+/// assert(mesh.vertices.count == 8)
+/// assert(DelaunayTetrahedralization([Vector3D(0, 0, 0), Vector3D(1, 0, 0), Vector3D(0, 1, 0), Vector3D(1, 1, 0)]).tetrahedra.isEmpty)
+/// ```
+public struct DelaunayTetrahedralization {
+    /// The points, as given: what the tetrahedra's indices are into.
+    public let points: Vector3D[>..]
+
+    /// The tetrahedra, each four indices into `points`, ordered so that
+    /// `orient3D` of their points is positive.
+    public let tetrahedra: (Int, Int, Int, Int)[>..]
+
+    /// The tetrahedralisation of the points. Each is found by a walk from
+    /// the tetrahedron made last, so points that come near the one before
+    /// them are inserted fastest.
+    public init(_ points: Vector3D[:]) {
+        self.points = points.toArray()
+        var mesh = TetrahedronMesh(points)
+        mesh.build()
+        self.tetrahedra = mesh.finiteTetrahedra()
+    }
+
+    /// The indices of the points the tetrahedralisation has as vertices:
+    /// each point but those that repeat an earlier one, and, where every
+    /// point is in one plane, none.
+    ///
+    /// ```sable
+    /// let points = [Vector3D(0, 0, 0), Vector3D(1, 0, 0), Vector3D(0, 1, 0), Vector3D(0, 0, 1), Vector3D(1, 0, 0)]
+    /// assert(DelaunayTetrahedralization(points).vertices == [0, 1, 2, 3])
+    /// ```
+    public var vertices: Int[>..] {
+        get {
+            var used: Bool[>..] = []
+            used.append(repeating: false, count: self.points.count)
+            for (a, b, c, d) in self.tetrahedra {
+                used[a] = true
+                used[b] = true
+                used[c] = true
+                used[d] = true
+            }
+            var result: Int[>..] = []
+            var i = 0
+            while i < used.count {
+                if used[i] {
+                    result.append(i)
+                }
+                i += 1
+            }
+            return result
+        }
+    }
+}
+
+/// Tetrahedra as they are built: four vertices and four neighbours each,
+/// the neighbour i across the face opposite vertex i. A vertex of `infinite`
+/// is the one at infinity, always the fourth of a ghost.
+struct TetrahedronMesh {
+    var points: Vector3D[>..]
+    var vertex: Int[>..]
+    var neighbour: Int[>..]
+    var alive: Bool[>..]
+    var seen: Int[>..]
+    var conflict: Bool[>..]
+    var insertion: Int
+    var last: Int
+
+    init(_ points: Vector3D[:]) {
+        self.points = points.toArray()
+        self.vertex = []
+        self.neighbour = []
+        self.alive = []
+        self.seen = []
+        self.conflict = []
+        self.insertion = 0
+        self.last = 0
+    }
+
+    var infinite: Int => self.points.count
+
+    /// The face opposite vertex i, as positions, ordered so that the
+    /// tetrahedron's vertex i is on its positive side: (face, vertex i) is
+    /// an even permutation of (0, 1, 2, 3).
+    static fn face(_ i: Int) -> (Int, Int, Int) {
+        return match i {
+            case 0 => (1, 3, 2)
+            case 1 => (0, 2, 3)
+            case 2 => (0, 3, 1)
+            case _ => (0, 1, 2)
+        }
+    }
+
+    /// Builds the tetrahedralisation: a first tetrahedron of four points not
+    /// in one plane, then every other point inserted.
+    mutating fn build() {
+        let n = self.points.count
+        if n < 4 {
+            return
+        }
+        let first = self.points[0]
+        var second = -1
+        var i = 1
+        while i < n && second < 0 {
+            if self.points[i] != first {
+                second = i
+            }
+            i += 1
+        }
+        if second < 0 {
+            return
+        }
+        var third = -1
+        while i < n && third < 0 {
+            if !collinear(first, self.points[second], self.points[i]) {
+                third = i
+            }
+            i += 1
+        }
+        if third < 0 {
+            return
+        }
+        var fourth = -1
+        while i < n && fourth < 0 {
+            if orient3D(first, self.points[second], self.points[third], self.points[i]) != 0.0 {
+                fourth = i
+            }
+            i += 1
+        }
+        if fourth < 0 {
+            return
+        }
+        self.start(0, second, third, fourth)
+        i = 1
+        while i < n {
+            if i != second && i != third && i != fourth {
+                self.insert(i)
+            }
+            i += 1
+        }
+    }
+
+    /// The first tetrahedron, positively oriented, and its four ghosts.
+    mutating fn start(_ a: Int, _ b: Int, _ c: Int, _ d: Int) {
+        let positive = orient3D(self.points[a], self.points[b], self.points[c], self.points[d]) > 0.0
+        let t = positive ? self.add(a, b, c, d) : self.add(b, a, c, d)
+        var ghosts: Int[>..] = []
+        var i = 0
+        while i < 4 {
+            // The face's other side: the face reversed, with infinity.
+            let (f0, f1, f2) = TetrahedronMesh.face(i)
+            let g = self.add(self.vertex[4 * t + f1], self.vertex[4 * t + f0], self.vertex[4 * t + f2], self.infinite)
+            self.neighbour[4 * t + i] = g
+            self.neighbour[4 * g + 3] = t
+            ghosts.append(g)
+            i += 1
+        }
+        // Each ghost is next to each other across the face of its hull
+        // edge and infinity.
+        for g in ghosts {
+            for h in ghosts {
+                if g != h {
+                    self.link(g, h)
+                }
+            }
+        }
+        self.last = t
+    }
+
+    /// Sets g's neighbour across the face it shares with h, by the vertex
+    /// of g that h lacks.
+    mutating fn link(_ g: Int, _ h: Int) {
+        var i = 0
+        while i < 4 {
+            let v = self.vertex[4 * g + i]
+            if v != self.vertex[4 * h] && v != self.vertex[4 * h + 1] && v != self.vertex[4 * h + 2] && v != self.vertex[4 * h + 3] {
+                self.neighbour[4 * g + i] = h
+            }
+            i += 1
+        }
+    }
+
+    /// A new tetrahedron of the four vertices, its neighbours unset.
+    mutating fn add(_ a: Int, _ b: Int, _ c: Int, _ d: Int) -> Int {
+        let t = self.alive.count
+        self.vertex.append(a)
+        self.vertex.append(b)
+        self.vertex.append(c)
+        self.vertex.append(d)
+        var i = 0
+        while i < 4 {
+            self.neighbour.append(-1)
+            i += 1
+        }
+        self.alive.append(true)
+        self.seen.append(-1)
+        self.conflict.append(false)
+        return t
+    }
+
+    fn isGhost(_ t: Int) -> Bool => self.vertex[4 * t + 3] == self.infinite
+
+    fn at(_ t: Int, _ i: Int) -> Vector3D => self.points[self.vertex[4 * t + i]]
+
+    /// Whether the point is strictly inside the tetrahedron's circumsphere —
+    /// for a ghost, strictly outside its hull face, or in the face's plane
+    /// strictly inside its circumcircle.
+    fn inConflict(_ t: Int, _ p: Int) -> Bool {
+        let point = self.points[p]
+        if self.isGhost(t) {
+            let side = orient3D(self.at(t, 0), self.at(t, 1), self.at(t, 2), point)
+            if side != 0.0 {
+                return side > 0.0
+            }
+            // The tetrahedron behind the face, which is on its negative side.
+            let behind = self.neighbour[4 * t + 3]
+            var j = 0
+            var other = self.vertex[4 * behind]
+            while j < 4 {
+                let v = self.vertex[4 * behind + j]
+                if v != self.vertex[4 * t] && v != self.vertex[4 * t + 1] && v != self.vertex[4 * t + 2] {
+                    other = v
+                }
+                j += 1
+            }
+            return inSphere(self.at(t, 1), self.at(t, 0), self.at(t, 2), self.points[other], point) > 0.0
+        }
+        return inSphere(self.at(t, 0), self.at(t, 1), self.at(t, 2), self.at(t, 3), point) > 0.0
+    }
+
+    /// The tetrahedron holding the point, or the ghost of the hull face it
+    /// is outside, by a walk from the last tetrahedron made toward it.
+    fn locate(_ p: Int) -> Int {
+        let point = self.points[p]
+        var t = self.last
+        while true {
+            if self.isGhost(t) {
+                return t
+            }
+            var moved = false
+            var i = 0
+            while i < 4 && !moved {
+                let (f0, f1, f2) = TetrahedronMesh.face(i)
+                if orient3D(self.at(t, f0), self.at(t, f1), self.at(t, f2), point) < 0.0 {
+                    t = self.neighbour[4 * t + i]
+                    moved = true
+                }
+                i += 1
+            }
+            if !moved {
+                return t
+            }
+        }
+    }
+
+    /// Inserts the point: the tetrahedra in conflict with it found from the
+    /// one it is in, and the hole they leave filled with tetrahedra to it.
+    /// A point the same as a vertex is left out.
+    mutating fn insert(_ p: Int) {
+        let start = self.locate(p)
+        let point = self.points[p]
+        var k = 0
+        while k < 4 {
+            let v = self.vertex[4 * start + k]
+            if v != self.infinite && self.points[v] == point {
+                return
+            }
+            k += 1
+        }
+        self.insertion += 1
+        let stamp = self.insertion
+
+        var stack: Int[>..] = [start]
+        var cavity: Int[>..] = [start]
+        self.seen[start] = stamp
+        self.conflict[start] = true
+        // Each face of the hole: its vertices, ordered with the hole on
+        // the positive side, and the tetrahedron outside it.
+        var boundary: (Int, Int, Int, Int)[>..] = []
+        while !stack.isEmpty {
+            let t = stack.removeLast()
+            var i = 0
+            while i < 4 {
+                let n = self.neighbour[4 * t + i]
+                if self.seen[n] != stamp {
+                    self.seen[n] = stamp
+                    self.conflict[n] = self.inConflict(n, p)
+                    if self.conflict[n] {
+                        stack.append(n)
+                        cavity.append(n)
+                    }
+                }
+                if !self.conflict[n] {
+                    let (f0, f1, f2) = TetrahedronMesh.face(i)
+                    boundary.append((self.vertex[4 * t + f0], self.vertex[4 * t + f1], self.vertex[4 * t + f2], n))
+                }
+                i += 1
+            }
+        }
+        for t in cavity {
+            self.alive[t] = false
+        }
+
+        // A tetrahedron (a, b, c, p) on each face, infinity put last by an
+        // even permutation; the ones on faces that share an edge are
+        // neighbours, matched by the edge.
+        let inf = self.infinite
+        let count = inf + 1
+        var pending = Dictionary<Int, Int>()
+        for (a, b, c, outside) in boundary {
+            var t = 0
+            if a == inf {
+                t = self.add(b, p, c, a)
+            } else if b == inf {
+                t = self.add(a, c, p, b)
+            } else if c == inf {
+                t = self.add(a, p, b, c)
+            } else {
+                t = self.add(a, b, c, p)
+            }
+            self.neighbour[4 * t + self.position(t, p)] = outside
+            self.neighbour[4 * outside + self.missing(outside, a, b, c)] = t
+            for (u, v, w) in [(a, b, c), (b, c, a), (c, a, b)] {
+                let key = u < v ? u * count + v : v * count + u
+                if let other = pending[key] {
+                    // Across the face (u, v, p): in t, opposite w; in the other,
+                    // opposite its vertex that is none of u, v and p.
+                    self.neighbour[4 * t + self.position(t, w)] = other
+                    self.neighbour[4 * other + self.missing(other, u, v, p)] = t
+                    pending[key] = none
+                } else {
+                    pending[key] = t
+                }
+            }
+            if !self.isGhost(t) {
+                self.last = t
+            }
+        }
+    }
+
+    /// The position of the vertex in the tetrahedron.
+    fn position(_ t: Int, _ v: Int) -> Int {
+        var i = 0
+        while i < 3 && self.vertex[4 * t + i] != v {
+            i += 1
+        }
+        return i
+    }
+
+    /// The position of the tetrahedron's vertex that is none of the three.
+    fn missing(_ t: Int, _ a: Int, _ b: Int, _ c: Int) -> Int {
+        var i = 0
+        while i < 3 {
+            let v = self.vertex[4 * t + i]
+            if v != a && v != b && v != c {
+                return i
+            }
+            i += 1
+        }
+        return 3
+    }
+
+    /// The finite tetrahedra left.
+    fn finiteTetrahedra() -> (Int, Int, Int, Int)[>..] {
+        var result: (Int, Int, Int, Int)[>..] = []
+        var t = 0
+        while t < self.alive.count {
+            if self.alive[t] && !self.isGhost(t) {
+                result.append((self.vertex[4 * t], self.vertex[4 * t + 1], self.vertex[4 * t + 2], self.vertex[4 * t + 3]))
+            }
+            t += 1
+        }
+        return result
+    }
+}
+
+/// Whether three points are on one line, exactly: their projections on
+/// each of the coordinate planes are.
+fn collinear(_ a: Vector3D, _ b: Vector3D, _ c: Vector3D) -> Bool {
+    return orient2D((a.x, a.y), (b.x, b.y), (c.x, c.y)) == 0.0 && orient2D((a.y, a.z), (b.y, b.z), (c.y, c.z)) == 0.0
+        && orient2D((a.z, a.x), (b.z, b.x), (c.z, c.x)) == 0.0
+}

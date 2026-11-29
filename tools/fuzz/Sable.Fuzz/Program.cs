@@ -20,6 +20,9 @@ using Sable.Syntax;
 //     Sable.Fuzz <target> seeds <dir>       the corpus's first inputs, from the repository
 //     Sable.Fuzz <target> dict <file>       the target's tokens, as a libFuzzer dictionary
 //     Sable.Fuzz <target> info              its longest input and its time limit in seconds
+//     Sable.Fuzz <target> sample <seconds> <out> <dir>...
+//                                           as many of the inputs, at random, as it runs in that time,
+//                                           copied to <out>; prints how many of how many
 //     Sable.Fuzz <target> stability <file>  how steady an input's coverage is, run six times: the
 //                                           first run's extra edges are one-time set-up
 //
@@ -30,7 +33,7 @@ using Sable.Syntax;
 // there), 2 for a usage mistake.
 
 if (args.Length == 0 || Target.Named(args[0]) is not { } target) {
-    Console.Error.WriteLine($"usage: Sable.Fuzz <{string.Join("|", Target.All.Select(static t => t.Name))}> [fuzz|replay|minimise|seeds|dict|info|stability] ...");
+    Console.Error.WriteLine($"usage: Sable.Fuzz <{string.Join("|", Target.All.Select(static t => t.Name))}> [fuzz|replay|minimise|seeds|dict|info|sample|stability] ...");
     return 2;
 }
 
@@ -116,6 +119,50 @@ switch (command) {
 
         return 0;
     }
+    case "sample" when args.Length >= 5 && int.TryParse(args[2], out var budget): {
+        // As many of the inputs, chosen at random, as this target runs in the
+        // seconds given, timed on a few of them, copied to the directory
+        // given (nothing is copied when all of them fit): what an engine that
+        // runs its whole corpus before it fuzzes can start from and still
+        // fuzz. Prints how many of how many.
+        var inputs = args[4..].Where(Directory.Exists)
+            .SelectMany(static d => Directory.GetFiles(d).Where(static f => !Path.GetFileName(f).StartsWith('.')))
+            .ToList();
+        var random = new Random(Environment.TickCount);
+        random.Shuffle(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(inputs));
+
+        // The first input warms the process (JIT, the core bound once) and is not counted.
+        using var runner = new Runner(target);
+        var stopwatch = new System.Diagnostics.Stopwatch();
+        var timed = 0;
+        for (var i = 0; i < inputs.Count && timed < 8 && stopwatch.Elapsed.TotalSeconds < budget / 20.0; i++) {
+            var input = File.ReadAllBytes(inputs[i]);
+            if (i > 0) {
+                stopwatch.Start();
+            }
+
+            var outcome = runner.Run(input.Length > target.MaxLength ? input[..target.MaxLength] : input).Outcome;
+            stopwatch.Stop();
+            if (outcome is Runner.Outcome.Hung or Runner.Outcome.Stopped) {
+                // A thread that hung cannot be stopped: what was timed is what there is.
+                break;
+            }
+
+            timed += i > 0 ? 1 : 0;
+        }
+
+        var each = timed == 0 ? target.Limit.TotalSeconds : Math.Max(stopwatch.Elapsed.TotalSeconds / timed, 1e-6);
+        var fits = (int)Math.Min(inputs.Count, Math.Max(1, budget / each));
+        if (fits < inputs.Count) {
+            Directory.CreateDirectory(args[3]);
+            foreach (var file in inputs.Take(fits)) {
+                File.Copy(file, Path.Combine(args[3], Path.GetFileName(file)), overwrite: true);
+            }
+        }
+
+        Console.WriteLine($"{fits} {inputs.Count}");
+        return 0;
+    }
     case "info":
         // What tools/fuzz/coverage.sh tells libFuzzer: the longest input, and the seconds one may take.
         Console.WriteLine($"{target.MaxLength} {(int)target.Limit.TotalSeconds}");
@@ -137,7 +184,7 @@ switch (command) {
         return 0;
     }
     default:
-        Console.Error.WriteLine($"usage: Sable.Fuzz {target.Name} [fuzz <seconds> <corpus> <artifacts> [<seeds>...] | replay <file>... | minimise <file> <out> [<seconds>] | seeds <dir> | dict <file> | info | stability <file>]");
+        Console.Error.WriteLine($"usage: Sable.Fuzz {target.Name} [fuzz <seconds> <corpus> <artifacts> [<seeds>...] | replay <file>... | minimise <file> <out> [<seconds>] | seeds <dir> | dict <file> | info | sample <seconds> <out> <dir>... | stability <file>]");
         return 2;
 }
 

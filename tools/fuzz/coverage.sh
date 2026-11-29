@@ -78,7 +78,11 @@
 # between inputs, and only once it has run its whole corpus, so an engine
 # still running FUZZ_GRACE (default 2m) past the deadline is killed. Its
 # input on the go, if it had been running longer than the target's limit,
-# is kept as a timeout; if not, the overrun is itself the failure. Replaying
+# is kept as a timeout; if not, the overrun is itself the failure. So that
+# a slow target's engine gets through its corpus, it starts from no more of
+# it than the target runs in half the engine's time, timed on a few inputs
+# and chosen at random each run (Sable.Fuzz <target> sample); what it finds
+# is added to the whole corpus. Replaying
 # and minimising what was found stops FUZZ_TRIAGE (default 10m) after that,
 # so that the summary is always written in good time. Ctrl-C (or
 # SIGTERM) stops a run early, as overnight.sh's: what is in progress is
@@ -261,6 +265,23 @@ fuzz() {
                     left=$(( left / 3 + 1 ))
                 fi ;;
         esac
+        # What the engine starts from is held to what the target runs in
+        # half the time the engine has: libFuzzer runs every input it is
+        # given before it fuzzes or looks at the clock, and a corpus that
+        # grows night by night outgrows a slow target's hour. A sample,
+        # chosen afresh each run, is a directory of its own, and what the
+        # engine finds goes to another, copied into the corpus after it.
+        local dirs=("$corpus" "$dir/seeds") start="$dir/start-$round" found="$dir/found-$round" sampled="" total="" began
+        began=$(date +%s)
+        read -r sampled total < <(timeout -k 10 "$(at_least_one $(( left / 10 )))" "$bin/Sable.Fuzz" "$name" sample $(( left / 2 )) "$start" "$corpus" "$dir/seeds" 2>> "$dir/sample.log")
+        if [ -n "$sampled" ] && [ -n "$total" ] && [ "$sampled" -lt "$total" ]; then
+            mkdir -p "$found"
+            dirs=("$found" "$start")
+            echo "$(date +%H:%M) $name: starting from $sampled of its $total inputs, as many as it runs in half its time"
+        fi
+        left=$(( left - ($(date +%s) - began) ))
+        [ "$left" -ge 1 ] || left=1
+
         local log="$dir/run-$round.log"
         local before status ran
         before=$(ls "$crashes")
@@ -272,17 +293,27 @@ fuzz() {
             libfuzzer)
                 local command=(env SABLE_FUZZ_CURRENT="$crashes/.current" "$LIBFUZZER_DOTNET" --target_path="$bin/Sable.Fuzz" --target_arg="$name" -dict="$dir/dict")
                 "${hard[@]}" "${command[@]}" -max_len="$length" -timeout="$limit" -rss_limit_mb=0 -max_total_time="$left" \
-                    -artifact_prefix="$crashes/" -print_final_stats=1 "$corpus" "$dir/seeds" > "$log" 2>&1
+                    -artifact_prefix="$crashes/" -print_final_stats=1 "${dirs[@]}" > "$log" 2>&1
                 status=$?
                 # Its final count, or, killed before it could give one, the last it printed.
                 ran=$(grep -a -m1 'stat::number_of_executed_units' "$log" | awk '{ print $2 }')
                 [ -n "$ran" ] || ran=$(grep -a -o -E '^#[0-9]+' "$log" | tail -1 | tr -d '#') ;;
             in-process)
-                "${hard[@]}" "$bin/Sable.Fuzz" "$name" fuzz "$left" "$corpus" "$crashes" "$dir/seeds" > "$log" 2>&1
+                "${hard[@]}" "$bin/Sable.Fuzz" "$name" fuzz "$left" "${dirs[0]}" "$crashes" "${dirs[@]:1}" > "$log" 2>&1
                 status=$?
                 ran=$(grep -a '^#execs: ' "$log" | tail -1 | awk '{ print $2 }') ;;
         esac
         executions=$(( executions + ${ran:-0} ))
+
+        # What a sampled run found joins the corpus; the sample goes.
+        if [ -d "$found" ]; then
+            local new
+            for new in "$found"/*; do
+                [ -e "$new" ] && [ ! -e "$corpus/${new##*/}" ] && cp "$new" "$corpus/"
+            done
+            rm -rf "$found"
+        fi
+        rm -rf "$start"
 
         echo "$engine engine; $executions inputs run; corpus of $(find "$corpus" -type f | wc -l | tr -d ' ') in $corpus" > "$dir/about"
         if stopped; then

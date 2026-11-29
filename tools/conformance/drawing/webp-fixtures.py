@@ -15,9 +15,14 @@ webp-animated.webp is img2webp's of four frames, which it writes as
 rectangles of the canvas, blended or not and disposed of or not as it
 finds best; webp-animated.pam is its frames as they are shown, one under
 another, each put together here from `webpmux -info` and dwebp's decoding
-of `webpmux -get frame`, as WebPAnimDecoder does. webp-meta.webp is
-webp-lossless.webp with an ICC profile and an EXIF of orientation 6 set by
-webpmux."""
+of `webpmux -get frame`, as WebPAnimDecoder does; webp-animated-lossy.webp
+is the same frames, lossy. webp-meta.webp is webp-lossless.webp with an ICC
+profile and an EXIF of orientation 6 set by webpmux.
+
+The lossy ones (VP8) are of qualities high and low, of sharp_yuv, of the
+simple loop filter and a sharpness, opaque (a simple file, no ALPH) and with
+alpha, compressed as VP8L (filtered as cwebp finds best), raw, and
+quantised to levels (-alpha_q)."""
 
 import pathlib
 import re
@@ -39,6 +44,12 @@ VARIANTS = {
     "palette4": ["-lossless", "-z", "9"],
     "palette2": ["-lossless", "-z", "9"],
     "lossy": ["-q", "75"],
+    "lossy-q20": ["-q", "20", "-segments", "4"],
+    "lossy-sharp": ["-q", "90", "-sharp_yuv"],
+    "lossy-simple": ["-q", "60", "-nostrong", "-sharpness", "5", "-f", "70"],
+    "lossy-opaque": ["-q", "75"],
+    "lossy-raw-alpha": ["-q", "75", "-alpha_method", "0", "-alpha_filter", "none"],
+    "lossy-levels": ["-q", "75", "-alpha_q", "40", "-alpha_filter", "best"],
 }
 
 
@@ -58,8 +69,8 @@ def picture(kind):
             r = x * 7 & 0xFF
             g = y * 11 & 0xFF
             b = noise if x > 20 else (255 if (x + y) % 5 == 0 else 30)
-            a = 255 if kind == "opaque" else (0 if x < 3 else (128 if y > 15 else 255 - x * 3))
-            if kind != "opaque" and a == 0:
+            a = 255 if kind.endswith("opaque") else (0 if x < 3 else (128 if y > 15 else 255 - x * 3))
+            if not kind.endswith("opaque") and a == 0:
                 r, g, b = noise, 0, 9
             pixels.append((r, g, b, a))
     return pixels
@@ -172,8 +183,7 @@ def main():
             write_pam(source, picture(name))
             target = IMAGES / f"webp-{name}.webp"
             subprocess.run(["cwebp", "-quiet", *options, str(source), "-o", str(target)], check=True)
-            if name != "lossy":
-                subprocess.run(["dwebp", "-quiet", str(target), "-pam", "-o", str(target.with_suffix(".pam"))], check=True)
+            subprocess.run(["dwebp", "-quiet", str(target), "-pam", "-o", str(target.with_suffix(".pam"))], check=True)
         icc = scratch / "profile.icc"
         icc.write_bytes(bytes(range(256)) * 2)
         # TIFF, little-endian, of one IFD of one entry: orientation 6.
@@ -182,16 +192,17 @@ def main():
         with_icc = scratch / "icc.webp"
         subprocess.run(["webpmux", "-set", "icc", str(icc), str(IMAGES / "webp-lossless.webp"), "-o", str(with_icc)], check=True, capture_output=True)
         subprocess.run(["webpmux", "-set", "exif", str(exif), str(with_icc), "-o", str(IMAGES / "webp-meta.webp")], check=True, capture_output=True)
-        arguments = ["img2webp", "-loop", "3", "-lossless", "-exact"]
-        for k in range(4):
-            path = scratch / f"f{k}.pam"
-            write_pam(path, frame(k))
-            arguments += ["-d", str(70 + 10 * k), str(path)]
-        animated = IMAGES / "webp-animated.webp"
-        subprocess.run(arguments + ["-o", str(animated)], check=True, capture_output=True)
-        shown, count = composite(animated, scratch)
-        write_pam(IMAGES / "webp-animated.pam", shown, WIDTH, HEIGHT * count)
-    print(f"wrote {len(VARIANTS) + 2} WebPs to {IMAGES}")
+        for name, kind in [("webp-animated", ["-lossless", "-exact"]), ("webp-animated-lossy", ["-lossy", "-q", "70"])]:
+            arguments = ["img2webp", "-loop", "3", *kind]
+            for k in range(4):
+                path = scratch / f"f{k}.pam"
+                write_pam(path, frame(k))
+                arguments += ["-d", str(70 + 10 * k), str(path)]
+            animated = IMAGES / f"{name}.webp"
+            subprocess.run(arguments + ["-o", str(animated)], check=True, capture_output=True)
+            shown, count = composite(animated, scratch)
+            write_pam(IMAGES / f"{name}.pam", shown, WIDTH, HEIGHT * count)
+    print(f"wrote {len(VARIANTS) + 3} WebPs to {IMAGES}")
 
 
 if __name__ == "__main__":

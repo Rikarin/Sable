@@ -39,11 +39,12 @@ ENCODINGS says, each of which must be byte for byte what `cjpeg -dct int
 -baseline` writes with the same options.
 
 <webp> is libwebp's test data (README.md says where it is from). Where
-libwebp's dwebp is on PATH, each lossless WebP (VP8L, simple or extended)
-must decode to exactly what `dwebp -pam` makes of it, and come back the same
-from the WebP encoder; each lossy one (VP8) must be refused as unsupported,
-and each that dwebp refuses must be refused. Without dwebp they are
-skipped."""
+libwebp's dwebp is on PATH, each WebP, lossless (VP8L) or lossy (VP8, with
+ALPH or without), simple or extended, must decode to exactly what
+`dwebp -pam` makes of it (fancy upsampling, as dwebp's default), and come
+back the same from the WebP encoder; each that dwebp refuses must be
+refused. Where a lossy one is not the same, the largest difference of a
+channel is said. Without dwebp they are skipped."""
 
 import configparser
 import lzma
@@ -660,7 +661,7 @@ def webp(program, data, tally, scratch):
     """libwebp's test data, against dwebp."""
     if shutil.which("dwebp") is None:
         tally.skip("WebP lossless", "no dwebp on PATH")
-        tally.skip("WebP lossy refused", "no dwebp on PATH")
+        tally.skip("WebP lossy", "no dwebp on PATH")
         return
     paths = sorted(data.glob("*.webp"))
     if not paths:
@@ -677,19 +678,19 @@ def webp(program, data, tally, scratch):
         if reference is None:
             tally.check("WebP refused as dwebp refuses", reply.startswith("error ImageError."), f"{path.name}: {reply}")
             continue
-        if kind == "lossy":
-            tally.check("WebP lossy refused", reply.startswith("error ImageError.Unsupported"), f"{path.name}: {reply}")
-            continue
+        part = "WebP lossy" if kind == "lossy" else "WebP lossless"
         if reply.startswith("error") or reply.startswith("other"):
-            tally.check("WebP lossless", False, f"{path.name}: {reply}")
+            tally.check(part, False, f"{path.name}: {reply}")
             continue
         end = reference.index(b"ENDHDR\n") + 7
         header = reference[:end].decode()
         width = int(header.split("WIDTH ")[1].split()[0])
         height = int(header.split("HEIGHT ")[1].split()[0])
-        made = (scratch / (path.stem + ".rgba")).read_bytes()
-        same = reply.split()[1:3] == [str(width), str(height)] and made[:width * height * 4] == reference[end:]
-        tally.check("WebP lossless", same, f"{path.name}: {reply}, {'the same' if same else 'other'} pixels")
+        made = (scratch / (path.stem + ".rgba")).read_bytes()[:width * height * 4]
+        pixels = reference[end:]
+        same = reply.split()[1:3] == [str(width), str(height)] and made == pixels
+        worst = max((abs(a - b) for a, b in zip(made, pixels)), default=0) if len(made) == len(pixels) else "?"
+        tally.check(part, same, f"{path.name}: {reply}, {'the same' if same else f'other pixels, by at most {worst}'}")
 
 
 def main():

@@ -5,9 +5,11 @@ module Sable.Drawing
 /// subtract-green and colour indexing with pixels bundled), its colour
 /// cache, its meta prefix codes and its backward references; and
 /// animations (ANIM and ANMF), each frame blended and disposed of as
-/// libwebp's `WebPAnimDecoder` does. Lossy images (VP8, with ALPH or
-/// without) are `.Unsupported`, as yet; `ImageInfo.read` reads their
-/// headers.
+/// libwebp's `WebPAnimDecoder` does. Its lossy bitstream, VP8 (RFC 6386),
+/// is decoded as libwebp decodes it, its chroma upsampled as libwebp's
+/// "fancy" upsampler does, so that each pixel is what `dwebp` gives by
+/// default; and an ALPH chunk's alpha with it, raw or compressed as VP8L,
+/// its filter undone.
 ///
 /// An extended file's EXIF orientation is applied unless asked not to be;
 /// its ICC profile (ICCP) is kept, and `ImageInfo.read` gives both. XMP and
@@ -185,6 +187,10 @@ struct WebPFrame {
     var hasAlpha: Bool = false
     /// Whether it is lossless (VP8L) or lossy (VP8).
     var lossless: Bool = true
+    /// Whether a lossy image has an ALPH chunk, and where its data is.
+    var alpha: Bool = false
+    var alphaStart: Int = 0
+    var alphaEnd: Int = 0
     /// Where its VP8L or VP8 chunk's data is.
     var start: Int = 0
     var end: Int = 0
@@ -272,6 +278,10 @@ struct WebPHeader {
                     throw .Corrupt("an ANMF before ANIM")
                 }
                 header.frames.append(try readFrame(bytes, start, stop, header.width, header.height))
+            } else if kind == 0x414C_5048 && !header.animated && !seenImage && !still.alpha {
+                still.alpha = true
+                still.alphaStart = start
+                still.alphaEnd = stop
             } else if (kind == 0x5650_384C || kind == 0x5650_3820) && !header.animated && !seenImage {
                 still.lossless = kind == 0x5650_384C
                 still.start = start
@@ -319,8 +329,11 @@ struct WebPHeader {
         while at < stop {
             let (kind, s, e) = try riffChunk(bytes, at, stop)
             at = next(e)
-            if kind == 0x414C_5048 {
+            if kind == 0x414C_5048 && !frame.alpha {
                 frame.hasAlpha = true
+                frame.alpha = true
+                frame.alphaStart = s
+                frame.alphaEnd = e
             }
             if kind == 0x5650_384C || kind == 0x5650_3820 {
                 frame.lossless = kind == 0x5650_384C
@@ -350,10 +363,8 @@ struct WebPHeader {
         var previous = WebPFrame()
         var previousKey = false
         for (index, frame) in self.frames.enumerated() {
-            if !frame.lossless {
-                throw .Unsupported("lossy WebP (VP8)")
-            }
-            let argb = try vp8lDecode(bytes[frame.start..<frame.end], limits)
+            // A lossless image's ALPH is not its alpha.
+            let argb = frame.lossless ? try vp8lDecode(bytes[frame.start..<frame.end], limits) : try vp8Decode(bytes[frame.start..<frame.end], bytes[frame.alphaStart..<frame.alphaEnd], hasAlpha: frame.alpha, limits)
             if !animated {
                 let image: Image<P> = argbImage(argb, width, height)
                 frames.append(AnimationFrame(image: image, delay: 0))
@@ -474,7 +485,24 @@ fn bitstreamSize(_ data: U8[:], _ lossless: Bool) throws(ImageError) -> (Int, In
     if data[3] != 0x9D || data[4] != 0x01 || data[5] != 0x2A {
         throw .Corrupt("a VP8 frame without its start code")
     }
-    return (Int(readU16LittleEndian(data, 6)) & 0x3FFF, Int(readU16LittleEndian(data, 8)) & 0x3FFF, false)
+    // As libwebp's `VP8GetInfo`: a key frame, shown, of a profile known,
+    // its first partition within the chunk.
+    let bits = Int(data[0]) | Int(data[1]) << 8 | Int(data[2]) << 16
+    if (bits & 1) != 0 || (bits >> 4 & 1) == 0 {
+        throw .Unsupported("a VP8 frame that is not a key frame shown")
+    }
+    if (bits >> 1 & 7) > 3 {
+        throw .Corrupt("VP8 profile \(bits >> 1 & 7)")
+    }
+    if bits >> 5 >= data.count {
+        throw .Truncated
+    }
+    let width = Int(readU16LittleEndian(data, 6)) & 0x3FFF
+    let height = Int(readU16LittleEndian(data, 8)) & 0x3FFF
+    if width == 0 || height == 0 {
+        throw .Corrupt("a VP8 frame of \(width) by \(height)")
+    }
+    return (width, height, false)
 }
 
 /// A FourCC as its letters.

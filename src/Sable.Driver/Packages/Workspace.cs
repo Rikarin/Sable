@@ -222,8 +222,8 @@ public sealed class Workspace {
         while (pending.TryDequeue(out var item)) {
             var (package, member) = item;
             IEnumerable<DependencySpec> dependencies = member
-                ? [..package.Manifest.Dependencies, ..package.Manifest.DevDependencies, ..package.Manifest.BuildDependencies]
-                : [..package.Manifest.Dependencies, ..package.Manifest.BuildDependencies];
+                ? [..package.Manifest.Dependencies, ..package.Manifest.DevDependencies, ..package.Manifest.BuildDependencies, ..package.Manifest.Tools]
+                : [..package.Manifest.Dependencies, ..package.Manifest.BuildDependencies, ..package.Manifest.Tools];
             // A path dependency of a package from git comes from the same commit.
             var from = git?.Checkouts.GetValueOrDefault(package.Name);
             foreach (var dependency in dependencies.Where(d => d.Path is not null || (d.Git is not null && git is not null))) {

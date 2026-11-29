@@ -25,7 +25,8 @@ public sealed record DependencySpec(
     IReadOnlyList<string> Features,
     int Line,
     string? When = null,
-    GitReference? Reference = null) {
+    GitReference? Reference = null,
+    IReadOnlyList<string>? Executables = null) {
     /// <summary>What a resolver holds it to: the version written, or any version of a path dependency.</summary>
     public VersionReq Requirement => Version ?? VersionReq.Any;
 
@@ -225,6 +226,14 @@ public sealed partial class Manifest {
     public IReadOnlyList<DependencySpec> DevDependencies { get; init; } = [];
     public IReadOnlyList<DependencySpec> BuildDependencies { get; init; } = [];
 
+    /// <summary>
+    ///     <c>[tools]</c>: packages whose executables the build runs, built for
+    ///     this machine at the version locked (docs/05 §5.2, §5.6). Each is a
+    ///     dependency with, in <see cref="DependencySpec.Executables" />, the
+    ///     executables it may run; with none, every one the package has.
+    /// </summary>
+    public IReadOnlyList<DependencySpec> Tools { get; init; } = [];
+
     /// <summary>Each feature and what it turns on, as written.</summary>
     public IReadOnlyDictionary<string, IReadOnlyList<string>> Features { get; init; } = new Dictionary<string, IReadOnlyList<string>>();
 
@@ -301,6 +310,7 @@ public sealed partial class Manifest {
         Dependencies = Dependencies,
         DevDependencies = DevDependencies,
         BuildDependencies = BuildDependencies,
+        Tools = Tools,
         Features = Features,
         Dev = Dev,
         Release = Release,
@@ -402,7 +412,7 @@ public sealed partial class Manifest {
         }
 
         public Manifest Read(TomlTable root) {
-            string[] known = ["package", "lib", "bin", "dependencies", "dev-dependencies", "build-dependencies", "features", "profile", "workspace", "targets", "build", "registry", "lints", "generators", "modules"];
+            string[] known = ["package", "lib", "bin", "dependencies", "dev-dependencies", "build-dependencies", "tools", "features", "profile", "workspace", "targets", "build", "registry", "lints", "generators", "modules"];
             foreach (var key in root.Keys.Where(k => !known.Contains(k))) {
                 switch (key) {
                     case "target":
@@ -526,6 +536,8 @@ public sealed partial class Manifest {
                 Warn(root, "build-dependencies", "build-dependencies",
                     "are for a build script, and there is no [build] script to use them (docs/05 §5.6)");
             }
+
+            var tools = ReadDependencies(root, "tools", tools: true);
             var features = ReadFeatures(root, dependencies);
             var (dev, release, customProfiles) = ReadProfiles(root);
             var build = Table(root, "build", "build") is { } b ? ReadBuild(b) : null;
@@ -595,6 +607,7 @@ public sealed partial class Manifest {
                 Dependencies = dependencies,
                 DevDependencies = devDependencies,
                 BuildDependencies = buildDependencies,
+                Tools = tools,
                 Features = features,
                 Dev = dev,
                 Release = release,
@@ -808,7 +821,7 @@ public sealed partial class Manifest {
             };
         }
 
-        List<DependencySpec> ReadDependencies(TomlTable root, string section, string? fullName = null) {
+        List<DependencySpec> ReadDependencies(TomlTable root, string section, string? fullName = null, bool tools = false) {
             var result = new List<DependencySpec>();
             fullName ??= section;
             if (Table(root, section, fullName) is not { } table) {
@@ -826,7 +839,7 @@ public sealed partial class Manifest {
                 switch (value) {
                     case TomlString s:
                         if (Requirement(s.Value, value, path) is { } requirement) {
-                            result.Add(new(name, requirement, null, null, false, true, [], line));
+                            result.Add(new(name, requirement, null, null, false, true, [], line, Executables: tools ? [] : null));
                         }
 
                         break;
@@ -837,7 +850,7 @@ public sealed partial class Manifest {
 
                         break;
                     case TomlTable detail:
-                        string[] known = ["version", "path", "git", "tag", "branch", "rev", "optional", "default-features", "features", "when"];
+                        string[] known = ["version", "path", "git", "tag", "branch", "rev", "optional", "default-features", "features", "when", ..tools ? new[] { "executables" } : []];
                         foreach (var key in detail.Keys.Where(k => !known.Contains(k))) {
                             Error(detail, key, $"{path}.{key}", key switch {
                                 // Code imports a package's modules and never names the
@@ -897,7 +910,8 @@ public sealed partial class Manifest {
                             Strings(detail, "features", $"{path}.features") ?? [],
                             line,
                             when,
-                            reference));
+                            reference,
+                            tools ? Strings(detail, "executables", $"{path}.executables") ?? [] : null));
                         break;
                     default:
                         Error(table, name, path, $"must be a version requirement or a table, not {value.Kind}");

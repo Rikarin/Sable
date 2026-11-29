@@ -12,7 +12,7 @@ namespace Sable.Driver.Packages;
 ///     workspace, is resolved every time.
 /// </summary>
 public sealed partial class PackageGraph {
-    const string ResolutionVersion = "sable-resolution-2";
+    const string ResolutionVersion = "sable-resolution-3";
 
     /// <summary>Resolves as <see cref="Resolve" /> does, reusing the last resolution when nothing it read has changed.</summary>
     public static PackageGraph ResolveCached(Workspace workspace, PackageEnvironment environment, ResolveOptions options) {
@@ -24,7 +24,7 @@ public sealed partial class PackageGraph {
         var locals = workspace.LocalPackages();
         var key = ResolutionKey(workspace, locals, options);
         var path = Path.Combine(workspace.TargetDirectory, "resolution.txt");
-        if (Restore(workspace, environment, locals, key, path) is { } restored) {
+        if (Restore(workspace, environment, locals, key, path, options.Target) is { } restored) {
             return restored;
         }
 
@@ -63,7 +63,8 @@ public sealed partial class PackageGraph {
                 .Append(string.Join(",", package.Features.Order(StringComparer.Ordinal))).Append('\t')
                 .Append(string.Join(",", package.Dependencies)).Append('\t')
                 .Append(string.Join(",", package.DevDependencies)).Append('\t')
-                .Append(string.Join(",", package.BuildDependencies)).Append('\n');
+                .Append(string.Join(",", package.BuildDependencies)).Append('\t')
+                .Append(string.Join(",", package.Tools)).Append('\n');
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -72,7 +73,7 @@ public sealed partial class PackageGraph {
         File.Move(temporary, path, overwrite: true);
     }
 
-    static PackageGraph? Restore(Workspace workspace, PackageEnvironment environment, IReadOnlyDictionary<string, LocalPackage> locals, string key, string path) {
+    static PackageGraph? Restore(Workspace workspace, PackageEnvironment environment, IReadOnlyDictionary<string, LocalPackage> locals, string key, string path, (string Os, string Arch)? target) {
         if (!File.Exists(path)) {
             return null;
         }
@@ -85,12 +86,12 @@ public sealed partial class PackageGraph {
         var packages = new Dictionary<string, ResolvedPackage>(StringComparer.Ordinal);
         foreach (var line in lines.Skip(1)) {
             var fields = line.Split('\t');
-            if (fields.Length != 5 || !locals.TryGetValue(fields[0], out var local)) {
+            if (fields.Length != 6 || !locals.TryGetValue(fields[0], out var local)) {
                 return null;
             }
 
             static string[] List(string field) => field.Length == 0 ? [] : field.Split(',');
-            packages[fields[0]] = new(local, true, null, List(fields[1]).ToHashSet(StringComparer.Ordinal), List(fields[2]), List(fields[3])) { BuildDependencies = List(fields[4]) };
+            packages[fields[0]] = new(local, true, null, List(fields[1]).ToHashSet(StringComparer.Ordinal), List(fields[2]), List(fields[3])) { BuildDependencies = List(fields[4]), Tools = List(fields[5]) };
         }
 
         var lockFile = LockFile.Load(workspace.LockPath);
@@ -99,6 +100,6 @@ public sealed partial class PackageGraph {
         }
 
         var registry = environment.RegistryFor(workspace);
-        return new(workspace, packages, lockFile, new SourceStore(workspace, environment, registry, lockFile));
+        return new(workspace, packages, lockFile, new SourceStore(workspace, environment, registry, lockFile), target);
     }
 }

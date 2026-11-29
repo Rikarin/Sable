@@ -149,6 +149,11 @@ public static class PackageOperations {
                 builder.Append("[dev-dependencies]\n");
                 WriteChildren(builder, graph, workspace, root.DevDependencies, "", expanded);
             }
+
+            if (root.Tools.Count > 0) {
+                builder.Append("[tools]\n");
+                WriteChildren(builder, graph, workspace, root.Tools, "", expanded);
+            }
         }
 
         return builder.ToString();
@@ -192,7 +197,7 @@ public static class PackageOperations {
         }
 
         var dependencies = new List<IndexDependency>();
-        foreach (var (kind, specs) in new[] { ("normal", manifest.Dependencies), ("dev", manifest.DevDependencies), ("build", manifest.BuildDependencies) }) {
+        foreach (var (kind, specs) in new[] { ("normal", manifest.Dependencies), ("dev", manifest.DevDependencies), ("build", manifest.BuildDependencies), ("tool", manifest.Tools) }) {
             foreach (var spec in specs) {
                 if (spec.Version is null) {
                     // A path-only dev-dependency is dropped, as it means nothing to whoever downloads the package.

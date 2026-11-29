@@ -29,6 +29,7 @@ sable search <query>               search the registry
 sable login / logout               keep or forget a network registry's token
 sable owner [<pkg>] [--add|--remove <key>]  who may publish a package
 sable install <pkg>[@<ver>]        build a package's binaries into ~/.sable/bin
+sable tool <run|list>              run or list the package's tools, built at their locked versions
 sable cache <list|prune|clean|warm> the package and build cache: list, collect, fill
 sable registry <serve|token>       run a network registry, issue its tokens
 sable clean                        remove the target directory
@@ -378,6 +379,7 @@ let manifest = Package {
         .registry("metal-sys", "0.9", optional: true, when: .os(.MacOS)),
     ],
     devDependencies: [.registry("bench-harness", "0.3")],
+    tools: [.package(.registry("raven", "1.2"), executables: ["ravenc"])],
 
     features: [
         "default": ["vulkan"],
@@ -394,7 +396,7 @@ let manifest = Package {
 
 
     build: .script("build.sb",
-                   allowExec: ["pkg-config", "glslc"],
+                   allowExec: ["pkg-config", "ravenc"],
                    allowRead: ["$OUT_DIR", "shaders/"],
                    allowWrite: ["$OUT_DIR"]),
 }
@@ -423,6 +425,23 @@ let manifest = Package {
   another reference. A pinned commit already checked out builds offline.
   A package from git is, like a registry package, a workspace of its own,
   and a published package cannot depend on git alone.
+- `tools:` are packages whose executables the build runs, as .NET's local
+  tools and SwiftPM's build-tool plugins are: `.package(dependency,
+  executables: [...])`, where the dependency is written as any other
+  (`.registry`, `.path` or `.git`) and `executables` names those of the
+  package's `.executable(...)` targets that may be run (with none, every
+  one). In TOML they are `[tools]`, each a dependency with
+  `executables = ["ravenc"]`. They are resolved and locked with the other
+  dependencies (the lock file lists a tool among its package's
+  `dependencies`, at an exact version and checksum), `sable tree` shows them
+  under `[tools]`, and they are not part of the package's program. A tool is
+  built for the machine building — with `--target`, still for this machine,
+  from the workspace resolved again for it — with the release profile, into
+  `target/tools/<package>-<version>/`, incrementally and cached as any
+  binary is. It is built when it is first needed, by `sable tool run <name>
+  [args...]`, `sable tool list` or a build script that runs it (§5.6), and
+  found up to date after; there is no separate restore step. `sable install`
+  (the global tools in `$SABLE_HOME/bin`) is apart from this.
 - `.library(path:, native: .staticLibrary)` (or `.dynamicLibrary`; in TOML,
   `[lib] kind = "static"` or `"dynamic"`) also builds the library as one C
   links: `sable build` writes `libname.a` or `libname.so`/`.dylib`
@@ -1824,6 +1843,11 @@ the declaration is enforced, not trusted:
   the package's directory with links followed, so a link cannot lead out.
 - It runs only the programs `allowExec` names. Such a program is a process of
   its own, which the interpreter cannot confine: `allowExec` is the line.
+  A name in `allowExec` that is an executable of one of the package's
+  `tools:` (§5.2.2) runs that tool, built for this machine at the version the
+  lock file holds, before the script starts — exactly that executable, never
+  one found on `PATH`. An executable of a tool's package that its
+  `executables` leaves out is refused, not looked for on `PATH`.
 - It sees only the build's variables: `OUT_DIR`, `SABLE_PACKAGE_DIR`,
   `SABLE_PACKAGE_NAME`, `SABLE_PACKAGE_VERSION`, `SABLE_PROFILE`,
   `SABLE_FEATURES`, `SABLE_TARGET_OS`, `SABLE_TARGET_ARCH`; and its working
@@ -1837,7 +1861,9 @@ the package's library, and what it prints as `sable:link-lib=NAME`,
 `sable:link-search=DIR`, `sable:rerun-if-changed=PATH` and
 `sable:warning=TEXT` goes to the link (and the test harness's), the cache and
 the user. It runs again only when its text, the manifest, the profile, the
-features, the toolchain, or a file it read or directory it listed changed —
+features, the target, the toolchain, a tool it runs (its locked version and
+source; for a path tool, the executable built), or a file it read or
+directory it listed changed —
 the sandbox records those, so they need not be declared; what a program it ran
 read, it names with `rerun-if-changed`. Its `buildDependencies` are resolved
 and locked with the rest, and the script is compiled with their libraries (and

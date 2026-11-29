@@ -168,21 +168,21 @@ frame of must be refused or have no pixels; two tests whose expectations the
 suite's own runner does not hold to are compared with the reader alone.
 
 `data/libwebp-test-data/` (after `--webp`), Google's libwebp test data,
-https://chromium.googlesource.com/webm/libwebp-test-data at commit
-`06ddd96e276c2c638a72d39d3c0f340afd61978c`, its archive
-`+archive/06ddd96e276c2c638a72d39d3c0f340afd61978c.tar.gz` unpacked (SHA-256
-`c24210fd76f34cee6d2e6c1a93c8a95fb966bb3d1517a1945ed6ae64ad2795ae` when it
-was fetched; googlesource makes its archives as they are asked for, so the
-commit is what counts); its scripts are not run. It needs libwebp's `dwebp`
-on PATH (1.6.0, Homebrew, macOS, when it was run), and is skipped without it:
-each of its 43 lossless WebPs (`lossless_vec_*`, `grid`, `peak`, the colour
-cache's, the transforms' and the small ones) must decode to exactly what
-`dwebp -pam` makes of it, and come back the same from `WebP.encode`; each of
-its 88 lossy ones must be refused as unsupported, and any dwebp refuses must
-be refused. The small WebPs of `tests/lib/Sable.Drawing/images/` are made by
-`drawing/webp-fixtures.py`, with cwebp, img2webp and webpmux, and
-decoded by dwebp; an animation's frames are put together there from
-`webpmux -info` and dwebp's decoding of each, as `WebPAnimDecoder` does.
+https://chromium.googlesource.com/webm/libwebp-test-data, its `main` as it
+was on 2026-11-29, whose archive was unpacked. The commit first named here,
+`06ddd96e276c2c638a72d39d3c0f340afd61978c`, is not what was checked: its
+archive would not download, and googlesource makes its archives as they are
+asked for, so `main`'s on that day is what counts. Its scripts are not
+run. It needs libwebp's `dwebp` on PATH (1.6.0, Homebrew, macOS, when it
+was run), and is skipped without it: each of its 43 lossless WebPs
+(`lossless_vec_*`, `grid`, `peak`, the colour cache's, the transforms' and
+the small ones) and its 88 lossy ones (VP8, with ALPH or without) must
+decode to exactly what `dwebp -pam` makes of it, and come back the same
+from `WebP.encode`; any dwebp refuses must be refused. The small WebPs of
+`tests/lib/Sable.Drawing/images/` are made by `drawing/webp-fixtures.py`,
+with cwebp, img2webp and webpmux, and decoded by dwebp; an animation's
+frames are put together there from `webpmux -info` and dwebp's decoding of
+each, as `WebPAnimDecoder` does.
 
 `data/libtiff/` (after `--tiff`, its `test/images/`), libtiff's test images,
 https://gitlab.com/libtiff/libtiff/-/archive/v4.7.0/libtiff-v4.7.0.tar.gz?path=test/images

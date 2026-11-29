@@ -388,3 +388,78 @@ fn aMultipleSubstitutionWithinAContextIsFollowed() {
     expect(glyphs.count == 4 && glyphs[0].glyph.value == 19)
     expect(glyphs.map { $0.cluster } == [0, 1, 1, 2])
 }
+
+/// The font's bytes with a table of the tag added: its directory made
+/// again, the tables after it as they were.
+fn withTable(_ bytes: U8[:], _ tag: U32, _ data: U8[:]) -> U8[>..] {
+    let count = Int(bytes.readU16(at: 4, endian: .Big))
+    var made: U8[>..] = []
+    for k in 0..<4 {
+        made.append(bytes[k])
+    }
+    put16(&made, count + 1)
+    for _ in 0..<3 {
+        put16(&made, 0)
+    }
+    let shift = 16
+    for k in 0..<count {
+        let at = 12 + 16 * k
+        for n in 0..<8 {
+            made.append(bytes[at + n])
+        }
+        let offset = Int(bytes.readU32(at: at + 8, endian: .Big)) + shift
+        put16(&made, offset >> 16)
+        put16(&made, offset & 0xFFFF)
+        for n in 12..<16 {
+            made.append(bytes[at + n])
+        }
+    }
+    put16(&made, Int(tag >> 16))
+    put16(&made, Int(tag & 0xFFFF))
+    put16(&made, 0)
+    put16(&made, 0)
+    let end = bytes.count + shift
+    put16(&made, end >> 16)
+    put16(&made, end & 0xFFFF)
+    put16(&made, data.count >> 16)
+    put16(&made, data.count & 0xFFFF)
+    for k in (12 + 16 * count)..<bytes.count {
+        made.append(bytes[k])
+    }
+    made.append(contentsOf: data)
+    return made
+}
+
+@test
+fn aFontWithGsubButNoGposKernIsKernedByItsKernTable() {
+    let plain = sans()
+    // A single substitution of a glyph the text has not.
+    var single: U8[>..] = []
+    for v in [1, 6, 1] {
+        put16(&single, v)
+    }
+    single.append(contentsOf: coverage([3]))
+    let font = try! Font(withTable(try! File.readBytes("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf"), 0x47535542, gsubOf([(1, single)], feature: [0])))
+    let layout = try! OpenTypeLayout(font)
+    expect(layout.hasSubstitutions && !layout.hasPositioning)
+    let text = "AVe\u{301}\u{200D}To"
+    let glyphs = OpenTypeShaper().shape(text, font: font)
+    expect(glyphs == OpenTypeShaper().shape(text, font: plain))
+    expect(glyphs[0].xAdvance != plain.advance(of: glyphs[0].glyph))
+    expect(glyphs[3].xAdvance == 0 && glyphs[3].xOffset == -plain.advance(of: glyphs[3].glyph))
+    let unkerned = OpenTypeShaper(features: [Feature("kern"): false]).shape(text, font: font)
+    expect(unkerned == OpenTypeShaper(features: [Feature("kern"): false]).shape(text, font: plain))
+}
+
+@test(arguments: [(0x41, "latn"), (0x3B1, "grek"), (0x3E3, "copt"), (0x416, "cyrl"), (0x4E2D, "hani"), (0x30A2, "kana"), (0xAC00, "hang"),
+    (0x5D0, "DFLT"), (0x2C, ""), (0x301, ""), (0x2014, ""), (0x1F600, "")])
+fn aRunsScriptIsItsLettersScript(_ code: Int, _ tag: String) {
+    let font = shapingFont("gsub4_1_simple_f1.ttf")
+    let c = require(Char.fromCodePoint(value: code))
+    // The script given is the one found: the same glyphs either way.
+    let found = OpenTypeShaper(features: [Feature("test"): true]).shape("\u{11}\(c)\u{12}\u{13}", font: font)
+    if !tag.isEmpty {
+        expect(found == OpenTypeShaper(features: [Feature("test"): true], script: tag).shape("\u{11}\(c)\u{12}\u{13}", font: font))
+    }
+    expect(found.count >= 3)
+}

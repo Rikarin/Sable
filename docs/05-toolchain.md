@@ -297,9 +297,10 @@ structs and integer constants, read from the header by clang itself. C's types
 are `Sable.Interop`'s (`CInt`, `CLong`, `CSize`), so the module is the same on
 every platform; a pointer is a `RawPtr` — of an empty enum, where C only names
 the struct — a function pointer a `CFunction`, `...` is `CVarArg...`, and a
-function given a pointer is `unsafe` (docs/06, "Calling C", has an example). What
-cannot cross — a union, a struct with an array or a bit-field in it, by value;
-`va_list` — is listed in a comment. `sable bindgen --cpp` binds C++ headers
+function given a pointer is `unsafe` (docs/06, "Calling C", has an example). An
+array in a struct is an inline array (`CFloat[4]`), a union its storage with a
+property for each member, and bit-fields the units C packs them in, each by
+value; what cannot cross (`va_list`) is listed in a comment. `sable bindgen --cpp` binds C++ headers
 the same way, through a C++ shim it writes beside the module (docs/06,
 "Calling C++"). `sable toolchain` installs
 toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded

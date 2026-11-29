@@ -2907,7 +2907,7 @@ public sealed partial class SilGen {
         var inherited = anyError.VTable.Skip(1).ToList();
         var slots = ErrorSlots(anyError);
         for (var i = 0; i < slots.Count; i++) {
-            var own = conforms ? ErrorSlotWitness(anyError, box, concrete!, error, slots[i]) : null;
+            var own = conforms ? ErrorSlotWitness(anyError, box, concrete!, error, slots[i], inherited[i].Function) : null;
             box.VTable.Add((slots[i].Slot, own ?? inherited[i].Function));
         }
 
@@ -3012,21 +3012,60 @@ public sealed partial class SilGen {
     ///     given the error where its object holds it, and the type's
     ///     metadata. Null when there is none.
     /// </summary>
-    string? ErrorSlotWitness(ClassType anyError, ClassType box, NamedTypeSymbol concrete, SilType value, (string Slot, Symbol Member, FunctionType Type) slot) {
+    /// <remarks>
+    ///     A box asked for while the table is still being made (a witness's
+    ///     body boxes the error) has the slot all the same, made once the
+    ///     table is: its entry is not there yet, and the box is the type's
+    ///     for the whole program, so it may not depend on which file was
+    ///     compiled first (#393). Where the table has no such entry after
+    ///     all, the slot does what the base class's does.
+    /// </remarks>
+    string? ErrorSlotWitness(ClassType anyError, ClassType box, NamedTypeSymbol concrete, SilType value, (string Slot, Symbol Member, FunctionType Type) slot,
+        string inherited) {
         var name = $"$error.{slot.Slot}${Sanitise(value.ToString())}";
         if (_module.Find(name) is not null) {
             return name;
         }
 
         if (Core.Error.DeclaringSyntax.FirstOrDefault() is not { } at || slot.Member.ContainingSymbol is not NamedTypeSymbol protocol
-            || WitnessTable(concrete, value, protocol, at) is not { } table
-            || table.Entries.FirstOrDefault(e => e.Requirement == slot.Slot) is not { Function: { } witness, Type: { } type }
-            || type.Parameters.Length != slot.Type.Parameters.Length + 1 || type.Thrown is not null || type.Result != slot.Type.Result) {
+            || WitnessTable(concrete, value, protocol, at) is not { } table) {
+            return null;
+        }
+
+        if (_filling.Contains(table)) {
+            var later = new SilFunction(name, slot.Type);
+            _module.Add(later);
+            WhenFilled(table, () => {
+                var entry = ErrorSlotEntry(table, slot);
+                ErrorSlotBody(later, anyError, box, value, slot, entry ?? (inherited, slot.Type), forwards: entry is null);
+            });
+            return name;
+        }
+
+        if (ErrorSlotEntry(table, slot) is not { } entry) {
             return null;
         }
 
         var function = new SilFunction(name, slot.Type);
         _module.Add(function);
+        ErrorSlotBody(function, anyError, box, value, slot, entry, forwards: false);
+        return name;
+    }
+
+    /// <summary>The entry of a table that meets a slot of <c>any Error</c>: its witness, and the witness's type. Null when there is none that can.</summary>
+    static (string Witness, FunctionType Type)? ErrorSlotEntry(SilWitnessTable table, (string Slot, Symbol Member, FunctionType Type) slot) =>
+        table.Entries.FirstOrDefault(e => e.Requirement == slot.Slot) is { Function: { } witness, Type: { } type }
+        && type.Parameters.Length == slot.Type.Parameters.Length + 1 && type.Thrown is null && type.Result == slot.Type.Result
+            ? (witness, type)
+            : null;
+
+    /// <summary>
+    ///     A slot's body: the witness applied to the error where its object
+    ///     holds it, seen as the witness's Self, and the type's metadata; or,
+    ///     <paramref name="forwards" />, the base class's slot applied to the object.
+    /// </summary>
+    void ErrorSlotBody(SilFunction function, ClassType anyError, ClassType box, SilType value, (string Slot, Symbol Member, FunctionType Type) slot,
+        (string Witness, FunctionType Type) entry, bool forwards) {
         var s = new Synthesis(function);
         var self = s.Block.AddArgument(anyError);
         var arguments = new List<SilValue>();
@@ -3034,13 +3073,17 @@ public sealed partial class SilGen {
             arguments.Add(s.Block.AddArgument(slot.Type.Parameters[i]));
         }
 
-        // The error where its object holds it, seen as the witness's Self.
+        if (forwards) {
+            var given = s.Emit(new ApplyInst(s.Emit(new FunctionRefInst(entry.Witness, entry.Type)), entry.Type.Result, [self, ..arguments]));
+            s.Emit(new ReturnInst(slot.Type.Result == SilType.Unit ? null : given));
+            return;
+        }
+
         var held = s.Emit(new RefElementAddrInst(s.Emit(new UncheckedRefCastInst(self, box)), 0));
-        var opened = s.Emit(new LoadBorrowInst(s.Emit(new BuiltinInst("opaque_cast", SilType.Address(type.Parameters[0]), held))));
-        var result = s.Emit(new ApplyInst(s.Emit(new FunctionRefInst(witness, type)), type.Result, [opened, ..arguments, s.Emit(new MetadataInst(value))]));
+        var opened = s.Emit(new LoadBorrowInst(s.Emit(new BuiltinInst("opaque_cast", SilType.Address(entry.Type.Parameters[0]), held))));
+        var result = s.Emit(new ApplyInst(s.Emit(new FunctionRefInst(entry.Witness, entry.Type)), entry.Type.Result, [opened, ..arguments, s.Emit(new MetadataInst(value))]));
         s.Emit(new EndBorrowInst(opened));
         s.Emit(new ReturnInst(slot.Type.Result == SilType.Unit ? null : result));
-        return name;
     }
 
     /// <summary>

@@ -144,8 +144,8 @@ not the compiler's symbols:
 | `conformances` | Its base list, each as written |
 | `allConformances` | Every protocol it conforms to, by name, its base list's and those declared elsewhere |
 | `superclass` | A class's superclass, by name, or none |
-| `trigger` | The attribute that started this run, with its arguments |
-| `attributes` | Every attribute on the declaration |
+| `trigger` | The attribute that started this run, with its arguments: an `AttributeUse` (Sable.Core's `Attribute` is the protocol an attribute type conforms to) |
+| `attributes` | Every attribute on the declaration, each an `AttributeUse` |
 | `type`, `supertypes` | A type as a `TypeRef`, with its generic parameters as its arguments, and what it derives from and conforms to, with theirs |
 | `constraints` | What a type's generic parameters must be: each `parameter`, and the `type` |
 | `initializers`, `methods` | A type's own, each a `Member`: name, modifiers, effects, parameters, what it returns, its attributes. With no initialiser declared, the memberwise one. A protocol's `methods` are its requirements and those of the protocols it refines, each with the protocol it is from (`declaredIn`), whether it is `mutating`, what it throws (`thrown`), its own generic parameters, and its parameters' `modifier`, `isVariadic`, `isAutoclosure` and `isEscaping`; an initialiser, operator or subscript it requires is among them, by its `keyword` |

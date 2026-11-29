@@ -806,4 +806,71 @@ public sealed class ArcTests {
                 )
             ).Stdout
         );
+
+    /// <summary>
+    ///     <c>for x in xs</c> over a slice the caller lends iterates the
+    ///     caller's slice, as an index loop does: no retain before the loop
+    ///     and no release after it, a generic callee's as well (#389). A
+    ///     consuming slice is the callee's to let go of, once per call.
+    /// </summary>
+    [Fact]
+    public void ALoopOverABorrowedSliceRetainsNothing() {
+        var source = Program(
+            """
+            @inline(never)
+            fn sum(_ xs: Int[:]) -> Int {
+                var total = 0
+                for x in xs {
+                    total = total + x
+                }
+                return total
+            }
+
+            @inline(never)
+            fn count<T>(_ xs: T[:]) -> Int {
+                var n = 0
+                for _ in xs {
+                    n = n + 1
+                }
+                return n
+            }
+
+            @inline(never)
+            fn consumed(_ xs: consuming Int[:]) -> Int {
+                var total = 0
+                for x in xs {
+                    total = total + x
+                }
+                return total
+            }
+            """,
+            """
+                var a: Int[>..] = []
+                for i in 0..<10 {
+                    a.append(i)
+                }
+                let s: Int[:] = a[2..<8]
+                var t = 0
+                for _ in 0..<100 {
+                    t = t + sum(s) + count(s)
+                }
+                print(t)
+                for _ in 0..<10 {
+                    t = t + consumed(s)
+                }
+                print(t)
+            """
+        );
+        Assert.Equal("3300\n3570\n", AssertAgree(source).Stdout);
+
+        if (CanBuild) {
+            // One retain for 's', one for each slice handed to 'consumed';
+            // none for the 200 borrowed loops (was 211).
+            foreach (var mode in new[] { GenericsMode.Specialised, GenericsMode.Unspecialised }) {
+                using var generics = SilGen.UseGenerics(mode);
+                var stats = BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1", ["SABLE_CHECK_SHARED"] = "1" }).Stderr;
+                Assert.Contains("retains 11,", stats, StringComparison.Ordinal);
+            }
+        }
+    }
 }

@@ -916,4 +916,40 @@ public sealed class ReportedGapTests {
                 print(a.total())
             }
             """).Stdout);
+
+
+    /// <summary>
+    ///     With Sable.Generators imported, <c>Attribute</c> is still Sable.Core's
+    ///     protocol, which a program's own attribute conforms to: the
+    ///     generators' attribute as written is <c>AttributeUse</c> (#383).
+    /// </summary>
+    [Fact]
+    public void SableGeneratorsHidesNoAttribute() =>
+        Assert.Equal(
+            "/users 1\nx\n",
+            Programs.AssertAgree("""
+            module Routes
+
+            import Sable.Generators
+
+            struct Route: Attribute {
+                var path: String
+            }
+
+            @reflectable
+            @Route("/users")
+            struct Users {
+                var count: Int
+            }
+
+            fn routes<A: Attribute>(_ type: A.Type) -> Int => TypeInfo.of(Users.self).attributes(of: type).count
+
+            @main
+            fn main() {
+                let route = TypeInfo.of(Users.self).attributes(of: Route.self)[0]
+                print("\(route.path) \(routes(Route.self))")
+                let written = AttributeUse { name: "x", arguments: [] }
+                print(written.name)
+            }
+            """).Stdout);
 }

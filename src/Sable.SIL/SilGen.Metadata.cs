@@ -66,11 +66,11 @@ public sealed partial class SilGen {
 
         // Added first: a witness may box a value of the type, and so ask for this very table.
         _module.AddWitnessTable(table);
+        _filling.Add(table);
         foreach (var refined in Bases(conformance.OriginalDefinition)) {
             WitnessTable(concrete, value, (NamedTypeSymbol)through.Apply(refined), at);
         }
 
-        _filling.Add(table);
         foreach (var (key, member) in GenericRequirements(conformance)) {
             string? witness = null;
             // There is no value of Never to call one on.
@@ -89,6 +89,12 @@ public sealed partial class SilGen {
         }
 
         _filling.Remove(table);
+        if (_whenFilled.Remove(table, out var waiting)) {
+            foreach (var then in waiting) {
+                then();
+            }
+        }
+
         return table;
     }
 
@@ -120,6 +126,18 @@ public sealed partial class SilGen {
 
     /// <summary>The tables whose entries are being made: one asked for again meanwhile is taken as it will be.</summary>
     readonly HashSet<SilWitnessTable> _filling = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>What waits for a table's entries, asked for while they were being made: done once they are (#393).</summary>
+    readonly Dictionary<SilWitnessTable, List<Action>> _whenFilled = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Does this once the table being made has its entries.</summary>
+    void WhenFilled(SilWitnessTable table, Action then) {
+        if (!_whenFilled.TryGetValue(table, out var waiting)) {
+            _whenFilled[table] = waiting = [];
+        }
+
+        waiting.Add(then);
+    }
 
     /// <summary>
     ///     The first requirement of a table a call through an existential can

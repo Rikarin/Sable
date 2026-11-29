@@ -1,35 +1,130 @@
 module Sable.Drawing
 
-/// A glyph being shaped: which, the character and cluster it is from, its
-/// GDEF class (1 base, 2 ligature, 3 mark, 4 component) and mark
-/// attachment class, and the ligature it is of: the ligature's id, and
-/// which of its components (from 1) a mark is on, or how many components
-/// a ligature has. `space` is how a space the font has no glyph for is
-/// drawn by its space glyph: as `spaceWidth` reads it, 0 for none.
+/// A glyph being shaped: which, the cluster it is from, its GDEF class
+/// (1 base, 2 ligature, 3 mark, 4 component; `removedGlyph` for one a
+/// ligature took) and mark attachment class, and the ligature it is of:
+/// the ligature's id, and which of its components (from 1) a mark is on,
+/// or how many components a ligature has. `space` is how a space the font
+/// has no glyph for is drawn by its space glyph: as `spaceWidth` reads it,
+/// 0 for none. All but the glyph and the cluster are packed in `props`,
+/// so that a run of glyphs is 24 bytes a glyph.
 struct LayoutGlyph {
     var glyph: Int
     var cluster: Int
-    var codePoint: Int
-    var glyphClass: Int
-    var markClass: Int
-    var ligature: Int
-    var component: Int
-    var components: Int
-    var multiplied: Bool
-    var ignorable: Bool
-    var space: Int
+    // The class (bits 0 to 7), mark class (8 to 23), ligature (24 to 31),
+    // component (32 to 47) and components (48 to 63).
+    var props: U64
+    // Multiplied (bit 0), ignorable (bit 1) and the space's kind (2 to 7).
+    var flags: U8
+
+    init(glyph: Int, cluster: Int, glyphClass: Int, markClass: Int, ligature: Int, component: Int, components: Int, multiplied: Bool, ignorable: Bool, space: Int) {
+        self.glyph = glyph
+        self.cluster = cluster
+        props = 0
+        flags = 0
+        self.glyphClass = glyphClass
+        self.markClass = markClass
+        self.ligature = ligature
+        self.component = component
+        self.components = components
+        self.multiplied = multiplied
+        self.ignorable = ignorable
+        self.space = space
+    }
+
+    /// A class GDEF gives that is none of the four is no class.
+    var glyphClass: Int {
+        get => Int(props & 0xFF)
+        set { props = (props & ~0xFF) | U64(newValue >= 0 && newValue <= 4 ? newValue : (newValue == removedGlyph ? removedGlyph : 0)) }
+    }
+
+    var markClass: Int {
+        get => Int((props >> 8) & 0xFFFF)
+        set { props = (props & ~(0xFFFF << 8)) | U64(newValue & 0xFFFF) << 8 }
+    }
+
+    var ligature: Int {
+        get => Int((props >> 24) & 0xFF)
+        set { props = (props & ~(0xFF << 24)) | U64(newValue & 0xFF) << 24 }
+    }
+
+    var component: Int {
+        get => Int((props >> 32) & 0xFFFF)
+        set { props = (props & ~(0xFFFF << 32)) | U64(newValue & 0xFFFF) << 32 }
+    }
+
+    var components: Int {
+        get => Int(props >> 48)
+        set { props = (props & 0xFFFF_FFFF_FFFF) | U64(newValue & 0xFFFF) << 48 }
+    }
+
+    var multiplied: Bool {
+        get => (flags & 1) != 0
+        set { flags = newValue ? flags | 1 : flags & ~1 }
+    }
+
+    var ignorable: Bool {
+        get => (flags & 2) != 0
+        set { flags = newValue ? flags | 2 : flags & ~2 }
+    }
+
+    var space: Int {
+        get => Int(flags >> 2)
+        set { flags = (flags & 3) | U8(newValue & 0x3F) << 2 }
+    }
 }
 
 /// A glyph's position as it is made: its advance and offset, and the
 /// glyph it is attached to (`chain` from it, 0 none; `attachment` 1 a
-/// mark's, 2 a cursive one).
+/// mark's, 2 a cursive one). Each is kept in 32 bits, so that a run's
+/// positions are 24 bytes a glyph: a sum of a font's values past that
+/// wraps, as it would in HarfBuzz's.
 struct LayoutPosition {
-    var xAdvance: Int
-    var yAdvance: Int
-    var xOffset: Int
-    var yOffset: Int
-    var chain: Int
-    var attachment: Int
+    var xa: I32
+    var ya: I32
+    var xo: I32
+    var yo: I32
+    var link: I32
+    var kind: U8
+
+    init(xAdvance: Int, yAdvance: Int, xOffset: Int, yOffset: Int, chain: Int, attachment: Int) {
+        xa = xAdvance unchecked as I32
+        ya = yAdvance unchecked as I32
+        xo = xOffset unchecked as I32
+        yo = yOffset unchecked as I32
+        link = chain unchecked as I32
+        kind = attachment unchecked as U8
+    }
+
+    var xAdvance: Int {
+        get => Int(xa)
+        set { xa = newValue unchecked as I32 }
+    }
+
+    var yAdvance: Int {
+        get => Int(ya)
+        set { ya = newValue unchecked as I32 }
+    }
+
+    var xOffset: Int {
+        get => Int(xo)
+        set { xo = newValue unchecked as I32 }
+    }
+
+    var yOffset: Int {
+        get => Int(yo)
+        set { yo = newValue unchecked as I32 }
+    }
+
+    var chain: Int {
+        get => Int(link)
+        set { link = newValue unchecked as I32 }
+    }
+
+    var attachment: Int {
+        get => Int(kind)
+        set { kind = newValue unchecked as U8 }
+    }
 }
 
 /// What an input, backtrack or lookahead sequence of a context rule
@@ -81,7 +176,7 @@ fn digestRange(_ first: Int, _ last: Int, _ shift: Int) -> U64 {
 }
 
 /// The class of a glyph a ligature took, until the run is closed up.
-let removedGlyph = -1
+let removedGlyph = 0xFF
 
 /// The deepest nesting of contextual lookups applied.
 let layoutNesting = 16
@@ -98,6 +193,7 @@ struct LayoutEngine {
     var budget: Int
     var limit: Int
     var removed: Bool
+    var matched: Int[>..]
 
     init(_ glyphs: LayoutGlyph[>..], gdef: GlyphDefinitions, table: LayoutTable) {
         self.glyphs = glyphs
@@ -110,6 +206,7 @@ struct LayoutEngine {
         budget = 64 * glyphs.count + 4096
         limit = 32 * glyphs.count + 1024
         removed = false
+        matched = []
     }
 
     /// The table's lookups applied from here on: GPOS's after GSUB's.
@@ -186,7 +283,15 @@ struct LayoutEngine {
     /// over skipped (and ignorables that do not match); empty where the
     /// input does not match.
     fn matchInput(_ start: Int, _ count: Int, _ m: SequenceMatcher, _ flag: Int, _ markSet: Int) -> Int[>..] {
-        var result: Int[>..] = [start]
+        var result: Int[>..] = []
+        return matchInput(start, count, m, flag, markSet, into: &result) ? result : []
+    }
+
+    /// Whether the input matches from `start`, where its glyphs are put in
+    /// `result` (emptied first), so that a buffer is used again.
+    fn matchInput(_ start: Int, _ count: Int, _ m: SequenceMatcher, _ flag: Int, _ markSet: Int, into result: inout Int[>..]) -> Bool {
+        result.removeAll(keepingCapacity: true)
+        result.append(start)
         var j = start
         for k in 0..<(count - 1) {
             j += 1
@@ -207,11 +312,11 @@ struct LayoutEngine {
                 break
             }
             if !found {
-                return []
+                return false
             }
             result.append(j)
         }
-        return result
+        return true
     }
 
     /// Whether the `count` glyphs before `start` are the backtrack
@@ -364,8 +469,11 @@ struct LayoutEngine {
         if budget <= 0 {
             return -1
         }
-        for s in lookup.subtables {
-            let next = substituting ? substitute(lookup.type, s, i, lookup.flag, lookup.markSet, depth) : position(lookup.type, s, i, lookup.flag, lookup.markSet, depth)
+        let type = lookup.type
+        let flag = lookup.flag
+        for k in 0..<lookup.subtables.count {
+            let s = lookup.subtables[k]
+            let next = substituting ? substitute(type, s, i, flag, lookup.markSet, depth) : position(type, s, i, flag, lookup.markSet, depth)
             if next >= 0 {
                 return next
             }

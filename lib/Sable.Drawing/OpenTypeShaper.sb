@@ -45,44 +45,87 @@ public struct OpenTypeShaper: Shaper, Sendable {
     }
 
     public fn shape(_ text: String, font: Font) -> ShapedGlyph[>..] {
-        var codes: Int[>..] = []
-        var offsets: Int[>..] = []
-        codes.reserveCapacity(text.utf8Count)
-        offsets.reserveCapacity(text.utf8Count)
+        let layout = try? OpenTypeLayout(font)
+        let gdef = layout?.gdef ?? GlyphDefinitions(LayoutBytes(font.bytes, none))
+        let languageTag: U32? = language == none ? none : openTypeLanguage(language!)
+        // The glyphs of the whole text, and where each script's run starts.
+        var glyphs: LayoutGlyph[>..] = []
+        glyphs.reserveCapacity(text.utf8Count)
+        var starts: Int[>..] = [0]
+        var scripts: U32[>..] = [script == none ? 0 : layoutTag(script!)]
         var offset = 0
         for c in text.scalars {
             let code = c.codePoint
-            codes.append(code)
-            offsets.append(offset)
+            if script == none {
+                let s = scriptTag(code)
+                if s != 0 && s != scripts[scripts.count - 1] {
+                    if scripts[scripts.count - 1] == 0 {
+                        scripts[scripts.count - 1] = s
+                    } else {
+                        starts.append(glyphs.count)
+                        scripts.append(s)
+                    }
+                }
+            }
+            glyphs.append(layoutGlyph(c, offset, glyphs.isEmpty ? -1 : glyphs[glyphs.count - 1].cluster, gdef, font))
             offset += code < 0x80 ? 1 : (code < 0x800 ? 2 : (code < 0x10000 ? 3 : 4))
         }
         var result: ShapedGlyph[>..] = []
-        result.reserveCapacity(codes.count)
-        let layout = try? OpenTypeLayout(font)
-        let languageTag: U32? = language == none ? none : openTypeLanguage(language!)
-        if let s = script {
-            shapeRun(codes, offsets, 0, codes.count, layoutTag(s), languageTag, layout, font, &result)
+        result.reserveCapacity(glyphs.count)
+        if starts.count == 1 {
+            shapeRun(&glyphs, scripts[0] == 0 ? layoutTag("DFLT") : scripts[0], languageTag, layout, gdef, font, &result)
             return result
         }
-        var start = 0
-        var current: U32 = 0
-        for k in 0..<codes.count {
-            let s = scriptTag(codes[k])
-            if s == 0 {
-                continue
+        for k in 0..<starts.count {
+            let end = k + 1 < starts.count ? starts[k + 1] : glyphs.count
+            var run: LayoutGlyph[>..] = []
+            run.reserveCapacity(end - starts[k])
+            for i in starts[k]..<end {
+                run.append(glyphs[i])
             }
-            if current == 0 {
-                current = s
-            } else if s != current {
-                shapeRun(codes, offsets, start, k, current, languageTag, layout, font, &result)
-                start = k
-                current = s
-            }
-        }
-        if start < codes.count {
-            shapeRun(codes, offsets, start, codes.count, current == 0 ? layoutTag("DFLT") : current, languageTag, layout, font, &result)
+            shapeRun(&run, scripts[k], languageTag, layout, gdef, font, &result)
         }
         return result
+    }
+
+    /// The glyph of the character, from `offset` in the text: its cmap's
+    /// (or the space's for a space the font lacks), its class (GDEF's, or
+    /// a mark for a nonspacing mark), and its cluster, the one before's
+    /// (`previous`, -1 for none) for a mark, a ZWJ, an emoji modifier or a
+    /// tag.
+    fn layoutGlyph(_ c: Char, _ offset: Int, _ previous: Int, _ gdef: GlyphDefinitions, _ font: Font) -> LayoutGlyph {
+        let code = c.codePoint
+        var glyph = 0
+        var space = 0
+        if let g = font.glyph(for: c) {
+            glyph = Int(g.value)
+        } else if let s = font.glyph(for: ' ') {
+            space = spaceKind(code)
+            glyph = space == 0 ? 0 : Int(s.value)
+        }
+        if glyph == 0 && code == 0x2011 {
+            glyph = Int((font.glyph(for: '\u{2010}') ?? GlyphID.notdef).value)
+        }
+        let ignorable = isDefaultIgnorable(code)
+        // No mark is below U+0300.
+        var mark = false
+        var nonspacing = false
+        if code >= 0x300 {
+            let category = c.generalCategory
+            mark = category.isMark
+            nonspacing = category == GeneralCategory.NonspacingMark
+        }
+        var glyphClass = nonspacing && !ignorable ? 3 : 1
+        var markClass = 0
+        if gdef.hasClasses {
+            glyphClass = gdef.glyphClass(glyph)
+            markClass = gdef.markClass(glyph)
+        }
+        var cluster = offset
+        if previous >= 0 && (mark || code == 0x200D || (code >= 0x1F3FB && code <= 0x1F3FF) || (code >= 0xE0020 && code <= 0xE007F)) {
+            cluster = previous
+        }
+        return LayoutGlyph(glyph: glyph, cluster: cluster, glyphClass: glyphClass, markClass: markClass, ligature: 0, component: 0, components: 1, multiplied: false, ignorable: ignorable, space: space)
     }
 
     /// The tags of the table's default features and (`others`) those
@@ -103,52 +146,12 @@ public struct OpenTypeShaper: Shaper, Sendable {
         return tags
     }
 
-    /// The characters from `start` up to `end`, of the script, shaped and
-    /// appended to `result`.
-    fn shapeRun(_ codes: Int[:], _ offsets: Int[:], _ start: Int, _ end: Int, _ scriptTag: U32, _ languageTag: U32?, _ layout: OpenTypeLayout?, _ font: Font, _ result: inout ShapedGlyph[>..]) {
-        let gdef = layout?.gdef ?? GlyphDefinitions(LayoutBytes(font.bytes, none))
-        var glyphs: LayoutGlyph[>..] = []
-        glyphs.reserveCapacity(end - start)
-        for k in start..<end {
-            let code = codes[k]
-            var glyph = 0
-            var space = 0
-            let character = Char.fromCodePoint(value: code)
-            if let c = character {
-                if let g = font.glyph(for: c) {
-                    glyph = Int(g.value)
-                } else if let s = font.glyph(for: ' ') {
-                    space = spaceKind(code)
-                    glyph = space == 0 ? 0 : Int(s.value)
-                }
-                if glyph == 0 && code == 0x2011 {
-                    glyph = Int((font.glyph(for: '\u{2010}') ?? GlyphID.notdef).value)
-                }
-            }
-            let ignorable = isDefaultIgnorable(code)
-            // No mark is below U+0300.
-            var mark = false
-            var nonspacing = false
-            if code >= 0x300 {
-                if let c = character {
-                    let category = c.generalCategory
-                    mark = category.isMark
-                    nonspacing = category == GeneralCategory.NonspacingMark
-                }
-            }
-            var glyphClass = nonspacing && !ignorable ? 3 : 1
-            var markClass = 0
-            if gdef.hasClasses {
-                glyphClass = gdef.glyphClass(glyph)
-                markClass = gdef.markClass(glyph)
-            }
-            var cluster = offsets[k]
-            if !glyphs.isEmpty && (mark || code == 0x200D || (code >= 0x1F3FB && code <= 0x1F3FF) || (code >= 0xE0020 && code <= 0xE007F)) {
-                cluster = glyphs[glyphs.count - 1].cluster
-            }
-            glyphs.append(LayoutGlyph(glyph: glyph, cluster: cluster, codePoint: code, glyphClass: glyphClass, markClass: markClass, ligature: 0, component: 0, components: 1, multiplied: false, ignorable: ignorable, space: space))
-        }
+    /// The glyphs of a run of the script shaped and appended to `result`.
+    fn shapeRun(_ glyphs: inout LayoutGlyph[>..], _ scriptTag: U32, _ languageTag: U32?, _ layout: OpenTypeLayout?, _ gdef: GlyphDefinitions, _ font: Font, _ result: inout ShapedGlyph[>..]) {
         var engine = LayoutEngine(glyphs, gdef: gdef, table: layout?.gsub ?? LayoutTable(LayoutBytes(font.bytes, none), extensionType: 7))
+        // The engine's are then the only reference to them, and are changed
+        // where they are.
+        glyphs = []
         let kernOn = features[Feature("kern")] ?? true
         var positioned = false
         var gposKern = false

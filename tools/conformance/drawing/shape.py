@@ -20,11 +20,13 @@ with the reason, when it needs what tier 1 has not: a script of tier 2 or 3
 variations, AAT tables, a cluster level other than 0, context before or
 after the text, a font collection, or CFF glyph names. A CFF font's case
 that needs no glyph names is shaped from a copy of the font made TrueType
-in flavour (empty glyf and loca added, in `--fonts` if given), since Font
+in flavour (its outlines left out and an empty glyf and loca added, in
+`--fonts` if given), since Font
 reads only TrueType outlines; shaping reads none.
 
-`--pick` writes the named cases (file:line) that pass, with their fonts'
-names, as tests/lib/Sable.Drawing/shaping/cases.txt reads them.
+`--pick` writes the named cases (file:line) that pass and were written with
+--ned or --no-positions, as tests/lib/Sable.Drawing/shaping/cases.txt has
+them for ShapingTests to read (a CFF font's by its TrueType copy's name).
 """
 
 import pathlib
@@ -71,6 +73,7 @@ class Sfnt:
 
     def __init__(self, data):
         self.data = data
+        self.file = ""
         version, count = struct.unpack_from(">IH", data, 0)
         if version == 0x74746366:
             raise Skip("a font collection")
@@ -123,7 +126,7 @@ class Sfnt:
     def truetype(self):
         """The font as a TrueType-flavoured sfnt: its tables, an empty
         glyf, a short loca of zeros, and head saying so."""
-        tables = {tag: self.table(tag) for tag in self.tables if tag not in ("glyf", "loca")}
+        tables = {tag: self.table(tag) for tag in self.tables if tag not in ("glyf", "loca", "CFF ", "CFF2", "VORG")}
         head = bytearray(tables["head"])
         struct.pack_into(">h", head, 50, 0)
         tables["head"] = bytes(head)
@@ -278,6 +281,27 @@ def written(font, answer, codes, want):
     return "[" + "|".join(parts) + "]"
 
 
+def case_line(path, number, font, codes, features, expected, want):
+    """A case as ShapingTests reads it, from HarfBuzz's expected glyphs,
+    written with --ned or --no-positions: where it is from, the font's file
+    name, the code points, the features, then each glyph as its id and, for
+    --ned, where it is drawn (the pen's x plus its offset, and its y
+    offset) between spaces, a bar between glyphs."""
+    ids = {font.name(g): g for g in range(font.glyph_count)}
+    glyphs = []
+    for item in expected.strip("[]").split("|"):
+        name, _, at = item.partition("@")
+        name = name.split("=")[0]
+        glyph = ids[name] if want["names"] else int(name)
+        if want["positions"]:
+            x, y = at.split(",") if at else ("0", "0")
+            glyphs.append(f"{glyph} {x} {y}")
+        else:
+            glyphs.append(f"{glyph}")
+    hexes = ",".join(f"{c:X}" for c in codes)
+    return f"{path.parent.parent.name}/{path.name}:{number};{font.file};{hexes};{features};{'|'.join(glyphs)}\n"
+
+
 def cases(data, only):
     for suite in ("in-house", "aots", "text-rendering-tests"):
         directory = data / suite / "tests"
@@ -320,6 +344,7 @@ def main(args):
     made = pathlib.Path(args[args.index("--fonts") + 1]) if "--fonts" in args else pathlib.Path(scratch.name)
     requests = []
     pending = []
+    request_features = {}
     for suite, path, number, (font_name, options, unicodes, expected) in cases(data, only):
         part = f"{suite}/{path.stem}"
         if expected.strip() == "*":
@@ -333,6 +358,7 @@ def main(args):
             if font_path not in fonts:
                 try:
                     fonts[font_path] = Sfnt(font_path.read_bytes())
+                    fonts[font_path].file = font_path.stem + ".ttf" if fonts[font_path].cff else font_path.name
                 except Skip as why:
                     fonts[font_path] = why
                 except (struct.error, KeyError):
@@ -357,6 +383,7 @@ def main(args):
             continue
         requests.append("\t".join(["shape", str(load), features, script, language, ",".join(f"{c:X}" for c in codes)]))
         pending.append((part, path, number, font, codes, want, expected))
+        request_features[f"{path.name}:{number}"] = features
     answers = ask(program, requests) if requests else []
     for (part, path, number, font, codes, want, expected), answer in zip(pending, answers):
         name = f"{path.name}:{number}"
@@ -371,13 +398,16 @@ def main(args):
         if show and got == expected:
             print(f"PASS {name}")
         if pick and name in pick[1] and got == expected:
-            picked.append((path, number))
+            if want["positions"] and want["advances"]:
+                print(f"not picked, written with advances: {name}")
+            else:
+                picked.append((path, number, font, codes, request_features[name], expected, want))
     if pick:
         out, _ = pick
         lines = []
-        for path, number in picked:
-            lines.append(path.read_text(encoding="utf-8").splitlines()[number - 1].strip())
-        out.write_text("\n".join(lines) + "\n")
+        for path, number, font, codes, features, expected, want in picked:
+            lines.append(case_line(path, number, font, codes, features, expected, want))
+        out.write_text("".join(lines))
         print(f"wrote {len(lines)} cases to {out}")
     tally.finish()
 

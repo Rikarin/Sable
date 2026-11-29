@@ -6990,34 +6990,63 @@ public sealed partial class Binder {
         }
     }
 
-    /// <summary>An integer or float literal: a value that could be several types.</summary>
     /// <summary>
-    ///     A tuple literal's conversion to the tuple type a parameter wants,
-    ///     element by element, where a literal among them takes its element's
-    ///     type: <c>(0, 1)</c> for an <c>(F32, F32)</c>. Null where it is not
-    ///     such a tuple, or an element does not convert.
+    ///     The conversion of an argument whose parts take their types from
+    ///     the parameter's (<see cref="TakesParameterType" />) to the type
+    ///     <paramref name="wanted" />, part by part, as binding it again with
+    ///     that type will type them: <c>(0, 1)</c> for an <c>(F32, F32)</c>,
+    ///     <c>(path, .NonZero)</c> for a <c>(Path2D, FillRule)</c>,
+    ///     <c>[[0x42]]</c> for a <c>U8[:][:]</c>, <c>c ? 0 : 0x11</c> for a
+    ///     <c>U8</c>. Null where it is no such argument, or a part does not
+    ///     convert.
     /// </summary>
-    ConversionKind? ClassifyTupleOfLiterals(BoundExpression argument, TypeSymbol wanted) {
-        if (argument is not BoundTuple { Syntax: TupleExpressionSyntax syntax } tuple
-            || Expand(wanted) is not TupleTypeSymbol target
-            || target.ElementTypes.Length != tuple.Elements.Length
-            || !syntax.Elements.Any(static e => IsLiteralOnly(e.Expression))) {
-            return null;
+    ConversionKind? ClassifyByContext(BoundExpression argument, TypeSymbol wanted) =>
+        argument.Syntax is ExpressionSyntax syntax && TakesParameterType(syntax)
+            ? ClassifyPart(syntax, wanted)
+            : null;
+
+    ConversionKind? ClassifyPart(ExpressionSyntax syntax, TypeSymbol wanted) {
+        syntax = Unparenthesised(syntax);
+        var target = Expand(wanted);
+        switch (syntax) {
+            case ImplicitMemberAccessExpressionSyntax or InvocationExpressionSyntax { Expression: ImplicitMemberAccessExpressionSyntax }:
+                return target is null or FunctionTypeSymbol || IsMisshapen(syntax, wanted) ? null : ConversionKind.LiteralTyping;
+
+            case TupleExpressionSyntax tuple when IsTypedByContext(tuple):
+                return target is TupleTypeSymbol { ElementTypes: var types } && types.Length == tuple.Elements.Count
+                    ? Combine(tuple.Elements.Select((e, k) => ClassifyPart(e.Expression, types[k])))
+                    : null;
+
+            case ArrayExpressionSyntax { Elements.Count: > 0 } array when IsTypedByContext(array):
+                return target is ArrayTypeSymbol { ElementType: var element }
+                    ? Combine(array.Elements.Select(e => ClassifyPart(e, element)))
+                    : null;
+
+            case ConditionalExpressionSyntax conditional when IsTypedByContext(conditional):
+                return Combine([ClassifyPart(conditional.WhenTrue, wanted), ClassifyPart(conditional.WhenFalse, wanted)]);
+
+            default:
+                return GetBound(syntax) is BoundExpression bound
+                    ? _conversions.Classify(bound.Type, wanted, IsLiteral(bound) || IsLiteralOnly(syntax))
+                    : null;
         }
 
-        var kind = ConversionKind.Identity;
-        for (var k = 0; k < tuple.Elements.Length; k++) {
-            var element = tuple.Elements[k];
-            if (_conversions.Classify(element.Type, target.ElementTypes[k], IsLiteral(element) || IsLiteralOnly(element.Syntax)) is not { } each) {
-                return null;
+        // Identity where every part is its own type already, a literal's
+        // typing where one is not, and nothing where one does not fit.
+        static ConversionKind? Combine(IEnumerable<ConversionKind?> parts) {
+            var kind = ConversionKind.Identity;
+            foreach (var part in parts) {
+                if (part is not { } each) {
+                    return null;
+                }
+
+                if (each != ConversionKind.Identity) {
+                    kind = ConversionKind.LiteralTyping;
+                }
             }
 
-            if (each != ConversionKind.Identity) {
-                kind = ConversionKind.LiteralTyping;
-            }
+            return kind;
         }
-
-        return kind;
     }
 
     bool IsNumericLiteral(BoundExpression expression) =>
@@ -7407,10 +7436,11 @@ public sealed partial class Binder {
                 }
             }
 
-            var conversion = KeepsItsElements(arguments[i], wanted)
-                ? null
-                : ClassifyTupleOfLiterals(arguments[i], wanted)
-                  ?? _conversions.Classify(arguments[i].Type, wanted, IsLiteral(arguments[i]) || IsLiteralOnly(arguments[i].Syntax));
+            var byContext = ClassifyByContext(arguments[i], wanted);
+            var conversion = byContext
+                             ?? (KeepsItsElements(arguments[i], wanted)
+                                 ? null
+                                 : _conversions.Classify(arguments[i].Type, wanted, IsLiteral(arguments[i]) || IsLiteralOnly(arguments[i].Syntax)));
 
             // An '@autoclosure' parameter passed on bare is the overload it
             // was meant for, and is told to call it (S3516).
@@ -7419,7 +7449,8 @@ public sealed partial class Binder {
             }
 
             // An array literal whose elements each become what the parameter's are.
-            var inconsistent = arguments[i] is BoundArray { AsWritten.IsDefaultOrEmpty: false } && TypeSubstitution.ContainsError(arguments[i].Type);
+            // One whose parts are typed by the parameter's is consistent once they are.
+            var inconsistent = byContext is null && arguments[i] is BoundArray { AsWritten.IsDefaultOrEmpty: false } && TypeSubstitution.ContainsError(arguments[i].Type);
             if ((conversion is null || inconsistent) && FitsBoxed(arguments[i], wanted)) {
                 cost += Conversions.Cost(ConversionKind.Existential) + 1;
                 continue;
@@ -7561,15 +7592,45 @@ public sealed partial class Binder {
                         next = reach;
                     }
                 }
+            } else {
+                // An argument without a label passes over a labelled parameter
+                // with a default when the arguments left are no more than the
+                // parameters after it that need one, as a trailing closure
+                // would: 'cast(ray, { … })' of 'cast(_ ray: Ray, within:
+                // F32 = .infinity, _ visit: (Hit) -> Bool)' leaves 'within'
+                // its default.
+                while (next < parameters.Length - 1
+                       && parameters[next] is { HasDefaultValue: true, IsDeclared: true, IsVariadic: false, Label: not "_" }
+                       && count - i <= Needed(parameters, next + 1)) {
+                    next++;
+                }
             }
 
-            slots[i] = next < parameters.Length && parameters[next].IsVariadic ? next : next++;
+            slots[i] =next < parameters.Length && parameters[next].IsVariadic ? next : next++;
         }
 
         return slots;
 
         static bool Names(ParameterSymbol parameter, string label) =>
             string.Equals(parameter.Label ?? parameter.Name, label, StringComparison.Ordinal);
+
+        // The parameters from 'from' on that an argument must be passed for;
+        // with a variadic one among them, which takes what is left, -1, so
+        // that nothing is passed over for them.
+        static int Needed(ImmutableArray<ParameterSymbol> parameters, int from) {
+            var needed = 0;
+            for (var p = from; p < parameters.Length; p++) {
+                if (parameters[p].IsVariadic) {
+                    return -1;
+                }
+
+                if (!parameters[p].HasDefaultValue && MemberwiseField(parameters[p]) is null) {
+                    needed++;
+                }
+            }
+
+            return needed;
+        }
 
         static bool ResemblesFunction(TypeSymbol type) =>
             type switch {
@@ -7647,10 +7708,30 @@ public sealed partial class Binder {
         syntax switch {
             LiteralExpressionSyntax => false,
             ParenthesizedExpressionSyntax parenthesized => TakesParameterType(parenthesized.Expression),
-            ArrayExpressionSyntax array => array.Elements.Any(TakesParameterType),
-            // '(0, 1)' for an '(F32, F32)': each literal takes its element's type.
-            TupleExpressionSyntax tuple => tuple.Elements.Any(static e => IsLiteralOnly(e.Expression) || TakesParameterType(e.Expression)),
-            _ => IsLiteralOnly(syntax),
+            // '[1, 2]' is typed by its conversion already, as a bare literal
+            // is; '[[1, 2]]' and '[c ? 1 : 2]' are not.
+            ArrayExpressionSyntax array => array.Elements.Any(static e => Unparenthesised(e) is not LiteralExpressionSyntax && IsTypedByContext(e)),
+            _ => IsTypedByContext(syntax),
+        };
+
+    /// <summary>
+    ///     A part of an argument whose type is the one its place in the
+    ///     parameter's type gives it: a number literal or an expression of
+    ///     them, a member named alone (<c>.NonZero</c>), an array literal,
+    ///     and a tuple or conditional with one among its parts, at any depth —
+    ///     <c>(path, .NonZero)</c> for a <c>(Path2D, FillRule)</c>,
+    ///     <c>[[0x42]]</c> for a <c>U8[:][:]</c>, <c>c ? 0 : 0x11</c> for a
+    ///     <c>U8</c>.
+    /// </summary>
+    static bool IsTypedByContext(ExpressionSyntax syntax) =>
+        Unparenthesised(syntax) switch {
+            ImplicitMemberAccessExpressionSyntax => true,
+            InvocationExpressionSyntax { Expression: ImplicitMemberAccessExpressionSyntax } => true,
+            TupleExpressionSyntax tuple => tuple.Elements.Any(static e => IsTypedByContext(e.Expression)),
+            // An array literal has no storage kind of its own: '[["a"]]' is a 'String[:][:]' where one is wanted.
+            ArrayExpressionSyntax { Elements.Count: > 0 } => true,
+            ConditionalExpressionSyntax conditional => IsTypedByContext(conditional.WhenTrue) || IsTypedByContext(conditional.WhenFalse),
+            var other => IsLiteralOnly(other),
         };
 
     /// <summary>The type an argument for <paramref name="parameter" /> is bound to, once the call is resolved: null while inference has left it open.</summary>

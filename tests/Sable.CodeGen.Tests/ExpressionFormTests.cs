@@ -382,4 +382,60 @@ public sealed class ExpressionFormTests {
                 }
             """
         );
+
+    [Fact]
+    public void AnArgumentsPartsTakeTheirTypesFromTheParameters() =>
+        // #387, #388, #391: a member named alone in a tuple, a conditional of
+        // literals and an array literal of array literals are typed by the
+        // parameter they are passed to.
+        Prints(
+            "2 1\n[2, 17, 1, 0]\n9\n[66, 67, 7]\n4 2\n",
+            """
+            enum Rule { NonZero, EvenOdd }
+            fn byte(_ x: U8) -> U8 { return x }
+            fn flatten(_ rows: U8[>..][>..]) -> U8[>..] {
+                var all: U8[>..] = []
+                for row in rows { all.append(contentsOf: row) }
+                return all
+            }
+            fn count(_ cube: U8[>..][>..][>..]) -> Int { return cube.count + cube[0].count }
+            """,
+            """
+                let name = "a"
+                var shapes: (String, Rule)[>..] = []
+                shapes.append((name, .NonZero))
+                shapes.append((name, .EvenOdd))
+                var nonZero = 0
+                for s in shapes { if s.1 == .NonZero { nonZero += 1 } }
+                print("\(shapes.count) \(nonZero)")
+                var bytes: U8[>..] = []
+                for c in [1, 0] {
+                    bytes.append(contentsOf: [U8(c + 1), c == 0 ? 0x00 : 0x11])
+                }
+                print(bytes)
+                print(byte(bytes.count == 4 ? 9 : 0xFF))
+                print(flatten([[0x42, 0x43], [7]]))
+                print("\(count([[[1, 2], [3]], [[4]]])) \(count([[[255]]]))")
+            """
+        );
+
+    [Fact]
+    public void AClosureInParenthesesPassesOverADefaultedLabelledParameter() =>
+        // #385: as a trailing closure does.
+        Prints(
+            "100.0\n100.0\n1.0\n",
+            """
+            struct Tree {
+                fn cast(_ ray: Int, within: F32 = 100, _ visit: (Int) -> Bool) -> F32 {
+                    return visit(ray) ? within : 0
+                }
+            }
+            """,
+            """
+                let tree = Tree()
+                print(tree.cast(3, { hit in hit > 2 }))
+                print(tree.cast(3) { hit in hit > 2 })
+                print(tree.cast(3, within: 1, { hit in hit > 2 }))
+            """
+        );
 }

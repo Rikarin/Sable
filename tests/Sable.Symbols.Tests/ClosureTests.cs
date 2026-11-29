@@ -362,6 +362,36 @@ public sealed class ClosureTests {
     public void ATrailingClosureGoesToTheNextParameterThatTakesOneLabelledOrNot(string body, string expected) =>
         Assert.Equal(expected, TypeOfLast(body, Labelled));
 
+    // #385: in the parentheses, as after them, a closure passes over a
+    // labelled parameter with a default to reach the one it is for.
+    const string Cast = """
+                        fn cast(_ ray: Int, within: F32 = 100, _ visit: (Int) -> Bool) -> F32 { return visit(ray) ? within : 0 }
+                        fn sum(_ first: Int, scale: Int = 1, _ rest: Int...) -> Int { return first * scale + rest.count }
+                        """;
+
+    [Theory]
+    [InlineData("let v = cast(3, { hit in hit > 2 })", "F32")]
+    [InlineData("let v = cast(3) { hit in hit > 2 }", "F32")]
+    [InlineData("let v = cast(3, within: 1, { hit in hit > 2 })", "F32")]
+    [InlineData("let v = cast(3, 1, { hit in hit > 2 })", "F32")]
+    [InlineData("let v = sum(1, 2, 3)", "Int")]
+    public void AnArgumentInParenthesesPassesOverADefaultedLabelledParameter(string body, string expected) =>
+        Assert.Equal(expected, TypeOfLast(body, Cast));
+
+    [Fact]
+    public void APassedOverParameterKeepsItsDefault() {
+        var (compilation, tree) = Compile("let v = cast(3, { hit in hit > 2 })", Cast);
+        Assert.DoesNotContain(compilation.GetAllDiagnostics(), static d => d.Severity == DiagnosticSeverity.Error);
+        var model = compilation.GetSemanticModel(tree);
+        var call = tree.Root.DescendantNodes().OfType<InvocationExpressionSyntax>().Single(static c => c.Expression is IdentifierNameSyntax { Identifier.Text: "cast" });
+        var closure = call.ArgumentList!.Arguments[1].Expression;
+        Assert.Equal("(Int) -> Bool", model.GetTypeOf(closure)!.ToDisplayString());
+    }
+
+    [Fact]
+    public void AClosureInParenthesesStillNeedsTheLabelOfTheParameterItReaches() =>
+        Assert.Contains(ErrorsIn("let v = scaled(3, { $0 + 1 })", Labelled), static e => e.Code == ErrorCode.ERR_NoMatchingOverload);
+
     [Fact]
     public void ATrailingClosureIsNotAnAutoclosuresArgument() =>
         Assert.Equal("Int", TypeOfLast("let v = check(3) { $0 + 1 }", """

@@ -118,7 +118,7 @@ public sealed class DebugCommand : PackageCommand {
         }
 
         if (!NativeBuild.IsAvailable()) {
-            Console.Error.WriteLine($"sable: cannot run '{NativeBuild.CompilerPath}'; set CC to a clang that can link for this platform");
+            Console.Error.WriteLine($"sable: {NativeBuild.MissingCompilerMessage}");
             return 1;
         }
 

@@ -442,7 +442,7 @@ public static class PackageBuilder {
 
             foreach (var bin in bins) {
                 if (!NativeObjects.CompilerAvailable) {
-                    environment.Error.WriteLine($"error: cannot run '{NativeBuild.CompilerPath}'; set CC to a clang that can link for this platform");
+                    environment.Error.WriteLine($"error: {NativeBuild.MissingCompilerMessage}");
                     return null;
                 }
 
@@ -511,7 +511,7 @@ public static class PackageBuilder {
         BuildTimings? timings
     ) {
         if (!NativeObjects.CompilerAvailable) {
-            environment.Error.WriteLine($"error: cannot run '{NativeBuild.CompilerPath}'; set CC to a clang that can link for this platform");
+            environment.Error.WriteLine($"error: {NativeBuild.MissingCompilerMessage}");
             return false;
         }
 

@@ -9,18 +9,22 @@ public sealed class ToolchainCommand : PackageCommand {
 
     public override string Usage => """
         usage: sable toolchain list
-               sable toolchain install <version> --from <build>
+               sable toolchain install <version> [--from <build>]
                sable toolchain uninstall <version>
                sable toolchain pin <version>
 
           list                       the installed toolchains, this one, and the pin in effect here
-          install <version> --from   install a toolchain from a build of it: a directory with sable
+          install <version>          download the released toolchain for this platform, check it
+                                     against the release's SHA256SUMS and install it
+            --from <build>           install it from a build of it instead: a directory with sable
                                      (or sable.dll) in it, or a .tar or .tar.gz of one
           uninstall <version>        remove an installed toolchain
           pin <version>              build this workspace with that toolchain: writes sable-toolchain
                                      at its root, which 'sable' then hands every command to
 
-        Toolchains live in $SABLE_HOME/toolchains (default ~/.sable/toolchains).
+        Toolchains live in $SABLE_HOME/toolchains (default ~/.sable/toolchains). Releases are
+        downloaded from GitHub, or from $SABLE_RELEASES (a URL, or a directory laid out as
+        v<version>/sable-<version>-<platform>.tar.gz beside v<version>/SHA256SUMS).
         """;
 
     public override int Run(IReadOnlyList<string> arguments) {
@@ -32,7 +36,12 @@ public sealed class ToolchainCommand : PackageCommand {
                 Console.Error.WriteLine($"  Installed toolchain {version} in {installed}");
                 return 0;
             }),
-            ["install", var version] => Fail($"there are no released toolchains to download yet: install {version} from a build of it with 'sable toolchain install {version} --from <directory or archive>'"),
+            ["install", var version] => Guard(() => {
+                Console.Error.WriteLine($" Downloading toolchain {version} for {Toolchains.ReleasePlatform ?? "this platform"}");
+                var installed = Toolchains.Download(home, version, Toolchains.Releases);
+                Console.Error.WriteLine($"  Installed toolchain {version} in {installed}");
+                return 0;
+            }),
             ["uninstall", var version] => Guard(() => {
                 Toolchains.Uninstall(home, version);
                 Console.Error.WriteLine($"    Removed toolchain {version}");
@@ -42,7 +51,7 @@ public sealed class ToolchainCommand : PackageCommand {
                 var file = Toolchains.WritePin(Directory.GetCurrentDirectory(), version);
                 Console.Error.WriteLine($"      Pinned {Path.GetDirectoryName(file)} to toolchain {version}");
                 if (version != Toolchains.RunningVersion && Toolchains.Installed(home).All(t => t.Version != version)) {
-                    Console.Error.WriteLine($"warning: toolchain {version} is not installed: 'sable toolchain install {version} --from <build>' installs it");
+                    Console.Error.WriteLine($"warning: toolchain {version} is not installed: 'sable toolchain install {version}' installs it");
                 }
 
                 return 0;
@@ -63,10 +72,5 @@ public sealed class ToolchainCommand : PackageCommand {
         }
 
         return 0;
-    }
-
-    static int Fail(string message) {
-        Console.Error.WriteLine($"error: {message}");
-        return 1;
     }
 }

@@ -825,7 +825,10 @@ with standard output to logcat. Packaged by the SDK's build-tools —
 `aapt2 link` with the manifest and `android.jar`, the library under
 `lib/arm64-v8a/`, `zipalign`, `apksigner` with a debug key — and installed
 with `adb install`, started with `am start -W`; an AAB is `bundletool`'s.
-A JNI entry (`JNI_OnLoad`, `Java_<class>_<method>`) is for an app that has
+`tools/android/apk.sh <file.sb>` is that plan by hand, until the compiler
+does it: the file exports `sable_app_main`, which
+`tools/android/native_activity.c` runs; it made an APK that ran on the
+API 36.1 emulator. A JNI entry (`JNI_OnLoad`, `Java_<class>_<method>`) is for an app that has
 Java of its own and calls into Sable, the same library with more exports.
 
 *CI.* iOS needs a macOS runner with Xcode and an iOS simulator runtime,

@@ -2658,8 +2658,11 @@ the usage and a pointer to `--help` to the standard error with 2.
 - **Syntax.** `--name value`, `--name=value`, `-n value`, `-nvalue`,
   flags bundled (`-vq`, `-vv` counted), `--` ending the options, and a
   negative number taken as a value. A subcommand's options are added to
-  its parents'. `ArgumentToken.read` is the reading before any option is
-  known, which Sable.Configuration's provider shares.
+  its parents'. An option that `repeats` keeps each occurrence's value;
+  one that `takesSeveral` takes every value after one occurrence, up to the
+  next option or `--` (`-D A B`, clap's `num_args(1..)`), and its help
+  writes it `<define>...`. `ArgumentToken.read` is the reading before any
+  option is known, which Sable.Configuration's provider shares.
 - **Fallbacks.** An option not given is its environment variable's value,
   then its default; `isRequired` makes it an error to have neither.
   `choices` limits its values.

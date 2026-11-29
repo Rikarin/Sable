@@ -595,6 +595,14 @@ public sealed class SilParser {
         if (Accept(":")) {
             type.Superclass = _module.FindType(TypeName("a superclass")) as ClassType
                 ?? throw Error("a class's superclass must be a class");
+
+            // Every walk up a class's superclasses ends: none is the class itself.
+            for (var at = type.Superclass; at is not null; at = at.Superclass) {
+                if (ReferenceEquals(at, type)) {
+                    type.Superclass = null;
+                    throw Error($"the class {type.Name} inherits from itself");
+                }
+            }
         }
 
         Expect("{");

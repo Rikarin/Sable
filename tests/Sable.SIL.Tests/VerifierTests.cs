@@ -311,6 +311,9 @@ public sealed class VerifierTests {
     [InlineData("sil @f : $() -> () {\nbb0:\n  return loc -1:1\n}", "expected a line but found '-1'")]
     [InlineData("sil @f : $() -> Int {\nbb0:\n  %0 = load [trivial] %0\n  return %0\n}", "load needs its operand defined")]
     [InlineData("sil @f : $() -> Int {\nbb0:\n  br bb2\nbb1:\n  %0 = load [trivial] %1\n  return %0\nbb2:\n  %1 = load [trivial] %0\n  br bb1\n}", "load needs its operand defined")]
+    // What the SIL fuzz target found: a class its own superclass, which the verifier then walked up for ever.
+    [InlineData("sil_class M.Shape : M.Shape {}\nsil @f : $(M.Shape) -> () {\nbb0(%0 : $M.Shape):\n  return\n}", "the class M.Shape inherits from itself")]
+    [InlineData("sil_class A : B {}\nsil_class B : A {}", "the class B inherits from itself")]
     public void MalformedTextIsReportedWithItsLine(string sil, string complaint) {
         var error = Assert.Throws<SilParseException>(() => SilParser.Parse(sil));
         Assert.Contains(complaint, error.Message, StringComparison.Ordinal);

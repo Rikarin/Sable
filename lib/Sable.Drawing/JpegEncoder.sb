@@ -100,13 +100,17 @@ struct JpegEncoder {
     let restartInterval: Int
     /// Quantisation steps, luminance then chrominance, natural order.
     var steps: Int[>..]
+    /// Their reciprocals, as libjpeg-turbo's compute_reciprocal makes them
+    /// of 8 times each: the multiplier, the correction and the shift, each
+    /// 128 of them.
+    var divisors: Int[>..] = Int[>..](repeating: 0, count: 3 * 128)
     /// The strip at full resolution, and chroma halved.
     var luma: U8[>..]
     var cb: U8[>..]
     var cr: U8[>..]
     var cbHalf: U8[>..]
     var crHalf: U8[>..]
-    /// Quantised coefficients, a block's in zigzag order.
+    /// Quantised coefficients, a block's in natural order.
     var coefficients: I16[>..]
     var work: Int[64] = jpegZeroBlock
     /// Each table's code and length of each symbol: DC 0, AC 0, DC 1, AC 1.
@@ -141,6 +145,22 @@ struct JpegEncoder {
         steps = Int[>..](repeating: 0, count: 128)
         for i in 0..<128 {
             steps[i] = ((Int(jpegBaseQuantisation[i]) * scale + 50) / 100).max(1).min(255)
+            let divisor = steps[i] << 3
+            var r = 16 + divisor.log2()
+            var multiplier = (1 << r) / divisor
+            let fraction = (1 << r) % divisor
+            var correction = divisor / 2
+            if fraction == 0 {
+                multiplier = multiplier >> 1
+                r -= 1
+            } else if fraction <= divisor / 2 {
+                correction += 1
+            } else {
+                multiplier += 1
+            }
+            divisors[i] = multiplier
+            divisors[128 + i] = correction
+            divisors[256 + i] = r
         }
         let rows = 8 * factor
         luma = U8[>..](repeating: 0, count: rowLength * rows)
@@ -262,9 +282,9 @@ struct JpegEncoder {
                     let red = Int(p.r)
                     let green = Int(p.g)
                     let blue = Int(p.b)
-                    luma[at + x] = U8((19595 * red + 38470 * green + 7471 * blue + 32768) >> 16)
-                    cb[at + x] = U8((-11059 * red - 21709 * green + 32768 * blue + 8421375) >> 16)
-                    cr[at + x] = U8((32768 * red - 27439 * green - 5329 * blue + 8421375) >> 16)
+                    luma[at + x] = ((19595 * red + 38470 * green + 7471 * blue + 32768) >> 16) unchecked as U8
+                    cb[at + x] = ((-11059 * red - 21709 * green + 32768 * blue + 8421375) >> 16) unchecked as U8
+                    cr[at + x] = ((32768 * red - 27439 * green - 5329 * blue + 8421375) >> 16) unchecked as U8
                 }
             }
             for x in width..<rowLength {
@@ -284,8 +304,8 @@ struct JpegEncoder {
                 var bias = 1
                 for x in 0..<half {
                     let at = from + 2 * x
-                    cbHalf[r * half + x] = U8((Int(cb[at]) + Int(cb[at + 1]) + Int(cb[at + rowLength]) + Int(cb[at + rowLength + 1]) + bias) >> 2)
-                    crHalf[r * half + x] = U8((Int(cr[at]) + Int(cr[at + 1]) + Int(cr[at + rowLength]) + Int(cr[at + rowLength + 1]) + bias) >> 2)
+                    cbHalf[r * half + x] = ((Int(cb[at]) + Int(cb[at + 1]) + Int(cb[at + rowLength]) + Int(cb[at + rowLength + 1]) + bias) >> 2) unchecked as U8
+                    crHalf[r * half + x] = ((Int(cr[at]) + Int(cr[at + 1]) + Int(cr[at + rowLength]) + Int(cr[at + rowLength + 1]) + bias) >> 2) unchecked as U8
                     bias = bias ^ 3
                 }
             }
@@ -302,7 +322,7 @@ struct JpegEncoder {
                 for bx in 0..<factor {
                     if mx * factor + bx < blocksX && my * factor + by < blocksY {
                         jpegForwardDct(luma, by * 8 * rowLength + (mx * factor + bx) * 8, rowLength, &work)
-                        jpegQuantise(&work, steps, 0, &coefficients, o)
+                        jpegQuantise(&work, divisors, 0, &coefficients, o)
                     } else {
                         for i in 0..<64 {
                             coefficients[o + i] = 0
@@ -315,14 +335,14 @@ struct JpegEncoder {
             if components == 3 {
                 if factor == 2 {
                     jpegForwardDct(cbHalf, mx * 8, mcusX * 8, &work)
-                    jpegQuantise(&work, steps, 64, &coefficients, o)
+                    jpegQuantise(&work, divisors, 64, &coefficients, o)
                     jpegForwardDct(crHalf, mx * 8, mcusX * 8, &work)
-                    jpegQuantise(&work, steps, 64, &coefficients, o + 64)
+                    jpegQuantise(&work, divisors, 64, &coefficients, o + 64)
                 } else {
                     jpegForwardDct(cb, mx * 8, rowLength, &work)
-                    jpegQuantise(&work, steps, 64, &coefficients, o)
+                    jpegQuantise(&work, divisors, 64, &coefficients, o)
                     jpegForwardDct(cr, mx * 8, rowLength, &work)
-                    jpegQuantise(&work, steps, 64, &coefficients, o + 64)
+                    jpegQuantise(&work, divisors, 64, &coefficients, o + 64)
                 }
                 o += 128
             }
@@ -357,7 +377,7 @@ struct JpegEncoder {
                 let ac = (table + 1) * 256
                 var run = 0
                 for k in 1..<64 {
-                    let v = Int(coefficients[o + k])
+                    let v = Int(coefficients[o + Int(jpegZigzag[k])])
                     if v == 0 {
                         run += 1
                         continue
@@ -399,10 +419,10 @@ struct JpegEncoder {
         if bits >= 32 {
             bits -= 32
             let word = buffer >> bits
-            emit(U8((word >> 24) & 0xFF))
-            emit(U8((word >> 16) & 0xFF))
-            emit(U8((word >> 8) & 0xFF))
-            emit(U8(word & 0xFF))
+            emit((word >> 24) unchecked as U8)
+            emit((word >> 16) unchecked as U8)
+            emit((word >> 8) unchecked as U8)
+            emit(word unchecked as U8)
             buffer = buffer & ((1 << bits) - 1)
         }
     }
@@ -452,26 +472,17 @@ struct JpegEncoder {
 
 /// How many bits the magnitude of `v` is.
 @inline(always)
-fn jpegSize(_ v: Int) -> Int {
-    var magnitude = v < 0 ? -v : v
-    var size = 0
-    while magnitude != 0 {
-        magnitude = magnitude >> 1
-        size += 1
-    }
-    return size
-}
+fn jpegSize(_ v: Int) -> Int => 64 - (v < 0 ? -v : v).leadingZeroCount
 
-/// The block's DCT (8 times T.81's) quantised by the steps at `table`, as
-/// libjpeg's quantize rounds it, to `target` at `at`, in zigzag order.
+/// The block's DCT (8 times T.81's) quantised as libjpeg-turbo's quantize
+/// rounds it, by the reciprocals of the steps at `table`, to `target` at
+/// `at`, in natural order.
 @inline(always)
-fn jpegQuantise(_ d: inout Int[64], _ steps: Int[:], _ table: Int, _ target: inout I16[>..], _ at: Int) {
-    for k in 0..<64 {
-        let i = Int(jpegZigzag[k])
-        let divisor = steps[table + i] << 3
+fn jpegQuantise(_ d: inout Int[64], _ divisors: Int[:], _ table: Int, _ target: inout I16[>..], _ at: Int) {
+    for i in 0..<64 {
         let v = d[i]
-        let magnitude = ((v < 0 ? -v : v) + (divisor >> 1)) / divisor
-        target[at + k] = I16(v < 0 ? -magnitude : magnitude)
+        let magnitude = (((v < 0 ? -v : v) + divisors[128 + table + i]) * divisors[table + i]) >> divisors[256 + table + i]
+        target[at + i] = (v < 0 ? -magnitude : magnitude) unchecked as I16
     }
 }
 

@@ -34,9 +34,6 @@ public struct Canvas {
     /// The accumulation buffer, kept from one fill to the next.
     var raster: Rasterizer
 
-    /// A row's coverage.
-    var coverage: U8[>..]
-
     /// What moves the paths drawn into the canvas's pixels: identity at
     /// first, so a path's units are pixels.
     public var transform: Matrix3x2 = Matrix3x2.identity
@@ -52,7 +49,6 @@ public struct Canvas {
         precondition(width >= 0 && height >= 0, "a canvas of \(width) by \(height)")
         surface = Image<Rgba8>(width: width, height: height, fill: background.rgba8.premultiplied(), alphaMode: .Premultiplied)
         raster = Rasterizer()
-        coverage = U8[>..](repeating: 0, count: width)
     }
 
     /// How many pixels across.
@@ -93,37 +89,49 @@ public struct Canvas {
         }
     }
 
-    /// Composites the colour, premultiplied, through each row's coverage:
-    /// out = src × c + dst × (1 - srcα × c).
+    /// Composites the colour, premultiplied, through each row's coverage.
     mutating fn fillSolid(_ window: Rect, _ rule: FillRule, _ src: Rgba8) {
-        let sr = Int(src.r)
-        let sg = Int(src.g)
-        let sb = Int(src.b)
-        let sa = Int(src.a)
-        let stride = surface.stride
-        for y in 0..<window.height {
-            raster.sweep(y, rule, &coverage)
-            let rowStart = (window.y + y) * stride + window.x
-            for x in 0..<window.width {
-                let c = Int(coverage[x])
-                if c == 0 {
-                    continue
-                }
-                let at = rowStart + x
-                if c == 255 && sa == 255 {
-                    surface.pixels[at] = src
-                    continue
-                }
-                let ca = c == 255 ? sa : div255(sa * c)
-                let keep = 255 - ca
-                let d = surface.pixels[at]
-                let r = (c == 255 ? sr : div255(sr * c)) + div255(Int(d.r) * keep)
-                let g = (c == 255 ? sg : div255(sg * c)) + div255(Int(d.g) * keep)
-                let b = (c == 255 ? sb : div255(sb * c)) + div255(Int(d.b) * keep)
-                let a = ca + div255(Int(d.a) * keep)
-                surface.pixels[at] = Rgba8(r: U8(r > 255 ? 255 : r), g: U8(g > 255 ? 255 : g), b: U8(b > 255 ? 255 : b), a: U8(a > 255 ? 255 : a))
+        blend(&raster.cells, &surface.pixels, surface.stride, window, rule == .EvenOdd, src)
+    }
+}
+
+/// Sweeps each row of the window's cells to coverage, clearing them, and
+/// composites the colour through it onto the window's pixels: out = src × c
+/// + dst × (1 - srcα × c), premultiplied.
+fn blend(_ cells: inout F32[>..], _ pixels: inout Rgba8[>..], _ stride: Int, _ window: Rect, _ evenOdd: Bool, _ src: Rgba8) {
+    let sr = Int(src.r)
+    let sg = Int(src.g)
+    let sb = Int(src.b)
+    let sa = Int(src.a)
+    let width = window.width
+    let cellStride = width + 2
+    for y in 0..<window.height {
+        let rowStart = (window.y + y) * stride + window.x
+        let lineStart = y * cellStride
+        var sum: F32 = 0
+        for x in 0..<width {
+            sum += cells[lineStart + x]
+            cells[lineStart + x] = 0
+            let c = Int(coverageOf(sum, evenOdd))
+            if c == 0 {
+                continue
             }
+            let at = rowStart + x
+            if c == 255 && sa == 255 {
+                pixels[at] = src
+                continue
+            }
+            let ca = c == 255 ? sa : div255(sa * c)
+            let keep = 255 - ca
+            let d = pixels[at]
+            let r = (c == 255 ? sr : div255(sr * c)) + div255(Int(d.r) * keep)
+            let g = (c == 255 ? sg : div255(sg * c)) + div255(Int(d.g) * keep)
+            let b = (c == 255 ? sb : div255(sb * c)) + div255(Int(d.b) * keep)
+            let a = ca + div255(Int(d.a) * keep)
+            pixels[at] = Rgba8(r: U8(r > 255 ? 255 : r), g: U8(g > 255 ? 255 : g), b: U8(b > 255 ? 255 : b), a: U8(a > 255 ? 255 : a))
         }
+        cells[lineStart + width] = 0
+        cells[lineStart + width + 1] = 0
     }
 }
 

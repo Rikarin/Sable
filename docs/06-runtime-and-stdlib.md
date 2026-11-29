@@ -3067,6 +3067,62 @@ Not here: C functions with `va_list`; unions, bit-fields and arrays inside
 structs passed by value; blocks; `long double`. The interpreter calls no C
 (S7000 at compile time, a trap when run).
 
+### Calling C++
+
+C++ is called through C (#315): `sable bindgen --cpp` reads C++ headers with
+clang and writes two things, a Sable module and a C++ shim of `extern "C"`
+functions over what the module binds, compiled with the library and linked
+with the program. No C++ is written by hand.
+
+*Two ways were weighed.* (a) Generating the shim and the Sable side from the
+headers, for a subset; (b) calling C++ directly through clang's importer, as
+Swift does. (b) reaches more — templates instantiated on demand, inline
+functions, subclassing — but it puts clang's C++ semantics into the compiler
+for good: its name mangling and the Itanium and Microsoft ABIs (`this`
+adjustment, by-value classes with destructors, `vtable` layouts), clang's
+libraries in the toolchain, and an importer kept in step with each clang.
+(a) keeps the boundary C's, which the compiler and the runtime already speak
+on every platform, needs clang only when the bindings are generated, and
+leaves the C++ in a file anyone can read and step into. What it cannot do is
+anything C cannot pass: (a) was chosen, and what it leaves out is below.
+
+What crosses:
+
+- **A class is a `final class` holding the object's address.** Its public
+  constructors are `init`s (not a copy's or a move's), its destructor the
+  `deinit`, its methods and static methods the class's, `lowerCamel` named.
+  An object made in Sable or returned by value is the Sable object's to
+  destroy; one returned by reference or pointer is the library's, and the Sable
+  object only names it (a pointer is an optional). A public base is a property,
+  `asShapeSettings`, of the same object adjusted as C++ adjusts it.
+- **A class counted intrusively** — one with `AddRef` and `Release`, as Jolt's
+  `RefTarget` — is held by a count: each Sable object of it holds one, and
+  `Release` replaces `delete`, so it lives while either side has it.
+- **Overloads stay overloads**, by type and count; a parameter with a default
+  gives the overload without it, and one whose type cannot cross is left to
+  its default. Two that Sable would see as one (a `const` and a non-`const`
+  method) are bound once.
+- **An enum is a Sable enum** of its underlying integer, `@flags` when the
+  headers give it an `operator|`.
+- **At the edge**, `std::string` and `const char *` are `String`, and a
+  `std::vector` of numbers is an array, copied each way.
+- **Static data members** are a function to read and one to write; a static
+  object is named where it is, not copied.
+- **Exceptions never cross.** Each shim function catches what C++ throws and
+  gives Sable its `what()` (or that it was no `std::exception`); the binding
+  throws `CppError`. Headers read with `-fno-exceptions` throw nothing, and
+  nothing is `throws`.
+
+`--bind` names what to bind by qualified name (a namespace is all of it), so
+that a large library's subset is bound and the rest only read; without it, what
+the headers themselves declare. What is left out is listed at the end of the
+module with why: templates (`Ref<T>`, `std::function`), operators, pointers
+and references to numbers, function pointers, `void *`, unbound types, and
+subclassing a C++ class from Sable (a virtual method of Sable's). The shim and
+the headers must be compiled with the flags the library was built with.
+`CppBindgenTests` binds tests/cpp/shelf; examples/jolt-falling-boxes drops
+boxes in Jolt Physics with nothing but its headers bound.
+
 ### Source layout
 
 Each module is a directory of `lib/` (`lib/Sable.Collections/`), its files

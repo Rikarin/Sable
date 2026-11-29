@@ -72,17 +72,56 @@ public sealed class HoistUniqueness : ISilPass {
                 .ToList();
 
             foreach (var address in addresses) {
-                if (address is not (AllocStackInst or SilArgument { Type: AddressType }) || !OnlyReadAndWritten(address, body, uses)) {
+                if (address is AllocStackInst or SilArgument { Type: AddressType }) {
+                    if (!OnlyReadAndWritten(address, body, uses)) {
+                        continue;
+                    }
+
+                    foreach (var outside in predecessors[header].Where(p => !body.Contains(p))) {
+                        var unique = new BuiltinInst("array_make_unique", SilType.Unit, address) { Block = outside, Location = outside.Terminator?.Location };
+                        outside.Instructions.Insert(outside.Instructions.Count - 1, unique);
+                    }
+
+                    foreach (var write in body.SelectMany(static b => b.Instructions).OfType<BuiltinInst>()
+                                 .Where(b => IsCheckedWrite(b.Name) && ReferenceEquals(b.Operands[0], address)).ToList()) {
+                        write.Rename(InPlace(write.Name));
+                    }
+
+                    uses = new Uses(function);
+                    continue;
+                }
+
+                // A field of one, as a mutating method's `cells[i] = v` is of
+                // `self`: each write projects the field afresh, so the place
+                // is the variable and the path to the field.
+                if (Projected(address) is not var (root, path)
+                    || !body.SelectMany(static b => b.Instructions).OfType<BuiltinInst>().Any(b => IsCheckedWrite(b.Name) && ReferenceEquals(b.Operands[0], address))
+                    || !FieldOnlyReadAndWritten(root, "", path, body, uses)) {
                     continue;
                 }
 
                 foreach (var outside in predecessors[header].Where(p => !body.Contains(p))) {
-                    var unique = new BuiltinInst("array_make_unique", SilType.Unit, address) { Block = outside, Location = outside.Terminator?.Location };
-                    outside.Instructions.Insert(outside.Instructions.Count - 1, unique);
+                    var location = outside.Terminator?.Location;
+                    var at = outside.Instructions.Count - 1;
+                    var field = root;
+                    foreach (var step in Steps(address)) {
+                        SilInstruction projection = step switch {
+                            StructElementAddrInst s => new StructElementAddrInst(field, s.Field),
+                            TupleElementAddrInst t => new TupleElementAddrInst(field, t.Element),
+                            _ => throw new InvalidOperationException(),
+                        };
+                        projection.Block = outside;
+                        projection.Location = location;
+                        outside.Instructions.Insert(at++, projection);
+                        field = projection;
+                    }
+
+                    var unique = new BuiltinInst("array_make_unique", SilType.Unit, field) { Block = outside, Location = location };
+                    outside.Instructions.Insert(at, unique);
                 }
 
                 foreach (var write in body.SelectMany(static b => b.Instructions).OfType<BuiltinInst>()
-                             .Where(b => IsCheckedWrite(b.Name) && ReferenceEquals(b.Operands[0], address)).ToList()) {
+                             .Where(b => IsCheckedWrite(b.Name) && Projected(b.Operands[0]) is var (r, p) && ReferenceEquals(r, root) && p == path).ToList()) {
                     write.Rename(InPlace(write.Name));
                 }
 
@@ -252,6 +291,84 @@ public sealed class HoistUniqueness : ISilPass {
         var instructions = taken.Block!.Instructions;
         var at = instructions.IndexOf(taken);
         return at > 0 && instructions[at - 1] is BuiltinInst { Name: "array_make_unique" } unique && ReferenceEquals(unique.Operands[0], taken.Address);
+    }
+
+    /// <summary>
+    ///     A field (of a field…) of a local slot or an inout parameter: the
+    ///     variable, and the path to the field, a step a projection.
+    /// </summary>
+    static (SilValue Root, string Path)? Projected(SilValue address) {
+        var path = "";
+        var at = address;
+        while (true) {
+            switch (at) {
+                case StructElementAddrInst s:
+                    path = "/s" + s.Field + path;
+                    at = s.Address;
+                    continue;
+
+                case TupleElementAddrInst t:
+                    path = "/t" + t.Element + path;
+                    at = t.Address;
+                    continue;
+
+                case AllocStackInst or SilArgument { Type: AddressType } when path.Length > 0:
+                    return (at, path);
+
+                default:
+                    return null;
+            }
+        }
+    }
+
+    /// <summary>The projections from the variable to the field, outermost first.</summary>
+    static List<SilInstruction> Steps(SilValue address) {
+        var steps = new List<SilInstruction>();
+        while (address is StructElementAddrInst or TupleElementAddrInst) {
+            var step = (SilInstruction)address;
+            steps.Insert(0, step);
+            address = step.Operands[0];
+        }
+
+        return steps;
+    }
+
+    /// <summary>
+    ///     True when, inside the loop, the variable is used only through its
+    ///     fields: the array's field only read and its elements written, as
+    ///     <see cref="OnlyReadAndWritten" /> says, the fields that hold it only
+    ///     projected further, and other fields anyhow — none of which reaches
+    ///     the array. The variable itself loaded, stored or lent to a call (a
+    ///     mutating method of it, say) could copy the array, and keeps the check.
+    /// </summary>
+    static bool FieldOnlyReadAndWritten(SilValue value, string path, string target, HashSet<SilBlock> body, Uses uses) {
+        foreach (var user in uses.Of(value)) {
+            var step = user switch {
+                StructElementAddrInst s when ReferenceEquals(s.Address, value) => "/s" + s.Field,
+                TupleElementAddrInst t when ReferenceEquals(t.Address, value) => "/t" + t.Element,
+                _ => null,
+            };
+            if (step is null) {
+                if (body.Contains(user.Block)) {
+                    return false;
+                }
+
+                continue;
+            }
+
+            var reached = path + step;
+            if (reached == target) {
+                if (!OnlyReadAndWritten(user, body, uses)) {
+                    return false;
+                }
+            } else if (target.StartsWith(reached + "/", StringComparison.Ordinal)) {
+                if (!FieldOnlyReadAndWritten(user, reached, target, body, uses)) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     /// <summary>True when, inside the loop, the array is only borrowed to be read, and its elements written.</summary>

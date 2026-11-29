@@ -3,7 +3,8 @@
 
     python3 -I tools/conformance/drawing/font.py check <font>...
     python3 -I tools/conformance/drawing/font.py expect <font> <out>
-    python3 -I tools/conformance/drawing/font.py subset <font> <out> <text>
+    python3 -I tools/conformance/drawing/font.py subset <font> <out> <text> [<family>]
+    python3 -I tools/conformance/drawing/font.py ops <out>
     python3 -I tools/conformance/drawing/font.py golden [--check]
 
 `check` builds fontanswer.sb and asks it, for each font, for what Sable reads
@@ -37,13 +38,14 @@ import struct
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import cff as cfflib  # noqa: E402
 ROOT = HERE.parents[2]
 GOLDEN = ROOT / "tests/lib/Sable.Drawing/golden"
 FONTS = ROOT / "tests/lib/Sable.Drawing/fonts"
 
 
-class Bad(Exception):
-    """The font is malformed, or uses what this reader does not read."""
+Bad = cfflib.Bad
 
 
 class Font:
@@ -69,11 +71,12 @@ class Font:
         for need in ("head", "hhea", "maxp", "hmtx", "cmap"):
             if need not in self.tables:
                 raise Bad(f"no {need}")
-        if self.cff:
-            raise Bad("CFF")
-        for need in ("loca", "glyf"):
-            if need not in self.tables:
-                raise Bad(f"no {need}")
+        if self.cff and "CFF " not in self.tables:
+            raise Bad("no CFF table (CFF2 is not read)")
+        if not self.cff:
+            for need in ("loca", "glyf"):
+                if need not in self.tables:
+                    raise Bad(f"no {need}")
         head = self.table("head", 54)
         self.units = struct.unpack_from(">H", head, 18)[0]
         if self.units == 0:
@@ -93,6 +96,17 @@ class Font:
         if "post" in self.tables and self.tables["post"][1] >= 32:
             angle, position, thickness, fixed = struct.unpack_from(">ihhI", self.table("post"), 4)
             self.post = (angle / 65536, position, thickness, 1 if fixed else 0)
+        self.charstrings = None
+        if self.cff:
+            self.charstrings = cfflib.Cff(self.table("CFF "), self.glyph_count)
+        else:
+            self.read_loca()
+        self.cmap = self.read_cmap()
+        self.kern = self.read_kern()
+        self.names = self.read_names()
+        self.os2 = self.read_os2()
+
+    def read_loca(self):
         loca = self.table("loca", (4 if self.long_loca else 2) * (self.glyph_count + 1))
         if self.long_loca:
             self.loca = list(struct.unpack_from(f">{self.glyph_count + 1}I", loca, 0))
@@ -102,10 +116,6 @@ class Font:
         for a, b in zip(self.loca, self.loca[1:]):
             if a > b or b > glyf_length:
                 raise Bad("loca")
-        self.cmap = self.read_cmap()
-        self.kern = self.read_kern()
-        self.names = self.read_names()
-        self.os2 = self.read_os2()
 
     def table(self, tag, least=0):
         offset, length = self.tables[tag]
@@ -336,6 +346,8 @@ class Font:
 
     def outline(self, glyph):
         """The outline as path elements: (verb, points...)."""
+        if self.charstrings:
+            return self.charstrings.outline(glyph)
         path = []
         for contour in self.points(glyph):
             path.extend(elements(contour))
@@ -464,12 +476,14 @@ def describe(font):
 
 # Subsetting: the glyphs the text needs, numbered anew.
 
-def subset(font, text):
+def subset(font, text, family=None):
     keep = [0]
     for ch in text:
         g = font.cmap.get(ord(ch))
         if g is not None and g not in keep:
             keep.append(g)
+    if font.cff:
+        return subset_otf(font, text, keep, family)
     k = 0
     while k < len(keep):
         for child in components(font, keep[k]):
@@ -531,7 +545,69 @@ def subset(font, text):
     return sfnt(tables)
 
 
-def names_of(font):
+def subset_otf(font, text, keep, family):
+    """subset's CFF flavour: the CFF table of the glyphs (a seac's base and
+    accent are not followed: Source's fonts have none) in place of glyf."""
+    new = {old: i for i, old in enumerate(keep)}
+    n = len(keep)
+    chars = sorted(c for c in font.cmap if font.cmap[c] in new and chr(c) in text)
+    tables = {}
+    head = bytearray(font.table("head"))
+    struct.pack_into(">I", head, 8, 0)
+    tables["head"] = bytes(head)
+    hhea = bytearray(font.table("hhea"))
+    struct.pack_into(">H", hhea, 34, n)
+    tables["hhea"] = bytes(hhea)
+    tables["maxp"] = struct.pack(">IH", 0x00005000, n)
+    tables["hmtx"] = b"".join(struct.pack(">Hh", font.advances[old], font.bearings[old]) for old in keep)
+    tables["cmap"] = cmap_of({c: new[font.cmap[c]] for c in chars})
+    if "OS/2" in font.tables:
+        tables["OS/2"] = font.table("OS/2")
+    tables["name"] = names_of(font, family)
+    post = bytearray(font.table("post", 32))[:32]
+    struct.pack_into(">I", post, 0, 0x00030000)
+    tables["post"] = bytes(post)
+    tables["CFF "] = cfflib.subset_cff(font.charstrings, keep, (family or "SableTest").replace(" ", ""))
+    return sfnt(tables)
+
+
+def ops_font():
+    """A font of cff.py's OPS_GLYPHS, which use every charstring operator
+    and are malformed in a dozen ways: 'A', acute and Á (a seac of them)
+    mapped, the others by no character. Each well-formed glyph's width in
+    its charstring must be its advance."""
+    table, advances = cfflib.ops_cff()
+    n = len(advances)
+    cff = cfflib.Cff(table, n)
+    for g in range(9):
+        run = cfflib.Run(cff, 0, [], None)
+        run.width = cff.privates[0].default
+        run.start(cff.charstrings[g])
+        assert run.width == advances[g], (g, run.width, advances[g])
+    head = struct.pack(">IIIIHHQQhhhhHHhhh", 0x00010000, 0x00010000, 0, 0x5F0F3CF5, 3, 1000, 0, 0,
+                       0, -400, 1200, 1000, 0, 8, 2, 0, 0)
+    hhea = struct.pack(">IhhhHhhhhhhhhhhhH", 0x00010000, 800, -200, 0, max(advances), 0, 0, 0, 1, 0, 0,
+                       0, 0, 0, 0, 0, n)
+    name = b""
+    records = []
+    for nid, text in ((1, "Sable Test Ops"), (2, "Regular")):
+        raw = text.encode("utf-16-be")
+        records.append(struct.pack(">HHHHHH", 3, 1, 0x409, nid, len(raw), len(name)))
+        name += raw
+    tables = {
+        "head": head,
+        "hhea": hhea,
+        "maxp": struct.pack(">IH", 0x00005000, n),
+        "hmtx": b"".join(struct.pack(">Hh", a, 0) for a in advances),
+        "cmap": cmap_of({ord("A"): 1, 0xB4: 2, 0xC1: 3}),
+        "name": struct.pack(">HHH", 0, len(records), 6 + 12 * len(records)) + b"".join(records) + name,
+        "post": struct.pack(">IihhIIIII", 0x00030000, 0, -100, 50, 0, 0, 0, 0, 0),
+        "CFF ": table,
+    }
+    return sfnt(tables)
+
+
+def names_of(font, family=None):
     """A name table for the subset: the original's copyright, licence and
     its URL (0, 13, 14), a family of its own (the OFL reserves the
     original's name to the original), the original's style, in Windows'
@@ -543,7 +619,7 @@ def names_of(font):
         platform, encoding, language, nid, length, offset = struct.unpack_from(">HHHHHH", name, 6 + 12 * k)
         if platform == 3 and encoding == 1 and language == 0x409 and nid in (0, 13, 14):
             kept[nid] = name[strings + offset:strings + offset + length].decode("utf-16-be")
-    kept[1] = "Sable Test " + font.names["family"].split()[-1]
+    kept[1] = family or "Sable Test " + font.names["family"].split()[-1]
     kept[2] = font.names["style"]
     kept[4] = kept[1] + " " + kept[2]
     records, data = [], b""
@@ -622,7 +698,8 @@ def sfnt(tables):
     power = 1
     while power * 2 <= n:
         power *= 2
-    out = bytearray(struct.pack(">IHHHH", 0x00010000, n, 16 * power, int(math.log2(power)), 16 * n - 16 * power))
+    version = 0x4F54544F if "CFF " in tables else 0x00010000
+    out = bytearray(struct.pack(">IHHHH", version, n, 16 * power, int(math.log2(power)), 16 * n - 16 * power))
     at = 12 + 16 * n
     body = bytearray()
     for tag in tags:
@@ -754,7 +831,10 @@ def main(args):
     elif args[0] == "expect":
         pathlib.Path(args[2]).write_text("\n".join(describe(Font(pathlib.Path(args[1]).read_bytes()))) + "\n")
     elif args[0] == "subset":
-        pathlib.Path(args[2]).write_bytes(subset(Font(pathlib.Path(args[1]).read_bytes()), args[3]))
+        family = args[4] if len(args) > 4 else None
+        pathlib.Path(args[2]).write_bytes(subset(Font(pathlib.Path(args[1]).read_bytes()), args[3], family))
+    elif args[0] == "ops":
+        pathlib.Path(args[1]).write_bytes(ops_font())
     elif args[0] == "golden":
         return golden("--check" in args)
     else:

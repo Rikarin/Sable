@@ -1,0 +1,388 @@
+module ProcessingTests
+
+// Resizing, rotating, flipping, padding, blurring, sharpening and colour
+// adjustments (Sable.Drawing): analytic cases, properties, and the golden
+// images that tools/conformance/drawing/process.py makes of
+// golden/process-input.png with a reference of its own.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.Testing
+
+let goldenDirectory = "tests/lib/Sable.Drawing/golden/"
+
+let filters: ResizeFilter[>..] = [.Nearest, .Bilinear, .CatmullRom, .Mitchell, .Lanczos3]
+
+/// An image of the size whose pixels follow from the seed.
+fn noise(_ width: Int, _ height: Int, _ seed: Int) -> Image<Rgba8> {
+    var state = U32(seed & 0xFFFF) &* 2654435761 &+ 1
+    return Image<Rgba8>(width: width, height: height) { _, _ in
+        state = state &* 1103515245 &+ 12345
+        let v = state >> 8
+        return Rgba8(r: U8(v & 255), g: U8((v >> 8) & 255), b: U8((v >> 16) & 255), a: U8((v >> 3) & 255) | 1)
+    }
+}
+
+/// The largest difference of a premultiplied channel, or -1 for images of
+/// two sizes.
+fn worst(_ a: Image<Rgba8>, _ b: Image<Rgba8>) -> Int {
+    if a.size != b.size {
+        return -1
+    }
+    var d = 0
+    for y in 0..<a.height {
+        for x in 0..<a.width {
+            let p = a[x, y].premultiplied()
+            let q = b[x, y].premultiplied()
+            for e in [Int(p.r) - Int(q.r), Int(p.g) - Int(q.g), Int(p.b) - Int(q.b), Int(p.a) - Int(q.a)] as Int[>..] {
+                if e.abs() > d {
+                    d = e.abs()
+                }
+            }
+        }
+    }
+    return d
+}
+
+fn golden(_ name: String) -> Image<Rgba8> => try! Png.decode(try! File.readBytes(goldenDirectory + "process-" + name + ".png"))
+
+@test(arguments: [
+    ("resize-nearest-down", 0), ("resize-bilinear-down", 1), ("resize-catmull-rom-down", 2), ("resize-mitchell-down", 3),
+    ("resize-lanczos3-down", 4), ("resize-lanczos3-srgb-down", 5), ("resize-bilinear-up", 6), ("resize-lanczos3-up", 7),
+    ("resize-catmull-rom-srgb-up", 8), ("resize-mitchell-mixed", 9), ("box-blur-2", 10), ("gaussian-blur-1.5", 11),
+    ("gaussian-blur-srgb-2.5", 12), ("sharpen", 13), ("adjusted", 14), ("grayscaled", 15),
+])
+fn operationMatchesItsGoldenImage(_ name: String, _ which: Int) {
+    let input = golden("input")
+    let made: Image<Rgba8> = match which {
+        case 0  => input.resized(to: Size(width: 10, height: 7), filter: .Nearest)
+        case 1  => input.resized(to: Size(width: 10, height: 7), filter: .Bilinear)
+        case 2  => input.resized(to: Size(width: 10, height: 7), filter: .CatmullRom)
+        case 3  => input.resized(to: Size(width: 10, height: 7), filter: .Mitchell)
+        case 4  => input.resized(to: Size(width: 10, height: 7), filter: .Lanczos3)
+        case 5  => input.resized(to: Size(width: 10, height: 7), filter: .Lanczos3, space: .Srgb)
+        case 6  => input.resized(to: Size(width: 37, height: 29), filter: .Bilinear)
+        case 7  => input.resized(to: Size(width: 37, height: 29), filter: .Lanczos3)
+        case 8  => input.resized(to: Size(width: 37, height: 29), filter: .CatmullRom, space: .Srgb)
+        case 9  => input.resized(to: Size(width: 40, height: 9), filter: .Mitchell)
+        case 10 => input.boxBlurred(radius: 2)
+        case 11 => input.gaussianBlurred(sigma: 1.5)
+        case 12 => input.gaussianBlurred(sigma: 2.5, space: .Srgb)
+        case 13 => input.sharpened(amount: 0.8, sigma: 1.2)
+        case 14 => input.adjusted(brightness: 1.2, contrast: 0.8, gamma: 1.4)
+        case _  => input.grayscaled()
+    }
+    let d = worst(made, golden(name))
+    expect(d >= 0 && d <= 1, "\(name): a premultiplied channel is \(d) off the reference")
+}
+
+// ---- Resizing ----
+
+@test
+fn aConstantImageResizesToTheConstant() {
+    let colour = Rgba8(r: 12, g: 130, b: 250, a: 77)
+    let img = Image<Rgba8>(width: 13, height: 9, fill: colour)
+    for filter in filters {
+        for size in [Size(width: 5, height: 4), Size(width: 31, height: 20), Size(width: 1, height: 1), Size(width: 13, height: 30)] as Size[>..] {
+            for space in [WorkingSpace.Linear, .Srgb] as WorkingSpace[>..] {
+                let r = img.resized(to: size, filter: filter, space: space)
+                expect(r.size == size && r == Image<Rgba8>(width: size.width, height: size.height, fill: colour), "\(filter) to \(size) in \(space)")
+            }
+        }
+    }
+}
+
+@test(arguments: [ResizeFilter.Bilinear, .CatmullRom, .Mitchell, .Lanczos3])
+fn anImpulseScaledUpDrawsTheKernel(_ filter: ResizeFilter) {
+    // One bright pixel of 9 on black, made 4 times as wide in F32 and
+    // encoded values: each target pixel is the kernel at its distance
+    // from the source pixel, weighed up to 1 across the pixels it reaches.
+    var img = Image<RgbaF32>(width: 9, height: 1, fill: RgbaF32(r: 0, g: 0, b: 0))
+    img[4, 0] = RgbaF32(r: 1, g: 1, b: 1)
+    let big = img.resized(to: Size(width: 36, height: 1), filter: filter, space: .Srgb)
+    for x in 8..<28 {
+        let center = (F64(x) + 0.5) / 4
+        let expected = filter.weight(at: center - 4.5)
+        // The kernel's weights at the pixels it reaches.
+        var total = 0.0
+        for j in 0..<9 {
+            total += filter.weight(at: F64(j) + 0.5 - center)
+        }
+        let value = (expected / total).maximum(0).minimum(1)
+        expect((F64(big[x, 0].r) - value).abs() < 1e-5, "\(filter) at \(x): \(big[x, 0].r), the kernel \(value)")
+    }
+}
+
+@test
+fn anImpulseScaledDownIsTheWidenedKernel() {
+    // A downscale by 2 reads twice as far: the bilinear kernel over 2 a
+    // side, so the one pixel reaches two targets.
+    var img = Image<RgbaF32>(width: 8, height: 1, fill: RgbaF32(r: 0, g: 0, b: 0))
+    img[3, 0] = RgbaF32(r: 1, g: 1, b: 1)
+    let small = img.resized(to: Size(width: 4, height: 1), filter: .Bilinear, space: .Srgb)
+    // Target 1's centre is at 3 in source pixels: pixel 3's centre is at
+    // 3.5, half a pixel off, so its weight is 1 - 0.5 / 2 = 0.75 of a total
+    // of 2 (the triangle's area); target 2's is 0.25 of 2.
+    expect((small[1, 0].r - 0.375).abs() < 1e-6 && (small[2, 0].r - 0.125).abs() < 1e-6 && small[0, 0].r == 0 && small[3, 0].r == 0)
+}
+
+@test
+fn aCheckerboardHalvedIsGrey() {
+    let checker = Image<Rgb8>(width: 32, height: 24) { x, y in (x + y) % 2 == 0 ? Rgb8(r: 0, g: 0, b: 0) : Rgb8(r: 255, g: 255, b: 255) }
+    for filter in [ResizeFilter.Bilinear, .CatmullRom, .Mitchell, .Lanczos3] as ResizeFilter[>..] {
+        let linear = checker.resized(to: Size(width: 16, height: 12), filter: filter)
+        let encoded = checker.resized(to: Size(width: 16, height: 12), filter: filter, space: .Srgb)
+        // Away from the edges, where the kernels (Lanczos3's 6 source pixels
+        // a side) are whole: half the light, or half the encoded value.
+        for y in 3..<9 {
+            for x in 3..<13 {
+                expect(linear[x, y] == Rgb8(r: 188, g: 188, b: 188), "\(filter) at (\(x), \(y)): \(linear[x, y])")
+                // 127.5, which F32's sums round either way.
+                let e = encoded[x, y]
+                expect((e.r == 127 || e.r == 128) && e.g == e.r && e.b == e.r, "\(filter) at (\(x), \(y)) in sRGB: \(e)")
+            }
+        }
+    }
+}
+
+@test
+fn transparentPixelsAddNoColour() {
+    // Red next to a transparent pixel that says green: premultiplied,
+    // the mix is red, half transparent.
+    let img = Image<Rgba8>(width: 2, height: 1, pixels: [Rgba8(r: 255, g: 0, b: 0, a: 255), Rgba8(r: 0, g: 255, b: 0, a: 0)])
+    for space in [WorkingSpace.Linear, .Srgb] as WorkingSpace[>..] {
+        let p = img.resized(to: Size(width: 1, height: 1), filter: .Bilinear, space: space)[0, 0]
+        expect(p.r == 255 && p.g == 0 && p.a == 128, "\(space): \(p)")
+    }
+}
+
+@test
+fn premultipliedImagesResizeToPremultipliedOnes() {
+    let img = noise(9, 7, 3)
+    let pre = img.premultiplied()
+    for space in [WorkingSpace.Linear, .Srgb] as WorkingSpace[>..] {
+        let a = img.resized(to: Size(width: 5, height: 11), filter: .CatmullRom, space: space)
+        let b = pre.resized(to: Size(width: 5, height: 11), filter: .CatmullRom, space: space)
+        expect(b.alphaMode == .Premultiplied && a.alphaMode == .Straight)
+        // The premultiplied input lost precision to rounding where alpha
+        // is low, so compare premultiplied, loosely.
+        expect(worst(a, b.unpremultiplied()) <= 3, "\(space): \(worst(a, b.unpremultiplied()))")
+    }
+}
+
+@test
+fn deepPixelsResizeLikeBytes() {
+    let img = noise(10, 6, 8)
+    let deep = Image<Rgba16>(converting: img)
+    for space in [WorkingSpace.Linear, .Srgb] as WorkingSpace[>..] {
+        let a = img.resized(to: Size(width: 4, height: 9), filter: .Lanczos3, space: space)
+        let b = Image<Rgba8>(converting: deep.resized(to: Size(width: 4, height: 9), filter: .Lanczos3, space: space))
+        expect(worst(a, b) <= 1, "\(space)")
+        let c = Image<Rgba8>(converting: deep.premultiplied().resized(to: Size(width: 4, height: 9), filter: .Lanczos3, space: space).unpremultiplied())
+        expect(worst(a, c) <= 1, "\(space), premultiplied")
+    }
+}
+
+@test
+fn greyAndOpaqueKindsResize() {
+    let grey = Image<L8>(width: 6, height: 6) { x, y in L8(value: U8(x * 40 + y)) }
+    let r = grey.resized(to: Size(width: 3, height: 3), filter: .Bilinear, space: .Srgb)
+    expect(r[0, 0].value == 29 && r.alphaMode == .Straight, "\(r[0, 0].value)")
+    let rgb = Image<Rgb8>(width: 3, height: 1, pixels: [Rgb8(r: 0, g: 0, b: 0), Rgb8(r: 90, g: 90, b: 90), Rgb8(r: 255, g: 255, b: 255)])
+    expect(rgb.resized(to: Size(width: 3, height: 1), filter: .Lanczos3) == rgb)
+}
+
+@test
+fn emptyAndTinyResizes() {
+    let img = noise(5, 4, 1)
+    expect(img.resized(to: Size(width: 0, height: 3)).size == Size(width: 0, height: 3))
+    expect(Image<Rgba8>(width: 0, height: 4, fill: Rgba8(r: 0, g: 0, b: 0)).resized(to: Size(width: 0, height: 2)).size == Size(width: 0, height: 2))
+    let one = Image<Rgba8>(width: 1, height: 1, fill: Rgba8(r: 9, g: 8, b: 7, a: 200))
+    expect(one.resized(to: Size(width: 7, height: 3), filter: .Lanczos3) == Image<Rgba8>(width: 7, height: 3, fill: Rgba8(r: 9, g: 8, b: 7, a: 200)))
+    expect(img.resized(to: img.size, filter: .Mitchell) == img)
+    let strided = Image<L8>(width: 2, height: 2, pixels: [L8(value: 1), L8(value: 3), L8(value: 0), L8(value: 5), L8(value: 7), L8(value: 0)], stride: 3)
+    expect(strided.resized(to: Size(width: 4, height: 4), filter: .Nearest)[3, 3].value == 7)
+    expect(strided.resized(to: Size(width: 1, height: 1), filter: .Bilinear, space: .Srgb)[0, 0].value == 4)
+}
+
+@test
+fn nearestPicksTheSourcePixelOfTheCentre() {
+    let img = Image<L8>(width: 4, height: 1) { x, _ in L8(value: U8(x)) }
+    let wide = img.resized(to: Size(width: 8, height: 2), filter: .Nearest)
+    assertEqual(wide.row(1).map { $0.value }, [0, 0, 1, 1, 2, 2, 3, 3] as U8[>..])
+    let narrow = img.resized(to: Size(width: 3, height: 1), filter: .Nearest)
+    assertEqual(narrow.row(0).map { $0.value }, [0, 2, 3] as U8[>..])
+}
+
+@test
+fn filtersHaveTheirKernels() {
+    for filter in filters {
+        expect(filter.weight(at: 0) == 1 || filter == .Mitchell, "\(filter) is 1 at 0")
+        expect(filter.weight(at: filter.support) == 0 || filter == .Nearest, "\(filter) is 0 at its support")
+        expect(filter.weight(at: -0.3) == filter.weight(at: 0.3))
+        expect(filter.weight(at: 10) == 0)
+    }
+    expect((ResizeFilter.Mitchell.weight(at: 0) - 8.0 / 9).abs() < 1e-12)
+    expect(ResizeFilter.Nearest.weight(at: 0.5) == 0.5 && ResizeFilter.Nearest.weight(at: 0.7) == 0)
+    expect(ResizeFilter.Lanczos3.weight(at: 1).abs() < 1e-12 && ResizeFilter.Lanczos3.weight(at: 0.5) > 0.6)
+    expect(ResizeFilter.CatmullRom.weight(at: 1.5) < 0 && ResizeFilter.Mitchell.weight(at: 1.5) < 0)
+}
+
+@test
+fn resizesOfAnyImageStayInRangeAndKeepTheirSize() {
+    let sizes = Gen<Int>.number(in: 1...12)
+    forAll(sizes, sizes, Gen<Int>.number(in: 0...1000), cases: 40) { (w: Int, h: Int, seed: Int) in
+        let img = noise(w, h, seed)
+        let filter = filters[seed % filters.count]
+        let size = Size(width: (seed % 11) + 1, height: (seed % 7) + 1)
+        let r = img.resized(to: size, filter: filter, space: seed % 2 == 0 ? .Linear : .Srgb)
+        expect(r.size == size)
+        // A nearest resize only picks pixels; no other filter makes a
+        // pixel's colour that is not between 0 and 255, which a byte holds.
+        if filter == .Nearest {
+            expect(r.pixels.allSatisfy { p in img.pixels.contains(p) })
+        }
+    }
+}
+
+// ---- Rotating, flipping, padding ----
+
+@test
+fn turnsComposeToTheIdentity() {
+    let sizes = Gen<Int>.number(in: 1...9)
+    forAll(sizes, sizes, Gen<Int>.number(in: 0...1000), cases: 50) { (w: Int, h: Int, seed: Int) in
+        let img = noise(w, h, seed)
+        expect(img.rotated(.Degrees90).rotated(.Degrees90).rotated(.Degrees90).rotated(.Degrees90) == img)
+        expect(img.rotated(.Degrees90).rotated(.Degrees270) == img)
+        expect(img.rotated(.Degrees180).rotated(.Degrees180) == img)
+        expect(img.rotated(.Degrees90).rotated(.Degrees90) == img.rotated(.Degrees180))
+        expect(img.rotated(.Degrees270) == img.rotated(.Degrees90).rotated(.Degrees180))
+        expect(img.flipped(.Horizontal).flipped(.Horizontal) == img && img.flipped(.Vertical).flipped(.Vertical) == img)
+        expect(img.flipped(.Horizontal).flipped(.Vertical) == img.rotated(.Degrees180))
+        for turn in [QuarterTurn.Degrees90, .Degrees180, .Degrees270] as QuarterTurn[>..] {
+            expect(img.rotated(turn).rotated(turn.inverse) == img)
+        }
+        let pad = Insets(top: seed % 3, left: seed % 2, bottom: seed % 4, right: 1)
+        let padded = img.padded(by: pad, fill: Rgba8(r: 1, g: 2, b: 3, a: 4))
+        expect(padded.cropped(Rect(x: pad.left, y: pad.top, width: w, height: h)) == img)
+    }
+}
+
+@test
+fn aQuarterTurnIsClockwise() {
+    // 0 1
+    // 2 3
+    let img = Image<L8>(width: 2, height: 2) { x, y in L8(value: U8(y * 2 + x)) }
+    assertEqual(img.rotated(.Degrees90).pixels.map { $0.value }, [2, 0, 3, 1] as U8[>..])
+    assertEqual(img.rotated(.Degrees270).pixels.map { $0.value }, [1, 3, 0, 2] as U8[>..])
+    assertEqual(img.rotated(.Degrees180).pixels.map { $0.value }, [3, 2, 1, 0] as U8[>..])
+    let pre = img.premultiplied()
+    expect(pre.rotated(.Degrees90).alphaMode == .Premultiplied && pre.flipped(.Vertical).alphaMode == .Premultiplied)
+}
+
+@test
+fn paddingFramesWithThePixel() {
+    let img = Image<L8>(width: 1, height: 1, fill: L8(value: 5), stride: 2)
+    let framed = img.padded(by: Insets(all: 1), fill: L8(value: 0))
+    assertEqual(framed.pixels.map { $0.value }, [0, 0, 0, 0, 5, 0, 0, 0, 0] as U8[>..])
+    expect(img.padded(by: .zero, fill: L8(value: 0)) == img)
+}
+
+// ---- Blurs and sharpening ----
+
+fn sum(_ img: Image<RgbaF32>) -> F64 {
+    var total = 0.0
+    for p in img.pixels {
+        total += F64(p.r)
+    }
+    return total
+}
+
+@test
+fn blursKeepTheSum() {
+    // A few bright pixels well inside a black image, in F32 so nothing is
+    // rounded: the light is moved, none made or lost.
+    var img = Image<RgbaF32>(width: 30, height: 24, fill: RgbaF32(r: 0, g: 0, b: 0))
+    img[12, 10] = RgbaF32(r: 1, g: 1, b: 1)
+    img[15, 13] = RgbaF32(r: 0.5, g: 0.5, b: 0.5)
+    img[14, 9] = RgbaF32(r: 0.25, g: 0.25, b: 0.25)
+    let before = sum(img)
+    for radius in [1, 2, 4] as Int[>..] {
+        let box = img.boxBlurred(radius: radius, space: .Srgb)
+        expect((sum(box) - before).abs() < 1e-4, "box \(radius): \(sum(box))")
+    }
+    for sigma in [0.5, 1, 2.5] as F32[>..] {
+        let g = img.gaussianBlurred(sigma: sigma, space: .Srgb)
+        expect((sum(g) - before).abs() < 1e-4, "Gaussian \(sigma): \(sum(g))")
+    }
+}
+
+@test
+fn aGaussianOfAnImpulseIsTheGaussian() {
+    var img = Image<RgbaF32>(width: 21, height: 21, fill: RgbaF32(r: 0, g: 0, b: 0))
+    img[10, 10] = RgbaF32(r: 1, g: 1, b: 1)
+    let g = img.gaussianBlurred(sigma: 2, space: .Srgb)
+    // The kernel's weights are e^(-d²/8) over their sum along each axis.
+    var total = 0.0
+    for k in -6...6 {
+        total += F64.exp(-F64(k * k) / 8)
+    }
+    for (dx, dy) in [(0, 0), (1, 0), (2, 3), (6, 6)] as (Int, Int)[>..] {
+        let expected = F64.exp(-F64(dx * dx) / 8) * F64.exp(-F64(dy * dy) / 8) / (total * total)
+        expect((F64(g[10 + dx, 10 + dy].r) - expected).abs() < 1e-6, "(\(dx), \(dy))")
+        expect(g[10 + dx, 10 + dy] == g[10 - dx, 10 - dy])
+    }
+    expect(g[3, 10].r == 0)
+}
+
+@test
+fn blursOfNothingAreTheImage() {
+    let img = noise(6, 5, 2)
+    expect(img.boxBlurred(radius: 0) == img && img.gaussianBlurred(sigma: 0) == img)
+    expect(img.sharpened(amount: 0, sigma: 1) == img)
+    let flat = Image<Rgba8>(width: 3, height: 40, fill: Rgba8(r: 7, g: 77, b: 177, a: 200))
+    expect(flat.boxBlurred(radius: 5) == flat && flat.gaussianBlurred(sigma: 3) == flat && flat.sharpened(amount: 2, sigma: 2) == flat)
+    let empty = Image<Rgba8>(width: 0, height: 3, fill: Rgba8(r: 0, g: 0, b: 0))
+    expect(empty.boxBlurred(radius: 2).size == empty.size && empty.sharpened().size == empty.size)
+}
+
+@test
+fn sharpeningStrengthensAnEdge() {
+    let edge = Image<Rgb8>(width: 12, height: 3) { x, _ in x < 6 ? Rgb8(r: 50, g: 50, b: 50) : Rgb8(r: 200, g: 200, b: 200) }
+    let sharp = edge.sharpened(amount: 1, sigma: 1)
+    expect(sharp[5, 1].r < 50 && sharp[6, 1].r > 200 && sharp[0, 1].r == 50 && sharp[11, 1].r == 200)
+    let deep = Image<Rgba16>(converting: edge).sharpened(amount: 1, sigma: 1)
+    expect(worst(Image<Rgba8>(converting: deep), Image<Rgba8>(converting: sharp)) <= 1)
+}
+
+// ---- Colour ----
+
+@test
+fn adjustmentsChangeTheColourNotTheAlpha() {
+    let img = Image<Rgba8>(width: 2, height: 1, pixels: [Rgba8(r: 200, g: 100, b: 0, a: 128), Rgba8(r: 255, g: 255, b: 255, a: 0)])
+    let brighter = img.adjusted(brightness: 1.5)
+    expect(brighter[0, 0] == Rgba8(r: 255, g: 150, b: 0, a: 128))
+    let pre = img.premultiplied().adjusted(brightness: 1.5)
+    expect(pre.alphaMode == .Premultiplied && worst(pre.unpremultiplied(), brighter) <= 1)
+    expect(img.adjusted(gamma: 0.5)[0, 0].g == 39)
+    let f = Image<RgbaF32>(width: 1, height: 1, fill: RgbaF32(r: 0.25, g: 0.5, b: 1, a: 0.5))
+    let g = f.adjusted(contrast: 2)[0, 0]
+    expect(g.r == 0 && g.g == 0.5 && g.b == 1 && g.a == 0.5)
+    let h = f.premultiplied().adjusted(brightness: 2)[0, 0]
+    expect(h.r == 0.25 && h.g == 0.5 && h.b == 0.5 && h.a == 0.5)
+    expect(f.adjusted(gamma: 2)[0, 0].r == 0.5)
+}
+
+@test
+fn grayscaleIsTheLumaOfEachPixel() {
+    let img = noise(5, 3, 4)
+    let grey = img.grayscaled()
+    for y in 0..<3 {
+        for x in 0..<5 {
+            let l = L8(rgba8: img[x, y]).value
+            expect(grey[x, y] == Rgba8(r: l, g: l, b: l, a: img[x, y].a))
+        }
+    }
+    let f = Image<RgbaF32>(width: 1, height: 1, fill: RgbaF32(r: 1, g: 0, b: 0, a: 0.5)).grayscaled()[0, 0]
+    expect((f.r - 0.2126).abs() < 1e-6 && f.r == f.b && f.a == 0.5)
+}

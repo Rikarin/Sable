@@ -13091,10 +13091,13 @@ public sealed partial class SilGen {
         /// <summary>
         ///     Of a callee's parameters, those that only lend the closure they
         ///     are given: of function type, not '@escaping', declared (one no
-        ///     source declares is taken to keep it) and not the caller's storage.
+        ///     source declares is taken to keep it), not the caller's storage,
+        ///     and not '@Sendable', whose closure runs alongside the caller, as
+        ///     a task or a thread that may outlive the call ('Task.spawn',
+        ///     'Thread.spawn').
         /// </summary>
         static bool LendsClosure(ParameterSymbol parameter) =>
-            parameter is { IsEscaping: false, IsCallersStorage: false, IsSynthesized: false, Type: FunctionTypeSymbol };
+            parameter is { IsEscaping: false, IsCallersStorage: false, IsSynthesized: false, IsSendable: false, Type: FunctionTypeSymbol };
 
         /// <summary>A call through a closure: the closure and the arguments, all borrowed for the call.</summary>
 

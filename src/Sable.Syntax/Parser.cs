@@ -1195,7 +1195,10 @@ internal sealed class Parser {
                 var hash = EatToken();
 
                 // '#module' is a builtin though 'module' is a keyword (spec/lexical.md §9).
-                return new BuiltinExpressionGreen(hash, At(SyntaxKind.ModuleKeyword) ? EatToken() : EatIdentifier());
+                var builtin = At(SyntaxKind.ModuleKeyword) ? EatToken() : EatIdentifier();
+
+                // '#available(macos: "14", *)' is the builtin with arguments: the platforms, as '@available' has them.
+                return new BuiltinExpressionGreen(hash, builtin, builtin.Text == "available" && At(SyntaxKind.OpenParenToken) ? ParseAvailabilityArguments() : null);
             }
 
             case SyntaxKind.DotToken: {
@@ -1524,6 +1527,10 @@ internal sealed class Parser {
     GreenNode ParseArgument() {
         GreenToken? name = null;
         GreenToken? colon = null;
+
+        if (_availabilityArguments && At(SyntaxKind.StarToken) && Peek(1).Kind is SyntaxKind.CommaToken or SyntaxKind.CloseParenToken) {
+            return new ArgumentGreen(null, null, null, new IdentifierNameGreen(EatToken()));
+        }
 
         if (IsArgumentLabel()) {
             name = EatToken();
@@ -3479,10 +3486,29 @@ internal sealed class Parser {
         var typeName = ParseTypeName();
         name = typeName.ToFullString().Trim();
         var arguments = At(SyntaxKind.OpenParenToken) && !onType
-            ? ParseArgumentList(SyntaxKind.OpenParenToken, SyntaxKind.CloseParenToken)
+            ? name == "available" ? ParseAvailabilityArguments() : ParseArgumentList(SyntaxKind.OpenParenToken, SyntaxKind.CloseParenToken)
             : null;
         return new AttributeGreen(at, typeName, arguments);
     }
+
+    /// <summary>
+    ///     The arguments of <c>@available</c> and <c>#available</c>: platforms,
+    ///     each with its version as a label's string, <c>macos: "14"</c>, and
+    ///     <c>*</c> for every other platform — an identifier name of the
+    ///     <c>*</c> token, which no other expression is.
+    /// </summary>
+    GreenNode ParseAvailabilityArguments() {
+        var was = _availabilityArguments;
+        _availabilityArguments = true;
+        try {
+            return ParseArgumentList(SyntaxKind.OpenParenToken, SyntaxKind.CloseParenToken);
+        } finally {
+            _availabilityArguments = was;
+        }
+    }
+
+    /// <summary>Whether the argument list being parsed is <c>@available</c>'s or <c>#available</c>'s, where <c>*</c> is one.</summary>
+    bool _availabilityArguments;
 
     /// <summary>
     ///     The attributes that say what a parameter's closure is, and so are

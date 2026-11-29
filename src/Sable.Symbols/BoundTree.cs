@@ -599,10 +599,16 @@ public sealed class BoundDictionary(
 
 /// <summary>
 ///     <c>#file</c>, <c>#line</c> and the rest: a value the compiler supplies.
+///     <c>#available</c> is one only where the build's minimum does not settle
+///     it: whether the system running the program is at least
+///     <see cref="Version" />.
 /// </summary>
-public sealed class BoundBuiltin(SyntaxNode syntax, TypeSymbol type, string name)
+public sealed class BoundBuiltin(SyntaxNode syntax, TypeSymbol type, string name, Version? version = null)
     : BoundExpression(syntax, type) {
     public string Name { get; } = name;
+
+    /// <summary>For <c>#available</c>, the oldest version of the target's system it asks for.</summary>
+    public Version? Version { get; } = version;
     public override IEnumerable<BoundNode> Children => [];
 }
 

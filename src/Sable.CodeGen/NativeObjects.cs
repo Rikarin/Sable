@@ -128,14 +128,14 @@ public static class NativeObjects {
         // have neither counter.lib beside it nor its own name.
         var temporary = target.Platform == NativePlatform.Windows && kind.Contains("-shared") ? outputPath : outputPath + $".{Environment.ProcessId}.tmp";
         try {
-            var lto = NativeBuild.LtoFlags(options, target.Platform, NativeBuild.LinksBitcodeFor(target));
+            var lto = NativeBuild.LtoFlags(options, target.Family, NativeBuild.LinksBitcodeFor(target));
             List<string> cache = thinLtoCache is null || options.Lto != LtoMode.Thin || lto.Count == 0 ? []
-                : target.Platform == NativePlatform.MacOS ? ["-Wl,-cache_path_lto," + thinLtoCache]
+                : target.Family == NativePlatform.MacOS ? ["-Wl,-cache_path_lto," + thinLtoCache]
                 : target.Platform == NativePlatform.Windows ? ["-Wl,/lldltocache:" + thinLtoCache]
                 : ["-Wl,--thinlto-cache-dir=" + thinLtoCache];
             List<string> arguments = [
                 ..target.ClangFlags, ..NativeBuild.SysrootFlags(options), ..lto.Count > 0 ? NativeBuild.CompileFlags(options) : [], ..lto, ..cache, ..kind,
-                ..asProgram ? LinkArguments(objects, temporary, target.Platform, options) : [..objects, "-o", temporary], ..NativeBuild.CrossLinkFlags(target),
+                ..asProgram ? LinkArguments(objects, temporary, target.Platform, options) : [..objects, "-o", temporary], ..NativeBuild.CrossLinkFlags(target, options),
             ];
             var (exitCode, output) = Run(NativeBuild.CompilerPath, arguments);
             if (exitCode != 0) {
@@ -161,7 +161,7 @@ public static class NativeObjects {
     ///     objects into one (<c>-r</c>), which Microsoft's cannot.
     /// </summary>
     public static bool LinksLibrary(LibraryKind kind, NativeTarget target) =>
-        kind == LibraryKind.Dynamic || target.Platform is NativePlatform.MacOS or NativePlatform.Linux;
+        kind == LibraryKind.Dynamic || target.Family is NativePlatform.MacOS or NativePlatform.Linux;
 
     /// <summary>
     ///     Makes a library C links of separately compiled objects, the

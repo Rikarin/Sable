@@ -659,7 +659,8 @@ values.
   `--runtime` asks — `targetSettings: [.target("wasm32-wasi", reflection:
   false, runtime: .minimal)]` in package.sb — the triple matched by its
   operating system and architecture. `--runtime` on the command line wins
-  over the manifest; without either, the full runtime.
+  over the manifest; without either, the full runtime. `min-os = "14"`
+  (`minimumOs:`) is the oldest version of the system to build for (§5.2.12).
 - The language server showing a manifest's evaluation errors (the effect
   rules, a trap) in the editor; it type-checks manifests, and logs the rest.
 - A manifest's `const`s and `comptime` blocks follow the manifest's rules
@@ -725,6 +726,148 @@ compiled optimised whatever it says: an unoptimised build compiles them at
 `s` (the SIL passes and clang's `-Os`), with the build's debug information
 and every check its profile asks for (§5.4, "Libraries compiled
 optimised").
+
+### 5.2.12 Platforms and the minimum OS
+
+A build is for the oldest version of its target's system it names — the
+*minimum* — and for that and every later one. It is SwiftPM's deployment
+target:
+
+```sable
+let manifest = Package {
+    name: "viewer",
+    version: "1.0.0",
+    platforms: [.macos("14"), .windows("10.0.19041")],
+    targetSettings: [.target("aarch64-apple-darwin", minimumOs: "15")],
+}
+```
+
+renders as
+
+```toml
+[platforms]
+macos = "14"
+windows = "10.0.19041"
+
+[targets."aarch64-apple-darwin"]
+reflection = true
+min-os = "15"
+```
+
+The minimum of a build is the first of: `--min-os <version>` (`sable build`,
+`run`, `check`, a single file's too); a version the `--target` triple
+names, `arm64-apple-macosx14.0`; the root manifest's `[targets."<triple>"]
+min-os`; its `[platforms]` entry for the system; and the system's default,
+macOS 13, Windows 10, iOS 17 and Android's API level 28 (§5.2.13). The
+default is also the oldest the standard library
+is for, so an older one is refused, and so is a minimum older than any
+package of the graph declares in its own `platforms` (the package could call
+what the older system lacks). Linux and WASI have no versions, and a
+minimum for them is an error.
+
+The minimum reaches the compiler as part of the target. On macOS it is the
+triple's version — the program's IR says `target triple =
+"arm64-apple-macosx13.0.0"`, clang is given `--target=arm64-apple-macosx13.0`
+for the runtime and the link, as `-mmacosx-version-min=13.0` would — so each
+object's and the executable's `LC_BUILD_VERSION` says `minos 13.0`. Windows's
+triple has no version: the minimum is the compiler's alone. The front end
+reads it from `ParseOptions.MinimumOs` and checks `@available` versions
+against it, folding `#available` where it settles the answer (SYNTAX.md
+§22.1, S3668). It is part of every key a cached result is kept under — the
+build cache's, the library interfaces' settings and the standard library's
+checked symbols (`ParseOptions.TargetKey`, `macos13-arm64`) — so a build for
+another minimum compiles anew.
+
+### 5.2.13 Phones: iOS and Android
+
+Three targets are phones' (#316): `aarch64-apple-ios` (a device),
+`arm64-apple-ios-simulator` (the simulator on an Apple-silicon Mac) and
+`aarch64-linux-android`. `#if os(ios)` and `#if os(android)` are their
+own, as Swift has them: Android is not `os(linux)` nor iOS `os(macos)`,
+and the library's tests of those that hold for both say so
+(`#if os(linux) || os(android)`). `NativeTarget.Family` is what each builds
+and links as — macOS for iOS (Mach-O, Apple's linker, frame pointers),
+Linux for Android (ELF, lld, unwind tables, a section per function).
+
+*Versions.* Both have them: iOS's, and Android's API level, which the
+triple carries as clang and the NDK write it — `arm64-apple-ios17.0-simulator`,
+`aarch64-linux-android28` — and `--min-os`, `platforms: [.ios("17"),
+.android("28")]` and `@available(ios: "17", android: "30", *)` name.
+The defaults, and the oldest the library is for, are iOS 17 and API 28
+(Android 9): the first whose Bionic has `posix_spawn`, `getrandom` and
+`aligned_alloc`, which the runtime calls.
+
+*The C library.* iOS's is Xcode's SDK, found with `xcrun --sdk
+iphonesimulator` (`iphoneos` for a device) and given as `-isysroot`.
+Android's is the NDK's `toolchains/llvm/prebuilt/<host>/sysroot`, found
+through `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT` or the newest under an SDK's
+`ndk/` (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, `~/Library/Android/sdk`,
+`~/Android/Sdk`). The clang that builds for the host builds for it too:
+the NDK's toolchain gives the clang resource directory (compiler-rt's
+builtins, libunwind), its `ld.lld` (`--ld-path`) and its `llvm-ar`. The
+NDK it was built and tested with is r30, `ndk;30.0.16248370`.
+
+*The runtime* is POSIX's, with what the systems keep from an app said
+unsupported, as WASI's is. iOS starts no other program
+(`ProcessError.Unsupported`; a harness runs its tests in its one process),
+has no process tree, connection list or hardware counters (libproc is
+not in its SDK), and an app's user is `mobile`. Bionic has `backtrace`
+only from API 33, so a trap's frames come from `_Unwind_Backtrace`; it has
+no POSIX shared memory (`SharedMemory` is unsupported); a file is copied by
+reading and writing, as `copy_file_range` is API 34's.
+
+*Running.* `sable run --target` and `sable test --target` (of the files or
+directories named) run the program where it runs (`DeviceRun`):
+
+- iOS's simulator: the executable is packaged as `<name>.app` with an
+  `Info.plist` (`dev.sable.<name>`, `MinimumOSVersion`, the
+  `iPhoneSimulator` platform), signed ad hoc by `codesign -s -`, installed
+  on the booted simulator (`SABLE_IOS_SIMULATOR` names one) with `simctl
+  install`, and the installed executable started with `simctl spawn`, which
+  gives its status; `simctl launch --console` starts it as iOS starts an
+  app but says nothing of how it ended. `sable build` writes the `.app`
+  beside the executable. A device's app is signed with a team's
+  certificate by Xcode, and is not run here.
+- Android: the executable is pushed to `/data/local/tmp` and run by `adb
+  shell`, whose status is the program's, on `ANDROID_SERIAL` or the first
+  device adb lists — an emulator booted with `emulator -avd <name>
+  -no-window`.
+
+The app's entry is `main`, which runs and returns: enough for a program
+and its tests. Not done yet: `UIApplication`'s lifecycle on iOS
+(`UIApplicationMain` with a delegate that runs `main` on a thread of its
+own and ends the app when it returns), and an Android app — an APK or AAB.
+The plan for the APK: the program built as a shared library
+(`lib<name>.so`, `--emit dylib`) for `android.app.NativeActivity`, which
+an `AndroidManifest.xml` with `android:hasCode="false"` names, so the APK
+has no Java of its own; its `ANativeActivity_onCreate` starts the runtime
+(`sable_runtime_start`, as `LibraryLifetime` does for a library) and runs
+`main` on a thread of its own, finishing the activity when it returns,
+with standard output to logcat. Packaged by the SDK's build-tools —
+`aapt2 link` with the manifest and `android.jar`, the library under
+`lib/arm64-v8a/`, `zipalign`, `apksigner` with a debug key — and installed
+with `adb install`, started with `am start -W`; an AAB is `bundletool`'s.
+`tools/android/apk.sh <file.sb>` is that plan by hand, until the compiler
+does it: the file exports `sable_app_main`, which
+`tools/android/native_activity.c` runs; it made an APK that ran on the
+API 36.1 emulator. A JNI entry (`JNI_OnLoad`, `Java_<class>_<method>`) is for an app that has
+Java of its own and calls into Sable, the same library with more exports.
+
+*CI.* iOS needs a macOS runner with Xcode and an iOS simulator runtime,
+which GitHub's macOS images have: ci.yml's `ios` job boots one, runs
+MobileTests with `SABLE_MOBILE_TESTS=ios` (they fail rather than pass
+without a simulator) and `sable test tests/lib/Sable.Core --target
+arm64-apple-ios-simulator`. Android needs an arm64 emulator, which needs an
+arm64 host with hardware virtualisation: GitHub's x86-64 Linux runners have
+KVM, but run x86-64 system images only, and its arm64 macOS runners have no
+nested virtualisation. So ci.yml's `android` job builds — the runtime with
+the image's NDK, MobileTests' parts that need no device, a program — and
+runs nothing. Running there needs a self-hosted Apple-silicon runner with
+the SDK's command-line tools, the NDK r30, the emulator and an arm64 system
+image (`avdmanager create avd`, `emulator -avd <name> -no-window -no-audio
+-gpu swiftshader_indirect`, `adb wait-for-device`), then
+`SABLE_MOBILE_TESTS=android`; or an `x86_64-linux-android` target, which
+the compiler does not build for yet, run on KVM.
 
 ### Deliberate departures from Cargo
 

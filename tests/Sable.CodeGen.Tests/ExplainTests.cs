@@ -42,10 +42,13 @@ public sealed class ExplainTests {
     static bool IsLint(string code) => code.CompareTo("S3300") >= 0 && code.CompareTo("S3399") <= 0;
 
     /// <remarks>A lint's page (S3300-S3399) is checked with the lints run too, at their default levels.</remarks>
-    static List<string> Diagnose(string source, bool lints = false) {
+    static List<string> Diagnose(string source, string code, bool lints = false) {
         // For one platform, whichever runs the tests: a page's example may
         // be about a platform (S3096's is a declaration only for Windows).
-        var tree = SyntaxTree.Parse(new SourceText(source, "example.sb"), ParseOptions.Default.ForTarget("linux", "x86_64"));
+        // S3668's is about a version of macOS, which Linux has none of: it is
+        // built for macOS 13.
+        var options = code == "S3668" ? ParseOptions.Default.ForTarget("macos", "arm64") : ParseOptions.Default.ForTarget("linux", "x86_64");
+        var tree = SyntaxTree.Parse(new SourceText(source, "example.sb"), options);
         var compilation = Compilation.Create([tree, ..Library.For(tree)]);
         var found = compilation.GetAllDiagnosticsByFile()
             .Where(d => d.Tree is null || d.Tree == tree)
@@ -84,7 +87,7 @@ public sealed class ExplainTests {
             return;
         }
 
-        var found = Diagnose(example, IsLint(code));
+        var found = Diagnose(example, code, IsLint(code));
         Assert.True(found.Count > 0, $"{code}'s example compiles cleanly");
         Assert.True(
             found.TrueForAll(d => d.StartsWith(code + ":", StringComparison.Ordinal)),
@@ -100,7 +103,7 @@ public sealed class ExplainTests {
             return;
         }
 
-        var found = Diagnose(fix, IsLint(code));
+        var found = Diagnose(fix, code, IsLint(code));
         Assert.True(found.Count == 0, $"{code}'s fix still reports:\n{string.Join("\n", found)}");
     }
 

@@ -51,7 +51,7 @@ public static partial class Pipeline {
 
     /// <summary>A program's files' options for <paramref name="target" />: <c>#if os(...)</c> and <c>#if arch(...)</c> test it.</summary>
     public static ParseOptions ParseOptionsFor(bool optimise, NativeTarget target) =>
-        ParseOptionsFor(optimise, ParseOptions.Default.ForTarget(target.Os, target.Arch));
+        ParseOptionsFor(optimise, ParseOptions.Default.ForTarget(target.Os, target.Arch, target.MinimumOs));
 
     /// <summary>
     ///     A program of many files — a package and its dependencies — compiled

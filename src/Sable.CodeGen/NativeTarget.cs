@@ -33,13 +33,126 @@ namespace Sable.CodeGen;
 public sealed record NativeTarget {
     NativeTarget(string triple, string arch, NativePlatform platform, bool isHost) {
         Triple = triple;
+        Given = triple;
         Arch = arch;
         Platform = platform;
         IsHost = isHost;
     }
 
-    /// <summary>The triple as given, or for the host the one clang reports.</summary>
-    public string Triple { get; }
+    /// <summary>
+    ///     The triple as given, or for the host the one clang reports; for
+    ///     macOS, with the oldest version built for, as clang's
+    ///     <c>arm64-apple-macosx13.0</c> has it — which LLVM writes into each
+    ///     object's build version (<c>LC_BUILD_VERSION</c>) and the linker
+    ///     into the program's.
+    /// </summary>
+    public string Triple { get; private init; }
+
+    /// <summary>
+    ///     The triple as <c>--target</c> wrote it, or the host's as clang
+    ///     reports it, without the version the minimum adds: what the output
+    ///     directory, <c>target/&lt;triple&gt;/</c>, and a sysroot are named for.
+    /// </summary>
+    public string Given { get; }
+
+    /// <summary>
+    ///     The oldest version of the system the program is built for
+    ///     (docs/05 §5.2.12): what <c>@available</c> is checked against and
+    ///     <c>#available</c> folds by. Null for a system with no versions.
+    /// </summary>
+    public Version? MinimumOs { get; private init; }
+
+    /// <summary>Whether the triple, as written, named the version: <c>arm64-apple-macosx14.0</c>.</summary>
+    public bool NamesMinimumOs { get; private init; }
+
+    /// <summary>
+    ///     This target, for the oldest version <paramref name="minimum" /> of
+    ///     its system; null for the system's default. A system with no
+    ///     versions is as it was.
+    /// </summary>
+    public NativeTarget WithMinimumOs(Version? minimum) {
+        if (!Sable.Syntax.OsVersions.HasVersions(Os)) {
+            return this;
+        }
+
+        minimum ??= Sable.Syntax.OsVersions.DefaultMinimum(Os);
+        return this with {
+            MinimumOs = minimum,
+            Triple = Platform switch {
+                NativePlatform.MacOS or NativePlatform.IOS => AppleTriple(Triple, minimum!, Platform, IsSimulator),
+                NativePlatform.Android => AndroidTriple(Triple, minimum!),
+                _ => Triple,
+            },
+        };
+    }
+
+    /// <summary>
+    ///     A macOS triple with its version: <c>arm64-apple-macosx13.0</c>, as
+    ///     clang's <c>-mmacosx-version-min=13.0</c> makes it. A Darwin version,
+    ///     <c>darwin24.1.0</c>, is the host's kernel, not a version to build for.
+    /// </summary>
+    /// <remarks>iOS's is <c>arm64-apple-ios17.0</c>, and the simulator's <c>arm64-apple-ios17.0-simulator</c>.</remarks>
+    static string AppleTriple(string triple, Version minimum, NativePlatform platform, bool simulator) {
+        var parts = triple.Split('-');
+        var version = $"{minimum.Major}.{minimum.Minor}{(minimum.Build > 0 ? $".{minimum.Build}" : "")}";
+        return platform == NativePlatform.IOS
+            ? $"{parts[0]}-apple-ios{version}{(simulator ? "-simulator" : "")}"
+            : $"{parts[0]}-{(parts.Length > 2 ? parts[1] : "apple")}-macosx{version}";
+    }
+
+    /// <summary>
+    ///     An Android triple with its API level, as the NDK's clangs are
+    ///     named: <c>aarch64-linux-android28</c>, the level Bionic's headers
+    ///     declare each function from (<c>__ANDROID_API__</c>).
+    /// </summary>
+    static string AndroidTriple(string triple, Version minimum) =>
+        string.Join('-', triple.Split('-').Select(p => p.StartsWith("android", StringComparison.Ordinal) ? $"android{minimum.Major}" : p));
+
+    /// <summary>
+    ///     The version a triple names its system with, <c>macosx14.0</c>,
+    ///     <c>macos14</c>, <c>ios17.0</c>, or Android's API level,
+    ///     <c>android28</c>; null for none.
+    /// </summary>
+    static Version? TripleVersion(string[] rest) {
+        foreach (var part in rest) {
+            var name = part.StartsWith("macosx", StringComparison.Ordinal) ? part[6..]
+                : part.StartsWith("macos", StringComparison.Ordinal) ? part[5..]
+                : part.StartsWith("ios", StringComparison.Ordinal) ? part[3..]
+                : part.StartsWith("android", StringComparison.Ordinal) ? part[7..]
+                : null;
+            if (name is { Length: > 0 } && Sable.Syntax.OsVersions.Parse(name) is { } version) {
+                return version;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Whether it is iOS's simulator (<c>arm64-apple-ios-simulator</c>), which runs on this Mac, not on a device.</summary>
+    public bool IsSimulator { get; private init; }
+
+    /// <summary>
+    ///     The system it builds and links as: macOS for iOS (Mach-O, Apple's
+    ///     linker, dyld), Linux for Android (ELF, lld, the Linux kernel), and
+    ///     otherwise its own. What differs between the two of a family is
+    ///     asked of <see cref="Platform" />.
+    /// </summary>
+    public NativePlatform Family => FamilyOf(Platform);
+
+    /// <inheritdoc cref="Family" />
+    public static NativePlatform FamilyOf(NativePlatform platform) => platform switch {
+        NativePlatform.IOS => NativePlatform.MacOS,
+        NativePlatform.Android => NativePlatform.Linux,
+        _ => platform,
+    };
+
+    /// <summary>
+    ///     Whether a program for it runs on a device or a simulator, not on
+    ///     this machine: iOS's (installed in a booted simulator with
+    ///     <c>simctl</c>) and Android's (pushed to a device or an emulator
+    ///     with <c>adb</c>).
+    /// </summary>
+    public bool RunsOnDevice => Platform is NativePlatform.IOS or NativePlatform.Android;
 
     /// <summary>The architecture, as <c>#if arch(...)</c> names it: <c>arm64</c>, <c>x86_64</c> or <c>wasm32</c>.</summary>
     public string Arch { get; }
@@ -62,13 +175,19 @@ public sealed record NativeTarget {
     ///     and WASI's on WebAssembly, with one thread and no sockets or
     ///     processes (runtime/platform_wasi.c).
     /// </summary>
-    public bool HasRuntime => Platform is NativePlatform.MacOS or NativePlatform.Linux or NativePlatform.Windows or NativePlatform.Wasi;
+    /// <remarks>
+    ///     iOS's and Android's are POSIX's, with what their systems keep from
+    ///     an app — another program started, POSIX shared memory on Android —
+    ///     reported unsupported, as WASI reports what it has not.
+    /// </remarks>
+    public bool HasRuntime => Platform is NativePlatform.MacOS or NativePlatform.Linux or NativePlatform.Windows or NativePlatform.Wasi
+        or NativePlatform.IOS or NativePlatform.Android;
 
     /// <summary>
     ///     Where a sysroot for this target is kept for Sable to find:
     ///     <c>$SABLE_HOME/sysroots/&lt;triple&gt;</c>, the triple as written.
     /// </summary>
-    public string SysrootHome => Path.Combine(NativeBuild.SableHome, "sysroots", Triple);
+    public string SysrootHome => Path.Combine(NativeBuild.SableHome, "sysroots", Given);
 
     /// <summary>
     ///     The sysroot a build for this target uses when none is given: the
@@ -87,6 +206,23 @@ public sealed record NativeTarget {
     /// </summary>
     public IEnumerable<string> SysrootCandidates() {
         yield return SysrootHome;
+        if (Platform == NativePlatform.IOS) {
+            // The SDK Xcode has for it: iPhoneSimulator.sdk, or iPhoneOS.sdk for a device.
+            if (AppleSdk(IsSimulator ? "iphonesimulator" : "iphoneos") is { } appleSdk) {
+                yield return appleSdk;
+            }
+
+            yield break;
+        }
+
+        if (Platform == NativePlatform.Android) {
+            foreach (var ndk in AndroidNdks()) {
+                yield return Path.Combine(ndk, "toolchains", "llvm", "prebuilt", NdkHostTag, "sysroot");
+            }
+
+            yield break;
+        }
+
         if (Platform != NativePlatform.Wasi) {
             yield break;
         }
@@ -103,6 +239,77 @@ public sealed record NativeTarget {
         yield return "/opt/homebrew/share/wasi-sysroot";
         yield return "/usr/local/share/wasi-sysroot";
         yield return "/usr/share/wasi-sysroot";
+    }
+
+    /// <summary>The path of an Apple SDK, as <c>xcrun --sdk &lt;name&gt; --show-sdk-path</c> says it; null without Xcode's tools.</summary>
+    static string? AppleSdk(string name) => AppleSdks.GetOrAdd(name, static name => {
+        if (!OperatingSystem.IsMacOS()) {
+            return null;
+        }
+
+        try {
+            var (exitCode, output) = Run("xcrun", ["--sdk", name, "--show-sdk-path"]);
+            return exitCode == 0 && output.Trim() is { Length: > 0 } path && Directory.Exists(path) ? path : null;
+        } catch (System.ComponentModel.Win32Exception) {
+            return null;
+        }
+    });
+
+    static readonly ConcurrentDictionary<string, string?> AppleSdks = new(StringComparer.Ordinal);
+
+    /// <summary>
+    ///     The Android NDKs on this machine, the newest of each place first:
+    ///     <c>$ANDROID_NDK_HOME</c>, <c>$ANDROID_NDK_ROOT</c>, then those in
+    ///     an SDK's <c>ndk/</c> (<c>$ANDROID_HOME</c>, <c>$ANDROID_SDK_ROOT</c>,
+    ///     and where Android Studio puts the SDK: <c>~/Library/Android/sdk</c>,
+    ///     <c>~/Android/Sdk</c>, <c>%LOCALAPPDATA%\Android\Sdk</c>).
+    /// </summary>
+    public static IEnumerable<string> AndroidNdks() {
+        foreach (var name in (string[])["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"]) {
+            if (Environment.GetEnvironmentVariable(name) is { Length: > 0 } ndk) {
+                yield return ndk;
+            }
+        }
+
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string?[] sdks = [
+            Environment.GetEnvironmentVariable("ANDROID_HOME"), Environment.GetEnvironmentVariable("ANDROID_SDK_ROOT"),
+            Path.Combine(home, "Library", "Android", "sdk"), Path.Combine(home, "Android", "Sdk"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Android", "Sdk"),
+        ];
+        foreach (var sdk in sdks) {
+            var under = sdk is { Length: > 0 } ? Path.Combine(sdk, "ndk") : null;
+            if (under is null || !Directory.Exists(under)) {
+                continue;
+            }
+
+            foreach (var ndk in Directory.GetDirectories(under).OrderByDescending(static d => System.Version.TryParse(Path.GetFileName(d), out var v) ? v : new(0, 0))) {
+                yield return ndk;
+            }
+        }
+    }
+
+    /// <summary>The NDK's name for this machine's prebuilt toolchain: <c>darwin-x86_64</c> on every Mac, whose binaries are universal.</summary>
+    static string NdkHostTag =>
+        OperatingSystem.IsMacOS() ? "darwin-x86_64" : OperatingSystem.IsWindows() ? "windows-x86_64" : "linux-x86_64";
+
+    /// <summary>
+    ///     For Android, the NDK's toolchain a sysroot is part of: its
+    ///     <c>ld.lld</c>, which links for Android as this machine's linker
+    ///     cannot, and its clang's resource directory, whose compiler-rt
+    ///     builtins and libunwind the link takes (as the NDK's clang links
+    ///     them). Null for another target, or a sysroot not in an NDK.
+    /// </summary>
+    public static (string Linker, string? ResourceDirectory)? AndroidToolchain(string sysroot) {
+        var toolchain = Path.GetDirectoryName(Path.GetFullPath(sysroot).TrimEnd(Path.DirectorySeparatorChar));
+        var linker = toolchain is null ? null : Path.Combine(toolchain, "bin", OperatingSystem.IsWindows() ? "ld.lld.exe" : "ld.lld");
+        if (linker is null || !File.Exists(linker)) {
+            return null;
+        }
+
+        var clang = Path.Combine(toolchain!, "lib", "clang");
+        var resource = Directory.Exists(clang) ? Directory.GetDirectories(clang).OrderByDescending(static d => d, StringComparer.Ordinal).FirstOrDefault() : null;
+        return (linker, resource);
     }
 
     /// <summary>What an executable's file name ends with on the target.</summary>
@@ -124,7 +331,7 @@ public sealed record NativeTarget {
     /// </summary>
     public IReadOnlyList<string> IrFlags => [
         "-Wno-override-module",
-        ..Platform == NativePlatform.MacOS && Arch == "arm64" ? new[] { "-fno-global-isel" } : [],
+        ..Family == NativePlatform.MacOS && Arch == "arm64" ? new[] { "-fno-global-isel" } : [],
     ];
 
     /// <summary>
@@ -133,8 +340,9 @@ public sealed record NativeTarget {
     ///     Microsoft's compiler links it by default: the Universal C Runtime
     ///     is the system's, and a program carries none of it.
     /// </summary>
+    /// <remarks>On macOS the triple says the oldest version to build for, so it is given for the host too.</remarks>
     public IReadOnlyList<string> ClangFlags => [
-        ..IsHost ? [] : new[] { "--target=" + Triple },
+        ..IsHost && Platform != NativePlatform.MacOS ? [] : new[] { "--target=" + Triple },
         ..Platform == NativePlatform.Windows ? new[] { "-fms-runtime-lib=dll" } : [],
     ];
 
@@ -163,7 +371,7 @@ public sealed record NativeTarget {
             (_, NativePlatform.Windows) => $"{(arch == "arm64" ? "aarch64" : arch)}-pc-windows-msvc",
             _ => $"{arch}-unknown-unknown",
         };
-        return new(triple, arch, platform, isHost: true);
+        return new NativeTarget(triple, arch, platform, isHost: true).WithMinimumOs(null);
     });
 
     static string? HostTriple() {
@@ -203,13 +411,20 @@ public sealed record NativeTarget {
 
         var rest = parts.Skip(1).ToArray();
         NativePlatform? platform =
-            rest.Any(static p => p.StartsWith("darwin", StringComparison.Ordinal) || p.StartsWith("macos", StringComparison.Ordinal)) ? NativePlatform.MacOS
+            rest.Any(static p => p.StartsWith("ios", StringComparison.Ordinal)) ? NativePlatform.IOS
+            : rest.Any(static p => p.StartsWith("darwin", StringComparison.Ordinal) || p.StartsWith("macos", StringComparison.Ordinal)) ? NativePlatform.MacOS
+            : rest.Any(static p => p.StartsWith("android", StringComparison.Ordinal)) ? NativePlatform.Android
             : rest.Contains("linux") ? NativePlatform.Linux
             : rest.Any(static p => p.StartsWith("windows", StringComparison.Ordinal) || p == "win32") ? NativePlatform.Windows
             : rest.Any(static p => p.StartsWith("wasi", StringComparison.Ordinal)) || arch == "wasm32" ? NativePlatform.Wasi
             : null;
         if (platform is null) {
-            error = $"the target '{triple}' has an operating system the compiler does not build for: it knows darwin (macOS), linux, windows and wasi";
+            error = $"the target '{triple}' has an operating system the compiler does not build for: it knows darwin (macOS), ios, linux, android, windows and wasi";
+            return null;
+        }
+
+        if (platform is NativePlatform.IOS or NativePlatform.Android && arch != "arm64") {
+            error = $"the target '{triple}' is {OsName(platform.Value)} on {arch}: the compiler builds for {OsName(platform.Value)} on arm64 (aarch64) alone";
             return null;
         }
 
@@ -221,7 +436,9 @@ public sealed record NativeTarget {
         // The host's own triple is the host, built without '--target'.
         var host = Host;
         var isHost = string.Equals(triple.Trim(), host.Triple, StringComparison.OrdinalIgnoreCase);
-        return new(triple.Trim(), arch, platform.Value, isHost);
+        var named = TripleVersion(rest);
+        var simulator = platform == NativePlatform.IOS && rest.Any(static p => p.EndsWith("simulator", StringComparison.Ordinal));
+        return new NativeTarget(triple.Trim(), arch, platform.Value, isHost) { IsSimulator = simulator }.WithMinimumOs(named) with { NamesMinimumOs = named is not null };
     }
 
     /// <summary>The target a triple names, or the host for null.</summary>
@@ -234,6 +451,8 @@ public sealed record NativeTarget {
         NativePlatform.Linux => "linux",
         NativePlatform.Windows => "windows",
         NativePlatform.Wasi => "wasi",
+        NativePlatform.IOS => "ios",
+        NativePlatform.Android => "android",
         _ => "unknown",
     };
 

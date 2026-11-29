@@ -77,8 +77,15 @@ public abstract class HarnessCommand : Command {
         /// <summary>'-O1' and the like, for a benchmark: clang's level and the SIL passes'; null for the command's own.</summary>
         public string? OptLevel { get; init; }
 
+        /// <summary>
+        ///     '--target': the machine the harness is built for, when it is not
+        ///     this one: a phone's, whose harness is run on a simulator or a
+        ///     device (<see cref="DeviceRun" />). Null for this machine.
+        /// </summary>
+        public NativeTarget? Target { get; init; }
+
         /// <summary>What clang is asked for.</summary>
-        public NativeOptions Native => OptLevel is { } level ? new() { OptLevel = level, DebugInfo = Debug } : NativeOptions.Of(Optimise, Debug);
+        public NativeOptions Native => (OptLevel is { } level ? new() { OptLevel = level, DebugInfo = Debug } : NativeOptions.Of(Optimise, Debug)) with { Target = Target };
     }
 
     protected Options? Parse(IReadOnlyList<string> args) {
@@ -92,6 +99,7 @@ public abstract class HarnessCommand : Command {
         string? output = null;
         string? level = null;
         var report = false;
+        NativeTarget? target = null;
         for (var i = 0; i < args.Count; i++) {
             var argument = args[i];
             switch (argument) {
@@ -123,6 +131,17 @@ public abstract class HarnessCommand : Command {
                     }
 
                     output = Path.GetFullPath(args[++i]);
+                    break;
+                case "--target" when Kind == TestKind.Test:
+                    if (i + 1 >= args.Count) {
+                        return null;
+                    }
+
+                    if ((target = NativeTarget.Parse(args[++i], out var error)) is null) {
+                        Console.Error.WriteLine($"sable: {error}");
+                        return null;
+                    }
+
                     break;
                 default:
                     if (HarnessOptions.TryGetValue(argument, out var takesValue)) {
@@ -158,7 +177,7 @@ public abstract class HarnessCommand : Command {
 
         // A benchmark is of the code 'sable build' makes: every pass of its level.
         level ??= Kind != TestKind.Bench ? null : optimise && !debug ? "2" : "0";
-        return new(files, harness, doc, optimise, debug, exclusivity, bless) { Output = output, OptLevel = level, VectorizeReport = report };
+        return new(files, harness, doc, optimise, debug, exclusivity, bless) { Output = output, OptLevel = level, VectorizeReport = report, Target = target };
     }
 
     public override int Run(IReadOnlyList<string> arguments) {
@@ -173,25 +192,49 @@ public abstract class HarnessCommand : Command {
             return only.Outcome.Failed == 0 ? 0 : 1;
         }
 
+        if (options.Target is not null && options.Files.Count == 0) {
+            Console.Error.WriteLine("sable: --target builds the harness of the files or directories named, not yet of a package");
+            return 1;
+        }
+
         if (Program(options) is not { } program) {
             return 1;
         }
 
         // Built to be run here, and then gone; or, with '--harness-out',
         // written there and kept, for a debugger to start.
-        var executable = options.Output ?? Path.Combine(Path.GetTempPath(), $"sable-{Name}-{Guid.NewGuid():N}{NativeTarget.Host.ExecutableSuffix}");
+        var executable = options.Output ?? Path.Combine(Path.GetTempPath(), $"sable-{Name}-{Guid.NewGuid():N}{(options.Target ?? NativeTarget.Host).ExecutableSuffix}");
         ProgramDirectory = program.Directory;
         TargetDirectory = program.TargetDirectory;
         Bless = options.Bless;
         try {
             var code = Build(program.Trees, program.Directory, options, executable, program.Cache, program.Link, program.LinkInputs)
-                ?? (options.Output is null ? Execute(executable, options.HarnessArguments) : 0);
+                ?? (options.Output is not null ? 0
+                    : options.Target is { RunsOnDevice: true } device ? ExecuteOnDevice(device, executable, options.HarnessArguments)
+                    : Execute(executable, options.HarnessArguments));
             return snapshots is { Outcome.Failed: > 0 } ? 1 : code;
         } finally {
             if (options.Output is null) {
                 File.Delete(executable);
             }
         }
+    }
+
+    /// <summary>
+    ///     Runs the harness on the simulator or device found for
+    ///     <paramref name="target" /> (<see cref="DeviceRun" />), its output
+    ///     this command's. An iOS app starts no other program, so its tests run
+    ///     in its one process (<c>--in-process</c>), the first failure ending
+    ///     the run; Android's harness starts itself again for each, as here.
+    /// </summary>
+    static int ExecuteOnDevice(NativeTarget target, string executable, IReadOnlyList<string> arguments) {
+        IReadOnlyList<string> passed = target.Platform == NativePlatform.IOS && !arguments.Contains("--in-process") ? [..arguments, "--in-process"] : arguments;
+        if (DeviceRun.Run(target, executable, passed, null, capture: false, out var error) is not { } outcome) {
+            Console.Error.WriteLine($"sable: {error}");
+            return 1;
+        }
+
+        return outcome.ExitCode;
     }
 
     /// <summary>
@@ -231,7 +274,7 @@ public abstract class HarnessCommand : Command {
                 return null;
             }
 
-            var parseOptions = Pipeline.ParseOptionsFor(options.Optimise);
+            var parseOptions = options.Target is { } target ? Pipeline.ParseOptionsFor(options.Optimise, target) : Pipeline.ParseOptionsFor(options.Optimise);
             var directory = Path.GetDirectoryName(Path.GetFullPath(options.Files[0]))!;
             // Each file by its name, from the first one's directory: those
             // under it or beside it are told apart.
@@ -310,7 +353,8 @@ public abstract class HarnessCommand : Command {
             MeasureCoverage && CoveredLibrary is null ? file => IsUnder(file, directory) : null,
             MeasureCoverage ? CoveredLibrary : null,
             options.OptLevel,
-            !KeepsHarness
+            !KeepsHarness,
+            options.Target
         );
         Built = result;
         Native = options.Native;
@@ -349,8 +393,11 @@ public abstract class HarnessCommand : Command {
 
         var build = NativeBuild.Build(result.LlvmIr!, executable, options.Native with { LinkArguments = link });
         if (!build.Succeeded) {
-            Console.Error.WriteLine("internal error: the native build failed:");
-            Console.Error.Write(build.Output);
+            Console.Error.WriteLine(build.Setup ? $"sable: {build.Output}" : "internal error: the native build failed:");
+            if (!build.Setup) {
+                Console.Error.Write(build.Output);
+            }
+
             return 1;
         }
 

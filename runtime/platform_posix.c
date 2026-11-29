@@ -1,9 +1,14 @@
-// The Sable runtime's platform layer for POSIX systems — macOS and Linux:
+// The Sable runtime's platform layer for POSIX systems — macOS, iOS, Linux
+// and Android:
 // what platform.h says each platform gives the rest.
 
 #include <dirent.h>
 #include <dlfcn.h>
+#if defined(__ANDROID__)
+#include <unwind.h>
+#else
 #include <execinfo.h>
+#endif
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -17,7 +22,9 @@
 #include <spawn.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#if !SABLE_IOS
 #include <sys/random.h>
+#endif
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -36,7 +43,9 @@
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
 #else
+#if !SABLE_IOS
 #include <libproc.h>
+#endif
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
@@ -52,6 +61,35 @@ extern char **environ;
 #define SABLE_AT_EXIT(name) __attribute__((destructor)) static void name(void)
 
 // ---- Traps -------------------------------------------------------------------
+
+#if defined(__ANDROID__)
+// Bionic has backtrace only from API 33: the unwinder's walk instead, which
+// is what it is built on there.
+typedef struct UnwindWalk {
+    void **frames;
+    int capacity, count;
+} UnwindWalk;
+
+static _Unwind_Reason_Code unwind_frame(struct _Unwind_Context *context, void *argument) {
+    UnwindWalk *walk = argument;
+    uintptr_t at = _Unwind_GetIP(context);
+    if (at == 0) {
+        return _URC_END_OF_STACK;
+    }
+
+    walk->frames[walk->count++] = (void *)at;
+    return walk->count < walk->capacity ? _URC_NO_REASON : _URC_END_OF_STACK;
+}
+
+__attribute__((noinline)) static int backtrace(void **frames, int capacity) {
+    UnwindWalk walk = { frames, capacity, 0 };
+    if (capacity > 0) {
+        _Unwind_Backtrace(unwind_frame, &walk);
+    }
+
+    return walk.count;
+}
+#endif
 
 // The return addresses of the calls that led here, this function's caller's
 // first.
@@ -753,7 +791,7 @@ static int64_t processor_time(bool children) {
 // only, which perf_event_paranoid allows up to 2 (a container, or a virtual
 // machine whose host does not pass the counters on, has none).
 static int64_t hardware_counter(bool cycles) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !SABLE_IOS
     struct rusage_info_v4 usage;
     if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&usage) != 0) {
         return -1;

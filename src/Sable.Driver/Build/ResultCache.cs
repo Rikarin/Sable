@@ -28,7 +28,7 @@ public static class ResultCache {
             text.Append(tree.Text.FileName).Append('\n')
                 .Append(string.Join(",", options.Symbols.Order(StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(",", options.Features.Order(StringComparer.Ordinal))).Append('|')
-                .Append(options.TargetOs).Append('/').Append(options.TargetArch).Append('|')
+                .Append(options.TargetKey).Append('|')
                 .Append(options.Workspace).Append('\n')
                 .Append(IncrementalBuild.Hash(tree.Text.Text)).Append('\n');
         }

@@ -29,9 +29,12 @@ namespace Sable.SIL;
 ///         offset, and in the copy the index is worked out without an
 ///         overflow check, as it lies in range. The check puts every such
 ///         index between 0 and the count with nothing wrapping, so there a
-///         wrapping index is the checked one. The loop may have other ways
-///         out than its test (a search's <c>return</c>), which only stop it
-///         sooner. Such loops, and any found only once values merely handed
+///         wrapping index is the checked one. An index may also be a U8 or
+///         U16 made an Int, whatever it is, as a palette is indexed by a
+///         pixel's byte (<c>colours[Int(indices[i])]</c>): every such index
+///         is in range when the count is at least 2^8, or 2^16. The loop may
+///         have other ways out than its test (a search's <c>return</c>),
+///         which only stop it sooner. Such loops, and any found only once values merely handed
 ///         round them are gone, are versioned when that leaves no access in
 ///         the copy checked: otherwise the copy saves one comparison a time
 ///         round, which a loop of a few turns pays for with the check before.
@@ -119,7 +122,7 @@ public sealed class VersionLoops : ISilPass {
         SilArgument Index,
         SilValue Bound,
         List<BuiltinInst> Accesses,
-        List<(SilValue Array, SilValue? Offset, bool Below, long Scale)> Arrays,
+        List<(SilValue Array, SilValue? Offset, bool Below, long Scale, long Span)> Arrays,
         List<BuiltinInst> Offsets,
         List<SilValue> LiveOut);
 
@@ -250,7 +253,7 @@ public sealed class VersionLoops : ISilPass {
 
         // The accesses at the index, or at an offset from it the loop does not change ('a[from + j]', 'a[i - 1]').
         var accesses = new List<BuiltinInst>();
-        var arrays = new List<(SilValue Array, SilValue? Offset, bool Below, long Scale)>();
+        var arrays = new List<(SilValue Array, SilValue? Offset, bool Below, long Scale, long Span)>();
         var offsets = new List<BuiltinInst>();
         var extended = exits.Count > 0;
         foreach (var block in body.Where(b => b != header)) {
@@ -262,6 +265,7 @@ public sealed class VersionLoops : ISilPass {
                 SilValue? offset = null;
                 var below = false;
                 long scale = 1;
+                long span = 0;
                 // Scaled: 'a[i * m]' or 'a[i * m + k]', m a literal and 0 <= k < m (a pixel's channels).
                 if (Scaled(access.Operands[1], index) is { } scaled) {
                     scale = scaled.Scale;
@@ -276,6 +280,9 @@ public sealed class VersionLoops : ISilPass {
                     && ReferenceEquals(difference.Operands[0], index) && !Inside(difference.Operands[1], body)) {
                     offset = difference.Operands[1];
                     below = true;
+                } else if (access.Operands[1] is BuiltinInst { Name: "convert_U8_Int" or "convert_U16_Int" } narrow) {
+                    // A U8 or U16 made an index, whatever it is ('colours[Int(indices[i])]'): below 2^8 or 2^16.
+                    span = narrow.Name == "convert_U8_Int" ? 1L << 8 : 1L << 16;
                 } else if (!ReferenceEquals(access.Operands[1], index)) {
                     continue;
                 }
@@ -295,9 +302,9 @@ public sealed class VersionLoops : ISilPass {
                     offsets.Add((BuiltinInst)access.Operands[1]);
                 }
 
-                extended |= offset is not null || scale != 1 || array is RefElementAddrInst;
-                if (!arrays.Any(a => Same(a.Array, array) && ReferenceEquals(a.Offset, offset) && a.Below == below && a.Scale == scale)) {
-                    arrays.Add((array, offset, below, scale));
+                extended |= offset is not null || scale != 1 || span != 0 || array is RefElementAddrInst;
+                if (!arrays.Any(a => Same(a.Array, array) && ReferenceEquals(a.Offset, offset) && a.Below == below && a.Scale == scale && a.Span == span)) {
+                    arrays.Add((array, offset, below, scale, span));
                 }
             }
         }
@@ -752,10 +759,17 @@ public sealed class VersionLoops : ISilPass {
             counts.Add((counted, limit));
         }
 
-        foreach (var (array, offset, below, scale) in arrays) {
+        foreach (var (array, offset, below, scale, span) in arrays) {
             if (counts.FirstOrDefault(c => Same(c.Array, array)).Count is not { } count) {
                 count = CountOf(array);
                 counts.Add((array, count));
+            }
+
+            // A U8 or U16 at any index: 'span <= count', the span being 2^8 or 2^16.
+            if (span != 0) {
+                var least = Add(new IntegerLiteralInst(SilType.Int, span));
+                ok = Add(new BuiltinInst("and_Bool", SilType.Bool, ok, Add(new BuiltinInst("cmp_le_Int", SilType.Bool, least, count))));
+                continue;
             }
 
             // At an offset above: 'offset >= 0' and 'n <= count - offset', which with 'start >= 0' puts every

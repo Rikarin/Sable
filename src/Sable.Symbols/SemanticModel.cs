@@ -88,7 +88,8 @@ public sealed partial class SemanticModel {
     ///     A protocol's property or subscript requirement's accessor, which
     ///     has no body: the function a witness table's entry for it stands
     ///     for, which unspecialised generic code calls (#297). Made once,
-    ///     apart from the accessors that have bodies.
+    ///     apart from the accessors that have bodies. An abstract class's
+    ///     abstract property has one too: the slot its overrides fill.
     /// </summary>
     public FunctionSymbol? GetRequirementAccessor(AccessorSyntax accessor) {
         if (_requirementAccessors.TryGetValue(accessor, out var known)) {
@@ -101,6 +102,8 @@ public sealed partial class SemanticModel {
 
         return accessor.Parent?.Parent switch {
             FieldDeclarationSyntax declaration when _compilation.GetDeclaredSymbol(declaration) is FieldSymbol { ContainingSymbol: NamedTypeSymbol { TypeKind: TypeKind.Protocol } } field =>
+                AccessorFunction(accessor, field, field.Type, _requirementAccessors),
+            FieldDeclarationSyntax declaration when _compilation.GetDeclaredSymbol(declaration) is FieldSymbol { IsAbstract: true, IsStatic: false, ContainingSymbol: NamedTypeSymbol { TypeKind: TypeKind.Class } } field =>
                 AccessorFunction(accessor, field, field.Type, _requirementAccessors),
             SubscriptDeclarationSyntax { ExpressionBody: null } declaration
                 when _compilation.GetDeclaredSymbol(declaration) is FunctionSymbol { ContainingSymbol: NamedTypeSymbol { TypeKind: TypeKind.Protocol } } subscript =>
@@ -879,8 +882,9 @@ public sealed partial class SemanticModel {
         var parameterName = isGetter ? null
             : accessor.ParameterName.IsNone ? DefaultParameterName(accessor.Keyword.Kind)
             : accessor.ParameterName.Text;
+        // 'var area: F64 => width * height' is a getter whose keyword is not written: it is named 'get' all the same.
         return made[accessor] = Accessor(
-            _compilation, accessor.Keyword.Text, owner, accessor, isGetter && accessor.Modifiers.Any(SyntaxKind.AsyncKeyword), parameterName, () => valueType
+            _compilation, SyntaxFacts.GetText(accessor.Keyword.Kind) ?? accessor.Keyword.Text, owner, accessor, isGetter && accessor.Modifiers.Any(SyntaxKind.AsyncKeyword), parameterName, () => valueType
         );
     }
 

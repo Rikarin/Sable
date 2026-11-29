@@ -3972,6 +3972,11 @@ public sealed partial class Binder {
                 );
             }
 
+            // A member the superclass inherits rather than declares: its own superclass's, as through a value of it.
+            if (name != "init" && LookupMember(super.BaseType, name) is { Members.Count: > 0 } inherited) {
+                return BindMemberGroup(syntax, receiver, inherited.Members, inherited.Owner, inherited.Substitution);
+            }
+
             _diagnostics.Error(
                 ErrorCode.ERR_NameNotFound,
                 syntax.Name.Span,
@@ -4649,7 +4654,9 @@ public sealed partial class Binder {
     ///     sequence's 'count' property and its 'count(where:)' are both
     ///     there, as are a lazy view's 'prefix(while:)' and every sequence's
     ///     'prefix(_:)'; a member of the type's own, or of a more refined
-    ///     protocol, hides one with the same labels.
+    ///     protocol, hides one with the same labels. A superclass's are
+    ///     there too, but its initialisers: a class that overrides one
+    ///     overload of a method has the others it inherits.
     /// </summary>
     MemberLookup WithProtocolOverloads(
         MemberLookup found,
@@ -4663,7 +4670,7 @@ public sealed partial class Binder {
         var members = found.Members.ToList();
         var substitution = found.Substitution;
         foreach (var baseType in bases) {
-            if (baseType is not NamedTypeSymbol { TypeKind: TypeKind.Protocol }
+            if (baseType is not NamedTypeSymbol { TypeKind: TypeKind.Protocol or TypeKind.Class or TypeKind.Actor }
                 || LookupMemberCore(baseType, name, outer, visited, selfType, wanted) is not { } inherited) {
                 continue;
             }
@@ -4673,6 +4680,10 @@ public sealed partial class Binder {
             var nearer = members.Count;
             var added = false;
             foreach (var member in inherited.Members) {
+                if (member is FunctionSymbol { FunctionKind: FunctionKind.Initializer } && baseType is NamedTypeSymbol { TypeKind: not TypeKind.Protocol }) {
+                    continue;
+                }
+
                 if (!members.Take(nearer).Any(own => Hides(own, member))) {
                     members.Add(member);
                     added = true;
@@ -5641,6 +5652,9 @@ public sealed partial class Binder {
     static bool IsFunctionSyntax(ExpressionSyntax expression) =>
         Unparenthesised(expression) is ClosureExpressionSyntax or BraceClosureExpressionSyntax or KeyPathExpressionSyntax;
 
+    static bool IsNoneSyntax(ExpressionSyntax expression) =>
+        Unparenthesised(expression) is LiteralExpressionSyntax { Token.Kind: SyntaxKind.NoneKeyword };
+
     static bool IsClosure(ExpressionSyntax expression) =>
         expression switch {
             ClosureExpressionSyntax or BraceClosureExpressionSyntax => true,
@@ -5663,8 +5677,9 @@ public sealed partial class Binder {
             DictionaryExpressionSyntax { Entries.Count: 0 } => true,
 
             // Nor is '[.Circle(radius: 1), .Square]' until the parameter
-            // says what its elements' leading dots name.
-            ArrayExpressionSyntax array => array.Elements.Any(IsClosure),
+            // says what its elements' leading dots name. A 'none' among
+            // elements of a type is an optional of it: '[a, none]' a 'G?[]'.
+            ArrayExpressionSyntax array => array.Elements.Any(static e => IsClosure(e) && !IsNoneSyntax(e)) || array.Elements.All(IsNoneSyntax),
 
             ParenthesizedExpressionSyntax parenthesized => IsClosure(parenthesized.Expression),
 
@@ -7593,6 +7608,15 @@ public sealed partial class Binder {
             _ => false,
         };
 
+    /// <summary>An array literal's element typed by the others where nothing else types it: an expression of literals alone, or a member of the element type named alone, as <c>.High</c> or <c>.some(1)</c>.</summary>
+    static bool TakesOthersType(ExpressionSyntax syntax) =>
+        syntax switch {
+            ParenthesizedExpressionSyntax parenthesized => TakesOthersType(parenthesized.Expression),
+            ImplicitMemberAccessExpressionSyntax => true,
+            InvocationExpressionSyntax invocation => invocation.Expression is ImplicitMemberAccessExpressionSyntax,
+            _ => IsLiteralOnly(syntax),
+        };
+
     /// <summary>
     ///     An expression of literals alone — <c>29 &lt;&lt; 112</c>, <c>-(1 + 2)</c> —
     ///     which, like a literal, has the type its context asks for.
@@ -8099,14 +8123,29 @@ public sealed partial class Binder {
         }
     }
 
-    /// <summary>The element type of an array of an existential, an optional of one, or such arrays: what an argument's literal is converted to element by element.</summary>
+    /// <summary>
+    ///     The element type of an array of an existential, of an optional, of
+    ///     a class, of a tuple of one, or of such arrays: what an argument's
+    ///     literal is converted to element by element, as no conversion makes
+    ///     a <c>G[]</c> a <c>G?[]</c>, or a <c>Derived[]</c> a <c>Base[]</c>.
+    /// </summary>
     static TypeSymbol? BoxedElement(TypeSymbol target) =>
         (target is OptionalTypeSymbol optional ? optional.UnderlyingType : target) is ArrayTypeSymbol { ElementType: var element }
-        && (element is ExistentialTypeSymbol or OptionalTypeSymbol { UnderlyingType: ExistentialTypeSymbol } || BoxedElement(element) is not null)
+        && (Widens(element) || BoxedElement(element) is not null)
             ? element
             : null;
 
-    /// <summary>Whether a call's array literal, each element converted, is an array of an existential: <c>[1, "a"]</c> an <c>(any Any)[]</c>.</summary>
+    /// <summary>An element type that values of other types become, each by a conversion of its own: an existential, an optional, a class, or a tuple of one.</summary>
+    static bool Widens(TypeSymbol element) =>
+        element is ExistentialTypeSymbol or OptionalTypeSymbol or NamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Actor }
+        || element is TupleTypeSymbol { ElementTypes: var parts } && parts.Any(Widens);
+
+    /// <summary>
+    ///     Whether a call's array literal, each element converted, is an array
+    ///     of an existential, an optional, a class or a tuple of one: <c>[1, "a"]</c>
+    ///     an <c>(any Any)[]</c>, <c>[a, b]</c> a <c>G?[]</c>, <c>[circle, square]</c>
+    ///     a <c>Shape[]</c>, <c>[("uv", float2)]</c> a <c>(String, TypeSymbol)[]</c>.
+    /// </summary>
     bool FitsBoxed(BoundExpression argument, TypeSymbol target) =>
         argument is BoundArray { AsWritten.IsDefaultOrEmpty: false } array && BoxedElement(target) is { } element
         && array.AsWritten.All(e => e is BoundArray && BoxedElement(element) is not null
@@ -8114,7 +8153,33 @@ public sealed partial class Binder {
             : TypeSubstitution.ContainsError(e.Type)
                 // Its error has been reported, but for a literal's of no one type.
                 ? e is not BoundArray
-                : _conversions.Classify(e.Type, element, IsLiteral(e)) is not null);
+                : _conversions.Classify(e.Type, element, IsLiteral(e)) is not null || WrittenTuple(e, element) is not null);
+
+    /// <summary>
+    ///     A tuple literal's elements, where each converts to its own element
+    ///     of a tuple type though the tuple does not: <c>("uv", float2)</c>
+    ///     for a <c>(String, TypeSymbol)</c>. Null for anything else.
+    /// </summary>
+    ImmutableArray<TypeSymbol>? WrittenTuple(BoundExpression expression, TypeSymbol target) =>
+        expression is BoundTuple { Syntax: TupleExpressionSyntax } tuple && Expand(target) is TupleTypeSymbol { ElementTypes: var parts }
+        && parts.Length == tuple.Elements.Length
+        && tuple.Elements.Zip(parts).All(p => _conversions.Classify(p.First.Type, p.Second, IsLiteral(p.First)) is not null || WrittenTuple(p.First, p.Second) is not null)
+            ? parts
+            : null;
+
+    /// <summary>An element of an argument's array literal as the element the parameter's array holds: a tuple literal element by element.</summary>
+    BoundExpression ConvertElement(BoundExpression element, TypeSymbol target) {
+        if (_conversions.Classify(element.Type, target, IsLiteral(element)) is null && WrittenTuple(element, target) is { } parts) {
+            var tuple = (BoundTuple)element;
+            return new BoundTuple(tuple.Syntax, Expand(target)!, [..tuple.Elements.Select((e, k) => ConvertElement(e, parts[k]))]);
+        }
+
+        return Convert(IsLiteralOnly(element.Syntax) ? BindExpression((ExpressionSyntax)element.Syntax, target) : element, target, element.Syntax);
+    }
+
+    /// <summary>A <c>none</c> no context gave a type: an optional of nothing yet.</summary>
+    static bool IsUntypedNone(BoundExpression expression) =>
+        expression.Type is OptionalTypeSymbol { UnderlyingType.IsError: true } && IsNone(expression);
 
     BoundExpression BindArray(ArrayExpressionSyntax syntax, TypeSymbol? expectedType) {
         var isArgument = _arrayArguments.Remove(syntax) && expectedType is null;
@@ -8141,21 +8206,23 @@ public sealed partial class Binder {
             ? expectedArray.ElementType
             : null;
 
-        // With no type asked for, the literals take the others' type, as they
-        // would one the context gave: '[0x54, 0x5A, version]' of a U8 is a
-        // U8 array. The others are bound first to say what it is.
+        // With no type asked for, the literals and the implicit members take
+        // the others' type, as they would one the context gave:
+        // '[0x54, 0x5A, version]' of a U8 is a U8 array, and
+        // '[Level.Low, .High]' a Level array. The others are bound first to
+        // say what it is.
         var literalElements = expectedElement is null
-                              && syntax.Elements.Any(IsLiteralOnly)
-                              && !syntax.Elements.All(IsLiteralOnly);
+                              && syntax.Elements.Any(TakesOthersType)
+                              && !syntax.Elements.All(TakesOthersType);
         var bound = new BoundExpression?[syntax.Elements.Count];
         for (var i = 0; i < bound.Length; i++) {
-            if (!literalElements || !IsLiteralOnly(syntax.Elements[i])) {
+            if (!literalElements || !TakesOthersType(syntax.Elements[i])) {
                 bound[i] = BindExpression(syntax.Elements[i], expectedElement);
             }
         }
 
         if (literalElements) {
-            var others = bound.First(static e => e is not null)!.Type;
+            var others = (bound.FirstOrDefault(static e => e is not null && !IsUntypedNone(e)) ?? bound.First(static e => e is not null)!).Type;
             for (var i = 0; i < bound.Length; i++) {
                 bound[i] ??= BindExpression(syntax.Elements[i], others.IsError ? null : others);
             }
@@ -8199,7 +8266,16 @@ public sealed partial class Binder {
         } else if (elements.IsEmpty) {
             elementType = ErrorTypeSymbol.Instance;
         } else {
-            elementType = elements[0].Type;
+            // '[a, none]' holds a 'G?': the elements that are something say
+            // what, and a 'none' among them makes it optional.
+            elementType = (elements.FirstOrDefault(static e => !IsUntypedNone(e)) ?? elements[0]).Type;
+            if (elementType is OptionalTypeSymbol { UnderlyingType.IsError: false } || !elementType.IsError && elements.Any(IsUntypedNone)) {
+                elementType = elementType as OptionalTypeSymbol ?? new OptionalTypeSymbol(elementType);
+                var typed = elementType;
+                elements = [..elements.Select(e => IsUntypedNone(e) ? BindExpression((ExpressionSyntax)e.Syntax, typed) : e)];
+                written = elements;
+            }
+
             foreach (var element in elements) {
                 if (element.Type.Equals(elementType)) {
                     continue;
@@ -9972,9 +10048,10 @@ public sealed partial class Binder {
             left = AsValue(left);
         }
 
-        // The right side of '??' is typed by the left's unwrapped type.
+        // The right side of '??' is typed by the left's unwrapped type, or,
+        // 'a ?? none', the left's own.
         TypeSymbol? expected = syntax.OperatorToken.Kind == SyntaxKind.QuestionQuestionToken
-            ? (left.Type as OptionalTypeSymbol)?.UnderlyingType
+            ? IsNoneLiteral(syntax.Right) && left.Type is OptionalTypeSymbol ? left.Type : (left.Type as OptionalTypeSymbol)?.UnderlyingType
             : left.Type;
 
         // The right side of 'a && b' is evaluated only when 'a' holds, and
@@ -10123,6 +10200,13 @@ public sealed partial class Binder {
                     + $"'{left.Type.ToDisplayString()}'"
                 );
                 return new BoundError(syntax, left, right);
+            }
+
+            // 'a ?? b' with b an optional too, where it is not the value the
+            // left holds: an optional, the left's if it holds one, else b.
+            if (right.Type is OptionalTypeSymbol && !_conversions.HasImplicitConversion(right.Type, optional.UnderlyingType, IsLiteral(right))
+                && _conversions.HasImplicitConversion(right.Type, optional, IsLiteral(right))) {
+                return new BoundBinaryOperator(syntax, optional, kind, left, Convert(right, optional, right.Syntax));
             }
 
             var result = Convert(right, optional.UnderlyingType, right.Syntax);
@@ -10562,11 +10646,9 @@ public sealed partial class Binder {
             return null;
         }
 
-        foreach (var owner in new[] { left, right }) {
-            if (owner is not NamedTypeSymbol named) {
-                continue;
-            }
-
+        // A class's operands are its superclasses' too: '==' declared on a
+        // base class compares two values of a subclass.
+        foreach (var named in new[] { left, right }.SelectMany(OperatorOwners)) {
             // Of the operators that fit, the first, unless a later one is
             // more specific: 'extension Tensor where T == F32' over 'where
             // T: Numeric', as a call's overloads are chosen (MoreSpecific).
@@ -10654,6 +10736,30 @@ public sealed partial class Binder {
         return null;
     }
 
+    /// <summary>
+    ///     The types whose operators an operand of a type may be passed to: a
+    ///     named type, and a class's superclasses after it, with its type
+    ///     arguments read into them.
+    /// </summary>
+    static IEnumerable<NamedTypeSymbol> OperatorOwners(TypeSymbol type) {
+        if (type is not NamedTypeSymbol named) {
+            yield break;
+        }
+
+        yield return named;
+        var seen = new HashSet<NamedTypeSymbol>(ReferenceEqualityComparer.Instance) { named.OriginalDefinition };
+        for (var at = named; at is { TypeKind: TypeKind.Class or TypeKind.Actor };) {
+            var arguments = TypeSubstitution.For(at);
+            if (at.OriginalDefinition.BaseTypes.Select(arguments.Apply).OfType<NamedTypeSymbol>().FirstOrDefault(static b => b.TypeKind is TypeKind.Class or TypeKind.Actor) is not { } superclass
+                || !seen.Add(superclass.OriginalDefinition)) {
+                yield break;
+            }
+
+            yield return superclass;
+            at = superclass;
+        }
+    }
+
     /// <summary>Every protocol the type conforms to, and every one those refine.</summary>
     static IEnumerable<NamedTypeSymbol> ProtocolsConformedToBy(NamedTypeSymbol type) {
         var seen = new HashSet<NamedTypeSymbol>();
@@ -10690,7 +10796,7 @@ public sealed partial class Binder {
             var made = new BoundArray(
                 writtenArray.Syntax,
                 target is OptionalTypeSymbol { UnderlyingType: var held } ? held : target,
-                [..writtenArray.AsWritten.Select(e => Convert(IsLiteralOnly(e.Syntax) ? BindExpression((ExpressionSyntax)e.Syntax, boxed) : e, boxed, e.Syntax))]
+                [..writtenArray.AsWritten.Select(e => ConvertElement(e, boxed))]
             );
             _bound[writtenArray.Syntax] = made;
             expression = made;

@@ -144,6 +144,14 @@ internal sealed class Conversions(CoreTypes core) {
                 && Classify(source, optional.UnderlyingType, sourceIsLiteral) is not null) {
                 return ConversionKind.OptionalWrap;
             }
+
+            // A 'Derived?' where a 'Base?' is wanted: what it holds upcast,
+            // and none still none.
+            if (source is OptionalTypeSymbol { UnderlyingType: NamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Actor } held }
+                && optional.UnderlyingType is NamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Actor }
+                && IsDerivedFrom(held, optional.UnderlyingType)) {
+                return ConversionKind.Upcast;
+            }
         }
 
         if (StructuralUnionTypeSymbol.Of(target) is { } union) {

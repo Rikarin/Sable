@@ -451,7 +451,11 @@ public sealed partial class SilGen {
 
         foreach (var field in declarations.OfType<FieldSymbol>()) {
             foreach (var (accessor, isRequirement) in _compilation.InterfaceAccessors(field)) {
-                if (isRequirement) {
+                // An abstract class's abstract property, as one from source.
+                if (isRequirement && field.ContainingSymbol is NamedTypeSymbol { TypeKind: TypeKind.Class }) {
+                    (accessor.IsMutating ? _setters : _getters)[field] = accessor;
+                    functions.Add(new(accessor, null, model));
+                } else if (isRequirement) {
                     if (accessor.IsMutating) {
                         _setters[field] = accessor;
                     }
@@ -534,8 +538,16 @@ public sealed partial class SilGen {
             // which the setter the compiler writes for it calls.
             foreach (var accessor in Declarations(tree).OfType<AccessorSyntax>()) {
                 // A protocol's settable property's setter: what a witness table's entry for it is (#297), with no body to lower.
-                if (accessor.Keyword.Kind == SyntaxKind.SetKeyword && model.GetRequirementAccessor(accessor) is { ContainingSymbol: FieldSymbol required } requirementSetter) {
+                if (accessor.Keyword.Kind == SyntaxKind.SetKeyword && model.GetRequirementAccessor(accessor) is { ContainingSymbol: FieldSymbol { ContainingSymbol: NamedTypeSymbol { TypeKind: TypeKind.Protocol } } required } requirementSetter) {
                     _setters[required] = requirementSetter;
+                    continue;
+                }
+
+                // An abstract class's abstract property: accessors with no body, whose slots its overrides fill.
+                if (accessor.Keyword.Kind is SyntaxKind.GetKeyword or SyntaxKind.SetKeyword
+                    && model.GetRequirementAccessor(accessor) is { ContainingSymbol: FieldSymbol { ContainingSymbol: NamedTypeSymbol { TypeKind: TypeKind.Class } } held } slot) {
+                    (accessor.Keyword.Kind == SyntaxKind.GetKeyword ? _getters : _setters)[held] = slot;
+                    functions.Add(new(slot, accessor, model));
                     continue;
                 }
 
@@ -1069,7 +1081,7 @@ public sealed partial class SilGen {
         do {
             while (_pending.Count > 0) {
                 var (symbol, name, type, substitution) = _pending.Dequeue();
-                if (symbol is { IsAbstract: true, FunctionKind: FunctionKind.Ordinary }) {
+                if (symbol is { IsAbstract: true, FunctionKind: FunctionKind.Ordinary } or { FunctionKind: FunctionKind.Accessor, ContainingSymbol: FieldSymbol { IsAbstract: true } }) {
                     AbstractStub(symbol, name, type);
                 } else if (_localGenerics.TryGetValue(symbol, out var local)) {
                     LowerLocalFunction(symbol, local.Body, name, type, local.Source, substitution, _localGenericClosures.GetValueOrDefault(name));
@@ -1767,7 +1779,7 @@ public sealed partial class SilGen {
     ///     take part in inheritance wait for closures and dynamic dispatch.
     /// </summary>
     static bool IsLowerable(FunctionSymbol symbol) =>
-        symbol.ContainingSymbol is ModuleSymbol
+        symbol.ContainingSymbol is ModuleSymbol or FieldSymbol { ContainingSymbol: ModuleSymbol }
         || Owner(symbol) switch {
             { TypeKind: TypeKind.Struct or TypeKind.Union or TypeKind.Enum } => true,
 
@@ -1918,7 +1930,8 @@ public sealed partial class SilGen {
                 .SelectMany(f => new[] { GetterOf(f), SetterOf(f) })
                 .OfType<FunctionSymbol>();
             foreach (var method in symbol.OriginalDefinition.Members.OfType<FunctionSymbol>().Concat(accessors)) {
-                if (method is { FunctionKind: FunctionKind.Ordinary, IsStatic: false, IsAbstract: true } && method.ContainingSymbol is NamedTypeSymbol && !IsGeneric(method)) {
+                if (method is { FunctionKind: FunctionKind.Ordinary, IsStatic: false, IsAbstract: true } && method.ContainingSymbol is NamedTypeSymbol && !IsGeneric(method)
+                    || method is { FunctionKind: FunctionKind.Accessor, ContainingSymbol: FieldSymbol { IsAbstract: true } } && !IsGeneric(method)) {
                     AbstractStub(method);
                 }
 
@@ -2029,8 +2042,10 @@ public sealed partial class SilGen {
     ///     <c>M.area$Int$Int</c>.
     /// </summary>
     static string Mangle(FunctionSymbol symbol, bool overloaded) {
+        // A module's computed variable's accessor is the module's: 'M.ready.get'.
         var owner = Owner(symbol) is { } type
             ? QualifiedName(type)
+            : symbol.ContainingSymbol is FieldSymbol { ContainingSymbol: ModuleSymbol module } ? module.Name
             : symbol.ContainingSymbol?.Name;
 
         var name = symbol switch {
@@ -4071,18 +4086,31 @@ public sealed partial class SilGen {
 
     /// <summary>
     ///     Whether the method is another requirement's, told apart from this
-    ///     one by its labels: a type's 'sleep(until:)' does not implement
-    ///     'sleep(for:)', for which it takes the protocol's default.
+    ///     one by its labels or, where the labels are alike, by its parameters'
+    ///     types: a type's 'sleep(until:)' does not implement 'sleep(for:)',
+    ///     nor its 'visit(_ b: B)' 'visit(_ a: A)', for which it takes the
+    ///     protocol's default.
     /// </summary>
     static bool ImplementsOverload(FunctionSymbol method, FunctionSymbol requirement, NamedTypeSymbol? protocol) =>
-        !SameLabels(method, requirement)
-        && protocol is { TypeKind: TypeKind.Protocol }
-        && protocol.Members.OfType<FunctionSymbol>().Any(other =>
-            !ReferenceEquals(other, requirement)
-            && other.ContainingSymbol is NamedTypeSymbol
-            && other.Name == requirement.Name
-            && other.IsStatic == requirement.IsStatic
-            && SameLabels(other, method));
+        protocol is { TypeKind: TypeKind.Protocol }
+        && (!SameLabels(method, requirement)
+            ? protocol.Members.OfType<FunctionSymbol>().Any(other =>
+                !ReferenceEquals(other, requirement)
+                && other.ContainingSymbol is NamedTypeSymbol
+                && other.Name == requirement.Name
+                && other.IsStatic == requirement.IsStatic
+                && SameLabels(other, method))
+            // Or by its parameters' types, the labels alike: a visitor's
+            // 'visit(_ b: B)' does not implement 'visit(_ a: A)', for which
+            // it takes the protocol's default.
+            : !ParametersFit(method, requirement)
+              && protocol.Members.OfType<FunctionSymbol>().Any(other =>
+                  !ReferenceEquals(other, requirement)
+                  && other.ContainingSymbol is NamedTypeSymbol
+                  && other.Name == requirement.Name
+                  && other.IsStatic == requirement.IsStatic
+                  && SameLabels(other, method)
+                  && ParametersFit(method, other)));
 
     /// <summary>Whether an extension of the protocol has a default for the requirement with its labels.</summary>
     static bool HasLabelledDefault(NamedTypeSymbol? protocol, FunctionSymbol requirement) =>
@@ -5529,8 +5557,8 @@ public sealed partial class SilGen {
                 return Expression(expression) is { } read ? Hold(read) : null;
             }
 
-            // A narrowed read is the payload, taken out: a value of its own.
-            if (NarrowedUnion(expression) is not null) {
+            // A narrowed read is the payload, taken out, or the object cast: a value of its own.
+            if (NarrowedUnion(expression) is not null || NarrowedClass(expression) is not null) {
                 return Expression(expression) is { } payload ? Hold(payload) : null;
             }
 
@@ -7040,8 +7068,9 @@ public sealed partial class SilGen {
             // the last catch takes everything, when nothing gets this far.
             // Where nothing outside could take it, the binder has checked
             // that the catches cover every error.
+            // 'catch let error' and 'catch _' take everything, as a bare 'catch' does.
             var last = doStatement.Catches[^1];
-            if (last.Pattern is null && last.Guard is null || _handlers.Count == 0 && function.Type.Thrown is null) {
+            if (last.Pattern is null or BoundBindingPattern or BoundWildcardPattern && last.Guard is null || _handlers.Count == 0 && function.Type.Thrown is null) {
                 Jump(new UnreachableInst());
             } else {
                 RouteError(error, doStatement.Syntax);
@@ -7540,6 +7569,11 @@ public sealed partial class SilGen {
                 return NarrowedRead(expression, whole, unionCases);
             }
 
+            // One a test narrowed to a subclass: the object, as that class.
+            if (NarrowedClass(expression) is { } narrowedFrom) {
+                return NarrowedObject(expression, narrowedFrom);
+            }
+
             switch (expression) {
                 case BoundLiteral literal:
                     return Literal(literal, literal.Type);
@@ -7733,6 +7767,9 @@ public sealed partial class SilGen {
                 case BoundConversion { ConversionKind: ConversionKind.Upcast } functionConversion when Sub(functionConversion.Type) is FunctionTypeSymbol:
                     return FunctionConversion(functionConversion);
 
+                case BoundConversion { ConversionKind: ConversionKind.Upcast, Operand.Type: OptionalTypeSymbol } optionalUpcast when Sub(optionalUpcast.Type) is OptionalTypeSymbol:
+                    return OptionalUpcast(optionalUpcast);
+
                 case BoundConversion { ConversionKind: ConversionKind.Upcast } conversion: {
                     if (LowerType(conversion.Type) is not ClassType target || Expression(conversion.Operand) is not { Type: ClassType } value) {
                         return Missing(conversion, $"the conversion to '{conversion.Type.ToDisplayString()}'");
@@ -7919,10 +7956,11 @@ public sealed partial class SilGen {
                         or ExtensionSymbol { ExtendedType: NamedTypeSymbol { TypeKind: TypeKind.Protocol } }:
                     return StaticPropertyWitness(access, on);
 
-                // 'F64.pi': a static property's getter, called with nothing.
-                // On a generic type named with its arguments, 'MemoryLayout<Int>.size',
-                // the getter is the instance for them.
-                case BoundFieldAccess { Field: { IsComputed: true, IsStatic: true } } access when generator.GetterOf(access.Field) is { } staticGetter:
+                // 'F64.pi': a static property's getter, called with nothing, as a
+                // module's computed variable's is. On a generic type named with
+                // its arguments, 'MemoryLayout<Int>.size', the getter is the instance for them.
+                case BoundFieldAccess { Field: { IsComputed: true } } access when (access.Field.IsStatic || access.Field.ContainingSymbol is ModuleSymbol)
+                                                                               && generator.GetterOf(access.Field) is { } staticGetter:
                     return Expression(new BoundCall(access.Syntax, null, staticGetter, [], access.Type) {
                         Substitution = access.Substitution,
                     });
@@ -9430,6 +9468,17 @@ public sealed partial class SilGen {
                 owner = theirs;
             }
 
+            // A superclass's operator, met for a subclass's operands: the
+            // operands passed as the class it takes, of the type arguments
+            // the subclass gives it.
+            if (OwnerOf(callee) is { TypeKind: TypeKind.Class or TypeKind.Actor } declaring && owner is NamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Actor } subclass
+                && !ReferenceEquals(subclass.OriginalDefinition, declaring.OriginalDefinition) && InstanceOf(subclass, declaring) is { } inherited) {
+                owner = inherited;
+                var seen = TypeSubstitution.For(inherited);
+                first = AsSuperclass(first, seen.Apply(callee.Parameters[0].Type));
+                second = AsSuperclass(second, seen.Apply(callee.Parameters[1].Type));
+            }
+
             // An array extension's operator: its element is the operands',
             // which it takes as slices of them, whatever kind they are.
             if (OwnerOf(callee) is { ExtendedArray: not null } carrier) {
@@ -9456,6 +9505,12 @@ public sealed partial class SilGen {
 
             return negate ? Emit(new BuiltinInst("not_Bool", SilType.Bool, result)) : result;
         }
+
+        /// <summary>An object passed where one of its superclasses is wanted: upcast to it.</summary>
+        BoundExpression AsSuperclass(BoundExpression operand, TypeSymbol wanted) =>
+            Sub(operand.Type) is NamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Actor } held && wanted is NamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Actor } && !held.Equals(wanted)
+                ? new BoundConversion(operand.Syntax, wanted, operand, ConversionKind.Upcast)
+                : operand;
 
         /// <summary>An existential of protocols, which keeps its value in a box: not <c>any Error</c>, which is an object of its own.</summary>
         bool IsExistential(TypeSymbol type) =>
@@ -10527,10 +10582,11 @@ public sealed partial class SilGen {
             var result = after.AddArgument(type);
             Jump(new SwitchEnumInst(value, [(some, present)], absent));
 
+            // 'a ?? b' of two optionals is an optional: what the left holds, wrapped again.
             _current = present;
             var unwrapped = Owned(payload);
             Destroy(value);
-            Branch(after, unwrapped);
+            Branch(after, type == optional ? Emit(new EnumInst(optional, some, Carried(unwrapped))) : unwrapped);
 
             _current = absent;
             Destroy(value);

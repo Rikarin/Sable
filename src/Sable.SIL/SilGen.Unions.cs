@@ -54,6 +54,36 @@ public sealed partial class SilGen {
         }
 
         /// <summary>
+        ///     A read of a binding of a class that a test has narrowed to a
+        ///     subclass, <c>item is Derived</c>: the binding as declared.
+        /// </summary>
+        BoundExpression? NarrowedClass(BoundExpression expression) {
+            var (whole, declared) = expression switch {
+                BoundLocalAccess { IsNarrowed: true } local =>
+                    ((BoundExpression)new BoundLocalAccess(local.Syntax, local.Local), local.Local.Type),
+                BoundParameterAccess { IsNarrowed: true } parameter =>
+                    (new BoundParameterAccess(parameter.Syntax, parameter.Parameter), parameter.Parameter.Type),
+                _ => (null, null),
+            };
+
+            return whole is not null && LowerType(declared!) is ClassType stored && LowerType(expression.Type) is ClassType narrowed
+                   && narrowed != stored && narrowed.IsSubclassOf(stored)
+                ? whole
+                : null;
+        }
+
+        /// <summary>The narrowed object: the binding's, as the subclass the test said it is.</summary>
+        SilValue? NarrowedObject(BoundExpression expression, BoundExpression whole) {
+            if (Expression(whole) is not { Type: ClassType } value || LowerType(expression.Type) is not ClassType narrowed) {
+                return null;
+            }
+
+            var cast = Emit(new CopyValueInst(Emit(new UncheckedRefCastInst(value, narrowed))));
+            Destroy(value);
+            return cast;
+        }
+
+        /// <summary>
         ///     The narrowed binding's value: its payload, which the test has
         ///     said is there — or, narrowed to several members, the value
         ///     moved to the smaller union's case for the member it holds.

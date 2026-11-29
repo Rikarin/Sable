@@ -826,6 +826,146 @@ public sealed class LanguageGapTests {
             }
             """).Stdout);
 
+    /// <summary>
+    ///     An array literal passed where the elements are optional is converted
+    ///     element by element, as no conversion makes a <c>G[]</c> a <c>G?[]</c>;
+    ///     an overload of the elements as they are still costs less.
+    /// </summary>
+    [Fact]
+    public void AnArrayLiteralTakesAParametersOptionalElements() =>
+        Assert.Equal(
+            """
+            2 3
+            some 2 1
+            nested 3
+            maybe 2
+            exact 2
+            optional 2
+            held 2 1
+
+            """,
+            Programs.AssertAgree("""
+            module Optionals
+
+            final class G {
+                let n: Int
+
+                init(_ n: Int) {
+                    self.n = n
+                }
+            }
+
+            fn count(_ xs: G?[>..]) -> Int {
+                return xs.count
+            }
+
+            fn present(_ xs: G?[]) -> Int {
+                var n = 0
+                for x in xs {
+                    if x != none {
+                        n += 1
+                    }
+                }
+                return n
+            }
+
+            fn rows(_ xs: G?[>..][>..]) -> Int {
+                var n = 0
+                for row in xs {
+                    n += row.count
+                }
+                return n
+            }
+
+            fn maybe(_ xs: G?[>..]?) -> Int {
+                return xs?.count ?? -1
+            }
+
+            fn pick(_ xs: G[>..]) -> String {
+                return "exact \(xs.count)"
+            }
+
+            fn pick(_ xs: G?[>..]) -> String {
+                return "optional \(xs.count)"
+            }
+
+            @main
+            fn main() {
+                let a = G(1)
+                let b = G(2)
+                print("\(count([a, b])) \(count([a, none, b]))")
+                print("some \(present([a, b])) \(present([none, b]))")
+                print("nested \(rows([[a, b], [a]]))")
+                print("maybe \(maybe([a, b]))")
+                print(pick([a, b]))
+                print(pick([none, b]))
+                let held = [a, none, b]
+                let ints = [1, none]
+                print("held \(present(held)) \(ints[0]! + (ints[1] ?? 0))")
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     With no type asked for, an array literal's implicit members take the
+    ///     type of the elements that name one, as its literals do: wherever
+    ///     they are, with or without a payload.
+    /// </summary>
+    [Fact]
+    public void AnArrayLiteralsImplicitMembersTakeTheOthersType() =>
+        Assert.Equal(
+            """
+            1 2
+            2 1 1
+            3 4
+            7 1
+            all 2
+
+            """,
+            Programs.AssertAgree("""
+            module ImplicitMembers
+
+            enum Level {
+                Low
+                High
+            }
+
+            union Shape {
+                Circle(radius: Int)
+                Square(side: Int)
+            }
+
+            struct Weight {
+                let grams: Int
+
+                static let light = Weight { grams: 7 }
+                static let heavy = Weight { grams: 1 }
+            }
+
+            fn size(_ shape: Shape) -> Int {
+                return match shape {
+                    case .Circle(let radius) => radius
+                    case .Square(let side)   => side
+                }
+            }
+
+            fn all(_ levels: Level[]) -> String {
+                return "all \(levels.count)"
+            }
+
+            @main
+            fn main() {
+                let first = [Level.Low, .High].map({ $0 == .Low ? 1 : 2 })
+                print("\(first[0]) \(first[1])")
+                let later = [.High, (.Low), Level.Low].map({ $0 == .Low ? 1 : 2 })
+                print("\(later[0]) \(later[1]) \(later[2])")
+                let shapes = [Shape.Circle(radius: 3), .Square(side: 4)]
+                print("\(size(shapes[0])) \(size(shapes[1]))")
+                let weights = [Weight.light, .heavy]
+                print("\(weights[0].grams) \(weights[1].grams)")
+                print(all([Level.Low, .High]))
+            }
+            """).Stdout);
+
     /// <summary>A leading dot is for the overload whose parameter has a member of its name: an Int has no '.All'.</summary>
     [Fact]
     public void ALeadingDotIsForTheOverloadWhoseTypeHasTheMember() =>
@@ -907,6 +1047,601 @@ public sealed class LanguageGapTests {
                 print(Box.kind(Box<F32>(value: 1)))
                 print(Box.kind(Box<Int>(value: 1)))
                 print(Box<F32>(value: 2).kind())
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     An overriding property is read through the object's class: one written
+    ///     <c>=&gt; e</c>, one through a class in between, and an abstract class's
+    ///     abstract property, read and written, in a generic class too.
+    /// </summary>
+    [Fact]
+    public void PropertyOverridesDispatchThroughTheClass() =>
+        Assert.Equal(
+            """
+            derived derived
+            derived derived
+            7 9
+            test base
+            25 square
+            5 int
+
+            """,
+            Programs.AssertAgree("""
+            module Overriding
+
+            import Sable.IO
+
+            open class Base {
+                init() { }
+                open var block: String {
+                    get {
+                        return "base"
+                    }
+                }
+                open var arrow: String => "base"
+                fn both() -> String { return "\(block) \(arrow)" }
+            }
+
+            abstract class Middle: Base {
+                abstract var kind: Int { get }
+            }
+
+            final class Derived: Middle {
+                override init() { super.init() }
+                override var block: String {
+                    get {
+                        return "derived"
+                    }
+                }
+                override var arrow: String => "derived"
+                override var kind: Int => 7
+            }
+
+            final class Other: Middle {
+                override init() { super.init() }
+                override var block: String => "test"
+                override var kind: Int { get { return 9 } }
+            }
+
+            abstract class Shape {
+                init() { }
+                abstract var area: Int { get set }
+                abstract var name: String { get }
+            }
+
+            final class Square: Shape {
+                var side = 1
+                override init() { super.init() }
+                override var area: Int {
+                    get { return side * side }
+                    set { side = newValue }
+                }
+                override var name: String => "square"
+            }
+
+            abstract class Box<T> {
+                init() { }
+                abstract var value: T { get set }
+                abstract var name: String { get }
+            }
+
+            final class IntBox: Box<Int> {
+                var stored = 0
+                override init() { super.init() }
+                override var value: Int {
+                    get { return stored }
+                    set { stored = newValue }
+                }
+                override var name: String => "int"
+            }
+
+            @main
+            fn main() {
+                let base: Base = Derived()
+                print("\(base.block) \(base.arrow)")
+                print(base.both())
+                let middle: Middle = Derived()
+                let other: Middle = Other()
+                print("\(middle.kind) \(other.kind)")
+                print(other.both())
+                let shape: Shape = Square()
+                shape.area = 5
+                print("\(shape.area) \(shape.name)")
+                let box: Box<Int> = IntBox()
+                box.value = 5
+                print("\(box.value) \(box.name)")
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     A class that overrides one overload of a method still has the others
+    ///     it inherits, which dispatch to the override.
+    /// </summary>
+    [Fact]
+    public void AnOverrideDoesNotHideTheOtherOverloads() =>
+        Assert.Equal(
+            """
+            1 1 2
+            derived x
+            7
+
+            """,
+            Programs.AssertAgree("""
+            module Overloads
+
+            import Sable.IO
+
+            open class Base {
+                init() { }
+                open fn members() -> Int[>..] { return [] }
+                open fn members(_ name: String) -> Int[>..] { return members() }
+                open fn members(_ name: String, _ more: Int) -> Int[>..] { return [more, more] }
+                open fn named(_ value: Int) -> String { return "base \(value)" }
+                open fn named(_ value: String) -> String { return "base \(value)" }
+            }
+
+            open class Generic<T> {
+                init() { }
+                open fn take(_ value: T) -> Int { return 0 }
+                open fn take(_ value: T, times: Int) -> Int { return take(value) * times }
+            }
+
+            final class Derived: Base {
+                override init() { super.init() }
+                override fn members() -> Int[>..] { return [1] }
+                override fn named(_ value: String) -> String { return "derived \(value)" }
+            }
+
+            final class Ints: Generic<Int> {
+                override init() { super.init() }
+                override fn take(_ value: Int) -> Int { return value }
+            }
+
+            @main
+            fn main() {
+                let derived = Derived()
+                print("\(derived.members().count) \(derived.members("x").count) \(derived.members("x", 3).count)")
+                let base: Base = derived
+                print(base.named("x"))
+                print(Ints().take(7, times: 1))
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     <c>super.m()</c> finds a member the superclass inherits rather than
+    ///     declares, and runs that one, not the override: a method, one of a
+    ///     generic superclass, and a property.
+    /// </summary>
+    [Fact]
+    public void SuperReachesAnInheritedMember() =>
+        Assert.Equal(
+            """
+            2 base+ 11
+
+            """,
+            Programs.AssertAgree("""
+            module Supers
+
+            import Sable.IO
+
+            open class A {
+                init() { }
+                open fn m() -> Int { return 1 }
+                open var label: String { get { return "base" } }
+            }
+
+            open class B: A { }
+
+            final class C: B {
+                override init() { super.init() }
+                override fn m() -> Int { return super.m() + 1 }
+                override var label: String { get { return super.label + "+" } }
+            }
+
+            open class Holder<T> {
+                init() { }
+                open fn held(_ value: T) -> T { return value }
+            }
+
+            open class Middle<T>: Holder<T> { }
+
+            final class Ints: Middle<Int> {
+                override init() { super.init() }
+                override fn held(_ value: Int) -> Int { return super.held(value) + 1 }
+            }
+
+            @main
+            fn main() {
+                let c: A = C()
+                print("\(c.m()) \(c.label) \(Ints().held(10))")
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     A class's <c>==</c> and <c>hash(into:)</c>, declared on a base class,
+    ///     are its subclasses' too: two values of a subclass compare, key a
+    ///     dictionary and a set, and compare through Optional's and an
+    ///     array's <c>==</c> and a generic function's, a generic base's too.
+    /// </summary>
+    [Fact]
+    public void ASubclassComparesAndHashesByItsBaseClass() =>
+        Assert.Equal(
+            """
+            true true 1 2
+            true false false true
+            true 1 false
+            true false
+
+            """,
+            Programs.AssertAgree("""
+            module Keys
+
+            import Sable.Collections
+            import Sable.IO
+
+            open class Symbol: Equatable, Hashable {
+                let id: Int
+                init(id: Int) { self.id = id }
+                operator == (lhs: Symbol, rhs: Symbol) -> Bool { return lhs.id == rhs.id }
+                fn hash(into hasher: inout Hasher) { hasher.combine(id) }
+            }
+
+            final class Local: Symbol {
+                override init(id: Int) { super.init(id: id) }
+            }
+
+            open class Node<T: Equatable>: Equatable {
+                let value: T
+                init(value: T) { self.value = value }
+                operator == (lhs: Node<T>, rhs: Node<T>) -> Bool { return lhs.value == rhs.value }
+            }
+
+            final class Leaf: Node<String> {
+                override init(value: String) { super.init(value: value) }
+            }
+
+            fn same<T: Equatable>(_ a: T, _ b: T) -> Bool { return a == b }
+
+            @main
+            fn main() {
+                let a = Local(id: 1)
+                let b = Local(id: 1)
+                let c = Local(id: 2)
+                var seen: [Local: Int] = [:]
+                seen[a] = 1
+                seen[c] = 2
+                print("\(a == b) \(a != c) \(seen[b] ?? 0) \(seen.count)")
+                let x: Local? = a
+                let y: Local? = b
+                let empty: Local? = none
+                print("\(x == y) \(x == empty) \(same(a, c)) \(same(x, y))")
+                let xs: Local[>..] = [a, c]
+                let ys: Local[>..] = [b, c]
+                var locals = Set<Local>()
+                locals.insert(a)
+                locals.insert(b)
+                print("\(xs == ys) \(locals.count) \(locals.contains(c))")
+                print("\(Leaf(value: "x") == Leaf(value: "x")) \(same(Leaf(value: "x"), Leaf(value: "y")))")
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     An optional of a subclass is an optional of its base, returned,
+    ///     passed, stored and written <c>as Base?</c>: what it holds upcast,
+    ///     and none still none.
+    /// </summary>
+    [Fact]
+    public void AnOptionalOfASubclassIsAnOptionalOfItsBase() =>
+        Assert.Equal(
+            """
+            derived derived none
+            derived none derived
+
+            """,
+            Programs.AssertAgree("""
+            module Optionals
+
+            import Sable.IO
+
+            open class Base {
+                init() { }
+                open fn name() -> String { return "base" }
+            }
+
+            final class Derived: Base {
+                override init() { super.init() }
+                override fn name() -> String { return "derived" }
+            }
+
+            fn maybe(_ present: Bool) -> Derived? { return present ? Derived() : none }
+            fn widened(_ present: Bool) -> Base? { return maybe(present) }
+            fn named(_ base: Base?) -> String { return base?.name() ?? "none" }
+
+            @main
+            fn main() {
+                let cast = maybe(true) as Base?
+                print("\(named(widened(true))) \(named(cast)) \(named(maybe(false)))")
+                var held: Base? = none
+                held = maybe(true)
+                let first = named(held)
+                held = maybe(false)
+                let wanted: Base? = maybe(true)
+                print("\(first) \(named(held)) \(named(wanted))")
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     <c>a ?? b</c> with an optional <c>b</c> is an optional, as in Swift:
+    ///     the left's value if it holds one, else <c>b</c>; <c>??=</c> and
+    ///     <c>?? none</c> too, and a chain ending in a value is a value.
+    /// </summary>
+    [Fact]
+    public void CoalescingWithAnOptionalGivesAnOptional() =>
+        Assert.Equal(
+            """
+            a b none
+            c c none
+            [1] none
+
+            """,
+            Programs.AssertAgree("""
+            module Coalescing
+
+            import Sable.IO
+
+            fn either(_ a: String?, _ b: String?) -> String? { return a ?? b }
+            fn shown(_ s: String?) -> String { return s ?? "none" }
+
+            @main
+            fn main() {
+                print("\(shown(either("a", "b"))) \(shown(either(none, "b"))) \(shown(either(none, none)))")
+                let missing: String? = none
+                let chained: String = missing ?? missing ?? "c"
+                var assigned: String? = none
+                assigned ??= either(none, "c")
+                let kept = missing ?? missing
+                print("\(chained) \(shown(assigned)) \(shown(kept))")
+                let xs: Int[>..]? = none
+                let ys: Int[>..]? = [1]
+                let zs = xs ?? ys
+                let empty = xs ?? none
+                print("\(zs ?? []) \(empty == none ? "none" : "some")")
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     An argument's array literal of subclass values is an array of the
+    ///     parameter's base class, of one subclass or several, and so is one
+    ///     of tuples holding them, each tuple converted element by element; an
+    ///     overload that takes the subclass's array is still the nearer one.
+    /// </summary>
+    [Fact]
+    public void AnArgumentsArrayLiteralTakesTheParametersBaseClass() =>
+        Assert.Equal(
+            """
+            prim prim
+            named prim
+            uv:prim
+            sampler:named uv:prim 2:prim
+            exact 1
+
+            """,
+            Programs.AssertAgree("""
+            module Literals
+
+            import Sable.IO
+
+            open class TypeSymbol {
+                init() { }
+                open fn name() -> String { return "type" }
+            }
+
+            final class Prim: TypeSymbol {
+                override init() { super.init() }
+                override fn name() -> String { return "prim" }
+            }
+
+            final class Named: TypeSymbol {
+                override init() { super.init() }
+                override fn name() -> String { return "named" }
+            }
+
+            fn types(_ types: TypeSymbol[:]) {
+                var names: String[>..] = []
+                for type in types {
+                    names.append(type.name())
+                }
+                print(names.joined(separator: " "))
+            }
+
+            fn parameters(_ parameters: (String, TypeSymbol)[:]) {
+                var names: String[>..] = []
+                for (name, type) in parameters {
+                    names.append("\(name):\(type.name())")
+                }
+                print(names.joined(separator: " "))
+            }
+
+            fn chosen(_ types: TypeSymbol[:]) -> String { return "base \(types.count)" }
+            fn chosen(_ types: Prim[:]) -> String { return "exact \(types.count)" }
+
+            @main
+            fn main() {
+                let prim = Prim()
+                types([prim, Prim()])
+                types([Named(), prim])
+                parameters([("uv", prim)])
+                parameters([("sampler", Named()), ("uv", prim), ("\(2)", prim)])
+                print(chosen([prim]))
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     A computed variable at the top level of a module is read and written
+    ///     through its accessors, the module's own: one written <c>=&gt; e</c>,
+    ///     and one with a getter and a setter.
+    /// </summary>
+    [Fact]
+    public void AModulesComputedVariableIsReadAndWritten() =>
+        Assert.Equal(
+            """
+            yes 4
+            10 5
+
+            """,
+            Programs.AssertAgree("""
+            module Globals
+
+            import Sable.IO
+
+            var counter = 2
+            public var ready: Bool => counter + counter == 4
+            var twice: Int {
+                get { return counter * 2 }
+                set { counter = newValue / 2 }
+            }
+
+            @main
+            fn main() {
+                print("\(ready ? "yes" : "no") \(twice)")
+                twice = 10
+                print("\(twice) \(counter)")
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     A binding of a class that an <c>is</c> test narrows to a subclass is
+    ///     that subclass's object where the test holds: in an <c>if</c>, after
+    ///     a <c>guard</c>, on the right of <c>&amp;&amp;</c>, and in an
+    ///     <c>assert</c>'s condition, which is a closure; a parameter too.
+    /// </summary>
+    [Fact]
+    public void AnIsTestNarrowsAClassBinding() =>
+        Assert.Equal(
+            """
+            if 7 1
+            and true
+            assert
+            guard 7
+            other
+
+            """,
+            Programs.AssertAgree("""
+            module Narrowing
+
+            import Sable.IO
+
+            open class Base {
+                init() { }
+                open fn kind() -> Int { return 0 }
+            }
+
+            final class Derived: Base {
+                override init() { super.init() }
+                override fn kind() -> Int { return 1 }
+                fn only() -> Int { return 7 }
+            }
+
+            fn make() -> Base[>..] { return [Derived(), Base()] }
+
+            fn guarded(_ item: Base) -> String {
+                guard item is Derived else {
+                    return "other"
+                }
+                return "guard \(item.only())"
+            }
+
+            @main
+            fn main() {
+                let items = make()
+                let item = items[0]
+                if item is Derived {
+                    print("if \(item.only()) \(item.kind())")
+                }
+                let both = item is Derived && item.only() == 7
+                print("and \(both)")
+                assert(item is Derived && item.only() == 7 && item.kind() == 1)
+                print("assert")
+                print(guarded(item))
+                print(guarded(items[1]))
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     <c>catch let error</c> and <c>catch _</c> take every error, as a bare
+    ///     <c>catch</c> does: around a call that throws another type than the
+    ///     function, nothing is left to convert to the function's; a guarded
+    ///     one still passes on what it does not take.
+    /// </summary>
+    [Fact]
+    public void ACatchThatBindsTheErrorTakesEveryError() =>
+        Assert.Equal(
+            """
+            outer: inner
+            wildcard
+            passed on: inner
+
+            """,
+            Programs.AssertAgree("""
+            module Catches
+
+            import Sable.IO
+
+            @derive(Debug)
+            struct Outer: Error {
+                let message: String
+                fn description() -> String { return message }
+            }
+
+            @derive(Debug)
+            struct Inner: Error {
+                fn description() -> String { return "inner" }
+            }
+
+            fn openIt() throws(Inner) -> Int {
+                throw Inner()
+            }
+
+            fn load() throws(Outer) -> Int {
+                do {
+                    var n = 0
+                    n = try openIt()
+                    return n
+                } catch let error {
+                    throw Outer(message: "outer: \(error.description())")
+                }
+            }
+
+            fn quiet() throws(Outer) -> Int {
+                do {
+                    return try openIt()
+                } catch _ {
+                    return -1
+                }
+            }
+
+            fn guarded() throws(Inner) -> Int {
+                do {
+                    return try openIt()
+                } catch let error where error.description() == "other" {
+                    return 0
+                }
+            }
+
+            @main
+            fn main() {
+                do {
+                    _ = try load()
+                } catch let error {
+                    print(error.message)
+                }
+                print(try! quiet() == -1 ? "wildcard" : "no")
+                do {
+                    _ = try guarded()
+                } catch let error {
+                    print("passed on: \(error.description())")
+                }
             }
             """).Stdout);
 }

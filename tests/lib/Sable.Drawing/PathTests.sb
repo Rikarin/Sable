@@ -1,0 +1,379 @@
+module PathTests
+
+// Path2D, its shapes and SVG path data, and the rasteriser's coverage
+// (Mask) against the analytic area (Sable.Drawing).
+
+import Sable.Drawing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn near(_ a: F32, _ b: F32, _ within: F32 = 0.001) -> Bool => (a - b).abs() <= within
+
+fn nearRect(_ a: RectF, _ b: RectF, _ within: F32 = 0.001) -> Bool {
+    return near(a.x, b.x, within) && near(a.y, b.y, within) && near(a.width, b.width, within) && near(a.height, b.height, within)
+}
+
+/// The covered area of the mask, in pixels.
+fn area(_ mask: Mask) -> F32 {
+    var sum = 0
+    for v in mask.values {
+        sum += Int(v)
+    }
+    return F32(sum) / 255
+}
+
+fn triangle(_ a: PointF, _ b: PointF, _ c: PointF) -> Path2D {
+    var path = Path2D()
+    path.moveTo(a)
+    path.lineTo(b)
+    path.lineTo(c)
+    path.close()
+    return path
+}
+
+// Paths.
+
+@test
+fn stepsAreKeptInOrder() {
+    var path = Path2D()
+    expect(path.isEmpty && path.currentPoint == none && path.bounds == RectF.zero)
+    path.moveTo(PointF(x: 9, y: 9))
+    path.moveTo(PointF(x: 1, y: 1))
+    path.lineTo(PointF(x: 2, y: 1))
+    path.quadTo(PointF(x: 3, y: 1), PointF(x: 3, y: 2))
+    path.cubicTo(PointF(x: 3, y: 3), PointF(x: 2, y: 4), PointF(x: 1, y: 4))
+    path.close()
+    path.close()
+    assertEqual(path.elements, [
+        .MoveTo(PointF(x: 1, y: 1)),
+        .LineTo(PointF(x: 2, y: 1)),
+        .QuadTo(PointF(x: 3, y: 1), PointF(x: 3, y: 2)),
+        .CubicTo(PointF(x: 3, y: 3), PointF(x: 2, y: 4), PointF(x: 1, y: 4)),
+        .Close,
+    ])
+    expect(!path.isEmpty)
+}
+
+@test
+fn aLineWithNoContourStartsOneAtTheCurrentPoint() {
+    var path = Path2D()
+    path.lineTo(PointF(x: 3, y: 0))
+    assertEqual(path.elements, [.MoveTo(PointF.zero), .LineTo(PointF(x: 3, y: 0))])
+    path.lineTo(PointF(x: 3, y: 3))
+    path.close()
+    path.lineTo(PointF(x: 5, y: 5))
+    assertEqual(path.elements.count, 6)
+    assertEqual(path.elements[4], PathElement.MoveTo(PointF.zero))
+}
+
+@test
+fn boundsAreTheCurvesNotTheirControlPoints() {
+    var quad = Path2D()
+    quad.moveTo(PointF(x: 0, y: 0))
+    quad.quadTo(PointF(x: 5, y: 10), PointF(x: 10, y: 0))
+    expect(nearRect(quad.bounds, RectF(x: 0, y: 0, width: 10, height: 5)))
+    var cubic = Path2D()
+    cubic.moveTo(PointF(x: 0, y: 0))
+    cubic.cubicTo(PointF(x: -4, y: 8), PointF(x: 14, y: 8), PointF(x: 10, y: 0))
+    let b = cubic.bounds
+    expect(near(b.height, 6) && b.x < 0 && b.maxX > 10 && b.x > -1.5)
+    var straightCubic = Path2D()
+    straightCubic.moveTo(PointF(x: 0, y: 0))
+    straightCubic.cubicTo(PointF(x: 1, y: 1), PointF(x: 2, y: 2), PointF(x: 3, y: 3))
+    expect(nearRect(straightCubic.bounds, RectF(x: 0, y: 0, width: 3, height: 3)))
+    var bent = Path2D()
+    bent.moveTo(PointF(x: 0, y: 0))
+    bent.cubicTo(PointF(x: 0, y: 4), PointF(x: 4, y: 4), PointF(x: 8, y: 0))
+    expect(near(bent.bounds.height, 3))
+}
+
+@test
+fn transformingMovesEveryPoint() {
+    let square = Path2D.rect(RectF(x: 0, y: 0, width: 2, height: 2))
+    let turned = square.transformed(by: Matrix3x2(rotation: F32.pi / 4))
+    let b = turned.bounds
+    expect(near(b.width, 2 * F32(2).squareRoot()) && near(b.y, 0))
+    var single = Path2D()
+    single.moveTo(PointF(x: 1, y: 1))
+    let moved = single.transformed(by: Matrix3x2(translation: Vector2(1, 2)))
+    assertEqual(moved.currentPoint, PointF(x: 2, y: 3))
+}
+
+@test
+fn appendingKeepsBothPathsContours() {
+    var a = Path2D.rect(RectF(x: 0, y: 0, width: 1, height: 1))
+    var b = Path2D()
+    b.moveTo(PointF(x: 5, y: 5))
+    b.lineTo(PointF(x: 6, y: 5))
+    a.append(b)
+    a.lineTo(PointF(x: 6, y: 6))
+    assertEqual(a.elements.count, 8)
+    assertEqual(a.bounds, RectF(x: 0, y: 0, width: 6, height: 6))
+}
+
+@test(arguments: [(0.0, 1.5708, false), (0.0, 7.0, false), (1.0, 0.5, false), (0.0, 1.5708, true), (0.0, -7.0, true), (2.0, 1.0, true)])
+fn arcsSweepAsHtmlCanvasDoes(_ start: F64, _ end: F64, _ counterclockwise: Bool) {
+    var path = Path2D()
+    path.arc(center: PointF(x: 0, y: 0), radius: 10, from: F32(start), to: F32(end), counterclockwise: counterclockwise)
+    let turn = 2 * F64.pi
+    var sweep = end - start
+    if !counterclockwise {
+        sweep = sweep >= turn ? turn : sweep - (sweep / turn).floor() * turn
+    } else {
+        sweep = -sweep >= turn ? -turn : -((-sweep) - ((-sweep) / turn).floor() * turn)
+    }
+    let last = path.currentPoint!
+    let expected = start + sweep
+    expect(near(last.x, F32(10 * F64.cos(expected)), 0.01) && near(last.y, F32(10 * F64.sin(expected)), 0.01))
+    // Every point of the curves made lines is on the circle.
+    for e in path.flattened(tolerance: 0.001).elements {
+        match e {
+            case .LineTo(let p) => expect(near(p.vector.length, 10, 0.01))
+            case _              => { }
+        }
+    }
+}
+
+@test
+fn anArcAfterAContourJoinsItWithALine() {
+    var path = Path2D()
+    path.moveTo(PointF(x: -20, y: 0))
+    path.arc(center: PointF(x: 0, y: 0), radius: 10, from: F32.pi, to: 0)
+    assertEqual(path.elements[1], PathElement.LineTo(PointF(x: -10, y: F32.sin(F32.pi) * 10)))
+    var still = Path2D()
+    still.moveTo(PointF(x: 0, y: 0))
+    still.arc(center: PointF(x: 0, y: 0), radius: 10, from: 1, to: 1)
+    assertEqual(still.elements.count, 2)
+}
+
+@test
+fn arcToRoundsTheCornerOrDrawsALine() {
+    var corner = Path2D()
+    corner.moveTo(PointF(x: 0, y: 0))
+    corner.arcTo(PointF(x: 10, y: 0), PointF(x: 10, y: 10), radius: 4)
+    expect(corner.elements[1] == .LineTo(PointF(x: 6, y: 0)))
+    let b = corner.bounds
+    expect(near(b.maxX, 10) && near(b.maxY, 4))
+    var line = Path2D()
+    line.moveTo(PointF(x: 0, y: 0))
+    line.arcTo(PointF(x: 5, y: 0), PointF(x: 10, y: 0), radius: 4)
+    line.arcTo(PointF(x: 5, y: 5), PointF(x: 5, y: 9), radius: 0)
+    assertEqual(line.elements, [.MoveTo(PointF.zero), .LineTo(PointF(x: 5, y: 0)), .LineTo(PointF(x: 5, y: 5))])
+}
+
+@test
+fn shapesHaveTheirBoundsAndAreas() {
+    let r = RectF(x: 1, y: 1, width: 30, height: 20)
+    expect(nearRect(Path2D.roundedRect(r, radius: 5).bounds, r))
+    expect(nearRect(Path2D.roundedRect(r, radiusX: 40, radiusY: 2).bounds, r))
+    assertEqual(Path2D.roundedRect(r, radius: 0), Path2D.rect(r))
+    expect(nearRect(Path2D.ellipse(in: r).bounds, r))
+    let rounded = Mask(filling: Path2D.roundedRect(r, radius: 5), width: 32, height: 32)
+    // The chords of the curves cut inside them, by the tolerance at most.
+    expect(near(area(rounded), 600 - (4 - F32.pi) * 25, 0.5))
+    let oval = Mask(filling: Path2D.ellipse(in: r), width: 32, height: 32)
+    expect(near(area(oval), F32.pi * 15 * 10, 1))
+}
+
+@test
+fn flatteningStaysWithinTheTolerance() {
+    let circle = Path2D.circle(center: PointF(x: 0, y: 0), radius: 50)
+    for tolerance in [F32(1), 0.25, 0.02] {
+        var count = 0
+        var previous = PointF(x: 50, y: 0)
+        for e in circle.flattened(tolerance: tolerance).elements {
+            if case .LineTo(let p) = e {
+                // The middle of each chord is no further inside the circle
+                // than the tolerance.
+                let mid = PointF(x: (p.x + previous.x) / 2, y: (p.y + previous.y) / 2)
+                expect(50 - mid.vector.length <= tolerance + 0.02)
+                previous = p
+                count += 1
+            }
+        }
+        expect(count >= 8)
+    }
+    var quad = Path2D()
+    quad.moveTo(PointF.zero)
+    quad.quadTo(PointF(x: 50, y: 100), PointF(x: 100, y: 0))
+    expect(quad.flattened(tolerance: 0.25).elements.count > 8)
+    expect(quad.flattened(tolerance: 1000).elements.count == 2)
+}
+
+// SVG path data.
+
+@test(arguments: [
+    ("M 1 2 L 3 4", "M1,2L3,4"),
+    ("M1 2 3 4", "M1,2L3,4"),
+    ("m1 2 2 2", "M1,2L3,4"),
+    ("M 1 1 h 2 v 3 H 0 V 0 z", "M1,1L3,1L3,4L0,4L0,0Z"),
+    ("M0 0 C 1 1 2 1 3 0 S 5 -1 6 0", "M0,0C1,1,2,1,3,0C4,-1,5,-1,6,0"),
+    ("M0 0 s 1 1 2 0", "M0,0C0,0,1,1,2,0"),
+    ("M0 0 Q 1 1 2 0 T 4 0", "M0,0Q1,1,2,0Q3,-1,4,0"),
+    ("M0 0 t 2 0", "M0,0Q0,0,2,0"),
+    ("M0 0 q 1 1 2 0 c 1 0 1 1 0 1", "M0,0Q1,1,2,0C3,0,3,1,2,1"),
+    ("M.5.5L-1e1+2E0", "M0.5,0.5L-10,2"),
+    ("M 0 0 L 1 0 Z L 0 1", "M0,0L1,0ZM0,0L0,1"),
+    ("M 0 0 A 0 5 0 0 1 4 4", "M0,0L4,4"),
+    ("M 0 0 A 5 5 0 0 1 0 0", "M0,0"),
+])
+fn pathDataIsRead(_ data: String, _ expected: String) {
+    let path = require(Path2D.parse(data))
+    expect(describe(path) == expected, "\(data) is \(describe(path))")
+}
+
+@test(arguments: ["X", "1 2", "M 1", "M 1 2 L", "M 1 2 Z 3 4", "M 0 0 A 1 1 0 2 0 1 1", "M 0 0 C 1 1 2", "M 1 2 Q 1 x"])
+fn malformedPathDataIsRefused(_ data: String) {
+    expect(Path2D.parse(data) == none)
+}
+
+@test
+fn arcsOfPathDataAreOnTheirEllipses() {
+    // Radii too small are scaled up: this is half a circle of radius 5.
+    let half = require(Path2D.parse("M 0 0 A 1 1 0 0 1 10 0"))
+    expect(nearRect(half.bounds, RectF(x: 0, y: -5, width: 10, height: 5), 0.01))
+    let other = require(Path2D.parse("M 0 0 A 5 5 0 0 0 10 0"))
+    expect(nearRect(other.bounds, RectF(x: 0, y: 0, width: 10, height: 5), 0.01))
+    let large = require(Path2D.parse("M 0 0 a 10 10 0 1 1 10 0"))
+    expect(large.bounds.height > 15)
+    let turned = require(Path2D.parse("M 0 0 A 10 5 90 1 0 0 20"))
+    expect(near(turned.bounds.width, 5, 0.05) || near(turned.bounds.width, 10, 0.05))
+}
+
+/// The point's coordinates, whole ones without a fraction.
+fn number(_ p: PointF) -> String {
+    let x = p.x == p.x.rounded() ? "\(Int(p.x))" : "\(p.x)"
+    let y = p.y == p.y.rounded() ? "\(Int(p.y))" : "\(p.y)"
+    return x + "," + y
+}
+
+fn describe(_ path: Path2D) -> String {
+    var text = ""
+    for e in path.elements {
+        match e {
+            case .MoveTo(let p)                => text += "M" + number(p)
+            case .LineTo(let p)                => text += "L" + number(p)
+            case .QuadTo(let c, let p)         => text += "Q" + number(c) + "," + number(p)
+            case .CubicTo(let a, let b, let p) => text += "C" + number(a) + "," + number(b) + "," + number(p)
+            case .Close                        => text += "Z"
+        }
+    }
+    return text
+}
+
+// Coverage against the analytic area.
+
+@test(arguments: [(0.0, 0.0), (0.25, 0.5), (0.5, 0.125), (0.75, 0.875), (0.1, 0.9)])
+fn axisAlignedEdgesCoverTheirArea(_ dx: F64, _ dy: F64) {
+    let x0 = 1 + F32(dx)
+    let y0 = 1 + F32(dy)
+    let mask = Mask(filling: Path2D.rect(RectF(x: x0, y: y0, width: 4.5, height: 3.25)), width: 8, height: 8)
+    for y in 0..<8 {
+        for x in 0..<8 {
+            let wide = minimum(F32(x + 1), x0 + 4.5) - maximum(F32(x), x0)
+            let high = minimum(F32(y + 1), y0 + 3.25) - maximum(F32(y), y0)
+            let exact = wide > 0 && high > 0 ? wide * high : 0
+            expect((F32(mask[x, y]) / 255 - exact).abs() <= 0.5 / 255 + 0.0001, "(\(x), \(y)) is \(mask[x, y]), the area \(exact)")
+        }
+    }
+    expect(near(area(mask), 4.5 * 3.25, 0.02))
+}
+
+@test(arguments: [0.0, 0.3, 0.5, 0.71])
+fn diagonalEdgesCoverTheirArea(_ shift: F64) {
+    // Below the line y = x + s across an 8 by 8 mask: a pixel's area is
+    // integrated exactly by clipping the half plane to it.
+    let s = F32(shift)
+    let path = triangle(PointF(x: -s, y: 0), PointF(x: 16, y: 16 + s), PointF(x: -s, y: 16 + s))
+    let mask = Mask(filling: path, width: 8, height: 8)
+    for y in 0..<8 {
+        for x in 0..<8 {
+            let exact = belowDiagonal(F32(x), F32(y), s)
+            expect((F32(mask[x, y]) / 255 - exact).abs() <= 1 / 255, "(\(x), \(y)) is \(mask[x, y]), the area \(exact)")
+        }
+    }
+}
+
+/// The area of the pixel at (x, y) below y = x + s: the integral over the
+/// pixel's columns of how much of the column is below the line.
+fn belowDiagonal(_ x: F32, _ y: F32, _ s: F32) -> F32 {
+    var sum: F32 = 0
+    let steps = 1000
+    for i in 0..<steps {
+        let cx = x + (F32(i) + 0.5) / F32(steps)
+        let line = cx + s
+        sum += minimum(maximum(y + 1 - line, 0), 1)
+    }
+    return sum / F32(steps)
+}
+
+@test
+fn steepAndShallowEdgesCoverTheirArea() {
+    let shapes = [
+        triangle(PointF(x: 0.3, y: 0.2), PointF(x: 15.7, y: 3.1), PointF(x: 2.2, y: 15.9)),
+        triangle(PointF(x: 8, y: 0.5), PointF(x: 8.6, y: 15.5), PointF(x: 7.1, y: 15.5)),
+        triangle(PointF(x: 0.5, y: 8), PointF(x: 15.5, y: 8.4), PointF(x: 0.5, y: 9.1)),
+    ]
+    let areas: F32[3] = [triangleArea(0.3, 0.2, 15.7, 3.1, 2.2, 15.9), triangleArea(8, 0.5, 8.6, 15.5, 7.1, 15.5), triangleArea(0.5, 8, 15.5, 8.4, 0.5, 9.1)]
+    for i in 0..<3 {
+        expect(near(area(Mask(filling: shapes[i], width: 16, height: 16)), areas[i], 0.05), "shape \(i)")
+    }
+}
+
+@test
+fn aContourCoversTheSameEitherWayRound() {
+    var backward = Path2D()
+    backward.moveTo(PointF(x: 1.5, y: 1.5))
+    backward.lineTo(PointF(x: 1.5, y: 6.25))
+    backward.lineTo(PointF(x: 7.75, y: 6.25))
+    backward.lineTo(PointF(x: 7.75, y: 1.5))
+    let forward = Path2D.rect(RectF(x: 1.5, y: 1.5, width: 6.25, height: 4.75))
+    assertEqual(Mask(filling: backward, width: 9, height: 9), Mask(filling: forward, width: 9, height: 9))
+}
+
+@test
+fn fillRulesDifferOnlyWhereContoursOverlap() {
+    var twice = Path2D.rect(RectF(x: 1, y: 1, width: 6, height: 6))
+    twice.append(Path2D.rect(RectF(x: 3, y: 3, width: 6, height: 6)))
+    let nonZero = Mask(filling: twice, width: 10, height: 10, rule: .NonZero)
+    let evenOdd = Mask(filling: twice, width: 10, height: 10, rule: .EvenOdd)
+    assertEqual(nonZero[4, 4], 255)
+    assertEqual(evenOdd[4, 4], 0)
+    assertEqual(nonZero[1, 1], 255)
+    assertEqual(evenOdd[1, 1], 255)
+    assertEqual(evenOdd[8, 8], 255)
+    expect(near(area(nonZero), 36 + 36 - 16, 0.01) && near(area(evenOdd), 36 + 36 - 32, 0.01))
+    // Three times round is odd and not zero.
+    var thrice = twice
+    thrice.append(Path2D.rect(RectF(x: 4, y: 4, width: 1, height: 1)))
+    assertEqual(Mask(filling: thrice, width: 10, height: 10, rule: .EvenOdd)[4, 4], 255)
+}
+
+@test
+fn partlyOffTheMaskStillCoversWhatIsOn() {
+    let big = Path2D.rect(RectF(x: -5.5, y: -3.5, width: 8, height: 6))
+    let mask = Mask(filling: big, width: 4, height: 4)
+    assertEqual(mask.values, [255, 255, 128, 0, 255, 255, 128, 0, 128, 128, 64, 0, 0, 0, 0, 0])
+    let right = Mask(filling: triangle(PointF(x: 2, y: 0), PointF(x: 12, y: 0), PointF(x: 2, y: 4)), width: 4, height: 4)
+    expect(right[3, 0] == 255 && right[2, 2] == 255 && right[1, 0] == 0 && right[3, 3] < 255)
+    expect(near(area(right), 7.2, 0.02))
+    let crossing = Mask(filling: triangle(PointF(x: -4, y: 0), PointF(x: 8, y: 4), PointF(x: -4, y: 4)), width: 4, height: 4)
+    // Below y = (x + 4) / 3 from x = 0 to 4: 16 - (8 + 16) / 3.
+    expect(near(area(crossing), 8, 0.02))
+}
+
+@test
+fn aMaskOfNothingIsEmpty() {
+    let mask = Mask(width: 3, height: 2)
+    expect(mask.values.allSatisfy { $0 == 0 } && mask.width == 3 && mask.height == 2)
+    assertEqual(Mask(filling: Path2D(), width: 3, height: 2), mask)
+    let scaled = Mask(filling: Path2D.rect(RectF(x: 0, y: 0, width: 1, height: 1)), width: 3, height: 2, transform: Matrix3x2(scale: Vector2(2, 2)))
+    assertEqual(scaled.values, [255, 255, 0, 255, 255, 0])
+}
+
+fn minimum(_ a: F32, _ b: F32) -> F32 => a < b ? a : b
+
+fn maximum(_ a: F32, _ b: F32) -> F32 => a > b ? a : b
+
+fn triangleArea(_ ax: F32, _ ay: F32, _ bx: F32, _ by: F32, _ cx: F32, _ cy: F32) -> F32 => 0.5 * ((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)).abs()

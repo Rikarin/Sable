@@ -95,8 +95,12 @@ public sealed class BorrowLets : ISilPass {
         }
     }
 
-    /// <summary>One reference, which whatever holds it keeps alive: an object, an optional one, a string or an array.</summary>
-    static bool OnePointer(SilType type) => BorrowFields.Referential(type) || type == SilType.String || type is ArrayType;
+    /// <summary>
+    ///     One reference, which whatever holds it keeps alive: an object, an
+    ///     optional one, a string, an array or a slice (its buffer, with the
+    ///     start and count beside it, #389).
+    /// </summary>
+    static bool OnePointer(SilType type) => BorrowFields.Referential(type) || type == SilType.String || type is ArrayType or SliceType;
 
     static void Unmanage(AllocStackInst slot, Uses uses) {
         slot.Unmanaged = true;

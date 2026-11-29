@@ -63,13 +63,20 @@ public static class BuildScripts {
     ///     Runs, or reuses the outcome of, the build script of each package in
     ///     <paramref name="graph" /> that has one, for <paramref name="profile" />.
     /// </summary>
+    /// <param name="tools">What builds the tools the scripts run; with none, one for this graph.</param>
+    /// <param name="only">Only these packages' scripts, and what they need first; with none, every package's.</param>
     /// <exception cref="PackageException">A script does not compile, breaks its sandbox, or traps.</exception>
-    public static IReadOnlyDictionary<string, BuildScriptOutput> Run(PackageGraph graph, Profile profile, PackageEnvironment environment) {
+    public static IReadOnlyDictionary<string, BuildScriptOutput> Run(PackageGraph graph, Profile profile, PackageEnvironment environment, ToolBuilder? tools = null,
+        IReadOnlyList<string>? only = null) {
         // Filled as the scripts run, so that a script compiled with a
-        // build-dependency's library has what that one's script wrote.
-        var outputs = new Dictionary<string, BuildScriptOutput>(StringComparer.Ordinal);
-        graph.BuildOutputs = outputs;
-        var visited = new HashSet<string>(StringComparer.Ordinal);
+        // build-dependency's library has what that one's script wrote. A
+        // tool's package's scripts may run first, as the tool is built.
+        if (graph.BuildOutputs is not Dictionary<string, BuildScriptOutput> outputs) {
+            graph.BuildOutputs = outputs = new(graph.BuildOutputs, StringComparer.Ordinal);
+        }
+
+        tools ??= new ToolBuilder(graph, profile, environment);
+        var visited = graph.ScriptsVisited;
 
         void Visit(ResolvedPackage package) {
             if (!visited.Add(package.Name)) {
@@ -81,18 +88,18 @@ public static class BuildScripts {
             }
 
             if (package.Package.Manifest.Build is not null) {
-                outputs[package.Name] = RunOne(graph, package, profile, environment);
+                outputs[package.Name] = RunOne(graph, package, profile, environment, tools);
             }
         }
 
-        foreach (var package in graph.Packages.Values.OrderBy(static p => p.Name, StringComparer.Ordinal)) {
+        foreach (var package in only is null ? graph.Packages.Values.OrderBy(static p => p.Name, StringComparer.Ordinal) : only.Select(n => graph.Packages[n])) {
             Visit(package);
         }
 
         return outputs;
     }
 
-    static BuildScriptOutput RunOne(PackageGraph graph, ResolvedPackage package, Profile profile, PackageEnvironment environment) {
+    static BuildScriptOutput RunOne(PackageGraph graph, ResolvedPackage package, Profile profile, PackageEnvironment environment, ToolBuilder toolBuilder) {
         var workspace = graph.Workspace;
         var spec = package.Package.Manifest.Build!;
         var directory = package.Package.Directory;
@@ -111,8 +118,29 @@ public static class BuildScripts {
         var libraries = graph.BuildClosure(package.Name)
             .SelectMany(p => graph.LibrarySources(p).Select(file => PackageBuilder.Parse(graph, p, file, optimise: false)))
             .ToList();
+
+        // The tools its allowExec names, built for this machine first: each
+        // runs as exactly the executable the lock file's version built, and
+        // what the lock file says of it is part of its key, so another
+        // version of a tool runs the script again.
+        var available = package.Tools.Count == 0 ? new Dictionary<string, ToolExecutable?>() : toolBuilder.ToolsOf(package.Name);
+        var tools = new SortedDictionary<string, string?>(StringComparer.Ordinal);
+        var toolKeys = new List<string>();
+        foreach (var allowed in spec.AllowExec.Where(available.ContainsKey)) {
+            if (available[allowed] is { } tool) {
+                tools[allowed] = toolBuilder.Build(tool);
+                toolKeys.Add(toolBuilder.Key(tool));
+            } else {
+                tools[allowed] = null;
+            }
+        }
+
+        var target = graph.Target ?? (OperatingSystem.IsMacOS() ? "macos" : OperatingSystem.IsWindows() ? "windows" : "linux",
+            RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "arm64" : "x64");
         var key = Hash(string.Join("\n", [
             Hash(string.Concat(libraries.Select(static t => $"{t.Text.FileName}\n{t.Text.Text}\n"))),
+            string.Join("\n", toolKeys),
+            $"{target.Os}/{target.Arch}",
             typeof(BuildScripts).Assembly.ManifestModule.ModuleVersionId.ToString(),
             text,
             ManifestFiles.Text(directory),
@@ -139,11 +167,11 @@ public static class BuildScripts {
             ["SABLE_PACKAGE_VERSION"] = package.Version.ToString(),
             ["SABLE_PROFILE"] = profile.Name,
             ["SABLE_FEATURES"] = string.Join(",", features.Where(static f => f != "default")),
-            ["SABLE_TARGET_OS"] = OperatingSystem.IsMacOS() ? "macos" : OperatingSystem.IsWindows() ? "windows" : "linux",
-            ["SABLE_TARGET_ARCH"] = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "arm64" : "x64",
+            ["SABLE_TARGET_OS"] = target.Os,
+            ["SABLE_TARGET_ARCH"] = target.Arch,
         };
         var name = $"{package.Name}/{spec.Script}";
-        var sandbox = new BuildSandbox(name, directory, outDirectory, spec, variables);
+        var sandbox = new BuildSandbox(name, directory, outDirectory, spec, variables, tools);
         var printed = Interpret(script, text, name, features, libraries, sandbox, package.Name);
 
         // What it printed for the build, a line each.
@@ -302,9 +330,17 @@ sealed class BuildSandbox : SilSandbox {
     readonly IReadOnlyList<string> _readable;
     readonly IReadOnlyList<string> _writable;
     readonly IReadOnlyDictionary<string, string> _variables;
+    readonly IReadOnlyDictionary<string, string?> _tools;
 
-    public BuildSandbox(string script, string packageDirectory, string outDirectory, BuildSpec spec, IReadOnlyDictionary<string, string> variables) {
+    /// <param name="tools">
+    ///     The executables of the package's tools that <c>allowExec</c>
+    ///     names, by name, each as the path of the one built; null for one of
+    ///     a tool's package that the manifest's <c>executables</c> leaves out.
+    /// </param>
+    public BuildSandbox(string script, string packageDirectory, string outDirectory, BuildSpec spec, IReadOnlyDictionary<string, string> variables,
+        IReadOnlyDictionary<string, string?>? tools = null) {
         _script = script;
+        _tools = tools ?? new Dictionary<string, string?>();
         _packageDirectory = packageDirectory;
         _spec = spec;
         _variables = variables;
@@ -350,6 +386,14 @@ sealed class BuildSandbox : SilSandbox {
         var allowed = program.Contains('/') || program.Contains(Path.DirectorySeparatorChar)
             ? _spec.AllowExec.Any(e => (e.Contains('/') || e.Contains(Path.DirectorySeparatorChar)) && Path.GetFullPath(e, _packageDirectory) == Path.GetFullPath(program, CurrentDirectory))
             : _spec.AllowExec.Contains(program);
+
+        // A tool is run as the executable built for it, never found on PATH.
+        if (allowed && _tools.TryGetValue(program, out var tool)) {
+            return tool ?? throw new SilTrap(
+                $"{_script} may not run '{program}': it is an executable of one of its package's tools that the tool's 'executables' does not name; " +
+                "add it there to run it (docs/05 §5.6)");
+        }
+
         if (!allowed) {
             throw new SilTrap(
                 $"{_script} may not run '{program}': it runs only {(_spec.AllowExec.Count == 0 ? "nothing" : string.Join(", ", _spec.AllowExec))}; " +

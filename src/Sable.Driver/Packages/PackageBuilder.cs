@@ -491,6 +491,41 @@ public static class PackageBuilder {
     }
 
     /// <summary>
+    ///     A tool's executable (<see cref="ToolBuilder" />), built for this
+    ///     machine with the release profile into <paramref name="directory" />,
+    ///     incrementally as any binary is, with its cache beside it; the
+    ///     outcome, or null having said why it failed. <paramref name="graph" />
+    ///     is resolved for this machine, and its build scripts have run for the
+    ///     tool's package and what it depends on.
+    /// </summary>
+    internal static (string Path, BuildOutcome Outcome)? BuildTool(PackageGraph graph, ResolvedPackage tool, BinTarget bin, string directory, PackageEnvironment environment) {
+        if (!NativeObjects.CompilerAvailable) {
+            environment.Error.WriteLine($"error: cannot run '{NativeBuild.CompilerPath}'; set CC to a clang that can link for this platform");
+            return null;
+        }
+
+        var profile = Profile.Release;
+        var reported = new List<string>();
+        if (Generate(graph, tool.Name, environment, reported, !profile.DebugAssertions) is not { } generated) {
+            DiagnosticDocs.WriteHint(environment.Error, reported);
+            return null;
+        }
+
+        Directory.CreateDirectory(directory);
+        var executable = Path.Combine(directory, bin.Name + NativeTarget.Host.ExecutableSuffix);
+        var settings = SettingsFor(graph, tool.Name, profile, new BuildRequest(Profile: profile.Name), null);
+        var outcome = IncrementalBuild.Build(Units(graph, tool.Name, bin, generated), settings, executable, Path.Combine(directory, "cache"), null, environment.Error, environment.BuildCache);
+        Report(environment, outcome.Warnings);
+        if (!outcome.Succeeded) {
+            Report(environment, outcome.Errors);
+            DiagnosticDocs.WriteHint(environment.Error, outcome.Errors);
+            return null;
+        }
+
+        return (executable, outcome);
+    }
+
+    /// <summary>
     ///     A member's library built as a native one (<c>[lib] kind</c>), to
     ///     <c>target/&lt;profile&gt;/</c>, named for the package with
     ///     <c>-</c> made <c>_</c>, as C's linkers take names: the library and its

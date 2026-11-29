@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Sable.Drawing's OpenTypeShaper against HarfBuzz's shaping tests.
+
+    python3 -I tools/conformance/drawing/shape.py <data> [--program <answer>] [--only <name>] [--show]
+    python3 -I tools/conformance/drawing/shape.py <data> --pick <out> <test>...
+
+<data> is HarfBuzz's test/shape/data: its in-house, aots and
+text-rendering-tests directories, each a tests/ of .tests files and a fonts/
+beside it. A line of a .tests file is the font, hb-shape's options, the code
+points and the glyphs HarfBuzz shapes them to, between semicolons. Each line
+is read as data: the options are split as a shell would, never run, and the
+fonts are only read.
+
+shapeanswer.sb (built here, or the `--program` given) is asked to shape each
+case the first tier covers, and its glyphs written as hb-shape writes them:
+names from the font's `post` table (or gidN), clusters as code point
+indices, offsets and advances scaled to the font size. A case is skipped,
+with the reason, when it needs what tier 1 has not: a script of tier 2 or 3
+(Arabic, Hebrew, Indic, the USE, Hangul jamo...), another direction,
+variations, AAT tables, a cluster level other than 0, context before or
+after the text, a font collection, or CFF glyph names. A CFF font's case
+that needs no glyph names is shaped from a copy of the font made TrueType
+in flavour (empty glyf and loca added), since Font reads only TrueType
+outlines; shaping reads none.
+
+`--pick` writes the named cases (file:line) that pass, with their fonts'
+names, as tests/lib/Sable.Drawing/shaping/cases.txt reads them.
+"""
+
+import pathlib
+import shlex
+import struct
+import sys
+import tempfile
+import unicodedata
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+from common import Tally, ask, build  # noqa: E402
+
+MAC_NAMES = """.notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar percent ampersand quotesingle
+parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon
+semicolon less equal greater question at A B C D E F G H I J K L M N O P Q R S T U V W X Y Z bracketleft backslash
+bracketright asciicircum underscore grave a b c d e f g h i j k l m n o p q r s t u v w x y z braceleft bar braceright
+asciitilde Adieresis Aring Ccedilla Eacute Ntilde Odieresis Udieresis aacute agrave acircumflex adieresis atilde aring
+ccedilla eacute egrave ecircumflex edieresis iacute igrave icircumflex idieresis ntilde oacute ograve ocircumflex
+odieresis otilde uacute ugrave ucircumflex udieresis dagger degree cent sterling section bullet paragraph germandbls
+registered copyright trademark acute dieresis notequal AE Oslash infinity plusminus lessequal greaterequal yen mu
+partialdiff summation product pi integral ordfeminine ordmasculine Omega ae oslash questiondown exclamdown logicalnot
+radical florin approxequal Delta guillemotleft guillemotright ellipsis nonbreakingspace Agrave Atilde Otilde OE oe
+endash emdash quotedblleft quotedblright quoteleft quoteright divide lozenge ydieresis Ydieresis fraction currency
+guilsinglleft guilsinglright fi fl daggerdbl periodcentered quotesinglbase quotedblbase perthousand Acircumflex
+Ecircumflex Aacute Edieresis Egrave Iacute Icircumflex Idieresis Igrave Oacute Ocircumflex apple Ograve Uacute
+Ucircumflex Ugrave dotlessi circumflex tilde macron breve dotaccent ring cedilla hungarumlaut ogonek caron Lslash
+lslash Scaron scaron Zcaron zcaron brokenbar Eth eth Yacute yacute Thorn thorn minus multiply onesuperior twosuperior
+threesuperior onehalf onequarter threequarters franc Gbreve gbreve Idotaccent Scedilla scedilla Cacute cacute Ccaron
+ccaron dcroat""".split()
+assert len(MAC_NAMES) == 258
+
+# hb-shape's --script (ISO 15924) as the tier's OpenType tags.
+SCRIPTS = {"latn": "latn", "grek": "grek", "cyrl": "cyrl", "hani": "hani", "hira": "kana", "kana": "kana", "zyyy": "DFLT", "zinh": "DFLT"}
+
+
+class Skip(Exception):
+    """A case tier 1 does not cover, and why."""
+
+
+class Sfnt:
+    """The tables of a font, and what the runner needs of them."""
+
+    def __init__(self, data):
+        self.data = data
+        version, count = struct.unpack_from(">IH", data, 0)
+        if version == 0x74746366:
+            raise Skip("a font collection")
+        self.cff = version == 0x4F54544F
+        self.tables = {}
+        for k in range(count):
+            tag, _, offset, length = struct.unpack_from(">4sIII", data, 12 + 16 * k)
+            self.tables[tag.decode("latin-1")] = (offset, length)
+        head = self.table("head")
+        self.units = struct.unpack_from(">H", head, 18)[0]
+        self.glyph_count = struct.unpack_from(">H", self.table("maxp"), 4)[0]
+        self.names = self.post_names()
+
+    def table(self, tag):
+        offset, length = self.tables[tag]
+        return self.data[offset:offset + length]
+
+    def post_names(self):
+        if "post" not in self.tables:
+            return None
+        post = self.table("post")
+        version = struct.unpack_from(">I", post, 0)[0]
+        if version == 0x00010000:
+            return MAC_NAMES[:]
+        if version != 0x00020000 or len(post) < 34:
+            return None
+        count = struct.unpack_from(">H", post, 32)[0]
+        indices = struct.unpack_from(f">{count}H", post, 34)
+        extra = []
+        at = 34 + 2 * count
+        while at < len(post):
+            n = post[at]
+            extra.append(post[at + 1:at + 1 + n].decode("latin-1"))
+            at += 1 + n
+        names = []
+        for i in indices:
+            if i < 258:
+                names.append(MAC_NAMES[i])
+            elif i - 258 < len(extra):
+                names.append(extra[i - 258])
+            else:
+                names.append(None)
+        return names
+
+    def name(self, glyph):
+        if self.names and glyph < len(self.names) and self.names[glyph]:
+            return self.names[glyph]
+        return f"gid{glyph}"
+
+    def truetype(self):
+        """The font as a TrueType-flavoured sfnt: its tables, an empty
+        glyf, a short loca of zeros, and head saying so."""
+        tables = {tag: self.table(tag) for tag in self.tables if tag not in ("glyf", "loca")}
+        head = bytearray(tables["head"])
+        struct.pack_into(">h", head, 50, 0)
+        tables["head"] = bytes(head)
+        tables["loca"] = bytes(2 * (self.glyph_count + 1))
+        tables["glyf"] = b""
+        tags = sorted(tables)
+        out = bytearray(struct.pack(">IHHHH", 0x00010000, len(tags), 0, 0, 0))
+        at = 12 + 16 * len(tags)
+        body = bytearray()
+        for tag in tags:
+            data = tables[tag]
+            out += struct.pack(">4sIII", tag.encode("latin-1"), 0, at + len(body), len(data))
+            body += data
+            while len(body) % 4:
+                body.append(0)
+        return bytes(out + body)
+
+
+def tier_one(code):
+    """Whether the character is of a script tier 1 shapes, or of none."""
+    if code < 0x370:
+        return True
+    if 0x370 <= code <= 0x52F or 0x1C80 <= code <= 0x1C8F or 0x1D00 <= code <= 0x1DFF or 0x1E00 <= code <= 0x1FFF:
+        return True
+    if 0x2000 <= code <= 0x2BFF or 0x2C60 <= code <= 0x2C7F or 0x2DE0 <= code <= 0x2DFF or 0x2E00 <= code <= 0x2E7F:
+        return True
+    if 0x2E80 <= code <= 0x30FF or 0x3190 <= code <= 0x9FFF or 0xA640 <= code <= 0xA69F or 0xA700 <= code <= 0xA7FF:
+        return True
+    if 0xAB30 <= code <= 0xAB6F or 0xF900 <= code <= 0xFB06 or 0xFE00 <= code <= 0xFE0F or 0xFE20 <= code <= 0xFE6F:
+        return True
+    if 0xFF00 <= code <= 0xFFEF or 0xFFF0 <= code <= 0xFFFF:
+        return True
+    if 0x1F000 <= code <= 0x1FAFF or 0x20000 <= code <= 0x3FFFF or 0xE0000 <= code <= 0xE0FFF:
+        return True
+    return False
+
+
+def features_of(text):
+    """hb-shape's --features as tag=0/1 words; Skip for ranges and values
+    other than on and off."""
+    words = []
+    for item in text.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "[" in item:
+            raise Skip("a feature over a range")
+        value = 1
+        if item[0] in "+-":
+            value = 0 if item[0] == "-" else 1
+            item = item[1:]
+        if "=" in item:
+            item, v = item.split("=", 1)
+            if v not in ("0", "1", "on", "off", "true", "false"):
+                raise Skip("a feature value other than on or off")
+            value = 1 if v in ("1", "on", "true") else 0
+        words.append(f"{item[:4]}={value}")
+    return ",".join(words)
+
+
+def read_case(font_path, options, codes):
+    """What to ask and how to write the answer, or Skip."""
+    want = {"names": True, "positions": True, "clusters": True, "advances": True, "size": None, "utf8": False}
+    features, script, language = "", "-", "-"
+    for option in shlex.split(options):
+        key, _, value = option.partition("=")
+        value = value.strip('"')
+        if key in ("--font-funcs", "--single-par", "--verify", "--num-iterations", "--font-ptem"):
+            continue
+        if key == "--shaper":
+            if value != "ot":
+                raise Skip(f"the {value} shaper")
+        elif key == "--no-glyph-names":
+            want["names"] = False
+        elif key == "--no-positions":
+            want["positions"] = False
+        elif key == "--no-clusters":
+            want["clusters"] = False
+        elif key == "--no-advances":
+            want["advances"] = False
+        elif key == "--ned":
+            want["clusters"] = False
+            want["advances"] = False
+        elif key == "--utf8-clusters":
+            want["utf8"] = True
+        elif key == "--font-size":
+            want["size"] = int(value.split()[0])
+        elif key == "--features":
+            features = features_of(value)
+        elif key == "--direction":
+            if value.lower() not in ("ltr", "l"):
+                raise Skip("a direction other than left to right")
+        elif key == "--script":
+            if value.lower() not in SCRIPTS:
+                raise Skip("a script of a later tier")
+            script = SCRIPTS[value.lower()]
+        elif key == "--language":
+            language = value
+        elif key == "--cluster-level":
+            if value != "0":
+                raise Skip("a cluster level other than 0")
+        elif key in ("--remove-default-ignorables", "--bot", "--eot", "--preserve-default-ignorables"):
+            if any(unicodedata.category(chr(c)) == "Cf" or 0xFE00 <= c <= 0xFE0F or c == 0xAD for c in codes):
+                raise Skip("default ignorables handled otherwise")
+        else:
+            raise Skip(f"the option {key}")
+    for c in codes:
+        if not tier_one(c):
+            raise Skip("a script of a later tier")
+        if 0x1100 <= c <= 0x11FF or 0x3130 <= c <= 0x318F or 0xA960 <= c <= 0xA97F or 0xD7B0 <= c <= 0xD7FF:
+            raise Skip("Hangul jamo (the Hangul shaper)")
+    return want, features, script, language
+
+
+def written(font, answer, codes, want):
+    """The answer's glyphs as hb-shape writes them."""
+    offsets = []
+    at = 0
+    for c in codes:
+        offsets.append(at)
+        at += len(chr(c).encode("utf-8"))
+    index = {o: k for k, o in enumerate(offsets)}
+    scale = want["size"] or font.units
+
+    def scaled(v):
+        if scale == font.units:
+            return v
+        mult = (scale << 16) // font.units
+        return (v * mult + 32768) >> 16
+
+    parts = []
+    x = y = 0
+    for item in answer.split(";"):
+        if not item:
+            continue
+        glyph, cluster, xa, ya, xo, yo = (int(v) for v in item.split())
+        xa, ya, xo, yo = scaled(xa), scaled(ya), scaled(xo), scaled(yo)
+        text = font.name(glyph) if want["names"] else str(glyph)
+        if want["clusters"]:
+            text += f"={cluster if want['utf8'] else index.get(cluster, cluster)}"
+        if want["positions"]:
+            if x + xo or y + yo:
+                text += f"@{x + xo},{y + yo}"
+            if want["advances"]:
+                text += f"+{xa}"
+                if ya:
+                    text += f",{ya}"
+        if not want["advances"]:
+            x += xa
+            y += ya
+        parts.append(text)
+    return "[" + "|".join(parts) + "]"
+
+
+def cases(data, only):
+    for suite in ("in-house", "aots", "text-rendering-tests"):
+        directory = data / suite / "tests"
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.tests")):
+            if only and only not in path.name:
+                continue
+            for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                fields = line.split(";")
+                if len(fields) != 4:
+                    continue
+                yield suite, path, number, fields
+
+
+def main(args):
+    if not args:
+        sys.exit(__doc__)
+    data = pathlib.Path(args[0])
+    program = None
+    only = None
+    show = "--show" in args
+    pick = None
+    picked = []
+    if "--program" in args:
+        program = pathlib.Path(args[args.index("--program") + 1])
+    if "--only" in args:
+        only = args[args.index("--only") + 1]
+    if "--pick" in args:
+        k = args.index("--pick")
+        pick = (pathlib.Path(args[k + 1]), set(args[k + 2:]))
+    if program is None:
+        program = build(HERE / "shapeanswer.sb")
+    tally = Tally()
+    fonts = {}
+    scratch = tempfile.TemporaryDirectory(prefix="sable-shape-")
+    requests = []
+    pending = []
+    for suite, path, number, (font_name, options, unicodes, expected) in cases(data, only):
+        part = f"{suite}/{path.stem}"
+        font_path = (path.parent / font_name).resolve()
+        try:
+            codes = [int(u.strip()[2:], 16) for u in unicodes.split(",") if u.strip()]
+            if not font_path.is_file():
+                raise Skip("the font is not in the data")
+            if font_path not in fonts:
+                try:
+                    fonts[font_path] = Sfnt(font_path.read_bytes())
+                except Skip as why:
+                    fonts[font_path] = why
+                except (struct.error, KeyError):
+                    fonts[font_path] = Skip("a font the runner cannot read")
+            font = fonts[font_path]
+            if isinstance(font, Skip):
+                raise font
+            if any(t in font.tables for t in ("morx", "mort", "kerx")) and "GSUB" not in font.tables:
+                raise Skip("AAT tables")
+            if "fvar" in font.tables and "--variations" in options:
+                raise Skip("variations")
+            want, features, script, language = read_case(font_path, options, codes)
+            if font.cff and want["names"]:
+                raise Skip("CFF glyph names")
+            load = font_path
+            if font.cff:
+                load = pathlib.Path(scratch.name) / (font_path.stem + ".ttf")
+                if not load.exists():
+                    load.write_bytes(font.truetype())
+        except Skip as why:
+            tally.skip(part, str(why))
+            continue
+        requests.append("\t".join(["shape", str(load), features, script, language, ",".join(f"{c:X}" for c in codes)]))
+        pending.append((part, path, number, font, codes, want, expected))
+    answers = ask(program, requests) if requests else []
+    for (part, path, number, font, codes, want, expected), answer in zip(pending, answers):
+        name = f"{path.name}:{number}"
+        if answer.startswith("error"):
+            tally.check(part, False, f"{name}: {answer}")
+            continue
+        got = written(font, answer, codes, want)
+        tally.check(part, got == expected, f"{name}: HarfBuzz {expected[:300]}, Sable {got[:300]}")
+        if show and got == expected:
+            print(f"PASS {name}")
+        if pick and name in pick[1] and got == expected:
+            picked.append((path, number))
+    if pick:
+        out, _ = pick
+        lines = []
+        for path, number in picked:
+            lines.append(path.read_text(encoding="utf-8").splitlines()[number - 1].strip())
+        out.write_text("\n".join(lines) + "\n")
+        print(f"wrote {len(lines)} cases to {out}")
+    tally.finish()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

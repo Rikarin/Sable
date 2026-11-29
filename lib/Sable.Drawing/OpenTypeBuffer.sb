@@ -1,0 +1,468 @@
+module Sable.Drawing
+
+/// A glyph being shaped: which, the character and cluster it is from, its
+/// GDEF class (1 base, 2 ligature, 3 mark, 4 component) and mark
+/// attachment class, and the ligature it is of: the ligature's id, and
+/// which of its components (from 1) a mark is on, or how many components
+/// a ligature has.
+struct LayoutGlyph {
+    var glyph: Int
+    var cluster: Int
+    var codePoint: Int
+    var glyphClass: Int
+    var markClass: Int
+    var ligature: Int
+    var component: Int
+    var components: Int
+    var multiplied: Bool
+    var ignorable: Bool
+}
+
+/// A glyph's position as it is made: its advance and offset, and the
+/// glyph it is attached to (`chain` from it, 0 none; `attachment` 1 a
+/// mark's, 2 a cursive one).
+struct LayoutPosition {
+    var xAdvance: Int
+    var yAdvance: Int
+    var xOffset: Int
+    var yOffset: Int
+    var chain: Int
+    var attachment: Int
+}
+
+/// What an input, backtrack or lookahead sequence of a context rule
+/// matches each glyph against: glyph ids (0), classes of a ClassDef (1),
+/// or Coverage tables (2), from `array`, offsets of coverages from `base`.
+struct SequenceMatcher {
+    var mode: Int
+    var array: Int
+    var base: Int
+    var classDef: Int
+}
+
+/// The deepest nesting of contextual lookups applied.
+let layoutNesting = 16
+
+/// Applies GSUB's and GPOS's lookups to a run of glyphs.
+struct LayoutEngine {
+    var glyphs: LayoutGlyph[>..]
+    var positions: LayoutPosition[>..]
+    let gdef: GlyphDefinitions
+    var table: LayoutTable
+    var substituting: Bool
+    var nextLigature: Int
+    var budget: Int
+    var limit: Int
+
+    init(_ glyphs: LayoutGlyph[>..], gdef: GlyphDefinitions, table: LayoutTable) {
+        self.glyphs = glyphs
+        positions = []
+        self.gdef = gdef
+        self.table = table
+        substituting = true
+        nextLigature = 1
+        budget = 64 * glyphs.count + 4096
+        limit = 32 * glyphs.count + 1024
+    }
+
+    var data: LayoutBytes => table.data
+
+    /// Whether a lookup of the flags passes over the glyph.
+    fn skips(_ g: LayoutGlyph, _ flag: Int, _ markSet: Int) -> Bool {
+        let c = g.glyphClass
+        if c == 1 {
+            return (flag & 0x2) != 0
+        }
+        if c == 2 {
+            return (flag & 0x4) != 0
+        }
+        if c == 3 {
+            if (flag & 0x8) != 0 {
+                return true
+            }
+            if (flag & 0x10) != 0 {
+                return !gdef.inMarkSet(markSet, g.glyph)
+            }
+            let type = flag >> 8
+            return type != 0 && g.markClass != type
+        }
+        return false
+    }
+
+    /// The next glyph after `from` a lookup of the flags does not pass
+    /// over, default ignorables passed too; -1 where there is none.
+    fn next(_ from: Int, _ flag: Int, _ markSet: Int) -> Int {
+        var j = from + 1
+        while j < glyphs.count {
+            if !skips(glyphs[j], flag, markSet) && !glyphs[j].ignorable {
+                return j
+            }
+            j += 1
+        }
+        return -1
+    }
+
+    /// The glyph before `from` that `next` would stop at; -1 where none.
+    fn previous(_ from: Int, _ flag: Int, _ markSet: Int) -> Int {
+        var j = from - 1
+        while j >= 0 {
+            if !skips(glyphs[j], flag, markSet) && !glyphs[j].ignorable {
+                return j
+            }
+            j -= 1
+        }
+        return -1
+    }
+
+    /// Whether the glyph is the sequence's `k`th.
+    fn matches(_ m: SequenceMatcher, _ k: Int, _ glyph: Int) -> Bool {
+        let value = data.u16(m.array + 2 * k)
+        if m.mode == 0 {
+            return glyph == value
+        }
+        if m.mode == 1 {
+            return data.glyphClass(m.classDef, glyph) == value
+        }
+        return value != 0 && data.coverage(m.base + value, glyph) >= 0
+    }
+
+    /// Where the input's glyphs are, from `start` (taken as matched) and
+    /// then `count - 1` more matched by the matcher, glyphs the flags pass
+    /// over skipped (and ignorables that do not match); empty where the
+    /// input does not match.
+    fn matchInput(_ start: Int, _ count: Int, _ m: SequenceMatcher, _ flag: Int, _ markSet: Int) -> Int[>..] {
+        var result: Int[>..] = [start]
+        var j = start
+        for k in 0..<(count - 1) {
+            j += 1
+            var found = false
+            while j < glyphs.count {
+                let g = glyphs[j]
+                if skips(g, flag, markSet) {
+                    j += 1
+                    continue
+                }
+                if matches(m, k, g.glyph) {
+                    found = true
+                    break
+                }
+                if g.ignorable {
+                    j += 1
+                    continue
+                }
+                break
+            }
+            if !found {
+                return []
+            }
+            result.append(j)
+        }
+        return result
+    }
+
+    /// Whether the `count` glyphs before `start` are the backtrack
+    /// sequence, the nearest first.
+    fn matchBacktrack(_ start: Int, _ count: Int, _ m: SequenceMatcher, _ flag: Int, _ markSet: Int) -> Bool {
+        var j = start
+        for k in 0..<count {
+            j -= 1
+            var found = false
+            while j >= 0 {
+                let g = glyphs[j]
+                if skips(g, flag, markSet) {
+                    j -= 1
+                    continue
+                }
+                if matches(m, k, g.glyph) {
+                    found = true
+                    break
+                }
+                if g.ignorable {
+                    j -= 1
+                    continue
+                }
+                break
+            }
+            if !found {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Whether the `count` glyphs after `end` are the lookahead sequence.
+    fn matchLookahead(_ end: Int, _ count: Int, _ m: SequenceMatcher, _ flag: Int, _ markSet: Int) -> Bool {
+        var j = end
+        for k in 0..<count {
+            j += 1
+            var found = false
+            while j < glyphs.count {
+                let g = glyphs[j]
+                if skips(g, flag, markSet) {
+                    j += 1
+                    continue
+                }
+                if matches(m, k, g.glyph) {
+                    found = true
+                    break
+                }
+                if g.ignorable {
+                    j += 1
+                    continue
+                }
+                break
+            }
+            if !found {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Applies every lookup of the indices in turn to the whole run.
+    mutating fn applyLookups(_ lookups: Int[:]) {
+        for index in lookups {
+            let lookup = table.lookup(index)
+            if lookup.subtables.isEmpty {
+                continue
+            }
+            if substituting && lookup.type == 8 {
+                var i = glyphs.count - 1
+                while i >= 0 {
+                    if !skips(glyphs[i], lookup.flag, lookup.markSet) {
+                        for s in lookup.subtables {
+                            if reverseSubstitute(s, i, lookup.flag, lookup.markSet) {
+                                break
+                            }
+                        }
+                    }
+                    i -= 1
+                }
+                continue
+            }
+            var i = 0
+            while i < glyphs.count && budget > 0 {
+                if skips(glyphs[i], lookup.flag, lookup.markSet) {
+                    i += 1
+                    continue
+                }
+                let before = glyphs.count
+                let next = applySubtables(lookup, i, 0)
+                if next < 0 || (next <= i && glyphs.count >= before) {
+                    i += 1
+                } else {
+                    i = next
+                }
+            }
+        }
+    }
+
+    /// Applies the lookup's first subtable that applies at the glyph; the
+    /// index to go on from, or -1 where none applied.
+    mutating fn applySubtables(_ lookup: LayoutLookup, _ i: Int, _ depth: Int) -> Int {
+        budget -= 1
+        if budget <= 0 {
+            return -1
+        }
+        for s in lookup.subtables {
+            let next = substituting ? substitute(lookup.type, s, i, lookup.flag, lookup.markSet, depth) : position(lookup.type, s, i, lookup.flag, lookup.markSet, depth)
+            if next >= 0 {
+                return next
+            }
+        }
+        return -1
+    }
+
+    /// Applies a contextual rule matched at `positions`: its lookup
+    /// records, `count` of them from `records`, each at its input glyph,
+    /// following that glyph as earlier ones add glyphs or take them away.
+    /// The index after the input's last glyph.
+    mutating fn applyRecords(_ matched: Int[>..], _ records: Int, _ count: Int, _ depth: Int) -> Int {
+        var at = matched
+        var end = at[at.count - 1] + 1
+        if depth >= layoutNesting {
+            return end
+        }
+        for r in 0..<count {
+            let index = data.u16(records + 4 * r)
+            let lookupIndex = data.u16(records + 4 * r + 2)
+            if index >= at.count {
+                continue
+            }
+            let before = glyphs.count
+            let place = at[index]
+            if place >= glyphs.count {
+                break
+            }
+            let lookup = table.lookup(lookupIndex)
+            if lookup.subtables.isEmpty {
+                continue
+            }
+            if applySubtables(lookup, place, depth + 1) < 0 {
+                continue
+            }
+            var delta = glyphs.count - before
+            if delta == 0 {
+                continue
+            }
+            end += delta
+            if end < place {
+                delta += place - end
+                end = place
+            }
+            var next = index + 1
+            var count = at.count
+            if delta < 0 {
+                if delta < next - count {
+                    delta = next - count
+                }
+                next -= delta
+            }
+            var shifted: Int[>..] = []
+            for j in 0..<(next + delta) {
+                shifted.append(j < at.count ? at[j] : 0)
+            }
+            for j in next..<count {
+                shifted.append(at[j])
+            }
+            next += delta
+            count += delta
+            for j in (index + 1)..<next {
+                shifted[j] = shifted[j - 1] + 1
+            }
+            while next < count {
+                shifted[next] += delta
+                next += 1
+            }
+            at = shifted
+        }
+        return end
+    }
+
+    /// A context (`type` 5 of GSUB, 7 of GPOS) subtable applied at the
+    /// glyph, of format 1, 2 or 3; the index to go on from or -1.
+    mutating fn applyContext(_ s: Int, _ i: Int, _ flag: Int, _ markSet: Int, _ depth: Int) -> Int {
+        let format = data.u16(s)
+        let glyph = glyphs[i].glyph
+        if format == 1 || format == 2 {
+            let covered = data.coverage(s + data.u16(s + 2), glyph)
+            if covered < 0 {
+                return -1
+            }
+            let classDef = format == 2 ? s + data.u16(s + 4) : 0
+            let setsAt = format == 2 ? s + 6 : s + 4
+            let chosen = format == 2 ? data.glyphClass(classDef, glyph) : covered
+            if chosen >= data.u16(setsAt) {
+                return -1
+            }
+            let setOffset = data.u16(setsAt + 2 + 2 * chosen)
+            if setOffset == 0 {
+                return -1
+            }
+            let ruleSet = s + setOffset
+            for r in 0..<data.u16(ruleSet) {
+                let rule = ruleSet + data.u16(ruleSet + 2 + 2 * r)
+                let count = data.u16(rule)
+                let records = data.u16(rule + 2)
+                if count == 0 {
+                    continue
+                }
+                let m = SequenceMatcher(mode: format == 2 ? 1 : 0, array: rule + 4, base: 0, classDef: classDef)
+                let matched = matchInput(i, count, m, flag, markSet)
+                if matched.isEmpty {
+                    continue
+                }
+                return applyRecords(matched, rule + 4 + 2 * (count - 1), records, depth)
+            }
+            return -1
+        }
+        if format == 3 {
+            let count = data.u16(s + 2)
+            let records = data.u16(s + 4)
+            if count == 0 || data.coverage(s + data.u16(s + 6), glyph) < 0 {
+                return -1
+            }
+            let m = SequenceMatcher(mode: 2, array: s + 8, base: s, classDef: 0)
+            let matched = matchInput(i, count, m, flag, markSet)
+            if matched.isEmpty {
+                return -1
+            }
+            return applyRecords(matched, s + 6 + 2 * count, records, depth)
+        }
+        return -1
+    }
+
+    /// A chained context (`type` 6 of GSUB, 8 of GPOS) subtable applied at
+    /// the glyph, of format 1, 2 or 3; the index to go on from or -1.
+    mutating fn applyChainContext(_ s: Int, _ i: Int, _ flag: Int, _ markSet: Int, _ depth: Int) -> Int {
+        let format = data.u16(s)
+        let glyph = glyphs[i].glyph
+        if format == 1 || format == 2 {
+            let covered = data.coverage(s + data.u16(s + 2), glyph)
+            if covered < 0 {
+                return -1
+            }
+            let backtrackDef = format == 2 ? s + data.u16(s + 4) : 0
+            let inputDef = format == 2 ? s + data.u16(s + 6) : 0
+            let lookaheadDef = format == 2 ? s + data.u16(s + 8) : 0
+            let setsAt = format == 2 ? s + 10 : s + 4
+            let chosen = format == 2 ? data.glyphClass(inputDef, glyph) : covered
+            if chosen >= data.u16(setsAt) {
+                return -1
+            }
+            let setOffset = data.u16(setsAt + 2 + 2 * chosen)
+            if setOffset == 0 {
+                return -1
+            }
+            let ruleSet = s + setOffset
+            let mode = format == 2 ? 1 : 0
+            for r in 0..<data.u16(ruleSet) {
+                let rule = ruleSet + data.u16(ruleSet + 2 + 2 * r)
+                let backtrack = data.u16(rule)
+                let inputAt = rule + 2 + 2 * backtrack
+                let input = data.u16(inputAt)
+                if input == 0 {
+                    continue
+                }
+                let lookaheadAt = inputAt + 2 + 2 * (input - 1)
+                let lookahead = data.u16(lookaheadAt)
+                let recordsAt = lookaheadAt + 2 + 2 * lookahead
+                let matched = matchInput(i, input, SequenceMatcher(mode: mode, array: inputAt + 2, base: 0, classDef: inputDef), flag, markSet)
+                if matched.isEmpty {
+                    continue
+                }
+                if !matchBacktrack(i, backtrack, SequenceMatcher(mode: mode, array: rule + 2, base: 0, classDef: backtrackDef), flag, markSet) {
+                    continue
+                }
+                if !matchLookahead(matched[matched.count - 1], lookahead, SequenceMatcher(mode: mode, array: lookaheadAt + 2, base: 0, classDef: lookaheadDef), flag, markSet) {
+                    continue
+                }
+                return applyRecords(matched, recordsAt + 2, data.u16(recordsAt), depth)
+            }
+            return -1
+        }
+        if format == 3 {
+            let backtrack = data.u16(s + 2)
+            let inputAt = s + 4 + 2 * backtrack
+            let input = data.u16(inputAt)
+            if input == 0 || data.coverage(s + data.u16(inputAt + 2), glyph) < 0 {
+                return -1
+            }
+            let lookaheadAt = inputAt + 2 + 2 * input
+            let lookahead = data.u16(lookaheadAt)
+            let recordsAt = lookaheadAt + 2 + 2 * lookahead
+            let matched = matchInput(i, input, SequenceMatcher(mode: 2, array: inputAt + 4, base: s, classDef: 0), flag, markSet)
+            if matched.isEmpty {
+                return -1
+            }
+            if !matchBacktrack(i, backtrack, SequenceMatcher(mode: 2, array: s + 4, base: s, classDef: 0), flag, markSet) {
+                return -1
+            }
+            if !matchLookahead(matched[matched.count - 1], lookahead, SequenceMatcher(mode: 2, array: lookaheadAt + 2, base: s, classDef: 0), flag, markSet) {
+                return -1
+            }
+            return applyRecords(matched, recordsAt + 2, data.u16(recordsAt), depth)
+        }
+        return -1
+    }
+}

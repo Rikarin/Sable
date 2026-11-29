@@ -181,6 +181,8 @@ struct WebPFrame {
     var blend: Bool = false
     /// Whether its rectangle is cleared once it has been shown.
     var dispose: Bool = false
+    /// Whether its bitstream says it has alpha, or it has an ALPH chunk.
+    var hasAlpha: Bool = false
     /// Whether it is lossless (VP8L) or lossy (VP8).
     var lossless: Bool = true
     /// Where its VP8L or VP8 chunk's data is.
@@ -210,8 +212,12 @@ struct WebPHeader {
         if riffSize < 12 || riffSize % 2 == 1 {
             throw .Corrupt("a RIFF of \(riffSize) bytes")
         }
-        // Bytes past the RIFF's are not the file's.
-        let end = riffSize + 8 < bytes.count ? riffSize + 8 : bytes.count
+        // Bytes past the RIFF's are not the file's; fewer are a file cut
+        // short, as libwebp finds it.
+        if riffSize > bytes.count - 8 {
+            throw .Truncated
+        }
+        let end = riffSize + 8
         var header = WebPHeader()
         var at = 12
         let (first, firstStart, firstEnd) = try riffChunk(bytes, at, end)
@@ -313,11 +319,15 @@ struct WebPHeader {
         while at < stop {
             let (kind, s, e) = try riffChunk(bytes, at, stop)
             at = next(e)
+            if kind == 0x414C_5048 {
+                frame.hasAlpha = true
+            }
             if kind == 0x5650_384C || kind == 0x5650_3820 {
                 frame.lossless = kind == 0x5650_384C
                 frame.start = s
                 frame.end = e
-                let (w, h, _) = try bitstreamSize(bytes[s..<e], frame.lossless)
+                let (w, h, alpha) = try bitstreamSize(bytes[s..<e], frame.lossless)
+                frame.hasAlpha = frame.hasAlpha || alpha
                 if w != frame.width || h != frame.height {
                     throw .Corrupt("an image of \(w) by \(h) in a frame of \(frame.width) by \(frame.height)")
                 }
@@ -327,10 +337,18 @@ struct WebPHeader {
         throw .Corrupt("a frame without an image")
     }
 
-    /// The frames, each the canvas as it is shown: only the first, if asked.
+    /// The frames, each the canvas as it is shown: only the first, if
+    /// asked. As `WebPAnimDecoder` does: a key frame (the first, one that
+    /// covers the canvas and is opaque or not blended, or one after a frame
+    /// cleared that covered it or was a key frame) is put on a cleared
+    /// canvas; another's pixels are blended only where they are not opaque,
+    /// and not where the frame before was cleared, as there is nothing
+    /// under them.
     fn composite<P: Pixel>(_ bytes: U8[:], _ limits: ImageLimits, _ frames: inout AnimationFrame<P>[>..], firstOnly: Bool) throws(ImageError) {
         var canvas = U32[>..](repeating: 0, count: width * height)
-        for frame in self.frames {
+        var previous = WebPFrame()
+        var previousKey = false
+        for (index, frame) in self.frames.enumerated() {
             if !frame.lossless {
                 throw .Unsupported("lossy WebP (VP8)")
             }
@@ -340,16 +358,27 @@ struct WebPHeader {
                 frames.append(AnimationFrame(image: image, delay: 0))
                 return
             }
+            let full = frame.width == width && frame.height == height
+            let previousFull = previous.width == width && previous.height == height
+            let key = index == 0 || ((!frame.hasAlpha || !frame.blend) && full) || (previous.dispose && (previousFull || previousKey))
+            if key {
+                for i in 0..<canvas.count {
+                    canvas[i] = 0
+                }
+            }
             for row in 0..<frame.height {
-                let to = (frame.y + row) * width + frame.x
+                let y = frame.y + row
+                let to = y * width + frame.x
                 let from = row * frame.width
-                if frame.blend {
-                    for k in 0..<frame.width {
-                        canvas[to + k] = blendNonPremultiplied(argb[from + k], canvas[to + k])
-                    }
-                } else {
-                    for k in 0..<frame.width {
-                        canvas[to + k] = argb[from + k]
+                let blend = frame.blend && !key
+                for k in 0..<frame.width {
+                    let p = argb[from + k]
+                    if blend && p >> 24 != 255 {
+                        let x = frame.x + k
+                        let cleared = previous.dispose && x >= previous.x && x < previous.x + previous.width && y >= previous.y && y < previous.y + previous.height
+                        canvas[to + k] = cleared ? p : blendNonPremultiplied(p, canvas[to + k])
+                    } else {
+                        canvas[to + k] = p
                     }
                 }
             }
@@ -366,6 +395,8 @@ struct WebPHeader {
                     }
                 }
             }
+            previous = frame
+            previousKey = key
         }
     }
 }

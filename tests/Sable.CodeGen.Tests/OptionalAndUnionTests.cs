@@ -393,6 +393,36 @@ public sealed class OptionalAndUnionTests {
         );
 
     /// <summary>
+    ///     A narrowed optional is still the optional it is declared where one
+    ///     is asked for: compared with 'none', coalesced and unwrapped, as
+    ///     the differential fuzzer's programs do.
+    /// </summary>
+    [Fact]
+    public void ANarrowedOptionalComparesCoalescesAndUnwrapsAsAnOptional() =>
+        Prints(
+            "false true 7 7\n9\n",
+            """
+            fn probe(_ p: Int?) -> String {
+                if p == none {
+                    return "none"
+                } else {
+                    var unwrapped = 0
+                    if let q = p { unwrapped = q }
+                    return "\(p == none) \(none != p) \(p ?? 0) \(unwrapped)"
+                }
+            }
+            fn early(_ p: Int?) -> Int {
+                if p == none { return -1 }
+                return (p ?? 0) &+ 2
+            }
+            """,
+            """
+                print(probe(7))
+                print(early(7))
+            """
+        );
+
+    /// <summary>
     ///     The right side of '&amp;&amp;' sees what the left says when it holds,
     ///     and of '||' what it says when it fails; a condition in a list
     ///     sees what those before it say — in 'if' and 'guard' alike.

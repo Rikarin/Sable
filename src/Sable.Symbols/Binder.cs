@@ -2105,9 +2105,9 @@ public sealed partial class Binder {
                     ? pattern.Identifier.Text
                     : "_";
 
-                var source = declarator.Initializer is { } init
+                var source = AsDeclaredOptional(declarator.Initializer is { } init
                     ? BindExpression(init.Value)
-                    : BindNameAsValue(name, binding);
+                    : BindNameAsValue(name, binding));
 
                 var unwrapped = source.Type is OptionalTypeSymbol optional
                     ? optional.UnderlyingType
@@ -2151,7 +2151,7 @@ public sealed partial class Binder {
     ///     'if case (let a, _)? = e', in effect.
     /// </summary>
     BoundExpression BindDestructuringCondition(OptionalBindingConditionSyntax binding, ExpressionSyntax value) {
-        var source = BindExpression(value);
+        var source = AsDeclaredOptional(BindExpression(value));
         if (source.Type is not OptionalTypeSymbol optional) {
             if (!source.Type.IsError) {
                 _diagnostics.Error(
@@ -10304,6 +10304,13 @@ public sealed partial class Binder {
         left = AsCanonical(left);
         right = AsCanonical(right);
 
+        // 'p == none' and 'p ?? 0' ask of the optional 'p' is, narrowed or not.
+        if (kind == BinaryOperatorKind.Coalesce || kind is BinaryOperatorKind.Equal or BinaryOperatorKind.NotEqual && IsNone(right)) {
+            left = AsDeclaredOptional(left);
+        } else if (kind is BinaryOperatorKind.Equal or BinaryOperatorKind.NotEqual && IsNone(left)) {
+            right = AsDeclaredOptional(right);
+        }
+
         if (kind == BinaryOperatorKind.Coalesce) {
             if (left.Type is not OptionalTypeSymbol optional) {
                 _diagnostics.Error(
@@ -11132,6 +11139,22 @@ public sealed partial class Binder {
         expression.Type is OptionalTypeSymbol { IsImplicitlyUnwrapped: true } optional
             ? new BoundConversion(expression.Syntax, optional.UnderlyingType, expression, ConversionKind.Explicit)
             : expression;
+
+    /// <summary>
+    ///     An optional binding a test narrowed to what it holds, read as the
+    ///     optional it is declared, where an optional is asked for: inside
+    ///     <c>if p != none</c>, <c>p == none</c>, <c>p ?? 0</c> and
+    ///     <c>if let v = p</c> still ask of the optional. Narrowing adds what
+    ///     can be done with a binding, never takes it away.
+    /// </summary>
+    BoundExpression AsDeclaredOptional(BoundExpression expression) =>
+        expression switch {
+            BoundLocalAccess { IsNarrowed: true, Type: not OptionalTypeSymbol, Local.Type: OptionalTypeSymbol } local =>
+                Record(local.Syntax, new BoundLocalAccess(local.Syntax, local.Local)),
+            BoundParameterAccess { IsNarrowed: true, Type: not OptionalTypeSymbol, Parameter.Type: OptionalTypeSymbol } parameter =>
+                Record(parameter.Syntax, new BoundParameterAccess(parameter.Syntax, parameter.Parameter)),
+            _ => expression,
+        };
 
     /// <summary>
     ///     An expression used where nothing says what type it should be: a

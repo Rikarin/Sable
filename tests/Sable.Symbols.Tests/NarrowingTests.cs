@@ -205,6 +205,35 @@ public sealed class NarrowingTests {
             """
         );
 
+    /// <summary>
+    ///     What takes an optional still takes a narrowed one as the optional it
+    ///     is declared: what the differential fuzzer's programs, which compare,
+    ///     coalesce and unwrap an 'Int?' wherever one is in scope, found refused.
+    /// </summary>
+    [Fact]
+    public void ANarrowedOptionalIsStillAnOptionalWhereOneIsAskedFor() =>
+        AssertClean(
+            """
+            fn probe(_ p: Int?, _ start: Int?) -> Int {
+                var v = start
+                if p == none {
+                    return 0
+                } else {
+                    if p == none || none != p {
+                        return 1
+                    }
+                }
+                if v != none {
+                    if let w = v {
+                        return w &+ (p ?? 2) &+ (v ?? 3)
+                    }
+                }
+                guard v != none else { return 4 }
+                return v &+ p &+ (v ?? 5)
+            }
+            """
+        );
+
     [Fact]
     public void ACallToAClosureThatWritesTheBindingEndsTheNarrowing() {
         var errors = ErrorsIn(

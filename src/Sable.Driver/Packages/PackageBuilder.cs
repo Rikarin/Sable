@@ -307,7 +307,7 @@ public static class PackageBuilder {
             // What the generators wrote is not linted: nobody wrote it by hand.
             var ownLibrary = member.LibrarySources().Select(f => SourceOf(graph, resolved, f).Name).ToHashSet(StringComparer.Ordinal);
             foreach (var target in targets) {
-                var program = Program(graph, member.Name, target, generated: generated);
+                var program = Program(graph, member.Name, target, generated: generated, target: request.Target);
                 IReadOnlyList<SyntaxTree> linted = target is null ? [..program.Where(t => ownLibrary.Contains(t.Text.FileName))] : [program[0]];
 
                 // Unchanged sources, the same lints: the same answer, read
@@ -370,7 +370,7 @@ public static class PackageBuilder {
             foreach (var target in targets) {
                 var files = target is null ? own : new Dictionary<string, string>(StringComparer.Ordinal) { [SourceOf(graph, resolved, target.Path).Name] = Path.GetFullPath(target.Path) };
                 failed |= LintFixer.Run(
-                    () => Program(graph, member.Name, target, generated: generated),
+                    () => Program(graph, member.Name, target, generated: generated, target: request.Target),
                     program => [..program.Where(t => files.ContainsKey(t.Text.FileName))],
                     tree => files[tree.Text.FileName],
                     member.Manifest.Lints,
@@ -406,7 +406,7 @@ public static class PackageBuilder {
         // Another machine's build goes to target/<triple>/<profile>/, as
         // Cargo's does, beside this machine's.
         var output = request.Target is { IsHost: false } target
-            ? Path.Combine(workspace.TargetDirectory, target.Triple, profile.Name)
+            ? Path.Combine(workspace.TargetDirectory, target.Given, profile.Name)
             : Path.Combine(workspace.TargetDirectory, profile.Name);
         if (request.Target is { HasRuntime: false } bare) {
             throw new PackageException(NativeBuild.NoRuntime(bare));

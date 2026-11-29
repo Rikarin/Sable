@@ -33,6 +33,7 @@ namespace Sable.CodeGen;
 public sealed record NativeTarget {
     NativeTarget(string triple, string arch, NativePlatform platform, bool isHost) {
         Triple = triple;
+        Given = triple;
         Arch = arch;
         Platform = platform;
         IsHost = isHost;
@@ -46,6 +47,13 @@ public sealed record NativeTarget {
     ///     into the program's.
     /// </summary>
     public string Triple { get; private init; }
+
+    /// <summary>
+    ///     The triple as <c>--target</c> wrote it, or the host's as clang
+    ///     reports it, without the version the minimum adds: what the output
+    ///     directory, <c>target/&lt;triple&gt;/</c>, and a sysroot are named for.
+    /// </summary>
+    public string Given { get; }
 
     /// <summary>
     ///     The oldest version of the system the program is built for
@@ -126,7 +134,7 @@ public sealed record NativeTarget {
     ///     Where a sysroot for this target is kept for Sable to find:
     ///     <c>$SABLE_HOME/sysroots/&lt;triple&gt;</c>, the triple as written.
     /// </summary>
-    public string SysrootHome => Path.Combine(NativeBuild.SableHome, "sysroots", Triple);
+    public string SysrootHome => Path.Combine(NativeBuild.SableHome, "sysroots", Given);
 
     /// <summary>
     ///     The sysroot a build for this target uses when none is given: the

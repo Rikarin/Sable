@@ -286,7 +286,8 @@ public struct ImagePattern {
 /// A paint made ready to colour the pixels of a fill: what moves the
 /// device's points back to the paint's, its stops premultiplied.
 struct Shader {
-    /// 0 solid, 1 linear, 2 radial, 3 conic, 4 pattern.
+    /// 0 solid, 1 linear, 2 radial, 3 conic, 4 pattern. What paints
+    /// nothing is solid, its colour transparent.
     var kind: Int = 0
 
     /// The device to the paint's coordinates.
@@ -317,7 +318,8 @@ struct Shader {
     var filter: SamplingFilter = .Nearest
     var spreadY: Spread = .Pad
 
-    /// Nothing painted, where the paint's transform cannot be undone.
+    /// A gradient of no stops, which paints nothing: as a shader of the
+    /// solid transparent colour does.
     var empty: Bool = false
 
     /// The shader of the paint, its coordinates moved to the device by the
@@ -385,10 +387,13 @@ struct Shader {
                 spreadY = p.spreadY
             }
         }
-        if let back = (local * device).inverted() {
+        // Nothing is painted where the paint's transform cannot be undone.
+        if empty {
+            kind = 0
+        } else if let back = (local * device).inverted() {
             inverse = back
         } else {
-            empty = true
+            kind = 0
         }
     }
 
@@ -396,6 +401,8 @@ struct Shader {
     /// one before, as SVG reads them; their colours premultiplied.
     mutating fn prepareStops(_ stops: GradientStop[>..], _ spread: Spread) {
         self.spread = spread
+        offsets.reserveCapacity(stops.count)
+        colors.reserveCapacity(stops.count * 4)
         var last: F32 = 0
         for stop in stops {
             var at = stop.offset < 0 ? 0 : (stop.offset > 1 ? 1 : stop.offset)
@@ -418,6 +425,7 @@ struct Shader {
     /// A gradient of no extent paints its last stop's colour.
     mutating fn lastStopOnly() {
         if empty {
+            kind = 0
             return
         }
         let i = colors.count - 4
@@ -427,10 +435,10 @@ struct Shader {
         solid = color.withAlpha(color.a * opacity).rgba8.premultiplied()
     }
 
-    /// The parameter of the gradient at the point of its coordinates; NaN
-    /// where it paints nothing.
+    /// The parameter of the gradient of the kind at the point of its
+    /// coordinates; NaN where it paints nothing.
     @inline(always)
-    fn parameter(_ x: F32, _ y: F32) -> F32 {
+    fn parameter(_ x: F32, _ y: F32, _ kind: Int) -> F32 {
         match kind {
             case 1 => return (x - p0) * p2 + (y - p1) * p3
             case 2 => {
@@ -469,53 +477,65 @@ struct Shader {
         }
     }
 
-    /// The colour, premultiplied, of the stops at the parameter, spread.
+    /// The colour, premultiplied, of the stops at the parameter, spread: a
+    /// lane each of red, green, blue and alpha.
     @inline(always)
-    fn stopsAt(_ t: F32) -> (F32, F32, F32, F32) {
+    fn stopsAt(_ t: F32) -> SIMD<F32, 4> {
         if !(t == t) {
-            return (0, 0, 0, 0)
+            return SIMD<F32, 4>()
         }
         let s = spread.apply(t)
         let n = offsets.count
         if s <= offsets[0] {
-            return (colors[0], colors[1], colors[2], colors[3])
+            return SIMD<F32, 4>.load(from: colors, at: 0)
         }
         if s >= offsets[n - 1] {
-            let k = (n - 1) * 4
-            return (colors[k], colors[k + 1], colors[k + 2], colors[k + 3])
+            return SIMD<F32, 4>.load(from: colors, at: (n - 1) * 4)
         }
-        var i = 0
-        while s >= offsets[i + 1] {
-            i += 1
+        // Some offset after the first is more than s: the last is.
+        var i = 1
+        while s >= offsets[i] {
+            i = i &+ 1
         }
-        let f = (s - offsets[i]) / (offsets[i + 1] - offsets[i])
-        let k = i * 4
-        return (colors[k] + (colors[k + 4] - colors[k]) * f, colors[k + 1] + (colors[k + 5] - colors[k + 1]) * f, colors[k + 2] + (colors[k + 6] - colors[k + 2]) * f, colors[k + 3] + (colors[k + 7] - colors[k + 3]) * f)
+        let lo = offsets[i - 1]
+        let f = (s - lo) / (offsets[i] - lo)
+        let c0 = SIMD<F32, 4>.load(from: colors, at: (i - 1) * 4)
+        let c1 = SIMD<F32, 4>.load(from: colors, at: i * 4)
+        return c0 + (c1 - c0) * f
     }
 
-    /// The colour, premultiplied from 0 to 1, of the paint at the point of
-    /// its coordinates, without the opacity.
+    /// The colour, premultiplied from 0 to 1 a lane, of the paint of the
+    /// kind at the point of its coordinates, without the opacity.
     @inline(always)
-    fn premultipliedAt(_ x: F32, _ y: F32) -> (F32, F32, F32, F32) {
-        if empty {
-            return (0, 0, 0, 0)
-        }
+    fn premultipliedAt(_ x: F32, _ y: F32, _ kind: Int) -> SIMD<F32, 4> {
         if kind == 0 {
-            return (F32(solid.r) / 255, F32(solid.g) / 255, F32(solid.b) / 255, F32(solid.a) / 255)
+            var v = SIMD<F32, 4>()
+            v[0] = F32(solid.r) / 255
+            v[1] = F32(solid.g) / 255
+            v[2] = F32(solid.b) / 255
+            v[3] = F32(solid.a) / 255
+            return v
         }
         if kind == 4 {
-            return sample(x, y)
+            let (r, g, b, a) = sample(x, y)
+            var v = SIMD<F32, 4>()
+            v[0] = r
+            v[1] = g
+            v[2] = b
+            v[3] = a
+            return v
         }
-        return stopsAt(parameter(x, y))
+        return stopsAt(parameter(x, y, kind))
     }
 
     /// The colour at the point of the paint's coordinates, straight.
     fn colorAt(_ x: F32, _ y: F32) -> Color {
-        let (r, g, b, a) = premultipliedAt(x, y)
+        let v = premultipliedAt(x, y, kind)
+        let a = v[3]
         if !(a > 0) {
             return Color(r: 0, g: 0, b: 0, a: 0)
         }
-        return Color(r: r / a, g: g / a, b: b / a, a: a)
+        return Color(r: v[0] / a, g: v[1] / a, b: v[2] / a, a: a)
     }
 
     /// The image's pixel, its coordinates spread, premultiplied from 0 to 1.
@@ -554,15 +574,21 @@ struct Shader {
     /// The colour of the device's point, premultiplied 8-bit with the
     /// opacity.
     @inline(always)
-    fn shade(_ x: F32, _ y: F32) -> Rgba8 {
+    fn shade(_ x: F32, _ y: F32) -> Rgba8 => shade(x, y, kind)
+
+    /// The colour of the device's point for a shader of the kind, which a
+    /// caller gives as a constant for a loop of the kind's own.
+    @inline(always)
+    fn shade(_ x: F32, _ y: F32, _ kind: Int) -> Rgba8 {
         if kind == 0 {
             return solid
         }
         let px = x * inverse.m11 + y * inverse.m21 + inverse.m31
         let py = x * inverse.m12 + y * inverse.m22 + inverse.m32
-        let (r, g, b, a) = premultipliedAt(px, py)
-        let scale = opacity * 255
-        return Rgba8(r: toByte(r * scale), g: toByte(g * scale), b: toByte(b * scale), a: toByte(a * scale))
+        // toByte's rounding and clamping, a lane each: the conversion
+        // saturates, and makes NaN zero.
+        let bytes = SIMD<U8, 4>.converting(premultipliedAt(px, py, kind) * (opacity * 255) + 0.5)
+        return Rgba8(r: bytes[0], g: bytes[1], b: bytes[2], a: bytes[3])
     }
 }
 

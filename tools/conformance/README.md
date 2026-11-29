@@ -15,7 +15,7 @@ python3 -I tools/conformance/yaml/run.py data/yaml-test-suite
 python3 -I tools/conformance/xml/run.py data/xmlconf
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
-python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif --jpeg data/libjpeg-turbo --webp data/libwebp-test-data
+python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif --jpeg data/libjpeg-turbo --webp data/libwebp-test-data --tiff data/libtiff/test/images
 python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check]
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
@@ -103,7 +103,7 @@ it out: MIT. Python's zlib is the third. Corpus files (Silesia's, say) are
 compressed at every level and read by the `gzip`, `zstd` and `brotli` commands
 that are there, and theirs here.
 
-## drawing: PngSuite, the APNG tests, the GIF test suite, libjpeg-turbo's and libwebp's images
+## drawing: PngSuite, the APNG tests, the GIF test suite, libjpeg-turbo's, libwebp's and libtiff's images
 
 `data/pngsuite/`, http://www.schaik.com/pngsuite/PngSuite-2017jul19.tgz
 unpacked (SHA-256 `0294b244…37bfdc8`): Willem van Schaik's images of every
@@ -181,6 +181,29 @@ be refused. The small WebPs of `tests/lib/Sable.Drawing/images/` are made by
 `drawing/webp-fixtures.py`, with cwebp, img2webp and webpmux, and
 decoded by dwebp; an animation's frames are put together there from
 `webpmux -info` and dwebp's decoding of each, as `WebPAnimDecoder` does.
+
+`data/libtiff/` (after `--tiff`, its `test/images/`), libtiff's test images,
+https://gitlab.com/libtiff/libtiff/-/archive/v4.7.0/libtiff-v4.7.0.tar.gz?path=test/images
+unpacked with `tar -xzf <file> --strip-components=1` (SHA-256
+`4a6c2f0d48338599fe761de70eef7cb2ed0d354d216a964f851bcb6e42f68cec` when it
+was fetched; GitLab makes its archives as they are asked for, so the tag is
+what counts): libtiff's licence; not copied here, and nothing in it run.
+Each of its 30 TIFFs is decoded, page by page, and compared with what a
+small TIFF reader in `run.py`, written from TIFF 6.0 on Python's zlib, makes
+of it, and encoded again by `Tiff.encodeAnimation`, uncompressed and Deflate;
+what the reader refuses as unsupported (old-style JPEG, JPEG, CCITT, SGILog,
+WebP, floating-point samples, old-style LZW) must be refused as unsupported,
+and an IFD chain that loops refused. Where libtiff's `tiffcp` is on PATH
+(4.7.2, Homebrew, macOS, when it was run), each of the images of 40000
+pixels or fewer that the reader reads is copied by it in 48 ways (none,
+PackBits, LZW and Deflate, with the predictor and without; strips of 7 rows
+and tiles of 16; chunky and planar; little- and big-endian), and each copy
+compared the same way (tiffcp refuses some, the predictor at fewer than 8
+bits); where `tiff2rgba` is, each of one page without extra samples is
+compared with what libtiff's TIFFRGBAImage makes of it, within 1/255. The
+two of more than 2^20 pixels are compared with tiff2rgba alone. The TIFFs
+of `tests/lib/Sable.Drawing/images/` are made by `drawing/tiff-fixtures.py`
+with tiffcp, and its icons by `drawing/ico-fixtures.py` with macOS's sips.
 
 ## drawing: the canvas's golden images
 

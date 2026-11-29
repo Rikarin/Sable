@@ -330,11 +330,12 @@ struct TiffPage {
         }
         // The planes are held as they are stored, uncompressed; then the
         // pixels.
-        if limits.maximumBytes / planes / rowBytes < height + chunkHeight {
+        if limits.maximumBytes / planes / rowBytes < height || limits.maximumBytes / chunkRowBytes < chunkHeight {
             throw .TooLarge(width: width, height: height)
         }
         var raw = U8[>..](repeating: 0, count: planes * rowBytes * height)
-        var chunk = U8[>..](repeating: 0, count: chunkRowBytes * chunkHeight)
+        var chunk = U8[>..](repeating: 0, count: tiled ? chunkRowBytes * chunkHeight : 0)
+        var table: U32[>..] = []
         for plane in 0..<planes {
             for c in 0..<chunks {
                 let index = plane * chunks + c
@@ -348,20 +349,20 @@ struct TiffPage {
                 // A strip's last is as high as the image leaves it.
                 let rows = tiled ? chunkHeight : (cy + chunkHeight > height ? height - cy : chunkHeight)
                 let expected = rows * chunkRowBytes
-                try tiffInflate(bytes[start..<start + length], compression, &chunk[0..<expected])
-                if fillOrder == 2 {
-                    for i in 0..<expected {
-                        chunk[i] = tiffReversed(chunk[i])
-                    }
+                let base = plane * rowBytes * height
+                if !tiled {
+                    // A strip's rows are the image's: uncompressed in place.
+                    let at = base + cy * rowBytes
+                    try tiffInflate(bytes[start..<start + length], compression, &raw[at..<at + expected], &table)
+                    tiffUndo(&raw[at..<at + expected], chunkRowBytes, perPixel, depth, endian)
+                    continue
                 }
-                if predictor == 2 {
-                    tiffUndoPredictor(&chunk[0..<expected], chunkRowBytes, perPixel, depth, endian)
-                }
-                // Each row of the chunk to its place, as much of it as is in
+                try tiffInflate(bytes[start..<start + length], compression, &chunk[0..<expected], &table)
+                tiffUndo(&chunk[0..<expected], chunkRowBytes, perPixel, depth, endian)
+                // Each row of the tile to its place, as much of it as is in
                 // the image.
                 let xByte = cx * perPixel * depth / 8
                 let copied = chunkRowBytes < rowBytes - xByte ? chunkRowBytes : rowBytes - xByte
-                let base = plane * rowBytes * height
                 for r in 0..<rows {
                     let y = cy + r
                     if y >= height {
@@ -378,12 +379,45 @@ struct TiffPage {
         return try pixels(raw, layout, rowBytes, endian)
     }
 
+    /// FillOrder 2 and the predictor undone, of a strip or a tile.
+    fn tiffUndo(_ chunk: inout U8[:], _ chunkRowBytes: Int, _ perPixel: Int, _ depth: Int, _ endian: Endian) {
+        if fillOrder == 2 {
+            for i in 0..<chunk.count {
+                chunk[i] = tiffReversed(chunk[i])
+            }
+        }
+        if predictor == 2 {
+            tiffUndoPredictor(&chunk, chunkRowBytes, perPixel, depth, endian)
+        }
+    }
+
     /// The pixels of the planes as they are stored.
     fn pixels<P: Pixel>(_ raw: U8[:], _ layout: TiffLayout, _ rowBytes: Int, _ endian: Endian) throws(ImageError) -> Image<P> {
         let depth = layout.depth
         let maximum = (1 << depth) - 1
         let perPixel = planar == 1 ? samples : 1
         let planeBytes = rowBytes * height
+        if depth == 8 && planar == 1 && !layout.associated && (photometric == 1 || photometric == 2) {
+            // The common case: 8-bit grey or RGB, chunky, alpha straight
+            // or none.
+            let grey = photometric == 1
+            let alphaAt = layout.alpha
+            var made = P[>..](repeating: P(rgba8: Rgba8(r: 0, g: 0, b: 0, a: 0)), count: width * height)
+            var to = 0
+            for y in 0..<height {
+                var at = y * rowBytes
+                for _ in 0..<width {
+                    let r = raw[at]
+                    let g = grey ? r : raw[at &+ 1]
+                    let b = grey ? r : raw[at &+ 2]
+                    let a: U8 = alphaAt >= 0 ? raw[at &+ alphaAt] : 255
+                    made[to] = P(rgba8: Rgba8(r: r, g: g, b: b, a: a))
+                    at &+= samples
+                    to &+= 1
+                }
+            }
+            return Image(width: width, height: height, pixels: made)
+        }
         var all: P[>..] = []
         all.reserveCapacity(width * height)
         var s = Int[>..](repeating: 0, count: 5)
@@ -539,8 +573,8 @@ fn tiffReversed(_ v: U8) -> U8 {
 }
 
 /// A strip's or a tile's data uncompressed into `output`, which must be
-/// filled.
-fn tiffInflate(_ data: U8[:], _ compression: Int, _ output: inout U8[:]) throws(ImageError) {
+/// filled; `table` is LZW's, held from one to the next.
+fn tiffInflate(_ data: U8[:], _ compression: Int, _ output: inout U8[:], _ table: inout U32[>..]) throws(ImageError) {
     let expected = output.count
     match compression {
         case 1 => {
@@ -556,7 +590,7 @@ fn tiffInflate(_ data: U8[:], _ compression: Int, _ output: inout U8[:]) throws(
                 throw .Truncated
             }
         }
-        case 5 => try tiffLzw(data, &output)
+        case 5 => try tiffLzw(data, &output, &table)
         case _ => {
             var made = ByteBuffer()
             made.reserveCapacity(expected)
@@ -612,15 +646,16 @@ fn tiffUnpackBits(_ data: U8[:], _ output: inout U8[:]) -> Int {
 /// TIFF's LZW (TIFF 6.0 §13): codes of 9 to 12 bits, the high bit first,
 /// each width taken a code early. A code of the table is a string the
 /// output has already, as GIF's decoder holds it (`lzwRun`): where it
-/// starts and its length. The data must fill the output; codes past it are
+/// starts (`table`'s first 4096) and its length (its next). The data must fill the output; codes past it are
 /// not read.
-fn tiffLzw(_ data: U8[:], _ output: inout U8[:]) throws(ImageError) {
+fn tiffLzw(_ data: U8[:], _ output: inout U8[:], _ table: inout U32[>..]) throws(ImageError) {
     let count = output.count
     if data.count >= 2 && data[0] == 0 && (data[1] & 0x01) != 0 {
         throw .Unsupported("LZW of the old, low-bit-first kind")
     }
-    var starts = U32[>..](repeating: 0, count: 4096)
-    var lengths = U32[>..](repeating: 0, count: 4096)
+    if table.count < 8192 {
+        table = U32[>..](repeating: 0, count: 8192)
+    }
     var width = 9
     var next = 258
     var previousStart = 0
@@ -630,13 +665,22 @@ fn tiffLzw(_ data: U8[:], _ output: inout U8[:]) throws(ImageError) {
     var held = 0
     var at = 0
     while made < count {
-        while held < width {
-            if at >= data.count {
-                throw .Truncated
+        if held < width {
+            // Four bytes at a time where there are four, else one.
+            if at &+ 4 <= data.count {
+                bits = bits << 32 | U64(data.readU32(at: at, endian: .Big))
+                at &+= 4
+                held &+= 32
+            } else {
+                while held < width {
+                    if at >= data.count {
+                        throw .Truncated
+                    }
+                    bits = bits << 8 | U64(data[at])
+                    at &+= 1
+                    held &+= 8
+                }
             }
-            bits = bits << 8 | U64(data[at])
-            at &+= 1
-            held &+= 8
         }
         let code = Int((bits >> U64(held &- width)) & ((1 << U64(width)) &- 1))
         held &-= width
@@ -655,8 +699,8 @@ fn tiffLzw(_ data: U8[:], _ output: inout U8[:]) throws(ImageError) {
         } else if previousLength == 0 {
             throw .Corrupt("LZW code \(code) before any entry")
         } else if code < next {
-            let source = Int(starts[code])
-            length = Int(lengths[code])
+            let source = Int(table[code])
+            length = Int(table[4096 &+ code])
             let n = length < count &- made ? length : count &- made
             copyWithin(&output, source, made, n)
         } else if code == next && next < 4096 {
@@ -670,8 +714,8 @@ fn tiffLzw(_ data: U8[:], _ output: inout U8[:]) throws(ImageError) {
             throw .Corrupt("LZW code \(code) of \(next) in use")
         }
         if previousLength > 0 && next < 4096 {
-            starts[next] = U32(previousStart)
-            lengths[next] = U32(previousLength &+ 1)
+            table[next] = U32(previousStart)
+            table[4096 &+ next] = U32(previousLength &+ 1)
             next &+= 1
         }
         // Wider a code early, as TIFF's LZW is.

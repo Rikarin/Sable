@@ -1,0 +1,449 @@
+module Sable.Drawing
+
+/// WebP (RFC 9649): the RIFF container, simple and extended (VP8X), and its
+/// lossless bitstream, VP8L, with its four transforms (predictor, colour,
+/// subtract-green and colour indexing with pixels bundled), its colour
+/// cache, its meta prefix codes and its backward references; and
+/// animations (ANIM and ANMF), each frame blended and disposed of as
+/// libwebp's `WebPAnimDecoder` does. Lossy images (VP8, with ALPH or
+/// without) are `.Unsupported`, as yet; `ImageInfo.read` reads their
+/// headers.
+///
+/// An extended file's EXIF orientation is applied unless asked not to be;
+/// its ICC profile (ICCP) is kept, and `ImageInfo.read` gives both. XMP and
+/// chunks not known are passed over.
+///
+/// `encode` writes VP8L: subtract-green and the predictor transform,
+/// backward references found through a hash chain, and a colour cache, so
+/// that `decode` reads back each pixel exactly.
+///
+/// ```sable
+/// let img = Image<Rgba8>(width: 16, height: 8) { x, y in Rgba8(r: U8(x * 16), g: U8(y * 32), b: 77, a: U8(255 - x)) }
+/// let bytes = WebP.encode(img)
+/// assert(ImageFormat.detect(bytes) == .WebP)
+/// assert((try! WebP.decode(bytes) as Image<Rgba8>) == img)
+/// ```
+public struct WebP {
+    /// The image the bytes hold, the first frame of an animation as it is
+    /// shown, each pixel converted to the kind asked for through
+    /// `init(rgba8:)`, and turned as its EXIF orientation says unless
+    /// `applyOrientation` is false. Throws `.TooLarge` where the canvas is
+    /// larger than the limits, before any pixel is made.
+    public static fn decode<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits(), applyOrientation: Bool = true) throws(ImageError) -> Image<P> {
+        let header = try WebPHeader.read(bytes)
+        try limits.check(width: header.width, height: header.height, bytesPerPixel: MemoryLayout<P>.stride + 8)
+        var frames: AnimationFrame<P>[>..] = []
+        try header.composite(bytes, limits, &frames, firstOnly: true)
+        let image = frames[0].image
+        return applyOrientation ? image.oriented(header.orientation) : image
+    }
+
+    /// Every frame of an animation, each the canvas as it is shown, with its
+    /// delay, and how many times they play: 0 for without end, as ANIM
+    /// says. A still image is one frame, played once. The limits bound
+    /// every frame together, as they are all held.
+    ///
+    /// ```sable
+    /// let a = Image<Rgba8>(width: 3, height: 2, fill: Rgba8(r: 255, g: 0, b: 0))
+    /// let b = Image<Rgba8>(width: 3, height: 2, fill: Rgba8(r: 0, g: 0, b: 255, a: 128))
+    /// let animation = Animation(frames: [AnimationFrame(image: a, delay: 0.5), AnimationFrame(image: b, delay: 0.25)], loopCount: 0)
+    /// let read = try! WebP.decodeAnimation(WebP.encodeAnimation(animation)) as Animation<Rgba8>
+    /// assert(read == animation)
+    /// ```
+    public static fn decodeAnimation<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits()) throws(ImageError) -> Animation<P> {
+        let header = try WebPHeader.read(bytes)
+        let count = header.frames.count
+        let held = count * MemoryLayout<P>.stride + 8
+        try limits.check(width: header.width, height: header.height, bytesPerPixel: held)
+        var frames: AnimationFrame<P>[>..] = []
+        frames.reserveCapacity(count)
+        try header.composite(bytes, limits, &frames, firstOnly: false)
+        return Animation(frames: frames, loopCount: header.animated ? header.loopCount : 1)
+    }
+
+    /// The image in lossless WebP (VP8L), its pixels as `rgba8` gives them,
+    /// straight. A simple file, or an extended one where the image has an
+    /// ICC profile to keep.
+    public static fn encode<P: Pixel>(_ image: Image<P>, iccProfile: U8[:] = []) -> U8[>..] {
+        precondition(image.width >= 1 && image.height >= 1 && image.width <= 16384 && image.height <= 16384, "a WebP of \(image.width) by \(image.height)")
+        let argb = webpArgb(image)
+        let stream = vp8lEncode(argb, image.width, image.height)
+        var output = ByteBuffer(endian: .Little)
+        output.write(bytes: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
+        if !iccProfile.isEmpty {
+            var alpha = false
+            for p in argb {
+                alpha = alpha || p >> 24 != 255
+            }
+            writeVp8x(&output, image.width, image.height, (alpha ? 0x10 : 0) | 0x20)
+            writeRiffChunk(&output, [0x49, 0x43, 0x43, 0x50], iccProfile)
+        }
+        writeRiffChunk(&output, [0x56, 0x50, 0x38, 0x4C], stream)
+        return finishRiff(&output)
+    }
+
+    /// The animation in lossless WebP: each frame the whole canvas, not
+    /// blended, its delay to the millisecond, and looped as `loopCount`
+    /// says, to 65535 times.
+    public static fn encodeAnimation<P: Pixel>(_ animation: Animation<P>) -> U8[>..] {
+        precondition(!animation.frames.isEmpty, "an animation of no frames")
+        let width = animation.frames[0].image.width
+        let height = animation.frames[0].image.height
+        precondition(width >= 1 && height >= 1 && width <= 16384 && height <= 16384, "a WebP of \(width) by \(height)")
+        var output = ByteBuffer(endian: .Little)
+        output.write(bytes: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
+        writeVp8x(&output, width, height, 0x10 | 0x02)
+        let loops = animation.loopCount > 65535 ? 65535 : (animation.loopCount < 0 ? 0 : animation.loopCount)
+        writeRiffChunk(&output, [0x41, 0x4E, 0x49, 0x4D], [0, 0, 0, 0, U8(loops & 0xFF), U8(loops >> 8)])
+        for frame in animation.frames {
+            precondition(frame.image.width == width && frame.image.height == height, "frames of \(frame.image.width) by \(frame.image.height) and \(width) by \(height)")
+            let stream = vp8lEncode(webpArgb(frame.image), width, height)
+            let ms = (frame.delay * 1000).rounded()
+            let duration = ms < 0 ? 0 : (ms > 16777215 ? 16777215 : Int(ms))
+            var body: U8[>..] = [0, 0, 0, 0, 0, 0]
+            appendU24(&body, width - 1)
+            appendU24(&body, height - 1)
+            appendU24(&body, duration)
+            // Not blended, and not disposed of: each frame covers the canvas.
+            body.append(0x02)
+            body.append(contentsOf: [0x56, 0x50, 0x38, 0x4C])
+            appendU32(&body, stream.count)
+            body.append(contentsOf: stream)
+            if stream.count % 2 == 1 {
+                body.append(0)
+            }
+            writeRiffChunk(&output, [0x41, 0x4E, 0x4D, 0x46], body)
+        }
+        return finishRiff(&output)
+    }
+}
+
+fn appendU24(_ bytes: inout U8[>..], _ v: Int) {
+    bytes.append(contentsOf: [U8(v & 0xFF), U8(v >> 8 & 0xFF), U8(v >> 16 & 0xFF)])
+}
+
+fn appendU32(_ bytes: inout U8[>..], _ v: Int) {
+    bytes.append(contentsOf: [U8(v & 0xFF), U8(v >> 8 & 0xFF), U8(v >> 16 & 0xFF), U8(v >> 24 & 0xFF)])
+}
+
+fn writeVp8x(_ output: inout ByteBuffer, _ width: Int, _ height: Int, _ flags: Int) {
+    var body: U8[>..] = [U8(flags), 0, 0, 0]
+    appendU24(&body, width - 1)
+    appendU24(&body, height - 1)
+    writeRiffChunk(&output, [0x56, 0x50, 0x38, 0x58], body)
+}
+
+fn writeRiffChunk(_ output: inout ByteBuffer, _ kind: U8[:], _ data: U8[:]) {
+    output.write(bytes: kind)
+    output.writeU32(U32(data.count))
+    output.write(bytes: data)
+    if data.count % 2 == 1 {
+        output.writeU8(0)
+    }
+}
+
+/// The RIFF's size put in its header.
+fn finishRiff(_ output: inout ByteBuffer) -> U8[>..] {
+    var bytes = output.takeBytes()
+    let size = bytes.count - 8
+    bytes[4] = U8(size & 0xFF)
+    bytes[5] = U8(size >> 8 & 0xFF)
+    bytes[6] = U8(size >> 16 & 0xFF)
+    bytes[7] = U8(size >> 24 & 0xFF)
+    return bytes
+}
+
+/// The image's pixels as VP8L's ARGB words, straight.
+fn webpArgb<P: Pixel>(_ image: Image<P>) -> U32[>..] {
+    let source = image.unpremultiplied()
+    var argb = U32[>..](repeating: 0, count: source.width * source.height)
+    for y in 0..<source.height {
+        let row = source.row(y)
+        let base = y * source.width
+        for x in 0..<row.count {
+            let c = row[x].rgba8
+            argb[base + x] = U32(c.a) << 24 | U32(c.r) << 16 | U32(c.g) << 8 | U32(c.b)
+        }
+    }
+    return argb
+}
+
+/// A frame of a WebP: where it is on the canvas, how long it is shown, how
+/// it is put there, and where its image's bitstream is.
+struct WebPFrame {
+    var x: Int = 0
+    var y: Int = 0
+    var width: Int = 0
+    var height: Int = 0
+    /// In milliseconds.
+    var duration: Int = 0
+    /// Whether it is blended with the canvas by its alpha, or put on it.
+    var blend: Bool = false
+    /// Whether its rectangle is cleared once it has been shown.
+    var dispose: Bool = false
+    /// Whether it is lossless (VP8L) or lossy (VP8).
+    var lossless: Bool = true
+    /// Where its VP8L or VP8 chunk's data is.
+    var start: Int = 0
+    var end: Int = 0
+}
+
+/// What a WebP's chunks say, read without decoding its images.
+struct WebPHeader {
+    var width: Int = 0
+    var height: Int = 0
+    var hasAlpha: Bool = false
+    var animated: Bool = false
+    var loopCount: Int = 0
+    var frames: WebPFrame[>..] = []
+    var orientation: ImageOrientation = .Normal
+    var iccProfile: U8[>..] = []
+
+    static fn read(_ bytes: U8[:]) throws(ImageError) -> WebPHeader {
+        if bytes.count < 12 {
+            throw isPrefix(bytes[0..<(bytes.count < 4 ? bytes.count : 4)], of: [0x52, 0x49, 0x46, 0x46]) ? .Truncated : .UnknownFormat
+        }
+        if ImageFormat.detect(bytes) != .WebP {
+            throw .UnknownFormat
+        }
+        let riffSize = Int(readU32LittleEndian(bytes, 4))
+        if riffSize < 12 || riffSize % 2 == 1 {
+            throw .Corrupt("a RIFF of \(riffSize) bytes")
+        }
+        // Bytes past the RIFF's are not the file's.
+        let end = riffSize + 8 < bytes.count ? riffSize + 8 : bytes.count
+        var header = WebPHeader()
+        var at = 12
+        let (first, firstStart, firstEnd) = try riffChunk(bytes, at, end)
+        at = next(firstEnd)
+        if first == 0x5650_384C || first == 0x5650_3820 {
+            var frame = WebPFrame()
+            frame.lossless = first == 0x5650_384C
+            frame.start = firstStart
+            frame.end = firstEnd
+            let (w, h, alpha) = try bitstreamSize(bytes[firstStart..<firstEnd], frame.lossless)
+            frame.width = w
+            frame.height = h
+            header.width = w
+            header.height = h
+            header.hasAlpha = alpha
+            header.frames.append(frame)
+            return header
+        }
+        if first != 0x5650_3858 {
+            throw .Corrupt("a first chunk of \(fourCCName(first))")
+        }
+        if firstEnd - firstStart < 10 {
+            throw .Corrupt("a VP8X of \(firstEnd - firstStart) bytes")
+        }
+        let flags = bytes[firstStart]
+        header.hasAlpha = (flags & 0x10) != 0
+        header.animated = (flags & 0x02) != 0
+        header.width = readU24(bytes, firstStart + 4) + 1
+        header.height = readU24(bytes, firstStart + 7) + 1
+        var still = WebPFrame()
+        var seenImage = false
+        var seenAnimation = false
+        while at < end {
+            let (kind, start, stop) = try riffChunk(bytes, at, end)
+            at = next(stop)
+            if kind == 0x4943_4350 {
+                header.iccProfile.append(contentsOf: bytes[start..<stop])
+            } else if kind == 0x4558_4946 {
+                var tiff = bytes[start..<stop]
+                if isPrefix([0x45, 0x78, 0x69, 0x66, 0, 0], of: tiff) {
+                    tiff = tiff[6..<tiff.count]
+                }
+                header.orientation = exifOrientation(tiff) ?? .Normal
+            } else if kind == 0x414E_494D && header.animated {
+                if stop - start < 6 {
+                    throw .Corrupt("an ANIM of \(stop - start) bytes")
+                }
+                header.loopCount = Int(readU16LittleEndian(bytes, start + 4))
+                seenAnimation = true
+            } else if kind == 0x414E_4D46 && header.animated {
+                if !seenAnimation {
+                    throw .Corrupt("an ANMF before ANIM")
+                }
+                header.frames.append(try readFrame(bytes, start, stop, header.width, header.height))
+            } else if (kind == 0x5650_384C || kind == 0x5650_3820) && !header.animated && !seenImage {
+                still.lossless = kind == 0x5650_384C
+                still.start = start
+                still.end = stop
+                let (w, h, _) = try bitstreamSize(bytes[start..<stop], still.lossless)
+                if w != header.width || h != header.height {
+                    throw .Corrupt("an image of \(w) by \(h) on a canvas of \(header.width) by \(header.height)")
+                }
+                still.width = w
+                still.height = h
+                seenImage = true
+            }
+        }
+        if header.animated {
+            if header.frames.isEmpty {
+                throw seenAnimation ? .Corrupt("an animation of no frames") : .Truncated
+            }
+        } else {
+            if !seenImage {
+                throw .Truncated
+            }
+            header.frames.append(still)
+        }
+        return header
+    }
+
+    /// An ANMF's frame, its rectangle on the canvas.
+    static fn readFrame(_ bytes: U8[:], _ start: Int, _ stop: Int, _ width: Int, _ height: Int) throws(ImageError) -> WebPFrame {
+        if stop - start < 16 {
+            throw .Corrupt("an ANMF of \(stop - start) bytes")
+        }
+        var frame = WebPFrame()
+        frame.x = 2 * readU24(bytes, start)
+        frame.y = 2 * readU24(bytes, start + 3)
+        frame.width = readU24(bytes, start + 6) + 1
+        frame.height = readU24(bytes, start + 9) + 1
+        frame.duration = readU24(bytes, start + 12)
+        let flags = bytes[start + 15]
+        frame.blend = (flags & 0x02) == 0
+        frame.dispose = (flags & 0x01) != 0
+        if frame.x + frame.width > width || frame.y + frame.height > height {
+            throw .Corrupt("a frame of \(frame.width) by \(frame.height) at (\(frame.x), \(frame.y)) on a canvas of \(width) by \(height)")
+        }
+        var at = start + 16
+        while at < stop {
+            let (kind, s, e) = try riffChunk(bytes, at, stop)
+            at = next(e)
+            if kind == 0x5650_384C || kind == 0x5650_3820 {
+                frame.lossless = kind == 0x5650_384C
+                frame.start = s
+                frame.end = e
+                let (w, h, _) = try bitstreamSize(bytes[s..<e], frame.lossless)
+                if w != frame.width || h != frame.height {
+                    throw .Corrupt("an image of \(w) by \(h) in a frame of \(frame.width) by \(frame.height)")
+                }
+                return frame
+            }
+        }
+        throw .Corrupt("a frame without an image")
+    }
+
+    /// The frames, each the canvas as it is shown: only the first, if asked.
+    fn composite<P: Pixel>(_ bytes: U8[:], _ limits: ImageLimits, _ frames: inout AnimationFrame<P>[>..], firstOnly: Bool) throws(ImageError) {
+        var canvas = U32[>..](repeating: 0, count: width * height)
+        for frame in self.frames {
+            if !frame.lossless {
+                throw .Unsupported("lossy WebP (VP8)")
+            }
+            let argb = try vp8lDecode(bytes[frame.start..<frame.end], limits)
+            if !animated {
+                let image: Image<P> = argbImage(argb, width, height)
+                frames.append(AnimationFrame(image: image, delay: 0))
+                return
+            }
+            for row in 0..<frame.height {
+                let to = (frame.y + row) * width + frame.x
+                let from = row * frame.width
+                if frame.blend {
+                    for k in 0..<frame.width {
+                        canvas[to + k] = blendNonPremultiplied(argb[from + k], canvas[to + k])
+                    }
+                } else {
+                    for k in 0..<frame.width {
+                        canvas[to + k] = argb[from + k]
+                    }
+                }
+            }
+            let image: Image<P> = argbImage(canvas, width, height)
+            frames.append(AnimationFrame(image: image, delay: F64(frame.duration) / 1000))
+            if firstOnly {
+                return
+            }
+            if frame.dispose {
+                for row in 0..<frame.height {
+                    let to = (frame.y + row) * width + frame.x
+                    for k in 0..<frame.width {
+                        canvas[to + k] = 0
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The image of VP8L's ARGB words.
+fn argbImage<P: Pixel>(_ argb: U32[:], _ width: Int, _ height: Int) -> Image<P> {
+    var pixels = P[>..](repeating: P(rgba8: Rgba8(r: 0, g: 0, b: 0, a: 0)), count: width * height)
+    let n = argb.count < pixels.count ? argb.count : pixels.count
+    for i in 0..<n {
+        let p = argb[i]
+        pixels[i] = P(rgba8: Rgba8(r: U8(p >> 16 & 0xFF), g: U8(p >> 8 & 0xFF), b: U8(p & 0xFF), a: U8(p >> 24)))
+    }
+    return Image(width: width, height: height, pixels: pixels)
+}
+
+/// The source over the canvas, of straight alpha, as libwebp's
+/// `WebPAnimDecoder` blends them: its integer approximation, so that it
+/// gives the same pixels.
+fn blendNonPremultiplied(_ src: U32, _ dst: U32) -> U32 {
+    let srcA = src >> 24
+    if srcA == 0 {
+        return dst
+    }
+    let dstA = dst >> 24
+    let dstFactor = (dstA * (256 - srcA)) >> 8
+    let blendA = srcA + dstFactor
+    let scale = ((1 as U32) << 24) / blendA
+    return blendA << 24 | blendChannel(src, dst, srcA, dstFactor, scale, 16) | blendChannel(src, dst, srcA, dstFactor, scale, 8) | blendChannel(src, dst, srcA, dstFactor, scale, 0)
+}
+
+fn blendChannel(_ src: U32, _ dst: U32, _ srcA: U32, _ dstFactor: U32, _ scale: U32, _ shift: U32) -> U32 {
+    let unscaled = (src >> shift & 0xFF) * srcA + (dst >> shift & 0xFF) * dstFactor
+    return ((unscaled &* scale) >> 24 & 0xFF) << shift
+}
+
+fn readU24(_ bytes: U8[:], _ at: Int) -> Int => Int(bytes[at]) | Int(bytes[at + 1]) << 8 | Int(bytes[at + 2]) << 16
+
+/// Where the chunk after one that ends there starts: its data is padded to
+/// an even count.
+fn next(_ stop: Int) -> Int => stop + (stop & 1)
+
+/// The chunk at `at`: its FourCC, and where its data starts and ends.
+fn riffChunk(_ bytes: U8[:], _ at: Int, _ end: Int) throws(ImageError) -> (U32, Int, Int) {
+    if at + 8 > end {
+        throw .Truncated
+    }
+    let kind = readU32BigEndian(bytes, at)
+    let size = Int(readU32LittleEndian(bytes, at + 4))
+    if size > end - at - 8 {
+        throw .Truncated
+    }
+    return (kind, at + 8, at + 8 + size)
+}
+
+/// The width, height and whether it says it has alpha, of a VP8L or VP8
+/// bitstream's header.
+fn bitstreamSize(_ data: U8[:], _ lossless: Bool) throws(ImageError) -> (Int, Int, Bool) {
+    if lossless {
+        if data.count < 5 {
+            throw .Truncated
+        }
+        if data[0] != 0x2F {
+            throw .Corrupt("a VP8L signature of \(data[0])")
+        }
+        let word = Int(readU32LittleEndian(data, 1))
+        if word >> 29 != 0 {
+            throw .Corrupt("VP8L version \(word >> 29)")
+        }
+        return ((word & 0x3FFF) + 1, (word >> 14 & 0x3FFF) + 1, (word >> 28 & 1) != 0)
+    }
+    if data.count < 10 {
+        throw .Truncated
+    }
+    if data[3] != 0x9D || data[4] != 0x01 || data[5] != 0x2A {
+        throw .Corrupt("a VP8 frame without its start code")
+    }
+    return (Int(readU16LittleEndian(data, 6)) & 0x3FFF, Int(readU16LittleEndian(data, 8)) & 0x3FFF, false)
+}
+
+/// A FourCC as its letters.
+fn fourCCName(_ kind: U32) -> String => chunkName([U8(kind >> 24), U8(kind >> 16 & 0xFF), U8(kind >> 8 & 0xFF), U8(kind & 0xFF)])

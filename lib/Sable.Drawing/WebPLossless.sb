@@ -1,0 +1,745 @@
+module Sable.Drawing
+
+// VP8L, WebP's lossless bitstream (RFC 9649 §3 to §5): its pixels as ARGB
+// words, alpha in the top byte, as libwebp keeps them.
+
+/// The bits of a VP8L bitstream, least significant first. Past its end it
+/// reads zeros, counting them, so that what reads them is found truncated.
+struct WebPBits {
+    let data: U8[:]
+    var at: Int = 0
+    /// The bits not yet read are the low `held` of `bits`.
+    var bits: U64 = 0
+    var held: Int = 0
+    /// How many zero bits were made up past the end.
+    var invented: Int = 0
+
+    init(data: U8[:]) {
+        self.data = data
+    }
+
+    /// At least 32 bits held: 56 or more.
+    @inline(always)
+    mutating fn fill() {
+        if at &+ 8 <= data.count {
+            // The bytes past those taken are put where they will be again,
+            // as they are the same bytes.
+            bits |= data.readU64(at: at, endian: .Little) << U64(held)
+            let taken = (63 &- held) >> 3
+            at &+= taken
+            held &+= taken << 3
+            return
+        }
+        while held <= 56 {
+            if at < data.count {
+                bits |= U64(data[at]) << U64(held)
+                at += 1
+            } else {
+                invented += 8
+            }
+            held += 8
+        }
+    }
+
+    /// The next `n` bits, at most 32.
+    @inline(always)
+    mutating fn read(_ n: Int) -> Int {
+        if held < n {
+            fill()
+        }
+        let v = Int(bits & ((1 << U64(n)) &- 1))
+        bits >>= U64(n)
+        held &-= n
+        return v
+    }
+
+    /// The next symbol of the prefix code whose table starts at `start`: of
+    /// a root of 8 bits, and tables after it for the longer codes.
+    @inline(always)
+    mutating fn symbol(_ table: U32[:], _ start: Int) -> Int {
+        if held < 32 {
+            fill()
+        }
+        let low = Int(bits & 0xFF)
+        var entry = table[start &+ low]
+        var n = Int(entry & 0xFF)
+        if n > 8 {
+            bits >>= 8
+            held &-= 8
+            let mask = (1 << U64(n &- 8)) &- 1
+            entry = table[start &+ low &+ Int(entry >> 16) &+ Int(bits & mask)]
+            n = Int(entry & 0xFF)
+        }
+        bits >>= U64(n)
+        held &-= n
+        return Int(entry >> 16)
+    }
+
+    /// Whether a bit made up past the end has been read.
+    var overrun: Bool => invented > held
+
+    /// `.Truncated` where the bits ran out, as that is why what they say
+    /// is wrong; `.Corrupt` with what is otherwise.
+    fn failure(_ what: String) -> ImageError => overrun ? .Truncated : .Corrupt(what)
+}
+
+/// The order code lengths' code lengths are in (RFC 9649 §3.7.2.1.2).
+let codeLengthOrder: Int[>..] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// The 120 short distances, each its row up and its column back, as
+/// libwebp's `kCodeToPlane` packs them: the row in the high nibble, and 8
+/// less the column in the low.
+let distanceMap: U8[>..] = [
+    0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29, 0x16, 0x1A,
+    0x26, 0x2A, 0x38, 0x05, 0x37, 0x39, 0x15, 0x1B, 0x36, 0x3A,
+    0x25, 0x2B, 0x48, 0x04, 0x47, 0x49, 0x14, 0x1C, 0x35, 0x3B,
+    0x46, 0x4A, 0x24, 0x2C, 0x58, 0x45, 0x4B, 0x34, 0x3C, 0x03,
+    0x57, 0x59, 0x13, 0x1D, 0x56, 0x5A, 0x23, 0x2D, 0x44, 0x4C,
+    0x55, 0x5B, 0x33, 0x3D, 0x68, 0x02, 0x67, 0x69, 0x12, 0x1E,
+    0x66, 0x6A, 0x22, 0x2E, 0x54, 0x5C, 0x43, 0x4D, 0x65, 0x6B,
+    0x32, 0x3E, 0x78, 0x01, 0x77, 0x79, 0x53, 0x5D, 0x11, 0x1F,
+    0x64, 0x6C, 0x42, 0x4E, 0x76, 0x7A, 0x21, 0x2F, 0x75, 0x7B,
+    0x31, 0x3F, 0x63, 0x6D, 0x52, 0x5E, 0x00, 0x74, 0x7C, 0x41,
+    0x4F, 0x10, 0x20, 0x62, 0x6E, 0x30, 0x73, 0x7D, 0x51, 0x5F,
+    0x40, 0x72, 0x7E, 0x61, 0x6F, 0x50, 0x71, 0x7F, 0x60, 0x70,
+]
+
+/// The distance of a distance code (RFC 9649 §4.2.2): the 120 first are
+/// the map's, of the image's width, and at least 1.
+@inline(always)
+fn planeDistance(_ code: Int, _ width: Int) -> Int {
+    if code > 120 {
+        return code &- 120
+    }
+    let packed = Int(distanceMap[code &- 1])
+    let d = (packed >> 4) &* width &+ (8 &- (packed & 0xF))
+    return d >= 1 ? d : 1
+}
+
+/// The value of a length's or distance's prefix symbol and its extra bits.
+@inline(always)
+fn prefixValue(_ symbol: Int, _ bits: inout WebPBits) -> Int {
+    if symbol < 4 {
+        return symbol &+ 1
+    }
+    let extra = (symbol &- 2) >> 1
+    let offset = (2 &+ (symbol & 1)) << extra
+    return offset &+ bits.read(extra) &+ 1
+}
+
+/// The prefix code of the lengths, built as libwebp's `BuildHuffmanTable`
+/// builds it, at the end of `table`: a root of 8 bits, each entry its
+/// symbol in the high 16 bits and its length in the low 8, and where a code
+/// is longer, the root's entry says how far on its second table is and how
+/// many bits index it. A code of one symbol is of no bits. False where the
+/// lengths are no complete code.
+fn buildPrefixCode(_ lengths: Int[:], _ table: inout U32[>..], _ sorted: inout Int[>..]) -> Bool {
+    let rootBits = 8
+    var count = Int[>..](repeating: 0, count: 16)
+    for len in lengths {
+        count[len] += 1
+    }
+    if count[0] == lengths.count {
+        return false
+    }
+    var offset = Int[>..](repeating: 0, count: 16)
+    for len in 1..<15 {
+        if count[len] > 1 << len {
+            return false
+        }
+        offset[len + 1] = offset[len] + count[len]
+    }
+    var symbols = 0
+    for (symbol, len) in lengths.enumerated() {
+        if len > 0 {
+            sorted[offset[len]] = symbol
+            offset[len] += 1
+            symbols += 1
+        }
+    }
+    let base = table.count
+    let rootSize = 1 << rootBits
+    table.append(repeating: 0, count: rootSize)
+    if symbols == 1 {
+        let entry = U32(sorted[0]) << 16
+        for i in 0..<rootSize {
+            table[base + i] = entry
+        }
+        return true
+    }
+    var key = 0
+    var symbol = 0
+    var nodes = 1
+    var available = 1
+    for len in 1...rootBits {
+        let step = 1 << len
+        available <<= 1
+        nodes += available
+        available -= count[len]
+        if available < 0 {
+            return false
+        }
+        while count[len] > 0 {
+            let entry = U32(sorted[symbol]) << 16 | U32(len)
+            symbol += 1
+            var at = rootSize
+            while at > 0 {
+                at -= step
+                table[base + key + at] = entry
+            }
+            key = nextKey(key, len)
+            count[len] -= 1
+        }
+    }
+    var tableStart = base
+    var tableSize = rootSize
+    var low = -1
+    let mask = rootSize - 1
+    for len in (rootBits + 1)...15 {
+        let step = 1 << (len - rootBits)
+        available <<= 1
+        nodes += available
+        available -= count[len]
+        if available < 0 {
+            return false
+        }
+        while count[len] > 0 {
+            if (key & mask) != low {
+                tableStart += tableSize
+                let bits = nextTableBits(count, len, rootBits)
+                tableSize = 1 << bits
+                table.append(repeating: 0, count: tableSize)
+                low = key & mask
+                table[base + low] = U32(tableStart - base - low) << 16 | U32(bits + rootBits)
+            }
+            let entry = U32(sorted[symbol]) << 16 | U32(len - rootBits)
+            symbol += 1
+            var at = tableSize
+            while at > 0 {
+                at -= step
+                table[tableStart + (key >> rootBits) + at] = entry
+            }
+            key = nextKey(key, len)
+            count[len] -= 1
+        }
+    }
+    return nodes == 2 * symbols - 1
+}
+
+/// The key after `key` of a code of `len` bits, its bits reversed: as the
+/// bits are read least significant first.
+fn nextKey(_ key: Int, _ len: Int) -> Int {
+    var step = 1 << (len - 1)
+    while (key & step) != 0 {
+        step >>= 1
+    }
+    return step != 0 ? (key & (step - 1)) + step : key
+}
+
+/// The bits of the second table that a code of `len` bits starts, as long
+/// as the codes after it need.
+fn nextTableBits(_ count: Int[:], _ len: Int, _ rootBits: Int) -> Int {
+    var n = len
+    var left = 1 << (n - rootBits)
+    while n < 15 {
+        left -= count[n]
+        if left <= 0 {
+            break
+        }
+        n += 1
+        left <<= 1
+    }
+    return n - rootBits
+}
+
+/// A transform of VP8L, as it was read: its kind (0 predictor, 1 colour, 2
+/// subtract-green, 3 colour indexing), its bits (a block's for the first
+/// two, the bundling's for the last), the width of the image it is undone
+/// on, and its subimage or colour table.
+struct WebPTransform {
+    var kind: Int
+    var bits: Int
+    var width: Int
+    var data: U32[>..]
+}
+
+/// What decodes a VP8L bitstream: its bits, and the prefix codes' tables
+/// and scratch, used again for each image in it.
+struct VP8LDecoder {
+    var bits: WebPBits
+    var limits: ImageLimits
+    var tables: U32[>..] = []
+    var lengths: Int[>..] = Int[>..](repeating: 0, count: 2328)
+    var sorted: Int[>..] = Int[>..](repeating: 0, count: 2328)
+
+    init(data: U8[:], limits: ImageLimits) {
+        self.bits = WebPBits(data: data)
+        self.limits = limits
+    }
+
+    /// The image: its header, transforms and pixels, the transforms undone.
+    mutating fn decode() throws(ImageError) -> U32[>..] {
+        if bits.data.count < 5 {
+            throw .Truncated
+        }
+        if bits.read(8) != 0x2F {
+            throw .Corrupt("a VP8L signature")
+        }
+        let width = bits.read(14) + 1
+        let height = bits.read(14) + 1
+        _ = bits.read(1)
+        if bits.read(3) != 0 {
+            throw .Corrupt("a VP8L version")
+        }
+        try limits.check(width: width, height: height, bytesPerPixel: 8)
+        var transforms: WebPTransform[>..] = []
+        var seen = 0
+        var xsize = width
+        while bits.read(1) == 1 {
+            let kind = bits.read(2)
+            if (seen & (1 << kind)) != 0 {
+                throw bits.failure("transform \(kind) twice")
+            }
+            seen |= 1 << kind
+            var transform = WebPTransform(kind: kind, bits: 0, width: xsize, data: [])
+            if kind == 0 || kind == 1 {
+                transform.bits = bits.read(3) + 2
+                let blocks = (xsize + (1 << transform.bits) - 1) >> transform.bits
+                let rows = (height + (1 << transform.bits) - 1) >> transform.bits
+                transform.data = try decodeImage(blocks, rows, main: false)
+            } else if kind == 3 {
+                let size = bits.read(8) + 1
+                transform.bits = size > 16 ? 0 : (size > 4 ? 1 : (size > 2 ? 2 : 3))
+                var palette = try decodeImage(size, 1, main: false)
+                for i in 1..<size {
+                    palette[i] = addPixels(palette[i], palette[i - 1])
+                }
+                // Of 256 colours, those past the table's transparent black,
+                // so that any index of a byte finds one.
+                palette.append(repeating: 0, count: 256 - size)
+                transform.data = palette
+                xsize = (xsize + (1 << transform.bits) - 1) >> transform.bits
+            }
+            transforms.append(transform)
+        }
+        var pixels = try decodeImage(xsize, height, main: true)
+        var i = transforms.count
+        while i > 0 {
+            i -= 1
+            let t = transforms[i]
+            match t.kind {
+                case 0 => inversePredict(&pixels, t.width, height, t.bits, t.data)
+                case 1 => inverseColour(&pixels, t.width, height, t.bits, t.data)
+                case 2 => addGreen(&pixels)
+                case _ => {
+                    pixels = unbundle(pixels, t.width, height, t.bits, t.data)
+                }
+            }
+        }
+        return pixels
+    }
+
+    /// An entropy-coded image of the size (RFC 9649 §5): the main one may
+    /// have meta prefix codes, each block of it its own group of five.
+    mutating fn decodeImage(_ xsize: Int, _ ysize: Int, main: Bool) throws(ImageError) -> U32[>..] {
+        var cacheBits = 0
+        if bits.read(1) == 1 {
+            cacheBits = bits.read(4)
+            if cacheBits < 1 || cacheBits > 11 {
+                throw bits.failure("a colour cache of \(cacheBits) bits")
+            }
+        }
+        var metaBits = 0
+        var meta: U32[>..] = []
+        var metaWidth = 0
+        var groupCount = 1
+        if main && bits.read(1) == 1 {
+            metaBits = bits.read(3) + 2
+            metaWidth = (xsize + (1 << metaBits) - 1) >> metaBits
+            let metaHeight = (ysize + (1 << metaBits) - 1) >> metaBits
+            meta = try decodeImage(metaWidth, metaHeight, main: false)
+            var most = 0
+            for k in 0..<meta.count {
+                let g = Int(meta[k] >> 8 & 0xFFFF)
+                meta[k] = U32(g)
+                most = most.max(g)
+            }
+            groupCount = most + 1
+        }
+        // A group no block uses is read, but its tables are not kept.
+        var used = Bool[>..](repeating: meta.isEmpty, count: groupCount)
+        for g in meta {
+            used[Int(g)] = true
+        }
+        let alphabets: Int[>..] = [256 + 24 + (cacheBits > 0 ? 1 << cacheBits : 0), 256, 256, 256, 40]
+        let mark = tables.count
+        var groups = Int[>..](repeating: 0, count: 5 * groupCount)
+        for g in 0..<groupCount {
+            let before = tables.count
+            for c in 0..<5 {
+                groups[5 * g + c] = try readCode(alphabets[c])
+            }
+            if !used[g] {
+                tables.removeLast(tables.count - before)
+            }
+            if tables.count * 4 > limits.maximumBytes {
+                throw .TooLarge(width: xsize, height: ysize)
+            }
+        }
+        var pixels = U32[>..](repeating: 0, count: xsize * ysize)
+        try decodePixels(&pixels, xsize, cacheBits, metaBits, metaWidth, meta, groups)
+        tables.removeLast(tables.count - mark)
+        return pixels
+    }
+
+    /// A prefix code of the alphabet, simple or normal (RFC 9649 §3.7.2.1),
+    /// built at the end of the tables: where its table starts.
+    mutating fn readCode(_ alphabet: Int) throws(ImageError) -> Int {
+        for i in 0..<alphabet {
+            lengths[i] = 0
+        }
+        if bits.read(1) == 1 {
+            let count = bits.read(1) + 1
+            let first = bits.read(bits.read(1) == 1 ? 8 : 1)
+            if first >= alphabet {
+                throw bits.failure("symbol \(first) of \(alphabet)")
+            }
+            lengths[first] = 1
+            if count == 2 {
+                let second = bits.read(8)
+                if second >= alphabet {
+                    throw bits.failure("symbol \(second) of \(alphabet)")
+                }
+                lengths[second] = 1
+            }
+        } else {
+            var codeLengths = Int[>..](repeating: 0, count: 19)
+            let n = bits.read(4) + 4
+            for i in 0..<n {
+                codeLengths[codeLengthOrder[i]] = bits.read(3)
+            }
+            let start = tables.count
+            if !buildPrefixCode(codeLengths, &tables, &sorted) {
+                throw bits.failure("a code of code lengths that is no code")
+            }
+            var left = alphabet
+            if bits.read(1) == 1 {
+                let width = 2 + 2 * bits.read(3)
+                left = 2 + bits.read(width)
+                if left > alphabet {
+                    throw bits.failure("\(left) code lengths of \(alphabet)")
+                }
+            }
+            var previous = 8
+            var symbol = 0
+            while symbol < alphabet && left > 0 {
+                left -= 1
+                let code = bits.symbol(tables, start)
+                if code < 16 {
+                    lengths[symbol] = code
+                    symbol += 1
+                    if code != 0 {
+                        previous = code
+                    }
+                    continue
+                }
+                let repeats = code == 16 ? bits.read(2) + 3 : (code == 17 ? bits.read(3) + 3 : bits.read(7) + 11)
+                if symbol + repeats > alphabet {
+                    throw bits.failure("code lengths past \(alphabet)")
+                }
+                let value = code == 16 ? previous : 0
+                for _ in 0..<repeats {
+                    lengths[symbol] = value
+                    symbol += 1
+                }
+            }
+            tables.removeLast(tables.count - start)
+        }
+        let start = tables.count
+        if !buildPrefixCode(lengths[0..<alphabet], &tables, &sorted) {
+            throw bits.failure("code lengths that are no code")
+        }
+        return start
+    }
+
+    /// The pixels, literal, backward references and from the colour cache
+    /// (RFC 9649 §5.2), each by the codes of its block's group.
+    mutating fn decodePixels(_ pixels: inout U32[:], _ xsize: Int, _ cacheBits: Int, _ metaBits: Int, _ metaWidth: Int, _ meta: U32[:], _ groups: Int[:]) throws(ImageError) {
+        let total = pixels.count
+        var cache = U32[>..](repeating: 0, count: cacheBits > 0 ? 1 << cacheBits : 0)
+        let cacheShift = U32(32 - cacheBits)
+        let mask = metaBits == 0 ? -1 : (1 << metaBits) - 1
+        var cached = 0
+        var x = 0
+        var y = 0
+        var pos = 0
+        var group = 0
+        while pos < total {
+            if (x & mask) == 0 {
+                group = metaBits == 0 ? 0 : 5 * Int(meta[(y >> metaBits) * metaWidth + (x >> metaBits)])
+            }
+            let green = bits.symbol(tables, groups[group])
+            if green < 256 {
+                let red = bits.symbol(tables, groups[group + 1])
+                let blue = bits.symbol(tables, groups[group + 2])
+                let alpha = bits.symbol(tables, groups[group + 3])
+                pixels[pos] = U32(alpha) << 24 | U32(red) << 16 | U32(green) << 8 | U32(blue)
+                pos += 1
+                x += 1
+                if x == xsize {
+                    x = 0
+                    y += 1
+                    if bits.overrun {
+                        throw .Truncated
+                    }
+                }
+            } else if green < 280 {
+                let length = prefixValue(green - 256, &bits)
+                let distanceSymbol = bits.symbol(tables, groups[group + 4])
+                let distance = planeDistance(prefixValue(distanceSymbol, &bits), xsize)
+                if distance > pos || length > total - pos {
+                    throw bits.failure("a backward reference of \(length) at \(distance)")
+                }
+                copyForward(&pixels, pos - distance, pos, length)
+                pos += length
+                x += length
+                while x >= xsize {
+                    x -= xsize
+                    y += 1
+                }
+                if bits.overrun {
+                    throw .Truncated
+                }
+                if metaBits > 0 && pos < total && (x & mask) != 0 {
+                    group = 5 * Int(meta[(y >> metaBits) * metaWidth + (x >> metaBits)])
+                }
+            } else {
+                // A colour of the cache: the pixels before it are put in it
+                // first.
+                while cached < pos {
+                    let p = pixels[cached]
+                    cache[Int((p &* 0x1E35_A7BD) >> cacheShift)] = p
+                    cached += 1
+                }
+                pixels[pos] = cache[green - 280]
+                pos += 1
+                x += 1
+                if x == xsize {
+                    x = 0
+                    y += 1
+                    if bits.overrun {
+                        throw .Truncated
+                    }
+                }
+            }
+        }
+        if bits.overrun {
+            throw .Truncated
+        }
+    }
+}
+
+/// The `n` words at `source` copied to `target`, after it: forward, so that
+/// a copy that overlaps itself repeats what it has copied.
+@inline(always)
+fn copyForward(_ pixels: inout U32[:], _ source: Int, _ target: Int, _ n: Int) {
+    for k in 0..<n {
+        pixels[target &+ k] = pixels[source &+ k]
+    }
+}
+
+/// The pixels of a VP8L bitstream, as ARGB words.
+fn vp8lDecode(_ data: U8[:], _ limits: ImageLimits) throws(ImageError) -> U32[>..] {
+    var decoder = VP8LDecoder(data: data, limits: limits)
+    return try decoder.decode()
+}
+
+/// Each channel of the two added, modulo 256.
+@inline(always)
+fn addPixels(_ a: U32, _ b: U32) -> U32 {
+    let ag = (a & 0xFF00_FF00) &+ (b & 0xFF00_FF00)
+    let rb = (a & 0x00FF_00FF) &+ (b & 0x00FF_00FF)
+    return (ag & 0xFF00_FF00) | (rb & 0x00FF_00FF)
+}
+
+/// Each channel of the two averaged, rounded down.
+@inline(always)
+fn average2(_ a: U32, _ b: U32) -> U32 => (((a ^ b) & 0xFEFE_FEFE) >> 1) &+ (a & b)
+
+@inline(always)
+fn channel(_ p: U32, _ shift: U32) -> Int => Int(p >> shift & 0xFF)
+
+@inline(always)
+fn clamp255(_ v: Int) -> U32 => U32(v < 0 ? 0 : (v > 255 ? 255 : v))
+
+/// The left pixel or the top, whichever is nearer what their gradient
+/// predicts (RFC 9649 §4.1, `Select`).
+@inline(always)
+fn select(_ l: U32, _ t: U32, _ tl: U32) -> U32 {
+    let toLeft = distance(t, tl, 0) + distance(t, tl, 8) + distance(t, tl, 16) + distance(t, tl, 24)
+    let toTop = distance(l, tl, 0) + distance(l, tl, 8) + distance(l, tl, 16) + distance(l, tl, 24)
+    return toLeft < toTop ? l : t
+}
+
+@inline(always)
+fn distance(_ a: U32, _ b: U32, _ shift: U32) -> Int {
+    let d = channel(a, shift) - channel(b, shift)
+    return d < 0 ? -d : d
+}
+
+@inline(always)
+fn clampAddSubtractFull(_ a: U32, _ b: U32, _ c: U32) -> U32 {
+    return fullChannel(a, b, c, 0) | fullChannel(a, b, c, 8) | fullChannel(a, b, c, 16) | fullChannel(a, b, c, 24)
+}
+
+@inline(always)
+fn fullChannel(_ a: U32, _ b: U32, _ c: U32, _ shift: U32) -> U32 => clamp255(channel(a, shift) + channel(b, shift) - channel(c, shift)) << shift
+
+@inline(always)
+fn clampAddSubtractHalf(_ a: U32, _ b: U32) -> U32 {
+    return halfChannel(a, b, 0) | halfChannel(a, b, 8) | halfChannel(a, b, 16) | halfChannel(a, b, 24)
+}
+
+/// The channel of `a` and half its difference from `b`'s, that half
+/// rounded towards zero.
+@inline(always)
+fn halfChannel(_ a: U32, _ b: U32, _ shift: U32) -> U32 {
+    let x = channel(a, shift)
+    return clamp255(x + (x - channel(b, shift)) / 2) << shift
+}
+
+/// The prediction of mode 0 to 13 of the pixel at `at`, of the image of the
+/// width, which is past the first row and column: 14 and 15 predict black,
+/// as 0 does.
+@inline(always)
+fn predict(_ mode: Int, _ p: U32[:], _ at: Int, _ width: Int) -> U32 {
+    let l = p[at - 1]
+    let t = p[at - width]
+    return match mode {
+        case 1  => l
+        case 2  => t
+        case 3  => p[at - width + 1]
+        case 4  => p[at - width - 1]
+        case 5  => average2(average2(l, p[at - width + 1]), t)
+        case 6  => average2(l, p[at - width - 1])
+        case 7  => average2(l, t)
+        case 8  => average2(p[at - width - 1], t)
+        case 9  => average2(t, p[at - width + 1])
+        case 10 => average2(average2(l, p[at - width - 1]), average2(t, p[at - width + 1]))
+        case 11 => select(l, t, p[at - width - 1])
+        case 12 => clampAddSubtractFull(l, t, p[at - width - 1])
+        case 13 => clampAddSubtractHalf(average2(l, t), p[at - width - 1])
+        case _  => 0xFF00_0000
+    }
+}
+
+/// The predictor transform undone (RFC 9649 §4.1): the first pixel from
+/// black, the first row from the left, the first column from above, and
+/// the rest by their block's mode. The rightmost pixel's top right is the
+/// first of its own row, as the pixels are in order.
+fn inversePredict(_ pixels: inout U32[:], _ width: Int, _ height: Int, _ bits: Int, _ modes: U32[:]) {
+    pixels[0] = addPixels(pixels[0], 0xFF00_0000)
+    for x in 1..<width {
+        pixels[x] = addPixels(pixels[x], pixels[x - 1])
+    }
+    let blocks = (width + (1 << bits) - 1) >> bits
+    for y in 1..<height {
+        let row = y * width
+        pixels[row] = addPixels(pixels[row], pixels[row - width])
+        let modeRow = (y >> bits) * blocks
+        var x = 1
+        while x < width {
+            let mode = Int(modes[modeRow + (x >> bits)] >> 8 & 0xF)
+            var end = ((x >> bits) + 1) << bits
+            end = end < width ? end : width
+            predictRun(mode, &pixels, row + x, row + end, width)
+            x = end
+        }
+    }
+}
+
+/// The pixels from `start` to `end` of a row, each its residual added to
+/// its prediction by the mode.
+fn predictRun(_ mode: Int, _ pixels: inout U32[:], _ start: Int, _ end: Int, _ width: Int) {
+    match mode {
+        case 1 => {
+            var left = pixels[start - 1]
+            for at in start..<end {
+                left = addPixels(pixels[at], left)
+                pixels[at] = left
+            }
+        }
+        case 2 => {
+            for at in start..<end {
+                pixels[at] = addPixels(pixels[at], pixels[at - width])
+            }
+        }
+        case _ => {
+            for at in start..<end {
+                pixels[at] = addPixels(pixels[at], predict(mode, pixels, at, width))
+            }
+        }
+    }
+}
+
+/// The colour transform's delta: the two as signed bytes multiplied, a
+/// 32nd of it.
+@inline(always)
+fn colourDelta(_ t: Int, _ c: Int) -> Int => (((t ^ 0x80) - 0x80) * ((c ^ 0x80) - 0x80)) >> 5
+
+/// The colour transform undone (RFC 9649 §4.2): red and blue each by its
+/// block's multipliers of green, and blue of red.
+fn inverseColour(_ pixels: inout U32[:], _ width: Int, _ height: Int, _ bits: Int, _ elements: U32[:]) {
+    let blocks = (width + (1 << bits) - 1) >> bits
+    for y in 0..<height {
+        let row = y * width
+        let elementRow = (y >> bits) * blocks
+        for x in 0..<width {
+            let e = elements[elementRow + (x >> bits)]
+            let greenToRed = Int(e & 0xFF)
+            let greenToBlue = Int(e >> 8 & 0xFF)
+            let redToBlue = Int(e >> 16 & 0xFF)
+            let p = pixels[row + x]
+            let green = Int(p >> 8 & 0xFF)
+            let red = (Int(p >> 16 & 0xFF) + colourDelta(greenToRed, green)) & 0xFF
+            let blue = (Int(p & 0xFF) + colourDelta(greenToBlue, green) + colourDelta(redToBlue, red)) & 0xFF
+            pixels[row + x] = (p & 0xFF00_FF00) | U32(red) << 16 | U32(blue)
+        }
+    }
+}
+
+/// The subtract-green transform undone: green added to red and blue.
+fn addGreen(_ pixels: inout U32[:]) {
+    for i in 0..<pixels.count {
+        let p = pixels[i]
+        let green = (p >> 8) & 0xFF
+        let rb = ((p & 0x00FF_00FF) &+ (green << 16 | green)) & 0x00FF_00FF
+        pixels[i] = (p & 0xFF00_FF00) | rb
+    }
+}
+
+/// The colour-indexing transform undone (RFC 9649 §4.4): each index, of
+/// green, its colour of the table, and where `bits` is above 0, the indices
+/// bundled in a pixel's green, least significant first, made each a pixel.
+fn unbundle(_ packed: U32[:], _ width: Int, _ height: Int, _ bits: Int, _ palette: U32[:]) -> U32[>..] {
+    var pixels = U32[>..](repeating: 0, count: width * height)
+    let packedWidth = (width + (1 << bits) - 1) >> bits
+    let indexBits = 8 >> bits
+    let indexMask = (1 << indexBits) - 1
+    let perPixel = (1 << bits) - 1
+    for y in 0..<height {
+        let row = y * width
+        let from = y * packedWidth
+        if bits == 0 {
+            for x in 0..<width {
+                pixels[row + x] = palette[Int(packed[from + x] >> 8 & 0xFF)]
+            }
+            continue
+        }
+        for x in 0..<width {
+            let g = Int(packed[from + (x >> bits)] >> 8 & 0xFF)
+            pixels[row + x] = palette[g >> ((x & perPixel) * indexBits) & indexMask]
+        }
+    }
+    return pixels
+}

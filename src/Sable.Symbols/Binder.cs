@@ -7561,15 +7561,45 @@ public sealed partial class Binder {
                         next = reach;
                     }
                 }
+            } else {
+                // An argument without a label passes over a labelled parameter
+                // with a default when the arguments left are no more than the
+                // parameters after it that need one, as a trailing closure
+                // would: 'cast(ray, { … })' of 'cast(_ ray: Ray, within:
+                // F32 = .infinity, _ visit: (Hit) -> Bool)' leaves 'within'
+                // its default.
+                while (next < parameters.Length - 1
+                       && parameters[next] is { HasDefaultValue: true, IsDeclared: true, IsVariadic: false, Label: not "_" }
+                       && count - i <= Needed(parameters, next + 1)) {
+                    next++;
+                }
             }
 
-            slots[i] = next < parameters.Length && parameters[next].IsVariadic ? next : next++;
+            slots[i] =next < parameters.Length && parameters[next].IsVariadic ? next : next++;
         }
 
         return slots;
 
         static bool Names(ParameterSymbol parameter, string label) =>
             string.Equals(parameter.Label ?? parameter.Name, label, StringComparison.Ordinal);
+
+        // The parameters from 'from' on that an argument must be passed for;
+        // with a variadic one among them, which takes what is left, -1, so
+        // that nothing is passed over for them.
+        static int Needed(ImmutableArray<ParameterSymbol> parameters, int from) {
+            var needed = 0;
+            for (var p = from; p < parameters.Length; p++) {
+                if (parameters[p].IsVariadic) {
+                    return -1;
+                }
+
+                if (!parameters[p].HasDefaultValue && MemberwiseField(parameters[p]) is null) {
+                    needed++;
+                }
+            }
+
+            return needed;
+        }
 
         static bool ResemblesFunction(TypeSymbol type) =>
             type switch {

@@ -382,4 +382,24 @@ public sealed class ExpressionFormTests {
                 }
             """
         );
+
+    [Fact]
+    public void AClosureInParenthesesPassesOverADefaultedLabelledParameter() =>
+        // #385: as a trailing closure does.
+        Prints(
+            "100.0\n100.0\n1.0\n",
+            """
+            struct Tree {
+                fn cast(_ ray: Int, within: F32 = 100, _ visit: (Int) -> Bool) -> F32 {
+                    return visit(ray) ? within : 0
+                }
+            }
+            """,
+            """
+                let tree = Tree()
+                print(tree.cast(3, { hit in hit > 2 }))
+                print(tree.cast(3) { hit in hit > 2 })
+                print(tree.cast(3, within: 1, { hit in hit > 2 }))
+            """
+        );
 }

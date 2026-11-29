@@ -30,9 +30,9 @@
 #include <TargetConditionals.h>
 #endif
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-#define PLATFORM_IOS 1
+#define SABLE_IOS 1
 #else
-#define PLATFORM_IOS 0
+#define SABLE_IOS 0
 #endif
 
 // Whether the system runs more than one thread. WASI's does not: the

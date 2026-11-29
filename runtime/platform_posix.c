@@ -22,7 +22,7 @@
 #include <spawn.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
-#if !PLATFORM_IOS
+#if !SABLE_IOS
 #include <sys/random.h>
 #endif
 #include <sys/resource.h>
@@ -43,7 +43,7 @@
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
 #else
-#if !PLATFORM_IOS
+#if !SABLE_IOS
 #include <libproc.h>
 #endif
 #include <mach-o/dyld.h>
@@ -791,7 +791,7 @@ static int64_t processor_time(bool children) {
 // only, which perf_event_paranoid allows up to 2 (a container, or a virtual
 // machine whose host does not pass the counters on, has none).
 static int64_t hardware_counter(bool cycles) {
-#if defined(__APPLE__) && !PLATFORM_IOS
+#if defined(__APPLE__) && !SABLE_IOS
     struct rusage_info_v4 usage;
     if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&usage) != 0) {
         return -1;

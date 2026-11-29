@@ -327,7 +327,7 @@ static char *user_name(void) {
     }
 #endif
     char *user = environment_variable("USER");
-#if PLATFORM_IOS
+#if SABLE_IOS
     // An app's sandbox has no user database, nor USER: every iOS app runs
     // as the one user, mobile.
     if (user == NULL || user[0] == '\0') {

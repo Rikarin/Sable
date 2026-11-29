@@ -12,7 +12,7 @@
 #include <linux/errqueue.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
-#elif !PLATFORM_IOS
+#elif !SABLE_IOS
 #include <net/route.h>
 #include <netinet/ip.h>
 #include <netinet/tcp_var.h>
@@ -712,7 +712,7 @@ static void changes_unwatch(void *watch) {
 // Sable.Net's TcpState: 1 closed, 2 listening, 3 SYN sent, 4 SYN received,
 // 5 established, 6 FIN wait 1, 7 FIN wait 2, 8 close wait, 9 closing, 10
 // last ACK, 11 time wait.
-#if !PLATFORM_IOS
+#if !SABLE_IOS
 static int connections_add(PlatformConnection **rows, int *count, int *capacity) {
     if (*count == *capacity) {
         *capacity = *capacity == 0 ? 64 : *capacity * 2;
@@ -932,7 +932,7 @@ static bool protocol_counters(int protocol, int64_t counters[8]) {
 
     return true;
 }
-#elif PLATFORM_IOS
+#elif SABLE_IOS
 // An iOS app is shown neither the system's connections nor its counters.
 static int connections_list(int protocol, PlatformConnection **rows) {
     (void)protocol;

@@ -114,6 +114,9 @@ public sealed class TargetTests {
     [InlineData("x86_64-apple-darwin")]
     [InlineData("x86_64-pc-windows-msvc")]
     [InlineData("wasm32-wasi")]
+    [InlineData("arm64-apple-ios-simulator")]
+    [InlineData("aarch64-apple-ios")]
+    [InlineData("aarch64-linux-android")]
     public void AProgramCompilesToAnObjectForEachTarget(string triple) {
         if (!CanBuild) {
             return;
@@ -350,7 +353,7 @@ public sealed class TargetTests {
         : "nothing";
 
     /// <summary>What <see cref="MachineOf" /> says for the target: ELF's e_machine, Mach-O's CPU type, COFF's machine.</summary>
-    static string Machine(NativeTarget target) => (target.Platform, target.Arch) switch {
+    static string Machine(NativeTarget target) => (target.Family, target.Arch) switch {
         (NativePlatform.Linux, "x86_64") => "elf 62",
         (NativePlatform.Linux, "arm64") => "elf 183",
         (NativePlatform.MacOS, "x86_64") => "mach-o 1000007",

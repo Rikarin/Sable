@@ -209,7 +209,10 @@ public sealed class MinimumOsTests {
     [Fact]
     public void TheLibrarysPlatformsAreTheDefaults() {
         var manifest = Sable.Driver.Packages.ManifestFiles.Load(Path.Combine(DocExampleTests.RepositoryRoot, "lib"));
-        Assert.Equal(new Dictionary<string, Version> { ["macos"] = OsVersions.DefaultMinimum("macos")!, ["windows"] = OsVersions.DefaultMinimum("windows")! }, manifest.Platforms);
+        Assert.Equal(new Dictionary<string, Version> {
+            ["macos"] = OsVersions.DefaultMinimum("macos")!, ["windows"] = OsVersions.DefaultMinimum("windows")!,
+            ["ios"] = OsVersions.DefaultMinimum("ios")!, ["android"] = OsVersions.DefaultMinimum("android")!,
+        }, manifest.Platforms);
     }
 
     [Theory]

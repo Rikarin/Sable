@@ -1,8 +1,10 @@
+using System.Buffers.Binary;
+
 // A GIF of 1024 by 768 in 256 colours decoded four times to RGBA. .NET's own
 // library has no GIF decoder (System.Drawing is Windows-only), so this is
-// the decoder written as Sable's is: the blocks read, the LZW codes put back
-// as strings from a table of parents, and the indices drawn on the screen
-// through the colour table. The file is encoded the same way as Sable's
+// the decoder written as Sable's is: the blocks read, each LZW code's string
+// copied from where the output has it already, and the indices drawn on the
+// screen through the colour table. The file is encoded the same way as Sable's
 // encoder does, byte for byte.
 [Benchmark("library/gif-decode")]
 static class LibraryGifDecode {
@@ -136,22 +138,14 @@ static class LibraryGifDecode {
         int minimumBits = bytes[start];
         var clearCode = 1 << minimumBits;
         var endCode = clearCode + 1;
-        var parent = new ushort[4096];
-        var suffix = new byte[4096];
-        var first = new byte[4096];
-        var length = new ushort[4096];
-        for (var k = 0; k < 4096; k++) {
-            length[k] = 1;
-        }
-
-        for (var k = 0; k < clearCode; k++) {
-            suffix[k] = (byte)k;
-            first[k] = (byte)k;
-        }
-
+        // Each code's string is one the output has already: where it starts,
+        // and its length.
+        var starts = new uint[4096];
+        var lengths = new ushort[4096];
         var width = minimumBits + 1;
         var next = clearCode + 2;
-        var previous = -1;
+        var previousStart = 0;
+        var previousLength = 0;
         var made = 0;
         ulong bits = 0;
         var held = 0;
@@ -169,9 +163,16 @@ static class LibraryGifDecode {
                     blockEnd = at + size;
                 }
 
-                bits |= (ulong)bytes[at] << held;
-                at += 1;
-                held += 8;
+                if (blockEnd - at >= 8) {
+                    bits |= BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(at)) << held;
+                    var taken = (63 - held) >> 3;
+                    at += taken;
+                    held += taken << 3;
+                } else {
+                    bits |= (ulong)bytes[at] << held;
+                    at += 1;
+                    held += 8;
+                }
             }
 
             var code = (int)(bits & ((1UL << width) - 1));
@@ -180,7 +181,7 @@ static class LibraryGifDecode {
             if (code == clearCode) {
                 width = minimumBits + 1;
                 next = clearCode + 2;
-                previous = -1;
+                previousLength = 0;
                 continue;
             }
 
@@ -188,50 +189,39 @@ static class LibraryGifDecode {
                 return made;
             }
 
-            var emitted = code;
-            if (previous < 0) {
-                if (code >= clearCode) {
-                    throw new InvalidDataException("first code");
-                }
+            var length = 1;
+            if (code < clearCode) {
+                output[made] = (byte)code;
+            } else if (previousLength == 0) {
+                throw new InvalidDataException("first code");
             } else if (code < next) {
-                if (next < 4096) {
-                    parent[next] = (ushort)previous;
-                    suffix[next] = first[code];
-                    first[next] = first[previous];
-                    length[next] = (ushort)(length[previous] + 1);
-                    next += 1;
-                }
+                length = lengths[code];
+                var n = Math.Min(length, count - made);
+                output.AsSpan((int)starts[code], n).CopyTo(output.AsSpan(made, n));
             } else if (code == next && next < 4096) {
-                parent[next] = (ushort)previous;
-                suffix[next] = first[previous];
-                first[next] = first[previous];
-                length[next] = (ushort)(length[previous] + 1);
-                next += 1;
+                length = previousLength + 1;
+                var n = Math.Min(previousLength, count - made);
+                output.AsSpan(previousStart, n).CopyTo(output.AsSpan(made, n));
+                if (made + previousLength < count) {
+                    output[made + previousLength] = output[previousStart];
+                }
             } else {
                 throw new InvalidDataException("code");
+            }
+
+            if (previousLength > 0 && next < 4096) {
+                starts[next] = (uint)previousStart;
+                lengths[next] = (ushort)(previousLength + 1);
+                next += 1;
             }
 
             if (next == 1 << width && width < 12) {
                 width += 1;
             }
 
-            int stringLength = length[emitted];
-            var p = made + stringLength - 1;
-            while (emitted >= clearCode) {
-                if (p < count) {
-                    output[p] = suffix[emitted];
-                }
-
-                emitted = parent[emitted];
-                p -= 1;
-            }
-
-            if (p < count) {
-                output[p] = (byte)emitted;
-            }
-
-            made = Math.Min(made + stringLength, count);
-            previous = code;
+            previousStart = made;
+            previousLength = length;
+            made = Math.Min(made + length, count);
         }
 
         return made;

@@ -12,6 +12,11 @@ public sealed class CheckCommand : PackageCommand {
     public override string Usage => """
         usage: sable check [--features <a,b>] [--no-default-features] [--all-features] [-p <package>] [--locked]
                sable check <file.sb>
+
+        Without a file, checks each target of the package in this directory or the nearest
+        above it: its library, its binaries, and the files under tests/ and benches/ as
+        'sable test' builds them, with the dev-dependencies. The lints run over the library
+        and the binaries. A file is checked alone, without the package.
         """;
 
     public override int Run(IReadOnlyList<string> arguments) {

@@ -317,7 +317,10 @@ Design rules:
   variable may alter the output. The lock file plus the manifest plus the
   toolchain version fully determine the artifact.
 - **`sable check` is the fast path** and must stay fast: it is what the editor
-  and pre-commit hooks run.
+  and pre-commit hooks run. It checks the whole package: its library, its
+  binaries, and the files under `tests/` and `benches/` as `sable test`
+  builds them, with the dev-dependencies; a package whose tests do not
+  compile is not clean.
 - **Every command works offline** once the lock file is satisfied by the cache.
 
 ---

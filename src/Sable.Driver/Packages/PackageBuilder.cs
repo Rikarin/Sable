@@ -328,6 +328,8 @@ public static class PackageBuilder {
                 reported.AddRange(errors.Concat(warnings));
                 failed |= errors.Count > 0;
             }
+
+            failed |= !CheckTests(workspace, environment, graph, member, resolved, reported);
         }
 
         DiagnosticDocs.WriteHint(environment.Error, reported);
@@ -338,6 +340,49 @@ public static class PackageBuilder {
 
         environment.Status.WriteLine($"    Finished checking in {clock.Elapsed.TotalSeconds:0.00}s");
         return 0;
+    }
+
+    /// <summary>
+    ///     The member's tests and benches, checked as <c>sable test</c> builds
+    ///     them (<see cref="TestProgram" />): with its dev-dependencies, their
+    ///     generators, and <c>Sable.Testing</c> whether or not a file imports
+    ///     it. The lints are the library's and the binaries': they are not run
+    ///     over the tests, which <c>sable fix</c> does not touch either. False
+    ///     when there are errors.
+    /// </summary>
+    static bool CheckTests(Workspace workspace, PackageEnvironment environment, PackageGraph graph, LocalPackage member, ResolvedPackage resolved, List<string> reported) {
+        if (TestFiles(resolved).Count == 0) {
+            return true;
+        }
+
+        var generated = PackageGenerators.Run(graph, member.Name, dev: true, optimise: false);
+        Report(environment, generated.Errors);
+        reported.AddRange(generated.Errors);
+        if (generated.Errors.Count > 0) {
+            return false;
+        }
+
+        var tests = TestProgram(graph, member.Name, generated: generated);
+        IReadOnlyList<SyntaxTree> program = [..tests, TestHarness.TestingImport(tests[0])];
+        var key = ResultCache.Key(program, "check|tests");
+        var cached = Path.Combine(workspace.TargetDirectory, "check", ResultCache.FileName($"{member.Name}--tests") + ".json");
+        IReadOnlyList<string> errors, warnings;
+        if (ResultCache.Read(cached, key) is { } hit) {
+            (errors, warnings) = hit;
+        } else {
+            (errors, warnings) = Pipeline.CheckAndLint(program, member.Manifest.Lints, []);
+            ResultCache.Write(cached, key, errors, warnings);
+        }
+
+        // What the library's files say was reported with the library: only the tests' is new.
+        var clean = errors.Count == 0;
+        var before = reported.ToHashSet(StringComparer.Ordinal);
+        errors = [..errors.Where(e => !before.Contains(e))];
+        warnings = [..warnings.Where(w => !before.Contains(w))];
+        Report(environment, errors);
+        Report(environment, warnings);
+        reported.AddRange(errors.Concat(warnings));
+        return clean;
     }
 
     /// <summary>

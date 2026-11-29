@@ -113,8 +113,8 @@ public static partial class TestHarness {
         // library it imports is otherwise another profile's, beside the
         // program's own.
         var primary = program[0];
-        var options = ParseOptions.Default.ForTarget(primary.Options.TargetOs, primary.Options.TargetArch, primary.Options.MinimumOs) with { Symbols = primary.Options.Symbols };
-        var testing = SyntaxTree.Parse(new SourceText($"module {HarnessModule}\nimport Sable.Testing\n", "<harness>"), options);
+        var options = HarnessOptions(primary);
+        var testing = TestingImport(primary);
 
         // The standard library's bodies, once it is known to check cleanly
         // with a program that cannot change that, are neither checked again
@@ -195,6 +195,18 @@ public static partial class TestHarness {
 
         return new(module, ir, []);
     }
+
+    /// <summary>What the harness's own files are parsed with: as the program's first file is.</summary>
+    static ParseOptions HarnessOptions(SyntaxTree primary) =>
+        ParseOptions.Default.ForTarget(primary.Options.TargetOs, primary.Options.TargetArch, primary.Options.MinimumOs) with { Symbols = primary.Options.Symbols };
+
+    /// <summary>
+    ///     The file that gives every test build <c>Sable.Testing</c>, whether
+    ///     or not a file of it imports it: <c>sable check</c> checks a
+    ///     package's tests with it too, as they are built.
+    /// </summary>
+    internal static SyntaxTree TestingImport(SyntaxTree primary) =>
+        SyntaxTree.Parse(new SourceText($"module {HarnessModule}\nimport Sable.Testing\n", "<harness>"), HarnessOptions(primary));
 
     /// <summary>
     ///     Counters, never counted, for the code of measured files that was

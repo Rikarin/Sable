@@ -139,4 +139,53 @@ public sealed class CheckLintTests {
         fixture.Errors.GetStringBuilder().Clear();
         Assert.Equal(1, PackageBuilder.Check(fixture.Load("shapes"), fixture.Environment, new BuildRequest()));
     }
+
+    /// <summary>
+    ///     <c>sable check</c> checks the files under <c>tests/</c> and
+    ///     <c>benches/</c> as <c>sable test</c> builds them (#404): a type
+    ///     error in one fails it, reported against that file.
+    /// </summary>
+    [Fact]
+    public void ATestsTypeErrorIsReported() {
+        const string tests = "module ShapesTests\n\nimport Sable.Testing\nimport Shapes\n\n@test\nfn itSquares() {\n    expect(area(2) == 4)\n}\n";
+        using var fixture = new PackageFixture();
+        fixture.Package("shapes", "shapes", "0.1.0", "",
+            ("src/lib.sb", "module Shapes\n\npublic fn area(_ side: Int) -> Int {\n    return side * side\n}\n"),
+            ("tests/ShapesTests.sb", tests.Replace("area(2)", "area(\"two\")", StringComparison.Ordinal)));
+
+        Assert.Equal(1, PackageBuilder.Check(fixture.Load("shapes"), fixture.Environment, new BuildRequest()));
+        Assert.Contains("error[S", fixture.Errors.ToString(), StringComparison.Ordinal);
+        Assert.Contains("tests/ShapesTests.sb:8:", fixture.Errors.ToString().Replace('\\', '/'), StringComparison.Ordinal);
+
+        // Mended, the tests are clean; a bench that is not fails it.
+        fixture.Write("shapes/tests/ShapesTests.sb", tests);
+        fixture.Write("shapes/benches/ShapesBenches.sb", "module ShapesBenches\n\nimport Shapes\n\nfn broken() -> Int {\n    return true\n}\n");
+        fixture.Errors.GetStringBuilder().Clear();
+        Assert.Equal(1, PackageBuilder.Check(fixture.Load("shapes"), fixture.Environment, new BuildRequest()));
+        Assert.Contains("benches/ShapesBenches.sb:6:", fixture.Errors.ToString().Replace('\\', '/'), StringComparison.Ordinal);
+
+        File.Delete(Path.Combine(fixture.Root, "shapes", "benches", "ShapesBenches.sb"));
+        fixture.Errors.GetStringBuilder().Clear();
+        Assert.Equal(0, PackageBuilder.Check(fixture.Load("shapes"), fixture.Environment, new BuildRequest()));
+    }
+
+    /// <summary>
+    ///     The tests are checked with the dev-dependencies, which only they
+    ///     may import; what the library's files say is said once, not again
+    ///     with the tests; and the lints are not run over the tests.
+    /// </summary>
+    [Fact]
+    public void TheTestsAreCheckedWithTheDevDependencies() {
+        using var fixture = new PackageFixture();
+        fixture.Package("helper", "helper", "0.1.0", "", ("src/lib.sb", "module Helper\n\npublic fn two() -> Int {\n    return 2\n}\n"));
+        fixture.Package("shapes", "shapes", "0.1.0", "[dev-dependencies]\nhelper = { path = \"../helper\" }\n",
+            ("src/lib.sb", Library),
+            ("tests/ShapesTests.sb", "module ShapesTests\n\nimport Sable.Testing\nimport Helper\nimport Shapes\n\n@test\nfn itSquares() {\n    let unused = 5\n    expect(area(two()) == 4)\n}\n"));
+
+        Assert.Equal(0, PackageBuilder.Check(fixture.Load("shapes"), fixture.Environment, new BuildRequest()));
+        var said = fixture.Errors.ToString().Replace('\\', '/');
+        Assert.Single(said.Split("warning[S3300]").Skip(1));
+        Assert.Contains("src/lib.sb", said, StringComparison.Ordinal);
+        Assert.DoesNotContain("tests/ShapesTests.sb", said, StringComparison.Ordinal);
+    }
 }

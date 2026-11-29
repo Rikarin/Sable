@@ -935,18 +935,28 @@ public sealed partial class LlvmEmitter {
                     return true;
 
                 // An existential's value (#299): where its box holds it, past
-                // the header, aligned as the value's type is; or, with no box,
-                // its inline buffer, copied to a slot of the frame's, which
-                // the value is borrowed from (step 2).
+                // the header, aligned as the value's type is; or, with no box
+                // (step 2), its inline buffer, copied to a slot of the
+                // frame's — on that path alone, so that where the existential
+                // itself is never escapes to the witness and stays in registers.
                 case "box_project": {
                     var layout = (StructType)builtin.Operands[0].Type;
                     var box = Fresh();
                     Line($"{box} = extractvalue {Type(layout)} {operands[0]}, {FieldSlot(layout, 0)}");
+                    var inline = Fresh();
+                    Line($"{inline} = icmp eq ptr {box}, null");
+                    var inBuffer = NewLabel("inline");
+                    var inBox = NewLabel("boxed");
+                    var projected = NewLabel("projected");
+                    Line($"br i1 {inline}, label %{inBuffer}, label %{inBox}");
+                    Continue(inBuffer);
+                    var slot = Fresh();
                     var buffer = Fresh();
                     Line($"{buffer} = extractvalue {Type(layout)} {operands[0]}, {FieldSlot(layout, layout.Fields.Count - 1)}");
-                    var slot = Fresh();
                     _entryAllocas.Append($"  {slot} = alloca {Type(SilType.ExistentialBuffer)}, align 8\n");
                     Line($"store {Type(SilType.ExistentialBuffer)} {buffer}, ptr {slot}, align 8");
+                    Line($"br label %{projected}");
+                    Continue(inBox);
                     var alignment = Fresh();
                     var offset = Fresh();
                     Line($"{alignment} = load i64, ptr {Field(operands[1], MetadataAlignmentField)}");
@@ -954,10 +964,10 @@ public sealed partial class LlvmEmitter {
                     Line($"{wider} = icmp ugt i64 {alignment}, {ObjectHeaderSize}");
                     Line($"{offset} = select i1 {wider}, i64 {alignment}, i64 {ObjectHeaderSize}");
                     var boxed = Fresh();
-                    Line($"{boxed} = getelementptr i8, ptr {box}, i64 {offset}");
-                    var inline = Fresh();
-                    Line($"{inline} = icmp eq ptr {box}, null");
-                    Line($"{Result()} = select i1 {inline}, ptr {slot}, ptr {boxed}");
+                    Line($"{boxed} = getelementptr inbounds i8, ptr {box}, i64 {offset}");
+                    Line($"br label %{projected}");
+                    Continue(projected);
+                    Line($"{Result()} = phi ptr [ {slot}, %{inBuffer} ], [ {boxed}, %{inBox} ]");
                     return true;
                 }
 

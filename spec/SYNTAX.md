@@ -2390,9 +2390,13 @@ is the recommended path for anything larger than a few functions.
 
 ### C++ and Objective-C
 
-Out of scope for v1 beyond `extern "C"` shims. The runtime's object header is
-deliberately layout-compatible with neither, to avoid the Swift/ObjC coupling
-that constrained Swift's evolution for a decade.
+C++ is called through `extern "C"` shims, which `sable bindgen --cpp`
+generates with the Sable side from the headers (docs/06, "Calling C++"): a C++
+class is a Sable class holding the object's address, and a C++ exception is
+caught in the shim and thrown as `CppError`; none crosses. There is no direct
+import of C++ or Objective-C. The runtime's object header is deliberately
+layout-compatible with neither, to avoid the Swift/ObjC coupling that
+constrained Swift's evolution for a decade.
 
 ---
 

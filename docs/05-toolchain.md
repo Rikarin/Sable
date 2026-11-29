@@ -298,7 +298,9 @@ every platform; a pointer is a `RawPtr` — of an empty enum, where C only names
 the struct — a function pointer a `CFunction`, `...` is `CVarArg...`, and a
 function given a pointer is `unsafe` (docs/06, "Calling C", has an example). What
 cannot cross — a union, a struct with an array or a bit-field in it, by value;
-`va_list` — is listed in a comment. `sable toolchain` installs
+`va_list` — is listed in a comment. `sable bindgen --cpp` binds C++ headers
+the same way, through a C++ shim it writes beside the module (docs/06,
+"Calling C++"). `sable toolchain` installs
 toolchains side by side in `$SABLE_HOME/toolchains/<version>` from a build
 (`--from <directory or archive>`; there is no release server yet), and `pin`
 writes `sable-toolchain` at the workspace root, after which the `sable` on

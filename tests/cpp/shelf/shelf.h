@@ -13,6 +13,14 @@ enum class Colour : unsigned char { Red, Green = 5, Blue };
 
 enum Size { Small = 1, Large = 3 };
 
+/// Flags, as C++ has them: an enum with an operator|.
+enum class Rows : unsigned { None = 0, Top = 1 << 0, Middle = 1 << 1, Bottom = 1 << 2 };
+
+inline Rows operator|(Rows a, Rows b) { return static_cast<Rows>(static_cast<unsigned>(a) | static_cast<unsigned>(b)); }
+
+/// The rows below 'row', together.
+inline Rows below(Rows row) { return row == Rows::Top ? Rows::Middle | Rows::Bottom : row == Rows::Middle ? Rows::Bottom : Rows::None; }
+
 /// How many Books are alive: what the tests see destructors by.
 int livingBooks();
 

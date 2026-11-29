@@ -16,6 +16,64 @@ public sealed class CppFactAttribute : FactAttribute {
 }
 
 /// <summary>
+///     A fact about examples/jolt-falling-boxes, which needs Jolt Physics
+///     built: <c>JOLT_SOURCE</c> and <c>JOLT_BUILD</c> say where (the
+///     example's README.md), a POSIX shell runs its bind-jolt.sh.
+/// </summary>
+public sealed class JoltFactAttribute : FactAttribute {
+    public JoltFactAttribute() {
+        if (OperatingSystem.IsWindows()) {
+            Skip = "Not on Windows: bind-jolt.sh is a POSIX shell script";
+        } else if (Environment.GetEnvironmentVariable("JOLT_SOURCE") is not { Length: > 0 } || Environment.GetEnvironmentVariable("JOLT_BUILD") is not { Length: > 0 }) {
+            Skip = "No Jolt Physics: set JOLT_SOURCE and JOLT_BUILD as examples/jolt-falling-boxes/README.md says";
+        } else if (!Programs.CanBuild || !CppBindgen.IsAvailable()) {
+            Skip = $"No C++ compiler: '{CppBindgen.CompilerPath}' does not run (set CXX to a clang++)";
+        }
+    }
+}
+
+/// <summary>Jolt Physics from Sable, with bindings made of its headers and no C++ of the example's own (#315).</summary>
+public sealed class JoltExampleTests {
+    [JoltFact]
+    public void TheBoxesFallAndComeToRest() {
+        using var fixture = new PackageFixture();
+        var example = Path.Combine(fixture.Root, "jolt-falling-boxes");
+        var source = Path.Combine(DocExampleTests.RepositoryRoot, "examples", "jolt-falling-boxes");
+        foreach (var file in (string[])["sable.toml", "build.sb", "bind-jolt.sh", "src/main.sb", "src/FallingBoxes.sb", "tests/FallingBoxesTests.sb"]) {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(example, file))!);
+            File.Copy(Path.Combine(source, file), Path.Combine(example, file));
+        }
+
+        // bind-jolt.sh runs this sable.
+        var sable = fixture.Write("bin/sable", $"#!/bin/sh\nexec dotnet \"{Path.Combine(AppContext.BaseDirectory, "sable.dll")}\" \"$@\"\n");
+        if (!OperatingSystem.IsWindows()) {
+            File.SetUnixFileMode(sable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        var bind = new ProcessStartInfo("/bin/sh", [Path.Combine(example, "bind-jolt.sh")]) { RedirectStandardOutput = true, RedirectStandardError = true };
+        bind.Environment["SABLE"] = sable;
+        bind.Environment["SABLE_HOME"] = fixture.Home;
+        using (var process = Process.Start(bind)!) {
+            var errors = process.StandardError.ReadToEndAsync();
+            var output = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            Assert.True(process.ExitCode == 0, output + errors.Result);
+        }
+
+        // Generated, and with nothing of C++ written by hand.
+        Assert.Contains("public final class PhysicsSystem", File.ReadAllText(Path.Combine(example, "src", "Jolt.sb")), StringComparison.Ordinal);
+
+        var tested = SableProcess.Run(example, fixture.Home, "test");
+        Assert.True(tested.ExitCode == 0, tested.Output + tested.Errors);
+        Assert.Contains("2 passed", tested.Output, StringComparison.Ordinal);
+
+        var ran = SableProcess.Run(example, fixture.Home, "run", "--", "600");
+        Assert.True(ran.ExitCode == 0, ran.Output + ran.Errors);
+        Assert.Contains("box 2: from 7.0 m to 0.4", ran.Output, StringComparison.Ordinal);
+        Assert.Contains("every box is at rest", ran.Output, StringComparison.Ordinal);
+    }
+}
+
+/// <summary>
 ///     <c>sable bindgen --cpp</c> on tests/cpp/shelf, a C++ library of the
 ///     repository's: what it writes compiles, with its shim, and calls the C++.
 /// </summary>
@@ -52,6 +110,8 @@ public sealed class CppBindgenTests {
 
                                // A namespace within one, and static data.
                                print(try answer())
+                               let rows = try below(.Top)
+                               print("\(rows.contains(.Middle)) \(rows.contains(.Bottom)) \(rows.contains(.Top)) \(rows as U32)")
                                let shelf = try Shelf(.Large)
                                print(Shelf.made())
                                print(try shelf.size())
@@ -108,6 +168,7 @@ public sealed class CppBindgenTests {
                             5
                             [1, 4, 9]
                             42
+                            true true false 6
                             1
                             Large
                             2
@@ -137,6 +198,7 @@ public sealed class CppBindgenTests {
         Assert.Contains("public final class Book {", bindings.Sable, StringComparison.Ordinal);
         Assert.Contains("public enum Colour: U8 {\n    Red = 0\n    Green = 5\n    Blue = 6\n}", bindings.Sable, StringComparison.Ordinal);
         Assert.Contains("public enum Size: I32 {", bindings.Sable, StringComparison.Ordinal);
+        Assert.Contains("@flags\npublic enum Rows: U32 {", bindings.Sable, StringComparison.Ordinal);
         Assert.DoesNotContain("fn addRef", bindings.Sable, StringComparison.Ordinal);
         Assert.Contains("catch (const std::exception &e)", bindings.Shim, StringComparison.Ordinal);
 

@@ -230,6 +230,9 @@ public static partial class CppBindgen {
         readonly Dictionary<string, (JsonObject Type, string Scope)> aliasesById = new(StringComparer.Ordinal);
         readonly Dictionary<string, (JsonObject Type, string Scope)> aliasesByName = new(StringComparer.Ordinal);
         readonly List<FunctionInfo> functions = [];
+
+        /// <summary>The <c>operator|</c>s declared: an enum one is for is a set of flags.</summary>
+        readonly List<FunctionInfo> ors = [];
         readonly HashSet<string> namespaces = new(StringComparer.Ordinal);
         string? file;
 
@@ -313,6 +316,10 @@ public static partial class CppBindgen {
                     return;
                 case "FunctionDecl" when qualified is not null && visible:
                     functions.Add(new FunctionInfo(qualified, scope, node, at));
+                    if (name == "operator|") {
+                        ors.Add(new FunctionInfo(qualified, scope, node, at));
+                    }
+
                     Skip(node);
                     return;
                 default:
@@ -791,7 +798,9 @@ public static partial class CppBindgen {
                     cases.Append(CultureInfo.InvariantCulture, $"    {Identifier(Name(constant)!)} = {value}\n");
                 }
 
-                sable.Append(CultureInfo.InvariantCulture, $"\n/// C++'s `{info.Qualified}`.\n@derive(Equatable, Hashable, Debug)\npublic enum {info.SableName}: {EnumBase(info.Underlying)} {{\n{cases}}}\n");
+                // One C++ gives an operator| is a set of flags, any of which may be given together.
+                var flags = ors.Any(o => Inner(o.Node).FirstOrDefault(static p => Kind(p) == "ParmVarDecl") is { } first && Type(first["type"]!.AsObject(), o.Scope).Enum == info);
+                sable.Append(CultureInfo.InvariantCulture, $"\n/// C++'s `{info.Qualified}`.\n{(flags ? "@flags\n" : "@derive(Equatable, Hashable, Debug)\n")}public enum {info.SableName}: {EnumBase(info.Underlying)} {{\n{cases}}}\n");
             }
 
             // Classes.
@@ -847,6 +856,12 @@ public static partial class CppBindgen {
                 var type = Type(parameter["type"]!.AsObject(), scope);
                 var name = Name(parameter) is { Length: > 0 } given ? given : $"p{index}";
                 if (type.Reason is not null) {
+                    // One with a default is left to it: what comes before is still a call.
+                    if (parameter["init"] is not null) {
+                        skipped.Add($"{target}: its parameter '{name}' is {type.Reason}, so it is bound only with its default");
+                        break;
+                    }
+
                     skipped.Add($"{target}: its parameter '{name}' is {type.Reason}");
                     yield break;
                 }
@@ -993,13 +1008,18 @@ public static partial class CppBindgen {
                     continue;
                 }
 
+                // An object is the library's: it is named where it is, not copied, nor assigned to.
+                if (type is { Class: not null, Form: Form.Value }) {
+                    type = type with { Form = Form.Reference };
+                }
+
                 var readSymbol = Symbol($"{q}_get_{variableName}");
                 var (cResult, sableC) = CResult(type);
                 shim.Append(CultureInfo.InvariantCulture, $"\nextern \"C\" {cResult} {readSymbol}() {{ return {ReturnConversion(type, $"{q}::{variableName}")}; }}\n");
                 externs.Append(CultureInfo.InvariantCulture, $"\n@extern(\"c\", \"{readSymbol}\")\nfn {readSymbol}() -> {sableC}\n");
                 body.Append(CultureInfo.InvariantCulture, $"\n    /// `{q}::{variableName}`.\n    public static fn {Lower(variableName)}() -> {SableType(type)} {{\n        unsafe {{\n            return {SableResult(type, $"{readSymbol}()")}\n        }}\n    }}\n");
 
-                if (variable["type"]!["qualType"]!.GetValue<string>().StartsWith("const ", StringComparison.Ordinal) && type.Form != Form.Pointer) {
+                if (variable["type"]!["qualType"]!.GetValue<string>().StartsWith("const ", StringComparison.Ordinal) && type.Form != Form.Pointer || type.Form == Form.Reference) {
                     continue;
                 }
 

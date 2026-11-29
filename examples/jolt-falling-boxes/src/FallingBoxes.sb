@@ -1,0 +1,93 @@
+module FallingBoxes
+
+// Boxes dropped on a floor, in Jolt Physics, through the bindings
+// `sable bindgen --cpp` made of Jolt's own headers (bind-jolt.sh): no C++ of
+// this example's own. Jolt's HelloWorld, with boxes for its sphere.
+
+import Jolt
+import Sable.Interop
+
+/// Where the boxes are after the steps, and whether Jolt has put them to sleep.
+public struct Outcome {
+    /// Each box's centre's height, in metres; it started at `startHeight(of:)`.
+    public let heights: F32[>..]
+    /// Whether every box has stopped: Jolt sleeps a body that no longer moves.
+    public let resting: Bool
+}
+
+/// The height box 'index' is dropped from.
+public fn startHeight(of index: Int) -> F32 {
+    return 4.0 + F32(index) * 1.5
+}
+
+// The object layers: what does not move, and what does.
+let still: CUnsignedShort = 0
+let moving: CUnsignedShort = 1
+
+/// Drops 'boxes' boxes of a metre on a side on a plane at height 0, and
+/// steps the world 'steps' times by a sixtieth of a second.
+public fn simulate(boxes: Int, steps: Int) -> Outcome {
+    registerDefaultAllocator()
+    let factory = Factory()
+    Factory.setSInstance(factory)
+    registerTypes()
+
+    let outcome = run(boxes, steps)
+
+    unregisterTypes()
+    Factory.setSInstance(none)
+    // Jolt's types were the factory's until now.
+    precondition(!factory.handle.isNull)
+    return outcome
+}
+
+fn run(_ boxes: Int, _ steps: Int) -> Outcome {
+    let scratch = TempAllocatorImpl(10 * 1024 * 1024)
+    let jobs = JobSystemSingleThreaded(2048)
+
+    // Two broad-phase layers, one for each object layer; what does not move
+    // collides only with what does.
+    let layers = BroadPhaseLayerInterfaceTable(2, 2)
+    layers.mapObjectToBroadPhaseLayer(still, BroadPhaseLayer(0))
+    layers.mapObjectToBroadPhaseLayer(moving, BroadPhaseLayer(1))
+    let pairs = ObjectLayerPairFilterTable(2)
+    pairs.enableCollision(still, moving)
+    pairs.enableCollision(moving, moving)
+    let broadPhase = ObjectVsBroadPhaseLayerFilterTable(layers.asBroadPhaseLayerInterface, 2, pairs.asObjectLayerPairFilter, 2)
+
+    let physics = PhysicsSystem()
+    physics.init_(1024, 0, 1024, 1024, layers.asBroadPhaseLayerInterface, broadPhase.asObjectVsBroadPhaseLayerFilter, pairs.asObjectLayerPairFilter)
+    let bodies = physics.getBodyInterface()
+
+    let floor = PlaneShapeSettings(Plane(Vec3(0.0, 1.0, 0.0), 0.0))
+    let floorSettings = BodyCreationSettings(floor.asShapeSettings, Vec3(0.0, 0.0, 0.0), Quat.sIdentity(), .Static, still)
+    let floorID = bodies.createAndAddBody(floorSettings, .DontActivate)
+
+    let box = BoxShapeSettings(Vec3(0.5, 0.5, 0.5))
+    var ids: BodyID[>..] = []
+    for i in 0..<boxes {
+        let settings = BodyCreationSettings(box.asShapeSettings, Vec3(F32(i) * 3.0, startHeight(of: i), 0.0), Quat.sIdentity(), .Dynamic, moving)
+        ids.append(bodies.createAndAddBody(settings, .Activate))
+    }
+
+    physics.optimizeBroadPhase()
+    for _ in 0..<steps {
+        _ = physics.update(1.0 / 60.0, 1, scratch.asTempAllocator, jobs.asJobSystem)
+    }
+
+    var heights: F32[>..] = []
+    var resting = true
+    for id in ids {
+        heights.append(bodies.getCenterOfMassPosition(id).getY())
+        resting = resting && !bodies.isActive(id)
+    }
+
+    // The bodies go before the world that has them.
+    for id in ids {
+        bodies.removeBody(id)
+        bodies.destroyBody(id)
+    }
+    bodies.removeBody(floorID)
+    bodies.destroyBody(floorID)
+    return Outcome(heights: heights, resting: resting)
+}

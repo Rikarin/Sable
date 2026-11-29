@@ -51,7 +51,7 @@ fn worst(_ a: Image<Rgb8>, _ b: Image<Rgb8>) -> Int {
     return most
 }
 
-@test(arguments: ["444", "422", "440", "420", "411", "grey", "rgb", "restart", "scans", "cmyk"])
+@test(arguments: ["444", "422", "440", "420", "411", "grey", "rgb", "restart", "scans", "cmyk", "progressive", "progressive-bits", "progressive-restart", "progressive-grey"])
 fn decodesAsLibjpegTurbo(_ name: String) throws(ImageError) {
     let img = try Jpeg.decode(image("jpeg-\(name).jpg")) as Image<Rgb8>
     let reference = netpbm("jpeg-\(name).ppm")
@@ -74,9 +74,17 @@ fn jpegIsReadAsAnyKindOfPixel() throws(ImageError) {
     expect(Image<Rgb8>(converting: grey) == netpbm("jpeg-grey.ppm"))
 }
 
-@test(arguments: [("jpeg-progressive.jpg", "progressive JPEG"), ("jpeg-arithmetic.jpg", "arithmetic-coded JPEG")])
-fn refusesWhatIsNotBaseline(_ name: String, _ why: String) {
-    expectThrows(ImageError.Unsupported(why)) { _ = try Image<Rgb8>.decode(image(name)) }
+@test
+fn refusesWhatIsNotHuffmanCoded() {
+    expectThrows(ImageError.Unsupported("arithmetic-coded JPEG")) { _ = try Image<Rgb8>.decode(image("jpeg-arithmetic.jpg")) }
+    // SOF6, progressive and differential, is hierarchical.
+    var hierarchical = image("jpeg-progressive.jpg")
+    var at = 0
+    while !(hierarchical[at] == 0xFF && hierarchical[at + 1] == 0xC2) {
+        at += 1
+    }
+    hierarchical[at + 1] = 0xC6
+    expectThrows(ImageError.Unsupported("hierarchical JPEG")) { _ = try Image<Rgb8>.decode(hierarchical) }
 }
 
 @test
@@ -144,11 +152,39 @@ fn everyCutOfAJpegIsATypedError() {
     expect((try? Jpeg.decode(bytes[0..<bytes.count - 2]) as Image<Rgb8>) != none)
 }
 
+/// Where each SOS of the JPEG is.
+fn scanHeaders(_ bytes: U8[:]) -> Int[>..] {
+    var found: Int[>..] = []
+    for at in 0..<bytes.count - 1 {
+        if bytes[at] == 0xFF && bytes[at + 1] == 0xDA {
+            found.append(at)
+        }
+    }
+    return found
+}
+
+@test(arguments: ["jpeg-progressive-restart.jpg", "jpeg-progressive-grey.jpg"])
+fn everyCutOfAProgressiveJpegIsATypedErrorOrItsScansBefore(_ name: String) {
+    let bytes = image(name)
+    let headers = scanHeaders(bytes)
+    let last = headers[headers.count - 1]
+    for cut in 0..<bytes.count - 2 {
+        // Cut between two scans (or after a marker's 0xFF, which may be
+        // fill), it is the image of the scans before; in a segment or a
+        // scan's data, an error.
+        if let img = try? Jpeg.decode(bytes[0..<cut]) as Image<Rgb8> {
+            expect(cut <= last + 1 && img.width == 37, "cut at \(cut) decoded")
+        }
+    }
+    expectThrows(ImageError.Truncated) { _ = try Jpeg.decode(bytes[0..<last + 20]) as Image<Rgb8> }
+    expect((try? Jpeg.decode(bytes[0..<bytes.count - 2]) as Image<Rgb8>) != none)
+}
+
 @test
 fn damagedJpegsAreTypedErrorsOrImages() {
     // Every byte of the segments and of the data changed in turn, as a
     // fuzzer would: each must decode or throw, never trap.
-    for name in ["jpeg-420.jpg", "jpeg-restart.jpg", "jpeg-scans.jpg"] {
+    for name in ["jpeg-420.jpg", "jpeg-restart.jpg", "jpeg-scans.jpg", "jpeg-progressive-bits.jpg", "jpeg-progressive-restart.jpg"] {
         let bytes = image(name)
         var k = 0
         while k < bytes.count {
@@ -167,7 +203,15 @@ fn limitsAreCheckedBeforeDecoding() {
     let bytes = image("jpeg-420.jpg")
     expectThrows(ImageError.TooLarge(width: 37, height: 23)) { _ = try Image<Rgba8>.decode(bytes, limits: ImageLimits(maximumWidth: 36)) }
     expectThrows(ImageError.TooLarge(width: 37, height: 23)) { _ = try Image<Rgba8>.decode(bytes, limits: ImageLimits(maximumBytes: 37 * 23 * 4)) }
-    expect((try? Image<Rgba8>.decode(bytes, limits: ImageLimits(maximumBytes: 37 * 23 * 4 + 48 * 32 * 3))) != none)
+    // The planes, 48 by 32 and twice 24 by 16, are counted with the
+    // pixels; and a progressive image's coefficients, two bytes each.
+    let planes = 48 * 32 + 2 * 24 * 16
+    expect((try? Image<Rgba8>.decode(bytes, limits: ImageLimits(maximumBytes: 37 * 23 * 4 + planes))) != none)
+    expectThrows(ImageError.TooLarge(width: 37, height: 23)) { _ = try Image<Rgba8>.decode(bytes, limits: ImageLimits(maximumBytes: 37 * 23 * 4 + planes - 1)) }
+    let progressive = image("jpeg-progressive.jpg")
+    expect((try? Image<Rgba8>.decode(progressive, limits: ImageLimits(maximumBytes: 37 * 23 * 4 + 3 * planes))) != none)
+    expectThrows(ImageError.TooLarge(width: 37, height: 23)) { _ = try Image<Rgba8>.decode(progressive, limits: ImageLimits(maximumBytes: 37 * 23 * 4 + 3 * planes - 1)) }
+    expectThrows(ImageError.TooLarge(width: 37, height: 23)) { _ = try Image<Rgba8>.decode(progressive, limits: ImageLimits(maximumBytes: 3 * planes - 1)) }
     // 60000 by 60000 said in a few bytes.
     var bomb = jpegOf(width: 8, height: 8, components: [(1, 1, 1)]) { _, _, _ in 0 }
     for at in 76..<80 {
@@ -308,6 +352,111 @@ fn jpegOf(width: Int, height: Int, components: (Int, Int, Int)[>..], extra: U8[>
 fn adobe(_ transform: U8) -> U8[>..] => segment(0xEE, [0x41, 0x64, 0x6F, 0x62, 0x65, 0, 100, 0, 0, 0, 0, transform])
 
 fn jfif() -> U8[>..] => segment(0xE0, [0x4A, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0])
+
+// Progressive JPEGs built here: of one grey component of 16 by 8, two
+// blocks, each step 8; DC table 0 of sizes 0 to 11 and AC table 0 of the
+// symbols below, each a code of 4 bits, its place.
+let eob = 0
+let zero1 = 1
+let one1 = 2
+let five1 = 3
+let three1 = 4
+let eobRun1 = 5
+let zrl = 6
+let zero2 = 7
+let acSymbols: U8[>..] = [0x00, 0x01, 0x11, 0x51, 0x31, 0x10, 0xF0, 0x02]
+
+/// A scan: its tables, its Ss, Se and Ah << 4 | Al, and the bits of its
+/// data, each a value and its length.
+struct ProgressiveScan {
+    var tables: U8 = 0x00
+    var band: U8[>..]
+    var bits: (Int, Int)[>..]
+}
+
+fn progressiveOf(_ scans: ProgressiveScan[>..]) -> U8[>..] {
+    var bytes: U8[>..] = [0xFF, 0xD8]
+    var dqt: U8[>..] = [0]
+    dqt.append(contentsOf: U8[>..](repeating: 8, count: 64))
+    bytes.append(contentsOf: segment(0xDB, dqt))
+    bytes.append(contentsOf: segment(0xC2, [8, 0, 8, 0, 16, 1, 1, 0x11, 0]))
+    var dc: U8[>..] = [0x00, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    dc.append(contentsOf: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    bytes.append(contentsOf: segment(0xC4, dc))
+    var ac: U8[>..] = [0x10, 0, 0, 0, U8(acSymbols.count), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ac.append(contentsOf: acSymbols)
+    bytes.append(contentsOf: segment(0xC4, ac))
+    for scan in scans {
+        bytes.append(contentsOf: segment(0xDA, cat([1, 1, scan.tables], scan.band)))
+        var writer = BitWriter()
+        for (value, length) in scan.bits {
+            writer.put(value, length)
+        }
+        writer.pad()
+        bytes.append(contentsOf: writer.bytes)
+    }
+    bytes.append(contentsOf: [0xFF, 0xD9])
+    return bytes
+}
+
+@test
+fn dcIsReadFirstAndThenRefined() throws(ImageError) {
+    // Block 0's DC 9 and block 1's 4: 4 and 2 of the first bits, and then
+    // their last bits, 1 and 0. The refinement needs no table.
+    let first = ProgressiveScan(band: [0, 0, 0x01], bits: [(3, 4), (0b100, 3), (2, 4), (0b01, 2)])
+    let refined = ProgressiveScan(tables: 0x10, band: [0, 0, 0x10], bits: [(1, 1), (0, 1)])
+    let img = try Jpeg.decode(progressiveOf([first, refined])) as Image<L8>
+    expect(img[0, 0].value == 137 && img[7, 7].value == 137 && img[8, 0].value == 132, "\(img[0, 0].value), \(img[8, 0].value)")
+    // Of the first scan alone, a DC of 8 and 4.
+    expect((try Jpeg.decode(progressiveOf([first])) as Image<L8>)[0, 0].value == 136)
+}
+
+@test
+fn acIsReadInBandsAndBitsAsASequentialScanWouldBe() throws(ImageError) {
+    // Block 0 of DC 8 and AC 2, 0, -1 and, after 16 zeros, 1; block 1 of DC
+    // 4 alone. In full at once:
+    let dc = ProgressiveScan(band: [0, 0, 0], bits: [(4, 4), (0b1000, 4), (3, 4), (0b011, 3)])
+    let whole = ProgressiveScan(band: [1, 63, 0], bits: [(zero2, 4), (0b10, 2), (one1, 4), (0, 1), (zrl, 4), (zero1, 4), (1, 1), (eob, 4), (eob, 4)])
+    let once = try Jpeg.decode(progressiveOf([dc, whole])) as Image<L8>
+    expect(once[0, 0] != once[7, 0] && once[8, 0] == once[15, 7])
+    // In two bands, the second of an end of blocks of a run of 2.
+    let low = ProgressiveScan(band: [1, 3, 0], bits: [(zero2, 4), (0b10, 2), (one1, 4), (0, 1), (eob, 4)])
+    let high = ProgressiveScan(band: [4, 63, 0], bits: [(zrl, 4), (zero1, 4), (1, 1), (eobRun1, 4), (0, 1)])
+    expect(try Jpeg.decode(progressiveOf([dc, low, high])) as Image<L8> == once)
+    // In bits: DC and AC of all but the last bit, where block 0's 2 is 1,
+    // and the -1 and the 1 are 0; then the last bit of each, the new -1 and
+    // 1 each after its run of zeros (16 of them a ZRL), and an end of
+    // blocks of a run of 2.
+    let dcHigh = ProgressiveScan(band: [0, 0, 0x01], bits: [(3, 4), (0b100, 3), (2, 4), (0b01, 2)])
+    let dcLow = ProgressiveScan(tables: 0x10, band: [0, 0, 0x10], bits: [(0, 1), (0, 1)])
+    let acHigh = ProgressiveScan(band: [1, 63, 0x01], bits: [(zero1, 4), (1, 1), (eobRun1, 4), (0, 1)])
+    let acLow = ProgressiveScan(band: [1, 63, 0x10], bits: [(one1, 4), (0, 1), (0, 1), (zrl, 4), (zero1, 4), (1, 1), (eobRun1, 4), (0, 1)])
+    expect(try Jpeg.decode(progressiveOf([dcHigh, acHigh, dcLow, acLow])) as Image<L8> == once)
+}
+
+@test
+fn brokenProgressiveScansAreTypedErrors() {
+    let dc = ProgressiveScan(band: [0, 0, 0], bits: [(0, 4), (0, 4)])
+    let cases: (U8[>..], String)[>..] = [([0, 5, 0], "0 to 5, bits 0 to 0"), ([3, 2, 0], "3 to 2, bits 0 to 0"), ([1, 64, 0], "1 to 64, bits 0 to 0"), ([1, 5, 0x20], "1 to 5, bits 2 to 0"), ([1, 5, 0x0E], "1 to 5, bits 0 to 14")]
+    for (band, why) in cases {
+        let bad = ProgressiveScan(band: band, bits: [])
+        expectThrows(ImageError.Corrupt("a progressive scan of coefficients \(why)")) { _ = try Jpeg.decode(progressiveOf([dc, bad])) as Image<L8> }
+    }
+    // An AC scan of AC table 1, which there is not.
+    let undefined = ProgressiveScan(tables: 0x01, band: [1, 63, 0], bits: [(eob, 4), (eob, 4)])
+    expectThrows(ImageError.Corrupt("a scan of Huffman tables not defined")) { _ = try Jpeg.decode(progressiveOf([dc, undefined])) as Image<L8> }
+    // A run past the band's end, first and refined.
+    let past = ProgressiveScan(band: [1, 3, 0], bits: [(five1, 4), (1, 1)])
+    expectThrows(ImageError.Corrupt("a band of more coefficients than its scan's")) { _ = try Jpeg.decode(progressiveOf([dc, past])) as Image<L8> }
+    let pastRefined = ProgressiveScan(band: [1, 2, 0x10], bits: [(three1, 4), (1, 1)])
+    expectThrows(ImageError.Corrupt("a band of more coefficients than its scan's")) { _ = try Jpeg.decode(progressiveOf([dc, pastRefined])) as Image<L8> }
+    // A scan cut short, and a code of no symbol.
+    let long = progressiveOf([dc, ProgressiveScan(band: [1, 63, 0], bits: [(zero1, 4), (1, 1), (zero1, 4), (1, 1), (zero1, 4), (1, 1), (eob, 4), (eob, 4)])])
+    expect((try? Jpeg.decode(long) as Image<L8>) != none)
+    expectThrows(ImageError.Truncated) { _ = try Jpeg.decode(long[0..<long.count - 3]) as Image<L8> }
+    let code = ProgressiveScan(band: [1, 63, 0], bits: [(0xF, 4), (0xF, 4), (0xF, 4), (0xF, 4)])
+    expectThrows(ImageError.Corrupt("a Huffman code of none of the table's")) { _ = try Jpeg.decode(progressiveOf([dc, code])) as Image<L8> }
+}
 
 @test
 fn colourSpacesAreReadAsLibjpegReadsThem() throws(ImageError) {

@@ -35,8 +35,39 @@ VARIANTS = {
     "restart": ["-sample", "2x2", "-restart", "1"],
     "scans": ["-sample", "2x2", "-scans", "SCANS"],
     "progressive": ["-progressive"],
+    "progressive-bits": ["-sample", "2x2", "-scans", "BITS"],
+    "progressive-restart": ["-progressive", "-restart", "2B"],
+    "progressive-grey": ["-grayscale", "-scans", "BITS-GREY", "-restart", "1"],
     "arithmetic": ["-arithmetic"],
 }
+
+
+# Scan scripts of successive approximation: DC first and refined, AC of
+# bands first and refined down to their last bit.
+BITS = """0 1 2: 0 0 0 2;
+0: 1 5 0 3;
+1: 1 63 0 1;
+2: 1 63 0 1;
+0: 6 63 0 2;
+0 1 2: 0 0 2 1;
+0: 1 5 3 2;
+0: 1 5 2 1;
+0: 6 63 2 1;
+0 1 2: 0 0 1 0;
+1: 1 63 1 0;
+0: 1 63 1 0;
+2: 1 63 1 0;
+"""
+BITS_GREY = """0: 0 0 0 1;
+0: 1 2 0 4;
+0: 3 63 0 2;
+0: 1 2 4 3;
+0: 1 2 3 2;
+0: 1 2 2 1;
+0: 3 63 2 1;
+0: 0 0 1 0;
+0: 1 63 1 0;
+"""
 
 
 def picture():
@@ -82,9 +113,12 @@ def main():
         source = scratch / "source.ppm"
         source.write_bytes(picture())
         (scratch / "scans.txt").write_text("0;\n1;\n2;\n")
+        (scratch / "bits.txt").write_text(BITS)
+        (scratch / "bits-grey.txt").write_text(BITS_GREY)
+        scripts = {"SCANS": scratch / "scans.txt", "BITS": scratch / "bits.txt", "BITS-GREY": scratch / "bits-grey.txt"}
         made = {}
         for name, options in VARIANTS.items():
-            options = [str(scratch / "scans.txt") if o == "SCANS" else o for o in options]
+            options = [str(scripts.get(o, o)) for o in options]
             out = IMAGES / f"jpeg-{name}.jpg"
             subprocess.run(["cjpeg", *options, "-outfile", str(out), str(source)], check=True)
             made[name] = out
@@ -98,7 +132,7 @@ def main():
         except ImportError:
             print("no Pillow: jpeg-cmyk.jpg is left as it is")
         for name, path in made.items():
-            if name in ("progressive", "arithmetic"):
+            if name == "arithmetic":
                 continue
             subprocess.run(["djpeg", "-dct", "int", "-ppm", "-outfile", str(path.with_suffix(".ppm")), str(path)], check=True)
 

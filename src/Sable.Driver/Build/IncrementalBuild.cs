@@ -1021,10 +1021,12 @@ public static class IncrementalBuild {
         // every local in its slot). What they learn about a function from
         // its callees — whether a parameter escapes, whether a field is
         // written — they assume the worst of for a function another unit
-        // defines, which this one only declares; the inliner copies in only
-        // what the unit has the body of (its own functions, and the
-        // instances of generic ones it uses), and devirtualisation leaves a
-        // unit alone. Across units, ThinLTO inlines as the objects link.
+        // defines, which this one only declares, but for what its type
+        // says (a closure parameter not '@escaping' does not keep it, #386);
+        // the inliner copies in only what the unit has the body of (its
+        // own functions, and the instances of generic ones it uses), and
+        // devirtualisation leaves a unit alone. Across units, ThinLTO
+        // inlines as the objects link.
         if (RunsPasses(settings)) {
             try {
                 using var _ = BuildTimings.Of(timings, "passes");

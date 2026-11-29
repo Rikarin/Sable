@@ -80,4 +80,93 @@ public sealed class RuntimeGenericsUnitsTests {
             Directory.Delete(directory, true);
         }
     }
+
+    const string Shelves = """
+        module Shelves
+
+        public struct Shelf<Payload> {
+            public var items: Payload[>..]
+
+            public init(_ items: Payload[>..]) { self.items = items }
+
+            public fn count(where accept: (Int, Payload) -> Bool) -> Int {
+                var n = 0
+                for i in 0..<items.count {
+                    if accept(i, items[i]) {
+                        n += 1
+                    }
+                }
+                return n
+            }
+        }
+
+        public fn repeated(_ times: Int, _ body: (Int) -> Void) {
+            for i in 0..<times {
+                body(i)
+            }
+        }
+        """;
+
+    const string Shelving = """
+        module Main
+
+        import Shelves
+
+        @main
+        fn main() {
+            let shelf = Shelf<Int>([1, 2, 3, 4])
+            var total = 0
+            let limit = 2
+            for _ in 0..<2 {
+                var n = Runtime.allocationCount()
+                let counted = shelf.count { (i, p) in
+                    total += p
+                    return i < limit
+                }
+                let a = Runtime.allocationCount() - n
+                n = Runtime.allocationCount()
+                repeated(3) { i in total += i }
+                let c = Runtime.allocationCount() - n
+                print("\(a) \(c) \(counted)")
+            }
+            print(total)
+        }
+        """;
+
+    /// <summary>
+    ///     A closure that does not escape, given to a function of a unit
+    ///     compiled apart — a generic type's method, which takes it
+    ///     reabstracted where generics are compiled once, or a plain function —
+    ///     is made in the caller's frame (#386): the callee's body is not seen
+    ///     there, but its type says it does not keep the closure.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AClosureGivenToAnotherUnitsFunctionAllocatesNothing(GenericsMode mode) {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        using var generics = SilGen.UseGenerics(mode);
+        var directory = Directory.CreateTempSubdirectory("sable-shelves-").FullName;
+        try {
+            UnitPlan Unit(string name, string source) {
+                var path = Path.Combine(directory, name + ".sb");
+                File.WriteAllText(path, source);
+                return new(name, [new SourceFile(path, name + ".sb", [])]);
+            }
+
+            UnitPlan[] units = [Unit("shelves", Shelves), Unit("main", Shelving)];
+            // Unoptimised, without debug information: each unit's passes run, the other's bodies unseen.
+            var settings = new BuildSettings("dev", false, null, true);
+            var executable = Platform.Executable(Path.Combine(directory, "program"));
+            var outcome = IncrementalBuild.Build(units, settings, executable, Path.Combine(directory, "cache"), cache: new BuildCache(Path.Combine(directory, "shared")));
+            Assert.True(outcome.Succeeded, string.Join("\n", outcome.Errors));
+            Assert.True(outcome.FellBack is null, outcome.FellBack);
+            Assert.Equal(("0 0 2\n0 0 2\n26\n", 0), PackageFixture.Execute(executable));
+        } finally {
+            Directory.Delete(directory, true);
+        }
+    }
 }

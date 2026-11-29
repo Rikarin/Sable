@@ -1,3 +1,5 @@
+using System.Collections.Immutable;
+
 namespace Sable.SIL;
 
 /// <summary>
@@ -518,10 +520,10 @@ public sealed class PromoteToStack : ISilPass {
                 return false;
 
             case ApplyInst apply:
-                return ArgumentEscapes(apply.Callee, [..apply.Arguments], value, summaries);
+                return ArgumentEscapes(apply.Callee, [..apply.Arguments], value, summaries, apply.Lent);
 
             case TryApplyInst apply:
-                return ArgumentEscapes(apply.Callee, [..apply.Arguments], value, summaries);
+                return ArgumentEscapes(apply.Callee, [..apply.Arguments], value, summaries, apply.Lent);
 
             case BuiltinInst builtin when ChangesArrayInPlace(builtin, value):
                 return false;
@@ -541,17 +543,33 @@ public sealed class PromoteToStack : ISilPass {
 
     /// <summary>A known callee keeps an argument only where its summary says the parameter escapes.</summary>
     /// <remarks>
-    ///     A closure called is not kept by the call: its context goes to its
-    ///     code alone, and a context is followed only into code that does not
-    ///     keep it (the closure's own arguments are another matter).
+    ///     <para>
+    ///         A closure called is not kept by the call: its context goes to its
+    ///         code alone, and a context is followed only into code that does not
+    ///         keep it (the closure's own arguments are another matter).
+    ///     </para>
+    ///     <para>
+    ///         A callee whose body is not seen — a function of another unit, a
+    ///         method or a requirement dispatched to, a closure — keeps none of
+    ///         the closures its type says it only borrows (<paramref name="lent" />,
+    ///         its parameters not '@escaping'), as the root checker takes it to:
+    ///         so a closure given to a library's function compiled apart is made
+    ///         in the frame, as it is where the library is compiled with the
+    ///         program (#386).
+    ///     </para>
     /// </remarks>
-    internal static bool ArgumentEscapes(SilValue callee, List<SilValue> arguments, SilValue value, Dictionary<string, bool[]> summaries) {
+    internal static bool ArgumentEscapes(SilValue callee, List<SilValue> arguments, SilValue value, Dictionary<string, bool[]> summaries, ImmutableArray<int> lent = default) {
         if (ReferenceEquals(callee, value) && value.Type is ThickFunctionType) {
             return arguments.Any(a => ReferenceEquals(a, value));
         }
 
-        if (ReferenceEquals(callee, value) || callee is not FunctionRefInst reference || !summaries.TryGetValue(reference.Function, out var summary)) {
+        if (ReferenceEquals(callee, value)) {
             return true;
+        }
+
+        if (callee is not FunctionRefInst reference || !summaries.TryGetValue(reference.Function, out var summary)) {
+            return lent.IsDefaultOrEmpty || value.Type is not ThickFunctionType
+                || arguments.Where((a, i) => ReferenceEquals(a, value) && !lent.Contains(i)).Any();
         }
 
         for (var i = 0; i < arguments.Count; i++) {

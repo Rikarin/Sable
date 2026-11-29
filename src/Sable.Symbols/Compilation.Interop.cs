@@ -18,7 +18,7 @@ namespace Sable.Symbols;
 ///     <para>
 ///         What crosses must be something C has the same way: the integer
 ///         types, <c>F32</c> and <c>F64</c>, <c>Bool</c>, a <c>RawPtr</c>,
-///         and a struct of those, which is passed as C passes the struct of
+///         a <c>@flags</c> enum (the integer it is), and a struct of those, which is passed as C passes the struct of
 ///         the same fields (LlvmEmitter's C calling convention). A string, a class, an
 ///         optional or a closure is not, and is S3224.
 ///     </para>
@@ -224,8 +224,9 @@ public sealed partial class Compilation {
 
     /// <summary>Whether the type is a C pointer, or a struct with one somewhere in it.</summary>
     static bool HasCPointer(TypeSymbol type, int depth = 0) =>
-        IsCPointer(type) || depth < 32 && type is NamedTypeSymbol { TypeKind: TypeKind.Struct, IsGenericDefinition: false } structure
-        && StoredFields(structure).Any(f => HasCPointer(f.Type, depth + 1));
+        IsCPointer(type) || depth < 32
+        && (type is ArrayTypeSymbol { ArrayKind: ArrayKind.Fixed, Capacity: > 0 } inline && HasCPointer(inline.ElementType, depth + 1)
+            || type is NamedTypeSymbol { TypeKind: TypeKind.Struct, IsGenericDefinition: false } structure && StoredFields(structure).Any(f => HasCPointer(f.Type, depth + 1)));
 
     static IEnumerable<FieldSymbol> StoredFields(NamedTypeSymbol structure) =>
         structure.Members.OfType<FieldSymbol>().Where(static f => !f.IsStatic && !f.IsComputed);
@@ -275,6 +276,11 @@ public sealed partial class Compilation {
             return null;
         }
 
+        // A '@flags' enum is the integer it is: C's enum of flags, or its 'Flags' typedef.
+        if (type is NamedTypeSymbol { TypeKind: TypeKind.Enum, IsFlags: true }) {
+            return null;
+        }
+
         // A struct of what C has is the C struct of the same fields, in order.
         if (type is NamedTypeSymbol { TypeKind: TypeKind.Struct, IsGenericDefinition: false } structure && visiting.Add(structure)) {
             if (structure.IsConstructed) {
@@ -301,6 +307,6 @@ public sealed partial class Compilation {
             return null;
         }
 
-        return $"'{type.ToDisplayString()}' is not a C type; what crosses is an integer, F32, F64, Bool, a RawPtr, or a struct of those";
+        return $"'{type.ToDisplayString()}' is not a C type; what crosses is an integer, F32, F64, Bool, a RawPtr, a '@flags' enum, or a struct of those";
     }
 }

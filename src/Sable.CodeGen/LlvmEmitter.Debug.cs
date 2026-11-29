@@ -209,7 +209,10 @@ public sealed partial class LlvmEmitter {
 
         /// <summary>A block within a function, inside another scope: its own, for every block.</summary>
         public string LexicalBlock(string parent, string file, int line, int column) =>
-            Node($"!DILexicalBlock(scope: {parent}, file: {file}, line: {line}, column: {column})", distinct: true);
+            Node($"!DILexicalBlock(scope: {parent}, file: {file}, line: {line}, column: {Column(column)})", distinct: true);
+
+        /// <summary>A column as DWARF keeps one, 16 bits: one further along a long line (generated code's) is the last there is.</summary>
+        static int Column(int column) => Math.Min(column, ushort.MaxValue);
 
         readonly List<string> _globals = [];
 
@@ -235,7 +238,7 @@ public sealed partial class LlvmEmitter {
         }
 
         public string Location(int line, int column, string scope) =>
-            Node($"!DILocation(line: {line}, column: {column}, scope: {scope})");
+            Node($"!DILocation(line: {line}, column: {Column(column)}, scope: {scope})");
 
         /// <summary>
         ///     A local or a parameter. One the compiler added, whose name

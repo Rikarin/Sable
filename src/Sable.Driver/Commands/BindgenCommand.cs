@@ -13,8 +13,14 @@ public sealed class BindgenCommand : Command {
           what follows '--' is passed to clang as it reads the header: -I <dir>, -D <name>=<value>
 
         C's types are Sable.Interop's: CInt, CLong, RawPtr, CFunction. A function that takes a
-        pointer is 'unsafe'. What takes or returns a union, or a struct with an array or a
-        bit-field in it, is listed in a comment and left out.
+        pointer is 'unsafe'. An array in a struct is an inline array (CFloat[4]); a union is
+        its storage with a property for each member; bit-fields are the units C packs them in,
+        with a property each. An enum named ...FlagBits... is a @flags enum, and its ...Flags
+        typedef an alias of it; another enum is a struct of its integer. A typedef of a pointer
+        to a struct the header never defines is a handle of its own. A struct starting with
+        sType and pNext is Chainable. Each ...Get<Handle>ProcAddr(handle, name) has a
+        <Handle>Dispatch table of the functions it loads. What cannot cross is listed in a
+        comment and left out.
         """;
 
     public override int Run(IReadOnlyList<string> arguments) {

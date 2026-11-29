@@ -240,6 +240,25 @@ public sealed class CliTests {
                           union Either { int i; float f; };
                           int either(union Either e);
                           static inline int helper(int x) { return x; }
+                          typedef unsigned int TFlags;
+                          typedef enum TFlagBits { T_A = 1, T_B = 2, T_C = 4 } TFlagBits;
+                          TFlags flip(TFlags f);
+                          typedef struct Quad { float q[4]; } Quad;
+                          Quad doubled(Quad q);
+                          typedef struct Rgba { float c[4]; int n; } Rgba;
+                          void brighten(Rgba *c);
+                          struct Packed2 { unsigned lo : 3; int hi : 5; unsigned rest : 24; };
+                          int packed_sum(struct Packed2 p);
+                          #define T_DEFINE_HANDLE(object) typedef struct object##_T *object;
+                          T_DEFINE_HANDLE(Box)
+                          Box make_box(int v);
+                          int box_value(Box b);
+                          int box_twice(Box b);
+                          typedef void (*TVoidFunction)(void);
+                          TVoidFunction tGetBoxProcAddr(Box b, const char *name);
+                          typedef enum TStructureType { T_STRUCTURE_TYPE_LINK_INFO = 7 } TStructureType;
+                          typedef struct TLinkInfo { TStructureType sType; const void *pNext; int value; } TLinkInfo;
+                          int link_sum(const TLinkInfo *first);
                           """;
 
     const string Implementation = """
@@ -264,6 +283,22 @@ public sealed class CliTests {
                                   void *find(void (*(*finder)(int))(void)) { return 0; }
                                   void blank(struct Bits *bits) { }
                                   int either(union Either e) { return e.i; }
+                                  #include <string.h>
+                                  TFlags flip(TFlags f) { return f ^ (T_A | T_C); }
+                                  Quad doubled(Quad q) { for (int i = 0; i < 4; i++) q.q[i] *= 2; return q; }
+                                  void brighten(Rgba *c) { for (int i = 0; i < 4; i++) c->c[i] *= 2; c->n += 1; }
+                                  int packed_sum(struct Packed2 p) { return (int)p.lo + p.hi + (int)p.rest; }
+                                  struct Box_T { int v; };
+                                  static struct Box_T box;
+                                  Box make_box(int v) { box.v = v; return &box; }
+                                  int box_value(Box b) { return b->v; }
+                                  int box_twice(Box b) { return 2 * b->v; }
+                                  TVoidFunction tGetBoxProcAddr(Box b, const char *name) { return strcmp(name, "box_twice") == 0 ? (TVoidFunction)box_twice : 0; }
+                                  int link_sum(const TLinkInfo *first) {
+                                      int total = 0;
+                                      for (; first; first = first->pNext) { total += first->sType == T_STRUCTURE_TYPE_LINK_INFO ? first->value : 1000; }
+                                      return total;
+                                  }
                                   """;
 
     [Fact]
@@ -277,32 +312,48 @@ public sealed class CliTests {
         var bound = Bindgen.Generate(header, Bindgen.ModuleNameFor(header), []);
 
         Assert.Contains("module Shapes", bound, StringComparison.Ordinal);
-        Assert.Contains("public struct Point {\n    public var x: I32\n    public var y: I32\n}", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct Point {\n    public var x: I32 = 0\n    public var y: I32 = 0\n}", bound, StringComparison.Ordinal);
         Assert.Contains("public struct Size {", bound, StringComparison.Ordinal);
-        Assert.Contains("public let GREEN: CInt = 5\npublic let BLUE: CInt = 6", bound, StringComparison.Ordinal);
+        // A C enum is a struct of its integer, which may be any; its constants are static members.
+        Assert.Contains("public struct Colour: Equatable {\n    public var rawValue: CInt", bound, StringComparison.Ordinal);
+        Assert.Contains("public static var GREEN: Colour => Colour(rawValue: 5)\n    public static var BLUE: Colour => Colour(rawValue: 6)", bound, StringComparison.Ordinal);
         Assert.Contains("public let SCALE: Int = 3", bound, StringComparison.Ordinal);
         Assert.Contains("public let MASK: Int = 16", bound, StringComparison.Ordinal);
         Assert.Contains("@extern(\"c\")\npublic fn add(_ a: CInt, _ b: CInt) -> CInt", bound, StringComparison.Ordinal);
         Assert.Contains("public fn scale_point(_ p: Point, _ by: I64) -> Point", bound, StringComparison.Ordinal);
         Assert.Contains("public fn length() -> CSize", bound, StringComparison.Ordinal);
-        Assert.Contains("public fn is_red(_ c: CInt) -> Bool", bound, StringComparison.Ordinal);
+        Assert.Contains("public fn is_red(_ c: Colour) -> Bool", bound, StringComparison.Ordinal);
         // A Sable keyword as a C name is renamed, and the C name kept.
         Assert.Contains("@extern(\"c\", \"match\")\npublic fn match_(_ in_: CInt) -> CInt", bound, StringComparison.Ordinal);
         Assert.Contains("import Sable.Interop", bound, StringComparison.Ordinal);
         Assert.Contains("public fn name(_ id: CInt) -> RawPtr<CChar>", bound, StringComparison.Ordinal);
         Assert.Contains("public unsafe fn sum(_ count: CInt, _ rest: CVarArg...) -> CInt", bound, StringComparison.Ordinal);
-        Assert.Contains("public struct Holder {\n    public var items: RawPtr<CInt>\n}", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct Holder {\n    public var items: RawPtr<CInt> = RawPtr<CInt>.null\n}", bound, StringComparison.Ordinal);
         Assert.Contains("public unsafe fn hold(_ h: Holder) -> CInt", bound, StringComparison.Ordinal);
-        Assert.Contains("public struct Node {\n    public var next: RawPtr<Node>\n    public var value: CLong\n}", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct Node {\n    public var next: RawPtr<Node> = RawPtr<Node>.null\n    public var value: CLong = 0\n}", bound, StringComparison.Ordinal);
         Assert.Contains("public enum sealed_ { }", bound, StringComparison.Ordinal);
         Assert.Contains("public unsafe fn open_sealed(_ path: RawPtr<CChar>, _ flags: CUnsignedLong) -> RawPtr<sealed_>", bound, StringComparison.Ordinal);
         Assert.Contains("public unsafe fn walk(_ first: RawPtr<Node>, _ each: CFunction<(RawPtr<Opaque>, RawPtr<Node>) -> CInt>, _ context: RawPtr<Opaque>) -> CInt", bound, StringComparison.Ordinal);
         Assert.Contains("public unsafe fn each(_ call: CFunction<(CInt, RawPtr<Opaque>) -> CInt>, _ context: RawPtr<Opaque>)", bound, StringComparison.Ordinal);
         Assert.Contains("public alias Extent = Size", bound, StringComparison.Ordinal);
         Assert.Contains("public unsafe fn find(_ finder: RawPtr<Opaque>) -> RawPtr<Opaque>", bound, StringComparison.Ordinal);
-        Assert.Contains("public enum Bits { }", bound, StringComparison.Ordinal);
-        Assert.Contains("struct Bits: its field 'low' is a bit-field", bound, StringComparison.Ordinal);
-        Assert.Contains("fn either: its parameter 'e' is a union", bound, StringComparison.Ordinal);
+        // Bit-fields are the unit C packs them in, and a property each; a union its storage, and a property each.
+        Assert.Contains("public struct Bits {\n    public var bits0: U32 = 0\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public var low: CInt {", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct Either {\n    public var storage: U32[1]", bound, StringComparison.Ordinal);
+        Assert.Contains("fn either: its parameter 'e' is Either, a union or a struct with an array in it, which does not cross by value yet", bound, StringComparison.Ordinal);
+        Assert.Contains("fn doubled: its parameter 'q' is Quad", bound, StringComparison.Ordinal);
+        // Flags, arrays, handles, chains and a dispatch table.
+        Assert.Contains("@flags\npublic enum TFlagBits: U32 {", bound, StringComparison.Ordinal);
+        Assert.Contains("public alias TFlags = TFlagBits", bound, StringComparison.Ordinal);
+        Assert.Contains("public fn flip(_ f: TFlags) -> TFlags", bound, StringComparison.Ordinal);
+        Assert.Contains("public var q: CFloat[4] = [0.0, 0.0, 0.0, 0.0]", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct Box: Equatable {\n    public var raw: RawPtr<Opaque>", bound, StringComparison.Ordinal);
+        Assert.Contains("public alias TVoidFunction = CFunction<() -> ()>", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct TLinkInfo: Chainable {\n    public var sType: TStructureType = .T_STRUCTURE_TYPE_LINK_INFO", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct BoxDispatch {", bound, StringComparison.Ordinal);
+        Assert.Contains("public var PFN_box_twice: ((Box) -> CInt)?", bound, StringComparison.Ordinal);
+
         Assert.DoesNotContain("helper", bound, StringComparison.Ordinal);
         Assert.DoesNotContain("int8_t", bound, StringComparison.Ordinal);
 
@@ -320,7 +371,25 @@ public sealed class CliTests {
                             let p = scale_point(Point(x: 2, y: -3), I64(SCALE))
                             print("\(p.x) \(p.y)")
                             print(length())
-                            print(is_red(RED))
+                            print(is_red(.RED))
+                            print(flip([.T_A, .T_B]) == [.T_B, .T_C])
+                            var rgba = Rgba(c: [0.5, 1.0, 1.5, 2.0], n: 1)
+                            let brightened = Memory.withPointer(to: &rgba) { (p: RawPtr<Rgba>) -> Rgba in
+                                unsafe {
+                                    brighten(p)
+                                    return p.load()
+                                }
+                            }
+                            print("\(brightened.c[3]) \(brightened.n)")
+                            var packed = Packed2()
+                            packed.lo = 5
+                            packed.hi = -3
+                            packed.rest = 1000
+                            print("\(packed_sum(packed)) \(packed.hi) \(packed.lo)")
+                            var either = Either(i: 7)
+                            print("\(either.i) \(either.f > 0.0)")
+                            either.f = 1.0
+                            print(either.storage[0])
                             print(match_(21))
                             unsafe {
                                 print(CStr.viewing(name(1)).string)
@@ -341,6 +410,19 @@ public sealed class CliTests {
                                     }
                                 }
                                 print(walked)
+                                let box = make_box(21)
+                                print(box_value(box))
+                                let table = BoxDispatch(box, tGetBoxProcAddr)
+                                print("\(table.box_twice(box)) \(table.PFN_box_value == none)")
+                                var second = TLinkInfo(value: 2)
+                                let linked = Memory.withPointer(to: &second) { (next: RawPtr<TLinkInfo>) -> CInt in
+                                    var head = TLinkInfo(value: 1)
+                                    head.chain(next)
+                                    return Memory.withPointer(to: &head) { (first: RawPtr<TLinkInfo>) -> CInt in
+                                        unsafe { return link_sum(first) }
+                                    }
+                                }
+                                print(linked)
                             }
                         }
                         """;
@@ -363,7 +445,7 @@ public sealed class CliTests {
         var executable = Path.Combine(directory, "main");
         var linked = NativeObjects.Link([objectFile, runtime, cObject], executable);
         Assert.True(linked.Succeeded, linked.Output);
-        Assert.Equal("5\n9.0\n6 -9\n7\ntrue\n42\nx\n3\n10\n", PackageFixture.Execute(executable).Output);
+        Assert.Equal("5\n9.0\n6 -9\n7\ntrue\ntrue\n4.0 2\n1002 -3 5\n7 true\n1065353216\n42\nx\n3\n10\n21\n42 true\n3\n", PackageFixture.Execute(executable).Output);
     }
 
     [Fact]

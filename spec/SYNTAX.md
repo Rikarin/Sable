@@ -2361,9 +2361,11 @@ public fn entry(_ argc: CInt, _ argv: RawPtr<RawPtr<CChar>>) -> CInt { return 0 
 `@export("name")` alone takes the language to be C. Either is a function of
 the module, not generic, not `async`, not throwing; an `@extern` one has no
 body (S3223). What crosses is passed by value and must be something C has the
-same way — an integer type, `F32`, `F64`, `Bool`, a `RawPtr`, or a struct of
-those, which is passed as the platform's C passes the struct of the same
-fields (S3224). A struct whose one field is a pointer (`NonNull`, Sable.Interop's
+same way — an integer type, `F32`, `F64`, `Bool`, a `RawPtr`, a `@flags`
+enum (the integer it is), or a struct of those, which is passed as the
+platform's C passes the struct of the same fields (S3224). A struct with an
+inline array in it (C's `float color[4]`, `CFloat[4]`) is C's in memory,
+through a pointer, but does not yet cross by value. A struct whose one field is a pointer (`NonNull`, Sable.Interop's
 `CStr` and `CFunction`) is passed as the pointer. An `@extern` function given
 a pointer is declared `unsafe fn` (S3225): what C does with it, the caller
 vouches for. (On WebAssembly C's addresses are 32 bits: a pointer is passed as

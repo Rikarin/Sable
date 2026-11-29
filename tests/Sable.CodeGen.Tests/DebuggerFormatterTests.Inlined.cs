@@ -97,14 +97,14 @@ public sealed partial class DebuggerFormatterTests {
         );
     }
 
-    /// <summary>The unit's language is Sable's, from DWARF's user range (0x8053); the other tests show lldb reads it as it read C.</summary>
+    /// <summary>The unit's language is C's, which every lldb reads: of one from DWARF's user range, an older lldb shows no variables.</summary>
     [Fact]
-    public void TheUnitSaysItsLanguageIsSables() {
+    public void TheUnitIsCsForEveryLldb() {
         var directory = Directory.CreateTempSubdirectory("sable-language-");
         try {
             var result = Pipeline.Compile(new SourceText(Steps, "steps.sb"), directory.FullName);
             Assert.True(result.Succeeded, string.Join("\n", result.Errors));
-            Assert.Contains("!DICompileUnit(language: 32851, ", result.LlvmIr!, StringComparison.Ordinal);
+            Assert.Contains("!DICompileUnit(language: DW_LANG_C, ", result.LlvmIr!, StringComparison.Ordinal);
         } finally {
             directory.Delete(true);
         }

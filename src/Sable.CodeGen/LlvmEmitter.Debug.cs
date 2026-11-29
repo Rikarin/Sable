@@ -747,18 +747,6 @@ public sealed partial class LlvmEmitter {
         ///     type no variable has is dropped by <c>dsymutil</c>, retained
         ///     type or not; one a global variable has is kept.
         /// </summary>
-        /// <summary>
-        ///     The compile unit's language: Sable's own, from DWARF's user
-        ///     range (<c>DW_LANG_lo_user</c> + 'S'), as Rust's compiler used
-        ///     0x9000 before <c>DW_LANG_Rust</c> was given it. lldb knows no
-        ///     language of that number and reads the unit's types with its C
-        ///     type system, as it did for <c>DW_LANG_C</c>; the plugin sets
-        ///     the target's language to C, for expressions it passes on. Under
-        ///     CodeView, which has no number for a language it does not know
-        ///     and would say MASM, the unit stays C.
-        /// </summary>
-        public const int SableLanguage = 0x8053;
-
         public string Metadata() {
             var output = new StringBuilder();
             var dwarf = Node(codeView ? "!{i32 2, !\"CodeView\", i32 1}" : "!{i32 7, !\"Dwarf Version\", i32 5}");
@@ -777,8 +765,11 @@ public sealed partial class LlvmEmitter {
             output.Append($"\n@\"sable.debug.types\" = internal constant [{_kept.Count + 1} x i64] zeroinitializer, !dbg {expression}\n")
                 .Append("@llvm.used = appending global [1 x ptr] [ptr @\"sable.debug.types\"], section \"llvm.metadata\"\n");
 
+            // The unit is C's: lldb 18 and Xcode 16's give a unit of a
+            // language they do not know, as one of DWARF's user range would
+            // be, no type system, and show none of its variables (CI's).
             Define(Unit,
-                $"distinct !DICompileUnit(language: {(codeView ? "DW_LANG_C" : SableLanguage.ToString(System.Globalization.CultureInfo.InvariantCulture))}, file: {_firstFile}, producer: \"sable\", isOptimized: {(optimised ? "true" : "false")}, "
+                $"distinct !DICompileUnit(language: DW_LANG_C, file: {_firstFile}, producer: \"sable\", isOptimized: {(optimised ? "true" : "false")}, "
                 + $"runtimeVersion: 0, emissionKind: FullDebug, globals: {(globals.Count == 0 ? "!{}" : Node($"!{{{string.Join(", ", globals)}}}"))})");
             output.Append($"\n!llvm.dbg.cu = !{{{Unit}}}\n!llvm.module.flags = !{{{dwarf}, {version}}}\n\n");
             foreach (var node in _nodes) {

@@ -3095,10 +3095,11 @@ splitting them. A generic instance's subprogram is named as its generic is
 name only, so the plugin's `b` sets a breakpoint by a regular expression for
 a dotted name (`^Demo(<.*>)?\.describe(<.*>)?$`), stopping in every
 instance, specialised or not, and hands anything else to `_regexp-break`.
-The unit's language is Sable's own, `0x8053` from DWARF's user range (Rust
-used `0x9000` before `DW_LANG_Rust`), which lldb reads with its C type system
-as it did `DW_LANG_C`; under CodeView, which would call an unknown language
-MASM, it stays C. The plugin's `p` reads Sable: variables and globals,
+The unit's language stays `DW_LANG_C`: one of Sable's own, from DWARF's user
+range (as Rust used `0x9000` before `DW_LANG_Rust`), is read with the C type
+system by the newest lldb only; lldb 18 and Xcode 16's give a unit of a
+language they do not know no type system, and show none of its variables.
+The plugin's `p` reads Sable: variables and globals,
 fields, subscripts (a list, a slice, an inline array, a dictionary by key),
 `.count`, literals, and arithmetic and comparison with Sable's rules (an Int
 result out of range is an error, `/` and `%` truncate); what it cannot parse
@@ -3132,7 +3133,7 @@ Not yet:
 - The library's text under CodeView, which has no place for it; debugger
   tests against a PDB on Windows, which need a Windows runner with
   `lldb.exe` or `cdb` and the PDB the linker writes (`/DEBUG`), and a test
-  of the CodeView compile unit (which stays `DW_LANG_C`) and of what
+  of what
   `cdb` shows of the `$ref`/`$list` typedefs, which no formatter there reads
   (a `.natvis` file would be its plugin: one `<Type>` per suffix above,
   embedded with `/NATVIS`).

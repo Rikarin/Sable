@@ -480,6 +480,69 @@ public sealed class ArcTests {
     }
 
     /// <summary>
+    ///     A range of a borrowed slice passed to a call — <c>sum(plane[at..&lt;at + 8])</c>
+    ///     each turn — borrows the buffer: no retain and release each turn.
+    ///     A range returned, or kept past what it is of, still holds it.
+    /// </summary>
+    [Fact]
+    public void ARangeOfABorrowedSliceLentToACallIsBorrowed() {
+        var source = Program(
+            """
+            @inline(never)
+            fn sum(_ xs: Int[:]) -> Int {
+                var total = 0
+                var i = 0
+                while i < xs.count {
+                    total = total + xs[i]
+                    i = i + 1
+                }
+                return total
+            }
+
+            fn windows(_ plane: Int[:], _ width: Int) -> Int {
+                var total = 0
+                var at = 0
+                while at + width <= plane.count {
+                    total = total + sum(plane[at..<at + width])
+                    at = at + 1
+                }
+                return total
+            }
+
+            fn tail(_ plane: Int[:]) -> Int[:] {
+                return plane[1..<plane.count]
+            }
+            """,
+            """
+                var xs: Int[>..] = []
+                for i in 0..<100 {
+                    xs.append(i)
+                }
+                print(windows(xs, 10))
+                let kept: Int[:] = tail(xs)
+                xs = []
+                print(sum(kept))
+                print(xs.count)
+            """
+        );
+        Assert.Equal("45045\n4950\n0\n", AssertAgree(source).Stdout);
+
+        var module = Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).Sil!;
+        var windows = SilPrinter.Print(module.Find("Test.windows")!);
+        Assert.Contains("builtin \"array_slice_borrowed\"", windows, StringComparison.Ordinal);
+        Assert.DoesNotContain("builtin \"array_slice\"", windows, StringComparison.Ordinal);
+        Assert.Contains("builtin \"array_slice\"", SilPrinter.Print(module.Find("Test.tail")!), StringComparison.Ordinal);
+        var text = SilPrinter.Print(module);
+        Assert.Equal(text, SilPrinter.Print(SilParser.Parse(text)));
+        if (CanBuild) {
+            // Was a retain of the buffer more for each of the 91 windows; the
+            // view of the array, the tail and the copy of it summed keep theirs.
+            var stats = BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" }).Stderr;
+            Assert.Contains("retains 3,", stats, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
     ///     A named 'let' whose last use is a 'consuming' argument is moved
     ///     into the call: the callee holds the only reference to its buffer,
     ///     and changes it in place with nothing copied — as it would a

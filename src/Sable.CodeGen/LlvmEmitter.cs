@@ -7297,9 +7297,9 @@ public sealed partial class LlvmEmitter {
                 }
 
                 // Elements [from, to) of an array or a slice: a view of the same
-                // buffer, retained, the range checked against the count. An
-                // empty range holds no buffer.
-                case "array_slice": {
+                // buffer, retained (or, borrowed, not), the range checked
+                // against the count. An empty range holds no buffer.
+                case "array_slice" or "array_slice_borrowed": {
                     var slice = (SliceType)builtin.Type;
                     string buffer, start, count;
                     if (builtin.Operands[0].Type is SliceType) {
@@ -7328,7 +7328,10 @@ public sealed partial class LlvmEmitter {
                     Line($"{length} = sub i64 {to}, {from}");
                     Line($"{empty} = icmp eq i64 {length}, 0");
                     Line($"{held} = select i1 {empty}, ptr null, ptr {buffer}");
-                    RetainBuffer(held);
+                    if (builtin.Name == "array_slice") {
+                        RetainBuffer(held);
+                    }
+
                     Line($"{first} = add i64 {start}, {from}");
                     _names[builtin] = MakeSlice(slice, held, first, length);
                     return;

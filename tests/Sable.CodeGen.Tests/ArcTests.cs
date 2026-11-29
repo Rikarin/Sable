@@ -656,10 +656,8 @@ public sealed class ArcTests {
             @inline(never)
             fn sum(_ xs: Int[:]) -> Int {
                 var total = 0
-                var i = 0
-                while i < xs.count {
-                    total = total + xs[i]
-                    i = i + 1
+                for x in xs {
+                    total = total + x
                 }
                 return total
             }

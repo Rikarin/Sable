@@ -129,7 +129,7 @@ public sealed class AvailabilityTests {
     [InlineData("@available(macos: \"14.x\", *)\nfn f() { }")]
     [InlineData("@available(macos: \"1.2.3.4\", *)\nfn f() { }")]
     [InlineData("@available(macos, macos: \"14\")\nfn f() { }")]
-    [InlineData("@available(ios: \"17\", *)\nfn f() { }")]
+    [InlineData("@available(wasi: \"1\", *)\nfn f() { }")]
     [InlineData("@available(macos: 14, *)\nfn f() { }")]
     public void AVersionIsAStringOfAPlatformThatHasThem(string source) =>
         Assert.Equal(ErrorCode.ERR_MalformedAttribute, Assert.Single(Errors($"module M\n{source}")).Code);

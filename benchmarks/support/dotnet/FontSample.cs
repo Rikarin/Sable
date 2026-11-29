@@ -1,10 +1,12 @@
 using System.Buffers.Binary;
 
-// The TrueType font that font-outline and text-render read, made as their
-// Sable sides make it, and Sable.Drawing's reader of it written in C#: the
-// table directory and the tables checked, loca's offsets checked, the cmap
+// The font that font-outline and text-render read, made as their Sable
+// sides make it, and Sable.Drawing's reader of it written in C#: the table
+// directory and the tables checked, loca's offsets checked, the cmap
 // subtable chosen, the kern pairs sorted, and a glyph's points collected
-// (components moved into place) and made lines and quadratics.
+// (components moved into place) and made lines and quadratics; or, of
+// font-outline's "cff" case, its CFF table read and a glyph's charstring
+// run (CffSample.cs).
 static class FontSample {
     static void Put16(List<byte> b, int v) {
         b.Add((byte)((v >> 8) & 0xFF));
@@ -16,7 +18,7 @@ static class FontSample {
         Put16(b, v & 0xFFFF);
     }
 
-    public static byte[] Make() {
+    public static byte[] Make(bool cff = false) {
         uint state = 5;
         int Next() {
             state = unchecked(state * 1103515245 + 12345);
@@ -71,7 +73,8 @@ static class FontSample {
         Put32(cmap, 12);
         foreach (var v in new[] { 4, 32, 0, 4, 4, 1, 0, 126, 0xFFFF, 0, 32, 0xFFFF, -31 & 0xFFFF, 1, 0, 0 }) Put16(cmap, v);
         tables.Add(("cmap", cmap));
-        tables.Add(("glyf", glyf));
+        if (cff) tables.Add(("CFF ", CffSample.Make(count)));
+        else tables.Add(("glyf", glyf));
         var head = new List<byte>();
         Put32(head, 0x00010000);
         Put32(head, 0);
@@ -115,13 +118,13 @@ static class FontSample {
         tables.Add(("kern", kern));
         var locaTable = new List<byte>();
         foreach (var v in loca) Put32(locaTable, v);
-        tables.Add(("loca", locaTable));
+        if (!cff) tables.Add(("loca", locaTable));
         var maxp = new List<byte>();
         Put32(maxp, 0x00005000);
         Put16(maxp, count);
         tables.Add(("maxp", maxp));
         var font = new List<byte>();
-        Put32(font, 0x00010000);
+        Put32(font, cff ? 0x4F54544F : 0x00010000);
         Put16(font, tables.Count);
         Put16(font, 0);
         Put16(font, 0);
@@ -141,7 +144,7 @@ static class FontSample {
         return font.ToArray();
     }
 
-    public enum Verb : byte { Move, Line, Quad, Close }
+    public enum Verb : byte { Move, Line, Quad, Cubic, Close }
 
     /// A path: verbs, and their points.
     public sealed class Path {
@@ -160,6 +163,12 @@ static class FontSample {
         public void Quad(float cx, float cy, float x, float y) {
             Verbs.Add(Verb.Quad);
             Points.Add((cx, cy));
+            Points.Add((x, y));
+        }
+        public void Cubic(float ax, float ay, float bx, float by, float x, float y) {
+            Verbs.Add(Verb.Cubic);
+            Points.Add((ax, ay));
+            Points.Add((bx, by));
             Points.Add((x, y));
         }
         public void Close() {
@@ -197,6 +206,7 @@ static class FontSample {
         readonly int cmapAt, cmapFormat, cmapEnd;
         readonly uint[] kernKeys;
         readonly int[] kernValues;
+        readonly CffSample.Outlines? cff;
 
         int U16(int at) => BinaryPrimitives.ReadUInt16BigEndian(bytes.AsSpan(at));
         int I16(int at) => BinaryPrimitives.ReadInt16BigEndian(bytes.AsSpan(at));
@@ -206,7 +216,7 @@ static class FontSample {
             this.bytes = bytes;
             if (bytes.Length < 12) throw new Malformed("truncated");
             var version = (uint)U32(0);
-            if (version != 0x00010000 && version != 0x74727565) throw new Malformed("format");
+            if (version != 0x00010000 && version != 0x74727565 && version != 0x4F54544F) throw new Malformed("format");
             var count = U16(4);
             if (12 + 16 * count > bytes.Length) throw new Malformed("truncated");
             var tables = new List<(uint Tag, int Offset, int Length)>();
@@ -230,8 +240,6 @@ static class FontSample {
             var maxp = Find("maxp") ?? throw new Malformed("no maxp");
             var hmtx = Find("hmtx") ?? throw new Malformed("no hmtx");
             var cmap = Find("cmap") ?? throw new Malformed("no cmap");
-            var loca = Find("loca") ?? throw new Malformed("no loca");
-            var glyf = Find("glyf") ?? throw new Malformed("no glyf");
             if (head.Length < 54 || hhea.Length < 36 || maxp.Length < 6) throw new Malformed("short");
             UnitsPerEm = U16(head.Offset + 18);
             if (UnitsPerEm == 0) throw new Malformed("units");
@@ -241,15 +249,22 @@ static class FontSample {
             if (metricCount == 0 || metricCount > GlyphCount) throw new Malformed("metrics");
             if (hmtx.Length < 4 * metricCount + 2 * (GlyphCount - metricCount)) throw new Malformed("hmtx");
             hmtxOffset = hmtx.Offset;
-            locaOffset = loca.Offset;
-            glyfOffset = glyf.Offset;
-            glyfLength = glyf.Length;
-            if (loca.Length < (longLoca ? 4 : 2) * (GlyphCount + 1)) throw new Malformed("loca");
-            var previous = 0;
-            for (var g = 0; g <= GlyphCount; g++) {
-                var at = longLoca ? U32(locaOffset + 4 * g) : 2 * U16(locaOffset + 2 * g);
-                if (at < previous || at > glyfLength) throw new Malformed("loca");
-                previous = at;
+            if (version == 0x4F54544F) {
+                var table = Find("CFF ") ?? throw new Malformed("no CFF");
+                cff = new CffSample.Outlines(bytes, table.Offset, table.Length, GlyphCount);
+            } else {
+                var loca = Find("loca") ?? throw new Malformed("no loca");
+                var glyf = Find("glyf") ?? throw new Malformed("no glyf");
+                locaOffset = loca.Offset;
+                glyfOffset = glyf.Offset;
+                glyfLength = glyf.Length;
+                if (loca.Length < (longLoca ? 4 : 2) * (GlyphCount + 1)) throw new Malformed("loca");
+                var previous = 0;
+                for (var g = 0; g <= GlyphCount; g++) {
+                    var at = longLoca ? U32(locaOffset + 4 * g) : 2 * U16(locaOffset + 2 * g);
+                    if (at < previous || at > glyfLength) throw new Malformed("loca");
+                    previous = at;
+                }
             }
             (cmapAt, cmapFormat) = ChooseCmap(cmap.Offset, cmap.Length);
             cmapEnd = cmap.Offset + cmap.Length;
@@ -413,6 +428,10 @@ static class FontSample {
         }
 
         void AppendOutline(int glyph, Path path, float sx, float sy, float x, float y, Points p) {
+            if (cff != null) {
+                cff.Append(glyph, path, sx, sy, x, y);
+                return;
+            }
             p.Clear();
             Collect(glyph, 0, p);
             var first = 0;

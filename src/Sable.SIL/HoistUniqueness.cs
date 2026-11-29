@@ -77,7 +77,7 @@ public sealed class HoistUniqueness : ISilPass {
 
             foreach (var place in places) {
                 var outsides = predecessors[header].Where(p => !body.Contains(p)).ToList();
-                if (!OnlyFieldReadAndWritten(place.Root, place.Fields, 0, body, uses)
+                if (!OnlyFieldReadAndWritten(place.Root, place.Steps, 0, body, uses)
                     || place.Path.Length > 0 && !WrittenBeforeLeaving(place, header, body, dominators)
                     || place.Root is AllocStackInst { Block: var made } && outsides.Any(o => !dominators.TryGetValue(o, out var over) || !over.Contains(made!))) {
                     continue;
@@ -85,8 +85,10 @@ public sealed class HoistUniqueness : ISilPass {
 
                 foreach (var outside in outsides) {
                     var at = place.Root;
-                    foreach (var field in place.Fields) {
-                        var projection = new StructElementAddrInst(at, field) { Block = outside, Location = outside.Terminator?.Location };
+                    foreach (var step in place.Steps) {
+                        SilInstruction projection = step.Tuple ? new TupleElementAddrInst(at, step.Index) : new StructElementAddrInst(at, step.Index);
+                        projection.Block = outside;
+                        projection.Location = outside.Terminator?.Location;
                         outside.Instructions.Insert(outside.Instructions.Count - 1, projection);
                         at = projection;
                     }
@@ -107,11 +109,13 @@ public sealed class HoistUniqueness : ISilPass {
 
     /// <summary>
     ///     A place an array is in: a local slot or an inout parameter, or a
-    ///     field of one, through the fields named — <c>self.keys</c> of a
-    ///     collection that is a struct of arrays.
+    ///     field of one, through the struct fields and tuple elements named —
+    ///     <c>self.keys</c> of a collection that is a struct of arrays, or
+    ///     <c>g.1.cells</c> of an inout tuple. The path is its steps, each
+    ///     <c>s</c> or <c>t</c> and an index, joined by dots.
     /// </summary>
     sealed record Place(SilValue Root, string Path) {
-        public int[] Fields => Path.Length == 0 ? [] : [..Path.Split('.').Select(int.Parse)];
+        public Step[] Steps => Path.Length == 0 ? [] : [..Path.Split('.').Select(static s => new Step(s[0] == 't', int.Parse(s[1..])))];
 
         public bool Equals(Place? other) => other is not null && ReferenceEquals(Root, other.Root) && Path == other.Path;
 
@@ -136,19 +140,34 @@ public sealed class HoistUniqueness : ISilPass {
         return true;
     }
 
+    /// <summary>A step of a place's path: a struct's field, or a tuple's element.</summary>
+    readonly record struct Step(bool Tuple, int Index) {
+        public override string ToString() => (Tuple ? "t" : "s") + Index;
+    }
+
+    /// <summary>The step a projection of an address, or an extract from a borrowed value, takes; null for anything else.</summary>
+    static Step? StepOf(SilInstruction projection) => projection switch {
+        StructElementAddrInst field => new Step(false, field.Field),
+        TupleElementAddrInst element => new Step(true, element.Element),
+        StructExtractInst field => new Step(false, field.Field),
+        TupleExtractInst element => new Step(true, element.Element),
+        _ => null,
+    };
+
     /// <summary>The place an address is, or null where it is not a slot or an inout parameter, or an array field of one.</summary>
     static Place? PlaceOf(SilValue address) {
-        if (address is StructElementAddrInst && address.Type is not AddressType { Pointee: ArrayType }) {
+        if (address is StructElementAddrInst or TupleElementAddrInst && address.Type is not AddressType { Pointee: ArrayType }) {
             return null;
         }
 
-        var fields = new List<int>();
-        while (address is StructElementAddrInst field) {
-            fields.Insert(0, field.Field);
-            address = field.Address;
+        var steps = new List<Step>();
+        while (address is StructElementAddrInst or TupleElementAddrInst) {
+            var projection = (SilInstruction)address;
+            steps.Insert(0, StepOf(projection)!.Value);
+            address = projection.Operands[0];
         }
 
-        return address is AllocStackInst or SilArgument { Type: AddressType } ? new Place(address, string.Join('.', fields)) : null;
+        return address is AllocStackInst or SilArgument { Type: AddressType } ? new Place(address, string.Join('.', steps)) : null;
     }
 
     /// <summary>
@@ -159,8 +178,8 @@ public sealed class HoistUniqueness : ISilPass {
     ///     way, never copied, stored or lent whole, which could share the
     ///     array's buffer.
     /// </summary>
-    static bool OnlyFieldReadAndWritten(SilValue address, int[] fields, int depth, HashSet<SilBlock> body, Uses uses) {
-        if (depth == fields.Length) {
+    static bool OnlyFieldReadAndWritten(SilValue address, Step[] steps, int depth, HashSet<SilBlock> body, Uses uses) {
+        if (depth == steps.Length) {
             return OnlyReadAndWritten(address, body, uses);
         }
 
@@ -170,9 +189,9 @@ public sealed class HoistUniqueness : ISilPass {
             }
 
             var fine = user switch {
-                StructElementAddrInst other when other.Field != fields[depth] => true,
-                StructElementAddrInst on => OnlyFieldReadAndWritten(on, fields, depth + 1, body, uses),
-                LoadBorrowInst borrowed => FieldOnlyRead(borrowed, fields, depth, uses),
+                StructElementAddrInst or TupleElementAddrInst when StepOf(user) != steps[depth] => true,
+                StructElementAddrInst or TupleElementAddrInst => OnlyFieldReadAndWritten(user, steps, depth + 1, body, uses),
+                LoadBorrowInst borrowed => FieldOnlyRead(borrowed, steps, depth, uses),
                 _ => false,
             };
 
@@ -184,14 +203,14 @@ public sealed class HoistUniqueness : ISilPass {
         return true;
     }
 
-    /// <summary>A borrow of a struct on the way to the array: its other fields used anyhow, and the array only read.</summary>
-    static bool FieldOnlyRead(SilValue value, int[] fields, int depth, Uses uses) {
+    /// <summary>A borrow of a struct or a tuple on the way to the array: its other fields used anyhow, and the array only read.</summary>
+    static bool FieldOnlyRead(SilValue value, Step[] steps, int depth, Uses uses) {
         foreach (var user in uses.Of(value)) {
             var fine = user switch {
                 EndBorrowInst => true,
-                StructExtractInst other when other.Field != fields[depth] => true,
-                StructExtractInst on when depth + 1 == fields.Length => uses.Of(on).All(static reader => IsRead(reader)),
-                StructExtractInst on => FieldOnlyRead(on, fields, depth + 1, uses),
+                StructExtractInst or TupleExtractInst when StepOf(user) != steps[depth] => true,
+                StructExtractInst or TupleExtractInst when depth + 1 == steps.Length => uses.Of(user).All(static reader => IsRead(reader)),
+                StructExtractInst or TupleExtractInst => FieldOnlyRead(user, steps, depth + 1, uses),
                 _ => false,
             };
 

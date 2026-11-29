@@ -108,6 +108,217 @@ public static class StackHeaders {
         return result;
     }
 
+    /// <summary>
+    ///     The array literals a function makes in its frame with no header:
+    ///     its elements alone, the count a constant. An array's header — its
+    ///     metadata, count, capacity, the address of its elements, and the
+    ///     flags that say it is in the frame — is read by the runtime's every
+    ///     operation on it (an append, a copy, a release, a slice, a callee's
+    ///     anything) and by the emitter's inline ones; of those, a count, a
+    ///     read, a write in place and the uncounted destroy of one nothing
+    ///     copies (<see cref="PromoteToStack" />) need none: it is the only
+    ///     reference to its elements, which never grow or move, so its count
+    ///     is the literal's, its elements are where it made them, and a write
+    ///     is in place. An array of elements with nothing to release is so
+    ///     made when it, the slots it is kept in, and what is borrowed or
+    ///     taken out of one are used for only these.
+    /// </summary>
+    public static HeaderlessArrays FindArrays(SilFunction function) {
+        var literals = function.Blocks.SelectMany(static b => b.Instructions)
+            .OfType<BuiltinInst>()
+            .Where(static b => b is { Name: "array_literal_stack", Type: ArrayType { Element: var element } }
+                && element.IsTrivial && !SilType.IsIndirect(element) && !SilType.IsInMemory(element))
+            .ToList();
+        if (literals.Count == 0) {
+            return HeaderlessArrays.None;
+        }
+
+        var uses = new Uses(function);
+        var flows = literals.ToDictionary(l => l, l => FollowArray(l, uses));
+
+        // A value or slot two arrays may reach is left to the header.
+        var owner = new Dictionary<SilValue, BuiltinInst>();
+        var shared = new HashSet<BuiltinInst>();
+        foreach (var (literal, flow) in flows) {
+            foreach (var holder in flow.Values.Concat(flow.Slots)) {
+                if (owner.TryGetValue(holder, out var other)) {
+                    shared.Add(literal);
+                    shared.Add(other);
+                } else {
+                    owner[holder] = literal;
+                }
+            }
+        }
+
+        var result = new HeaderlessArrays();
+        foreach (var (literal, flow) in flows) {
+            if (flow.Reads || shared.Contains(literal)) {
+                continue;
+            }
+
+            result.Arrays.Add(literal);
+            foreach (var holder in flow.Values.Concat(flow.Slots)) {
+                result.Holders[holder] = literal;
+            }
+
+            result.Destroys.UnionWith(flow.Destroys);
+        }
+
+        return result;
+    }
+
+    /// <summary>Where an array literal goes, and whether anything there may read its header (<see cref="FindArrays" />).</summary>
+    static Flow FollowArray(BuiltinInst literal, Uses uses) {
+        var flow = new Flow();
+        var pending = new Stack<SilValue>();
+        var arguments = new List<SilArgument>();
+        var stores = new List<StoreInst>();
+
+        void Push(SilValue value) {
+            if (value is AllocStackInst slot ? flow.Slots.Add(slot) : flow.Values.Add(value)) {
+                pending.Push(value);
+            }
+        }
+
+        // The array is the first operand, and no other.
+        static bool First(BuiltinInst builtin, SilValue value) =>
+            builtin.Operands.Count > 0 && ReferenceEquals(builtin.Operands[0], value) && !builtin.Operands.Skip(1).Any(o => ReferenceEquals(o, value));
+
+        Push(literal);
+        while (pending.TryPop(out var current) && !flow.Reads) {
+            if (current is AllocStackInst slot) {
+                flow.Reads = slot.Unmanaged || slot.ElementType is not ArrayType || !Slot(slot);
+                continue;
+            }
+
+            if (current is SilArgument argument) {
+                arguments.Add(argument);
+            }
+
+            foreach (var user in uses.Of(current)) {
+                if (!Value(user, current)) {
+                    flow.Reads = true;
+                    break;
+                }
+            }
+        }
+
+        if (flow.Reads || !Joins(arguments, flow)) {
+            flow.Reads = true;
+            return flow;
+        }
+
+        // A slot holds this array alone, and it is never stored over another, whose release would read that one's header.
+        foreach (var store in stores) {
+            if (!flow.Values.Contains(store.Value) || store.Kind == StoreKind.Assign && MayHold((AllocStackInst)store.Address, store)) {
+                flow.Reads = true;
+                return flow;
+            }
+        }
+
+        return flow;
+
+        bool Slot(AllocStackInst slot) {
+            foreach (var user in uses.Of(slot)) {
+                switch (user) {
+                    case StoreInst store when ReferenceEquals(store.Address, slot) && !ReferenceEquals(store.Value, slot):
+                        stores.Add(store);
+                        break;
+
+                    case LoadBorrowInst:
+                    case LoadInst { Kind: LoadKind.Take }:
+                        Push(user);
+                        break;
+
+                    case DestroyAddrInst { Uncounted: true }:
+                        flow.Destroys.Add(user);
+                        break;
+
+                    case DeallocStackInst:
+                        break;
+
+                    // Written or addressed in place: the only reference, its elements where they were made.
+                    case BuiltinInst { Name: "array_set" or "array_set_unique" or "array_element_addr" or "array_element_addr_unique" or "array_make_unique" } change
+                        when First(change, slot):
+                        break;
+
+                    default:
+                        return false;
+                }
+            }
+
+            return true;
+        }
+
+        bool Value(SilInstruction user, SilValue value) {
+            switch (user) {
+                case BuiltinInst { Name: "array_count" or "array_get" or "array_get_borrowed" } read when First(read, value):
+                case EndBorrowInst:
+                    return true;
+
+                case DestroyValueInst { Uncounted: true }:
+                    flow.Destroys.Add(user);
+                    return true;
+
+                case StoreInst store when ReferenceEquals(store.Value, value) && store.Address is AllocStackInst slot:
+                    Push(slot);
+                    return true;
+
+                case BranchInst branch:
+                    for (var i = 0; i < branch.Operands.Count; i++) {
+                        if (ReferenceEquals(branch.Operands[i], value)) {
+                            Push(branch.Target.Arguments[i]);
+                        }
+                    }
+
+                    return true;
+
+                case CondBranchInst condition when !ReferenceEquals(condition.Condition, value): {
+                    var trueArguments = condition.TrueArguments.ToList();
+                    var falseArguments = condition.FalseArguments.ToList();
+                    for (var i = 0; i < trueArguments.Count; i++) {
+                        if (ReferenceEquals(trueArguments[i], value)) {
+                            Push(condition.WhenTrue.Arguments[i]);
+                        }
+                    }
+
+                    for (var i = 0; i < falseArguments.Count; i++) {
+                        if (ReferenceEquals(falseArguments[i], value)) {
+                            Push(condition.WhenFalse.Arguments[i]);
+                        }
+                    }
+
+                    return true;
+                }
+
+                default:
+                    return false;
+            }
+        }
+    }
+
+    /// <summary>A block argument is only such a value when every branch to it brings one.</summary>
+    static bool Joins(List<SilArgument> arguments, Flow flow) {
+        foreach (var argument in arguments) {
+            var index = argument.Block.Arguments.IndexOf(argument);
+            foreach (var block in argument.Block.Function.Blocks) {
+                if (block.Instructions.Count == 0 || !block.Successors.Contains(argument.Block)) {
+                    continue;
+                }
+
+                switch (block.Instructions[^1]) {
+                    case BranchInst branch when !flow.Values.Contains(branch.Operands[index]):
+                    case CondBranchInst condition when ReferenceEquals(condition.WhenTrue, argument.Block) && !flow.Values.Contains(condition.TrueArguments.ElementAt(index)):
+                    case CondBranchInst condition2 when ReferenceEquals(condition2.WhenFalse, argument.Block) && !flow.Values.Contains(condition2.FalseArguments.ElementAt(index)):
+                    case not (BranchInst or CondBranchInst):
+                        return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>A reference's type: a class's, or an object of a class not known (a closure's context).</summary>
     static bool IsReference(SilType type) => type is ClassType || ReferenceEquals(type, SilType.Object);
 
@@ -173,23 +384,9 @@ public static class StackHeaders {
             return flow;
         }
 
-        // A block argument is only such an object when every branch to it brings one.
-        foreach (var argument in arguments) {
-            var index = argument.Block.Arguments.IndexOf(argument);
-            foreach (var block in argument.Block.Function.Blocks) {
-                if (block.Instructions.Count == 0 || !block.Successors.Contains(argument.Block)) {
-                    continue;
-                }
-
-                switch (block.Instructions[^1]) {
-                    case BranchInst branch when !flow.Values.Contains(branch.Operands[index]):
-                    case CondBranchInst condition when ReferenceEquals(condition.WhenTrue, argument.Block) && !flow.Values.Contains(condition.TrueArguments.ElementAt(index)):
-                    case CondBranchInst condition2 when ReferenceEquals(condition2.WhenFalse, argument.Block) && !flow.Values.Contains(condition2.FalseArguments.ElementAt(index)):
-                    case not (BranchInst or CondBranchInst):
-                        flow.Reads = true;
-                        return flow;
-                }
-            }
+        if (!Joins(arguments, flow)) {
+            flow.Reads = true;
+            return flow;
         }
 
         // A slot holds such objects alone, and one is never stored over
@@ -385,4 +582,22 @@ public sealed class HeaderlessObjects {
 
     /// <summary>The uncounted destroys of such an object, of a slot holding one, or of a closure made with one.</summary>
     public Dictionary<SilInstruction, AllocRefInst> Destroys { get; } = new(ReferenceEqualityComparer.Instance);
+}
+
+/// <summary>
+///     The array literals a function makes in its frame with no header
+///     (<see cref="StackHeaders.FindArrays" />): each its elements alone, the
+///     values and slots that are it, and its destroys, which do nothing.
+/// </summary>
+public sealed class HeaderlessArrays {
+    public static HeaderlessArrays None { get; } = new();
+
+    /// <summary>Each such literal: its count is its operands'.</summary>
+    public HashSet<BuiltinInst> Arrays { get; } = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>The values that are such an array, and the slots that hold one.</summary>
+    public Dictionary<SilValue, BuiltinInst> Holders { get; } = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Their uncounted destroys: of elements with nothing to release, nothing.</summary>
+    public HashSet<SilInstruction> Destroys { get; } = new(ReferenceEqualityComparer.Instance);
 }

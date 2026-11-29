@@ -173,4 +173,63 @@ public sealed class StackHeadersTests {
             TypeLayout.PointerBytes = saved;
         }
     }
+
+    const string Arrays = """
+                          @inline(never)
+                          fn total(_ values: Int[>..]) -> Int {
+                              var sum = 0
+                              for v in values {
+                                  sum = sum + v
+                              }
+                              return sum
+                          }
+
+                          fn read(_ i: Int) -> Int {
+                              let a = [i, i + 1, i + 2]
+                              return a.count + a[i % 3]
+                          }
+
+                          fn written(_ i: Int) -> Int {
+                              var b: Int[>..] = [i, 2, 3, 4]
+                              b[i % 4] = 7
+                              return b[0] + b[3]
+                          }
+
+                          fn grown(_ i: Int) -> Int {
+                              var c: Int[>..] = [i, 2]
+                              c.append(i)
+                              return c.count
+                          }
+
+                          fn lent(_ i: Int) -> Int {
+                              let d: Int[>..] = [i, i]
+                              return total(d)
+                          }
+
+                          fn names(_ s: String) -> Int {
+                              let e = [s, s]
+                              return e.count
+                          }
+                          """;
+
+    /// <summary>
+    ///     An array literal in the frame that is only counted, read and
+    ///     written in place is its elements alone; one grown, handed to a
+    ///     callee, or of elements a destroy releases keeps its header.
+    /// </summary>
+    [Theory]
+    [InlineData("M.read", true)]
+    [InlineData("M.written", true)]
+    [InlineData("M.grown", false)]
+    [InlineData("M.lent", false)]
+    [InlineData("M.names", false)]
+    public void AnArrayLiteralOnlyReadAndWrittenInPlaceHasNoHeader(string function, bool headerless) {
+        var module = Lowered(Arrays, SilPassManager.Default);
+        var literals = module.Find(function)!.Blocks.SelectMany(static b => b.Instructions.OfType<BuiltinInst>())
+            .Where(static b => b.Name is "array_literal_stack")
+            .ToList();
+        Assert.NotEmpty(literals);
+        var arrays = StackHeaders.FindArrays(module.Find(function)!);
+        Assert.All(literals, l => Assert.Equal(headerless, arrays.Arrays.Contains(l)));
+    }
 }

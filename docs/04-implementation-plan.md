@@ -838,8 +838,17 @@ its fields alone, the header's bytes left out of the frame (all 16 on a
 is at 16, so that every field stays aligned as on the heap); handed to
 one, it is laid out whole, the header never written. Its destroy is its
 deinits and its fields' releases, inline, with no call to the runtime.
-Arrays and inline blocks keep their headers: the runtime's operations on
-them read the count and whether the block is still in the frame. The JSON program loses
+An array literal in the frame of elements with nothing to release, that
+nothing copies and that is only counted, read, and written or addressed in
+place — it, the slots it is kept in, and what is borrowed or taken out of
+them — is its elements alone (`StackHeaders.FindArrays`): the only reference
+to elements that never grow or move, its count is the literal's, a constant,
+its index checked against it, and its destroy is nothing. One appended to,
+sliced, iterated (which copies it), handed to a callee or the runtime, of
+elements a destroy releases, or built with debug information keeps its
+header, which the runtime's operations read for the count, the capacity, the
+elements' address and whether they are still in the frame. Inline blocks
+keep theirs: every operation on one is the runtime's. The JSON program loses
 187 allocations; the order record of §3.8 loses all of them. A loop of
 100,000 turns that calls a closure capturing its counter, makes an object,
 and reads an array literal made 500,001 allocations and makes 1. Orders' four
@@ -1590,8 +1599,8 @@ in the frame. Not yet: hoisting a release out of a loop when the value it
 releases is not a `let` the loop borrows (the general case of docs/02
 §2.2's release hoisting and sinking); updating an entry in place rather
 than copying it out and back (words' remaining 400,000); the header of an
-array or inline block in the frame, which the runtime's operations on them
-read; a copy of an upcast of an object made
+array in the frame that is grown, sliced or lent, and of an inline block in
+the frame, which the runtime's operations on them read; a copy of an upcast of an object made
 in the function (shapes' boxes); and devirtualising a speculative call by
 profile rather than by class shape.
 

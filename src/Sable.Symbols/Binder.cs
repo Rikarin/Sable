@@ -9142,6 +9142,20 @@ public sealed partial class Binder {
                 continue;
             }
 
+            // A value holds its stored fields alone: a static one is the type's, a computed one is worked out.
+            if (field.IsStatic || field is { IsComputed: true, BackingField: null }) {
+                _diagnostics.Error(
+                    ErrorCode.ERR_NameNotFound,
+                    initializer.NameToken.Span,
+                    $"'{name}' is {(field.IsStatic ? "static" : "computed")}, so a value of '{named.ToDisplayString()}' does not hold it, and it has no place here"
+                );
+                if (initializer.Expression is { } dropped) {
+                    BindExpression(dropped);
+                }
+
+                continue;
+            }
+
             if (!initialized.Add(name)) {
                 _diagnostics.Error(
                     ErrorCode.ERR_DuplicateDeclaration,

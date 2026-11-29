@@ -87,6 +87,8 @@ public sealed class CorpusLoweringTests {
     ///     now, said before lowering is reached.
     /// </summary>
     [Theory]
+    // A record literal of a static field: lowering looked for its place in the value.
+    [InlineData("module M\nstruct Circle {\n    static radius: F64\n}\nfn grow() -> Circle {\n    return Circle { radius: 2.0 }\n}\n", "S2002")]
     // An operator with no body: called, with no function to call.
     [InlineData("module M\nstruct Money {\n    var cents: I64\n    operator == (a: Money, b: Money) -> Bool\n}\nfn same(a: Money, b: Money) -> Bool {\n    return a == b\n}\n", "S3112")]
     public void WhatTheMutationFuzzerFoundIsAnError(string source, string code) {

@@ -27,7 +27,10 @@ testimgari.jpg (arithmetic-coded) and monkey12.jpg (12-bit) must be refused
 as unsupported. Where cjpeg and djpeg are on PATH, testorig.ppm is also
 encoded by cjpeg in each way VARIANTS says, baseline and progressive (of
 cjpeg's own scans, of test.scan's, and of the successive approximations of
-BITS below), and each decoded to exactly what djpeg makes of it."""
+BITS below), and each decoded to exactly what djpeg makes of it; and
+testorig.ppm, and a PGM of its luma, are encoded by Jpeg.encode in each way
+ENCODINGS says, each of which must be byte for byte what `cjpeg -dct int
+-baseline` writes with the same options."""
 
 import lzma
 import pathlib
@@ -322,6 +325,44 @@ BITS_GREY = """0: 0 0 0 1;
 """
 
 
+# What Jpeg.encode is asked of testorig.ppm, and of a PGM of its luma: each
+# quality, 4:4:4 and 4:2:0 (the PGM grey), T.81's Huffman tables or ones
+# made for the image, and no restart markers or one each 7 MCUs.
+ENCODINGS = [(q, sampling, optimized, restart) for q in (1, 5, 25, 50, 75, 90, 95, 100)
+             for sampling in ("444", "420") for optimized in (0, 1) for restart in (0, 7)]
+
+
+def luma(width, height, pixels):
+    """A PGM of the RGB pixels' Y, as libjpeg's rgb_gray_convert makes it."""
+    grey = bytes((19595 * pixels[i] + 38470 * pixels[i + 1] + 7471 * pixels[i + 2] + 32768) >> 16 for i in range(0, width * height * 3, 3))
+    return b"P5\n%d %d\n255\n" % (width, height) + grey
+
+
+def encodings(program, data, tally, scratch):
+    """Jpeg.encode of testorig.ppm and its luma against cjpeg."""
+    width, height, pixels = netpbm((data / "testorig.ppm").read_bytes())
+    grey = scratch / "testorig-grey.pgm"
+    grey.write_bytes(luma(width, height, pixels))
+    cases = []
+    for source in (data / "testorig.ppm", grey):
+        for q, sampling, optimized, restart in ENCODINGS:
+            if source == grey and sampling == "444":
+                continue
+            options = ["-quality", str(q)] + (["-grayscale"] if source == grey else ["-sample", "1x1" if sampling == "444" else "2x2"])
+            options += (["-optimize"] if optimized else []) + (["-restart", f"{restart}B"] if restart else [])
+            name = f"encoded-{source.stem}-q{q}-{sampling}-{optimized}-{restart}"
+            cases.append((source, name, options, f"encode\t{source}\t{scratch / (name + '.jpg')}\t{q}\t{sampling}\t{optimized}\t{restart}"))
+    replies = ask(program, [request for _, _, _, request in cases])
+    for (source, name, options, _), reply in zip(cases, replies):
+        if reply != f"{width} {height}":
+            tally.check("JPEG encoded as cjpeg", False, f"{name}: {reply}")
+            continue
+        expected = subprocess.run(["cjpeg", "-dct", "int", "-baseline", *options, str(source)], check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+        made = (scratch / (name + ".jpg")).read_bytes()
+        first = next((i for i, (a, b) in enumerate(zip(made, expected)) if a != b), min(len(made), len(expected)))
+        tally.check("JPEG encoded as cjpeg", made == expected, f"{name}: {len(made)} bytes where cjpeg writes {len(expected)}, the first apart at {first}")
+
+
 def netpbm(data):
     """A PPM's or a PGM's width, height and pixels as 8-bit RGB."""
     magic, width, height, _, pixels = data.split(maxsplit=4)
@@ -357,8 +398,10 @@ def jpeg(program, data, tally, scratch):
             subprocess.run(["cjpeg", *options, "-outfile", str(path), str(data / "testorig.ppm")], check=True, stderr=subprocess.DEVNULL)
             decoded = subprocess.run(["djpeg", "-dct", "int", "-ppm", str(path)], check=True, stdout=subprocess.PIPE).stdout
             expected[path] = netpbm(decoded)
+        encodings(program, data, tally, scratch)
     else:
         tally.skip("JPEG variants", "no cjpeg and djpeg on PATH")
+        tally.skip("JPEG encoded as cjpeg", "no cjpeg and djpeg on PATH")
     paths = list(expected) + list(refused)
     replies = ask(program, [f"decode\t{path}\t{scratch / (path.stem + '.rgba')}" for path in paths])
     for path, reply in zip(paths, replies):

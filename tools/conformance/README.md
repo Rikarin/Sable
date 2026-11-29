@@ -141,9 +141,13 @@ arithmetic-coded and the 12-bit image must be refused as unsupported. Where
 `cjpeg` and `djpeg` are on PATH, `testorig.ppm` is also encoded by cjpeg with
 each sampling (4:4:4, 4:2:2, 4:4:0, 4:2:0, 4:1:1, 4:1:0), as grey and as RGB,
 with restart intervals, optimised tables, qualities of 5 and 100 and a scan a
-component, and each decode compared with djpeg's. The small JPEGs of
-`tests/lib/Sable.Drawing/images/` are made the same way, by
-`drawing/jpeg-fixtures.py`.
+component, and each decode compared with djpeg's; and `testorig.ppm` and a
+PGM of its luma are encoded by `Jpeg.encode` at qualities of 1 to 100, 4:4:4
+and 4:2:0, with T.81's Huffman tables and with optimised ones, with and
+without restart markers, each of which must be byte for byte what
+`cjpeg -dct int -baseline` writes with the same options (96 of them). The
+small JPEGs of `tests/lib/Sable.Drawing/images/` are made the same way, by
+`drawing/jpeg-fixtures.py`, and the encoder's tests compare with them.
 Each invalid one's frames must be refused, and its default image still read.
 
 ## hashing: xxHash's sanity vectors, and the CRC catalogue

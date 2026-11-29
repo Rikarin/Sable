@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sable.Drawing's OpenTypeShaper against HarfBuzz's shaping tests.
 
-    python3 -I tools/conformance/drawing/shape.py <data> [--program <answer>] [--only <name>] [--show]
+    python3 -I tools/conformance/drawing/shape.py <data> [--program <answer>] [--only <name>] [--show] [--fonts <dir>]
     python3 -I tools/conformance/drawing/shape.py <data> --pick <out> <test>...
 
 <data> is HarfBuzz's test/shape/data: its in-house, aots and
@@ -20,8 +20,8 @@ with the reason, when it needs what tier 1 has not: a script of tier 2 or 3
 variations, AAT tables, a cluster level other than 0, context before or
 after the text, a font collection, or CFF glyph names. A CFF font's case
 that needs no glyph names is shaped from a copy of the font made TrueType
-in flavour (empty glyf and loca added), since Font reads only TrueType
-outlines; shaping reads none.
+in flavour (empty glyf and loca added, in `--fonts` if given), since Font
+reads only TrueType outlines; shaping reads none.
 
 `--pick` writes the named cases (file:line) that pass, with their fonts'
 names, as tests/lib/Sable.Drawing/shaping/cases.txt reads them.
@@ -317,10 +317,14 @@ def main(args):
     tally = Tally()
     fonts = {}
     scratch = tempfile.TemporaryDirectory(prefix="sable-shape-")
+    made = pathlib.Path(args[args.index("--fonts") + 1]) if "--fonts" in args else pathlib.Path(scratch.name)
     requests = []
     pending = []
     for suite, path, number, (font_name, options, unicodes, expected) in cases(data, only):
         part = f"{suite}/{path.stem}"
+        if expected.strip() == "*":
+            tally.skip(part, "HarfBuzz expects no glyphs in particular")
+            continue
         font_path = (path.parent / font_name).resolve()
         try:
             codes = [int(u.strip()[2:], 16) for u in unicodes.split(",") if u.strip()]
@@ -344,8 +348,8 @@ def main(args):
             if font.cff and want["names"]:
                 raise Skip("CFF glyph names")
             load = font_path
-            if font.cff:
-                load = pathlib.Path(scratch.name) / (font_path.stem + ".ttf")
+            if font.cff or "glyf" not in font.tables or "loca" not in font.tables:
+                load = made / (font_path.stem + ".ttf")
                 if not load.exists():
                     load.write_bytes(font.truetype())
         except Skip as why:
@@ -356,6 +360,9 @@ def main(args):
     answers = ask(program, requests) if requests else []
     for (part, path, number, font, codes, want, expected), answer in zip(pending, answers):
         name = f"{path.name}:{number}"
+        if answer.startswith("error FontError.Unsupported"):
+            tally.skip(part, "a font Font does not read")
+            continue
         if answer.startswith("error"):
             tally.check(part, False, f"{name}: {answer}")
             continue

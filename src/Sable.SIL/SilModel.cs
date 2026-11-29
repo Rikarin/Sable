@@ -937,6 +937,9 @@ public abstract class SilInstruction : SilValue {
 
     internal void SetOperand(int index, SilValue value) => _operands[index] = value;
 
+    /// <summary>All its operands replaced: a call's, given other arguments (<see cref="ExplodeArguments" />).</summary>
+    internal void ReplaceOperands(SilValue[] operands) => _operands = operands;
+
     /// <summary>
     ///     A copy, for another block — what the inliner makes of a callee's
     ///     body: the same operands, each passed through <paramref name="value" />,

@@ -1147,6 +1147,56 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     A struct parameter only read fields of is passed as those fields:
+    ///     a method's self too, and one passed on to such a callee, which is
+    ///     changed first; the code of a function used as a value keeps its
+    ///     signature, and one that reads every field does; what each
+    ///     computes is the same.
+    /// </summary>
+    [Fact]
+    public void AStructOnlyReadFieldsOfIsPassedAsThem() {
+        var module = Lowered(
+            """
+            struct Big {
+                var a: Int
+                var b: Int
+                var c: Int
+                var d: Int
+                var e: Int
+                var f: Int
+                @inline(never) fn ends() -> Int { return a * 10 + f }
+            }
+            @inline(never) fn outer(_ big: Big, _ k: Int) -> Int { return big.ends() + big.c * k }
+            @inline(never) fn valued(_ big: Big) -> Int { return big.b }
+            @inline(never) fn whole(_ big: Big) -> Int { return big.a + big.b + big.c + big.d + big.e + big.f }
+            @inline(never) fn call(_ f: (Big) -> Int, _ big: Big) -> Int { return f(big) }
+            fn main() {
+                var total = 0
+                for i in 0..<3 {
+                    let big = Big(a: i, b: 2, c: 3, d: 4, e: 5, f: 6)
+                    total += outer(big, i) + call(valued, big) + valued(big) + whole(big)
+                }
+                print(total)
+            }
+            """
+        );
+
+        SilPassManager.Run(module, SilPassManager.Optimising);
+
+        Assert.Equal("(Int, Int) -> Int", module.Find("M.Big.ends")!.Type.ToString());
+        Assert.Equal("(Int, Int, Int, Int) -> Int", module.Find("M.outer")!.Type.ToString());
+        Assert.Equal(["big.a", "big.c", "big.f", "k"], module.Find("M.outer")!.ParameterNames);
+        // Used as a value, it is called by a thunk, which keeps the signature a closure's code has.
+        Assert.Equal("(Int) -> Int", module.Find("M.valued")!.Type.ToString());
+        Assert.Equal("(M.Big, Object) -> Int", module.Find("M.valued$thunk")!.Type.ToString());
+        Assert.Equal("(M.Big) -> Int", module.Find("M.whole")!.Type.ToString());
+        var interpreter = new SilInterpreter(module);
+        interpreter.Run("M.main");
+        Assert.Equal("132\n", interpreter.Output.ToString());
+        Assert.DoesNotContain(SilPassManager.ForLevel("0"), static p => p is ExplodeArguments);
+    }
+
+    /// <summary>
     ///     A closure that does not throw, given where one that throws is
     ///     wanted, is a conversion thunk's: specialised for its code, it needs
     ///     no box, and the loop's copy calls it inlined. One that does throw

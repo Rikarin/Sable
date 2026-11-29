@@ -192,7 +192,8 @@ public sealed partial class DebuggerFormatterTests {
     ///     archive, compiled optimised (#298). Otherwise the program is
     ///     compiled whole, the library's code with it, unoptimised.
     /// </param>
-    static async Task<string> Run(string lldb, string source, string fileName, IReadOnlyList<string> commands, bool separately = false) {
+    /// <param name="optimised">Compiled whole with the optimising SIL passes, which inline (#183).</param>
+    static async Task<string> Run(string lldb, string source, string fileName, IReadOnlyList<string> commands, bool separately = false, bool optimised = false) {
         var directory = Directory.CreateTempSubdirectory("sable-formatters-");
         try {
             var sourcePath = Path.Combine(directory.FullName, fileName);
@@ -205,7 +206,7 @@ public sealed partial class DebuggerFormatterTests {
                 Assert.True(outcome.Succeeded, string.Join("\n", outcome.Errors));
                 Assert.Null(outcome.FellBack);
             } else {
-                var result = Pipeline.Compile(new SourceText(source, fileName), directory.FullName);
+                var result = Pipeline.Compile(new SourceText(source, fileName), directory.FullName, optimised: optimised);
                 Assert.True(result.Succeeded, string.Join("\n", result.Errors));
 
                 var build = NativeBuild.Build(result.LlvmIr!, executable, debug: true);

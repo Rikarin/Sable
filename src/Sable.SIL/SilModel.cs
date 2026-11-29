@@ -886,9 +886,24 @@ public sealed class SilArgument(SilBlock block, SilType type, bool guaranteed = 
 ///     column, and the lexical scope it is in — 0 for the function's own,
 ///     otherwise one of <see cref="SilFunction.Scopes" />, counted from 1.
 /// </summary>
+/// <remarks>
+///     Code the inliner copied keeps the call's position, which is what every
+///     pass and a trap's message go by; <see cref="Inlined" /> says where in
+///     the callee it was written, for a debugger to show the inlined frame.
+/// </remarks>
 public readonly record struct SilLocation(int Line, int Column, int Scope = 0) {
+    /// <summary>For code inlined at this position: the function it was copied from, and its place there; null for code written here.</summary>
+    public SilInlined? Inlined { get; init; }
+
     public override string ToString() => $"{Line}:{Column}";
 }
+
+/// <summary>
+///     Where inlined code was written: in <paramref name="Callee" />, at
+///     <paramref name="At" /> — whose own <see cref="SilLocation.Inlined" />
+///     goes on, for code the callee had inlined in turn.
+/// </summary>
+public sealed record SilInlined(SilFunction Callee, SilLocation At);
 
 /// <summary>A block of a function's source that its locals can be declared in: the scope it is inside (0 for the function's), and where it starts.</summary>
 public readonly record struct SilScope(int Parent, int Line, int Column);

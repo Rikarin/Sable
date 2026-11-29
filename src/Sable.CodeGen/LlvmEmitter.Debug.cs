@@ -171,6 +171,10 @@ public sealed partial class LlvmEmitter {
         ///     demangle it, and the prefix would only be noise there.
         /// </remarks>
         public string Subprogram(SilFunction function) {
+            if (_subprograms.TryGetValue(function.Name, out var known)) {
+                return known;
+            }
+
             var artificial = function.SourceFile is null;
             var file = FileOf(function);
             var line = artificial ? 0 : function.Line;
@@ -200,16 +204,53 @@ public sealed partial class LlvmEmitter {
                 }
             }
 
-            return Node(
+            return _subprograms[function.Name] = Node(
                 $"!DISubprogram(name: {Quote(function.DisplayName ?? function.Name)}, scope: {file}, file: {file}, "
                 + $"line: {line}, type: {Subroutine(function.Type)}, scopeLine: {scopeLine}, {(artificial ? "flags: DIFlagArtificial, " : "")}spFlags: DISPFlagDefinition, unit: {Unit}, {trampoline})".Replace(", )", ")", StringComparison.Ordinal),
                 distinct: true
             );
         }
 
-        /// <summary>A block within a function, inside another scope: its own, for every block.</summary>
-        public string LexicalBlock(string parent, string file, int line, int column) =>
-            Node($"!DILexicalBlock(scope: {parent}, file: {file}, line: {line}, column: {column})", distinct: true);
+        /// <summary>Each function's subprogram, by name: its own code and every copy the inliner made of it share it.</summary>
+        readonly Dictionary<string, string> _subprograms = new(StringComparer.Ordinal);
+
+        /// <summary>The lexical blocks' nodes, by function and scope, made as an instruction or a variable is first in one.</summary>
+        readonly Dictionary<(string Function, int Scope), string> _blocks = [];
+
+        /// <summary>
+        ///     The node for a lexical scope of the function: the subprogram
+        ///     for its own (0), else a block inside its parent's. One the
+        ///     function does not know — code a pass cloned — is the function's.
+        /// </summary>
+        public string Scope(SilFunction function, int scope) {
+            if (scope <= 0 || scope > function.Scopes.Count) {
+                return Subprogram(function);
+            }
+
+            if (!_blocks.TryGetValue((function.Name, scope), out var node)) {
+                var (parent, line, column) = function.Scopes[scope - 1];
+                _blocks[(function.Name, scope)] = node = Node($"!DILexicalBlock(scope: {Scope(function, parent)}, file: {FileOf(function)}, line: {line}, column: {column})", distinct: true);
+            }
+
+            return node;
+        }
+
+        /// <summary>
+        ///     The location of code in <paramref name="function" /> at
+        ///     <paramref name="location" />: for code the SIL inliner copied
+        ///     there, where it was written, in its callee's scope, inlined at
+        ///     the call — and so on out, for a callee's own inlined code — so
+        ///     that a backtrace shows the inlined frames, and a breakpoint on
+        ///     a line or a function inlined is found in every copy.
+        /// </summary>
+        public string Location(SilFunction function, SilLocation location) {
+            var here = Location(location.Line, location.Column, Scope(function, location.Scope));
+            for (var at = location; at.Inlined is { } inlined; at = inlined.At) {
+                here = Node($"!DILocation(line: {inlined.At.Line}, column: {inlined.At.Column}, scope: {Scope(inlined.Callee, inlined.At.Scope)}, inlinedAt: {here})");
+            }
+
+            return here;
+        }
 
         readonly List<string> _globals = [];
 

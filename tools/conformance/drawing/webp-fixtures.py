@@ -22,7 +22,13 @@ profile and an EXIF of orientation 6 set by webpmux.
 The lossy ones (VP8) are of qualities high and low, of sharp_yuv, of the
 simple loop filter and a sharpness, opaque (a simple file, no ALPH) and with
 alpha, compressed as VP8L (filtered as cwebp finds best), raw, and
-quantised to levels (-alpha_q)."""
+quantised to levels (-alpha_q).
+
+    python3 -I tools/conformance/drawing/webp-fixtures.py --bench
+
+writes instead the lossy WebP that benchmarks/library/webp-decode-lossy
+decodes, of BENCH_WIDTH by BENCH_HEIGHT, as base64 between the markers of
+its program and its .NET port."""
 
 import pathlib
 import re
@@ -172,7 +178,50 @@ def composite(animated, directory):
     return shown, len(rows)
 
 
+BENCH_WIDTH, BENCH_HEIGHT = 512, 384
+BENCH = ROOT / "benchmarks/library/webp-decode-lossy"
+
+
+def bench_picture():
+    """Gradients, rings, hard edges and a little noise: what a photograph's
+    blocks are like, of every mode."""
+    state = 5
+    pixels = []
+    for y in range(BENCH_HEIGHT):
+        for x in range(BENCH_WIDTH):
+            state = (state * 1103515245 + 12345) & 0xFFFFFFFF
+            noise = (state >> 30) - 2
+            ring = int(((x - 300) ** 2 + (y - 170) ** 2) ** 0.5) // 16 % 2
+            r = (x * 255 // BENCH_WIDTH + noise) & 0xFF
+            g = (y * 255 // BENCH_HEIGHT + 40 * ring) & 0xFF
+            b = 200 if (x // 64 + y // 48) % 2 == 0 else 60
+            pixels.append((r, g, (b + noise) & 0xFF, 255))
+    return pixels
+
+
+def bench():
+    import base64
+    with tempfile.TemporaryDirectory() as scratch:
+        source = pathlib.Path(scratch) / "bench.pam"
+        write_pam(source, bench_picture(), BENCH_WIDTH, BENCH_HEIGHT)
+        target = pathlib.Path(scratch) / "bench.webp"
+        subprocess.run(["cwebp", "-quiet", "-q", "80", str(source), "-o", str(target)], check=True)
+        text = base64.b64encode(target.read_bytes()).decode()
+    lines = [text[i:i + 96] for i in range(0, len(text), 96)]
+    for name, quote in [("webp-decode-lossy.sb", '"'), ("webp-decode-lossy.cs", '"')]:
+        path = BENCH / name
+        code = path.read_text()
+        start = code.index("// sample start\n") + len("// sample start\n")
+        end = code.index("    // sample end")
+        body = "".join(f"    {quote}{line}{quote},\n" for line in lines)
+        path.write_text(code[:start] + body + code[end:])
+    print(f"wrote {len(lines)} lines of base64 to {BENCH}")
+
+
 def main():
+    if "--bench" in sys.argv:
+        bench()
+        return
     for tool in ["cwebp", "dwebp", "img2webp", "webpmux"]:
         if shutil.which(tool) is None:
             sys.exit(f"{tool} is not on PATH")

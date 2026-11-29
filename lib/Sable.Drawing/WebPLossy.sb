@@ -198,7 +198,7 @@ struct VP8Decoder {
     var dq: Int[>..] = Int[>..](repeating: 0, count: 24)
     /// The probabilities of the tokens, of each type, coefficient (its
     /// band's), context and node: ((t × 17 + n) × 3 + c) × 11.
-    var probs: Int[>..] = Int[>..](repeating: 0, count: 2244)
+    var probs: U8[>..] = U8[>..](repeating: 0, count: 2244)
     var useSkip: Bool = false
     var skipProb: Int = 0
 
@@ -379,9 +379,9 @@ struct VP8Decoder {
     /// The probabilities of the tokens, the defaults as updated (RFC 6386
     /// §13.4), and of a macroblock being skipped.
     mutating fn readProbabilities() {
-        var read = Int[>..](repeating: 0, count: 1056)
+        var read = U8[>..](repeating: 0, count: 1056)
         for i in 0..<1056 {
-            read[i] = first.bit(Int(vp8CoeffUpdateProbs[i])) == 1 ? first.literal(8) : Int(vp8DefaultCoeffProbs[i])
+            read[i] = first.bit(Int(vp8CoeffUpdateProbs[i])) == 1 ? U8(first.literal(8)) : vp8DefaultCoeffProbs[i]
         }
         for t in 0..<4 {
             for n in 0..<17 {
@@ -413,11 +413,13 @@ struct VP8Decoder {
         var tops = U8[>..](repeating: 0, count: mbw * 32)
         // Of each column, the modes of the 4×4 blocks above, and the flags of
         // which of its blocks above have coefficients (and its Y2's).
-        var intraTop = Int[>..](repeating: 0, count: mbw * 4)
+        var intraTop = U8[>..](repeating: 0, count: mbw * 4)
         var nzTop = Int[>..](repeating: 0, count: mbw)
         var nzDcTop = Int[>..](repeating: 0, count: mbw)
         var intraLeft = Int[>..](repeating: 0, count: 4)
         var modes = Int[>..](repeating: 0, count: 16)
+        var dc = I16[>..](repeating: 0, count: 16)
+        var tmp = Int[>..](repeating: 0, count: 16)
         var coeffs = I16[>..](repeating: 0, count: 384)
         var rowFilters = VP8FilterInfo[>..](repeating: VP8FilterInfo(), count: mbw)
         let partsMask = parts.count - 1
@@ -442,20 +444,20 @@ struct VP8Decoder {
                     let ymode = first.bit(156) == 1 ? (first.bit(128) == 1 ? 1 : 3) : (first.bit(163) == 1 ? 2 : 0)
                     modes[0] = ymode
                     for i in 0..<4 {
-                        intraTop[4 * mbX + i] = ymode
+                        intraTop[4 * mbX + i] = U8(ymode)
                         intraLeft[i] = ymode
                     }
                 } else {
                     for row in 0..<4 {
                         var ymode = intraLeft[row]
                         for col in 0..<4 {
-                            let prob = (intraTop[4 * mbX + col] * 10 + ymode) * 9
+                            let prob = (Int(intraTop[4 * mbX + col]) * 10 + ymode) * 9
                             var i = vp8ModeTree[first.bit(Int(vp8ModeProbs[prob]))]
                             while i > 0 {
                                 i = vp8ModeTree[2 * i + first.bit(Int(vp8ModeProbs[prob + i]))]
                             }
                             ymode = -i
-                            intraTop[4 * mbX + col] = ymode
+                            intraTop[4 * mbX + col] = U8(ymode)
                             modes[4 * row + col] = ymode
                         }
                         intraLeft[row] = ymode
@@ -475,14 +477,16 @@ struct VP8Decoder {
                     var firstCoeff = 0
                     var acType = 3
                     if !is4x4 {
-                        var dc = I16[>..](repeating: 0, count: 16)
+                        for i in 0..<16 {
+                            dc[i] = 0
+                        }
                         let ctx = nzDcTop[mbX] + nzDcLeft
                         let nz = vp8Coefficients(&tokens, probs, 1, ctx, dq[q + 2], dq[q + 3], 0, &dc, 0)
                         let flag = nz > 0 ? 1 : 0
                         nzDcTop[mbX] = flag
                         nzDcLeft = flag
                         if nz > 1 {
-                            inverseWht(dc, &coeffs)
+                            inverseWht(dc, &coeffs, &tmp)
                         } else {
                             let dc0 = I16((Int(dc[0]) + 3) >> 3)
                             for i in 0..<16 {
@@ -553,7 +557,7 @@ struct VP8Decoder {
                     info.innerEdges = info.innerEdges || !allZero
                     rowFilters[mbX] = info
                 }
-                reconstruct(&work, &tops, mbX, mbY, is4x4, modes, uvMode, coeffs, nonZeroY, nonZeroUV)
+                reconstruct(&work, &tmp, &tops, mbX, mbY, is4x4, modes, uvMode, coeffs, nonZeroY, nonZeroUV)
                 // Into the planes.
                 let yAt = mbY * 16 * yStride + mbX * 16
                 for j in 0..<16 {
@@ -611,7 +615,7 @@ struct VP8Decoder {
 
     /// The macroblock predicted and its residue added, in the buffer, as
     /// libwebp's `ReconstructRow` does.
-    fn reconstruct(_ work: inout U8[>..], _ tops: inout U8[>..], _ mbX: Int, _ mbY: Int, _ is4x4: Bool, _ modes: Int[:], _ uvMode: Int, _ coeffs: I16[:], _ nonZeroY: Int, _ nonZeroUV: Int) {
+    fn reconstruct(_ work: inout U8[>..], _ tmp: inout Int[>..], _ tops: inout U8[>..], _ mbX: Int, _ mbY: Int, _ is4x4: Bool, _ modes: Int[:], _ uvMode: Int, _ coeffs: I16[:], _ nonZeroY: Int, _ nonZeroUV: Int) {
         if mbX > 0 {
             // The right column of the macroblock before is the left of this.
             for j in -1..<16 {
@@ -657,7 +661,7 @@ struct VP8Decoder {
             for n in 0..<16 {
                 let at = vp8YOff + (n >> 2) * 4 * vp8Bps + (n & 3) * 4
                 predict4(&work, at, modes[n])
-                addTransform(&work, at, coeffs, 16 * n, bits >> 30 & 3)
+                addTransform(&work, &tmp, at, coeffs, 16 * n, bits >> 30 & 3)
                 bits <<= 2
             }
         } else {
@@ -665,7 +669,7 @@ struct VP8Decoder {
             if bits != 0 {
                 for n in 0..<16 {
                     let at = vp8YOff + (n >> 2) * 4 * vp8Bps + (n & 3) * 4
-                    addTransform(&work, at, coeffs, 16 * n, bits >> 30 & 3)
+                    addTransform(&work, &tmp, at, coeffs, 16 * n, bits >> 30 & 3)
                     bits <<= 2
                 }
             }
@@ -675,8 +679,8 @@ struct VP8Decoder {
         predict16(&work, vp8VOff, uvPred, 8)
         for n in 0..<4 {
             let off = (n >> 1) * 4 * vp8Bps + (n & 1) * 4
-            addTransform(&work, vp8UOff + off, coeffs, 256 + 16 * n, nonZeroUV >> (6 - 2 * n) & 3)
-            addTransform(&work, vp8VOff + off, coeffs, 320 + 16 * n, nonZeroUV >> (14 - 2 * n) & 3)
+            addTransform(&work, &tmp, vp8UOff + off, coeffs, 256 + 16 * n, nonZeroUV >> (6 - 2 * n) & 3)
+            addTransform(&work, &tmp, vp8VOff + off, coeffs, 320 + 16 * n, nonZeroUV >> (14 - 2 * n) & 3)
         }
         if mbY < mbh - 1 {
             for i in 0..<16 {
@@ -765,22 +769,22 @@ fn checkMode(_ mbX: Int, _ mbY: Int, _ mode: Int) -> Int {
 
 /// A coefficient's size of 2 or more (RFC 6386 §13.2), its tokens read
 /// with the probabilities at `p`.
-fn vp8LargeValue(_ br: inout VP8Bool, _ probs: Int[:], _ p: Int) -> Int {
-    if br.bit(probs[p + 3]) == 0 {
-        if br.bit(probs[p + 4]) == 0 {
+fn vp8LargeValue(_ br: inout VP8Bool, _ probs: U8[:], _ p: Int) -> Int {
+    if br.bit(Int(probs[p + 3])) == 0 {
+        if br.bit(Int(probs[p + 4])) == 0 {
             return 2
         }
-        return 3 + br.bit(probs[p + 5])
+        return 3 + br.bit(Int(probs[p + 5]))
     }
-    if br.bit(probs[p + 6]) == 0 {
-        if br.bit(probs[p + 7]) == 0 {
+    if br.bit(Int(probs[p + 6])) == 0 {
+        if br.bit(Int(probs[p + 7])) == 0 {
             return 5 + br.bit(159)
         }
         let v = 7 + 2 * br.bit(165)
         return v + br.bit(145)
     }
-    let bit1 = br.bit(probs[p + 8])
-    let bit0 = br.bit(probs[p + 9 + bit1])
+    let bit1 = br.bit(Int(probs[p + 8]))
+    let bit0 = br.bit(Int(probs[p + 9 + bit1]))
     let cat = 2 * bit1 + bit0
     var v = 0
     var k = vp8CatStarts[cat]
@@ -794,15 +798,15 @@ fn vp8LargeValue(_ br: inout VP8Bool, _ probs: Int[:], _ p: Int) -> Int {
 /// A block's coefficients from the `first`, of the type and context,
 /// dequantised and put in their places at `base`, as libwebp's
 /// `GetCoeffs`: how many there are to the last that is not zero.
-fn vp8Coefficients(_ br: inout VP8Bool, _ probs: Int[:], _ kind: Int, _ ctx: Int, _ dc: Int, _ ac: Int, _ first: Int, _ block: inout I16[>..], _ base: Int) -> Int {
+fn vp8Coefficients(_ br: inout VP8Bool, _ probs: U8[:], _ kind: Int, _ ctx: Int, _ dc: Int, _ ac: Int, _ first: Int, _ block: inout I16[>..], _ base: Int) -> Int {
     let typeBase = kind * 17
     var n = first
     var p = ((typeBase + n) * 3 + ctx) * 11
     while n < 16 {
-        if br.bit(probs[p]) == 0 {
+        if br.bit(Int(probs[p])) == 0 {
             return n
         }
-        while br.bit(probs[p + 1]) == 0 {
+        while br.bit(Int(probs[p + 1])) == 0 {
             n += 1
             if n == 16 {
                 return 16
@@ -810,7 +814,7 @@ fn vp8Coefficients(_ br: inout VP8Bool, _ probs: Int[:], _ kind: Int, _ ctx: Int
             p = (typeBase + n) * 33
         }
         var v = 1
-        if br.bit(probs[p + 2]) == 0 {
+        if br.bit(Int(probs[p + 2])) == 0 {
             p = (typeBase + n + 1) * 33 + 11
         } else {
             v = vp8LargeValue(&br, probs, p)
@@ -825,8 +829,7 @@ fn vp8Coefficients(_ br: inout VP8Bool, _ probs: Int[:], _ kind: Int, _ ctx: Int
 
 /// The inverse Walsh-Hadamard transform of Y2 (RFC 6386 §14.3): the DC of
 /// each of the 16 blocks.
-fn inverseWht(_ input: I16[:], _ block: inout I16[>..]) {
-    var tmp = Int[>..](repeating: 0, count: 16)
+fn inverseWht(_ input: I16[:], _ block: inout I16[>..], _ tmp: inout Int[>..]) {
     for i in 0..<4 {
         let a0 = Int(input[i]) + Int(input[12 + i])
         let a1 = Int(input[4 + i]) + Int(input[8 + i])
@@ -862,7 +865,7 @@ fn mul2(_ a: Int) -> Int => (a &* 35468) >> 16
 /// The inverse DCT of the block at `from` added to the 4×4 at `at` (RFC
 /// 6386 §14.4), as libwebp's `TransformOne`; of the DC alone where `kind`
 /// is 1, and nothing where it is 0.
-fn addTransform(_ work: inout U8[>..], _ at: Int, _ coeffs: I16[:], _ from: Int, _ kind: Int) {
+fn addTransform(_ work: inout U8[>..], _ tmp: inout Int[>..], _ at: Int, _ coeffs: I16[:], _ from: Int, _ kind: Int) {
     if kind == 0 {
         return
     }
@@ -876,7 +879,6 @@ fn addTransform(_ work: inout U8[>..], _ at: Int, _ coeffs: I16[:], _ from: Int,
         }
         return
     }
-    var tmp = Int[>..](repeating: 0, count: 16)
     for i in 0..<4 {
         let c0 = Int(coeffs[from + i])
         let c4 = Int(coeffs[from + 4 + i])

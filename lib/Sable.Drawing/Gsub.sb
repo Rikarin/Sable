@@ -142,7 +142,7 @@ extension LayoutEngine {
                     if matched.isEmpty {
                         continue
                     }
-                    return i + ligate(matched, data.u16(ligature))
+                    return ligate(matched, data.u16(ligature), depth)
                 }
                 return -1
             }
@@ -155,9 +155,11 @@ extension LayoutEngine {
 
     /// The matched glyphs made the ligature glyph, at the first of them;
     /// the marks between them kept after it, each told which component it
-    /// is on, as HarfBuzz does. How many glyphs the ligature and those
-    /// marks are.
-    mutating fn ligate(_ matched: Int[:], _ ligatureGlyph: Int) -> Int {
+    /// is on, as HarfBuzz does. In a lookup applied along the run (`depth`
+    /// 0) the other components are only marked taken out, and the run is
+    /// closed up once the lookup is done (`compact`), rather than moved for
+    /// each ligature. The index to go on from.
+    mutating fn ligate(_ matched: Int[:], _ ligatureGlyph: Int, _ depth: Int) -> Int {
         let first = matched[0]
         let last = matched[matched.count - 1]
         var allMarks = true
@@ -179,7 +181,6 @@ extension LayoutEngine {
         ligatureInfo.space = 0
         let lastId = glyphs[last].ligature
         let lastComponents = glyphs[last].glyphClass == 2 ? glyphs[last].components : 1
-        var result: LayoutGlyph[>..] = [ligatureInfo]
         var soFar = 0
         var previousComponents = 1
         var k = 0
@@ -188,22 +189,26 @@ extension LayoutEngine {
                 previousComponents = glyphs[j].glyphClass == 2 ? glyphs[j].components : 1
                 soFar += previousComponents
                 k += 1
+                if j > first {
+                    glyphs[j].glyphClass = removedGlyph
+                }
                 continue
             }
-            var mark = glyphs[j]
+            if glyphs[j].glyphClass == removedGlyph {
+                continue
+            }
             if id != 0 {
-                var comp = mark.component
+                var comp = glyphs[j].component
                 if comp == 0 {
                     comp = previousComponents
                 }
-                mark.component = soFar - previousComponents + (comp < previousComponents ? comp : previousComponents)
-                mark.ligature = id
+                glyphs[j].component = soFar - previousComponents + (comp < previousComponents ? comp : previousComponents)
+                glyphs[j].ligature = id
             }
-            result.append(mark)
         }
-        replace(first, last + 1 - first, with: result)
+        glyphs[first] = ligatureInfo
+        var j = last + 1
         if id != 0 && lastId != 0 {
-            var j = first + result.count
             while j < glyphs.count && glyphs[j].ligature == lastId && glyphs[j].glyphClass == 3 {
                 var comp = glyphs[j].component
                 if comp == 0 {
@@ -214,7 +219,38 @@ extension LayoutEngine {
                 j += 1
             }
         }
-        return result.count
+        if depth > 0 {
+            // Within a context, the glyphs are moved now, as the rule's
+            // later lookups follow them by how many there are.
+            var result: LayoutGlyph[>..] = []
+            for g in first..<(last + 1) {
+                if glyphs[g].glyphClass != removedGlyph {
+                    result.append(glyphs[g])
+                }
+            }
+            replace(first, last + 1 - first, with: result)
+            return first + result.count
+        }
+        removed = true
+        return last + 1
+    }
+
+    /// The glyphs a ligature took marked taken out of the run.
+    mutating fn compact() {
+        if !removed {
+            return
+        }
+        var to = 0
+        for from in 0..<glyphs.count {
+            if glyphs[from].glyphClass != removedGlyph {
+                if to != from {
+                    glyphs[to] = glyphs[from]
+                }
+                to += 1
+            }
+        }
+        glyphs.removeLast(glyphs.count - to)
+        removed = false
     }
 
     /// A reverse chained single substitution at the glyph: whether it was

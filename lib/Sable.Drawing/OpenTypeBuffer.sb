@@ -42,6 +42,47 @@ struct SequenceMatcher {
     var classDef: Int
 }
 
+/// Which glyphs a lookup may apply at, as HarfBuzz's set digests have
+/// them: three masks of 64 bits, of a glyph's id and of it shifted by 4 and
+/// by 9. A glyph not in all three is one the lookup does not apply at; one
+/// in them may be.
+struct LayoutDigest {
+    var low: U64
+    var middle: U64
+    var high: U64
+
+    static var empty: LayoutDigest => LayoutDigest(low: 0, middle: 0, high: 0)
+    static var all: LayoutDigest => LayoutDigest(low: ~0, middle: ~0, high: ~0)
+
+    @inline(always)
+    fn mayHave(_ glyph: Int) -> Bool {
+        return ((low >> U64(glyph & 63)) & 1) != 0 && ((middle >> U64((glyph >> 4) & 63)) & 1) != 0 && ((high >> U64((glyph >> 9) & 63)) & 1) != 0
+    }
+
+    mutating fn add(_ first: Int, _ last: Int) {
+        low |= digestRange(first, last, 0)
+        middle |= digestRange(first, last, 4)
+        high |= digestRange(first, last, 9)
+    }
+}
+
+/// The bits of a mask the glyphs `first` to `last`, shifted, set.
+fn digestRange(_ first: Int, _ last: Int, _ shift: Int) -> U64 {
+    let a = first >> shift
+    let b = last >> shift
+    if b - a >= 63 {
+        return ~0
+    }
+    var mask: U64 = 0
+    for k in a...b {
+        mask |= 1 << U64(k & 63)
+    }
+    return mask
+}
+
+/// The class of a glyph a ligature took, until the run is closed up.
+let removedGlyph = -1
+
 /// The deepest nesting of contextual lookups applied.
 let layoutNesting = 16
 
@@ -56,6 +97,7 @@ struct LayoutEngine {
     var nextLigature: Int
     var budget: Int
     var limit: Int
+    var removed: Bool
 
     init(_ glyphs: LayoutGlyph[>..], gdef: GlyphDefinitions, table: LayoutTable) {
         self.glyphs = glyphs
@@ -67,6 +109,7 @@ struct LayoutEngine {
         nextLigature = 1
         budget = 64 * glyphs.count + 4096
         limit = 32 * glyphs.count + 1024
+        removed = false
     }
 
     /// The table's lookups applied from here on: GPOS's after GSUB's.
@@ -76,9 +119,12 @@ struct LayoutEngine {
         substituting = false
     }
 
-    /// Whether a lookup of the flags passes over the glyph.
-    fn skips(_ g: LayoutGlyph, _ flag: Int, _ markSet: Int) -> Bool {
-        let c = g.glyphClass
+    /// Whether a lookup of the flags passes over the glyph at the index.
+    fn skips(_ i: Int, _ flag: Int, _ markSet: Int) -> Bool {
+        let c = glyphs[i].glyphClass
+        if c == removedGlyph {
+            return true
+        }
         if c == 1 {
             return (flag & 0x2) != 0
         }
@@ -90,10 +136,10 @@ struct LayoutEngine {
                 return true
             }
             if (flag & 0x10) != 0 {
-                return !gdef.inMarkSet(markSet, g.glyph)
+                return !gdef.inMarkSet(markSet, glyphs[i].glyph)
             }
             let type = flag >> 8
-            return type != 0 && g.markClass != type
+            return type != 0 && glyphs[i].markClass != type
         }
         return false
     }
@@ -103,7 +149,7 @@ struct LayoutEngine {
     fn next(_ from: Int, _ flag: Int, _ markSet: Int) -> Int {
         var j = from + 1
         while j < glyphs.count {
-            if !skips(glyphs[j], flag, markSet) && !glyphs[j].ignorable {
+            if !skips(j, flag, markSet) && !glyphs[j].ignorable {
                 return j
             }
             j += 1
@@ -115,7 +161,7 @@ struct LayoutEngine {
     fn previous(_ from: Int, _ flag: Int, _ markSet: Int) -> Int {
         var j = from - 1
         while j >= 0 {
-            if !skips(glyphs[j], flag, markSet) && !glyphs[j].ignorable {
+            if !skips(j, flag, markSet) && !glyphs[j].ignorable {
                 return j
             }
             j -= 1
@@ -146,16 +192,15 @@ struct LayoutEngine {
             j += 1
             var found = false
             while j < glyphs.count {
-                let g = glyphs[j]
-                if skips(g, flag, markSet) {
+                if skips(j, flag, markSet) {
                     j += 1
                     continue
                 }
-                if matches(m, k, g.glyph) {
+                if matches(m, k, glyphs[j].glyph) {
                     found = true
                     break
                 }
-                if g.ignorable {
+                if glyphs[j].ignorable {
                     j += 1
                     continue
                 }
@@ -177,16 +222,15 @@ struct LayoutEngine {
             j -= 1
             var found = false
             while j >= 0 {
-                let g = glyphs[j]
-                if skips(g, flag, markSet) {
+                if skips(j, flag, markSet) {
                     j -= 1
                     continue
                 }
-                if matches(m, k, g.glyph) {
+                if matches(m, k, glyphs[j].glyph) {
                     found = true
                     break
                 }
-                if g.ignorable {
+                if glyphs[j].ignorable {
                     j -= 1
                     continue
                 }
@@ -206,16 +250,15 @@ struct LayoutEngine {
             j += 1
             var found = false
             while j < glyphs.count {
-                let g = glyphs[j]
-                if skips(g, flag, markSet) {
+                if skips(j, flag, markSet) {
                     j += 1
                     continue
                 }
-                if matches(m, k, g.glyph) {
+                if matches(m, k, glyphs[j].glyph) {
                     found = true
                     break
                 }
-                if g.ignorable {
+                if glyphs[j].ignorable {
                     j += 1
                     continue
                 }
@@ -228,6 +271,52 @@ struct LayoutEngine {
         return true
     }
 
+    /// The glyphs of the Coverage table at the offset added to the digest.
+    fn addCoverage(_ digest: inout LayoutDigest, _ at: Int) {
+        let format = data.u16(at)
+        let count = data.u16(at + 2)
+        if format == 1 {
+            for k in 0..<count {
+                let g = data.u16(at + 4 + 2 * k)
+                digest.add(g, g)
+            }
+        } else if format == 2 {
+            for k in 0..<count {
+                let r = at + 4 + 6 * k
+                if data.u16(r) <= data.u16(r + 2) {
+                    digest.add(data.u16(r), data.u16(r + 2))
+                }
+            }
+        } else {
+            digest = LayoutDigest.all
+        }
+    }
+
+    /// The digest of the glyphs the lookup's subtables may apply at: those
+    /// of the coverage of each one's first glyph.
+    fn digestOf(_ lookup: LayoutLookup) -> LayoutDigest {
+        var digest = LayoutDigest.empty
+        for s in lookup.subtables {
+            let type = lookup.type
+            let format = data.u16(s)
+            let context = substituting ? (type == 5 || type == 6) : (type == 7 || type == 8)
+            if context && format == 3 {
+                if (substituting && type == 5) || (!substituting && type == 7) {
+                    addCoverage(&digest, s + data.u16(s + 6))
+                } else {
+                    let inputAt = s + 4 + 2 * data.u16(s + 2)
+                    addCoverage(&digest, s + data.u16(inputAt + 2))
+                }
+            } else {
+                addCoverage(&digest, s + data.u16(s + 2))
+            }
+            if digest.low == ~0 && digest.middle == ~0 && digest.high == ~0 {
+                break
+            }
+        }
+        return digest
+    }
+
     /// Applies every lookup of the indices in turn to the whole run.
     mutating fn applyLookups(_ lookups: Int[:]) {
         for index in lookups {
@@ -238,7 +327,7 @@ struct LayoutEngine {
             if substituting && lookup.type == 8 {
                 var i = glyphs.count - 1
                 while i >= 0 {
-                    if !skips(glyphs[i], lookup.flag, lookup.markSet) {
+                    if !skips(i, lookup.flag, lookup.markSet) {
                         for s in lookup.subtables {
                             if reverseSubstitute(s, i, lookup.flag, lookup.markSet) {
                                 break
@@ -249,9 +338,10 @@ struct LayoutEngine {
                 }
                 continue
             }
+            let digest = digestOf(lookup)
             var i = 0
             while i < glyphs.count && budget > 0 {
-                if skips(glyphs[i], lookup.flag, lookup.markSet) {
+                if !digest.mayHave(glyphs[i].glyph) || skips(i, lookup.flag, lookup.markSet) {
                     i += 1
                     continue
                 }
@@ -263,6 +353,7 @@ struct LayoutEngine {
                     i = next
                 }
             }
+            compact()
         }
     }
 

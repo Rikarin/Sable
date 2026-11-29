@@ -415,8 +415,12 @@ static class LibraryTextShape {
         int nextLigature = 1;
         int budget = 64 * glyphs.Count + 4096;
 
+        const int Removed = -1;
+        bool removed;
+
         static bool Skips(in LayoutGlyph g, int flag) {
             return g.GlyphClass switch {
+                Removed => true,
                 1 => (flag & 0x2) != 0,
                 2 => (flag & 0x4) != 0,
                 3 => (flag & 0x8) != 0 || ((flag >> 8) != 0 && g.MarkClass != flag >> 8),
@@ -450,18 +454,86 @@ static class LibraryTextShape {
             return result;
         }
 
+        static ulong DigestRange(int first, int last, int shift) {
+            int a = first >> shift, b = last >> shift;
+            if (b - a >= 63) return ~0UL;
+            ulong mask = 0;
+            for (var k = a; k <= b; k++) mask |= 1UL << (k & 63);
+            return mask;
+        }
+
+        struct Digest {
+            public ulong Low, Middle, High;
+            public readonly bool MayHave(int g) => ((Low >> (g & 63)) & 1) != 0 && ((Middle >> ((g >> 4) & 63)) & 1) != 0 && ((High >> ((g >> 9) & 63)) & 1) != 0;
+            public void Add(int first, int last) {
+                Low |= DigestRange(first, last, 0);
+                Middle |= DigestRange(first, last, 4);
+                High |= DigestRange(first, last, 9);
+            }
+        }
+
+        void AddCoverage(ref Digest digest, int at) {
+            var format = Data.U16(at);
+            var count = Data.U16(at + 2);
+            if (format == 1) {
+                for (var k = 0; k < count; k++) {
+                    var g = Data.U16(at + 4 + 2 * k);
+                    digest.Add(g, g);
+                }
+            } else if (format == 2) {
+                for (var k = 0; k < count; k++) {
+                    var r = at + 4 + 6 * k;
+                    if (Data.U16(r) <= Data.U16(r + 2)) digest.Add(Data.U16(r), Data.U16(r + 2));
+                }
+            } else {
+                digest = new Digest { Low = ~0UL, Middle = ~0UL, High = ~0UL };
+            }
+        }
+
+        Digest DigestOf(Lookup lookup) {
+            var digest = new Digest();
+            foreach (var s in lookup.Subtables) {
+                var type = lookup.Type;
+                var format = Data.U16(s);
+                var context = Substituting ? type is 5 or 6 : type is 7 or 8;
+                if (context && format == 3) {
+                    if ((Substituting && type == 5) || (!Substituting && type == 7)) AddCoverage(ref digest, s + Data.U16(s + 6));
+                    else AddCoverage(ref digest, s + Data.U16(s + 4 + 2 * Data.U16(s + 2) + 2));
+                } else {
+                    AddCoverage(ref digest, s + Data.U16(s + 2));
+                }
+                if (digest.Low == ~0UL && digest.Middle == ~0UL && digest.High == ~0UL) break;
+            }
+            return digest;
+        }
+
         public void ApplyLookups(List<int> lookups) {
             foreach (var index in lookups) {
                 var lookup = Table.Lookup(index);
                 if (lookup.Subtables.Count == 0) continue;
+                var digest = DigestOf(lookup);
                 var i = 0;
                 while (i < Glyphs.Count && budget > 0) {
-                    if (Skips(Glyphs[i], lookup.Flag)) { i++; continue; }
+                    if (!digest.MayHave(Glyphs[i].Glyph) || Skips(Glyphs[i], lookup.Flag)) { i++; continue; }
                     var before = Glyphs.Count;
                     var next = ApplySubtables(lookup, i);
                     i = next < 0 || (next <= i && Glyphs.Count >= before) ? i + 1 : next;
                 }
+                Compact();
             }
+        }
+
+        void Compact() {
+            if (!removed) return;
+            var to = 0;
+            for (var from = 0; from < Glyphs.Count; from++) {
+                if (Glyphs[from].GlyphClass != Removed) {
+                    if (to != from) Glyphs[to] = Glyphs[from];
+                    to++;
+                }
+            }
+            Glyphs.RemoveRange(to, Glyphs.Count - to);
+            removed = false;
         }
 
         int ApplySubtables(Lookup lookup, int i) {
@@ -484,7 +556,7 @@ static class LibraryTextShape {
                 if (count == 0) continue;
                 var matched = MatchInput(i, count, ligature + 4, flag);
                 if (matched.Count == 0) continue;
-                return i + Ligate(matched, Data.U16(ligature));
+                return Ligate(matched, Data.U16(ligature));
             }
             return -1;
         }
@@ -504,6 +576,8 @@ static class LibraryTextShape {
             }
         }
 
+        // Along the run, as OpenTypeShaper's ligate at depth 0: the other
+        // components marked removed, the run closed up after the lookup.
         int Ligate(List<int> matched, int ligatureGlyph) {
             var first = matched[0];
             var last = matched[^1];
@@ -522,26 +596,30 @@ static class LibraryTextShape {
             info.Component = 0;
             info.Components = matched.Count;
             info.Multiplied = false;
-            var result = new List<LayoutGlyph> { info };
             int soFar = 0, previous = 1, k = 0;
             for (var j = first; j <= last; j++) {
+                var g = Glyphs[j];
                 if (k < matched.Count && matched[k] == j) {
-                    previous = Glyphs[j].GlyphClass == 2 ? Glyphs[j].Components : 1;
+                    previous = g.GlyphClass == 2 ? g.Components : 1;
                     soFar += previous;
                     k++;
+                    if (j > first) {
+                        g.GlyphClass = Removed;
+                        Glyphs[j] = g;
+                    }
                     continue;
                 }
-                var mark = Glyphs[j];
+                if (g.GlyphClass == Removed) continue;
                 if (id != 0) {
-                    var comp = mark.Component == 0 ? previous : mark.Component;
-                    mark.Component = soFar - previous + Math.Min(comp, previous);
-                    mark.Ligature = id;
+                    var comp = g.Component == 0 ? previous : g.Component;
+                    g.Component = soFar - previous + Math.Min(comp, previous);
+                    g.Ligature = id;
+                    Glyphs[j] = g;
                 }
-                result.Add(mark);
             }
-            Glyphs.RemoveRange(first, last + 1 - first);
-            Glyphs.InsertRange(first, result);
-            return result.Count;
+            Glyphs[first] = info;
+            removed = true;
+            return last + 1;
         }
 
         static int ValueSize(int format) => 2 * System.Numerics.BitOperations.PopCount((uint)(format & 0xFF));

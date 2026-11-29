@@ -252,3 +252,139 @@ fn aLayoutTableDamagedIsShapedWithoutATrap(_ name: String) {
     }
     expect(damaged > 0)
 }
+
+fn put16(_ b: inout U8[>..], _ v: Int) {
+    b.append(U8((v >> 8) & 0xFF))
+    b.append(U8(v & 0xFF))
+}
+
+/// A Coverage table of format 1 of the glyphs.
+fn coverage(_ glyphs: Int[:]) -> U8[>..] {
+    var b: U8[>..] = []
+    put16(&b, 1)
+    put16(&b, glyphs.count)
+    for g in glyphs {
+        put16(&b, g)
+    }
+    return b
+}
+
+/// A GSUB of `latn`'s default system, one feature `test` of the lookups
+/// `feature` names, each a type and its one subtable.
+fn gsubOf(_ lookups: (Int, U8[>..])[:], feature: Int[:]) -> U8[>..] {
+    var t: U8[>..] = []
+    for v in [1, 0, 10, 30, 42 + 2 * feature.count] {
+        put16(&t, v)
+    }
+    // ScriptList at 10: latn, its default LangSys with feature 0.
+    for v in [1, 0x6C61, 0x746E, 8, 4, 0, 0, 0xFFFF, 1, 0] {
+        put16(&t, v)
+    }
+    // FeatureList at 30: test, the lookups.
+    for v in [1, 0x7465, 0x7374, 8, 0, feature.count] {
+        put16(&t, v)
+    }
+    for k in feature {
+        put16(&t, k)
+    }
+    var list: U8[>..] = []
+    put16(&list, lookups.count)
+    var at = 2 + 2 * lookups.count
+    for (_, s) in lookups {
+        put16(&list, at)
+        at += 8 + s.count
+    }
+    for (type, s) in lookups {
+        for v in [type, 0, 1, 8] {
+            put16(&list, v)
+        }
+        list.append(contentsOf: s)
+    }
+    t.append(contentsOf: list)
+    return t
+}
+
+/// The AOTS font of gsub4_1_simple with its GSUB made the one given.
+fn withGsub(_ gsub: U8[:]) -> Font {
+    var bytes = try! File.readBytes(shapingDirectory + "gsub4_1_simple_f1.ttf")
+    let count = Int(bytes.readU16(at: 4, endian: .Big))
+    for k in 0..<count {
+        let at = 12 + 16 * k
+        if bytes.readU32(at: at, endian: .Big) == 0x47535542 {
+            let offset = bytes.count
+            for (n, v) in [offset >> 16, offset & 0xFFFF, gsub.count >> 16, gsub.count & 0xFFFF].enumerated() {
+                bytes[at + 8 + 2 * n] = U8(v >> 8)
+                bytes[at + 9 + 2 * n] = U8(v & 0xFF)
+            }
+        }
+    }
+    bytes.append(contentsOf: gsub)
+    return try! Font(bytes)
+}
+
+@test
+fn alternateMultipleReverseAndExtensionLookupsAreApplied() {
+    // Alternate: 17 is the first of 30 and 31.
+    var alternate: U8[>..] = []
+    for v in [1, 14, 1, 8, 2, 30, 31] {
+        put16(&alternate, v)
+    }
+    alternate.append(contentsOf: coverage([17]))
+    // Multiple: 18 is no glyph, 19 is 32.
+    var multiple: U8[>..] = []
+    for v in [1, 16, 2, 10, 12, 0, 1, 32] {
+        put16(&multiple, v)
+    }
+    multiple.append(contentsOf: coverage([18, 19]))
+    // Reverse chained: 20 after 21 and before 22 is 33.
+    var reverse: U8[>..] = []
+    for v in [1, 16, 1, 22, 1, 28, 1, 33] {
+        put16(&reverse, v)
+    }
+    reverse.append(contentsOf: coverage([20]))
+    reverse.append(contentsOf: coverage([21]))
+    reverse.append(contentsOf: coverage([22]))
+    // Extension: a single substitution of format 2, 22 to 34.
+    var single: U8[>..] = []
+    for v in [2, 8, 1, 34] {
+        put16(&single, v)
+    }
+    single.append(contentsOf: coverage([22]))
+    var wrapper: U8[>..] = []
+    for v in [1, 1, 0, 8] {
+        put16(&wrapper, v)
+    }
+    wrapper.append(contentsOf: single)
+    let font = withGsub(gsubOf([(3, alternate), (2, multiple), (8, reverse), (7, wrapper)], feature: [0, 1, 2, 3]))
+    let glyphs = OpenTypeShaper(features: [Feature("test"): true]).shape("\u{11}\u{12}\u{13}\u{15}\u{14}\u{16}", font: font)
+    expect(glyphs.map { Int($0.glyph.value) } == [30, 32, 21, 33, 34])
+    expect(glyphs.map { $0.cluster } == [0, 2, 3, 4, 5])
+    expect(OpenTypeShaper().shape("\u{11}\u{12}", font: font).map { Int($0.glyph.value) } == [17, 18])
+}
+
+@test
+fn aMultipleSubstitutionWithinAContextIsFollowed() {
+    // Multiple: 17 is 30 31; then a context of 17 18 applies it at 17 and
+    // a single substitution (18 to 40) at 18, which has moved.
+    var multiple: U8[>..] = []
+    for v in [1, 14, 1, 8, 2, 30, 31] {
+        put16(&multiple, v)
+    }
+    multiple.append(contentsOf: coverage([17]))
+    var single: U8[>..] = []
+    for v in [1, 6, 22] {
+        put16(&single, v)
+    }
+    single.append(contentsOf: coverage([18]))
+    // Context format 3: coverages [17], [18]; records (0, lookup 0), (1, lookup 1).
+    var context: U8[>..] = []
+    for v in [3, 2, 2, 18, 24, 0, 0, 1, 1] {
+        put16(&context, v)
+    }
+    context.append(contentsOf: coverage([17]))
+    context.append(contentsOf: coverage([18]))
+    let font = withGsub(gsubOf([(2, multiple), (1, single), (5, context)], feature: [2]))
+    let glyphs = OpenTypeShaper(features: [Feature("test"): true]).shape("\u{13}\u{11}\u{12}", font: font)
+    expect(glyphs.count == 4 && glyphs[0].glyph.value == 19)
+    expect(glyphs.map { $0.cluster } == [0, 1, 1, 2])
+}

@@ -1377,22 +1377,42 @@ holds by its metadata rather than by its class, as either box answers it. Simpli
 where it was put (`trivial_address`), so a witness made direct and inlined
 reads it with no box and no buffer.
 
+A projection branches on the box being null rather than selecting: with a
+select, the witness may be given a pointer into wherever the existential
+is, so that every one read from an array was copied to the frame and read
+back after each call; with the branch, only the inline path copies the
+buffer, and the existential stays in registers. A cast borrows the
+existential's own box, as before, and makes one only for a value its
+buffer holds (`existential_is_inline`), and a caster asks a box's class
+before its metadata.
+
 Measured with `sable bench --counters` (Debug `sable`, M1 Max, loaded),
-the shapes benchmark against origin/master (3f24420c), specialised:
+against origin/master (3f24420c), millions of instructions a run:
 
-| shapes | allocations | bytes | instructions |
-|---|---:|---:|---:|
-| `-O0` before / after | 2,007 / 1,007 | 126.8 / 127.7 KiB | 66.2 M / 71.1 M (+7.5%) |
-| `-O2` before / after | 2,007 / 1,007 | 126.8 / 127.7 KiB | 18.4 M / 21.6 M (+17%) |
+| Benchmark | `-O0` before / after | `-O2` before / after | Allocations, bytes |
+|---|---:|---:|---|
+| shapes, specialised | 66.2 / 74.7 (+13%) | 18.41 / 17.98 (−2.3%) | 2,007 → 1,007, 126.8 → 127.7 KiB |
+| shapes, unspecialised | 66.2 / 74.7 (+13%) | 18.41 / 17.97 (−2.4%) | the same |
+| dependency-injection | 1,901 / — | 464.3 / 482.1 (+3.8%) | 1,080,001, 50.35 → 57.68 MiB (+14.5%) |
+| dependency-container, json-dom, linq, sort, map-int, serialize | within ±0.1% or fewer | within ±0.1% or fewer | unchanged |
+| binary-trees, kernels, nbody, orders, sort | within ±0.1% (paired again where over) | within ±0.1% (paired again where over) | unchanged |
+| words | −0.55% | +0.40%, then +0.91% and +0.02% paired | unchanged |
 
-The 1,000 boxes are gone (a run's releases fall by as many), and the bytes
-are about the same: 16 more per element of the array of existentials, 32
-fewer per box. But a call through one is slower: each projection copies
-the buffer out of the existential's value to the frame and selects between
-that and the box, and every existential copied is 40 bytes rather than 24.
-Not yet a gain, then: projecting from where the existential already is in
-memory (an array's element, a slot) rather than from its value is the next
-step, and examples/ssg's size is still to be measured.
+At `-O2` shapes is quicker in instructions, though not in cycles (5.06 M
+against 4.78 M: the buffer is read just after it is stored). At `-O0`,
+where nothing takes the struct apart, every borrow and copy of an
+existential loads and stores all 40 bytes rather than 24. And a program
+that keeps existentials in memory — dependency-injection's `OnceCell<any
+Any>` cells and its scopes' `(any Any)?` arrays — pays 16 bytes for each,
+and the instructions to copy them, with nothing held inline to gain. So
+the buffer, at this size, is not yet a gain, and stays off master: what
+would make it one is an existential no larger than before, its box word
+shared with the buffer — which makes copying and destroying one depend on
+what it holds, the change this one avoided.
+
+examples/ssg at `-O0` is unchanged specialised (828,936 B, `__LINKEDIT`
+108,040 B) and 88 bytes larger unspecialised (2,618,168 to 2,618,256 B;
+`__LINKEDIT` 652,088 to 652,176 B).
 
 ### Symbols
 

@@ -1,0 +1,631 @@
+module Sable.Drawing
+
+import Sable.Math.Geometry
+
+// Strokes: a path's outline at a width, as SVG and HTML's canvas draw it.
+// The path is made lines, cut into dashes when there are dashes, and each
+// contour's two sides are offset by half the width into one closed outline
+// (two for a closed contour), joined and capped, which the canvas fills
+// non-zero. Every outline goes forward along the contour's left side and
+// back along its right, so they all wind the same way, and where they
+// overlap they add rather than cancel.
+
+/// How an open contour's ends, and each dash's, are drawn.
+///
+/// ```sable
+/// let line = Path2D.parse("M 2 5 H 8")!
+/// let butt = line.stroked(Stroke(width: 2, cap: .Butt)).bounds
+/// let square = line.stroked(Stroke(width: 2, cap: .Square)).bounds
+/// assert(butt.width == 6 && square.width == 8)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum LineCap: Sendable {
+    /// Square at the end itself.
+    Butt
+
+    /// A half disc past the end, of the stroke's width.
+    Round
+
+    /// Square, half the width past the end.
+    Square
+}
+
+/// How a stroke turns at a corner of its contour, on the corner's outer
+/// side.
+///
+/// ```sable
+/// let corner = Path2D.parse("M 0 10 L 10 10 L 10 20")!
+/// let miter = corner.stroked(Stroke(width: 2, join: .Miter)).bounds
+/// let bevel = corner.stroked(Stroke(width: 2, join: .Bevel)).bounds
+/// assert(miter.y == 9 && miter.x + miter.width == 11)
+/// assert(bevel.y == 9 && bevel.x + bevel.width == 11)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum LineJoin: Sendable {
+    /// The two sides' edges carried on until they meet, unless that is
+    /// further from the corner than `miterLimit` half widths, when it is a
+    /// bevel.
+    Miter
+
+    /// An arc about the corner.
+    Round
+
+    /// The two sides' corners joined by a line.
+    Bevel
+}
+
+/// How a path is stroked: its width, caps, joins and dashes, as SVG's
+/// stroke properties say them.
+///
+/// ```sable
+/// var canvas = Canvas(width: 20, height: 10, background: Color.white)
+/// canvas.stroke(Path2D.parse("M 2 5 H 18")!, Stroke(width: 2), with: .Solid(Color.black))
+/// assert(canvas.image[10, 4] == Rgba8(r: 0, g: 0, b: 0) && canvas.image[10, 6] == Rgba8(r: 255, g: 255, b: 255))
+/// let dashed = Stroke(width: 1, cap: .Round, dash: [4, 2], dashOffset: 1)
+/// assert(dashed.dash == [4, 2] && dashed.join == .Miter && dashed.miterLimit == 4)
+/// ```
+@derive(Equatable, Debug)
+public struct Stroke: Sendable {
+    /// How wide, across the path. Nothing is drawn for 0 or less.
+    public var width: F32
+
+    /// The ends of open contours and of dashes.
+    public var cap: LineCap
+
+    /// The corners.
+    public var join: LineJoin
+
+    /// How long a miter may be, in widths of the stroke, before it is a
+    /// bevel: 4 at first, as in SVG, which bevels corners sharper than
+    /// about 29°.
+    public var miterLimit: F32
+
+    /// The lengths of the dashes and the gaps between them, in turn, from
+    /// a dash; an odd count is repeated to make it even. None, or any
+    /// negative, or all 0, is a solid stroke.
+    public var dash: F32[>..]
+
+    /// How far into the dashes each contour starts.
+    public var dashOffset: F32
+
+    /// The stroke described.
+    public init(width: F32 = 1, cap: LineCap = .Butt, join: LineJoin = .Miter, miterLimit: F32 = 4, dash: F32[>..] = [], dashOffset: F32 = 0) {
+        self.width = width
+        self.cap = cap
+        self.join = join
+        self.miterLimit = miterLimit
+        self.dash = dash
+        self.dashOffset = dashOffset
+    }
+
+    /// The dashes and gaps to use: even in count, or none when they draw
+    /// a solid stroke.
+    var intervals: F32[>..] {
+        get {
+            if dash.isEmpty {
+                return []
+            }
+            var total: F32 = 0
+            for d in dash {
+                if !(d >= 0) {
+                    return []
+                }
+                total += d
+            }
+            if !(total > 0) || total == F32.infinity {
+                return []
+            }
+            if dash.count % 2 == 0 {
+                return dash
+            }
+            var twice = dash
+            twice.append(contentsOf: dash)
+            return twice
+        }
+    }
+}
+
+extension Path2D {
+    /// The outline of the path stroked: a path to fill non-zero, of lines,
+    /// its curves and round parts within `tolerance` of the true outline.
+    ///
+    /// ```sable
+    /// let ring = Path2D.rect(RectF(x: 2, y: 2, width: 6, height: 6)).stroked(Stroke(width: 2))
+    /// let mask = Mask(filling: ring, width: 10, height: 10)
+    /// assert(mask[1, 1] == 255 && mask[2, 5] == 255 && mask[5, 5] == 0 && mask[0, 0] == 0)
+    /// ```
+    public fn stroked(_ stroke: Stroke, tolerance: F32 = 0.02) -> Path2D {
+        var outliner = Outliner(stroke, stroke.width / 2, tolerance)
+        outliner.add(self, Matrix3x2.identity, tolerance / 2)
+        return outliner.path
+    }
+}
+
+extension Canvas {
+    /// Paints the path's outline as the stroke draws it, moved by
+    /// `transform` (which stretches the width with the path). A stroke
+    /// narrower than a pixel once moved is drawn a pixel wide, as faint as
+    /// it is narrow.
+    ///
+    /// ```sable
+    /// var canvas = Canvas(width: 10, height: 10)
+    /// canvas.stroke(Path2D.parse("M 0 5 H 10")!, Stroke(width: 0.5), with: .Solid(Color.black))
+    /// assert(canvas.premultipliedImage[5, 4].a == 64 && canvas.premultipliedImage[5, 5].a == 64)
+    /// ```
+    public mutating fn stroke(_ path: Path2D, _ stroke: Stroke, with paint: Paint) {
+        if !(stroke.width > 0) || path.isEmpty {
+            return
+        }
+        let scale = averageScale(transform)
+        if !(scale > 0) {
+            return
+        }
+        let device = stroke.width * scale
+        var half = stroke.width / 2
+        var opacity: F32 = 1
+        if device < 1 {
+            half = 0.5 / scale
+            opacity = device
+        }
+        let userTolerance = tolerance / maximumScale(transform)
+        var outliner = Outliner(stroke, half, userTolerance)
+        outliner.add(path, Matrix3x2.identity, userTolerance / 2)
+        fill(outliner.path, with: paint, rule: .NonZero, opacity: opacity)
+    }
+}
+
+/// How much the transform scales an area's side, on average: the square
+/// root of its determinant.
+fn averageScale(_ t: Matrix3x2) -> F32 => t.determinant.abs().squareRoot()
+
+/// The most the transform stretches any length: its larger singular value.
+fn maximumScale(_ t: Matrix3x2) -> F32 {
+    let sum = t.m11 * t.m11 + t.m12 * t.m12 + t.m21 * t.m21 + t.m22 * t.m22
+    let det = t.determinant
+    let disc = sum * sum - 4 * det * det
+    let s = ((sum + (disc > 0 ? disc.squareRoot() : 0)) / 2).squareRoot()
+    return s > 0 ? s : 1
+}
+
+/// The perpendicular to the left of a direction, x right and y down: a
+/// quarter turn from x toward y.
+fn leftOf(_ d: Vector2) -> Vector2 => Vector2(-d.y, d.x)
+
+fn cross(_ a: Vector2, _ b: Vector2) -> F32 => a.x * b.y - a.y * b.x
+
+fn dot(_ a: Vector2, _ b: Vector2) -> F32 => a.x * b.x + a.y * b.y
+
+/// The direction from one point to another, of length 1; zero for one
+/// point.
+fn direction(_ from: Vector2, _ to: Vector2) -> Vector2 {
+    let d = to - from
+    let length = d.length
+    return length > 0 ? d / length : Vector2(1, 0)
+}
+
+/// The stroker: takes a path's contours as lines, dashes them, and writes
+/// each contour's outline to `path`.
+struct Outliner {
+    let cap: LineCap
+    let join: LineJoin
+    let miterLimit: F32
+    let intervals: F32[>..]
+    let dashOffset: F32
+
+    /// Half the width: how far each side is from the contour.
+    let half: F32
+
+    /// The angle between points of a round join or cap.
+    let arcStep: F32
+
+    /// The outline.
+    var path: Path2D = Path2D()
+
+    /// The contour being taken, its points apart from repeats.
+    var points: Vector2[>..] = []
+
+    /// The dash being drawn, and the direction it starts in, for a dash of
+    /// no length.
+    var piece: Vector2[>..] = []
+
+    /// Whether the contour being taken has had a line, so that a contour
+    /// of only a start draws nothing, as SVG's does not.
+    var drew: Bool = false
+
+    init(_ stroke: Stroke, _ half: F32, _ tolerance: F32) {
+        cap = stroke.cap
+        join = stroke.join
+        miterLimit = stroke.miterLimit
+        intervals = stroke.intervals
+        dashOffset = stroke.dashOffset
+        self.half = half
+        // A chord of the circle of radius `half` is within the tolerance of
+        // its arc when the angle it spans is at most 2 acos(1 - tol / half).
+        // A quarter of the tolerance, as the edges' pixels would show more.
+        let ratio = 1 - tolerance / (4 * half)
+        arcStep = ratio <= 0 ? F32.pi / 2 : minimumF(2 * F32.acos(ratio), F32.pi / 2)
+    }
+
+    mutating fn add(_ source: Path2D, _ transform: Matrix3x2, _ tolerance: F32) {
+        source.walk(transform, tolerance, &self)
+    }
+
+    /// The contour taken, outlined: dashed, or whole.
+    mutating fn finish(_ closed: Bool) {
+        if points.isEmpty || !(drew || closed) {
+            points.removeAll(keepingCapacity: true)
+            return
+        }
+        if closed && points.count > 1 && points[points.count - 1].distance(to: points[0]) <= 1e-6 * (half + 1) {
+            _ = points.removeLast()
+        }
+        if !intervals.isEmpty {
+            dashContour(closed)
+        } else if closed && points.count > 1 {
+            outlineClosed()
+        } else {
+            outlineOpen(points, points.count > 1 ? direction(points[0], points[1]) : Vector2(1, 0))
+        }
+        points.removeAll(keepingCapacity: true)
+    }
+
+    /// The contour cut into dashes, each outlined as an open contour, the
+    /// last joined to the first where a closed contour starts and ends in
+    /// one dash.
+    mutating fn dashContour(_ closed: Bool) {
+        let count = intervals.count
+        var total: F32 = 0
+        for d in intervals {
+            total += d
+        }
+        // Where the offset puts the start: in which interval, and how much
+        // of it is left.
+        var offset = dashOffset - (dashOffset / total).floor() * total
+        var k = 0
+        while offset >= intervals[k] && offset > 0 {
+            offset -= intervals[k]
+            k = (k + 1) % count
+        }
+        var remaining = intervals[k] - offset
+        var on = k % 2 == 0
+        let startsOn = on
+        var first: Vector2[>..] = []
+        var firstDirection = Vector2(1, 0)
+        var started = false
+        var cut = false
+        piece.removeAll(keepingCapacity: true)
+        if on {
+            piece.append(points[0])
+        }
+        let segments = closed ? points.count : points.count - 1
+        var pieceDirection = points.count > 1 ? direction(points[0], points[1]) : Vector2(1, 0)
+        // A bound on the dashes, against an interval too short for floats.
+        var budget = 10_000_000
+        for i in 0..<segments {
+            let a = points[i]
+            let b = points[(i + 1) % points.count]
+            let length = a.distance(to: b)
+            let d = direction(a, b)
+            var t: F32 = 0
+            while length - t > remaining && budget > 0 {
+                budget -= 1
+                t += remaining
+                let at = a + d * t
+                if on {
+                    piece.append(at)
+                    if !started && startsOn && closed {
+                        first = piece
+                        firstDirection = pieceDirection
+                    } else {
+                        let p = piece
+                        outlineOpen(p, pieceDirection)
+                    }
+                    started = true
+                    piece.removeAll(keepingCapacity: true)
+                } else {
+                    piece.append(at)
+                    pieceDirection = d
+                }
+                cut = true
+                on = !on
+                k = (k + 1) % count
+                remaining = intervals[k]
+            }
+            remaining -= length - t
+            if on {
+                piece.append(b)
+            }
+        }
+        if !on {
+            if !first.isEmpty {
+                outlineOpen(first, firstDirection)
+            }
+            return
+        }
+        if closed && !cut {
+            // One dash round the whole contour: it is the contour.
+            outlineClosed()
+            return
+        }
+        if !first.isEmpty {
+            // The last dash runs on into the first.
+            for j in 1..<first.count {
+                piece.append(first[j])
+            }
+        }
+        let p = piece
+        outlineOpen(p, pieceDirection)
+    }
+
+    /// The outline of an open contour, points apart from repeats: the left
+    /// side forward, the cap at the end, the right side back, the cap at
+    /// the start; or the pieces of it, where its inner sides cross back.
+    /// One point is a dot facing the direction.
+    mutating fn outlineOpen(_ pts: Vector2[>..], _ facing: Vector2) {
+        var line = distinct(pts)
+        let n = line.count
+        if n == 1 {
+            if cap == .Butt {
+                return
+            }
+            let p = line[0]
+            let side = leftOf(facing) * half
+            path.moveTo(PointF(p + side))
+            capAt(p, facing)
+            path.lineTo(PointF(p - side))
+            capAt(p, Vector2(0, 0) - facing)
+            path.close()
+            return
+        }
+        if foldsInside(line, false) {
+            outlinePieces(line, false)
+            return
+        }
+        side(line, false)
+        capAt(line[n - 1], direction(line[n - 2], line[n - 1]))
+        line.reverse()
+        side(line, true)
+        capAt(line[n - 1], direction(line[n - 2], line[n - 1]))
+        path.close()
+    }
+
+    /// The outline of a closed contour: its left side round, and its right
+    /// side round the other way; or the pieces of it.
+    mutating fn outlineClosed() {
+        var line = distinct(points)
+        if line.count == 1 {
+            outlineOpen(line, Vector2(1, 0))
+            return
+        }
+        if foldsInside(line, true) {
+            outlinePieces(line, true)
+            return
+        }
+        loopSide(line)
+        line.reverse()
+        loopSide(line)
+    }
+
+    /// Whether the inner side of some corner can't be where its two edges
+    /// cross: where they cross beyond the middle of the shorter segment, or
+    /// the contour turns back on itself. An outline would fold over there,
+    /// winding the other way, and leave a hole.
+    fn foldsInside(_ line: Vector2[>..], _ closed: Bool) -> Bool {
+        let n = line.count
+        let first = closed ? 0 : 1
+        let last = closed ? n : n - 1
+        var i = first
+        while i < last {
+            let p = line[(i + n - 1) % n]
+            let c = line[i]
+            let q = line[(i + 1) % n]
+            let before = direction(p, c)
+            let after = direction(c, q)
+            let turn = cross(before, after)
+            let cosine = dot(before, after)
+            if turn.abs() > 1e-6 || cosine <= 0 {
+                if 1 + cosine <= 1e-6 {
+                    return true
+                }
+                let along = half * turn.abs() / (1 + cosine)
+                if along > 0.5 * minimumF(p.distance(to: c), c.distance(to: q)) {
+                    return true
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    /// The stroke as pieces, each a contour wound as an outline is: a
+    /// rectangle for each segment, a wedge on the outer side of each corner,
+    /// and the caps. Where they overlap they add, which non-zero fills as
+    /// one.
+    mutating fn outlinePieces(_ line: Vector2[>..], _ closed: Bool) {
+        let n = line.count
+        let segments = closed ? n : n - 1
+        for i in 0..<segments {
+            let a = line[i]
+            let b = line[(i + 1) % n]
+            let side = leftOf(direction(a, b)) * half
+            path.moveTo(PointF(a + side))
+            path.lineTo(PointF(b + side))
+            path.lineTo(PointF(b - side))
+            path.lineTo(PointF(a - side))
+            path.close()
+        }
+        let first = closed ? 0 : 1
+        let last = closed ? n : n - 1
+        var i = first
+        while i < last {
+            let c = line[i]
+            let before = direction(line[(i + n - 1) % n], c)
+            let after = direction(c, line[(i + 1) % n])
+            let turn = cross(before, after)
+            if turn.abs() > 1e-6 || dot(before, after) <= 0 {
+                path.moveTo(PointF(c))
+                if turn > 1e-6 {
+                    // Turning left: the outer side is the right, the left
+                    // of the contour run backward.
+                    outerJoin(c, Vector2(0, 0) - after, Vector2(0, 0) - before)
+                } else {
+                    outerJoin(c, before, after)
+                }
+                path.close()
+            }
+            i += 1
+        }
+        if !closed && cap != .Butt {
+            for tip in [(line[n - 1], direction(line[n - 2], line[n - 1])), (line[0], direction(line[1], line[0]))] {
+                let side = leftOf(tip.1) * half
+                path.moveTo(PointF(tip.0 + side))
+                capAt(tip.0, tip.1)
+                path.lineTo(PointF(tip.0 - side))
+                path.close()
+            }
+        }
+    }
+
+    /// The left side of an open contour, from its first point's offset to
+    /// its last's, joined at each corner; it continues the outline when
+    /// `continuing`.
+    mutating fn side(_ line: Vector2[>..], _ continuing: Bool) {
+        let n = line.count
+        var before = direction(line[0], line[1])
+        let start = line[0] + leftOf(before) * half
+        if continuing {
+            path.lineTo(PointF(start))
+        } else {
+            path.moveTo(PointF(start))
+        }
+        for i in 1..<(n - 1) {
+            let after = direction(line[i], line[i + 1])
+            joinAt(line[i], before, after)
+            before = after
+        }
+        path.lineTo(PointF(line[n - 1] + leftOf(before) * half))
+    }
+
+    /// The left side of a closed contour, as a contour of its own.
+    mutating fn loopSide(_ line: Vector2[>..]) {
+        let n = line.count
+        for i in 0..<n {
+            let c = line[i]
+            joinAt(c, direction(line[(i + n - 1) % n], c), direction(c, line[(i + 1) % n]))
+        }
+        path.close()
+    }
+
+    /// The left side's points at a corner, from the end of the side before
+    /// it to the start of the side after: the join, on the outer side, or
+    /// where the sides' edges cross, on the inner side (which `foldsInside`
+    /// has found they do within the segments).
+    mutating fn joinAt(_ c: Vector2, _ before: Vector2, _ after: Vector2) {
+        let turn = cross(before, after)
+        let cosine = dot(before, after)
+        if turn.abs() <= 1e-6 && cosine > 0 {
+            linePoint(c + leftOf(after) * half)
+        } else if turn > 1e-6 {
+            linePoint(c + (leftOf(before) + leftOf(after)) * (half / (1 + cosine)))
+        } else {
+            outerJoin(c, before, after)
+        }
+    }
+
+    /// The points of the join on the left side of a corner turning right:
+    /// from the side before's end to the side after's start.
+    mutating fn outerJoin(_ c: Vector2, _ before: Vector2, _ after: Vector2) {
+        let na = leftOf(before)
+        let nb = leftOf(after)
+        let cosine = dot(before, after)
+        linePoint(c + na * half)
+        match join {
+            case .Bevel => { }
+            case .Miter => {
+                // The miter is 1 / cos(θ/2) half widths long, for a turn of
+                // θ, and 1 + cos θ is 2 cos²(θ/2).
+                if 1 + cosine > 1e-6 && 2 / (1 + cosine) <= miterLimit * miterLimit {
+                    linePoint(c + (na + nb) * (half / (1 + cosine)))
+                }
+            }
+            case .Round => arcPoints(c, na, before - after)
+        }
+        linePoint(c + nb * half)
+    }
+
+    /// The cap at the end of a side facing the direction, from the left
+    /// side's end to the right's start, its two ends left out.
+    mutating fn capAt(_ end: Vector2, _ facing: Vector2) {
+        let n = leftOf(facing)
+        match cap {
+            case .Butt => { }
+            case .Square => {
+                linePoint(end + (n + facing) * half)
+                linePoint(end + (facing - n) * half)
+            }
+            case .Round => arcPoints(end, n, facing)
+        }
+    }
+
+    /// The points of the half turn about the centre from the direction
+    /// `from` to its opposite, or of the shorter turn when `through` is
+    /// not along `from`'s opposite: the ends left out.
+    mutating fn arcPoints(_ center: Vector2, _ from: Vector2, _ through: Vector2) {
+        // The turn is from `from` to the direction that `through` bisects
+        // with it: its mirror in `through`.
+        let m = through.length > 0 ? through / through.length : Vector2(1, 0)
+        let halfAngle = F32.acos(dot(from, m).clamped(to: -1...1))
+        let sweep = 2 * halfAngle * (cross(from, m) >= 0 ? 1 : -1)
+        let count = Int((sweep.abs() / arcStep).ceiling())
+        if count <= 1 {
+            return
+        }
+        let begin = F32.atan2(from.y, from.x)
+        let step = sweep / F32(count)
+        for i in 1..<count {
+            let a = begin + step * F32(i)
+            linePoint(center + Vector2(F32.cos(a), F32.sin(a)) * half)
+        }
+    }
+
+    /// The points, apart from any as near as makes no difference to the
+    /// one before.
+    fn distinct(_ pts: Vector2[>..]) -> Vector2[>..] {
+        var line: Vector2[>..] = []
+        for p in pts {
+            if line.isEmpty || line[line.count - 1].distance(to: p) > 1e-6 * (half + 1) {
+                line.append(p)
+            }
+        }
+        return line
+    }
+
+    /// The next point of the outline: a line from the last, or the start
+    /// of a contour.
+    mutating fn linePoint(_ p: Vector2) {
+        if !path.drawing {
+            path.moveTo(PointF(p))
+        } else {
+            path.lineTo(PointF(p))
+        }
+    }
+}
+
+extension Outliner: LineSink {
+    mutating fn start(_ point: PointF) {
+        drew = false
+        points.append(point.vector)
+    }
+
+    mutating fn line(_ point: PointF) {
+        let p = point.vector
+        drew = true
+        if points[points.count - 1].distance(to: p) > 0 {
+            points.append(p)
+        }
+    }
+
+    mutating fn end(closed: Bool) {
+        finish(closed)
+    }
+}

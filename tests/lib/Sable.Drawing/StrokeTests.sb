@@ -1,0 +1,165 @@
+module StrokeTests
+
+// Strokes (Sable.Drawing) against their exact areas: the outline a stroke
+// makes, filled non-zero, covers the area of the union of its segments'
+// rectangles, its joins and its caps.
+
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Testing
+
+/// The area the outline covers, from a mask of it: the sum of its
+/// coverage.
+fn area(_ outline: Path2D, size: Int = 40) -> F32 {
+    let mask = Mask(filling: outline, width: size, height: size)
+    var sum = 0
+    for v in mask.values {
+        sum += Int(v)
+    }
+    return F32(sum) / 255
+}
+
+fn near(_ actual: F32, _ expected: F32, within: F32 = 0.004) -> Bool => (actual - expected).abs() <= within * expected + 0.05
+
+fn contours(_ path: Path2D) -> Int => path.elements.filter { isMove($0) }.count
+
+fn isMove(_ e: PathElement) -> Bool {
+    return match e {
+        case .MoveTo(_) => true
+        case _          => false
+    }
+}
+
+let line: Path2D = Path2D.parse("M 4 10 H 24")!
+
+@test(arguments: [(LineCap.Butt, F32(80)), (LineCap.Square, F32(96)), (LineCap.Round, F32(80) + 4 * F32.pi)])
+fn aLinesAreaIsItsLengthByItsWidthAndItsCaps(_ cap: LineCap, _ expected: F32) {
+    let a = area(line.stroked(Stroke(width: 4, cap: cap)))
+    expect(near(a, expected), "\(cap): \(a), not \(expected)")
+}
+
+@test(arguments: [(LineJoin.Miter, F32(128)), (LineJoin.Bevel, F32(126)), (LineJoin.Round, F32(124) + F32.pi)])
+fn aRectanglesCornersAreJoined(_ join: LineJoin, _ expected: F32) {
+    let square = Path2D.rect(RectF(x: 3, y: 3, width: 16, height: 16))
+    let a = area(square.stroked(Stroke(width: 2, join: join)))
+    expect(near(a, expected), "\(join): \(a), not \(expected)")
+}
+
+@test
+fn aCirclesStrokeIsAnAnnulus() {
+    let circle = Path2D.circle(center: PointF(x: 20, y: 20), radius: 10)
+    let a = area(circle.stroked(Stroke(width: 2)))
+    expect(near(a, 40 * F32.pi), "\(a)")
+    let thick = area(circle.transformed(by: Matrix3x2(translation: Vector2(5, 5))).stroked(Stroke(width: 24)), size: 50)
+    expect(near(thick, F32.pi * 22 * 22, within: 0.01), "a stroke wider than the circle fills it: \(thick)")
+}
+
+@test
+fn aMiterBeyondTheLimitIsABevel() {
+    let sharp = Path2D.parse("M 4 30 L 20 10 L 36 30")!
+    let mitered = sharp.stroked(Stroke(width: 2, join: .Miter, miterLimit: 10)).bounds
+    let limited = sharp.stroked(Stroke(width: 2, join: .Miter, miterLimit: 1.5)).bounds
+    let bevelled = sharp.stroked(Stroke(width: 2, join: .Bevel)).bounds
+    expect(mitered.y < limited.y - 0.5)
+    expect((limited.y - bevelled.y).abs() < 0.001)
+}
+
+@test
+fn dashesCutTheLine() {
+    let plain = area(line.stroked(Stroke(width: 2, dash: [4, 2])))
+    expect(near(plain, 28), "\(plain)")
+    let offset = area(line.stroked(Stroke(width: 2, dash: [4, 2], dashOffset: 3)))
+    expect(near(offset, 26), "\(offset)")
+    let back = area(line.stroked(Stroke(width: 2, dash: [4, 2], dashOffset: -3)))
+    expect(near(back, 26), "a negative offset is the period less it: \(back)")
+    let odd = area(line.stroked(Stroke(width: 2, dash: [3])))
+    expect(near(odd, 22), "an odd count is said twice: \(odd)")
+    expect(contours(line.stroked(Stroke(width: 2, dash: [4, 2]))) == 4)
+}
+
+@test(arguments: [[F32(-1), 2], [F32(0), 0], [F32.infinity, 1]])
+fn dashesThatDrawNoDashAreSolid(_ dash: F32[>..]) {
+    expect(near(area(line.stroked(Stroke(width: 2, dash: dash))), 40))
+}
+
+@test
+fn dashesOfNoLengthAreDots() {
+    let dots = line.stroked(Stroke(width: 2, cap: .Round, dash: [0, 5]))
+    expect(contours(dots) == 4, "a dot at each dash, the last at 15")
+    expect(near(area(dots), 4 * F32.pi, within: 0.01), "\(area(dots))")
+    let squares = area(line.stroked(Stroke(width: 2, cap: .Square, dash: [0, 5])))
+    expect(near(squares, 16), "\(squares)")
+    expect(line.stroked(Stroke(width: 2, cap: .Butt, dash: [0, 5])).isEmpty)
+}
+
+@test
+fn aClosedContoursDashesMeetAcrossItsStart() {
+    let square = Path2D.rect(RectF(x: 4, y: 4, width: 16, height: 16))
+    // 64 round: four periods, the last dash running on into the first.
+    let dashed = square.stroked(Stroke(width: 2, dash: [12, 4], dashOffset: 8))
+    expect(contours(dashed) == 4, "\(contours(dashed)) contours")
+    let whole = square.stroked(Stroke(width: 2, dash: [100, 4]))
+    expect(contours(whole) == 2, "one dash round is the closed contour")
+    expect(near(area(whole), area(square.stroked(Stroke(width: 2)))))
+    let starting = square.stroked(Stroke(width: 2, dash: [12, 4], dashOffset: 12))
+    expect(contours(starting) == 4)
+}
+
+@test
+fn dashesTurnCornersWithJoins() {
+    let corner = Path2D.parse("M 4 20 H 20 V 4")!
+    let dashed = corner.stroked(Stroke(width: 2, join: .Miter, dash: [20, 40], dashOffset: 2))
+    // The dash is the first 18: 16 along, the corner, 2 up; the rectangles overlap by 1 inside the corner and the miter adds 1 outside it.
+    expect(near(area(dashed), 36), "\(area(dashed))")
+}
+
+@test
+fn degenerateSegmentsAreLeftOut() {
+    let repeated = Path2D.parse("M 4 10 L 4 10 L 14 10 L 14 10 L 24 10")!
+    expect(near(area(repeated.stroked(Stroke(width: 4, cap: .Round))), 80 + 4 * F32.pi))
+    expect(Path2D.parse("M 4 10")!.stroked(Stroke(width: 4, cap: .Round)).isEmpty)
+    let dot = Path2D.parse("M 10 10 Z")!.stroked(Stroke(width: 4, cap: .Round))
+    expect(near(area(dot), 4 * F32.pi, within: 0.01), "\(area(dot))")
+    let point = Path2D.parse("M 10 10 L 10 10")!.stroked(Stroke(width: 4, cap: .Square))
+    expect(near(area(point), 16), "\(area(point))")
+}
+
+@test(arguments: [(LineJoin.Miter, F32(36)), (LineJoin.Bevel, F32(36)), (LineJoin.Round, F32(36) + F32.pi / 2)])
+fn aLineThatTurnsBackIsJoinedRound(_ join: LineJoin, _ expected: F32) {
+    let back = Path2D.parse("M 2 10 H 20 H 2")!
+    let a = area(back.stroked(Stroke(width: 2, join: join)))
+    expect(near(a, expected), "\(join): \(a)")
+}
+
+@test
+fn theTransformStretchesTheStroke() {
+    var canvas = Canvas(width: 40, height: 40)
+    canvas.transform = Matrix3x2(scale: Vector2(2, 2))
+    canvas.stroke(Path2D.parse("M 2 10 H 18")!, Stroke(width: 2), with: .Solid(Color.black))
+    let img = canvas.premultipliedImage
+    expect(img[10, 18].a == 255 && img[10, 21].a == 255 && img[10, 17].a == 0 && img[10, 22].a == 0)
+    expect(img[3, 20].a == 0 && img[4, 20].a == 255 && img[35, 20].a == 255 && img[36, 20].a == 0)
+}
+
+@test
+fn hairlinesAreAPixelWideAndFaint() {
+    var canvas = Canvas(width: 10, height: 10)
+    canvas.stroke(Path2D.parse("M 0 5.5 H 10")!, Stroke(width: 0.25), with: .Solid(Color.black))
+    expect(canvas.premultipliedImage[3, 5].a == 64 && canvas.premultipliedImage[3, 4].a == 0)
+    var scaled = Canvas(width: 10, height: 10)
+    scaled.transform = Matrix3x2(scale: Vector2(0.5, 0.5))
+    scaled.stroke(Path2D.parse("M 0 11 H 20")!, Stroke(width: 1), with: .Solid(Color.black))
+    expect(scaled.premultipliedImage[3, 5].a == 128)
+    let before = scaled.image
+    scaled.stroke(Path2D.parse("M 0 1 H 20")!, Stroke(width: 0), with: .Solid(Color.black))
+    scaled.stroke(Path2D(), Stroke(width: 2), with: .Solid(Color.black))
+    scaled.transform = Matrix3x2(scale: Vector2(0, 1))
+    scaled.stroke(Path2D.parse("M 0 1 H 20")!, Stroke(width: 2), with: .Solid(Color.black))
+    expect(scaled.image == before)
+}
+
+@test
+fn aStrokeHasItsDefaults() {
+    let s = Stroke()
+    expect(s.width == 1 && s.cap == .Butt && s.join == .Miter && s.miterLimit == 4 && s.dash.isEmpty && s.dashOffset == 0)
+}

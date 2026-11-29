@@ -3040,17 +3040,79 @@ shared library it has loaded.
 Not yet, for such values: an indirect capture seen from
 outside the closure, which is shown as the one-element array that holds it.
 
-Not yet: an `@inline_layout` value's variable-size fields (bounded and
-grow-only arrays, whose offsets are only found by walking the bytes); the
-library's text under CodeView, which has no place for it; expression
-evaluation in Sable syntax (`expression` is lldb's C); a language code of
-Sable's own (the unit says `DW_LANG_C`, which is what lets lldb evaluate
-expressions at all); `inlinedAt` (a debug build inlines nothing, and an
-optimised one's SIL inliner gives what it copies the call's place, while
-LLVM's own inlining writes `inlinedAt` itself); `b Demo.describe` finding
-every instance (`breakpoint set -r 'Demo\.describe<'` does); debugger tests
-against a PDB on Windows; the plugin loaded without importing it on Linux,
-where lldb reads no script from the binary; and gdb.
+Code the SIL inliner copies keeps the call's place, which every pass and a
+trap's message go by, and its own in the callee beside it
+(`SilLocation.Inlined`): the emitter writes a `DILocation` in the callee's
+scope `inlinedAt` the call, and on out for what the callee had inlined, so a
+backtrace shows the inlined frames (`[inlined]`) and `b Inl.twice` or a line
+of it stops in every copy. The callee's variables are not described in its
+inlined frames: their slots lose their names, which keep `SplitSlots` from
+splitting them. A generic instance's subprogram is named as its generic is
+(`Demo.describe`, `Demo.Box.get`) and linked by its own name
+(`Demo.describe<Int>`, `Demo.Box<Int>.get`), which a backtrace shows and
+`b 'Demo.describe<Int>'` takes; lldb matches a whole name against the linkage
+name only, so the plugin's `b` sets a breakpoint by a regular expression for
+a dotted name (`^Demo(<.*>)?\.describe(<.*>)?$`), stopping in every
+instance, specialised or not, and hands anything else to `_regexp-break`.
+The unit's language is Sable's own, `0x8053` from DWARF's user range (Rust
+used `0x9000` before `DW_LANG_Rust`), which lldb reads with its C type system
+as it did `DW_LANG_C`; under CodeView, which would call an unknown language
+MASM, it stays C. The plugin's `p` reads Sable: variables and globals,
+fields, subscripts (a list, a slice, an inline array, a dictionary by key),
+`.count`, literals, and arithmetic and comparison with Sable's rules (an Int
+result out of range is an error, `/` and `%` truncate); what it cannot parse
+goes to `dwim-print` as C, and `p/x` is lldb's to turn into an option a
+script command cannot take (`dwim-print/x` is the same). Verified with
+macOS's lldb alone: whether Linux's lldb 18 reads a unit of an unknown
+language with its C type system is CI's to show.
+
+Not yet:
+
+- Expressions: calls (a method, a computed property, an operator a type
+  defines), casts and `as?`, optional chaining and `!`, closures, and
+  assignment. A call needs the plugin to find the function by the Sable
+  name (`SBTarget.FindFunctions` on the instance's name), lay out the
+  arguments as the emitter does (a String or an object is a pointer whose
+  count the caller owns, an aggregate in memory past the C ABI's limit), and
+  run it with `SBFrame.EvaluateExpression` on a C call of the symbol, or by
+  `SBThread` stepping a hand-made call frame; a computed property is a call
+  of its getter.
+- An `@inline_layout` value's variable-size fields (bounded and grow-only
+  arrays, nested variable-size structs), whose offsets are only found by
+  walking the bytes. The runtime's descriptor (`SableInlineLayout`,
+  `@"sable.inline.<type>"`) has the walk's kinds, widths and counts, but not
+  what the plugin needs besides: the block holds no pointer to it, it has no
+  field names, and a scalar's kind does not say signed, unsigned or float.
+  The DWARF needs, for each variable-size field, a member of an
+  `S$variable` struct named by the field, typed for its element (a scalar
+  as itself, a struct as its `$fields`) with its count's encoding (a bounded
+  array's width, a varint); and the descriptor a `DIGlobalVariable`
+  (`S$layout`) for the plugin to walk the slots by, as `skip_value` does.
+- The library's text under CodeView, which has no place for it; debugger
+  tests against a PDB on Windows, which need a Windows runner with
+  `lldb.exe` or `cdb` and the PDB the linker writes (`/DEBUG`), and a test
+  of the CodeView compile unit (which stays `DW_LANG_C`) and of what
+  `cdb` shows of the `$ref`/`$list` typedefs, which no formatter there reads
+  (a `.natvis` file would be its plugin: one `<Type>` per suffix above,
+  embedded with `/NATVIS`).
+- The plugin loaded without importing it on Linux. lldb loads a program's
+  scripts only from a macOS `.dSYM`; on ELF it reads neither
+  `.debug_gdb_scripts` (gdb's) nor any other section of Python. Recent
+  lldbs (from about 19 and 20) read summary strings from an
+  `.lldbsummaries` section and formatter bytecode from `.lldbformatters`,
+  neither of which runs Python (not checked here: macOS's lldb loads the
+  `.dSYM`'s script): the formatters would have to be recompiled into that bytecode
+  (`lldb/examples/python/formatter_bytecode.py` compiles a subset of
+  Python), which these, reading the runtime's layouts with loops and
+  checks, are well beyond. What is left is `sable debug`, which imports
+  it, and a line in `~/.lldbinit`.
+- gdb (not tried here; there is none on this machine): the same DWARF
+  should read in gdb, but a dotted name is likely read as a member access
+  in C, so a breakpoint by name needs quoting or a command of its own; it needs the formatters as gdb's Python pretty
+  printers (`gdb.printing.RegexpCollectionPrettyPrinter` over the same
+  suffixes, `gdb.Value` in place of `SBValue`), loaded from a
+  `.debug_gdb_scripts` section the build writes on ELF, and the
+  breakpoint and `p` commands as `gdb.Command`s.
 
 ### Incremental builds, as implemented
 

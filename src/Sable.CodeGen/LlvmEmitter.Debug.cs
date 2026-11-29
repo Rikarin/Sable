@@ -16,6 +16,35 @@ public sealed partial class LlvmEmitter {
     /// </summary>
     public static bool ThunkPrologueHasALine((int Major, bool Apple)? compiler) => compiler is { Apple: false, Major: < 20 };
 
+    /// <summary>
+    ///     A function's name without its type arguments, nor its type's:
+    ///     <c>Demo.Box.get</c> for <c>Demo.Box&lt;Int&gt;.get</c>, and
+    ///     <c>Demo.describe</c> for <c>Demo.describe&lt;T&gt;</c> — what a
+    ///     generic instance's subprogram is named, for a breakpoint by name to
+    ///     find every instance. A <c>&lt;</c> that is an operator's name,
+    ///     after a dot, is kept, as is the <c>&gt;</c> of an arrow.
+    /// </summary>
+    public static string GenericName(string name) {
+        if (!name.Contains('<', StringComparison.Ordinal)) {
+            return name;
+        }
+
+        var result = new StringBuilder(name.Length);
+        var depth = 0;
+        for (var i = 0; i < name.Length; i++) {
+            var c = name[i];
+            if (c == '<' && (depth > 0 || i > 0 && (char.IsLetterOrDigit(name[i - 1]) || name[i - 1] is '_' or '>'))) {
+                depth++;
+            } else if (c == '>' && depth > 0 && name[i - 1] != '-') {
+                depth--;
+            } else if (depth == 0) {
+                result.Append(c);
+            }
+        }
+
+        return depth == 0 ? result.ToString() : name;
+    }
+
     /// <summary>A type parameter's name, in a type unspecialised code knows by its metadata.</summary>
     [System.Text.RegularExpressions.GeneratedRegex(@"@opaque\(([^)]*)\)")]
     private static partial System.Text.RegularExpressions.Regex OpaqueName();
@@ -165,10 +194,12 @@ public sealed partial class LlvmEmitter {
         ///     what a backtrace shows and what <c>breakpoint set -n</c> takes.
         /// </summary>
         /// <remarks>
-        ///     There is no linkage name. The symbol is the same name behind
-        ///     <c>sable.</c>, nothing to demangle; but a debugger shows a
-        ///     function by its linkage name when it has one and cannot
-        ///     demangle it, and the prefix would only be noise there.
+        ///     The name is the generic's (<see cref="GenericName" />), which
+        ///     a breakpoint by name matches in every instance; an instance's
+        ///     own is its linkage name, which lldb shows it by, having nothing
+        ///     to demangle, and also matches. No other function has a linkage
+        ///     name: the symbol is the same name behind <c>sable.</c>, and the
+        ///     prefix would only be noise in a backtrace.
         /// </remarks>
         public string Subprogram(SilFunction function) {
             if (_subprograms.TryGetValue(function.Name, out var known)) {
@@ -204,8 +235,14 @@ public sealed partial class LlvmEmitter {
                 }
             }
 
+            // A generic instance is named as its generic is, and linked by
+            // its own name: 'b Demo.describe' finds every instance of it,
+            // specialised or not, and 'b Demo.describe<Int>' the one.
+            var display = function.DisplayName ?? function.Name;
+            var generic = GenericName(display);
+            var linkage = generic == display ? "" : $"linkageName: {Quote(display)}, ";
             return _subprograms[function.Name] = Node(
-                $"!DISubprogram(name: {Quote(function.DisplayName ?? function.Name)}, scope: {file}, file: {file}, "
+                $"!DISubprogram(name: {Quote(generic)}, {linkage}scope: {file}, file: {file}, "
                 + $"line: {line}, type: {Subroutine(function.Type)}, scopeLine: {scopeLine}, {(artificial ? "flags: DIFlagArtificial, " : "")}spFlags: DISPFlagDefinition, unit: {Unit}, {trampoline})".Replace(", )", ")", StringComparison.Ordinal),
                 distinct: true
             );
@@ -707,6 +744,18 @@ public sealed partial class LlvmEmitter {
         ///     type no variable has is dropped by <c>dsymutil</c>, retained
         ///     type or not; one a global variable has is kept.
         /// </summary>
+        /// <summary>
+        ///     The compile unit's language: Sable's own, from DWARF's user
+        ///     range (<c>DW_LANG_lo_user</c> + 'S'), as Rust's compiler used
+        ///     0x9000 before <c>DW_LANG_Rust</c> was given it. lldb knows no
+        ///     language of that number and reads the unit's types with its C
+        ///     type system, as it did for <c>DW_LANG_C</c>; the plugin sets
+        ///     the target's language to C, for expressions it passes on. Under
+        ///     CodeView, which has no number for a language it does not know
+        ///     and would say MASM, the unit stays C.
+        /// </summary>
+        public const int SableLanguage = 0x8053;
+
         public string Metadata() {
             var output = new StringBuilder();
             var dwarf = Node(codeView ? "!{i32 2, !\"CodeView\", i32 1}" : "!{i32 7, !\"Dwarf Version\", i32 5}");
@@ -726,7 +775,7 @@ public sealed partial class LlvmEmitter {
                 .Append("@llvm.used = appending global [1 x ptr] [ptr @\"sable.debug.types\"], section \"llvm.metadata\"\n");
 
             Define(Unit,
-                $"distinct !DICompileUnit(language: DW_LANG_C, file: {_firstFile}, producer: \"sable\", isOptimized: {(optimised ? "true" : "false")}, "
+                $"distinct !DICompileUnit(language: {(codeView ? "DW_LANG_C" : SableLanguage.ToString(System.Globalization.CultureInfo.InvariantCulture))}, file: {_firstFile}, producer: \"sable\", isOptimized: {(optimised ? "true" : "false")}, "
                 + $"runtimeVersion: 0, emissionKind: FullDebug, globals: {(globals.Count == 0 ? "!{}" : Node($"!{{{string.Join(", ", globals)}}}"))})");
             output.Append($"\n!llvm.dbg.cu = !{{{Unit}}}\n!llvm.module.flags = !{{{dwarf}, {version}}}\n\n");
             foreach (var node in _nodes) {

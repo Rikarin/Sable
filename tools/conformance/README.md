@@ -15,7 +15,7 @@ python3 -I tools/conformance/yaml/run.py data/yaml-test-suite
 python3 -I tools/conformance/xml/run.py data/xmlconf
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
-python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng
+python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
@@ -102,7 +102,7 @@ it out: MIT. Python's zlib is the third. Corpus files (Silesia's, say) are
 compressed at every level and read by the `gzip`, `zstd` and `brotli` commands
 that are there, and theirs here.
 
-## drawing: PngSuite and the APNG tests
+## drawing: PngSuite, the APNG tests and the GIF test suite
 
 `data/pngsuite/`, http://www.schaik.com/pngsuite/PngSuite-2017jul19.tgz
 unpacked (SHA-256 `0294b244…37bfdc8`): Willem van Schaik's images of every
@@ -119,6 +119,20 @@ frames of each valid image are compared with what the reader in `run.py`
 makes of them, put together by the frame controls, with their delays, and
 encoded again as APNG; the last frame must show what the page says it does.
 Each invalid one's frames must be refused, and its default image still read.
+
+`data/gif/` (after `--gif`), the `test-suite/` directory of Robert Ancell's
+pygif,
+https://github.com/robert-ancell/pygif/archive/741b282047e0dde112e5ac2df0c7f8f923cb5df6.tar.gz
+(SHA-256 `4c356fa6…e353be6a8c2329c`), unpacked with
+`tar -xzf <file> --strip-components=2 pygif-741b282047e0dde112e5ac2df0c7f8f923cb5df6/test-suite`:
+CC BY-SA 4.0, so not copied here; its Python is not run. Each of the 84 tests
+in its `TESTS` is decoded as an animation and compared with what a small GIF
+reader in `run.py`, written from the GIF89a specification, makes of it (every
+frame, delay and loop count), with the suite's own frames (`.rgba`; its last
+always, every one where the counts agree), size and loop count, and encoded
+again as GIF where its frames can be kept exactly. Those the suite shows no
+frame of must be refused or have no pixels; two tests whose expectations the
+suite's own runner does not hold to are compared with the reader alone.
 
 ## hashing: xxHash's sanity vectors, and the CRC catalogue
 

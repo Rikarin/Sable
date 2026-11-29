@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Sable.Drawing's PNG decoder against Willem van Schaik's PngSuite, and its
-APNG decoder and encoder against Philip Taylor's APNG tests.
+"""Sable.Drawing's PNG decoder against Willem van Schaik's PngSuite, its
+APNG decoder and encoder against Philip Taylor's APNG tests, and its GIF
+decoder and encoder against Robert Ancell's GIF test suite.
 
-    python3 -I tools/conformance/drawing/run.py <data> [<apng>]
+    python3 -I tools/conformance/drawing/run.py [<data> [<apng>]] [--gif <gif>]
+
+<gif> is the GIF suite's test-suite directory: each test's frames, delays
+and loop count must be what the small GIF reader below makes of them, and
+the suite's frames what its .conf names.
 
 <data> is PngSuite unpacked (README.md says where it is from). Each image
 whose name starts with "x" is corrupt and must be refused; every other one

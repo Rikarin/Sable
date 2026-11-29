@@ -1,0 +1,407 @@
+module GifTests
+
+// GIF (Sable.Drawing): Gif.decode, Gif.decodeAnimation and the encoders, of
+// files put together by hand. Robert Ancell's GIF test suite is
+// tools/conformance/drawing's.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.Testing
+
+/// The indices as LZW of the code size the plainest way: a clear code before
+/// each, so that every code is its index, as wide as the first.
+fn plain(_ indices: U8[>..], _ bits: Int = 2) -> U8[>..] {
+    let clear = 1 << bits
+    var codes: Int[>..] = []
+    for i in indices {
+        codes.append(clear)
+        codes.append(Int(i))
+    }
+    codes.append(clear + 1)
+    return packed(codes, bits + 1, bits)
+}
+
+/// The codes, each so many bits, least significant first, after the code
+/// size and in sub-blocks of at most `block` bytes.
+fn packed(_ codes: Int[>..], _ width: Int, _ bits: Int, block: Int = 255) -> U8[>..] {
+    var data: U8[>..] = []
+    var held = 0
+    var value = 0
+    for code in codes {
+        value |= code << held
+        held += width
+        while held >= 8 {
+            data.append(U8(value & 0xFF))
+            value >>= 8
+            held -= 8
+        }
+    }
+    if held > 0 {
+        data.append(U8(value & 0xFF))
+    }
+    var framed: U8[>..] = [U8(bits)]
+    var at = 0
+    while at < data.count {
+        let n = data.count - at < block ? data.count - at : block
+        framed.append(U8(n))
+        framed.append(contentsOf: data[at..<at + n])
+        at += n
+    }
+    framed.append(0)
+    return framed
+}
+
+fn le(_ v: Int) -> U8[>..] => [U8(v & 0xFF), U8(v >> 8)]
+
+/// A GIF89a's header: the screen, and its global table of the colours.
+fn header(_ width: Int, _ height: Int, _ colours: U8[>..][>..] = []) -> U8[>..] {
+    var bytes: U8[>..] = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]
+    bytes.append(contentsOf: le(width))
+    bytes.append(contentsOf: le(height))
+    if colours.isEmpty {
+        bytes.append(contentsOf: [0, 0, 0])
+        return bytes
+    }
+    var bits = 1
+    while 1 << bits < colours.count {
+        bits += 1
+    }
+    bytes.append(contentsOf: [0xF0 | U8(bits - 1), 0, 0])
+    bytes.append(contentsOf: table(colours, bits))
+    return bytes
+}
+
+fn table(_ colours: U8[>..][>..], _ bits: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    for c in colours {
+        bytes.append(contentsOf: c)
+    }
+    for _ in colours.count..<(1 << bits) {
+        bytes.append(contentsOf: [0, 0, 0])
+    }
+    return bytes
+}
+
+/// An image descriptor and its data: a local table of the colours if any.
+fn image(_ width: Int, _ height: Int, _ indices: U8[>..], x: Int = 0, y: Int = 0, interlaced: Bool = false, colours: U8[>..][>..] = [], bits: Int = 2) -> U8[>..] {
+    var bytes: U8[>..] = [0x2C]
+    bytes.append(contentsOf: le(x))
+    bytes.append(contentsOf: le(y))
+    bytes.append(contentsOf: le(width))
+    bytes.append(contentsOf: le(height))
+    var flags: U8 = interlaced ? 0x40 : 0
+    if !colours.isEmpty {
+        var bits = 1
+        while 1 << bits < colours.count {
+            bits += 1
+        }
+        flags |= 0x80 | U8(bits - 1)
+        bytes.append(flags)
+        bytes.append(contentsOf: table(colours, bits))
+    } else {
+        bytes.append(flags)
+    }
+    bytes.append(contentsOf: plain(indices, bits))
+    return bytes
+}
+
+/// A graphic control extension.
+fn control(delay: Int = 0, disposal: Int = 0, transparent: Int = -1) -> U8[>..] {
+    var bytes: U8[>..] = [0x21, 0xF9, 4, U8(disposal << 2) | (transparent >= 0 ? 1 : 0)]
+    bytes.append(contentsOf: le(delay))
+    bytes.append(contentsOf: [transparent >= 0 ? U8(transparent) : 0, 0])
+    return bytes
+}
+
+fn netscape(_ repeats: Int) -> U8[>..] {
+    var bytes: U8[>..] = [0x21, 0xFF, 11]
+    bytes.append(contentsOf: "NETSCAPE2.0".utf8Bytes())
+    bytes.append(contentsOf: [3, 1])
+    bytes.append(contentsOf: le(repeats))
+    bytes.append(0)
+    return bytes
+}
+
+fn gif(_ parts: U8[>..][>..]) -> U8[>..] {
+    var bytes: U8[>..] = []
+    for part in parts {
+        bytes.append(contentsOf: part)
+    }
+    bytes.append(0x3B)
+    return bytes
+}
+
+let black: U8[>..] = [0, 0, 0]
+let white: U8[>..] = [255, 255, 255]
+let red: U8[>..] = [255, 0, 0]
+let green: U8[>..] = [0, 255, 0]
+let clear = Rgba8(r: 0, g: 0, b: 0, a: 0)
+
+fn rgb(_ c: U8[>..]) -> Rgba8 => Rgba8(r: c[0], g: c[1], b: c[2])
+
+@test
+fn imagesAreReadFromTheirTables() throws(ImageError) {
+    let global = gif([header(2, 2, [black, white, red, green]), image(2, 2, [0, 1, 2, 3])])
+    let img = try Gif.decode(global) as Image<Rgba8>
+    expect(img[0, 0] == rgb(black) && img[1, 0] == rgb(white) && img[0, 1] == rgb(red) && img[1, 1] == rgb(green))
+    // A local table in place of the global one, and none at all apart.
+    let local = gif([header(1, 1, [red, red]), image(1, 1, [1], colours: [black, green])])
+    expect((try Gif.decode(local) as Image<Rgb8>)[0, 0] == Rgb8(r: 0, g: 255, b: 0))
+    let alone = gif([header(1, 1), image(1, 1, [0], colours: [white, black])])
+    expect((try Gif.decode(alone) as Image<L8>)[0, 0].value == 255)
+}
+
+@test
+fn theTransparentIndexLeavesTheScreen() throws(ImageError) {
+    let bytes = gif([header(2, 1, [red, green]), control(transparent: 1), image(2, 1, [0, 1])])
+    let img = try Gif.decode(bytes) as Image<Rgba8>
+    expect(img[0, 0] == rgb(red) && img[1, 0] == clear)
+    // One outside the table is no transparency at all.
+    let outside = gif([header(1, 1, [red, green]), control(transparent: 9), image(1, 1, [0])])
+    expect(!(try ImageInfo.read(outside)).hasAlpha)
+}
+
+@test
+fn interlacedRowsArePutInPlace() throws(ImageError) {
+    var colours: U8[>..][>..] = []
+    for i in 0..<10 {
+        colours.append([U8(i * 20), 0, 0])
+    }
+    // Rows 0 and 8, then 4, then 2 and 6, then the odd ones.
+    let order: U8[>..] = [0, 8, 4, 2, 6, 1, 3, 5, 7, 9]
+    let bytes = gif([header(1, 10, colours), image(1, 10, order, interlaced: true, bits: 4)])
+    let img = try Gif.decode(bytes) as Image<Rgba8>
+    for y in 0..<10 {
+        expect(img[0, y].r == U8(y * 20), "row \(y)")
+    }
+}
+
+@test
+fn imagesAreClippedAndShortDataLeavesTheRest() throws(ImageError) {
+    // A 2 by 2 image at (1, 1) of a 2 by 2 screen, and one of 2 pixels of 4.
+    let over = gif([header(2, 2, [red, green]), image(2, 2, [1, 1, 1, 1], x: 1, y: 1)])
+    let img = try Gif.decode(over) as Image<Rgba8>
+    expect(img[1, 1] == rgb(green) && img[0, 0] == clear && img[1, 0] == clear)
+    let short = gif([header(2, 2, [red, green]), image(2, 2, [1, 0])])
+    let part = try Gif.decode(short) as Image<Rgba8>
+    expect(part[0, 0] == rgb(green) && part[1, 0] == rgb(red) && part[0, 1] == clear)
+    // Pixels past the image's own are not drawn.
+    let long = gif([header(1, 1, [red, green]), image(1, 1, [1, 0, 0])])
+    expect((try Gif.decode(long) as Image<Rgba8>)[0, 0] == rgb(green))
+}
+
+@test
+fn framesAreDisposedAsTheirControlsSay() throws(ImageError) {
+    let bytes = gif([
+        header(2, 1, [black, white, red]), netscape(2),
+        control(delay: 10), image(2, 1, [0, 0]),
+        control(delay: 20, disposal: 3), image(1, 1, [1]),
+        control(delay: 30, disposal: 2), image(1, 1, [2], x: 1),
+        control(delay: 40), image(1, 1, [1]),
+    ])
+    let animation = try Gif.decodeAnimation(bytes) as Animation<Rgba8>
+    expect(animation.loopCount == 3)
+    require(animation.frames.count == 4)
+    expect(animation.frames.map { $0.delay } == [0.1, 0.2, 0.3, 0.4])
+    expect(animation.frames[0].image[0, 0] == rgb(black))
+    expect(animation.frames[1].image[0, 0] == rgb(white))
+    // The second put back as it was; the third drawn, then cleared.
+    expect(animation.frames[2].image[0, 0] == rgb(black) && animation.frames[2].image[1, 0] == rgb(red))
+    expect(animation.frames[3].image[0, 0] == rgb(white) && animation.frames[3].image[1, 0] == clear)
+    expect(try Gif.decode(bytes) as Image<Rgba8> == animation.frames[0].image)
+    expect(try ImageInfo.read(bytes) == ImageInfo(width: 2, height: 1, format: .Gif, bitDepth: 2, hasAlpha: false, frameCount: 4))
+}
+
+@test
+fn imagesWithoutDelaysAreDrawnWithTheNext() throws(ImageError) {
+    let timed = gif([header(2, 1, [black, white]), control(delay: 5), image(2, 1, [0, 0]), image(1, 1, [1]), control(delay: 5), image(1, 1, [1], x: 1)])
+    let animation = try Gif.decodeAnimation(timed) as Animation<Rgba8>
+    require(animation.frames.count == 2)
+    expect(animation.frames[1].image[0, 0] == rgb(white) && animation.frames[1].image[1, 0] == rgb(white))
+    // With no delay at all, a GIF that loops shows each; one that does not,
+    // all at once.
+    let parts = [image(1, 1, [0]), image(1, 1, [1], x: 1)]
+    let looped = try Gif.decodeAnimation(gif([header(2, 1, [black, white]), netscape(0), parts[0], parts[1]])) as Animation<Rgba8>
+    expect(looped.frames.count == 2 && looped.loopCount == 0)
+    let once = try Gif.decodeAnimation(gif([header(2, 1, [black, white]), parts[0], parts[1]])) as Animation<Rgba8>
+    expect(once.frames.count == 1 && once.loopCount == 1 && once.frames[0].image[1, 0] == rgb(white))
+}
+
+@test
+fn extensionsAreReadOrPassedOver() throws(ImageError) {
+    var comment: U8[>..] = [0x21, 0xFE, 5]
+    comment.append(contentsOf: "Hello".utf8Bytes())
+    comment.append(0)
+    // Plain text takes the control before it.
+    let text: U8[>..] = [0x21, 0x01, 12, 0, 0, 0, 0, 1, 0, 1, 0, 8, 8, 1, 0, 1, 0x41, 0]
+    var other: U8[>..] = [0x21, 0xFF, 11]
+    other.append(contentsOf: "UNKNOWN!XXX".utf8Bytes())
+    other.append(contentsOf: [2, 7, 7, 0])
+    let bytes = gif([header(1, 1, [black, white]), comment, other, control(transparent: 1), text, image(1, 1, [1])])
+    let animation = try Gif.decodeAnimation(bytes) as Animation<Rgba8>
+    expect(animation.frames.count == 1 && animation.loopCount == 1 && animation.frames[0].image[0, 0] == rgb(white))
+    // A GIF of no image shows the screen cleared; one without a trailer
+    // ends with its bytes.
+    let empty = try Gif.decodeAnimation(gif([header(2, 2, [black, white])])) as Animation<Rgba8>
+    expect(empty.frames.count == 1 && empty.frames[0].image[1, 1] == clear)
+    var unended = gif([header(1, 1, [black, white]), image(1, 1, [1])])
+    _ = unended.removeLast()
+    expect((try Gif.decode(unended) as Image<Rgba8>)[0, 0] == rgb(white))
+}
+
+@test
+fn codesAreReadAcrossBlocksAndWidths() throws(ImageError) {
+    // Noise of two colours fills the table past 3 bits, then 4 and on; the
+    // plainest codes of it are read across blocks of 7 bytes.
+    var indices: U8[>..] = []
+    var state: U32 = 7
+    for _ in 0..<600 {
+        state = state &* 1103515245 &+ 12345
+        indices.append(U8(state >> 30 & 1))
+    }
+    let screen = Image<L8>(width: 600, height: 1) { x, _ in L8(value: indices[x] * 255) }
+    let bytes = Gif.encode(screen)
+    expect(try Gif.decode(bytes) as Image<L8> == screen)
+    var blocked = header(600, 1, [black, white])
+    var codes: Int[>..] = [4]
+    for i in indices {
+        codes.append(4)
+        codes.append(Int(i))
+    }
+    codes.append(5)
+    blocked.append(contentsOf: [0x2C, 0, 0, 0, 0, 0x58, 0x02, 1, 0, 0])
+    blocked.append(contentsOf: packed(codes, 3, 2, block: 7))
+    blocked.append(0x3B)
+    expect(try Gif.decode(blocked) as Image<L8> == screen)
+}
+
+fn broken(_ tail: U8[>..]) -> U8[>..] {
+    var bytes = header(1, 1, [black, white])
+    bytes.append(contentsOf: tail)
+    return bytes
+}
+
+@test(arguments: [
+    (broken([0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0xFF, 0, 0x3B]), ImageError.Corrupt("LZW code 7 before any entry")),
+    (broken([0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 12, 1, 0, 0, 0x3B]), ImageError.Corrupt("an LZW code size of 12")),
+    (broken([0x2C, 0, 0, 0, 0, 2, 0, 1, 0, 0, 2, 2, 0xC4, 0x01, 0, 0x3B]), ImageError.Corrupt("LZW code 7 of 6 in use")),
+    (gif([header(1, 1, [black, white]), image(1, 1, [3])]), ImageError.Corrupt("colour 3 of a table of 2")),
+    (gif([header(1, 1), image(1, 1, [0])]), ImageError.Corrupt("an image without a colour table")),
+    (broken([0x21, 0xF9, 2, 0, 0, 0, 0x3B]), ImageError.Corrupt("a graphic control extension of 2 bytes")),
+    (broken([0x99, 0x3B]), ImageError.Corrupt("a block of 153")),
+    (broken([0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 5, 0x44]), ImageError.Truncated),
+    (broken([0x2C, 0, 0, 0]), ImageError.Truncated),
+    (broken([0x21, 0xFE, 3, 1]), ImageError.Truncated),
+    (broken([0x21]), ImageError.Truncated),
+    (broken([0x21, 0xF9, 4, 0]), ImageError.Truncated),
+    (broken([0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]), ImageError.Truncated),
+    ([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0], ImageError.Truncated),
+    ([0x47, 0x49, 0x46, 0x38, 0x38, 0x61, 1, 0, 1, 0, 0, 0, 0, 0x3B], ImageError.UnknownFormat),
+])
+fn brokenFilesAreRefused(_ bytes: U8[>..], _ error: ImageError) {
+    expectThrows(error) { _ = try Gif.decodeAnimation(bytes) as Animation<Rgba8> }
+}
+
+@test
+fn theLimitsAreKept() {
+    let big = gif([header(300, 200, [black, white])])
+    expectThrows(ImageError.TooLarge(width: 300, height: 200)) { _ = try Gif.decode(big, limits: ImageLimits(maximumWidth: 299)) as Image<Rgba8> }
+    // Every frame is held: two of 4 bytes, and the screen twice.
+    let two = gif([header(10, 10, [black, white]), netscape(0), image(1, 1, [0]), image(1, 1, [1])])
+    expectThrows(ImageError.TooLarge(width: 10, height: 10)) { _ = try Gif.decodeAnimation(two, limits: ImageLimits(maximumBytes: 1599)) as Animation<Rgba8> }
+    expect((try? Gif.decodeAnimation(two, limits: ImageLimits(maximumBytes: 1600)) as Animation<Rgba8>) != none)
+    // An image larger than the screen is bounded too.
+    let wide = gif([header(1, 1, [black, white]), image(2000, 1, [0])])
+    expectThrows(ImageError.TooLarge(width: 2000, height: 1)) { _ = try Gif.decode(wide, limits: ImageLimits(maximumWidth: 1000)) as Image<Rgba8> }
+}
+
+/// An image of noise in the colours given.
+fn noise(_ width: Int, _ height: Int, colours: Int, seed: U32 = 1) -> Image<Rgba8> {
+    var state = seed
+    return Image<Rgba8>(width: width, height: height) { _, _ in
+        state = state &* 1103515245 &+ 12345
+        let i = Int(state >> 16) % colours
+        return Rgba8(r: U8(i), g: U8(255 - i), b: U8(i * 7 & 0xFF))
+    }
+}
+
+@test
+fn exactImagesComeBackExactly() throws(ImageError) {
+    // Enough noise that the table fills and is cleared.
+    let img = noise(200, 150, colours: 256)
+    let bytes = Gif.encode(img)
+    expect(try Gif.decode(bytes) as Image<Rgba8> == img)
+    expect(try Image<Rgba8>.decode(img.encoded(as: .Gif)) == img)
+    let two = noise(7, 3, colours: 2)
+    expect(try Gif.decode(Gif.encode(two)) as Image<Rgba8> == two)
+    let grey = Image<L8>(width: 5, height: 5) { x, y in L8(value: U8(x * 50 + y)) }
+    expect(try Gif.decode(Gif.encode(grey)) as Image<L8> == grey)
+    let empty = Image<Rgba8>(width: 0, height: 0, fill: clear)
+    expect(try Gif.decode(Gif.encode(empty)) as Image<Rgba8> == empty)
+}
+
+@test
+fn alphaIsTransparentBelowHalf() throws(ImageError) {
+    let img = Image<Rgba8>(width: 3, height: 1) { x, _ in Rgba8(r: 200, g: 100, b: 50, a: U8(x * 100)) }
+    let read = try Gif.decode(Gif.encode(img)) as Image<Rgba8>
+    expect(read[0, 0] == clear && read[1, 0] == clear && read[2, 0] == Rgba8(r: 200, g: 100, b: 50))
+    let info = try ImageInfo.read(Gif.encode(img))
+    expect(info.hasAlpha && info.frameCount == 1)
+    // Premultiplied colour is written straight.
+    let pre = Image<Rgba8>(width: 1, height: 1, fill: Rgba8(r: 255, g: 255, b: 255, a: 200)).premultiplied()
+    expect((try Gif.decode(Gif.encode(pre)) as Image<Rgba8>)[0, 0] == Rgba8(r: 255, g: 255, b: 255))
+}
+
+fn apart(_ a: U8, _ b: U8) -> Int => a > b ? Int(a - b) : Int(b - a)
+
+@test
+fn manyColoursAreReducedToAPalette() throws(ImageError) {
+    let ramp = Image<Rgb8>(width: 64, height: 64) { x, y in Rgb8(r: U8(x * 4), g: U8(y * 4), b: 128) }
+    for quantizer in [Quantizer(), Quantizer(maximumColors: 16, dithering: true)] {
+        let read = try Gif.decode(Gif.encode(ramp, quantizer: quantizer)) as Image<Rgb8>
+        var worst = 0
+        var total = 0
+        for y in 0..<64 {
+            for x in 0..<64 {
+                let d = apart(read[x, y].r, ramp[x, y].r) + apart(read[x, y].g, ramp[x, y].g)
+                worst = d > worst ? d : worst
+                total += d
+            }
+        }
+        expect(total / 4096 < (quantizer.maximumColors == 256 ? 10 : 40), "mean \(total / 4096) of \(quantizer.maximumColors)")
+    }
+}
+
+@test
+fn animationsComeBackFrameByFrame() throws(ImageError) {
+    // Frames of 200 colours each, 400 together: a table each.
+    let frames: AnimationFrame<Rgba8>[>..] = [
+        AnimationFrame(image: noise(20, 20, colours: 200, seed: 1), delay: 0.07),
+        AnimationFrame(image: Image<Rgba8>(width: 20, height: 20) { x, y in Rgba8(r: U8(x * 10), g: U8(y % 10 * 10), b: 1) }, delay: 1.5),
+        AnimationFrame(image: Image<Rgba8>(width: 20, height: 20, fill: clear), delay: 0.01),
+    ]
+    let animation = Animation(frames: frames, loopCount: 70000)
+    let read = try Gif.decodeAnimation(Gif.encodeAnimation(animation)) as Animation<Rgba8>
+    expect(read.frames == frames)
+    // As many loops as NETSCAPE2.0 holds.
+    expect(read.loopCount == 65536)
+    let once = try Gif.decodeAnimation(Gif.encodeAnimation(Animation(frames: frames, loopCount: 1))) as Animation<Rgba8>
+    expect(once.loopCount == 1 && once.frames == frames)
+}
+
+@test
+fn gifIsAFormatOfImage() throws(ImageError) {
+    expect(ImageFormat.detect([0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) == .Gif)
+    expect(ImageFormat.detect([0x47, 0x49, 0x46, 0x38, 0x39, 0x62]) == none)
+    expect(ImageFormat.forExtension("GIF") == .Gif && ImageFormat.Gif.fileExtension == "gif")
+    let img = Image<Rgb8>(width: 3, height: 2, fill: Rgb8(r: 9, g: 8, b: 7))
+    let dir = try! Temp.directory()
+    let path = dir.path.appending("dot.gif")
+    try img.save(path)
+    expect(try Image<Rgb8>.load(path) == img)
+    expect(try ImageInfo.load(path) == ImageInfo(width: 3, height: 2, format: .Gif, bitDepth: 1, hasAlpha: false))
+    // A GIF87a reads as well.
+    var old = Gif.encode(img)
+    old[4] = 0x37
+    expect(try Image<Rgb8>.decode(old) == img)
+}

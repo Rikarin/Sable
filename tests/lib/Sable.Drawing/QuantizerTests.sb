@@ -1,0 +1,101 @@
+module QuantizerTests
+
+// Quantizer and IndexedImage (Sable.Drawing): median cut, the exact path,
+// the colour of no alpha, mapping to a palette given, and dithering.
+
+import Sable.Drawing
+import Sable.Testing
+
+/// A gradient of every red and green in steps of 4, half of it see-through.
+fn gradient() -> Image<Rgba8> {
+    return Image<Rgba8>(width: 64, height: 64) { x, y in Rgba8(r: U8(x * 4), g: U8(y * 4), b: 60, a: x < 8 ? U8(0) : U8(255)) }
+}
+
+@test(arguments: [1, 2, 7, 16, 255, 256])
+fn thePaletteHasNoMoreColoursThanAsked(_ count: Int) {
+    let indexed = Quantizer(maximumColors: count).quantized(gradient())
+    expect(indexed.palette.count <= count && indexed.palette.count >= 1)
+    expect(indexed.indices.count == 64 * 64)
+    for i in indexed.indices {
+        require(Int(i) < indexed.palette.count)
+    }
+}
+
+@test
+fn theColourOfNoAlphaIsAnEntryOfItsOwn() {
+    let indexed = Quantizer(maximumColors: 8).quantized(gradient())
+    expect(indexed.palette[0] == Rgba8(r: 0, g: 0, b: 0, a: 0))
+    // Every see-through pixel is it, and no other is.
+    for y in 0..<64 {
+        for x in 0..<64 {
+            expect((indexed.indices[y * 64 + x] == 0) == (x < 8))
+        }
+    }
+    for c in indexed.palette[1..<indexed.palette.count] {
+        expect(c.a == 255)
+    }
+}
+
+@test
+fn fewColoursAreKeptExactly() {
+    let img = Image<Rgba8>(width: 16, height: 16) { x, y in Rgba8(r: U8(x * 16), g: U8(y * 16), b: 0, a: U8(x * 16 + 15)) }
+    let indexed = Quantizer().quantized(img)
+    expect(indexed.palette.count == 256)
+    expect(indexed.image(of: Rgba8.self) == img)
+    // In the order first seen.
+    expect(indexed.palette[0] == img[0, 0] && indexed.palette[1] == img[1, 0])
+    // Premultiplied colour is taken straight.
+    let pre = Image<Rgba8>(width: 2, height: 1, fill: Rgba8(r: 90, g: 80, b: 70, a: 51)).premultiplied()
+    expect(Quantizer().quantized(pre).palette == [Rgba8(r: 90, g: 80, b: 70, a: 51)])
+    let blank = Quantizer().quantized(Image<Rgba8>(width: 0, height: 0, fill: Rgba8(r: 1, g: 2, b: 3)))
+    expect(blank.palette.count == 1 && blank.indices.isEmpty)
+}
+
+@test
+fn morePixelsOfAColourDrawMoreOfThePalette() {
+    // Three quarters dark, of 64 greys, a quarter light: the dark gets more.
+    let img = Image<L8>(width: 64, height: 4) { x, y in L8(value: y < 3 ? U8(x) : U8(192 + x)) }
+    let palette = Quantizer(maximumColors: 8).palette(for: img.view)
+    var dark = 0
+    for c in palette {
+        dark += c.r < 128 ? 1 : 0
+    }
+    expect(palette.count == 8 && dark >= 4, "\(dark) of \(palette.count) dark")
+    let both = Quantizer(maximumColors: 4).palette(of: [img.view, img.view.view(of: Rect(x: 0, y: 3, width: 64, height: 1))])
+    expect(both.count == 4)
+}
+
+@test
+fn pixelsGoToTheNearestColourGiven() {
+    let palette: Rgba8[>..] = [Rgba8(r: 0, g: 0, b: 0), Rgba8(r: 255, g: 255, b: 255), Rgba8(r: 0, g: 0, b: 0, a: 0)]
+    let img = Image<Rgba8>(width: 4, height: 1, pixels: [Rgba8(r: 10, g: 20, b: 30), Rgba8(r: 200, g: 250, b: 220), Rgba8(r: 9, g: 9, b: 9, a: 0), Rgba8(r: 10, g: 20, b: 30)])
+    let mapped = Quantizer().quantized(img, to: palette)
+    expect(mapped.indices == [0, 1, 2, 0])
+}
+
+@test
+fn ditheringKeepsTheMeanColour() {
+    // A flat grey between black and white is drawn as both, about evenly.
+    let grey = Image<L8>(width: 32, height: 32, fill: L8(value: 128))
+    let two: Rgba8[>..] = [Rgba8(r: 0, g: 0, b: 0), Rgba8(r: 255, g: 255, b: 255)]
+    let flat = Quantizer().quantized(grey, to: two)
+    expect(!flat.indices.contains(0) || !flat.indices.contains(1))
+    let dithered = Quantizer(dithering: true).quantized(grey, to: two)
+    var white = 0
+    for i in dithered.indices {
+        white += Int(i)
+    }
+    expect(white > 450 && white < 574, "\(white) of 1024 white")
+    // A see-through pixel takes no error.
+    let holes = Image<Rgba8>(width: 3, height: 1, pixels: [Rgba8(r: 128, g: 128, b: 128), Rgba8(r: 0, g: 0, b: 0, a: 0), Rgba8(r: 128, g: 128, b: 128)])
+    let mapped = Quantizer(dithering: true).quantized(holes, to: [Rgba8(r: 0, g: 0, b: 0), Rgba8(r: 0, g: 0, b: 0, a: 0), Rgba8(r: 255, g: 255, b: 255)])
+    expect(mapped.indices[1] == 1)
+}
+
+@test
+fn anIndexedImageNamesItsColours() {
+    let indexed = IndexedImage(width: 2, height: 2, palette: [Rgba8(r: 1, g: 2, b: 3), Rgba8(r: 4, g: 5, b: 6)], indices: [0, 1, 1, 0])
+    expect(indexed.image(of: Rgb8.self)[1, 0] == Rgb8(r: 4, g: 5, b: 6))
+    expect(indexed == IndexedImage(width: 2, height: 2, palette: [Rgba8(r: 1, g: 2, b: 3), Rgba8(r: 4, g: 5, b: 6)], indices: [0, 1, 1, 0]))
+    expect(Quantizer(maximumColors: 3) != Quantizer(maximumColors: 3, dithering: true))
+}

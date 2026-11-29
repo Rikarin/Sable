@@ -174,13 +174,6 @@ public static partial class Bindgen {
         /// <summary>What a pointer points at that Sable has nothing for: an empty enum of its name.</summary>
         public readonly SortedSet<string> Opaque = new(StringComparer.Ordinal);
 
-        /// <summary>
-        ///     The bound structs with an inline array in them, unions among them:
-        ///     C's in memory, through a pointer, but not yet passed by value
-        ///     (the C calling convention does not classify an inline array).
-        /// </summary>
-        public readonly HashSet<string> WithArrays = new(StringComparer.Ordinal);
-
         /// <summary>The cases of each enum the binding declares, by its Sable name.</summary>
         public readonly Dictionary<string, List<string>> Cases = new(StringComparer.Ordinal);
     }
@@ -436,17 +429,6 @@ public static partial class Bindgen {
             }
         }
 
-        do {
-            changed = false;
-            foreach (var node in structs.Where(n => !unbindable.ContainsKey(n["id"]!.GetValue<string>()))) {
-                var fields = node["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl") ?? [];
-                if (node["tagUsed"]!.GetValue<string>() == "union"
-                    || fields.Any(f => MapField(f, context, unbindable).Sable is { } type && (type.EndsWith(']') || context.WithArrays.Contains(type)))) {
-                    changed |= context.WithArrays.Add(context.Structs[node["id"]!.GetValue<string>()]);
-                }
-            }
-        } while (changed);
-
         // Which types pointers name is known once which structs are bound is.
         context.Opaque.Clear();
         var chained = false;
@@ -565,11 +547,6 @@ public static partial class Bindgen {
                     break;
                 }
 
-                if (context.WithArrays.Contains(mapped.Sable)) {
-                    why = $"its parameter {(parameters[p]["name"]?.GetValue<string>() is { } n ? $"'{n}'" : (p + 1).ToString(CultureInfo.InvariantCulture))} is {mapped.Sable}, a union or a struct with an array in it, which does not cross by value yet";
-                    break;
-                }
-
                 var parameter = parameters[p]["name"]?.GetValue<string>() is { Length: > 0 } given ? Identifier(given) : $"p{p}";
                 while (!used.Add(parameter)) {
                     parameter += "_";
@@ -597,8 +574,6 @@ public static partial class Bindgen {
                 var mapped = Map(new JsonObject { ["qualType"] = returned }, context, unbindable);
                 if (mapped.Sable is null) {
                     why = $"it returns {mapped.Reason}";
-                } else if (context.WithArrays.Contains(mapped.Sable)) {
-                    why = $"it returns {mapped.Sable}, a union or a struct with an array in it, which does not cross by value yet";
                 } else {
                     result = mapped.Sable;
                 }
@@ -1094,8 +1069,7 @@ public static partial class Bindgen {
         // One Sable has no function type for is an address, and no more.
         var mapped = given.Select(p => p == "..." ? Mapped.No("...") : MapSpelling(Strip(p), context, unbindable, depth + 1)).ToList();
         var returned = MapSpelling(Strip(result), context, unbindable, depth + 1);
-        if (returned.Sable is null || mapped.Exists(static m => m.Sable is null) || context.WithArrays.Contains(returned.Sable)
-            || mapped.Exists(m => context.WithArrays.Contains(m.Sable!))) {
+        if (returned.Sable is null || mapped.Exists(static m => m.Sable is null)) {
             return pointer;
         }
 

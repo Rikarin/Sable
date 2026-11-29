@@ -220,14 +220,37 @@ public sealed partial class LlvmEmitter {
         var layout = LayoutOf(structure);
         var parts = StructParts(structure).ToList();
         for (var i = 0; i < parts.Count; i++) {
-            var offset = layout.Offsets[i];
-            if (parts[i] is StructType { IsInline: false } inner) {
-                foreach (var scalar in Flatten(inner, at + offset)) {
+            foreach (var scalar in FlattenPart(parts[i], at + layout.Offsets[i])) {
+                yield return scalar;
+            }
+        }
+    }
+
+    /// <summary>
+    ///     One part of a struct as scalars: a struct's own, or an inline
+    ///     array's elements, each at its stride — C's <c>float q[4]</c> is
+    ///     four floats to the ABI, a homogeneous aggregate on AAPCS64.
+    /// </summary>
+    static IEnumerable<(SilType Type, int Offset)> FlattenPart(SilType part, int at) {
+        switch (part) {
+            case StructType { IsInline: false } inner:
+                foreach (var scalar in Flatten(inner, at)) {
                     yield return scalar;
                 }
-            } else {
-                yield return (parts[i], at + offset);
-            }
+
+                break;
+            case FixedArrayType { IsBounded: false } array:
+                var stride = TypeLayout.Stride(array.Element);
+                for (var e = 0; e < array.Count; e++) {
+                    foreach (var scalar in FlattenPart(array.Element, at + e * stride)) {
+                        yield return scalar;
+                    }
+                }
+
+                break;
+            default:
+                yield return (part, at);
+                break;
         }
     }
 
@@ -332,8 +355,13 @@ public sealed partial class LlvmEmitter {
                 text.Append($"declare {cResult} @\"{symbol}\"({string.Join(", ", cParameters)})\n");
             }
 
-            text.Append($"define internal {Type(type.Result)} @{Global(name)}(")
-                .Append(string.Join(", ", type.Parameters.Select((p, i) => $"{Type(p)} {(i < codeParameters ? "%code" : $"%a{i - codeParameters}")}")))
+            // Sable's signature: a struct held in memory (one with an inline
+            // array) is the address of its storage, and one returned is
+            // written where the caller says, first.
+            var placed = ReturnsInMemory(type);
+            text.Append($"define internal {(placed ? "void" : Type(type.Result))} @{Global(name)}(")
+                .Append(string.Join(", ", (placed ? ["ptr noalias %result.place"] : Array.Empty<string>())
+                    .Concat(type.Parameters.Select((p, i) => $"{ValueType(p)} {(i < codeParameters ? "%code" : $"%a{i - codeParameters}")}"))))
                 .Append(") alwaysinline {\nentry:\n");
             if (indirect) {
                 text.Append("  %target = inttoptr i64 %code to ptr\n");
@@ -358,6 +386,7 @@ public sealed partial class LlvmEmitter {
                         passed.Add($"{argument.Coerced}{(argument.Attributes.Length > 0 ? " " + argument.Attributes : "")} %a{i}");
                         break;
                     default:
+                        // A copy C may change: of the value, or of the storage that holds it.
                         text.Append(Spill($"%s{i}", parameter, $"%a{i}"));
                         passed.Add($"ptr {argument.Attributes} %s{i}");
                         break;
@@ -375,13 +404,14 @@ public sealed partial class LlvmEmitter {
                 ? $"{result?.Coerced ?? "void"} ({string.Join(", ", (result is null ? new[] { "ptr" } : []).Concat(arguments.Select(static a => a.Coerced)).Append("..."))}) @\"{symbol}\""
                 : indirect ? $"{cResult} %target" : $"{cResult} @\"{symbol}\"";
             var call = $"call {callee}({string.Join(", ", passed)})";
+            var returned = placed ? "  ret void\n}\n\n" : $"  ret {Type(type.Result)} %r\n}}\n\n";
             if (result is null) {
-                text.Append($"  {call}\n  %r = load {Type(type.Result)}, ptr %out\n  ret {Type(type.Result)} %r\n}}\n\n");
+                text.Append($"  {call}\n").Append(Unspill(type.Result, "%out", "%r", "%result.place")).Append(returned);
             } else if (type.Result == SilType.Unit) {
                 text.Append($"  {call}\n  ret void\n}}\n\n");
             } else if (type.Result is StructType) {
                 text.Append($"  %c = {call}\n").Append(Spill("%r.s", type.Result, "%c", result.Coerced))
-                    .Append($"  %r = load {Type(type.Result)}, ptr %r.s\n  ret {Type(type.Result)} %r\n}}\n\n");
+                    .Append(Unspill(type.Result, "%r.s", "%r", "%result.place")).Append(returned);
             } else {
                 text.Append($"  %r = {call}\n  ret {Type(type.Result)} %r\n}}\n\n");
             }
@@ -462,18 +492,41 @@ public sealed partial class LlvmEmitter {
         var cResult = result is null ? "void" : $"{(result.Attributes.Length > 0 ? result.Attributes + " " : "")}{result.Coerced}";
         text.Append($"define {linkage}{cResult} @{symbol}({string.Join(", ", cParameters)}) {{\nentry:\n  call void @sable_foreign_enter()\n");
 
+        // A struct held in memory (one with an inline array) is passed as the
+        // address of its storage, and one returned is written where it is given.
+        var placed = ReturnsInMemory(type);
         var passed = new List<string>();
+        if (placed) {
+            if (result is null) {
+                passed.Add("ptr %out");
+            } else {
+                text.Append($"  %r.s = alloca [{Math.Max(Size(type.Result), 16)} x i8], align {Math.Max(Align(type.Result), 16)}\n");
+                passed.Add("ptr %r.s");
+            }
+        }
+
         for (var i = 0; i < arguments.Count; i++) {
             var parameter = type.Parameters[i];
+            var inMemory = SilType.IsInMemory(parameter);
             switch (arguments[i].Passing) {
                 case CPassing.Direct when parameter is StructType:
                     text.Append(Spill($"%s{i}", parameter, $"%c{i}", arguments[i].Coerced));
+                    if (inMemory) {
+                        passed.Add($"ptr %s{i}");
+                        continue;
+                    }
+
                     text.Append($"  %a{i} = load {Type(parameter)}, ptr %s{i}\n");
                     break;
                 case CPassing.Direct:
                     passed.Add($"{Type(parameter)} %c{i}");
                     continue;
                 default:
+                    if (inMemory) {
+                        passed.Add($"ptr %c{i}");
+                        continue;
+                    }
+
                     text.Append($"  %a{i} = load {Type(parameter)}, ptr %c{i}\n");
                     break;
             }
@@ -481,9 +534,11 @@ public sealed partial class LlvmEmitter {
             passed.Add($"{Type(parameter)} %a{i}");
         }
 
-        var call = $"call {Type(type.Result)} @{Global(name)}({string.Join(", ", passed)})";
-        if (type.Result == SilType.Unit) {
+        var call = $"call {(placed ? "void" : Type(type.Result))} @{Global(name)}({string.Join(", ", passed)})";
+        if (type.Result == SilType.Unit || placed && result is null) {
             text.Append($"  {call}\n  ret void\n}}\n\n");
+        } else if (placed) {
+            text.Append($"  {call}\n  %c = load {result!.Coerced}, ptr %r.s\n  ret {result.Coerced} %c\n}}\n\n");
         } else if (result is null) {
             text.Append($"  %r = {call}\n  store {Type(type.Result)} %r, ptr %out\n  ret void\n}}\n\n");
         } else if (type.Result is StructType) {
@@ -504,6 +559,20 @@ public sealed partial class LlvmEmitter {
         var align = Math.Max(Align(type), 16);
         // A pointer may be narrower than the address it becomes.
         var cleared = storedAs == "ptr" ? $"  store i64 0, ptr {slot}\n" : "";
-        return $"  {slot} = alloca [{bytes} x i8], align {align}\n{cleared}  store {storedAs ?? Type(type)} {value}, ptr {slot}\n";
+        var made = $"  {slot} = alloca [{bytes} x i8], align {align}\n{cleared}";
+
+        // One held in memory is the address of its storage: copied from there.
+        return storedAs is null && SilType.IsInMemory(type)
+            ? made + $"  call void @llvm.memcpy.p0.p0.i64(ptr {slot}, ptr {value}, i64 {Size(type)}, i1 false)\n"
+            : made + $"  store {storedAs ?? Type(type)} {value}, ptr {slot}\n";
     }
+
+    /// <summary>
+    ///     A struct C gave, from the slot it is in, as Sable has it: loaded,
+    ///     or for one held in memory copied to where it is to be written.
+    /// </summary>
+    static string Unspill(SilType type, string slot, string value, string place) =>
+        SilType.IsInMemory(type)
+            ? $"  call void @llvm.memcpy.p0.p0.i64(ptr {place}, ptr {slot}, i64 {Size(type)}, i1 false)\n"
+            : $"  {value} = load {Type(type)}, ptr {slot}\n";
 }

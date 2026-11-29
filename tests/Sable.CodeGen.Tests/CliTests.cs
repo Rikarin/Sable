@@ -341,8 +341,9 @@ public sealed class CliTests {
         Assert.Contains("public struct Bits {\n    public var bits0: U32 = 0\n", bound, StringComparison.Ordinal);
         Assert.Contains("public var low: CInt {", bound, StringComparison.Ordinal);
         Assert.Contains("public struct Either {\n    public var storage: U32[1]", bound, StringComparison.Ordinal);
-        Assert.Contains("fn either: its parameter 'e' is Either, a union or a struct with an array in it, which does not cross by value yet", bound, StringComparison.Ordinal);
-        Assert.Contains("fn doubled: its parameter 'q' is Quad", bound, StringComparison.Ordinal);
+        // A union, and a struct with an array in it, cross by value as C's (#398).
+        Assert.Contains("public fn either(_ e: Either) -> CInt", bound, StringComparison.Ordinal);
+        Assert.Contains("public fn doubled(_ q: Quad) -> Quad", bound, StringComparison.Ordinal);
         // Flags, arrays, handles, chains and a dispatch table.
         Assert.Contains("@flags\npublic enum TFlagBits: U32 {", bound, StringComparison.Ordinal);
         Assert.Contains("public alias TFlags = TFlagBits", bound, StringComparison.Ordinal);
@@ -386,6 +387,8 @@ public sealed class CliTests {
                             packed.hi = -3
                             packed.rest = 1000
                             print("\(packed_sum(packed)) \(packed.hi) \(packed.lo)")
+                            print(either(Either(i: 9)))
+                            print(doubled(Quad(q: [1.0, 2.0, 3.0, 4.0])).q[3])
                             var either = Either(i: 7)
                             print("\(either.i) \(either.f > 0.0)")
                             either.f = 1.0
@@ -445,7 +448,7 @@ public sealed class CliTests {
         var executable = Path.Combine(directory, "main");
         var linked = NativeObjects.Link([objectFile, runtime, cObject], executable);
         Assert.True(linked.Succeeded, linked.Output);
-        Assert.Equal("5\n9.0\n6 -9\n7\ntrue\ntrue\n4.0 2\n1002 -3 5\n7 true\n1065353216\n42\nx\n3\n10\n21\n42 true\n3\n", PackageFixture.Execute(executable).Output);
+        Assert.Equal("5\n9.0\n6 -9\n7\ntrue\ntrue\n4.0 2\n1002 -3 5\n9\n8.0\n7 true\n1065353216\n42\nx\n3\n10\n21\n42 true\n3\n", PackageFixture.Execute(executable).Output);
     }
 
     [Fact]

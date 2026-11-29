@@ -298,7 +298,14 @@ public sealed partial class Compilation {
             }
 
             foreach (var field in fields) {
-                if (WhyNotC(field.Type, visiting) is { } why) {
+                // An inline array is C's array in a struct, of its elements in
+                // order (a union's storage is one); C passes no array alone.
+                var element = field.Type;
+                while (element is ArrayTypeSymbol { ArrayKind: ArrayKind.Fixed, Capacity: > 0, CapacityParameter: null } array) {
+                    element = array.ElementType;
+                }
+
+                if (WhyNotC(element, visiting) is { } why) {
                     return $"'{structure.Name}.{field.Name}' is '{field.Type.ToDisplayString()}', and {why}";
                 }
             }

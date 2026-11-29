@@ -67,7 +67,8 @@ public sealed class ExistentialTests {
                     total = total + shape.area() + opened(shape)
                 }
                 print(total)
-                for var shape in shapes {
+                for each in shapes {
+                    var shape = each
                     let before = shape
                     shape.grow()
                     print("\(shape.area()) \(before.area())")
@@ -83,7 +84,7 @@ public sealed class ExistentialTests {
                 }
             """
         );
-        Assert.Equal("34.0\n12.0 3.0\n12.0 6.0\n16.0 6.0\n3.0 2.0\ncircle 2.0\nfalse true M.Circle\n43\n", AssertAgree(source).Stdout);
+        Assert.Equal("34.0\n12.0 3.0\n12.0 6.0\n16.0 6.0\n3.0 2.0\ncircle 2.0\nfalse true Test.Circle\n43\n", AssertAgree(source).Stdout);
     }
 
     [Fact]

@@ -1377,6 +1377,22 @@ holds by its metadata rather than by its class, as either box answers it. Simpli
 where it was put (`trivial_address`), so a witness made direct and inlined
 reads it with no box and no buffer.
 
+Measured with `sable bench --counters` (Debug `sable`, M1 Max, loaded),
+the shapes benchmark against origin/master (3f24420c), specialised:
+
+| shapes | allocations | bytes | instructions |
+|---|---:|---:|---:|
+| `-O0` before / after | 2,007 / 1,007 | 126.8 / 127.7 KiB | 66.2 M / 71.1 M (+7.5%) |
+| `-O2` before / after | 2,007 / 1,007 | 126.8 / 127.7 KiB | 18.4 M / 21.6 M (+17%) |
+
+The 1,000 boxes are gone (a run's releases fall by as many), and the bytes
+are about the same: 16 more per element of the array of existentials, 32
+fewer per box. But a call through one is slower: each projection copies
+the buffer out of the existential's value to the frame and selects between
+that and the box, and every existential copied is 40 bytes rather than 24.
+Not yet a gain, then: projecting from where the existential already is in
+memory (an array's element, a slot) rather than from its value is the next
+step, and examples/ssg's size is still to be measured.
 
 ### Symbols
 

@@ -110,8 +110,11 @@ public struct Png {
             let rowBytes = header.rowBytes(passWidth)
             for j in 0..<passHeight {
                 let start = at + 1
-                try unfilter(raw[at], &raw, start, j == 0 ? -1 : start - 1 - rowBytes, rowBytes, bpp)
-                try header.emit(raw, start, passWidth, &pixels, (y0 + j * dy) * header.width + x0, dx)
+                // The row, and the one above where there is one.
+                let first = j == 0 ? start : at - rowBytes
+                try unfilter(raw[at], &raw[first..<start + rowBytes], j > 0, rowBytes, bpp)
+                let base = (y0 + j * dy) * header.width + x0
+                try header.emit(raw[start..<start + rowBytes], passWidth, &pixels[base..<base + (passWidth - 1) * dx + 1], dx)
                 at = start + rowBytes
             }
         }
@@ -476,55 +479,123 @@ fn adam7(_ pass: Int) -> (Int, Int, Int, Int) {
     }
 }
 
+/// Paeth's predictor: of the byte to the left, the one above and the one
+/// above the left (the corner), the nearest to left + above - corner, in
+/// that order where two are as near. Each distance is of two of them alone:
+/// left + above - corner - left is above - corner, and so on.
 @inline(always)
 fn paeth(_ a: U8, _ b: U8, _ c: U8) -> U8 {
-    let p = Int(a) + Int(b) - Int(c)
-    let pa = (p - Int(a)).abs()
-    let pb = (p - Int(b)).abs()
-    let pc = (p - Int(c)).abs()
+    let ia = Int(a)
+    let ib = Int(b)
+    let ic = Int(c)
+    let pa = ib > ic ? ib &- ic : ic &- ib
+    let pb = ia > ic ? ia &- ic : ic &- ia
+    let sum = ia &+ ib &- ic &- ic
+    let pc = sum < 0 ? 0 &- sum : sum
     if pa <= pb && pa <= pc {
         return a
     }
     return pb <= pc ? b : c
 }
 
-/// The filter of the row at `start` undone, in place, from the row at
-/// `above`, which is unfiltered already: -1 where there is none, as for a
-/// pass's first, which is filtered from zeros.
-fn unfilter(_ filter: U8, _ raw: inout U8[>..], _ start: Int, _ above: Int, _ n: Int, _ bpp: Int) throws(ImageError) {
-    let end = start + n
+/// The filter of a row undone, in place: the last `n` bytes of the rows,
+/// where the first `n`, where there is a row above, are that one's,
+/// unfiltered already; a pass's first row is filtered from zeros.
+fn unfilter(_ filter: U8, _ rows: inout U8[:], _ hasAbove: Bool, _ n: Int, _ bpp: Int) throws(ImageError) {
+    // Where the row starts; the row above starts at 0.
+    let c = rows.count &- n
     if filter == 0 {
         return
     }
-    if filter == 1 || (filter == 4 && above < 0) {
+    // Of 4 bytes a pixel, the commonest, the four bytes to the left are
+    // kept as they are made rather than read back from where they were just
+    // written, which would make each byte wait for the store before it.
+    let four = bpp == 4
+    if filter == 1 || (filter == 4 && !hasAbove) {
         // Paeth from a row of zeros is the byte to the left: Sub.
-        for i in start + bpp..<end {
-            raw[i] = raw[i] &+ raw[i - bpp]
+        if four {
+            var a0 = rows[c]
+            var a1 = rows[c &+ 1]
+            var a2 = rows[c &+ 2]
+            var a3 = rows[c &+ 3]
+            for i in c &+ 4..<rows.count {
+                let v = rows[i] &+ a0
+                rows[i] = v
+                a0 = a1
+                a1 = a2
+                a2 = a3
+                a3 = v
+            }
+            return
+        }
+        for i in c &+ bpp..<rows.count {
+            rows[i] = rows[i] &+ rows[i &- bpp]
         }
         return
     }
     if filter == 2 {
-        if above >= 0 {
+        if hasAbove {
             for i in 0..<n {
-                raw[start + i] = raw[start + i] &+ raw[above + i]
+                rows[c &+ i] = rows[c &+ i] &+ rows[i]
             }
         }
         return
     }
     if filter == 3 {
-        for i in 0..<n {
-            let left = i >= bpp ? Int(raw[start + i - bpp]) : 0
-            let up = above >= 0 ? Int(raw[above + i]) : 0
-            raw[start + i] = raw[start + i] &+ U8((left + up) >> 1)
+        if !hasAbove {
+            for i in c &+ bpp..<rows.count {
+                rows[i] = rows[i] &+ (rows[i &- bpp] >> 1)
+            }
+            return
+        }
+        for i in 0..<bpp {
+            rows[c &+ i] = rows[c &+ i] &+ (rows[i] >> 1)
+        }
+        if four {
+            var a0 = rows[c]
+            var a1 = rows[c &+ 1]
+            var a2 = rows[c &+ 2]
+            var a3 = rows[c &+ 3]
+            for i in 4..<n {
+                let v = rows[c &+ i] &+ U8((U16(a0) &+ U16(rows[i])) >> 1)
+                rows[c &+ i] = v
+                a0 = a1
+                a1 = a2
+                a2 = a3
+                a3 = v
+            }
+            return
+        }
+        // Each index the loop's or one offset from it, so that the loop is
+        // checked once, before it.
+        let left = c &- bpp
+        for i in bpp..<n {
+            rows[c &+ i] = rows[c &+ i] &+ U8((U16(rows[left &+ i]) &+ U16(rows[i])) >> 1)
         }
         return
     }
     if filter == 4 {
         for i in 0..<bpp {
-            raw[start + i] = raw[start + i] &+ raw[above + i]
+            rows[c &+ i] = rows[c &+ i] &+ rows[i]
         }
+        if four {
+            var a0 = rows[c]
+            var a1 = rows[c &+ 1]
+            var a2 = rows[c &+ 2]
+            var a3 = rows[c &+ 3]
+            for i in 4..<n {
+                let v = rows[c &+ i] &+ paeth(a0, rows[i], rows[i &- 4])
+                rows[c &+ i] = v
+                a0 = a1
+                a1 = a2
+                a2 = a3
+                a3 = v
+            }
+            return
+        }
+        let left = c &- bpp
         for i in bpp..<n {
-            raw[start + i] = raw[start + i] &+ paeth(raw[start + i - bpp], raw[above + i], raw[above + i - bpp])
+            rows[c &+ i] = rows[c &+ i] &+ paeth(rows[left &+ i], rows[i], rows[i &- bpp])
         }
         return
     }
@@ -871,57 +942,64 @@ struct PngHeader {
 
     /// A sample of so many bits, the index'th of the row.
     @inline(always)
-    fn sample(_ row: U8[>..], _ start: Int, _ index: Int) -> Int {
+    fn sample(_ row: U8[:], _ index: Int) -> Int {
         if depth == 8 {
-            return Int(row[start + index])
+            return Int(row[index])
         }
         if depth == 16 {
-            return Int(row[start + index * 2]) << 8 | Int(row[start + index * 2 + 1])
+            return Int(row[index * 2]) << 8 | Int(row[index * 2 + 1])
         }
         let bit = index * depth
-        return Int(row[start + (bit >> 3)] >> U8(8 - depth - (bit & 7))) & ((1 << depth) - 1)
+        return Int(row[bit >> 3] >> U8(8 - depth - (bit & 7))) & ((1 << depth) - 1)
     }
 
-    /// The row's pixels written to every `step`th place from `base`: the
+    /// The row's pixels written to every `step`th of the pixels: the
     /// common layouts of 8 bits a sample apart, the rest a pixel at a time.
-    fn emit<P: Pixel>(_ raw: U8[>..], _ start: Int, _ count: Int, _ pixels: inout P[>..], _ base: Int, _ step: Int) throws(ImageError) {
+    fn emit<P: Pixel>(_ row: U8[:], _ count: Int, _ pixels: inout P[:], _ step: Int) throws(ImageError) {
         if depth == 8 && colourType == 6 {
+            if step == 1 {
+                for i in 0..<count {
+                    let o = i &* 4
+                    pixels[i] = P(rgba8: Rgba8(r: row[o], g: row[o &+ 1], b: row[o &+ 2], a: row[o &+ 3]))
+                }
+                return
+            }
             for i in 0..<count {
-                let o = start + i * 4
-                pixels[base + i * step] = P(rgba8: Rgba8(r: raw[o], g: raw[o + 1], b: raw[o + 2], a: raw[o + 3]))
+                let o = i &* 4
+                pixels[i &* step] = P(rgba8: Rgba8(r: row[o], g: row[o &+ 1], b: row[o &+ 2], a: row[o &+ 3]))
             }
             return
         }
         if depth == 8 && colourType == 2 && key.count == 0 {
             for i in 0..<count {
-                let o = start + i * 3
-                pixels[base + i * step] = P(rgba8: Rgba8(r: raw[o], g: raw[o + 1], b: raw[o + 2], a: 255))
+                let o = i &* 3
+                pixels[i &* step] = P(rgba8: Rgba8(r: row[o], g: row[o &+ 1], b: row[o &+ 2], a: 255))
             }
             return
         }
         if depth == 8 && colourType == 0 && key.count == 0 {
             for i in 0..<count {
-                let v = raw[start + i]
-                pixels[base + i * step] = P(rgba8: Rgba8(r: v, g: v, b: v, a: 255))
+                let v = row[i]
+                pixels[i &* step] = P(rgba8: Rgba8(r: v, g: v, b: v, a: 255))
             }
             return
         }
         for i in 0..<count {
-            pixels[base + i * step] = try pixel(raw, start, i)
+            pixels[i &* step] = try pixel(row, i)
         }
     }
 
     /// The i'th pixel of the unfiltered row.
-    fn pixel<P: Pixel>(_ row: U8[>..], _ start: Int, _ i: Int) throws(ImageError) -> P {
+    fn pixel<P: Pixel>(_ row: U8[:], _ i: Int) throws(ImageError) -> P {
         if colourType == 3 {
-            let index = sample(row, start, i)
+            let index = sample(row, i)
             if index >= palette.count {
                 throw .Corrupt("colour \(index) of a palette of \(palette.count)")
             }
             return P(rgba8: palette[index])
         }
         let c = channels
-        let first = sample(row, start, i * c)
+        let first = sample(row, i * c)
         if depth == 16 {
             if colourType == 0 {
                 let v = U16(first)
@@ -929,15 +1007,15 @@ struct PngHeader {
             }
             if colourType == 4 {
                 let v = U16(first)
-                return P(rgba16: Rgba16(r: v, g: v, b: v, a: U16(sample(row, start, i * c + 1))))
+                return P(rgba16: Rgba16(r: v, g: v, b: v, a: U16(sample(row, i * c + 1))))
             }
             let r = U16(first)
-            let g = U16(sample(row, start, i * c + 1))
-            let b = U16(sample(row, start, i * c + 2))
+            let g = U16(sample(row, i * c + 1))
+            let b = U16(sample(row, i * c + 2))
             if colourType == 2 {
                 return P(rgba16: Rgba16(r: r, g: g, b: b, a: key.count == 3 && key[0] == r && key[1] == g && key[2] == b ? (0 as U16) : 65535))
             }
-            return P(rgba16: Rgba16(r: r, g: g, b: b, a: U16(sample(row, start, i * c + 3))))
+            return P(rgba16: Rgba16(r: r, g: g, b: b, a: U16(sample(row, i * c + 3))))
         }
         if colourType == 0 {
             let v = depth == 8 ? U8(first) : U8(first * 255 / ((1 << depth) - 1))
@@ -945,15 +1023,15 @@ struct PngHeader {
         }
         if colourType == 4 {
             let v = U8(first)
-            return P(rgba8: Rgba8(r: v, g: v, b: v, a: U8(sample(row, start, i * c + 1))))
+            return P(rgba8: Rgba8(r: v, g: v, b: v, a: U8(sample(row, i * c + 1))))
         }
-        let g = sample(row, start, i * c + 1)
-        let b = sample(row, start, i * c + 2)
+        let g = sample(row, i * c + 1)
+        let b = sample(row, i * c + 2)
         if colourType == 2 {
             let transparent = key.count == 3 && Int(key[0]) == first && Int(key[1]) == g && Int(key[2]) == b
             return P(rgba8: Rgba8(r: U8(first), g: U8(g), b: U8(b), a: transparent ? (0 as U8) : 255))
         }
-        return P(rgba8: Rgba8(r: U8(first), g: U8(g), b: U8(b), a: U8(sample(row, start, i * c + 3))))
+        return P(rgba8: Rgba8(r: U8(first), g: U8(g), b: U8(b), a: U8(sample(row, i * c + 3))))
     }
 }
 

@@ -98,6 +98,14 @@ public sealed class RuntimeGenericsUnitsTests {
                 }
                 return n
             }
+
+            public fn count(below limit: Int, _ accept: (Payload) -> Bool) -> Int {
+                return count(where: { (i, p) in i < limit && accept(p) })
+            }
+
+            public fn kept(below limit: Int, _ accept: @escaping (Payload) -> Bool) -> (Int, Payload) -> Bool {
+                return { (i, p) in i < limit && accept(p) }
+            }
         }
 
         public fn repeated(_ times: Int, _ body: (Int) -> Void) {
@@ -125,9 +133,22 @@ public sealed class RuntimeGenericsUnitsTests {
                 }
                 let a = Runtime.allocationCount() - n
                 n = Runtime.allocationCount()
+                let below = shelf.count(below: 3) { p in
+                    total += p
+                    return true
+                }
+                let b = Runtime.allocationCount() - n
+                n = Runtime.allocationCount()
                 repeated(3) { i in total += i }
                 let c = Runtime.allocationCount() - n
-                print("\(a) \(c) \(counted)")
+                n = Runtime.allocationCount()
+                let test = shelf.kept(below: 2) { p in
+                    total += p
+                    return true
+                }
+                let kept = shelf.count(where: test)
+                let d = Runtime.allocationCount() - n
+                print("\(a) \(b) \(c) \(d > 0) \(counted) \(below) \(kept)")
             }
             print(total)
         }
@@ -138,7 +159,9 @@ public sealed class RuntimeGenericsUnitsTests {
     ///     compiled apart — a generic type's method, which takes it
     ///     reabstracted where generics are compiled once, or a plain function —
     ///     is made in the caller's frame (#386): the callee's body is not seen
-    ///     there, but its type says it does not keep the closure.
+    ///     there, but its type says it does not keep the closure. So is one
+    ///     the callee gives on captured in a closure of its own that only calls
+    ///     it; one a closure that escapes captures is allocated.
     /// </summary>
     [Theory]
     [InlineData(GenericsMode.Specialised)]
@@ -164,7 +187,7 @@ public sealed class RuntimeGenericsUnitsTests {
             var outcome = IncrementalBuild.Build(units, settings, executable, Path.Combine(directory, "cache"), cache: new BuildCache(Path.Combine(directory, "shared")));
             Assert.True(outcome.Succeeded, string.Join("\n", outcome.Errors));
             Assert.True(outcome.FellBack is null, outcome.FellBack);
-            Assert.Equal(("0 0 2\n0 0 2\n26\n", 0), PackageFixture.Execute(executable));
+            Assert.Equal(("0 0 0 true 2 3 2\n0 0 0 true 2 3 2\n44\n", 0), PackageFixture.Execute(executable));
         } finally {
             Directory.Delete(directory, true);
         }

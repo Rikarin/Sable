@@ -2124,4 +2124,59 @@ public sealed partial class UnspecialisedGenericTests {
                 let b = Runtime.allocationCount() - n
                 print("\(b) \(found)")
             """);
+
+    /// <summary>
+    ///     A closure given on inside another, which captures it only to call
+    ///     it, is made in the caller's frame, as the capturing one is in the
+    ///     callee's (#386); where the capturing closure escapes, both are
+    ///     allocated.
+    /// </summary>
+    [Fact]
+    public void AClosureCapturedOnlyToBeCalledAllocatesNothing() =>
+        Prints(
+            "0 3 true 2\n0 3 true 2\n18\n",
+            """
+            struct Shelf<Payload> {
+                var items: Payload[>..]
+
+                fn count(where accept: (Int, Payload) -> Bool) -> Int {
+                    var n = 0
+                    for i in 0..<items.count {
+                        if accept(i, items[i]) {
+                            n += 1
+                        }
+                    }
+                    return n
+                }
+
+                fn count(below limit: Int, _ accept: (Payload) -> Bool) -> Int {
+                    return count(where: { (i, p) in i < limit && accept(p) })
+                }
+
+                fn kept(below limit: Int, _ accept: @escaping (Payload) -> Bool) -> (Int, Payload) -> Bool {
+                    return { (i, p) in i < limit && accept(p) }
+                }
+            }
+            """,
+            """
+                let shelf = Shelf<Int> { items: [1, 2, 3, 4] }
+                var total = 0
+                for _ in 0..<2 {
+                    var n = Runtime.allocationCount()
+                    let below = shelf.count(below: 3) { p in
+                        total += p
+                        return true
+                    }
+                    let a = Runtime.allocationCount() - n
+                    n = Runtime.allocationCount()
+                    let test = shelf.kept(below: 2) { p in
+                        total += p
+                        return true
+                    }
+                    let kept = shelf.count(where: test)
+                    let b = Runtime.allocationCount() - n
+                    print("\(a) \(below) \(b > 0) \(kept)")
+                }
+                print(total)
+            """);
 }

@@ -476,6 +476,14 @@ public sealed class PromoteToStack : ISilPass {
                     return false;
                 }
 
+                // A closure captured by another, whose code only calls it (#386): '{ (i, p) in i < limit && accept(p) }'
+                // given on. It goes where the capturing closure's context does, and is destroyed with it.
+                if (value.Type is ThickFunctionType && store.Address is RefElementAddrInst { Reference: AllocRefInst context } captured
+                    && OnlyCalledThrough(context, captured.Field, uses)) {
+                    pending.Push(context);
+                    return false;
+                }
+
                 return true;
 
             case StoreInst when value.Type is AddressType:
@@ -534,6 +542,100 @@ public sealed class PromoteToStack : ISilPass {
             default:
                 return true;
         }
+    }
+
+    /// <summary>
+    ///     Whether a closure context's field is only stored, here, and only
+    ///     called, borrowed, by the code of every closure made of the context:
+    ///     what the field holds then goes nowhere but where the context does.
+    /// </summary>
+    static bool OnlyCalledThrough(AllocRefInst context, int field, Uses uses) {
+        if (context.Block?.Function?.Module is not { } module) {
+            return false;
+        }
+
+        var closures = 0;
+        foreach (var user in uses.Of(context)) {
+            switch (user) {
+                case RefElementAddrInst address when address.Field != field:
+                    break;
+                case RefElementAddrInst address:
+                    if (!uses.Of(address).All(u => u is StoreInst store && ReferenceEquals(store.Address, address) && !ReferenceEquals(store.Value, address))) {
+                        return false;
+                    }
+
+                    break;
+                case PartialApplyInst closure when ReferenceEquals(closure.Context, context) && closure.Function is FunctionRefInst code
+                                                   && module.Find(code.Function) is { Blocks.Count: > 0 } body && CallsOnly(body, field):
+                    closures++;
+                    break;
+                case DestroyValueInst:
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        return closures > 0;
+    }
+
+    /// <summary>
+    ///     Whether a closure's code reads its context's field only to call what
+    ///     it holds, borrowed: its own code, or the code it gives the context
+    ///     to (a generic closure's body, which takes its metadata as arguments).
+    /// </summary>
+    static bool CallsOnly(SilFunction body, int field, int parameter = -1, int depth = 0) {
+        if (body.Entry.Arguments.Count == 0 || depth > 3 || body.Module is not { } module) {
+            return false;
+        }
+
+        var uses = new Uses(body);
+        var given = body.Entry.Arguments[parameter < 0 ? body.Entry.Arguments.Count - 1 : parameter];
+        foreach (var cast in uses.Of(given)) {
+            if (cast is ApplyInst { Callee: FunctionRefInst code } call && module.Find(code.Function) is { Blocks.Count: > 0 } callee) {
+                var arguments = call.Arguments.ToList();
+                for (var i = 0; i < arguments.Count; i++) {
+                    if (ReferenceEquals(arguments[i], given) && (i >= callee.Entry.Arguments.Count || !CallsOnly(callee, field, i, depth + 1))) {
+                        return false;
+                    }
+                }
+
+                continue;
+            }
+
+            if (cast is not UncheckedRefCastInst) {
+                return false;
+            }
+
+            foreach (var user in uses.Of(cast)) {
+                if (user is not RefElementAddrInst address) {
+                    return false;
+                }
+
+                if (address.Field != field) {
+                    continue;
+                }
+
+                foreach (var read in uses.Of(address)) {
+                    switch (read) {
+                        case BuiltinInst { Name: "access_check_read" }:
+                            continue;
+                        case LoadBorrowInst or LoadInst { Kind: LoadKind.Copy }:
+                            if (!uses.Of(read).All(u => u is EndBorrowInst or DestroyValueInst
+                                                        || u is ApplyInst apply && ReferenceEquals(apply.Callee, read) && !apply.Arguments.Any(a => ReferenceEquals(a, read))
+                                                        || u is TryApplyInst tryApply && ReferenceEquals(tryApply.Callee, read) && !tryApply.Arguments.Any(a => ReferenceEquals(a, read)))) {
+                                return false;
+                            }
+
+                            continue;
+                        default:
+                            return false;
+                    }
+                }
+            }
+        }
+
+        return true;
     }
 
     /// <summary>The context of a thunk that calls a closure in another convention (SilGen's <c>Reabstraction</c>): the closure alone.</summary>

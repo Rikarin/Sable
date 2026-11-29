@@ -1,4 +1,5 @@
 using Sable.Driver;
+using Sable.Driver.Generators;
 using Sable.Driver.Packages;
 using Sable.Symbols;
 using Sable.Syntax;
@@ -37,6 +38,38 @@ public sealed class LibraryTierTests {
             .ToList();
         Assert.True(broken.Count == 0, $"a core module imports an extension:\n{string.Join("\n", broken)}");
     }
+
+    /// <summary>
+    ///     No module of the library declares a public type of the name of a
+    ///     public type of Sable.Core: where it is imported, the module's type
+    ///     would hide the core's (#379's TextWriter, #383's Attribute).
+    /// </summary>
+    [Fact]
+    public void NoModuleNamesATypeAsSableCoreDoes() {
+        var core = PublicTypes(Library.Core).ToHashSet(StringComparer.Ordinal);
+        Assert.Contains("Attribute", core);
+        var clashes = Library.ModuleNames
+            .Where(static m => m != Library.Core)
+            .SelectMany(m => PublicTypes(m).Where(core.Contains).Select(name => $"{m}.{name}"))
+            .Order(StringComparer.Ordinal)
+            .ToList();
+        Assert.True(clashes is [], $"these hide Sable.Core's types of their names: {string.Join(", ", clashes)}");
+    }
+
+    /// <summary>The public types a module declares at its top level, by name, from its files in lib/.</summary>
+    static IEnumerable<string> PublicTypes(string module) =>
+        Directory.EnumerateFiles(Path.Combine(DocExampleTests.RepositoryRoot, "lib", module), "*.sb")
+            .Select(static path => SyntaxTree.Parse(File.ReadAllText(path), path).Root)
+            .OfType<CompilationUnitSyntax>()
+            .SelectMany(static unit => unit.Members)
+            .Select(static member => member switch {
+                AliasDeclarationSyntax alias => (alias.Modifiers, alias.Identifier),
+                _ when GeneratorRequests.TypeParts(member) is { } parts => (parts.Modifiers, parts.Identifier),
+                _ => default((SyntaxTokenList, SyntaxToken)?),
+            })
+            .OfType<(SyntaxTokenList Modifiers, SyntaxToken Identifier)>()
+            .Where(static d => d.Modifiers.Any(static m => m.Kind == SyntaxKind.PublicKeyword))
+            .Select(static d => d.Identifier.Text);
 
     [Fact]
     public void AChainNamesEveryModuleOnTheWay() {

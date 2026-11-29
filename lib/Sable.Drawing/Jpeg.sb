@@ -142,6 +142,16 @@ struct JpegBits {
         return v
     }
 
+    /// The next bit, taken.
+    @inline(always)
+    mutating fn bit() -> Int {
+        if count == 0 {
+            fill()
+        }
+        count -= 1
+        return (buffer >> count) & 1
+    }
+
     /// Whether a bit made up was read: the data ended before the scan.
     var overran: Bool => invented > count
 
@@ -645,8 +655,8 @@ struct JpegDecoder {
         let across = single ? (first.width + 7) / 8 : mcusX
         let down = single ? (first.height + 7) / 8 : mcusY
         var predictions = Int[>..](repeating: 0, count: n)
-        var block = Int[>..](repeating: 0, count: 64)
-        var work = Int[>..](repeating: 0, count: 64)
+        var block = jpegZeroBlock
+        var work = jpegZeroBlock
         var left = restartInterval
         var marker = 0
         for my in 0..<down {
@@ -707,6 +717,9 @@ struct JpegDecoder {
         let down = single ? (first.height + 7) / 8 : mcusY
         var predictions = Int[>..](repeating: 0, count: n)
         var eobRun = 0
+        // Held here while the scan is read, so that what is read of self
+        // is not read again after each coefficient is written.
+        var coefs = Memory.replace(&coefficients, with: [])
         var left = restartInterval
         var marker = 0
         for my in 0..<down {
@@ -734,14 +747,14 @@ struct JpegDecoder {
                                 if ah == 0 {
                                     let size = try decodeHuffman(&bits, c.dc)
                                     predictions[i] += receive(&bits, size)
-                                    coefficients[at] = (predictions[i] << al) unchecked as I16
-                                } else if bits.take(1) != 0 {
-                                    coefficients[at] = (Int(coefficients[at]) | (1 << al)) unchecked as I16
+                                    coefs[at] = (predictions[i] << al) unchecked as I16
+                                } else if bits.bit() != 0 {
+                                    coefs[at] = (Int(coefs[at]) | (1 << al)) unchecked as I16
                                 }
                             } else if ah == 0 {
-                                try decodeAcFirst(&bits, 4 + c.ac, at, ss, se, al, &eobRun)
+                                try decodeAcFirst(&bits, &coefs[at..<at + 64], 4 + c.ac, ss, se, al, &eobRun)
                             } else {
-                                try decodeAcRefinement(&bits, 4 + c.ac, at, ss, se, al, &eobRun)
+                                try decodeAcRefinement(&bits, &coefs[at..<at + 64], 4 + c.ac, ss, se, al, &eobRun)
                             }
                         }
                     }
@@ -751,12 +764,13 @@ struct JpegDecoder {
                 throw bits.at >= bytes.count ? .Truncated : .Corrupt("a scan's data ends before its last MCU")
             }
         }
+        coefficients = coefs
         return bits.at
     }
 
     /// A block's first bits of the coefficients `ss` to `se`, or none where
     /// a run of ends of block goes on.
-    mutating fn decodeAcFirst(_ bits: inout JpegBits, _ table: Int, _ at: Int, _ ss: Int, _ se: Int, _ al: Int, _ eobRun: inout Int) throws(ImageError) {
+    fn decodeAcFirst(_ bits: inout JpegBits, _ block: inout I16[:], _ table: Int, _ ss: Int, _ se: Int, _ al: Int, _ eobRun: inout Int) throws(ImageError) {
         if eobRun > 0 {
             eobRun -= 1
             return
@@ -779,7 +793,7 @@ struct JpegDecoder {
             if k > se {
                 throw .Corrupt("a band of more coefficients than its scan's")
             }
-            coefficients[at + Int(jpegZigzag[k])] = (receive(&bits, s) << al) unchecked as I16
+            block[Int(jpegZigzag[k])] = (receive(&bits, s) << al) unchecked as I16
             k += 1
         }
     }
@@ -787,7 +801,7 @@ struct JpegDecoder {
     /// A bit more of the block's coefficients `ss` to `se`: one for each
     /// that is not zero, and those that become ±1 at this bit, each after
     /// its run of zeros (T.81 G.1.2.3, as libjpeg's decode_mcu_AC_refine).
-    mutating fn decodeAcRefinement(_ bits: inout JpegBits, _ table: Int, _ at: Int, _ ss: Int, _ se: Int, _ al: Int, _ eobRun: inout Int) throws(ImageError) {
+    fn decodeAcRefinement(_ bits: inout JpegBits, _ block: inout I16[:], _ table: Int, _ ss: Int, _ se: Int, _ al: Int, _ eobRun: inout Int) throws(ImageError) {
         let p1 = 1 << al
         var k = ss
         if eobRun == 0 {
@@ -798,18 +812,18 @@ struct JpegDecoder {
                 if s != 0 {
                     // A size other than 1 is bad, but read as 1, as libjpeg
                     // reads it.
-                    s = bits.take(1) != 0 ? p1 : -p1
+                    s = bits.bit() != 0 ? p1 : -p1
                 } else if run != 15 {
                     eobRun = (1 << run) + (run == 0 ? 0 : bits.take(run))
                     break
                 }
                 // Past `run` zeros, refining what is not zero on the way.
                 while k <= se {
-                    let place = at + Int(jpegZigzag[k])
-                    let coefficient = Int(coefficients[place])
+                    let place = Int(jpegZigzag[k])
+                    let coefficient = Int(block[place])
                     if coefficient != 0 {
-                        if bits.take(1) != 0 && (coefficient & p1) == 0 {
-                            coefficients[place] = (coefficient + (coefficient >= 0 ? p1 : -p1)) unchecked as I16
+                        if bits.bit() != 0 && (coefficient & p1) == 0 {
+                            block[place] = (coefficient + (coefficient >= 0 ? p1 : -p1)) unchecked as I16
                         }
                     } else {
                         run -= 1
@@ -823,7 +837,7 @@ struct JpegDecoder {
                     if k > se {
                         throw .Corrupt("a band of more coefficients than its scan's")
                     }
-                    coefficients[at + Int(jpegZigzag[k])] = s unchecked as I16
+                    block[Int(jpegZigzag[k])] = s unchecked as I16
                 }
                 k += 1
             }
@@ -831,10 +845,10 @@ struct JpegDecoder {
         if eobRun > 0 {
             // In a run of ends of block: what is not zero refined alone.
             while k <= se {
-                let place = at + Int(jpegZigzag[k])
-                let coefficient = Int(coefficients[place])
-                if coefficient != 0 && bits.take(1) != 0 && (coefficient & p1) == 0 {
-                    coefficients[place] = (coefficient + (coefficient >= 0 ? p1 : -p1)) unchecked as I16
+                let place = Int(jpegZigzag[k])
+                let coefficient = Int(block[place])
+                if coefficient != 0 && bits.bit() != 0 && (coefficient & p1) == 0 {
+                    block[place] = (coefficient + (coefficient >= 0 ? p1 : -p1)) unchecked as I16
                 }
                 k += 1
             }
@@ -846,22 +860,24 @@ struct JpegDecoder {
     /// dequantised and made samples in the planes.
     mutating fn finishProgressive() {
         let last = components[components.count - 1]
-        planes = U8[>..](repeating: 0, count: last.offset + last.stride * mcusY * last.v * 8)
-        var block = Int[>..](repeating: 0, count: 64)
-        var work = Int[>..](repeating: 0, count: 64)
+        var samples = U8[>..](repeating: 0, count: last.offset + last.stride * mcusY * last.v * 8)
+        let coefs = Memory.replace(&coefficients, with: [])
+        let steps = latchedQuant
+        var block = jpegZeroBlock
+        var work = jpegZeroBlock
         for (i, c) in components.enumerated() {
             let q = i * 64
             for by in 0..<(c.height + 7) / 8 {
                 for bx in 0..<(c.width + 7) / 8 {
                     let at = c.offset + (by * (c.stride / 8) + bx) * 64
                     for k in 0..<64 {
-                        block[k] = Int(coefficients[at + k]) * latchedQuant[q + k]
+                        block[k] = Int(coefs[at + k]) * steps[q + k]
                     }
-                    jpegIdct(&block, &work, &planes, c.offset + by * 8 * c.stride + bx * 8, c.stride)
+                    jpegIdct(&block, &work, &samples, c.offset + by * 8 * c.stride + bx * 8, c.stride)
                 }
             }
         }
-        coefficients = []
+        planes = samples
     }
 
     /// The next Huffman code of the table, as its value.
@@ -903,7 +919,7 @@ struct JpegDecoder {
 
     /// A block's coefficients decoded and dequantised into `block`, in their
     /// natural order.
-    fn decodeBlock(_ bits: inout JpegBits, _ dc: Int, _ ac: Int, _ prediction: inout Int, _ q: Int, _ block: inout Int[>..]) throws(ImageError) {
+    fn decodeBlock(_ bits: inout JpegBits, _ dc: Int, _ ac: Int, _ prediction: inout Int, _ q: Int, _ block: inout Int[64]) throws(ImageError) {
         let size = try decodeHuffman(&bits, dc)
         prediction += receive(&bits, size)
         block[0] = prediction * quant[q]
@@ -1100,12 +1116,20 @@ let jpegZigzag: U8[64] = [
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ]
 
+/// A block of coefficients, or of the inverse DCT's work, held where it is.
+let jpegZeroBlock: Int[64] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
 /// libjpeg's accurate integer inverse DCT (`jpeg_idct_islow`, after Loeffler,
 /// Ligtenberg and Moschytz): 13 bits of fraction to the constants, 2 more
 /// kept between the passes, the columns first. The block's dequantised
 /// coefficients become 64 samples at `at`, `stride` a row, and the block is
 /// left zero.
-fn jpegIdct(_ block: inout Int[>..], _ work: inout Int[>..], _ target: inout U8[>..], _ at: Int, _ stride: Int) {
+fn jpegIdct(_ block: inout Int[64], _ work: inout Int[64], _ target: inout U8[>..], _ at: Int, _ stride: Int) {
     for col in 0..<8 {
         let d0 = block[col]
         let d1 = block[8 + col]

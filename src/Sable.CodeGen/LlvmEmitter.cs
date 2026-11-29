@@ -1107,8 +1107,8 @@ public sealed partial class LlvmEmitter {
     /// </remarks>
     string LibraryLifetime(SilModule module) {
         const string init = "$globals.init", deinit = "$globals.deinit";
-        var takesArguments = _target.Platform == NativePlatform.MacOS
-            || _target.Platform == NativePlatform.Linux && !_target.Triple.Contains("musl", StringComparison.Ordinal);
+        var takesArguments = _target.Family == NativePlatform.MacOS
+            || _target.Family == NativePlatform.Linux && !_target.Triple.Contains("musl", StringComparison.Ordinal);
         var text = new StringBuilder();
         text.Append("declare void @sable_runtime_start()\ndeclare void @sable_runtime_at_exit(ptr)\n\n")
             .Append("define internal void @\"sable.library.start\"(i32 %argc, ptr %argv) {\nentry:\n  call void @sable_runtime_start()\n  call void @sable_threads_begin()\n")

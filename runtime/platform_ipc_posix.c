@@ -12,7 +12,7 @@
 #include <linux/errqueue.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
-#else
+#elif !PLATFORM_IOS
 #include <net/route.h>
 #include <netinet/ip.h>
 #include <netinet/tcp_var.h>
@@ -178,6 +178,24 @@ static int64_t local_peer_process(PlatformPipe pipe, bool server) {
 }
 
 // ---- Shared memory and semaphores -----------------------------------------------
+
+#if defined(__ANDROID__)
+// Bionic has no POSIX shared memory by name (Android's is ashmem, handed
+// from process to process, not found by a name): unsupported there.
+static int shm_open(const char *name, int flags, mode_t mode) {
+    (void)name;
+    (void)flags;
+    (void)mode;
+    errno = EOPNOTSUPP;
+    return -1;
+}
+
+static int shm_unlink(const char *name) {
+    (void)name;
+    errno = EOPNOTSUPP;
+    return -1;
+}
+#endif
 
 // The name as shm_open and sem_open take it: '/' and the name, whose length
 // the library has checked (macOS takes 31 bytes at most).
@@ -694,6 +712,7 @@ static void changes_unwatch(void *watch) {
 // Sable.Net's TcpState: 1 closed, 2 listening, 3 SYN sent, 4 SYN received,
 // 5 established, 6 FIN wait 1, 7 FIN wait 2, 8 close wait, 9 closing, 10
 // last ACK, 11 time wait.
+#if !PLATFORM_IOS
 static int connections_add(PlatformConnection **rows, int *count, int *capacity) {
     if (*count == *capacity) {
         *capacity = *capacity == 0 ? 64 : *capacity * 2;
@@ -708,6 +727,7 @@ static int connections_add(PlatformConnection **rows, int *count, int *capacity)
     memset(&(*rows)[*count], 0, sizeof **rows);
     return (*count)++;
 }
+#endif
 
 #if defined(__linux__)
 // An address as /proc/net writes it: the words of it in hexadecimal, each
@@ -911,6 +931,23 @@ static bool protocol_counters(int protocol, int64_t counters[8]) {
     }
 
     return true;
+}
+#elif PLATFORM_IOS
+// An iOS app is shown neither the system's connections nor its counters.
+static int connections_list(int protocol, PlatformConnection **rows) {
+    (void)protocol;
+    *rows = NULL;
+    return ipc_fail_with(EOPNOTSUPP);
+}
+
+static bool protocol_counters(int protocol, int64_t counters[8]) {
+    (void)protocol;
+    for (int i = 0; i < 8; i++) {
+        counters[i] = -1;
+    }
+
+    ipc_fail_with(EOPNOTSUPP);
+    return false;
 }
 #else
 // The system's own list (netstat's): records of kinds, each padded to 8

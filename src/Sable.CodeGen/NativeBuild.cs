@@ -10,6 +10,12 @@ public enum NativePlatform {
     Other,
     Windows,
     Wasi,
+
+    /// <summary>iOS, on a device or in the simulator: built as macOS is, with Apple's linker, and run as an app.</summary>
+    IOS,
+
+    /// <summary>Android: Linux with Bionic for its C library, built with the NDK's sysroot and linked by lld.</summary>
+    Android,
 }
 
 /// <summary>
@@ -264,7 +270,7 @@ public static class NativeBuild {
         // The runtime is the same for every program built with these
         // options: compiled once and kept, it no longer costs most of a
         // small program's build.
-        var lto = LtoFlags(options, target.Platform, LinksBitcodeFor(target));
+        var lto = LtoFlags(options, target.Family, LinksBitcodeFor(target));
         var runtime = Runtime(options, lto, cache ?? BuildCache.Default);
         if (!runtime.Result.Succeeded) {
             return Explained(runtime.Result, options);
@@ -280,7 +286,7 @@ public static class NativeBuild {
             // Apple's linker deletes the object link-time optimisation makes,
             // and dsymutil, which clang runs next, reads the debug information
             // from it: keep it until the build is done.
-            if (options.DebugInfo && lto.Count > 0 && target.Platform == NativePlatform.MacOS) {
+            if (options.DebugInfo && lto.Count > 0 && target.Family == NativePlatform.MacOS) {
                 var kept = Path.Combine(directory.FullName, "lto");
                 if (options.Lto == LtoMode.Thin) {
                     Directory.CreateDirectory(kept);
@@ -289,7 +295,7 @@ public static class NativeBuild {
                 arguments.Add("-Wl,-object_path_lto," + kept);
             }
 
-            arguments.AddRange([..target.IrFlags, irPath, runtime.Archive, "-o", outputPath, ..LinkFlags(options, target.Platform), ..CrossLinkFlags(target)]);
+            arguments.AddRange([..target.IrFlags, irPath, runtime.Archive, "-o", outputPath, ..LinkFlags(options, target.Family), ..CrossLinkFlags(target, options)]);
 
             var (exitCode, output) = Run(CompilerPath, arguments);
             if (exitCode == 0 && options.DebugInfo) {
@@ -312,7 +318,7 @@ public static class NativeBuild {
         (LibraryKind.Static, NativePlatform.Windows) => name + ".lib",
         (LibraryKind.Static, _) => $"lib{name}.a",
         (LibraryKind.Dynamic, NativePlatform.Windows) => name + ".dll",
-        (LibraryKind.Dynamic, NativePlatform.MacOS) => $"lib{name}.dylib",
+        (LibraryKind.Dynamic, NativePlatform.MacOS or NativePlatform.IOS) => $"lib{name}.dylib",
         _ => $"lib{name}.so",
     };
 
@@ -364,7 +370,7 @@ public static class NativeBuild {
     }
 
     /// <summary>What links a shared library called <paramref name="name" />: <c>-shared</c>, and the name it is found by.</summary>
-    public static IReadOnlyList<string> SharedFlags(string name, NativeTarget target) => target.Platform switch {
+    public static IReadOnlyList<string> SharedFlags(string name, NativeTarget target) => target.Family switch {
         NativePlatform.MacOS => ["-shared", "-Wl,-install_name,@rpath/" + name],
         NativePlatform.Linux => ["-shared", "-Wl,-soname," + name],
         _ => ["-shared"],
@@ -481,6 +487,13 @@ public static class NativeBuild {
             return (ar, ["rcs", output, ..objects]);
         }
 
+        // Android's objects are ELF, which Apple's ar does not index: the NDK's llvm-ar does.
+        if (target.Platform == NativePlatform.Android && target.FindSysroot() is { } sysroot
+            && NativeTarget.AndroidToolchain(sysroot) is { } ndk && Path.Combine(Path.GetDirectoryName(ndk.Linker)!, OperatingSystem.IsWindows() ? "llvm-ar.exe" : "llvm-ar") is var ndkAr
+            && File.Exists(ndkAr)) {
+            return (ndkAr, ["rcs", output, ..objects]);
+        }
+
         if (target.Platform != NativePlatform.Windows) {
             return (LlvmArchiver.Value ?? "ar", ["rcs", output, ..objects]);
         }
@@ -580,9 +593,24 @@ public static class NativeBuild {
     /// <summary>The sysroot a build with these options uses: theirs, or one found for the target; null for clang's own.</summary>
     public static string? SysrootFor(NativeOptions options) => options.Sysroot ?? options.TargetOrHost.FindSysroot();
 
-    /// <summary>clang's <c>--sysroot</c>, when the options give one or one is found (<see cref="SysrootFor" />).</summary>
-    public static IReadOnlyList<string> SysrootFlags(NativeOptions options) =>
-        SysrootFor(options) is { } sysroot ? ["--sysroot=" + sysroot] : [];
+    /// <summary>
+    ///     clang's <c>--sysroot</c>, when the options give one or one is found
+    ///     (<see cref="SysrootFor" />). iOS's SDK is <c>-isysroot</c>, which
+    ///     Apple's clang takes headers from as well as libraries; Android's
+    ///     brings the NDK's clang resource directory, whose builtins and
+    ///     libunwind the link takes, and whose headers agree with them.
+    /// </summary>
+    public static IReadOnlyList<string> SysrootFlags(NativeOptions options) {
+        if (SysrootFor(options) is not { } sysroot) {
+            return [];
+        }
+
+        return options.TargetOrHost.Platform switch {
+            NativePlatform.IOS => ["-isysroot", sysroot],
+            NativePlatform.Android when NativeTarget.AndroidToolchain(sysroot) is { ResourceDirectory: { } resources } => ["--sysroot=" + sysroot, "-resource-dir=" + resources],
+            _ => ["--sysroot=" + sysroot],
+        };
+    }
 
     /// <summary><c>$SABLE_HOME</c>, by default <c>~/.sable</c>: where the compiled runtime and the targets' sysroots are kept.</summary>
     public static string SableHome =>
@@ -622,6 +650,8 @@ public static class NativeBuild {
             NativePlatform.Wasi => " For WASI it is wasi-libc's sysroot, such as wasi-sdk's share/wasi-sysroot, which is also found through WASI_SYSROOT or WASI_SDK_PATH.",
             NativePlatform.Linux => " For Linux it is a root of the target system with its /usr/include and /usr/lib, such as one debootstrap makes, or a cross toolchain's.",
             NativePlatform.MacOS => " For macOS it is an SDK, such as Xcode's MacOSX.sdk.",
+            NativePlatform.IOS => " For iOS it is Xcode's iPhoneSimulator.sdk (iPhoneOS.sdk for a device), found through xcrun.",
+            NativePlatform.Android => " For Android it is the NDK's toolchains/llvm/prebuilt/<host>/sysroot, found through ANDROID_NDK_HOME, ANDROID_NDK_ROOT or the SDK's ndk/ (ANDROID_HOME).",
             NativePlatform.Windows => " For Windows, clang finds the Windows SDK and Microsoft's C runtime by itself only on Windows.",
             _ => "",
         };
@@ -645,12 +675,15 @@ public static class NativeBuild {
     ///     system's own linker links only for the system (Apple's takes no
     ///     ELF, GNU ld one architecture).
     /// </summary>
-    public static IReadOnlyList<string> CrossLinkFlags(NativeTarget target) =>
-        !target.IsHost && target.Platform == NativePlatform.Linux ? ["-fuse-ld=lld"] : [];
+    /// <remarks>Android's is the NDK's lld, which this machine's clang is pointed at (<c>--ld-path</c>).</remarks>
+    public static IReadOnlyList<string> CrossLinkFlags(NativeTarget target, NativeOptions options) =>
+        target.Platform == NativePlatform.Android && SysrootFor(options) is { } sysroot && NativeTarget.AndroidToolchain(sysroot) is { } ndk
+            ? ["-fuse-ld=lld", "--ld-path=" + ndk.Linker]
+            : !target.IsHost && target.Family == NativePlatform.Linux ? ["-fuse-ld=lld"] : [];
 
     /// <summary>Whether the link for <paramref name="target" /> takes LLVM bitcode: this machine's answer, or lld's for another's Linux.</summary>
     public static bool LinksBitcodeFor(NativeTarget target) =>
-        target.IsHost ? LinksBitcode : target.Platform is NativePlatform.MacOS or NativePlatform.Linux or NativePlatform.Wasi;
+        target.IsHost ? LinksBitcode : target.Family is NativePlatform.MacOS or NativePlatform.Linux or NativePlatform.Wasi;
 
     // =======================================================================
     // The runtime, compiled once
@@ -756,7 +789,7 @@ public static class NativeBuild {
     ///     position-independent unless asked: ELF's (<see cref="NativeOptions.PositionIndependent" />).
     /// </summary>
     public static IReadOnlyList<string> PositionIndependentFlags(NativeOptions options) =>
-        options.PositionIndependent && options.TargetOrHost.Platform is NativePlatform.Linux ? ["-fPIC"] : [];
+        options.PositionIndependent && options.TargetOrHost.Family is NativePlatform.Linux ? ["-fPIC"] : [];
 
     /// <summary>
     ///     The IR marked position-independent in itself, as clang marks a C
@@ -792,7 +825,7 @@ public static class NativeBuild {
     ///     generates, a section each as well.)
     /// </summary>
     public static IReadOnlyList<string> SectionFlags(NativeTarget target) =>
-        target.Platform is NativePlatform.Linux or NativePlatform.Windows ? ["-ffunction-sections", "-fdata-sections"] : [];
+        target.Family is NativePlatform.Linux or NativePlatform.Windows ? ["-ffunction-sections", "-fdata-sections"] : [];
 
     /// <summary>
     ///     Link-time optimisation's flags, which let LLVM inline the runtime's
@@ -810,6 +843,7 @@ public static class NativeBuild {
     ///     what the profile strips, and where it looks for shared libraries.
     /// </summary>
     public static IReadOnlyList<string> LinkFlags(NativeOptions options, NativePlatform platform) {
+        platform = NativeTarget.FamilyOf(platform);
         List<string> flags = [..PlatformLinkFlags(platform)];
 
         // GNU ld leaves the debug information of a function it drops, its
@@ -873,7 +907,7 @@ public static class NativeBuild {
     ///     compilation's link both take them from here, so that the two cannot
     ///     drift apart.
     /// </summary>
-    public static IReadOnlyList<string> PlatformLinkFlags(NativePlatform platform) => platform switch {
+    public static IReadOnlyList<string> PlatformLinkFlags(NativePlatform platform) => NativeTarget.FamilyOf(platform) switch {
         // The sections nothing reaches left out: the standard library's
         // archive is one object, which holds every generic function of the
         // library compiled once (#297 stage 7), each in a section of its
@@ -928,7 +962,7 @@ public static class NativeBuild {
 
     /// <summary>A Linux executable's local symbols left out (<c>strip = "local"</c>); its DWARF stays.</summary>
     public static void DiscardLocalSymbols(string executable, NativeTarget target) {
-        if (target.Platform != NativePlatform.Linux) {
+        if (target.Family != NativePlatform.Linux) {
             return;
         }
 
@@ -964,7 +998,7 @@ public static class NativeBuild {
     ///     executable holds it.
     /// </summary>
     public static void GatherDebugInfo(string executable, NativeTarget target) {
-        if (target.Platform != NativePlatform.MacOS) {
+        if (target.Family != NativePlatform.MacOS) {
             return;
         }
 
@@ -1012,7 +1046,7 @@ public static class NativeBuild {
     ///     (Without them an unoptimised build's trap showed the innermost
     ///     frame only.)
     /// </summary>
-    public static string? PlatformAttributesFor(NativeTarget target) => target.Platform switch {
+    public static string? PlatformAttributesFor(NativeTarget target) => target.Family switch {
         NativePlatform.MacOS => "\"frame-pointer\"=\"non-leaf\"",
         NativePlatform.Linux or NativePlatform.Windows => "uwtable",
         _ => null,

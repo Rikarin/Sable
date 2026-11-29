@@ -33,7 +33,7 @@ public static class MinimumOs {
         }
 
         if (!OsVersions.HasVersions(os)) {
-            return $"{from} is for a system with versions, macOS or Windows, and this builds for {os}";
+            return $"{from} is for a system with versions, macOS, iOS, Windows or Android, and this builds for {os}";
         }
 
         if (OsVersions.DefaultMinimum(os) is { } oldest && version < oldest) {

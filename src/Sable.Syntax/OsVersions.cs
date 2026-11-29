@@ -4,25 +4,30 @@ namespace Sable.Syntax;
 ///     The versions of an operating system that <c>@available</c>,
 ///     <c>#available</c>, a package's <c>platforms</c> and <c>--min-os</c>
 ///     write: one to three numbers, <c>"14"</c>, <c>"14.1"</c>,
-///     <c>"10.0.19041"</c> (docs/05 §5.2.12). Only macOS and Windows have them:
-///     a Linux distribution's version says nothing of what it has, and WASI is
-///     a host's sandbox.
+///     <c>"10.0.19041"</c> (docs/05 §5.2.12). macOS, iOS, Windows and
+///     Android have them — Android's is its API level, <c>"28"</c> — and
+///     Linux and WASI not: a distribution's version says nothing of what
+///     it has, and WASI is a host's sandbox.
 /// </summary>
 public static class OsVersions {
     /// <summary>
     ///     The oldest version of each system a build is for when nothing says
     ///     otherwise: macOS 13, as the toolchains of today still build for, and
-    ///     Windows 10, the oldest Microsoft supports. Null for a system with no
-    ///     versions.
+    ///     Windows 10, the oldest Microsoft supports; iOS 17; and Android's
+    ///     API level 28 (Android 9), the first whose Bionic has
+    ///     <c>posix_spawn</c>, <c>getrandom</c> and <c>aligned_alloc</c>,
+    ///     which the runtime calls. Null for a system with no versions.
     /// </summary>
     public static Version? DefaultMinimum(string os) => os switch {
         "macos" => new(13, 0, 0),
         "windows" => new(10, 0, 0),
+        "ios" => new(17, 0, 0),
+        "android" => new(28, 0, 0),
         _ => null,
     };
 
     /// <summary>Whether the system has versions to require.</summary>
-    public static bool HasVersions(string os) => os is "macos" or "windows";
+    public static bool HasVersions(string os) => os is "macos" or "windows" or "ios" or "android";
 
     /// <summary>A version as written, with three parts, missing ones 0; null for what is not one.</summary>
     public static Version? Parse(string text) {

@@ -82,7 +82,7 @@ public static class DependencyCondition {
 
         var (kind, value) = (text[..open], text[(open + 1)..^1]);
         return (kind, value) switch {
-            ("os", "macos" or "linux" or "windows" or "wasi") or ("arch", "arm64" or "x64" or "wasm32") => (kind, value),
+            ("os", "macos" or "linux" or "windows" or "wasi" or "ios" or "android") or ("arch", "arm64" or "x64" or "wasm32") => (kind, value),
             _ => null,
         };
     }
@@ -151,16 +151,15 @@ public sealed record Profile(
     ///     what the manifest wrote is warned about, not a default.
     /// </summary>
     public IEnumerable<string> UnmetFor(NativeTarget target) {
-        var platform = target.Platform;
         if (Optimise && Lto != LtoMode.Off && Recorded.ContainsKey("lto") && !NativeBuild.LinksBitcodeFor(target)) {
             yield return $"profile.{Name}.lto: the link for {target.Triple} cannot take LLVM bitcode (it needs lld, which clang cannot use here); built without link-time optimisation";
         }
 
-        if (Strip != StripMode.None && platform is not (NativePlatform.MacOS or NativePlatform.Linux)) {
+        if (Strip != StripMode.None && target.Family is not (NativePlatform.MacOS or NativePlatform.Linux)) {
             yield return $"profile.{Name}.strip: has no effect for {target.Triple}: only macOS and Linux links strip";
         }
 
-        if (Rpath && platform is not (NativePlatform.MacOS or NativePlatform.Linux)) {
+        if (Rpath && target.Family is not (NativePlatform.MacOS or NativePlatform.Linux)) {
             yield return $"profile.{Name}.rpath: has no effect for {target.Triple}, which looks for a shared library beside the executable already";
         }
     }
@@ -612,8 +611,8 @@ public sealed partial class Manifest {
                         continue;
                     }
 
-                    if (key is not ("macos" or "windows")) {
-                        Error(platformTable, key, $"platforms.{key}", "a package names the oldest version of macos or windows it is for: the other systems have no versions");
+                    if (!Sable.Syntax.OsVersions.HasVersions(key)) {
+                        Error(platformTable, key, $"platforms.{key}", "a package names the oldest version of macos, ios, windows or android it is for: the other systems have no versions");
                     } else if (MinimumOs.Check(key, written, $"platforms.{key}", out var version) is { } platformError) {
                         Error(platformTable, key, $"platforms.{key}", platformError);
                     } else {

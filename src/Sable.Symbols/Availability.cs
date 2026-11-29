@@ -13,7 +13,7 @@ namespace Sable.Symbols;
 /// </summary>
 internal sealed record Availability(ImmutableArray<(string Platform, Version? Version)> Platforms, bool Others) {
     /// <summary>The platforms <c>@available</c> may name: what <c>#if os(...)</c> tests (ParseOptions.TargetOs).</summary>
-    public static readonly string[] PlatformNames = ["macos", "linux", "windows", "wasi"];
+    public static readonly string[] PlatformNames = ["macos", "ios", "linux", "android", "windows", "wasi"];
 
     /// <summary>Whether a build for <paramref name="os" /> has it at all.</summary>
     public bool IsOn(string os) => Others || Platforms.Any(p => p.Platform == os);

@@ -15,7 +15,7 @@ typedef struct {
     size_t capacity;
 } TrustBlock;
 
-#if defined(__APPLE__) || defined(_WIN32)
+#if (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
 
 static bool trust_append(TrustBlock *block, bool trusted, const void *der, size_t length) {
     if (length > 1 << 20) {

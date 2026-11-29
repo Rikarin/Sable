@@ -2,7 +2,9 @@
 // platform.h says, under "Processes". Part of platform_posix.c.
 
 #if defined(__APPLE__)
+#if !PLATFORM_IOS
 #include <libproc.h>
+#endif
 #else
 #include <sys/syscall.h>
 #endif
@@ -402,10 +404,12 @@ static bool start_child(const ProcessSpec *spec, const char *program, char **env
     }
 
     if (spec->directory != NULL) {
+#if !PLATFORM_IOS
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         posix_spawn_file_actions_addchdir_np(&actions, spec->directory);
 #pragma clang diagnostic pop
+#endif
     }
 
     // No signal blocked, and SIGPIPE's default, which a program counts on;
@@ -467,6 +471,11 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     error->kind = PROCESS_ERROR_NONE;
     error->code = 0;
     pipes[0] = pipes[1] = pipes[2] = PIPE_NONE;
+#if PLATFORM_IOS
+    // An iOS app starts no other program: its sandbox lets no fork or
+    // spawn through, as WASI has none.
+    return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
+#endif
     char *program = find_program(spec->argv[0]);
     if (program == NULL) {
         bool there = strchr(spec->argv[0], '/') != NULL && file_exists(spec->argv[0]);
@@ -571,7 +580,10 @@ static pid_t *children_of(pid_t parent, size_t *count) {
     size_t capacity = 64;
     pid_t *children = malloc(capacity * sizeof(pid_t));
     *count = 0;
-#if defined(__APPLE__)
+#if PLATFORM_IOS
+    // None: an iOS app starts no program.
+    (void)parent;
+#elif defined(__APPLE__)
     while (children != NULL) {
         int bytes = proc_listpids(PROC_PPID_ONLY, (uint32_t)parent, children, (int)(capacity * sizeof(pid_t)));
         if (bytes <= 0) {

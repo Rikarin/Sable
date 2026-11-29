@@ -22,6 +22,19 @@
 #include <pthread.h>
 #endif
 
+// iOS, and its simulator: POSIX as macOS is, in an app's sandbox, where a
+// program starts no other and its files are the app's own. What it cannot
+// do reports unsupported, as under WASI. Android is Linux with Bionic for
+// its C library (__ANDROID__), and its own gaps.
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define PLATFORM_IOS 1
+#else
+#define PLATFORM_IOS 0
+#endif
+
 // Whether the system runs more than one thread. WASI's does not: the
 // executor has no pool (as with SABLE_WORKERS=0), and the blocking pool's
 // work runs where it is asked for. (-DPLATFORM_THREADS=0 makes any

@@ -606,7 +606,8 @@ static bool copy_bytes(int source, int target, int64_t length, FileError *error)
 
     file_failed(error);
     return false;
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
+    // (Bionic has copy_file_range only from API 34: Android reads and writes.)
     for (int64_t copied = 0;;) {
         ssize_t moved = copy_file_range(source, NULL, target, NULL, (size_t)1 << 30, 0);
         if (moved > 0) {

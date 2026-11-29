@@ -1,0 +1,313 @@
+module Sable.Drawing
+
+import Sable.Math.Geometry
+
+// The rasteriser: a path's lines, in device space, accumulated as the exact
+// area each covers of each pixel (font-rs's accumulation buffer), then swept
+// a row at a time into coverage, the fill rule applied to the sum of the
+// signed areas (as FreeType's and AGG's are). A pixel no edge crosses is
+// exact for either rule; one that an edge crosses is the area to the
+// edge's right, exact for a single edge.
+
+/// Which points a path fills, from its winding number there: how many times
+/// its contours go round the point, down counted one way and up the other.
+///
+/// ```sable
+/// var rings = Path.circle(center: PointF(x: 8, y: 8), radius: 8)
+/// rings.append(Path.circle(center: PointF(x: 8, y: 8), radius: 4))
+/// let solid = Mask(filling: rings, width: 16, height: 16, rule: .NonZero)
+/// let ring = Mask(filling: rings, width: 16, height: 16, rule: .EvenOdd)
+/// assert(solid[8, 8] == 255 && ring[8, 8] == 0 && ring[8, 1] == 255)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum FillRule: Sendable {
+    /// Where the winding number is not 0.
+    NonZero
+
+    /// Where the winding number is odd.
+    EvenOdd
+}
+
+/// The accumulation buffer, of a window of the device: lines are added in
+/// the device's coordinates, and each row of the window is swept to
+/// coverage. A row has two cells more than the window is wide, for what an
+/// edge on the right side leaves.
+struct Rasterizer {
+    var cells: F32[>..] = []
+    var left: Int = 0
+    var top: Int = 0
+    var width: Int = 0
+    var height: Int = 0
+
+    /// Where the last contour's lines started and are, in the window.
+    var first: PointF = PointF.zero
+    var last: PointF = PointF.zero
+
+    init() { }
+
+    /// Makes the window the rectangle of the device, the cells clear.
+    mutating fn reset(_ window: Rect) {
+        left = window.x
+        top = window.y
+        width = window.width
+        height = window.height
+        let needed = (width + 2) * height
+        if cells.count < needed {
+            cells.append(contentsOf: F32[>..](repeating: 0, count: needed - cells.count))
+        }
+    }
+
+    /// Adds the path, moved by the transform, its curves within `tolerance`.
+    mutating fn add(_ path: Path, _ transform: Matrix3x2, _ tolerance: F32) {
+        path.walk(transform, tolerance, &self)
+    }
+
+    /// Adds a line of the device, clipped to the window's sides: what is
+    /// left of the window is a line along its left side, which covers the
+    /// whole row as the edge does; what is right of it covers nothing in it.
+    mutating fn addLine(_ x0: F32, _ y0: F32, _ x1: F32, _ y1: F32) {
+        let ax = x0 - F32(left)
+        let ay = y0 - F32(top)
+        let bx = x1 - F32(left)
+        let by = y1 - F32(top)
+        if ay == by || !(ay == ay && by == by && ax == ax && bx == bx) {
+            return
+        }
+        clipLeft(ax, ay, bx, by)
+    }
+
+    mutating fn clipLeft(_ ax: F32, _ ay: F32, _ bx: F32, _ by: F32) {
+        if ax >= 0 && bx >= 0 {
+            clipRight(ax, ay, bx, by)
+        } else if ax <= 0 && bx <= 0 {
+            accumulate(0, ay, 0, by)
+        } else {
+            let my = ay + (0 - ax) * (by - ay) / (bx - ax)
+            if ax < 0 {
+                accumulate(0, ay, 0, my)
+                clipRight(0, my, bx, by)
+            } else {
+                clipRight(ax, ay, 0, my)
+                accumulate(0, my, 0, by)
+            }
+        }
+    }
+
+    mutating fn clipRight(_ ax: F32, _ ay: F32, _ bx: F32, _ by: F32) {
+        let w = F32(width)
+        if ax <= w && bx <= w {
+            accumulate(ax, ay, bx, by)
+        } else if ax < w || bx < w {
+            let my = ay + (w - ax) * (by - ay) / (bx - ax)
+            if ax < w {
+                accumulate(ax, ay, w, my)
+            } else {
+                accumulate(w, my, bx, by)
+            }
+        }
+    }
+
+    /// Adds to the cells the signed area the line covers to its right, row
+    /// by row of the window: a line inside the window, in its coordinates,
+    /// downward lines positive.
+    mutating fn accumulate(_ ax: F32, _ ay: F32, _ bx: F32, _ by: F32) {
+        if ay == by {
+            return
+        }
+        let down = ay < by
+        let dir: F32 = down ? 1 : -1
+        let x0 = down ? ax : bx
+        let y0 = down ? ay : by
+        let x1 = down ? bx : ax
+        let y1 = down ? by : ay
+        let fh = F32(height)
+        if y1 <= 0 || y0 >= fh {
+            return
+        }
+        let dxdy = (x1 - x0) / (y1 - y0)
+        let rowFirst = y0 <= 0 ? 0 : Int(y0)
+        let rowEnd = y1 >= fh ? height : Int(y1.ceiling())
+        var x = x0
+        if y0 < 0 {
+            x -= y0 * dxdy
+        }
+        let maxX = F32(width)
+        x = x < 0 ? 0 : (x > maxX ? maxX : x)
+        let stride = width + 2
+        var row = rowFirst
+        while row < rowEnd {
+            let rowTop = F32(row)
+            let dy = minimumF(rowTop + 1, y1) - maximumF(rowTop, y0)
+            var xnext = x + dxdy * dy
+            if xnext < 0 {
+                xnext = 0
+            } else if xnext > maxX {
+                xnext = maxX
+            }
+            let d = dy * dir
+            let lo = x < xnext ? x : xnext
+            let hi = x < xnext ? xnext : x
+            let lineStart = row * stride
+            let loFloor = lo.floor()
+            let loCell = Int(loFloor)
+            let hiCeiling = hi.ceiling()
+            let hiCell = Int(hiCeiling)
+            if hiCell <= loCell + 1 {
+                // Within one pixel: a trapezoid, its area to the right the
+                // height times the distance from the mean x to the pixel's
+                // right side.
+                let mid = 0.5 * (x + xnext) - loFloor
+                cells[lineStart + loCell] += d - d * mid
+                cells[lineStart + loCell + 1] += d * mid
+            } else {
+                // Across pixels: a triangle in the first, a band of equal
+                // steps in the middle ones, and what is left in the last.
+                let s = 1 / (hi - lo)
+                let loFrac = lo - loFloor
+                let a0 = 0.5 * s * (1 - loFrac) * (1 - loFrac)
+                let hiFrac = hi - hiCeiling + 1
+                let am = 0.5 * s * hiFrac * hiFrac
+                cells[lineStart + loCell] += d * a0
+                if hiCell == loCell + 2 {
+                    cells[lineStart + loCell + 1] += d * (1 - a0 - am)
+                } else {
+                    let a1 = s * (1.5 - loFrac)
+                    cells[lineStart + loCell + 1] += d * (a1 - a0)
+                    var xi = loCell + 2
+                    while xi < hiCell - 1 {
+                        cells[lineStart + xi] += d * s
+                        xi += 1
+                    }
+                    let a2 = a1 + F32(hiCell - loCell - 3) * s
+                    cells[lineStart + hiCell - 1] += d * (1 - a2 - am)
+                }
+                cells[lineStart + hiCell] += d * am
+            }
+            x = xnext
+            row += 1
+        }
+    }
+
+    /// The coverage of a row of the window, 0 to 255 for each pixel, into
+    /// `coverage`, which it clears the row's cells for the next path: the
+    /// running sum of the cells is the winding number weighted by area, and
+    /// the rule makes it coverage.
+    mutating fn sweep(_ row: Int, _ rule: FillRule, _ coverage: inout U8[>..]) {
+        let lineStart = row * (width + 2)
+        var sum: F32 = 0
+        if rule == .NonZero {
+            for x in 0..<width {
+                sum += cells[lineStart + x]
+                cells[lineStart + x] = 0
+                let a = sum.abs()
+                coverage[x] = a >= 1 ? 255 : U8(a * 255 + 0.5)
+            }
+        } else {
+            for x in 0..<width {
+                sum += cells[lineStart + x]
+                cells[lineStart + x] = 0
+                var a = sum.abs()
+                a -= (a * 0.5).floor() * 2
+                if a > 1 {
+                    a = 2 - a
+                }
+                coverage[x] = U8(a * 255 + 0.5)
+            }
+        }
+        cells[lineStart + width] = 0
+        cells[lineStart + width + 1] = 0
+    }
+}
+
+extension Rasterizer: LineSink {
+    mutating fn start(_ point: PointF) {
+        first = point
+        last = point
+    }
+
+    mutating fn line(_ point: PointF) {
+        addLine(last.x, last.y, point.x, point.y)
+        last = point
+    }
+
+    mutating fn end(closed: Bool) {
+        addLine(last.x, last.y, first.x, first.y)
+        last = first
+    }
+}
+
+/// The window of the device a path, moved by the transform, can touch: its
+/// points' bounds rounded out, within the device; none when it misses.
+fn deviceWindow(_ path: Path, _ transform: Matrix3x2, _ width: Int, _ height: Int) -> Rect? {
+    if path.points.isEmpty {
+        return none
+    }
+    var box = Extent(transform.transform(path.points[0]))
+    for p in path.points {
+        box.add(transform.transform(p))
+    }
+    if !(box.minX == box.minX && box.maxX == box.maxX && box.minY == box.minY && box.maxY == box.maxY) {
+        return none
+    }
+    let x0 = box.minX <= 0 ? 0 : Int(minimumF(box.minX, F32(width)).floor())
+    let y0 = box.minY <= 0 ? 0 : Int(minimumF(box.minY, F32(height)).floor())
+    let x1 = box.maxX >= F32(width) ? width : (box.maxX <= 0 ? 0 : Int(box.maxX.ceiling()))
+    let y1 = box.maxY >= F32(height) ? height : (box.maxY <= 0 ? 0 : Int(box.maxY.ceiling()))
+    if x1 <= x0 || y1 <= y0 {
+        return none
+    }
+    return Rect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+}
+
+/// How much of each pixel a path covers, 0 to 255: the anti-aliased area
+/// that a fill paints, of which a clip is made.
+///
+/// ```sable
+/// let half = Mask(filling: Path.rect(RectF(x: 0, y: 0, width: 2.5, height: 1)), width: 4, height: 1)
+/// assert(half.values == [255, 255, 128, 0])
+/// ```
+@derive(Equatable, Debug)
+public struct Mask {
+    /// How many pixels across.
+    public let width: Int
+
+    /// How many pixels down.
+    public let height: Int
+
+    /// The coverage, row after row from the top.
+    public var values: U8[>..]
+
+    /// Nothing covered.
+    public init(width: Int, height: Int) {
+        precondition(width >= 0 && height >= 0, "a mask of \(width) by \(height)")
+        self.width = width
+        self.height = height
+        values = U8[>..](repeating: 0, count: width * height)
+    }
+
+    /// The coverage of the path, moved by the transform, under the rule, its
+    /// curves made lines within `tolerance` of a pixel.
+    public init(filling path: Path, width: Int, height: Int, rule: FillRule = .NonZero, transform: Matrix3x2 = Matrix3x2.identity, tolerance: F32 = 0.25) {
+        self.init(width: width, height: height)
+        guard let window = deviceWindow(path, transform, width, height) else { return }
+        var raster = Rasterizer()
+        raster.reset(window)
+        raster.add(path, transform, tolerance)
+        var row = U8[>..](repeating: 0, count: window.width)
+        for y in 0..<window.height {
+            raster.sweep(y, rule, &row)
+            let start = (window.y + y) * width + window.x
+            for x in 0..<window.width {
+                values[start + x] = row[x]
+            }
+        }
+    }
+
+    /// The coverage of the pixel.
+    public subscript(x: Int, y: Int) -> U8 {
+        get {
+            precondition(x >= 0 && x < width && y >= 0 && y < height, "(\(x), \(y)) is outside a mask of \(width) by \(height)")
+            return values[y * width + x]
+        }
+    }
+}

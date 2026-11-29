@@ -1,0 +1,564 @@
+module Sable.Drawing
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// One step of a path, as `Path.elements` gives them: each continues from
+/// where the one before it ended.
+///
+/// ```sable
+/// var path = Path()
+/// path.moveTo(PointF(x: 0, y: 0))
+/// path.quadTo(PointF(x: 5, y: 10), PointF(x: 10, y: 0))
+/// path.close()
+/// assert(path.elements == [.MoveTo(PointF(x: 0, y: 0)), .QuadTo(PointF(x: 5, y: 10), PointF(x: 10, y: 0)), .Close])
+/// ```
+@derive(Equatable, Debug)
+public union PathElement: Sendable {
+    /// A new contour from the point.
+    MoveTo(PointF),
+
+    /// A straight line to the point.
+    LineTo(PointF),
+
+    /// A quadratic Bézier curve: its control point, and its end.
+    QuadTo(PointF, PointF),
+
+    /// A cubic Bézier curve: its two control points, and its end.
+    CubicTo(PointF, PointF, PointF),
+
+    /// A straight line back to the contour's start, which ends it.
+    Close,
+}
+
+/// What a path's verbs are, one a step; the points are kept apart.
+@derive(Equatable, Debug)
+enum PathVerb: Sendable {
+    MoveTo
+    LineTo
+    QuadTo
+    CubicTo
+    Close
+}
+
+/// An outline to fill: contours of lines and quadratic and cubic Bézier
+/// curves, in F32, x to the right and y down. A contour starts with
+/// `moveTo`; a fill closes each one that is left open. Arcs and the shapes
+/// (`rect`, `roundedRect`, `ellipse`, `circle`) are made of cubics.
+///
+/// ```sable
+/// var path = Path()
+/// path.moveTo(PointF(x: 10, y: 10))
+/// path.lineTo(PointF(x: 90, y: 10))
+/// path.cubicTo(PointF(x: 90, y: 60), PointF(x: 60, y: 90), PointF(x: 10, y: 90))
+/// path.close()
+/// assert(path.bounds == RectF(x: 10, y: 10, width: 80, height: 80))
+/// let moved = path.transformed(by: Matrix3x2(translation: Vector2(5, 0)))
+/// assert(moved.bounds.x == 15)
+/// ```
+@derive(Equatable, Debug)
+public struct Path: Sendable {
+    var verbs: PathVerb[>..]
+    var points: PointF[>..]
+
+    /// The start of the contour being drawn, or the one last closed.
+    var start: PointF
+
+    /// Whether a contour is open, so a line continues it.
+    var drawing: Bool
+
+    /// The empty path.
+    public init() {
+        verbs = []
+        points = []
+        start = PointF.zero
+        drawing = false
+    }
+
+    /// Whether it has no step at all.
+    public var isEmpty: Bool => verbs.isEmpty
+
+    /// Where the next step starts: the last point, or, after `close`, the
+    /// contour's start; none before the first step.
+    ///
+    /// ```sable
+    /// var path = Path()
+    /// assert(path.currentPoint == none)
+    /// path.moveTo(PointF(x: 1, y: 2))
+    /// path.lineTo(PointF(x: 3, y: 4))
+    /// assert(path.currentPoint == PointF(x: 3, y: 4))
+    /// path.close()
+    /// assert(path.currentPoint == PointF(x: 1, y: 2))
+    /// ```
+    public var currentPoint: PointF? {
+        get {
+            if verbs.isEmpty {
+                return none
+            }
+            return drawing ? points[points.count - 1] : start
+        }
+    }
+
+    /// Starts a contour at the point. Two in a row leave only the second.
+    public mutating fn moveTo(_ point: PointF) {
+        if drawing && verbs[verbs.count - 1] == .MoveTo {
+            points[points.count - 1] = point
+        } else {
+            verbs.append(.MoveTo)
+            points.append(point)
+        }
+        start = point
+        drawing = true
+    }
+
+    /// A line from the current point to the point; with no contour open, one
+    /// starts at the current point (the origin at first).
+    public mutating fn lineTo(_ point: PointF) {
+        begin()
+        verbs.append(.LineTo)
+        points.append(point)
+    }
+
+    /// A quadratic Bézier curve to `end`, pulled toward `control`.
+    public mutating fn quadTo(_ control: PointF, _ end: PointF) {
+        begin()
+        verbs.append(.QuadTo)
+        points.append(control)
+        points.append(end)
+    }
+
+    /// A cubic Bézier curve to `end`, leaving toward `control1` and arriving
+    /// from `control2`.
+    public mutating fn cubicTo(_ control1: PointF, _ control2: PointF, _ end: PointF) {
+        begin()
+        verbs.append(.CubicTo)
+        points.append(control1)
+        points.append(control2)
+        points.append(end)
+    }
+
+    /// Ends the contour with a line back to its start. A path's next step
+    /// starts from there.
+    public mutating fn close() {
+        if drawing {
+            verbs.append(.Close)
+            drawing = false
+        }
+    }
+
+    /// An arc of the circle, from the angle `start` to `end` (radians from
+    /// the x axis, growing toward y, which is clockwise on the screen), as
+    /// HTML's canvas draws it: joined by a line to the current point when a
+    /// contour is open, and the long way round when `counterclockwise` goes
+    /// against the order of the angles. A sweep of 2π or more is the circle.
+    ///
+    /// ```sable
+    /// var half = Path()
+    /// half.arc(center: PointF(x: 0, y: 0), radius: 10, from: 0, to: F32.pi)
+    /// let b = half.bounds
+    /// assert((b.height - 10).abs() < 0.001 && (b.width - 20).abs() < 0.001 && b.y.abs() < 0.001)
+    /// ```
+    public mutating fn arc(center: PointF, radius: F32, from start: F32, to end: F32, counterclockwise: Bool = false) {
+        let turn = 2 * F32.pi
+        var sweep = end - start
+        if !counterclockwise {
+            sweep = sweep >= turn ? turn : sweep - (sweep / turn).floor() * turn
+        } else {
+            sweep = -sweep >= turn ? -turn : -((-sweep) - ((-sweep) / turn).floor() * turn)
+        }
+        let first = PointF(x: center.x + radius * F32.cos(start), y: center.y + radius * F32.sin(start))
+        if drawing {
+            lineTo(first)
+        } else {
+            moveTo(first)
+        }
+        appendArc(center, radius, radius, 0, start, sweep)
+    }
+
+    /// The corner of HTML's canvas `arcTo`: a line from the current point
+    /// toward `corner`, then the arc of the radius that turns it to leave
+    /// toward `end`, touching both lines. Where the three points are in one
+    /// line, or the radius is 0, it is a line to `corner`.
+    ///
+    /// ```sable
+    /// var path = Path()
+    /// path.moveTo(PointF(x: 0, y: 0))
+    /// path.arcTo(PointF(x: 10, y: 0), PointF(x: 10, y: 10), radius: 4)
+    /// assert(path.currentPoint == PointF(x: 10, y: 4))
+    /// ```
+    public mutating fn arcTo(_ corner: PointF, _ end: PointF, radius: F32) {
+        let from = currentPoint ?? PointF.zero
+        let a = from.vector - corner.vector
+        let b = end.vector - corner.vector
+        let la = a.length
+        let lb = b.length
+        let cross = a.x * b.y - a.y * b.x
+        if radius <= 0 || la == 0 || lb == 0 || (cross / (la * lb)).abs() < 0.0001 {
+            lineTo(corner)
+            return
+        }
+        let ua = a / la
+        let ub = b / lb
+        let cosine = (ua.x * ub.x + ua.y * ub.y).clamped(to: -1...1)
+        let half = F32.acos(cosine) / 2
+        let along = radius / F32.tan(half)
+        let t1 = corner.vector + ua * along
+        let t2 = corner.vector + ub * along
+        let bisector = (ua + ub) / (ua + ub).length
+        let center = corner.vector + bisector * (radius / F32.sin(half))
+        let r1 = t1 - center
+        let r2 = t2 - center
+        let begin = F32.atan2(r1.y, r1.x)
+        let sweep = F32.atan2(r1.x * r2.y - r1.y * r2.x, r1.x * r2.x + r1.y * r2.y)
+        lineTo(PointF(t1))
+        appendArc(PointF(center), radius, radius, 0, begin, sweep)
+        points[points.count - 1] = PointF(t2)
+    }
+
+    /// Cubics along the ellipse of the radii, turned by `rotation`, from the
+    /// angle `begin` by `sweep`, from the current point: a cubic for each
+    /// quarter turn or part of one, each off the ellipse by less than 0.03%
+    /// of the radius.
+    mutating fn appendArc(_ center: PointF, _ rx: F32, _ ry: F32, _ rotation: F32, _ begin: F32, _ sweep: F32) {
+        if sweep == 0 {
+            return
+        }
+        let count = Int((sweep.abs() / (F32.pi / 2) - 0.0001).ceiling()).clamped(to: 1...8)
+        let step = sweep / F32(count)
+        let k = F32(4) / 3 * F32.tan(step / 4)
+        let cr = F32.cos(rotation)
+        let sr = F32.sin(rotation)
+        var angle = begin
+        for _ in 0..<count {
+            let next = angle + step
+            let c0 = F32.cos(angle)
+            let s0 = F32.sin(angle)
+            let c1 = F32.cos(next)
+            let s1 = F32.sin(next)
+            let p0 = (rx * c0, ry * s0)
+            let p1 = (rx * c1, ry * s1)
+            let q1 = (p0.0 - k * rx * s0, p0.1 + k * ry * c0)
+            let q2 = (p1.0 + k * rx * s1, p1.1 - k * ry * c1)
+            cubicTo(
+                PointF(x: center.x + cr * q1.0 - sr * q1.1, y: center.y + sr * q1.0 + cr * q1.1),
+                PointF(x: center.x + cr * q2.0 - sr * q2.1, y: center.y + sr * q2.0 + cr * q2.1),
+                PointF(x: center.x + cr * p1.0 - sr * p1.1, y: center.y + sr * p1.0 + cr * p1.1))
+            angle = next
+        }
+    }
+
+    /// Starts a contour at the current point when none is open.
+    mutating fn begin() {
+        if !drawing {
+            moveTo(currentPoint ?? PointF.zero)
+        }
+    }
+
+    /// Every contour of the other path after this one's.
+    ///
+    /// ```sable
+    /// var both = Path.rect(RectF(x: 0, y: 0, width: 4, height: 4))
+    /// both.append(Path.rect(RectF(x: 10, y: 0, width: 4, height: 4)))
+    /// assert(both.bounds.width == 14 && both.elements.count == 10)
+    /// ```
+    public mutating fn append(_ other: Path) {
+        verbs.append(contentsOf: other.verbs)
+        points.append(contentsOf: other.points)
+        start = other.start
+        drawing = other.drawing
+    }
+
+    /// The steps, each with its points.
+    public var elements: PathElement[>..] {
+        get {
+            var result: PathElement[>..] = []
+            var at = 0
+            for verb in verbs {
+                match verb {
+                    case .MoveTo  => result.append(.MoveTo(points[at]))
+                    case .LineTo  => result.append(.LineTo(points[at]))
+                    case .QuadTo  => result.append(.QuadTo(points[at], points[at + 1]))
+                    case .CubicTo => result.append(.CubicTo(points[at], points[at + 1], points[at + 2]))
+                    case .Close   => result.append(.Close)
+                }
+                at += pointCount(verb)
+            }
+            return result
+        }
+    }
+
+    /// The path with every point moved by the transform: a Bézier curve's
+    /// control points move it as the transform moves the curve.
+    public fn transformed(by transform: Matrix3x2) -> Path {
+        var result = self
+        for i in 0..<points.count {
+            result.points[i] = transform.transform(points[i])
+        }
+        result.start = transform.transform(start)
+        return result
+    }
+
+    /// The smallest rectangle along the axes that holds the path: the curves'
+    /// extremes, not their control points. The empty path's is zero.
+    public var bounds: RectF {
+        get {
+            if points.isEmpty {
+                return RectF.zero
+            }
+            var box = Extent(points[0])
+            var at = 0
+            var last = points[0]
+            for verb in verbs {
+                match verb {
+                    case .MoveTo, .LineTo => box.add(points[at])
+                    case .QuadTo => {
+                        let c = points[at]
+                        let e = points[at + 1]
+                        box.add(e)
+                        for t in quadExtremes(last.x, c.x, e.x) {
+                            box.add(quadAt(last, c, e, t))
+                        }
+                        for t in quadExtremes(last.y, c.y, e.y) {
+                            box.add(quadAt(last, c, e, t))
+                        }
+                    }
+                    case .CubicTo => {
+                        let c1 = points[at]
+                        let c2 = points[at + 1]
+                        let e = points[at + 2]
+                        box.add(e)
+                        for t in cubicExtremes(last.x, c1.x, c2.x, e.x) {
+                            box.add(cubicAt(last, c1, c2, e, t))
+                        }
+                        for t in cubicExtremes(last.y, c1.y, c2.y, e.y) {
+                            box.add(cubicAt(last, c1, c2, e, t))
+                        }
+                    }
+                    case .Close => { }
+                }
+                at += pointCount(verb)
+                if at > 0 {
+                    last = points[at - 1]
+                }
+            }
+            return box.rect
+        }
+    }
+
+    /// The path with each curve made lines, none further from the curve than
+    /// `tolerance`.
+    ///
+    /// ```sable
+    /// let circle = Path.circle(center: PointF(x: 0, y: 0), radius: 100)
+    /// let flat = circle.flattened(tolerance: 0.25)
+    /// assert(flat.elements.allSatisfy { $0 != .Close ? flat.elements.contains($0) : true })
+    /// assert(flat.bounds.width > 199.9 && flat.bounds.width <= 200.001)
+    /// assert(flat.elements.count > 40 && flat.elements.count < 200)
+    /// ```
+    public fn flattened(tolerance: F32 = 0.25) -> Path {
+        var sink = PathSink(path: Path())
+        walk(Matrix3x2.identity, tolerance, &sink)
+        return sink.path
+    }
+
+    /// Each contour moved by the transform and made lines, to the sink: a
+    /// contour is a `start`, then its `line`s, and then `end`, which closes
+    /// it whether it was closed or not.
+    fn walk<S: LineSink>(_ transform: Matrix3x2, _ tolerance: F32, _ sink: inout S) {
+        var at = 0
+        var last = PointF.zero
+        var inContour = false
+        let tol = tolerance > 0.001 ? tolerance : 0.001
+        for verb in verbs {
+            match verb {
+                case .MoveTo => {
+                    if inContour {
+                        sink.end(closed: false)
+                    }
+                    last = transform.transform(points[at])
+                    sink.start(last)
+                    inContour = true
+                }
+                case .LineTo => {
+                    last = transform.transform(points[at])
+                    sink.line(last)
+                }
+                case .QuadTo => {
+                    let c = transform.transform(points[at])
+                    let e = transform.transform(points[at + 1])
+                    flattenQuad(last, c, e, tol, &sink)
+                    last = e
+                }
+                case .CubicTo => {
+                    let c1 = transform.transform(points[at])
+                    let c2 = transform.transform(points[at + 1])
+                    let e = transform.transform(points[at + 2])
+                    flattenCubic(last, c1, c2, e, tol, &sink)
+                    last = e
+                }
+                case .Close => {
+                    if inContour {
+                        sink.end(closed: true)
+                    }
+                    inContour = false
+                }
+            }
+            at += pointCount(verb)
+        }
+        if inContour {
+            sink.end(closed: false)
+        }
+    }
+}
+
+/// How many points the verb has.
+fn pointCount(_ verb: PathVerb) -> Int {
+    return match verb {
+        case .MoveTo, .LineTo => 1
+        case .QuadTo          => 2
+        case .CubicTo         => 3
+        case .Close           => 0
+    }
+}
+
+/// What takes a path made lines: contours, each a start, lines and an end.
+protocol LineSink {
+    mutating fn start(_ point: PointF)
+    mutating fn line(_ point: PointF)
+    mutating fn end(closed: Bool)
+}
+
+/// The sink that makes a path again, of lines.
+struct PathSink: LineSink {
+    var path: Path
+
+    mutating fn start(_ point: PointF) {
+        path.moveTo(point)
+    }
+
+    mutating fn line(_ point: PointF) {
+        path.lineTo(point)
+    }
+
+    mutating fn end(closed: Bool) {
+        if closed {
+            path.close()
+        }
+    }
+}
+
+/// The quadratic as lines: n of them at even steps of t are off it by at
+/// most |p0 - 2c + p1| / (4n²).
+fn flattenQuad<S: LineSink>(_ p0: PointF, _ c: PointF, _ p1: PointF, _ tolerance: F32, _ sink: inout S) {
+    let ddx = p0.x - 2 * c.x + p1.x
+    let ddy = p0.y - 2 * c.y + p1.y
+    let dd = (ddx * ddx + ddy * ddy).squareRoot()
+    let n = segmentCount((dd / (4 * tolerance)).squareRoot())
+    let step = 1 / F32(n)
+    for i in 1..<n {
+        sink.line(quadAt(p0, c, p1, F32(i) * step))
+    }
+    sink.line(p1)
+}
+
+/// The cubic as lines: n of them at even steps of t are off it by at most
+/// the largest of its second derivative over 8n², which is 6 times the
+/// larger second difference of its points.
+fn flattenCubic<S: LineSink>(_ p0: PointF, _ c1: PointF, _ c2: PointF, _ p1: PointF, _ tolerance: F32, _ sink: inout S) {
+    let ax = p0.x - 2 * c1.x + c2.x
+    let ay = p0.y - 2 * c1.y + c2.y
+    let bx = c1.x - 2 * c2.x + p1.x
+    let by = c1.y - 2 * c2.y + p1.y
+    let dd = maximumF(ax * ax + ay * ay, bx * bx + by * by).squareRoot()
+    let n = segmentCount((dd * 0.75 / tolerance).squareRoot())
+    let step = 1 / F32(n)
+    for i in 1..<n {
+        sink.line(cubicAt(p0, c1, c2, p1, F32(i) * step))
+    }
+    sink.line(p1)
+}
+
+/// The lines a curve is cut into, from the count wanted: at least one, and
+/// no more than 1000 (or one, for a count that is not a number).
+fn segmentCount(_ wanted: F32) -> Int {
+    if !(wanted >= 1) {
+        return 1
+    }
+    return wanted >= 1000 ? 1000 : Int(wanted.ceiling())
+}
+
+fn quadAt(_ p0: PointF, _ c: PointF, _ p1: PointF, _ t: F32) -> PointF {
+    let u = 1 - t
+    return PointF(x: u * u * p0.x + 2 * u * t * c.x + t * t * p1.x, y: u * u * p0.y + 2 * u * t * c.y + t * t * p1.y)
+}
+
+fn cubicAt(_ p0: PointF, _ c1: PointF, _ c2: PointF, _ p1: PointF, _ t: F32) -> PointF {
+    let u = 1 - t
+    let a = u * u * u
+    let b = 3 * u * u * t
+    let c = 3 * u * t * t
+    let d = t * t * t
+    return PointF(x: a * p0.x + b * c1.x + c * c2.x + d * p1.x, y: a * p0.y + b * c1.y + c * c2.y + d * p1.y)
+}
+
+/// Where in (0, 1) a quadratic's coordinate turns.
+fn quadExtremes(_ a: F32, _ b: F32, _ c: F32) -> F32[>..] {
+    let den = a - 2 * b + c
+    if den == 0 {
+        return []
+    }
+    let t = (a - b) / den
+    return t > 0 && t < 1 ? [t] : []
+}
+
+/// Where in (0, 1) a cubic's coordinate turns: the roots of its derivative,
+/// 3((b - a)(1-t)² + 2(c - b)t(1-t) + (d - c)t²).
+fn cubicExtremes(_ a: F32, _ b: F32, _ c: F32, _ d: F32) -> F32[>..] {
+    let qa = -a + 3 * b - 3 * c + d
+    let qb = 2 * (a - 2 * b + c)
+    let qc = b - a
+    var roots: F32[>..] = []
+    if qa.abs() < 1e-12 {
+        if qb != 0 {
+            roots.append(-qc / qb)
+        }
+    } else {
+        let disc = qb * qb - 4 * qa * qc
+        if disc >= 0 {
+            let s = disc.squareRoot()
+            roots.append((-qb + s) / (2 * qa))
+            roots.append((-qb - s) / (2 * qa))
+        }
+    }
+    return roots.filter { $0 > 0 && $0 < 1 }
+}
+
+/// The least and greatest coordinates seen.
+struct Extent {
+    var minX: F32
+    var minY: F32
+    var maxX: F32
+    var maxY: F32
+
+    init(_ point: PointF) {
+        minX = point.x
+        minY = point.y
+        maxX = point.x
+        maxY = point.y
+    }
+
+    mutating fn add(_ point: PointF) {
+        minX = minimumF(minX, point.x)
+        minY = minimumF(minY, point.y)
+        maxX = maximumF(maxX, point.x)
+        maxY = maximumF(maxY, point.y)
+    }
+
+    var rect: RectF => RectF(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+}
+
+/// The lesser; the second when either is not a number.
+fn minimumF(_ a: F32, _ b: F32) -> F32 => a < b ? a : b
+
+/// The greater; the second when either is not a number.
+fn maximumF(_ a: F32, _ b: F32) -> F32 => a > b ? a : b

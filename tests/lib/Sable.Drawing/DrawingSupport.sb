@@ -2,6 +2,7 @@ module DrawingSupport
 
 // What several of Sable.Drawing's tests are written with.
 
+import Sable.Drawing
 import Sable.IO
 
 /// Where a file of Sable.Drawing's test data is, `relative` to
@@ -17,3 +18,82 @@ public fn drawingData(_ relative: String) -> String {
     }
     return "tests/lib/Sable.Drawing/\(relative)"
 }
+
+/// How far a channel of the canvas may be from resvg's render of a scene
+/// (golden/resvg/): 3, for the 8-bit rounding of coverage and colour; and
+/// on an edge, up to 64, a quarter of the scale. resvg (tiny-skia) finds an
+/// edge pixel's coverage from 4 supersampled scanlines a row, cut at quarter
+/// pixels, and flattens its curves more coarsely: against canvas.py's exact
+/// reference its edge pixels are off by 54 at most, its other pixels by 3.
+public let resvgTolerance = 3
+public let resvgEdgeTolerance = 64
+
+/// Where the canvas's premultiplied image is further from resvg's than
+/// the tolerance allows: none when every pixel but `outliers` (where edges
+/// cross, which the rasteriser sums) is within it. A pixel is within it
+/// when each channel is within `resvgTolerance` of resvg's; or, where the
+/// pixel is on an edge, within `resvgEdgeTolerance`. A pixel is on an edge
+/// where it and its eight neighbours differ by more than `resvgTolerance`
+/// in a channel, in either render: resvg can leave out a sliver narrower
+/// than its quarter-pixel sampling, so that the canvas may show an edge
+/// where resvg's render has none. Inside a fill, where neither changes, the
+/// latitude is not had.
+public fn differenceFromResvg(_ drawn: Image<Rgba8>, _ resvg: Image<Rgba8>, outliers: Int = 0) -> String? {
+    if drawn.width != resvg.width || drawn.height != resvg.height {
+        return "the image is \(drawn.width) by \(drawn.height), resvg's \(resvg.width) by \(resvg.height)"
+    }
+    var over = 0
+    var worst = 0
+    var at = (0, 0)
+    for y in 0..<drawn.height {
+        for x in 0..<drawn.width {
+            let p = channels(drawn[x, y])
+            let q = channels(resvg[x, y])
+            var d = 0
+            for k in 0..<4 {
+                d = largerOf(d, (p[k] - q[k]).abs())
+            }
+            if d <= resvgTolerance {
+                continue
+            }
+            let edge = changes(resvg, x, y) || changes(drawn, x, y)
+            let fits = edge && d <= resvgEdgeTolerance
+            if !fits {
+                over += 1
+                if d > worst {
+                    worst = d
+                    at = (x, y)
+                }
+            }
+        }
+    }
+    if over <= outliers {
+        return none
+    }
+    let p = drawn[at.0, at.1]
+    let q = resvg[at.0, at.1]
+    return "\(over) pixels are further from resvg's than the tolerance; the worst by \(worst), at (\(at.0), \(at.1)): drawn (\(p.r), \(p.g), \(p.b), \(p.a)), resvg (\(q.r), \(q.g), \(q.b), \(q.a)), premultiplied"
+}
+
+/// Whether the pixel at (x, y) and its eight neighbours differ by more
+/// than `resvgTolerance` in a channel.
+fn changes(_ image: Image<Rgba8>, _ x: Int, _ y: Int) -> Bool {
+    let here = channels(image[x, y])
+    for v in largerOf(y - 1, 0)...smallerOf(y + 1, image.height - 1) {
+        for u in largerOf(x - 1, 0)...smallerOf(x + 1, image.width - 1) {
+            let there = channels(image[u, v])
+            for k in 0..<4 {
+                if (there[k] - here[k]).abs() > resvgTolerance {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn channels(_ p: Rgba8) -> Int[>..] => [Int(p.r), Int(p.g), Int(p.b), Int(p.a)]
+
+fn largerOf(_ a: Int, _ b: Int) -> Int => a > b ? a : b
+
+fn smallerOf(_ a: Int, _ b: Int) -> Int => a < b ? a : b

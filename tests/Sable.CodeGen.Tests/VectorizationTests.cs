@@ -177,6 +177,86 @@ public sealed class VectorizationTests {
         }
     }
 
+    const string Wrapping = """
+                            fn addAbove(_ rows: inout U8[>..], _ at: Int, _ n: Int) {
+                                for i in 0..<n {
+                                    rows[at &+ i] = rows[at &+ i] &+ rows[i]
+                                }
+                            }
+
+                            fn addLeft(_ rows: inout U8[>..], _ from: Int, _ back: Int) {
+                                for i in from..<rows.count {
+                                    rows[i] = rows[i] &+ rows[i &- back]
+                                }
+                            }
+                            """;
+
+    /// <summary>
+    ///     Indices at a wrapping offset (<c>at &amp;+ i</c>, <c>i &amp;- back</c>)
+    ///     are checked once before the loop as checked ones are: an offset
+    ///     added up, which vectorises; and one that would wrap round to an
+    ///     index in range is refused by the check, so the loop as written
+    ///     traps at the access.
+    /// </summary>
+    [Theory]
+    [InlineData("addAbove(&rows, 4, 4)\n    addLeft(&rows, 1, 1)\n    print(rows)", "[1, 3, 6, 10, 12, 16, 22, 30]\n", null)]
+    [InlineData("addAbove(&rows, 9223372036854775807, 2)", "", "test.sb:4:")]
+    [InlineData("addLeft(&rows, 0, 1)", "", "test.sb:10:")]
+    [InlineData("addLeft(&rows, 1, -9223372036854775807)", "", "test.sb:10:")]
+    public void WrappingOffsetsAreCheckedOnceAndTrapWhereTheyWere(string body, string output, string? trap) {
+        var execution = Programs.AssertAgree(Programs.Program(Wrapping, "    var rows: U8[>..] = [1, 2, 3, 4, 1, 2, 3, 4]\n    " + body));
+        Assert.Equal(output, execution.Stdout);
+        if (trap is not null) {
+            Assert.Contains("array index out of range", execution.Stderr, StringComparison.Ordinal);
+            Assert.Contains(trap, execution.Stderr, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void LoopsAtAWrappingOffsetVectorize() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        var loops = Report(Programs.Program(Wrapping, "    var rows: U8[>..] = []\n    while rows.count < 64 {\n        rows.append(U8(rows.count))\n    }\n    addAbove(&rows, rows.count / 2, rows.count / 2)\n    print(rows[40])"));
+        Assert.True(Vectorized(loops, 3) || Vectorized(loops, 4), VectorizationReport.Format(loops));
+    }
+
+    const string Scaled = """
+                          fn sums(_ bytes: U8[:], _ sink: inout Int[>..], _ n: Int) {
+                              for i in 0..<n {
+                                  let o = i &* 4
+                                  sink[i] = Int(bytes[o]) + Int(bytes[o &+ 1]) + Int(bytes[o &+ 2]) + Int(bytes[o &+ 3])
+                              }
+                          }
+
+                          fn past(_ bytes: U8[:], _ sink: inout Int[>..], _ n: Int) {
+                              for i in 0..<n {
+                                  sink[i] = Int(bytes[i * 2 + 2])
+                              }
+                          }
+                          """;
+
+    /// <summary>
+    ///     Indices scaled by a literal, at a literal offset below it
+    ///     (<c>bytes[i * 4 + 3]</c>, a pixel's channels), are checked once
+    ///     before the loop: the same results, and the trap at the access
+    ///     where one is out of range; an offset of the scale or more is
+    ///     checked as written.
+    /// </summary>
+    [Theory]
+    [InlineData("sums(bytes, &sink, 2)\n    print(sink)\n    past(bytes, &sink, 3)\n    print(sink)", "[10, 26, 0]\n[3, 5, 7]\n", null)]
+    [InlineData("sums(bytes, &sink, 3)", "", "test.sb:5:")]
+    [InlineData("past(bytes, &sink, 4)", "", "test.sb:11:")]
+    public void ScaledIndicesAreCheckedOnceAndTrapWhereTheyWere(string body, string output, string? trap) {
+        var execution = Programs.AssertAgree(Programs.Program(Scaled, "    let bytes: U8[>..] = [1, 2, 3, 4, 5, 6, 7, 8]\n    var sink: Int[>..] = [0, 0, 0]\n    " + body));
+        Assert.Equal(output, execution.Stdout);
+        if (trap is not null) {
+            Assert.Contains("array index out of range", execution.Stderr, StringComparison.Ordinal);
+            Assert.Contains(trap, execution.Stderr, StringComparison.Ordinal);
+        }
+    }
+
     /// <summary>A loop that starts below zero reads index -1 first, and traps there.</summary>
     [Fact]
     public void ANegativeStartStillTraps() {

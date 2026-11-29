@@ -24,9 +24,12 @@ namespace Sable.SIL;
 ///     </para>
 ///     <para>
 ///         An index may also be at an offset the loop does not change,
-///         <c>a[from + j]</c> or <c>a[i - 1]</c>: the check before then takes
-///         in the offset, and in the copy the index is worked out without an
-///         overflow check, as it lies in range. The loop may have other ways
+///         <c>a[from + j]</c> or <c>a[i - 1]</c>, checked or wrapping
+///         (<c>&amp;+</c>, <c>&amp;-</c>): the check before then takes in the
+///         offset, and in the copy the index is worked out without an
+///         overflow check, as it lies in range. The check puts every such
+///         index between 0 and the count with nothing wrapping, so there a
+///         wrapping index is the checked one. The loop may have other ways
 ///         out than its test (a search's <c>return</c>), which only stop it
 ///         sooner. Such loops, and any found only once values merely handed
 ///         round them are gone, are versioned when that leaves no access in
@@ -116,7 +119,7 @@ public sealed class VersionLoops : ISilPass {
         SilArgument Index,
         SilValue Bound,
         List<BuiltinInst> Accesses,
-        List<(SilValue Array, SilValue? Offset, bool Below)> Arrays,
+        List<(SilValue Array, SilValue? Offset, bool Below, long Scale)> Arrays,
         List<BuiltinInst> Offsets,
         List<SilValue> LiveOut);
 
@@ -247,7 +250,7 @@ public sealed class VersionLoops : ISilPass {
 
         // The accesses at the index, or at an offset from it the loop does not change ('a[from + j]', 'a[i - 1]').
         var accesses = new List<BuiltinInst>();
-        var arrays = new List<(SilValue Array, SilValue? Offset, bool Below)>();
+        var arrays = new List<(SilValue Array, SilValue? Offset, bool Below, long Scale)>();
         var offsets = new List<BuiltinInst>();
         var extended = exits.Count > 0;
         foreach (var block in body.Where(b => b != header)) {
@@ -258,11 +261,18 @@ public sealed class VersionLoops : ISilPass {
 
                 SilValue? offset = null;
                 var below = false;
-                if (access.Operands[1] is BuiltinInst { Name: "add_Int" } sum
+                long scale = 1;
+                // Scaled: 'a[i * m]' or 'a[i * m + k]', m a literal and 0 <= k < m (a pixel's channels).
+                if (Scaled(access.Operands[1], index) is { } scaled) {
+                    scale = scaled.Scale;
+                    foreach (var part in scaled.Parts.Where(part => !offsets.Contains(part))) {
+                        offsets.Add(part);
+                    }
+                } else if (access.Operands[1] is BuiltinInst { Name: "add_Int" or "wrapping_add_Int" } sum
                     && (ReferenceEquals(sum.Operands[0], index) || ReferenceEquals(sum.Operands[1], index))
                     && sum.Operands[ReferenceEquals(sum.Operands[0], index) ? 1 : 0] is var other && !Inside(other, body)) {
                     offset = other;
-                } else if (access.Operands[1] is BuiltinInst { Name: "sub_Int" } difference
+                } else if (access.Operands[1] is BuiltinInst { Name: "sub_Int" or "wrapping_sub_Int" } difference
                     && ReferenceEquals(difference.Operands[0], index) && !Inside(difference.Operands[1], body)) {
                     offset = difference.Operands[1];
                     below = true;
@@ -281,13 +291,13 @@ public sealed class VersionLoops : ISilPass {
                 }
 
                 accesses.Add(access);
-                if (offset is not null && !offsets.Contains((BuiltinInst)access.Operands[1])) {
+                if (scale == 1 && offset is not null && !offsets.Contains((BuiltinInst)access.Operands[1])) {
                     offsets.Add((BuiltinInst)access.Operands[1]);
                 }
 
-                extended |= offset is not null || array is RefElementAddrInst;
-                if (!arrays.Any(a => Same(a.Array, array) && ReferenceEquals(a.Offset, offset) && a.Below == below)) {
-                    arrays.Add((array, offset, below));
+                extended |= offset is not null || scale != 1 || array is RefElementAddrInst;
+                if (!arrays.Any(a => Same(a.Array, array) && ReferenceEquals(a.Offset, offset) && a.Below == below && a.Scale == scale)) {
+                    arrays.Add((array, offset, below, scale));
                 }
             }
         }
@@ -345,6 +355,41 @@ public sealed class VersionLoops : ISilPass {
         : array is LoadBorrowInst { Address: var address } && Unresized(address, body) ? address
         : array is LoadBorrowInst { Address: RefElementAddrInst field } && !Inside(field.Reference, body) && !writes() ? field
         : null;
+
+    /// <summary>
+    ///     An index <c>i * m</c> or <c>i * m + k</c>, checked or wrapping, of
+    ///     the induction variable and literals with <c>m &gt; 1</c> and
+    ///     <c>0 &lt;= k &lt; m</c>: <c>m</c>, and the multiplication and
+    ///     addition, which cannot overflow in the copy. Every such index lies
+    ///     in <c>[i * m, i * m + m)</c>, so all of them are in range exactly
+    ///     when <c>start &gt;= 0</c> and <c>n &lt;= count / m</c>.
+    /// </summary>
+    static (long Scale, List<BuiltinInst> Parts)? Scaled(SilValue index, SilArgument induction) {
+        static long? Literal(SilValue value) => value is IntegerLiteralInst { WideValue: var v } && v >= long.MinValue && v <= long.MaxValue ? (long)v : null;
+
+        (long, BuiltinInst)? Product(SilValue value) {
+            if (value is not BuiltinInst { Name: "mul_Int" or "wrapping_mul_Int" } product || product.Operands.Count != 2) {
+                return null;
+            }
+
+            var which = ReferenceEquals(product.Operands[0], induction) ? 1 : ReferenceEquals(product.Operands[1], induction) ? 0 : -1;
+            return which >= 0 && Literal(product.Operands[which]) is { } m && m > 1 && m <= 1 << 20 ? (m, product) : null;
+        }
+
+        if (Product(index) is { } alone) {
+            return (alone.Item1, [alone.Item2]);
+        }
+
+        if (index is BuiltinInst { Name: "add_Int" or "wrapping_add_Int" } sum && sum.Operands.Count == 2) {
+            for (var side = 0; side < 2; side++) {
+                if (Product(sum.Operands[side]) is { } product && Literal(sum.Operands[1 - side]) is { } k && k >= 0 && k < product.Item1) {
+                    return (product.Item1, [product.Item2, sum]);
+                }
+            }
+        }
+
+        return null;
+    }
 
     /// <summary>Whether two arrays <see cref="ArrayOf" /> found are one: the same value, or the same field of the same object.</summary>
     static bool Same(SilValue a, SilValue b) =>
@@ -640,7 +685,11 @@ public sealed class VersionLoops : ISilPass {
 
                 // An index at an offset is in range there, so cannot have overflowed.
                 if (copy is BuiltinInst added && instruction is BuiltinInst offset && offsets.Contains(offset)) {
-                    added.Rename(offset.Name == "add_Int" ? "wrapping_add_Int" : "wrapping_sub_Int");
+                    added.Rename(offset.Name switch {
+                        "add_Int" or "wrapping_add_Int" => "wrapping_add_Int",
+                        "mul_Int" or "wrapping_mul_Int" => "wrapping_mul_Int",
+                        _ => "wrapping_sub_Int",
+                    });
                 }
 
                 values[instruction] = copy;
@@ -703,7 +752,7 @@ public sealed class VersionLoops : ISilPass {
             counts.Add((counted, limit));
         }
 
-        foreach (var (array, offset, below) in arrays) {
+        foreach (var (array, offset, below, scale) in arrays) {
             if (counts.FirstOrDefault(c => Same(c.Array, array)).Count is not { } count) {
                 count = CountOf(array);
                 counts.Add((array, count));
@@ -719,6 +768,11 @@ public sealed class VersionLoops : ISilPass {
                 } else {
                     count = Add(new BuiltinInst("wrapping_sub_Int", SilType.Int, count, offset));
                 }
+            }
+
+            // Scaled by m: 'n <= count / m', as every index is below 'n * m'.
+            if (scale > 1) {
+                count = Add(new BuiltinInst("div_Int", SilType.Int, count, Add(new IntegerLiteralInst(SilType.Int, scale))));
             }
 
             var fits = Add(new BuiltinInst("cmp_le_Int", SilType.Bool, limit, count));

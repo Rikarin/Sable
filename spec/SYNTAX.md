@@ -2300,16 +2300,18 @@ fn f() -> Int {
 }
 ```
 
-`@available` names platforms, as `#if os(...)` does (`macos`, `linux`,
-`windows`, `wasi`); each of macOS and Windows may say the oldest version
-that has the declaration, as a string of one to three numbers
-(`macos: "14.1"`). `*` stands for every platform not named, from any
+`@available` names platforms, as `#if os(...)` does (`macos`, `ios`,
+`linux`, `android`, `windows`, `wasi`); each of macOS, iOS, Windows and
+Android may say the oldest version that has the declaration, as a string
+of one to three numbers (`macos: "14.1"`; Android's is its API level,
+`android: "30"`). `*` stands for every platform not named, from any
 version; without it, the platforms named are the only ones. Linux and WASI
 have no versions; a version of them, an unknown platform, one named twice,
 or a version that is not one is S3094.
 
 A build is for the oldest version of its target's system that it names: the
-minimum (docs/05 §5.2.12; macOS 13 and Windows 10 by default). A use of a
+minimum (docs/05 §5.2.12; macOS 13, Windows 10, iOS 17 and Android API 28
+by default). A use of a
 declaration available on that system only from a later version is S3668,
 unless the version is known where the use is:
 

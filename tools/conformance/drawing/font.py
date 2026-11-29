@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sable.Drawing's fonts against a TrueType reader written apart from them.
+"""Sable.Drawing's fonts against a TrueType and CFF reader written apart from them.
 
     python3 -I tools/conformance/drawing/font.py check <font>...
     python3 -I tools/conformance/drawing/font.py expect <font> <out>
@@ -11,13 +11,15 @@
 of it: the metrics and names, the glyph of each character the cmap maps, the
 advance and outline of every glyph, and every pair of the `kern` table; each
 must be what the reader below reads. A font Sable refuses must be one the
-reader refuses too, or one it says is unsupported (CFF outlines).
+reader refuses too, or one it says is unsupported (CFF2 outlines).
 
 `expect` writes the same as text, for FontTests to compare with what it
 reads of the committed font. `subset` keeps of a font the glyphs of the text
 (and the components they use), with the tables Sable reads, a cmap of
 formats 4 and 12 for Windows and 0 and 6 for the Mac, and the `kern` pairs
-between them; tests/lib/Sable.Drawing/fonts/ holds what it made.
+between them; of a CFF font, cff.py's subset of its CFF table, and the
+family named <family>. `ops` writes cff.py's font of every charstring
+operator. tests/lib/Sable.Drawing/fonts/ holds what they made.
 
 `golden` renders tests/lib/Sable.Drawing/golden/text.txt's strings, laid out
 as the canvas's simple shaper does (cmap, advances, then `kern`), with
@@ -27,8 +29,8 @@ The reader is written from Apple's and Microsoft's specifications. It reads
 every table with struct from the bytes, and makes a glyph's outline by
 rotating each contour to start on a point on the curve (or the midpoint of
 two off it), then pairing the points: an on point is a line, an off one a
-quadratic to the next on point or to the midpoint of two off ones. It is
-plain Python and runs nothing from the fonts it reads; the fonts are data
+quadratic to the next on point or to the midpoint of two off ones; CFF
+outlines are cff.py's. It is plain Python and runs nothing from the fonts it reads; the fonts are data
 from wherever they came, and are not trusted.
 """
 

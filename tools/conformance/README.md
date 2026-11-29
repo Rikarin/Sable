@@ -17,7 +17,7 @@ python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
 python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng
 python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check]
-python3 -I tools/conformance/drawing/font.py check data/fonts/*.ttf
+python3 -I tools/conformance/drawing/font.py check data/fonts/*.ttf data/fonts/*.otf
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
@@ -149,6 +149,22 @@ of the twelve and the committed subset agree. `font.py subset` made
 `tests/lib/Sable.Drawing/fonts/SableTestSans.ttf` from Liberation Sans,
 `font.py expect` its `.expected`, which `FontTests` reads, and `font.py
 golden` the text goldens of `golden/text.txt` with `canvas.py`'s renderer.
+
+CFF outlines are read by `cff.py`, written apart from Sable's from Adobe's
+Technical Notes #5176 (CFF) and #5177 (Type 2 charstrings): the INDEXes and
+DICTs, the Private DICTs, FDArray and FDSelect, and an interpreter of every
+charstring operator. The OpenType fonts checked are Source Sans 3 Regular
+(https://github.com/adobe-fonts/source-sans, `OTF/SourceSans3-Regular.otf`
+of its release branch, SHA-256 `08df2664…29f13ab6`) and the CID-keyed
+Source Han Sans JP Regular (https://github.com/adobe-fonts/source-han-sans,
+`SubsetOTF/JP/SourceHanSansJP-Regular.otf`, SHA-256 `40d1b760…7c190c074`),
+both SIL OFL 1.1: all 40,178 checks of the two and `SableTestSans.ttf` agree,
+every one of their 20,422 glyphs' outlines among them. `font.py subset`
+made `SableTestCff.otf` and `SableTestCid.otf` from them (their subroutines
+kept in place, those no kept glyph calls emptied, and names of their own),
+and `font.py ops` makes `SableTestOps.otf`, a font of every charstring
+operator and of a dozen malformed charstrings, which `CffTests` reads with
+their `.expected`.
 
 ## hashing: xxHash's sanity vectors, and the CRC catalogue
 

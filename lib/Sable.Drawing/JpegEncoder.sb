@@ -59,8 +59,7 @@ extension Jpeg {
             }
             encoder.optimizeTables()
             encoder.writeTablesAndScan()
-            encoder.mcuCount = 0
-            encoder.predictions = [0, 0, 0]
+            encoder.scan = JpegScan()
             for my in 0..<encoder.mcusY {
                 encoder.code(my * encoder.stripBlocks * 64, false)
             }
@@ -119,14 +118,12 @@ struct JpegEncoder {
     var tables: U8[>..][>..] = []
     /// How often each symbol of each table is used, where they are made.
     var counts: Int[>..] = Int[>..](repeating: 0, count: 4 * 257)
-    var predictions: Int[3] = [0, 0, 0]
-    var mcuCount: Int = 0
+    /// The scan's bits and predictions.
+    var scan = JpegScan()
     /// What is written; from the scan on, the first `length` bytes of it,
     /// the rest room to write in.
     var bytes: U8[>..] = []
     var length: Int = 0
-    var buffer: Int = 0
-    var bits: Int = 0
 
     init(width: Int, height: Int, grey: Bool, halved: Bool, quality: Int, restartInterval: Int, optimized: Bool) {
         self.width = width
@@ -291,78 +288,32 @@ struct JpegEncoder {
     /// `at`; luma's blocks beyond the image (where chroma is halved)
     /// libjpeg's dummy blocks: no AC, and the DC of the block before.
     mutating fn transform(_ my: Int, _ at: Int) {
-        // The planes and the divisors held here, not read from self at
-        // each block, where each read of them would be a retain.
-        let luma = self.luma
-        let blue = factor == 2 ? cbHalf : cb
-        let red = factor == 2 ? crHalf : cr
-        let chromaStride = factor == 2 ? mcusX * 8 : rowLength
-        let divisors = self.divisors
-        let lumaDivisors = divisors[0..<192]
-        let chromaDivisors = divisors[192..<384]
-        let span = 7 * rowLength + 8
-        let chromaSpan = 7 * chromaStride + 8
-        var work = jpegZeroBlock
-        var o = at
-        for mx in 0..<mcusX {
-            for by in 0..<factor {
-                for bx in 0..<factor {
-                    if mx * factor + bx < blocksX && my * factor + by < blocksY {
-                        let s = by * 8 * rowLength + (mx * factor + bx) * 8
-                        jpegForwardDct(luma[s..<s + span], rowLength, &work)
-                        jpegQuantise(&work, lumaDivisors, &coefficients[o..<o + 64])
-                    } else {
-                        jpegDummyBlock(&coefficients[o - 64..<o + 64])
-                    }
-                    o += 64
-                }
-            }
-            if components == 3 {
-                let s = mx * 8
-                jpegForwardDct(blue[s..<s + chromaSpan], chromaStride, &work)
-                jpegQuantise(&work, chromaDivisors, &coefficients[o..<o + 64])
-                jpegForwardDct(red[s..<s + chromaSpan], chromaStride, &work)
-                jpegQuantise(&work, chromaDivisors, &coefficients[o + 64..<o + 128])
-                o += 128
-            }
-        }
+        let halved = factor == 2
+        let layout = JpegStrip(mcusX: mcusX, factor: factor, stride: rowLength, chromaStride: halved ? mcusX * 8 : rowLength, blocksX: blocksX, blockRows: (blocksY - my * factor).min(factor), colour: components == 3)
+        jpegTransformStrip(luma, halved ? cbHalf : cb, halved ? crHalf : cr, divisors, layout, &coefficients[at..<at + stripBlocks * 64])
     }
 
     /// The strip's coefficients at `at` coded: counted, where `gather`, as
     /// libjpeg's encode_mcu_gather counts them, or else written as its
     /// encode_one_block writes them, with restart markers where they fall.
     mutating fn code(_ at: Int, _ gather: Bool) {
-        // Held here, not read from self at each block (a retain each).
-        let coefficients = self.coefficients
-        let huffman = self.huffman
-        var o = at
-        for _ in 0..<mcusX {
-            if restartInterval > 0 && mcuCount > 0 && mcuCount % restartInterval == 0 {
-                if !gather {
-                    restart(mcuCount / restartInterval - 1)
-                }
-                predictions = [0, 0, 0]
-            }
-            mcuCount += 1
-            for b in 0..<mcuBlocks {
-                let c = b < factor * factor ? 0 : b - factor * factor + 1
-                let table = c == 0 ? 0 : 2
-                let block = coefficients[o..<o + 64]
-                let dc = Int(block[0])
-                let diff = dc - predictions[c]
-                predictions[c] = dc
-                if gather {
-                    jpegGatherBlock(block, diff, &counts[table * 257..<table * 257 + 514])
-                } else {
-                    // The most a block's code can be: its DC's code and
-                    // bits (27), 63 ACs' (26 each) and the 31 held, a zero
-                    // after each byte.
-                    reserve(512)
-                    let n = jpegCodeBlock(block, huffman[table * 256..<table * 256 + 512], diff, &bytes[length..<length + 512], &buffer, &bits)
-                    length += n
-                }
-                o += 64
-            }
+        let strip = coefficients[at..<at + stripBlocks * 64]
+        if gather {
+            jpegGatherStrip(strip, factor, mcuBlocks, restartInterval, &scan, &counts)
+            return
+        }
+        // The most an MCU's code can be: each block's DC's code and bits
+        // (27), 63 ACs' (26 each) and the 31 held, a zero after each byte,
+        // 512 bytes; and a restart marker's 12 before it.
+        let mcuRoom = mcuBlocks * 512 + 16
+        var mx = 0
+        while mx < mcusX {
+            let wanted = (mcusX - mx) * mcuRoom
+            let free = bytes.capacity - length
+            reserve(wanted.min(16384).min(free).max(mcuRoom))
+            let room = (bytes.count - length).min(wanted)
+            mx = jpegCodeStrip(strip, huffman, factor, mcuBlocks, restartInterval, mx, mcuRoom, &scan, &bytes[length..<length + room])
+            length += scan.written
         }
     }
 
@@ -377,39 +328,6 @@ struct JpegEncoder {
         }
     }
 
-    /// A byte of the entropy-coded data, a zero stuffed after 0xFF, where
-    /// there is room for both.
-    mutating fn emit(_ byte: U8) {
-        bytes[length] = byte
-        length += 1
-        if byte == 0xFF {
-            bytes[length] = 0
-            length += 1
-        }
-    }
-
-    /// What is left of the bits, ones to the end of the byte.
-    mutating fn flush() {
-        reserve(16)
-        while bits >= 8 {
-            bits -= 8
-            emit(U8((buffer >> bits) & 0xFF))
-        }
-        if bits > 0 {
-            emit(U8(((buffer << (8 - bits)) | ((1 << (8 - bits)) - 1)) & 0xFF))
-        }
-        buffer = 0
-        bits = 0
-    }
-
-    /// RST `n` modulo 8, after the bits before it.
-    mutating fn restart(_ n: Int) {
-        flush()
-        bytes[length] = 0xFF
-        bytes[length + 1] = U8(0xD0 + n % 8)
-        length += 2
-    }
-
     /// The tables made of the counts, as libjpeg's jpeg_gen_optimal_table
     /// makes them; the chroma's only where there is chroma.
     mutating fn optimizeTables() {
@@ -418,11 +336,13 @@ struct JpegEncoder {
         }
     }
 
+    /// What is left of the bits, ones to the end of the byte, and EOI.
     mutating fn finish() -> U8[>..] {
-        flush()
-        bytes[length] = 0xFF
-        bytes[length + 1] = 0xD9
-        length += 2
+        reserve(16)
+        jpegFlushBits(&scan, &bytes[length..<length + 16])
+        bytes[length + scan.written] = 0xFF
+        bytes[length + scan.written + 1] = 0xD9
+        length += scan.written + 2
         bytes.removeLast(bytes.count - length)
         return bytes
     }
@@ -487,39 +407,30 @@ fn jpegHalveRows(_ rows: U8[:], _ stride: Int, _ half: inout U8[:]) {
     }
 }
 
-/// libjpeg's dummy block, after the block before it in the slice: no AC,
-/// and that block's DC.
-fn jpegDummyBlock(_ blocks: inout I16[:]) {
-    blocks[64] = blocks[0]
-    for i in 65..<128 {
-        blocks[i] = 0
-    }
-}
-
 /// The block's DCT (8 times T.81's) quantised as libjpeg-turbo's quantize
 /// rounds it, by the table's reciprocals of the steps (64 multipliers, 64
-/// corrections and 64 shifts), to `target`, in natural order. Of at most
+/// corrections and 64 shifts), to `target` at `at`, in natural order. Of at most
 /// 2^14 a coefficient and multipliers of at most 2^17, no product is near
 /// an Int's bounds.
 @inline(always)
-fn jpegQuantise(_ d: inout Int[64], _ divisors: Int[:], _ target: inout I16[:]) {
+fn jpegQuantise(_ d: inout Int[64], _ divisors: Int[:], _ target: inout I16[:], _ at: Int) {
     for i in 0..<64 {
         let v = d[i]
         let magnitude = (((v < 0 ? 0 &- v : v) &+ divisors[64 &+ i]) &* divisors[i]) >> divisors[128 &+ i]
-        target[i] = (v < 0 ? 0 &- magnitude : magnitude) unchecked as I16
+        target[at &+ i] = (v < 0 ? 0 &- magnitude : magnitude) unchecked as I16
     }
 }
 
 /// libjpeg's accurate integer forward DCT (`jpeg_fdct_islow`) of the 8 by
-/// 8 samples at the slice's start, `stride` a row, less 128: 13 bits of
+/// 8 samples at `at`, `stride` a row, less 128: 13 bits of
 /// fraction to the constants, 2 more kept between the passes, the rows
 /// first; the result 8 times the DCT's. Of samples of -128 to 127, a row's
 /// sums are of at most 2^10, its results of at most 2^15 and the columns'
 /// sums of at most 2^18; times constants of less than 2^15, nothing is
 /// near an Int's bounds, so the arithmetic wraps unchecked.
-fn jpegForwardDct(_ samples: U8[:], _ stride: Int, _ d: inout Int[64]) {
+fn jpegForwardDct(_ samples: U8[:], _ at: Int, _ stride: Int, _ d: inout Int[64]) {
     for row in 0..<8 {
-        let s = row &* stride
+        let s = at &+ row &* stride
         let p = row &* 8
         let d0 = Int(samples[s]) &- 128
         let d1 = Int(samples[s &+ 1]) &- 128
@@ -586,69 +497,202 @@ fn jpegForwardDct(_ samples: U8[:], _ stride: Int, _ d: inout Int[64]) {
     }
 }
 
-/// A block's symbols counted as libjpeg's encode_mcu_gather counts them:
-/// `diff` its DC's from the one before, the counts the DC table's 257 and
-/// the AC table's.
-fn jpegGatherBlock(_ block: I16[:], _ diff: Int, _ counts: inout Int[:]) {
-    counts[jpegSize(diff)] += 1
-    var run = 0
-    for k in 1..<64 {
-        let v = Int(block[Int(jpegZigzag[k])])
-        if v == 0 {
-            run &+= 1
-            continue
+/// How a strip is laid out, for its transform: MCUs across, luma's
+/// sampling factor, a row's samples at full resolution and of chroma as it
+/// is coded, luma's blocks across the image, and the rows of them of this
+/// strip that are in it.
+struct JpegStrip {
+    let mcusX: Int
+    let factor: Int
+    let stride: Int
+    let chromaStride: Int
+    let blocksX: Int
+    let blockRows: Int
+    let colour: Bool
+}
+
+/// Where a scan is: the bits not yet written, in the low bits of `held`
+/// (the bits above them left as they were, as what is written is cut from
+/// below them), the MCUs coded, each component's DC prediction, and how
+/// many bytes the last call wrote.
+struct JpegScan {
+    var held: Int = 0
+    var count: Int = 0
+    var mcuCount: Int = 0
+    var predictions: Int[3] = [0, 0, 0]
+    var written: Int = 0
+}
+
+/// A strip's blocks, MCU by MCU, quantised to `coefficients`: luma's
+/// beyond the image (where chroma is halved) libjpeg's dummy blocks, of no
+/// AC and the DC of the block before.
+fn jpegTransformStrip(_ luma: U8[:], _ blue: U8[:], _ red: U8[:], _ divisors: Int[:], _ layout: JpegStrip, _ coefficients: inout I16[:]) {
+    let lumaDivisors = divisors[0..<192]
+    let chromaDivisors = divisors[192..<384]
+    var work = jpegZeroBlock
+    var o = 0
+    for mx in 0..<layout.mcusX {
+        for by in 0..<layout.factor {
+            for bx in 0..<layout.factor {
+                let x = mx * layout.factor + bx
+                if x < layout.blocksX && by < layout.blockRows {
+                    let s = by * 8 * layout.stride + x * 8
+                    jpegForwardDct(luma, s, layout.stride, &work)
+                    jpegQuantise(&work, lumaDivisors, &coefficients, o)
+                } else {
+                    coefficients[o] = coefficients[o - 64]
+                    for i in 1..<64 {
+                        coefficients[o + i] = 0
+                    }
+                }
+                o += 64
+            }
         }
-        while run > 15 {
-            counts[257 &+ 0xF0] += 1
-            run &-= 16
+        if layout.colour {
+            let s = mx * 8
+            jpegForwardDct(blue, s, layout.chromaStride, &work)
+            jpegQuantise(&work, chromaDivisors, &coefficients, o)
+            jpegForwardDct(red, s, layout.chromaStride, &work)
+            jpegQuantise(&work, chromaDivisors, &coefficients, o + 64)
+            o += 128
         }
-        counts[257 &+ (run << 4 | jpegSize(v))] += 1
-        run = 0
-    }
-    if run > 0 {
-        counts[257] += 1
     }
 }
 
-/// A block written as libjpeg's encode_one_block writes it, by the DC
-/// table's 256 codes and the AC table's after them, into `target`: how many
-/// bytes. `buffer` holds the `bits` not yet written, in its low bits.
-fn jpegCodeBlock(_ block: I16[:], _ huffman: Int[:], _ diff: Int, _ target: inout U8[:], _ buffer: inout Int, _ bits: inout Int) -> Int {
+/// A strip's symbols counted as libjpeg's encode_mcu_gather counts them,
+/// into the counts of the four tables, 257 each.
+fn jpegGatherStrip(_ strip: I16[:], _ factor: Int, _ mcuBlocks: Int, _ restartInterval: Int, _ scan: inout JpegScan, _ counts: inout Int[:]) {
+    let luma = factor * factor
+    var o = 0
+    while o < strip.count {
+        if restartInterval > 0 && scan.mcuCount > 0 && scan.mcuCount % restartInterval == 0 {
+            scan.predictions = [0, 0, 0]
+        }
+        scan.mcuCount += 1
+        for b in 0..<mcuBlocks {
+            let c = b < luma ? 0 : b - luma + 1
+            let dcTable = c == 0 ? 0 : 514
+            let acTable = dcTable + 257
+            let dc = Int(strip[o])
+            counts[dcTable + jpegSize(dc - scan.predictions[c])] += 1
+            scan.predictions[c] = dc
+            var run = 0
+            for k in 1..<64 {
+                let v = Int(strip[o &+ Int(jpegZigzag[k])])
+                if v == 0 {
+                    run &+= 1
+                    continue
+                }
+                while run > 15 {
+                    counts[acTable &+ 0xF0] += 1
+                    run &-= 16
+                }
+                counts[acTable &+ (run << 4 | jpegSize(v))] += 1
+                run = 0
+            }
+            if run > 0 {
+                counts[acTable] += 1
+            }
+            o += 64
+        }
+    }
+}
+
+/// A strip's MCUs from `from` written as libjpeg's encode_one_block
+/// writes them, by the four tables' codes, 256 each, with restart markers
+/// where they fall, into `target` while it has `mcuRoom` bytes left: the
+/// MCU it stops before.
+fn jpegCodeStrip(_ strip: I16[:], _ huffman: Int[:], _ factor: Int, _ mcuBlocks: Int, _ restartInterval: Int, _ from: Int, _ mcuRoom: Int, _ scan: inout JpegScan, _ target: inout U8[:]) -> Int {
+    let luma = factor * factor
+    let mcus = strip.count / (mcuBlocks * 64)
     var n = 0
-    var held = buffer
-    var count = bits
+    var held = scan.held
+    var count = scan.count
+    var mx = from
+    while mx < mcus && n + mcuRoom <= target.count {
+        if restartInterval > 0 && scan.mcuCount > 0 && scan.mcuCount % restartInterval == 0 {
+            jpegFlush(&target, &n, held, count)
+            held = 0
+            count = 0
+            target[n] = 0xFF
+            target[n + 1] = U8(0xD0 + (scan.mcuCount / restartInterval - 1) % 8)
+            n += 2
+            scan.predictions = [0, 0, 0]
+        }
+        scan.mcuCount += 1
+        var o = mx * mcuBlocks * 64
+        for b in 0..<mcuBlocks {
+            let c = b < luma ? 0 : b - luma + 1
+            let dc = Int(strip[o])
+            let diff = dc - scan.predictions[c]
+            scan.predictions[c] = dc
+            jpegCodeBlock(strip, o, huffman, c == 0 ? 0 : 512, diff, &target, &n, &held, &count)
+            o += 64
+        }
+        mx += 1
+    }
+    scan.held = held
+    scan.count = count
+    scan.written = n
+    return mx
+}
+
+/// What is left of the scan's bits, ones to the end of the byte.
+fn jpegFlushBits(_ scan: inout JpegScan, _ target: inout U8[:]) {
+    var n = 0
+    jpegFlush(&target, &n, scan.held, scan.count)
+    scan.held = 0
+    scan.count = 0
+    scan.written = n
+}
+
+/// The `count` bits held, ones to the end of the byte, at `n`.
+@inline(always)
+fn jpegFlush(_ target: inout U8[:], _ n: inout Int, _ held: Int, _ count: Int) {
+    var left = count
+    while left >= 8 {
+        left -= 8
+        jpegEmit(&target, &n, (held >> left) unchecked as U8)
+    }
+    if left > 0 {
+        jpegEmit(&target, &n, ((held << (8 - left)) | ((1 << (8 - left)) - 1)) unchecked as U8)
+    }
+}
+
+/// The block at `o` written as libjpeg's encode_one_block writes it, by
+/// the DC table's 256 codes at `table` and the AC table's after them, at
+/// `n`; `diff` its DC's from the one before.
+@inline(always)
+fn jpegCodeBlock(_ strip: I16[:], _ o: Int, _ huffman: Int[:], _ table: Int, _ diff: Int, _ target: inout U8[:], _ n: inout Int, _ held: inout Int, _ count: inout Int) {
     let size = jpegSize(diff)
-    let dc = huffman[size]
+    let dc = huffman[table &+ size]
     jpegPut(&target, &n, &held, &count, (dc >> 8) << size | ((diff < 0 ? diff &- 1 : diff) & ((1 << size) &- 1)), (dc & 0xFF) &+ size)
+    let ac = table &+ 256
     var run = 0
     for k in 1..<64 {
-        let v = Int(block[Int(jpegZigzag[k])])
+        let v = Int(strip[o &+ Int(jpegZigzag[k])])
         if v == 0 {
             run &+= 1
             continue
         }
         while run > 15 {
-            let zrl = huffman[256 &+ 0xF0]
+            let zrl = huffman[ac &+ 0xF0]
             jpegPut(&target, &n, &held, &count, zrl >> 8, zrl & 0xFF)
             run &-= 16
         }
         let s = jpegSize(v)
-        let code = huffman[256 &+ (run << 4 | s)]
+        let code = huffman[ac &+ (run << 4 | s)]
         jpegPut(&target, &n, &held, &count, (code >> 8) << s | ((v < 0 ? v &- 1 : v) & ((1 << s) &- 1)), (code & 0xFF) &+ s)
         run = 0
     }
     if run > 0 {
-        let eob = huffman[256]
+        let eob = huffman[ac]
         jpegPut(&target, &n, &held, &count, eob >> 8, eob & 0xFF)
     }
-    buffer = held
-    bits = count
-    return n
 }
 
 /// The low `length` bits of `value` (at most 27) after the `count` held,
-/// and each 32 of them written. The bits above those held are left, as
-/// what is written is cut from below them.
+/// and each 32 of them written.
 @inline(always)
 fn jpegPut(_ target: inout U8[:], _ n: inout Int, _ held: inout Int, _ count: inout Int, _ value: Int, _ length: Int) {
     held = held << length | value

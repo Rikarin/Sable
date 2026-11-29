@@ -81,6 +81,20 @@ public sealed class CorpusLoweringTests {
         }
     }
 
+    /// <summary>
+    ///     What the mutation fuzzer (<see cref="CompilerFuzzTests" />) found the
+    ///     front end let through to lowering, made smaller: each is an error
+    ///     now, said before lowering is reached.
+    /// </summary>
+    [Theory]
+    // An operator with no body: called, with no function to call.
+    [InlineData("module M\nstruct Money {\n    var cents: I64\n    operator == (a: Money, b: Money) -> Bool\n}\nfn same(a: Money, b: Money) -> Bool {\n    return a == b\n}\n", "S3112")]
+    public void WhatTheMutationFuzzerFoundIsAnError(string source, string code) {
+        var features = FrontEndCheck.Compile(source);
+        Assert.Contains(code, features);
+        Assert.DoesNotContain("stage:lowered", features);
+    }
+
     static string Root {
         get {
             var directory = new DirectoryInfo(AppContext.BaseDirectory);

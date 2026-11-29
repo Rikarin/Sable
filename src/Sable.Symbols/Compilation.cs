@@ -1680,6 +1680,12 @@ public sealed partial class Compilation {
                               && declaration.ExpressionBody is null
                               && function.Builtin is null;
 
+        // Anywhere else an operator has a body, as a method has, or a
+        // builtin it is: one without is called, and nothing is there.
+        if (declaration.Body is null && declaration.ExpressionBody is null && function.Builtin is null) {
+            RequireBody(declaration, declaration.OperatorToken.Span, declaration.Attributes, declaration.Modifiers, container, $"the operator '{name}'");
+        }
+
         var scope = CurrentScope;
         function.ReturnTypeResolver = () =>
             TypeBinder.BindType(declaration.ReturnClause.Type, function, scope);

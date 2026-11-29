@@ -1,0 +1,309 @@
+module CanvasTests
+
+// The canvas (Sable.Drawing) against the golden images: golden/scenes.txt
+// says what each draws, and golden/<name>.png is the reference render that
+// tools/conformance/drawing/canvas.py made of it. Each pixel must be within
+// `tolerance` of the reference in each premultiplied channel.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+let goldenDirectory = "tests/lib/Sable.Drawing/golden/"
+
+/// How far a channel may be from the reference: the reference's coverage is
+/// within 1/512 of the area, and the canvas rounds coverage and colour to 8
+/// bits; a pixel that two edges cross is the sum of their areas, which is
+/// what FreeType and AGG paint too.
+let tolerance = 3
+
+/// What a line of a scene draws or does.
+union Drawn {
+    Fill(FillRule, Paint, Path2D),
+    Stroked(Stroke, Paint, Path2D),
+    Clip(FillRule, Path2D),
+    Transform(Matrix3x2),
+    Blend(BlendMode),
+    Layer(F32, BlendMode),
+    EndLayer,
+    Save,
+    Restore,
+}
+
+/// A scene of golden/scenes.txt.
+struct Scene {
+    var name: String
+    var width: Int
+    var height: Int
+    var background: Color
+    var fills: Drawn[>..]
+
+    /// How many pixels may be off by more than the tolerance: those where
+    /// edges cross, whose area the rasteriser sums.
+    var crossings: Int
+}
+
+fn number(_ text: String) -> F32 => try! F32.parse(text)
+
+fn numbers(_ text: String) -> F32[>..] => text.split(separator: ',').map { number($0) }
+
+fn matrix(_ text: String) -> Matrix3x2 {
+    let m = numbers(text)
+    return Matrix3x2(m[0], m[1], m[2], m[3], m[4], m[5])
+}
+
+fn spreadOf(_ text: String) -> Spread => text == "repeat" ? .Repeat : (text == "reflect" ? .Reflect : .Pad)
+
+/// The blend mode of W3C's name.
+fn blendOf(_ text: String) -> BlendMode {
+    let modes: (String, BlendMode)[>..] = [("clear", .Clear), ("copy", .Copy), ("destination", .Destination), ("source-over", .SourceOver), ("destination-over", .DestinationOver), ("source-in", .SourceIn), ("destination-in", .DestinationIn), ("source-out", .SourceOut), ("destination-out", .DestinationOut), ("source-atop", .SourceAtop), ("destination-atop", .DestinationAtop), ("xor", .Xor), ("lighter", .Lighter), ("multiply", .Multiply), ("screen", .Screen), ("overlay", .Overlay), ("darken", .Darken), ("lighten", .Lighten), ("color-dodge", .ColorDodge), ("color-burn", .ColorBurn), ("hard-light", .HardLight), ("soft-light", .SoftLight), ("difference", .Difference), ("exclusion", .Exclusion)]
+    return require(modes.first { $0.0 == text }, "no blend mode '\(text)'").1
+}
+
+/// The paint of a scene's text: a colour, or a gradient or a pattern as
+/// scenes.txt describes them.
+fn paintOf(_ text: String) -> Paint {
+    if text.hasPrefix("#") {
+        return .Solid(Color.parse(text)!)
+    }
+    let parts = text.split(separator: '|')
+    if parts[0] == "pattern" {
+        let size = numbers(parts[1])
+        var pixels: Rgba8[>..] = []
+        for hex in parts[2].split(separator: ',') {
+            pixels.append(Color.parse("#" + hex)!.rgba8)
+        }
+        let spreads = parts[4].split(separator: ',')
+        let image = Image<Rgba8>(width: Int(size[0]), height: Int(size[1]), pixels: pixels)
+        return .Pattern(ImagePattern(image, filter: parts[3] == "bilinear" ? .Bilinear : .Nearest, spreadX: spreadOf(spreads[0]), spreadY: spreadOf(spreads[1]), transform: parts.count > 5 ? matrix(parts[5]) : Matrix3x2.identity))
+    }
+    let g = numbers(parts[1])
+    let spread = spreadOf(parts[2])
+    var stops: GradientStop[>..] = []
+    for stop in parts[3].split(separator: ',') {
+        let pair = stop.split(separator: ':')
+        stops.append(GradientStop(number(pair[0]), Color.parse(pair[1])!))
+    }
+    let transform = parts.count > 4 ? matrix(parts[4]) : Matrix3x2.identity
+    if parts[0] == "linear" {
+        return .Linear(LinearGradient(from: PointF(x: g[0], y: g[1]), to: PointF(x: g[2], y: g[3]), stops: stops, spread: spread, transform: transform))
+    }
+    if parts[0] == "radial" {
+        return .Radial(RadialGradient(center: PointF(x: g[0], y: g[1]), radius: g[2], focus: PointF(x: g[3], y: g[4]), focalRadius: g[5], stops: stops, spread: spread, transform: transform))
+    }
+    let degrees = F32.pi / 180
+    return .Conic(ConicGradient(center: PointF(x: g[0], y: g[1]), startAngle: g[2] * degrees, endAngle: g[3] * degrees, stops: stops, spread: spread, transform: transform))
+}
+
+fn rest(_ words: String[>..], from start: Int) -> String {
+    var data = ""
+    for i in start..<words.count {
+        data += words[i] + " "
+    }
+    return data
+}
+
+fn scenes() -> Scene[>..] {
+    let text = try! File.read(goldenDirectory + "scenes.txt")
+    var found: Scene[>..] = []
+    for raw in text.split(separator: '\n') {
+        let line = raw.trimmed()
+        if line.isEmpty || line.hasPrefix("#") {
+            continue
+        }
+        let words = line.split(separator: ' ')
+        match words[0] {
+            case "scene" => found.append(Scene(name: words[1], width: try! Int.parse(words[2]), height: try! Int.parse(words[3]), background: Color.parse(words[4])!, fills: [], crossings: words.count > 5 ? try! Int.parse(words[5]) : 0))
+            case "stroke" => {
+                var dash: F32[>..] = []
+                if words[6] != "-" {
+                    dash = numbers(words[6])
+                }
+                let stroke = Stroke(width: number(words[2]), cap: words[3] == "round" ? .Round : (words[3] == "square" ? .Square : .Butt), join: words[4] == "round" ? .Round : (words[4] == "bevel" ? .Bevel : .Miter), miterLimit: number(words[5]), dash: dash, dashOffset: number(words[7]))
+                found[found.count - 1].fills.append(.Stroked(stroke, paintOf(words[1]), Path2D.parse(rest(words, from: 8))!))
+            }
+            case "clip"      => found[found.count - 1].fills.append(.Clip(words[1] == "evenodd" ? .EvenOdd : .NonZero, Path2D.parse(rest(words, from: 2))!))
+            case "transform" => found[found.count - 1].fills.append(.Transform(matrix(words[1])))
+            case "blend"     => found[found.count - 1].fills.append(.Blend(blendOf(words[1])))
+            case "layer"     => found[found.count - 1].fills.append(.Layer(number(words[1]), blendOf(words[2])))
+            case "end"       => found[found.count - 1].fills.append(.EndLayer)
+            case "save"      => found[found.count - 1].fills.append(.Save)
+            case "restore"   => found[found.count - 1].fills.append(.Restore)
+            case _ => {
+                let rule: FillRule = words[1] == "evenodd" ? .EvenOdd : .NonZero
+                found[found.count - 1].fills.append(.Fill(rule, paintOf(words[2]), Path2D.parse(rest(words, from: 3))!))
+            }
+        }
+    }
+    return found
+}
+
+fn render(_ scene: Scene) -> Canvas {
+    var canvas = Canvas(width: scene.width, height: scene.height, background: scene.background)
+    for drawn in scene.fills {
+        match drawn {
+            case .Fill(let rule, let paint, let path)      => canvas.fill(path, with: paint, rule: rule)
+            case .Stroked(let stroke, let paint, let path) => canvas.stroke(path, stroke, with: paint)
+            case .Clip(let rule, let path)                 => canvas.clip(path, rule: rule)
+            case .Transform(let m)                         => { canvas.transform = m }
+            case .Blend(let mode)                          => { canvas.blendMode = mode }
+            case .Layer(let opacity, let mode)             => canvas.beginLayer(opacity: opacity, blend: mode)
+            case .EndLayer                                 => canvas.endLayer()
+            case .Save                                     => canvas.save()
+            case .Restore                                  => canvas.restore()
+        }
+    }
+    return canvas
+}
+
+/// The largest difference of a channel between two premultiplied images of
+/// one size, and where: none when they are within the tolerance, but for
+/// `outliers` pixels within 32; otherwise the worst pixel, both values, and
+/// how many pixels are out.
+fn compare(_ actual: Image<Rgba8>, _ expected: Image<Rgba8>, tolerance: Int, outliers: Int = 0) -> String? {
+    if actual.width != expected.width || actual.height != expected.height {
+        return "the image is \(actual.width) by \(actual.height), the reference \(expected.width) by \(expected.height)"
+    }
+    var worst = 0
+    var at = (0, 0)
+    var over = 0
+    for y in 0..<actual.height {
+        for x in 0..<actual.width {
+            let p = actual[x, y]
+            let q = expected[x, y]
+            let d = largest(largest((Int(p.r) - Int(q.r)).abs(), (Int(p.g) - Int(q.g)).abs()), largest((Int(p.b) - Int(q.b)).abs(), (Int(p.a) - Int(q.a)).abs()))
+            if d > tolerance {
+                over += 1
+            }
+            if d > worst {
+                worst = d
+                at = (x, y)
+            }
+        }
+    }
+    if worst <= tolerance || (over <= outliers && worst <= 32) {
+        return none
+    }
+    let p = actual[at.0, at.1]
+    let q = expected[at.0, at.1]
+    return "\(over) pixels differ by more than \(tolerance); the worst by \(worst), at (\(at.0), \(at.1)): drawn (\(p.r), \(p.g), \(p.b), \(p.a)), reference (\(q.r), \(q.g), \(q.b), \(q.a)), premultiplied"
+}
+
+fn largest(_ a: Int, _ b: Int) -> Int => a > b ? a : b
+
+@test(arguments: ["rect-aligned", "rect-subpixel", "thin-lines", "triangle", "diagonal", "subpixel-triangle", "star-nonzero", "star-evenodd", "bowtie", "spiral-overlap", "rings-nonzero", "rings-same-direction", "rings-evenodd", "quads", "cubics", "arcs", "alpha-stack", "offscreen", "stroke-caps", "stroke-joins", "stroke-miter-limit", "stroke-closed", "stroke-curves", "stroke-thick", "stroke-dashes", "stroke-dots", "stroke-hairlines", "paint-linear", "paint-radial", "paint-radial-focal", "paint-radial-spread", "paint-radial-cone", "paint-conic", "paint-pattern", "paint-pattern-rotated", "paint-transformed", "paint-stroke", "clip-rect", "clip-nested", "clip-save-restore", "clip-transformed", "blend-porter-duff", "blend-separable", "layer-opacity", "layer-blend-clip", "layer-nested"])
+fn sceneMatchesItsGoldenImage(_ name: String) {
+    let all = scenes()
+    let scene = require(all.first { $0.name == name }, "scenes.txt has no scene '\(name)'")
+    let drawn = render(scene).premultipliedImage
+    let bytes = try! File.readBytes(goldenDirectory + name + ".png")
+    let reference = (try! Png.decode(bytes) as Image<Rgba8>).premultiplied()
+    if let failure = compare(drawn, reference, tolerance: tolerance, outliers: scene.crossings) {
+        recordFailure("\(name): \(failure)")
+    }
+}
+
+@test
+fn everySceneHasAGoldenTest() {
+    assertEqual(scenes().count, 46)
+}
+
+@test
+fn comparisonNamesTheWorstPixel() {
+    let a = Image<Rgba8>(width: 3, height: 2, fill: Rgba8(r: 10, g: 10, b: 10))
+    var b = a
+    b[2, 1] = Rgba8(r: 10, g: 30, b: 10)
+    b[0, 0] = Rgba8(r: 14, g: 10, b: 10)
+    expect(compare(a, a, tolerance: 0) == none)
+    expect(compare(a, b, tolerance: 4, outliers: 1) == none)
+    expect(compare(a, b, tolerance: 3, outliers: 1) != none)
+    expect(compare(a, b, tolerance: 4) == "1 pixels differ by more than 4; the worst by 20, at (2, 1): drawn (10, 10, 10, 255), reference (10, 30, 10, 255), premultiplied")
+    expect(compare(a, Image<Rgba8>(width: 2, height: 2, fill: Rgba8(r: 0, g: 0, b: 0)), tolerance: 0) == "the image is 3 by 2, the reference 2 by 2")
+}
+
+@test
+fn opaqueFillReplacesAndTranslucentFillBlends() {
+    var canvas = Canvas(width: 4, height: 1, background: Color.white)
+    canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 2, height: 1)), with: .Solid(Color.rgba(1, 0, 0)))
+    canvas.fill(Path2D.rect(RectF(x: 1, y: 0, width: 2, height: 1)), with: .Solid(Color.rgba(0, 0, 1, 0.5)))
+    let img = canvas.image
+    assertEqual(img[0, 0], Rgba8(r: 255, g: 0, b: 0))
+    assertEqual(img[1, 0], Rgba8(r: 127, g: 0, b: 128))
+    assertEqual(img[2, 0], Rgba8(r: 127, g: 127, b: 255))
+    assertEqual(img[3, 0], Rgba8(r: 255, g: 255, b: 255))
+    assertEqual(canvas.width, 4)
+    assertEqual(canvas.height, 1)
+}
+
+@test
+fn translucentPixelsKeepTheirColourOnTransparent() {
+    var canvas = Canvas(width: 2, height: 1)
+    canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 1.5, height: 1)), with: .Solid(Color.rgba(0.2, 0.4, 1, 0.5)))
+    let img = canvas.image
+    expect((Int(img[0, 0].r) - 51).abs() <= 1 && img[0, 0].g == 102 && img[0, 0].b == 255 && img[0, 0].a == 128)
+    assertEqual(img[1, 0].a, 64)
+    expect((Int(img[1, 0].b) - 255).abs() <= 2 && (Int(img[1, 0].r) - 51).abs() <= 3)
+    assertEqual(canvas.premultipliedImage.alphaMode, AlphaMode.Premultiplied)
+    assertEqual(img.alphaMode, AlphaMode.Straight)
+}
+
+@test
+fn theTransformMovesWhatIsFilled() {
+    var canvas = Canvas(width: 8, height: 8)
+    canvas.transform = Matrix3x2(scale: Vector2(2, 2)) * Matrix3x2(translation: Vector2(2, 2))
+    canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 1, height: 1)), with: .Solid(Color.black))
+    let img = canvas.premultipliedImage
+    expect(img[1, 1].a == 0 && img[2, 2].a == 255 && img[3, 3].a == 255 && img[4, 4].a == 0)
+}
+
+@test
+fn clearPaintsEveryPixel() {
+    var canvas = Canvas(width: 3, height: 3, background: Color.black)
+    canvas.clear(Color.rgba(1, 1, 1, 0.5))
+    expect(canvas.premultipliedImage.pixels.allSatisfy { $0 == Rgba8(r: 128, g: 128, b: 128, a: 128) })
+}
+
+@test
+fn pathsOutsideOrEmptyPaintNothing() {
+    var canvas = Canvas(width: 4, height: 4, background: Color.white)
+    let before = canvas.image
+    canvas.fill(Path2D(), with: .Solid(Color.black))
+    canvas.fill(Path2D.rect(RectF(x: 10, y: 0, width: 4, height: 4)), with: .Solid(Color.black))
+    canvas.fill(Path2D.rect(RectF(x: -8, y: 0, width: 4, height: 4)), with: .Solid(Color.black))
+    canvas.fill(Path2D.rect(RectF(x: 0, y: -8, width: 4, height: 4)), with: .Solid(Color.black))
+    canvas.fill(Path2D.rect(RectF(x: 0, y: 1, width: 4, height: 0)), with: .Solid(Color.black))
+    var nan = Path2D()
+    nan.moveTo(PointF(x: F32.nan, y: 0))
+    nan.lineTo(PointF(x: 2, y: 2))
+    canvas.fill(nan, with: .Solid(Color.black))
+    expect(canvas.image == before)
+}
+
+@test
+fn coarseToleranceFlattensWithFewerLines() {
+    var fine = Canvas(width: 32, height: 32)
+    var coarse = Canvas(width: 32, height: 32)
+    coarse.tolerance = 4
+    let circle = Path2D.circle(center: PointF(x: 16, y: 16), radius: 14)
+    fine.fill(circle, with: .Solid(Color.black))
+    coarse.fill(circle, with: .Solid(Color.black))
+    expect(fine.image != coarse.image)
+    expect(compare(fine.premultipliedImage, coarse.premultipliedImage, tolerance: 255) == none)
+}
+
+@test
+fn aWideCanvasReusesItsBufferForManyFills() {
+    var canvas = Canvas(width: 64, height: 16)
+    for i in 0..<16 {
+        canvas.fill(Path2D.rect(RectF(x: F32(i * 4) + 0.5, y: 0, width: 2, height: F32(i + 1))), with: .Solid(Color.black))
+    }
+    canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 64, height: 1)), with: .Solid(Color.black))
+    let img = canvas.premultipliedImage
+    assertEqual(img[1, 0].a, 255)
+    assertEqual(img[0, 5].a, 0)
+    assertEqual(img[0 * 4, 0].a, 255)
+    assertEqual(img[15 * 4 + 1, 15].a, 255)
+    assertEqual(img[15 * 4 + 2, 15].a, 128)
+    assertEqual(img[3, 1].a, 0)
+}

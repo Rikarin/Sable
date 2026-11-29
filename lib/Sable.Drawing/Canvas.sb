@@ -1,0 +1,383 @@
+module Sable.Drawing
+
+import Sable.Math.Geometry
+
+/// A surface of RGBA pixels to draw paths on: anti-aliased, each fill
+/// composited onto what is there by `blendMode` (source-over at first), in
+/// the colours' own sRGB encoding with premultiplied alpha, as Skia,
+/// tiny-skia and resvg do. A clip limits what is drawn to the paths it was
+/// given; `save` and `restore` keep and bring back the transform, the clip
+/// and the blend mode; a layer is drawn apart and then composited, with an
+/// opacity and a blend mode of its own. `image` is the result, with
+/// straight alpha as the codecs want it.
+///
+/// ```sable
+/// var canvas = Canvas(width: 40, height: 30, background: Color.white)
+/// canvas.fill(Path2D.roundedRect(RectF(x: 5, y: 5, width: 30, height: 20), radius: 6), with: .Solid(Color.rgb(hex: 0x3366FF)))
+/// let img = canvas.image
+/// assert(img[20, 15] == Rgba8(r: 0x33, g: 0x66, b: 0xFF) && img[1, 1] == Rgba8(r: 255, g: 255, b: 255))
+/// assert(img[6, 7].r > 0x33 && img[6, 7].r < 255)
+/// ```
+public struct Canvas {
+    /// The pixels, premultiplied: the innermost layer's while one is open.
+    var surface: Image<Rgba8>
+
+    /// The accumulation buffer, kept from one fill to the next.
+    var raster: Rasterizer
+
+    /// A row's coverage, kept from one fill to the next.
+    var rowCoverage: U8[>..] = []
+
+    /// What moves the paths drawn into the canvas's pixels: identity at
+    /// first, so a path's units are pixels.
+    public var transform: Matrix3x2 = Matrix3x2.identity
+
+    /// How far, in pixels, the lines a curve is drawn with may stray from
+    /// it: a fiftieth at first, which keeps an edge pixel's coverage within
+    /// about 1/50 of the curve's.
+    public var tolerance: F32 = 0.02
+
+    /// How a fill or a stroke is put onto what is there.
+    public var blendMode: BlendMode = .SourceOver
+
+    /// What may be drawn on, and the pixels it can be: none while nothing
+    /// is clipped.
+    var clipMask: Mask? = none
+    var clipBounds: Rect? = none
+
+    /// What `save` kept, innermost last.
+    var saved: CanvasState[>..] = []
+
+    /// The layers open, innermost last.
+    var layers: CanvasLayer[>..] = []
+
+    /// A canvas of the size, all of the background (transparent unless
+    /// given).
+    public init(width: Int, height: Int, background: Color = Color(r: 0, g: 0, b: 0, a: 0)) {
+        precondition(width >= 0 && height >= 0, "a canvas of \(width) by \(height)")
+        surface = Image<Rgba8>(width: width, height: height, fill: background.rgba8.premultiplied(), alphaMode: .Premultiplied)
+        raster = Rasterizer()
+    }
+
+    /// How many pixels across.
+    public var width: Int => surface.width
+
+    /// How many pixels down.
+    public var height: Int => surface.height
+
+    /// What is drawn, with straight alpha: of the innermost layer while one
+    /// is open.
+    public var image: Image<Rgba8> => surface.unpremultiplied()
+
+    /// What is drawn, premultiplied, as the canvas keeps it.
+    public var premultipliedImage: Image<Rgba8> => surface
+
+    /// The clip's coverage of each pixel: none while nothing is clipped.
+    public var clip: Mask? => clipMask
+
+    /// Every pixel the colour, whatever was drawn; the clip and the blend
+    /// mode do not apply.
+    public mutating fn clear(_ color: Color) {
+        let p = color.rgba8.premultiplied()
+        for i in 0..<surface.pixels.count {
+            surface.pixels[i] = p
+        }
+    }
+
+    /// Paints the inside of the path, moved by `transform`, as the rule
+    /// says, each pixel by how much of it is inside and within the clip.
+    ///
+    /// ```sable
+    /// var canvas = Canvas(width: 4, height: 1)
+    /// canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 2.5, height: 1)), with: .Solid(Color.black))
+    /// assert(canvas.premultipliedImage[2, 0] == Rgba8(r: 0, g: 0, b: 0, a: 128))
+    /// assert(canvas.image[2, 0] == Rgba8(r: 0, g: 0, b: 0, a: 128) && canvas.image[3, 0].a == 0)
+    /// ```
+    public mutating fn fill(_ path: Path2D, with paint: Paint, rule: FillRule = .NonZero) {
+        fill(path, with: paint, rule: rule, opacity: 1)
+    }
+
+    /// The fill, its paint's alpha scaled by the opacity.
+    mutating fn fill(_ path: Path2D, with paint: Paint, rule: FillRule, opacity: F32) {
+        guard var window = deviceWindow(path, transform, surface.width, surface.height) else { return }
+        if let bounds = clipBounds {
+            guard let inside = window.intersection(bounds) else { return }
+            window = inside
+        }
+        raster.reset(window)
+        raster.add(path, transform, tolerance)
+        if clipMask == none && blendMode == .SourceOver {
+            if case .Solid(let color) = paint {
+                fillSolid(window, rule, color.withAlpha(color.a * opacity).rgba8.premultiplied())
+                return
+            }
+        }
+        let shader = Shader(paint, transform, opacity)
+        if rowCoverage.count < window.width {
+            rowCoverage.append(contentsOf: U8[>..](repeating: 0, count: window.width - rowCoverage.count))
+        }
+        let stride = surface.stride
+        for y in 0..<window.height {
+            raster.sweep(y, rule, &rowCoverage)
+            let deviceY = window.y + y
+            if let mask = clipMask {
+                let start = deviceY * mask.width + window.x
+                for x in 0..<window.width {
+                    let c = Int(rowCoverage[x])
+                    if c != 0 {
+                        rowCoverage[x] = U8(div255(c * Int(mask.values[start + x])))
+                    }
+                }
+            }
+            paintRow(&surface.pixels, rowCoverage, deviceY * stride + window.x, window.width, F32(window.x) + 0.5, F32(deviceY) + 0.5, shader, blendMode)
+        }
+    }
+
+    /// Composites the colour, premultiplied, through each row's coverage.
+    mutating fn fillSolid(_ window: Rect, _ rule: FillRule, _ src: Rgba8) {
+        blend(&raster.cells, &surface.pixels, surface.stride, window, rule == .EvenOdd, src)
+    }
+
+    /// Limits what is drawn from now on to the inside of the path, moved by
+    /// `transform`, as the rule says: the clip so far, each pixel's coverage
+    /// multiplied by the path's, so that its edges are anti-aliased.
+    ///
+    /// ```sable
+    /// var canvas = Canvas(width: 4, height: 1)
+    /// canvas.clip(Path2D.rect(RectF(x: 1, y: 0, width: 1.5, height: 1)))
+    /// canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 4, height: 1)), with: .Solid(Color.black))
+    /// assert(canvas.premultipliedImage.pixels.map { $0.a } == [0, 255, 128, 0])
+    /// ```
+    public mutating fn clip(_ path: Path2D, rule: FillRule = .NonZero) {
+        var mask = Mask(filling: path, width: surface.width, height: surface.height, rule: rule, transform: transform, tolerance: tolerance)
+        if let old = clipMask {
+            mask.formIntersection(old)
+        }
+        clipMask = mask
+        var bounds = Rect.zero
+        if let w = deviceWindow(path, transform, surface.width, surface.height) {
+            if let old = clipBounds {
+                bounds = w.intersection(old) ?? Rect.zero
+            } else {
+                bounds = w
+            }
+        }
+        clipBounds = bounds
+    }
+
+    /// Keeps the transform, the clip and the blend mode, for `restore` to
+    /// bring back.
+    ///
+    /// ```sable
+    /// var canvas = Canvas(width: 4, height: 4)
+    /// canvas.save()
+    /// canvas.transform = Matrix3x2(scale: Vector2(2, 2))
+    /// canvas.clip(Path2D.rect(RectF(x: 0, y: 0, width: 1, height: 1)))
+    /// canvas.restore()
+    /// assert(canvas.transform == Matrix3x2.identity && canvas.clip == none)
+    /// ```
+    public mutating fn save() {
+        saved.append(CanvasState(transform: transform, blendMode: blendMode, clipMask: clipMask, clipBounds: clipBounds))
+    }
+
+    /// Brings back what the last `save` kept, and forgets it; nothing when
+    /// nothing is kept since the innermost layer began.
+    public mutating fn restore() {
+        let floor = layers.isEmpty ? 0 : layers[layers.count - 1].depth
+        if saved.count <= floor {
+            return
+        }
+        bringBack(saved.removeLast())
+    }
+
+    mutating fn bringBack(_ state: CanvasState) {
+        transform = state.transform
+        blendMode = state.blendMode
+        clipMask = state.clipMask
+        clipBounds = state.clipBounds
+    }
+
+    /// Draws from now on onto a layer, transparent, until `endLayer`, which
+    /// composites it onto what is under it, its alpha scaled by `opacity`,
+    /// by `blend`, through the clip there is now. It saves as `save` does.
+    ///
+    /// ```sable
+    /// var canvas = Canvas(width: 2, height: 1, background: Color.white)
+    /// canvas.beginLayer(opacity: 0.5)
+    /// canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 2, height: 1)), with: .Solid(Color.black))
+    /// canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 1, height: 1)), with: .Solid(Color.black))
+    /// canvas.endLayer()
+    /// assert(canvas.image[0, 0] == canvas.image[1, 0] && canvas.image[0, 0].r == 127)
+    /// ```
+    public mutating fn beginLayer(opacity: F32 = 1, blend: BlendMode = .SourceOver) {
+        save()
+        let under = surface
+        surface = Image<Rgba8>(width: under.width, height: under.height, fill: Rgba8(r: 0, g: 0, b: 0, a: 0), alphaMode: .Premultiplied)
+        layers.append(CanvasLayer(under: under, opacity: opacity, blend: blend, depth: saved.count))
+    }
+
+    /// Composites the innermost layer onto what is under it, as
+    /// `beginLayer` was told, and brings back what it saved.
+    public mutating fn endLayer() {
+        precondition(!layers.isEmpty, "endLayer with no layer begun")
+        let layer = layers.removeLast()
+        while saved.count >= layer.depth {
+            bringBack(saved.removeLast())
+        }
+        let top = surface
+        surface = layer.under
+        let scale = layer.opacity < 0 ? 0 : (layer.opacity > 1 ? 1 : layer.opacity)
+        let alpha = Int(scale * 255 + 0.5)
+        let separate = layer.blend != .SourceOver
+        for i in 0..<top.pixels.count {
+            var c = 255
+            if let mask = clipMask {
+                c = Int(mask.values[i])
+                if c == 0 {
+                    continue
+                }
+            }
+            var src = top.pixels[i]
+            if alpha < 255 {
+                src = Rgba8(r: U8(div255(Int(src.r) * alpha)), g: U8(div255(Int(src.g) * alpha)), b: U8(div255(Int(src.b) * alpha)), a: U8(div255(Int(src.a) * alpha)))
+            }
+            if separate {
+                surface.pixels[i] = composite(src, surface.pixels[i], c, layer.blend)
+            } else if src.a != 0 {
+                surface.pixels[i] = sourceOver(src, surface.pixels[i], c)
+            }
+        }
+    }
+
+    /// Draws what `body` draws on a layer, as between `beginLayer` and
+    /// `endLayer`.
+    ///
+    /// ```sable
+    /// var canvas = Canvas(width: 1, height: 1, background: Color.rgba(0.5, 0.5, 0.5))
+    /// canvas.layer(blend: .Multiply) { c in
+    ///     c.fill(Path2D.rect(RectF(x: 0, y: 0, width: 1, height: 1)), with: .Solid(Color.rgba(1, 0, 0)))
+    /// }
+    /// assert(canvas.image[0, 0] == Rgba8(r: 128, g: 0, b: 0))
+    /// ```
+    public mutating fn layer(opacity: F32 = 1, blend: BlendMode = .SourceOver, _ body: (inout Canvas) -> Void) {
+        beginLayer(opacity: opacity, blend: blend)
+        body(&self)
+        endLayer()
+    }
+}
+
+/// What `save` keeps.
+struct CanvasState {
+    var transform: Matrix3x2
+    var blendMode: BlendMode
+    var clipMask: Mask?
+    var clipBounds: Rect?
+}
+
+/// A layer open: what is under it, how it is to be composited, and how
+/// many states were saved when it began.
+struct CanvasLayer {
+    var under: Image<Rgba8>
+    var opacity: F32
+    var blend: BlendMode
+    var depth: Int
+}
+
+/// The source, premultiplied, over the destination through the coverage,
+/// 0 to 255: src × c + dst × (1 - srcα × c).
+@inline(always)
+fn sourceOver(_ src: Rgba8, _ d: Rgba8, _ c: Int) -> Rgba8 {
+    if c == 255 && src.a == 255 {
+        return src
+    }
+    let ca = c == 255 ? Int(src.a) : div255(Int(src.a) * c)
+    let keep = 255 - ca
+    let r = (c == 255 ? Int(src.r) : div255(Int(src.r) * c)) + div255(Int(d.r) * keep)
+    let g = (c == 255 ? Int(src.g) : div255(Int(src.g) * c)) + div255(Int(d.g) * keep)
+    let b = (c == 255 ? Int(src.b) : div255(Int(src.b) * c)) + div255(Int(d.b) * keep)
+    let a = ca + div255(Int(d.a) * keep)
+    return Rgba8(r: U8(r > 255 ? 255 : r), g: U8(g > 255 ? 255 : g), b: U8(b > 255 ? 255 : b), a: U8(a > 255 ? 255 : a))
+}
+
+/// Sweeps each row of the window's cells to coverage, clearing them, and
+/// composites the colour through it onto the window's pixels: out = src × c
+/// + dst × (1 - srcα × c), premultiplied.
+fn blend(_ cells: inout F32[>..], _ pixels: inout Rgba8[>..], _ stride: Int, _ window: Rect, _ evenOdd: Bool, _ src: Rgba8) {
+    let sr = Int(src.r)
+    let sg = Int(src.g)
+    let sb = Int(src.b)
+    let sa = Int(src.a)
+    let width = window.width
+    let cellStride = width + 2
+    for y in 0..<window.height {
+        let rowStart = (window.y + y) * stride + window.x
+        let lineStart = y * cellStride
+        var sum: F32 = 0
+        for x in 0..<width {
+            sum += cells[lineStart + x]
+            cells[lineStart + x] = 0
+            let c = Int(coverageOf(sum, evenOdd))
+            if c == 0 {
+                continue
+            }
+            let at = rowStart + x
+            if c == 255 && sa == 255 {
+                pixels[at] = src
+                continue
+            }
+            let ca = c == 255 ? sa : div255(sa * c)
+            let keep = 255 - ca
+            let d = pixels[at]
+            let r = (c == 255 ? sr : div255(sr * c)) + div255(Int(d.r) * keep)
+            let g = (c == 255 ? sg : div255(sg * c)) + div255(Int(d.g) * keep)
+            let b = (c == 255 ? sb : div255(sb * c)) + div255(Int(d.b) * keep)
+            let a = ca + div255(Int(d.a) * keep)
+            pixels[at] = Rgba8(r: U8(r > 255 ? 255 : r), g: U8(g > 255 ? 255 : g), b: U8(b > 255 ? 255 : b), a: U8(a > 255 ? 255 : a))
+        }
+        cells[lineStart + width] = 0
+        cells[lineStart + width + 1] = 0
+    }
+}
+
+/// Composites the paint, found at each pixel's centre, through the row's
+/// coverage onto `width` pixels from `rowStart`, by the mode.
+fn paintRow(_ pixels: inout Rgba8[>..], _ coverage: U8[>..], _ rowStart: Int, _ width: Int, _ x0: F32, _ y: F32, _ shader: Shader, _ mode: BlendMode) {
+    if mode == .SourceOver {
+        // A loop for each kind of shader, the kind a constant in it.
+        match shader.kind {
+            case 0 => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 0)
+            case 1 => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 1)
+            case 2 => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 2)
+            case 3 => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 3)
+            case _ => sourceOverRow(&pixels, coverage, rowStart, width, x0, y, shader, 4)
+        }
+        return
+    }
+    var fx = x0
+    for x in 0..<width {
+        let c = Int(coverage[x])
+        if c != 0 {
+            pixels[rowStart + x] = composite(shader.shade(fx, y), pixels[rowStart + x], c, mode)
+        }
+        fx += 1
+    }
+}
+
+/// paintRow's source-over row, of a shader of the kind.
+@inline(always)
+fn sourceOverRow(_ pixels: inout Rgba8[>..], _ coverage: U8[>..], _ rowStart: Int, _ width: Int, _ x0: F32, _ y: F32, _ shader: Shader, _ kind: Int) {
+    var fx = x0
+    for x in 0..<width {
+        let c = Int(coverage[x])
+        if c != 0 {
+            pixels[rowStart + x] = sourceOver(shader.shade(fx, y, kind), pixels[rowStart + x], c)
+        }
+        fx += 1
+    }
+}
+
+/// x / 255, rounded, for x up to 255 × 255.
+fn div255(_ x: Int) -> Int {
+    let y = x + 128
+    return (y + (y >> 8)) >> 8
+}

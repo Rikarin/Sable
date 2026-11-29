@@ -1,0 +1,244 @@
+module Sable.Drawing
+
+import Sable.Math
+
+extension Path2D {
+    /// The path SVG's path data describes (the `d` of a `<path>`): `M`, `L`,
+    /// `H`, `V`, `C`, `S`, `Q`, `T`, `A` and `Z`, each also relative in lower
+    /// case, a command's numbers repeated for more of it; none when it is not
+    /// such data.
+    ///
+    /// ```sable
+    /// let tri = Path2D.parse("M 10 10 L 90 10 50 80 z")!
+    /// assert(tri.bounds == RectF(x: 10, y: 10, width: 80, height: 70))
+    /// let dot = Path2D.parse("M0,5a5,5 0 1,0 10,0a5 5 0 1 0-10 0Z")!
+    /// assert((dot.bounds.height - 10).abs() < 0.001)
+    /// assert(Path2D.parse("M 1 2 X") == none)
+    /// ```
+    public static fn parse(_ data: String) -> Path2D? {
+        var reader = PathDataReader(bytes: data.utf8.toArray())
+        return reader.read()
+    }
+}
+
+/// SVG path data, read a command at a time.
+struct PathDataReader {
+    let bytes: U8[>..]
+    var at: Int = 0
+
+    init(bytes: U8[>..]) {
+        self.bytes = bytes
+    }
+
+    mutating fn read() -> Path2D? {
+        var path = Path2D()
+        var command: U8 = 0
+        // The last curve's second control point, for S and T.
+        var lastControl = PointF.zero
+        var lastCommand: U8 = 0
+        skipSpace()
+        while at < bytes.count {
+            let b = bytes[at]
+            if isCommand(b) {
+                command = b
+                at += 1
+            } else if command == 0 || command == 0x5A || command == 0x7A {
+                return none
+            } else if command == 0x4D {
+                command = 0x4C
+            } else if command == 0x6D {
+                command = 0x6C
+            }
+            let relative = command >= 0x61
+            let origin = relative ? (path.currentPoint ?? PointF.zero) : PointF.zero
+            let upper = relative ? command - 0x20 : command
+            match upper {
+                case 0x4D => {
+                    guard let p = point(origin) else { return none }
+                    path.moveTo(p)
+                }
+                case 0x4C => {
+                    guard let p = point(origin) else { return none }
+                    path.lineTo(p)
+                }
+                case 0x48 => {
+                    guard let x = number() else { return none }
+                    let current = path.currentPoint ?? PointF.zero
+                    path.lineTo(PointF(x: x + origin.x, y: current.y))
+                }
+                case 0x56 => {
+                    guard let y = number() else { return none }
+                    let current = path.currentPoint ?? PointF.zero
+                    path.lineTo(PointF(x: current.x, y: y + origin.y))
+                }
+                case 0x43 => {
+                    guard let c1 = point(origin), let c2 = point(origin), let e = point(origin) else { return none }
+                    path.cubicTo(c1, c2, e)
+                    lastControl = c2
+                }
+                case 0x53 => {
+                    guard let c2 = point(origin), let e = point(origin) else { return none }
+                    path.cubicTo(reflected(path, lastControl, lastCommand == 0x43 || lastCommand == 0x53), c2, e)
+                    lastControl = c2
+                }
+                case 0x51 => {
+                    guard let c = point(origin), let e = point(origin) else { return none }
+                    path.quadTo(c, e)
+                    lastControl = c
+                }
+                case 0x54 => {
+                    guard let e = point(origin) else { return none }
+                    let c = reflected(path, lastControl, lastCommand == 0x51 || lastCommand == 0x54)
+                    path.quadTo(c, e)
+                    lastControl = c
+                }
+                case 0x41 => {
+                    guard let rx = number(), let ry = number(), let angle = number(), let large = flag(), let sweep = flag(), let e = point(origin) else { return none }
+                    path.svgArc(rx, ry, angle * F32.pi / 180, large, sweep, e)
+                }
+                case 0x5A => path.close()
+                case _    => return none
+            }
+            lastCommand = upper
+            skipSpace()
+        }
+        return path
+    }
+
+    /// The first control point of a smooth curve: the last one's mirrored in
+    /// the current point when the command before was a curve of the kind, or
+    /// the current point.
+    fn reflected(_ path: Path2D, _ control: PointF, _ follows: Bool) -> PointF {
+        let current = path.currentPoint ?? PointF.zero
+        return follows ? PointF(x: 2 * current.x - control.x, y: 2 * current.y - control.y) : current
+    }
+
+    fn isCommand(_ b: U8) -> Bool {
+        return match b | 0x20 {
+            case 0x6D, 0x6C, 0x68, 0x76, 0x63, 0x73, 0x71, 0x74, 0x61, 0x7A => true
+            case _                                                          => false
+        }
+    }
+
+    mutating fn skipSpace() {
+        while at < bytes.count && (bytes[at] == 0x20 || bytes[at] == 0x2C || (bytes[at] >= 0x09 && bytes[at] <= 0x0D)) {
+            at += 1
+        }
+    }
+
+    mutating fn point(_ origin: PointF) -> PointF? {
+        guard let x = number(), let y = number() else { return none }
+        return PointF(x: x + origin.x, y: y + origin.y)
+    }
+
+    /// An arc's flag, which may stand against the next number.
+    mutating fn flag() -> Bool? {
+        skipSpace()
+        if at < bytes.count && (bytes[at] == 0x30 || bytes[at] == 0x31) {
+            at += 1
+            return bytes[at - 1] == 0x31
+        }
+        return none
+    }
+
+    /// A number: a sign, digits with a point among or before them, and an
+    /// exponent.
+    mutating fn number() -> F32? {
+        skipSpace()
+        let begin = at
+        var value: F64 = 0
+        var negative = false
+        if at < bytes.count && (bytes[at] == 0x2B || bytes[at] == 0x2D) {
+            negative = bytes[at] == 0x2D
+            at += 1
+        }
+        var digits = 0
+        while at < bytes.count && bytes[at] >= 0x30 && bytes[at] <= 0x39 {
+            value = value * 10 + F64(bytes[at] - 0x30)
+            at += 1
+            digits += 1
+        }
+        if at < bytes.count && bytes[at] == 0x2E {
+            at += 1
+            var scale: F64 = 0.1
+            while at < bytes.count && bytes[at] >= 0x30 && bytes[at] <= 0x39 {
+                value += F64(bytes[at] - 0x30) * scale
+                scale /= 10
+                at += 1
+                digits += 1
+            }
+        }
+        if digits == 0 {
+            at = begin
+            return none
+        }
+        if at < bytes.count && (bytes[at] | 0x20) == 0x65 {
+            var e = at + 1
+            var down = false
+            if e < bytes.count && (bytes[e] == 0x2B || bytes[e] == 0x2D) {
+                down = bytes[e] == 0x2D
+                e += 1
+            }
+            var exponent = 0
+            var seen = false
+            while e < bytes.count && bytes[e] >= 0x30 && bytes[e] <= 0x39 && exponent < 400 {
+                exponent = exponent * 10 + Int(bytes[e] - 0x30)
+                e += 1
+                seen = true
+            }
+            if seen {
+                at = e
+                value *= F64.pow(10, F64(down ? -exponent : exponent))
+            }
+        }
+        return F32(negative ? -value : value)
+    }
+}
+
+extension Path2D {
+    /// SVG's elliptical arc from the current point to `end` (its
+    /// implementation notes, F.6.5 and F.6.6): radii too small for the two
+    /// points are scaled up until they fit, and a radius of 0 is a line.
+    mutating fn svgArc(_ radiusX: F32, _ radiusY: F32, _ rotation: F32, _ large: Bool, _ sweep: Bool, _ end: PointF) {
+        let from = currentPoint ?? PointF.zero
+        var rx = radiusX.abs()
+        var ry = radiusY.abs()
+        if rx == 0 || ry == 0 {
+            lineTo(end)
+            return
+        }
+        if from == end {
+            return
+        }
+        let c = F32.cos(rotation)
+        let s = F32.sin(rotation)
+        let hx = (from.x - end.x) / 2
+        let hy = (from.y - end.y) / 2
+        let x1 = c * hx + s * hy
+        let y1 = -s * hx + c * hy
+        let lambda = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry)
+        if lambda > 1 {
+            rx *= lambda.squareRoot()
+            ry *= lambda.squareRoot()
+        }
+        let num = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1
+        let den = rx * rx * y1 * y1 + ry * ry * x1 * x1
+        let coef = (num / den > 0 ? (num / den).squareRoot() : 0) * (large == sweep ? -1 : 1)
+        let cx1 = coef * rx * y1 / ry
+        let cy1 = -coef * ry * x1 / rx
+        let center = PointF(x: c * cx1 - s * cy1 + (from.x + end.x) / 2, y: s * cx1 + c * cy1 + (from.y + end.y) / 2)
+        let ux = (x1 - cx1) / rx
+        let uy = (y1 - cy1) / ry
+        let vx = (-x1 - cx1) / rx
+        let vy = (-y1 - cy1) / ry
+        let begin = F32.atan2(uy, ux)
+        var delta = F32.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+        if !sweep && delta > 0 {
+            delta -= 2 * F32.pi
+        } else if sweep && delta < 0 {
+            delta += 2 * F32.pi
+        }
+        appendArc(center, rx, ry, rotation, begin, delta)
+        points[points.count - 1] = end
+    }
+}

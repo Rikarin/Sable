@@ -1,0 +1,341 @@
+module PaintTests
+
+// Paints, clips, layers and blend modes (Sable.Drawing) where their values
+// are exact: a gradient's colour at points, a pattern's texels, a clip's
+// area, a blend's formula on known pixels.
+
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Testing
+
+let blackToWhite: GradientStop[>..] = [GradientStop(0, Color.black), GradientStop(1, Color.white)]
+
+fn near(_ a: Color, _ b: Color, within: F32 = 0.0001) -> Bool {
+    return (a.r - b.r).abs() <= within && (a.g - b.g).abs() <= within && (a.b - b.b).abs() <= within && (a.a - b.a).abs() <= within
+}
+
+fn grey(_ v: F32, _ a: F32 = 1) -> Color => Color(r: v, g: v, b: v, a: a)
+
+fn square(_ x: F32, _ y: F32, _ side: F32) -> Path2D => Path2D.rect(RectF(x: x, y: y, width: side, height: side))
+
+@test(arguments: [(F32(-0.5), F32(0), F32(0.5), F32(0.5)), (0.25, 0.25, 0.25, 0.25), (1.75, 1, 0.75, 0.25), (-1.25, 0, 0.75, 0.75), (2.5, 1, 0.5, 0.5)])
+fn spreadsMakeTheParameterOfAny(_ t: F32, _ pad: F32, _ repeated: F32, _ reflected: F32) {
+    expect(Spread.Pad.apply(t) == pad)
+    expect(Spread.Repeat.apply(t) == repeated)
+    expect(Spread.Reflect.apply(t) == reflected)
+}
+
+@test
+fn aLinearGradientIsTheProjectionOntoItsLine() {
+    let g = LinearGradient(from: PointF(x: 2, y: 2), to: PointF(x: 6, y: 6), stops: blackToWhite)
+    expect(near(g.color(at: PointF(x: 4, y: 4)), grey(0.5)))
+    expect(near(g.color(at: PointF(x: 6, y: 2)), grey(0.5)))
+    expect(near(g.color(at: PointF(x: 3, y: 3)), grey(0.25)))
+    expect(g.color(at: PointF(x: -10, y: 0)) == Color.black)
+    expect(g.color(at: PointF(x: 10, y: 10)) == Color.white)
+    var repeated = g
+    repeated.spread = .Repeat
+    expect(near(repeated.color(at: PointF(x: 7, y: 7)), grey(0.25)))
+    var reflected = g
+    reflected.spread = .Reflect
+    expect(near(reflected.color(at: PointF(x: 7, y: 7)), grey(0.75)))
+}
+
+@test
+fn stopsInterpolatePremultiplied() {
+    // Half way from opaque red to transparent blue is half-transparent red,
+    // not purple.
+    let g = LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 1, y: 0), stops: [GradientStop(0, Color.red), GradientStop(1, Color.rgba(0, 0, 1, 0))])
+    expect(near(g.color(at: PointF(x: 0.5, y: 0)), Color.rgba(1, 0, 0, 0.5)))
+    expect(g.color(at: PointF(x: 1, y: 0)) == Color(r: 0, g: 0, b: 0, a: 0))
+}
+
+@test
+fn stopsAtOneOffsetMakeAHardEdgeAndDisorderedOnesAreClamped() {
+    let hard = LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 10, y: 0), stops: [GradientStop(0, Color.red), GradientStop(0.5, Color.red), GradientStop(0.5, Color.blue), GradientStop(1, Color.blue)])
+    expect(hard.color(at: PointF(x: 4.99, y: 0)) == Color.red)
+    expect(hard.color(at: PointF(x: 5, y: 0)) == Color.blue)
+    // A stop before the one before it is moved to it; offsets beyond 0 to 1
+    // to the ends.
+    let messy = LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 10, y: 0), stops: [GradientStop(-1, Color.black), GradientStop(0.6, Color.white), GradientStop(0.2, Color.red), GradientStop(2, Color.blue)])
+    expect(near(messy.color(at: PointF(x: 3, y: 0)), grey(0.5)))
+    expect(messy.color(at: PointF(x: 6.1, y: 0)).r > 0.9)
+    expect(near(messy.color(at: PointF(x: 10, y: 0)), Color.blue))
+}
+
+@test
+fn degenerateGradientsPaintTheirLastStopAndNoStopsNothing() {
+    let point = LinearGradient(from: PointF(x: 3, y: 3), to: PointF(x: 3, y: 3), stops: blackToWhite)
+    expect(point.color(at: PointF(x: 0, y: 0)) == Color.white)
+    let stopless = LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 3, y: 3), stops: [])
+    expect(stopless.color(at: PointF(x: 1, y: 1)).a == 0)
+    let circle = RadialGradient(center: PointF(x: 1, y: 1), radius: 0, stops: blackToWhite)
+    expect(circle.color(at: PointF(x: 5, y: 5)) == Color.white)
+    let sweep = ConicGradient(center: PointF(x: 0, y: 0), startAngle: 1, endAngle: 1, stops: blackToWhite)
+    expect(sweep.color(at: PointF(x: 5, y: 5)) == Color.white)
+    let clear = LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 0, y: 0), stops: [GradientStop(0, Color.black), GradientStop(1, Color(r: 1, g: 1, b: 1, a: 0))])
+    expect(clear.color(at: PointF(x: 0, y: 0)).a == 0)
+}
+
+@test
+fn aRadialGradientGoesOutFromItsFocus() {
+    let g = RadialGradient(center: PointF(x: 0, y: 0), radius: 8, stops: blackToWhite)
+    expect(near(g.color(at: PointF(x: 4, y: 0)), grey(0.5)))
+    expect(near(g.color(at: PointF(x: 0, y: -2)), grey(0.25)))
+    expect(g.color(at: PointF(x: 20, y: 0)) == Color.white)
+    // The focal circle of radius 2 at (4, 0): its edge is 0, and the
+    // outer circle's 1; half way, the circle of radius 5 about (2, 0).
+    let focal = RadialGradient(center: PointF(x: 0, y: 0), radius: 8, focus: PointF(x: 4, y: 0), focalRadius: 2, stops: blackToWhite)
+    expect(near(focal.color(at: PointF(x: 6, y: 0)), Color.black))
+    expect(near(focal.color(at: PointF(x: 4, y: 0)), Color.black))
+    expect(near(focal.color(at: PointF(x: 7, y: 0)), grey(0.5)))
+    expect(near(focal.color(at: PointF(x: -8, y: 0)), Color.white))
+}
+
+@test
+fn aConeOfTwoCirclesPaintsNothingOutsideIt() {
+    // The focal circle outside the outer one: a cone, nothing beyond it.
+    let cone = RadialGradient(center: PointF(x: 10, y: 0), radius: 2, focus: PointF(x: 0, y: 0), focalRadius: 1, stops: blackToWhite)
+    expect(near(cone.color(at: PointF(x: 10, y: 0)), Color.white))
+    expect(near(cone.color(at: PointF(x: 5, y: 0)), grey(0.6667), within: 0.001))
+    expect(cone.color(at: PointF(x: 5, y: 8)).a == 0)
+    // Radii growing as fast as the centre moves: the quadratic is linear.
+    let edge = RadialGradient(center: PointF(x: 4, y: 0), radius: 4, focus: PointF(x: 0, y: 0), focalRadius: 0, stops: blackToWhite)
+    expect(near(edge.color(at: PointF(x: 4, y: 0)), grey(0.5)))
+    expect(edge.color(at: PointF(x: -4, y: 0)).a == 0)
+    expect(edge.color(at: PointF(x: 0, y: 3)).a == 0)
+}
+
+@test
+fn aConicGradientGoesRoundClockwise() {
+    let g = ConicGradient(center: PointF(x: 0, y: 0), startAngle: F32.pi / 2, stops: blackToWhite)
+    expect(near(g.color(at: PointF(x: 0, y: 1)), Color.black, within: 0.001))
+    expect(near(g.color(at: PointF(x: -1, y: 0)), grey(0.25), within: 0.001))
+    expect(near(g.color(at: PointF(x: 1, y: 0)), grey(0.75), within: 0.001))
+    let half = ConicGradient(center: PointF(x: 0, y: 0), startAngle: 0, endAngle: F32.pi, stops: blackToWhite, spread: .Reflect)
+    expect(near(half.color(at: PointF(x: 0, y: -1)), grey(0.5), within: 0.001))
+}
+
+@test
+fn aPatternReadsItsTexels() {
+    let image = Image<Rgba8>(width: 2, height: 2, pixels: [Rgba8(r: 0, g: 0, b: 0), Rgba8(r: 255, g: 255, b: 255), Rgba8(r: 255, g: 0, b: 0, a: 0), Rgba8(r: 0, g: 0, b: 255)])
+    let nearest = ImagePattern(image, spreadX: .Repeat, spreadY: .Reflect)
+    expect(nearest.color(at: PointF(x: 0.5, y: 0.5)) == Color.black)
+    expect(nearest.color(at: PointF(x: -0.5, y: 0.5)) == Color.white)
+    expect(nearest.color(at: PointF(x: 3.5, y: 2.5)) == Color.blue)
+    expect(nearest.color(at: PointF(x: 1.5, y: -0.5)) == Color.white)
+    expect(nearest.color(at: PointF(x: 0.5, y: -1.5)).a == 0)
+    expect(nearest.color(at: PointF(x: F32.nan, y: 0)).a == 0)
+    expect(nearest.image[1, 1] == image[1, 1] && nearest.image[0, 1].a == 0)
+    let bilinear = ImagePattern(image, filter: .Bilinear)
+    expect(near(bilinear.color(at: PointF(x: 1, y: 0.5)), grey(0.5)))
+    // Between opaque blue and transparent red: blue at half alpha, nothing
+    // of the transparent pixel's colour.
+    expect(near(bilinear.color(at: PointF(x: 1, y: 1.5)), Color.rgba(0, 0, 1, 0.5)))
+    expect(bilinear.color(at: PointF(x: -5, y: -5)) == Color.black)
+    let premultiplied = ImagePattern(image.premultiplied())
+    expect(premultiplied == nearest.withSpreads(.Pad, .Pad))
+}
+
+extension ImagePattern {
+    fn withSpreads(_ x: Spread, _ y: Spread) -> ImagePattern {
+        var p = self
+        p.spreadX = x
+        p.spreadY = y
+        return p
+    }
+}
+
+@test
+fn theCanvasPaintsAGradientAtPixelCentres() {
+    var canvas = Canvas(width: 4, height: 1)
+    canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 4, height: 1)), with: .Linear(LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 4, y: 0), stops: blackToWhite)))
+    expect(canvas.image.pixels.map { $0.r } == [32, 96, 159, 223])
+    // The canvas's transform and the gradient's both move it.
+    var moved = Canvas(width: 4, height: 1)
+    moved.transform = Matrix3x2(translation: Vector2(1, 0))
+    moved.fill(Path2D.rect(RectF(x: -1, y: 0, width: 4, height: 1)), with: .Linear(LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 2, y: 0), stops: blackToWhite, transform: Matrix3x2(scale: Vector2(2, 1)))))
+    expect(moved.image.pixels.map { $0.r } == [0, 32, 96, 159])
+}
+
+@test
+fn aPaintThatCannotBeUndonePaintsNothing() {
+    var canvas = Canvas(width: 2, height: 2, background: Color.white)
+    canvas.fill(square(0, 0, 2), with: .Linear(LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 1, y: 0), stops: blackToWhite, transform: Matrix3x2(scale: Vector2(0, 1)))))
+    expect(canvas.image.pixels.allSatisfy { $0 == Rgba8(r: 255, g: 255, b: 255) })
+    canvas.fill(square(0, 0, 2), with: .Linear(LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 1, y: 0), stops: [])))
+    expect(canvas.image.pixels.allSatisfy { $0 == Rgba8(r: 255, g: 255, b: 255) })
+}
+
+@test
+fn aStrokeTakesAnyPaint() {
+    var canvas = Canvas(width: 8, height: 4)
+    let pattern = ImagePattern(Image<Rgba8>(width: 1, height: 1, pixels: [Rgba8(r: 0, g: 128, b: 0)]))
+    canvas.stroke(Path2D.parse("M 0 2 H 8")!, Stroke(width: 2), with: .Pattern(pattern))
+    expect(canvas.image[3, 1] == Rgba8(r: 0, g: 128, b: 0) && canvas.image[3, 0].a == 0)
+}
+
+@test
+fn aClipKeepsItsAreaAndNestedClipsMultiply() {
+    var canvas = Canvas(width: 8, height: 8)
+    canvas.clip(Path2D.rect(RectF(x: 1, y: 1, width: 5.5, height: 4)))
+    let area = canvas.clip!.values.reduce(0) { $0 + Int($1) }
+    assertEqual(area, 5 * 4 * 255 + 4 * 128)
+    canvas.clip(Path2D.rect(RectF(x: 3, y: 0, width: 8, height: 8)))
+    assertEqual(canvas.clip!.values.reduce(0) { $0 + Int($1) }, 3 * 4 * 255 + 4 * 128)
+    canvas.fill(square(0, 0, 8), with: .Solid(Color.black))
+    let img = canvas.premultipliedImage
+    expect(img[2, 2].a == 0 && img[3, 2].a == 255 && img[6, 2].a == 128 && img[4, 6].a == 0)
+    // A clip that misses the canvas leaves nothing to draw on.
+    canvas.clip(square(20, 20, 4))
+    canvas.fill(square(0, 0, 8), with: .Solid(Color.white))
+    expect(canvas.premultipliedImage == img)
+}
+
+@test
+fn aClipAppliesToStrokesAndGradientsAndBlends() {
+    var canvas = Canvas(width: 6, height: 2, background: Color.white)
+    canvas.clip(Path2D.rect(RectF(x: 0, y: 0, width: 3, height: 2)))
+    canvas.stroke(Path2D.parse("M 0 1 H 6")!, Stroke(width: 2), with: .Solid(Color.black))
+    expect(canvas.image[2, 0] == Rgba8(r: 0, g: 0, b: 0) && canvas.image[3, 0] == Rgba8(r: 255, g: 255, b: 255))
+    canvas.blendMode = .Difference
+    canvas.fill(square(0, 0, 6), with: .Solid(Color.white))
+    expect(canvas.image[1, 1] == Rgba8(r: 255, g: 255, b: 255) && canvas.image[4, 1] == Rgba8(r: 255, g: 255, b: 255))
+}
+
+@test
+fn restoreBringsBackWhatSaveKept() {
+    var canvas = Canvas(width: 4, height: 4)
+    canvas.restore()
+    canvas.save()
+    canvas.blendMode = .Multiply
+    canvas.transform = Matrix3x2(translation: Vector2(1, 1))
+    canvas.clip(square(0, 0, 2))
+    canvas.save()
+    canvas.clip(square(0, 0, 1))
+    expect(canvas.clip!.values.reduce(0) { $0 + Int($1) } == 255)
+    canvas.restore()
+    expect(canvas.clip!.values.reduce(0) { $0 + Int($1) } == 4 * 255 && canvas.blendMode == .Multiply)
+    canvas.restore()
+    expect(canvas.clip == none && canvas.blendMode == .SourceOver && canvas.transform == Matrix3x2.identity)
+    canvas.restore()
+}
+
+@test
+fn aLayerIsCompositedWithItsOpacityOnce() {
+    var canvas = Canvas(width: 3, height: 1, background: Color.white)
+    canvas.layer(opacity: 0.5) { c in
+        c.fill(Path2D.rect(RectF(x: 0, y: 0, width: 2, height: 1)), with: .Solid(Color.black))
+        c.fill(Path2D.rect(RectF(x: 1, y: 0, width: 2, height: 1)), with: .Solid(Color.black))
+        // A restore inside the layer cannot undo the layer's own save.
+        c.restore()
+        c.restore()
+    }
+    expect(canvas.image.pixels.allSatisfy { $0 == Rgba8(r: 127, g: 127, b: 127) })
+    var plain = Canvas(width: 3, height: 1, background: Color.white)
+    plain.fill(Path2D.rect(RectF(x: 0, y: 0, width: 2, height: 1)), with: .Solid(Color.rgba(0, 0, 0, 0.5)))
+    plain.fill(Path2D.rect(RectF(x: 1, y: 0, width: 2, height: 1)), with: .Solid(Color.rgba(0, 0, 0, 0.5)))
+    expect(plain.image[1, 0].r < 127)
+}
+
+@test
+fn aLayerIsCompositedThroughTheClipAtItsBeginning() {
+    var canvas = Canvas(width: 4, height: 1, background: Color.white)
+    canvas.clip(Path2D.rect(RectF(x: 0, y: 0, width: 2, height: 1)))
+    canvas.beginLayer(blend: .Copy)
+    canvas.clip(Path2D.rect(RectF(x: 0, y: 0, width: 1, height: 1)))
+    canvas.fill(square(0, 0, 4), with: .Solid(Color.red))
+    canvas.endLayer()
+    // Copy puts the layer's transparent pixel 1 in, within the clip only.
+    expect(canvas.image.pixels == [Rgba8(r: 255, g: 0, b: 0), Rgba8(r: 0, g: 0, b: 0, a: 0), Rgba8(r: 255, g: 255, b: 255), Rgba8(r: 255, g: 255, b: 255)])
+    canvas.fill(square(0, 0, 4), with: .Solid(Color.black))
+    expect(canvas.image[3, 0] == Rgba8(r: 255, g: 255, b: 255))
+}
+
+@test
+fn layersNest() {
+    var canvas = Canvas(width: 2, height: 1)
+    canvas.beginLayer(opacity: 0.5)
+    canvas.fill(square(0, 0, 2), with: .Solid(Color.black))
+    canvas.beginLayer(opacity: 2, blend: .DestinationOut)
+    canvas.fill(square(0, 0, 1), with: .Solid(Color.black))
+    canvas.endLayer()
+    canvas.beginLayer(opacity: -1)
+    canvas.fill(square(0, 0, 2), with: .Solid(Color.white))
+    canvas.endLayer()
+    canvas.endLayer()
+    expect(canvas.premultipliedImage.pixels == [Rgba8(r: 0, g: 0, b: 0, a: 0), Rgba8(r: 0, g: 0, b: 0, a: 128)])
+}
+
+/// Each Porter-Duff operator on 50%-red over 50%-blue, from W3C's Fa and Fb.
+@test(arguments: [
+    (BlendMode.Clear, Rgba8(r: 0, g: 0, b: 0, a: 0)),
+    (.Copy, Rgba8(r: 128, g: 0, b: 0, a: 128)),
+    (.Destination, Rgba8(r: 0, g: 0, b: 128, a: 128)),
+    (.SourceOver, Rgba8(r: 128, g: 0, b: 64, a: 192)),
+    (.DestinationOver, Rgba8(r: 64, g: 0, b: 128, a: 192)),
+    (.SourceIn, Rgba8(r: 64, g: 0, b: 0, a: 64)),
+    (.DestinationIn, Rgba8(r: 0, g: 0, b: 64, a: 64)),
+    (.SourceOut, Rgba8(r: 64, g: 0, b: 0, a: 64)),
+    (.DestinationOut, Rgba8(r: 0, g: 0, b: 64, a: 64)),
+    (.SourceAtop, Rgba8(r: 64, g: 0, b: 64, a: 128)),
+    (.DestinationAtop, Rgba8(r: 64, g: 0, b: 64, a: 128)),
+    (.Xor, Rgba8(r: 64, g: 0, b: 64, a: 128)),
+    (.Lighter, Rgba8(r: 128, g: 0, b: 128, a: 255)),
+])
+fn porterDuffOperators(_ mode: BlendMode, _ expected: Rgba8) {
+    let src = Rgba8(r: 128, g: 0, b: 0, a: 128)
+    let dst = Rgba8(r: 0, g: 0, b: 128, a: 128)
+    let got = mode.apply(src, over: dst)
+    let close = (Int(got.r) - Int(expected.r)).abs() <= 1 && (Int(got.g) - Int(expected.g)).abs() <= 1 && (Int(got.b) - Int(expected.b)).abs() <= 1 && (Int(got.a) - Int(expected.a)).abs() <= 1
+    expect(close, "\(mode): \(got)")
+    expect(!mode.isSeparable)
+}
+
+/// Each separable blend mode of opaque colours, channel by channel: the
+/// source's (0.25, 0.75, 1) onto the backdrop's (0.5, 0.5, 0), against
+/// B(Cb, Cs) worked by hand.
+@test(arguments: [
+    (BlendMode.Multiply, F32(0.125), F32(0.375), F32(0)),
+    (.Screen, 0.625, 0.875, 1),
+    (.Overlay, 0.25, 0.75, 0),
+    (.Darken, 0.25, 0.5, 0),
+    (.Lighten, 0.5, 0.75, 1),
+    (.ColorDodge, 0.6667, 1, 0),
+    (.ColorBurn, 0, 0.3351, 0),
+    (.HardLight, 0.25, 0.75, 1),
+    (.SoftLight, 0.3775, 0.6048, 0),
+    (.Difference, 0.25, 0.25, 1),
+    (.Exclusion, 0.5, 0.5, 1),
+])
+fn separableBlendModes(_ mode: BlendMode, _ r: F32, _ g: F32, _ b: F32) {
+    let src = Rgba8(r: 64, g: 191, b: 255)
+    let dst = Rgba8(r: 128, g: 128, b: 0)
+    let got = mode.apply(src, over: dst)
+    let want = Color(r: r, g: g, b: b).rgba8
+    let close = (Int(got.r) - Int(want.r)).abs() <= 2 && (Int(got.g) - Int(want.g)).abs() <= 2 && (Int(got.b) - Int(want.b)).abs() <= 2 && got.a == 255
+    expect(close, "\(mode): \(got), not \(want)")
+    expect(mode.isSeparable)
+}
+
+@test
+fn separableModesCompositeSourceOverWhereEitherIsTransparent() {
+    let src = Rgba8(r: 0, g: 128, b: 0, a: 128)
+    expect(BlendMode.Multiply.apply(src, over: Rgba8(r: 0, g: 0, b: 0, a: 0)) == src)
+    expect(BlendMode.Screen.apply(Rgba8(r: 0, g: 0, b: 0, a: 0), over: src) == src)
+    // Translucent on translucent: cs·(1 - αb) + cb·(1 - αs) + αs·αb·B.
+    let half = BlendMode.Multiply.apply(Rgba8(r: 128, g: 0, b: 0, a: 128), over: Rgba8(r: 128, g: 0, b: 0, a: 128))
+    expect(half.r >= 191 && half.r <= 192 && half.g == 0 && half.a == 192)
+    // The colour-dodge and colour-burn ends.
+    expect(BlendMode.ColorDodge.apply(Rgba8(r: 255, g: 255, b: 0), over: Rgba8(r: 0, g: 10, b: 10)) == Rgba8(r: 0, g: 255, b: 10))
+    expect(BlendMode.ColorBurn.apply(Rgba8(r: 0, g: 255, b: 10), over: Rgba8(r: 255, g: 10, b: 10)) == Rgba8(r: 255, g: 10, b: 0))
+    expect(BlendMode.SoftLight.apply(Rgba8(r: 255, g: 255, b: 255), over: Rgba8(r: 32, g: 0, b: 255)).r > 32)
+}
+
+@test
+fn aPartlyCoveredPixelIsPartWayToTheBlend() {
+    var canvas = Canvas(width: 2, height: 1, background: Color.white)
+    canvas.blendMode = .Copy
+    canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 1.5, height: 1)), with: .Solid(Color(r: 0, g: 0, b: 0, a: 0)))
+    expect(canvas.premultipliedImage.pixels == [Rgba8(r: 0, g: 0, b: 0, a: 0), Rgba8(r: 127, g: 127, b: 127, a: 127)])
+}

@@ -4487,16 +4487,23 @@ public sealed partial class SilGen {
                 }
 
                 var holder = ExistentialBox(heldAs);
-                // A value's box is asked the type it holds, by its metadata:
-                // a box made at run time for a value an existential's buffer
-                // held (#299 step 2, sable_existential_box) is of a class of
-                // its own, laid out as this one. An object's, its class.
-                var isA = heldAs is ClassType
-                    ? block.Append(new BuiltinInst($"class_is:{holder.Name}", SilType.Bool, box))
-                    : block.Append(new BuiltinInst("metadata_equal", SilType.Bool, block.Append(new BuiltinInst("box_metadata", SilType.Metadata, box)), block.Append(new MetadataInst(heldAs))));
+                // Asked its class; and a value's box, failing that, the type
+                // it holds, by its metadata: a box made at run time for a
+                // value an existential's buffer held (#299 step 2,
+                // sable_existential_box) is of a class of its own, laid out as this one.
+                var isA = block.Append(new BuiltinInst($"class_is:{holder.Name}", SilType.Bool, box));
                 var yes = cast.AddBlock();
                 var no = cast.AddBlock();
-                block.Append(new CondBranchInst(isA, yes, [], no, []));
+                if (heldAs is ClassType) {
+                    block.Append(new CondBranchInst(isA, yes, [], no, []));
+                } else {
+                    // Not of the class: of one made at run time for the type?
+                    var asked = cast.AddBlock();
+                    block.Append(new CondBranchInst(isA, yes, [], asked, []));
+                    var held = asked.Append(new BuiltinInst("box_metadata", SilType.Metadata, box));
+                    asked.Append(new CondBranchInst(asked.Append(new BuiltinInst("metadata_equal", SilType.Bool, held, asked.Append(new MetadataInst(heldAs)))), yes, [], no, []));
+                }
+
                 block = no;
 
                 var current = yes;
@@ -7389,11 +7396,9 @@ public sealed partial class SilGen {
                                                     && (value.Type == generator.AnyErrorType() || generator.IsExistentialLayout(value.Type))
                                                     && LowerType(test.TestedType) is { } held && MetadataOf(Sub(test.TestedType)) is { } heldMetadata: {
                     var slot = NewSlot(held);
-                    var asked = value.Type is ClassType ? value : Emit(new BuiltinInst("existential_box", generator.ExistentialBoxRoot(), value));
-                    var isOne = Emit(new BuiltinInst("existential_cast", SilType.Bool, asked, heldMetadata, slot));
-                    if (asked != value) {
-                        Emit(new DestroyValueInst(asked));
-                    }
+                    var isOne = value.Type is ClassType
+                        ? Emit(new BuiltinInst("existential_cast", SilType.Bool, value, heldMetadata, slot))
+                        : AskBox(value, SilType.Bool, box => Emit(new BuiltinInst("existential_cast", SilType.Bool, box, heldMetadata, slot)));
 
                     var target = function.AddBlock();
                     Jump(new CondBranchInst(isOne, target, [], failed, []));
@@ -7444,9 +7449,7 @@ public sealed partial class SilGen {
                         return;
                     }
 
-                    var asked = Emit(new BuiltinInst("existential_box", generator.ExistentialBoxRoot(), value));
-                    var cast = Emit(new ApplyInst(Emit(new FunctionRefInst(name, type)), result, [asked]));
-                    Emit(new DestroyValueInst(asked));
+                    var cast = AskBox(value, result, box => Emit(new ApplyInst(Emit(new FunctionRefInst(name, type)), result, [box])));
                     var some = result.CaseIndex("Some");
                     var bound = function.AddBlock();
                     var payload = Payload(bound, result.Cases[some].Payload);
@@ -9543,6 +9546,30 @@ public sealed partial class SilGen {
             };
 
         /// <summary>
+        ///     What a cast, given an existential's box, answers of the
+        ///     existential (#299 step 2): its own box, borrowed, as before
+        ///     the inline buffer; or, for a value its buffer holds, a box made
+        ///     of it for the cast and let go after — the only place one is made.
+        /// </summary>
+        SilValue AskBox(SilValue existential, SilType answer, Func<SilValue, SilValue> ask) {
+            var inline = Emit(new BuiltinInst("existential_is_inline", SilType.Bool, existential));
+            var boxed = function.AddBlock();
+            var made = function.AddBlock();
+            var after = function.AddBlock();
+            var answered = after.AddArgument(answer);
+            Jump(new CondBranchInst(inline, made, [], boxed, []));
+            _current = boxed;
+            Branch(after, ask(Emit(new StructExtractInst(existential, 0))));
+            _current = made;
+            var box = Emit(new BuiltinInst("existential_box", generator.ExistentialBoxRoot(), existential));
+            var fromMade = ask(box);
+            Emit(new DestroyValueInst(box));
+            Branch(after, fromMade);
+            _current = after;
+            return answered;
+        }
+
+        /// <summary>
         ///     The cast of an existential's box to a type, applied: the value
         ///     as that type, or none (see <see cref="SilGen.ExistentialCast" />).
         /// </summary>
@@ -9570,9 +9597,7 @@ public sealed partial class SilGen {
                 return null;
             }
 
-            var held = Emit(new BuiltinInst("existential_box", generator.ExistentialBoxRoot(), existential));
-            var result = Emit(new ApplyInst(Emit(new FunctionRefInst(name, type)), type.Result, [held]));
-            Emit(new DestroyValueInst(held));
+            var result = AskBox(existential, type.Result, box => Emit(new ApplyInst(Emit(new FunctionRefInst(name, type)), type.Result, [box])));
             End(existential);
             return result;
         }
@@ -9651,9 +9676,7 @@ public sealed partial class SilGen {
                 return Missing(at, $"the result of '{Describe(at.Syntax)}' as '{target.ToDisplayString()}'");
             }
 
-            var asked = Emit(new BuiltinInst("existential_box", generator.ExistentialBoxRoot(), existential));
-            var cast = Emit(new ApplyInst(Emit(new FunctionRefInst(name, type)), result, [asked]));
-            Emit(new DestroyValueInst(asked));
+            var cast = AskBox(existential, result, box => Emit(new ApplyInst(Emit(new FunctionRefInst(name, type)), result, [box])));
             Destroy(existential);
             var some = result.CaseIndex("Some");
             var present = function.AddBlock();

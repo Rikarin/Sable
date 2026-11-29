@@ -3064,6 +3064,9 @@ public static class SilBuiltins {
             // field for a value held inline, the box's otherwise (an object's own class).
             case "existential_metadata" when operands is [StructType existential] && TypeMetadata.IsExistential(existential):
                 return new([existential], metadata);
+            // Whether its buffer holds its value: whether it has no box.
+            case "existential_is_inline" when operands is [StructType existential] && TypeMetadata.IsExistential(existential):
+                return new([existential], SilType.Bool);
             // What an existential holds, in a box: its own, copied (shared),
             // or a new one holding a copy of the value its buffer holds. What
             // a cast and the casters, which are given a box, are given.

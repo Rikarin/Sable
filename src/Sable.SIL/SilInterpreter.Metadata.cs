@@ -562,6 +562,9 @@ public sealed partial class SilInterpreter {
             case "existential_inline":
                 result = operands.Length == 0 ? null : operands[0];
                 return true;
+            case "existential_is_inline":
+                result = ((object?[])operands[0]!)[0] is null;
+                return true;
             case "existential_no_box":
                 result = null;
                 return true;

@@ -4279,11 +4279,9 @@ public sealed partial class SilGen {
             }
 
             var slot = NewSlot(wanted);
-            var asked = existential.Type is ClassType ? existential : Emit(new BuiltinInst("existential_box", generator.ExistentialBoxRoot(), existential));
-            var isOne = Emit(new BuiltinInst("existential_cast", SilType.Bool, asked, metadata, slot));
-            if (asked != existential) {
-                Emit(new DestroyValueInst(asked));
-            }
+            var isOne = existential.Type is ClassType
+                ? Emit(new BuiltinInst("existential_cast", SilType.Bool, existential, metadata, slot))
+                : AskBox(existential, SilType.Bool, box => Emit(new BuiltinInst("existential_cast", SilType.Bool, box, metadata, slot)));
 
             End(existential);
             if (Sub(conversion.Type) is not OptionalTypeSymbol) {

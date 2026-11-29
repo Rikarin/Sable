@@ -1025,6 +1025,14 @@ public sealed partial class LlvmEmitter {
                     return true;
                 }
 
+                case "existential_is_inline": {
+                    var layout = (StructType)builtin.Operands[0].Type;
+                    var box = Fresh();
+                    Line($"{box} = extractvalue {Type(layout)} {operands[0]}, {FieldSlot(layout, 0)}");
+                    Line($"{Result()} = icmp eq ptr {box}, null");
+                    return true;
+                }
+
                 case "existential_no_box":
                     _names[builtin] = "null";
                     return true;

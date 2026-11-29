@@ -2,8 +2,8 @@ namespace Sable.SIL.Tests;
 
 /// <summary>
 ///     Where lowering puts a dynamic exclusivity check (docs/02 §2.3): before
-///     every plain access to an object's field, but a read of one declared
-///     <c>let</c>, which nothing changes once it can be read.
+///     every plain access to an object's field or a global, but a read of one
+///     declared <c>let</c>, which nothing changes once it can be read.
 /// </summary>
 public sealed class ExclusivityLoweringTests {
     static (int Reads, int Changes) Checks(string function) {
@@ -37,6 +37,11 @@ public sealed class ExclusivityLoweringTests {
             fn variable(_ d: Derived) -> Int { return d.changing }
             fn variablePart(_ d: Derived) -> Int { return d.other.b }
             fn change(_ d: Derived) { d.changing = 2 }
+            let fixedGlobal = Pair(a: 5, b: 6)
+            var changingGlobal = Pair(a: 7, b: 8)
+            fn globalPart() -> Int { return fixedGlobal.b }
+            fn variableGlobal() -> Int { return changingGlobal.b }
+            fn changeGlobal() { changingGlobal.a = 9 }
             """
         );
         Assert.DoesNotContain(compilation.GetAllDiagnostics(), static d => d.Severity == DiagnosticSeverity.Error);
@@ -49,13 +54,17 @@ public sealed class ExclusivityLoweringTests {
     [Theory]
     [InlineData("inherited")]
     [InlineData("part")]
+    [InlineData("globalPart")]
     public void AReadOfALetFieldIsNotChecked(string function) => Assert.Equal((0, 0), Checks(function));
 
     [Theory]
     [InlineData("variable")]
     [InlineData("variablePart")]
+    [InlineData("variableGlobal")]
     public void AReadOfAVarFieldIs(string function) => Assert.Equal((1, 0), Checks(function));
 
-    [Fact]
-    public void AWriteIs() => Assert.Equal((0, 1), Checks("change"));
+    [Theory]
+    [InlineData("change")]
+    [InlineData("changeGlobal")]
+    public void AWriteIs(string function) => Assert.Equal((0, 1), Checks(function));
 }

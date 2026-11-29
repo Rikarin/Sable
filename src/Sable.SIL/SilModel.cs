@@ -1492,22 +1492,24 @@ public static class SharedStorage {
 
     /// <summary>
     ///     Storage that nothing changes once it can be read — an object's
-    ///     <c>let</c> field, or a part of one — so that no read of it can
-    ///     overlap a change.
+    ///     <c>let</c> field, a <c>let</c> global (set as the program starts,
+    ///     <see cref="SilModule.ConstantGlobals" />), or a part of one — so
+    ///     that no read of it can overlap a change.
     /// </summary>
-    static bool IsImmutable(SilValue address) =>
+    static bool IsImmutable(SilModule module, SilValue address) =>
         address switch {
             RefElementAddrInst { Reference.Type: ClassType type } field => type.LetFields.Contains(field.Field),
-            StructElementAddrInst element => IsImmutable(element.Address),
-            TupleElementAddrInst element => IsImmutable(element.Address),
-            EnumPayloadAddrInst element => IsImmutable(element.Address),
+            GlobalAddrInst global => module.ConstantGlobals.Contains(global.Global),
+            StructElementAddrInst element => IsImmutable(module, element.Address),
+            TupleElementAddrInst element => IsImmutable(module, element.Address),
+            EnumPayloadAddrInst element => IsImmutable(module, element.Address),
             _ => false,
         };
 
     /// <summary>
     ///     Puts an <c>access_check_read</c> or <c>access_check_modify</c> before
     ///     every plain access to shared storage, as lowered, but a read of what
-    ///     never changes: an object's <c>let</c> field. Explicit, the
+    ///     never changes: an object's <c>let</c> field, a <c>let</c> global. Explicit, the
     ///     checks are what the passes move and copy: inlined, a callee's
     ///     access through an inout parameter becomes one through the caller's
     ///     field, which is the access in progress and must not be checked
@@ -1517,7 +1519,7 @@ public static class SharedStorage {
     public static void InsertChecks(SilModule module) {
         foreach (var block in module.Functions.SelectMany(static f => f.Blocks)) {
             for (var i = 0; i < block.Instructions.Count; i++) {
-                if (CheckedAccessOf(block.Instructions[i]) is not var (address, modify) || !modify && IsImmutable(address)) {
+                if (CheckedAccessOf(block.Instructions[i]) is not var (address, modify) || !modify && IsImmutable(module, address)) {
                     continue;
                 }
 

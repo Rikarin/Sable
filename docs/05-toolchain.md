@@ -299,8 +299,11 @@ the struct — a function pointer a `CFunction`, `...` is `CVarArg...`, and a
 function given a pointer is `unsafe` (docs/06, "Calling C", has an example). What
 cannot cross — a union, a struct with an array or a bit-field in it, by value;
 `va_list` — is listed in a comment. `sable toolchain` installs
-toolchains side by side in `$SABLE_HOME/toolchains/<version>` from a build
-(`--from <directory or archive>`; there is no release server yet), and `pin`
+toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded
+from the GitHub release of that version for this platform and checked
+against its `SHA256SUMS` (or from `$SABLE_RELEASES`, a URL or a directory
+laid out the same way), or from a build (`--from <directory or archive>`);
+`tools/release/install.sh` does the same from a shell, and `pin`
 writes `sable-toolchain` at the workspace root, after which the `sable` on
 the path hands every command there to the pinned toolchain — or stops,
 naming how to install it.
@@ -1507,9 +1510,10 @@ clean` removes everything, the records too. `sable cache warm [--target <triple>
 profile needs now: the runtime, and the standard library alone and with each
 module a program may import (`--import <Module>` for one set). With
 `--into <dir>` it writes them to `<dir>` instead: a release of the compiler
-carries the host's in a `cache/` directory beside `sable`, which is read as
+carries the host's library alone (an entry per module set is 5–25 MB, too
+many to ship) in a `cache/` directory beside `sable`, which is read as
 prebuilt and never written (`tools/release/package.sh`), so a first build
-on a fresh machine compiles only the program. Another target's entries are
+on a fresh machine with the same clang compiles only the program. Another target's entries are
 made in the user's cache on first use.
 
 **The library, known to check cleanly.** A standard library unit in the

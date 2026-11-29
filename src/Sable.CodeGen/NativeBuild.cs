@@ -220,6 +220,22 @@ public static class NativeBuild {
             : null;
     }
 
+    /// <summary>
+    ///     What to say when <see cref="CompilerPath" /> cannot be run: the C
+    ///     compiler is not part of the toolchain, so the message says how to
+    ///     get one here, or how to point at one that is installed elsewhere.
+    /// </summary>
+    public static string MissingCompilerMessage {
+        get {
+            var install = Host switch {
+                NativePlatform.MacOS => "install Apple's with 'xcode-select --install', or LLVM's with 'brew install llvm'",
+                NativePlatform.Windows => "install LLVM's with 'winget install LLVM.LLVM' (it needs Visual Studio's C++ build tools for the C runtime and the Windows SDK)",
+                _ => "install clang and lld with your package manager, such as 'apt-get install clang lld' or 'dnf install clang lld'",
+            };
+            return $"cannot run '{CompilerPath}': sable compiles through clang, which is not installed with it; {install}, or set CC to a clang that can link for this platform";
+        }
+    }
+
     /// <summary>True when a C compiler can be run here.</summary>
     public static bool IsAvailable() {
         try {

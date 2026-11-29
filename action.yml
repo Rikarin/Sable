@@ -1,0 +1,107 @@
+# The Sable toolchain in a GitHub Actions job:
+#
+#     - uses: Rikarin/Sable@v0.5.0
+#     - run: sable test
+#
+# Installs a released toolchain with tools/release/install.sh (this ref's
+# copy), puts sable on the path, makes sure there is a clang to compile
+# through, and keeps the build cache between runs. Linux (x64, arm64) and
+# macOS (arm64) runners.
+name: Set up Sable
+description: Install the Sable toolchain and put sable on the path
+author: Rikarin
+branding:
+  icon: code
+  color: orange
+
+inputs:
+  version:
+    description: >-
+      The toolchain to install: a version such as 0.5.0, or 'latest'. By
+      default the one the workspace pins in its sable-toolchain file, else the
+      latest release.
+    required: false
+    default: ""
+  working-directory:
+    description: Where to look for the sable-toolchain pin and sable.lock.
+    required: false
+    default: "."
+  cache:
+    description: Keep $SABLE_HOME/cache (built libraries and fetched packages) between runs.
+    required: false
+    default: "true"
+
+outputs:
+  version:
+    description: The toolchain installed.
+    value: ${{ steps.install.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - id: version
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        REQUESTED: ${{ inputs.version }}
+      run: |
+        if [[ $RUNNER_OS != Linux && $RUNNER_OS != macOS ]]; then
+          echo "::error::there is no release of sable for $RUNNER_OS runners yet"
+          exit 1
+        fi
+        version=${REQUESTED#v}
+        if [[ -z $version ]]; then
+          # The nearest pin at or above the directory, as sable finds it.
+          dir=$PWD
+          while [[ -z $version ]]; do
+            if [[ -f $dir/sable-toolchain ]]; then
+              # Its first line that is not blank or a comment, as Toolchains.Pin reads it.
+              version=$(awk '{ gsub(/^[ \t\r]+|[ \t\r]+$/, "") } $0 != "" && substr($0, 1, 1) != "#" { print; exit }' "$dir/sable-toolchain")
+              [[ -n $version ]] && echo "Using the pin in $dir/sable-toolchain"
+            fi
+            [[ $dir == / ]] && break
+            dir=$(dirname "$dir")
+          done
+        fi
+        [[ -n $version ]] || version=latest
+        echo "requested=$version" >> "$GITHUB_OUTPUT"
+        echo "home=${SABLE_HOME:-$HOME/.sable}" >> "$GITHUB_OUTPUT"
+        echo "SABLE_HOME=${SABLE_HOME:-$HOME/.sable}" >> "$GITHUB_ENV"
+
+    - id: install
+      shell: bash
+      env:
+        REQUESTED: ${{ steps.version.outputs.requested }}
+      run: |
+        if [[ $REQUESTED == latest ]]; then
+          "$GITHUB_ACTION_PATH/tools/release/install.sh"
+        else
+          "$GITHUB_ACTION_PATH/tools/release/install.sh" --version "$REQUESTED"
+        fi
+        echo "$SABLE_HOME/bin" >> "$GITHUB_PATH"
+        version=$("$SABLE_HOME/bin/sable" --version | awk '{ print $2 }')
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        if ! command -v "${CC:-clang}" > /dev/null; then
+          if [[ $RUNNER_OS == Linux ]]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+          else
+            echo "::error::there is no '${CC:-clang}' to compile through: install Xcode's command line tools"
+            exit 1
+          fi
+        fi
+        "${CC:-clang}" --version | head -n 1
+
+    - id: lock
+      if: inputs.cache == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: echo "hash=$(cat sable.lock 2>/dev/null | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+    - if: inputs.cache == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.version.outputs.home }}/cache
+        key: sable-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ steps.lock.outputs.hash }}
+        restore-keys: |
+          sable-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-
+

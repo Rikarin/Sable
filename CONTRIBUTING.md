@@ -58,9 +58,32 @@ benchmarks/  the benchmark suite and its history
 tools/       Sable.Syntax.Generator  generates the node classes
                Sable.Visualiser        the syntax-tree visualiser
                and the scripts for benchmarks, fuzzing, Linux tests, the debugger
-               and packaging a release (release/package.sh)
+               and releasing (release/: package.sh, install.sh, the Dockerfile)
 tests/       the test suite
+action.yml   the GitHub Action that installs a released toolchain
 ```
+
+## Releasing
+
+A release is a version tag. Set `<Version>` in
+`src/Sable.Driver/Sable.Driver.csproj` (what `sable --version` prints), merge
+it, then tag that commit: either make a release on GitHub with a new tag
+`v0.5.0`, writing its title and notes there, or push the tag, and the release is
+made with notes generated from the commits:
+
+```bash
+git tag v0.5.0 && git push origin v0.5.0
+```
+
+[release.yml](.github/workflows/release.yml) then packages the toolchain on
+Linux x64, Linux arm64 and macOS arm64 (`tools/release/package.sh`: a
+self-contained, ReadyToRun `sable` with the standard library's build cache
+prewarmed), installs each package with `tools/release/install.sh` and builds a
+program with it, and puts the archives, `SHA256SUMS` and `install.sh` on the
+GitHub release and the Linux archives as `ghcr.io/rikarin/sable:<version>` and
+`:latest`. The tag must match the version, or nothing is published. Dispatched
+on a branch (`gh workflow run release.yml --ref <branch>`), it does everything
+but publish.
 
 ## The tests
 

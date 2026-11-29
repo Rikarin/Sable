@@ -181,7 +181,11 @@ public sealed class CliTests {
         Assert.True(installed.ExitCode == 0, installed.Errors);
         Assert.True(File.Exists(Path.Combine(fixture.Home, "toolchains", "9.9.9", "sable")));
         Assert.Equal(1, SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "install", "9.9.9", "--from", build).ExitCode);
-        Assert.Equal(1, SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "install", "1.2.3").ExitCode);
+        // A release that is not there, from a release server that is a directory: never the network.
+        var noReleases = new Dictionary<string, string?> { [Toolchains.ReleasesVariable] = Directory.CreateDirectory(Path.Combine(fixture.Root, "no-releases")).FullName };
+        var absent = SableProcess.Run(fixture.Root, fixture.Home, noReleases, "toolchain", "install", "1.2.3");
+        Assert.Equal(1, absent.ExitCode);
+        Assert.Contains("there is no toolchain 1.2.3", absent.Errors, StringComparison.Ordinal);
 
         var list = SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "list");
         Assert.Contains($"{Toolchains.RunningVersion} (this one)", list.Output, StringComparison.Ordinal);
@@ -205,6 +209,51 @@ public sealed class CliTests {
 
         Assert.Equal(0, SableProcess.Run(app, fixture.Home, "toolchain", "pin", Toolchains.RunningVersion).ExitCode);
         Assert.Equal(0, SableProcess.Run(app, fixture.Home, "check").ExitCode);
+    }
+
+    /// <summary>
+    ///     <c>sable toolchain install &lt;version&gt;</c> from a release server —
+    ///     here a directory laid out as GitHub's releases are, as
+    ///     release.yml publishes them — checked against its SHA256SUMS.
+    /// </summary>
+    [Fact]
+    public void ToolchainsInstallFromARelease() {
+        // No toolchain is released for Windows or Intel Macs yet.
+        if (OperatingSystem.IsWindows() || Toolchains.ReleasePlatform is not { } platform) {
+            return;
+        }
+
+        using var fixture = new PackageFixture();
+        var name = $"sable-9.9.8-{platform}";
+        var fake = fixture.Write($"staging/{name}/sable", "#!/bin/sh\necho \"toolchain 9.9.8: $*\"\n");
+        File.SetUnixFileMode(fake, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var releases = Path.Combine(fixture.Root, "releases");
+        var release = Directory.CreateDirectory(Path.Combine(releases, "v9.9.8")).FullName;
+        var archive = Path.Combine(release, name + ".tar.gz");
+        using (var file = File.Create(archive))
+        using (var gzip = new System.IO.Compression.GZipStream(file, System.IO.Compression.CompressionLevel.Fastest)) {
+            System.Formats.Tar.TarFile.CreateFromDirectory(Path.Combine(fixture.Root, "staging"), gzip, includeBaseDirectory: false);
+        }
+
+        var sum = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(archive)));
+        var environment = new Dictionary<string, string?> { [Toolchains.ReleasesVariable] = releases };
+
+        // A checksum that does not match installs nothing.
+        File.WriteAllText(Path.Combine(release, "SHA256SUMS"), $"{new string('0', 64)}  {name}.tar.gz\n");
+        var tampered = SableProcess.Run(fixture.Root, fixture.Home, environment, "toolchain", "install", "9.9.8");
+        Assert.Equal(1, tampered.ExitCode);
+        Assert.Contains("does not match its checksum", tampered.Errors, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Path.Combine(fixture.Home, "toolchains", "9.9.8")));
+
+        File.WriteAllText(Path.Combine(release, "SHA256SUMS"), $"{new string('1', 64)}  other.tar.gz\n{sum}  {name}.tar.gz\n");
+        var installed = SableProcess.Run(fixture.Root, fixture.Home, environment, "toolchain", "install", "9.9.8");
+        Assert.True(installed.ExitCode == 0, installed.Errors);
+        Assert.True(File.Exists(Path.Combine(fixture.Home, "toolchains", "9.9.8", "sable")));
+        Assert.Contains("9.9.8", SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "list").Output, StringComparison.Ordinal);
+
+        var again = SableProcess.Run(fixture.Root, fixture.Home, environment, "toolchain", "install", "9.9.8");
+        Assert.Equal(1, again.ExitCode);
+        Assert.Contains("already installed", again.Errors, StringComparison.Ordinal);
     }
 
     const string Header = """

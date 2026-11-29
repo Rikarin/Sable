@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Formats.Tar;
 using System.IO.Compression;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using Sable.Driver.Packages;
 
 namespace Sable.Driver;
@@ -24,9 +26,11 @@ public sealed record InstalledToolchain(string Version, string Directory);
 ///         installs it, never a silent build with another.
 ///     </para>
 ///     <para>
-///         There is no release server yet, so <c>install</c> takes a toolchain
-///         from a build of it: a directory with <c>sable</c> (or
-///         <c>sable.dll</c>) in it, or a <c>.tar</c> or <c>.tar.gz</c> of one.
+///         <c>install</c> downloads a released toolchain — the archive a GitHub
+///         release carries for this platform (.github/workflows/release.yml),
+///         checked against the release's <c>SHA256SUMS</c> — or takes one from
+///         a build of it: a directory with <c>sable</c> (or <c>sable.dll</c>)
+///         in it, or a <c>.tar</c> or <c>.tar.gz</c> of one.
 ///     </para>
 /// </remarks>
 public static class Toolchains {
@@ -57,6 +61,104 @@ public static class Toolchains {
     }
 
     public static string Directory(string home) => Path.Combine(home, "toolchains");
+
+    /// <summary>
+    ///     Where released toolchains are downloaded from, when set: a URL, or a
+    ///     directory laid out as a release server is,
+    ///     <c>v&lt;version&gt;/sable-&lt;version&gt;-&lt;platform&gt;.tar.gz</c>
+    ///     beside <c>v&lt;version&gt;/SHA256SUMS</c>.
+    /// </summary>
+    public const string ReleasesVariable = "SABLE_RELEASES";
+
+    /// <summary>The release server when <see cref="ReleasesVariable" /> is not set: the repository's GitHub releases.</summary>
+    public const string DefaultReleases = "https://github.com/Rikarin/Sable/releases/download";
+
+    /// <summary>The release server in effect: <see cref="ReleasesVariable" />'s, else <see cref="DefaultReleases" />.</summary>
+    public static string Releases =>
+        Environment.GetEnvironmentVariable(ReleasesVariable) is { Length: > 0 } releases ? releases : DefaultReleases;
+
+    /// <summary>
+    ///     The platform a release is packaged for that runs here, as its
+    ///     archive names it (.NET's runtime identifier, which
+    ///     tools/release/package.sh publishes for); null where there is none.
+    /// </summary>
+    public static string? ReleasePlatform =>
+        (OperatingSystem.IsLinux(), OperatingSystem.IsMacOS(), RuntimeInformation.OSArchitecture) switch {
+            (true, _, Architecture.X64) => "linux-x64",
+            (true, _, Architecture.Arm64) => "linux-arm64",
+            (_, true, Architecture.Arm64) => "osx-arm64",
+            _ => null,
+        };
+
+    /// <summary>
+    ///     Downloads the released toolchain <paramref name="version" /> for this
+    ///     platform from <paramref name="releases" /> (see
+    ///     <see cref="ReleasesVariable" />), checks it against the release's
+    ///     checksums and installs it; returns where.
+    /// </summary>
+    public static string Download(string home, string version, string releases) {
+        CheckVersion(version);
+        var target = Path.Combine(Directory(home), version);
+        if (System.IO.Directory.Exists(target)) {
+            throw new PackageException($"toolchain {version} is already installed at {target}");
+        }
+
+        var platform = ReleasePlatform
+            ?? throw new PackageException($"no toolchain is released for {RuntimeInformation.OSDescription} on {RuntimeInformation.OSArchitecture}: build one from source and install it with 'sable toolchain install {version} --from <build>'");
+        var name = $"sable-{version}-{platform}.tar.gz";
+        var temporary = System.IO.Directory.CreateTempSubdirectory("sable-toolchain-");
+        try {
+            var archive = Path.Combine(temporary.FullName, name);
+            Fetch(releases, $"v{version}/{name}", archive, $"there is no toolchain {version} for {platform} at {releases}");
+            var sums = Path.Combine(temporary.FullName, "SHA256SUMS");
+            Fetch(releases, $"v{version}/SHA256SUMS", sums, $"the release of {version} at {releases} has no SHA256SUMS to check {name} against");
+            var expected = File.ReadLines(sums)
+                .Select(static l => l.Split(' ', 2, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                .FirstOrDefault(p => p is [_, var file] && file.TrimStart('*') == name)?[0]
+                ?? throw new PackageException($"the SHA256SUMS of {version} does not list {name}");
+            string actual;
+            using (var stream = File.OpenRead(archive)) {
+                actual = Convert.ToHexStringLower(SHA256.HashData(stream));
+            }
+
+            if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase)) {
+                throw new PackageException($"{name} does not match its checksum in the release's SHA256SUMS, so it was not installed");
+            }
+
+            return Install(home, version, archive);
+        } finally {
+            temporary.Delete(true);
+        }
+    }
+
+    /// <summary>Copies <paramref name="path" /> under <paramref name="releases" />, a URL or a directory, to <paramref name="destination" />.</summary>
+    static void Fetch(string releases, string path, string destination, string missing) {
+        if (!releases.Contains("://", StringComparison.Ordinal)) {
+            var source = Path.Combine(releases, path);
+            if (!File.Exists(source)) {
+                throw new PackageException(missing);
+            }
+
+            File.Copy(source, destination);
+            return;
+        }
+
+        var url = releases.TrimEnd('/') + "/" + path;
+        try {
+            using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+            using var response = client.Send(new HttpRequestMessage(HttpMethod.Get, url), HttpCompletionOption.ResponseHeadersRead);
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound) {
+                throw new PackageException(missing);
+            }
+
+            response.EnsureSuccessStatusCode();
+            using var body = response.Content.ReadAsStream();
+            using var file = File.Create(destination);
+            body.CopyTo(file);
+        } catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException) {
+            throw new PackageException($"cannot download {url}: {e.Message}");
+        }
+    }
 
     /// <summary>Every toolchain installed under <paramref name="home" />, by version.</summary>
     public static IReadOnlyList<InstalledToolchain> Installed(string home) {
@@ -165,7 +267,7 @@ public static class Toolchains {
         var home = PackageEnvironment.HomeFromProcess;
         var installed = Installed(home).FirstOrDefault(t => t.Version == version);
         if (installed is null || Entry(installed.Directory) is not { } entry) {
-            Console.Error.WriteLine($"error: {file} pins toolchain {version}, which is not installed (this is {RunningVersion}); install it with 'sable toolchain install {version} --from <build>', or change the pin with 'sable toolchain pin {RunningVersion}'");
+            Console.Error.WriteLine($"error: {file} pins toolchain {version}, which is not installed (this is {RunningVersion}); install it with 'sable toolchain install {version}', or change the pin with 'sable toolchain pin {RunningVersion}'");
             return 1;
         }
 

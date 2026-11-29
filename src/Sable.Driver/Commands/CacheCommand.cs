@@ -133,7 +133,7 @@ public sealed class CacheCommand : PackageCommand {
         return Guard(() => {
             var environment = Environment;
             if (!NativeObjects.CompilerAvailable) {
-                environment.Error.WriteLine($"error: cannot run '{NativeBuild.CompilerPath}'; set CC to a clang that can link for this platform");
+                environment.Error.WriteLine($"error: {NativeBuild.MissingCompilerMessage}");
                 return 1;
             }
 

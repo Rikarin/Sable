@@ -101,12 +101,43 @@ a side cannot be -1.0
 
 ### Install
 
-Sable has no binary releases yet; you build the toolchain from source. You
-need:
+On Linux (x86-64, arm64) and macOS (Apple silicon), install the latest release,
+or update to it, with:
 
-- the [.NET 11 SDK](https://dotnet.microsoft.com/download)
-- `clang` (or set `$CC` to a clang that can link for your machine)
-- `lldb`, only for `sable debug`
+```bash
+curl -fsSL https://github.com/Rikarin/Sable/releases/latest/download/install.sh | sh
+```
+
+It installs into `~/.sable/toolchains/<version>` (set `SABLE_HOME` to move it),
+points `~/.sable/bin/sable` at it, and checks the download against the release's
+`SHA256SUMS`. Add `~/.sable/bin` to your `PATH`, then:
+
+```bash
+sable --version
+```
+
+Sable compiles through `clang`, which it does not install: on macOS run
+`xcode-select --install`; on Linux install `clang` and `lld` with your package
+manager. You need `lldb` only for `sable debug`. `sable toolchain install
+<version>` installs other versions beside it, and `sable toolchain pin` picks one
+for a workspace.
+
+The release is also a container image with clang included:
+
+```bash
+docker run --rm -v "$PWD":/work ghcr.io/rikarin/sable:latest build
+```
+
+In GitHub Actions, the repository is an action that installs the toolchain your
+workspace pins (or the latest), puts `sable` on the path and caches builds:
+
+```yaml
+- uses: Rikarin/Sable@v0.5.0
+- run: sable build
+```
+
+Elsewhere (Windows support is in progress, and Intel Macs), build from source
+with the [.NET 11 SDK](https://dotnet.microsoft.com/download) and clang:
 
 ```bash
 git clone https://github.com/Rikarin/Sable.git
@@ -115,15 +146,6 @@ git clone https://github.com/Rikarin/Sable.git
 ```bash
 cd Sable && dotnet publish src/Sable.Driver -c Release -o ~/.sable/bin
 ```
-
-Then add `~/.sable/bin` to your `PATH`, and check it works:
-
-```bash
-sable --version
-```
-
-Supported platforms are macOS (Apple silicon and Intel) and Linux (x86-64 and
-arm64). Windows support is in progress.
 
 ### Your first program
 

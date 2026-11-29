@@ -1,0 +1,250 @@
+# Releases the toolchain when a version tag is pushed: packages it on each
+# platform it ships for (tools/release/package.sh), checks each package
+# installs and builds a program in both profiles through
+# tools/release/install.sh, then publishes the archives and their SHA256SUMS
+# on the GitHub release and the Linux ones as a container image on ghcr.io
+# (tools/release/Dockerfile).
+#
+# The tag can come either way:
+# - A release made on GitHub, with its title and notes, which creates the tag:
+#   the archives are uploaded into it and its notes are left as written.
+# - `git tag v0.5.0 && git push origin v0.5.0`: the release is made here,
+#   titled "Sable <version>", with notes generated from the commits.
+# Should a tag made with a release not start this workflow, `gh workflow run
+# release.yml --ref v0.5.0` runs it for that tag.
+#
+# The tag must be the version in src/Sable.Driver/Sable.Driver.csproj, which is
+# what `sable --version` prints: the version is written in one place.
+#
+# Dispatched on a branch (`gh workflow run release.yml --ref <branch>`), it
+# packages and checks everything and publishes nothing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: version
+        run: |
+          version=$(sed -n 's|.*<Version>\(.*\)</Version>.*|\1|p' src/Sable.Driver/Sable.Driver.csproj)
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            if [[ $GITHUB_REF_NAME != "v$version" ]]; then
+              echo "::error::the tag is $GITHUB_REF_NAME, but Sable.Driver.csproj's version is $version: tag v$version, or change the version first"
+              exit 1
+            fi
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # Each platform is packaged on itself: the build cache in a package is warmed
+  # by the sable it ships with, for the host (package.sh). It is used where the
+  # installed clang is the one that warmed it, and rebuilt otherwise.
+  package:
+    name: Package (${{ matrix.rid }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, rid: linux-x64 }
+          - { os: ubuntu-24.04-arm, rid: linux-arm64 }
+          - { os: macos-15, rid: osx-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      ARCHIVE: sable-${{ needs.version.outputs.version }}-${{ matrix.rid }}.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The commit goes into the version `sable --version` prints.
+          fetch-depth: 1
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+
+      - name: Install clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+
+      - name: Package
+        run: tools/release/package.sh "$RUNNER_TEMP/sable" --rid ${{ matrix.rid }} --archive "dist/$ARCHIVE"
+
+      # From the archive alone, as a user would: the install script given the
+      # file instead of a download, into a home of its own, then a package
+      # built, run and tested with what it installed.
+      - name: Install and build a program
+        env:
+          SABLE_HOME: ${{ runner.temp }}/home
+        run: |
+          tools/release/install.sh --archive "dist/$ARCHIVE"
+          sable="$SABLE_HOME/bin/sable"
+          "$sable" --version
+          cd "$RUNNER_TEMP"
+          "$sable" new hello
+          cd hello
+          "$sable" run | tee output.txt
+          grep -q "Hello, world!" output.txt
+          "$sable" build --release
+          ./target/release/hello | grep -q "Hello, world!"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.rid }}
+          path: dist/${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: [version, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum sable-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Release
+        if: needs.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          files=(dist/sable-*.tar.gz dist/SHA256SUMS tools/release/install.sh)
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            # Made on GitHub with its own notes: only the files go in, replacing
+            # any an earlier run of this tag uploaded.
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+              --title "Sable $VERSION" --generate-notes --verify-tag
+          fi
+
+  # The published release as a user gets it: through the action (action.yml),
+  # which downloads it with install.sh and checks it against SHA256SUMS.
+  action:
+    name: Action (${{ matrix.os }})
+    needs: [version, publish]
+    if: needs.version.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: sable
+        uses: ./
+        with:
+          version: ${{ needs.version.outputs.version }}
+
+      - name: Build a program
+        env:
+          INSTALLED: ${{ steps.sable.outputs.version }}
+          EXPECTED: ${{ needs.version.outputs.version }}
+        run: |
+          [[ $INSTALLED == "$EXPECTED" ]] || { echo "::error::the action installed $INSTALLED, not $EXPECTED"; exit 1; }
+          cd "$RUNNER_TEMP"
+          sable new hello
+          cd hello
+          sable run | grep -q "Hello, world!"
+
+  # ghcr.io/<owner>/sable:<version> and :latest, for linux/amd64 and
+  # linux/arm64, from the Linux archives above: the image is the release, not
+  # another build of it.
+  image:
+    name: Container image
+    needs: [version, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: tools/release/dist
+          pattern: linux-*
+          merge-multiple: true
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        if: needs.version.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/sable" >> "$GITHUB_ENV"
+
+      # The image builds and runs a program before anything is pushed: on
+      # amd64, natively (arm64's archive was checked on arm64 above; under
+      # QEMU a build here would take most of an hour).
+      - name: Check the image
+        run: |
+          docker buildx build --platform linux/amd64 --load -t sable-check \
+            --build-arg VERSION="$VERSION" tools/release
+          docker run --rm --entrypoint sh sable-check -c \
+            'cd /tmp && sable new hello && cd hello && sable run' | tee output.txt
+          grep -q "Hello, world!" output.txt
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: tools/release
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ env.VERSION }}
+          push: ${{ needs.version.outputs.publish == 'true' }}
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.VERSION }}

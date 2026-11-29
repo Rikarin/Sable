@@ -855,6 +855,23 @@ and reads an array literal made 500,001 allocations and makes 1. Orders' four
 million releases, all of blocks in the frame, are none (#188); a loop
 whose body branches, and a local function's context, allocate nothing.
 
+The programs' frames, in bytes (`clang -O2 -fstack-usage` of the `-O2` IR,
+arm64 macOS): `main`'s, and in brackets every function of the program's own
+module's together. Before is the commit before the headers went
+(d760169c), after is with them (4e2770f5), and master is 3f24420c, after
+fields were reached by typed GEPs and much else; no program makes an array
+literal in its frame, so the arrays' change leaves these as they are.
+
+| Program      | Before      | After      | Master     |
+|--------------|-------------|------------|------------|
+| binary-trees | 480 (736)   | 320 (576)  | 320 (544)  |
+| kernels      | 528 (1104)  | 384 (960)  | 384 (960)  |
+| nbody        | 480 (736)   | 320 (672)  | 320 (656)  |
+| orders       | 784 (960)   | 688 (864)  | 688 (848)  |
+| shapes       | 480 (704)   | 320 (544)  | 320 (528)  |
+| sort         | 464 (1152)  | 304 (992)  | 320 (928)  |
+| words        | 544 (1040)  | 416 (912)  | 400 (640)  |
+
 ### 3.8 Exit criteria
 
 - [x] A benchmark suite exists and is tracked per-commit — `benchmarks/`

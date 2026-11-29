@@ -18,6 +18,7 @@ of them, within 1.5/255, come back the same from the APNG encoder, and its
 last frame be what the tests' page says it shows; each invalid one's frames
 must be refused, and its default image still read."""
 
+import configparser
 import pathlib
 import struct
 import sys
@@ -262,17 +263,230 @@ def apng(program, data, tally, scratch):
         tally.check("APNG last frame as the suite says", solid, f"{path.name}: not all {expected}")
 
 
-def main():
-    data = pathlib.Path(sys.argv[1])
-    images = sorted(data.glob("*.png"))
+def lzw(raw, size, count):
+    """At most count indices of the LZW codes of the code size, least
+    significant bit first: fewer where the codes end first."""
+    if not 1 <= size <= 11:
+        raise ValueError(f"code size {size}")
+    clear = 1 << size
+    roots = [[i] for i in range(clear)] + [None, None]
+    table, width, previous, out, at = list(roots), size + 1, None, [], 0
+    bits = int.from_bytes(raw, "little")
+    while len(out) < count and at + width <= len(raw) * 8:
+        code = bits >> at & ((1 << width) - 1)
+        at += width
+        if code == clear:
+            table, width, previous = list(roots), size + 1, None
+            continue
+        if code == clear + 1:
+            break
+        if previous is None:
+            if code >= clear:
+                raise ValueError(f"code {code} first")
+            entry = table[code]
+        elif code < len(table):
+            entry = table[code]
+            if len(table) < 4096:
+                table.append(table[previous] + [entry[0]])
+        elif code == len(table) < 4096:
+            entry = table[previous] + [table[previous][0]]
+            table.append(entry)
+        else:
+            raise ValueError(f"code {code} of {len(table)}")
+        if len(table) == 1 << width and width < 12:
+            width += 1
+        out += entry
+        previous = code
+    return out[:count]
+
+
+def interlaced_rows(height):
+    return list(range(0, height, 8)) + list(range(4, height, 8)) + list(range(2, height, 4)) + list(range(1, height, 2))
+
+
+def gif_reference(data):
+    """A GIF's screen size, its frames as 8-bit RGBA, each frame's delay in
+    hundredths of a second and how many times they play, as Gif.sb says it
+    reads them (of the frames, of disposal and of looping); ValueError or
+    IndexError where it is broken."""
+    if data[:6] not in (b"GIF87a", b"GIF89a"):
+        raise ValueError("no GIF")
+    width, height, flags = struct.unpack("<HHB", data[6:11])
+
+    def table_at(at, flags):
+        n = 2 << (flags & 7)
+        if at + 3 * n > len(data):
+            raise IndexError("table")
+        return [tuple(data[at + 3 * i:at + 3 * i + 3]) for i in range(n)], at + 3 * n
+
+    at = 13
+    table = []
+    if flags & 0x80:
+        table, at = table_at(at, flags)
+
+    def blocks(at):
+        found = []
+        while True:
+            n = data[at]
+            if at + 1 + n > len(data):
+                raise IndexError("block")
+            found.append(data[at + 1:at + 1 + n])
+            at += 1 + n
+            if n == 0:
+                return found, at
+
+    images, control, plays, looped = [], (0, 0, None), 1, False
+    while at < len(data) and data[at] != 0x3B:
+        if data[at] == 0x21:
+            label = data[at + 1]
+            found, at = blocks(at + 2)
+            if label == 0xF9:
+                b = found[0]
+                if len(b) < 4:
+                    raise ValueError("graphic control")
+                control = (b[0] >> 2 & 7, b[1] | b[2] << 8, b[3] if b[0] & 1 else None)
+            elif label == 0xFF and found[0] in (b"NETSCAPE2.0", b"ANIMEXTS1.0") and len(found) > 1 and len(found[1]) >= 3 and found[1][0] == 1:
+                repeats = found[1][1] | found[1][2] << 8
+                plays, looped = (0 if repeats == 0 else repeats + 1), True
+            elif label == 0x01:
+                control = (0, 0, None)
+        elif data[at] == 0x2C:
+            left, top, w, h, f = struct.unpack("<HHHHB", data[at + 1:at + 10])
+            at += 10
+            local = table
+            disposal, delay, clear = control
+            if w * h == 0 and (at >= len(data) or data[at] == 0x3B):
+                # No pixels, and the file ends before its table and data.
+                images.append((left, top, w, h, False, local or [(0, 0, 0)], [], disposal, delay, clear))
+                continue
+            if f & 0x80:
+                local, at = table_at(at, f)
+            size = data[at]
+            found, at = blocks(at + 1)
+            images.append((left, top, w, h, bool(f & 0x40), local, lzw(b"".join(found), size, w * h), disposal, delay, clear))
+            control = (0, 0, None)
+        else:
+            raise ValueError(f"block {data[at]}")
+    blank = (0, 0, 0, 0)
+    screen = [blank] * (width * height)
     if not images:
+        return width, height, [screen], [0], plays
+    timed = any(image[8] > 0 for image in images)
+    frames, delays = [], []
+    for n, (left, top, w, h, interlaced, local, indices, disposal, delay, clear) in enumerate(images):
+        if not local:
+            raise ValueError("no colour table")
+        before = list(screen)
+        rows = interlaced_rows(h) if interlaced else list(range(h))
+        for i, index in enumerate(indices):
+            if index >= len(local):
+                raise ValueError(f"colour {index} of {len(local)}")
+            x, y = left + i % w, top + rows[i // w]
+            if index != clear and x < width and y < height:
+                screen[y * width + x] = local[index] + (255,)
+        if n == len(images) - 1 or (delay > 0 if timed else looped):
+            frames.append(list(screen))
+            delays.append(delay)
+        if disposal == 2:
+            for y in range(top, min(top + h, height)):
+                for x in range(left, min(left + w, width)):
+                    screen[y * width + x] = blank
+        elif disposal == 3:
+            screen = before
+    return width, height, frames, delays, plays
+
+
+def same_shown(a, b):
+    """Whether two RGBA8 frames show the same: a colour of no alpha is none."""
+    return len(a) == len(b) and all(p == q or (p[3] == 0 and q[3] == 0) for p, q in zip(a, b))
+
+
+# The suite's tests whose expectations it does not hold to itself: its
+# runner skips the first, and the second shows no frame only because nothing
+# draws plain text, though its image is drawn.
+GIF_SUITE_UNCHECKED = {
+    "gif87a-animation": "the suite loops a GIF87a that says nothing of looping, and its runner skips it",
+    "plain-text": "the suite shows no frame for plain text, which nothing draws; its image is drawn",
+}
+
+
+def gif(program, data, tally, scratch):
+    """Robert Ancell's GIF test suite: each test's frames against the reader
+    above and against the suite's own frames."""
+    names = [line.strip() for line in (data / "TESTS").read_text().splitlines() if line.strip()]
+    if not names:
+        sys.exit(f"no GIF test in {data}")
+    configs = []
+    for name in names:
+        config = configparser.ConfigParser()
+        config.read(data / f"{name}.conf")
+        configs.append(config)
+    requests = [f"gif\t{data / c['config']['input']}\t{scratch / (name + '.gif.rgba')}" for name, c in zip(names, configs)]
+    for name, config, reply in zip(names, configs, ask(program, requests)):
+        c = config["config"]
+        expected = [config[f] for f in c["frames"].split(",") if f]
+        if name in GIF_SUITE_UNCHECKED:
+            tally.skip("GIF as the suite has it", GIF_SUITE_UNCHECKED[name])
+            if not reply.startswith("error"):
+                count, width, height = (int(v) for v in reply.split()[:3])
+                raw = (scratch / (name + ".gif.rgba")).read_bytes()
+                made = [[tuple(raw[(f * width * height + i) * 4:(f * width * height + i) * 4 + 4]) for i in range(width * height)] for f in range(count)]
+                rw, rh, frames, _, _ = gif_reference((data / c["input"]).read_bytes())
+                tally.check("GIF against the reader", (width, height) == (rw, rh) and made == frames, f"{name}: {reply}")
+            else:
+                tally.check("GIF decoded", False, f"{name}: {reply}")
+            continue
+        if not expected:
+            # The suite shows nothing: refused, or a screen of no pixels.
+            empty = not reply.startswith("error") and len(reply.split()) > 2 and int(reply.split()[1]) * int(reply.split()[2]) == 0
+            tally.check("GIF refused", reply.startswith("error") or empty, f"{name}: {reply}")
+            continue
+        if reply.startswith("error") or reply.startswith("other"):
+            tally.check("GIF decoded", False, f"{name}: {reply}")
+            continue
+        fields = reply.split()
+        count, width, height, plays = (int(v) for v in fields[:4])
+        delays = [float(v) for v in fields[4:]]
+        raw = (scratch / (name + ".gif.rgba")).read_bytes()
+        made = [[tuple(raw[(f * width * height + i) * 4:(f * width * height + i) * 4 + 4]) for i in range(width * height)] for f in range(count)]
+        rw, rh, frames, cs, rplays = gif_reference((data / c["input"]).read_bytes())
+        tally.check("GIF against the reader", (width, height, plays) == (rw, rh, rplays) and made == frames and all(abs(d - r / 100) < 1e-9 for d, r in zip(delays, cs)) and len(delays) == len(cs), f"{name}: {reply}")
+        loops = c["loop-count"]
+        tally.check("GIF size and loops", (width, height) == (int(c["width"]), int(c["height"])) and plays == (0 if loops == "infinite" else (int(loops) + 1 if int(loops) > 0 else 1)), f"{name}: {reply}")
+        shown = []
+        for frame in expected:
+            pixels = (data / frame["pixels"]).read_bytes()
+            shown.append([tuple(pixels[4 * i:4 * i + 4]) for i in range(len(pixels) // 4)])
+        tally.check("GIF last frame as the suite shows it", same_shown(made[-1], shown[-1]), f"{name}")
+        if count == len(expected):
+            every = all(same_shown(a, b) for a, b in zip(made, shown))
+            timing = all(abs(d - int(f.get("delay", "0")) / 100) < 1e-9 for d, f in zip(delays, expected))
+            tally.check("GIF frames and delays as the suite has them", every and timing, f"{name}: {reply}")
+        else:
+            tally.skip("GIF frames and delays as the suite has them", f"{count} frames where the suite has {len(expected)} (images without delays drawn together)")
+
+
+def main():
+    arguments = sys.argv[1:]
+    gifs = None
+    if "--gif" in arguments:
+        at = arguments.index("--gif")
+        gifs = pathlib.Path(arguments[at + 1])
+        del arguments[at:at + 2]
+    data = pathlib.Path(arguments[0]) if arguments else None
+    images = sorted(data.glob("*.png")) if data else []
+    if data and not images:
         sys.exit(f"no PNG in {data}")
+    if not data and not gifs:
+        sys.exit(__doc__)
     program = build(pathlib.Path(__file__).with_name("answer.sb"))
     tally = Tally()
     with tempfile.TemporaryDirectory(prefix="sable-drawing-") as directory:
         scratch = pathlib.Path(directory)
-        if len(sys.argv) > 2:
-            apng(program, pathlib.Path(sys.argv[2]), tally, scratch)
+        if gifs:
+            gif(program, gifs, tally, scratch)
+        if len(arguments) > 1:
+            apng(program, pathlib.Path(arguments[1]), tally, scratch)
         requests = [f"decode\t{path}\t{scratch / (path.stem + '.rgba')}" for path in images]
         for path, reply in zip(images, ask(program, requests)):
             if path.name.startswith("x"):

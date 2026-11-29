@@ -1,0 +1,412 @@
+module Sable.Drawing
+
+/// An image of indices into a palette of at most 256 colours, straight
+/// alpha: what `Quantizer` makes of an image, and what a GIF holds.
+///
+/// ```sable
+/// let indexed = IndexedImage(width: 2, height: 1, palette: [Rgba8(r: 255, g: 0, b: 0), Rgba8(r: 0, g: 0, b: 0, a: 0)], indices: [1, 0])
+/// let img = indexed.image(of: Rgba8.self)
+/// assert(img[0, 0].a == 0 && img[1, 0].r == 255)
+/// ```
+@derive(Equatable)
+public struct IndexedImage {
+    /// How many pixels wide.
+    public let width: Int
+
+    /// How many pixels high.
+    public let height: Int
+
+    /// The colours the indices name.
+    public var palette: Rgba8[>..]
+
+    /// Each pixel's index into the palette, row after row, `width` a row.
+    public var indices: U8[>..]
+
+    /// The indices into the palette, `width` a row: there must be as many as
+    /// the size holds, each less than the palette's count.
+    public init(width: Int, height: Int, palette: Rgba8[>..], indices: U8[>..]) {
+        precondition(width >= 0 && height >= 0 && indices.count == width * height, "\(indices.count) indices for an image of \(width) by \(height)")
+        precondition(palette.count <= 256, "a palette of \(palette.count) colours")
+        for i in indices {
+            precondition(Int(i) < palette.count, "index \(i) of a palette of \(palette.count)")
+        }
+        self.width = width
+        self.height = height
+        self.palette = palette
+        self.indices = indices
+    }
+
+    init(width: Int, height: Int, checkedPalette: Rgba8[>..], indices: U8[>..]) {
+        self.width = width
+        self.height = height
+        palette = checkedPalette
+        self.indices = indices
+    }
+
+    /// The image of the colours the indices name, in pixels of the kind.
+    public fn image<P: Pixel>(of kind: P.Type) -> Image<P> {
+        var colours: P[>..] = []
+        colours.reserveCapacity(palette.count)
+        for c in palette {
+            colours.append(P(rgba8: c))
+        }
+        var pixels: P[>..] = []
+        pixels.reserveCapacity(indices.count)
+        for i in indices {
+            pixels.append(colours[Int(i)])
+        }
+        return Image(width: width, height: height, pixels: pixels)
+    }
+}
+
+/// Reduces an image to a palette of so many colours, by median cut: the
+/// colours, straight RGBA, are split again and again at the median of the
+/// box whose channel spans the most, and each box becomes the mean of its
+/// colours. An image of no more colours than that keeps them exactly, and a
+/// pixel of no alpha is always (0, 0, 0, 0), a colour of its own. With
+/// dithering, each pixel's error is spread to the next ones as Floyd and
+/// Steinberg did.
+///
+/// ```sable
+/// let ramp = Image<Rgb8>(width: 64, height: 1) { x, _ in Rgb8(r: U8(x * 4), g: 0, b: 0) }
+/// let four = Quantizer(maximumColors: 4).quantized(ramp)
+/// assert(four.palette.count == 4 && four.indices[0] != four.indices[63])
+/// let exact = Quantizer().quantized(ramp)
+/// assert(exact.image(of: Rgb8.self) == ramp)
+/// ```
+@derive(Equatable, Debug)
+public struct Quantizer: Sendable {
+    /// The most colours the palette may have: 1 to 256.
+    public var maximumColors: Int
+
+    /// Whether each pixel's error is spread to its neighbours.
+    public var dithering: Bool
+
+    /// A quantizer of so many colours, dithering or not.
+    public init(maximumColors: Int = 256, dithering: Bool = false) {
+        precondition(maximumColors >= 1 && maximumColors <= 256, "a palette of \(maximumColors) colours")
+        self.maximumColors = maximumColors
+        self.dithering = dithering
+    }
+
+    /// The palette the image is reduced to: its own colours, where they are
+    /// no more than `maximumColors`.
+    ///
+    /// ```sable
+    /// let img = Image<L8>(width: 2, height: 2) { x, y in L8(value: U8((x + y) * 100)) }
+    /// assert(Quantizer().palette(for: img.view).count == 3)
+    /// ```
+    public fn palette<P: Pixel>(for image: ImageView<P>) -> Rgba8[>..] {
+        return palette(of: [image])
+    }
+
+    /// One palette for all the images, as a GIF's global colour table is.
+    public fn palette<P: Pixel>(of images: ImageView<P>[:]) -> Rgba8[>..] {
+        if let exact = exactColours(images, maximumColors) {
+            return exact.0
+        }
+        return medianCut(histogram(images), maximumColors)
+    }
+
+    /// The image reduced to the palette of `palette(for:)`.
+    public fn quantized<P: Pixel>(_ image: Image<P>) -> IndexedImage {
+        if let exact = exactColours([image.view], maximumColors) {
+            return indexedImage(image.view, exact)
+        }
+        return quantized(image, to: medianCut(histogram([image.view]), maximumColors))
+    }
+
+    /// The image reduced to the palette given, each pixel the nearest of its
+    /// colours (after the error spread to it, if dithering).
+    ///
+    /// ```sable
+    /// let img = Image<Rgb8>(width: 2, height: 1) { x, _ in Rgb8(r: U8(x * 200 + 20), g: 0, b: 0) }
+    /// let mapped = Quantizer().quantized(img, to: [Rgba8(r: 0, g: 0, b: 0), Rgba8(r: 255, g: 0, b: 0)])
+    /// assert(mapped.indices == [0, 1])
+    /// ```
+    public fn quantized<P: Pixel>(_ image: Image<P>, to palette: Rgba8[>..]) -> IndexedImage {
+        precondition(palette.count >= 1 && palette.count <= 256, "a palette of \(palette.count) colours")
+        let source = image.unpremultiplied()
+        let width = source.width
+        var clear = -1
+        for (i, c) in palette.enumerated() {
+            if c.a == 0 && clear < 0 {
+                clear = i
+            }
+        }
+        var indices: U8[>..] = []
+        indices.reserveCapacity(source.pixelCount)
+        var cache = Dictionary<U32, U8>()
+        // The error spread to this row and the next, four channels a pixel,
+        // a pixel's padding at each end.
+        var here = I32[>..](repeating: 0, count: (width + 2) * 4)
+        var next = I32[>..](repeating: 0, count: (width + 2) * 4)
+        for y in 0..<source.height {
+            let row = source.row(y)
+            for x in 0..<width {
+                let p = row[x].rgba8
+                if p.a == 0 && clear >= 0 {
+                    indices.append(U8(clear))
+                    continue
+                }
+                if !dithering {
+                    let key = packed(p)
+                    if let known = cache[key] {
+                        indices.append(known)
+                    } else {
+                        let found = U8(nearest(palette, I32(p.r), I32(p.g), I32(p.b), I32(p.a)))
+                        _ = cache.insert(found, forKey: key)
+                        indices.append(found)
+                    }
+                    continue
+                }
+                let at = (x + 1) * 4
+                let r = clampByte(I32(p.r) + here[at] / 16)
+                let g = clampByte(I32(p.g) + here[at + 1] / 16)
+                let b = clampByte(I32(p.b) + here[at + 2] / 16)
+                let a = clampByte(I32(p.a) + here[at + 3] / 16)
+                let found = nearest(palette, r, g, b, a)
+                indices.append(U8(found))
+                let chosen = palette[found]
+                let errors = [r - I32(chosen.r), g - I32(chosen.g), b - I32(chosen.b), a - I32(chosen.a)]
+                for k in 0..<4 {
+                    let e = errors[k]
+                    here[at + 4 + k] += e * 7
+                    next[at - 4 + k] += e * 3
+                    next[at + k] += e * 5
+                    next[at + 4 + k] += e
+                }
+            }
+            if dithering {
+                here = next
+                next = I32[>..](repeating: 0, count: (width + 2) * 4)
+            }
+        }
+        return IndexedImage(width: width, height: source.height, checkedPalette: palette, indices: indices)
+    }
+}
+
+@inline(always)
+fn packed(_ p: Rgba8) -> U32 => U32(p.r) << 24 | U32(p.g) << 16 | U32(p.b) << 8 | U32(p.a)
+
+@inline(always)
+fn clampByte(_ v: I32) -> I32 => v < 0 ? 0 : (v > 255 ? 255 : v)
+
+/// The colour of a pixel as the quantizer sees it: straight, and (0, 0, 0,
+/// 0) where it has no alpha.
+@inline(always)
+fn quantizerColour<P: Pixel>(_ p: P, _ mode: AlphaMode) -> Rgba8 {
+    let c = mode == .Premultiplied ? p.unpremultiplied().rgba8 : p.rgba8
+    return c.a == 0 ? Rgba8(r: 0, g: 0, b: 0, a: 0) : c
+}
+
+/// The images' colours, in the order first seen, and the index of each,
+/// where there are no more than the limit: none where there are more.
+fn exactColours<P: Pixel>(_ images: ImageView<P>[:], _ limit: Int) -> (Rgba8[>..], Dictionary<U32, U8>)? {
+    var colours: Rgba8[>..] = []
+    var index = Dictionary<U32, U8>()
+    for image in images {
+        var last: U32 = 0
+        var lastKnown = false
+        for y in 0..<image.height {
+            for p in image.row(y) {
+                let c = quantizerColour(p, image.alphaMode)
+                let key = packed(c)
+                if lastKnown && key == last {
+                    continue
+                }
+                if !index.contains(key) {
+                    if colours.count == limit {
+                        return none
+                    }
+                    _ = index.insert(U8(colours.count), forKey: key)
+                    colours.append(c)
+                }
+                last = key
+                lastKnown = true
+            }
+        }
+    }
+    if colours.isEmpty {
+        colours.append(Rgba8(r: 0, g: 0, b: 0, a: 0))
+    }
+    return (colours, index)
+}
+
+fn indexedImage<P: Pixel>(_ image: ImageView<P>, _ exact: (Rgba8[>..], Dictionary<U32, U8>)) -> IndexedImage {
+    var indices: U8[>..] = []
+    indices.reserveCapacity(image.width * image.height)
+    for y in 0..<image.height {
+        for p in image.row(y) {
+            indices.append(exact.1[packed(quantizerColour(p, image.alphaMode))]!)
+        }
+    }
+    return IndexedImage(width: image.width, height: image.height, checkedPalette: exact.0, indices: indices)
+}
+
+/// Colours of a box of median cut: the mean of those of a cell, and how many
+/// pixels have them.
+struct ColourCount {
+    var channels: (Int, Int, Int, Int)
+    var count: Int
+
+    @inline(always)
+    fn channel(_ k: Int) -> Int {
+        return match k {
+            case 0 => channels.0
+            case 1 => channels.1
+            case 2 => channels.2
+            case _ => channels.3
+        }
+    }
+}
+
+/// The images' colours gathered into cells of 5 bits a colour channel and 4
+/// of alpha, each the mean of its pixels; the colour of no alpha is one cell
+/// of its own, first.
+fn histogram<P: Pixel>(_ images: ImageView<P>[:]) -> ColourCount[>..] {
+    var cells = Dictionary<U32, Int>()
+    var sums: (Int, Int, Int, Int, Int)[>..] = []
+    var clear = 0
+    for image in images {
+        for y in 0..<image.height {
+            for p in image.row(y) {
+                let c = quantizerColour(p, image.alphaMode)
+                if c.a == 0 {
+                    clear += 1
+                    continue
+                }
+                let key = U32(c.r >> 3) << 13 | U32(c.g >> 3) << 8 | U32(c.b >> 3) << 3 | U32(c.a >> 5)
+                var at = sums.count
+                if let known = cells[key] {
+                    at = known
+                } else {
+                    _ = cells.insert(at, forKey: key)
+                    sums.append((0, 0, 0, 0, 0))
+                }
+                let s = sums[at]
+                sums[at] = (s.0 + Int(c.r), s.1 + Int(c.g), s.2 + Int(c.b), s.3 + Int(c.a), s.4 + 1)
+            }
+        }
+    }
+    var counts: ColourCount[>..] = []
+    if clear > 0 {
+        counts.append(ColourCount(channels: (0, 0, 0, 0), count: clear))
+    }
+    for s in sums {
+        let n = s.4
+        counts.append(ColourCount(channels: ((s.0 + n / 2) / n, (s.1 + n / 2) / n, (s.2 + n / 2) / n, (s.3 + n / 2) / n), count: n))
+    }
+    return counts
+}
+
+/// So many colours, or fewer, for the counts by median cut: the colour of no
+/// alpha, first where it is there, kept as it is.
+fn medianCut(_ counts: ColourCount[>..], _ limit: Int) -> Rgba8[>..] {
+    var palette: Rgba8[>..] = []
+    var rest: ColourCount[>..] = []
+    for c in counts {
+        if c.channels.3 == 0 {
+            palette.append(Rgba8(r: 0, g: 0, b: 0, a: 0))
+        } else {
+            rest.append(c)
+        }
+    }
+    if rest.isEmpty || palette.count == limit {
+        return palette.isEmpty ? [Rgba8(r: 0, g: 0, b: 0, a: 0)] : palette
+    }
+    var boxes: ColourCount[>..][>..] = [rest]
+    while boxes.count + palette.count < limit {
+        var best = -1
+        var bestChannel = 0
+        var bestScore = 0.0
+        for (i, box) in boxes.enumerated() {
+            if box.count < 2 {
+                continue
+            }
+            var population = 0
+            for c in box {
+                population += c.count
+            }
+            for k in 0..<4 {
+                var low = 255
+                var high = 0
+                for c in box {
+                    let v = c.channel(k)
+                    low = v < low ? v : low
+                    high = v > high ? v : high
+                }
+                let score = F64(high - low) * F64(population).squareRoot()
+                if high > low && score > bestScore {
+                    best = i
+                    bestChannel = k
+                    bestScore = score
+                }
+            }
+        }
+        if best < 0 {
+            break
+        }
+        var box = boxes[best]
+        let k = bestChannel
+        box.sort { $0.channel(k) < $1.channel(k) }
+        var population = 0
+        for c in box {
+            population += c.count
+        }
+        var split = 0
+        var seen = 0
+        while split < box.count - 1 && seen + box[split].count <= population / 2 {
+            seen += box[split].count
+            split += 1
+        }
+        if split == 0 {
+            split = 1
+        }
+        var low: ColourCount[>..] = []
+        var high: ColourCount[>..] = []
+        for (i, c) in box.enumerated() {
+            if i < split {
+                low.append(c)
+            } else {
+                high.append(c)
+            }
+        }
+        boxes[best] = low
+        boxes.append(high)
+    }
+    for box in boxes {
+        var sums = (0, 0, 0, 0)
+        var n = 0
+        for c in box {
+            sums = (sums.0 + c.channels.0 * c.count, sums.1 + c.channels.1 * c.count, sums.2 + c.channels.2 * c.count, sums.3 + c.channels.3 * c.count)
+            n += c.count
+        }
+        let alpha = (sums.3 + n / 2) / n
+        palette.append(Rgba8(r: U8((sums.0 + n / 2) / n), g: U8((sums.1 + n / 2) / n), b: U8((sums.2 + n / 2) / n), a: U8(alpha < 1 ? 1 : alpha)))
+    }
+    return palette
+}
+
+/// The index of the palette's colour nearest the one given, by the sum of
+/// the squares of the channels' differences: the first of those as near.
+fn nearest(_ palette: Rgba8[:], _ r: I32, _ g: I32, _ b: I32, _ a: I32) -> Int {
+    var best = 0
+    var bestDistance = I32.max
+    for i in 0..<palette.count {
+        let c = palette[i]
+        let dr = I32(c.r) - r
+        let dg = I32(c.g) - g
+        let db = I32(c.b) - b
+        let da = I32(c.a) - a
+        let d = dr * dr + dg * dg + db * db + da * da
+        if d < bestDistance {
+            best = i
+            bestDistance = d
+            if d == 0 {
+                break
+            }
+        }
+    }
+    return best
+}

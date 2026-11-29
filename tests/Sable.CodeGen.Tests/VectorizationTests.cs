@@ -558,7 +558,10 @@ public sealed class VectorizationTests {
         using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
         foreach (var call in new[] { "print(doubled([one, one + 1])[1])", "print(halves([f])[0])" }) {
             var loops = Report(Programs.Program(Maps, $"    let one = blackBox(1)\n    let f = F64(one)\n    {call}"), target);
-            Assert.True(loops.Any(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) && l.Line == 23 && l.Vectorized), call + "\n" + VectorizationReport.Format(loops));
+            // LLVM names a loop by its innermost place: the array iterator's
+            // next(), inlined into the map's loop, where the inliner keeps
+            // code where it was written (#183).
+            Assert.True(loops.Any(static l => (l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) && l.Line == 23 || l.File.EndsWith("Array+Collection.sb", StringComparison.Ordinal) && l.Line == 18) && l.Vectorized), call + "\n" + VectorizationReport.Format(loops));
         }
     }
 
@@ -672,10 +675,12 @@ public sealed class VectorizationTests {
 
         using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
         var loops = Report(Programs.Program(Filters, "    print(kept([1, 2, 3, blackBox(4)], 3))"));
-        var reduced = loops.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) || l.File.EndsWith("LazyFilterSequence.sb", StringComparison.Ordinal)).ToList();
+        // A loop is named by its innermost place, which may be the array
+        // iterator's next() inlined into it (#183).
+        var reduced = loops.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) || l.File.EndsWith("LazyFilterSequence.sb", StringComparison.Ordinal) || l.File.EndsWith("Array+Collection.sb", StringComparison.Ordinal)).ToList();
         // One loop, the reduce's, the filter's own inlined into it.
         Assert.True(reduced.Select(static l => l.Place).Distinct().Count() == 1, VectorizationReport.Format(loops));
-        Assert.All(reduced, static l => Assert.EndsWith("Sequence+Algorithms.sb", l.File, StringComparison.Ordinal));
+        Assert.All(reduced, static l => Assert.DoesNotContain("LazyFilterSequence.sb", l.File, StringComparison.Ordinal));
         if (NativeBuild.CompilerVersion is (var major, var apple) && major >= (apple ? 18 : 20)) {
             Assert.DoesNotContain(reduced, static l => l.Reasons.Any(static r =>
                 r.Text.Contains("could not determine number of loop iterations", StringComparison.Ordinal)
@@ -766,7 +771,8 @@ public sealed class VectorizationTests {
 
         using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
         var loops = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(\"\\(over([one, -one, one + 1], 0)) \\(keptChained([one, one + 1], 3))\")"));
-        var reduced = loops.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal)).ToList();
+        // Named by its innermost place, perhaps the array iterator's next() inlined into it (#183).
+        var reduced = loops.Where(static l => l.File.EndsWith("Sequence+Algorithms.sb", StringComparison.Ordinal) || l.File.EndsWith("Array+Collection.sb", StringComparison.Ordinal)).ToList();
         Assert.True(reduced.Any(static l => l.Vectorized), VectorizationReport.Format(loops));
     }
 

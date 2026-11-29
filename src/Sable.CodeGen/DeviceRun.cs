@@ -5,7 +5,7 @@ using System.Text.Json;
 namespace Sable.CodeGen;
 
 /// <summary>
-///     Running a program built for a phone (docs/05 §5.1.3): iOS's on a booted
+///     Running a program built for a phone (docs/05 §5.2.13): iOS's on a booted
 ///     simulator, installed as an app with <c>xcrun simctl</c>, and Android's
 ///     on a device or an emulator, pushed and run with <c>adb</c>. Each gives
 ///     back the program's exit status and, when asked, what it wrote.
@@ -25,7 +25,7 @@ namespace Sable.CodeGen;
 ///         An Android program is an executable pushed to
 ///         <c>/data/local/tmp</c>, where the shell user may run what it puts,
 ///         and run by <c>adb shell</c>, whose status is the program's. An APK
-///         with a JNI entry is later work (docs/05 §5.1.3 has the plan).
+///         with a JNI entry is later work (docs/05 §5.2.13 has the plan).
 ///     </para>
 /// </remarks>
 public static class DeviceRun {

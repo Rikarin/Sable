@@ -2,7 +2,7 @@ namespace Sable.CodeGen.Tests;
 
 /// <summary>
 ///     The phones' targets (#316): iOS, its simulator, and Android — what the
-///     triples are and how each builds (docs/05 §5.1.3), and a program built
+///     triples are and how each builds (docs/05 §5.2.13), and a program built
 ///     for each, run where it runs (<see cref="DeviceRun" />): on a booted iOS
 ///     simulator, installed as an app, and on the Android device or emulator
 ///     adb lists.

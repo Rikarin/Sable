@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """The golden images of Sable.Drawing's canvas, made from
-tests/lib/Sable.Drawing/golden/scenes.txt.
+tests/lib/Sable.Drawing/golden/scenes.txt and golden/text.txt.
 
     python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check] [<scene>...]
 
 With no option it renders each scene with the reference renderer below and
-writes <scene>.png beside scenes.txt. --resvg renders each with resvg instead
-(an SVG of the scene, through the `resvg` on PATH or $RESVG), which is what
-#250 asks the canvas to agree with; --check compares the renders with the
-PNGs already there and writes nothing, printing the worst pixel of each.
+writes <scene>.png beside scenes.txt; a line of text.txt is the scene
+text-<name>, its glyphs laid out by font.py as path data. --resvg renders
+each scene SVG can say with resvg instead (an SVG of the scene, through the
+`resvg` on PATH or $RESVG), which is what #250 asks the canvas to agree
+with, to golden/resvg/<scene>.png; CanvasTests and FontTests compare the
+canvas with both. --check compares the renders with the PNGs already there
+and writes nothing, printing the worst pixel of each (with --resvg, and how
+far resvg's render is from the reference's), and fails where one is more
+than 2 from its PNG.
 
 The reference renderer is written apart from Sable's, so that the two are not
 wrong the same way: it reads the path data itself, flattens curves to 1/100
@@ -34,11 +39,39 @@ premultiplied, spread padded, repeated or reflected. A clip is the product
 of its paths' exact coverages; a blend mode is W3C Compositing Level 1's
 formula on the premultiplied colours, taken as much of the way from what
 was there as the pixel is covered; a layer is its own image, composited
-with its opacity through the clip there is at its end. The SVG that
---resvg makes has only solid fills and strokes so far: the other scenes
-have no resvg render yet.
+with its opacity through the clip there is at its end.
+
+The SVG of a scene says what the canvas does in SVG 2's terms: a fill or a
+stroke is a <path>, its transform the canvas's at the time; a gradient is a
+linearGradient or radialGradient (cx, cy, r, fx, fy, fr) in user space,
+with its spreadMethod and gradientTransform, its stops cut in 64 between
+two of different alpha, as SVG interpolates them unpremultiplied and the
+canvas premultiplied; an image pattern is an <image> of its texels, spread
+as the canvas spreads them over all the canvas covers, through the
+pattern's transform, clipped by the path, its image-rendering optimizeSpeed
+(nearest) or smooth (bilinear); a clip is a clipPath of the path, each
+fill or stroke inside a group clipped by each clip there is; a blend mode is
+a mix-blend-mode on the outermost of those groups; a layer is a group with
+its opacity, isolated, clipped and blended as a fill is. What SVG cannot
+say is left to the reference renderer, and the script says why of each:
+
+  - a conic gradient (paint-conic): SVG has none;
+  - Porter-Duff operators other than source-over (blend-porter-duff, and
+    layer-nested's destination-out layer): SVG puts an element on what is
+    under it source-over or by a mix-blend-mode; its operators are
+    feComposite's, between a filter's own inputs;
+  - a stroke wider than its circle (stroke-thick): SVG's stroke is every
+    point within half its width of the path, but resvg leaves a hole at the
+    circle's centre, where the inner side of the stroke turns back on
+    itself.
+
+resvg's coverage is not exact: it finds an edge pixel's from 4 supersampled
+scanlines a row, cut at quarter pixels, and flattens curves more coarsely,
+so that its edge pixels are up to 54 of 255 from the reference's (the
+others within 3), which DrawingSupport's tolerance for it allows.
 """
 
+import base64
 import math
 import os
 import pathlib
@@ -819,6 +852,10 @@ def straight(p):
 # PNG, RGBA 8-bit only.
 
 def write_png(path, width, height, pixels):
+    path.write_bytes(png_bytes(width, height, pixels))
+
+
+def png_bytes(width, height, pixels):
     raw = bytearray()
     for y in range(height):
         raw.append(0)
@@ -827,7 +864,7 @@ def write_png(path, width, height, pixels):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
     head = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
 
 
 def read_png(path):
@@ -874,25 +911,198 @@ def paeth(a, b, c):
 
 # resvg.
 
-def svg(scene):
-    w, h = scene["width"], scene["height"]
-    r, g, b, a = scene["background"]
-    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">']
-    if a:
-        parts.append(f'<rect width="{w}" height="{h}" fill="#{r:02x}{g:02x}{b:02x}" fill-opacity="{a / 255}"/>')
-    for rule, text, data in scene["fills"]:
-        if rule not in ("stroke", "nonzero", "evenodd") or not text.startswith("#"):
-            sys.exit(f"{scene['name']}: the SVG of a scene has only solid fills and strokes so far")
-        r, g, b, a = colour(text)
-        if rule == "stroke":
-            dash = ",".join(str(v) for v in data["dash"]) or "none"
-            parts.append(f'<path fill="none" stroke="#{r:02x}{g:02x}{b:02x}" stroke-opacity="{a / 255}" stroke-width="{data["width"]}" '
-                         f'stroke-linecap="{data["cap"]}" stroke-linejoin="{data["join"]}" stroke-miterlimit="{data["limit"]}" '
-                         f'stroke-dasharray="{dash}" stroke-dashoffset="{data["offset"]}" d="{data["data"]}"/>')
+class Unsaid(Exception):
+    """What SVG cannot say of a scene, and why."""
+
+
+def matrix_text(m):
+    return "matrix(" + " ".join(repr(float(v)) for v in m) + ")"
+
+
+def hex_rgb(rgb):
+    return "#" + "".join(f"{min(255, max(0, int(v * 255 + 0.5))):02x}" for v in rgb)
+
+
+def svg_stops(text):
+    """The stops as SVG's, which it interpolates unpremultiplied: where
+    two stops' alphas differ, the span between is cut in 64, each cut's
+    colour the canvas's premultiplied interpolation made straight, so that
+    SVG's interpolation between cuts so near is the canvas's within a
+    256th; a transparent stop is given its neighbours' colours, once for
+    each side, so that its colour mixes with nothing."""
+    stops = stops_of(text)
+    points = []
+    for (a, ca), (b, cb) in zip(stops, stops[1:]):
+        n = 1 if ca[3] == cb[3] or b == a else 64
+        for k in range(n):
+            f = k / n
+            points.append((a + (b - a) * f, tuple(ca[i] + (cb[i] - ca[i]) * f for i in range(4))))
+    points.append(stops[-1])
+    out = []
+    for k, (at, c) in enumerate(points):
+        if c[3] > 0:
+            out.append((at, tuple(v / c[3] for v in c[:3]), c[3]))
             continue
-        parts.append(f'<path fill-rule="{rule}" fill="#{r:02x}{g:02x}{b:02x}" fill-opacity="{a / 255}" d="{data}"/>')
-    parts.append("</svg>")
-    return "\n".join(parts)
+        sides = [points[j][1] for j in (k - 1, k + 1) if 0 <= j < len(points) and points[j][1][3] > 0]
+        for side in sides or [c]:
+            out.append((at, tuple(v / side[3] for v in side[:3]) if side[3] > 0 else (0, 0, 0), 0.0))
+    return "".join(f'<stop offset="{at!r}" stop-color="{hex_rgb(rgb)}" stop-opacity="{a!r}"/>' for at, rgb, a in out)
+
+
+class Svg:
+    """A scene as SVG 2, as resvg reads it."""
+
+    def __init__(self, scene):
+        self.scene = scene
+        self.defs = []
+
+    def ident(self):
+        return f"d{len(self.defs)}"
+
+    def paint(self, text):
+        """The fill or stroke attribute's value of a colour or a gradient,
+        and its opacity."""
+        if text.startswith("#"):
+            r, g, b, a = colour(text)
+            return f'"{hex_rgb((r / 255, g / 255, b / 255))}"', a / 255
+        parts = text.split("|")
+        kind = parts[0]
+        name = self.ident()
+        if kind in ("linear", "radial"):
+            g = [float(v) for v in parts[1].split(",")]
+            local = matrix_text([float(v) for v in parts[4].split(",")]) if len(parts) > 4 else None
+            common = f'id="{name}" gradientUnits="userSpaceOnUse" spreadMethod="{parts[2]}"' + (f' gradientTransform="{local}"' if local else "")
+            if kind == "linear":
+                head = f'<linearGradient {common} x1="{g[0]!r}" y1="{g[1]!r}" x2="{g[2]!r}" y2="{g[3]!r}">'
+                self.defs.append(head + svg_stops(parts[3]) + "</linearGradient>")
+            else:
+                cx, cy, r, fx, fy, fr = g
+                head = f'<radialGradient {common} cx="{cx!r}" cy="{cy!r}" r="{r!r}" fx="{fx!r}" fy="{fy!r}" fr="{fr!r}">'
+                self.defs.append(head + svg_stops(parts[3]) + "</radialGradient>")
+            return f'"url(#{name})"', 1.0
+        if kind == "conic":
+            raise Unsaid("a conic gradient: SVG has none")
+        sys.exit(f"a paint of '{kind}'")
+
+    def pattern(self, text, device, rule, data):
+        """A pattern as an image of its texels, spread as the canvas spreads
+        them across all the canvas covers, moved by the pattern's transform
+        and clipped by the path."""
+        parts = text.split("|")
+        w, h = (int(v) for v in parts[1].split(","))
+        texels = [colour("#" + v) for v in parts[2].split(",")]
+        sx, sy = parts[4].split(",")
+        local = [float(v) for v in parts[5].split(",")] if len(parts) > 5 else IDENTITY
+        m = multiply(local, device)
+        back = invert(m)
+        if back is None:
+            return ""
+        corners = [apply(back, x, y) for x in (0, self.scene["width"]) for y in (0, self.scene["height"])]
+        i0 = math.floor(min(p[0] for p in corners)) - 2
+        i1 = math.ceil(max(p[0] for p in corners)) + 2
+        j0 = math.floor(min(p[1] for p in corners)) - 2
+        j1 = math.ceil(max(p[1] for p in corners)) + 2
+
+        def wrap(i, n, how):
+            if how == "pad":
+                return min(n - 1, max(0, i))
+            if how == "repeat":
+                return i % n
+            k = i % (2 * n)
+            return k if k < n else 2 * n - 1 - k
+        pixels = [premultiply(texels[wrap(j, h, sy) * w + wrap(i, w, sx)]) for j in range(j0, j1) for i in range(i0, i1)]
+        png = base64.b64encode(png_bytes(i1 - i0, j1 - j0, pixels)).decode()
+        clip = self.ident()
+        self.defs.append(f'<clipPath id="{clip}" clipPathUnits="userSpaceOnUse"><path transform="{matrix_text(device)}" clip-rule="{rule}" d="{data}"/></clipPath>')
+        smooth = "optimizeSpeed" if parts[3] == "nearest" else "smooth"
+        return (f'<g clip-path="url(#{clip})"><image transform="{matrix_text(m)}" x="{i0}" y="{j0}" width="{i1 - i0}" height="{j1 - j0}" '
+                f'preserveAspectRatio="none" style="image-rendering:{smooth}" href="data:image/png;base64,{png}"/></g>')
+
+    def document(self):
+        scene = self.scene
+        w, h = scene["width"], scene["height"]
+        state = {"transform": IDENTITY, "clips": [], "blend": "source-over"}
+        saved, layers = [], []
+        out = []
+        r, g, b, a = scene["background"]
+        if a:
+            out.append(f'<rect width="{w}" height="{h}" fill="{hex_rgb((r / 255, g / 255, b / 255))}" fill-opacity="{a / 255!r}"/>')
+
+        def place(element, clips, mode):
+            for clip in reversed(clips):
+                element = f'<g clip-path="url(#{clip})">{element}</g>'
+            if mode != "source-over":
+                element = f'<g style="mix-blend-mode:{mode}">{element}</g>'
+            return element
+
+        def mode_of(mode):
+            if mode != "source-over" and mode not in SEPARABLE:
+                raise Unsaid(f"the blend mode {mode}: SVG puts an element on what is under it source-over or by a "
+                             "mix-blend-mode; its other Porter-Duff operators are feComposite's, between a filter's own "
+                             "inputs, which do not include what was drawn before")
+            return mode
+
+        for rule, text, data in scene["fills"]:
+            if rule == "save":
+                saved.append(dict(state, clips=list(state["clips"])))
+            elif rule == "restore":
+                if len(saved) > (layers[-1][3] if layers else 0):
+                    state = saved.pop()
+            elif rule == "transform":
+                state["transform"] = data
+            elif rule == "blend":
+                state["blend"] = mode_of(text)
+            elif rule == "clip":
+                name = self.ident()
+                self.defs.append(f'<clipPath id="{name}" clipPathUnits="userSpaceOnUse"><path transform="{matrix_text(state["transform"])}" '
+                                 f'clip-rule="{text}" d="{data}"/></clipPath>')
+                state["clips"] = state["clips"] + [name]
+            elif rule == "layer":
+                saved.append(dict(state, clips=list(state["clips"])))
+                layers.append((out, data, mode_of(text), len(saved)))
+                out = []
+            elif rule == "end":
+                under, opacity, mode, depth = layers.pop()
+                while len(saved) >= depth:
+                    state = saved.pop()
+                group = f'<g opacity="{opacity!r}" style="isolation:isolate">' + "".join(out) + "</g>"
+                out = under
+                out.append(place(group, state["clips"], mode))
+            else:
+                device = state["transform"]
+                if text.startswith("pattern"):
+                    if rule == "stroke":
+                        raise Unsaid("a stroke painted with a pattern: SVG's pattern is drawn as tiles, not as the canvas's texels")
+                    element = self.pattern(text, device, rule, data)
+                else:
+                    value, alpha = self.paint(text)
+                    where = f'transform="{matrix_text(device)}" ' if device != IDENTITY else ""
+                    if rule == "stroke":
+                        dash = ",".join(repr(v) for v in data["dash"]) or "none"
+                        element = (f'<path {where}fill="none" stroke={value} stroke-opacity="{alpha!r}" stroke-width="{data["width"]!r}" '
+                                   f'stroke-linecap="{data["cap"]}" stroke-linejoin="{data["join"]}" stroke-miterlimit="{data["limit"]!r}" '
+                                   f'stroke-dasharray="{dash}" stroke-dashoffset="{data["offset"]!r}" d="{data["data"]}"/>')
+                    else:
+                        element = f'<path {where}fill-rule="{rule}" fill={value} fill-opacity="{alpha!r}" d="{data}"/>'
+                out.append(place(element, state["clips"], state["blend"]))
+        head = f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">'
+        return head + "<defs>" + "".join(self.defs) + "</defs>" + "".join(out) + "</svg>\n"
+
+
+def svg(scene):
+    """The scene as SVG; Unsaid when SVG cannot say it, or resvg reads it
+    otherwise than SVG defines it."""
+    if scene["name"] in RESVG_DIFFERS:
+        raise Unsaid(RESVG_DIFFERS[scene["name"]])
+    return Svg(scene).document()
+
+
+# Scenes SVG can say whose resvg render is not what SVG defines.
+RESVG_DIFFERS = {
+    "stroke-thick": "a stroke wider than its circle: SVG's stroke is every point within half its width of the path, the "
+                    "circle's centre among them, but resvg leaves a hole there, where the inner side of the stroke turns "
+                    "back on itself",
+}
 
 
 def resvg(scene, scratch):
@@ -904,6 +1114,20 @@ def resvg(scene, scratch):
     source.write_text(svg(scene))
     subprocess.run([tool, str(source), str(target)], check=True)
     return read_png(target)[2]
+
+
+def text_scenes():
+    """golden/text.txt's strings as scenes: font.py lays each out (cmap,
+    advances, `kern`, as the canvas's simple shaper does) as the path data
+    of its glyphs' outlines, filled on white."""
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import font
+    found = []
+    for t in font.texts():
+        face = font.Font((font.FONTS / t["font"]).read_bytes())
+        found.append({"name": "text-" + t["name"], "width": t["width"], "height": t["height"], "background": (255, 255, 255, 255),
+                      "fills": [("nonzero", t["colour"], font.laid_out(face, t["text"], t["size"], t["x"], t["y"]))]})
+    return found
 
 
 def worst(a, b, width):
@@ -921,17 +1145,32 @@ def main(args):
     names = [a for a in args if not a.startswith("--")]
     failed = 0
     with tempfile.TemporaryDirectory(prefix="sable-canvas-") as scratch:
-        for scene in scenes():
+        for scene in scenes() + text_scenes():
             if names and scene["name"] not in names:
                 continue
-            pixels = resvg(scene, pathlib.Path(scratch)) if use_resvg else render(scene)
             target = GOLDEN / (scene["name"] + ".png")
+            if use_resvg:
+                target = GOLDEN / "resvg" / (scene["name"] + ".png")
+                try:
+                    pixels = resvg(scene, pathlib.Path(scratch))
+                except Unsaid as why:
+                    print(f"{scene['name']}: no resvg render: {why}")
+                    if target.exists() and not check:
+                        target.unlink()
+                    continue
+            else:
+                pixels = render(scene)
             if check:
                 _, _, golden = read_png(target)
                 d, x, y, p, q = worst(pixels, golden, scene["width"])
-                print(f"{scene['name']}: worst {d} at ({x}, {y}): render {p}, golden {q}" if d else f"{scene['name']}: same")
+                said = f"worst {d} at ({x}, {y}): render {p}, golden {q}" if d else "same"
+                if use_resvg:
+                    _, _, reference = read_png(GOLDEN / (scene["name"] + ".png"))
+                    said += f"; the reference's golden {worst(pixels, reference, scene['width'])[0]} from it at worst"
+                print(f"{scene['name']}: {said}")
                 failed += d > 2
             else:
+                target.parent.mkdir(exist_ok=True)
                 write_png(target, scene["width"], scene["height"], pixels)
                 print(f"wrote {target.relative_to(ROOT)}")
     return 1 if failed else 0

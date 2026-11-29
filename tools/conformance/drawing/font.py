@@ -5,7 +5,6 @@
     python3 -I tools/conformance/drawing/font.py expect <font> <out>
     python3 -I tools/conformance/drawing/font.py subset <font> <out> <text> [<family>]
     python3 -I tools/conformance/drawing/font.py ops <out>
-    python3 -I tools/conformance/drawing/font.py golden [--check]
 
 `check` builds fontanswer.sb and asks it, for each font, for what Sable reads
 of it: the metrics and names, the glyph of each character the cmap maps, the
@@ -21,9 +20,9 @@ between them; of a CFF font, cff.py's subset of its CFF table, and the
 family named <family>. `ops` writes cff.py's font of every charstring
 operator. tests/lib/Sable.Drawing/fonts/ holds what they made.
 
-`golden` renders tests/lib/Sable.Drawing/golden/text.txt's strings, laid out
-as the canvas's simple shaper does (cmap, advances, then `kern`), with
-canvas.py's reference renderer, to text-<name>.png beside it.
+`laid_out` lays out tests/lib/Sable.Drawing/golden/text.txt's strings as the
+canvas's simple shaper does (cmap, advances, then `kern`), as path data,
+which canvas.py renders to the text goldens.
 
 The reader is written from Apple's and Microsoft's specifications. It reads
 every table with struct from the bytes, and makes a glyph's outline by
@@ -821,27 +820,6 @@ def laid_out(font, text, size, x, y):
     return " ".join(parts)
 
 
-def golden(check):
-    sys.path.insert(0, str(HERE))
-    import canvas
-    failed = 0
-    for t in texts():
-        font = Font((FONTS / t["font"]).read_bytes())
-        scene = {"name": t["name"], "width": t["width"], "height": t["height"], "background": (255, 255, 255, 255),
-                 "fills": [("nonzero", t["colour"], laid_out(font, t["text"], t["size"], t["x"], t["y"]))]}
-        pixels = canvas.render(scene)
-        target = GOLDEN / f"text-{t['name']}.png"
-        if check:
-            _, _, old = canvas.read_png(target)
-            d = canvas.worst(pixels, old, t["width"])[0]
-            print(f"{t['name']}: worst {d}")
-            failed += d > 2
-        else:
-            canvas.write_png(target, t["width"], t["height"], pixels)
-            print(f"wrote {target.relative_to(ROOT)}")
-    return 1 if failed else 0
-
-
 def check(paths):
     sys.path.insert(0, str(HERE.parent))
     import tempfile
@@ -906,8 +884,6 @@ def main(args):
         pathlib.Path(args[2]).write_bytes(subset(Font(pathlib.Path(args[1]).read_bytes()), args[3], family))
     elif args[0] == "ops":
         pathlib.Path(args[1]).write_bytes(ops_font())
-    elif args[0] == "golden":
-        return golden("--check" in args)
     else:
         sys.exit(__doc__)
     return 0

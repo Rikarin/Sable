@@ -210,15 +210,36 @@ with tiffcp, and its icons by `drawing/ico-fixtures.py` with macOS's sips.
 ## drawing: the canvas's golden images
 
 `canvas.py` needs no data: it makes `tests/lib/Sable.Drawing/golden/*.png`
-from `golden/scenes.txt`, which `CanvasTests` draws and compares with them.
-Without an option it renders each scene with a reference renderer of its own,
-written apart from Sable's: path data read and curves flattened to 1/100 of a
-pixel, SVG's arcs on the ellipse itself, coverage from 256 scanlines a pixel
-row cut exactly at their crossings. `--resvg` renders each as an SVG with the
-`resvg` on `PATH` (or `$RESVG`) instead, the reference #250 names; `--check`
-writes nothing and prints each scene's worst pixel against the PNG there. The
-committed goldens are the reference renderer's; they have not been compared
-with resvg, which was not installed where they were made.
+from `golden/scenes.txt` and `golden/text.txt` (whose glyphs `font.py` lays
+out as path data), which `CanvasTests` and `FontTests` draw and compare with
+them. Without an option it renders each scene with a reference renderer of
+its own, written apart from Sable's: path data read and curves flattened to
+1/100 of a pixel, SVG's arcs on the ellipse itself, coverage from 256
+scanlines a pixel row cut exactly at their crossings. The canvas must be
+within 4 of these in each premultiplied channel.
+
+`--resvg` renders each scene as SVG with the `resvg` on `PATH` (or `$RESVG`)
+to `golden/resvg/<name>.png`, the reference #250 names: gradients as
+`linearGradient`/`radialGradient` with their spread and transform, image
+patterns as an `<image>` of their texels, clips as `clipPath`s, layers as
+isolated groups with their opacity, blend modes as `mix-blend-mode`, and text
+as the path data of its glyphs, so that resvg's fonts play no part. 51 of the
+55 scenes are rendered; SVG has no form for the other four (a conic
+gradient, Porter-Duff operators other than source-over, and a stroke resvg
+draws otherwise than SVG defines), and the script's docstring says why of
+each. The canvas must be within 3 of resvg's in each channel, or within 64 on
+an edge (a pixel that differs from a neighbour by more than 3, in either
+render): resvg's edge coverage comes from 4 supersampled scanlines a row at
+quarter pixels, and is up to 54 from the exact reference's, while its other
+pixels are within 3 of it. The tests read only the committed PNGs, so CI
+needs no resvg.
+
+`--check` writes nothing: it renders again, prints each scene's worst pixel
+against the committed PNG and fails where one is more than 2 off; with
+`--resvg` it prints how far resvg's render is from the reference's too.
+`canvas.py --resvg --check` with resvg 0.50.0 (Homebrew, macOS) reproduces
+every committed resvg PNG exactly; another version of resvg may differ at
+edges, and its renders are made again with `canvas.py --resvg`.
 
 ## drawing: fonts
 
@@ -232,8 +253,8 @@ every code point's glyph, every glyph's advance, bearing and outline (each
 element, within 1/1000 of a unit) and every `kern` pair. All 66,761 checks
 of the twelve and the committed subset agree. `font.py subset` made
 `tests/lib/Sable.Drawing/fonts/SableTestSans.ttf` from Liberation Sans,
-`font.py expect` its `.expected`, which `FontTests` reads, and `font.py
-golden` the text goldens of `golden/text.txt` with `canvas.py`'s renderer.
+`font.py expect` its `.expected`, which `FontTests` reads; `canvas.py`
+makes the text goldens of `golden/text.txt` from `font.py`'s layout of them.
 
 CFF outlines are read by `cff.py`, written apart from Sable's from Adobe's
 Technical Notes #5176 (CFF) and #5177 (Type 2 charstrings): the INDEXes and

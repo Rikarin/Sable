@@ -1,0 +1,477 @@
+module Sable.Math.Geometry
+
+/// A tree of boxes over things that have one, for asking which of them a
+/// box, a sphere, a frustum or a ray meets, and which is nearest a point,
+/// without asking each. Built by the surface area heuristic over binned
+/// centroids; held in one flat array of 32-byte nodes, each pair of
+/// children side by side; and refitted in place where the things move but
+/// stay near one another.
+///
+/// Every query is a visitor of the things in the leaves whose boxes pass:
+/// what may meet the query, for the visitor to test as only it can. The
+/// visitor can stop it: `visit` stops where the visitor gives false; `cast`
+/// and `nearest` shrink their bound to what the visitor found, and pass no
+/// box beyond it. None of them allocates.
+///
+/// ```sable
+/// let boxes = [BoundingBox(Vector3.zero, Vector3.one), BoundingBox(Vector3(5, 0, 0), Vector3(6, 1, 1))]
+/// let tree = BoundingVolumeHierarchy([0, 1], bounds: boxes, leafSize: 1)
+/// let query = BoundingBox(Vector3(4, 0, 0), Vector3(7, 1, 1))
+/// var seen: Int[>..] = []
+/// _ = tree.visit(overlapping: query) { item in
+///     if boxes[item].intersects(query) {
+///         seen.append(item)
+///     }
+///     return true
+/// }
+/// assert(seen == [1])
+/// let hit = tree.cast(Ray(Vector3(-5, 0.5, 0.5), Vector3.unitX)) { (item, _) in Ray(Vector3(-5, 0.5, 0.5), Vector3.unitX).intersection(with: boxes[item]) }
+/// assert(hit!.distance == 5 && hit!.payload == 0)
+/// ```
+public struct BoundingVolumeHierarchy<Payload> {
+    // The tree, the root first: an inner node's children are side by side,
+    // at 'first' and 'first + 1'; a leaf's things are 'count' from 'first'.
+    var nodes: BvhNode[>..]
+
+    /// The things, in the order of the leaves: each leaf's are together.
+    public var payloads: Payload[>..]
+
+    /// The most things a leaf holds where splitting it would cost more.
+    public let leafSize: Int
+
+    /// The tree of the things, each of the box of its index. A node of no
+    /// more than `leafSize` things is a leaf; so is one the heuristic finds
+    /// no better split of, up to four times as many.
+    public init(_ payloads: Payload[>..], bounds: BoundingBox[:], leafSize: Int = 4) {
+        precondition(leafSize >= 1, "a leaf holds a thing at least")
+        precondition(bounds.count == payloads.count, "a thing has a box")
+        self.leafSize = leafSize
+        let count = payloads.count
+        // The boxes, their middles and their things' numbers, reordered together.
+        var boxes: BoundingBox[>..] = []
+        boxes.reserveCapacity(count)
+        var centroids: Vector3[>..] = []
+        centroids.reserveCapacity(count)
+        var order: Int[>..] = []
+        order.reserveCapacity(count)
+        var all = BoundingBox.empty
+        var middles = BoundingBox.empty
+        for i in 0..<count {
+            let box = bounds[i]
+            boxes.append(box)
+            centroids.append(box.center)
+            order.append(i)
+            all = all.merged(with: box)
+            middles = middles.merged(with: box.center)
+        }
+        var built: BvhNode[>..] = []
+        built.reserveCapacity(2 * count + 1)
+        built.append(BvhNode(bounds: all, first: 0, count: I32(count)))
+        if count > 0 {
+            buildBvh(&built, &order, &boxes, &centroids, middles, leafSize)
+        }
+        nodes = built
+        var ordered: Payload[>..] = []
+        ordered.reserveCapacity(count)
+        for i in 0..<count {
+            ordered.append(payloads[order[i]])
+        }
+        self.payloads = ordered
+    }
+
+    /// How many things it holds.
+    public var count: Int => payloads.count
+
+    /// Whether it holds nothing.
+    public var isEmpty: Bool => payloads.isEmpty
+
+    /// How many nodes the tree has: one for nothing, and fewer than twice the things.
+    public var nodeCount: Int => nodes.count
+
+    /// The box of everything; empty for nothing.
+    public var bounds: BoundingBox => nodes[0].bounds
+
+    /// How deep the tree is: 1 for a single leaf.
+    public var depth: Int {
+        get {
+            var deepest = 0
+            var stack: (I32, I32)[..64] = []
+            stack.append((0, 1))
+            while !stack.isEmpty {
+                let (at, level) = stack.removeLast()
+                let node = nodes[Int(at)]
+                deepest = Int(level) > deepest ? Int(level) : deepest
+                if !node.isLeaf {
+                    stack.append((node.first, level + 1))
+                    stack.append((node.first + 1, level + 1))
+                }
+            }
+            return deepest
+        }
+    }
+
+    /// The boxes made again from where the things are now, the tree's shape
+    /// kept: for things that move a little. Things that move far make a tree
+    /// that answers more slowly, and want it built again.
+    public mutating fn refit(bounds: (Payload) -> BoundingBox) {
+        // A child is always after its parent, so from the end up.
+        var i = nodes.count - 1
+        while i >= 0 {
+            let node = nodes[i]
+            var box = BoundingBox.empty
+            if node.isLeaf {
+                for k in Int(node.first)..<Int(node.first + node.count) {
+                    box = box.merged(with: bounds(payloads[k]))
+                }
+            } else {
+                box = nodes[Int(node.first)].bounds.merged(with: nodes[Int(node.first) + 1].bounds)
+            }
+            nodes[i].bounds = box
+            i -= 1
+        }
+    }
+
+    /// Each thing in a leaf whose box passes the test, as do its parents';
+    /// false where the visitor stopped it by giving false. The test of a box
+    /// is the query: the others are this.
+    ///
+    /// ```sable
+    /// let boxes = [1, 2, 3].map { BoundingBox(Vector3(repeating: F32($0)), Vector3(repeating: F32($0) + 0.5)) }
+    /// let tree = BoundingVolumeHierarchy([1, 2, 3], bounds: boxes)
+    /// var first = 0
+    /// let finished = tree.visit(where: { _ in true }) { first = $0; return false }
+    /// assert(!finished && first != 0)
+    /// ```
+    public fn visit(where test: (BoundingBox) -> Bool, _ visitor: (Payload) -> Bool) -> Bool {
+        if payloads.isEmpty {
+            return true
+        }
+        var stack: I32[..64] = []
+        stack.append(0)
+        while !stack.isEmpty {
+            let node = nodes[Int(stack.removeLast())]
+            if !test(node.bounds) {
+                continue
+            }
+            if node.isLeaf {
+                for k in Int(node.first)..<Int(node.first + node.count) {
+                    if !visitor(payloads[k]) {
+                        return false
+                    }
+                }
+            } else {
+                stack.append(node.first + 1)
+                stack.append(node.first)
+            }
+        }
+        return true
+    }
+
+    /// Each thing whose box meets the box; false where the visitor stopped.
+    public fn visit(overlapping box: BoundingBox, _ visitor: (Payload) -> Bool) -> Bool {
+        return visit(where: { $0.intersects(box) }, visitor)
+    }
+
+    /// Each thing whose box meets the sphere; false where the visitor stopped.
+    public fn visit(overlapping sphere: BoundingSphere, _ visitor: (Payload) -> Bool) -> Bool {
+        return visit(where: { $0.intersects(sphere) }, visitor)
+    }
+
+    /// Each thing whose box is not wholly outside the frustum: what a camera
+    /// may see. False where the visitor stopped.
+    public fn visit(inside frustum: BoundingFrustum, _ visitor: (Payload) -> Bool) -> Bool {
+        return visit(where: { frustum.intersects($0) }, visitor)
+    }
+
+    /// The nearest thing along the ray, within so far of its origin: the
+    /// visitor is given each whose box the ray enters before the nearest hit
+    /// yet, nearer boxes first, and that bound, and says how far along it
+    /// meets the thing, if it does within it. None where nothing is met.
+    ///
+    /// An any-hit query is a visitor that gives 0 for a hit: nothing is nearer.
+    public fn cast(_ ray: Ray, within limit: F32 = F32.infinity, _ visitor: (Payload, F32) -> F32?) -> (payload: Payload, distance: F32)? {
+        if payloads.isEmpty {
+            return none
+        }
+        let inverse = Vector3(1 / ray.direction.x, 1 / ray.direction.y, 1 / ray.direction.z)
+        // Along a face, 0 × ∞ is NaN: a ray parallel to an axis is clipped the slow way.
+        let parallel = ray.direction.x == 0 || ray.direction.y == 0 || ray.direction.z == 0
+        var nearest = limit
+        var found: Payload? = none
+        var stack: (I32, F32)[..64] = []
+        guard let rootEntry = slabEntry(ray.origin, inverse, parallel, nodes[0].bounds, nearest) else {
+            return none
+        }
+        stack.append((0, rootEntry))
+        while !stack.isEmpty {
+            let (at, entry) = stack.removeLast()
+            if entry > nearest {
+                continue
+            }
+            let node = nodes[Int(at)]
+            if node.isLeaf {
+                for k in Int(node.first)..<Int(node.first + node.count) {
+                    if let distance = visitor(payloads[k], nearest), distance <= nearest {
+                        nearest = distance
+                        found = payloads[k]
+                        if !(nearest > 0) {
+                            // Nothing is nearer than 0: what an any-hit query gives.
+                            return (payload: payloads[k], distance: nearest)
+                        }
+                    }
+                }
+                continue
+            }
+            let left = slabEntry(ray.origin, inverse, parallel, nodes[Int(node.first)].bounds, nearest)
+            let right = slabEntry(ray.origin, inverse, parallel, nodes[Int(node.first) + 1].bounds, nearest)
+            // The nearer child is popped first.
+            if let l = left, let r = right {
+                if l <= r {
+                    stack.append((node.first + 1, r))
+                    stack.append((node.first, l))
+                } else {
+                    stack.append((node.first, l))
+                    stack.append((node.first + 1, r))
+                }
+            } else if let l = left {
+                stack.append((node.first, l))
+            } else if let r = right {
+                stack.append((node.first + 1, r))
+            }
+        }
+        if let payload = found {
+            return (payload: payload, distance: nearest)
+        }
+        return none
+    }
+
+    /// The thing nearest the point, within a squared distance of it: the
+    /// visitor is given each whose box is nearer than the nearest yet,
+    /// nearer boxes first, and that squared distance, and says how far the
+    /// thing is, squared. None where nothing is within the bound.
+    public fn nearest(to point: Vector3, within limit: F32 = F32.infinity, _ visitor: (Payload, F32) -> F32?) -> (payload: Payload, distanceSquared: F32)? {
+        if payloads.isEmpty {
+            return none
+        }
+        var best = limit
+        var found: Payload? = none
+        var stack: (I32, F32)[..64] = []
+        stack.append((0, distanceSquared(point, nodes[0].bounds)))
+        while !stack.isEmpty {
+            let (at, reach) = stack.removeLast()
+            if reach > best {
+                continue
+            }
+            let node = nodes[Int(at)]
+            if node.isLeaf {
+                for k in Int(node.first)..<Int(node.first + node.count) {
+                    if let distance = visitor(payloads[k], best), distance <= best {
+                        best = distance
+                        found = payloads[k]
+                        if !(best > 0) {
+                            return (payload: payloads[k], distanceSquared: best)
+                        }
+                    }
+                }
+                continue
+            }
+            let left = distanceSquared(point, nodes[Int(node.first)].bounds)
+            let right = distanceSquared(point, nodes[Int(node.first) + 1].bounds)
+            if left <= right {
+                stack.append((node.first + 1, right))
+                stack.append((node.first, left))
+            } else {
+                stack.append((node.first, left))
+                stack.append((node.first + 1, right))
+            }
+        }
+        if let payload = found {
+            return (payload: payload, distanceSquared: best)
+        }
+        return none
+    }
+}
+
+// A node: its box, and either its children's index (count 0) or its things'.
+// 24 bytes of box and 8 of the two: 32.
+struct BvhNode {
+    var bounds: BoundingBox
+    var first: I32
+    var count: I32
+
+    var isLeaf: Bool => count > 0 || first == 0
+}
+
+// How deep a tree may be: the build makes a leaf of what is deeper, so that
+// a query's stack is of a fixed size and in place, '[..64]' (a capacity is
+// inline only where it is written as a literal).
+const bvhMaxDepth = 64
+
+// How many bins of centroids each axis is split into to price a split.
+const bvhBins = 16
+
+// How far along the ray it enters the box, 0 where it begins in it; none
+// where it misses it or enters beyond the limit. The inverse of a step of 0
+// is ∞, and where the ray is in a face's plane that makes a NaN, which is
+// taken for the slab's being all of that axis.
+fn slabEntry(_ origin: Vector3, _ inverse: Vector3, _ parallel: Bool, _ box: BoundingBox, _ limit: F32) -> F32? {
+    let low = (box.minimum - origin) * inverse
+    let high = (box.maximum - origin) * inverse
+    var near = low.min(high)
+    var far = low.max(high)
+    if parallel {
+        near = Vector3(near.x.isNaN ? -F32.infinity : near.x, near.y.isNaN ? -F32.infinity : near.y, near.z.isNaN ? -F32.infinity : near.z)
+        far = Vector3(far.x.isNaN ? F32.infinity : far.x, far.y.isNaN ? F32.infinity : far.y, far.z.isNaN ? F32.infinity : far.z)
+    }
+    let entry = near.maxComponent.maximum(0)
+    // Each distance is rounded, and where a ray goes through an edge or a
+    // corner of the box the exit may round below the entry: so much more
+    // than three roundings make up for (Ize's robust traversal).
+    let exit = far.minComponent * 1.0000004
+    return exit >= entry && entry <= limit ? entry : none
+}
+
+// The square of how far the point is from the box; 0 inside it, and ∞ from
+// an empty one.
+fn distanceSquared(_ point: Vector3, _ box: BoundingBox) -> F32 {
+    if box.isEmpty {
+        return F32.infinity
+    }
+    return point.distanceSquared(to: point.clamped(lower: box.minimum, upper: box.maximum))
+}
+
+// Half the area of the box's faces: what the heuristic prices a box by.
+fn halfArea(_ box: BoundingBox) -> F32 {
+    if box.isEmpty {
+        return 0
+    }
+    let size = box.size
+    return size.x * size.y + size.y * size.z + size.z * size.x
+}
+
+// Builds the tree below the root, which holds every thing: each node is
+// split where the surface area heuristic over binned centroids prices it
+// least, or left a leaf where that is no cheaper than its things. The boxes
+// and centroids are reordered with their numbers, so that a node's are side
+// by side; a node's box and its centroids' are its parent's work.
+fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: inout BoundingBox[>..], _ centroids: inout Vector3[>..], _ rootMiddles: BoundingBox, _ leafSize: Int) {
+    // (node, depth, the box of its centroids) of what is still to be split.
+    var pending: (Int, Int, BoundingBox)[>..] = [(0, 1, rootMiddles)]
+    // Three axes of bins, one after another.
+    var binCounts = Int[>..](repeating: 0, count: 3 * bvhBins)
+    var binBoxes = BoundingBox[>..](repeating: BoundingBox.empty, count: 3 * bvhBins)
+    var rightAreas = F32[>..](repeating: 0, count: bvhBins)
+    while !pending.isEmpty {
+        let (at, depth, middles) = pending.removeLast()
+        let start = Int(nodes[at].first)
+        let count = Int(nodes[at].count)
+        let box = nodes[at].bounds
+        if count <= leafSize || depth >= bvhMaxDepth - 2 {
+            continue
+        }
+        let low = middles.minimum
+        let extent = middles.size
+        let scale = Vector3(extent.x > 0 ? F32(bvhBins) / extent.x : 0, extent.y > 0 ? F32(bvhBins) / extent.y : 0, extent.z > 0 ? F32(bvhBins) / extent.z : 0)
+        for b in 0..<(3 * bvhBins) {
+            binCounts[b] = 0
+            binBoxes[b] = BoundingBox.empty
+        }
+        // One pass bins every axis.
+        for k in start..<(start + count) {
+            let middle = centroids[k]
+            let thing = boxes[k]
+            let bx = binOf(middle.x, low.x, scale.x)
+            binCounts[bx] += 1
+            binBoxes[bx] = binBoxes[bx].merged(with: thing)
+            let by = bvhBins + binOf(middle.y, low.y, scale.y)
+            binCounts[by] += 1
+            binBoxes[by] = binBoxes[by].merged(with: thing)
+            let bz = 2 * bvhBins + binOf(middle.z, low.z, scale.z)
+            binCounts[bz] += 1
+            binBoxes[bz] = binBoxes[bz].merged(with: thing)
+        }
+        // The cheapest split: by axis, and the bins left of it.
+        var bestCost = F32.infinity
+        var bestAxis = -1
+        var bestBin = 0
+        for axis in 0..<3 {
+            if !(scale[axis] > 0) {
+                continue
+            }
+            let base = axis * bvhBins
+            var right = BoundingBox.empty
+            var b = bvhBins - 1
+            while b > 0 {
+                right = right.merged(with: binBoxes[base + b])
+                rightAreas[b] = halfArea(right)
+                b -= 1
+            }
+            var left = BoundingBox.empty
+            var leftCount = 0
+            for split in 1..<bvhBins {
+                left = left.merged(with: binBoxes[base + split - 1])
+                leftCount += binCounts[base + split - 1]
+                let rightCount = count - leftCount
+                if leftCount == 0 || rightCount == 0 {
+                    continue
+                }
+                let cost = halfArea(left) * F32(leftCount) + rightAreas[split] * F32(rightCount)
+                if cost < bestCost {
+                    bestCost = cost
+                    bestAxis = axis
+                    bestBin = split
+                }
+            }
+        }
+        if bestAxis < 0 && count <= 4 * leafSize {
+            // Every centroid is one point, and they are few.
+            continue
+        }
+        // A traversal step costs about what a thing's own test does.
+        if bestAxis >= 0 && bestCost >= halfArea(box) * (F32(count) - 1) && count <= 4 * leafSize {
+            continue
+        }
+        // Partition: what is left of the split first, and the boxes of each side's things and centroids.
+        var middle = start
+        var end = start + count - 1
+        var leftBox = BoundingBox.empty
+        var rightBox = BoundingBox.empty
+        var leftMiddles = BoundingBox.empty
+        var rightMiddles = BoundingBox.empty
+        while middle <= end {
+            // Where every centroid is one point: halves, by order.
+            let goesLeft = bestAxis < 0 ? middle < start + count / 2 : binOf(centroids[middle][bestAxis], low[bestAxis], scale[bestAxis]) < bestBin
+            if goesLeft {
+                leftBox = leftBox.merged(with: boxes[middle])
+                leftMiddles = leftMiddles.merged(with: centroids[middle])
+                middle += 1
+            } else {
+                let heldOrder = order[middle]
+                order[middle] = order[end]
+                order[end] = heldOrder
+                let heldBox = boxes[middle]
+                boxes[middle] = boxes[end]
+                boxes[end] = heldBox
+                let heldMiddle = centroids[middle]
+                centroids[middle] = centroids[end]
+                centroids[end] = heldMiddle
+                rightBox = rightBox.merged(with: boxes[end])
+                rightMiddles = rightMiddles.merged(with: centroids[end])
+                end -= 1
+            }
+        }
+        let first = nodes.count
+        nodes.append(BvhNode(bounds: leftBox, first: I32(start), count: I32(middle - start)))
+        nodes.append(BvhNode(bounds: rightBox, first: I32(middle), count: I32(start + count - middle)))
+        nodes[at].first = I32(first)
+        nodes[at].count = 0
+        pending.append((first + 1, depth + 1, rightMiddles))
+        pending.append((first, depth + 1, leftMiddles))
+    }
+}
+
+// The bin of a centroid's coordinate.
+fn binOf(_ value: F32, _ low: F32, _ scale: F32) -> Int {
+    let b = Int(((value - low) * scale).rounded(.Down))
+    return b < 0 ? 0 : b >= bvhBins ? bvhBins - 1 : b
+}

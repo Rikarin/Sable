@@ -10646,6 +10646,31 @@ public sealed partial class Binder {
             return null;
         }
 
+        // 'v * 0.5' on a V: Scalable whose requirement is 'operator * (lhs:
+        // Self, rhs: F32) -> Self': the requirement, Self the left operand's
+        // type, the other operand converted to what it says.
+        if (!swapped && AssociatedTypes.IsAbstract(left) && !AssociatedTypes.IsAbstract(right)) {
+            foreach (var protocol in ConstraintProtocols(left)) {
+                foreach (var requirement in protocol.Members.OfType<FunctionSymbol>()) {
+                    if (requirement is not { FunctionKind: FunctionKind.Operator, Fixity: OperatorFixity.Infix, Parameters.Length: 2 }
+                        || !string.Equals(requirement.Name, symbol, StringComparison.Ordinal)) {
+                        continue;
+                    }
+
+                    var first = requirement.Parameters[0].Type;
+                    var second = requirement.Parameters[1].Type;
+                    var firstIsSelf = first.Equals(protocol) || protocol.SelfTypeParameter is { } self && ReferenceEquals(first, self);
+                    if (!firstIsSelf || second is not NamedTypeSymbol { IsConstructed: false, TypeKind: not TypeKind.Protocol, TypeParameters.IsEmpty: true }) {
+                        continue;
+                    }
+
+                    if (_conversions.HasImplicitConversion(right, second, rightLiteral)) {
+                        return new UserOperator(requirement, null, second);
+                    }
+                }
+            }
+        }
+
         // A class's operands are its superclasses' too: '==' declared on a
         // base class compares two values of a subclass.
         foreach (var named in new[] { left, right }.SelectMany(OperatorOwners)) {

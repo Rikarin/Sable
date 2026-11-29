@@ -1,0 +1,161 @@
+module Sable.Math.Geometry
+
+/// A cubic Bézier curve: from `start`, drawn towards `control1` and then
+/// `control2`, to `end`, as its parameter goes over 0...1. Every curve of
+/// this module is made of these (`PiecewiseCubic`). Four points, and nothing
+/// that evaluating it allocates.
+///
+/// ```sable
+/// let arch = CubicBezier(Vector2(0, 0), Vector2(0, 1), Vector2(1, 1), Vector2(1, 0))
+/// assert(arch.point(at: 0.5) == Vector2(0.5, 0.75))
+/// assert(arch.derivative(at: 0) == Vector2(0, 3))
+/// let (left, right) = arch.split(at: 0.5)
+/// assert(left.end == right.start && right.end == arch.end)
+/// ```
+public struct CubicBezier<Point: EuclideanVector>: Equatable, Sendable {
+    /// Where it starts, at 0.
+    public var start: Point
+
+    /// The point it leaves the start towards.
+    public var control1: Point
+
+    /// The point it comes to the end from.
+    public var control2: Point
+
+    /// Where it ends, at 1.
+    public var end: Point
+
+    /// The curve of the four points.
+    public init(_ start: Point, _ control1: Point, _ control2: Point, _ end: Point) {
+        self.start = start
+        self.control1 = control1
+        self.control2 = control2
+        self.end = end
+    }
+
+    /// The cubic Hermite curve: from `start`, leaving it with the velocity
+    /// `startTangent`, to `end`, arriving with `endTangent`. It is the same
+    /// cubic, its controls a third of each tangent from its ends.
+    ///
+    /// ```sable
+    /// let curve = CubicBezier(hermite: Vector2.zero, Vector2(3, 0), Vector2(1, 1), Vector2(0, 3))
+    /// assert(curve.derivative(at: 0).nearEqual(Vector2(3, 0)) && curve.derivative(at: 1).nearEqual(Vector2(0, 3)))
+    /// ```
+    public init(hermite start: Point, _ startTangent: Point, _ end: Point, _ endTangent: Point) {
+        let third: F32 = 1.0 / 3.0
+        self.start = start
+        control1 = start + startTangent * third
+        control2 = end - endTangent * third
+        self.end = end
+    }
+
+    /// The point at the parameter, 0 the start and 1 the end; beyond them the
+    /// cubic goes on.
+    public fn point(at t: F32) -> Point {
+        let s = 1 - t
+        return start * (s * s * s) + control1 * (3 * s * s * t) + control2 * (3 * s * t * t) + end * (t * t * t)
+    }
+
+    /// The velocity at the parameter: the tangent, as long as the curve is fast.
+    public fn derivative(at t: F32) -> Point {
+        let s = 1 - t
+        return (control1 - start) * (3 * s * s) + (control2 - control1) * (6 * s * t) + (end - control2) * (3 * t * t)
+    }
+
+    /// The acceleration at the parameter.
+    public fn secondDerivative(at t: F32) -> Point {
+        let s = 1 - t
+        return (control2 - control1 * 2 + start) * (6 * s) + (end - control2 * 2 + control1) * (6 * t)
+    }
+
+    /// The two curves either side of the parameter (de Casteljau's): the
+    /// first from the start to the point at it, the second from there to the
+    /// end, each over 0...1 of its own.
+    ///
+    /// ```sable
+    /// let line = CubicBezier(Vector2.zero, Vector2(1, 0), Vector2(2, 0), Vector2(3, 0))
+    /// let (first, second) = line.split(at: 1.0 / 3.0)
+    /// assert(first.end.nearEqual(Vector2(1, 0)) && second.start == first.end)
+    /// ```
+    public fn split(at t: F32) -> (CubicBezier<Point>, CubicBezier<Point>) {
+        let a = start + (control1 - start) * t
+        let b = control1 + (control2 - control1) * t
+        let c = control2 + (end - control2) * t
+        let ab = a + (b - a) * t
+        let bc = b + (c - b) * t
+        let middle = ab + (bc - ab) * t
+        return (CubicBezier(start, a, ab, middle), CubicBezier(middle, bc, c, end))
+    }
+
+    /// The part of the curve between two parameters, over 0...1 of its own.
+    public fn part(from t0: F32, to t1: F32) -> CubicBezier<Point> {
+        if t1 == 0 {
+            return CubicBezier(start, start, start, start)
+        }
+        let (head, _) = split(at: t1)
+        let (_, tail) = head.split(at: t0 / t1)
+        return tail
+    }
+
+    /// The least and the greatest corner of the box that the curve over
+    /// 0...1 fits exactly: its ends, and the points where a component turns.
+    ///
+    /// ```sable
+    /// let arch = CubicBezier(Vector2(0, 0), Vector2(0, 1), Vector2(1, 1), Vector2(1, 0))
+    /// assert(arch.bounds.maximum == Vector2(1, 0.75))
+    /// ```
+    public var bounds: (minimum: Point, maximum: Point) {
+        get {
+            var least = start.min(end)
+            var greatest = start.max(end)
+            for i in 0..<Point.componentCount {
+                // The derivative's component is a t² + b t + c.
+                let p0 = start[i]
+                let p1 = control1[i]
+                let p2 = control2[i]
+                let p3 = end[i]
+                let a = 3 * (p3 - p0 + 3 * (p1 - p2))
+                let b = 6 * (p0 - 2 * p1 + p2)
+                let c = 3 * (p1 - p0)
+                let (first, second) = turningPoints(a, b, c)
+                if first > 0 && first < 1 {
+                    let p = point(at: first)
+                    least = least.min(p)
+                    greatest = greatest.max(p)
+                }
+                if second > 0 && second < 1 {
+                    let p = point(at: second)
+                    least = least.min(p)
+                    greatest = greatest.max(p)
+                }
+            }
+            return (minimum: least, maximum: greatest)
+        }
+    }
+
+    /// Whether the four points are exactly equal, as IEEE has it.
+    public operator == (lhs: CubicBezier<Point>, rhs: CubicBezier<Point>) -> Bool {
+        return lhs.start == rhs.start && lhs.control1 == rhs.control1 && lhs.control2 == rhs.control2 && lhs.end == rhs.end
+    }
+}
+
+// The roots of a t² + b t + c, NaN for each there is not: a linear one where
+// a is nothing beside b, none where both are.
+fn turningPoints(_ a: F32, _ b: F32, _ c: F32) -> (F32, F32) {
+    let scale = a.abs().maximum(b.abs()).maximum(c.abs())
+    if scale == 0 {
+        return (F32.nan, F32.nan)
+    }
+    if a.abs() <= scale * zeroTolerance {
+        return b == 0 ? (F32.nan, F32.nan) : (-c / b, F32.nan)
+    }
+    let discriminant = b * b - 4 * a * c
+    if discriminant < 0 {
+        return (F32.nan, F32.nan)
+    }
+    // The root that adds magnitudes, and the other from the product, so that
+    // neither cancels.
+    let q = -0.5 * (b + (b < 0 ? -discriminant.squareRoot() : discriminant.squareRoot()))
+    let one = q / a
+    return (one, q == 0 ? F32.nan : c / q)
+}

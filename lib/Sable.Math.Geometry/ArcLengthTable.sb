@@ -1,0 +1,112 @@
+module Sable.Math.Geometry
+
+/// A curve with the lengths along it, so that it can be gone along by
+/// distance rather than by parameter: at an even speed, or to a point so far
+/// from the start. Made once, with an allocation for the table; asking it
+/// allocates nothing.
+///
+/// The lengths are kept at so many even steps of each segment's parameter,
+/// each integrated by Gauss and Legendre's rule; between two, the parameter
+/// of a distance is found by Newton's method on the length from the step
+/// before, and is as exact as that rule.
+///
+/// ```sable
+/// let line = CubicBezier(Vector2.zero, Vector2(1, 0), Vector2(2, 0), Vector2(10, 0))
+/// let table = ArcLengthTable(line)
+/// assert(nearEqual(table.length, 10, tolerance: 0.0001))
+/// // The controls bunch up at the start, so half the length is past half the parameter.
+/// assert(table.parameter(atDistance: 5) > 0.5)
+/// assert(table.point(atDistance: 5).nearEqual(Vector2(5, 0), tolerance: 0.0001))
+/// ```
+public struct ArcLengthTable<Curve: PiecewiseCubic> {
+    /// The curve the lengths are of.
+    public let curve: Curve
+
+    /// How many steps of the parameter each segment is kept at.
+    public let stepsPerSegment: Int
+
+    // The length from the start to each step: stepsPerSegment a segment, and
+    // the end.
+    let distances: F32[>..]
+
+    /// The table of the curve, at so many steps a segment: more where its
+    /// segments double back sharply.
+    public init(_ curve: Curve, stepsPerSegment: Int = 8) {
+        precondition(stepsPerSegment >= 1, "a table has a step a segment at least")
+        self.curve = curve
+        self.stepsPerSegment = stepsPerSegment
+        var lengths: F32[>..] = []
+        lengths.reserveCapacity(curve.segmentCount * stepsPerSegment + 1)
+        lengths.append(0)
+        var total: F32 = 0
+        let step = 1 / F32(stepsPerSegment)
+        for i in 0..<curve.segmentCount {
+            let piece = curve.segment(i)
+            for k in 0..<stepsPerSegment {
+                total += arcLength(piece, from: F32(k) * step, to: k == stepsPerSegment - 1 ? 1 : F32(k + 1) * step)
+                lengths.append(total)
+            }
+        }
+        distances = lengths
+    }
+
+    /// The length of the whole curve.
+    public var length: F32 => distances[distances.count - 1]
+
+    /// The length from the start to the parameter, held within
+    /// `0...segmentCount`.
+    public fn distance(atParameter t: F32) -> F32 {
+        let end = F32(curve.segmentCount)
+        let held = t.maximum(0).minimum(end)
+        let scaled = held * F32(stepsPerSegment)
+        var index = Int(scaled.rounded(.Down))
+        if index > distances.count - 2 {
+            index = distances.count - 2
+        }
+        let segment = index / stepsPerSegment
+        let from = F32(index - segment * stepsPerSegment) / F32(stepsPerSegment)
+        let to = held - F32(segment)
+        return distances[index] + arcLength(curve.segment(segment), from: from, to: to)
+    }
+
+    /// The parameter of the point so far along the curve from its start: 0
+    /// before it, and `segmentCount` beyond its end.
+    public fn parameter(atDistance distance: F32) -> F32 {
+        if !(distance > 0) {
+            return 0
+        }
+        if distance >= length {
+            return F32(curve.segmentCount)
+        }
+        // The last step at or before the distance.
+        var low = 0
+        var high = distances.count - 1
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if distances[middle] <= distance {
+                low = middle
+            } else {
+                high = middle
+            }
+        }
+        let segment = low / stepsPerSegment
+        let step = 1 / F32(stepsPerSegment)
+        let from = F32(low - segment * stepsPerSegment) * step
+        let to = from + step
+        let piece = curve.segment(segment)
+        let span = distances[low + 1] - distances[low]
+        var t = span > 0 ? from + (distance - distances[low]) / span * step : from
+        for _ in 0..<4 {
+            let error = distances[low] + arcLength(piece, from: from, to: t) - distance
+            let speed = piece.derivative(at: t).lengthSquared.squareRoot()
+            if !(speed > 0) {
+                break
+            }
+            t = (t - error / speed).maximum(from).minimum(to)
+        }
+        return F32(segment) + t
+    }
+
+    /// The point so far along the curve from its start.
+    public fn point(atDistance distance: F32) -> Curve.Point => curve.point(at: parameter(atDistance: distance))
+}

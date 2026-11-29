@@ -1,0 +1,93 @@
+module ArcLengthTableTests
+
+// ArcLengthTable: going along a curve by distance. A line whose parameter
+// runs unevenly is the analytic case; the others are that distance and
+// parameter undo each other, and grow together.
+
+import Sable.Math.Geometry
+import Sable.Testing
+
+const tolerance: F32 = 0.001
+
+fn scalars(_ low: F64, _ high: F64) -> Gen<F32> => Gen.float(in: low...high).map { F32($0) }
+
+let points: Gen<Vector2> = scalars(-10, 10).array(count: 2...2).map { Vector2($0[0], $0[1]) }
+
+// x = 3t + 6t³... a line from 0 to 10 whose controls bunch at the start.
+let uneven: CubicBezier<Vector2> = CubicBezier(Vector2.zero, Vector2(1, 0), Vector2(2, 0), Vector2(10, 0))
+
+@test
+fn alongALineTheDistanceIsTheCoordinate() {
+    let table = ArcLengthTable(uneven)
+    expect(nearEqual(table.length, 10, tolerance: 0.00001))
+    for k in 0...20 {
+        let d = F32(k) * 0.5
+        expect(table.point(atDistance: d).nearEqual(Vector2(d, 0), tolerance: 0.0001))
+        let t = table.parameter(atDistance: d)
+        expect(nearEqual(table.distance(atParameter: t), d, tolerance: 0.0001))
+        expect(nearEqual(table.distance(atParameter: t), uneven.point(at: t).x, tolerance: 0.0001))
+    }
+}
+
+@test
+fn beforeTheStartAndBeyondTheEndItHolds() {
+    let spline = CatmullRomSpline([Vector2(0, 0), Vector2(1, 1), Vector2(2, 0)])
+    let table = ArcLengthTable(spline, stepsPerSegment: 4)
+    expect(table.stepsPerSegment == 4)
+    expect(table.parameter(atDistance: -1) == 0 && table.parameter(atDistance: F32.nan) == 0)
+    expect(table.parameter(atDistance: table.length + 1) == 2)
+    expect(table.distance(atParameter: -1) == 0)
+    expect(nearEqual(table.distance(atParameter: 5), table.length))
+    expect(nearEqual(table.distance(atParameter: 2), table.length))
+    expect(nearEqual(table.length, spline.length, tolerance: 0.0001))
+}
+
+@test
+fn distanceAndParameterUndoEachOtherAndGrowTogether() {
+    forAll(points.array(count: 3...6), cases: 40) { through in
+        let table = ArcLengthTable(CatmullRomSpline(through))
+        let end = F32(through.count - 1)
+        var last: F32 = -1
+        for k in 0...50 {
+            let t = end * F32(k) / 50
+            let d = table.distance(atParameter: t)
+            expect(d >= last - tolerance)
+            last = d
+            let back = table.parameter(atDistance: d)
+            // Where the curve stops, many parameters are at one distance.
+            expect(nearEqual(table.distance(atParameter: back), d, tolerance: 0.001 * table.length.maximum(1)))
+        }
+        expect(nearEqual(last, table.length, tolerance: 0.0001 * table.length.maximum(1)))
+    }
+}
+
+@test
+fn evenStepsOfDistanceAreEvenStepsAlongTheCurve() {
+    let quarter = CubicBezier(Vector2(1, 0), Vector2(1, 0.5522847), Vector2(0.5522847, 1), Vector2(0, 1))
+    let table = ArcLengthTable(quarter)
+    var previous = table.point(atDistance: 0)
+    let step = table.length / 16
+    for k in 1...16 {
+        let here = table.point(atDistance: F32(k) * step)
+        // A chord of a unit circle over the angle step: 2 sin(step / 2).
+        expect(nearEqual(here.distance(to: previous), 2 * F32.sin(step / 2), tolerance: 0.0005))
+        previous = here
+    }
+}
+
+@test
+fn askingAllocatesNothing() {
+    let table = ArcLengthTable(BSpline([Vector2.zero, Vector2.one, Vector2(2, 0), Vector2(3, 1), Vector2(4, 0)]))
+    var sum: F32 = 0
+    assertNoAllocations {
+        sum += table.parameter(atDistance: 1.5) + table.distance(atParameter: 0.7) + table.point(atDistance: 2).x + table.length
+    }
+    expect(sum.isFinite)
+}
+
+@test
+fn aTableHasAStepASegmentAtLeast() {
+    expectPanic("a table has a step a segment at least") {
+        _ = ArcLengthTable(uneven, stepsPerSegment: 0)
+    }
+}

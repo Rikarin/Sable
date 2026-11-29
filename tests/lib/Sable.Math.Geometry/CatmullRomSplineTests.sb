@@ -1,0 +1,119 @@
+module CatmullRomSplineTests
+
+// CatmullRomSpline, and PiecewiseCubic over segments: it goes through its
+// points, its tangent is continuous, and where the points are on a line at
+// even steps it is that line at an even speed.
+
+import Sable.Math.Geometry
+import Sable.Testing
+
+const tolerance: F32 = 0.001
+
+fn scalars(_ low: F64, _ high: F64) -> Gen<F32> => Gen.float(in: low...high).map { F32($0) }
+
+let points: Gen<Vector3> = scalars(-10, 10).array(count: 3...3).map { Vector3($0[0], $0[1], $0[2]) }
+let paths: Gen<Vector3[>..]> = points.array(count: 2...8)
+
+@test
+fn itGoesThroughEveryPoint() {
+    forAll(paths, Gen.element(of: [false, true])) { (through, closed) in
+        let spline = CatmullRomSpline(through, closed: closed)
+        for i in 0..<through.count {
+            expect(spline.point(at: F32(i)).nearEqual(through[i], tolerance: tolerance))
+        }
+        expect(spline.segmentCount == (closed ? through.count : through.count - 1))
+        if closed {
+            expect(spline.point(at: F32(spline.segmentCount)).nearEqual(through[0], tolerance: tolerance))
+        }
+    }
+}
+
+@test
+fn itsTangentIsContinuousWhereSegmentsMeet() {
+    forAll(paths, Gen.element(of: [false, true])) { (through, closed) in
+        let spline = CatmullRomSpline(through, closed: closed)
+        for i in 0..<(spline.segmentCount - 1) {
+            let arriving = spline.segment(i).derivative(at: 1)
+            let leaving = spline.segment(i + 1).derivative(at: 0)
+            expect(arriving.nearEqual(leaving, tolerance: 0.01))
+            expect(leaving.nearEqual(spline.tangent(at: i + 1), tolerance: 0.01))
+        }
+    }
+}
+
+@test(arguments: [false, true])
+fn pointsEvenlyOnALineMakeThatLine(_ closed: Bool) {
+    let spline = CatmullRomSpline([Vector2(0, 0), Vector2(1, 1), Vector2(2, 2), Vector2(3, 3)])
+    for k in 0...30 {
+        let t = F32(k) / 10
+        expect(spline.point(at: t).nearEqual(Vector2(t, t), tolerance: tolerance))
+        expect(spline.derivative(at: t).nearEqual(Vector2.one, tolerance: tolerance))
+        expect(spline.curvature(at: t) < tolerance)
+    }
+    expect(nearEqual(spline.length, 3 * F32(2).squareRoot(), tolerance: 0.00001))
+    let (low, high) = spline.bounds
+    expect(low.nearEqual(Vector2.zero) && high.nearEqual(Vector2(3, 3)))
+    if closed {
+        let loop = CatmullRomSpline([Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 1)], closed: true)
+        expect(loop.tangent(at: 0).nearEqual(Vector2(0.5, -0.5)))
+        expect(loop.secondDerivative(at: 4).isFinite)
+    }
+}
+
+@test
+fn theEndsTangentsPointToTheirNeighbours() {
+    let spline = CatmullRomSpline([Vector2(0, 0), Vector2(2, 0), Vector2(2, 2)])
+    expect(spline.tangent(at: 0) == Vector2(2, 0))
+    expect(spline.tangent(at: 2) == Vector2(0, 2))
+    expect(spline.tangent(at: 1) == Vector2(1, 1))
+}
+
+@test
+fn beyondItsEndsTheEndSegmentsGoOn() {
+    let spline = CatmullRomSpline([Vector2(0, 0), Vector2(1, 0), Vector2(2, 0)])
+    expect(spline.locate(-0.5).segment == 0 && spline.locate(-0.5).t == -0.5)
+    expect(spline.locate(2.5).segment == 1 && spline.locate(2.5).t == 1.5)
+    expect(spline.locate(1.25).segment == 1 && spline.locate(1.25).t == 0.25)
+    expect(spline.locate(F32.nan).segment == 0)
+    expect(spline.point(at: -1).nearEqual(Vector2(-1, 0), tolerance: tolerance))
+    expect(spline.point(at: 3).nearEqual(Vector2(3, 0), tolerance: tolerance))
+}
+
+@test
+fn theBoundsAndTheClosestPointAreOfEverySegment() {
+    let zigzag = CatmullRomSpline([Vector2(0, 0), Vector2(1, 2), Vector2(2, 0), Vector2(3, -2), Vector2(4, 0)])
+    let (low, high) = zigzag.bounds
+    var least = Vector2(repeating: F32.infinity)
+    var greatest = Vector2(repeating: -F32.infinity)
+    for k in 0...4000 {
+        let p = zigzag.point(at: F32(k) / 1000)
+        least = least.min(p)
+        greatest = greatest.max(p)
+    }
+    expect(low.nearEqual(least, tolerance: tolerance) && high.nearEqual(greatest, tolerance: tolerance))
+    let nearest = zigzag.closestPoint(to: Vector2(3, -5))
+    expect(nearEqual(nearest.parameter, 3, tolerance: 0.01))
+    expect(nearest.point.nearEqual(zigzag.point(at: nearest.parameter)))
+}
+
+@test
+fn evaluatingAllocatesNothing() {
+    let spline = CatmullRomSpline([Vector3.zero, Vector3.one, Vector3(2, 0, 1), Vector3(3, 1, 0)])
+    var sum = Vector3.zero
+    assertNoAllocations {
+        sum = sum + spline.point(at: 1.5) + spline.derivative(at: 2.5) + spline.secondDerivative(at: 0.5)
+        sum = sum + spline.bounds.minimum + spline.closestPoint(to: Vector3.one).point
+        sum = sum * (spline.curvature(at: 1.25) + spline.length)
+    }
+    expect(sum.isFinite)
+}
+
+@test
+fn itNeedsTwoPointsAndAnIndexOfASegment() {
+    expectPanic("a spline goes through at least two points") {
+        _ = CatmullRomSpline([Vector2.zero])
+    }
+    expectPanic("no segment 2") {
+        _ = CatmullRomSpline([Vector2.zero, Vector2.one, Vector2.zero]).segment(2)
+    }
+}

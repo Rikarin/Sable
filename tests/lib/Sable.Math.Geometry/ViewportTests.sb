@@ -1,0 +1,100 @@
+module ViewportTests
+
+// Viewport: projecting and unprojecting undo each other, the corners of the
+// projected square are the rectangle's, and a ray through a pixel goes
+// through what was drawn there, with depths either way about.
+
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Testing
+
+const tolerance: F32 = 0.001
+
+fn scalars(_ low: F64, _ high: F64) -> Gen<F32> => Gen.float(in: low...high).map { F32($0) }
+
+// What a camera at (0, 0, 10) looking at the origin sees, well inside.
+let visible: Gen<Vector3> = scalars(-3, 3).array(count: 3...3).map { Vector3($0[0], $0[1], $0[2]) }
+
+fn camera(_ depth: DepthMapping) -> Matrix4x4 {
+    let view = Matrix4x4.lookAt(eye: Vector3(0, 0, 10), target: Vector3.zero, up: Vector3.up)
+    return view * Matrix4x4.perspectiveFieldOfView(1.2, aspectRatio: 4.0 / 3.0, near: 0.5, far: 50, depth: depth)
+}
+
+let screen = Viewport(x: 10, y: 20, width: 800, height: 600, minDepth: 0, maxDepth: 1)
+
+@test
+fn theProjectedSquareFillsTheRectangle() {
+    expect(screen.project(Vector3(-1, 1, 0), by: Matrix4x4.identity) == Vector3(10, 20, 0))
+    expect(screen.project(Vector3(1, -1, 1), by: Matrix4x4.identity) == Vector3(810, 620, 1))
+    expect(screen.project(Vector3.zero, by: Matrix4x4.identity) == Vector3(410, 320, 0))
+    let deep = Viewport(width: 100, height: 50, minDepth: 0.25, maxDepth: 0.75)
+    for corner in [Vector3(-1, -1, 0), Vector3(1, 1, 1), Vector3(0.5, -0.25, 0.5)] {
+        expect(deep.project(corner, by: Matrix4x4.identity).nearEqual(deep.matrix.transformPosition(corner)))
+    }
+}
+
+@test(arguments: [DepthMapping.Reversed, DepthMapping.Forward])
+fn projectingAndUnprojectingUndoEachOther(_ depth: DepthMapping) {
+    let m = camera(depth)
+    forAll(visible) { p in
+        let pixel = screen.project(p, by: m)
+        expect(screen.contains(pixel.xy))
+        expect(pixel.z >= 0 && pixel.z <= 1)
+        expect(screen.unproject(pixel, by: m)!.nearEqual(p, tolerance: 0.01))
+    }
+}
+
+@test(arguments: [DepthMapping.Reversed, DepthMapping.Forward])
+fn aRayThroughAPixelGoesThroughWhatIsDrawnThere(_ depth: DepthMapping) {
+    let m = camera(depth)
+    forAll(visible) { p in
+        let pixel = screen.project(p, by: m)
+        let ray = screen.ray(through: pixel.xy, by: m, depth: depth)!
+        // It starts at the near plane, 0.5 in front of the eye, and goes away from it.
+        expect(ray.direction.z < 0)
+        expect(nearEqual(ray.origin.z, 9.5, tolerance: 0.01))
+        let along = (p - ray.origin).dot(ray.direction)
+        expect(along > 0)
+        expect(ray.point(at: along).nearEqual(p, tolerance: 0.01))
+    }
+}
+
+@test
+fn aSingularMatrixUnprojectsNothing() {
+    let flat = Matrix4x4(scale: Vector3(1, 1, 0))
+    expect(screen.unproject(Vector3(100, 100, 0.5), by: flat) == none)
+    expect(screen.ray(through: Vector2(100, 100), by: flat) == none)
+    // A point at infinity: w is 0 at the far plane of an infinite projection.
+    let infinite = Matrix4x4.perspectiveFieldOfView(1, aspectRatio: 1, near: 1, far: F32.infinity)
+    expect(Viewport(width: 10, height: 10).unproject(Vector3(5, 5, 0), by: infinite) == none)
+}
+
+@test
+fn anEmptyViewportHasNoAspectAndContainsNothing() {
+    let empty = Viewport(width: 0, height: 0)
+    expect(empty.aspectRatio == 0)
+    expect(!empty.contains(Vector2.zero))
+    expect(empty.unproject(Vector3.zero, by: Matrix4x4.identity)! == Vector3.zero)
+    expect(Viewport(width: 1920, height: 1080).aspectRatio == F32(1920) / 1080)
+}
+
+@test
+fn theEdgesAreHalfOpen() {
+    expect(screen.contains(Vector2(10, 20)))
+    expect(!screen.contains(Vector2(810, 300)))
+    expect(!screen.contains(Vector2(300, 620)))
+    expect(!screen.contains(Vector2(9.5, 300)))
+}
+
+@test
+fn itComparesHashesAndPrints() {
+    let same = Viewport(x: 10, y: 20, width: 800, height: 600)
+    expect(same == screen && same.hashValue == screen.hashValue)
+    expect(same.nearEqual(Viewport(x: 10, y: 20, width: 800.0001, height: 600)))
+    expect(!same.nearEqual(Viewport(x: 11, y: 20, width: 800, height: 600)))
+    expect(same != Viewport(x: 10, y: 20, width: 800, height: 600, maxDepth: 0.5))
+    var seen = Set<Viewport>()
+    seen.insert(same)
+    expect(seen.contains(screen))
+    expect(screen.debugDescription() == "Viewport(x: 10.0, y: 20.0, width: 800.0, height: 600.0, minDepth: 0.0, maxDepth: 1.0)")
+}

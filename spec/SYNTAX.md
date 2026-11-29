@@ -2286,17 +2286,17 @@ matched from another module needs `default` unless it is `@frozen` (docs/03
 
 ```sable
 @available(macos: "14", *)          // macOS from 14, every other platform
-fn newer() -> Int { ... }
+fn newer() -> Int { return 14 }
 
 @available(macos, linux)            // only macOS and Linux, any version
-fn posixOnly() { ... }
+fn posixOnly() { }
 
 fn f() -> Int {
     if #available(macos: "14", *) {
         return newer()
     }
     guard #available(windows: "10.0.19041", *) else { return 0 }
-    ...
+    return 1
 }
 ```
 

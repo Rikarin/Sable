@@ -687,9 +687,75 @@ static class LibraryWebpDecode {
                         }
 
                         break;
+                    case 3:
+                        for (var at = row + x; at < row + end; at++) {
+                            pixels[at] = AddPixels(pixels[at], pixels[at - width + 1]);
+                        }
+
+                        break;
+                    case 4:
+                        for (var at = row + x; at < row + end; at++) {
+                            pixels[at] = AddPixels(pixels[at], pixels[at - width - 1]);
+                        }
+
+                        break;
+                    case 5:
+                        for (var at = row + x; at < row + end; at++) {
+                            pixels[at] = AddPixels(pixels[at], Average2(Average2(pixels[at - 1], pixels[at - width + 1]), pixels[at - width]));
+                        }
+
+                        break;
+                    case 6:
+                        for (var at = row + x; at < row + end; at++) {
+                            pixels[at] = AddPixels(pixels[at], Average2(pixels[at - 1], pixels[at - width - 1]));
+                        }
+
+                        break;
+                    case 7:
+                        for (var at = row + x; at < row + end; at++) {
+                            pixels[at] = AddPixels(pixels[at], Average2(pixels[at - 1], pixels[at - width]));
+                        }
+
+                        break;
+                    case 8:
+                        for (var at = row + x; at < row + end; at++) {
+                            pixels[at] = AddPixels(pixels[at], Average2(pixels[at - width - 1], pixels[at - width]));
+                        }
+
+                        break;
+                    case 9:
+                        for (var at = row + x; at < row + end; at++) {
+                            pixels[at] = AddPixels(pixels[at], Average2(pixels[at - width], pixels[at - width + 1]));
+                        }
+
+                        break;
+                    case 10:
+                        for (var at = row + x; at < row + end; at++) {
+                            pixels[at] = AddPixels(pixels[at], Average2(Average2(pixels[at - 1], pixels[at - width - 1]), Average2(pixels[at - width], pixels[at - width + 1])));
+                        }
+
+                        break;
+                    case 11:
+                        for (var at = row + x; at < row + end; at++) {
+                            pixels[at] = AddPixels(pixels[at], Select(pixels[at - 1], pixels[at - width], pixels[at - width - 1]));
+                        }
+
+                        break;
+                    case 12:
+                        for (var at = row + x; at < row + end; at++) {
+                            pixels[at] = AddPixels(pixels[at], ClampAddSubtractFull(pixels[at - 1], pixels[at - width], pixels[at - width - 1]));
+                        }
+
+                        break;
+                    case 13:
+                        for (var at = row + x; at < row + end; at++) {
+                            pixels[at] = AddPixels(pixels[at], ClampAddSubtractHalf(Average2(pixels[at - 1], pixels[at - width]), pixels[at - width - 1]));
+                        }
+
+                        break;
                     default:
                         for (var at = row + x; at < row + end; at++) {
-                            pixels[at] = AddPixels(pixels[at], Predict(mode, pixels, at, width));
+                            pixels[at] = AddPixels(pixels[at], 0xFF000000);
                         }
 
                         break;

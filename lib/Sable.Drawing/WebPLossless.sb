@@ -466,6 +466,10 @@ struct VP8LDecoder {
     /// (RFC 9649 §5.2), each by the codes of its block's group.
     mutating fn decodePixels(_ pixels: inout U32[:], _ xsize: Int, _ cacheBits: Int, _ metaBits: Int, _ metaWidth: Int, _ meta: U32[:], _ groups: Int[:]) throws(ImageError) {
         let total = pixels.count
+        // The bits and the tables are held here, in the loop, and the bits
+        // put back after it.
+        var reader = bits
+        let table = tables
         var cache = U32[>..](repeating: 0, count: cacheBits > 0 ? 1 << cacheBits : 0)
         let cacheShift = U32(32 - cacheBits)
         let mask = metaBits == 0 ? -1 : (1 << metaBits) - 1
@@ -478,27 +482,27 @@ struct VP8LDecoder {
             if (x & mask) == 0 {
                 group = metaBits == 0 ? 0 : 5 * Int(meta[(y >> metaBits) * metaWidth + (x >> metaBits)])
             }
-            let green = bits.symbol(tables, groups[group])
+            let green = reader.symbol(table, groups[group])
             if green < 256 {
-                let red = bits.symbol(tables, groups[group + 1])
-                let blue = bits.symbol(tables, groups[group + 2])
-                let alpha = bits.symbol(tables, groups[group + 3])
+                let red = reader.symbol(table, groups[group + 1])
+                let blue = reader.symbol(table, groups[group + 2])
+                let alpha = reader.symbol(table, groups[group + 3])
                 pixels[pos] = U32(alpha) << 24 | U32(red) << 16 | U32(green) << 8 | U32(blue)
                 pos += 1
                 x += 1
                 if x == xsize {
                     x = 0
                     y += 1
-                    if bits.overrun {
+                    if reader.overrun {
                         throw .Truncated
                     }
                 }
             } else if green < 280 {
-                let length = prefixValue(green - 256, &bits)
-                let distanceSymbol = bits.symbol(tables, groups[group + 4])
-                let distance = planeDistance(prefixValue(distanceSymbol, &bits), xsize)
+                let length = prefixValue(green - 256, &reader)
+                let distanceSymbol = reader.symbol(table, groups[group + 4])
+                let distance = planeDistance(prefixValue(distanceSymbol, &reader), xsize)
                 if distance > pos || length > total - pos {
-                    throw bits.failure("a backward reference of \(length) at \(distance)")
+                    throw reader.failure("a backward reference of \(length) at \(distance)")
                 }
                 copyForward(&pixels, pos - distance, pos, length)
                 pos += length
@@ -507,7 +511,7 @@ struct VP8LDecoder {
                     x -= xsize
                     y += 1
                 }
-                if bits.overrun {
+                if reader.overrun {
                     throw .Truncated
                 }
                 if metaBits > 0 && pos < total && (x & mask) != 0 {
@@ -527,15 +531,16 @@ struct VP8LDecoder {
                 if x == xsize {
                     x = 0
                     y += 1
-                    if bits.overrun {
+                    if reader.overrun {
                         throw .Truncated
                     }
                 }
             }
         }
-        if bits.overrun {
+        if reader.overrun {
             throw .Truncated
         }
+        bits = reader
     }
 }
 
@@ -661,6 +666,7 @@ fn inversePredict(_ pixels: inout U32[:], _ width: Int, _ height: Int, _ bits: I
 /// The pixels from `start` to `end` of a row, each its residual added to
 /// its prediction by the mode.
 fn predictRun(_ mode: Int, _ pixels: inout U32[:], _ start: Int, _ end: Int, _ width: Int) {
+    // A loop for each mode, so that none is chosen again for each pixel.
     match mode {
         case 1 => {
             var left = pixels[start - 1]
@@ -674,9 +680,64 @@ fn predictRun(_ mode: Int, _ pixels: inout U32[:], _ start: Int, _ end: Int, _ w
                 pixels[at] = addPixels(pixels[at], pixels[at - width])
             }
         }
+        case 3 => {
+            for at in start..<end {
+                pixels[at] = addPixels(pixels[at], pixels[at - width + 1])
+            }
+        }
+        case 4 => {
+            for at in start..<end {
+                pixels[at] = addPixels(pixels[at], pixels[at - width - 1])
+            }
+        }
+        case 5 => {
+            for at in start..<end {
+                pixels[at] = addPixels(pixels[at], average2(average2(pixels[at - 1], pixels[at - width + 1]), pixels[at - width]))
+            }
+        }
+        case 6 => {
+            for at in start..<end {
+                pixels[at] = addPixels(pixels[at], average2(pixels[at - 1], pixels[at - width - 1]))
+            }
+        }
+        case 7 => {
+            for at in start..<end {
+                pixels[at] = addPixels(pixels[at], average2(pixels[at - 1], pixels[at - width]))
+            }
+        }
+        case 8 => {
+            for at in start..<end {
+                pixels[at] = addPixels(pixels[at], average2(pixels[at - width - 1], pixels[at - width]))
+            }
+        }
+        case 9 => {
+            for at in start..<end {
+                pixels[at] = addPixels(pixels[at], average2(pixels[at - width], pixels[at - width + 1]))
+            }
+        }
+        case 10 => {
+            for at in start..<end {
+                pixels[at] = addPixels(pixels[at], average2(average2(pixels[at - 1], pixels[at - width - 1]), average2(pixels[at - width], pixels[at - width + 1])))
+            }
+        }
+        case 11 => {
+            for at in start..<end {
+                pixels[at] = addPixels(pixels[at], select(pixels[at - 1], pixels[at - width], pixels[at - width - 1]))
+            }
+        }
+        case 12 => {
+            for at in start..<end {
+                pixels[at] = addPixels(pixels[at], clampAddSubtractFull(pixels[at - 1], pixels[at - width], pixels[at - width - 1]))
+            }
+        }
+        case 13 => {
+            for at in start..<end {
+                pixels[at] = addPixels(pixels[at], clampAddSubtractHalf(average2(pixels[at - 1], pixels[at - width]), pixels[at - width - 1]))
+            }
+        }
         case _ => {
             for at in start..<end {
-                pixels[at] = addPixels(pixels[at], predict(mode, pixels, at, width))
+                pixels[at] = addPixels(pixels[at], 0xFF00_0000)
             }
         }
     }

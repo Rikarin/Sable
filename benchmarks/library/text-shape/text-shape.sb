@@ -1,0 +1,308 @@
+module TextShapeBench
+
+// OpenTypeShaper against .NET: a paragraph of 1,600 characters or so shaped
+// with the default features, in a font made here with a GSUB `liga` (f f i,
+// f f, f i, f l) and a GPOS `kern` of two lookups, pair adjustments of
+// classes (format 2) and of glyphs (format 1). .NET has no shaper of its
+// own, so its port is the same algorithm in C#: script runs found, glyphs
+// mapped, the lookups of the features found through the script and its
+// language system, the ligatures made (clusters merged), the pairs
+// adjusted, marks and default ignorables made to take no room.
+
+import Sable.Drawing
+import Sable.Testing
+
+fn put16(_ b: inout U8[>..], _ v: Int) {
+    b.append(U8((v >> 8) & 0xFF))
+    b.append(U8(v & 0xFF))
+}
+
+fn put32(_ b: inout U8[>..], _ v: Int) {
+    put16(&b, (v >> 16) & 0xFFFF)
+    put16(&b, v & 0xFFFF)
+}
+
+/// A ScriptList of `latn`'s default language system, its feature 0, a
+/// FeatureList of the one feature with the lookups, and the LookupList
+/// with them: the head of a GSUB or GPOS table, the lookups after it.
+fn layoutTable(_ feature: String, _ lookups: U8[>..][>..]) -> U8[>..] {
+    var scripts: U8[>..] = []
+    put16(&scripts, 1)
+    for b in "latn".utf8 {
+        scripts.append(b)
+    }
+    put16(&scripts, 8)
+    put16(&scripts, 4)
+    put16(&scripts, 0)
+    put16(&scripts, 0)
+    put16(&scripts, 0xFFFF)
+    put16(&scripts, 1)
+    put16(&scripts, 0)
+    var features: U8[>..] = []
+    put16(&features, 1)
+    for b in feature.utf8 {
+        features.append(b)
+    }
+    put16(&features, 8)
+    put16(&features, 0)
+    put16(&features, lookups.count)
+    for k in 0..<lookups.count {
+        put16(&features, k)
+    }
+    var list: U8[>..] = []
+    put16(&list, lookups.count)
+    var at = 2 + 2 * lookups.count
+    for l in lookups {
+        put16(&list, at)
+        at += l.count
+    }
+    for l in lookups {
+        list.append(contentsOf: l)
+    }
+    var table: U8[>..] = []
+    put32(&table, 0x00010000)
+    put16(&table, 10)
+    put16(&table, 10 + scripts.count)
+    put16(&table, 10 + scripts.count + features.count)
+    table.append(contentsOf: scripts)
+    table.append(contentsOf: features)
+    table.append(contentsOf: list)
+    return table
+}
+
+/// The lookup of the type with its one subtable.
+fn lookup(_ type: Int, _ subtable: U8[>..]) -> U8[>..] {
+    var l: U8[>..] = []
+    put16(&l, type)
+    put16(&l, 0)
+    put16(&l, 1)
+    put16(&l, 8)
+    l.append(contentsOf: subtable)
+    return l
+}
+
+/// The font both make: ASCII as glyphs 1 to 95, the ligatures fi, fl, ff
+/// and ffi as 96 to 99, no outlines.
+fn makeFont() -> U8[>..] {
+    let count = 100
+    var tables: (String, U8[>..])[>..] = []
+
+    var cmap: U8[>..] = []
+    put16(&cmap, 0)
+    put16(&cmap, 1)
+    put16(&cmap, 3)
+    put16(&cmap, 1)
+    put32(&cmap, 12)
+    put16(&cmap, 4)
+    put16(&cmap, 32)
+    put16(&cmap, 0)
+    put16(&cmap, 4)
+    put16(&cmap, 4)
+    put16(&cmap, 1)
+    put16(&cmap, 0)
+    put16(&cmap, 126)
+    put16(&cmap, 0xFFFF)
+    put16(&cmap, 0)
+    put16(&cmap, 32)
+    put16(&cmap, 0xFFFF)
+    put16(&cmap, -31 & 0xFFFF)
+    put16(&cmap, 1)
+    put16(&cmap, 0)
+    put16(&cmap, 0)
+    tables.append(("cmap", cmap))
+    let empty: U8[>..] = []
+    tables.append(("glyf", empty))
+
+    var head: U8[>..] = []
+    put32(&head, 0x00010000)
+    put32(&head, 0)
+    put32(&head, 0)
+    put32(&head, 0x5F0F3CF5)
+    put16(&head, 0)
+    put16(&head, 1000)
+    while head.count < 50 {
+        head.append(0)
+    }
+    put16(&head, 0)
+    put16(&head, 0)
+    tables.append(("head", head))
+
+    var hhea: U8[>..] = []
+    put32(&hhea, 0x00010000)
+    put16(&hhea, 800)
+    put16(&hhea, -200 & 0xFFFF)
+    put16(&hhea, 0)
+    while hhea.count < 34 {
+        hhea.append(0)
+    }
+    put16(&hhea, count)
+    tables.append(("hhea", hhea))
+
+    var hmtx: U8[>..] = []
+    for g in 0..<count {
+        put16(&hmtx, 400 + (g * 37) % 300)
+        put16(&hmtx, 0)
+    }
+    tables.append(("hmtx", hmtx))
+
+    var loca: U8[>..] = []
+    for _ in 0...count {
+        put16(&loca, 0)
+    }
+    tables.append(("loca", loca))
+
+    var maxp: U8[>..] = []
+    put32(&maxp, 0x00005000)
+    put16(&maxp, count)
+    tables.append(("maxp", maxp))
+
+    // GSUB: one ligature subtable on f (glyph 71): f f i, f f, f i, f l.
+    let f = 71
+    let ligatures: (Int, Int[>..])[>..] = [(99, [f, 74]), (98, [f]), (96, [74]), (97, [77])]
+    var ligSet: U8[>..] = []
+    put16(&ligSet, ligatures.count)
+    var at = 2 + 2 * ligatures.count
+    for (_, rest) in ligatures {
+        put16(&ligSet, at)
+        at += 4 + 2 * rest.count
+    }
+    for (glyph, rest) in ligatures {
+        put16(&ligSet, glyph)
+        put16(&ligSet, rest.count + 1)
+        for g in rest {
+            put16(&ligSet, g)
+        }
+    }
+    var liga: U8[>..] = []
+    put16(&liga, 1)
+    put16(&liga, 8)
+    put16(&liga, 1)
+    put16(&liga, 14)
+    put16(&liga, 1)
+    put16(&liga, 1)
+    put16(&liga, f)
+    liga.append(contentsOf: ligSet)
+    tables.append(("GSUB", layoutTable("liga", [lookup(4, liga)])))
+
+    // GPOS: pairs of classes, the first g % 4, the second g * 3 % 5.
+    var records: U8[>..] = []
+    for c1 in 0..<4 {
+        for c2 in 0..<5 {
+            put16(&records, -((c1 * 5 + c2) * 7 % 40))
+        }
+    }
+    var body: U8[>..] = []
+    // After the 4 × 5 records: a coverage of format 2 (glyphs 1 to 99),
+    // then the two ClassDefs of format 1.
+    put16(&body, 2)
+    put16(&body, 1)
+    put16(&body, 1)
+    put16(&body, count - 1)
+    put16(&body, 0)
+    for k in [1, 2] {
+        put16(&body, 1)
+        put16(&body, 1)
+        put16(&body, count - 1)
+        for g in 1..<count {
+            put16(&body, k == 1 ? g % 4 : g * 3 % 5)
+        }
+    }
+    let base = 16 + records.count
+    var pairs2: U8[>..] = []
+    put16(&pairs2, 2)
+    put16(&pairs2, base)
+    put16(&pairs2, 4)
+    put16(&pairs2, 0)
+    put16(&pairs2, base + 10)
+    put16(&pairs2, base + 10 + 6 + 2 * (count - 1))
+    put16(&pairs2, 4)
+    put16(&pairs2, 5)
+    pairs2.append(contentsOf: records)
+    pairs2.append(contentsOf: body)
+
+    // Pairs of glyphs: each capital A to Z (34 to 59) with a, e, o, r, y.
+    var pairs1: U8[>..] = []
+    let capitals = 26
+    let seconds = [66, 70, 80, 83, 90]
+    put16(&pairs1, 1)
+    put16(&pairs1, 10 + 2 * capitals)
+    put16(&pairs1, 4)
+    put16(&pairs1, 0)
+    put16(&pairs1, capitals)
+    let setsAt = 10 + 2 * capitals + 4 + 2 * capitals
+    let setSize = 2 + 4 * seconds.count
+    for k in 0..<capitals {
+        put16(&pairs1, setsAt + k * setSize)
+    }
+    put16(&pairs1, 1)
+    put16(&pairs1, capitals)
+    for k in 0..<capitals {
+        put16(&pairs1, 34 + k)
+    }
+    for k in 0..<capitals {
+        put16(&pairs1, seconds.count)
+        for (n, s) in seconds.enumerated() {
+            put16(&pairs1, s)
+            put16(&pairs1, -(20 + (k * 11 + n * 17) % 60) & 0xFFFF)
+        }
+    }
+    tables.append(("GPOS", layoutTable("kern", [lookup(2, pairs2), lookup(2, pairs1)])))
+
+    var font: U8[>..] = []
+    put32(&font, 0x00010000)
+    put16(&font, tables.count)
+    put16(&font, 0)
+    put16(&font, 0)
+    put16(&font, 0)
+    var offset = 12 + 16 * tables.count
+    for (tag, data) in tables {
+        for b in tag.utf8 {
+            font.append(b)
+        }
+        put32(&font, 0)
+        put32(&font, offset)
+        put32(&font, data.count)
+        offset += (data.count + 3) / 4 * 4
+    }
+    for (_, data) in tables {
+        font.append(contentsOf: data)
+        while font.count % 4 != 0 {
+            font.append(0)
+        }
+    }
+    return font
+}
+
+/// The paragraph both shape: words of the list chosen by the sequence.
+fn paragraph() -> String {
+    let words = ["office", "fluffy", "fit", "Typography", "AVATAR", "waffle", "Kerning", "finally", "efficient", "The", "quick", "flow",
+                 "affix", "To", "Yours", "different", "flag", "of", "Wave", "coffee"]
+    var state: U32 = 11
+    var text = ""
+    for k in 0..<200 {
+        state = state &* 1103515245 &+ 12345
+        if k > 0 {
+            text += k % 13 == 0 ? ", " : " "
+        }
+        text += words[Int(state >> 16) % words.count]
+    }
+    return text + "."
+}
+
+fn run(_ font: Font, _ text: String) -> String {
+    let glyphs = OpenTypeShaper().shape(text, font: font)
+    var check = 0
+    var x = 0
+    for (k, g) in glyphs.enumerated() {
+        check += Int(g.glyph.value) * (k % 7 + 1) + g.cluster
+        x += g.xAdvance + g.xOffset
+    }
+    return "\(glyphs.count) \(check) \(x)"
+}
+
+@bench
+fn measure(_ b: Bencher) {
+    let font = try! Font(makeFont())
+    let text = paragraph()
+    b.check(b.iterate { run(font, text) })
+}

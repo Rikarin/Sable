@@ -18,6 +18,13 @@ crossings, the fill rule applied to the winding number between crossings.
 Its coverage is off the true area by 1/512 at most. Colours are composited as
 the canvas does: source-over, premultiplied, in their sRGB encoding, each fill
 rounded to 8 bits.
+
+A stroke is drawn as SVG defines it, not as the canvas outlines it: the path
+made lines, cut into dashes by length along it, and each scanline cut exactly
+by the union of the pieces the stroke is made of (a rectangle for each
+segment, a disc for each round join and cap, the miter or bevel polygon for
+each other join, a rectangle for each square cap), so that where pieces
+overlap they count once.
 """
 
 import math
@@ -38,7 +45,7 @@ FLAT = 0.01
 
 def scenes():
     """Each scene: name, width, height, background, and its fills (rule,
-    colour, path data)."""
+    colour, path data) and strokes (a dictionary of the stroke), in order."""
     found = []
     for line in (GOLDEN / "scenes.txt").read_text().splitlines():
         words = line.split(None, 3)
@@ -50,6 +57,12 @@ def scenes():
                           "background": colour(size[4]), "fills": []})
         elif words[0] == "fill":
             found[-1]["fills"].append((words[1], words[2], words[3]))
+        elif words[0] == "stroke":
+            w = line.split(None, 8)
+            found[-1]["fills"].append(("stroke", w[1], {
+                "width": float(w[2]), "cap": w[3], "join": w[4], "limit": float(w[5]),
+                "dash": [] if w[6] == "-" else [float(v) for v in w[6].split(",")],
+                "offset": float(w[7]), "data": w[8]}))
     return found
 
 
@@ -85,9 +98,12 @@ def tokens(data):
             i = j
 
 
-def contours(data):
-    """The path data as closed polygons."""
+def contours(data, strokes=False):
+    """The path data as closed polygons; or, for `strokes`, as each
+    contour's points and whether it is closed, a contour of only a move
+    left out."""
     out, poly = [], []
+    drew = False
     toks = list(tokens(data))
     i, cmd = 0, None
     cx = cy = sx = sy = 0.0
@@ -100,11 +116,15 @@ def contours(data):
         i += k
         return vals
 
-    def flush():
-        nonlocal poly
-        if len(poly) > 1:
+    def flush(closed=False):
+        nonlocal poly, drew
+        if strokes:
+            if poly and (drew or closed):
+                out.append((poly, closed))
+        elif len(poly) > 1:
             out.append(poly)
         poly = []
+        drew = False
 
     while i < len(toks):
         if isinstance(toks[i], str):
@@ -121,8 +141,10 @@ def contours(data):
             cx, cy = x + ox, y + oy
             sx, sy = cx, cy
             poly = [(cx, cy)]
+            last_cmd = up
+            continue
         elif up == "Z":
-            flush()
+            flush(True)
             cx, cy = sx, sy
             poly = [(cx, cy)]
         elif up in "LHV":
@@ -176,6 +198,8 @@ def contours(data):
             cx, cy = end
         else:
             sys.exit(f"path data has '{cmd}'")
+        if up != "Z":
+            drew = True
         last_cmd = up
     flush()
     return out
@@ -272,14 +296,210 @@ def span(line, a, b, width, weight):
         line[ib] += (b - ib) * weight
 
 
+# Strokes.
+
+def distinct(points):
+    out = []
+    for p in points:
+        if not out or math.hypot(p[0] - out[-1][0], p[1] - out[-1][1]) > 1e-9:
+            out.append(p)
+    return out
+
+
+def unit(a, b):
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    n = math.hypot(dx, dy)
+    return (dx / n, dy / n) if n > 0 else (1.0, 0.0)
+
+
+def dashed(points, closed, dash, offset):
+    """The contour cut into dashes by length: each an open polyline and the
+    direction it starts in; a closed contour whose start and end are in one
+    dash has that dash run on across its start; one never cut is itself."""
+    if closed:
+        points = points + [points[0]]
+    if any(d < 0 for d in dash) or sum(dash) <= 0 or math.isinf(sum(dash)):
+        dash = []
+    if not dash:
+        return [(points, closed, unit(points[0], points[1]) if len(points) > 1 else (1.0, 0.0))]
+    if len(dash) % 2:
+        dash = dash * 2
+    total = sum(dash)
+    at = [0.0]
+    for a, b in zip(points, points[1:]):
+        at.append(at[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+    length = at[-1]
+
+    def point(s):
+        for k in range(1, len(points)):
+            if s <= at[k] or k == len(points) - 1:
+                a, b = points[k - 1], points[k]
+                span = at[k] - at[k - 1]
+                t = 0 if span == 0 else (s - at[k - 1]) / span
+                return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t), unit(a, b)
+
+    def between(s, e):
+        line = [point(s)[0]]
+        line += [points[k] for k in range(len(points)) if s < at[k] < e]
+        line.append(point(e)[0])
+        return line
+
+    # The dashes, as lengths along the contour, from where the offset puts
+    # the pattern's start.
+    phase = offset % total
+    start = -phase
+    pieces = []
+    k = 0
+    while start < length:
+        end = start + dash[k]
+        if k % 2 == 0 and (end > 0 or start == 0):
+            pieces.append((max(start, 0.0), min(end, length)))
+        start = end
+        k = (k + 1) % len(dash)
+    if closed and len(pieces) == 1 and pieces[0] == (0.0, length):
+        return [(points[:-1], True, unit(points[0], points[1]))]
+    out = []
+    for s, e in pieces:
+        out.append((between(s, e), False, point(s)[1]))
+    if closed and len(pieces) > 1 and pieces[0][0] == 0.0 and pieces[-1][1] == length:
+        first = out.pop(0)
+        last = out.pop()
+        out.append((last[0] + first[0][1:], False, last[2]))
+    return out
+
+
+def stroke_pieces(points, closed, facing, stroke, h):
+    """The pieces of the stroke of one contour: ("poly", points) for convex
+    polygons and ("disc", centre) for discs of radius h."""
+    pieces = []
+    cap, join = stroke["cap"], stroke["join"]
+    points = distinct(points)
+    if closed and len(points) > 1 and points[0] == points[-1]:
+        points = points[:-1]
+    if len(points) == 1:
+        c = points[0]
+        if cap == "round":
+            pieces.append(("disc", c))
+        elif cap == "square":
+            dx, dy = facing
+            nx, ny = -dy, dx
+            pieces.append(("poly", [(c[0] + (dx + nx) * h, c[1] + (dy + ny) * h), (c[0] + (dx - nx) * h, c[1] + (dy - ny) * h),
+                                    (c[0] - (dx + nx) * h, c[1] - (dy + ny) * h), (c[0] - (dx - nx) * h, c[1] - (dy - ny) * h)]))
+        return pieces
+    n = len(points)
+    segs = list(zip(points, points[1:] + [points[0]])) if closed else list(zip(points, points[1:]))
+    for a, b in segs:
+        dx, dy = unit(a, b)
+        nx, ny = -dy * h, dx * h
+        pieces.append(("poly", [(a[0] + nx, a[1] + ny), (b[0] + nx, b[1] + ny), (b[0] - nx, b[1] - ny), (a[0] - nx, a[1] - ny)]))
+    corners = range(n) if closed else range(1, n - 1)
+    for i in corners:
+        c = points[i]
+        u = unit(points[i - 1], c)
+        v = unit(c, points[(i + 1) % n])
+        if abs(u[0] * v[1] - u[1] * v[0]) < 1e-9 and u[0] * v[0] + u[1] * v[1] > 0:
+            continue
+        if join == "round":
+            pieces.append(("disc", c))
+            continue
+        # The outer normals: away from where the contour turns.
+        na = (-u[1], u[0])
+        if na[0] * v[0] + na[1] * v[1] > 0:
+            na = (-na[0], -na[1])
+        nb = (-v[1], v[0])
+        if nb[0] * u[0] + nb[1] * u[1] < 0:
+            nb = (-nb[0], -nb[1])
+        pa = (c[0] + na[0] * h, c[1] + na[1] * h)
+        pb = (c[0] + nb[0] * h, c[1] + nb[1] * h)
+        interior = math.acos(max(-1.0, min(1.0, -(u[0] * v[0] + u[1] * v[1]))))
+        ratio = 1 / math.sin(interior / 2) if interior > 1e-9 else math.inf
+        if join == "miter" and ratio <= stroke["limit"]:
+            mx, my = na[0] + nb[0], na[1] + nb[1]
+            m = math.hypot(mx, my)
+            tip = (c[0] + mx / m * h * ratio, c[1] + my / m * h * ratio)
+            pieces.append(("poly", [c, pa, tip, pb]))
+        else:
+            pieces.append(("poly", [c, pa, pb]))
+    if not closed:
+        for c, d in ((points[-1], unit(points[-2], points[-1])), (points[0], unit(points[1], points[0]))):
+            if cap == "round":
+                pieces.append(("disc", c))
+            elif cap == "square":
+                nx, ny = -d[1] * h, d[0] * h
+                ex, ey = d[0] * h, d[1] * h
+                pieces.append(("poly", [(c[0] + nx, c[1] + ny), (c[0] + nx + ex, c[1] + ny + ey), (c[0] - nx + ex, c[1] - ny + ey), (c[0] - nx, c[1] - ny)]))
+    return pieces
+
+
+def stroke_coverage(stroke, width, height):
+    """Each pixel's covered fraction of the stroke: a row is ROWS scanlines,
+    each cut by every piece, the union of the cuts added exactly. A stroke
+    narrower than a pixel is drawn a pixel wide; its alpha says how faint."""
+    h = max(stroke["width"], 1.0) / 2
+    pieces = []
+    for points, closed in contours(stroke["data"], strokes=True):
+        for line, shut, facing in dashed(points, closed, stroke["dash"], stroke["offset"]):
+            pieces += stroke_pieces(line, shut, facing, stroke, h)
+    bounded = []
+    for kind, shape in pieces:
+        if kind == "disc":
+            bounded.append((shape[1] - h, shape[1] + h, kind, shape))
+        else:
+            ys = [p[1] for p in shape]
+            bounded.append((min(ys), max(ys), kind, shape))
+    cover = [[0.0] * width for _ in range(height)]
+    for row in range(height):
+        line = cover[row]
+        near = [b for b in bounded if b[0] < row + 1 and b[1] > row]
+        if not near:
+            continue
+        for k in range(ROWS):
+            y = row + (k + 0.5) / ROWS
+            cuts = []
+            for y0, y1, kind, shape in near:
+                if not (y0 <= y <= y1):
+                    continue
+                if kind == "disc":
+                    d = h * h - (y - shape[1]) ** 2
+                    if d > 0:
+                        r = math.sqrt(d)
+                        cuts.append((shape[0] - r, shape[0] + r))
+                else:
+                    xs = []
+                    for j in range(len(shape)):
+                        (ax, ay), (bx, by) = shape[j], shape[(j + 1) % len(shape)]
+                        if (ay <= y < by) or (by <= y < ay):
+                            xs.append(ax + (y - ay) * (bx - ax) / (by - ay))
+                    if len(xs) >= 2:
+                        cuts.append((min(xs), max(xs)))
+            cuts.sort()
+            run = None
+            for a, b in cuts:
+                if run and a <= run[1]:
+                    run[1] = max(run[1], b)
+                else:
+                    if run:
+                        span(line, run[0], run[1], width, 1 / ROWS)
+                    run = [a, b]
+            if run:
+                span(line, run[0], run[1], width, 1 / ROWS)
+    return cover
+
+
 def render(scene):
     """The scene's pixels, premultiplied 8-bit, as the canvas composites."""
     w, h = scene["width"], scene["height"]
     bg = premultiply(scene["background"])
     pixels = [list(bg) for _ in range(w * h)]
     for rule, text, data in scene["fills"]:
-        src = premultiply(colour(text))
-        cover = coverage(contours(data), rule, w, h)
+        if rule == "stroke":
+            r, g, b, a = colour(text)
+            faint = min(1.0, data["width"])
+            src = premultiply((r, g, b, int(a * faint + 0.5)))
+            cover = stroke_coverage(data, w, h) if data["width"] > 0 else [[0.0] * w for _ in range(h)]
+        else:
+            src = premultiply(colour(text))
+            cover = coverage(contours(data), rule, w, h)
         for y in range(h):
             for x in range(w):
                 c = min(1.0, cover[y][x])
@@ -369,6 +589,12 @@ def svg(scene):
         parts.append(f'<rect width="{w}" height="{h}" fill="#{r:02x}{g:02x}{b:02x}" fill-opacity="{a / 255}"/>')
     for rule, text, data in scene["fills"]:
         r, g, b, a = colour(text)
+        if rule == "stroke":
+            dash = ",".join(str(v) for v in data["dash"]) or "none"
+            parts.append(f'<path fill="none" stroke="#{r:02x}{g:02x}{b:02x}" stroke-opacity="{a / 255}" stroke-width="{data["width"]}" '
+                         f'stroke-linecap="{data["cap"]}" stroke-linejoin="{data["join"]}" stroke-miterlimit="{data["limit"]}" '
+                         f'stroke-dasharray="{dash}" stroke-dashoffset="{data["offset"]}" d="{data["data"]}"/>')
+            continue
         parts.append(f'<path fill-rule="{rule}" fill="#{r:02x}{g:02x}{b:02x}" fill-opacity="{a / 255}" d="{data}"/>')
     parts.append("</svg>")
     return "\n".join(parts)

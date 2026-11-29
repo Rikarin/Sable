@@ -4834,6 +4834,12 @@ public sealed partial class SilGen {
         BoundBlock? _body;
 
         void Locate(SyntaxNode syntax) {
+            // A default argument is the callee's file's syntax: its span is
+            // nothing of this function's file, whose place it keeps.
+            if (generator._compilation.TreeOf(syntax) is { } tree && !ReferenceEquals(tree.Text, source)) {
+                return;
+            }
+
             var position = source.GetLinePosition(syntax.Span.Start);
             _location = new SilLocation(position.Line, position.Column, _scope);
         }

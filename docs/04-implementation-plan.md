@@ -1686,6 +1686,21 @@ call and no trap in the body.
   context given as the argument itself (a sort's comparison) is not copied
   for: the copies cost FrozenCreate 1.5 %, Collate 0.4 % and OffsetAllocators
   0.3 % more instructions.
+- **Struct parameters read by field** (`ExplodeArguments`, Swift's argument
+  explosion). A struct is passed as its fields, a register or a stack slot
+  each, and a callee that is not inlined spills what it is given: a `Font`
+  of forty words, given to `glyph(for:)`, which reads five of them, was
+  forty words stored by the caller and loaded and spilled by the callee for
+  every character shaped. A guaranteed parameter whose every use is a
+  `struct_extract` is replaced by the fields extracted, and each call
+  extracts them from what it passed, where the struct's words are more than
+  the fields'. Callees go first, a round at a time: a struct a caller only
+  passes on to such a callee is then only read fields of too. Only in a
+  program compiled whole, and only a function every reference to which is a
+  direct call's callee (not a closure's code, a vtable's, a witness table's,
+  an export, or what the runtime names); not async, unspecialised,
+  vectorised, nor one whose result may refer into a parameter. text-shape:
+  2.16M instructions to 1.79M.
 - **Float sums** reassociate only when asked: `@reassociate` on a function
   (spec/SYNTAX.md §22, the compiler's attribute table) marks its F32 and F64
   additions, subtractions, multiplications and divisions `[reassoc]` in SIL,

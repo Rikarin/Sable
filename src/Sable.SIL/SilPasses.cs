@@ -53,7 +53,7 @@ public static class SilPassManager {
     ///     its calls, so that a trap's backtrace names every frame.
     /// </remarks>
     public static IReadOnlyList<ISilPass> Optimising { get; } = [
-        new Specialise(), new Devirtualise(), new SpeculativeDevirtualise(), new BorrowLoads(), new Inliner(), new InlineClosures(), new Simplify(), new SpecialiseClosures(), new SplitSlots(), ..Default, new CanonicalLoops(), new VersionLoops(), new ProveNoOverflow(), new Simplify(),
+        new Specialise(), new Devirtualise(), new SpeculativeDevirtualise(), new BorrowLoads(), new Inliner(), new InlineClosures(), new Simplify(), new SpecialiseClosures(), new SplitSlots(), ..Default, new ExplodeArguments(), new CanonicalLoops(), new VersionLoops(), new ProveNoOverflow(), new Simplify(),
     ];
 
     /// <summary>

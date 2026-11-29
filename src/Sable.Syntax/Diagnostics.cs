@@ -191,6 +191,7 @@ public enum ErrorCode {
     ERR_CircularConstraint = 3170,
     ERR_ValueGenericArgument = 3420,
     ERR_ConstGenericPredicateFails = 3421,
+    ERR_ArrayCapacity = 3422,
     ERR_SelfRequirementOnExistential = 3161,
     ERR_CannotOpenType = 3162,
     ERR_OpenedResultNotErasable = 3163,

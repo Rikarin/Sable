@@ -218,6 +218,12 @@ computed by a call is worked out only later, when constants are evaluated,
 which is too late for a type (S3420). An expression is not written in the
 angle brackets themselves, where `>` would end them: a constant names it.
 
+The same rule sizes an inline array: the `k` of `T[k]` and `T[..k]` is a
+literal, a value parameter, or a constant or integer arithmetic the compiler
+works out as it reads the type (`Int[..maxDepth]`, `U8[Platform.vectorBytes * 2]`),
+and is above zero. Anything else is S3422, never a quiet change of kind to
+`T[]` or `T[..]`.
+
 `~Copyable` is the opt-out that lets a generic container hold move-only types:
 
 ```sable
@@ -438,7 +444,7 @@ members, not conformances — SYNTAX.md §11):
   `count(of:)` are the runtime's vectorised byte search. Generic code over
   `T[:]` calls the generic member.
 - **`T[k]` and `T[..k]` hold their elements where they are** (docs/02 §2.5,
-  "Inline arrays"): `T[k]` has exactly k, made from a literal of k; `T[..k]`
+  "Inline arrays"): `T[k]` has exactly k (a number known while types are read, §3.4: S3422), made from a literal of k; `T[..k]`
   grows within its bound with `append`, `removeLast` and `clear`, and
   `append` past the bound traps. Every member of `T[:]` is theirs, the array
   lent to it where it is. An inline array is a value of its element's

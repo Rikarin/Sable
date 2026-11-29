@@ -1259,10 +1259,10 @@ internal sealed class TypeBinder(Compilation compilation) {
             }
 
             case FixedSizeArrayTypeSyntax array:
-                return new ArrayTypeSymbol(BindType(array.ElementType, context, scope), ArrayKind.Fixed, CapacityOf(array.Size), CapacityParameterOf(array.Size, context, scope));
+                return new ArrayTypeSymbol(BindType(array.ElementType, context, scope), ArrayKind.Fixed, CapacityOf(array.Size, context, scope), CapacityParameterOf(array.Size, context, scope));
 
             case InlineArrayTypeSyntax array:
-                return new ArrayTypeSymbol(BindType(array.ElementType, context, scope), ArrayKind.Inline, CapacityOf(array.Capacity), CapacityParameterOf(array.Capacity, context, scope));
+                return new ArrayTypeSymbol(BindType(array.ElementType, context, scope), ArrayKind.Inline, CapacityOf(array.Capacity, context, scope), CapacityParameterOf(array.Capacity, context, scope));
 
             // 'Buf<Int, 4>': a value for a value generic parameter.
             case LiteralTypeSyntax literal:
@@ -2143,10 +2143,15 @@ internal sealed class TypeBinder(Compilation compilation) {
         }
 
         try {
-            return Evaluate(value, constant, compilation.FileScopeOf(declaration));
+            return EvaluateConstantExpression(value, constant, compilation.FileScopeOf(declaration), visiting);
         } finally {
             visiting.Remove(constant);
         }
+    }
+
+    /// <summary>An expression's value as <see cref="EvaluateConstant" /> works it out: null where it is not one.</summary>
+    System.Numerics.BigInteger? EvaluateConstantExpression(ExpressionSyntax expression, Symbol context, FileScope? scope, HashSet<FieldSymbol> visiting) {
+        return Evaluate(expression, context, scope);
 
         System.Numerics.BigInteger? Evaluate(ExpressionSyntax expression, Symbol context, FileScope? scope) {
             switch (expression) {
@@ -2231,9 +2236,32 @@ internal sealed class TypeBinder(Compilation compilation) {
             ? parameter
             : null;
 
-    /// <summary>The <c>k</c> of <c>T[..k]</c>: a literal count, or none.</summary>
-    static int? CapacityOf(ExpressionSyntax? size) =>
-        size is LiteralExpressionSyntax literal && int.TryParse(literal.Token.Text.Replace("_", ""), out var count) && count > 0
-            ? count
-            : null;
+    /// <summary>
+    ///     The <c>k</c> of <c>T[k]</c> and <c>T[..k]</c>: a number known while
+    ///     types are read — a literal, a constant (<c>maxDepth</c>,
+    ///     <c>Platform.vectorBytes</c>) or integer arithmetic over them — or
+    ///     none, for <c>T[]</c>, <c>T[..]</c> and a value parameter's
+    ///     <c>T[N]</c> (<see cref="CapacityParameterOf" />). Anything else is
+    ///     S3422: an inline array whose size is not known is no inline array.
+    /// </summary>
+    int? CapacityOf(ExpressionSyntax? size, Symbol context, FileScope? scope) {
+        if (size is null || CapacityParameterOf(size, context, scope) is not null) {
+            return null;
+        }
+
+        var value = EvaluateConstantExpression(size, context, scope, []);
+        if (value is { } count && count > 0 && count <= int.MaxValue) {
+            return (int)count;
+        }
+
+        _diagnostics.Error(
+            ErrorCode.ERR_ArrayCapacity,
+            size.Span,
+            value is { } known
+                ? $"an inline array's size or capacity is a whole number above zero, and '{size}' is {known}"
+                : $"an inline array's size or capacity is known while types are read, and '{size}' is not: "
+                  + "it is a literal, a constant that is integer arithmetic over literals and other such constants, or a value generic parameter"
+        );
+        return null;
+    }
 }

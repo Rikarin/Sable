@@ -151,6 +151,7 @@ T&?                 // optional reference
 T[]                 // fixed-at-construction array
 T[8]                // fixed size, its elements inline where the array is
 T[..]  T[..64]      // inline capacity, resizable within it, its elements inline
+                    // (k in T[k], T[..k]: a literal, a const, or a value parameter; docs/03 §3.4)
 T[>..]              // grow-only array
 T[>..<]             // grow/shrink array
 T[:]                // slice view

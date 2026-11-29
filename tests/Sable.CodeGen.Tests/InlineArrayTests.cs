@@ -201,6 +201,42 @@ public sealed class InlineArrayTests {
         );
 
     /// <summary>
+    ///     A capacity that is a constant, the module's or a type's, gives the
+    ///     inline array its literal does (#384): nothing allocated.
+    /// </summary>
+    [Fact]
+    public void AConstantCapacityIsInline() =>
+        Prints(
+            "0 3 2 4\n",
+            """
+            const depth = 8
+
+            struct Limits {
+                const room = depth / 2
+            }
+
+            fn fill() -> Int {
+                var stack: (Int, Int)[..depth] = []
+                stack.append((1, 2))
+                stack.append((3, 4))
+                stack.append((5, 6))
+                return stack.count
+            }
+            """,
+            """
+                let n = Runtime.allocationCount()
+                let filled = fill()
+                var few: Int[..Limits.room] = []
+                few.append(1)
+                few.append(2)
+                var fixed: Int[Limits.room] = [1, 2, 3, 4]
+                fixed[0] = few.count
+                let allocated = Runtime.allocationCount() - n
+                print("\(allocated) \(filled) \(fixed[0]) \(fixed.count)")
+            """
+        );
+
+    /// <summary>
     ///     Made, read, written, gone through and lent to the members of
     ///     <c>T[:]</c> that read it or change it in place, an inline array
     ///     allocates nothing; only a view that is kept is copied out.

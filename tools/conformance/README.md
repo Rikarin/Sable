@@ -18,6 +18,7 @@ python3 -I tools/conformance/compression/run.py data/compression [corpus file ..
 python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng
 python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check]
 python3 -I tools/conformance/drawing/font.py check data/fonts/*.ttf
+python3 -I tools/conformance/drawing/shape.py data/harfbuzz/test/shape/data
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
@@ -149,6 +150,33 @@ of the twelve and the committed subset agree. `font.py subset` made
 `tests/lib/Sable.Drawing/fonts/SableTestSans.ttf` from Liberation Sans,
 `font.py expect` its `.expected`, which `FontTests` reads, and `font.py
 golden` the text goldens of `golden/text.txt` with `canvas.py`'s renderer.
+
+## drawing: HarfBuzz's shaping tests
+
+`data/harfbuzz/`, HarfBuzz 10.1.0
+(https://github.com/harfbuzz/harfbuzz/archive/refs/tags/10.1.0.tar.gz,
+SHA-256 `c758fdce…f7b49b88`), of which `test/shape/data` alone is read: its
+in-house tests (Old MIT), Adobe's AOTS tests (Apache 2.0) and Unicode's
+text-rendering-tests (Apache 2.0), each a `tests/` of `.tests` files and the
+`fonts/` they name. Nothing of HarfBuzz is run: `shape.py` reads each line
+(font, hb-shape's options, code points, glyphs) as data, splits the options
+without a shell, asks `shapeanswer.sb` to shape the case with
+`OpenTypeShaper`, and writes its glyphs as hb-shape does (names from `post`,
+clusters as code point indices, offsets and advances at the font size) to
+compare. What tier 1 does not shape is skipped with its reason: the scripts
+of tiers 2 and 3, other directions, variations, AAT, cluster levels 1 to 3,
+context before or after the text, ranges of features, CFF glyph names. A
+CFF font's case is shaped from a TrueType-flavoured copy, its outlines left
+out (shaping reads none).
+
+Of 5,923 cases, 337 pass, 25 fail and 5,561 are skipped. The failures:
+fonts `Font` reads otherwise than HarfBuzz (cmap 4's glyph ids past the
+glyph count, 17; a `kern` table of format 2, 2), fallback mark positioning
+in a font without GPOS (2), automatic fractions (1), `rand` (1), an emoji
+tag sequence (1) and a language HarfBuzz maps otherwise (1). `shape.py
+--pick` wrote `tests/lib/Sable.Drawing/shaping/cases.txt`, 170 of the AOTS
+and text-rendering-tests cases that pass, with their fonts (`LICENSE-aots`,
+`LICENSE-text-rendering-tests`), which `ShapingTests` reads.
 
 ## hashing: xxHash's sanity vectors, and the CRC catalogue
 

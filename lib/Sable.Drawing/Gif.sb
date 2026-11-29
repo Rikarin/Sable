@@ -460,7 +460,9 @@ struct GifHeader {
             }
             var decoded = 0
             if image.data >= 0 {
-                decoded = try lzwDecode(bytes, image.data, image.width * image.height, &indices)
+                let read = try lzwDecode(bytes, image.data, image.width * image.height)
+                indices = read.0
+                decoded = read.1
             }
             colours.removeAll(keepingCapacity: true)
             for k in 0..<image.tableCount {
@@ -468,6 +470,9 @@ struct GifHeader {
                 colours.append(P(rgba8: Rgba8(r: bytes[at], g: bytes[at + 1], b: bytes[at + 2])))
             }
             let before = image.disposal == 3 ? screen : []
+            // Where the codes' roots are all in the table, no index can be
+            // out of it.
+            let plain = image.transparent < 0 && image.data >= 0 && (1 << Int(bytes[image.data])) <= image.tableCount
             // The part of the image on the screen.
             var right = image.left + image.width > width ? width : image.left + image.width
             var bottom = image.top + image.height > height ? height : image.top + image.height
@@ -483,6 +488,14 @@ struct GifHeader {
                 var x = image.left
                 var i = start
                 let line = y * width
+                if plain {
+                    // Every index is in the table, and none transparent.
+                    let n = right - x < end - i ? right - x : end - i
+                    for k in 0..<n {
+                        screen[line + x + k] = colours[Int(indices[i + k])]
+                    }
+                    continue
+                }
                 while x < right && i < end {
                     let index = Int(indices[i])
                     if index >= image.tableCount {
@@ -550,16 +563,14 @@ fn skipBlocks(_ bytes: U8[:], _ start: Int) throws(ImageError) -> Int {
 }
 
 /// The indices of the LZW data at `start` (its code size, then sub-blocks),
-/// at most `count` of them, into `output`: how many it holds, fewer where
-/// the data ends first. Codes past it are not read.
-fn lzwDecode(_ bytes: U8[:], _ start: Int, _ count: Int, _ output: inout U8[>..]) throws(ImageError) -> Int {
+/// at most `count` of them, and how many it holds, fewer where the data ends
+/// first. Codes past them are not read.
+fn lzwDecode(_ bytes: U8[:], _ start: Int, _ count: Int) throws(ImageError) -> (U8[>..], Int) {
     let minimumBits = Int(bytes[start])
     if minimumBits < 1 || minimumBits > 11 {
         throw .Corrupt("an LZW code size of \(minimumBits)")
     }
-    if output.count < count {
-        output = U8[>..](repeating: 0, count: count)
-    }
+    var output = U8[>..](repeating: 0, count: count)
     let clearCode = 1 << minimumBits
     let endCode = clearCode + 1
     var parent = U16[>..](repeating: 0, count: 4096)
@@ -587,7 +598,7 @@ fn lzwDecode(_ bytes: U8[:], _ start: Int, _ count: Int, _ output: inout U8[>..]
                 }
                 let size = Int(bytes[at])
                 if size == 0 {
-                    return made
+                    return (output, made)
                 }
                 at += 1
                 blockEnd = at + size
@@ -609,7 +620,7 @@ fn lzwDecode(_ bytes: U8[:], _ start: Int, _ count: Int, _ output: inout U8[>..]
             continue
         }
         if code == endCode {
-            return made
+            return (output, made)
         }
         var emitted = code
         if previous < 0 {
@@ -639,12 +650,20 @@ fn lzwDecode(_ bytes: U8[:], _ start: Int, _ count: Int, _ output: inout U8[>..]
         // The string, written from its end back.
         let size = Int(length[emitted])
         var p = made + size - 1
-        while emitted >= clearCode {
-            if p < count {
+        if p < count {
+            while emitted >= clearCode {
                 output[p] = suffix[emitted]
+                emitted = Int(parent[emitted])
+                p -= 1
             }
-            emitted = Int(parent[emitted])
-            p -= 1
+        } else {
+            while emitted >= clearCode {
+                if p < count {
+                    output[p] = suffix[emitted]
+                }
+                emitted = Int(parent[emitted])
+                p -= 1
+            }
         }
         if emitted > 255 {
             throw .Corrupt("LZW code \(emitted), no byte")
@@ -655,5 +674,5 @@ fn lzwDecode(_ bytes: U8[:], _ start: Int, _ count: Int, _ output: inout U8[>..]
         made = made + size > count ? count : made + size
         previous = code
     }
-    return made
+    return (output, made)
 }

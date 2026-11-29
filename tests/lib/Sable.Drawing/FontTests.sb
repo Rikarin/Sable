@@ -1,0 +1,434 @@
+module FontTests
+
+// Font (Sable.Drawing) against what tools/conformance/drawing/font.py, a
+// TrueType reader written apart from it, reads of the committed font
+// (fonts/SableTestSans.expected); its renders of text against golden
+// images; and a font's bytes cut short or damaged.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+let fontDirectory = "tests/lib/Sable.Drawing/fonts/"
+let fontPath: String = fontDirectory + "SableTestSans.ttf"
+
+fn testFont() -> Font => try! Font.load(fontPath)
+
+fn fontBytes() -> U8[>..] => try! File.readBytes(fontPath)
+
+/// The reader's lines of the font, each split at its spaces.
+fn expectedLines() -> String[>..][>..] {
+    let text = try! File.read(fontDirectory + "SableTestSans.expected")
+    var lines: String[>..][>..] = []
+    for line in text.split(separator: '\n') {
+        if !line.isEmpty {
+            lines.append(line.split(separator: ' ').map { String($0) })
+        }
+    }
+    return lines
+}
+
+fn int(_ text: String) -> Int => try! Int.parse(text)
+
+fn rest(_ words: String[>..], _ from: Int) -> String[>..] {
+    var result: String[>..] = []
+    for i in from..<words.count {
+        result.append(words[i])
+    }
+    return result
+}
+
+fn largest(_ a: Int, _ b: Int) -> Int => a > b ? a : b
+
+/// The path as the reader writes it: M x y, L x y, Q cx cy x y, Z.
+fn pathText(_ path: Path2D) -> String[>..] {
+    var words: String[>..] = []
+    for e in path.elements {
+        match e {
+            case .MoveTo(let p)                => words.append(contentsOf: ["M", "\(p.x)", "\(p.y)"])
+            case .LineTo(let p)                => words.append(contentsOf: ["L", "\(p.x)", "\(p.y)"])
+            case .QuadTo(let c, let p)         => words.append(contentsOf: ["Q", "\(c.x)", "\(c.y)", "\(p.x)", "\(p.y)"])
+            case .CubicTo(let a, let b, let p) => words.append(contentsOf: ["C", "\(a.x)", "\(a.y)", "\(b.x)", "\(b.y)", "\(p.x)", "\(p.y)"])
+            case .Close                        => words.append("Z")
+        }
+    }
+    return words
+}
+
+/// Whether the words are the same, numbers within 1/1000.
+fn sameWords(_ a: String[:], _ b: String[:]) -> Bool {
+    if a.count != b.count {
+        return false
+    }
+    for i in 0..<a.count {
+        if a[i] == b[i] {
+            continue
+        }
+        guard let x = try? F64.parse(a[i]), let y = try? F64.parse(b[i]) else { return false }
+        if (x - y).abs() > 0.001 {
+            return false
+        }
+    }
+    return true
+}
+
+@test
+fn metricsNamesAndPostAreTheReaders() {
+    let font = testFont()
+    for line in expectedLines() {
+        match line[0] {
+            case "metrics" => {
+                expect(font.metrics.unitsPerEm == int(line[1]) && font.metrics.ascender == int(line[2]) && font.metrics.descender == int(line[3]) && font.metrics.lineGap == int(line[4]))
+                expect(font.glyphCount == int(line[5]))
+            }
+            case "family" => expect(font.family == rest(line, 1).joined(separator: " "), "family '\(font.family)'")
+            case "style"  => expect(font.style == rest(line, 1).joined(separator: " "), "style '\(font.style)'")
+            case "post" => {
+                expect(font.italicAngle == F32(int(line[1])) && font.underlinePosition == int(line[2]) && font.underlineThickness == int(line[3]))
+                expect(font.isFixedPitch == (line[4] == "1") && font.weight == int(line[5]))
+            }
+            case _ => { }
+        }
+    }
+    expect(font.metrics.xHeight == 1082 && font.metrics.capHeight == 1409)
+    expect(font.metrics.lineHeight == 1854 + 434 + 67)
+}
+
+@test
+fn everyCharacterMapsToTheReadersGlyph() {
+    let font = testFont()
+    var mapped: Int[>..] = []
+    for line in expectedLines() {
+        if line[0] != "cmap" {
+            continue
+        }
+        let c = Char.fromCodePoint(value: int(line[1]))!
+        expect(font.glyph(for: c) == GlyphID(U16(int(line[2]))), "U+\(int(line[1])): \(font.glyph(for: c))")
+        mapped.append(int(line[1]))
+    }
+    expect(mapped.count > 250)
+    // Nothing else of the BMP, nor past it, has a glyph.
+    var others = 0
+    for code in 0..<0x10000 {
+        if let c = Char.fromCodePoint(value: code) {
+            if font.glyph(for: c) != none {
+                others += 1
+            }
+        }
+    }
+    expect(others == mapped.count, "\(others) characters have a glyph")
+    expect(font.glyph(for: '\u{1F600}') == none && font.glyph(for: '\u{10FFFF}') == none)
+}
+
+@test
+fn everyGlyphsAdvanceBearingAndOutlineAreTheReaders() {
+    let font = testFont()
+    var glyphs = 0
+    for line in expectedLines() {
+        if line[0] != "glyph" {
+            continue
+        }
+        let g = GlyphID(U16(int(line[1])))
+        expect(font.advance(of: g) == int(line[2]), "glyph \(g.value)'s advance")
+        expect(font.leftSideBearing(of: g) == int(line[3]), "glyph \(g.value)'s bearing")
+        let outline = try! font.outline(of: g)
+        let words = pathText(outline)
+        let want = rest(line, 4)
+        expect(sameWords(words, want), "glyph \(g.value): \(words.joined(separator: " ")), the reader's \(want.joined(separator: " "))")
+        glyphs += 1
+    }
+    expect(glyphs == font.glyphCount)
+    expect(font.advance(of: GlyphID(60000)) == 0 && font.leftSideBearing(of: GlyphID(60000)) == 0)
+}
+
+@test
+fn everyKernPairIsTheReaders() {
+    let font = testFont()
+    var pairs = 0
+    for line in expectedLines() {
+        if line[0] != "kern" {
+            continue
+        }
+        let left = GlyphID(U16(int(line[1])))
+        let right = GlyphID(U16(int(line[2])))
+        expect(font.kerning(left, right) == int(line[3]))
+        pairs += 1
+    }
+    expect(pairs > 500 && font.hasKerning)
+    let a = font.glyph(for: 'A')!
+    expect(font.kerning(a, a) == 0 && font.kerning(GlyphID(9999), a) == 0)
+}
+
+/// The font with each cmap encoding record of the platform and encoding
+/// renamed (to platform 9, which no reader reads), so that another
+/// subtable is read.
+fn withoutEncodings(_ bytes: U8[>..], _ dropped: (Int, Int)[:]) -> U8[>..] {
+    var result = bytes
+    let count = Int(bytes.readU16(at: 4, endian: .Big))
+    for k in 0..<count {
+        let at = 12 + 16 * k
+        if bytes[at] == 0x63 && bytes[at + 1] == 0x6D && bytes[at + 2] == 0x61 && bytes[at + 3] == 0x70 {
+            let cmap = Int(bytes.readU32(at: at + 8, endian: .Big))
+            let records = Int(bytes.readU16(at: cmap + 2, endian: .Big))
+            for r in 0..<records {
+                let record = cmap + 4 + 8 * r
+                let platform = Int(bytes.readU16(at: record, endian: .Big))
+                let encoding = Int(bytes.readU16(at: record + 2, endian: .Big))
+                if dropped.contains(where: { $0.0 == platform && $0.1 == encoding }) {
+                    result[record + 1] = 9
+                }
+            }
+        }
+    }
+    return result
+}
+
+@test(arguments: [0, 1, 2, 3])
+fn eachCmapFormatMapsAscii(_ formats: Int) {
+    // The font's cmap has format 12 for (3, 10), 4 for (3, 1), 0 for (1, 0)
+    // and 6 for (1, 1); dropping the ones before reads the next, and (1, 1)
+    // is read once made (0, 3).
+    let full = testFont()
+    var bytes = fontBytes()
+    if formats >= 1 {
+        bytes = withoutEncodings(bytes, [(3, 10)])
+    }
+    if formats >= 2 {
+        bytes = withoutEncodings(bytes, [(3, 1)])
+    }
+    if formats >= 3 {
+        bytes = withoutEncodings(bytes, [(1, 0)])
+        let at = cmapRecord(bytes, 1, 1)
+        bytes[at + 1] = 0
+        bytes[at + 3] = 3
+    }
+    let font = try! Font(bytes)
+    for code in 32..<127 {
+        let c = Char.fromCodePoint(value: code)!
+        expect(font.glyph(for: c) == full.glyph(for: c), "U+\(code) in cmap \(formats)")
+    }
+    if formats >= 2 {
+        // The Mac's Roman maps only ASCII.
+        expect(font.glyph(for: 'é') == none)
+    } else {
+        expect(font.glyph(for: 'é') == full.glyph(for: 'é') && font.glyph(for: 'é') != none)
+    }
+}
+
+/// Where the cmap's record of the platform and encoding is.
+fn cmapRecord(_ bytes: U8[>..], _ platform: Int, _ encoding: Int) -> Int {
+    let count = Int(bytes.readU16(at: 4, endian: .Big))
+    for k in 0..<count {
+        let at = 12 + 16 * k
+        if bytes[at] == 0x63 && bytes[at + 1] == 0x6D {
+            let cmap = Int(bytes.readU32(at: at + 8, endian: .Big))
+            for r in 0..<Int(bytes.readU16(at: cmap + 2, endian: .Big)) {
+                let record = cmap + 4 + 8 * r
+                if Int(bytes.readU16(at: record, endian: .Big)) == platform && Int(bytes.readU16(at: record + 2, endian: .Big)) == encoding {
+                    return record
+                }
+            }
+        }
+    }
+    return require(none as Int?, "no cmap record (\(platform), \(encoding))")
+}
+
+@test
+fn aCompositeIsItsComponentsMovedIntoPlace() {
+    let font = testFont()
+    let a = try! font.outline(of: font.glyph(for: 'A')!)
+    let aRing = try! font.outline(of: font.glyph(for: 'Å')!)
+    let closes = (p: Path2D) => p.elements.filter { $0 == .Close }.count
+    expect(closes(aRing) > closes(a))
+    // A's contours are the composite's first, unmoved.
+    let first = aRing.elements
+    var same = 0
+    for (i, e) in a.elements.enumerated() {
+        if first[i] == e {
+            same += 1
+        }
+    }
+    expect(same == a.elements.count)
+    expect(aRing.bounds.height > a.bounds.height)
+}
+
+@test
+fn simpleShaperKernsAndCountsClustersInUtf8() {
+    let font = testFont()
+    let glyphs = SimpleShaper().shape("AVé\u{1F600}", font: font)
+    expect(glyphs.map { $0.cluster } == [0, 1, 2, 4])
+    expect(glyphs[0].xAdvance == font.advance(of: glyphs[0].glyph) - 152)
+    expect(glyphs[3].glyph == GlyphID.notdef)
+    let plain = SimpleShaper(kerning: false).shape("AV", font: font)
+    expect(plain[0].xAdvance == font.advance(of: plain[0].glyph))
+    expect(SimpleShaper().shape("", font: font).isEmpty)
+}
+
+@test
+fn offsetsAndVerticalAdvancesMoveGlyphs() {
+    let font = testFont()
+    let i = font.glyph(for: 'I')!
+    let plain = font.path(of: [ShapedGlyph(glyph: i, cluster: 0, xAdvance: 0)], at: PointF(x: 0, y: 100), size: 2048)
+    let moved = font.path(of: [ShapedGlyph(glyph: i, cluster: 0, xAdvance: 0, yAdvance: 0, xOffset: 10, yOffset: 20)], at: PointF(x: 0, y: 100), size: 2048)
+    expect((moved.bounds.x - plain.bounds.x - 10).abs() < 0.01 && (plain.bounds.y - moved.bounds.y - 20).abs() < 0.01)
+    let two = font.path(of: [ShapedGlyph(glyph: i, cluster: 0, xAdvance: 0, yAdvance: 500), ShapedGlyph(glyph: i, cluster: 1, xAdvance: 0)], at: PointF(x: 0, y: 1000), size: 2048)
+    expect((two.bounds.height - plain.bounds.height - 500).abs() < 0.01)
+}
+
+// Golden renders.
+
+/// golden/text.txt's lines.
+struct TextScene {
+    var name: String
+    var width: Int
+    var height: Int
+    var crossings: Int
+    var font: String
+    var size: F32
+    var x: F32
+    var y: F32
+    var colour: Color
+    var text: String
+}
+
+fn textScenes() -> TextScene[>..] {
+    let text = try! File.read("tests/lib/Sable.Drawing/golden/text.txt")
+    var found: TextScene[>..] = []
+    for line in text.split(separator: '\n') {
+        if line.isEmpty || line.hasPrefix("#") {
+            continue
+        }
+        let w = line.split(' ', maxSplits: 9).map { String($0) }
+        found.append(TextScene(name: w[0], width: int(w[1]), height: int(w[2]), crossings: int(w[3]), font: w[4], size: try! F32.parse(w[5]), x: try! F32.parse(w[6]), y: try! F32.parse(w[7]), colour: Color.parse(w[8])!, text: w[9]))
+    }
+    return found
+}
+
+@test(arguments: ["hello", "kerned", "small", "accents", "scripts"])
+fn textMatchesItsGoldenImage(_ name: String) {
+    let scene = require(textScenes().first { $0.name == name }, "text.txt has no '\(name)'")
+    let font = try! Font.load(fontDirectory + scene.font)
+    var canvas = Canvas(width: scene.width, height: scene.height, background: Color.white)
+    canvas.drawText(scene.text, at: PointF(x: scene.x, y: scene.y), font: font, size: scene.size, color: scene.colour)
+    let reference = (try! Png.decode(try! File.readBytes("tests/lib/Sable.Drawing/golden/text-" + name + ".png")) as Image<Rgba8>).premultiplied()
+    let drawn = canvas.premultipliedImage
+    require(drawn.width == reference.width && drawn.height == reference.height)
+    var worst = 0
+    var over = 0
+    for i in 0..<drawn.pixels.count {
+        let p = drawn.pixels[i]
+        let q = reference.pixels[i]
+        var d = (Int(p.r) - Int(q.r)).abs()
+        d = largest(d, (Int(p.g) - Int(q.g)).abs())
+        d = largest(d, (Int(p.b) - Int(q.b)).abs())
+        d = largest(d, (Int(p.a) - Int(q.a)).abs())
+        worst = largest(worst, d)
+        if d > 3 {
+            over += 1
+        }
+    }
+    // Where two contours overlap in a pixel, the rasteriser sums their
+    // areas (text.txt says why): so many pixels may be further off.
+    expect(over <= scene.crossings, "\(name): \(over) pixels off by more than 3, the worst by \(worst)")
+    expect(worst <= 128, "\(name): a pixel off by \(worst)")
+}
+
+@test
+fn textScenesAreAllTested() {
+    expect(textScenes().count == 5)
+}
+
+// Malformed fonts.
+
+@test
+fn everyTruncationThrows() {
+    let bytes = fontBytes()
+    // The last table's end: past it is only padding.
+    var end = 0
+    let count = Int(bytes.readU16(at: 4, endian: .Big))
+    for k in 0..<count {
+        let at = 12 + 16 * k
+        end = largest(end, Int(bytes.readU32(at: at + 8, endian: .Big)) + Int(bytes.readU32(at: at + 12, endian: .Big)))
+    }
+    var thrown = 0
+    for length in 0..<end {
+        do {
+            _ = try Font(bytes[0..<length].toArray())
+        } catch {
+            thrown += 1
+        }
+    }
+    expect(thrown == end, "\(end - thrown) truncations were read as fonts")
+    expectThrows(FontError.Truncated) { _ = try Font([0x00, 0x01, 0x00, 0x00, 0, 1]) }
+    expectThrows(FontError.Truncated) { _ = try Font([0x00, 0x01]) }
+}
+
+/// Reads all a font gives: every glyph's outline, advance and kerning
+/// with the next, the cmap of the text, and the text drawn.
+fn useAll(_ font: Font) {
+    var canvas = Canvas(width: 16, height: 16)
+    canvas.drawText("Hé Ж", at: PointF(x: 0, y: 12), font: font, size: 12, color: Color.black)
+    for g in 0..<(font.glyphCount < 400 ? font.glyphCount : 400) {
+        let id = GlyphID(U16(g))
+        do {
+            _ = try font.outline(of: id)
+        } catch { }
+        _ = font.advance(of: id) + font.leftSideBearing(of: id) + font.kerning(id, GlyphID(U16((g + 1) & 0xFFFF)))
+    }
+    _ = font.family + font.style
+}
+
+@test
+fn byteFlipsNeverTrap() {
+    let bytes = fontBytes()
+    var read = 0
+    var refused = 0
+    // Every byte of the directory and the small tables, and every 11th
+    // of the rest, each flipped three ways.
+    var at = 0
+    while at < bytes.count {
+        for flip in [0xFF, 0x80, 0x01] {
+            var damaged = bytes
+            damaged[at] ^= U8(flip)
+            do {
+                useAll(try Font(damaged))
+                read += 1
+            } catch {
+                refused += 1
+            }
+        }
+        at += at < 1024 ? 1 : 11
+    }
+    expect(read > 0 && refused > 0, "\(read) read, \(refused) refused")
+}
+
+@test
+fn otherFormatsAndMissingTablesAreTyped() {
+    expectThrows(FontError.UnknownFormat) { _ = try Font([0x89, 0x50, 0x4E, 0x47, 0, 0, 0, 0, 0, 0, 0, 0]) }
+    expectThrows(FontError.Unsupported("font collections")) { _ = try Font([0x74, 0x74, 0x63, 0x66, 0, 1, 0, 0, 0, 0, 0, 0]) }
+    // An OpenType font of CFF outlines: the directory of this one, its
+    // version made 'OTTO'.
+    var cff = fontBytes()
+    cff[0] = 0x4F
+    cff[1] = 0x54
+    cff[2] = 0x54
+    cff[3] = 0x4F
+    expectThrows(FontError.Unsupported("CFF outlines")) { _ = try Font(cff) }
+    // No tables at all.
+    expectThrows(FontError.Corrupt("no head table")) { _ = try Font([0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]) }
+    let missing = expectThrows(FontError.self) { _ = try Font.load("tests/lib/Sable.Drawing/fonts/none.ttf") }
+    if case .Io(let why) = require(missing) {
+        expect(!why.isEmpty)
+    } else {
+        recordFailure("a missing file is \(missing)")
+    }
+}
+
+@test
+fn errorsDescribeThemselves() {
+    expect(FontError.UnknownFormat.description() == "the bytes are of no font format known")
+    expect(FontError.Corrupt("x").description() == "the font is corrupt: x")
+    expect(FontError.Unsupported("y").description() == "the font needs what is not supported: y")
+    expect(FontError.Io("z").description() == "the file could not be used: z")
+}

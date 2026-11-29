@@ -1,0 +1,766 @@
+#!/usr/bin/env python3
+"""Sable.Drawing's fonts against a TrueType reader written apart from them.
+
+    python3 -I tools/conformance/drawing/font.py check <font>...
+    python3 -I tools/conformance/drawing/font.py expect <font> <out>
+    python3 -I tools/conformance/drawing/font.py subset <font> <out> <text>
+    python3 -I tools/conformance/drawing/font.py golden [--check]
+
+`check` builds fontanswer.sb and asks it, for each font, for what Sable reads
+of it: the metrics and names, the glyph of each character the cmap maps, the
+advance and outline of every glyph, and every pair of the `kern` table; each
+must be what the reader below reads. A font Sable refuses must be one the
+reader refuses too, or one it says is unsupported (CFF outlines).
+
+`expect` writes the same as text, for FontTests to compare with what it
+reads of the committed font. `subset` keeps of a font the glyphs of the text
+(and the components they use), with the tables Sable reads, a cmap of
+formats 4 and 12 for Windows and 0 and 6 for the Mac, and the `kern` pairs
+between them; tests/lib/Sable.Drawing/fonts/ holds what it made.
+
+`golden` renders tests/lib/Sable.Drawing/golden/text.txt's strings, laid out
+as the canvas's simple shaper does (cmap, advances, then `kern`), with
+canvas.py's reference renderer, to text-<name>.png beside it.
+
+The reader is written from Apple's and Microsoft's specifications. It reads
+every table with struct from the bytes, and makes a glyph's outline by
+rotating each contour to start on a point on the curve (or the midpoint of
+two off it), then pairing the points: an on point is a line, an off one a
+quadratic to the next on point or to the midpoint of two off ones. It is
+plain Python and runs nothing from the fonts it reads; the fonts are data
+from wherever they came, and are not trusted.
+"""
+
+import math
+import pathlib
+import struct
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+GOLDEN = ROOT / "tests/lib/Sable.Drawing/golden"
+FONTS = ROOT / "tests/lib/Sable.Drawing/fonts"
+
+
+class Bad(Exception):
+    """The font is malformed, or uses what this reader does not read."""
+
+
+class Font:
+    def __init__(self, data):
+        self.data = data
+        if len(data) < 12:
+            raise Bad("no table directory")
+        version, count = struct.unpack_from(">IH", data, 0)
+        if version == 0x4F54544F:
+            self.cff = True
+        elif version in (0x00010000, 0x74727565):
+            self.cff = False
+        else:
+            raise Bad("not an sfnt")
+        if 12 + 16 * count > len(data):
+            raise Bad("table directory cut")
+        self.tables = {}
+        for k in range(count):
+            tag, _, offset, length = struct.unpack_from(">4sIII", data, 12 + 16 * k)
+            if offset + length > len(data):
+                raise Bad(f"table {tag} cut")
+            self.tables[tag.decode("latin-1")] = (offset, length)
+        for need in ("head", "hhea", "maxp", "hmtx", "cmap"):
+            if need not in self.tables:
+                raise Bad(f"no {need}")
+        if self.cff:
+            raise Bad("CFF")
+        for need in ("loca", "glyf"):
+            if need not in self.tables:
+                raise Bad(f"no {need}")
+        head = self.table("head", 54)
+        self.units = struct.unpack_from(">H", head, 18)[0]
+        if self.units == 0:
+            raise Bad("0 units to the em")
+        self.long_loca = struct.unpack_from(">h", head, 50)[0] == 1
+        hhea = self.table("hhea", 36)
+        self.ascender, self.descender, self.line_gap = struct.unpack_from(">hhh", hhea, 4)
+        self.metric_count = struct.unpack_from(">H", hhea, 34)[0]
+        self.glyph_count = struct.unpack_from(">H", self.table("maxp", 6), 4)[0]
+        if self.metric_count == 0 or self.metric_count > self.glyph_count:
+            raise Bad("hmtx count")
+        hmtx = self.table("hmtx", 4 * self.metric_count + 2 * (self.glyph_count - self.metric_count))
+        self.advances = [struct.unpack_from(">H", hmtx, 4 * min(g, self.metric_count - 1))[0] for g in range(self.glyph_count)]
+        self.bearings = [struct.unpack_from(">h", hmtx, 4 * g + 2 if g < self.metric_count else 4 * self.metric_count + 2 * (g - self.metric_count))[0]
+                         for g in range(self.glyph_count)]
+        self.post = (0.0, 0, 0, 0)
+        if "post" in self.tables and self.tables["post"][1] >= 32:
+            angle, position, thickness, fixed = struct.unpack_from(">ihhI", self.table("post"), 4)
+            self.post = (angle / 65536, position, thickness, 1 if fixed else 0)
+        loca = self.table("loca", (4 if self.long_loca else 2) * (self.glyph_count + 1))
+        if self.long_loca:
+            self.loca = list(struct.unpack_from(f">{self.glyph_count + 1}I", loca, 0))
+        else:
+            self.loca = [2 * v for v in struct.unpack_from(f">{self.glyph_count + 1}H", loca, 0)]
+        glyf_length = self.tables["glyf"][1]
+        for a, b in zip(self.loca, self.loca[1:]):
+            if a > b or b > glyf_length:
+                raise Bad("loca")
+        self.cmap = self.read_cmap()
+        self.kern = self.read_kern()
+        self.names = self.read_names()
+        self.os2 = self.read_os2()
+
+    def table(self, tag, least=0):
+        offset, length = self.tables[tag]
+        if length < least:
+            raise Bad(f"{tag} short")
+        return self.data[offset:offset + length]
+
+    # cmap: Unicode's subtables, the full repertoire before the BMP's, then
+    # the Mac's Roman (format 0 or 6), which maps only what it covers.
+
+    def read_cmap(self):
+        cmap = self.table("cmap", 4)
+        count = struct.unpack_from(">H", cmap, 2)[0]
+        if 4 + 8 * count > len(cmap):
+            raise Bad("cmap cut")
+        records = {}
+        for k in range(count):
+            platform, encoding, offset = struct.unpack_from(">HHI", cmap, 4 + 8 * k)
+            records.setdefault((platform, encoding), offset)
+        for key in ((3, 10), (0, 6), (0, 4), (3, 1), (0, 3), (0, 2), (0, 1), (0, 0), (1, 0)):
+            if key in records:
+                return self.subtable(cmap, records[key], key == (1, 0))
+        raise Bad("no Unicode cmap")
+
+    def subtable(self, cmap, at, roman):
+        if at + 4 > len(cmap):
+            raise Bad("cmap subtable cut")
+        fmt = struct.unpack_from(">H", cmap, at)[0]
+        mapping = {}
+        if fmt == 0:
+            if at + 262 > len(cmap):
+                raise Bad("cmap 0 cut")
+            for c in range(256):
+                mapping[c] = cmap[at + 6 + c]
+        elif fmt == 6:
+            if at + 10 > len(cmap):
+                raise Bad("cmap 6 cut")
+            first, count = struct.unpack_from(">HH", cmap, at + 6)
+            if at + 10 + 2 * count > len(cmap):
+                raise Bad("cmap 6 cut")
+            for k in range(count):
+                mapping[first + k] = struct.unpack_from(">H", cmap, at + 10 + 2 * k)[0]
+        elif fmt == 4:
+            if at + 8 > len(cmap):
+                raise Bad("cmap 4 cut")
+            segs = struct.unpack_from(">H", cmap, at + 6)[0] // 2
+            base = at + 14
+            if base + 8 * segs + 2 > len(cmap):
+                raise Bad("cmap 4 cut")
+            ends = struct.unpack_from(f">{segs}H", cmap, base)
+            starts = struct.unpack_from(f">{segs}H", cmap, base + 2 * segs + 2)
+            deltas = struct.unpack_from(f">{segs}h", cmap, base + 4 * segs + 2)
+            ranges_at = base + 6 * segs + 2
+            for k in range(segs):
+                start, end, delta = starts[k], ends[k], deltas[k]
+                offset = struct.unpack_from(">H", cmap, ranges_at + 2 * k)[0]
+                for c in range(start, end + 1):
+                    if offset == 0:
+                        g = (c + delta) & 0xFFFF
+                    else:
+                        where = ranges_at + 2 * k + offset + 2 * (c - start)
+                        if where + 2 > len(cmap):
+                            continue
+                        g = struct.unpack_from(">H", cmap, where)[0]
+                        if g:
+                            g = (g + delta) & 0xFFFF
+                    if c != 0xFFFF or g:
+                        mapping.setdefault(c, g)
+        elif fmt == 12:
+            if at + 16 > len(cmap):
+                raise Bad("cmap 12 cut")
+            count = struct.unpack_from(">I", cmap, at + 12)[0]
+            if at + 16 + 12 * count > len(cmap):
+                raise Bad("cmap 12 cut")
+            for k in range(count):
+                start, end, glyph = struct.unpack_from(">III", cmap, at + 16 + 12 * k)
+                if end < start or end > 0x10FFFF:
+                    raise Bad("cmap 12 group")
+                for c in range(start, end + 1):
+                    mapping.setdefault(c, glyph + c - start)
+        else:
+            raise Bad(f"unsupported cmap format {fmt}")
+        if roman:
+            # Mac Roman's codes above 127 are not Unicode's; only ASCII is kept.
+            mapping = {c: g for c, g in mapping.items() if c < 128}
+        return {c: g for c, g in mapping.items() if 0 < g < self.glyph_count and not 0xD800 <= c < 0xE000}
+
+    def read_kern(self):
+        pairs = {}
+        if "kern" not in self.tables:
+            return pairs
+        kern = self.table("kern", 4)
+        version, count = struct.unpack_from(">HH", kern, 0)
+        if version != 0:
+            return pairs
+        at = 4
+        for _ in range(count):
+            if at + 6 > len(kern):
+                raise Bad("kern cut")
+            _, length, coverage = struct.unpack_from(">HHH", kern, at)
+            fmt = coverage >> 8
+            # Horizontal, not minimum, not cross-stream, format 0.
+            if fmt == 0 and coverage & 0x7 == 1:
+                if at + 14 > len(kern):
+                    raise Bad("kern cut")
+                n = struct.unpack_from(">H", kern, at + 6)[0]
+                if at + 14 + 6 * n > len(kern):
+                    raise Bad("kern pairs cut")
+                for k in range(n):
+                    l, r, v = struct.unpack_from(">HHh", kern, at + 14 + 6 * k)
+                    pairs[(l, r)] = pairs.get((l, r), 0) + v
+            at += length
+        return pairs
+
+    def read_names(self):
+        found = {}
+        if "name" not in self.tables:
+            return found
+        name = self.table("name", 6)
+        count, strings = struct.unpack_from(">HH", name, 2)
+        best = {}
+        for k in range(count):
+            if 6 + 12 * k + 12 > len(name):
+                raise Bad("name cut")
+            platform, encoding, language, nid, length, offset = struct.unpack_from(">HHHHHH", name, 6 + 12 * k)
+            raw = name[strings + offset:strings + offset + length]
+            if strings + offset + length > len(name):
+                continue
+            if platform == 3 and encoding in (0, 1, 10) or platform == 0:
+                text = raw.decode("utf-16-be", "replace")
+                rank = 0 if (platform == 3 and language == 0x409) else 1
+            elif platform == 1 and encoding == 0:
+                text = raw.decode("latin-1")
+                rank = 2
+            else:
+                continue
+            if nid not in best or rank < best[nid][0]:
+                best[nid] = (rank, text)
+        family = best.get(16, best.get(1, (0, "")))[1]
+        style = best.get(17, best.get(2, (0, "")))[1]
+        return {"family": family, "style": style}
+
+    def read_os2(self):
+        if "OS/2" not in self.tables:
+            return None
+        if self.tables["OS/2"][1] < 78:
+            return None
+        os2 = self.table("OS/2")
+        version = struct.unpack_from(">H", os2, 0)[0]
+        weight = struct.unpack_from(">H", os2, 4)[0]
+        selection = struct.unpack_from(">H", os2, 62)[0]
+        typo = struct.unpack_from(">hhh", os2, 68)
+        heights = None
+        if version >= 2 and len(os2) >= 90:
+            heights = struct.unpack_from(">hh", os2, 86)
+        return {"weight": weight, "selection": selection, "typo": typo, "heights": heights}
+
+    def metrics(self):
+        """ascender, descender, line gap: the typographic ones where OS/2
+        says to use them, else hhea's."""
+        if self.os2 and self.os2["selection"] & 0x80:
+            return self.os2["typo"]
+        return (self.ascender, self.descender, self.line_gap)
+
+    # glyf.
+
+    def points(self, glyph, depth=0):
+        """The glyph's contours, each a list of (x, y, on), components put
+        in place."""
+        if depth > 8:
+            raise Bad("components too deep")
+        offset = self.tables["glyf"][0]
+        start, end = self.loca[glyph], self.loca[glyph + 1]
+        if start == end:
+            return []
+        g = self.data[offset + start:offset + end]
+        if len(g) < 10:
+            raise Bad("glyph header cut")
+        count = struct.unpack_from(">h", g, 0)[0]
+        if count >= 0:
+            return simple(g, count)
+        out = []
+        at = 10
+        while True:
+            if at + 4 > len(g):
+                raise Bad("component cut")
+            flags, child = struct.unpack_from(">HH", g, at)
+            at += 4
+            if child >= self.glyph_count:
+                raise Bad("component glyph")
+            words = flags & 1
+            if at + (4 if words else 2) > len(g):
+                raise Bad("component cut")
+            if words:
+                a1, a2 = struct.unpack_from(">hh" if flags & 2 else ">HH", g, at)
+                at += 4
+            else:
+                a1, a2 = struct.unpack_from(">bb" if flags & 2 else ">BB", g, at)
+                at += 2
+            m = (1.0, 0.0, 0.0, 1.0)
+            if flags & 0x08:
+                s = f2dot14(g, at)
+                m = (s, 0.0, 0.0, s)
+                at += 2
+            elif flags & 0x40:
+                m = (f2dot14(g, at), 0.0, 0.0, f2dot14(g, at + 2))
+                at += 4
+            elif flags & 0x80:
+                m = (f2dot14(g, at), f2dot14(g, at + 2), f2dot14(g, at + 4), f2dot14(g, at + 6))
+                at += 8
+            parts = self.points(child, depth + 1)
+            placed = [[(m[0] * x + m[2] * y, m[1] * x + m[3] * y, on) for x, y, on in c] for c in parts]
+            if flags & 2:
+                dx, dy = float(a1), float(a2)
+                if flags & 0x800 and not flags & 0x1000:
+                    dx, dy = m[0] * dx + m[2] * dy, m[1] * dx + m[3] * dy
+            else:
+                ours = [p for c in out for p in c]
+                theirs = [p for c in placed for p in c]
+                if a1 >= len(ours) or a2 >= len(theirs):
+                    raise Bad("component anchor")
+                dx, dy = ours[a1][0] - theirs[a2][0], ours[a1][1] - theirs[a2][1]
+            out.extend([[(x + dx, y + dy, on) for x, y, on in c] for c in placed])
+            if sum(len(c) for c in out) > 1 << 20:
+                raise Bad("too many points")
+            if not flags & 0x20:
+                return out
+
+    def outline(self, glyph):
+        """The outline as path elements: (verb, points...)."""
+        path = []
+        for contour in self.points(glyph):
+            path.extend(elements(contour))
+        return path
+
+
+def f2dot14(g, at):
+    if at + 2 > len(g):
+        raise Bad("component transform cut")
+    return struct.unpack_from(">h", g, at)[0] / 16384.0
+
+
+def simple(g, count):
+    at = 10
+    if at + 2 * count + 2 > len(g):
+        raise Bad("contour ends cut")
+    ends = struct.unpack_from(f">{count}H", g, at)
+    at += 2 * count
+    total = ends[-1] + 1 if count else 0
+    for a, b in zip(ends, ends[1:]):
+        if b <= a:
+            raise Bad("contour ends")
+    skip = struct.unpack_from(">H", g, at)[0]
+    at += 2 + skip
+    flags = []
+    while len(flags) < total:
+        if at >= len(g):
+            raise Bad("flags cut")
+        f = g[at]
+        at += 1
+        flags.append(f)
+        if f & 8:
+            if at >= len(g):
+                raise Bad("flags cut")
+            flags.extend([f] * g[at])
+            at += 1
+    flags = flags[:total]
+    coords = []
+    for short, same in ((2, 16), (4, 32)):
+        v, values = 0, []
+        for f in flags:
+            if f & short:
+                if at >= len(g):
+                    raise Bad("coordinates cut")
+                v += g[at] if f & same else -g[at]
+                at += 1
+            elif not f & same:
+                if at + 2 > len(g):
+                    raise Bad("coordinates cut")
+                v += struct.unpack_from(">h", g, at)[0]
+                at += 2
+            values.append(v)
+        coords.append(values)
+    points = [(float(x), float(y), bool(f & 1)) for x, y, f in zip(coords[0], coords[1], flags)]
+    out, first = [], 0
+    for e in ends:
+        out.append(points[first:e + 1])
+        first = e + 1
+    return out
+
+
+def elements(contour):
+    if not contour:
+        return []
+    pts = list(contour)
+    # Rotate to start on the curve: at the first on point, else at the
+    # midpoint of the last and the first.
+    if pts[0][2]:
+        start = pts[0]
+        rest = pts[1:]
+    elif pts[-1][2]:
+        start = pts[-1]
+        rest = pts[:-1]
+    else:
+        a, b = pts[-1], pts[0]
+        start = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, True)
+        rest = pts
+    out = [("M", start[0], start[1])]
+    seq = rest + [start]
+    k = 0
+    while k < len(seq):
+        p = seq[k]
+        if p[2]:
+            if k < len(seq) - 1:
+                out.append(("L", p[0], p[1]))
+            k += 1
+            continue
+        q = seq[k + 1]
+        if q[2]:
+            out.append(("Q", p[0], p[1], q[0], q[1]))
+            k += 2
+        else:
+            out.append(("Q", p[0], p[1], (p[0] + q[0]) / 2, (p[1] + q[1]) / 2))
+            k += 1
+    out.append(("Z",))
+    return out
+
+
+def number(v):
+    return str(int(v)) if v == int(v) else repr(round(v, 4))
+
+
+def path_text(path):
+    return " ".join(e[0] + "".join(" " + number(v) for v in e[1:]) for e in path)
+
+
+def describe(font):
+    """What Sable must read of the font, a line each."""
+    lines = [f"metrics {font.units} {' '.join(str(v) for v in font.metrics())} {font.glyph_count}"]
+    lines.append(f"family {font.names.get('family', '')}")
+    lines.append(f"style {font.names.get('style', '')}")
+    weight = font.os2["weight"] if font.os2 else 400
+    lines.append(f"post {number(font.post[0])} {font.post[1]} {font.post[2]} {font.post[3]} {weight}")
+    for c in sorted(font.cmap):
+        lines.append(f"cmap {c} {font.cmap[c]}")
+    for g in range(font.glyph_count):
+        try:
+            lines.append(f"glyph {g} {font.advances[g]} {font.bearings[g]} {path_text(font.outline(g))}".rstrip())
+        except Bad:
+            lines.append(f"glyph {g} {font.advances[g]} {font.bearings[g]} error")
+    for (l, r), v in sorted(font.kern.items()):
+        if v:
+            lines.append(f"kern {l} {r} {v}")
+    return lines
+
+
+# Subsetting: the glyphs the text needs, numbered anew.
+
+def subset(font, text):
+    keep = [0]
+    for ch in text:
+        g = font.cmap.get(ord(ch))
+        if g is not None and g not in keep:
+            keep.append(g)
+    k = 0
+    while k < len(keep):
+        for child in components(font, keep[k]):
+            if child not in keep:
+                keep.append(child)
+        k += 1
+    new = {old: i for i, old in enumerate(keep)}
+    glyf = bytearray()
+    loca = [0]
+    base = font.tables["glyf"][0]
+    for old in keep:
+        g = bytearray(font.data[base + font.loca[old]:base + font.loca[old + 1]])
+        if len(g) >= 10 and struct.unpack_from(">h", g, 0)[0] < 0:
+            at = 10
+            while True:
+                flags, child = struct.unpack_from(">HH", g, at)
+                struct.pack_into(">H", g, at + 2, new[child])
+                at += 4 + (4 if flags & 1 else 2)
+                at += 2 if flags & 0x08 else (4 if flags & 0x40 else (8 if flags & 0x80 else 0))
+                if not flags & 0x20:
+                    break
+            # Instructions are dropped with the rest of hinting.
+            g = g[:at]
+        elif len(g) >= 10:
+            count = struct.unpack_from(">h", g, 0)[0]
+            at = 10 + 2 * count
+            skip = struct.unpack_from(">H", g, at)[0]
+            g = g[:at] + b"\0\0" + g[at + 2 + skip:]
+        glyf += g
+        while len(glyf) % 4:
+            glyf.append(0)
+        loca.append(len(glyf))
+    n = len(keep)
+    hmtx = b"".join(struct.pack(">Hh", font.advances[old], font.bearings[old]) for old in keep)
+    chars = sorted(c for c in font.cmap if font.cmap[c] in new and chr(c) in text)
+    tables = {}
+    head = bytearray(font.table("head"))
+    struct.pack_into(">I", head, 8, 0)
+    struct.pack_into(">h", head, 50, 1)
+    tables["head"] = bytes(head)
+    hhea = bytearray(font.table("hhea"))
+    struct.pack_into(">H", hhea, 34, n)
+    tables["hhea"] = bytes(hhea)
+    tables["maxp"] = struct.pack(">IH", 0x00005000, n)
+    tables["hmtx"] = hmtx
+    tables["loca"] = struct.pack(f">{n + 1}I", *loca)
+    tables["glyf"] = bytes(glyf)
+    tables["cmap"] = cmap_of({c: new[font.cmap[c]] for c in chars})
+    if "OS/2" in font.tables:
+        tables["OS/2"] = font.table("OS/2")
+    tables["name"] = names_of(font)
+    post = bytearray(font.table("post", 32))[:32]
+    struct.pack_into(">I", post, 0, 0x00030000)
+    tables["post"] = bytes(post)
+    pairs = sorted((new[l], new[r], v) for (l, r), v in font.kern.items() if l in new and r in new)
+    if pairs:
+        body = struct.pack(">HHHH", len(pairs), 0, 0, 0) + b"".join(struct.pack(">HHh", *p) for p in pairs)
+        tables["kern"] = struct.pack(">HHHHH", 0, 1, 0, 6 + len(body), 1) + body
+    return sfnt(tables)
+
+
+def names_of(font):
+    """A name table for the subset: the original's copyright, licence and
+    its URL (0, 13, 14), a family of its own (the OFL reserves the
+    original's name to the original), the original's style, in Windows'
+    UTF-16 and in the Mac's Roman."""
+    name = font.table("name", 6)
+    count, strings = struct.unpack_from(">HH", name, 2)
+    kept = {}
+    for k in range(count):
+        platform, encoding, language, nid, length, offset = struct.unpack_from(">HHHHHH", name, 6 + 12 * k)
+        if platform == 3 and encoding == 1 and language == 0x409 and nid in (0, 13, 14):
+            kept[nid] = name[strings + offset:strings + offset + length].decode("utf-16-be")
+    kept[1] = "Sable Test " + font.names["family"].split()[-1]
+    kept[2] = font.names["style"]
+    kept[4] = kept[1] + " " + kept[2]
+    records, data = [], b""
+    for platform, encoding, language, codec in ((1, 0, 0, "latin-1"), (3, 1, 0x409, "utf-16-be")):
+        for nid in sorted(kept):
+            raw = kept[nid].encode(codec, "replace")
+            records.append(struct.pack(">HHHHHH", platform, encoding, language, nid, len(raw), len(data)))
+            data += raw
+    return struct.pack(">HHH", 0, len(records), 6 + 12 * len(records)) + b"".join(records) + data
+
+
+def components(font, glyph):
+    base = font.tables["glyf"][0]
+    g = font.data[base + font.loca[glyph]:base + font.loca[glyph + 1]]
+    if len(g) < 10 or struct.unpack_from(">h", g, 0)[0] >= 0:
+        return []
+    out, at = [], 10
+    while True:
+        flags, child = struct.unpack_from(">HH", g, at)
+        out.append(child)
+        at += 4 + (4 if flags & 1 else 2)
+        at += 2 if flags & 0x08 else (4 if flags & 0x40 else (8 if flags & 0x80 else 0))
+        if not flags & 0x20:
+            return out
+
+
+def cmap_of(mapping):
+    """Formats 4 and 12 for Windows, and for the Mac, ASCII as format 0 and
+    as format 6 (two encodings, so that both are read)."""
+    chars = sorted(mapping)
+    bmp = [c for c in chars if c < 0x10000]
+    segments = []
+    for c in bmp:
+        if segments and segments[-1][1] == c - 1 and mapping[c] - c == mapping[segments[-1][0]] - segments[-1][0]:
+            segments[-1][1] = c
+        else:
+            segments.append([c, c])
+    segments.append([0xFFFF, 0xFFFF])
+    segs = len(segments)
+    ends = [e for _, e in segments]
+    starts = [s for s, _ in segments]
+    deltas = [((mapping[s] - s) & 0xFFFF) if s != 0xFFFF else 1 for s, _ in segments]
+    power = 1
+    while power * 2 <= segs:
+        power *= 2
+    body = struct.pack(">HHHH", 2 * segs, 2 * power, int(math.log2(power)), 2 * segs - 2 * power)
+    body += struct.pack(f">{segs}H", *ends) + b"\0\0" + struct.pack(f">{segs}H", *starts)
+    body += struct.pack(f">{segs}H", *deltas) + struct.pack(f">{segs}H", *([0] * segs))
+    f4 = struct.pack(">HHH", 4, 6 + len(body), 0) + body
+    groups = []
+    for c in chars:
+        if groups and groups[-1][1] == c - 1 and mapping[c] - c == groups[-1][2] - groups[-1][0]:
+            groups[-1][1] = c
+        else:
+            groups.append([c, c, mapping[c]])
+    f12 = struct.pack(">HHIII", 12, 0, 16 + 12 * len(groups), 0, len(groups)) + b"".join(struct.pack(">III", *g) for g in groups)
+    ascii_map = [mapping.get(c, 0) if c < 128 else 0 for c in range(256)]
+    f0 = struct.pack(">HHH", 0, 262, 0) + bytes(min(g, 255) for g in ascii_map)
+    low = [c for c in chars if c < 128]
+    first = low[0] if low else 0
+    run = [mapping.get(c, 0) for c in range(first, (low[-1] + 1) if low else 0)]
+    f6 = struct.pack(">HHHHH", 6, 10 + 2 * len(run), 0, first, len(run)) + struct.pack(f">{len(run)}H", *run)
+    subtables = [((1, 0), f0), ((1, 1), f6), ((3, 1), f4), ((3, 10), f12)]
+    out = struct.pack(">HH", 0, len(subtables))
+    at = 4 + 8 * len(subtables)
+    blobs = b""
+    for (p, e), t in subtables:
+        out += struct.pack(">HHI", p, e, at + len(blobs))
+        blobs += t
+    return out + blobs
+
+
+def sfnt(tables):
+    tags = sorted(tables)
+    n = len(tags)
+    power = 1
+    while power * 2 <= n:
+        power *= 2
+    out = bytearray(struct.pack(">IHHHH", 0x00010000, n, 16 * power, int(math.log2(power)), 16 * n - 16 * power))
+    at = 12 + 16 * n
+    body = bytearray()
+    for tag in tags:
+        data = tables[tag]
+        out += struct.pack(">4sIII", tag.encode("latin-1"), checksum(data), at + len(body), len(data))
+        body += data
+        while len(body) % 4:
+            body.append(0)
+    return bytes(out + body)
+
+
+def checksum(data):
+    padded = data + b"\0" * (-len(data) % 4)
+    return sum(struct.unpack(f">{len(padded) // 4}I", padded)) & 0xFFFFFFFF
+
+
+# Golden renders of text.
+
+def texts():
+    """golden/text.txt's lines: name, width, height, font, size, x, y,
+    colour, and the text (the crossings are FontTests')."""
+    found = []
+    for line in (GOLDEN / "text.txt").read_text().splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        w = line.split(" ", 9)
+        found.append({"name": w[0], "width": int(w[1]), "height": int(w[2]), "font": w[4],
+                      "size": float(w[5]), "x": float(w[6]), "y": float(w[7]), "colour": w[8], "text": w[9]})
+    return found
+
+
+def laid_out(font, text, size, x, y):
+    """The text's outlines as path data in pixels: each glyph's outline
+    scaled by size / unitsPerEm, y flipped, at its pen position."""
+    scale = size / font.units
+    pen = 0
+    glyphs = [font.cmap.get(ord(c), 0) for c in text]
+    parts = []
+    for k, g in enumerate(glyphs):
+        ox = x + pen * scale
+        for e in font.outline(g):
+            vals = e[1:]
+            pts = [(ox + vals[i] * scale, y - vals[i + 1] * scale) for i in range(0, len(vals), 2)]
+            parts.append(e[0] + "".join(f" {px!r} {py!r}" for px, py in pts))
+        pen += font.advances[g]
+        if k + 1 < len(glyphs):
+            pen += font.kern.get((g, glyphs[k + 1]), 0)
+    return " ".join(parts)
+
+
+def golden(check):
+    sys.path.insert(0, str(HERE))
+    import canvas
+    failed = 0
+    for t in texts():
+        font = Font((FONTS / t["font"]).read_bytes())
+        scene = {"name": t["name"], "width": t["width"], "height": t["height"], "background": (255, 255, 255, 255),
+                 "fills": [("nonzero", t["colour"], laid_out(font, t["text"], t["size"], t["x"], t["y"]))]}
+        pixels = canvas.render(scene)
+        target = GOLDEN / f"text-{t['name']}.png"
+        if check:
+            _, _, old = canvas.read_png(target)
+            d = canvas.worst(pixels, old, t["width"])[0]
+            print(f"{t['name']}: worst {d}")
+            failed += d > 2
+        else:
+            canvas.write_png(target, t["width"], t["height"], pixels)
+            print(f"wrote {target.relative_to(ROOT)}")
+    return 1 if failed else 0
+
+
+def check(paths):
+    sys.path.insert(0, str(HERE.parent))
+    import tempfile
+    from common import Tally, ask, build
+    program = build(HERE / "fontanswer.sb")
+    tally = Tally()
+    with tempfile.TemporaryDirectory(prefix="sable-font-") as scratch:
+        requests = []
+        expected = []
+        for k, path in enumerate(paths):
+            out = pathlib.Path(scratch) / f"{k}.txt"
+            requests.append(f"describe\t{path}\t{out}")
+            try:
+                expected.append((path, out, describe(Font(pathlib.Path(path).read_bytes()))))
+            except Bad as why:
+                expected.append((path, out, str(why)))
+        for (path, out, want), answer in zip(expected, ask(program, requests)):
+            name = pathlib.Path(path).name
+            if isinstance(want, str):
+                if answer.startswith("error"):
+                    tally.check("refused", True, name)
+                else:
+                    tally.check("refused", False, f"{name}: the reader refuses it ({want}), Sable reads it")
+                continue
+            if answer.startswith("error"):
+                tally.check("font", False, f"{name}: {answer}")
+                continue
+            got = out.read_text().splitlines()
+            for k, line in enumerate(want):
+                part = line.split(" ", 1)[0]
+                have = got[k] if k < len(got) else "nothing"
+                tally.check(part, same(line, have), f"{name}: reader '{line[:200]}', Sable '{have[:200]}'")
+            tally.check("lines", len(got) == len(want), f"{name}: {len(got)} lines, the reader's {len(want)}")
+    tally.finish()
+
+
+def same(a, b):
+    """Lines equal, numbers within 1/1000."""
+    x, y = a.split(" "), b.split(" ")
+    if len(x) != len(y):
+        return False
+    for p, q in zip(x, y):
+        if p == q:
+            continue
+        try:
+            if abs(float(p) - float(q)) > 0.001:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def main(args):
+    if not args:
+        sys.exit(__doc__)
+    if args[0] == "check":
+        check(args[1:])
+    elif args[0] == "expect":
+        pathlib.Path(args[2]).write_text("\n".join(describe(Font(pathlib.Path(args[1]).read_bytes()))) + "\n")
+    elif args[0] == "subset":
+        pathlib.Path(args[2]).write_bytes(subset(Font(pathlib.Path(args[1]).read_bytes()), args[3]))
+    elif args[0] == "golden":
+        return golden("--check" in args)
+    else:
+        sys.exit(__doc__)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -14,6 +14,13 @@ module DrawingConformance
 //                               "<frames> <width> <height> <plays>" and each
 //                               frame's delay in seconds, after checking that
 //                               it comes back the same from the APNG encoder
+//     encode <netpbm> <jpeg> <quality> <sampling> <optimized> <restart>
+//                               a PPM or a PGM written by Jpeg.encode to
+//                               <jpeg>: of the quality, "444" or "420", its
+//                               Huffman tables made for it where <optimized>
+//                               is 1, a restart marker each <restart> MCUs
+//                               (none for 0), a PGM grey; answered "<width>
+//                               <height>"
 //
 // What cannot be decoded is answered "error" and why.
 
@@ -46,9 +53,56 @@ fn animation(_ request: String[>..]) throws -> String {
     return "\(animation.frames.count) \(first.width) \(first.height) \(animation.loopCount)" + delays
 }
 
+/// A PPM's or a PGM's pixels, of 8 bits, as RGB; and whether it is grey.
+fn netpbm(_ bytes: U8[:]) -> (Image<Rgb8>, Bool) {
+    // The magic, the width, the height and the maximum, each ended by a
+    // byte of white space.
+    var fields: Int[>..] = []
+    var at = 2
+    while fields.count < 3 {
+        at += 1
+        var value = 0
+        while bytes[at] >= 0x30 && bytes[at] <= 0x39 {
+            value = value * 10 + Int(bytes[at] - 0x30)
+            at += 1
+        }
+        fields.append(value)
+    }
+    at += 1
+    let grey = bytes[1] == 0x35
+    let width = fields[0]
+    let image = Image<Rgb8>(width: width, height: fields[1]) { x, y in
+        let i = y * width + x
+        if grey {
+            return Rgb8(r: bytes[at + i], g: bytes[at + i], b: bytes[at + i])
+        }
+        return Rgb8(r: bytes[at + 3 * i], g: bytes[at + 3 * i + 1], b: bytes[at + 3 * i + 2])
+    }
+    return (image, grey)
+}
+
+fn encode(_ request: String[>..]) throws -> String {
+    let (image, grey) = netpbm(try File.readBytes(request[1]))
+    let quality = try Int.parse(request[3])
+    let subsampling = request[4] == "444" ? JpegSubsampling.Full : .Halved
+    let optimized = request[5] == "1"
+    let restart = try Int.parse(request[6])
+    var bytes: U8[>..] = []
+    if grey {
+        bytes = Jpeg.encode(image.converted(to: L8.self), quality: quality, optimizedHuffman: optimized, restartInterval: restart)
+    } else {
+        bytes = Jpeg.encode(image, quality: quality, subsampling: subsampling, optimizedHuffman: optimized, restartInterval: restart)
+    }
+    try File.writeBytes(request[2], bytes)
+    return "\(image.width) \(image.height)"
+}
+
 fn answer(_ request: String[>..]) throws -> String {
     if request[0] == "animation" {
         return try animation(request)
+    }
+    if request[0] == "encode" {
+        return try encode(request)
     }
     let bytes = try File.readBytes(request[1])
     let image = try Image<Rgba16>.decode(bytes)

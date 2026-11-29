@@ -10,7 +10,8 @@ CMYK. The image is drawn here, 37 by 23 so that no MCU is whole at the right
 and the bottom: a gradient, noise and hard edges. Each JPEG is written as
 cjpeg makes it with the options below, and its pixels as `djpeg -dct int
 -ppm` decodes them, beside it as .ppm: that is what CodecTests compares
-with. jpeg-exif6.jpg is jpeg-420.jpg with an APP1 of EXIF saying
+with, and the baseline ones are what JpegEncoderTests expects Jpeg.encode
+to write of the same picture, byte for byte. jpeg-exif6.jpg is jpeg-420.jpg with an APP1 of EXIF saying
 orientation 6, and jpeg-icc.jpg with an ICC profile of two APP2 chunks."""
 
 import pathlib
@@ -39,6 +40,10 @@ VARIANTS = {
     "progressive-restart": ["-progressive", "-restart", "2B"],
     "progressive-grey": ["-grayscale", "-scans", "BITS-GREY", "-restart", "1"],
     "arithmetic": ["-arithmetic"],
+    "q1": ["-baseline", "-quality", "1", "-sample", "1x1"],
+    "q100": ["-quality", "100", "-sample", "2x2"],
+    "optimized": ["-optimize", "-quality", "90", "-sample", "2x2", "-restart", "2B"],
+    "optimized-grey": ["-grayscale", "-optimize", "-quality", "50"],
 }
 
 

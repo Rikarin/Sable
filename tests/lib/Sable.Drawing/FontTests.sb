@@ -209,7 +209,7 @@ fn eachCmapFormatMapsAscii(_ formats: Int) {
         expect(font.glyph(for: c) == full.glyph(for: c), "U+\(code) in cmap \(formats)")
     }
     if formats >= 2 {
-        // The Mac's Roman maps only ASCII.
+        // The font's Mac Roman subtable maps only ASCII.
         expect(font.glyph(for: 'é') == none)
     } else {
         expect(font.glyph(for: 'é') == full.glyph(for: 'é') && font.glyph(for: 'é') != none)
@@ -232,6 +232,132 @@ fn cmapRecord(_ bytes: U8[>..], _ platform: Int, _ encoding: Int) -> Int {
         }
     }
     return require(none as Int?, "no cmap record (\(platform), \(encoding))")
+}
+
+/// Where the subtable of the cmap's record is.
+fn cmapSubtable(_ bytes: U8[>..], _ record: Int) -> Int {
+    let cmap = tableOffset(bytes, "cmap")
+    return cmap + Int(bytes.readU32(at: record + 4, endian: .Big))
+}
+
+/// Where the table of the tag is.
+fn tableOffset(_ bytes: U8[>..], _ tag: String) -> Int {
+    let name = tag.utf8
+    for k in 0..<Int(bytes.readU16(at: 4, endian: .Big)) {
+        let at = 12 + 16 * k
+        if bytes[at] == name[0] && bytes[at + 1] == name[1] && bytes[at + 2] == name[2] && bytes[at + 3] == name[3] {
+            return Int(bytes.readU32(at: at + 8, endian: .Big))
+        }
+    }
+    return require(none as Int?, "no \(tag) table")
+}
+
+/// The words written big-endian from `at`, negative ones as two's
+/// complement.
+fn writeWords(_ bytes: inout U8[>..], _ at: Int, _ words: Int[:]) {
+    for (k, w) in words.enumerated() {
+        bytes.writeU16(U16(w & 0xFFFF), at: at + 2 * k, endian: .Big)
+    }
+}
+
+@test
+fn theMacsCmapIsReadInItsLanguagesEncoding() {
+    // The font's Mac subtable (format 0) maps ASCII alone; given bytes
+    // past it, Roman's é (0x8E) and fraction slash (0xDA) are read, or
+    // Turkish's Ğ where its language is Turkish (18), or ASCII alone for
+    // another language.
+    let full = testFont()
+    var bytes = withoutEncodings(fontBytes(), [(3, 10), (3, 1)])
+    let at = cmapSubtable(bytes, cmapRecord(bytes, 1, 0))
+    let e = Int(full.glyph(for: 'é')!.value)
+    let a = Int(full.glyph(for: 'A')!.value)
+    bytes[at + 6 + 0x8E] = U8(e)
+    bytes[at + 6 + 0xDA] = U8(a)
+    bytes[at + 6 + 0xF5] = U8(a)
+    let roman = try! Font(bytes)
+    expect(roman.glyph(for: 'é') == GlyphID(U16(e)) && roman.glyph(for: '\u{2044}') == GlyphID(U16(a)))
+    expect(roman.glyph(for: 'ı') == GlyphID(U16(a)) && roman.glyph(for: 'Ğ') == none && roman.glyph(for: '\u{1F600}') == none)
+    expect(roman.glyph(for: 'Ж') == none && roman.glyph(for: 'A') == full.glyph(for: 'A'))
+    writeWords(&bytes, at + 4, [18])
+    let turkish = try! Font(bytes)
+    expect(turkish.glyph(for: 'é') == GlyphID(U16(e)) && turkish.glyph(for: 'Ğ') == GlyphID(U16(a)))
+    expect(turkish.glyph(for: '\u{2044}') == none && turkish.glyph(for: 'ı') == none)
+    writeWords(&bytes, at + 4, [5])
+    let other = try! Font(bytes)
+    expect(other.glyph(for: 'é') == none && other.glyph(for: 'A') == full.glyph(for: 'A'))
+}
+
+@test
+fn aGlyphPastTheCountIsKeptWithoutAdvanceOrOutline() {
+    // HarfBuzz keeps a glyph the cmap names past maxp's count (FreeType
+    // drops it): the font's format 6 subtable, made Unicode's, naming
+    // glyph 400 of 300 for 'A'.
+    let full = testFont()
+    var bytes = withoutEncodings(fontBytes(), [(3, 10), (3, 1), (1, 0)])
+    let record = cmapRecord(bytes, 1, 1)
+    bytes[record + 1] = 0
+    bytes[record + 3] = 3
+    let at = cmapSubtable(bytes, record)
+    let first = Int(bytes.readU16(at: at + 6, endian: .Big))
+    writeWords(&bytes, at + 10 + 2 * (65 - first), [400])
+    let font = try! Font(bytes)
+    let g = require(font.glyph(for: 'A'))
+    expect(Int(g.value) == 400 && font.glyphCount == full.glyphCount && font.glyphCount < 400)
+    expect(font.advance(of: g) == 0 && (try! font.outline(of: g)).isEmpty)
+    expect(font.glyph(for: 'B') == full.glyph(for: 'B'))
+}
+
+/// The font with its kern table's bytes replaced by the words (the table
+/// keeping its length).
+fn withKern(_ words: Int[:]) -> Font {
+    var bytes = fontBytes()
+    writeWords(&bytes, tableOffset(bytes, "kern"), words)
+    return try! Font(bytes)
+}
+
+/// A format 2 subtable's classes and array, after its header: rows of A
+/// (34, at the array) and T (53, a row on), a column of o (80, 2 on);
+/// every glyph between A and T in A's row.
+fn classWords(_ header: Int) -> Int[>..] {
+    let array = header + 8
+    let left = array + 8
+    let right = left + 44
+    var words: Int[>..] = [4, left, right, array, -7, 5, 11, -100, 34, 20]
+    for _ in 0..<19 {
+        words.append(array)
+    }
+    words.append(array + 4)
+    words.append(contentsOf: [80, 1, 2])
+    return words
+}
+
+@test
+fn aKernTableOfClassesIsRead() {
+    // Apple's table (version 1.0), one format 2 subtable.
+    var apple: Int[>..] = [1, 0, 0, 1, 0, 74, 0x0002, 0]
+    apple.append(contentsOf: classWords(8))
+    // Microsoft's (version 0): format 2, then format 0 adding to T o.
+    var microsoft: Int[>..] = [0, 2, 0, 72, 0x0201]
+    microsoft.append(contentsOf: classWords(6))
+    microsoft.append(contentsOf: [0, 20, 0x0001, 1, 6, 0, 0, 53, 80, 30])
+    for (font, both) in [(withKern(apple), 0), (withKern(microsoft), 30)] {
+        let (a, t, o, v) = (GlyphID(34), GlyphID(53), GlyphID(80), GlyphID(55))
+        expect(font.hasKerning)
+        expect(font.kerning(t, o) == -100 + both && font.kerning(a, o) == 5 && font.kerning(a, a) == -7)
+        // A right glyph of no class is column 0; a left one of none, no row.
+        expect(font.kerning(t, v) == 11 && font.kerning(o, o) == 0 && font.kerning(o, t) == 0)
+    }
+    // A class table past its subtable.
+    var bad = apple
+    bad[10] = 70
+    var bytes = fontBytes()
+    writeWords(&bytes, tableOffset(bytes, "kern"), bad)
+    expectThrows(FontError.Corrupt("a kern class table past its subtable's end")) { _ = try Font(bytes) }
+    // Of another version, or vertical: none.
+    expect(!withKern([2, 0]).hasKerning)
+    var vertical = apple
+    vertical[6] = 0x8002
+    expect(!withKern(vertical).hasKerning)
 }
 
 @test

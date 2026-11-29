@@ -1,0 +1,458 @@
+module Sable.Drawing
+
+/// The OpenType shaper, left to right, for scripts whose shaping is the
+/// font's lookups alone: Latin, Cyrillic, Greek, CJK (#250's first tier).
+///
+/// Each run of one script is shaped with the font's language system for
+/// it (`latn`, `cyrl`, `grek`, `hani`, `kana`, `hang`, falling back to
+/// `DFLT`), or for the `script` and `language` given. GSUB's default
+/// features are applied (`ccmp`, `locl`, `rlig`, `calt`, `clig`, `liga`,
+/// `rclt`), then GPOS's (`kern`, `mark`, `mkmk`, `curs`, `dist`, `abvm`,
+/// `blwm`), each in the order of its lookups as HarfBuzz applies them;
+/// `features` turns others on (`smcp`) or these off. A font without GPOS
+/// kerning is kerned by its `kern` table. Marks take no advance, and
+/// default ignorables (ZWJ, variation selectors) are drawn as nothing.
+///
+/// Clusters are HarfBuzz's default (monotone graphemes): a mark is in its
+/// base's cluster, and a ligature in the smallest of its components'.
+///
+/// ```sable
+/// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+/// let glyphs = OpenTypeShaper().shape("AV", font: font)
+/// assert(glyphs.count == 2 && glyphs[1].cluster == 1)
+/// // No GPOS: the kern table's pair, split between the two as HarfBuzz does.
+/// let kern = font.kerning(glyphs[0].glyph, glyphs[1].glyph)
+/// assert(glyphs[0].xAdvance + glyphs[1].xOffset == font.advance(of: glyphs[0].glyph) + kern)
+/// let plain = OpenTypeShaper(features: [Feature("kern"): false]).shape("AV", font: font)
+/// assert(plain[0].xAdvance == font.advance(of: plain[0].glyph))
+/// ```
+public struct OpenTypeShaper: Shaper, Sendable {
+    /// Features turned on (true) or off (false), over the defaults.
+    public var features: [Feature: Bool]
+
+    /// The script's OpenType tag ("latn"), or none to find each run's.
+    public var script: String?
+
+    /// The language system's OpenType tag ("TRK ") or a BCP 47 language
+    /// ("tr"), or none for the script's default.
+    public var language: String?
+
+    /// The shaper, with the features turned on or off.
+    public init(features: [Feature: Bool] = [:], script: String? = none, language: String? = none) {
+        self.features = features
+        self.script = script
+        self.language = language
+    }
+
+    public fn shape(_ text: String, font: Font) -> ShapedGlyph[>..] {
+        if !hasLayoutTables(font.bytes) {
+            return shapePlain(text, font)
+        }
+        let layout = try? OpenTypeLayout(font)
+        let gdef = layout?.gdef ?? GlyphDefinitions(LayoutBytes(font.bytes, none))
+        let languageTag: U32? = language == none ? none : openTypeLanguage(language!)
+        // The glyphs of the whole text, and where each script's run starts.
+        var glyphs: LayoutGlyph[>..] = []
+        glyphs.reserveCapacity(text.utf8Count)
+        var starts: Int[>..] = [0]
+        var scripts: U32[>..] = [script == none ? 0 : layoutTag(script!)]
+        var offset = 0
+        for c in text.scalars {
+            let code = c.codePoint
+            if script == none {
+                let s = scriptTag(code)
+                if s != 0 && s != scripts[scripts.count - 1] {
+                    if scripts[scripts.count - 1] == 0 {
+                        scripts[scripts.count - 1] = s
+                    } else {
+                        starts.append(glyphs.count)
+                        scripts.append(s)
+                    }
+                }
+            }
+            glyphs.append(layoutGlyph(c, offset, glyphs.isEmpty ? -1 : glyphs[glyphs.count - 1].cluster, gdef, font))
+            offset += code < 0x80 ? 1 : (code < 0x800 ? 2 : (code < 0x10000 ? 3 : 4))
+        }
+        var result: ShapedGlyph[>..] = []
+        result.reserveCapacity(glyphs.count)
+        if starts.count == 1 {
+            shapeRun(&glyphs, scripts[0] == 0 ? layoutTag("DFLT") : scripts[0], languageTag, layout, gdef, font, &result)
+            return result
+        }
+        for k in 0..<starts.count {
+            let end = k + 1 < starts.count ? starts[k + 1] : glyphs.count
+            var run: LayoutGlyph[>..] = []
+            run.reserveCapacity(end - starts[k])
+            for i in starts[k]..<end {
+                run.append(glyphs[i])
+            }
+            shapeRun(&run, scripts[k], languageTag, layout, gdef, font, &result)
+        }
+        return result
+    }
+
+    /// The text shaped in a font without GSUB, GPOS or GDEF, as `shapeRun`
+    /// would shape it, in one pass and without its buffers: the cmap's
+    /// glyphs, the `kern` pairs split, marks without advances and default
+    /// ignorables drawn as nothing.
+    fn shapePlain(_ text: String, _ font: Font) -> ShapedGlyph[>..] {
+        let gdef = GlyphDefinitions(LayoutBytes([], none))
+        let kerning = font.hasKerning && (features.isEmpty || (features[Feature("kern")] ?? true))
+        let space = font.glyph(for: ' ')
+        var result: ShapedGlyph[>..] = []
+        result.reserveCapacity(text.utf8Count)
+        var offset = 0
+        var previous = -1
+        for c in text.scalars {
+            let code = c.codePoint
+            // An ASCII character the font has is a base of its own cluster.
+            if code < 0x80 {
+                if let a = font.glyph(for: c) {
+                    var glyph = ShapedGlyph(glyph: a, cluster: offset, xAdvance: font.advance(of: a))
+                    offset += 1
+                    if kerning && previous >= 0 {
+                        let kern = font.kerning(result[previous].glyph, a)
+                        if kern != 0 {
+                            result[previous].xAdvance += kern >> 1
+                            glyph.xAdvance += kern - (kern >> 1)
+                            glyph.xOffset += kern - (kern >> 1)
+                        }
+                    }
+                    previous = result.count
+                    result.append(glyph)
+                    continue
+                }
+            }
+            let g = layoutGlyph(c, offset, result.isEmpty ? -1 : result[result.count - 1].cluster, gdef, font)
+            offset += code < 0x80 ? 1 : (code < 0x800 ? 2 : (code < 0x10000 ? 3 : 4))
+            var glyph = ShapedGlyph(glyph: GlyphID(U16(g.glyph)), cluster: g.cluster, xAdvance: font.advance(of: GlyphID(U16(g.glyph))))
+            if g.space != 0 {
+                glyph.xAdvance = spaceWidth(g.space, glyph.xAdvance, font)
+            }
+            if g.ignorable {
+                guard let s = space else { continue }
+                glyph.glyph = s
+                glyph.xAdvance = 0
+                result.append(glyph)
+                continue
+            }
+            if g.glyphClass == 3 {
+                glyph.xOffset = -glyph.xAdvance
+                glyph.xAdvance = 0
+                result.append(glyph)
+                continue
+            }
+            if kerning && previous >= 0 {
+                let kern = font.kerning(result[previous].glyph, glyph.glyph)
+                if kern != 0 {
+                    result[previous].xAdvance += kern >> 1
+                    glyph.xAdvance += kern - (kern >> 1)
+                    glyph.xOffset += kern - (kern >> 1)
+                }
+            }
+            previous = result.count
+            result.append(glyph)
+        }
+        return result
+    }
+
+    /// The glyph of the character, from `offset` in the text: its cmap's
+    /// (or the space's for a space the font lacks), its class (GDEF's, or
+    /// a mark for a nonspacing mark), and its cluster, the one before's
+    /// (`previous`, -1 for none) for a mark, a ZWJ, an emoji modifier or a
+    /// tag.
+    fn layoutGlyph(_ c: Char, _ offset: Int, _ previous: Int, _ gdef: GlyphDefinitions, _ font: Font) -> LayoutGlyph {
+        let code = c.codePoint
+        var glyph = 0
+        var space = 0
+        if let g = font.glyph(for: c) {
+            glyph = Int(g.value)
+        } else if let s = font.glyph(for: ' ') {
+            space = spaceKind(code)
+            glyph = space == 0 ? 0 : Int(s.value)
+        }
+        if glyph == 0 && code == 0x2011 {
+            glyph = Int((font.glyph(for: '\u{2010}') ?? GlyphID.notdef).value)
+        }
+        let ignorable = isDefaultIgnorable(code)
+        // No mark is below U+0300.
+        var mark = false
+        var nonspacing = false
+        if code >= 0x300 {
+            let category = c.generalCategory
+            mark = category.isMark
+            nonspacing = category == GeneralCategory.NonspacingMark
+        }
+        var glyphClass = nonspacing && !ignorable ? 3 : 1
+        var markClass = 0
+        if gdef.hasClasses {
+            glyphClass = gdef.glyphClass(glyph)
+            markClass = gdef.markClass(glyph)
+        }
+        var cluster = offset
+        if previous >= 0 && (mark || code == 0x200D || (code >= 0x1F3FB && code <= 0x1F3FF) || (code >= 0xE0020 && code <= 0xE007F)) {
+            cluster = previous
+        }
+        return LayoutGlyph(glyph: glyph, cluster: cluster, glyphClass: glyphClass, markClass: markClass, ligature: 0, component: 0, components: 1, multiplied: false, ignorable: ignorable, space: space)
+    }
+
+    /// The tags of the table's default features and (`others`) those
+    /// turned on, less those turned off.
+    fn wanted(_ defaults: String[:], others: Bool = true) -> U32[>..] {
+        var tags: U32[>..] = []
+        for name in defaults {
+            let tag = layoutTag(name)
+            if features[Feature(tag: tag)] ?? true {
+                tags.append(tag)
+            }
+        }
+        for (feature, on) in features {
+            if others && on && !tags.contains(element: feature.tag) {
+                tags.append(feature.tag)
+            }
+        }
+        return tags
+    }
+
+    /// The glyphs of a run of the script shaped and appended to `result`.
+    fn shapeRun(_ glyphs: inout LayoutGlyph[>..], _ scriptTag: U32, _ languageTag: U32?, _ layout: OpenTypeLayout?, _ gdef: GlyphDefinitions, _ font: Font, _ result: inout ShapedGlyph[>..]) {
+        var engine = LayoutEngine(glyphs, gdef: gdef, table: layout?.gsub ?? LayoutTable(LayoutBytes(font.bytes, none), extensionType: 7))
+        // The engine's are then the only reference to them, and are changed
+        // where they are.
+        glyphs = []
+        let kernOn = features[Feature("kern")] ?? true
+        var positioned = false
+        var gposKern = false
+        if let l = layout {
+            if l.hasSubstitutions {
+                let system = l.gsub.languageSystem(l.gsub.script(scriptTag), languageTag)
+                let rvrn = wanted(["rvrn"], others: false)
+                engine.applyLookups(l.gsub.lookups(system, rvrn))
+                engine.applyLookups(l.gsub.lookups(system, wanted(["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "ltra", "ltrm"])))
+            }
+            engine.positions = advances(engine.glyphs, font)
+            if l.hasPositioning {
+                positioned = true
+                gposKern = l.gpos.hasFeature(layoutTag("kern"))
+                engine.use(l.gpos)
+                let system = l.gpos.languageSystem(l.gpos.script(scriptTag), languageTag)
+                engine.applyLookups(l.gpos.lookups(system, wanted(["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern", "ltra", "ltrm"])))
+            }
+        } else {
+            engine.positions = advances(engine.glyphs, font)
+        }
+        if kernOn && !gposKern && font.hasKerning {
+            engine.kernPairs(font)
+        }
+        for i in 0..<engine.glyphs.count {
+            if engine.glyphs[i].glyphClass == 3 {
+                if !positioned {
+                    engine.positions[i].xOffset -= engine.positions[i].xAdvance
+                    engine.positions[i].yOffset -= engine.positions[i].yAdvance
+                }
+                engine.positions[i].xAdvance = 0
+                engine.positions[i].yAdvance = 0
+            }
+            if engine.glyphs[i].ignorable {
+                engine.positions[i] = LayoutPosition(xAdvance: 0, yAdvance: 0, xOffset: 0, yOffset: 0, chain: engine.positions[i].chain, attachment: engine.positions[i].attachment)
+            }
+        }
+        engine.finishOffsets()
+        let space = font.glyph(for: ' ')
+        for i in 0..<engine.glyphs.count {
+            let g = engine.glyphs[i]
+            var glyph = g.glyph
+            if g.ignorable {
+                guard let s = space else { continue }
+                glyph = Int(s.value)
+            }
+            let p = engine.positions[i]
+            result.append(ShapedGlyph(glyph: GlyphID(U16(glyph)), cluster: g.cluster, xAdvance: p.xAdvance, yAdvance: p.yAdvance, xOffset: p.xOffset, yOffset: p.yOffset))
+        }
+    }
+}
+
+/// Whether the font has GSUB, GPOS or GDEF: its table directory read
+/// without being kept.
+fn hasLayoutTables(_ bytes: U8[:]) -> Bool {
+    if bytes.count < 12 {
+        return false
+    }
+    let count = fontU16(bytes, 4)
+    if 12 + 16 * count > bytes.count {
+        return false
+    }
+    for k in 0..<count {
+        let tag = fontU32(bytes, 12 + 16 * k)
+        if tag == 0x47535542 || tag == 0x47504F53 || tag == 0x47444546 {
+            return true
+        }
+    }
+    return false
+}
+
+/// The glyphs' advances from `hmtx`, a space drawn by the space glyph
+/// as wide as its kind is.
+fn advances(_ glyphs: LayoutGlyph[:], _ font: Font) -> LayoutPosition[>..] {
+    var result: LayoutPosition[>..] = []
+    result.reserveCapacity(glyphs.count)
+    for g in glyphs {
+        var advance = font.advance(of: GlyphID(U16(g.glyph)))
+        if g.space != 0 {
+            advance = spaceWidth(g.space, advance, font)
+        }
+        result.append(LayoutPosition(xAdvance: advance, yAdvance: 0, xOffset: 0, yOffset: 0, chain: 0, attachment: 0))
+    }
+    return result
+}
+
+/// How a space the font lacks is drawn by its space glyph, as HarfBuzz
+/// draws it: 1 to 16 a fraction of the em, 17 four eighteenths of it, 18
+/// the space's width, 19 a figure's, 20 a full stop's, 21 half the space's;
+/// 0 for no space.
+fn spaceKind(_ c: Int) -> Int {
+    return match c {
+        case 0x20, 0xA0             => 18
+        case 0x2000, 0x2002         => 2
+        case 0x2001, 0x2003, 0x3000 => 1
+        case 0x2004                 => 3
+        case 0x2005                 => 4
+        case 0x2006                 => 6
+        case 0x2007                 => 19
+        case 0x2008                 => 20
+        case 0x2009                 => 5
+        case 0x200A                 => 16
+        case 0x202F                 => 21
+        case 0x205F                 => 17
+        case _                      => 0
+    }
+}
+
+/// The width of a space of the kind, `advance` being the space glyph's.
+fn spaceWidth(_ kind: Int, _ advance: Int, _ font: Font) -> Int {
+    let em = font.metrics.unitsPerEm
+    if kind <= 16 {
+        return (em + kind / 2) / kind
+    }
+    if kind == 17 {
+        return em * 4 / 18
+    }
+    if kind == 19 {
+        for c in ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'] {
+            if let g = font.glyph(for: c) {
+                return font.advance(of: g)
+            }
+        }
+    }
+    if kind == 20 {
+        for c in ['.', ','] {
+            if let g = font.glyph(for: c) {
+                return font.advance(of: g)
+            }
+        }
+    }
+    if kind == 21 {
+        return advance / 2
+    }
+    return advance
+}
+
+/// The default ignorables as HarfBuzz hides them, first and last of each
+/// range: U+115F, U+1160, U+3164 and U+FFA0 are drawn, as Uniscribe draws
+/// them.
+let defaultIgnorables: Int[>..] = [
+    0xAD, 0xAD, 0x34F, 0x34F, 0x61C, 0x61C, 0x17B4, 0x17B5, 0x180B, 0x180F,
+    0x200B, 0x200F, 0x202A, 0x202E, 0x2060, 0x206F, 0xFE00, 0xFE0F, 0xFEFF, 0xFEFF,
+    0xFFF0, 0xFFF8, 0x1D173, 0x1D17A, 0xE0000, 0xE0FFF,
+]
+
+/// Whether the character is default ignorable: not drawn and taking no
+/// room.
+fn isDefaultIgnorable(_ c: Int) -> Bool => c >= 0xAD && rangeIndex(defaultIgnorables, 2, c) >= 0
+
+/// The ranges of the scripts of the first tier, first, last and their
+/// OpenType tag (`latn`, `grek`, `copt`, `cyrl`, `hani`, `kana`, `hang`),
+/// sorted.
+let scriptRanges: Int[>..] = [
+    0x41, 0x5A, 0x6C61746E, 0x61, 0x7A, 0x6C61746E, 0xAA, 0xAA, 0x6C61746E, 0xBA, 0xBA, 0x6C61746E,
+    0xC0, 0xD6, 0x6C61746E, 0xD8, 0xF6, 0x6C61746E, 0xF8, 0x2B8, 0x6C61746E, 0x370, 0x37D, 0x6772656B,
+    0x37F, 0x386, 0x6772656B, 0x388, 0x3E1, 0x6772656B, 0x3E2, 0x3EF, 0x636F7074, 0x3F0, 0x3FF, 0x6772656B,
+    0x400, 0x52F, 0x6379726C, 0x1100, 0x11FF, 0x68616E67, 0x1C80, 0x1C8F, 0x6379726C, 0x1D00, 0x1D25, 0x6C61746E,
+    0x1D26, 0x1D2A, 0x6772656B, 0x1D2B, 0x1D2B, 0x6379726C, 0x1E00, 0x1EFF, 0x6C61746E, 0x1F00, 0x1FFE, 0x6772656B,
+    0x2C60, 0x2C7F, 0x6C61746E, 0x2DE0, 0x2DFF, 0x6379726C, 0x2E80, 0x2FDF, 0x68616E69, 0x3005, 0x3005, 0x68616E69,
+    0x3007, 0x3007, 0x68616E69, 0x3021, 0x3029, 0x68616E69, 0x3038, 0x303B, 0x68616E69, 0x3041, 0x309F, 0x6B616E61,
+    0x30A1, 0x30FA, 0x6B616E61, 0x30FD, 0x30FF, 0x6B616E61, 0x3131, 0x318E, 0x68616E67, 0x31F0, 0x31FF, 0x6B616E61,
+    0x3400, 0x4DBF, 0x68616E69, 0x4E00, 0x9FFF, 0x68616E69, 0xA640, 0xA69F, 0x6379726C, 0xA722, 0xA7FF, 0x6C61746E,
+    0xA960, 0xA97F, 0x68616E67, 0xAB30, 0xAB64, 0x6C61746E, 0xAC00, 0xD7AF, 0x68616E67, 0xD7B0, 0xD7FF, 0x68616E67,
+    0xF900, 0xFAFF, 0x68616E69, 0xFB00, 0xFB06, 0x6C61746E, 0xFF21, 0xFF3A, 0x6C61746E, 0xFF41, 0xFF5A, 0x6C61746E,
+    0xFF66, 0xFF9D, 0x6B616E61, 0x20000, 0x3FFFF, 0x68616E69,
+]
+
+/// The index of the range of `width` numbers a row (first and last the
+/// first two) the code is in, or -1.
+fn rangeIndex(_ ranges: Int[:], _ width: Int, _ c: Int) -> Int {
+    var low = 0
+    var high = ranges.count / width
+    while low < high {
+        let mid = (low + high) / 2
+        if ranges[width * mid + 1] < c {
+            low = mid + 1
+        } else if ranges[width * mid] > c {
+            high = mid
+        } else {
+            return mid
+        }
+    }
+    return -1
+}
+
+/// The OpenType script tag of the character's script, for the scripts of
+/// the first tier, `DFLT` for another script's letter; 0 for a character
+/// of every script (punctuation, digits, spaces) or of its base's (a
+/// combining mark).
+fn scriptTag(_ c: Int) -> U32 {
+    if c < 0x80 {
+        // ASCII's letters are Latin, its others of no script.
+        let lower = c | 0x20
+        return lower >= 0x61 && lower <= 0x7A ? 0x6C61746E : 0
+    }
+    let k = rangeIndex(scriptRanges, 3, c)
+    if k >= 0 {
+        return U32(scriptRanges[3 * k + 2])
+    }
+    if c < 0x370 {
+        return 0
+    }
+    if let ch = Char.fromCodePoint(value: c) {
+        if !ch.generalCategory.isLetter {
+            return 0
+        }
+    }
+    return 0x44464C54
+}
+
+/// The OpenType language system tag of a BCP 47 language ("tr" is "TRK ")
+/// or of a tag given as one ("TRK"): the languages tier 1 has systems
+/// for in common fonts, else the letters upper-cased.
+fn openTypeLanguage(_ language: String) -> U32 {
+    let known: [String: String] = [
+        "en": "ENG", "de": "DEU", "fr": "FRA", "es": "ESP", "it": "ITA", "pt": "PTG", "nl": "NLD", "ca": "CAT",
+        "ro": "ROM", "mo": "MOL", "pl": "PLK", "cs": "CSY", "sk": "SKY", "hu": "HUN", "tr": "TRK", "az": "AZE",
+        "crh": "CRT", "tt": "TAT", "kk": "KAZ", "ba": "BSH", "cv": "CHU", "ru": "RUS", "uk": "UKR", "be": "BEL",
+        "bg": "BGR", "sr": "SRB", "mk": "MKD", "el": "ELL", "ja": "JAN", "ko": "KOR", "zh": "ZHS", "zh-hans": "ZHS",
+        "zh-hant": "ZHT", "zh-tw": "ZHT", "zh-hk": "ZHH", "vi": "VIT", "is": "ISL", "fi": "FIN", "sv": "SVE",
+        "da": "DAN", "nb": "NOR", "no": "NOR", "ga": "IRI", "cy": "WEL", "eu": "EUQ", "hr": "HRV", "sl": "SLV",
+        "lt": "LTH", "lv": "LVI", "et": "ETI", "mt": "MTS", "sq": "SQI", "ky": "KIR", "mn": "MNG", "tg": "TAJ",
+    ]
+    let lower = language.lowercased()
+    if let tag = known[lower] {
+        return layoutTag(tag)
+    }
+    let parts = lower.split(separator: '-')
+    if parts.count > 1 {
+        if let tag = known[String(parts[0])] {
+            return layoutTag(tag)
+        }
+    }
+    return layoutTag(language.uppercased())
+}

@@ -1,0 +1,466 @@
+module Sable.Drawing
+
+/// An OpenType layout feature, by its four-letter tag: `liga` for the
+/// standard ligatures, `kern` for kerning, `smcp` for small capitals. A
+/// shorter name is padded with spaces, a longer one cut to four letters.
+///
+/// ```sable
+/// let liga = Feature("liga")
+/// assert(liga.name == "liga" && liga.tag == 0x6C696761)
+/// assert(Feature("ss1").name == "ss1 " && Feature("ss1") != liga)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct Feature: Sendable {
+    /// The four letters, the first the highest byte.
+    public var tag: U32
+
+    /// The feature of the name.
+    public init(_ name: String) {
+        tag = layoutTag(name)
+    }
+
+    /// The feature of the tag.
+    public init(tag: U32) {
+        self.tag = tag
+    }
+
+    /// Its four letters.
+    public var name: String => tagName(tag)
+}
+
+/// The tag of the name: its first four bytes, padded with spaces.
+fn layoutTag(_ name: String) -> U32 {
+    var tag: U32 = 0
+    var n = 0
+    for b in name.utf8 {
+        if n == 4 {
+            break
+        }
+        tag = tag << 8 | U32(b)
+        n += 1
+    }
+    while n < 4 {
+        tag = tag << 8 | 0x20
+        n += 1
+    }
+    return tag
+}
+
+/// The tag's four letters, a byte that is no printable ASCII as `?`.
+fn tagName(_ tag: U32) -> String {
+    var text = ""
+    for k in 0..<4 {
+        let b = Int((tag >> U32(24 - 8 * k)) & 0xFF)
+        let shown = Char.fromCodePoint(value: b >= 0x20 && b < 0x7F ? b : 0x3F) ?? '?'
+        text += "\(shown)"
+    }
+    return text
+}
+
+/// A layout table's bytes, every read bounded: what is past the table's
+/// end, or before it, reads as 0, so a malformed offset leads to an empty
+/// structure and not a trap.
+struct LayoutBytes: Sendable {
+    let bytes: U8[>..]
+    let start: Int
+    let length: Int
+
+    init(_ bytes: U8[>..], _ table: FontTable?) {
+        self.bytes = bytes
+        if let t = table {
+            start = t.offset
+            length = t.length
+        } else {
+            start = 0
+            length = 0
+        }
+    }
+
+    var isEmpty: Bool => length == 0
+
+    // The offsets read and summed here are a table's, far from overflow:
+    // their sums wrap rather than check.
+
+    @inline(always)
+    fn u16(_ at: Int) -> Int {
+        if at < 0 || at > length &- 2 {
+            return 0
+        }
+        return Int(bytes.readU16(at: start &+ at, endian: .Big))
+    }
+
+    @inline(always)
+    fn i16(_ at: Int) -> Int {
+        if at < 0 || at > length &- 2 {
+            return 0
+        }
+        return Int(bytes.readI16(at: start &+ at, endian: .Big))
+    }
+
+    fn u32(_ at: Int) -> Int {
+        if at < 0 || at > length - 4 {
+            return 0
+        }
+        return fontU32(bytes, start + at)
+    }
+
+    /// The index of the glyph in the Coverage table at the offset, or -1
+    /// where it is not covered (or the table is of no format known).
+    fn coverage(_ at: Int, _ glyph: Int) -> Int {
+        let format = u16(at)
+        if format == 1 {
+            var low = 0
+            var high = u16(at &+ 2)
+            while low < high {
+                let mid = (low &+ high) >> 1
+                let g = u16(at &+ 4 &+ 2 &* mid)
+                if g < glyph {
+                    low = mid &+ 1
+                } else if g > glyph {
+                    high = mid
+                } else {
+                    return mid
+                }
+            }
+        } else if format == 2 {
+            var low = 0
+            var high = u16(at &+ 2)
+            while low < high {
+                let mid = (low &+ high) >> 1
+                let r = at &+ 4 &+ 6 &* mid
+                if u16(r &+ 2) < glyph {
+                    low = mid &+ 1
+                } else if u16(r) > glyph {
+                    high = mid
+                } else {
+                    return u16(r &+ 4) &+ glyph &- u16(r)
+                }
+            }
+        }
+        return -1
+    }
+
+    /// The glyph's class in the ClassDef table at the offset: 0 where it
+    /// lists none.
+    fn glyphClass(_ at: Int, _ glyph: Int) -> Int {
+        let format = u16(at)
+        if format == 1 {
+            let first = u16(at &+ 2)
+            if glyph >= first && glyph &- first < u16(at &+ 4) {
+                return u16(at &+ 6 &+ 2 &* (glyph &- first))
+            }
+        } else if format == 2 {
+            var low = 0
+            var high = u16(at &+ 2)
+            while low < high {
+                let mid = (low &+ high) >> 1
+                let r = at &+ 4 &+ 6 &* mid
+                if u16(r &+ 2) < glyph {
+                    low = mid &+ 1
+                } else if u16(r) > glyph {
+                    high = mid
+                } else {
+                    return u16(r &+ 4)
+                }
+            }
+        }
+        return 0
+    }
+}
+
+/// A lookup of GSUB or GPOS as read: where its subtables are (an
+/// extension's resolved to what it wraps), their type, its flags and its
+/// mark filtering set.
+struct LayoutLookup {
+    var type: Int
+    var flag: Int
+    var markSet: Int
+    var subtables: Int[>..]
+}
+
+/// GSUB or GPOS: its scripts, features and lookups.
+struct LayoutTable: Sendable {
+    let data: LayoutBytes
+    let extensionType: Int
+
+    init(_ data: LayoutBytes, extensionType: Int) {
+        self.data = data
+        self.extensionType = extensionType
+    }
+
+    var scriptList: Int => data.u16(4)
+    var featureList: Int => data.u16(6)
+    var lookupList: Int => data.u16(8)
+
+    var lookupCount: Int => data.u16(lookupList)
+
+    /// The lookup of the index: no subtables where there is none.
+    fn lookup(_ index: Int) -> LayoutLookup {
+        var result = LayoutLookup(type: 0, flag: 0, markSet: 0, subtables: [])
+        if index >= lookupCount {
+            return result
+        }
+        let at = lookupList + data.u16(lookupList + 2 + 2 * index)
+        let declared = data.u16(at)
+        result.type = declared
+        result.flag = data.u16(at + 2)
+        let count = data.u16(at + 4)
+        if (result.flag & 0x10) != 0 {
+            result.markSet = data.u16(at + 6 + 2 * count)
+        }
+        for k in 0..<count {
+            let s = at + data.u16(at + 6 + 2 * k)
+            if declared == extensionType {
+                if data.u16(s) != 1 {
+                    continue
+                }
+                let wrapped = data.u16(s + 2)
+                let offset = data.u32(s + 4)
+                if wrapped == extensionType || offset == 0 || s + offset >= data.length {
+                    continue
+                }
+                if result.subtables.isEmpty {
+                    result.type = wrapped
+                } else if result.type != wrapped {
+                    continue
+                }
+                result.subtables.append(s + offset)
+            } else {
+                result.subtables.append(s)
+            }
+        }
+        return result
+    }
+
+    /// The offset of the script's table, falling back to `DFLT`, `dflt`
+    /// and `latn` as HarfBuzz does; 0 where there is none.
+    fn script(_ tag: U32) -> Int {
+        let list = scriptList
+        let count = data.u16(list)
+        for wanted in [tag, layoutTag("DFLT"), layoutTag("dflt"), layoutTag("latn")] {
+            for k in 0..<count {
+                let r = list + 2 + 6 * k
+                if U32(data.u32(r)) == wanted {
+                    let offset = data.u16(r + 4)
+                    return offset == 0 ? 0 : list + offset
+                }
+            }
+        }
+        return 0
+    }
+
+    /// The offset of the script's language system of the tag, or its
+    /// default one; 0 where there is none.
+    fn languageSystem(_ script: Int, _ language: U32?) -> Int {
+        if script == 0 {
+            return 0
+        }
+        if let wanted = language {
+            let count = data.u16(script + 2)
+            for k in 0..<count {
+                let r = script + 4 + 6 * k
+                if U32(data.u32(r)) == wanted {
+                    return script + data.u16(r + 4)
+                }
+            }
+        }
+        let offset = data.u16(script)
+        return offset == 0 ? 0 : script + offset
+    }
+
+    /// The tags of the scripts it has.
+    fn scriptTags() -> U32[>..] {
+        var tags: U32[>..] = []
+        let list = scriptList
+        for k in 0..<data.u16(list) {
+            tags.append(U32(data.u32(list + 2 + 6 * k)))
+        }
+        return tags
+    }
+
+    /// The tags of the features of the language system.
+    fn featureTags(_ system: Int) -> U32[>..] {
+        var tags: U32[>..] = []
+        if system == 0 {
+            return tags
+        }
+        let list = featureList
+        let requiredIndex = data.u16(system + 2)
+        if requiredIndex != 0xFFFF {
+            tags.append(U32(data.u32(list + 2 + 6 * requiredIndex)))
+        }
+        for k in 0..<data.u16(system + 4) {
+            let tag = U32(data.u32(list + 2 + 6 * data.u16(system + 6 + 2 * k)))
+            if !tags.contains(element: tag) {
+                tags.append(tag)
+            }
+        }
+        return tags
+    }
+
+    /// Whether any feature of the table has the tag.
+    fn hasFeature(_ tag: U32) -> Bool {
+        let list = featureList
+        for k in 0..<data.u16(list) {
+            if U32(data.u32(list + 2 + 6 * k)) == tag {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The indices of the lookups of the language system's features whose
+    /// tags are wanted (its required feature always), sorted and each once:
+    /// the order they are applied in.
+    fn lookups(_ system: Int, _ wanted: U32[:]) -> Int[>..] {
+        var result: Int[>..] = []
+        if system == 0 {
+            return result
+        }
+        let list = featureList
+        let features = data.u16(list)
+        let lookups = lookupCount
+        var taken: U32[>..] = []
+        let requiredIndex = data.u16(system + 2)
+        let count = data.u16(system + 4)
+        for k in -1..<count {
+            let index = k < 0 ? requiredIndex : data.u16(system + 6 + 2 * k)
+            if index == 0xFFFF || index >= features {
+                continue
+            }
+            let r = list + 2 + 6 * index
+            let tag = U32(data.u32(r))
+            if k >= 0 && (!wanted.contains(element: tag) || taken.contains(element: tag)) {
+                continue
+            }
+            taken.append(tag)
+            let feature = list + data.u16(r + 4)
+            for n in 0..<data.u16(feature + 2) {
+                let lookup = data.u16(feature + 4 + 2 * n)
+                if lookup < lookups && !result.contains(element: lookup) {
+                    result.append(lookup)
+                }
+            }
+        }
+        result.sort()
+        return result
+    }
+}
+
+/// GDEF: the glyphs' classes (base, ligature, mark, component), the
+/// marks' attachment classes, and the mark filtering sets.
+struct GlyphDefinitions: Sendable {
+    let data: LayoutBytes
+    let classes: Int
+    let markClasses: Int
+    let markSets: Int
+
+    init(_ data: LayoutBytes) {
+        self.data = data
+        classes = data.u16(4)
+        markClasses = data.u16(10)
+        markSets = data.u16(2) >= 2 && data.u16(0) == 1 ? data.u16(12) : 0
+    }
+
+    var hasClasses: Bool => classes != 0
+
+    fn glyphClass(_ glyph: Int) -> Int => classes == 0 ? 0 : data.glyphClass(classes, glyph)
+
+    fn markClass(_ glyph: Int) -> Int => markClasses == 0 ? 0 : data.glyphClass(markClasses, glyph)
+
+    /// Whether the glyph is in the mark filtering set of the index.
+    fn inMarkSet(_ chosen: Int, _ glyph: Int) -> Bool {
+        if markSets == 0 || chosen >= data.u16(markSets + 2) {
+            return false
+        }
+        let offset = data.u32(markSets + 4 + 4 * chosen)
+        return offset != 0 && data.coverage(markSets + offset, glyph) >= 0
+    }
+}
+
+/// A font's OpenType layout tables, GSUB, GPOS and GDEF, as a shaper reads
+/// them. Their headers are checked here and a malformed one thrown; what
+/// is inside is read bounded as it is used, and a subtable that is wrong
+/// is skipped.
+///
+/// ```sable
+/// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+/// let layout = try! OpenTypeLayout(font)
+/// assert(!layout.hasSubstitutions && !layout.hasPositioning && layout.scripts.isEmpty)
+/// ```
+public struct OpenTypeLayout: Sendable {
+    let gsub: LayoutTable
+    let gpos: LayoutTable
+    let gdef: GlyphDefinitions
+
+    /// The font's tables, thrown as `FontError.Corrupt` where a header is
+    /// not one: a version other than 1, or a list outside the table.
+    public init(_ font: Font) throws(FontError) {
+        let directory = try FontDirectory(font.bytes)
+        let gsubData = LayoutBytes(font.bytes, directory.find("GSUB"))
+        let gposData = LayoutBytes(font.bytes, directory.find("GPOS"))
+        let gdefData = LayoutBytes(font.bytes, directory.find("GDEF"))
+        try checkLayoutHeader(gsubData, "GSUB")
+        try checkLayoutHeader(gposData, "GPOS")
+        if !gdefData.isEmpty {
+            if gdefData.length < 12 || gdefData.u16(0) != 1 {
+                throw .Corrupt("a GDEF table of no version known")
+            }
+            for at in [4, 6, 8, 10] {
+                if gdefData.u16(at) >= gdefData.length {
+                    throw .Corrupt("a GDEF table whose lists are outside it")
+                }
+            }
+        }
+        gsub = LayoutTable(gsubData, extensionType: 7)
+        gpos = LayoutTable(gposData, extensionType: 9)
+        gdef = GlyphDefinitions(gdefData)
+    }
+
+    /// Whether the font has a GSUB table, and a GPOS one.
+    public var hasSubstitutions: Bool => !gsub.data.isEmpty
+    public var hasPositioning: Bool => !gpos.data.isEmpty
+
+    /// The tags of the scripts GSUB and GPOS have, each once: "latn",
+    /// "cyrl", "DFLT".
+    public var scripts: String[>..] {
+        get {
+            var tags: U32[>..] = gsub.scriptTags()
+            for t in gpos.scriptTags() {
+                if !tags.contains(element: t) {
+                    tags.append(t)
+                }
+            }
+            return tags.map { tagName($0) }
+        }
+    }
+
+    /// The features of the script (falling back to its default) and
+    /// language system, GSUB's then GPOS's, each once.
+    public fn features(script: String, language: String? = none) -> Feature[>..] {
+        let languageTag: U32? = language == none ? none : layoutTag(language!)
+        var tags = gsub.featureTags(gsub.languageSystem(gsub.script(layoutTag(script)), languageTag))
+        for t in gpos.featureTags(gpos.languageSystem(gpos.script(layoutTag(script)), languageTag)) {
+            if !tags.contains(element: t) {
+                tags.append(t)
+            }
+        }
+        return tags.map { Feature(tag: $0) }
+    }
+}
+
+/// Throws unless the GSUB or GPOS table is absent or has version 1 and
+/// its three lists inside it.
+fn checkLayoutHeader(_ data: LayoutBytes, _ name: String) throws(FontError) {
+    if data.isEmpty {
+        return
+    }
+    if data.length < 10 || data.u16(0) != 1 {
+        throw .Corrupt("a \(name) table of no version known")
+    }
+    for at in [4, 6, 8] {
+        if data.u16(at) >= data.length {
+            throw .Corrupt("a \(name) table whose lists are outside it")
+        }
+    }
+}

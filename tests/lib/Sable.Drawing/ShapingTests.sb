@@ -1,0 +1,487 @@
+module ShapingTests
+
+// OpenTypeShaper and OpenTypeLayout (Sable.Drawing) against HarfBuzz's
+// shaping tests: shaping/cases.txt holds cases of the AOTS suite (Adobe's,
+// a font for each lookup type and flag) and of the text-rendering-tests
+// (Unicode's), picked by tools/conformance/drawing/shape.py --pick from
+// those that pass, with their fonts (the AOTS ones made TrueType in
+// flavour, their CFF outlines left out). Then what HarfBuzz's tests do not
+// reach: the defaults, features turned off, clusters, default ignorables,
+// spaces a font lacks, and malformed layout tables.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.Testing
+
+let shapingDirectory = "tests/lib/Sable.Drawing/shaping/"
+
+fn readCases() -> String[>..] {
+    let text = try! File.read(shapingDirectory + "cases.txt")
+    var lines: String[>..] = []
+    for line in text.split(separator: '\n') {
+        if !line.isEmpty {
+            lines.append(String(line))
+        }
+    }
+    return lines
+}
+
+let shapingCases: String[>..] = readCases()
+
+fn sans() -> Font => try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+
+fn shapingFont(_ name: String) -> Font => try! Font.load(shapingDirectory + name)
+
+fn glyphOf(_ font: Font, _ c: Char) -> GlyphID => font.glyph(for: c) ?? GlyphID.notdef
+
+/// A case's fields: where it is from, the font, the code points, the
+/// features, and HarfBuzz's glyphs (an id, and where it is drawn).
+@test(arguments: shapingCases)
+fn aCaseIsShapedAsHarfBuzzShapesIt(_ line: String) {
+    let fields = line.split(separator: ';').map { String($0) }
+    require(fields.count == 5, "a case of five fields: \(line)")
+    let font = shapingFont(fields[1])
+    var text = ""
+    for item in fields[2].split(separator: ',') {
+        let c = require(Char.fromCodePoint(value: try! Int.parse(String(item), radix: 16)))
+        text += "\(c)"
+    }
+    var features: [Feature: Bool] = [:]
+    for item in fields[3].split(separator: ',') {
+        let parts = item.split(separator: '=')
+        if parts.count == 2 {
+            features[Feature(String(parts[0]))] = parts[1] != "0"
+        }
+    }
+    let glyphs = OpenTypeShaper(features: features).shape(text, font: font)
+    let want = fields[4].split(separator: '|')
+    require(glyphs.count == want.count, "\(fields[0]): \(glyphs.count) glyphs, HarfBuzz's \(want.count)")
+    var x = 0
+    for k in 0..<want.count {
+        let parts = want[k].split(separator: ' ').map { try! Int.parse(String($0)) }
+        expect(Int(glyphs[k].glyph.value) == parts[0], "\(fields[0]): glyph \(k) is \(glyphs[k].glyph.value), HarfBuzz's \(parts[0])")
+        if parts.count == 3 {
+            expect(x + glyphs[k].xOffset == parts[1] && glyphs[k].yOffset == parts[2],
+                "\(fields[0]): glyph \(k) at \(x + glyphs[k].xOffset),\(glyphs[k].yOffset), HarfBuzz's \(parts[1]),\(parts[2])")
+        }
+        x += glyphs[k].xAdvance
+    }
+}
+
+@test
+fn aFeatureIsItsFourLetters() {
+    let liga = Feature("liga")
+    expect(liga.name == "liga" && liga.tag == 0x6C696761)
+    expect(Feature("ss1").name == "ss1 " && Feature("kernel").name == "kern")
+    expect(Feature(tag: 0x6B65726E) == Feature("kern") && Feature("kern") != liga)
+    expect(Feature(tag: 0x0A0B0C0D).name == "????")
+}
+
+@test
+fn theLayoutTablesNameTheirScriptsAndFeatures() {
+    let layout = try! OpenTypeLayout(shapingFont("gsub4_1_simple_f1.ttf"))
+    expect(layout.hasSubstitutions && !layout.hasPositioning)
+    require(!layout.scripts.isEmpty)
+    expect(layout.features(script: layout.scripts[0]).contains(element: Feature("test")))
+    expect(layout.features(script: "zzzz", language: "ZZZ").contains(element: Feature("test")))
+    let gpos = try! OpenTypeLayout(shapingFont("TestGPOSOne.ttf"))
+    expect(gpos.hasPositioning && gpos.features(script: "latn").contains(element: Feature("kern")))
+    let plain = try! OpenTypeLayout(sans())
+    expect(plain.scripts.isEmpty && plain.features(script: "latn").isEmpty)
+}
+
+@test
+fn aFeatureNotTurnedOnIsNotApplied() {
+    let font = shapingFont("gsub4_1_simple_f1.ttf")
+    let text = "\u{11}\u{12}\u{13}\u{14}"
+    let plain = OpenTypeShaper().shape(text, font: font)
+    expect(plain.map { Int($0.glyph.value) } == [17, 18, 19, 20])
+    let ligated = OpenTypeShaper(features: [Feature("test"): true]).shape(text, font: font)
+    expect(ligated.count < plain.count && ligated[0].glyph == plain[0].glyph)
+    expect(ligated[1].cluster == 1 && ligated[ligated.count - 1].cluster <= 3)
+    expect(OpenTypeShaper(features: [Feature("test"): false]).shape(text, font: font) == plain)
+}
+
+@test
+fn gposKerningIsTurnedOffAsAFeature() {
+    let font = shapingFont("TestGPOSOne.ttf")
+    let text = "\u{104}J"
+    let kerned = OpenTypeShaper().shape(text, font: font)
+    let plain = OpenTypeShaper(features: [Feature("kern"): false]).shape(text, font: font)
+    require(kerned.count == 2 && plain.count == 2)
+    expect(plain[0].xAdvance == font.advance(of: plain[0].glyph))
+    expect(kerned[0].xAdvance + kerned[1].xOffset != plain[0].xAdvance + plain[1].xOffset)
+}
+
+@test
+fn withoutGposTheKernTableKernsSplitAsHarfBuzzSplitsIt() {
+    let font = sans()
+    let a = glyphOf(font, 'A')
+    let v = glyphOf(font, 'V')
+    let kern = font.kerning(a, v)
+    require(kern != 0)
+    let glyphs = OpenTypeShaper().shape("AV", font: font)
+    expect(glyphs[0].xAdvance == font.advance(of: a) + (kern >> 1))
+    expect(glyphs[1].xAdvance == font.advance(of: v) + kern - (kern >> 1) && glyphs[1].xOffset == kern - (kern >> 1))
+    let plain = OpenTypeShaper(features: [Feature("kern"): false]).shape("AV", font: font)
+    expect(plain[0].xAdvance == font.advance(of: a) && plain[1].xOffset == 0)
+}
+
+@test
+fn aMarkIsInItsBasesClusterAndTakesNoAdvance() {
+    let font = sans()
+    let glyphs = OpenTypeShaper().shape("ae\u{301}b", font: font)
+    require(glyphs.count == 4)
+    expect(glyphs.map { $0.cluster } == [0, 1, 1, 4])
+    expect(glyphs[2].xAdvance == 0)
+}
+
+@test
+fn eachScriptRunKeepsItsTextsOffsets() {
+    let font = sans()
+    let glyphs = OpenTypeShaper().shape("a\u{431}\u{3B1}\u{4E00}c", font: font)
+    expect(glyphs.map { $0.cluster } == [0, 1, 3, 5, 8])
+    let given = OpenTypeShaper(script: "cyrl", language: "ru").shape("a\u{431}\u{3B1}\u{4E00}c", font: font)
+    expect(given == glyphs)
+}
+
+@test(arguments: ["tr", "TRK", "zh-Hant", "sr-Latn", "xx-YY", "en"])
+fn aLanguageIsAcceptedAsBcp47OrAsATag(_ language: String) {
+    let font = shapingFont("gsub4_1_simple_f1.ttf")
+    let shaper = OpenTypeShaper(features: [Feature("test"): true], language: language)
+    expect(shaper.shape("\u{11}\u{12}\u{13}", font: font) == OpenTypeShaper(features: [Feature("test"): true]).shape("\u{11}\u{12}\u{13}", font: font))
+}
+
+@test
+fn aDefaultIgnorableIsTheSpaceGlyphTakingNoRoom() {
+    let font = sans()
+    let glyphs = OpenTypeShaper().shape("a\u{200D}b\u{FE0F}", font: font)
+    require(glyphs.count == 4)
+    expect(glyphs[1].glyph == glyphOf(font, ' ') && glyphs[1].xAdvance == 0)
+    expect(glyphs[1].cluster == 0 && glyphs[3].cluster == 4 && glyphs[3].xAdvance == 0)
+}
+
+@test(arguments: [(0x2003, 1), (0x2002, 2), (0x2004, 3), (0x2005, 4), (0x2009, 5), (0x2006, 6), (0x200A, 16)])
+fn aSpaceTheFontLacksIsItsSpaceAsWideAsTheSpaceIs(_ code: Int, _ fraction: Int) {
+    let font = sans()
+    let c = require(Char.fromCodePoint(value: code))
+    if font.glyph(for: c) != none {
+        return
+    }
+    let glyphs = OpenTypeShaper().shape("\(c)", font: font)
+    let em = font.metrics.unitsPerEm
+    expect(glyphs[0].glyph == glyphOf(font, ' ') && glyphs[0].xAdvance == (em + fraction / 2) / fraction)
+}
+
+@test
+fn otherSpacesAreAsWideAsAFigureAFullStopOrHalfASpace() {
+    let font = sans()
+    let space = font.advance(of: glyphOf(font, ' '))
+    let glyphs = OpenTypeShaper().shape("\u{2007}\u{2008}\u{202F}\u{205F}\u{2011}", font: font)
+    require(glyphs.count == 5)
+    if font.glyph(for: '\u{2007}') == none && font.glyph(for: '0') != none {
+        expect(glyphs[0].xAdvance == font.advance(of: glyphOf(font, '0')))
+    }
+    if font.glyph(for: '\u{2008}') == none && font.glyph(for: '.') != none {
+        expect(glyphs[1].xAdvance == font.advance(of: glyphOf(font, '.')))
+    }
+    if font.glyph(for: '\u{202F}') == none {
+        expect(glyphs[2].xAdvance == space / 2)
+    }
+    if font.glyph(for: '\u{205F}') == none {
+        expect(glyphs[3].xAdvance == font.metrics.unitsPerEm * 4 / 18)
+    }
+    if font.glyph(for: '\u{2011}') == none {
+        expect(glyphs[4].glyph == glyphOf(font, '\u{2010}'))
+    }
+}
+
+/// Where the font's table of the tag is, and how long.
+fn tableOf(_ bytes: U8[:], _ tag: String) -> (Int, Int)? {
+    var key = 0
+    for b in tag.utf8 {
+        key = key << 8 | Int(b)
+    }
+    let count = Int(bytes.readU16(at: 4, endian: .Big))
+    for k in 0..<count {
+        let at = 12 + 16 * k
+        if Int(bytes.readU32(at: at, endian: .Big)) == key {
+            return (Int(bytes.readU32(at: at + 8, endian: .Big)), Int(bytes.readU32(at: at + 12, endian: .Big)))
+        }
+    }
+    return none
+}
+
+@test
+fn aLayoutHeaderOfNoVersionKnownIsThrown() {
+    var bytes = try! File.readBytes(shapingDirectory + "gsub4_1_simple_f1.ttf")
+    let (at, _) = require(tableOf(bytes, "GSUB"))
+    bytes[at] = 9
+    let font = try! Font(bytes)
+    expectThrows(FontError.Corrupt("a GSUB table of no version known")) { _ = try OpenTypeLayout(font) }
+    // The shaper shapes it as it would a font without layout tables.
+    expect(OpenTypeShaper(features: [Feature("test"): true]).shape("\u{11}\u{12}", font: font).map { Int($0.glyph.value) } == [17, 18])
+    var gdef = try! File.readBytes(shapingDirectory + "lookupflag_ignore_marks_f1.ttf")
+    if let (g, _) = tableOf(gdef, "GDEF") {
+        gdef[g + 5] = 0xFF
+        gdef[g + 4] = 0xFF
+        expectThrows(FontError.Corrupt("a GDEF table whose lists are outside it")) { _ = try OpenTypeLayout(try! Font(gdef)) }
+    }
+}
+
+@test(arguments: ["gsub_chaining2_simple_f1.ttf", "gpos_chaining3_simple_f1.ttf", "gpos4_simple_1.ttf", "gsub2_1_simple_f1.ttf", "gpos6_font1.ttf", "TestGPOSThree.ttf", "gsub7_font2.ttf", "gpos3_font1.ttf"])
+fn aLayoutTableDamagedIsShapedWithoutATrap(_ name: String) {
+    let original = try! File.readBytes(shapingDirectory + name)
+    var state: U32 = 7
+    var damaged = 0
+    for tag in ["GSUB", "GPOS", "GDEF"] {
+        guard let (at, length) = tableOf(original, tag) else { continue }
+        for _ in 0..<60 {
+            var bytes = original
+            for _ in 0..<4 {
+                state = state &* 1103515245 &+ 12345
+                let place = at + Int(state >> 8) % length
+                state = state &* 1103515245 &+ 12345
+                bytes[place] = U8(state >> 24)
+            }
+            guard let font = try? Font(bytes) else { continue }
+            let glyphs = OpenTypeShaper(features: [Feature("test"): true]).shape("\u{11}\u{12}\u{13}\u{14}\u{15}\u{11}\u{12}\u{13}AVu\u{308}\u{301}", font: font)
+            expect(glyphs.count <= 13 * 32 + 1024)
+            damaged += 1
+        }
+    }
+    expect(damaged > 0)
+}
+
+fn put16(_ b: inout U8[>..], _ v: Int) {
+    b.append(U8((v >> 8) & 0xFF))
+    b.append(U8(v & 0xFF))
+}
+
+/// A Coverage table of format 1 of the glyphs.
+fn coverage(_ glyphs: Int[:]) -> U8[>..] {
+    var b: U8[>..] = []
+    put16(&b, 1)
+    put16(&b, glyphs.count)
+    for g in glyphs {
+        put16(&b, g)
+    }
+    return b
+}
+
+/// A GSUB of `latn`'s default system, one feature `test` of the lookups
+/// `feature` names, each a type and its one subtable.
+fn gsubOf(_ lookups: (Int, U8[>..])[:], feature: Int[:]) -> U8[>..] {
+    var t: U8[>..] = []
+    for v in [1, 0, 10, 30, 42 + 2 * feature.count] {
+        put16(&t, v)
+    }
+    // ScriptList at 10: latn, its default LangSys with feature 0.
+    for v in [1, 0x6C61, 0x746E, 8, 4, 0, 0, 0xFFFF, 1, 0] {
+        put16(&t, v)
+    }
+    // FeatureList at 30: test, the lookups.
+    for v in [1, 0x7465, 0x7374, 8, 0, feature.count] {
+        put16(&t, v)
+    }
+    for k in feature {
+        put16(&t, k)
+    }
+    var list: U8[>..] = []
+    put16(&list, lookups.count)
+    var at = 2 + 2 * lookups.count
+    for (_, s) in lookups {
+        put16(&list, at)
+        at += 8 + s.count
+    }
+    for (type, s) in lookups {
+        for v in [type, 0, 1, 8] {
+            put16(&list, v)
+        }
+        list.append(contentsOf: s)
+    }
+    t.append(contentsOf: list)
+    return t
+}
+
+/// The AOTS font of gsub4_1_simple with its GSUB made the one given.
+fn withGsub(_ gsub: U8[:]) -> Font {
+    var bytes = try! File.readBytes(shapingDirectory + "gsub4_1_simple_f1.ttf")
+    let count = Int(bytes.readU16(at: 4, endian: .Big))
+    for k in 0..<count {
+        let at = 12 + 16 * k
+        if bytes.readU32(at: at, endian: .Big) == 0x47535542 {
+            let offset = bytes.count
+            for (n, v) in [offset >> 16, offset & 0xFFFF, gsub.count >> 16, gsub.count & 0xFFFF].enumerated() {
+                bytes[at + 8 + 2 * n] = U8(v >> 8)
+                bytes[at + 9 + 2 * n] = U8(v & 0xFF)
+            }
+        }
+    }
+    bytes.append(contentsOf: gsub)
+    return try! Font(bytes)
+}
+
+@test
+fn alternateMultipleReverseAndExtensionLookupsAreApplied() {
+    // Alternate: 17 is the first of 30 and 31.
+    var alternate: U8[>..] = []
+    for v in [1, 14, 1, 8, 2, 30, 31] {
+        put16(&alternate, v)
+    }
+    alternate.append(contentsOf: coverage([17]))
+    // Multiple: 18 is no glyph, 19 is 32.
+    var multiple: U8[>..] = []
+    for v in [1, 16, 2, 10, 12, 0, 1, 32] {
+        put16(&multiple, v)
+    }
+    multiple.append(contentsOf: coverage([18, 19]))
+    // Reverse chained: 20 after 21 and before 22 is 33.
+    var reverse: U8[>..] = []
+    for v in [1, 16, 1, 22, 1, 28, 1, 33] {
+        put16(&reverse, v)
+    }
+    reverse.append(contentsOf: coverage([20]))
+    reverse.append(contentsOf: coverage([21]))
+    reverse.append(contentsOf: coverage([22]))
+    // Extension: a single substitution of format 2, 22 to 34.
+    var single: U8[>..] = []
+    for v in [2, 8, 1, 34] {
+        put16(&single, v)
+    }
+    single.append(contentsOf: coverage([22]))
+    var wrapper: U8[>..] = []
+    for v in [1, 1, 0, 8] {
+        put16(&wrapper, v)
+    }
+    wrapper.append(contentsOf: single)
+    let font = withGsub(gsubOf([(3, alternate), (2, multiple), (8, reverse), (7, wrapper)], feature: [0, 1, 2, 3]))
+    let glyphs = OpenTypeShaper(features: [Feature("test"): true]).shape("\u{11}\u{12}\u{13}\u{15}\u{14}\u{16}", font: font)
+    expect(glyphs.map { Int($0.glyph.value) } == [30, 32, 21, 33, 34])
+    expect(glyphs.map { $0.cluster } == [0, 2, 3, 4, 5])
+    expect(OpenTypeShaper().shape("\u{11}\u{12}", font: font).map { Int($0.glyph.value) } == [17, 18])
+    // 20 without 21 before it, or without 22 after it, is kept.
+    let test = OpenTypeShaper(features: [Feature("test"): true])
+    expect(test.shape("\u{14}\u{16}", font: font).map { Int($0.glyph.value) } == [20, 34])
+    expect(test.shape("\u{15}\u{14}", font: font).map { Int($0.glyph.value) } == [21, 20])
+}
+
+@test
+fn aMultipleSubstitutionWithinAContextIsFollowed() {
+    // Multiple: 17 is 30 31; then a context of 17 18 applies it at 17 and
+    // a single substitution (18 to 40) at 18, which has moved.
+    var multiple: U8[>..] = []
+    for v in [1, 14, 1, 8, 2, 30, 31] {
+        put16(&multiple, v)
+    }
+    multiple.append(contentsOf: coverage([17]))
+    var single: U8[>..] = []
+    for v in [1, 6, 22] {
+        put16(&single, v)
+    }
+    single.append(contentsOf: coverage([18]))
+    // Context format 3: coverages [17], [18]; records (0, lookup 0), (1, lookup 1).
+    var context: U8[>..] = []
+    for v in [3, 2, 2, 18, 24, 0, 0, 1, 1] {
+        put16(&context, v)
+    }
+    context.append(contentsOf: coverage([17]))
+    context.append(contentsOf: coverage([18]))
+    let font = withGsub(gsubOf([(2, multiple), (1, single), (5, context)], feature: [2]))
+    let glyphs = OpenTypeShaper(features: [Feature("test"): true]).shape("\u{13}\u{11}\u{12}", font: font)
+    expect(glyphs.count == 4 && glyphs[0].glyph.value == 19)
+    expect(glyphs.map { $0.cluster } == [0, 1, 1, 2])
+}
+
+/// The font's bytes with a table of the tag added: its directory made
+/// again, the tables after it as they were.
+fn withTable(_ bytes: U8[:], _ tag: U32, _ data: U8[:]) -> U8[>..] {
+    let count = Int(bytes.readU16(at: 4, endian: .Big))
+    var made: U8[>..] = []
+    for k in 0..<4 {
+        made.append(bytes[k])
+    }
+    put16(&made, count + 1)
+    for _ in 0..<3 {
+        put16(&made, 0)
+    }
+    let shift = 16
+    for k in 0..<count {
+        let at = 12 + 16 * k
+        for n in 0..<8 {
+            made.append(bytes[at + n])
+        }
+        let offset = Int(bytes.readU32(at: at + 8, endian: .Big)) + shift
+        put16(&made, offset >> 16)
+        put16(&made, offset & 0xFFFF)
+        for n in 12..<16 {
+            made.append(bytes[at + n])
+        }
+    }
+    put16(&made, Int(tag >> 16))
+    put16(&made, Int(tag & 0xFFFF))
+    put16(&made, 0)
+    put16(&made, 0)
+    let end = bytes.count + shift
+    put16(&made, end >> 16)
+    put16(&made, end & 0xFFFF)
+    put16(&made, data.count >> 16)
+    put16(&made, data.count & 0xFFFF)
+    for k in (12 + 16 * count)..<bytes.count {
+        made.append(bytes[k])
+    }
+    made.append(contentsOf: data)
+    return made
+}
+
+@test
+fn aFontWithGsubButNoGposKernIsKernedByItsKernTable() {
+    let plain = sans()
+    // A single substitution of a glyph the text has not.
+    var single: U8[>..] = []
+    for v in [1, 6, 1] {
+        put16(&single, v)
+    }
+    single.append(contentsOf: coverage([3]))
+    let font = try! Font(withTable(try! File.readBytes("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf"), 0x47535542, gsubOf([(1, single)], feature: [0])))
+    let layout = try! OpenTypeLayout(font)
+    expect(layout.hasSubstitutions && !layout.hasPositioning)
+    let text = "AVe\u{301}\u{200D}To"
+    let glyphs = OpenTypeShaper().shape(text, font: font)
+    expect(glyphs == OpenTypeShaper().shape(text, font: plain))
+    expect(glyphs[0].xAdvance != plain.advance(of: glyphs[0].glyph))
+    expect(glyphs[3].xAdvance == 0 && glyphs[3].xOffset == -plain.advance(of: glyphs[3].glyph))
+    let unkerned = OpenTypeShaper(features: [Feature("kern"): false]).shape(text, font: font)
+    expect(unkerned == OpenTypeShaper(features: [Feature("kern"): false]).shape(text, font: plain))
+}
+
+@test(arguments: [(0x41, "latn"), (0x3B1, "grek"), (0x3E3, "copt"), (0x416, "cyrl"), (0x4E2D, "hani"), (0x30A2, "kana"), (0xAC00, "hang"),
+    (0x5D0, "DFLT"), (0x2C, ""), (0x301, ""), (0x2014, ""), (0x1F600, "")])
+fn aRunsScriptIsItsLettersScript(_ code: Int, _ tag: String) {
+    let font = shapingFont("gsub4_1_simple_f1.ttf")
+    let c = require(Char.fromCodePoint(value: code))
+    // The script given is the one found: the same glyphs either way.
+    let found = OpenTypeShaper(features: [Feature("test"): true]).shape("\u{11}\(c)\u{12}\u{13}", font: font)
+    if !tag.isEmpty {
+        expect(found == OpenTypeShaper(features: [Feature("test"): true], script: tag).shape("\u{11}\(c)\u{12}\u{13}", font: font))
+    }
+    expect(found.count >= 3)
+}
+
+@test
+fn anEmptyAlternateSetOrSequenceLeavesTheGlyph() {
+    // Alternate: 17's set has no glyphs; multiple: 18's sequence is 18 alone.
+    var alternate: U8[>..] = []
+    for v in [1, 10, 1, 8, 0] {
+        put16(&alternate, v)
+    }
+    alternate.append(contentsOf: coverage([17]))
+    var multiple: U8[>..] = []
+    for v in [1, 12, 1, 8, 1, 18] {
+        put16(&multiple, v)
+    }
+    multiple.append(contentsOf: coverage([18]))
+    let font = withGsub(gsubOf([(3, alternate), (2, multiple)], feature: [0, 1]))
+    let glyphs = OpenTypeShaper(features: [Feature("test"): true]).shape("\u{11}\u{12}", font: font)
+    expect(glyphs.map { Int($0.glyph.value) } == [17, 18])
+}

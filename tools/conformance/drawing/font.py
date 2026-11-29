@@ -39,6 +39,13 @@ import pathlib
 import struct
 import sys
 
+# The code points of the Mac's Roman bytes 128 to 255, and of its Turkish,
+# which has Ğ ğ İ ı Ş ş at 0xDA to 0xDF and nothing at 0xF5 ("\0").
+MAC_ROMAN = ("ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø"
+             "¿¡¬√ƒ≈∆«»…\u00a0ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ\uf8ffÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ")
+MAC_TURKISH = MAC_ROMAN[:0x5A] + "ĞğİıŞş" + MAC_ROMAN[0x60:0x75] + "\0" + MAC_ROMAN[0x76:]
+assert len(MAC_ROMAN) == 128 and len(MAC_TURKISH) == 128
+
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import cff as cfflib  # noqa: E402
@@ -126,7 +133,9 @@ class Font:
         return self.data[offset:offset + length]
 
     # cmap: Unicode's subtables, the full repertoire before the BMP's, then
-    # the Mac's Roman (format 0 or 6), which maps only what it covers.
+    # the Mac's (format 0 or 6), read as Mac Roman or, where its language is
+    # Turkish (18, the Mac's 17 plus one), Mac Turkish; of another language
+    # only ASCII. A glyph past the glyph count is kept, as HarfBuzz keeps it.
 
     def read_cmap(self):
         cmap = self.table("cmap", 4)
@@ -201,34 +210,94 @@ class Font:
         else:
             raise Bad(f"unsupported cmap format {fmt}")
         if roman:
-            # Mac Roman's codes above 127 are not Unicode's; only ASCII is kept.
-            mapping = {c: g for c, g in mapping.items() if c < 128}
-        return {c: g for c, g in mapping.items() if 0 < g < self.glyph_count and not 0xD800 <= c < 0xE000}
+            language = struct.unpack_from(">I" if fmt == 12 else ">H", cmap, at + (8 if fmt == 12 else 4))[0]
+            if language in (0, 1):
+                table = MAC_ROMAN
+            elif language == 18:
+                table = MAC_TURKISH
+            else:
+                table = ""
+            mac = {c: g for c, g in mapping.items() if c < 128}
+            for k, ch in enumerate(table):
+                if ch != "\0" and 128 + k in mapping:
+                    mac[ord(ch)] = mapping[128 + k]
+            mapping = mac
+        return {c: g for c, g in mapping.items() if 0 < g <= 0xFFFF and not 0xD800 <= c < 0xE000}
+
+    # kern: Microsoft's (version 0: 16-bit subtable lengths and coverage, the
+    # format in its high byte) or Apple's (version 1.0: 32-bit lengths, the
+    # format in the coverage's low byte). Format 0's pairs, and format 2's
+    # classes: a left glyph's class is the byte offset of its row from the
+    # subtable's start, a right one's of its column in the row, and a glyph
+    # of neither table is class 0; a sum that falls before the array or past
+    # the subtable is no kerning.
 
     def read_kern(self):
         pairs = {}
         if "kern" not in self.tables:
             return pairs
         kern = self.table("kern", 4)
-        version, count = struct.unpack_from(">HH", kern, 0)
-        if version != 0:
-            return pairs
-        at = 4
+        apple = len(kern) >= 8 and struct.unpack_from(">I", kern, 0)[0] == 0x10000
+        if apple:
+            count = struct.unpack_from(">I", kern, 4)[0]
+            at, header = 8, 8
+        else:
+            version, count = struct.unpack_from(">HH", kern, 0)
+            if version != 0:
+                return pairs
+            at, header = 4, 6
         for _ in range(count):
-            if at + 6 > len(kern):
+            if at + header > len(kern):
                 raise Bad("kern cut")
-            _, length, coverage = struct.unpack_from(">HHH", kern, at)
-            fmt = coverage >> 8
-            # Horizontal, not minimum, not cross-stream, format 0.
-            if fmt == 0 and coverage & 0x7 == 1:
-                if at + 14 > len(kern):
+            if apple:
+                length, coverage = struct.unpack_from(">IH", kern, at)
+                fmt, horizontal = coverage & 0xFF, coverage & 0xE000 == 0
+            else:
+                _, length, coverage = struct.unpack_from(">HHH", kern, at)
+                # Horizontal, not minimum, not cross-stream.
+                fmt, horizontal = coverage >> 8, coverage & 0x7 == 1
+            if horizontal and fmt == 0:
+                if at + header + 8 > len(kern):
                     raise Bad("kern cut")
-                n = struct.unpack_from(">H", kern, at + 6)[0]
-                if at + 14 + 6 * n > len(kern):
+                n = struct.unpack_from(">H", kern, at + header)[0]
+                if at + header + 8 + 6 * n > len(kern):
                     raise Bad("kern pairs cut")
                 for k in range(n):
-                    l, r, v = struct.unpack_from(">HHh", kern, at + 14 + 6 * k)
+                    l, r, v = struct.unpack_from(">HHh", kern, at + header + 8 + 6 * k)
                     pairs[(l, r)] = pairs.get((l, r), 0) + v
+            elif horizontal and fmt == 2:
+                if length < header + 8 or at + length > len(kern):
+                    raise Bad("kern cut")
+                sub = kern[at:at + length]
+                _, left_at, right_at, array_at = struct.unpack_from(">HHHH", sub, header)
+                sides = []
+                for t in (left_at, right_at):
+                    if t + 4 > len(sub):
+                        raise Bad("kern classes cut")
+                    first, n = struct.unpack_from(">HH", sub, t)
+                    if t + 4 + 2 * n > len(sub):
+                        raise Bad("kern classes cut")
+                    sides.append({first + k: v for k, v in enumerate(struct.unpack_from(f">{n}H", sub, t + 4))})
+                # The glyphs of each class of each side, every glyph of
+                # neither table in class 0, and each pair of classes' value.
+                groups = []
+                for side in sides:
+                    by_class = {}
+                    for g in range(self.glyph_count):
+                        by_class.setdefault(side.get(g, 0), []).append(g)
+                    groups.append(by_class)
+                for lc, ls in groups[0].items():
+                    for rc, rs in groups[1].items():
+                        place = lc + rc
+                        if place < array_at or place + 2 > len(sub):
+                            continue
+                        v = struct.unpack_from(">h", sub, place)[0]
+                        if v:
+                            for l in ls:
+                                for r in rs:
+                                    pairs[(l, r)] = pairs.get((l, r), 0) + v
+            if length == 0:
+                break
             at += length
         return pairs
 

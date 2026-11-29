@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Sable.Drawing's PNG decoder against Willem van Schaik's PngSuite, and its
-APNG decoder and encoder against Philip Taylor's APNG tests.
+"""Sable.Drawing's PNG decoder against Willem van Schaik's PngSuite, its
+APNG decoder and encoder against Philip Taylor's APNG tests, and its JPEG
+decoder against libjpeg-turbo's test images.
 
-    python3 -I tools/conformance/drawing/run.py <data> [<apng>]
+    python3 -I tools/conformance/drawing/run.py [<data> [<apng>]] [--jpeg <testimages>]
 
 <data> is PngSuite unpacked (README.md says where it is from). Each image
 whose name starts with "x" is corrupt and must be refused; every other one
@@ -16,10 +17,22 @@ gamma or colour profiles, as the decoder does not.
 frames must be what the reader, putting them together as APNG says, makes
 of them, within 1.5/255, come back the same from the APNG encoder, and its
 last frame be what the tests' page says it shows; each invalid one's frames
-must be refused, and its default image still read."""
+must be refused, and its default image still read.
 
+<testimages> is libjpeg-turbo's testimages/ (README.md says which files).
+testorig.jpg and testimgint.jpg must decode to within 1 of what libjpeg-turbo
+3.2.1's `djpeg -dct int` makes of them, which jpeg/<name>.residual.xz holds
+as its difference from testorig.ppm, byte by byte, modulo 256;
+testimgari.jpg (arithmetic-coded) and monkey12.jpg (12-bit) must be refused
+as unsupported. Where cjpeg and djpeg are on PATH, testorig.ppm is also
+encoded by cjpeg in each way VARIANTS says, and each decoded to within 1 of
+what djpeg makes of it."""
+
+import lzma
 import pathlib
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import zlib
@@ -262,10 +275,78 @@ def apng(program, data, tally, scratch):
         tally.check("APNG last frame as the suite says", solid, f"{path.name}: not all {expected}")
 
 
+# cjpeg's options for each variant of testorig.ppm the JPEG part makes.
+VARIANTS = {
+    "444": ["-sample", "1x1"], "422": ["-sample", "2x1"], "440": ["-sample", "1x2"], "420": ["-sample", "2x2"],
+    "411": ["-sample", "4x1"], "410": ["-sample", "4x2"], "grey": ["-grayscale"], "rgb": ["-rgb"],
+    "restart": ["-restart", "1"], "restart-blocks": ["-restart", "3B", "-sample", "2x1"],
+    "optimized": ["-optimize", "-quality", "95"], "q100": ["-quality", "100", "-sample", "1x1"], "q5": ["-quality", "5"],
+    "scans": ["-scans", "SCANS", "-sample", "1x1"], "scans-420": ["-scans", "SCANS"],
+}
+
+
+def netpbm(data):
+    """A PPM's or a PGM's width, height and pixels as 8-bit RGB."""
+    magic, width, height, _, pixels = data.split(maxsplit=4)
+    width, height = int(width), int(height)
+    if magic == b"P5":
+        pixels = bytes(v for g in pixels[:width * height] for v in (g, g, g))
+    return width, height, pixels[:width * height * 3]
+
+
+def narrowed(made):
+    """16-bit RGBA, big-endian, as 8-bit RGB."""
+    values = struct.unpack(">%dH" % (len(made) // 2), made)
+    return bytes(narrow(values[i]) for i in range(len(values)) if i % 4 != 3)
+
+
+def jpeg(program, data, tally, scratch):
+    """libjpeg-turbo's test images, and cjpeg's variants of testorig.ppm."""
+    here = pathlib.Path(__file__).with_name("jpeg")
+    original = netpbm((data / "testorig.ppm").read_bytes())
+    expected = {}
+    for name in ("testorig", "testimgint"):
+        residual = lzma.decompress((here / f"{name}.residual.xz").read_bytes())
+        expected[data / f"{name}.jpg"] = (original[0], original[1], bytes((a + b) & 255 for a, b in zip(original[2], residual)))
+    refused = {data / "testimgari.jpg": "arithmetic-coded", data / "monkey12.jpg": "12-bit"}
+    if shutil.which("cjpeg") and shutil.which("djpeg"):
+        (scratch / "scans.txt").write_text("0;\n1;\n2;\n")
+        for name, options in VARIANTS.items():
+            path = scratch / f"variant-{name}.jpg"
+            options = [str(scratch / "scans.txt") if o == "SCANS" else o for o in options]
+            subprocess.run(["cjpeg", *options, "-outfile", str(path), str(data / "testorig.ppm")], check=True, stderr=subprocess.DEVNULL)
+            decoded = subprocess.run(["djpeg", "-dct", "int", "-ppm", str(path)], check=True, stdout=subprocess.PIPE).stdout
+            expected[path] = netpbm(decoded)
+    else:
+        tally.skip("JPEG variants", "no cjpeg and djpeg on PATH")
+    paths = list(expected) + list(refused)
+    replies = ask(program, [f"decode\t{path}\t{scratch / (path.stem + '.rgba')}" for path in paths])
+    for path, reply in zip(paths, replies):
+        part = "JPEG variants" if path.name.startswith("variant-") else "JPEG test images"
+        if path in refused:
+            tally.check(part, reply.startswith("error ImageError.Unsupported") and refused[path] in reply, f"{path.name}: {reply}")
+            continue
+        width, height, pixels = expected[path]
+        if reply != f"{width} {height}":
+            tally.check(part, False, f"{path.name}: {reply}")
+            continue
+        made = narrowed((scratch / (path.stem + ".rgba")).read_bytes())
+        worst = max(abs(a - b) for a, b in zip(made, pixels))
+        tally.check(part, len(made) == len(pixels) and worst <= 1, f"{path.name}: {worst} from djpeg")
+
+
 def main():
-    data = pathlib.Path(sys.argv[1])
-    images = sorted(data.glob("*.png"))
-    if not images:
+    arguments = sys.argv[1:]
+    jpeg_data = None
+    if "--jpeg" in arguments:
+        at = arguments.index("--jpeg")
+        jpeg_data = pathlib.Path(arguments[at + 1])
+        del arguments[at:at + 2]
+    sys.argv[1:] = arguments
+    # Of the JPEG images alone, the PNG suites may be left out.
+    data = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    images = sorted(data.glob("*.png")) if data is not None else []
+    if not images and (data is not None or jpeg_data is None):
         sys.exit(f"no PNG in {data}")
     program = build(pathlib.Path(__file__).with_name("answer.sb"))
     tally = Tally()
@@ -273,6 +354,8 @@ def main():
         scratch = pathlib.Path(directory)
         if len(sys.argv) > 2:
             apng(program, pathlib.Path(sys.argv[2]), tally, scratch)
+        if jpeg_data is not None:
+            jpeg(program, jpeg_data, tally, scratch)
         requests = [f"decode\t{path}\t{scratch / (path.stem + '.rgba')}" for path in images]
         for path, reply in zip(images, ask(program, requests)):
             if path.name.startswith("x"):

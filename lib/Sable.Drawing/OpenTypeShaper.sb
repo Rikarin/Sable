@@ -45,6 +45,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
     }
 
     public fn shape(_ text: String, font: Font) -> ShapedGlyph[>..] {
+        if !hasLayoutTables(font.bytes) {
+            return shapePlain(text, font)
+        }
         let layout = try? OpenTypeLayout(font)
         let gdef = layout?.gdef ?? GlyphDefinitions(LayoutBytes(font.bytes, none))
         let languageTag: U32? = language == none ? none : openTypeLanguage(language!)
@@ -84,6 +87,71 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 run.append(glyphs[i])
             }
             shapeRun(&run, scripts[k], languageTag, layout, gdef, font, &result)
+        }
+        return result
+    }
+
+    /// The text shaped in a font without GSUB, GPOS or GDEF, as `shapeRun`
+    /// would shape it, in one pass and without its buffers: the cmap's
+    /// glyphs, the `kern` pairs split, marks without advances and default
+    /// ignorables drawn as nothing.
+    fn shapePlain(_ text: String, _ font: Font) -> ShapedGlyph[>..] {
+        let gdef = GlyphDefinitions(LayoutBytes([], none))
+        let kerning = font.hasKerning && (features.isEmpty || (features[Feature("kern")] ?? true))
+        let space = font.glyph(for: ' ')
+        var result: ShapedGlyph[>..] = []
+        result.reserveCapacity(text.utf8Count)
+        var offset = 0
+        var previous = -1
+        for c in text.scalars {
+            let code = c.codePoint
+            // An ASCII character the font has is a base of its own cluster.
+            if code < 0x80 {
+                if let a = font.glyph(for: c) {
+                    var glyph = ShapedGlyph(glyph: a, cluster: offset, xAdvance: font.advance(of: a))
+                    offset += 1
+                    if kerning && previous >= 0 {
+                        let kern = font.kerning(result[previous].glyph, a)
+                        if kern != 0 {
+                            result[previous].xAdvance += kern >> 1
+                            glyph.xAdvance += kern - (kern >> 1)
+                            glyph.xOffset += kern - (kern >> 1)
+                        }
+                    }
+                    previous = result.count
+                    result.append(glyph)
+                    continue
+                }
+            }
+            let g = layoutGlyph(c, offset, result.isEmpty ? -1 : result[result.count - 1].cluster, gdef, font)
+            offset += code < 0x80 ? 1 : (code < 0x800 ? 2 : (code < 0x10000 ? 3 : 4))
+            var glyph = ShapedGlyph(glyph: GlyphID(U16(g.glyph)), cluster: g.cluster, xAdvance: font.advance(of: GlyphID(U16(g.glyph))))
+            if g.space != 0 {
+                glyph.xAdvance = spaceWidth(g.space, glyph.xAdvance, font)
+            }
+            if g.ignorable {
+                guard let s = space else { continue }
+                glyph.glyph = s
+                glyph.xAdvance = 0
+                result.append(glyph)
+                continue
+            }
+            if g.glyphClass == 3 {
+                glyph.xOffset = -glyph.xAdvance
+                glyph.xAdvance = 0
+                result.append(glyph)
+                continue
+            }
+            if kerning && previous >= 0 {
+                let kern = font.kerning(result[previous].glyph, glyph.glyph)
+                if kern != 0 {
+                    result[previous].xAdvance += kern >> 1
+                    glyph.xAdvance += kern - (kern >> 1)
+                    glyph.xOffset += kern - (kern >> 1)
+                }
+            }
+            previous = result.count
+            result.append(glyph)
         }
         return result
     }
@@ -202,6 +270,25 @@ public struct OpenTypeShaper: Shaper, Sendable {
             result.append(ShapedGlyph(glyph: GlyphID(U16(glyph)), cluster: g.cluster, xAdvance: p.xAdvance, yAdvance: p.yAdvance, xOffset: p.xOffset, yOffset: p.yOffset))
         }
     }
+}
+
+/// Whether the font has GSUB, GPOS or GDEF: its table directory read
+/// without being kept.
+fn hasLayoutTables(_ bytes: U8[:]) -> Bool {
+    if bytes.count < 12 {
+        return false
+    }
+    let count = fontU16(bytes, 4)
+    if 12 + 16 * count > bytes.count {
+        return false
+    }
+    for k in 0..<count {
+        let tag = fontU32(bytes, 12 + 16 * k)
+        if tag == 0x47535542 || tag == 0x47504F53 || tag == 0x47444546 {
+            return true
+        }
+    }
+    return false
 }
 
 /// The glyphs' advances from `hmtx`, a space drawn by the space glyph

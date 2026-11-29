@@ -2229,7 +2229,7 @@ an optimised one; never both. A package's profile may choose with
 | `@Sendable` | type of a param of function type | Closure runs as a task: its captures are Sendable (§19) |
 | `@polymorphic` | generic fn | Single boxed instantiation |
 | `@deprecated("use X")` | any | Warning at use site |
-| `@available(macos, linux)` | any | Platform gate: a use in a build for another platform is S3096 |
+| `@available(macos, linux)`, `@available(macos: "14", *)` | any | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |
 | `@extern("c", "name")` | fn | Foreign import |
 | `@builtin("name")`, `@builtin` | fn, var | The standard library's alone: a body that is the SIL builtin named (a runtime call among them), or, with no name, one the compiler writes per type or call (`Sable.Core` and `Sable.Interop`) |
 | `@export("name")` | fn, var | Foreign export |
@@ -2281,6 +2281,51 @@ does not take S3094, and twice on one declaration S3513 (`@derive`,
 `@allow`, `@warn` and the program's own may be repeated). A public union
 matched from another module needs `default` unless it is `@frozen` (docs/03
 §3.3).
+
+### 22.1 Availability
+
+```sable
+@available(macos: "14", *)          // macOS from 14, every other platform
+fn newer() -> Int { ... }
+
+@available(macos, linux)            // only macOS and Linux, any version
+fn posixOnly() { ... }
+
+fn f() -> Int {
+    if #available(macos: "14", *) {
+        return newer()
+    }
+    guard #available(windows: "10.0.19041", *) else { return 0 }
+    ...
+}
+```
+
+`@available` names platforms, as `#if os(...)` does (`macos`, `linux`,
+`windows`, `wasi`); each of macOS and Windows may say the oldest version
+that has the declaration, as a string of one to three numbers
+(`macos: "14.1"`). `*` stands for every platform not named, from any
+version; without it, the platforms named are the only ones. Linux and WASI
+have no versions; a version of them, an unknown platform, one named twice,
+or a version that is not one is S3094.
+
+A build is for the oldest version of its target's system that it names: the
+minimum (docs/05 §5.2.12; macOS 13 and Windows 10 by default). A use of a
+declaration available on that system only from a later version is S3668,
+unless the version is known where the use is:
+
+- in the body of `if` or `while` whose conditions include
+  `#available(...)` for that version or a later one;
+- after `guard #available(...) else { ... }` in the same block or one
+  around it;
+- in a declaration marked `@available` with that version or a later one,
+  or anything inside one, closures and nested types included.
+
+`#available(...)` takes the same arguments and is a `Bool`: true where the
+minimum, a check around it or the declaration it is in already says the
+version is there; false on a platform it does not name (without `*`);
+otherwise asked of the system the program runs on — macOS's product
+version, Windows's `RtlGetVersion`. Only a condition's `#available`, not one
+negated or combined with `||`, says anything of the code it guards.
 
 ---
 

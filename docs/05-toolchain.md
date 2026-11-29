@@ -637,7 +637,8 @@ values.
   `--runtime` asks — `targetSettings: [.target("wasm32-wasi", reflection:
   false, runtime: .minimal)]` in package.sb — the triple matched by its
   operating system and architecture. `--runtime` on the command line wins
-  over the manifest; without either, the full runtime.
+  over the manifest; without either, the full runtime. `min-os = "14"`
+  (`minimumOs:`) is the oldest version of the system to build for (§5.2.12).
 - The language server showing a manifest's evaluation errors (the effect
   rules, a trap) in the editor; it type-checks manifests, and logs the rest.
 - A manifest's `const`s and `comptime` blocks follow the manifest's rules
@@ -703,6 +704,56 @@ compiled optimised whatever it says: an unoptimised build compiles them at
 `s` (the SIL passes and clang's `-Os`), with the build's debug information
 and every check its profile asks for (§5.4, "Libraries compiled
 optimised").
+
+### 5.2.12 Platforms and the minimum OS
+
+A build is for the oldest version of its target's system it names — the
+*minimum* — and for that and every later one. It is SwiftPM's deployment
+target:
+
+```sable
+let manifest = Package {
+    name: "viewer",
+    version: "1.0.0",
+    platforms: [.macos("14"), .windows("10.0.19041")],
+    targetSettings: [.target("aarch64-apple-darwin", minimumOs: "15")],
+}
+```
+
+renders as
+
+```toml
+[platforms]
+macos = "14"
+windows = "10.0.19041"
+
+[targets."aarch64-apple-darwin"]
+reflection = true
+min-os = "15"
+```
+
+The minimum of a build is the first of: `--min-os <version>` (`sable build`,
+`run`, `check`, a single file's too); a version the `--target` triple
+names, `arm64-apple-macosx14.0`; the root manifest's `[targets."<triple>"]
+min-os`; its `[platforms]` entry for the system; and the system's default,
+macOS 13 and Windows 10. The default is also the oldest the standard library
+is for, so an older one is refused, and so is a minimum older than any
+package of the graph declares in its own `platforms` (the package could call
+what the older system lacks). Linux and WASI have no versions, and a
+minimum for them is an error.
+
+The minimum reaches the compiler as part of the target. On macOS it is the
+triple's version — the program's IR says `target triple =
+"arm64-apple-macosx13.0.0"`, clang is given `--target=arm64-apple-macosx13.0`
+for the runtime and the link, as `-mmacosx-version-min=13.0` would — so each
+object's and the executable's `LC_BUILD_VERSION` says `minos 13.0`. Windows's
+triple has no version: the minimum is the compiler's alone. The front end
+reads it from `ParseOptions.MinimumOs` and checks `@available` versions
+against it, folding `#available` where it settles the answer (SYNTAX.md
+§22.1, S3668). It is part of every key a cached result is kept under — the
+build cache's, the library interfaces' settings and the standard library's
+checked symbols (`ParseOptions.TargetKey`, `macos13-arm64`) — so a build for
+another minimum compiles anew.
 
 ### Deliberate departures from Cargo
 

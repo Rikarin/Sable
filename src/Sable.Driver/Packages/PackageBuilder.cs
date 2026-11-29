@@ -79,7 +79,7 @@ public static class PackageBuilder {
 
     /// <summary>
     ///     The request with its target for the oldest version of the system
-    ///     to build for (docs/05 §5.2.5): <c>--min-os</c>, else the version the
+    ///     to build for (docs/05 §5.2.12): <c>--min-os</c>, else the version the
     ///     triple names, else the root manifest's <c>[targets."&lt;triple&gt;"]
     ///     min-os</c>, else its <c>[platforms]</c>, else the system's default.
     /// </summary>
@@ -405,7 +405,7 @@ public static class PackageBuilder {
 
         // Another machine's build goes to target/<triple>/<profile>/, as
         // Cargo's does, beside this machine's.
-        var output = request.Target is { } target
+        var output = request.Target is { IsHost: false } target
             ? Path.Combine(workspace.TargetDirectory, target.Triple, profile.Name)
             : Path.Combine(workspace.TargetDirectory, profile.Name);
         if (request.Target is { HasRuntime: false } bare) {

@@ -5,10 +5,10 @@ namespace Sable.Driver;
 
 /// <summary>
 ///     The oldest version of the target's system a build is for
-///     (docs/05 §5.2.5): <c>--min-os</c>, else the manifest's
+///     (docs/05 §5.2.12): <c>--min-os</c>, else a version the triple names
+///     (<c>arm64-apple-macosx14.0</c>), else the manifest's
 ///     <c>[targets."&lt;triple&gt;"] min-os</c>, else its <c>[platforms]</c>
-///     entry for the system, else a version the triple names
-///     (<c>arm64-apple-macosx14.0</c>), else the system's default
+///     entry for the system, else the system's default
 ///     (<see cref="OsVersions.DefaultMinimum" />), which is also the oldest the
 ///     standard library is for.
 /// </summary>

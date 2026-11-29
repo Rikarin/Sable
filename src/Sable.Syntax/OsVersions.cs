@@ -4,7 +4,7 @@ namespace Sable.Syntax;
 ///     The versions of an operating system that <c>@available</c>,
 ///     <c>#available</c>, a package's <c>platforms</c> and <c>--min-os</c>
 ///     write: one to three numbers, <c>"14"</c>, <c>"14.1"</c>,
-///     <c>"10.0.19041"</c> (docs/05 §5.2.5). Only macOS and Windows have them:
+///     <c>"10.0.19041"</c> (docs/05 §5.2.12). Only macOS and Windows have them:
 ///     a Linux distribution's version says nothing of what it has, and WASI is
 ///     a host's sandbox.
 /// </summary>

@@ -71,7 +71,6 @@ public sealed class AttributeTests {
     [InlineData("@main(1)\nfn f() { }")]
     [InlineData("@reflectable(true)\nstruct S { }")]
     [InlineData("@inline_layout(1)\nstruct S { }")]
-    [InlineData("@available(macos: \"14.0\")\nfn f() { }")]
     [InlineData("@available(macOS)\nfn f() { }")]
     public void AnAttributeTakesTheArgumentsItReads(string source) =>
         Assert.Equal(ErrorCode.ERR_MalformedAttribute, Assert.Single(Errors($"module M\n{source}")).Code);

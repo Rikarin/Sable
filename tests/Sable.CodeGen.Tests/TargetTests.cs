@@ -66,10 +66,14 @@ public sealed class TargetTests {
         Assert.Contains(why, error, StringComparison.Ordinal);
     }
 
+    /// <summary>But for macOS, whose triple says the oldest version to build for (MinimumOsTests).</summary>
     [Fact]
     public void TheHostIsBuiltWithoutATargetFlag() {
         Assert.True(NativeTarget.Host.IsHost);
-        Assert.DoesNotContain(NativeTarget.Host.ClangFlags, static f => f.StartsWith("--target", StringComparison.Ordinal));
+        if (NativeTarget.Host.Platform != NativePlatform.MacOS) {
+            Assert.DoesNotContain(NativeTarget.Host.ClangFlags, static f => f.StartsWith("--target", StringComparison.Ordinal));
+        }
+
         Assert.Equal(ParseOptions.HostOs, NativeTarget.Host.Os);
         Assert.Equal(ParseOptions.HostArch, NativeTarget.Host.Arch);
         Assert.Equal(["--target=x86_64-unknown-linux-gnu"], NativeTarget.Of("x86_64-unknown-linux-gnu").ClangFlags);

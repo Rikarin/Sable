@@ -49,7 +49,7 @@ public sealed record NativeTarget {
 
     /// <summary>
     ///     The oldest version of the system the program is built for
-    ///     (docs/05 §5.2.5): what <c>@available</c> is checked against and
+    ///     (docs/05 §5.2.12): what <c>@available</c> is checked against and
     ///     <c>#available</c> folds by. Null for a system with no versions.
     /// </summary>
     public Version? MinimumOs { get; private init; }

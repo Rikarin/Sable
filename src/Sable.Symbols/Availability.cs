@@ -5,7 +5,7 @@ namespace Sable.Symbols;
 
 /// <summary>
 ///     What <c>@available</c> says of a declaration, or <c>#available</c>
-///     asks of the system (spec/SYNTAX.md §17, docs/05 §5.2.5): platforms,
+///     asks of the system (spec/SYNTAX.md §22.1, docs/05 §5.2.12): platforms,
 ///     each with the oldest version of it that has the declaration —
 ///     <c>macos: "14"</c>, or <c>linux</c> for any — and whether every other
 ///     platform has it too, <c>*</c>. Without <c>*</c>, the platforms named are

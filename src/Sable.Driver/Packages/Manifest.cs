@@ -265,7 +265,7 @@ public sealed partial class Manifest {
 
     /// <summary>
     ///     <c>[platforms]</c>, from a package.sb's <c>platforms: [.macos("13")]</c>:
-    ///     the oldest version of each system the package is for (docs/05 §5.2.5),
+    ///     the oldest version of each system the package is for (docs/05 §5.2.12),
     ///     by the name <c>#if os(...)</c> gives it. A system not named is
     ///     built for from its default.
     /// </summary>

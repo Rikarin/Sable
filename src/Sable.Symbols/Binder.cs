@@ -8965,7 +8965,7 @@ public sealed partial class Binder {
     ///     <c>#available(macos: "14", *)</c>: true where the build's minimum,
     ///     an enclosing check or the declaration it is in already says so,
     ///     false on a platform it does not name, and otherwise asked of the
-    ///     system when the program runs (spec/SYNTAX.md §17).
+    ///     system when the program runs (spec/SYNTAX.md §22.1).
     /// </summary>
     BoundExpression BindAvailable(BuiltinExpressionSyntax syntax) {
         if (Availability.Of(syntax.ArgumentList, out var error) is not { } asked) {

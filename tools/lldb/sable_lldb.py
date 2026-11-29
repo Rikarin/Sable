@@ -27,6 +27,11 @@ in a suffix saying what kind of thing it is:
     T[k]            -> T[k]                   a C array of k, where the value is (lldb's own)
     T[..k]          -> T[..k]$bounded         count, elements (a C array of k, the first count of them elements)
 
+It also replaces two commands: 'b Demo.describe' stops in every instance of
+a generic function ('Demo.describe<Int>', 'Demo.describe<T>'), and 'p' reads
+an expression in Sable's syntax (variables, fields, subscripts, arithmetic),
+handing what it cannot read to lldb's own.
+
 The formatters match those names by regular expression, so they work with
 any lldb that runs Python (no recognizer functions needed), and they read
 the runtime's layouts (runtime/*.c) directly.
@@ -1468,15 +1473,439 @@ def _register(debugger, module):
             text = text.replace("${function.name-with-args}", "${script.frame:%s.frame_name}" % module)
             debugger.SetInternalVariable("frame-format", text, debugger.GetInstanceName())
 
+    # 'b Demo.describe' stops in every instance of a generic function. Its
+    # DWARF name is the generic's, its linkage name the instance's, which a
+    # backtrace shows; lldb matches a name taken whole against the linkage
+    # name, so the plugin's 'b' finds such a name by a regular expression.
+    run("command script add -o -f %s.break_command sable-break" % module)
+    run("command alias b sable-break")
+
+    # 'p' reads Sable: variables, fields, subscripts, arithmetic. lldb turns
+    # 'p/x' into an option only a parsed command takes: '/x' is
+    # 'dwim-print/x', or 'frame variable -f x'.
+    run("command script add -o -f %s.expression_command sable-expr" % module)
+    run("command alias p sable-expr")
+
     # A function is found by its Sable name, 'b Demo.Point.length', which is
     # its whole DWARF name. With no language given, an lldb may read the name
     # as Swift's or C++'s would be and look up only what follows the last dot
     # ('length'), which no function is called; as C, the name is taken whole.
-    # The compile unit says C, so expressions are read as they would be
-    # anyway. A language the user chose is left alone.
-    language = debugger.GetInternalVariableValue("target.language", debugger.GetInstanceName())
+    # The compile unit's language is Sable's own, which lldb knows nothing
+    # of: what 'p' passes on, and 'expression', are read as C. A language
+    # the user chose is left alone.
+    language =debugger.GetInternalVariableValue("target.language", debugger.GetInstanceName())
     if language is None or language.GetSize() == 0 or language.GetStringAtIndex(0) in ("", "unknown"):
         run("settings set target.language c")
+
+
+# ---------------------------------------------------------------------------
+# Breakpoints
+# ---------------------------------------------------------------------------
+
+# A function's Sable name, with no type arguments: 'Demo.describe', 'Demo.Box.get'.
+SABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)+$")
+
+
+def break_pattern(name):
+    """The regular expression 'b' sets a breakpoint by for a Sable function's name: each part with or without type arguments."""
+    return "^" + "(<.*>)?\\.".join(re.escape(part) for part in name.split(".")) + "(<.*>)?$"
+
+
+def break_command(debugger, command, result, internal_dict):
+    """'b', as lldb's own, but for a function's Sable name: every instance of it, 'Demo.describe<Int>' and 'Demo.describe<T>' alike."""
+    text = command.strip()
+    bare = text[1:-1] if len(text) > 1 and text[0] == text[-1] and text[0] in "'\"" else text
+    if SABLE_FUNCTION.match(bare):
+        forwarded = "breakpoint set --func-regex '%s'" % break_pattern(bare)
+    else:
+        forwarded = "_regexp-break " + command
+    debugger.GetCommandInterpreter().HandleCommand(forwarded, result)
+
+
+# ---------------------------------------------------------------------------
+# Expressions
+# ---------------------------------------------------------------------------
+#
+# 'p' reads an expression in Sable's syntax: variables and globals, fields
+# ('line.from.x', 'pair.0', a class's, a union case's), subscripts of a list,
+# a slice, an inline array or a dictionary ('numbers[1]', 'ages["ann"]'),
+# '.count' of a list or a string, literals, and arithmetic and comparison as
+# Sable does them: Int wraps nowhere — a result out of range is an error, as
+# it would trap — and '/' and '%' truncate toward zero. What it cannot read
+# (a call, a cast, lldb's own '/x' or options) goes to lldb's 'dwim-print',
+# as C. 'sable-expr' is the same command by its own name.
+
+class SableExpressionError(Exception):
+    pass
+
+
+_TOKEN = re.compile(r"""\s*(?:
+    (?P<number>0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9]+)?)
+  | (?P<string>"(?:[^"\\]|\\.)*")
+  | (?P<char>'(?:[^'\\]|\\.)')
+  | (?P<name>[A-Za-z_$][A-Za-z0-9_$]*)
+  | (?P<op>==|!=|<=|>=|&&|\|\||<<|>>|[-+*/%<>!()\[\].,&|^~])
+)""", re.VERBOSE)
+
+_BINARY = [
+    ("||",), ("&&",), ("==", "!=", "<", "<=", ">", ">="), ("|", "^"), ("&",), ("<<", ">>"), ("+", "-"), ("*", "/", "%"),
+]
+
+INT_MIN, INT_MAX = -(1 << 63), (1 << 63) - 1
+
+
+def _tokens(text):
+    tokens, at = [], 0
+    while at < len(text):
+        if text[at:].strip() == "":
+            break
+        match = _TOKEN.match(text, at)
+        if match is None or match.end() == at:
+            raise SableExpressionError("cannot read %r" % text[at:].strip())
+        kind = match.lastgroup
+        tokens.append((kind, match.group(kind)))
+        at = match.end()
+    return tokens
+
+
+class _Parser(object):
+    """Expressions as trees: ('name', n), ('literal', v), ('member', e, n), ('index', e, i), ('unary', op, e), ('binary', op, a, b)."""
+
+    def __init__(self, text):
+        self.tokens = _tokens(text)
+        self.at = 0
+
+    def peek(self):
+        return self.tokens[self.at] if self.at < len(self.tokens) else (None, None)
+
+    def take(self, op=None):
+        token = self.peek()
+        if token[0] is None or op is not None and token != ("op", op):
+            raise SableExpressionError("expected %s" % (repr(op) if op else "more"))
+        self.at += 1
+        return token
+
+    def parse(self):
+        tree = self.binary(0)
+        if self.at != len(self.tokens):
+            raise SableExpressionError("cannot read %r" % self.peek()[1])
+        return tree
+
+    def binary(self, level):
+        if level == len(_BINARY):
+            return self.unary()
+        left = self.binary(level + 1)
+        while self.peek()[0] == "op" and self.peek()[1] in _BINARY[level]:
+            op = self.take()[1]
+            left = ("binary", op, left, self.binary(level + 1))
+        return left
+
+    def unary(self):
+        if self.peek()[0] == "op" and self.peek()[1] in ("-", "!", "~", "+"):
+            return ("unary", self.take()[1], self.unary())
+        return self.postfix()
+
+    def postfix(self):
+        tree = self.primary()
+        while self.peek()[0] == "op" and self.peek()[1] in (".", "["):
+            if self.take()[1] == ".":
+                kind, text = self.take()
+                if kind not in ("name", "number") or kind == "number" and not text.isdigit():
+                    raise SableExpressionError("expected a field's name after '.'")
+                tree = ("member", tree, text)
+            else:
+                tree = ("index", tree, self.binary(0))
+                self.take("]")
+        return tree
+
+    def primary(self):
+        kind, text = self.take()
+        if kind == "number":
+            digits = text.replace("_", "")
+            if digits[:2] in ("0x", "0X"):
+                return ("literal", int(digits, 16))
+            if digits[:2] in ("0b", "0B"):
+                return ("literal", int(digits[2:], 2))
+            return ("literal", float(digits) if "." in digits or "e" in digits or "E" in digits else int(digits))
+        if kind == "string":
+            return ("literal", bytes(text[1:-1], "utf-8").decode("unicode_escape"))
+        if kind == "char":
+            return ("literal", _Char(bytes(text[1:-1], "utf-8").decode("unicode_escape")))
+        if kind == "name":
+            if text in ("true", "false"):
+                return ("literal", text == "true")
+            if text in ("none", "nil"):
+                return ("literal", None)
+            return ("name", text)
+        if (kind, text) == ("op", "("):
+            tree = self.binary(0)
+            self.take(")")
+            return tree
+        raise SableExpressionError("cannot read %r" % text)
+
+
+class _Char(str):
+    pass
+
+
+def _scalar(value):
+    """A value of the program's as a Python one, when it is a number, a Bool, a Char or a String; else the value."""
+    if not isinstance(value, lldb.SBValue):
+        return value
+    raw = _raw(value)
+    shown = raw.GetType().GetName() or ""
+    canonical = raw.GetType().GetCanonicalType()
+    basic = canonical.GetBasicType()
+    if shown == "String" or _canonical_name(raw) == "SableString *":
+        summary = value.GetSummary()
+        if summary is not None and summary.startswith('"'):
+            return bytes(summary[1:-1], "utf-8").decode("unicode_escape")
+        return value
+    if basic == lldb.eBasicTypeBool:
+        return raw.GetValueAsUnsigned(0) != 0
+    if basic in (lldb.eBasicTypeFloat, lldb.eBasicTypeDouble, lldb.eBasicTypeLongDouble, lldb.eBasicTypeHalf):
+        return float(raw.GetValue())
+    if basic == lldb.eBasicTypeChar32 or shown == "Char":
+        return _Char(chr(raw.GetValueAsUnsigned(0)))
+    if canonical.IsTypeComplete() and canonical.GetTypeClass() in (lldb.eTypeClassBuiltin,) and canonical.GetByteSize() <= 8:
+        flags = canonical.GetTypeFlags()
+        return raw.GetValueAsSigned(0) if flags & lldb.eTypeIsSigned else raw.GetValueAsUnsigned(0)
+    return value
+
+
+def _child(value, name, shown):
+    """A field of a value, through the formatters' children: a struct's, an object's, a case's payload."""
+    text = _scalar(value)
+    if isinstance(text, str):
+        if name == "count":
+            # The string's own count: the summary is cut at STRING_LIMIT.
+            counted = _raw(value).Dereference().GetChildMemberWithName("count")
+            return counted.GetValueAsSigned(0) if counted.IsValid() else len(text)
+        raise SableExpressionError("%s has no field '%s'" % (shown, name))
+    raw_value = value.GetNonSyntheticValue() if value.IsSynthetic() else value
+    for candidate in (value, raw_value):
+        child = candidate.GetChildMemberWithName(name)
+        if child.IsValid():
+            return child
+    # A union's case, shown as its payload's fields.
+    for i in range(min(value.GetNumChildren(), FIELD_LIMIT)):
+        child = value.GetChildAtIndex(i)
+        if child.GetName() == name:
+            return child
+    if name == "count":
+        if value.MightHaveChildren():
+            return value.GetNumChildren()
+    raise SableExpressionError("%s has no field '%s'" % (shown, name))
+
+
+def _subscript(value, index, shown):
+    if isinstance(index, bool) or not isinstance(index, (int, str)):
+        raise SableExpressionError("%s cannot be subscripted by %r" % (shown, index))
+    if isinstance(index, str):
+        for name in ('["%s"]' % index, "[%s]" % index):
+            child = value.GetChildMemberWithName(name)
+            if child.IsValid():
+                return child
+        raise SableExpressionError("%s has no key %r" % (shown, index))
+    count = value.GetNumChildren()
+    if index < 0 or index >= count:
+        raise SableExpressionError("index %d out of range: %s has %d elements" % (index, shown, count))
+    return value.GetChildAtIndex(index)
+
+
+def _arithmetic(op, a, b, shown):
+    if a is None or b is None:
+        if op in ("==", "!="):
+            return (a is None and b is None) == (op == "==")
+    if op in ("&&", "||"):
+        if not isinstance(a, bool) or not isinstance(b, bool):
+            raise SableExpressionError("'%s' takes Bools: %s" % (op, shown))
+        return a and b if op == "&&" else a or b
+    numbers = (int, float)
+    if isinstance(a, bool) or isinstance(b, bool):
+        if op in ("==", "!=") and isinstance(a, bool) and isinstance(b, bool):
+            return (a == b) == (op == "==")
+        raise SableExpressionError("'%s' does not take a Bool: %s" % (op, shown))
+    if isinstance(a, str) and isinstance(b, str):
+        if op == "+":
+            return a + b
+        if op in ("==", "!=", "<", "<=", ">", ">="):
+            return _compare(op, a, b)
+        raise SableExpressionError("'%s' does not take Strings: %s" % (op, shown))
+    if not isinstance(a, numbers) or not isinstance(b, numbers):
+        raise SableExpressionError("'%s' takes numbers: %s" % (op, shown))
+    if op in ("==", "!=", "<", "<=", ">", ">="):
+        return _compare(op, a, b)
+    if isinstance(a, float) or isinstance(b, float):
+        if op in ("+", "-", "*", "/"):
+            a, b = float(a), float(b)
+            if op == "/" and b == 0:
+                return float("nan") if a == 0 or a != a else float("inf") if a > 0 else float("-inf")
+            return a + b if op == "+" else a - b if op == "-" else a * b if op == "*" else a / b
+        raise SableExpressionError("'%s' takes integers: %s" % (op, shown))
+    if op in ("/", "%") and b == 0:
+        raise SableExpressionError("division by zero: %s" % shown)
+    if op == "+":
+        result = a + b
+    elif op == "-":
+        result = a - b
+    elif op == "*":
+        result = a * b
+    elif op == "/":
+        result = abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)
+    elif op == "%":
+        result = abs(a) % abs(b) * (1 if a >= 0 else -1)
+    elif op == "&":
+        result = a & b
+    elif op == "|":
+        result = a | b
+    elif op == "^":
+        result = a ^ b
+    elif op == "<<":
+        result = a << b if 0 <= b < 64 else 0
+    else:
+        result = a >> b if 0 <= b < 64 else (0 if a >= 0 else -1)
+    if result < INT_MIN or result > INT_MAX:
+        raise SableExpressionError("integer overflow: %s" % shown)
+    return result
+
+
+def _compare(op, a, b):
+    return {"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op]
+
+
+def _text(tree):
+    kind = tree[0]
+    if kind == "name":
+        return tree[1]
+    if kind == "literal":
+        return _shown_literal(tree[1])
+    if kind == "member":
+        return "%s.%s" % (_text(tree[1]), tree[2])
+    if kind == "index":
+        return "%s[%s]" % (_text(tree[1]), _text(tree[2]))
+    if kind == "unary":
+        return "%s%s" % (tree[1], _text(tree[2]))
+    return "%s %s %s" % (_text(tree[2]), tree[1], _text(tree[3]))
+
+
+def _shown_literal(value):
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, _Char):
+        return "'%s'" % value
+    if isinstance(value, str):
+        return '"%s"' % value.replace("\\", "\\\\").replace('"', '\\"')
+    if isinstance(value, float):
+        return repr(value)
+    return str(value)
+
+
+def _lookup(frame, name):
+    value = frame.FindVariable(name)
+    if value.IsValid():
+        return value
+    value = frame.FindValue(name, lldb.eValueTypeVariableGlobal)
+    if value.IsValid():
+        return value
+    value = frame.GetThread().GetProcess().GetTarget().FindFirstGlobalVariable(name)
+    if value.IsValid():
+        return value
+    raise SableExpressionError("no variable named '%s' here" % name)
+
+
+def evaluate(frame, tree):
+    """What the expression's tree comes to in the frame: one of the program's values, or a Python number, Bool, Char or String."""
+    kind = tree[0]
+    if kind == "literal":
+        return tree[1]
+    if kind == "name":
+        return _lookup(frame, tree[1])
+    if kind == "member":
+        base = evaluate(frame, tree[1])
+        if not isinstance(base, lldb.SBValue):
+            if tree[2] == "count" and isinstance(base, str):
+                return len(base)
+            raise SableExpressionError("%s has no field '%s'" % (_text(tree[1]), tree[2]))
+        return _child(base, tree[2], _text(tree[1]))
+    if kind == "index":
+        base = evaluate(frame, tree[1])
+        index = _scalar(evaluate(frame, tree[2]))
+        if isinstance(base, str) and isinstance(index, int) and not isinstance(index, bool):
+            raise SableExpressionError("a String is not subscripted by an Int: %s" % _text(tree))
+        if not isinstance(base, lldb.SBValue):
+            raise SableExpressionError("%s cannot be subscripted" % _text(tree[1]))
+        return _subscript(base, index, _text(tree[1]))
+    if kind == "unary":
+        operand = _scalar(evaluate(frame, tree[2]))
+        op = tree[1]
+        if op == "!":
+            if not isinstance(operand, bool):
+                raise SableExpressionError("'!' takes a Bool: %s" % _text(tree))
+            return not operand
+        if isinstance(operand, bool) or not isinstance(operand, (int, float)):
+            raise SableExpressionError("'%s' takes a number: %s" % (op, _text(tree)))
+        if op == "~":
+            if isinstance(operand, float):
+                raise SableExpressionError("'~' takes an integer: %s" % _text(tree))
+            return ~operand
+        if op == "+":
+            return operand
+        if operand == INT_MIN:
+            raise SableExpressionError("integer overflow: %s" % _text(tree))
+        return -operand
+    a = _scalar(evaluate(frame, tree[2]))
+    b = _scalar(evaluate(frame, tree[3]))
+    return _arithmetic(tree[1], a, b, _text(tree))
+
+
+def _shown(value, text):
+    """A result as 'frame variable' shows one, named by the expression."""
+    if isinstance(value, lldb.SBValue):
+        stream = lldb.SBStream()
+        value.GetDescription(stream)
+        description = stream.GetData() or ""
+        name = value.GetName() or ""
+        marker = ") %s = " % name
+        at = description.find(marker)
+        if at >= 0:
+            return description[:at] + ") %s = " % text + description[at + len(marker):]
+        return description
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "(Bool) %s" % ("true" if value else "false")
+    if isinstance(value, _Char):
+        return "(Char) '%s'" % value
+    if isinstance(value, str):
+        return "(String) %s" % _shown_literal(value)
+    if isinstance(value, float):
+        return "(F64) %s" % repr(value)
+    return "(Int) %d" % value
+
+
+def expression_command(debugger, command, result, internal_dict):
+    """'p <expression>' in Sable's syntax; anything else, as lldb's 'dwim-print' reads it."""
+    text = command.strip()
+    frame = debugger.GetSelectedTarget().GetProcess().GetSelectedThread().GetSelectedFrame()
+    tree = None
+    if text and not text.startswith(("/", "-")) and frame.IsValid():
+        try:
+            tree = _Parser(text).parse()
+        except SableExpressionError:
+            tree = None
+    if tree is None:
+        interpreter = debugger.GetCommandInterpreter()
+        forwarded = "dwim-print" if interpreter.CommandExists("dwim-print") else "expression --"
+        interpreter.HandleCommand("%s %s" % (forwarded, command), result)
+        return
+    try:
+        result.AppendMessage(_shown(evaluate(frame, tree), text))
+        result.SetStatus(lldb.eReturnStatusSuccessFinishResult)
+    except SableExpressionError as error:
+        result.SetError("error: %s" % error)
 
 
 def __lldb_init_module(debugger, internal_dict):

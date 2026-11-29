@@ -3116,26 +3116,8 @@ public sealed partial class LlvmEmitter {
         /// <summary>The function's subprogram, when there is debug information.</summary>
         string? _scope;
 
-        /// <summary>The lexical blocks' nodes, made as an instruction or a variable is first in one.</summary>
-        readonly Dictionary<int, string> _blocks = [];
-
-        /// <summary>
-        ///     The node for a lexical scope of the function: the subprogram
-        ///     for its own (0), else a block inside its parent's. One the
-        ///     function does not know — code a pass cloned — is the function's.
-        /// </summary>
-        string ScopeNode(int scope) {
-            if (scope <= 0 || scope > function.Scopes.Count) {
-                return _scope!;
-            }
-
-            if (!_blocks.TryGetValue(scope, out var node)) {
-                var (parent, line, column) = function.Scopes[scope - 1];
-                _blocks[scope] = node = Debug!.LexicalBlock(ScopeNode(parent), Debug.FileOf(function), line, column);
-            }
-
-            return node;
-        }
+        /// <summary>The node for a lexical scope of the function (<see cref="DebugInfo.Scope" />).</summary>
+        string ScopeNode(int scope) => Debug!.Scope(function, scope);
 
         /// <summary>The <c>!dbg</c> attachment for what is being written now.</summary>
         string _dbg = "";
@@ -3756,7 +3738,7 @@ public sealed partial class LlvmEmitter {
 
             // A slot is made where the function starts, whatever line declared its variable.
             if (_scope is not null && instruction.Location is { } location && instruction is not AllocStackInst) {
-                _dbg = $", !dbg {Debug!.Location(location.Line, location.Column, ScopeNode(location.Scope))}";
+                _dbg = $", !dbg {Debug!.Location(function, location)}";
             }
 
             switch (instruction) {

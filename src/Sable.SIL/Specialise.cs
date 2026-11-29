@@ -409,6 +409,9 @@ sealed class Specialiser(SilModule module, bool forSize) {
 
     // ---- Calls from code that knows the types --------------------------------
 
+    /// <summary>The reabstracted closures the call being rewritten is given as they were made (<see cref="Convert" />), whose reabstractions then go.</summary>
+    readonly List<PartialApplyInst> _unwrapped = [];
+
     /// <summary>Makes each call of a generic function in the function whose types it knows a call of the copy for them.</summary>
     public void Rewrite(SilFunction function) {
         var changed = false;
@@ -423,6 +426,7 @@ sealed class Specialiser(SilModule module, bool forSize) {
                     continue;
                 }
 
+                _unwrapped.Clear();
                 var hot = InLoop(call.Block);
                 var natural = Naturals(function, call, plan);
                 var reabstracted = natural.Keys.Select(i => (PartialApplyInst)call.Operands[i + 1]).ToList();
@@ -438,6 +442,10 @@ sealed class Specialiser(SilModule module, bool forSize) {
 
                 if (CopyFor(plan, hot) is not { } copy || !CallCopy(function, call, plan, copy)) {
                     continue;
+                }
+
+                foreach (var closure in _unwrapped) {
+                    DropReabstraction(function, closure);
                 }
 
                 changed = true;
@@ -888,6 +896,20 @@ sealed class Specialiser(SilModule module, bool forSize) {
                 Uses.Replace(function, taken, again);
                 taken.Block.Instructions.Remove(taken);
                 return again;
+            });
+        }
+
+        // A closure reabstracted to the generic convention, where the copy takes it as it was made, borrowed
+        // ('(Int, Int) -> Bool', which the types make of '(Int, @opaque(T)) -> Bool'): the closure itself,
+        // and its reabstraction gone, context and all, once the call no longer uses it (#386).
+        if (!owned && target is ThickFunctionType own && argument is PartialApplyInst { Function: FunctionRefInst { Function: var reabstraction }, Context: AllocRefInst context } wrapped
+            && reabstraction.StartsWith("$reabstract$", StringComparison.Ordinal)
+            && Reabstracted(function, context) is { Type: var natural } && natural == own
+            && UsersOf(function, wrapped).All(u => u == call || u is DestroyValueInst)) {
+            var unwrapped = NaturalClosure(function, wrapped);
+            return new(f => {
+                _unwrapped.Add(wrapped);
+                return unwrapped.Emit(f);
             });
         }
 

@@ -466,6 +466,14 @@ public sealed class PromoteToStack : ISilPass {
                     return false;
                 }
 
+                // A closure given to a reabstraction to the generic convention (#386): its context holds the
+                // closure and nothing else, and its thunk only borrows it to call it, so the closure goes where
+                // the context does, and is destroyed with it.
+                if (store.Address is RefElementAddrInst { Field: 0, Reference: AllocRefInst reabstraction } && IsReabstraction(reabstraction.ClassType)) {
+                    pending.Push(reabstraction);
+                    return false;
+                }
+
                 return true;
 
             case StoreInst when value.Type is AddressType:
@@ -525,6 +533,11 @@ public sealed class PromoteToStack : ISilPass {
                 return true;
         }
     }
+
+    /// <summary>The context of a thunk that calls a closure in another convention (SilGen's <c>Reabstraction</c>): the closure alone.</summary>
+    static bool IsReabstraction(ClassType type) =>
+        type.Name.StartsWith("$reabstract$", StringComparison.Ordinal) && type.Name.EndsWith("$context", StringComparison.Ordinal)
+        && type.Fields is [("function", ThickFunctionType)];
 
     /// <summary>A known callee keeps an argument only where its summary says the parameter escapes.</summary>
     /// <remarks>

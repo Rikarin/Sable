@@ -2069,4 +2069,59 @@ public sealed partial class UnspecialisedGenericTests {
                 print("main ends")
             """,
             "deep");
+
+    /// <summary>
+    ///     A closure that does not escape, handed to a generic type's method,
+    ///     is made in the frame however the generics are compiled (#386): the
+    ///     copy specialised for the types takes it as it was made, so its
+    ///     reabstraction to the generic convention, which held a copy of it in
+    ///     a context of its own and made it escape, is gone.
+    /// </summary>
+    [Fact]
+    public void AClosureGivenToAGenericTypesMethodAllocatesNothing() =>
+        Prints(
+            "0 2 10\n0 2\n",
+            """
+            struct Shelf<Payload> {
+                var items: Payload[>..]
+
+                fn count(where accept: (Int, Payload) -> Bool) -> Int {
+                    var n = 0
+                    for i in 0..<items.count {
+                        if accept(i, items[i]) {
+                            n += 1
+                        }
+                    }
+                    return n
+                }
+
+                fn first(where accept: (Payload) -> Bool) -> Int? {
+                    for i in 0..<items.count {
+                        if accept(items[i]) {
+                            return i
+                        }
+                    }
+                    return none
+                }
+            }
+            """,
+            """
+                let shelf = Shelf<Int> { items: [1, 2, 3, 4] }
+                var total = 0
+                let limit = 2
+                var n = Runtime.allocationCount()
+                let counted = shelf.count { (i, p) in
+                    total += p
+                    return i < limit
+                }
+                let a = Runtime.allocationCount() - n
+                print("\(a) \(counted) \(total)")
+                n = Runtime.allocationCount()
+                var found = -1
+                for _ in 0..<3 {
+                    found = shelf.first { p in p > limit + total - 10 } ?? -1
+                }
+                let b = Runtime.allocationCount() - n
+                print("\(b) \(found)")
+            """);
 }

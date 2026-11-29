@@ -1,0 +1,908 @@
+module Sable.Drawing
+
+import Sable.IO.Compression
+
+/// The Tagged Image File Format (TIFF 6.0), its common subset: little- and
+/// big-endian, in strips or in tiles, uncompressed, PackBits, LZW (with
+/// the horizontal predictor) and Deflate; WhiteIsZero and BlackIsZero grey,
+/// RGB, a palette and separated CMYK, at 1, 2, 4, 8 and 16 bits a sample,
+/// chunky or planar, with an extra sample of alpha, associated or not.
+/// Each page is a frame of `decodeAnimation`; `decode` reads the first, and
+/// turns it as its Orientation tag says unless asked not to. JPEG inside,
+/// BigTIFF, YCbCr and floating-point or signed samples are `.Unsupported`.
+/// It writes 8 or 16 bits a sample, grey or RGB, with alpha (unassociated)
+/// where the pixels have it, uncompressed or Deflate with the predictor.
+///
+/// ```sable
+/// let img = Image<Rgba8>(width: 5, height: 3) { x, y in Rgba8(r: U8(x * 50), g: U8(y * 80), b: 7, a: 200) }
+/// let bytes = Tiff.encode(img)
+/// assert(ImageFormat.detect(bytes) == .Tiff)
+/// assert((try! Tiff.decode(bytes) as Image<Rgba8>) == img)
+/// assert((try! Tiff.decode(Tiff.encode(img, compression: .None)) as Image<Rgba8>) == img)
+/// ```
+public struct Tiff {
+    /// The first page of the bytes, each pixel converted to the kind asked
+    /// for: 16-bit samples through `init(rgba16:)`, the others through
+    /// `init(rgba8:)`; turned as its Orientation tag says unless
+    /// `applyOrientation` is false.
+    public static fn decode<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits(), applyOrientation: Bool = true) throws(ImageError) -> Image<P> {
+        let file = try TiffFile.read(bytes, pages: 1)
+        let image: Image<P> = try file.pages[0].decode(bytes, file.endian, limits)
+        return applyOrientation ? image.oriented(exifOrientation(bytes) ?? .Normal) : image
+    }
+
+    /// Every page of the bytes, each a frame shown for no time, as they are
+    /// stored, not turned: pages may differ in size. The limits bound every
+    /// page together, as they are all held.
+    ///
+    /// ```sable
+    /// let a = Image<L8>(width: 2, height: 2, fill: L8(value: 10))
+    /// let b = Image<L8>(width: 3, height: 1, fill: L8(value: 20))
+    /// let pages = try! Tiff.decodeAnimation(Tiff.encodeAnimation(Animation(frames: [AnimationFrame(image: a, delay: 0), AnimationFrame(image: b, delay: 0)]))) as Animation<L8>
+    /// assert(pages.frames.count == 2 && pages.frames[1].image == b)
+    /// ```
+    public static fn decodeAnimation<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits()) throws(ImageError) -> Animation<P> {
+        let file = try TiffFile.read(bytes, pages: Int.max)
+        var frames: AnimationFrame<P>[>..] = []
+        var left = limits
+        for page in file.pages {
+            let image: Image<P> = try page.decode(bytes, file.endian, left)
+            left.maximumBytes -= image.pixelCount * MemoryLayout<P>.stride
+            frames.append(AnimationFrame(image: image, delay: 0))
+        }
+        return Animation(frames: frames, loopCount: 0)
+    }
+
+    /// The image as a TIFF of one page, little-endian, in strips: grey for
+    /// pixels of one or two channels, else RGB, with an extra sample of
+    /// unassociated alpha where the pixels have alpha; 16 bits a sample for
+    /// pixels of more than 8, else 8. A premultiplied image is written
+    /// straight.
+    public static fn encode<P: Pixel>(_ image: Image<P>, compression: TiffCompression = .Deflate) -> U8[>..] {
+        return encodeAnimation(Animation(frames: [AnimationFrame(image: image, delay: 0)]), compression: compression)
+    }
+
+    /// Each frame of the animation as a page, as `encode` writes one; the
+    /// delays and the loop count are not kept, as TIFF has none.
+    public static fn encodeAnimation<P: Pixel>(_ animation: Animation<P>, compression: TiffCompression = .Deflate) -> U8[>..] {
+        precondition(animation.frames.count > 0, "a TIFF of no pages")
+        var output = ByteBuffer(endian: .Little)
+        output.write(bytes: [0x49, 0x49, 42, 0])
+        // Where the offset of the next IFD goes.
+        var link = output.count
+        output.writeU32(0)
+        for frame in animation.frames {
+            let ifd = tiffWritePage(&output, frame.image.unpremultiplied(), compression)
+            output.writeU32(U32(ifd), at: link)
+            link = ifd + 2 + 12 * Int(output.bytes.readU16(at: ifd, endian: .Little))
+        }
+        return output.takeBytes()
+    }
+}
+
+/// How `Tiff.encode` compresses the strips.
+///
+/// ```sable
+/// let img = Image<L8>(width: 64, height: 64, fill: L8(value: 7))
+/// assert(Tiff.encode(img, compression: .Deflate).count < Tiff.encode(img, compression: .None).count)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum TiffCompression {
+    /// Not at all.
+    None
+
+    /// Deflate (zlib) of the rows after the horizontal predictor.
+    Deflate
+}
+
+/// A TIFF's byte order and its pages' IFDs.
+struct TiffFile {
+    var endian: Endian = .Little
+    var pages: TiffPage[>..] = []
+
+    /// The header and up to `pages` IFDs of the chain.
+    static fn read(_ bytes: U8[:], pages limit: Int) throws(ImageError) -> TiffFile {
+        if bytes.count < 4 {
+            if bytes.count >= 2 && (bytes[0] == 0x49 || bytes[0] == 0x4D) {
+                throw .Truncated
+            }
+            throw .UnknownFormat
+        }
+        var file = TiffFile()
+        if bytes[0] == 0x49 && bytes[1] == 0x49 {
+            file.endian = .Little
+        } else if bytes[0] == 0x4D && bytes[1] == 0x4D {
+            file.endian = .Big
+        } else {
+            throw .UnknownFormat
+        }
+        let magic = bytes.readU16(at: 2, endian: file.endian)
+        if magic == 43 {
+            throw .Unsupported("BigTIFF")
+        }
+        if magic != 42 {
+            throw .UnknownFormat
+        }
+        if bytes.count < 8 {
+            throw .Truncated
+        }
+        var offset = Int(bytes.readU32(at: 4, endian: file.endian))
+        var seen = Dictionary<Int, Bool>()
+        while offset != 0 && file.pages.count < limit {
+            if seen[offset] != none {
+                throw .Corrupt("IFDs that loop, at \(offset)")
+            }
+            seen[offset] = true
+            let (page, next) = try TiffPage.read(bytes, file.endian, offset)
+            file.pages.append(page)
+            offset = next
+        }
+        if file.pages.count == 0 {
+            throw .Corrupt("no IFD")
+        }
+        return file
+    }
+}
+
+/// What an IFD says of its page, and where its strips or tiles are.
+struct TiffPage {
+    var width = 0
+    var height = 0
+    var bits: Int[>..] = [1]
+    var compression = 1
+    var photometric = -1
+    var fillOrder = 1
+    var samples = 1
+    var rowsPerStrip: Int = Int.max
+    var planar = 1
+    var predictor = 1
+    var colourMap: Int[>..] = []
+    var tileWidth = 0
+    var tileHeight = 0
+    var offsets: Int[>..] = []
+    var counts: Int[>..] = []
+    var extra: Int[>..] = []
+    var sampleFormat = 1
+    var inkSet = 1
+    var iccProfile: U8[>..] = []
+
+    /// The IFD at `at`, and the offset of the next: 0 for none.
+    static fn read(_ bytes: U8[:], _ endian: Endian, _ at: Int) throws(ImageError) -> (TiffPage, Int) {
+        if at < 8 || at > bytes.count - 2 {
+            throw at < 8 ? .Corrupt("an IFD at \(at)") : .Truncated
+        }
+        let count = Int(bytes.readU16(at: at, endian: endian))
+        let end = at + 2 + 12 * count
+        if end + 4 > bytes.count {
+            throw .Truncated
+        }
+        var page = TiffPage()
+        for i in 0..<count {
+            let entry = at + 2 + 12 * i
+            let tag = Int(bytes.readU16(at: entry, endian: endian))
+            match tag {
+                case 256 => { page.width = try tiffValue(bytes, endian, entry) }
+                case 257 => { page.height = try tiffValue(bytes, endian, entry) }
+                case 258 => { page.bits = try tiffValues(bytes, endian, entry) }
+                case 259 => { page.compression = try tiffValue(bytes, endian, entry) }
+                case 262 => { page.photometric = try tiffValue(bytes, endian, entry) }
+                case 266 => { page.fillOrder = try tiffValue(bytes, endian, entry) }
+                case 273 => { page.offsets = try tiffValues(bytes, endian, entry) }
+                case 277 => { page.samples = try tiffValue(bytes, endian, entry) }
+                case 278 => { page.rowsPerStrip = try tiffValue(bytes, endian, entry) }
+                case 279 => { page.counts = try tiffValues(bytes, endian, entry) }
+                case 284 => { page.planar = try tiffValue(bytes, endian, entry) }
+                case 317 => { page.predictor = try tiffValue(bytes, endian, entry) }
+                case 320 => { page.colourMap = try tiffValues(bytes, endian, entry) }
+                case 322 => { page.tileWidth = try tiffValue(bytes, endian, entry) }
+                case 323 => { page.tileHeight = try tiffValue(bytes, endian, entry) }
+                case 324 => { page.offsets = try tiffValues(bytes, endian, entry) }
+                case 325 => { page.counts = try tiffValues(bytes, endian, entry) }
+                case 332 => { page.inkSet = try tiffValue(bytes, endian, entry) }
+                case 338 => { page.extra = try tiffValues(bytes, endian, entry) }
+                case 339 => { page.sampleFormat = try tiffValue(bytes, endian, entry) }
+                case 34675 => {
+                    let (start, length) = try tiffPlace(bytes, endian, entry)
+                    page.iccProfile = bytes[start..<start + length].toArray()
+                }
+                case _ => { }
+            }
+        }
+        return (page, Int(bytes.readU32(at: end, endian: endian)))
+    }
+
+    /// How the samples are laid out, checked: the bits of each, how many
+    /// are colour, which is alpha and whether it is associated.
+    fn check() throws(ImageError) -> TiffLayout {
+        if width <= 0 || height <= 0 {
+            throw .Corrupt("a size of \(width) by \(height)")
+        }
+        if samples < 1 || samples > 16 {
+            throw .Corrupt("\(samples) samples a pixel")
+        }
+        if compression == 6 || compression == 7 {
+            throw .Unsupported("JPEG inside a TIFF")
+        }
+        if compression != 1 && compression != 5 && compression != 8 && compression != 32946 && compression != 32773 {
+            throw .Unsupported("TIFF compression \(compression)")
+        }
+        if sampleFormat == 3 {
+            throw .Unsupported("floating-point samples")
+        }
+        if sampleFormat != 1 {
+            throw .Unsupported("TIFF sample format \(sampleFormat)")
+        }
+        if bits.count == 0 {
+            throw .Corrupt("no BitsPerSample")
+        }
+        let depth = bits[0]
+        for b in bits {
+            if b != depth {
+                throw .Unsupported("samples of \(bits) bits")
+            }
+        }
+        if depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16 {
+            throw .Unsupported("\(depth) bits a sample")
+        }
+        var colour = 0
+        match photometric {
+            case 0, 1 => {
+                colour = 1
+            }
+            case 2 => {
+                colour = 3
+            }
+            case 3 => {
+                colour = 1
+                if colourMap.count != 3 << depth {
+                    throw .Corrupt("a colour map of \(colourMap.count) for \(depth) bits")
+                }
+            }
+            case 5 => {
+                if inkSet != 1 {
+                    throw .Unsupported("an ink set other than CMYK")
+                }
+                colour = 4
+            }
+            case 6 => {
+                throw .Unsupported("YCbCr in a TIFF")
+            }
+            case -1 => {
+                throw .Corrupt("no PhotometricInterpretation")
+            }
+            case _ => {
+                throw .Unsupported("photometric interpretation \(photometric)")
+            }
+        }
+        if samples < colour {
+            throw .Corrupt("\(samples) samples for \(colour) of colour")
+        }
+        if planar != 1 && planar != 2 {
+            throw .Corrupt("planar configuration \(planar)")
+        }
+        if fillOrder != 1 && fillOrder != 2 {
+            throw .Corrupt("fill order \(fillOrder)")
+        }
+        if predictor == 3 {
+            throw .Unsupported("the floating-point predictor")
+        }
+        if predictor != 1 && predictor != 2 {
+            throw .Corrupt("predictor \(predictor)")
+        }
+        if predictor == 2 && depth < 8 {
+            throw .Unsupported("the horizontal predictor at \(depth) bits")
+        }
+        // The first extra sample is alpha where it says it is.
+        var alpha = -1
+        var associated = false
+        if samples > colour && extra.count > 0 && (extra[0] == 1 || extra[0] == 2) {
+            alpha = colour
+            associated = extra[0] == 1
+        }
+        return TiffLayout(depth: depth, colour: colour, alpha: alpha, associated: associated)
+    }
+
+    /// The pixels of the page.
+    fn decode<P: Pixel>(_ bytes: U8[:], _ endian: Endian, _ limits: ImageLimits) throws(ImageError) -> Image<P> {
+        let layout = try check()
+        try limits.check(width: width, height: height, bytesPerPixel: MemoryLayout<P>.stride)
+        let depth = layout.depth
+        let tiled = tileWidth > 0 || tileHeight > 0
+        let chunkWidth = tiled ? tileWidth : width
+        var chunkHeight = tiled ? tileHeight : (rowsPerStrip < 1 || rowsPerStrip > height ? height : rowsPerStrip)
+        if chunkWidth <= 0 || chunkHeight <= 0 || chunkWidth > 1 << 24 {
+            throw .Corrupt("tiles of \(tileWidth) by \(tileHeight)")
+        }
+        // Each plane's samples a pixel, and the planes.
+        let perPixel = planar == 1 ? samples : 1
+        let planes = planar == 1 ? 1 : samples
+        let rowBytes = (width * perPixel * depth + 7) / 8
+        let chunkRowBytes = (chunkWidth * perPixel * depth + 7) / 8
+        let across = (width + chunkWidth - 1) / chunkWidth
+        let down = (height + chunkHeight - 1) / chunkHeight
+        let chunks = across * down
+        if offsets.count < chunks * planes || counts.count < chunks * planes {
+            if counts.count == 0 && offsets.count == 1 && chunks * planes == 1 && compression == 1 {
+                // A strip without its count is the rest of the file.
+            } else {
+                throw .Corrupt("\(offsets.count) offsets and \(counts.count) counts for \(chunks * planes) \(tiled ? "tiles" : "strips")")
+            }
+        }
+        // The planes are held as they are stored, uncompressed; then the
+        // pixels.
+        if limits.maximumBytes / planes / rowBytes < height || limits.maximumBytes / chunkRowBytes < chunkHeight {
+            throw .TooLarge(width: width, height: height)
+        }
+        var raw = U8[>..](repeating: 0, count: planes * rowBytes * height)
+        var chunk = U8[>..](repeating: 0, count: tiled ? chunkRowBytes * chunkHeight : 0)
+        var table: U32[>..] = []
+        for plane in 0..<planes {
+            for c in 0..<chunks {
+                let index = plane * chunks + c
+                let start = offsets[index]
+                let length = counts.count > index ? counts[index] : bytes.count - start
+                if start < 0 || length < 0 || start > bytes.count || length > bytes.count - start {
+                    throw .Truncated
+                }
+                let cx = (c % across) * chunkWidth
+                let cy = (c / across) * chunkHeight
+                // A strip's last is as high as the image leaves it.
+                let rows = tiled ? chunkHeight : (cy + chunkHeight > height ? height - cy : chunkHeight)
+                let expected = rows * chunkRowBytes
+                let base = plane * rowBytes * height
+                if !tiled {
+                    // A strip's rows are the image's: uncompressed in place.
+                    let at = base + cy * rowBytes
+                    try tiffInflate(bytes[start..<start + length], compression, &raw[at..<at + expected], &table)
+                    tiffUndo(&raw[at..<at + expected], chunkRowBytes, perPixel, depth, endian)
+                    continue
+                }
+                try tiffInflate(bytes[start..<start + length], compression, &chunk[0..<expected], &table)
+                tiffUndo(&chunk[0..<expected], chunkRowBytes, perPixel, depth, endian)
+                // Each row of the tile to its place, as much of it as is in
+                // the image.
+                let xByte = cx * perPixel * depth / 8
+                let copied = chunkRowBytes < rowBytes - xByte ? chunkRowBytes : rowBytes - xByte
+                for r in 0..<rows {
+                    let y = cy + r
+                    if y >= height {
+                        break
+                    }
+                    let target = base + y * rowBytes + xByte
+                    let source = r * chunkRowBytes
+                    for k in 0..<copied {
+                        raw[target + k] = chunk[source + k]
+                    }
+                }
+            }
+        }
+        return try pixels(raw, layout, rowBytes, endian)
+    }
+
+    /// FillOrder 2 and the predictor undone, of a strip or a tile.
+    fn tiffUndo(_ chunk: inout U8[:], _ chunkRowBytes: Int, _ perPixel: Int, _ depth: Int, _ endian: Endian) {
+        if fillOrder == 2 {
+            for i in 0..<chunk.count {
+                chunk[i] = tiffReversed(chunk[i])
+            }
+        }
+        if predictor == 2 {
+            tiffUndoPredictor(&chunk, chunkRowBytes, perPixel, depth, endian)
+        }
+    }
+
+    /// The pixels of the planes as they are stored.
+    fn pixels<P: Pixel>(_ raw: U8[:], _ layout: TiffLayout, _ rowBytes: Int, _ endian: Endian) throws(ImageError) -> Image<P> {
+        let depth = layout.depth
+        let maximum = (1 << depth) - 1
+        let perPixel = planar == 1 ? samples : 1
+        let planeBytes = rowBytes * height
+        if depth == 8 && planar == 1 && !layout.associated && (photometric == 1 || photometric == 2) {
+            // The common case: 8-bit grey or RGB, chunky, alpha straight
+            // or none.
+            let grey = photometric == 1
+            let alphaAt = layout.alpha
+            var made = P[>..](repeating: P(rgba8: Rgba8(r: 0, g: 0, b: 0, a: 0)), count: width * height)
+            var to = 0
+            for y in 0..<height {
+                var at = y * rowBytes
+                for _ in 0..<width {
+                    let r = raw[at]
+                    let g = grey ? r : raw[at &+ 1]
+                    let b = grey ? r : raw[at &+ 2]
+                    let a: U8 = alphaAt >= 0 ? raw[at &+ alphaAt] : 255
+                    made[to] = P(rgba8: Rgba8(r: r, g: g, b: b, a: a))
+                    at &+= samples
+                    to &+= 1
+                }
+            }
+            return Image(width: width, height: height, pixels: made)
+        }
+        var all: P[>..] = []
+        all.reserveCapacity(width * height)
+        var s = Int[>..](repeating: 0, count: 5)
+        let wanted = layout.alpha >= 0 ? layout.colour + 1 : layout.colour
+        let wide = depth == 16
+        for y in 0..<height {
+            for x in 0..<width {
+                for i in 0..<wanted {
+                    // Where the sample is: its plane, then its bit.
+                    let plane = planar == 1 ? 0 : i
+                    let bit = (x * perPixel + (planar == 1 ? i : 0)) * depth
+                    let at = plane * planeBytes + y * rowBytes + bit / 8
+                    if depth == 8 {
+                        s[i] = Int(raw[at])
+                    } else if wide {
+                        s[i] = Int(raw.readU16(at: at, endian: endian))
+                    } else {
+                        s[i] = Int(raw[at] >> U8(8 - depth - bit % 8)) & maximum
+                    }
+                }
+                var r = 0
+                var g = 0
+                var b = 0
+                var a = maximum
+                match photometric {
+                    case 0 => {
+                        r = maximum - s[0]
+                        g = r
+                        b = r
+                    }
+                    case 1 => {
+                        r = s[0]
+                        g = r
+                        b = r
+                    }
+                    case 2 => {
+                        r = s[0]
+                        g = s[1]
+                        b = s[2]
+                    }
+                    case 3 => {
+                        let n = 1 << depth
+                        // The map's are 16 bits, whatever the depth.
+                        let c = Rgba16(r: U16(colourMap[s[0]] & 0xFFFF), g: U16(colourMap[n + s[0]] & 0xFFFF), b: U16(colourMap[2 * n + s[0]] & 0xFFFF), a: layout.alpha >= 0 ? U16(s[1] * 65535 / maximum) : 65535)
+                        all.append(P(rgba16: layout.associated ? c.unpremultiplied() : c))
+                        continue
+                    }
+                    case _ => {
+                        let k = maximum - s[3]
+                        r = (maximum - s[0]) * k / maximum
+                        g = (maximum - s[1]) * k / maximum
+                        b = (maximum - s[2]) * k / maximum
+                    }
+                }
+                if layout.alpha >= 0 {
+                    a = s[layout.colour]
+                }
+                if wide {
+                    let c = Rgba16(r: U16(r), g: U16(g), b: U16(b), a: U16(a))
+                    all.append(P(rgba16: layout.associated ? c.unpremultiplied() : c))
+                } else {
+                    let c = depth == 8 ? Rgba8(r: U8(r), g: U8(g), b: U8(b), a: U8(a)) : Rgba8(r: U8(r * 255 / maximum), g: U8(g * 255 / maximum), b: U8(b * 255 / maximum), a: U8(a * 255 / maximum))
+                    all.append(P(rgba8: layout.associated ? c.unpremultiplied() : c))
+                }
+            }
+        }
+        return Image(width: width, height: height, pixels: all)
+    }
+}
+
+/// What `TiffPage.check` makes of the samples.
+struct TiffLayout {
+    let depth: Int
+    let colour: Int
+    // Which sample is alpha: -1 for none.
+    let alpha: Int
+    let associated: Bool
+}
+
+/// The size of a value of each field type, 1 to 13: 0 for one not known.
+fn tiffTypeSize(_ kind: Int) -> Int {
+    return match kind {
+        case 1, 2, 6, 7   => 1
+        case 3, 8         => 2
+        case 4, 9, 11, 13 => 4
+        case 5, 10, 12    => 8
+        case _            => 0
+    }
+}
+
+/// Where an entry's values are, and how many bytes they take.
+fn tiffPlace(_ bytes: U8[:], _ endian: Endian, _ entry: Int) throws(ImageError) -> (Int, Int) {
+    let kind = Int(bytes.readU16(at: entry + 2, endian: endian))
+    let count = Int(bytes.readU32(at: entry + 4, endian: endian))
+    let size = tiffTypeSize(kind)
+    if size == 0 {
+        throw .Corrupt("field type \(kind)")
+    }
+    if count > bytes.count / size {
+        throw .Truncated
+    }
+    let length = count * size
+    if length <= 4 {
+        return (entry + 8, length)
+    }
+    let at = Int(bytes.readU32(at: entry + 8, endian: endian))
+    if at > bytes.count - length {
+        throw .Truncated
+    }
+    return (at, length)
+}
+
+/// An entry's values, of BYTE, SHORT or LONG.
+fn tiffValues(_ bytes: U8[:], _ endian: Endian, _ entry: Int) throws(ImageError) -> Int[>..] {
+    let kind = Int(bytes.readU16(at: entry + 2, endian: endian))
+    if kind != 1 && kind != 3 && kind != 4 {
+        throw .Corrupt("tag \(bytes.readU16(at: entry, endian: endian)) of type \(kind)")
+    }
+    let (at, length) = try tiffPlace(bytes, endian, entry)
+    let size = tiffTypeSize(kind)
+    var values: Int[>..] = []
+    values.reserveCapacity(length / size)
+    var i = at
+    while i < at + length {
+        if size == 1 {
+            values.append(Int(bytes[i]))
+        } else if size == 2 {
+            values.append(Int(bytes.readU16(at: i, endian: endian)))
+        } else {
+            values.append(Int(bytes.readU32(at: i, endian: endian)))
+        }
+        i += size
+    }
+    return values
+}
+
+/// An entry's first value.
+fn tiffValue(_ bytes: U8[:], _ endian: Endian, _ entry: Int) throws(ImageError) -> Int {
+    let values = try tiffValues(bytes, endian, entry)
+    if values.count == 0 {
+        throw .Corrupt("tag \(bytes.readU16(at: entry, endian: endian)) of no value")
+    }
+    return values[0]
+}
+
+/// The byte with its bits in the other order: FillOrder 2's.
+fn tiffReversed(_ v: U8) -> U8 {
+    var b = v
+    b = (b & 0xF0) >> 4 | (b & 0x0F) << 4
+    b = (b & 0xCC) >> 2 | (b & 0x33) << 2
+    b = (b & 0xAA) >> 1 | (b & 0x55) << 1
+    return b
+}
+
+/// A strip's or a tile's data uncompressed into `output`, which must be
+/// filled; `table` is LZW's, held from one to the next.
+fn tiffInflate(_ data: U8[:], _ compression: Int, _ output: inout U8[:], _ table: inout U32[>..]) throws(ImageError) {
+    let expected = output.count
+    match compression {
+        case 1 => {
+            if data.count < expected {
+                throw .Truncated
+            }
+            for i in 0..<expected {
+                output[i] = data[i]
+            }
+        }
+        case 32773 => {
+            if tiffUnpackBits(data, &output) < expected {
+                throw .Truncated
+            }
+        }
+        case 5 => try tiffLzw(data, &output, &table)
+        case _ => {
+            var made = ByteBuffer()
+            made.reserveCapacity(expected)
+            // As much as the chunk holds: more is not wanted, but is not
+            // wrong, as libtiff reads it.
+            do {
+                _ = try ZlibDecoder().decompress(data, into: &made, limit: expected)
+            } catch {
+                throw error == .Truncated ? ImageError.Truncated : .Corrupt(error.description())
+            }
+            if made.count < expected {
+                throw .Truncated
+            }
+            let got = made.bytes
+            for i in 0..<expected {
+                output[i] = got[i]
+            }
+        }
+    }
+}
+
+/// PackBits (Apple's run-length encoding) into `output`, as much as it
+/// holds: how many bytes it made.
+fn tiffUnpackBits(_ data: U8[:], _ output: inout U8[:]) -> Int {
+    var at = 0
+    var made = 0
+    let count = output.count
+    while at < data.count && made < count {
+        let n = Int(data[at])
+        at += 1
+        if n < 128 {
+            var k = 0
+            while k <= n && at < data.count && made < count {
+                output[made] = data[at]
+                made += 1
+                at += 1
+                k += 1
+            }
+        } else if n > 128 && at < data.count {
+            let value = data[at]
+            at += 1
+            var k = 0
+            while k < 257 - n && made < count {
+                output[made] = value
+                made += 1
+                k += 1
+            }
+        }
+    }
+    return made
+}
+
+/// TIFF's LZW (TIFF 6.0 §13): codes of 9 to 12 bits, the high bit first,
+/// each width taken a code early. A code of the table is a string the
+/// output has already, as GIF's decoder holds it (`lzwRun`): where it
+/// starts (`table`'s first 4096) and its length (its next). The data must fill the output; codes past it are
+/// not read.
+fn tiffLzw(_ data: U8[:], _ output: inout U8[:], _ table: inout U32[>..]) throws(ImageError) {
+    let count = output.count
+    if data.count >= 2 && data[0] == 0 && (data[1] & 0x01) != 0 {
+        throw .Unsupported("LZW of the old, low-bit-first kind")
+    }
+    if table.count < 8192 {
+        table = U32[>..](repeating: 0, count: 8192)
+    }
+    var width = 9
+    var next = 258
+    var previousStart = 0
+    var previousLength = 0
+    var made = 0
+    var bits: U64 = 0
+    var held = 0
+    var at = 0
+    while made < count {
+        if held < width {
+            // Four bytes at a time where there are four, else one.
+            if at &+ 4 <= data.count {
+                bits = bits << 32 | U64(data.readU32(at: at, endian: .Big))
+                at &+= 4
+                held &+= 32
+            } else {
+                while held < width {
+                    if at >= data.count {
+                        throw .Truncated
+                    }
+                    bits = bits << 8 | U64(data[at])
+                    at &+= 1
+                    held &+= 8
+                }
+            }
+        }
+        let code = Int((bits >> U64(held &- width)) & ((1 << U64(width)) &- 1))
+        held &-= width
+        if code == 256 {
+            width = 9
+            next = 258
+            previousLength = 0
+            continue
+        }
+        if code == 257 {
+            break
+        }
+        var length = 1
+        if code < 256 {
+            output[made] = U8(code)
+        } else if previousLength == 0 {
+            throw .Corrupt("LZW code \(code) before any entry")
+        } else if code < next {
+            let source = Int(table[code])
+            length = Int(table[4096 &+ code])
+            let n = length < count &- made ? length : count &- made
+            copyWithin(&output, source, made, n)
+        } else if code == next && next < 4096 {
+            length = previousLength &+ 1
+            let n = previousLength < count &- made ? previousLength : count &- made
+            copyWithin(&output, previousStart, made, n)
+            if made &+ previousLength < count {
+                output[made &+ previousLength] = output[previousStart]
+            }
+        } else {
+            throw .Corrupt("LZW code \(code) of \(next) in use")
+        }
+        if previousLength > 0 && next < 4096 {
+            table[next] = U32(previousStart)
+            table[4096 &+ next] = U32(previousLength &+ 1)
+            next &+= 1
+        }
+        // Wider a code early, as TIFF's LZW is.
+        if next &+ 1 >= 1 << width && width < 12 {
+            width &+= 1
+        }
+        previousStart = made
+        previousLength = length
+        made = length < count &- made ? made &+ length : count
+    }
+    if made < count {
+        throw .Truncated
+    }
+}
+
+/// The horizontal predictor undone: each sample the sum of it and the one
+/// before it in the row, of 8 or 16 bits.
+fn tiffUndoPredictor(_ chunk: inout U8[:], _ rowBytes: Int, _ perPixel: Int, _ depth: Int, _ endian: Endian) {
+    let rows = chunk.count / rowBytes
+    if depth == 8 {
+        for r in 0..<rows {
+            let start = r * rowBytes
+            var i = start + perPixel
+            while i < start + rowBytes {
+                chunk[i] = chunk[i] &+ chunk[i - perPixel]
+                i += 1
+            }
+        }
+        return
+    }
+    let step = perPixel * 2
+    let big = endian == .Big
+    for r in 0..<rows {
+        let start = r * rowBytes
+        var i = start + step
+        while i + 1 < start + rowBytes {
+            let hi = big ? i : i + 1
+            let lo = big ? i + 1 : i
+            let v = (U16(chunk[hi]) << 8 | U16(chunk[lo])) &+ (U16(chunk[hi - step]) << 8 | U16(chunk[lo - step]))
+            chunk[hi] = U8(v >> 8)
+            chunk[lo] = U8(v & 0xFF)
+            i += 2
+        }
+    }
+}
+
+/// A page written to the output: its strips, then its IFD and the values
+/// that do not fit in it. Gives where the IFD is.
+fn tiffWritePage<P: Pixel>(_ output: inout ByteBuffer, _ image: Image<P>, _ compression: TiffCompression) -> Int {
+    let grey = P.channelCount <= 2
+    let alpha = P.hasAlpha
+    let depth = P.bitDepth > 8 ? 16 : 8
+    let colour = grey ? 1 : 3
+    let samples = colour + (alpha ? 1 : 0)
+    let width = image.width
+    let height = image.height
+    let rowBytes = width * samples * depth / 8
+    // Strips of about 64 KiB.
+    let rowsPerStrip = rowBytes == 0 ? 1 : (65536 / rowBytes).max(1).min(height.max(1))
+    let strips = height == 0 ? 0 : (height + rowsPerStrip - 1) / rowsPerStrip
+    var offsets: Int[>..] = []
+    var counts: Int[>..] = []
+    var row = U8[>..](repeating: 0, count: rowBytes * rowsPerStrip)
+    for s in 0..<strips {
+        let first = s * rowsPerStrip
+        let rows = first + rowsPerStrip > height ? height - first : rowsPerStrip
+        var i = 0
+        for y in first..<first + rows {
+            for p in image.row(y) {
+                if depth == 8 {
+                    let c = p.rgba8
+                    if grey {
+                        row[i] = L8(rgba8: c).value
+                        i += 1
+                    } else {
+                        row[i] = c.r
+                        row[i + 1] = c.g
+                        row[i + 2] = c.b
+                        i += 3
+                    }
+                    if alpha {
+                        row[i] = c.a
+                        i += 1
+                    }
+                } else {
+                    let c = p.rgba16
+                    var values: U16[>..] = grey ? [luma16(c.r, c.g, c.b)] : [c.r, c.g, c.b]
+                    if alpha {
+                        values.append(c.a)
+                    }
+                    for v in values {
+                        row[i] = U8(v & 0xFF)
+                        row[i + 1] = U8(v >> 8)
+                        i += 2
+                    }
+                }
+            }
+        }
+        offsets.append(output.count)
+        if compression == .Deflate {
+            tiffApplyPredictor(&row[0..<i], rowBytes, samples, depth)
+            counts.append(Zlib.compress(row[0..<i], into: &output, level: 6))
+        } else {
+            output.write(bytes: row[0..<i])
+            counts.append(i)
+        }
+    }
+    if output.count % 2 == 1 {
+        output.writeU8(0)
+    }
+    // The tags, in order: each its type (3 SHORT, 4 LONG) and values.
+    var tags: (Int, Int, Int[>..])[>..] = []
+    tags.append((256, 4, [width]))
+    tags.append((257, 4, [height]))
+    tags.append((258, 3, Int[>..](repeating: depth, count: samples)))
+    tags.append((259, 3, [compression == .Deflate ? 8 : 1]))
+    tags.append((262, 3, [grey ? 1 : 2]))
+    tags.append((273, 4, offsets))
+    tags.append((277, 3, [samples]))
+    tags.append((278, 4, [rowsPerStrip]))
+    tags.append((279, 4, counts))
+    tags.append((284, 3, [1]))
+    if compression == .Deflate {
+        tags.append((317, 3, [2]))
+    }
+    if alpha {
+        tags.append((338, 3, [2]))
+    }
+    let ifd = output.count
+    var outside = ifd + 2 + 12 * tags.count + 4
+    output.writeU16(U16(tags.count))
+    var later: (Int, Int[>..])[>..] = []
+    for (tag, kind, values) in tags {
+        output.writeU16(U16(tag))
+        output.writeU16(U16(kind))
+        output.writeU32(U32(values.count))
+        let size = kind == 3 ? 2 : 4
+        if values.count * size <= 4 {
+            for v in values {
+                if size == 2 {
+                    output.writeU16(U16(v))
+                } else {
+                    output.writeU32(U32(v))
+                }
+            }
+            for _ in 0..<(4 - values.count * size) {
+                output.writeU8(0)
+            }
+        } else {
+            output.writeU32(U32(outside))
+            later.append((size, values))
+            outside += values.count * size
+        }
+    }
+    output.writeU32(0)
+    for (size, values) in later {
+        for v in values {
+            if size == 2 {
+                output.writeU16(U16(v))
+            } else {
+                output.writeU32(U32(v))
+            }
+        }
+    }
+    return ifd
+}
+
+/// The horizontal predictor: each sample less the one before it in the
+/// row, little-endian at 16 bits.
+fn tiffApplyPredictor(_ rows: inout U8[:], _ rowBytes: Int, _ perPixel: Int, _ depth: Int) {
+    if rowBytes == 0 {
+        return
+    }
+    let count = rows.count / rowBytes
+    let step = depth == 8 ? perPixel : perPixel * 2
+    for r in 0..<count {
+        let start = r * rowBytes
+        var i = start + rowBytes - (depth == 8 ? 1 : 2)
+        while i >= start + step {
+            if depth == 8 {
+                rows[i] = rows[i] &- rows[i - step]
+            } else {
+                let v = (U16(rows[i + 1]) << 8 | U16(rows[i])) &- (U16(rows[i + 1 - step]) << 8 | U16(rows[i - step]))
+                rows[i] = U8(v & 0xFF)
+                rows[i + 1] = U8(v >> 8)
+            }
+            i -= depth == 8 ? 1 : 2
+        }
+    }
+}

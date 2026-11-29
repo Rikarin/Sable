@@ -1,0 +1,558 @@
+module WebPTests
+
+// WebP (Sable.Drawing): WebP.decode (lossless and lossy, with ALPH),
+// decodeAnimation and the encoders, and
+// WebP in ImageFormat and ImageInfo. images/webp-*.webp are libwebp's, and
+// their .pam beside them dwebp's decoding, made by
+// tools/conformance/drawing/webp-fixtures.py; the rest are built here.
+// libwebp's own test images are tools/conformance/drawing's.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.Testing
+
+fn image(_ name: String) -> U8[>..] => try! File.readBytes("tests/lib/Sable.Drawing/images/" + name)
+
+/// A PAM's pixels, of RGB or of RGBA.
+fn pam(_ name: String) -> Image<Rgba8> {
+    let bytes = image(name)
+    let width = field(bytes, "WIDTH ")
+    let depth = field(bytes, "DEPTH ")
+    var at = 0
+    while !(bytes[at] == 0x45 && bytes[at + 1] == 0x4E && bytes[at + 2] == 0x44 && bytes[at + 3] == 0x48) {
+        at += 1
+    }
+    let start = at + 7
+    return Image<Rgba8>(width: width, height: field(bytes, "HEIGHT ")) { x, y in
+        let i = start + (y * width + x) * depth
+        return Rgba8(r: bytes[i], g: bytes[i + 1], b: bytes[i + 2], a: depth == 4 ? bytes[i + 3] : 255)
+    }
+}
+
+/// The number after the name in a PAM's header.
+fn field(_ bytes: U8[:], _ name: String) -> Int {
+    let key: U8[>..] = name.utf8.toArray()
+    var at = 0
+    while !isAt(bytes, at, key) {
+        at += 1
+    }
+    at += key.count
+    var value = 0
+    while bytes[at] >= 0x30 && bytes[at] <= 0x39 {
+        value = value * 10 + Int(bytes[at] - 0x30)
+        at += 1
+    }
+    return value
+}
+
+fn isAt(_ bytes: U8[:], _ at: Int, _ key: U8[:]) -> Bool {
+    for k in 0..<key.count {
+        if bytes[at + k] != key[k] {
+            return false
+        }
+    }
+    return true
+}
+
+@test(arguments: ["lossless", "lossless-z9", "lossless-fast", "opaque", "palette16", "palette4", "palette2", "lossy", "lossy-q20", "lossy-sharp", "lossy-simple", "lossy-opaque", "lossy-raw-alpha", "lossy-levels"])
+fn decodesAsLibwebp(_ name: String) throws(ImageError) {
+    let img = try WebP.decode(image("webp-\(name).webp")) as Image<Rgba8>
+    expect(img == pam("webp-\(name).pam"), "\(name): exactly as dwebp")
+}
+
+@test
+fn webpIsReadAsAnyKindOfPixel() throws(ImageError) {
+    let bytes = image("webp-lossless.webp")
+    let rgba = try Image<Rgba8>.decode(bytes)
+    expect(try Image<Rgb8>.decode(bytes) == Image<Rgb8>(converting: rgba))
+    expect(try Image<La8>.decode(bytes) == Image<La8>(width: rgba.width, height: rgba.height) { x, y in La8(rgba8: rgba[x, y]) })
+    expect(try Image<Rgba16>.decode(bytes) == Image<Rgba16>(converting: rgba))
+}
+
+@test
+fn lossyHeadersAreReadAndTheirAlphaKept() throws(ImageError) {
+    let bytes = image("webp-lossy.webp")
+    expect(ImageFormat.detect(bytes) == .WebP)
+    expect(try ImageInfo.read(bytes) == ImageInfo(width: 37, height: 23, format: .WebP, bitDepth: 8, hasAlpha: true))
+    expect(try ImageInfo.read(image("webp-lossy-opaque.webp")) == ImageInfo(width: 37, height: 23, format: .WebP, bitDepth: 8, hasAlpha: false))
+    // The same picture, its alpha kept exactly where it is not quantised.
+    let raw = try WebP.decode(image("webp-lossy-raw-alpha.webp")) as Image<Rgba8>
+    expect(raw[0, 0].a == 0 && raw[10, 5].a == 225 && raw[10, 20].a == 128)
+    let opaque = try WebP.decode(image("webp-lossy-opaque.webp")) as Image<Rgba8>
+    expect(opaque.pixels.allSatisfy { $0.a == 255 })
+}
+
+@test(arguments: ["webp-animated", "webp-animated-lossy"])
+fn animationsAreBlendedAndDisposedOfAsLibwebpDoes(_ name: String) throws(ImageError) {
+    let bytes = image(name + ".webp")
+    let animation = try WebP.decodeAnimation(bytes) as Animation<Rgba8>
+    let shown = pam(name + ".pam")
+    require(animation.frames.count == 4, "\(animation.frames.count) frames")
+    expect(animation.loopCount == 3)
+    for (k, frame) in animation.frames.enumerated() {
+        expect(frame.image == shown.cropped(Rect(x: 0, y: 23 * k, width: 37, height: 23)), "frame \(k)")
+        expect(frame.delay == F64(70 + 10 * k) / 1000, "frame \(k)'s delay")
+    }
+    expect(try WebP.decode(bytes) as Image<Rgba8> == animation.frames[0].image)
+    let info = try ImageInfo.read(bytes)
+    expect(info.frameCount == 4 && info.width == 37 && info.hasAlpha)
+}
+
+@test
+fn exifOrientationAndIccProfilesAreKept() throws(ImageError) {
+    let stored = try WebP.decode(image("webp-lossless.webp")) as Image<Rgba8>
+    let bytes = image("webp-meta.webp")
+    let shown = try Image<Rgba8>.decode(bytes)
+    expect(shown.width == 23 && shown.height == 37)
+    expect(shown == stored.oriented(.Rotated90))
+    expect(try Image<Rgba8>.decode(bytes, applyOrientation: false) == stored)
+    let info = try ImageInfo.read(bytes)
+    var profile: U8[>..] = []
+    for _ in 0..<2 {
+        for v in 0..<256 {
+            profile.append(U8(v))
+        }
+    }
+    expect(info.orientation == .Rotated90 && info.iccProfile == profile && info.width == 37)
+    expect(try ImageInfo.read(image("webp-lossless.webp")) == ImageInfo(width: 37, height: 23, format: .WebP, bitDepth: 8, hasAlpha: true))
+}
+
+/// Images of what the encoder's paths are for: noise, runs, gradients,
+/// alpha, a single pixel, a single row and a single column.
+fn samples() -> Image<Rgba8>[>..] {
+    var state: U32 = 9
+    let noise = Image<Rgba8>(width: 40, height: 30) { x, y in
+        state = state &* 1103515245 &+ 12345
+        return Rgba8(r: U8(state >> 24), g: U8(state >> 16 & 0xFF), b: U8(x * 6), a: U8(state >> 8 & 0xFF))
+    }
+    let gradient = Image<Rgba8>(width: 64, height: 50) { x, y in Rgba8(r: U8(x * 4), g: U8(y * 5), b: U8((x + y) * 2), a: 255) }
+    let flat = Image<Rgba8>(width: 300, height: 7, fill: Rgba8(r: 10, g: 20, b: 30, a: 40))
+    let stripes = Image<Rgba8>(width: 33, height: 17) { x, y in (x / 4 + y) % 3 == 0 ? Rgba8(r: 255, g: 0, b: 0) : Rgba8(r: 0, g: 0, b: 255, a: 0) }
+    var few: Rgba8[>..] = []
+    for i in 0..<20 {
+        few.append(Rgba8(r: U8(i * 12), g: U8(255 - i * 7), b: U8(i * i % 256), a: 255))
+    }
+    var picks: U32 = 3
+    let palette = Image<Rgba8>(width: 70, height: 45) { x, y in
+        picks = picks &* 69069 &+ 1
+        return (x + y) % 9 < 6 ? few[(x / 5 + y / 3) % 20] : few[Int(picks >> 27) % 20]
+    }
+    return [noise, gradient, flat, stripes, palette,
+        Image<Rgba8>(width: 1, height: 1, fill: Rgba8(r: 1, g: 2, b: 3, a: 4)),
+        Image<Rgba8>(width: 50, height: 1) { x, _ in Rgba8(r: U8(x), g: U8(x * 3), b: 0) },
+        Image<Rgba8>(width: 1, height: 40) { _, y in Rgba8(r: 0, g: U8(y * 5), b: U8(y), a: U8(y * 6)) }]
+}
+
+@test
+fn encodedImagesReadBackExactly() throws(ImageError) {
+    for (k, img) in samples().enumerated() {
+        let bytes = WebP.encode(img)
+        expect(try WebP.decode(bytes) as Image<Rgba8> == img, "sample \(k)")
+        expect(try ImageInfo.read(bytes) == ImageInfo(width: img.width, height: img.height, format: .WebP, bitDepth: 8, hasAlpha: img.pixels.contains { $0.a != 255 }), "sample \(k)'s header")
+    }
+    let grey = Image<L8>(width: 20, height: 9) { x, y in L8(value: U8(x * y)) }
+    expect(try Image<L8>.decode(grey.encoded(as: .WebP)) == grey)
+    // Premultiplied pixels are written straight.
+    let straight = Image<Rgba8>(width: 2, height: 1, fill: Rgba8(r: 200, g: 100, b: 50, a: 255))
+    expect(try WebP.decode(WebP.encode(straight.premultiplied())) as Image<Rgba8> == straight)
+}
+
+@test
+fn encodedNoiseIsRandomButRoundTrips() {
+    forAll(Gen<Int>.number(in: 1...24), Gen<Int>.number(in: 1...24), Gen<Int>.number(in: 0...0xFFFF)) { (w: Int, h: Int, seed: Int) in
+        var state = U32(seed)
+        let img = Image<Rgba8>(width: w, height: h) { x, y in
+            state = state &* 1103515245 &+ 12345
+            let v = U8(state >> 24)
+            return (state >> 20 & 3) == 0 ? Rgba8(r: v, g: v, b: v, a: v) : Rgba8(r: U8(x * 9), g: U8(y * 9), b: v & 0xF0, a: 255)
+        }
+        expect((try? WebP.decode(WebP.encode(img)) as Image<Rgba8>) == img, "\(w) by \(h), \(seed)")
+    }
+}
+
+@test
+fn anIccProfileIsWrittenInAnExtendedFile() throws(ImageError) {
+    let img = Image<Rgb8>(width: 5, height: 4, fill: Rgb8(r: 9, g: 8, b: 7))
+    let profile: U8[>..] = [1, 2, 3, 4, 5]
+    let bytes = WebP.encode(img, iccProfile: profile)
+    let info = try ImageInfo.read(bytes)
+    expect(info.iccProfile == profile && !info.hasAlpha)
+    expect(try Image<Rgb8>.decode(bytes) == img)
+}
+
+@test
+fn encodedAnimationsReadBack() throws(ImageError) {
+    let frames = (0..<3).map { i in
+        AnimationFrame(image: Image<Rgba8>(width: 9, height: 7) { x, y in Rgba8(r: U8(i * 80), g: U8(x * 20), b: U8(y * 30), a: U8(100 + i * 50)) }, delay: 0.04 * F64(i + 1))
+    }
+    let animation = Animation(frames: frames, loopCount: 7)
+    let bytes = WebP.encodeAnimation(animation)
+    expect(try WebP.decodeAnimation(bytes) as Animation<Rgba8> == animation)
+    expect(try ImageInfo.read(bytes).frameCount == 3)
+    // A still image is one frame, played once.
+    let still = try WebP.decodeAnimation(WebP.encode(frames[0].image)) as Animation<Rgba8>
+    expect(still == Animation(frames: [AnimationFrame(image: frames[0].image, delay: 0)], loopCount: 1))
+}
+
+@test
+fn webpIsAFormatOfImage() throws(ImageError) {
+    expect(ImageFormat.forExtension("WEBP") == .WebP && ImageFormat.WebP.fileExtension == "webp")
+    expect(ImageFormat.detect([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]) == none)
+    let img = samples()[3]
+    let dir = try! Temp.directory()
+    try img.save(dir.path.appending("stripes.webp"))
+    expect(try Image<Rgba8>.load(dir.path.appending("stripes.webp")) == img)
+    expect(try ImageInfo.load(dir.path.appending("stripes.webp")).format == .WebP)
+}
+
+@test
+fn limitsAreCheckedBeforeDecoding() {
+    let bytes = image("webp-lossless.webp")
+    expectThrows(ImageError.TooLarge(width: 37, height: 23)) { _ = try WebP.decode(bytes, limits: ImageLimits(maximumWidth: 36)) as Image<Rgba8> }
+    expectThrows(ImageError.TooLarge(width: 37, height: 23)) { _ = try WebP.decodeAnimation(image("webp-animated.webp"), limits: ImageLimits(maximumBytes: 37 * 23 * 8)) as Animation<Rgba8> }
+}
+
+/// A RIFF of the chunks, each a FourCC and its data.
+fn riff(_ chunks: (String, U8[>..])[>..]) -> U8[>..] {
+    var body: U8[>..] = [0x57, 0x45, 0x42, 0x50]
+    for (kind, data) in chunks {
+        body.append(contentsOf: kind.utf8)
+        body.append(contentsOf: le32(data.count))
+        body.append(contentsOf: data)
+        if data.count % 2 == 1 {
+            body.append(0)
+        }
+    }
+    var bytes: U8[>..] = [0x52, 0x49, 0x46, 0x46]
+    bytes.append(contentsOf: le32(body.count))
+    bytes.append(contentsOf: body)
+    return bytes
+}
+
+fn le32(_ v: Int) -> U8[>..] => [U8(v & 0xFF), U8(v >> 8 & 0xFF), U8(v >> 16 & 0xFF), U8(v >> 24 & 0xFF)]
+
+fn le24(_ v: Int) -> U8[>..] => [U8(v & 0xFF), U8(v >> 8 & 0xFF), U8(v >> 16 & 0xFF)]
+
+/// The VP8L chunk of a file that has just one.
+fn vp8l(_ bytes: U8[:]) -> U8[>..] {
+    var data: U8[>..] = []
+    let size = Int(bytes[16]) | (Int(bytes[17]) << 8)
+    data.append(contentsOf: bytes[20..<20 + size])
+    return data
+}
+
+fn vp8x(_ flags: U8, _ width: Int, _ height: Int) -> U8[>..] {
+    var data: U8[>..] = [flags, 0, 0, 0]
+    data.append(contentsOf: le24(width - 1))
+    data.append(contentsOf: le24(height - 1))
+    return data
+}
+
+fn anmf(_ x: Int, _ y: Int, _ width: Int, _ height: Int, _ flags: U8, _ image: U8[>..]) -> U8[>..] {
+    var data = le24(x / 2)
+    data.append(contentsOf: le24(y / 2))
+    data.append(contentsOf: le24(width - 1))
+    data.append(contentsOf: le24(height - 1))
+    data.append(contentsOf: le24(100))
+    data.append(flags)
+    data.append(contentsOf: [0x56, 0x50, 0x38, 0x4C])
+    data.append(contentsOf: le32(image.count))
+    data.append(contentsOf: image)
+    if image.count % 2 == 1 {
+        data.append(0)
+    }
+    return data
+}
+
+@test
+fn brokenContainersAreTypedErrors() {
+    let red = vp8l(WebP.encode(Image<Rgba8>(width: 2, height: 2, fill: Rgba8(r: 255, g: 0, b: 0))))
+    expect((try? WebP.decode(riff([("VP8L", red)])) as Image<Rgba8>) != none)
+    expectThrows(ImageError.UnknownFormat) { _ = try WebP.decode([1, 2, 3]) as Image<Rgba8> }
+    expectThrows(ImageError.Truncated) { _ = try WebP.decode([0x52, 0x49, 0x46]) as Image<Rgba8> }
+    var odd = riff([("VP8L", red)])
+    odd[4] = 3
+    expectThrows(ImageError.Corrupt("a RIFF of 3 bytes")) { _ = try WebP.decode(odd) as Image<Rgba8> }
+    expectThrows(ImageError.Corrupt("a first chunk of JUNK")) { _ = try WebP.decode(riff([("JUNK", [1, 2] as U8[>..])])) as Image<Rgba8> }
+    expectThrows(ImageError.Corrupt("a VP8X of 4 bytes")) { _ = try WebP.decode(riff([("VP8X", [0, 0, 0, 0] as U8[>..])])) as Image<Rgba8> }
+    // An extended file of no image; of an image of another size.
+    expectThrows(ImageError.Truncated) { _ = try WebP.decode(riff([("VP8X", vp8x(0, 2, 2))])) as Image<Rgba8> }
+    expectThrows(ImageError.Corrupt("an image of 2 by 2 on a canvas of 3 by 2")) { _ = try WebP.decode(riff([("VP8X", vp8x(0, 3, 2)), ("VP8L", red)])) as Image<Rgba8> }
+    // XMP and chunks unknown are passed over.
+    expect((try? WebP.decode(riff([("VP8X", vp8x(0x04, 2, 2)), ("XMP ", [1] as U8[>..]), ("ABCD", [2, 3] as U8[>..]), ("VP8L", red)])) as Image<Rgba8>) != none)
+    // An animation: frames before ANIM, outside the canvas, without an image.
+    let anim: U8[>..] = [0, 0, 0, 0, 0, 0]
+    expectThrows(ImageError.Corrupt("an ANMF before ANIM")) { _ = try WebP.decode(riff([("VP8X", vp8x(0x02, 2, 2)), ("ANMF", anmf(0, 0, 2, 2, 0, red))])) as Image<Rgba8> }
+    expectThrows(ImageError.Corrupt("a frame of 2 by 2 at (2, 0) on a canvas of 3 by 2")) { _ = try WebP.decode(riff([("VP8X", vp8x(0x02, 3, 2)), ("ANIM", anim), ("ANMF", anmf(2, 0, 2, 2, 0, red))])) as Image<Rgba8> }
+    expectThrows(ImageError.Corrupt("an image of 2 by 2 in a frame of 1 by 2")) { _ = try WebP.decode(riff([("VP8X", vp8x(0x02, 2, 2)), ("ANIM", anim), ("ANMF", anmf(0, 0, 1, 2, 0, red))])) as Image<Rgba8> }
+    expectThrows(ImageError.Corrupt("an animation of no frames")) { _ = try WebP.decode(riff([("VP8X", vp8x(0x02, 2, 2)), ("ANIM", anim)])) as Image<Rgba8> }
+    expectThrows(ImageError.Corrupt("an ANIM of 2 bytes")) { _ = try WebP.decode(riff([("VP8X", vp8x(0x02, 2, 2)), ("ANIM", [0, 0] as U8[>..])])) as Image<Rgba8> }
+    expectThrows(ImageError.Corrupt("an ANMF of 3 bytes")) { _ = try WebP.decode(riff([("VP8X", vp8x(0x02, 2, 2)), ("ANIM", anim), ("ANMF", [0, 0, 0] as U8[>..])])) as Image<Rgba8> }
+    var lone = anmf(0, 0, 2, 2, 0, red)
+    lone.removeLast(lone.count - 16)
+    expectThrows(ImageError.Corrupt("a frame without an image")) { _ = try WebP.decode(riff([("VP8X", vp8x(0x02, 2, 2)), ("ANIM", anim), ("ANMF", lone)])) as Image<Rgba8> }
+    // Blended over what is there, and disposed of: two frames of a pixel.
+    let half = vp8l(WebP.encode(Image<Rgba8>(width: 1, height: 1, fill: Rgba8(r: 0, g: 0, b: 255, a: 128))))
+    let two = riff([("VP8X", vp8x(0x12, 2, 2)), ("ANIM", anim), ("ANMF", anmf(0, 0, 2, 2, 0x01, red)), ("ANMF", anmf(0, 0, 1, 1, 0x00, half))])
+    let frames = (try? WebP.decodeAnimation(two) as Animation<Rgba8>)?.frames ?? []
+    require(frames.count == 2)
+    // Over the cleared canvas, the pixel is itself.
+    expect(frames[1].image[0, 0] == Rgba8(r: 0, g: 0, b: 255, a: 128) && frames[1].image[1, 1].a == 0)
+    let kept = riff([("VP8X", vp8x(0x12, 2, 2)), ("ANIM", anim), ("ANMF", anmf(0, 0, 2, 2, 0x00, red)), ("ANMF", anmf(0, 0, 1, 1, 0x00, half))])
+    let over = (try? WebP.decodeAnimation(kept) as Animation<Rgba8>)?.frames ?? []
+    require(over.count == 2)
+    expect(over[1].image[0, 0] == Rgba8(r: 126, g: 0, b: 127, a: 255) && over[1].image[1, 1] == Rgba8(r: 255, g: 0, b: 0))
+    // Where the frame before was cleared, a frame's pixels are not blended:
+    // red, then a pixel cleared after it, then all half blue.
+    let halves = vp8l(WebP.encode(Image<Rgba8>(width: 2, height: 2, fill: Rgba8(r: 0, g: 0, b: 255, a: 128))))
+    let cleared = riff([("VP8X", vp8x(0x12, 2, 2)), ("ANIM", anim), ("ANMF", anmf(0, 0, 2, 2, 0x00, red)), ("ANMF", anmf(0, 0, 1, 1, 0x01, half)), ("ANMF", anmf(0, 0, 2, 2, 0x00, halves))])
+    let third = (try? WebP.decodeAnimation(cleared) as Animation<Rgba8>)?.frames ?? []
+    require(third.count == 3)
+    expect(third[2].image[0, 0] == Rgba8(r: 0, g: 0, b: 255, a: 128) && third[2].image[1, 1] == Rgba8(r: 126, g: 0, b: 127, a: 255))
+}
+
+@test
+fn brokenBitstreamsAreTypedErrors() {
+    let red = vp8l(WebP.encode(Image<Rgba8>(width: 2, height: 2, fill: Rgba8(r: 255, g: 0, b: 0))))
+    var signature = red
+    signature[0] = 0x2E
+    expectThrows(ImageError.Corrupt("a VP8L signature of 46")) { _ = try WebP.decode(riff([("VP8L", signature)])) as Image<Rgba8> }
+    var version = red
+    version[4] |= 0x20
+    expectThrows(ImageError.Corrupt("VP8L version 1")) { _ = try WebP.decode(riff([("VP8L", version)])) as Image<Rgba8> }
+    expectThrows(ImageError.Truncated) { _ = try WebP.decode(riff([("VP8L", [0x2F, 0, 0] as U8[>..])])) as Image<Rgba8> }
+    // A lossy bitstream without its start code.
+    expectThrows(ImageError.Corrupt("a VP8 frame without its start code")) { _ = try WebP.decode(riff([("VP8 ", U8[>..](repeating: 0, count: 10))])) as Image<Rgba8> }
+    // The header of a 1 by 1 image, then bits: the same transform twice.
+    let twice: U8[>..] = [0x2F, 0, 0, 0, 0, 0b0010_1101, 0]
+    expectThrows(ImageError.Corrupt("transform 2 twice")) { _ = try WebP.decode(riff([("VP8L", twice)])) as Image<Rgba8> }
+    // No transform, a colour cache of 12 bits.
+    let cache: U8[>..] = [0x2F, 0, 0, 0, 0, 0b0011_0010, 0]
+    expectThrows(ImageError.Corrupt("a colour cache of 12 bits")) { _ = try WebP.decode(riff([("VP8L", cache)])) as Image<Rgba8> }
+}
+
+/// The bits of the stream, least significant first, after a VP8L header of
+/// 1 by 1.
+fn stream(_ fields: (Int, Int)[>..]) -> U8[>..] {
+    var bytes: U8[>..] = [0x2F, 0, 0, 0, 0]
+    var bits = 0
+    var held = 0
+    for (value, n) in fields {
+        bits |= value << held
+        held += n
+        while held >= 8 {
+            bytes.append(U8(bits & 0xFF))
+            bits >>= 8
+            held -= 8
+        }
+    }
+    bytes.append(U8(bits & 0xFF))
+    bytes.append(contentsOf: [0, 0, 0, 0])
+    return bytes
+}
+
+@test
+fn brokenPrefixCodesAreTypedErrors() {
+    // No transform, no cache, no meta codes; then four codes of one
+    // symbol, and a distance code, simple, of one symbol of 8 bits, 200:
+    // past its alphabet of 40.
+    var past: (Int, Int)[>..] = [(0, 1), (0, 1), (0, 1)]
+    for _ in 0..<4 {
+        past.append(contentsOf: codeOfOne)
+    }
+    past.append(contentsOf: [(1, 1), (0, 1), (1, 1), (200, 8)])
+    expectThrows(ImageError.Corrupt("symbol 200 of 40")) { _ = try WebP.decode(riff([("VP8L", stream(past))])) as Image<Rgba8> }
+    // A normal code whose code lengths' code is of no symbols.
+    expectThrows(ImageError.Corrupt("a code of code lengths that is no code")) {
+        _ = try WebP.decode(riff([("VP8L", stream([(0, 1), (0, 1), (0, 1), (0, 1), (0, 4), (0, 12)]))])) as Image<Rgba8>
+    }
+    // Of code lengths of a code over-full: 4 lengths each 1 bit (symbols
+    // 17, 18, 0, 1 by the order).
+    expectThrows(ImageError.Corrupt("a code of code lengths that is no code")) {
+        _ = try WebP.decode(riff([("VP8L", stream([(0, 1), (0, 1), (0, 1), (0, 1), (0, 4), (1, 3), (1, 3), (1, 3), (1, 3)]))])) as Image<Rgba8>
+    }
+    // A code of code lengths of 0 and 1, each a bit, then a max symbol of
+    // more than the alphabet.
+    expectThrows(ImageError.Corrupt("1025 code lengths of 280")) {
+        _ = try WebP.decode(riff([("VP8L", stream([(0, 1), (0, 1), (0, 1), (0, 1), (0, 4), (0, 3), (0, 3), (1, 3), (1, 3), (1, 1), (4, 3), (1023, 10)]))])) as Image<Rgba8>
+    }
+    // Lengths all 0, by 18 and by 0 (code lengths of 0 and 18, a bit
+    // each: 0 is 0, 18 is 1), so no code.
+    expectThrows(ImageError.Corrupt("code lengths that are no code")) {
+        _ = try WebP.decode(riff([("VP8L", stream([(0, 1), (0, 1), (0, 1), (0, 1), (0, 4), (0, 3), (1, 3), (1, 3), (0, 3), (0, 1), (1, 1), (127, 7), (1, 1), (127, 7), (0, 1), (0, 1), (0, 1), (0, 1)]))])) as Image<Rgba8>
+    }
+    // Repeats past the alphabet: 18 of 138 three times.
+    expectThrows(ImageError.Corrupt("code lengths past 280")) {
+        _ = try WebP.decode(riff([("VP8L", stream([(0, 1), (0, 1), (0, 1), (0, 1), (0, 4), (0, 3), (1, 3), (1, 3), (0, 3), (0, 1), (1, 1), (127, 7), (1, 1), (127, 7), (1, 1), (127, 7)]))])) as Image<Rgba8>
+    }
+}
+
+/// A simple code of one symbol, 0, of no bits.
+let codeOfOne: (Int, Int)[>..] = [(1, 1), (0, 1), (0, 1), (0, 1)]
+
+@test
+fn aBackwardReferenceBeforeTheImageIsCorrupt() {
+    // No transform, cache or meta codes. Green's code is normal: its code
+    // lengths' code is of 4 lengths (17, 18, 0 and 1 by the order), 18 and
+    // 1 each of a bit, so 1 is 0 and 18 is 1; by it, 256 zeros (18s of 138
+    // and 118), lengths of 1 for 256 and 257, and 22 zeros.
+    var fields: (Int, Int)[>..] = [(0, 1), (0, 1), (0, 1)]
+    fields.append(contentsOf: [(0, 1), (0, 4), (0, 3), (1, 3), (0, 3), (1, 3), (0, 1)])
+    fields.append(contentsOf: [(1, 1), (127, 7), (1, 1), (107, 7), (0, 1), (0, 1), (1, 1), (11, 7)])
+    for _ in 0..<4 {
+        fields.append(contentsOf: codeOfOne)
+    }
+    // Green 256, of the bit 0: a length of 1; distance symbol 0, of no
+    // bits: the map's first, a row up, before the first pixel.
+    fields.append((0, 1))
+    expectThrows(ImageError.Corrupt("a backward reference of 1 at 1")) { _ = try WebP.decode(riff([("VP8L", stream(fields))])) as Image<Rgba8> }
+}
+
+@test(arguments: ["webp-lossless-z9.webp", "webp-palette4.webp", "webp-animated.webp", "webp-meta.webp", "webp-lossy.webp", "webp-lossy-opaque.webp", "webp-lossy-raw-alpha.webp", "webp-animated-lossy.webp"])
+fn everyCutOfAWebPIsATypedError(_ name: String) {
+    let bytes = image(name)
+    for cut in 0..<bytes.count - 1 {
+        expectThrows(ImageError.Truncated, "cut at \(cut)") { _ = try WebP.decodeAnimation(bytes[0..<cut]) as Animation<Rgba8> }
+    }
+}
+
+@test
+fn everyCutOfAVp8lStreamIsTruncated() {
+    // The RIFF and the chunk say the bytes are all there; the bitstream is
+    // cut, and the bits past it are found missing.
+    let bytes = image("webp-lossless.webp")
+    let data = vp8l(bytes)
+    var k = 5
+    while k < data.count - 8 {
+        var cut: U8[>..] = []
+        cut.append(contentsOf: data[0..<k])
+        expectThrows(ImageError.Truncated, "cut at \(k)") { _ = try WebP.decode(riff([("VP8L", cut)])) as Image<Rgba8> }
+        k += 7
+    }
+}
+
+@test(arguments: ["webp-lossy-opaque.webp", "webp-lossy.webp", "webp-lossy-raw-alpha.webp"])
+fn everyCutOfAVp8StreamIsATypedError(_ name: String) {
+    // The RIFF and the chunks say the bytes are all there; the VP8 or the
+    // ALPH is cut short.
+    let bytes = image(name)
+    let (alpha, vp8) = lossyChunks(bytes)
+    var k = 0
+    while k < vp8.count - 1 {
+        var cut: U8[>..] = []
+        cut.append(contentsOf: vp8[0..<k])
+        let chunks: (String, U8[>..])[>..] = alpha.isEmpty ? [("VP8 ", cut)] : [("VP8X", vp8x(0x10, 37, 23)), ("ALPH", alpha), ("VP8 ", cut)]
+        _ = expectThrows(ImageError.self, "VP8 cut at \(k)") { _ = try WebP.decode(riff(chunks)) as Image<Rgba8> }
+        k += 5
+    }
+    k = 0
+    while k < alpha.count - 1 {
+        var cut: U8[>..] = []
+        cut.append(contentsOf: alpha[0..<k])
+        _ = expectThrows(ImageError.self, "ALPH cut at \(k)") { _ = try WebP.decode(riff([("VP8X", vp8x(0x10, 37, 23)), ("ALPH", cut), ("VP8 ", vp8)])) as Image<Rgba8> }
+        k += 3
+    }
+}
+
+/// The data of a lossy WebP's ALPH (empty if it has none) and VP8 chunks.
+fn lossyChunks(_ bytes: U8[:]) -> (U8[>..], U8[>..]) {
+    var alpha: U8[>..] = []
+    var vp8: U8[>..] = []
+    var at = 12
+    while at + 8 <= bytes.count {
+        let size = Int(bytes[at + 4]) | Int(bytes[at + 5]) << 8 | Int(bytes[at + 6]) << 16
+        let data = bytes[(at + 8)..<(at + 8 + size)]
+        if bytes[at] == 0x41 && bytes[at + 1] == 0x4C {
+            alpha.append(contentsOf: data)
+        } else if bytes[at] == 0x56 && bytes[at + 3] == 0x20 {
+            vp8.append(contentsOf: data)
+        }
+        at += 8 + size + (size & 1)
+    }
+    return (alpha, vp8)
+}
+
+@test
+fn brokenLossyBitstreamsAreTypedErrors() {
+    let (alpha, vp8) = lossyChunks(image("webp-lossy.webp"))
+    var inter = vp8
+    inter[0] |= 1
+    expectThrows(ImageError.Unsupported("a VP8 frame that is not a key frame shown")) { _ = try WebP.decode(riff([("VP8 ", inter)])) as Image<Rgba8> }
+    var hidden = vp8
+    hidden[0] &= 0xEF
+    expectThrows(ImageError.Unsupported("a VP8 frame that is not a key frame shown")) { _ = try WebP.decode(riff([("VP8 ", hidden)])) as Image<Rgba8> }
+    var profile = vp8
+    profile[0] = profile[0] & 0xF1 | 0x08
+    expectThrows(ImageError.Corrupt("VP8 profile 4")) { _ = try WebP.decode(riff([("VP8 ", profile)])) as Image<Rgba8> }
+    var empty = vp8
+    empty[6] = 0
+    empty[7] = 0
+    expectThrows(ImageError.Corrupt("a VP8 frame of 0 by 23")) { _ = try WebP.decode(riff([("VP8 ", empty)])) as Image<Rgba8> }
+    var long = vp8
+    long[1] = 0xFF
+    long[2] = 0xFF
+    expectThrows(ImageError.Truncated) { _ = try WebP.decode(riff([("VP8 ", long)])) as Image<Rgba8> }
+    // An ALPH of a method or pre-processing not known, or of reserved bits.
+    for header in [0x02 as U8, 0x03, 0x20, 0x40, 0x80] {
+        var method = alpha
+        method[0] = header
+        expectThrows(ImageError.Corrupt("an ALPH header of \(header)")) { _ = try WebP.decode(riff([("VP8X", vp8x(0x10, 37, 23)), ("ALPH", method), ("VP8 ", vp8)])) as Image<Rgba8> }
+    }
+    // Raw alpha of fewer bytes than pixels.
+    expectThrows(ImageError.Truncated) { _ = try WebP.decode(riff([("VP8X", vp8x(0x10, 37, 23)), ("ALPH", [0x00, 1, 2, 3] as U8[>..]), ("VP8 ", vp8)])) as Image<Rgba8> }
+    // The canvas is not the frame's size.
+    expectThrows(ImageError.Corrupt("an image of 37 by 23 on a canvas of 36 by 23")) { _ = try WebP.decode(riff([("VP8X", vp8x(0x10, 36, 23)), ("ALPH", alpha), ("VP8 ", vp8)])) as Image<Rgba8> }
+    // Too large for the limits.
+    expectThrows(ImageError.TooLarge(width: 37, height: 23)) { _ = try WebP.decode(riff([("VP8 ", vp8)]), limits: ImageLimits(maximumWidth: 30)) as Image<Rgba8> }
+}
+
+@test
+fn alphaFiltersAreUndone() throws(ImageError) {
+    // A raw ALPH of each filter, of the deltas that make the same plane.
+    let (_, vp8) = lossyChunks(image("webp-lossy-opaque.webp"))
+    var plane = U8[>..](repeating: 0, count: 37 * 23)
+    for y in 0..<23 {
+        for x in 0..<37 {
+            plane[y * 37 + x] = U8((x * 7 + y * 13 + (x * y) % 11) & 0xFF)
+        }
+    }
+    for filter in 0..<4 {
+        var data: U8[>..] = [U8(filter << 2)]
+        for y in 0..<23 {
+            for x in 0..<37 {
+                let at = y * 37 + x
+                let left = x > 0 ? Int(plane[at - 1]) : (y > 0 ? Int(plane[at - 37]) : 0)
+                let top = y > 0 ? Int(plane[at - 37]) : left
+                let corner = x > 0 && y > 0 ? Int(plane[at - 38]) : top
+                var pred = 0
+                if filter == 1 || y == 0 {
+                    pred = left
+                } else if filter == 2 {
+                    pred = top
+                } else if filter == 3 {
+                    pred = x == 0 ? top : (left + top - corner).clamped(to: 0...255)
+                }
+                data.append(U8((Int(plane[at]) - (filter == 0 ? 0 : pred)) & 0xFF))
+            }
+        }
+        let img = try WebP.decode(riff([("VP8X", vp8x(0x10, 37, 23)), ("ALPH", data), ("VP8 ", vp8)])) as Image<Rgba8>
+        expect(img.pixels.map { $0.a } == plane, "filter \(filter)")
+    }
+}
+
+@test
+fn damagedWebPsAreTypedErrorsOrImages() {
+    // Every byte changed in turn, as a fuzzer would: each must decode or
+    // throw, never trap.
+    for name in ["webp-lossless-z9.webp", "webp-palette2.webp", "webp-palette16.webp", "webp-animated.webp", "webp-meta.webp", "webp-lossless-fast.webp", "webp-lossy.webp", "webp-lossy-simple.webp", "webp-lossy-raw-alpha.webp", "webp-animated-lossy.webp"] {
+        let bytes = image(name)
+        for k in 0..<bytes.count {
+            for change in [0x01 as U8, 0x10, 0x80, 0xFF] {
+                var damaged = bytes
+                damaged[k] ^= change
+                _ = try? WebP.decodeAnimation(damaged) as Animation<Rgba8>
+            }
+        }
+    }
+    expect(true)
+}

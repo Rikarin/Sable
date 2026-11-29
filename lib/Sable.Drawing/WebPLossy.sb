@@ -1,0 +1,1734 @@
+module Sable.Drawing
+
+// VP8, WebP's lossy bitstream (RFC 6386): the key frame a WebP holds, its
+// planes of YUV 4:2:0 put together and filtered as libwebp's decoder does,
+// and made RGB with libwebp's "fancy" upsampling, as `dwebp` does by
+// default, so that each pixel is the one dwebp gives. And ALPH, the alpha
+// plane a lossy image may have beside it.
+
+/// VP8's boolean entropy decoder (RFC 6386 §7), as libwebp's
+/// `VP8BitReader` is, of 56 bits at a time: `value` holds the bits not yet
+/// taken, `bits` how many of them are past those of the 8 being decoded,
+/// and `range` is one less than the range. A read past the end takes 8 bits
+/// of zeros once, and says so in `eof`.
+struct VP8Bool {
+    let data: U8[:]
+    var at: Int = 0
+    var value: U64 = 0
+    var bits: Int = -8
+    var range: Int = 254
+    var eof: Bool = false
+
+    init(data: U8[:]) {
+        self.data = data
+        load()
+    }
+
+    mutating fn load() {
+        if at &+ 8 <= data.count {
+            value = value << 56 | data.readU64(at: at, endian: .Big) >> 8
+            at &+= 7
+            bits &+= 56
+        } else if at < data.count {
+            value = value << 8 | U64(data[at])
+            at &+= 1
+            bits &+= 8
+        } else if !eof {
+            value <<= 8
+            bits &+= 8
+            eof = true
+        } else {
+            bits = 0
+        }
+    }
+
+    /// A bit that is 0 with the probability `prob` of 256.
+    @inline(always)
+    mutating fn bit(_ prob: Int) -> Int {
+        if bits < 0 {
+            load()
+        }
+        var r = range
+        let pos = U64(bits)
+        // The range is at most 254, and a probability at most 255.
+        let split = (r &* prob) >> 8
+        let v = Int(value >> pos & 0xFFFF_FFFF)
+        var b = 0
+        if v > split {
+            r &-= split
+            value &-= U64(split &+ 1) << pos
+            b = 1
+        } else {
+            r = split &+ 1
+        }
+        // The range, of 1 to 255, shifted until its top bit is the eighth.
+        let shift = r.leadingZeroCount &- 56
+        r <<= shift
+        bits &-= shift
+        range = r &- 1
+        return b
+    }
+
+    /// `v` or its negation, as a bit of even odds says.
+    @inline(always)
+    mutating fn signed(_ v: Int) -> Int {
+        if bits < 0 {
+            load()
+        }
+        let pos = U64(bits)
+        let split = range >> 1
+        let value32 = Int(value >> pos & 0xFFFF_FFFF)
+        let mask = value32 > split ? -1 : 0
+        bits &-= 1
+        range = ((range &+ mask) | 1) & 0xFF
+        value &-= U64((split &+ 1) & mask) << pos
+        return (v ^ mask) &- mask
+    }
+
+    /// An unsigned value of `n` bits, the most significant first.
+    mutating fn literal(_ n: Int) -> Int {
+        var v = 0
+        var k = n
+        while k > 0 {
+            k -= 1
+            v |= bit(0x80) << k
+        }
+        return v
+    }
+
+    /// A value of `n` bits and its sign after it.
+    mutating fn signedLiteral(_ n: Int) -> Int {
+        let v = literal(n)
+        return bit(0x80) == 1 ? -v : v
+    }
+}
+
+/// The order of a 4×4 block's coefficients (RFC 6386 §13).
+let vp8Zigzag: Int[>..] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+
+/// The band of each coefficient, and of the 17th after the last.
+let vp8Bands: Int[>..] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+
+/// The quantiser's step of each index, for the DC (RFC 6386 §14.1).
+let vp8DcTable: Int[>..] = [
+    4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17,
+    18, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 25, 25, 26, 27, 28,
+    29, 30, 31, 32, 33, 34, 35, 36, 37, 37, 38, 39, 40, 41, 42, 43,
+    44, 45, 46, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+    59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74,
+    75, 76, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+    91, 93, 95, 96, 98, 100, 101, 102, 104, 106, 108, 110, 112, 114, 116, 118,
+    122, 124, 126, 128, 130, 132, 134, 136, 138, 140, 143, 145, 148, 151, 154, 157,
+]
+
+/// The quantiser's step of each index, for the other coefficients.
+let vp8AcTable: Int[>..] = [
+    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+    20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+    36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+    52, 53, 54, 55, 56, 57, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76,
+    78, 80, 82, 84, 86, 88, 90, 92, 94, 96, 98, 100, 102, 104, 106, 108,
+    110, 112, 114, 116, 119, 122, 125, 128, 131, 134, 137, 140, 143, 146, 149, 152,
+    155, 158, 161, 164, 167, 170, 173, 177, 181, 185, 189, 193, 197, 201, 205, 209,
+    213, 217, 221, 225, 229, 234, 239, 245, 249, 254, 259, 264, 269, 274, 279, 284,
+]
+
+/// The probabilities of the extra bits of the categories 3 to 6 of a
+/// coefficient's size, each list ended by 0.
+let vp8CatProbs: Int[>..] = [
+    173, 148, 140, 0,
+    176, 155, 140, 135, 0,
+    180, 157, 141, 134, 130, 0,
+    254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129, 0,
+]
+let vp8CatStarts: Int[>..] = [0, 4, 9, 15]
+
+/// The tree of a 4×4 block's modes (RFC 6386 §11.2), as libwebp lays it
+/// out: an entry of 0 or less is the negation of a mode, another where the
+/// next pair is.
+let vp8ModeTree: Int[>..] = [0, 1, -1, 2, -2, 3, 4, 6, -3, 5, -4, -5, -6, 7, -7, 8, -8, -9]
+
+// Offsets in the buffer a macroblock is put together in, as libwebp's:
+// rows of 32, a row above and a column left of each plane for what is
+// predicted from; U and V side by side under Y.
+let vp8Bps = 32
+let vp8YOff = 40
+let vp8UOff = 584
+let vp8VOff = 600
+
+/// What VP8's loop filter does to a macroblock: its limit (0 for none),
+/// its interior limit, its threshold of high edge variance, and whether its
+/// inner edges are filtered.
+struct VP8FilterInfo {
+    var limit: Int = 0
+    var inner: Int = 0
+    var hev: Int = 0
+    var innerEdges: Bool = false
+}
+
+/// A VP8 key frame, decoded.
+struct VP8Decoder {
+    let data: U8[:]
+    var width: Int = 0
+    var height: Int = 0
+    var mbw: Int = 0
+    var mbh: Int = 0
+    var first: VP8Bool
+    var parts: VP8Bool[>..] = []
+
+    var useSegment: Bool = false
+    var updateMap: Bool = false
+    var absoluteDelta: Bool = true
+    var quantizer: Int[>..] = [0, 0, 0, 0]
+    var filterStrength: Int[>..] = [0, 0, 0, 0]
+    var segmentProbs: Int[>..] = [255, 255, 255]
+
+    var simple: Bool = false
+    var level: Int = 0
+    var sharpness: Int = 0
+    var useLfDelta: Bool = false
+    var refLfDelta: Int[>..] = [0, 0, 0, 0]
+    var modeLfDelta: Int[>..] = [0, 0, 0, 0]
+    /// 0 for none, 1 simple, 2 normal.
+    var filterType: Int = 0
+    /// Of each segment, then of whether the macroblock is 4×4.
+    var filters: VP8FilterInfo[>..] = []
+
+    /// Of each segment: the steps of Y's DC and AC, Y2's and UV's.
+    var dq: Int[>..] = Int[>..](repeating: 0, count: 24)
+    /// The probabilities of the tokens, of each type, coefficient (its
+    /// band's), context and node: ((t × 17 + n) × 3 + c) × 11.
+    var probs: U8[>..] = U8[>..](repeating: 0, count: 2244)
+    var useSkip: Bool = false
+    var skipProb: Int = 0
+
+    init(data: U8[:]) {
+        self.data = data
+        self.first = VP8Bool(data: [])
+    }
+
+    /// The frame's header (RFC 6386 §9) and its partitions.
+    mutating fn readHeaders() throws(ImageError) {
+        if data.count < 10 {
+            throw .Truncated
+        }
+        let bits = Int(data[0]) | Int(data[1]) << 8 | Int(data[2]) << 16
+        if (bits & 1) != 0 {
+            throw .Unsupported("a VP8 frame that is not a key frame")
+        }
+        if (bits >> 1 & 7) > 3 {
+            throw .Corrupt("VP8 profile \(bits >> 1 & 7)")
+        }
+        if (bits >> 4 & 1) == 0 {
+            throw .Unsupported("a VP8 frame not shown")
+        }
+        let partitionLength = bits >> 5
+        if data[3] != 0x9D || data[4] != 0x01 || data[5] != 0x2A {
+            throw .Corrupt("a VP8 frame without its start code")
+        }
+        width = (Int(data[6]) | Int(data[7]) << 8) & 0x3FFF
+        height = (Int(data[8]) | Int(data[9]) << 8) & 0x3FFF
+        mbw = (width + 15) >> 4
+        mbh = (height + 15) >> 4
+        if partitionLength > data.count - 10 {
+            throw .Truncated
+        }
+        first = VP8Bool(data: data[10..<(10 + partitionLength)])
+        // The colour space and the clamping type, which change nothing.
+        _ = first.bit(0x80)
+        _ = first.bit(0x80)
+        readSegmentHeader()
+        readFilterHeader()
+        if first.eof {
+            throw .Truncated
+        }
+        let at = 10 + partitionLength
+        let last = (1 << first.literal(2)) - 1
+        let size = data.count - at
+        if size < 3 * last {
+            throw .Truncated
+        }
+        var start = at + 3 * last
+        var left = size - 3 * last
+        for p in 0..<last {
+            var psize = Int(data[at + 3 * p]) | Int(data[at + 3 * p + 1]) << 8 | Int(data[at + 3 * p + 2]) << 16
+            if psize > left {
+                psize = left
+            }
+            parts.append(VP8Bool(data: data[start..<(start + psize)]))
+            start += psize
+            left -= psize
+        }
+        parts.append(VP8Bool(data: data[start..<data.count]))
+        if start >= data.count {
+            throw .Truncated
+        }
+        readQuantizers()
+        // Whether the probabilities are kept for the next frame, which
+        // there is not.
+        _ = first.bit(0x80)
+        readProbabilities()
+    }
+
+    mutating fn readSegmentHeader() {
+        useSegment = first.bit(0x80) == 1
+        if useSegment {
+            updateMap = first.bit(0x80) == 1
+            if first.bit(0x80) == 1 {
+                absoluteDelta = first.bit(0x80) == 1
+                for s in 0..<4 {
+                    quantizer[s] = first.bit(0x80) == 1 ? first.signedLiteral(7) : 0
+                }
+                for s in 0..<4 {
+                    filterStrength[s] = first.bit(0x80) == 1 ? first.signedLiteral(6) : 0
+                }
+            }
+            if updateMap {
+                for s in 0..<3 {
+                    segmentProbs[s] = first.bit(0x80) == 1 ? first.literal(8) : 255
+                }
+            }
+        }
+    }
+
+    mutating fn readFilterHeader() {
+        simple = first.bit(0x80) == 1
+        level = first.literal(6)
+        sharpness = first.literal(3)
+        useLfDelta = first.bit(0x80) == 1
+        if useLfDelta && first.bit(0x80) == 1 {
+            for i in 0..<4 {
+                if first.bit(0x80) == 1 {
+                    refLfDelta[i] = first.signedLiteral(6)
+                }
+            }
+            for i in 0..<4 {
+                if first.bit(0x80) == 1 {
+                    modeLfDelta[i] = first.signedLiteral(6)
+                }
+            }
+        }
+        filterType = level == 0 ? 0 : (simple ? 1 : 2)
+        filters = VP8FilterInfo[>..](repeating: VP8FilterInfo(), count: 8)
+        if filterType == 0 {
+            return
+        }
+        for s in 0..<4 {
+            var base = level
+            if useSegment {
+                base = filterStrength[s]
+                if !absoluteDelta {
+                    base += level
+                }
+            }
+            for i4x4 in 0..<2 {
+                var info = VP8FilterInfo()
+                var l = base
+                if useLfDelta {
+                    l += refLfDelta[0]
+                    if i4x4 == 1 {
+                        l += modeLfDelta[0]
+                    }
+                }
+                l = l < 0 ? 0 : (l > 63 ? 63 : l)
+                if l > 0 {
+                    var inner = l
+                    if sharpness > 0 {
+                        inner >>= sharpness > 4 ? 2 : 1
+                        if inner > 9 - sharpness {
+                            inner = 9 - sharpness
+                        }
+                    }
+                    if inner < 1 {
+                        inner = 1
+                    }
+                    info.inner = inner
+                    info.limit = 2 * l + inner
+                    info.hev = l >= 40 ? 2 : (l >= 15 ? 1 : 0)
+                }
+                info.innerEdges = i4x4 == 1
+                filters[2 * s + i4x4] = info
+            }
+        }
+    }
+
+    /// The dequantisation factors of each segment (RFC 6386 §9.6, §14.1).
+    mutating fn readQuantizers() {
+        let base = first.literal(7)
+        let y1dc = first.bit(0x80) == 1 ? first.signedLiteral(4) : 0
+        let y2dc = first.bit(0x80) == 1 ? first.signedLiteral(4) : 0
+        let y2ac = first.bit(0x80) == 1 ? first.signedLiteral(4) : 0
+        let uvdc = first.bit(0x80) == 1 ? first.signedLiteral(4) : 0
+        let uvac = first.bit(0x80) == 1 ? first.signedLiteral(4) : 0
+        for s in 0..<4 {
+            var q = base
+            if useSegment {
+                q = quantizer[s] + (absoluteDelta ? 0 : base)
+            }
+            dq[6 * s] = vp8DcTable[clampIndex(q + y1dc, 127)]
+            dq[6 * s + 1] = vp8AcTable[clampIndex(q, 127)]
+            dq[6 * s + 2] = vp8DcTable[clampIndex(q + y2dc, 127)] * 2
+            // As libwebp: × 155 / 100, at least 8.
+            let y2 = (vp8AcTable[clampIndex(q + y2ac, 127)] * 101581) >> 16
+            dq[6 * s + 3] = y2 < 8 ? 8 : y2
+            dq[6 * s + 4] = vp8DcTable[clampIndex(q + uvdc, 117)]
+            dq[6 * s + 5] = vp8AcTable[clampIndex(q + uvac, 127)]
+        }
+    }
+
+    /// The probabilities of the tokens, the defaults as updated (RFC 6386
+    /// §13.4), and of a macroblock being skipped.
+    mutating fn readProbabilities() {
+        var read = U8[>..](repeating: 0, count: 1056)
+        for i in 0..<1056 {
+            read[i] = first.bit(Int(vp8CoeffUpdateProbs[i])) == 1 ? U8(first.literal(8)) : vp8DefaultCoeffProbs[i]
+        }
+        for t in 0..<4 {
+            for n in 0..<17 {
+                for c in 0..<3 {
+                    let to = ((t * 17 + n) * 3 + c) * 11
+                    let from = ((t * 8 + vp8Bands[n]) * 3 + c) * 11
+                    for p in 0..<11 {
+                        probs[to + p] = read[from + p]
+                    }
+                }
+            }
+        }
+        useSkip = first.bit(0x80) == 1
+        if useSkip {
+            skipProb = first.literal(8)
+        }
+    }
+
+    /// The frame's planes, Y of `mbw` × 16 to a row and U and V of `mbw` ×
+    /// 8, each macroblock predicted, its residue added, and filtered.
+    mutating fn decodeFrame(_ y: inout U8[>..], _ u: inout U8[>..], _ v: inout U8[>..]) throws(ImageError) {
+        let yStride = mbw * 16
+        let uvStride = mbw * 8
+        y = U8[>..](repeating: 0, count: yStride * mbh * 16)
+        u = U8[>..](repeating: 0, count: uvStride * mbh * 8)
+        v = U8[>..](repeating: 0, count: uvStride * mbh * 8)
+        var work = U8[>..](repeating: 0, count: vp8Bps * 26)
+        // Of each macroblock of the row above: its bottom row of Y, U and V.
+        var tops = U8[>..](repeating: 0, count: mbw * 32)
+        // Of each column, the modes of the 4×4 blocks above, and the flags of
+        // which of its blocks above have coefficients (and its Y2's).
+        var intraTop = U8[>..](repeating: 0, count: mbw * 4)
+        var nzTop = Int[>..](repeating: 0, count: mbw)
+        var nzDcTop = Int[>..](repeating: 0, count: mbw)
+        var intraLeft = Int[>..](repeating: 0, count: 4)
+        var modes = Int[>..](repeating: 0, count: 16)
+        var dc = I16[>..](repeating: 0, count: 16)
+        var tmp = Int[>..](repeating: 0, count: 16)
+        var coeffs = I16[>..](repeating: 0, count: 384)
+        var rowFilters = VP8FilterInfo[>..](repeating: VP8FilterInfo(), count: mbw)
+        let partsMask = parts.count - 1
+        for mbY in 0..<mbh {
+            var tokens = parts[mbY & partsMask]
+            var nzLeft = 0
+            var nzDcLeft = 0
+            for i in 0..<4 {
+                intraLeft[i] = 0
+            }
+            startRow(&work, mbY)
+            for mbX in 0..<mbw {
+                // The modes (RFC 6386 §11).
+                var segment = 0
+                if updateMap {
+                    segment = first.bit(segmentProbs[0]) == 0 ? first.bit(segmentProbs[1]) : first.bit(segmentProbs[2]) + 2
+                }
+                let skip = useSkip ? first.bit(skipProb) == 1 : false
+                let is4x4 = first.bit(145) == 0
+                var uvMode = 0
+                if !is4x4 {
+                    let ymode = first.bit(156) == 1 ? (first.bit(128) == 1 ? 1 : 3) : (first.bit(163) == 1 ? 2 : 0)
+                    modes[0] = ymode
+                    for i in 0..<4 {
+                        intraTop[4 * mbX + i] = U8(ymode)
+                        intraLeft[i] = ymode
+                    }
+                } else {
+                    for row in 0..<4 {
+                        var ymode = intraLeft[row]
+                        for col in 0..<4 {
+                            let prob = (Int(intraTop[4 * mbX + col]) * 10 + ymode) * 9
+                            var i = vp8ModeTree[first.bit(Int(vp8ModeProbs[prob]))]
+                            while i > 0 {
+                                i = vp8ModeTree[2 * i + first.bit(Int(vp8ModeProbs[prob + i]))]
+                            }
+                            ymode = -i
+                            intraTop[4 * mbX + col] = U8(ymode)
+                            modes[4 * row + col] = ymode
+                        }
+                        intraLeft[row] = ymode
+                    }
+                }
+                uvMode = first.bit(142) == 0 ? 0 : (first.bit(114) == 0 ? 2 : (first.bit(183) == 1 ? 1 : 3))
+
+                // The residue (RFC 6386 §13).
+                var nonZeroY = 0
+                var nonZeroUV = 0
+                var allZero = true
+                if !skip {
+                    for i in 0..<384 {
+                        coeffs[i] = 0
+                    }
+                    let q = 6 * segment
+                    var firstCoeff = 0
+                    var acType = 3
+                    if !is4x4 {
+                        for i in 0..<16 {
+                            dc[i] = 0
+                        }
+                        let ctx = nzDcTop[mbX] + nzDcLeft
+                        let nz = vp8Coefficients(&tokens, probs, 1, ctx, dq[q + 2], dq[q + 3], 0, &dc, 0)
+                        let flag = nz > 0 ? 1 : 0
+                        nzDcTop[mbX] = flag
+                        nzDcLeft = flag
+                        if nz > 1 {
+                            inverseWht(dc, &coeffs, &tmp)
+                        } else {
+                            let dc0 = I16((Int(dc[0]) + 3) >> 3)
+                            for i in 0..<16 {
+                                coeffs[16 * i] = dc0
+                            }
+                        }
+                        firstCoeff = 1
+                        acType = 0
+                    }
+                    var tnz = nzTop[mbX] & 0x0F
+                    var lnz = nzLeft & 0x0F
+                    for by in 0..<4 {
+                        var l = lnz & 1
+                        var codes = 0
+                        for bx in 0..<4 {
+                            let ctx = l + (tnz & 1)
+                            let base = 16 * (4 * by + bx)
+                            let nz = vp8Coefficients(&tokens, probs, acType, ctx, dq[q], dq[q + 1], firstCoeff, &coeffs, base)
+                            l = nz > firstCoeff ? 1 : 0
+                            tnz = (tnz >> 1) | (l << 7)
+                            codes = codes << 2 | (nz > 3 ? 3 : (nz > 1 ? 2 : (coeffs[base] != 0 ? 1 : 0)))
+                        }
+                        tnz >>= 4
+                        lnz = (lnz >> 1) | (l << 7)
+                        nonZeroY = nonZeroY << 8 | codes
+                    }
+                    var outTop = tnz
+                    var outLeft = lnz >> 4
+                    var ch = 0
+                    while ch < 4 {
+                        var codes = 0
+                        tnz = nzTop[mbX] >> (4 + ch)
+                        lnz = nzLeft >> (4 + ch)
+                        for by in 0..<2 {
+                            var l = lnz & 1
+                            for bx in 0..<2 {
+                                let ctx = l + (tnz & 1)
+                                let base = 256 + 16 * (2 * ch + 2 * by + bx)
+                                let nz = vp8Coefficients(&tokens, probs, 2, ctx, dq[q + 4], dq[q + 5], 0, &coeffs, base)
+                                l = nz > 0 ? 1 : 0
+                                tnz = (tnz >> 1) | (l << 3)
+                                codes = codes << 2 | (nz > 3 ? 3 : (nz > 1 ? 2 : (coeffs[base] != 0 ? 1 : 0)))
+                            }
+                            tnz >>= 2
+                            lnz = (lnz >> 1) | (l << 5)
+                        }
+                        nonZeroUV |= codes << (4 * ch)
+                        outTop |= (tnz << 4) << ch
+                        outLeft |= (lnz & 0xF0) << ch
+                        ch += 2
+                    }
+                    nzTop[mbX] = outTop
+                    nzLeft = outLeft
+                    allZero = nonZeroY == 0 && nonZeroUV == 0
+                } else {
+                    nzTop[mbX] = 0
+                    nzLeft = 0
+                    if !is4x4 {
+                        nzDcTop[mbX] = 0
+                        nzDcLeft = 0
+                    }
+                }
+                if tokens.eof {
+                    throw .Truncated
+                }
+                if filterType > 0 {
+                    var info = filters[2 * segment + (is4x4 ? 1 : 0)]
+                    info.innerEdges = info.innerEdges || !allZero
+                    rowFilters[mbX] = info
+                }
+                reconstruct(&work, &tmp, &tops, mbX, mbY, is4x4, modes, uvMode, coeffs, nonZeroY, nonZeroUV)
+                // Into the planes.
+                let yAt = mbY * 16 * yStride + mbX * 16
+                for j in 0..<16 {
+                    let from = vp8YOff + j * vp8Bps
+                    let to = yAt + j * yStride
+                    for i in 0..<16 {
+                        y[to + i] = work[from + i]
+                    }
+                }
+                let uvAt = mbY * 8 * uvStride + mbX * 8
+                for j in 0..<8 {
+                    let to = uvAt + j * uvStride
+                    for i in 0..<8 {
+                        u[to + i] = work[vp8UOff + j * vp8Bps + i]
+                        v[to + i] = work[vp8VOff + j * vp8Bps + i]
+                    }
+                }
+            }
+            if first.eof {
+                throw .Truncated
+            }
+            parts[mbY & partsMask] = tokens
+            if filterType > 0 {
+                for mbX in 0..<mbw {
+                    filterMacroblock(&y, &u, &v, yStride, uvStride, mbX, mbY, rowFilters[mbX])
+                }
+            }
+        }
+    }
+
+    /// The buffer's left column and row above as they are at the start of
+    /// a row: 129 left, and 127 above in the first row.
+    fn startRow(_ work: inout U8[>..], _ mbY: Int) {
+        for j in 0..<16 {
+            work[vp8YOff + j * vp8Bps - 1] = 129
+        }
+        for j in 0..<8 {
+            work[vp8UOff + j * vp8Bps - 1] = 129
+            work[vp8VOff + j * vp8Bps - 1] = 129
+        }
+        if mbY > 0 {
+            work[vp8YOff - vp8Bps - 1] = 129
+            work[vp8UOff - vp8Bps - 1] = 129
+            work[vp8VOff - vp8Bps - 1] = 129
+        } else {
+            for i in 0..<21 {
+                work[vp8YOff - vp8Bps - 1 + i] = 127
+            }
+            for i in 0..<9 {
+                work[vp8UOff - vp8Bps - 1 + i] = 127
+                work[vp8VOff - vp8Bps - 1 + i] = 127
+            }
+        }
+    }
+
+    /// The macroblock predicted and its residue added, in the buffer, as
+    /// libwebp's `ReconstructRow` does.
+    fn reconstruct(_ work: inout U8[>..], _ tmp: inout Int[>..], _ tops: inout U8[>..], _ mbX: Int, _ mbY: Int, _ is4x4: Bool, _ modes: Int[:], _ uvMode: Int, _ coeffs: I16[:], _ nonZeroY: Int, _ nonZeroUV: Int) {
+        if mbX > 0 {
+            // The right column of the macroblock before is the left of this.
+            for j in -1..<16 {
+                let at = vp8YOff + j * vp8Bps
+                for k in 0..<4 {
+                    work[at - 4 + k] = work[at + 12 + k]
+                }
+            }
+            for j in -1..<8 {
+                let u = vp8UOff + j * vp8Bps
+                let v = vp8VOff + j * vp8Bps
+                for k in 0..<4 {
+                    work[u - 4 + k] = work[u + 4 + k]
+                    work[v - 4 + k] = work[v + 4 + k]
+                }
+            }
+        }
+        let top = 32 * mbX
+        if mbY > 0 {
+            for i in 0..<16 {
+                work[vp8YOff - vp8Bps + i] = tops[top + i]
+            }
+            for i in 0..<8 {
+                work[vp8UOff - vp8Bps + i] = tops[top + 16 + i]
+                work[vp8VOff - vp8Bps + i] = tops[top + 24 + i]
+            }
+        }
+        var bits = nonZeroY
+        if is4x4 {
+            let topRight = vp8YOff - vp8Bps + 16
+            if mbY > 0 {
+                for k in 0..<4 {
+                    work[topRight + k] = mbX >= mbw - 1 ? tops[top + 15] : tops[top + 32 + k]
+                }
+            }
+            // Those of the blocks of the right column below the first are
+            // the same, as libwebp has them.
+            for r in 1..<4 {
+                for k in 0..<4 {
+                    work[topRight + 4 * r * vp8Bps + k] = work[topRight + k]
+                }
+            }
+            for n in 0..<16 {
+                let at = vp8YOff + (n >> 2) * 4 * vp8Bps + (n & 3) * 4
+                predict4(&work, at, modes[n])
+                addTransform(&work, &tmp, at, coeffs, 16 * n, bits >> 30 & 3)
+                bits <<= 2
+            }
+        } else {
+            predict16(&work, vp8YOff, checkMode(mbX, mbY, modes[0]), 16)
+            if bits != 0 {
+                for n in 0..<16 {
+                    let at = vp8YOff + (n >> 2) * 4 * vp8Bps + (n & 3) * 4
+                    addTransform(&work, &tmp, at, coeffs, 16 * n, bits >> 30 & 3)
+                    bits <<= 2
+                }
+            }
+        }
+        let uvPred = checkMode(mbX, mbY, uvMode)
+        predict16(&work, vp8UOff, uvPred, 8)
+        predict16(&work, vp8VOff, uvPred, 8)
+        for n in 0..<4 {
+            let off = (n >> 1) * 4 * vp8Bps + (n & 1) * 4
+            addTransform(&work, &tmp, vp8UOff + off, coeffs, 256 + 16 * n, nonZeroUV >> (6 - 2 * n) & 3)
+            addTransform(&work, &tmp, vp8VOff + off, coeffs, 320 + 16 * n, nonZeroUV >> (14 - 2 * n) & 3)
+        }
+        if mbY < mbh - 1 {
+            for i in 0..<16 {
+                tops[top + i] = work[vp8YOff + 15 * vp8Bps + i]
+            }
+            for i in 0..<8 {
+                tops[top + 16 + i] = work[vp8UOff + 7 * vp8Bps + i]
+                tops[top + 24 + i] = work[vp8VOff + 7 * vp8Bps + i]
+            }
+        }
+    }
+
+    /// The loop filter of a macroblock (RFC 6386 §15), as libwebp's
+    /// `DoFilter`: its left edge, its inner vertical edges, its top edge,
+    /// its inner horizontal edges; of Y alone for the simple filter.
+    fn filterMacroblock(_ y: inout U8[>..], _ u: inout U8[>..], _ v: inout U8[>..], _ yStride: Int, _ uvStride: Int, _ mbX: Int, _ mbY: Int, _ info: VP8FilterInfo) {
+        let limit = info.limit
+        if limit == 0 {
+            return
+        }
+        let yAt = mbY * 16 * yStride + mbX * 16
+        if filterType == 1 {
+            if mbX > 0 {
+                simpleFilter(&y, yAt, 1, yStride, 16, limit + 4)
+            }
+            if info.innerEdges {
+                for k in 1..<4 {
+                    simpleFilter(&y, yAt + 4 * k, 1, yStride, 16, limit)
+                }
+            }
+            if mbY > 0 {
+                simpleFilter(&y, yAt, yStride, 1, 16, limit + 4)
+            }
+            if info.innerEdges {
+                for k in 1..<4 {
+                    simpleFilter(&y, yAt + 4 * k * yStride, yStride, 1, 16, limit)
+                }
+            }
+            return
+        }
+        let uvAt = mbY * 8 * uvStride + mbX * 8
+        let inner = info.inner
+        let hev = info.hev
+        if mbX > 0 {
+            edgeFilter(&y, yAt, 1, yStride, 16, limit + 4, inner, hev, true)
+            edgeFilter(&u, uvAt, 1, uvStride, 8, limit + 4, inner, hev, true)
+            edgeFilter(&v, uvAt, 1, uvStride, 8, limit + 4, inner, hev, true)
+        }
+        if info.innerEdges {
+            for k in 1..<4 {
+                edgeFilter(&y, yAt + 4 * k, 1, yStride, 16, limit, inner, hev, false)
+            }
+            edgeFilter(&u, uvAt + 4, 1, uvStride, 8, limit, inner, hev, false)
+            edgeFilter(&v, uvAt + 4, 1, uvStride, 8, limit, inner, hev, false)
+        }
+        if mbY > 0 {
+            edgeFilter(&y, yAt, yStride, 1, 16, limit + 4, inner, hev, true)
+            edgeFilter(&u, uvAt, uvStride, 1, 8, limit + 4, inner, hev, true)
+            edgeFilter(&v, uvAt, uvStride, 1, 8, limit + 4, inner, hev, true)
+        }
+        if info.innerEdges {
+            for k in 1..<4 {
+                edgeFilter(&y, yAt + 4 * k * yStride, yStride, 1, 16, limit, inner, hev, false)
+            }
+            edgeFilter(&u, uvAt + 4 * uvStride, uvStride, 1, 8, limit, inner, hev, false)
+            edgeFilter(&v, uvAt + 4 * uvStride, uvStride, 1, 8, limit, inner, hev, false)
+        }
+    }
+}
+
+@inline(always)
+fn clampIndex(_ v: Int, _ most: Int) -> Int => v < 0 ? 0 : (v > most ? most : v)
+
+/// The mode of DC prediction a macroblock at the frame's top or left edge
+/// has instead, without the samples that are not there: 4 without the
+/// row above, 5 without the column left, 6 without either.
+fn checkMode(_ mbX: Int, _ mbY: Int, _ mode: Int) -> Int {
+    if mode == 0 {
+        if mbX == 0 {
+            return mbY == 0 ? 6 : 5
+        }
+        return mbY == 0 ? 4 : 0
+    }
+    return mode
+}
+
+/// A coefficient's size of 2 or more (RFC 6386 §13.2), its tokens read
+/// with the probabilities at `p`.
+fn vp8LargeValue(_ br: inout VP8Bool, _ probs: U8[:], _ p: Int) -> Int {
+    if br.bit(Int(probs[p + 3])) == 0 {
+        if br.bit(Int(probs[p + 4])) == 0 {
+            return 2
+        }
+        return 3 + br.bit(Int(probs[p + 5]))
+    }
+    if br.bit(Int(probs[p + 6])) == 0 {
+        if br.bit(Int(probs[p + 7])) == 0 {
+            return 5 + br.bit(159)
+        }
+        let v = 7 + 2 * br.bit(165)
+        return v + br.bit(145)
+    }
+    let bit1 = br.bit(Int(probs[p + 8]))
+    let bit0 = br.bit(Int(probs[p + 9 + bit1]))
+    let cat = 2 * bit1 + bit0
+    var v = 0
+    var k = vp8CatStarts[cat]
+    while vp8CatProbs[k] != 0 {
+        v += v + br.bit(vp8CatProbs[k])
+        k += 1
+    }
+    return v + 3 + (8 << cat)
+}
+
+/// A block's coefficients from the `first`, of the type and context,
+/// dequantised and put in their places at `base`, as libwebp's
+/// `GetCoeffs`: how many there are to the last that is not zero.
+fn vp8Coefficients(_ br: inout VP8Bool, _ probs: U8[:], _ kind: Int, _ ctx: Int, _ dc: Int, _ ac: Int, _ first: Int, _ block: inout I16[>..], _ base: Int) -> Int {
+    let typeBase = kind * 17
+    var n = first
+    var p = ((typeBase + n) * 3 + ctx) * 11
+    while n < 16 {
+        if br.bit(Int(probs[p])) == 0 {
+            return n
+        }
+        while br.bit(Int(probs[p + 1])) == 0 {
+            n += 1
+            if n == 16 {
+                return 16
+            }
+            p = (typeBase + n) * 33
+        }
+        var v = 1
+        if br.bit(Int(probs[p + 2])) == 0 {
+            p = (typeBase + n + 1) * 33 + 11
+        } else {
+            v = vp8LargeValue(&br, probs, p)
+            p = (typeBase + n + 1) * 33 + 22
+        }
+        // A coefficient is of 16 bits, as libwebp keeps it.
+        block[base + vp8Zigzag[n]] = (br.signed(v) * (n > 0 ? ac : dc)) unchecked as I16
+        n += 1
+    }
+    return 16
+}
+
+/// The inverse Walsh-Hadamard transform of Y2 (RFC 6386 §14.3): the DC of
+/// each of the 16 blocks.
+fn inverseWht(_ input: I16[:], _ block: inout I16[>..], _ tmp: inout Int[>..]) {
+    for i in 0..<4 {
+        let a0 = Int(input[i]) + Int(input[12 + i])
+        let a1 = Int(input[4 + i]) + Int(input[8 + i])
+        let a2 = Int(input[4 + i]) - Int(input[8 + i])
+        let a3 = Int(input[i]) - Int(input[12 + i])
+        tmp[i] = a0 + a1
+        tmp[8 + i] = a0 - a1
+        tmp[4 + i] = a3 + a2
+        tmp[12 + i] = a3 - a2
+    }
+    for i in 0..<4 {
+        let dc = tmp[4 * i] + 3
+        let a0 = dc + tmp[4 * i + 3]
+        let a1 = tmp[4 * i + 1] + tmp[4 * i + 2]
+        let a2 = tmp[4 * i + 1] - tmp[4 * i + 2]
+        let a3 = dc - tmp[4 * i + 3]
+        block[64 * i] = ((a0 + a1) >> 3) unchecked as I16
+        block[64 * i + 16] = ((a3 + a2) >> 3) unchecked as I16
+        block[64 * i + 32] = ((a0 - a1) >> 3) unchecked as I16
+        block[64 * i + 48] = ((a3 - a2) >> 3) unchecked as I16
+    }
+}
+
+@inline(always)
+fn clip8(_ v: Int) -> U8 => U8(v < 0 ? 0 : (v > 255 ? 255 : v))
+
+@inline(always)
+fn mul1(_ a: Int) -> Int => ((a &* 20091) >> 16) &+ a
+
+@inline(always)
+fn mul2(_ a: Int) -> Int => (a &* 35468) >> 16
+
+/// The inverse DCT of the block at `from` added to the 4×4 at `at` (RFC
+/// 6386 §14.4), as libwebp's `TransformOne`; of the DC alone where `kind`
+/// is 1, and nothing where it is 0.
+fn addTransform(_ work: inout U8[>..], _ tmp: inout Int[>..], _ at: Int, _ coeffs: I16[:], _ from: Int, _ kind: Int) {
+    if kind == 0 {
+        return
+    }
+    if kind == 1 {
+        let dc = (Int(coeffs[from]) + 4) >> 3
+        for j in 0..<4 {
+            for i in 0..<4 {
+                let p = at + j * vp8Bps + i
+                work[p] = clip8(Int(work[p]) + dc)
+            }
+        }
+        return
+    }
+    for i in 0..<4 {
+        let c0 = Int(coeffs[from + i])
+        let c4 = Int(coeffs[from + 4 + i])
+        let c8 = Int(coeffs[from + 8 + i])
+        let c12 = Int(coeffs[from + 12 + i])
+        let a = c0 + c8
+        let b = c0 - c8
+        let c = mul2(c4) - mul1(c12)
+        let d = mul1(c4) + mul2(c12)
+        tmp[4 * i] = a + d
+        tmp[4 * i + 1] = b + c
+        tmp[4 * i + 2] = b - c
+        tmp[4 * i + 3] = a - d
+    }
+    for i in 0..<4 {
+        let dc = tmp[i] + 4
+        let a = dc + tmp[8 + i]
+        let b = dc - tmp[8 + i]
+        let c = mul2(tmp[4 + i]) - mul1(tmp[12 + i])
+        let d = mul1(tmp[4 + i]) + mul2(tmp[12 + i])
+        let row = at + i * vp8Bps
+        work[row] = clip8(Int(work[row]) + ((a + d) >> 3))
+        work[row + 1] = clip8(Int(work[row + 1]) + ((b + c) >> 3))
+        work[row + 2] = clip8(Int(work[row + 2]) + ((b - c) >> 3))
+        work[row + 3] = clip8(Int(work[row + 3]) + ((a - d) >> 3))
+    }
+}
+
+/// The prediction of a 16×16 (or, of `size` 8, a chroma 8×8) block at
+/// `at` (RFC 6386 §12.2): 0 DC, 1 TrueMotion, 2 vertical, 3 horizontal, 4
+/// to 6 DC without the row above, the column left or either.
+fn predict16(_ work: inout U8[>..], _ at: Int, _ mode: Int, _ size: Int) {
+    let shift = size == 16 ? 4 : 3
+    var fill = -1
+    match mode {
+        case 0 => {
+            var dc = size
+            for j in 0..<size {
+                dc += Int(work[at - 1 + j * vp8Bps]) + Int(work[at + j - vp8Bps])
+            }
+            fill = dc >> (shift + 1)
+        }
+        case 4 => {
+            var dc = size >> 1
+            for j in 0..<size {
+                dc += Int(work[at - 1 + j * vp8Bps])
+            }
+            fill = dc >> shift
+        }
+        case 5 => {
+            var dc = size >> 1
+            for i in 0..<size {
+                dc += Int(work[at + i - vp8Bps])
+            }
+            fill = dc >> shift
+        }
+        case 6 => {
+            fill = 0x80
+        }
+        case 1 => trueMotion(&work, at, size)
+        case 2 => {
+            for j in 0..<size {
+                for i in 0..<size {
+                    work[at + j * vp8Bps + i] = work[at - vp8Bps + i]
+                }
+            }
+        }
+        case _ => {
+            for j in 0..<size {
+                let left = work[at + j * vp8Bps - 1]
+                for i in 0..<size {
+                    work[at + j * vp8Bps + i] = left
+                }
+            }
+        }
+    }
+    if fill >= 0 {
+        let value = U8(fill)
+        for j in 0..<size {
+            for i in 0..<size {
+                work[at + j * vp8Bps + i] = value
+            }
+        }
+    }
+}
+
+fn trueMotion(_ work: inout U8[>..], _ at: Int, _ size: Int) {
+    let corner = Int(work[at - vp8Bps - 1])
+    for j in 0..<size {
+        let left = Int(work[at + j * vp8Bps - 1]) - corner
+        for i in 0..<size {
+            work[at + j * vp8Bps + i] = clip8(Int(work[at - vp8Bps + i]) + left)
+        }
+    }
+}
+
+@inline(always)
+fn avg3(_ a: Int, _ b: Int, _ c: Int) -> U8 => U8((a + 2 * b + c + 2) >> 2)
+
+@inline(always)
+fn avg2(_ a: Int, _ b: Int) -> U8 => U8((a + b + 1) >> 1)
+
+/// The prediction of a 4×4 block at `at` of the mode (RFC 6386 §12.3).
+fn predict4(_ w: inout U8[>..], _ at: Int, _ mode: Int) {
+    let s = vp8Bps
+    let top = at - s
+    let x = Int(w[top - 1])
+    let a = Int(w[top])
+    let b = Int(w[top + 1])
+    let c = Int(w[top + 2])
+    let d = Int(w[top + 3])
+    let e = Int(w[top + 4])
+    let f = Int(w[top + 5])
+    let g = Int(w[top + 6])
+    let h = Int(w[top + 7])
+    let i = Int(w[at - 1])
+    let j = Int(w[at + s - 1])
+    let k = Int(w[at + 2 * s - 1])
+    let l = Int(w[at + 3 * s - 1])
+    match mode {
+        case 0 => {
+            let dc = U8((a + b + c + d + i + j + k + l + 4) >> 3)
+            for r in 0..<4 {
+                for q in 0..<4 {
+                    w[at + r * s + q] = dc
+                }
+            }
+        }
+        case 1 => trueMotion(&w, at, 4)
+        case 2 => {
+            let v0 = avg3(x, a, b)
+            let v1 = avg3(a, b, c)
+            let v2 = avg3(b, c, d)
+            let v3 = avg3(c, d, e)
+            for r in 0..<4 {
+                w[at + r * s] = v0
+                w[at + r * s + 1] = v1
+                w[at + r * s + 2] = v2
+                w[at + r * s + 3] = v3
+            }
+        }
+        case 3 => {
+            fillRow4(&w, at, avg3(x, i, j))
+            fillRow4(&w, at + s, avg3(i, j, k))
+            fillRow4(&w, at + 2 * s, avg3(j, k, l))
+            fillRow4(&w, at + 3 * s, avg3(k, l, l))
+        }
+        case 4 => {
+            // Down and right.
+            put4(&w, at, 0, 3, avg3(j, k, l))
+            let ijk = avg3(i, j, k)
+            put4(&w, at, 1, 3, ijk)
+            put4(&w, at, 0, 2, ijk)
+            let xij = avg3(x, i, j)
+            put4(&w, at, 2, 3, xij)
+            put4(&w, at, 1, 2, xij)
+            put4(&w, at, 0, 1, xij)
+            let axi = avg3(a, x, i)
+            put4(&w, at, 3, 3, axi)
+            put4(&w, at, 2, 2, axi)
+            put4(&w, at, 1, 1, axi)
+            put4(&w, at, 0, 0, axi)
+            let bax = avg3(b, a, x)
+            put4(&w, at, 3, 2, bax)
+            put4(&w, at, 2, 1, bax)
+            put4(&w, at, 1, 0, bax)
+            let cba = avg3(c, b, a)
+            put4(&w, at, 3, 1, cba)
+            put4(&w, at, 2, 0, cba)
+            put4(&w, at, 3, 0, avg3(d, c, b))
+        }
+        case 5 => {
+            // Vertical and right.
+            let xa = avg2(x, a)
+            put4(&w, at, 0, 0, xa)
+            put4(&w, at, 1, 2, xa)
+            let ab = avg2(a, b)
+            put4(&w, at, 1, 0, ab)
+            put4(&w, at, 2, 2, ab)
+            let bc = avg2(b, c)
+            put4(&w, at, 2, 0, bc)
+            put4(&w, at, 3, 2, bc)
+            put4(&w, at, 3, 0, avg2(c, d))
+            put4(&w, at, 0, 3, avg3(k, j, i))
+            put4(&w, at, 0, 2, avg3(j, i, x))
+            let ixa = avg3(i, x, a)
+            put4(&w, at, 0, 1, ixa)
+            put4(&w, at, 1, 3, ixa)
+            let xab = avg3(x, a, b)
+            put4(&w, at, 1, 1, xab)
+            put4(&w, at, 2, 3, xab)
+            let abc = avg3(a, b, c)
+            put4(&w, at, 2, 1, abc)
+            put4(&w, at, 3, 3, abc)
+            put4(&w, at, 3, 1, avg3(b, c, d))
+        }
+        case 6 => {
+            // Down and left.
+            put4(&w, at, 0, 0, avg3(a, b, c))
+            let bcd = avg3(b, c, d)
+            put4(&w, at, 1, 0, bcd)
+            put4(&w, at, 0, 1, bcd)
+            let cde = avg3(c, d, e)
+            put4(&w, at, 2, 0, cde)
+            put4(&w, at, 1, 1, cde)
+            put4(&w, at, 0, 2, cde)
+            let def = avg3(d, e, f)
+            put4(&w, at, 3, 0, def)
+            put4(&w, at, 2, 1, def)
+            put4(&w, at, 1, 2, def)
+            put4(&w, at, 0, 3, def)
+            let efg = avg3(e, f, g)
+            put4(&w, at, 3, 1, efg)
+            put4(&w, at, 2, 2, efg)
+            put4(&w, at, 1, 3, efg)
+            let fgh = avg3(f, g, h)
+            put4(&w, at, 3, 2, fgh)
+            put4(&w, at, 2, 3, fgh)
+            put4(&w, at, 3, 3, avg3(g, h, h))
+        }
+        case 7 => {
+            // Vertical and left.
+            put4(&w, at, 0, 0, avg2(a, b))
+            let bc = avg2(b, c)
+            put4(&w, at, 1, 0, bc)
+            put4(&w, at, 0, 2, bc)
+            let cd = avg2(c, d)
+            put4(&w, at, 2, 0, cd)
+            put4(&w, at, 1, 2, cd)
+            let de = avg2(d, e)
+            put4(&w, at, 3, 0, de)
+            put4(&w, at, 2, 2, de)
+            put4(&w, at, 0, 1, avg3(a, b, c))
+            let bcd = avg3(b, c, d)
+            put4(&w, at, 1, 1, bcd)
+            put4(&w, at, 0, 3, bcd)
+            let cde = avg3(c, d, e)
+            put4(&w, at, 2, 1, cde)
+            put4(&w, at, 1, 3, cde)
+            let def = avg3(d, e, f)
+            put4(&w, at, 3, 1, def)
+            put4(&w, at, 2, 3, def)
+            put4(&w, at, 3, 2, avg3(e, f, g))
+            put4(&w, at, 3, 3, avg3(f, g, h))
+        }
+        case 8 => {
+            // Horizontal and down.
+            let ix = avg2(i, x)
+            put4(&w, at, 0, 0, ix)
+            put4(&w, at, 2, 1, ix)
+            let ji = avg2(j, i)
+            put4(&w, at, 0, 1, ji)
+            put4(&w, at, 2, 2, ji)
+            let kj = avg2(k, j)
+            put4(&w, at, 0, 2, kj)
+            put4(&w, at, 2, 3, kj)
+            put4(&w, at, 0, 3, avg2(l, k))
+            put4(&w, at, 3, 0, avg3(a, b, c))
+            put4(&w, at, 2, 0, avg3(x, a, b))
+            let ixa = avg3(i, x, a)
+            put4(&w, at, 1, 0, ixa)
+            put4(&w, at, 3, 1, ixa)
+            let jix = avg3(j, i, x)
+            put4(&w, at, 1, 1, jix)
+            put4(&w, at, 3, 2, jix)
+            let kji = avg3(k, j, i)
+            put4(&w, at, 1, 2, kji)
+            put4(&w, at, 3, 3, kji)
+            put4(&w, at, 1, 3, avg3(l, k, j))
+        }
+        case _ => {
+            // Horizontal and up.
+            put4(&w, at, 0, 0, avg2(i, j))
+            let jk = avg2(j, k)
+            put4(&w, at, 2, 0, jk)
+            put4(&w, at, 0, 1, jk)
+            let kl = avg2(k, l)
+            put4(&w, at, 2, 1, kl)
+            put4(&w, at, 0, 2, kl)
+            put4(&w, at, 1, 0, avg3(i, j, k))
+            let jkl = avg3(j, k, l)
+            put4(&w, at, 3, 0, jkl)
+            put4(&w, at, 1, 1, jkl)
+            let kll = avg3(k, l, l)
+            put4(&w, at, 3, 1, kll)
+            put4(&w, at, 1, 2, kll)
+            let ll = U8(l)
+            put4(&w, at, 3, 2, ll)
+            put4(&w, at, 2, 2, ll)
+            put4(&w, at, 0, 3, ll)
+            put4(&w, at, 1, 3, ll)
+            put4(&w, at, 2, 3, ll)
+            put4(&w, at, 3, 3, ll)
+        }
+    }
+}
+
+@inline(always)
+fn fillRow4(_ w: inout U8[>..], _ at: Int, _ v: U8) {
+    for q in 0..<4 {
+        w[at + q] = v
+    }
+}
+
+@inline(always)
+fn put4(_ w: inout U8[>..], _ at: Int, _ x: Int, _ y: Int, _ v: U8) {
+    w[at + x + y * vp8Bps] = v
+}
+
+@inline(always)
+fn sclip1(_ v: Int) -> Int => v < -128 ? -128 : (v > 127 ? 127 : v)
+
+@inline(always)
+fn sclip2(_ v: Int) -> Int => v < -16 ? -16 : (v > 15 ? 15 : v)
+
+@inline(always)
+fn absInt(_ v: Int) -> Int => v < 0 ? -v : v
+
+/// The two pixels either side of the edge at `p`, across `step`, moved
+/// together (RFC 6386 §15.2, libwebp's `DoFilter2`).
+@inline(always)
+fn filter2(_ px: inout U8[>..], _ p: Int, _ step: Int) {
+    let p1 = Int(px[p - 2 * step])
+    let p0 = Int(px[p - step])
+    let q0 = Int(px[p])
+    let q1 = Int(px[p + step])
+    let a = 3 * (q0 - p0) + sclip1(p1 - q1)
+    let a1 = sclip2((a + 4) >> 3)
+    let a2 = sclip2((a + 3) >> 3)
+    px[p - step] = clip8(p0 + a2)
+    px[p] = clip8(q0 - a1)
+}
+
+/// The simple filter of `count` pixels along an edge, each `along` from
+/// the one before, across `step` (RFC 6386 §15.2).
+fn simpleFilter(_ px: inout U8[>..], _ at: Int, _ step: Int, _ along: Int, _ count: Int, _ thresh: Int) {
+    let thresh2 = 2 * thresh + 1
+    for n in 0..<count {
+        let p = at + n * along
+        let p1 = Int(px[p - 2 * step])
+        let p0 = Int(px[p - step])
+        let q0 = Int(px[p])
+        let q1 = Int(px[p + step])
+        if 4 * absInt(p0 - q0) + absInt(p1 - q1) <= thresh2 {
+            filter2(&px, p, step)
+        }
+    }
+}
+
+/// The normal filter of `count` pixels along an edge (RFC 6386 §15.3):
+/// of a macroblock's edge, three pixels each side moved where the edge's
+/// variance is not high, else of an inner edge two.
+fn edgeFilter(_ px: inout U8[>..], _ at: Int, _ step: Int, _ along: Int, _ count: Int, _ thresh: Int, _ inner: Int, _ hevThresh: Int, _ macroblock: Bool) {
+    let thresh2 = 2 * thresh + 1
+    for n in 0..<count {
+        let p = at + n * along
+        let p3 = Int(px[p - 4 * step])
+        let p2 = Int(px[p - 3 * step])
+        let p1 = Int(px[p - 2 * step])
+        let p0 = Int(px[p - step])
+        let q0 = Int(px[p])
+        let q1 = Int(px[p + step])
+        let q2 = Int(px[p + 2 * step])
+        let q3 = Int(px[p + 3 * step])
+        if 4 * absInt(p0 - q0) + absInt(p1 - q1) > thresh2 {
+            continue
+        }
+        if absInt(p3 - p2) > inner || absInt(p2 - p1) > inner || absInt(p1 - p0) > inner || absInt(q3 - q2) > inner || absInt(q2 - q1) > inner || absInt(q1 - q0) > inner {
+            continue
+        }
+        if absInt(p1 - p0) > hevThresh || absInt(q1 - q0) > hevThresh {
+            filter2(&px, p, step)
+        } else if macroblock {
+            let a = sclip1(3 * (q0 - p0) + sclip1(p1 - q1))
+            let a1 = (27 * a + 63) >> 7
+            let a2 = (18 * a + 63) >> 7
+            let a3 = (9 * a + 63) >> 7
+            px[p - 3 * step] = clip8(p2 + a3)
+            px[p - 2 * step] = clip8(p1 + a2)
+            px[p - step] = clip8(p0 + a1)
+            px[p] = clip8(q0 - a1)
+            px[p + step] = clip8(q1 - a2)
+            px[p + 2 * step] = clip8(q2 - a3)
+        } else {
+            let a = 3 * (q0 - p0)
+            let a1 = sclip2((a + 4) >> 3)
+            let a2 = sclip2((a + 3) >> 3)
+            let a3 = (a1 + 1) >> 1
+            px[p - 2 * step] = clip8(p1 + a3)
+            px[p - step] = clip8(p0 + a2)
+            px[p] = clip8(q0 - a1)
+            px[p + step] = clip8(q1 - a3)
+        }
+    }
+}
+
+/// A channel of YUV made RGB, of 6 bits of fraction, as libwebp's
+/// `VP8Clip8`.
+@inline(always)
+fn yuvClip(_ v: Int) -> U32 => (v & ~16383) == 0 ? U32(v >> 6) : (v < 0 ? 0 : 255)
+
+/// A pixel of YUV (BT.601, of limited range) as ARGB, opaque, as libwebp's
+/// `VP8YuvToRgb` makes it: each product's high 16 bits of 24, as
+/// `_mm_mulhi_epu16` gives them.
+@inline(always)
+fn yuvToArgb(_ y: Int, _ u: Int, _ v: Int) -> U32 {
+    let yy = (y &* 19077) >> 8
+    let r = yuvClip(yy &+ ((v &* 26149) >> 8) &- 14234)
+    let g = yuvClip(yy &- ((u &* 6419) >> 8) &- ((v &* 13320) >> 8) &+ 8708)
+    let b = yuvClip(yy &+ ((u &* 33050) >> 8) &- 17685)
+    return 0xFF00_0000 | r << 16 | g << 8 | b
+}
+
+/// A row of the image made RGB, its chroma upsampled as libwebp's "fancy"
+/// upsampler does (`UpsampleRgbaLinePair`): each chroma sample of the row
+/// of U and V `near` it weighed 3 to 1 against the row `far`, and between
+/// samples, across, 3 to 1 against its neighbour.
+fn fancyRow(_ argb: inout U32[>..], _ outAt: Int, _ y: U8[:], _ yAt: Int, _ u: U8[:], _ v: U8[:], _ near: Int, _ far: Int, _ width: Int) {
+    let lastPair = (width - 1) >> 1
+    var nu = Int(u[near])
+    var nv = Int(v[near])
+    var fu = Int(u[far])
+    var fv = Int(v[far])
+    argb[outAt] = yuvToArgb(Int(y[yAt]), (3 * nu + fu + 2) >> 2, (3 * nv + fv + 2) >> 2)
+    var x = 1
+    while x <= lastPair {
+        let tu = Int(u[near + x])
+        let tv = Int(v[near + x])
+        let cu = Int(u[far + x])
+        let cv = Int(v[far + x])
+        let avgU = nu + tu + fu + cu + 8
+        let avgV = nv + tv + fv + cv + 8
+        let aU = (avgU + 2 * (tu + fu)) >> 3
+        let bU = (avgU + 2 * (nu + cu)) >> 3
+        let aV = (avgV + 2 * (tv + fv)) >> 3
+        let bV = (avgV + 2 * (nv + cv)) >> 3
+        argb[outAt + 2 * x - 1] = yuvToArgb(Int(y[yAt + 2 * x - 1]), (aU + nu) >> 1, (aV + nv) >> 1)
+        argb[outAt + 2 * x] = yuvToArgb(Int(y[yAt + 2 * x]), (bU + tu) >> 1, (bV + tv) >> 1)
+        nu = tu
+        nv = tv
+        fu = cu
+        fv = cv
+        x += 1
+    }
+    if (width & 1) == 0 {
+        argb[outAt + width - 1] = yuvToArgb(Int(y[yAt + width - 1]), (3 * nu + fu + 2) >> 2, (3 * nv + fv + 2) >> 2)
+    }
+}
+
+/// The pixels of a VP8 bitstream as ARGB words, with the alpha of an ALPH
+/// chunk's data where there is one, or opaque.
+fn vp8Decode(_ data: U8[:], _ alpha: U8[:], hasAlpha: Bool, _ limits: ImageLimits) throws(ImageError) -> U32[>..] {
+    var decoder = VP8Decoder(data: data)
+    try decoder.readHeaders()
+    let width = decoder.width
+    let height = decoder.height
+    if width == 0 || height == 0 {
+        throw .Corrupt("a VP8 frame of \(width) by \(height)")
+    }
+    try limits.check(width: width, height: height, bytesPerPixel: 6)
+    var y: U8[>..] = []
+    var u: U8[>..] = []
+    var v: U8[>..] = []
+    try decoder.decodeFrame(&y, &u, &v)
+    let yStride = decoder.mbw * 16
+    let uvStride = decoder.mbw * 8
+    var argb = U32[>..](repeating: 0, count: width * height)
+    // The first row of chroma alone; then each pair of rows between two of
+    // chroma; then the last, if the height is even, of the last alone.
+    fancyRow(&argb, 0, y, 0, u, v, 0, 0, width)
+    var row = 1
+    while row + 1 < height {
+        let top = (row >> 1) * uvStride
+        let bottom = top + uvStride
+        fancyRow(&argb, row * width, y, row * yStride, u, v, top, bottom, width)
+        fancyRow(&argb, (row + 1) * width, y, (row + 1) * yStride, u, v, bottom, top, width)
+        row += 2
+    }
+    if (height & 1) == 0 && height > 1 {
+        let last = ((height - 1) >> 1) * uvStride
+        fancyRow(&argb, (height - 1) * width, y, (height - 1) * yStride, u, v, last, last, width)
+    }
+    if hasAlpha {
+        let plane = try alphDecode(alpha, width, height, limits)
+        for i in 0..<argb.count {
+            argb[i] = argb[i] & 0x00FF_FFFF | U32(plane[i]) << 24
+        }
+    }
+    return argb
+}
+
+/// An ALPH chunk's alpha plane (RFC 9649 §2.7.1.2): raw or of VP8L's green,
+/// its filtering undone. Its pre-processing (levels quantised) needs
+/// nothing undone, and libwebp does nothing with it unless asked to dither.
+fn alphDecode(_ data: U8[:], _ width: Int, _ height: Int, _ limits: ImageLimits) throws(ImageError) -> U8[>..] {
+    if data.count <= 1 {
+        throw .Truncated
+    }
+    let header = Int(data[0])
+    let method = header & 3
+    let filter = header >> 2 & 3
+    if method > 1 || (header >> 4 & 3) > 1 || header >> 6 != 0 {
+        throw .Corrupt("an ALPH header of \(header)")
+    }
+    var plane = U8[>..](repeating: 0, count: width * height)
+    if method == 0 {
+        if data.count - 1 < width * height {
+            throw .Truncated
+        }
+        for i in 0..<plane.count {
+            plane[i] = data[1 + i]
+        }
+    } else {
+        let argb = try vp8lDecodeStream(data[1..<data.count], width, height, limits)
+        for i in 0..<plane.count {
+            plane[i] = U8(argb[i] >> 8 & 0xFF)
+        }
+    }
+    if filter == 0 {
+        return plane
+    }
+    for row in 0..<height {
+        let at = row * width
+        if row == 0 || filter == 1 {
+            // Of the row above's first, or of 0 in the first row.
+            var pred = row == 0 ? 0 : Int(plane[at - width])
+            for i in 0..<width {
+                pred = (pred + Int(plane[at + i])) & 0xFF
+                plane[at + i] = U8(pred)
+            }
+        } else if filter == 2 {
+            for i in 0..<width {
+                plane[at + i] = U8((Int(plane[at - width + i]) + Int(plane[at + i])) & 0xFF)
+            }
+        } else {
+            var left = Int(plane[at - width])
+            var topLeft = left
+            for i in 0..<width {
+                let top = Int(plane[at - width + i])
+                let g = left + top - topLeft
+                left = (Int(plane[at + i]) + (g < 0 ? 0 : (g > 255 ? 255 : g))) & 0xFF
+                topLeft = top
+                plane[at + i] = U8(left)
+            }
+        }
+    }
+    return plane
+}
+
+/// The tokens' probabilities before a frame updates them (RFC 6386 §13.5),
+/// of each type, band, context and node.
+let vp8DefaultCoeffProbs: U8[>..] = [
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    253, 136, 254, 255, 228, 219, 128, 128, 128, 128, 128,
+    189, 129, 242, 255, 227, 213, 255, 219, 128, 128, 128,
+    106, 126, 227, 252, 214, 209, 255, 255, 128, 128, 128,
+    1, 98, 248, 255, 236, 226, 255, 255, 128, 128, 128,
+    181, 133, 238, 254, 221, 234, 255, 154, 128, 128, 128,
+    78, 134, 202, 247, 198, 180, 255, 219, 128, 128, 128,
+    1, 185, 249, 255, 243, 255, 128, 128, 128, 128, 128,
+    184, 150, 247, 255, 236, 224, 128, 128, 128, 128, 128,
+    77, 110, 216, 255, 236, 230, 128, 128, 128, 128, 128,
+    1, 101, 251, 255, 241, 255, 128, 128, 128, 128, 128,
+    170, 139, 241, 252, 236, 209, 255, 255, 128, 128, 128,
+    37, 116, 196, 243, 228, 255, 255, 255, 128, 128, 128,
+    1, 204, 254, 255, 245, 255, 128, 128, 128, 128, 128,
+    207, 160, 250, 255, 238, 128, 128, 128, 128, 128, 128,
+    102, 103, 231, 255, 211, 171, 128, 128, 128, 128, 128,
+    1, 152, 252, 255, 240, 255, 128, 128, 128, 128, 128,
+    177, 135, 243, 255, 234, 225, 128, 128, 128, 128, 128,
+    80, 129, 211, 255, 194, 224, 128, 128, 128, 128, 128,
+    1, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    246, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    255, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    198, 35, 237, 223, 193, 187, 162, 160, 145, 155, 62,
+    131, 45, 198, 221, 172, 176, 220, 157, 252, 221, 1,
+    68, 47, 146, 208, 149, 167, 221, 162, 255, 223, 128,
+    1, 149, 241, 255, 221, 224, 255, 255, 128, 128, 128,
+    184, 141, 234, 253, 222, 220, 255, 199, 128, 128, 128,
+    81, 99, 181, 242, 176, 190, 249, 202, 255, 255, 128,
+    1, 129, 232, 253, 214, 197, 242, 196, 255, 255, 128,
+    99, 121, 210, 250, 201, 198, 255, 202, 128, 128, 128,
+    23, 91, 163, 242, 170, 187, 247, 210, 255, 255, 128,
+    1, 200, 246, 255, 234, 255, 128, 128, 128, 128, 128,
+    109, 178, 241, 255, 231, 245, 255, 255, 128, 128, 128,
+    44, 130, 201, 253, 205, 192, 255, 255, 128, 128, 128,
+    1, 132, 239, 251, 219, 209, 255, 165, 128, 128, 128,
+    94, 136, 225, 251, 218, 190, 255, 255, 128, 128, 128,
+    22, 100, 174, 245, 186, 161, 255, 199, 128, 128, 128,
+    1, 182, 249, 255, 232, 235, 128, 128, 128, 128, 128,
+    124, 143, 241, 255, 227, 234, 128, 128, 128, 128, 128,
+    35, 77, 181, 251, 193, 211, 255, 205, 128, 128, 128,
+    1, 157, 247, 255, 236, 231, 255, 255, 128, 128, 128,
+    121, 141, 235, 255, 225, 227, 255, 255, 128, 128, 128,
+    45, 99, 188, 251, 195, 217, 255, 224, 128, 128, 128,
+    1, 1, 251, 255, 213, 255, 128, 128, 128, 128, 128,
+    203, 1, 248, 255, 255, 128, 128, 128, 128, 128, 128,
+    137, 1, 177, 255, 224, 255, 128, 128, 128, 128, 128,
+    253, 9, 248, 251, 207, 208, 255, 192, 128, 128, 128,
+    175, 13, 224, 243, 193, 185, 249, 198, 255, 255, 128,
+    73, 17, 171, 221, 161, 179, 236, 167, 255, 234, 128,
+    1, 95, 247, 253, 212, 183, 255, 255, 128, 128, 128,
+    239, 90, 244, 250, 211, 209, 255, 255, 128, 128, 128,
+    155, 77, 195, 248, 188, 195, 255, 255, 128, 128, 128,
+    1, 24, 239, 251, 218, 219, 255, 205, 128, 128, 128,
+    201, 51, 219, 255, 196, 186, 128, 128, 128, 128, 128,
+    69, 46, 190, 239, 201, 218, 255, 228, 128, 128, 128,
+    1, 191, 251, 255, 255, 128, 128, 128, 128, 128, 128,
+    223, 165, 249, 255, 213, 255, 128, 128, 128, 128, 128,
+    141, 124, 248, 255, 255, 128, 128, 128, 128, 128, 128,
+    1, 16, 248, 255, 255, 128, 128, 128, 128, 128, 128,
+    190, 36, 230, 255, 236, 255, 128, 128, 128, 128, 128,
+    149, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    1, 226, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    247, 192, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    240, 128, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    1, 134, 252, 255, 255, 128, 128, 128, 128, 128, 128,
+    213, 62, 250, 255, 255, 128, 128, 128, 128, 128, 128,
+    55, 93, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    202, 24, 213, 235, 186, 191, 220, 160, 240, 175, 255,
+    126, 38, 182, 232, 169, 184, 228, 174, 255, 187, 128,
+    61, 46, 138, 219, 151, 178, 240, 170, 255, 216, 128,
+    1, 112, 230, 250, 199, 191, 247, 159, 255, 255, 128,
+    166, 109, 228, 252, 211, 215, 255, 174, 128, 128, 128,
+    39, 77, 162, 232, 172, 180, 245, 178, 255, 255, 128,
+    1, 52, 220, 246, 198, 199, 249, 220, 255, 255, 128,
+    124, 74, 191, 243, 183, 193, 250, 221, 255, 255, 128,
+    24, 71, 130, 219, 154, 170, 243, 182, 255, 255, 128,
+    1, 182, 225, 249, 219, 240, 255, 224, 128, 128, 128,
+    149, 150, 226, 252, 216, 205, 255, 171, 128, 128, 128,
+    28, 108, 170, 242, 183, 194, 254, 223, 255, 255, 128,
+    1, 81, 230, 252, 204, 203, 255, 192, 128, 128, 128,
+    123, 102, 209, 247, 188, 196, 255, 233, 128, 128, 128,
+    20, 95, 153, 243, 164, 173, 255, 203, 128, 128, 128,
+    1, 222, 248, 255, 216, 213, 128, 128, 128, 128, 128,
+    168, 175, 246, 252, 235, 205, 255, 255, 128, 128, 128,
+    47, 116, 215, 255, 211, 212, 255, 255, 128, 128, 128,
+    1, 121, 236, 253, 212, 214, 255, 255, 128, 128, 128,
+    141, 84, 213, 252, 201, 202, 255, 219, 128, 128, 128,
+    42, 80, 160, 240, 162, 185, 255, 205, 128, 128, 128,
+    1, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    244, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    238, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+]
+/// The probability of each of the tokens' probabilities being updated
+/// (RFC 6386 §13.4).
+let vp8CoeffUpdateProbs: U8[>..] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    176, 246, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    223, 241, 252, 255, 255, 255, 255, 255, 255, 255, 255,
+    249, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 244, 252, 255, 255, 255, 255, 255, 255, 255, 255,
+    234, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 246, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    239, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    251, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    251, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 253, 255, 254, 255, 255, 255, 255, 255, 255,
+    250, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    217, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    225, 252, 241, 253, 255, 255, 254, 255, 255, 255, 255,
+    234, 250, 241, 250, 253, 255, 253, 254, 255, 255, 255,
+    255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    223, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    238, 253, 254, 254, 255, 255, 255, 255, 255, 255, 255,
+    255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    249, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    247, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    252, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    186, 251, 250, 255, 255, 255, 255, 255, 255, 255, 255,
+    234, 251, 244, 254, 255, 255, 255, 255, 255, 255, 255,
+    251, 251, 243, 253, 254, 255, 254, 255, 255, 255, 255,
+    255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    236, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    251, 253, 253, 254, 254, 255, 255, 255, 255, 255, 255,
+    255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    248, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    250, 254, 252, 254, 255, 255, 255, 255, 255, 255, 255,
+    248, 254, 249, 253, 255, 255, 255, 255, 255, 255, 255,
+    255, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    246, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    252, 254, 251, 254, 254, 255, 255, 255, 255, 255, 255,
+    255, 254, 252, 255, 255, 255, 255, 255, 255, 255, 255,
+    248, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255,
+    255, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    245, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 251, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    252, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 252, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    249, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+/// The probabilities of a 4×4 block's mode, of the modes above and left
+/// of it (RFC 6386 §11.5).
+let vp8ModeProbs: U8[>..] = [
+    231, 120, 48, 89, 115, 113, 120, 152, 112,
+    152, 179, 64, 126, 170, 118, 46, 70, 95,
+    175, 69, 143, 80, 85, 82, 72, 155, 103,
+    56, 58, 10, 171, 218, 189, 17, 13, 152,
+    114, 26, 17, 163, 44, 195, 21, 10, 173,
+    121, 24, 80, 195, 26, 62, 44, 64, 85,
+    144, 71, 10, 38, 171, 213, 144, 34, 26,
+    170, 46, 55, 19, 136, 160, 33, 206, 71,
+    63, 20, 8, 114, 114, 208, 12, 9, 226,
+    81, 40, 11, 96, 182, 84, 29, 16, 36,
+    134, 183, 89, 137, 98, 101, 106, 165, 148,
+    72, 187, 100, 130, 157, 111, 32, 75, 80,
+    66, 102, 167, 99, 74, 62, 40, 234, 128,
+    41, 53, 9, 178, 241, 141, 26, 8, 107,
+    74, 43, 26, 146, 73, 166, 49, 23, 157,
+    65, 38, 105, 160, 51, 52, 31, 115, 128,
+    104, 79, 12, 27, 217, 255, 87, 17, 7,
+    87, 68, 71, 44, 114, 51, 15, 186, 23,
+    47, 41, 14, 110, 182, 183, 21, 17, 194,
+    66, 45, 25, 102, 197, 189, 23, 18, 22,
+    88, 88, 147, 150, 42, 46, 45, 196, 205,
+    43, 97, 183, 117, 85, 38, 35, 179, 61,
+    39, 53, 200, 87, 26, 21, 43, 232, 171,
+    56, 34, 51, 104, 114, 102, 29, 93, 77,
+    39, 28, 85, 171, 58, 165, 90, 98, 64,
+    34, 22, 116, 206, 23, 34, 43, 166, 73,
+    107, 54, 32, 26, 51, 1, 81, 43, 31,
+    68, 25, 106, 22, 64, 171, 36, 225, 114,
+    34, 19, 21, 102, 132, 188, 16, 76, 124,
+    62, 18, 78, 95, 85, 57, 50, 48, 51,
+    193, 101, 35, 159, 215, 111, 89, 46, 111,
+    60, 148, 31, 172, 219, 228, 21, 18, 111,
+    112, 113, 77, 85, 179, 255, 38, 120, 114,
+    40, 42, 1, 196, 245, 209, 10, 25, 109,
+    88, 43, 29, 140, 166, 213, 37, 43, 154,
+    61, 63, 30, 155, 67, 45, 68, 1, 209,
+    100, 80, 8, 43, 154, 1, 51, 26, 71,
+    142, 78, 78, 16, 255, 128, 34, 197, 171,
+    41, 40, 5, 102, 211, 183, 4, 1, 221,
+    51, 50, 17, 168, 209, 192, 23, 25, 82,
+    138, 31, 36, 171, 27, 166, 38, 44, 229,
+    67, 87, 58, 169, 82, 115, 26, 59, 179,
+    63, 59, 90, 180, 59, 166, 93, 73, 154,
+    40, 40, 21, 116, 143, 209, 34, 39, 175,
+    47, 15, 16, 183, 34, 223, 49, 45, 183,
+    46, 17, 33, 183, 6, 98, 15, 32, 183,
+    57, 46, 22, 24, 128, 1, 54, 17, 37,
+    65, 32, 73, 115, 28, 128, 23, 128, 205,
+    40, 3, 9, 115, 51, 192, 18, 6, 223,
+    87, 37, 9, 115, 59, 77, 64, 21, 47,
+    104, 55, 44, 218, 9, 54, 53, 130, 226,
+    64, 90, 70, 205, 40, 41, 23, 26, 57,
+    54, 57, 112, 184, 5, 41, 38, 166, 213,
+    30, 34, 26, 133, 152, 116, 10, 32, 134,
+    39, 19, 53, 221, 26, 114, 32, 73, 255,
+    31, 9, 65, 234, 2, 15, 1, 118, 73,
+    75, 32, 12, 51, 192, 255, 160, 43, 51,
+    88, 31, 35, 67, 102, 85, 55, 186, 85,
+    56, 21, 23, 111, 59, 205, 45, 37, 192,
+    55, 38, 70, 124, 73, 102, 1, 34, 98,
+    125, 98, 42, 88, 104, 85, 117, 175, 82,
+    95, 84, 53, 89, 128, 100, 113, 101, 45,
+    75, 79, 123, 47, 51, 128, 81, 171, 1,
+    57, 17, 5, 71, 102, 57, 53, 41, 49,
+    38, 33, 13, 121, 57, 73, 26, 1, 85,
+    41, 10, 67, 138, 77, 110, 90, 47, 114,
+    115, 21, 2, 10, 102, 255, 166, 23, 6,
+    101, 29, 16, 10, 85, 128, 101, 196, 26,
+    57, 18, 10, 102, 102, 213, 34, 20, 43,
+    117, 20, 15, 36, 163, 128, 68, 1, 26,
+    102, 61, 71, 37, 34, 53, 31, 243, 192,
+    69, 60, 71, 38, 73, 119, 28, 222, 37,
+    68, 45, 128, 34, 1, 47, 11, 245, 171,
+    62, 17, 19, 70, 146, 85, 55, 62, 70,
+    37, 43, 37, 154, 100, 163, 85, 160, 1,
+    63, 9, 92, 136, 28, 64, 32, 201, 85,
+    75, 15, 9, 9, 64, 255, 184, 119, 16,
+    86, 6, 28, 5, 64, 255, 25, 248, 1,
+    56, 8, 17, 132, 137, 255, 55, 116, 128,
+    58, 15, 20, 82, 135, 57, 26, 121, 40,
+    164, 50, 31, 137, 154, 133, 25, 35, 218,
+    51, 103, 44, 131, 131, 123, 31, 6, 158,
+    86, 40, 64, 135, 148, 224, 45, 183, 128,
+    22, 26, 17, 131, 240, 154, 14, 1, 209,
+    45, 16, 21, 91, 64, 222, 7, 1, 197,
+    56, 21, 39, 155, 60, 138, 23, 102, 213,
+    83, 12, 13, 54, 192, 255, 68, 47, 28,
+    85, 26, 85, 85, 128, 128, 32, 146, 171,
+    18, 11, 7, 63, 144, 171, 4, 4, 246,
+    35, 27, 10, 146, 174, 171, 12, 26, 128,
+    190, 80, 35, 99, 180, 80, 126, 54, 45,
+    85, 126, 47, 87, 176, 51, 41, 20, 32,
+    101, 75, 128, 139, 118, 146, 116, 128, 85,
+    56, 41, 15, 176, 236, 85, 37, 9, 62,
+    71, 30, 17, 119, 118, 255, 17, 18, 138,
+    101, 38, 60, 138, 55, 70, 43, 26, 142,
+    146, 36, 19, 30, 171, 255, 97, 27, 20,
+    138, 45, 61, 62, 219, 1, 81, 188, 64,
+    32, 41, 20, 117, 151, 142, 20, 21, 163,
+    112, 19, 12, 61, 195, 128, 48, 4, 24,
+]

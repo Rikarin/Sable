@@ -1,0 +1,171 @@
+module TiffDecodeBench
+
+// Tiff.decode against .NET: an RGB TIFF of 1024 by 768, 8 bits a sample, in
+// strips of 16 rows, LZW-compressed after the horizontal predictor, part
+// gradient, part noise, part steps, part flat, decoded four times to RGBA.
+// .NET's own library has no TIFF decoder, so its port is the same algorithm
+// in C#; its file is made the same way, by the same LZW encoder below, byte
+// for byte.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.Testing
+
+let width = 1024
+let height = 768
+let rowsPerStrip = 16
+
+/// The samples both make, RGB a pixel: a row in four of a gradient, of
+/// noise, of steps, and flat.
+fn sample() -> U8[>..] {
+    var state: U32 = 1
+    var bytes: U8[>..] = []
+    bytes.reserveCapacity(width * height * 3)
+    for y in 0..<height {
+        for x in 0..<width {
+            state = state &* 1103515245 &+ 12345
+            let noise = U8(state >> 24)
+            if y % 4 == 0 {
+                bytes.append(contentsOf: [U8(x & 0xFF), U8(y & 0xFF), 40])
+            } else if y % 4 == 1 {
+                bytes.append(contentsOf: [noise, noise / 2, 255 - noise])
+            } else if y % 4 == 2 {
+                bytes.append(contentsOf: [U8(x / 8 & 0xFF), U8(x / 8 & 0xFF) &+ 3, 7])
+            } else {
+                bytes.append(contentsOf: [0, 0, 0])
+            }
+        }
+    }
+    return bytes
+}
+
+/// The code written, `width` bits, the high bit first.
+fn emit(_ code: Int, _ output: inout ByteBuffer, _ bits: inout U64, _ held: inout Int, _ width: Int) {
+    bits = bits << U64(width) | U64(code)
+    held += width
+    while held >= 8 {
+        held -= 8
+        output.writeU8(U8((bits >> U64(held)) & 0xFF))
+    }
+}
+
+/// TIFF's LZW of the bytes: codes of 9 to 12 bits, the high bit first, a
+/// clear code first and before the table is full, each width taken a code
+/// early, as libtiff writes it.
+fn lzw(_ data: U8[:]) -> U8[>..] {
+    var output = ByteBuffer()
+    var table = Dictionary<Int, Int>()
+    var bits: U64 = 0
+    var held = 0
+    var width = 9
+    var next = 258
+    emit(256, &output, &bits, &held, width)
+    var current = Int(data[0])
+    for i in 1..<data.count {
+        let c = Int(data[i])
+        let key = current << 8 | c
+        if let found = table[key] {
+            current = found
+            continue
+        }
+        emit(current, &output, &bits, &held, width)
+        table[key] = next
+        next += 1
+        if next >= 1 << width && width < 12 {
+            width += 1
+        }
+        if next == 4093 {
+            emit(256, &output, &bits, &held, width)
+            table = Dictionary<Int, Int>()
+            width = 9
+            next = 258
+        }
+        current = c
+    }
+    emit(current, &output, &bits, &held, width)
+    next += 1
+    if next >= 1 << width && width < 12 {
+        width += 1
+    }
+    emit(257, &output, &bits, &held, width)
+    if held > 0 {
+        output.writeU8(U8((bits << U64(8 - held)) & 0xFF))
+    }
+    return output.takeBytes()
+}
+
+/// The TIFF: little-endian, its strips after the header, then its IFD.
+fn file() -> U8[>..] {
+    let samples = sample()
+    let rowBytes = width * 3
+    var output = ByteBuffer(endian: .Little)
+    output.write(bytes: [0x49, 0x49, 42, 0, 0, 0, 0, 0])
+    var offsets: Int[>..] = []
+    var counts: Int[>..] = []
+    var y = 0
+    while y < height {
+        // The predictor, then LZW.
+        var strip = samples[y * rowBytes..<(y + rowsPerStrip) * rowBytes].toArray()
+        for r in 0..<rowsPerStrip {
+            var i = (r + 1) * rowBytes - 1
+            while i >= r * rowBytes + 3 {
+                strip[i] = strip[i] &- strip[i - 3]
+                i -= 1
+            }
+        }
+        let packed = lzw(strip)
+        offsets.append(output.count)
+        counts.append(packed.count)
+        output.write(bytes: packed)
+        y += rowsPerStrip
+    }
+    let ifd = output.count
+    output.writeU32(U32(ifd), at: 4)
+    let entries = 10
+    let outside = ifd + 2 + 12 * entries + 4
+    output.writeU16(U16(entries))
+    let tags: (Int, Int, Int, Int)[>..] = [(256, 4, 1, width), (257, 4, 1, height), (258, 3, 3, outside), (259, 3, 1, 5), (262, 3, 1, 2), (273, 4, offsets.count, outside + 8), (277, 3, 1, 3), (278, 4, 1, rowsPerStrip), (279, 4, counts.count, outside + 8 + 4 * offsets.count), (317, 3, 1, 2)]
+    for (tag, kind, count, value) in tags {
+        output.writeU16(U16(tag))
+        output.writeU16(U16(kind))
+        output.writeU32(U32(count))
+        if kind == 3 && count == 1 {
+            output.writeU16(U16(value))
+            output.writeU16(0)
+        } else {
+            output.writeU32(U32(value))
+        }
+    }
+    output.writeU32(0)
+    for _ in 0..<3 {
+        output.writeU16(8)
+    }
+    output.writeU16(0)
+    for o in offsets {
+        output.writeU32(U32(o))
+    }
+    for c in counts {
+        output.writeU32(U32(c))
+    }
+    return output.takeBytes()
+}
+
+fn run(_ bytes: U8[>..]) -> String {
+    var check = 0
+    for _ in 0..<4 {
+        let img = try! Tiff.decode(bytes) as Image<Rgba8>
+        var i = 0
+        while i < img.pixels.count {
+            let p = img.pixels[i]
+            check += Int(p.r) + Int(p.g) + Int(p.b) + Int(p.a)
+            i += 97
+        }
+    }
+    return "\(check)"
+}
+
+@bench
+fn measure(_ b: Bencher) {
+    let bytes = file()
+    b.check(b.iterate { run(bytes) })
+}

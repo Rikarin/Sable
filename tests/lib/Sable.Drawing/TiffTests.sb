@@ -1,0 +1,270 @@
+module TiffTests
+
+// TIFF (Sable.Drawing): Tiff.decode, decodeAnimation and the encoder, and
+// TIFF in ImageFormat and ImageInfo. images/tiff-*.tif are a picture of 19
+// by 13 that rgb below works out, written by
+// tools/conformance/drawing/tiff-fixtures.py and copied by libtiff's tiffcp
+// into each compression and layout; the rest are built here. libtiff's own
+// test images are tools/conformance/drawing's.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.Testing
+
+fn image(_ name: String) -> U8[>..] => try! File.readBytes("tests/lib/Sable.Drawing/images/" + name)
+
+/// The picture, as tiff-fixtures.py's rgb has it.
+fn rgb(_ x: Int, _ y: Int) -> (Int, Int, Int) => ((x * 13 + y * 7) & 255, (x * y * 3) & 255, ((x ^ y) * 9) & 255)
+
+fn picture(_ pixel: (Int, Int) -> Rgba16) -> Image<Rgba16> => Image<Rgba16>(width: 19, height: 13, pixel)
+
+fn eight(_ r: Int, _ g: Int, _ b: Int, _ a: Int = 255) -> Rgba16 => Rgba16(rgba8: Rgba8(r: U8(r), g: U8(g), b: U8(b), a: U8(a)))
+
+/// What each fixture holds.
+fn expected(_ name: String) -> Image<Rgba16> {
+    if name.hasPrefix("tiff-rgb8") {
+        return picture { x, y in
+            let (r, g, b) = rgb(x, y)
+            return eight(r, g, b)
+        }
+    }
+    if name.hasPrefix("tiff-rgba8") {
+        return picture { x, y in
+            let (r, g, b) = rgb(x, y)
+            return eight(r, g, b, (x * 20) & 255)
+        }
+    }
+    if name.hasPrefix("tiff-rgb16") {
+        return picture { x, y in
+            let (r, g, b) = rgb(x, y)
+            return Rgba16(r: U16(r * 256 + x), g: U16(g * 256 + x), b: U16(b * 256 + x))
+        }
+    }
+    if name.hasPrefix("tiff-grey8") {
+        return picture { x, y in eight(rgb(x, y).0, rgb(x, y).0, rgb(x, y).0) }
+    }
+    if name.hasPrefix("tiff-grey16") {
+        return picture { x, y in
+            let v = U16(rgb(x, y).0 * 251)
+            return Rgba16(r: v, g: v, b: v)
+        }
+    }
+    if name.hasPrefix("tiff-white1") {
+        return picture { x, y in (x + y) % 3 == 0 ? eight(0, 0, 0) : eight(255, 255, 255) }
+    }
+    if name.hasPrefix("tiff-grey2") {
+        return picture { x, y in eight((x + y) % 4 * 85, (x + y) % 4 * 85, (x + y) % 4 * 85) }
+    }
+    if name.hasPrefix("tiff-palette4") {
+        return picture { x, y in
+            let i = (x + 2 * y) % 16
+            return Rgba16(r: U16(i * 4000), g: U16(65535 - i * 4000), b: U16((i * 9000) & 0xFFFF))
+        }
+    }
+    // CMYK, its K of each row.
+    return picture { x, y in
+        let (c, m, ye) = rgb(x, y)
+        let k = 255 - ((y * 19) & 255)
+        return eight((255 - c) * k / 255, (255 - m) * k / 255, (255 - ye) * k / 255)
+    }
+}
+
+@test(arguments: ["tiff-rgb8.tif", "tiff-rgb8-lzw-predictor-tiles-be.tif", "tiff-rgb8-packbits-planar.tif", "tiff-rgb8-deflate.tif", "tiff-rgba8-lzw.tif", "tiff-rgb16-deflate-predictor-be.tif", "tiff-grey8-lzw-tiles.tif", "tiff-grey16.tif", "tiff-white1-packbits.tif", "tiff-grey2.tif", "tiff-palette4-lzw.tif", "tiff-cmyk8-deflate.tif"])
+fn decodesAsTiffcpWrote(_ name: String) throws(ImageError) {
+    let bytes = image(name)
+    expect(ImageFormat.detect(bytes) == .Tiff)
+    let img = try Image<Rgba16>.decode(bytes)
+    expect(img == expected(name), "\(name): its pixels")
+    // And back, through the encoder, each way.
+    for compression in [TiffCompression.None, .Deflate] {
+        expect((try Tiff.decode(Tiff.encode(img, compression: compression)) as Image<Rgba16>) == img, "\(name) encoded again")
+    }
+}
+
+@test(arguments: [
+    ("tiff-rgb8.tif", 8, false),
+    ("tiff-rgba8-lzw.tif", 8, true),
+    ("tiff-rgb16-deflate-predictor-be.tif", 16, false),
+    ("tiff-white1-packbits.tif", 1, false),
+    ("tiff-palette4-lzw.tif", 4, false),
+])
+fn infoIsReadFromTheIfd(_ name: String, _ depth: Int, _ alpha: Bool) throws(ImageError) {
+    expect(try ImageInfo.read(image(name)) == ImageInfo(width: 19, height: 13, format: .Tiff, bitDepth: depth, hasAlpha: alpha))
+}
+
+@test
+fn pagesAreFrames() throws(ImageError) {
+    let bytes = image("tiff-pages.tif")
+    let pages = try Tiff.decodeAnimation(bytes) as Animation<Rgba16>
+    require(pages.frames.count == 2)
+    expect(pages.frames[0].image == expected("tiff-grey8"))
+    expect(pages.frames[1].image == expected("tiff-rgb8"))
+    expect(try ImageInfo.read(bytes).frameCount == 2)
+    expect(try Image<Rgba16>.decode(bytes) == expected("tiff-grey8"))
+    let again = try Tiff.decodeAnimation(Tiff.encodeAnimation(pages)) as Animation<Rgba16>
+    expect(again == pages)
+    // The limits bound every page together.
+    expectThrows(ImageError.TooLarge(width: 19, height: 13)) { _ = try Tiff.decodeAnimation(bytes, limits: ImageLimits(maximumBytes: 19 * 13 * 8 + 100)) as Animation<Rgba16> }
+}
+
+@test
+fn eachKindOfPixelIsWritten() throws(ImageError) {
+    let colour = Image<Rgba8>(width: 300, height: 250) { x, y in Rgba8(r: U8(x & 255), g: U8(y & 255), b: U8((x * y) & 255), a: U8((x + y) & 255)) }
+    // Strips of 64 KiB: several of them.
+    expect((try Tiff.decode(Tiff.encode(colour)) as Image<Rgba8>) == colour)
+    let opaque = colour.converted(to: Rgb8.self)
+    expect((try Tiff.decode(Tiff.encode(opaque, compression: .None)) as Image<Rgb8>) == opaque)
+    let grey = colour.converted(to: La8.self)
+    expect((try Tiff.decode(Tiff.encode(grey)) as Image<La8>) == grey)
+    let wide = Image<Rgba16>(width: 40, height: 30) { x, y in Rgba16(r: U16(x * 1600), g: U16(y * 2100), b: 65535, a: U16(x * y * 50)) }
+    expect((try Tiff.decode(Tiff.encode(wide)) as Image<Rgba16>) == wide)
+    let info = try ImageInfo.read(Tiff.encode(wide))
+    expect(info.bitDepth == 16 && info.hasAlpha)
+    // A premultiplied image is written straight.
+    expect((try Tiff.decode(Tiff.encode(colour.premultiplied())) as Image<Rgba8>) == colour.premultiplied().unpremultiplied())
+    expect(ImageFormat.forExtension("TIF") == .Tiff && ImageFormat.Tiff.fileExtension == "tiff")
+    expect(colour.encoded(as: .Tiff) == Tiff.encode(colour))
+}
+
+// A TIFF of the entries, little- or big-endian: each a tag, a type, a count
+// and a value or offset, then the data.
+fn tiff(_ big: Bool, _ entries: (Int, Int, Int, Int)[>..], _ data: U8[:] = [], magic: Int = 42) -> U8[>..] {
+    var output = ByteBuffer(endian: big ? .Big : .Little)
+    let order: U8 = big ? 0x4D : 0x49
+    output.write(bytes: [order, order])
+    output.writeU16(U16(magic))
+    output.writeU32(8)
+    output.writeU16(U16(entries.count))
+    for (tag, kind, count, value) in entries {
+        output.writeU16(U16(tag))
+        output.writeU16(U16(kind))
+        output.writeU32(U32(count))
+        if kind == 3 && count == 1 {
+            output.writeU16(U16(value))
+            output.writeU16(0)
+        } else {
+            output.writeU32(U32(value))
+        }
+    }
+    output.writeU32(0)
+    output.write(bytes: data)
+    return output.takeBytes()
+}
+
+/// A grey TIFF of 2 by 2, 8 bits, its pixels after an IFD of the entries
+/// and these.
+fn grey(_ big: Bool, _ more: (Int, Int, Int, Int)[>..], compression: Int = 1, data: U8[>..] = [10, 20, 30, 40]) -> U8[>..] {
+    var entries: (Int, Int, Int, Int)[>..] = [(256, 3, 1, 2), (257, 3, 1, 2), (258, 3, 1, 8), (259, 3, 1, compression), (262, 3, 1, 1)]
+    let count = 5 + 3 + more.count
+    let start = 8 + 2 + 12 * count + 4
+    entries.append((273, 4, 1, start))
+    entries.append((277, 3, 1, 1))
+    entries.append((279, 4, 1, data.count))
+    entries.append(contentsOf: more)
+    return tiff(big, entries, data)
+}
+
+@test
+fn orientationIsTheIfds() throws(ImageError) {
+    for big in [false, true] {
+        let bytes = grey(big, [(274, 3, 1, 6)])
+        expect(try ImageInfo.read(bytes).orientation == .Rotated90)
+        let turned = try Tiff.decode(bytes) as Image<L8>
+        // Turned a quarter clockwise: the left column is the top row.
+        expect(turned.width == 2 && turned[0, 0].value == 30 && turned[1, 0].value == 10, "turned, big-endian \(big)")
+        let stored = try Tiff.decode(bytes, applyOrientation: false) as Image<L8>
+        expect(stored[1, 0].value == 20)
+        expect(try Image<L8>.decode(bytes) == turned)
+    }
+}
+
+@test
+fn packBitsRunsAndLiterals() throws(ImageError) {
+    // A run of three 7s (-2), then a literal of one 9.
+    let bytes = grey(false, [], compression: 32773, data: [0xFE, 7, 0, 9])
+    let img = try Tiff.decode(bytes) as Image<L8>
+    expect(img.pixels.map { $0.value } == [7, 7, 7, 9])
+    expectThrows(ImageError.Truncated) { _ = try Tiff.decode(grey(false, [], compression: 32773, data: [0xFE, 7])) as Image<L8> }
+}
+
+@test(arguments: [
+    ((259, 3, 1, 7), ImageError.Unsupported("JPEG inside a TIFF")),
+    ((259, 3, 1, 4), .Unsupported("TIFF compression 4")),
+    ((339, 3, 1, 3), .Unsupported("floating-point samples")),
+    ((339, 3, 1, 2), .Unsupported("TIFF sample format 2")),
+    ((262, 3, 1, 6), .Unsupported("YCbCr in a TIFF")),
+    ((262, 3, 1, 8), .Unsupported("photometric interpretation 8")),
+    ((258, 3, 1, 12), .Unsupported("12 bits a sample")),
+    ((284, 3, 1, 3), .Corrupt("planar configuration 3")),
+    ((317, 3, 1, 3), .Unsupported("the floating-point predictor")),
+    ((317, 3, 1, 9), .Corrupt("predictor 9")),
+    ((266, 3, 1, 3), .Corrupt("fill order 3")),
+    ((256, 3, 1, 0), .Corrupt("a size of 0 by 2")),
+    ((277, 3, 1, 0), .Corrupt("0 samples a pixel")),
+    ((262, 3, 1, 2), .Corrupt("1 samples for 3 of colour")),
+    ((262, 3, 1, 3), .Corrupt("a colour map of 0 for 8 bits")),
+    ((262, 3, 1, 5), .Corrupt("1 samples for 4 of colour")),
+    ((258, 3, 0, 0), .Corrupt("no BitsPerSample")),
+    ((256, 5, 1, 0), .Corrupt("tag 256 of type 5")),
+    ((34675, 99, 1, 0), .Corrupt("field type 99")),
+])
+fn whatIsNotReadIsSaid(_ entry: (Int, Int, Int, Int), _ error: ImageError) {
+    // The entry later in the IFD takes the place of the one before it.
+    expectThrows(error) { _ = try Tiff.decode(grey(false, [entry])) as Image<L8> }
+}
+
+@test
+fn brokenFilesAreRefused() {
+    expectThrows(ImageError.Unsupported("an ink set other than CMYK")) { _ = try Tiff.decode(grey(false, [(262, 3, 1, 5), (332, 3, 1, 2)])) as Image<L8> }
+    expectThrows(ImageError.Unsupported("BigTIFF")) { _ = try Image<L8>.decode(tiff(false, [], magic: 43)) }
+    expectThrows(ImageError.UnknownFormat) { _ = try Tiff.decode([0x49, 0x49, 7, 0, 8, 0, 0, 0]) as Image<L8> }
+    expectThrows(ImageError.Truncated) { _ = try Tiff.decode([0x49, 0x49, 42]) as Image<L8> }
+    expectThrows(ImageError.Truncated) { _ = try Tiff.decode([0x49, 0x49, 42, 0, 8]) as Image<L8> }
+    expectThrows(ImageError.UnknownFormat) { _ = try Tiff.decode([0x50, 0x49, 42, 0]) as Image<L8> }
+    expectThrows(ImageError.Corrupt("no IFD")) { _ = try Tiff.decode([0x49, 0x49, 42, 0, 0, 0, 0, 0]) as Image<L8> }
+    expectThrows(ImageError.Corrupt("an IFD at 4")) { _ = try Tiff.decode([0x49, 0x49, 42, 0, 4, 0, 0, 0]) as Image<L8> }
+    expectThrows(ImageError.Corrupt("no PhotometricInterpretation")) { _ = try Tiff.decode(tiff(false, [(256, 3, 1, 1), (257, 3, 1, 1)])) as Image<L8> }
+    expectThrows(ImageError.Corrupt("1 offsets and 1 counts for 2 strips")) { _ = try Tiff.decode(grey(false, [(278, 3, 1, 1)])) as Image<L8> }
+    // An IFD whose next is itself loops.
+    var looped = grey(false, [])
+    let next = 8 + 2 + 12 * 8
+    looped[next] = 8
+    expectThrows(ImageError.Corrupt("IFDs that loop, at 8")) { _ = try Tiff.decodeAnimation(looped) as Animation<L8> }
+    // Its first page is still read.
+    expect((try? Tiff.decode(looped) as Image<L8>) != none)
+    expectThrows(ImageError.TooLarge(width: 2, height: 2)) { _ = try Tiff.decode(grey(false, []), limits: ImageLimits(maximumWidth: 1)) as Image<L8> }
+}
+
+@test
+fn lzwOfTheOldKindIsUnsupported() {
+    expectThrows(ImageError.Unsupported("LZW of the old, low-bit-first kind")) { _ = try Tiff.decode(grey(false, [], compression: 5, data: [0x00, 0x01, 0x02, 0x03])) as Image<L8> }
+    // A code before any entry, and a code past those in use.
+    expectThrows(ImageError.Corrupt("LZW code 300 before any entry")) { _ = try Tiff.decode(grey(false, [], compression: 5, data: [0x80, 0x4B, 0x00, 0x00])) as Image<L8> }
+}
+
+@test(arguments: ["tiff-rgb8.tif", "tiff-rgb8-lzw-predictor-tiles-be.tif", "tiff-rgb8-packbits-planar.tif", "tiff-rgba8-lzw.tif", "tiff-rgb16-deflate-predictor-be.tif", "tiff-white1-packbits.tif", "tiff-palette4-lzw.tif", "tiff-cmyk8-deflate.tif", "tiff-pages.tif"])
+fn everyTruncationIsATypedError(_ name: String) {
+    let bytes = image(name)
+    for cut in 0..<bytes.count {
+        do {
+            _ = try Tiff.decodeAnimation(bytes[0..<cut]) as Animation<Rgba8>
+            expect(false, "\(name) cut to \(cut) bytes is read")
+        } catch {
+            expect(error == .Truncated || error == .UnknownFormat || error.description().hasPrefix("the image is corrupt"), "\(name) cut to \(cut): \(error)")
+        }
+    }
+}
+
+@test(arguments: ["tiff-rgb8-lzw-predictor-tiles-be.tif", "tiff-rgb8-packbits-planar.tif", "tiff-rgb16-deflate-predictor-be.tif", "tiff-palette4-lzw.tif", "tiff-pages.tif"])
+fn byteFlipsNeverTrap(_ name: String) {
+    let bytes = image(name)
+    let limits = ImageLimits(maximumBytes: 1 << 22)
+    var state: U32 = 7
+    for at in 0..<bytes.count {
+        var flipped = bytes
+        state = state &* 1103515245 &+ 12345
+        flipped[at] ^= U8(state >> 24) | 1
+        _ = try? Tiff.decodeAnimation(flipped, limits: limits) as Animation<Rgba8>
+        _ = try? ImageInfo.read(flipped)
+    }
+}

@@ -121,26 +121,19 @@ public static partial class CppBindgen {
 
             arguments.AddRange(clangArguments);
             arguments.Add(unit);
-            var start = new ProcessStartInfo(CompilerPath) { RedirectStandardOutput = true, RedirectStandardError = true };
-            foreach (var argument in arguments) {
-                start.ArgumentList.Add(argument);
+
+            // An older clang (Ubuntu 24.04's, Xcode 16's) has no
+            // -skip-function-bodies: its dump has the bodies too, which say
+            // nothing that is bound.
+            var (exitCode, output, errors) = DumpWith(arguments);
+            if (exitCode != 0 && errors.Contains("-skip-function-bodies", StringComparison.Ordinal)) {
+                var skip = arguments.IndexOf("-skip-function-bodies");
+                arguments.RemoveRange(skip - 1, 2);
+                (exitCode, output, errors) = DumpWith(arguments);
             }
 
-            NativeBuild.LogCommand(start.FileName, [..start.ArgumentList]);
-            byte[] output;
-            try {
-                using var process = Process.Start(start) ?? throw new BindgenException($"could not run '{CompilerPath}'");
-                var errors = process.StandardError.ReadToEndAsync();
-                using var buffer = new MemoryStream();
-                process.StandardOutput.BaseStream.CopyTo(buffer);
-                process.WaitForExit();
-                if (process.ExitCode != 0) {
-                    throw new BindgenException($"clang could not read the headers:\n{errors.Result.TrimEnd()}");
-                }
-
-                output = buffer.ToArray();
-            } catch (System.ComponentModel.Win32Exception) {
-                throw new BindgenException($"cannot run '{CompilerPath}', which reads the headers; set CXX to a clang++");
+            if (exitCode != 0) {
+                throw new BindgenException($"clang could not read the headers:\n{errors.TrimEnd()}");
             }
 
             // A dump filtered by name is one JSON value for each declaration it matched.
@@ -155,6 +148,26 @@ public static partial class CppBindgen {
             return values;
         } finally {
             directory.Delete(true);
+        }
+    }
+
+    /// <summary>clang run with <paramref name="arguments" />: how it exited, the dump it wrote, and what it said.</summary>
+    static (int ExitCode, byte[] Output, string Errors) DumpWith(IReadOnlyList<string> arguments) {
+        var start = new ProcessStartInfo(CompilerPath) { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var argument in arguments) {
+            start.ArgumentList.Add(argument);
+        }
+
+        NativeBuild.LogCommand(start.FileName, [..start.ArgumentList]);
+        try {
+            using var process = Process.Start(start) ?? throw new BindgenException($"could not run '{CompilerPath}'");
+            var errors = process.StandardError.ReadToEndAsync();
+            using var buffer = new MemoryStream();
+            process.StandardOutput.BaseStream.CopyTo(buffer);
+            process.WaitForExit();
+            return (process.ExitCode, buffer.ToArray(), errors.Result);
+        } catch (System.ComponentModel.Win32Exception) {
+            throw new BindgenException($"cannot run '{CompilerPath}', which reads the headers; set CXX to a clang++");
         }
     }
 

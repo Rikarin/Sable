@@ -11,8 +11,29 @@ public sealed class CppFactAttribute : FactAttribute {
     public CppFactAttribute() {
         if (!Programs.CanBuild || !CppBindgen.IsAvailable()) {
             Skip = $"No C++ compiler: '{CppBindgen.CompilerPath}' does not run (set CXX to a clang++)";
+        } else if (LibraryProblem.Value is { } problem) {
+            Skip = $"'{CppBindgen.CompilerPath}' cannot use this machine's C++ library: {problem}";
         }
     }
+
+    /// <summary>
+    ///     Why the compiler cannot read &lt;string&gt;, if it cannot: Windows
+    ///     runners have had an MSVC library newer than their clang accepts
+    ///     (STL1000).
+    /// </summary>
+    internal static readonly Lazy<string?> LibraryProblem = new(static () => {
+        var directory = Directory.CreateTempSubdirectory("sable-cpp-probe-");
+        try {
+            var source = Path.Combine(directory.FullName, "probe.cpp");
+            File.WriteAllText(source, "#include <string>\n#include <vector>\n");
+            using var process = Process.Start(new ProcessStartInfo(CppBindgen.CompilerPath, ["-std=c++17", "-fsyntax-only", source]) { RedirectStandardError = true })!;
+            var errors = process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            return process.ExitCode == 0 ? null : errors.Split('\n').FirstOrDefault(static l => l.Contains("error", StringComparison.Ordinal))?.Trim() ?? "it fails";
+        } finally {
+            directory.Delete(true);
+        }
+    });
 }
 
 /// <summary>

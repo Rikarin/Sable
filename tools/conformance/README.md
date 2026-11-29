@@ -15,7 +15,7 @@ python3 -I tools/conformance/yaml/run.py data/yaml-test-suite
 python3 -I tools/conformance/xml/run.py data/xmlconf
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
-python3 -I tools/conformance/drawing/run.py data/pngsuite
+python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
@@ -102,7 +102,7 @@ it out: MIT. Python's zlib is the third. Corpus files (Silesia's, say) are
 compressed at every level and read by the `gzip`, `zstd` and `brotli` commands
 that are there, and theirs here.
 
-## drawing: PngSuite
+## drawing: PngSuite and the APNG tests
 
 `data/pngsuite/`, http://www.schaik.com/pngsuite/PngSuite-2017jul19.tgz
 unpacked (SHA-256 `0294b244…37bfdc8`): Willem van Schaik's images of every
@@ -110,6 +110,15 @@ colour type, bit depth, interlacing, filter, chunk order and size, and 14
 corrupt ones; free to use. Each good image is decoded and compared with what a
 small PNG reader in `run.py`, on Python's zlib, makes of it, and encoded again
 as PNG, QOI and BMP; each corrupt one must be refused.
+
+`data/apng/` (the script's second argument), `000.png` to `060.png` of
+Philip Taylor's APNG tests, https://philip.html5.org/tests/apng/tests.html,
+each fetched beside the page (the 61 files, concatenated in order, SHA-256
+`d0d19839…207c341`); no licence is stated, so they are not copied here. The
+frames of each valid image are compared with what the reader in `run.py`
+makes of them, put together by the frame controls, with their delays, and
+encoded again as APNG; the last frame must show what the page says it does.
+Each invalid one's frames must be refused, and its default image still read.
 
 ## hashing: xxHash's sanity vectors, and the CRC catalogue
 

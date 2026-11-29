@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Sable.Drawing's PNG decoder against Willem van Schaik's PngSuite.
+"""Sable.Drawing's PNG decoder against Willem van Schaik's PngSuite, and its
+APNG decoder and encoder against Philip Taylor's APNG tests.
 
-    python3 -I tools/conformance/drawing/run.py <data>
+    python3 -I tools/conformance/drawing/run.py <data> [<apng>]
 
 <data> is PngSuite unpacked (README.md says where it is from). Each image
 whose name starts with "x" is corrupt and must be refused; every other one
@@ -9,7 +10,13 @@ must decode to the pixels that the small PNG reader below makes of it (with
 Python's zlib), as 16-bit RGBA, and come back the same from the PNG, QOI and
 BMP encoders. The reader is written from the specification, apart from
 Sable's, so that the two are not wrong the same way; it does nothing with
-gamma or colour profiles, as the decoder does not."""
+gamma or colour profiles, as the decoder does not.
+
+<apng> holds the APNG tests' images, 000.png to 060.png. Each valid one's
+frames must be what the reader, putting them together as APNG says, makes
+of them, within 1.5/255, come back the same from the APNG encoder, and its
+last frame be what the tests' page says it shows; each invalid one's frames
+must be refused, and its default image still read."""
 
 import pathlib
 import struct
@@ -30,22 +37,36 @@ def paeth(a, b, c):
     return a if pa <= pb and pa <= pc else (b if pb <= pc else c)
 
 
-def reference(data):
-    """The image's width, height and 16-bit RGBA pixels, big-endian."""
+def chunks_of(data):
+    """The chunks, each its kind and its data, in order."""
     at = 8
-    chunks = {}
-    idat = b""
+    found = []
     while at < len(data):
         length, kind = struct.unpack(">I4s", data[at:at + 8])
-        body = data[at + 8:at + 8 + length]
+        found.append((kind, data[at + 8:at + 8 + length]))
         at += 12 + length
+        if kind == b"IEND":
+            break
+    return found
+
+
+def reference(data):
+    """The image's width, height and 16-bit RGBA pixels, big-endian."""
+    chunks = {}
+    idat = b""
+    for kind, body in chunks_of(data):
         if kind == b"IDAT":
             idat += body
-        elif kind == b"IEND":
-            break
         else:
             chunks.setdefault(kind, body)
-    width, height, depth, colour, _, _, interlace = struct.unpack(">IIBBBBB", chunks[b"IHDR"])
+    width, height, _, _, _, _, _ = struct.unpack(">IIBBBBB", chunks[b"IHDR"])
+    return width, height, b"".join(struct.pack(">4H", *p) for p in raster(chunks, width, height, idat))
+
+
+def raster(chunks, width, height, idat):
+    """The pixels, 16-bit RGBA, of an image of the size, the IHDR's depth and
+    colour type and the palette and key of the chunks, whose data is idat."""
+    _, _, depth, colour, _, _, interlace = struct.unpack(">IIBBBBB", chunks[b"IHDR"])
     channels = CHANNELS[colour]
     bits = channels * depth
     stride = max(1, bits // 8)
@@ -107,7 +128,138 @@ def reference(data):
                     else:
                         pixel = [v * 257 for v in s]
                 out[(y0 + j * dy) * width + x0 + i * dx] = pixel
-    return width, height, b"".join(struct.pack(">4H", *p) for p in out)
+    return out
+
+
+def over(s, d):
+    """Straight-alpha source over destination, in [0, 1]."""
+    sa, da = s[3], d[3]
+    a = sa + da * (1 - sa)
+    if a == 0:
+        return [0.0, 0.0, 0.0, 0.0]
+    return [(s[k] * sa + d[k] * da * (1 - sa)) / a for k in range(3)] + [a]
+
+
+def animation_reference(data):
+    """An APNG's frames, each the canvas as it is shown, in [0, 1], and
+    their delays in seconds, its frames put
+    together as APNG says, from its chunks alone (frames without acTL are
+    not an animation): no rule of it is checked, as the suite's images
+    that keep to them are the only ones asked of."""
+    chunks = {}
+    frames = []
+    default = b""
+    # Whether the default image is the first frame: an fcTL before IDAT.
+    first = False
+    for kind, body in chunks_of(data):
+        if kind == b"fcTL":
+            first = first or not default and not frames
+            frames.append([struct.unpack(">IIIIIHHBB", body), b""])
+        elif kind == b"fdAT":
+            frames[-1][1] += body[4:]
+        elif kind == b"IDAT":
+            default += body
+        else:
+            chunks.setdefault(kind, body)
+    if first:
+        frames[0][1] = default
+    width, height = struct.unpack(">II", chunks[b"IHDR"][:8])
+    if b"acTL" not in chunks:
+        frames = [[(0, width, height, 0, 0, 0, 0, 0, 0), default]]
+    canvas = [[0.0] * 4 for _ in range(width * height)]
+    shown = []
+    for index, ((_, w, h, x0, y0, _, _, dispose, blend), idat) in enumerate(frames):
+        pixels = raster(chunks, w, h, idat)
+        before = [p[:] for p in canvas]
+        for y in range(h):
+            for x in range(w):
+                s = [v / 65535 for v in pixels[y * w + x]]
+                at = (y0 + y) * width + x0 + x
+                canvas[at] = over(s, canvas[at]) if blend == 1 else s
+        shown.append([p[:] for p in canvas])
+        if dispose == 1 or (dispose == 2 and index == 0):
+            for y in range(h):
+                for x in range(w):
+                    canvas[(y0 + y) * width + x0 + x] = [0.0] * 4
+        elif dispose == 2:
+            canvas = before
+    delays = [n / (d or 100) for (_, _, _, _, _, n, d, _, _), _ in frames] if b"acTL" in chunks else [0.0]
+    return width, height, shown, delays
+
+
+# The APNG test images (https://philip.html5.org/tests/apng/tests.html) that
+# keep to the rules, and what their last frame shows where it is one colour,
+# 8-bit RGBA; none for those whose pixels the reference alone says. Each
+# other one breaks a rule: its frames must be refused, and its default image
+# read, which is green, but where it has none, or none of its size.
+GREEN = (0, 255, 0, 255)
+CLEAR = (0, 0, 0, 0)
+APNG_VALID = {
+    0: GREEN, 1: GREEN, 2: GREEN, 3: GREEN, 4: GREEN, 5: GREEN, 6: GREEN, 7: GREEN, 8: CLEAR, 9: GREEN,
+    10: GREEN, 11: GREEN, 12: CLEAR, 13: GREEN, 14: CLEAR, 15: None, 16: GREEN, 17: GREEN, 18: CLEAR, 19: None,
+    20: GREEN, 21: GREEN, 22: None, 23: None, 24: GREEN, 25: None, 26: None, 27: None, 28: None, 29: None,
+    30: None, 31: None, 32: None, 33: None, 34: None, 35: None, 36: GREEN, 37: GREEN, 38: None,
+}
+# Frames that are read as a still image: an fcTL and fdAT without acTL.
+APNG_STILL = {39}
+# Invalid with no default image to show, or one of another size.
+APNG_NO_DEFAULT = {45, 58}
+
+
+def narrow(v):
+    return (v * 255 + 32895) >> 16
+
+
+def apng(program, data, tally, scratch):
+    """The APNG test images against the reference above."""
+    images = sorted(data.glob("[0-9][0-9][0-9].png"))
+    if not images:
+        sys.exit(f"no APNG test image in {data}")
+    requests = []
+    for path in images:
+        requests.append(f"animation\t{path}\t{scratch / (path.stem + '.frames')}")
+        requests.append(f"decode\t{path}\t{scratch / (path.stem + '.rgba')}")
+    replies = ask(program, requests)
+    for k, path in enumerate(images):
+        number = int(path.stem)
+        frames, default = replies[2 * k], replies[2 * k + 1]
+        if number not in APNG_VALID and number not in APNG_STILL:
+            tally.check("APNG broken refused", frames.startswith("error"), f"{path.name}: {frames}")
+            if number in APNG_NO_DEFAULT:
+                tally.check("APNG broken, default image", default.startswith("error"), f"{path.name}: {default}")
+            else:
+                pixels = (scratch / (path.stem + ".rgba")).read_bytes() if not default.startswith("error") else b""
+                green = struct.pack(">4H", 0, 65535, 0, 65535)
+                tally.check("APNG broken, default image", len(pixels) > 0 and pixels == green * (len(pixels) // 8), f"{path.name}: {default}")
+            continue
+        if frames.startswith("error") or frames.startswith("other"):
+            tally.check("APNG frames", False, f"{path.name}: {frames}")
+            continue
+        count, width, height = (int(v) for v in frames.split()[:3])
+        made = (scratch / (path.stem + ".frames")).read_bytes()
+        if number in APNG_STILL:
+            tally.check("APNG frames", count == 1 and made == struct.pack(">4H", 0, 65535, 0, 65535) * (width * height), f"{path.name}: {frames}")
+            continue
+        rw, rh, shown, delays = animation_reference(path.read_bytes())
+        values = struct.unpack(">%dH" % (len(made) // 2), made)
+        worst = 0.0
+        if count != len(shown) or (width, height) != (rw, rh):
+            tally.check("APNG frames", False, f"{path.name}: {frames}, where the reference has {len(shown)} of {rw} by {rh}")
+            continue
+        for f, canvas in enumerate(shown):
+            for i, want in enumerate(canvas):
+                got = [v / 65535 for v in values[(f * width * height + i) * 4:(f * width * height + i) * 4 + 4]]
+                # Compared premultiplied: a colour of no alpha is no colour.
+                worst = max([worst, abs(got[3] - want[3])] + [abs(got[c] * got[3] - want[c] * want[3]) for c in range(3)])
+        tally.check("APNG frames", worst <= 1.5 / 255, f"{path.name}: {worst * 255:.2f} of 255 from the reference")
+        read = [float(v) for v in frames.split()[4:]]
+        tally.check("APNG delays", len(read) == len(delays) and all(abs(a - b) < 1e-9 for a, b in zip(read, delays)), f"{path.name}: {read} where the fcTLs say {delays}")
+        expected = APNG_VALID[number]
+        if expected is None:
+            continue
+        last = values[(count - 1) * width * height * 4:]
+        solid = all(tuple(narrow(last[i * 4 + c]) for c in range(4)) == expected or (expected == CLEAR and narrow(last[i * 4 + 3]) == 0) for i in range(width * height))
+        tally.check("APNG last frame as the suite says", solid, f"{path.name}: not all {expected}")
 
 
 def main():
@@ -119,6 +271,8 @@ def main():
     tally = Tally()
     with tempfile.TemporaryDirectory(prefix="sable-drawing-") as directory:
         scratch = pathlib.Path(directory)
+        if len(sys.argv) > 2:
+            apng(program, pathlib.Path(sys.argv[2]), tally, scratch)
         requests = [f"decode\t{path}\t{scratch / (path.stem + '.rgba')}" for path in images]
         for path, reply in zip(images, ask(program, requests)):
             if path.name.startswith("x"):

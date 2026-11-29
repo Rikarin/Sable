@@ -1,0 +1,654 @@
+module Sable.Drawing
+
+import Sable.IO
+import Sable.Text
+
+/// A glyph of a font: its index in the font's glyphs, 0 being the one drawn
+/// for a character the font lacks (`.notdef`).
+///
+/// ```sable
+/// let g = GlyphID(36)
+/// assert(g.value == 36 && g != GlyphID.notdef)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct GlyphID: Sendable {
+    /// The index.
+    public var value: U16
+
+    /// The glyph of the index.
+    public init(_ value: U16) {
+        self.value = value
+    }
+
+    /// Glyph 0, drawn for what a font has no glyph of.
+    public static var notdef: GlyphID => GlyphID(0)
+}
+
+/// How a font's lines are spaced, in its units: `unitsPerEm` of them are
+/// the size it is drawn at. The ascender is above the baseline (positive),
+/// the descender below it (negative); a line is ascender - descender +
+/// lineGap high. They are OS/2's typographic metrics where it says to use
+/// them, otherwise `hhea`'s, as browsers take them.
+///
+/// ```sable
+/// let m = FontMetrics(unitsPerEm: 2048, ascender: 1854, descender: -434, lineGap: 67)
+/// assert(m.lineHeight == 2355)
+/// assert(m.scale(forSize: 16) == 16.0 / 2048.0)
+/// ```
+@derive(Equatable, Debug)
+public struct FontMetrics: Sendable {
+    /// How many units the em square is.
+    public var unitsPerEm: Int
+
+    /// How far above the baseline the line reaches.
+    public var ascender: Int
+
+    /// How far below it, negative.
+    public var descender: Int
+
+    /// The space between one line's descender and the next one's ascender.
+    public var lineGap: Int
+
+    /// How high a lowercase x is, and a capital: from OS/2 (version 2 on).
+    public var xHeight: Int?
+    public var capHeight: Int?
+
+    /// The metrics.
+    public init(unitsPerEm: Int, ascender: Int, descender: Int, lineGap: Int, xHeight: Int? = none, capHeight: Int? = none) {
+        self.unitsPerEm = unitsPerEm
+        self.ascender = ascender
+        self.descender = descender
+        self.lineGap = lineGap
+        self.xHeight = xHeight
+        self.capHeight = capHeight
+    }
+
+    /// From one baseline to the next.
+    public var lineHeight: Int => ascender - descender + lineGap
+
+    /// Pixels a unit, for the font drawn `size` pixels to the em.
+    public fn scale(forSize size: F32) -> F32 => size / F32(unitsPerEm)
+}
+
+/// A TrueType or OpenType font (an sfnt), read from its bytes: its
+/// characters' glyphs (`cmap`), their advances (`hmtx`) and outlines
+/// (`glyf`), the kerning of pairs (`kern`), its metrics (`head`, `hhea`,
+/// `OS/2`, `post`) and names (`name`). A font is untrusted: every read is
+/// bounded, and what is malformed throws a `FontError`, at once for the
+/// tables, or when a glyph is outlined for its data. Outlines are glyf's
+/// quadratics or, in an OpenType font of CFF outlines ('OTTO'), the `CFF `
+/// table's cubics; CFF2's (variable fonts) are not read, and throw
+/// `.Unsupported`.
+///
+/// ```sable
+/// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+/// assert(font.family == "Sable Test Sans" && font.style == "Regular")
+/// let a = font.glyph(for: 'A')!
+/// assert(font.advance(of: a) == 1366 && font.metrics.unitsPerEm == 2048)
+/// assert(font.kerning(a, font.glyph(for: 'V')!) == -152)
+/// let outline = try! font.outline(of: a)
+/// assert(outline.bounds.width > 1000)
+/// ```
+public struct Font: Sendable {
+    let bytes: U8[>..]
+
+    /// How many glyphs it has.
+    public internal(set) var glyphCount: Int
+
+    /// The spacing of its lines.
+    public internal(set) var metrics: FontMetrics
+
+    /// The family's name ("Liberation Sans") and the style's ("Bold
+    /// Italic"): the typographic ones where there are, else the legacy
+    /// ones; empty where the font names none.
+    public internal(set) var family: String
+    public internal(set) var style: String
+
+    /// OS/2's weight class, 100 (thin) to 900 (black); 400 without OS/2.
+    public internal(set) var weight: Int
+
+    /// From `post`: the slant of the italic, in degrees counterclockwise
+    /// from vertical (negative leans right); where the underline is, below
+    /// the baseline being negative, and how thick; whether every glyph is
+    /// one width.
+    public internal(set) var italicAngle: F32
+    public internal(set) var underlinePosition: Int
+    public internal(set) var underlineThickness: Int
+    public internal(set) var isFixedPitch: Bool
+
+    // Where the tables are, as offsets into the bytes.
+    var hmtxOffset: Int
+    var metricCount: Int
+    var locaOffset: Int
+    var longLoca: Bool
+    var glyfOffset: Int
+    var glyfLength: Int
+
+    // The CFF table's charstrings, subroutines and Private DICTs, in place
+    // of loca and glyf.
+    var cff: CffOutlines?
+
+    // The cmap subtable read: its offset, its format, where the cmap
+    // ends, and whether it is the Mac's Roman, of which ASCII is kept.
+    var cmapAt: Int
+    var cmapFormat: Int
+    var cmapEnd: Int
+    var macRoman: Bool
+
+    // The kern pairs, sorted: left << 16 | right, and the value.
+    var kernKeys: U32[>..]
+    var kernValues: Int[>..]
+
+    /// The font in the file.
+    public static fn load(_ path: some PathLike) throws(FontError) -> Font {
+        var bytes: U8[>..] = []
+        do {
+            bytes = try File.readBytes(path)
+        } catch {
+            throw .Io(error.description())
+        }
+        return try Font(bytes)
+    }
+
+    /// The font in the bytes: its tables are found and checked, and what
+    /// is wrong with them thrown.
+    public init(_ bytes: U8[>..]) throws(FontError) {
+        self.bytes = bytes
+        let directory = try FontDirectory(bytes)
+        guard let head = directory.find("head") else { throw .Corrupt("no head table") }
+        guard let hhea = directory.find("hhea") else { throw .Corrupt("no hhea table") }
+        guard let maxp = directory.find("maxp") else { throw .Corrupt("no maxp table") }
+        guard let hmtx = directory.find("hmtx") else { throw .Corrupt("no hmtx table") }
+        guard let cmap = directory.find("cmap") else { throw .Corrupt("no cmap table") }
+        if head.length < 54 || hhea.length < 36 || maxp.length < 6 {
+            throw .Corrupt("a head, hhea or maxp table too short")
+        }
+        let units = fontU16(bytes, head.offset + 18)
+        if units == 0 {
+            throw .Corrupt("0 units to the em")
+        }
+        longLoca = fontI16(bytes, head.offset + 50) == 1
+        glyphCount = fontU16(bytes, maxp.offset + 4)
+        metricCount = fontU16(bytes, hhea.offset + 34)
+        if metricCount == 0 || metricCount > glyphCount {
+            throw .Corrupt("\(metricCount) horizontal metrics for \(glyphCount) glyphs")
+        }
+        if hmtx.length < 4 * metricCount + 2 * (glyphCount - metricCount) {
+            throw .Corrupt("an hmtx table too short")
+        }
+        hmtxOffset = hmtx.offset
+
+        locaOffset = 0
+        glyfOffset = 0
+        glyfLength = 0
+        cff = none
+        if directory.cff {
+            guard let table = directory.find("CFF ") else {
+                if directory.find("CFF2") != none {
+                    throw .Unsupported("CFF2 outlines")
+                }
+                throw .Corrupt("no CFF table")
+            }
+            cff = try CffOutlines(bytes, table.offset, table.length, glyphCount)
+        } else {
+            guard let loca = directory.find("loca") else { throw .Corrupt("no loca table") }
+            guard let glyf = directory.find("glyf") else { throw .Corrupt("no glyf table") }
+            locaOffset = loca.offset
+            glyfOffset = glyf.offset
+            glyfLength = glyf.length
+            let entry = longLoca ? 4 : 2
+            if loca.length < entry * (glyphCount + 1) {
+                throw .Corrupt("a loca table too short")
+            }
+            var previous = 0
+            for g in 0..<(glyphCount + 1) {
+                let at = longLoca ? fontU32(bytes, locaOffset + 4 * g) : 2 * fontU16(bytes, locaOffset + 2 * g)
+                if at < previous || at > glyfLength {
+                    throw .Corrupt("glyph \(g)'s place in glyf")
+                }
+                previous = at
+            }
+        }
+
+        var ascender = fontI16(bytes, hhea.offset + 4)
+        var descender = fontI16(bytes, hhea.offset + 6)
+        var lineGap = fontI16(bytes, hhea.offset + 8)
+        var xHeight: Int? = none
+        var capHeight: Int? = none
+        weight = 400
+        if let os2 = directory.find("OS/2") {
+            if os2.length >= 78 {
+                let o = os2.offset
+                weight = fontU16(bytes, o + 4)
+                if (fontU16(bytes, o + 62) & 0x80) != 0 {
+                    ascender = fontI16(bytes, o + 68)
+                    descender = fontI16(bytes, o + 70)
+                    lineGap = fontI16(bytes, o + 72)
+                }
+                if fontU16(bytes, o) >= 2 && os2.length >= 90 {
+                    xHeight = fontI16(bytes, o + 86)
+                    capHeight = fontI16(bytes, o + 88)
+                }
+            }
+        }
+        metrics = FontMetrics(unitsPerEm: units, ascender: ascender, descender: descender, lineGap: lineGap, xHeight: xHeight, capHeight: capHeight)
+
+        italicAngle = 0
+        underlinePosition = 0
+        underlineThickness = 0
+        isFixedPitch = false
+        if let post = directory.find("post") {
+            if post.length >= 32 {
+                italicAngle = F32(fontI32(bytes, post.offset + 4)) / 65536
+                underlinePosition = fontI16(bytes, post.offset + 8)
+                underlineThickness = fontI16(bytes, post.offset + 10)
+                isFixedPitch = fontU32(bytes, post.offset + 12) != 0
+            }
+        }
+
+        let chosen = try chooseCmap(bytes, cmap.offset, cmap.length)
+        cmapAt = chosen.0
+        cmapFormat = chosen.1
+        macRoman = chosen.2
+        cmapEnd = cmap.offset + cmap.length
+
+        let kern = try readKern(bytes, directory.find("kern"))
+        kernKeys = kern.0
+        kernValues = kern.1
+
+        let names = try readNames(bytes, directory.find("name"))
+        family = names.0
+        style = names.1
+    }
+
+    /// The glyph the font draws the character with: none where its cmap
+    /// has none.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// assert(font.glyph(for: 'S') != none && font.glyph(for: '\u{1F600}') == none)
+    /// ```
+    public fn glyph(for character: Char) -> GlyphID? {
+        let c = character.codePoint
+        var g = 0
+        let at = cmapAt
+        if cmapFormat == 4 {
+            if c > 0xFFFF {
+                return none
+            }
+            g = cmap4(c)
+        } else if cmapFormat == 12 {
+            g = cmap12(c)
+        } else if cmapFormat == 0 {
+            if c < 256 {
+                g = Int(bytes[at + 6 + c])
+            }
+        } else {
+            let first = fontU16(bytes, at + 6)
+            let count = fontU16(bytes, at + 8)
+            if c >= first && c - first < count {
+                g = fontU16(bytes, at + 10 + 2 * (c - first))
+            }
+        }
+        if macRoman && c >= 128 {
+            return none
+        }
+        if g == 0 || g >= glyphCount {
+            return none
+        }
+        return GlyphID(U16(g))
+    }
+
+    /// Format 4's glyph of a code point of the BMP: the first segment that
+    /// ends at it or after, if it starts at it or before.
+    fn cmap4(_ c: Int) -> Int {
+        let at = cmapAt
+        let segments = fontU16(bytes, at + 6) / 2
+        let ends = at + 14
+        var low = 0
+        var high = segments
+        while low < high {
+            let mid = (low + high) / 2
+            if fontU16(bytes, ends + 2 * mid) < c {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        if low == segments {
+            return 0
+        }
+        let start = fontU16(bytes, ends + 2 * segments + 2 + 2 * low)
+        if c < start {
+            return 0
+        }
+        let delta = fontU16(bytes, ends + 4 * segments + 2 + 2 * low)
+        let rangeAt = ends + 6 * segments + 2 + 2 * low
+        let rangeOffset = fontU16(bytes, rangeAt)
+        if rangeOffset == 0 {
+            return (c + delta) & 0xFFFF
+        }
+        let place = rangeAt + rangeOffset + 2 * (c - start)
+        if place + 2 > cmapEnd {
+            return 0
+        }
+        let g = fontU16(bytes, place)
+        return g == 0 ? 0 : (g + delta) & 0xFFFF
+    }
+
+    /// Format 12's glyph of a code point: of the group it is in.
+    fn cmap12(_ c: Int) -> Int {
+        let at = cmapAt
+        let groups = fontU32(bytes, at + 12)
+        var low = 0
+        var high = groups
+        while low < high {
+            let mid = (low + high) / 2
+            if fontU32(bytes, at + 16 + 12 * mid + 4) < c {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        if low == groups {
+            return 0
+        }
+        let group = at + 16 + 12 * low
+        let start = fontU32(bytes, group)
+        if c < start {
+            return 0
+        }
+        return fontU32(bytes, group + 8) + (c - start)
+    }
+
+    /// How far the pen moves after the glyph, in font units: 0 for a
+    /// glyph the font has not.
+    public fn advance(of glyph: GlyphID) -> Int {
+        let g = Int(glyph.value)
+        if g >= glyphCount {
+            return 0
+        }
+        return fontU16(bytes, hmtxOffset + 4 * (g < metricCount ? g : metricCount - 1))
+    }
+
+    /// How far the glyph's left edge is from the pen, in font units.
+    public fn leftSideBearing(of glyph: GlyphID) -> Int {
+        let g = Int(glyph.value)
+        if g >= glyphCount {
+            return 0
+        }
+        if g < metricCount {
+            return fontI16(bytes, hmtxOffset + 4 * g + 2)
+        }
+        return fontI16(bytes, hmtxOffset + 4 * metricCount + 2 * (g - metricCount))
+    }
+
+    /// How much closer (negative) or further apart the two glyphs are,
+    /// the left before the right, in font units: the `kern` table's
+    /// horizontal pairs, 0 for a pair it has not. GPOS's pair adjustments
+    /// are a shaper's, not this.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// let t = font.glyph(for: 'T')!
+    /// assert(font.kerning(t, font.glyph(for: 'o')!) < 0 && font.kerning(t, t) == 0)
+    /// ```
+    public fn kerning(_ left: GlyphID, _ right: GlyphID) -> Int {
+        if kernKeys.isEmpty {
+            return 0
+        }
+        let key = U32(left.value) << 16 | U32(right.value)
+        var low = 0
+        var high = kernKeys.count
+        while low < high {
+            let mid = (low + high) / 2
+            if kernKeys[mid] < key {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low < kernKeys.count && kernKeys[low] == key ? kernValues[low] : 0
+    }
+
+    /// Whether the font has a `kern` pair at all.
+    public var hasKerning: Bool => !kernKeys.isEmpty
+}
+
+/// A table of the directory: where it is in the bytes.
+struct FontTable {
+    var tag: U32
+    var offset: Int
+    var length: Int
+}
+
+/// The sfnt's table directory, each table checked to be in the bytes.
+struct FontDirectory {
+    var tables: FontTable[>..]
+    var cff: Bool
+
+    init(_ bytes: U8[:]) throws(FontError) {
+        if bytes.count < 4 {
+            throw .Truncated
+        }
+        let version = fontU32(bytes, 0)
+        if version == 0x4F54544F {
+            cff = true
+        } else if version == 0x00010000 || version == 0x74727565 {
+            cff = false
+        } else if version == 0x74746366 {
+            throw .Unsupported("font collections")
+        } else {
+            throw .UnknownFormat
+        }
+        if bytes.count < 12 {
+            throw .Truncated
+        }
+        let count = fontU16(bytes, 4)
+        if 12 + 16 * count > bytes.count {
+            throw .Truncated
+        }
+        tables = []
+        for k in 0..<count {
+            let at = 12 + 16 * k
+            let offset = fontU32(bytes, at + 8)
+            let length = fontU32(bytes, at + 12)
+            if offset > bytes.count || length > bytes.count - offset {
+                throw .Truncated
+            }
+            tables.append(FontTable(tag: U32(fontU32(bytes, at)), offset: offset, length: length))
+        }
+    }
+
+    /// The table of the tag, its four characters: the first of them.
+    fn find(_ tag: String) -> FontTable? {
+        var key: U32 = 0
+        for b in tag.utf8 {
+            key = key << 8 | U32(b)
+        }
+        for t in tables {
+            if t.tag == key {
+                return t
+            }
+        }
+        return none
+    }
+}
+
+/// The cmap subtable to read, by its platform and encoding: Unicode's full
+/// repertoire first, then the BMP's, then the Mac's Roman. Its offset,
+/// format, and whether it is the Mac's; thrown unless its structure is in
+/// the table.
+fn chooseCmap(_ bytes: U8[:], _ offset: Int, _ length: Int) throws(FontError) -> (Int, Int, Bool) {
+    if length < 4 {
+        throw .Corrupt("a cmap table too short")
+    }
+    let count = fontU16(bytes, offset + 2)
+    if 4 + 8 * count > length {
+        throw .Corrupt("cmap's encodings past its end")
+    }
+    let order: (Int, Int)[>..] = [(3, 10), (0, 6), (0, 4), (3, 1), (0, 3), (0, 2), (0, 1), (0, 0), (1, 0)]
+    for (platform, encoding) in order {
+        for k in 0..<count {
+            let record = offset + 4 + 8 * k
+            if fontU16(bytes, record) != platform || fontU16(bytes, record + 2) != encoding {
+                continue
+            }
+            let sub = fontU32(bytes, record + 4)
+            let end = offset + length
+            if sub > length - 4 {
+                throw .Corrupt("a cmap subtable past its end")
+            }
+            let at = offset + sub
+            let format = fontU16(bytes, at)
+            var needed = 0
+            if format == 0 {
+                needed = 262
+            } else if format == 6 {
+                needed = at + 10 > end ? 10 : 10 + 2 * fontU16(bytes, at + 8)
+            } else if format == 4 {
+                needed = at + 8 > end ? 8 : 16 + 8 * (fontU16(bytes, at + 6) / 2)
+            } else if format == 12 {
+                if at + 16 > end {
+                    needed = 16
+                } else {
+                    let groups = fontU32(bytes, at + 12)
+                    if groups > (end - at) / 12 {
+                        throw .Corrupt("cmap's format 12 groups past its end")
+                    }
+                    needed = 16 + 12 * groups
+                }
+            } else {
+                throw .Unsupported("cmap format \(format)")
+            }
+            if needed > end - at {
+                throw .Corrupt("cmap's format \(format) subtable past its end")
+            }
+            return (at, format, platform == 1)
+        }
+    }
+    throw .Unsupported("a cmap of no Unicode encoding")
+}
+
+/// The `kern` table's horizontal format 0 pairs, sorted by key, the pairs
+/// of each key summed.
+fn readKern(_ bytes: U8[:], _ table: FontTable?) throws(FontError) -> (U32[>..], Int[>..]) {
+    var keys: U32[>..] = []
+    var values: Int[>..] = []
+    guard let t = table else { return (keys, values) }
+    if t.length < 4 || fontU16(bytes, t.offset) != 0 {
+        return (keys, values)
+    }
+    let end = t.offset + t.length
+    let count = fontU16(bytes, t.offset + 2)
+    var at = t.offset + 4
+    var pairs: (U32, Int)[>..] = []
+    for _ in 0..<count {
+        if at + 6 > end {
+            throw .Corrupt("a kern subtable past its end")
+        }
+        let length = fontU16(bytes, at + 2)
+        let coverage = fontU16(bytes, at + 4)
+        if coverage >> 8 == 0 && (coverage & 7) == 1 {
+            if at + 14 > end {
+                throw .Corrupt("a kern subtable past its end")
+            }
+            let n = fontU16(bytes, at + 6)
+            if at + 14 + 6 * n > end {
+                throw .Corrupt("kern pairs past their table's end")
+            }
+            for k in 0..<n {
+                let p = at + 14 + 6 * k
+                pairs.append((U32(fontU16(bytes, p)) << 16 | U32(fontU16(bytes, p + 2)), fontI16(bytes, p + 4)))
+            }
+        }
+        at += length
+    }
+    pairs.sort { $0.0 < $1.0 }
+    for (key, value) in pairs {
+        if !keys.isEmpty && keys[keys.count - 1] == key {
+            values[values.count - 1] += value
+        } else {
+            keys.append(key)
+            values.append(value)
+        }
+    }
+    return (keys, values)
+}
+
+/// The family and the style the `name` table names: the typographic names
+/// (16, 17) where there are, else the legacy ones (1, 2); of each, Windows'
+/// in US English first, then another Unicode one, then the Mac's Roman.
+fn readNames(_ bytes: U8[:], _ table: FontTable?) throws(FontError) -> (String, String) {
+    guard let t = table else { return ("", "") }
+    if t.length < 6 {
+        throw .Corrupt("a name table too short")
+    }
+    let count = fontU16(bytes, t.offset + 2)
+    let strings = fontU16(bytes, t.offset + 4)
+    // The best rank found for each of names 1, 2, 16 and 17, and where.
+    var rank: Int[>..] = [9, 9, 9, 9]
+    var found: (Int, Int, Bool)[>..] = [(0, 0, false), (0, 0, false), (0, 0, false), (0, 0, false)]
+    for k in 0..<count {
+        let r = t.offset + 6 + 12 * k
+        if 6 + 12 * k + 12 > t.length {
+            throw .Corrupt("name records past their table's end")
+        }
+        let platform = fontU16(bytes, r)
+        let encoding = fontU16(bytes, r + 2)
+        let language = fontU16(bytes, r + 4)
+        let id = fontU16(bytes, r + 6)
+        let length = fontU16(bytes, r + 8)
+        let offset = fontU16(bytes, r + 10)
+        let slot = id == 1 ? 0 : (id == 2 ? 1 : (id == 16 ? 2 : (id == 17 ? 3 : -1)))
+        if slot < 0 || strings + offset + length > t.length {
+            continue
+        }
+        var ranked = 9
+        var wide = true
+        if (platform == 3 && (encoding == 0 || encoding == 1 || encoding == 10)) || platform == 0 {
+            ranked = platform == 3 && language == 0x409 ? 0 : 1
+        } else if platform == 1 && encoding == 0 {
+            ranked = 2
+            wide = false
+        } else {
+            continue
+        }
+        if ranked < rank[slot] {
+            rank[slot] = ranked
+            found[slot] = (t.offset + strings + offset, length, wide)
+        }
+    }
+    let family = rank[2] < 9 ? nameText(bytes, found[2]) : (rank[0] < 9 ? nameText(bytes, found[0]) : "")
+    let style = rank[3] < 9 ? nameText(bytes, found[3]) : (rank[1] < 9 ? nameText(bytes, found[1]) : "")
+    return (family, style)
+}
+
+/// A name's text: UTF-16 big-endian, or the Mac's single bytes, read as
+/// Latin-1.
+fn nameText(_ bytes: U8[:], _ place: (Int, Int, Bool)) -> String {
+    let (at, length, wide) = place
+    var units: U16[>..] = []
+    if wide {
+        for k in 0..<(length / 2) {
+            units.append(U16(fontU16(bytes, at + 2 * k)))
+        }
+    } else {
+        for k in 0..<length {
+            units.append(U16(bytes[at + k]))
+        }
+    }
+    return String.fromUtf16Lossy(units)
+}
+
+@inline(always)
+fn fontU16(_ bytes: U8[:], _ at: Int) -> Int => Int(bytes.readU16(at: at, endian: .Big))
+
+@inline(always)
+fn fontI16(_ bytes: U8[:], _ at: Int) -> Int => Int(bytes.readI16(at: at, endian: .Big))
+
+@inline(always)
+fn fontU32(_ bytes: U8[:], _ at: Int) -> Int => Int(bytes.readU32(at: at, endian: .Big))
+
+@inline(always)
+fn fontI32(_ bytes: U8[:], _ at: Int) -> Int => Int(bytes.readI32(at: at, endian: .Big))

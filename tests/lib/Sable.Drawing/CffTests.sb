@@ -1,0 +1,277 @@
+module CffTests
+
+// Fonts of CFF outlines (Sable.Drawing's Font+Cff) against what
+// tools/conformance/drawing/font.py's CFF reader, written apart from it,
+// reads of the committed fonts: a subset of Source Sans 3, one of Source Han
+// Sans JP (CID-keyed, of five Font DICTs), and a font of every charstring
+// operator, a dozen of its glyphs malformed. Then the CFF table cut short
+// and damaged.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+let directory = "tests/lib/Sable.Drawing/fonts/"
+
+fn load(_ name: String) -> Font => try! Font.load(directory + name + ".otf")
+
+fn bytesOf(_ name: String) -> U8[>..] => try! File.readBytes(directory + name + ".otf")
+
+fn int(_ text: String) -> Int => try! Int.parse(text)
+
+/// The reader's lines of the font, each split at its spaces.
+fn expected(_ name: String) -> String[>..][>..] {
+    let text = try! File.read(directory + name + ".expected")
+    var lines: String[>..][>..] = []
+    for line in text.split(separator: '\n') {
+        if !line.isEmpty {
+            lines.append(line.split(separator: ' ').map { String($0) })
+        }
+    }
+    return lines
+}
+
+/// The path as the reader writes it: M x y, L x y, C ... x y, Z.
+fn words(_ path: Path2D) -> String[>..] {
+    var result: String[>..] = []
+    for e in path.elements {
+        match e {
+            case .MoveTo(let p)                => result.append(contentsOf: ["M", "\(p.x)", "\(p.y)"])
+            case .LineTo(let p)                => result.append(contentsOf: ["L", "\(p.x)", "\(p.y)"])
+            case .QuadTo(let c, let p)         => result.append(contentsOf: ["Q", "\(c.x)", "\(c.y)", "\(p.x)", "\(p.y)"])
+            case .CubicTo(let a, let b, let p) => result.append(contentsOf: ["C", "\(a.x)", "\(a.y)", "\(b.x)", "\(b.y)", "\(p.x)", "\(p.y)"])
+            case .Close                        => result.append("Z")
+        }
+    }
+    return result
+}
+
+/// Whether the words are the same, numbers within 1/1000.
+fn same(_ a: String[:], _ b: String[:]) -> Bool {
+    if a.count != b.count {
+        return false
+    }
+    for i in 0..<a.count {
+        if a[i] == b[i] {
+            continue
+        }
+        guard let x = try? F64.parse(a[i]), let y = try? F64.parse(b[i]) else { return false }
+        if (x - y).abs() > 0.001 {
+            return false
+        }
+    }
+    return true
+}
+
+fn after(_ line: String[>..], _ from: Int) -> String[>..] {
+    var result: String[>..] = []
+    for i in from..<line.count {
+        result.append(line[i])
+    }
+    return result
+}
+
+@test(arguments: ["SableTestCff", "SableTestCid", "SableTestOps"])
+fn everyGlyphIsTheReaders(_ name: String) {
+    let font = load(name)
+    var glyphs = 0
+    var refused = 0
+    for line in expected(name) {
+        match line[0] {
+            case "metrics" => {
+                expect(font.metrics.unitsPerEm == int(line[1]) && font.metrics.ascender == int(line[2]) && font.metrics.descender == int(line[3]))
+                expect(font.glyphCount == int(line[5]))
+            }
+            case "family" => expect(font.family == after(line, 1).joined(separator: " "), "family '\(font.family)'")
+            case "cmap" => {
+                let c = Char.fromCodePoint(value: int(line[1]))!
+                expect(font.glyph(for: c) == GlyphID(U16(int(line[2]))), "U+\(int(line[1]))")
+            }
+            case "glyph" => {
+                let g = GlyphID(U16(int(line[1])))
+                expect(font.advance(of: g) == int(line[2]), "\(name) glyph \(g.value)'s advance")
+                if line.count == 5 && line[4] == "error" {
+                    expectThrows(FontError.self) { _ = try font.outline(of: g) }
+                    refused += 1
+                } else {
+                    let have = words(try! font.outline(of: g))
+                    let want = after(line, 4)
+                    expect(same(have, want), "\(name) glyph \(g.value): \(have.joined(separator: " ")), the reader's \(want.joined(separator: " "))")
+                }
+                glyphs += 1
+            }
+            case _ => { }
+        }
+    }
+    expect(glyphs == font.glyphCount)
+    expect(refused == (name == "SableTestOps" ? 13 : 0), "\(refused) glyphs refused")
+}
+
+@test
+fn outlinesAreClosedCubics() {
+    let font = load("SableTestCff")
+    let o = try! font.outline(of: font.glyph(for: 'o')!)
+    let elements = o.elements
+    expect(elements.filter { $0 == .Close }.count == 2)
+    expect(elements.allSatisfy {
+        if case .QuadTo(_, _) = $0 {
+            return false
+        }
+        return true
+    })
+    expect(elements.contains {
+        if case .CubicTo(_, _, _) = $0 {
+            return true
+        }
+        return false
+    })
+    expect(try! font.outline(of: font.glyph(for: ' ')!).isEmpty)
+    expect(font.family == "Sable Test Cff" && font.metrics.unitsPerEm == 1000)
+}
+
+@test
+fn aSeacIsItsBaseAndItsAccentMoved() {
+    let font = load("SableTestOps")
+    let base = try! font.outline(of: font.glyph(for: 'A')!)
+    let accent = try! font.outline(of: font.glyph(for: '\u{B4}')!)
+    let both = try! font.outline(of: font.glyph(for: '\u{C1}')!)
+    var want = base
+    var moved = Path2D()
+    for e in accent.elements {
+        match e {
+            case .MoveTo(let p) => moved.moveTo(PointF(x: p.x + 150, y: p.y))
+            case .LineTo(let p) => moved.lineTo(PointF(x: p.x + 150, y: p.y))
+            case .Close         => moved.close()
+            case _              => recordFailure("the accent is lines")
+        }
+    }
+    want.append(moved)
+    expect(both.elements == want.elements)
+}
+
+@test
+fn malformedCharstringsAreTyped() {
+    let font = load("SableTestOps")
+    // OPS_GLYPHS of cff.py, from 9 on, in order.
+    let errors: FontError[>..] = [
+        .Corrupt("a charstring's stack of more than 48"),
+        .Corrupt("glyph 10's charstring without endchar"),
+        .Corrupt("a charstring draws before it moves"),
+        .Corrupt("subroutines nested more than 10 deep"),
+        .Corrupt("a call of subroutine 207 of 4"),
+        .Unsupported("the charstring operator random"),
+        .Corrupt("charstring operator 0"),
+        .Corrupt("rrcurveto of 3 operands"),
+        .Corrupt("a return from no subroutine"),
+        .Corrupt("rmoveto of 1 operands"),
+        .Corrupt("a seac after an outline"),
+        .Corrupt("charstring operator 12 0"),
+        .Corrupt("index 1 of a stack of 0"),
+    ]
+    for (k, want) in errors.enumerated() {
+        let g = GlyphID(U16(9 + k))
+        expectThrows(want) { _ = try font.outline(of: g) }
+    }
+    expectThrows(FontError.Corrupt("glyph 60000 of 22")) { _ = try font.outline(of: GlyphID(60000)) }
+}
+
+/// Where the table of the tag is in the directory, and its offset and
+/// length.
+fn tableRecord(_ bytes: U8[>..], _ tag: String) -> (Int, Int, Int) {
+    let count = Int(bytes.readU16(at: 4, endian: .Big))
+    let key = tag.utf8.toArray()
+    for k in 0..<count {
+        let at = 12 + 16 * k
+        if bytes[at] == key[0] && bytes[at + 1] == key[1] && bytes[at + 2] == key[2] && bytes[at + 3] == key[3] {
+            return (at, Int(bytes.readU32(at: at + 8, endian: .Big)), Int(bytes.readU32(at: at + 12, endian: .Big)))
+        }
+    }
+    return (-1, 0, 0)
+}
+
+fn setU32(_ bytes: inout U8[>..], _ at: Int, _ v: Int) {
+    bytes[at] = U8((v >> 24) & 0xFF)
+    bytes[at + 1] = U8((v >> 16) & 0xFF)
+    bytes[at + 2] = U8((v >> 8) & 0xFF)
+    bytes[at + 3] = U8(v & 0xFF)
+}
+
+/// Outlines every glyph and draws a line of text: what a damaged font
+/// may do is throw, never trap.
+fn useAll(_ font: Font) -> Int {
+    var refused = 0
+    for g in 0..<font.glyphCount {
+        do {
+            _ = try font.outline(of: GlyphID(U16(g)))
+        } catch {
+            refused += 1
+        }
+    }
+    var canvas = Canvas(width: 24, height: 16)
+    canvas.drawText("Aé漢", at: PointF(x: 0, y: 12), font: font, size: 12, color: Color.black)
+    return refused
+}
+
+@test(arguments: ["SableTestOps", "SableTestCff", "SableTestCid"])
+fn everyCutOfTheTableThrowsOrReads(_ name: String) {
+    let bytes = bytesOf(name)
+    let (record, _, length) = tableRecord(bytes, "CFF ")
+    require(record >= 0)
+    var thrown = 0
+    var cut = 0
+    // The table told it ends sooner, at every length (every 7th of a
+    // large one).
+    var l = 0
+    while l < length {
+        var damaged = bytes
+        setU32(&damaged, record + 12, l)
+        do {
+            _ = useAll(try Font(damaged))
+        } catch {
+            thrown += 1
+        }
+        cut += 1
+        l += length < 4000 ? 1 : 7
+    }
+    expect(thrown > cut / 2, "\(thrown) of \(cut) cuts thrown")
+}
+
+@test(arguments: ["SableTestOps", "SableTestCff", "SableTestCid"])
+fn byteFlipsOfTheTableNeverTrap(_ name: String) {
+    let bytes = bytesOf(name)
+    let (_, offset, length) = tableRecord(bytes, "CFF ")
+    var read = 0
+    var refused = 0
+    // Every byte of the header, the INDEXes before the charstrings and the
+    // DICTs, and every 5th (of a small table) or 37th of the rest.
+    var at = offset
+    while at < offset + length {
+        for flip in [0xFF, 0x80, 0x01] {
+            var damaged = bytes
+            damaged[at] ^= U8(flip)
+            do {
+                refused += useAll(try Font(damaged)) > 0 ? 1 : 0
+                read += 1
+            } catch {
+                refused += 1
+            }
+        }
+        at += at < offset + 256 ? 1 : (length < 4000 ? 5 : 37)
+    }
+    expect(read > 0 && refused > 0, "\(read) read, \(refused) refused")
+}
+
+@test
+fn cff2AndOtherVersionsAreUnsupported() {
+    var bytes = bytesOf("SableTestOps")
+    let (record, offset, _) = tableRecord(bytes, "CFF ")
+    var cff2 = bytes
+    cff2[record + 3] = 0x32
+    expectThrows(FontError.Unsupported("CFF2 outlines")) { _ = try Font(cff2) }
+    var missing = bytes
+    missing[record] = 0x58
+    expectThrows(FontError.Corrupt("no CFF table")) { _ = try Font(missing) }
+    bytes[offset] = 2
+    expectThrows(FontError.Unsupported("CFF version 2")) { _ = try Font(bytes) }
+}

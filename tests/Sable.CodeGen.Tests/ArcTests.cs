@@ -293,6 +293,123 @@ public sealed class ArcTests {
         Assert.Contains("array_set_unique", SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb")).Sil!), StringComparison.Ordinal);
     }
 
+    const string Grid = """
+                        var kept: Int[>..] = []
+                        var copies: Grid[>..] = []
+
+                        struct Grid {
+                            var cells: Int[>..] = []
+                            var writes: Int = 0
+
+                            // Nothing in the loop reaches `cells` but its writes
+                            // and a read; `writes`, another field, is written too.
+                            mutating fn add(_ v: Int) {
+                                var i = 0
+                                while i < cells.count {
+                                    cells[i] += v
+                                    writes += 1
+                                    i += 1
+                                }
+                            }
+
+                            // A call in the loop is lent `self`, and keeps a copy of
+                            // its cells: each write after it copies them again.
+                            mutating fn addKeeping(_ v: Int) {
+                                var i = 0
+                                while i < cells.count {
+                                    cells[i] += v
+                                    keep(&self)
+                                    i += 1
+                                }
+                            }
+
+                            // `self` copied whole in the loop.
+                            mutating fn addCopying(_ v: Int) {
+                                var i = 0
+                                while i < cells.count {
+                                    cells[i] += v
+                                    copies.append(self)
+                                    i += 1
+                                }
+                            }
+                        }
+
+                        @inline(never)
+                        fn keep(_ g: inout Grid) {
+                            if kept.isEmpty {
+                                kept = g.cells
+                            }
+                        }
+
+                        fn fill(_ g: inout (Int, Grid), _ v: Int) {
+                            var i = 0
+                            while i < g.1.cells.count {
+                                g.1.cells[i] = v + i
+                                i += 1
+                            }
+                        }
+                        """;
+
+    /// <summary>
+    ///     A mutating method's loop of writes to an array field of
+    ///     <c>self</c>, and one of an inout parameter's field, made unique
+    ///     once before the loop (#390): a copy made then, where the array was
+    ///     shared before, as each write would have.
+    /// </summary>
+    [Fact]
+    public void AnArrayFieldOfSelfIsMadeUniqueOnceBeforeALoopOfWrites() {
+        var source = Program(
+            Grid,
+            """
+                var g = Grid()
+                g.cells = [1, 2, 3]
+                let before = g.cells
+                g.add(10)
+                var t = (0, g)
+                let inside = t.1.cells
+                fill(&t, 100)
+                print("\(before[0]) \(before[2]) \(g.cells[0]) \(g.cells[2]) \(g.writes) \(inside[0]) \(t.1.cells[0]) \(t.1.cells[2])")
+            """
+        );
+        Assert.Equal("1 3 11 13 3 11 100 102\n", AssertAgree(source).Stdout);
+
+        var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).Sil!);
+        foreach (var function in new[] { "sil @Test.Grid.add :", "sil @Test.fill :" }) {
+            var body = sil.Split(function)[1].Split("\n}")[0];
+            Assert.Contains("builtin \"array_make_unique\"", body, StringComparison.Ordinal);
+            Assert.Contains("builtin \"array_set_unique\"", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("builtin \"array_set\"", body, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
+    ///     A loop that lends <c>self</c> to a call, or copies it whole, could
+    ///     share the field between its writes: each write is checked, and
+    ///     copies the array the call kept.
+    /// </summary>
+    [Fact]
+    public void AnArrayFieldOfSelfLentInTheLoopIsCheckedAtEachWrite() {
+        var source = Program(
+            Grid,
+            """
+                var g = Grid()
+                g.cells = [1, 2, 3]
+                g.addKeeping(10)
+                print("\(kept[0]) \(kept[1]) \(kept[2]) \(g.cells[0]) \(g.cells[2])")
+                g.addCopying(5)
+                print("\(copies[0].cells[0]) \(copies[0].cells[1]) \(copies[2].cells[2]) \(g.cells[0]) \(g.cells[2])")
+            """
+        );
+        Assert.Equal("11 2 3 11 13\n16 12 18 16 18\n", AssertAgree(source).Stdout);
+
+        var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).Sil!);
+        foreach (var function in new[] { "sil @Test.Grid.addKeeping :", "sil @Test.Grid.addCopying :" }) {
+            var body = sil.Split(function)[1].Split("\n}")[0];
+            Assert.Contains("builtin \"array_set\"", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("builtin \"array_set_unique\"", body, StringComparison.Ordinal);
+        }
+    }
+
     const string Walk = """
                         class Node {
                             var value: Int

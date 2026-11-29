@@ -1,0 +1,370 @@
+module FontOutlineBench
+
+// Font(bytes) and Font.outline against .NET: a font of 600 glyphs read, and
+// every glyph's outline made, ten times. The font is made here, as the port
+// makes it, so that neither reads a file: a cmap of format 4, 1000-odd kern
+// pairs, and the outlines of the case. "glyf": TrueType glyphs of one to
+// three contours of 6 to 17 points on and off the curve, every fifth a
+// composite of the two before it (the second scaled). "cff": a CFF table of
+// Type 2 charstrings, each with stems and a hintmask, then one to three
+// contours of 4 to 11 steps (lines, curves, hvcurvetos, and calls of 8 local
+// and 8 global subroutines that draw lines and curves). .NET has no
+// cross-platform font reader of its own, so its port is the same algorithm
+// in C#: the tables found and checked, loca's offsets or the CFF table's
+// INDEXes and DICTs checked, the kern pairs sorted, and each glyph's points
+// collected (components moved into place) and made lines and quadratics, or
+// its charstring run to lines and cubics.
+
+import Sable.Drawing
+import Sable.Testing
+
+fn put16(_ b: inout U8[>..], _ v: Int) {
+    b.append(U8((v >> 8) & 0xFF))
+    b.append(U8(v & 0xFF))
+}
+
+fn put32(_ b: inout U8[>..], _ v: Int) {
+    put16(&b, (v >> 16) & 0xFFFF)
+    put16(&b, v & 0xFFFF)
+}
+
+/// A charstring's number, in the shortest of its encodings.
+fn putNumber(_ b: inout U8[>..], _ v: Int) {
+    if v >= -107 && v <= 107 {
+        b.append(U8(v + 139))
+    } else if v >= 108 && v <= 1131 {
+        b.append(U8(((v - 108) >> 8) + 247))
+        b.append(U8((v - 108) & 0xFF))
+    } else if v >= -1131 && v <= -108 {
+        b.append(U8(((-v - 108) >> 8) + 251))
+        b.append(U8((-v - 108) & 0xFF))
+    } else {
+        b.append(28)
+        put16(&b, v & 0xFFFF)
+    }
+}
+
+/// An INDEX of the items, its offsets of four bytes.
+fn putIndex(_ b: inout U8[>..], _ items: U8[>..][>..]) {
+    put16(&b, items.count)
+    if items.isEmpty {
+        return
+    }
+    b.append(4)
+    var offset = 1
+    put32(&b, offset)
+    for item in items {
+        offset += item.count
+        put32(&b, offset)
+    }
+    for item in items {
+        b.append(contentsOf: item)
+    }
+}
+
+/// A DICT's integer of five bytes.
+fn put5(_ b: inout U8[>..], _ v: Int) {
+    b.append(29)
+    put32(&b, v)
+}
+
+/// The CFF table both make, of `count` glyphs.
+fn makeCff(_ count: Int) -> U8[>..] {
+    var state: U32 = 7
+    var next: () -> Int = {
+        state = state &* 1103515245 &+ 12345
+        return Int(state >> 16)
+    }
+    // Global subroutines draw two lines, local ones a curve.
+    var gsubrs: U8[>..][>..] = []
+    var subrs: U8[>..][>..] = []
+    for _ in 0..<8 {
+        var g: U8[>..] = []
+        for _ in 0..<4 {
+            putNumber(&g, next() % 200 - 100)
+        }
+        g.append(5)
+        g.append(11)
+        gsubrs.append(g)
+        var l: U8[>..] = []
+        for _ in 0..<6 {
+            putNumber(&l, next() % 200 - 100)
+        }
+        l.append(8)
+        l.append(11)
+        subrs.append(l)
+    }
+    var glyphs: U8[>..][>..] = []
+    for g in 0..<count {
+        var s: U8[>..] = []
+        if g > 0 {
+            for v in [10, 20, 30, 40] {
+                putNumber(&s, v)
+            }
+            s.append(18)
+            putNumber(&s, 50)
+            putNumber(&s, 60)
+            s.append(23)
+            s.append(19)
+            s.append(0xE0)
+            let contours = 1 + next() % 3
+            for _ in 0..<contours {
+                putNumber(&s, next() % 3000 - 1500)
+                putNumber(&s, next() % 3000 - 1500)
+                s.append(21)
+                let steps = 4 + next() % 8
+                for _ in 0..<steps {
+                    let kind = next() % 5
+                    if kind == 3 || kind == 4 {
+                        putNumber(&s, next() % 8 - 107)
+                        s.append(U8(kind == 3 ? 10 : 29))
+                        continue
+                    }
+                    let operands = kind == 0 ? 2 : (kind == 1 ? 6 : 4)
+                    for _ in 0..<operands {
+                        putNumber(&s, next() % 400 - 200)
+                    }
+                    s.append(U8(kind == 0 ? 5 : (kind == 1 ? 8 : 31)))
+                }
+            }
+        }
+        s.append(14)
+        glyphs.append(s)
+    }
+    var gsubrIndex: U8[>..] = []
+    putIndex(&gsubrIndex, gsubrs)
+    var charStrings: U8[>..] = []
+    putIndex(&charStrings, glyphs)
+    // The header, the Name INDEX (16 bytes), the Top DICT INDEX (28) and
+    // the String INDEX (2) before the global subroutines.
+    let charStringsAt = 4 + 16 + 28 + 2 + gsubrIndex.count
+    let privateAt = charStringsAt + charStrings.count
+    var top: U8[>..] = []
+    put5(&top, charStringsAt)
+    top.append(17)
+    put5(&top, 6)
+    put5(&top, privateAt)
+    top.append(18)
+    var cff: U8[>..] = [1, 0, 4, 4]
+    let name: U8[>..] = [0x42, 0x65, 0x6E, 0x63, 0x68]
+    putIndex(&cff, [name])
+    putIndex(&cff, [top])
+    putIndex(&cff, [])
+    cff.append(contentsOf: gsubrIndex)
+    cff.append(contentsOf: charStrings)
+    // The Private DICT: its Subrs right after its six bytes.
+    put5(&cff, 6)
+    cff.append(19)
+    putIndex(&cff, subrs)
+    return cff
+}
+
+/// The font both make, from a linear congruential sequence: of glyf's
+/// outlines, or the CFF table's.
+fn makeFont(cff: Bool) -> U8[>..] {
+    var state: U32 = 5
+    var next: () -> Int = {
+        state = state &* 1103515245 &+ 12345
+        return Int(state >> 16)
+    }
+    let count = 600
+    var glyf: U8[>..] = []
+    var loca: Int[>..] = [0]
+    for g in 0..<count {
+        if g == 0 {
+            loca.append(0)
+            continue
+        }
+        if g % 5 == 0 {
+            put16(&glyf, -1 & 0xFFFF)
+            for _ in 0..<4 {
+                put16(&glyf, 0)
+            }
+            put16(&glyf, 0x0001 | 0x0002 | 0x0020)
+            put16(&glyf, g - 1)
+            put16(&glyf, 40)
+            put16(&glyf, -30 & 0xFFFF)
+            put16(&glyf, 0x0001 | 0x0002 | 0x0008)
+            put16(&glyf, g - 2)
+            put16(&glyf, 300)
+            put16(&glyf, 200)
+            put16(&glyf, 8192)
+        } else {
+            let contours = 1 + next() % 3
+            put16(&glyf, contours)
+            for _ in 0..<4 {
+                put16(&glyf, 0)
+            }
+            var total = 0
+            for _ in 0..<contours {
+                total += 6 + next() % 12
+                put16(&glyf, total - 1)
+            }
+            put16(&glyf, 0)
+            for _ in 0..<total {
+                glyf.append(U8(next() % 3 == 0 ? 0 : 1))
+            }
+            for _ in 0..<2 {
+                var last = 0
+                for _ in 0..<total {
+                    let v = 100 + next() % 1600
+                    put16(&glyf, (v - last) & 0xFFFF)
+                    last = v
+                }
+            }
+        }
+        while glyf.count % 4 != 0 {
+            glyf.append(0)
+        }
+        loca.append(glyf.count)
+    }
+    var tables: (String, U8[>..])[>..] = []
+
+    var cmap: U8[>..] = []
+    put16(&cmap, 0)
+    put16(&cmap, 1)
+    put16(&cmap, 3)
+    put16(&cmap, 1)
+    put32(&cmap, 12)
+    // Format 4: 32 to 126 as glyphs 1 to 95, then 0xFFFF.
+    put16(&cmap, 4)
+    put16(&cmap, 32)
+    put16(&cmap, 0)
+    put16(&cmap, 4)
+    put16(&cmap, 4)
+    put16(&cmap, 1)
+    put16(&cmap, 0)
+    put16(&cmap, 126)
+    put16(&cmap, 0xFFFF)
+    put16(&cmap, 0)
+    put16(&cmap, 32)
+    put16(&cmap, 0xFFFF)
+    put16(&cmap, -31 & 0xFFFF)
+    put16(&cmap, 1)
+    put16(&cmap, 0)
+    put16(&cmap, 0)
+    tables.append(("cmap", cmap))
+
+    if cff {
+        tables.append(("CFF ", makeCff(count)))
+    } else {
+        tables.append(("glyf", glyf))
+    }
+
+    var head: U8[>..] = []
+    put32(&head, 0x00010000)
+    put32(&head, 0)
+    put32(&head, 0)
+    put32(&head, 0x5F0F3CF5)
+    put16(&head, 0)
+    put16(&head, 2048)
+    while head.count < 50 {
+        head.append(0)
+    }
+    put16(&head, 1)
+    put16(&head, 0)
+    tables.append(("head", head))
+
+    var hhea: U8[>..] = []
+    put32(&hhea, 0x00010000)
+    put16(&hhea, 1854)
+    put16(&hhea, -434 & 0xFFFF)
+    put16(&hhea, 67)
+    while hhea.count < 34 {
+        hhea.append(0)
+    }
+    put16(&hhea, count)
+    tables.append(("hhea", hhea))
+
+    var hmtx: U8[>..] = []
+    for g in 0..<count {
+        put16(&hmtx, 500 + g % 700)
+        put16(&hmtx, 0)
+    }
+    tables.append(("hmtx", hmtx))
+
+    var pairs: U8[>..] = []
+    var n = 0
+    for l in 1..<96 {
+        for r in 1..<96 {
+            if (l * 7 + r * 3) % 9 == 0 {
+                put16(&pairs, l)
+                put16(&pairs, r)
+                put16(&pairs, -(next() % 200) & 0xFFFF)
+                n += 1
+            }
+        }
+    }
+    var kern: U8[>..] = []
+    put16(&kern, 0)
+    put16(&kern, 1)
+    put16(&kern, 0)
+    put16(&kern, 14 + 6 * n)
+    put16(&kern, 1)
+    put16(&kern, n)
+    put16(&kern, 0)
+    put16(&kern, 0)
+    put16(&kern, 0)
+    kern.append(contentsOf: pairs)
+    tables.append(("kern", kern))
+
+    var locaTable: U8[>..] = []
+    for v in loca {
+        put32(&locaTable, v)
+    }
+    if !cff {
+        tables.append(("loca", locaTable))
+    }
+
+    var maxp: U8[>..] = []
+    put32(&maxp, 0x00005000)
+    put16(&maxp, count)
+    tables.append(("maxp", maxp))
+
+    var font: U8[>..] = []
+    put32(&font, cff ? 0x4F54544F : 0x00010000)
+    put16(&font, tables.count)
+    put16(&font, 0)
+    put16(&font, 0)
+    put16(&font, 0)
+    var at = 12 + 16 * tables.count
+    for (tag, data) in tables {
+        for b in tag.utf8 {
+            font.append(b)
+        }
+        put32(&font, 0)
+        put32(&font, at)
+        put32(&font, data.count)
+        at += (data.count + 3) / 4 * 4
+    }
+    for (_, data) in tables {
+        font.append(contentsOf: data)
+        while font.count % 4 != 0 {
+            font.append(0)
+        }
+    }
+    return font
+}
+
+fn run(_ bytes: U8[>..]) -> String {
+    var check: F64 = 0
+    var drawn = 0
+    for _ in 0..<10 {
+        let font = try! Font(bytes)
+        for g in 0..<font.glyphCount {
+            let path = try! font.outline(of: GlyphID(U16(g)))
+            // Where the last contour started, as the port finds it.
+            if let p = path.currentPoint {
+                check += F64(p.x) + F64(p.y)
+                drawn += 1
+            }
+        }
+    }
+    return "\(drawn) \(Int(check))"
+}
+
+@bench(arguments: ["glyf", "cff"])
+fn measure(_ b: Bencher, _ outlines: String) {
+    let bytes = makeFont(cff: outlines == "cff")
+    b.check(b.iterate { run(bytes) })
+}

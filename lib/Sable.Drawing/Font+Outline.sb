@@ -1,0 +1,351 @@
+module Sable.Drawing
+
+// A glyph's outline, from glyf: a simple glyph's contours of points on the
+// curve and off it, or a composite's components, each another glyph moved
+// by its transform and offset, put together. A contour is drawn from a
+// point on the curve (or, where there is none to start from, the midpoint
+// of the last and the first): a point on it is a line to it, one off it a
+// quadratic Bézier curve to the next one on it, or to the midpoint of two
+// off it in a row. Hinting is not done: the outline is the font's design.
+
+extension Font {
+    /// The glyph's outline, in font units with y up as fonts have it: a
+    /// contour of lines and quadratics (`quadTo`) for each of the glyph's,
+    /// or of lines and cubics (`cubicTo`) for a CFF font's, each closed. A
+    /// glyph with no outline (a space) is the empty path; one whose data is
+    /// malformed throws.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// let o = try! font.outline(of: font.glyph(for: 'o')!)
+    /// assert(o.elements.filter { $0 == .Close }.count == 2)
+    /// assert(try! font.outline(of: font.glyph(for: ' ')!).isEmpty)
+    /// let cff = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestCff.otf")
+    /// let c = try! cff.outline(of: cff.glyph(for: 'c')!)
+    /// assert(c.elements.filter { $0 == .Close }.count == 1 && c.bounds.width > 300)
+    /// ```
+    public fn outline(of glyph: GlyphID) throws(FontError) -> Path2D {
+        var path = Path2D()
+        var points = GlyphPoints()
+        try appendOutline(glyph, to: &path, scaleX: 1, scaleY: 1, x: 0, y: 0, using: &points)
+        return path
+    }
+
+    /// The glyphs as one path, in pixels, y down: each glyph's outline
+    /// drawn `size` pixels to the em, its origin on the baseline at
+    /// `origin` moved by the advances and offsets before it, as a shaper
+    /// gives them. A glyph whose data is malformed is left result.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// let glyphs = SimpleShaper().shape("Hi", font: font)
+    /// let path = font.path(of: glyphs, at: PointF(x: 10, y: 20), size: 16)
+    /// let b = path.bounds
+    /// assert(b.x >= 10 && b.y < 20 && b.y + b.height <= 20.01)
+    /// ```
+    public fn path(of glyphs: ShapedGlyph[:], at origin: PointF, size: F32) -> Path2D {
+        let scale = metrics.scale(forSize: size)
+        var path = Path2D()
+        // Room for glyphs of 24 steps or so, which most Latin ones are within.
+        path.verbs.reserveCapacity(24 * glyphs.count)
+        path.points.reserveCapacity(40 * glyphs.count)
+        var points = GlyphPoints()
+        var penX = 0
+        var penY = 0
+        for g in glyphs {
+            let x = origin.x + F32(penX + g.xOffset) * scale
+            let y = origin.y - F32(penY + g.yOffset) * scale
+            do {
+                try appendOutline(g.glyph, to: &path, scaleX: scale, scaleY: -scale, x: x, y: y, using: &points)
+            } catch { }
+            penX += g.xAdvance
+            penY += g.yAdvance
+        }
+        return path
+    }
+
+    /// The glyph's outline, each point (px, py) put at (x + px × scaleX,
+    /// y + py × scaleY), appended to the path.
+    fn appendOutline(_ glyph: GlyphID, to path: inout Path2D, scaleX: F32, scaleY: F32, x: F32, y: F32, using points: inout GlyphPoints) throws(FontError) {
+        if cff != none {
+            try appendCharString(Int(glyph.value), to: &path, scaleX: scaleX, scaleY: scaleY, x: x, y: y, using: &points.charString)
+            return
+        }
+        points.clear()
+        try collect(Int(glyph.value), 0, &points)
+        var first = 0
+        for end in points.ends {
+            appendContour(&path, points, first, end, scaleX, scaleY, x, y)
+            first = end
+        }
+    }
+
+    /// Appends the glyph's points, its components' moved into place.
+    fn collect(_ glyph: Int, _ depth: Int, _ p: inout GlyphPoints) throws(FontError) {
+        if glyph >= glyphCount {
+            throw .Corrupt("a component of glyph \(glyph), of \(glyphCount)")
+        }
+        if depth > 8 {
+            throw .Corrupt("components nested more than 8 deep")
+        }
+        let start = glyfOffset + (longLoca ? fontU32(bytes, locaOffset + 4 * glyph) : 2 * fontU16(bytes, locaOffset + 2 * glyph))
+        let end = glyfOffset + (longLoca ? fontU32(bytes, locaOffset + 4 * glyph + 4) : 2 * fontU16(bytes, locaOffset + 2 * glyph + 2))
+        if start == end {
+            return
+        }
+        if end - start < 10 {
+            throw .Truncated
+        }
+        let contours = fontI16(bytes, start)
+        if contours >= 0 {
+            try collectSimple(start, end, contours, &p)
+            return
+        }
+        let base = p.count
+        var at = start + 10
+        while true {
+            if at + 4 > end {
+                throw .Truncated
+            }
+            let flags = fontU16(bytes, at)
+            let child = fontU16(bytes, at + 2)
+            at += 4
+            let words = (flags & 1) != 0
+            let xy = (flags & 2) != 0
+            if at + (words ? 4 : 2) > end {
+                throw .Truncated
+            }
+            var a1 = 0
+            var a2 = 0
+            if words {
+                a1 = xy ? fontI16(bytes, at) : fontU16(bytes, at)
+                a2 = xy ? fontI16(bytes, at + 2) : fontU16(bytes, at + 2)
+                at += 4
+            } else {
+                a1 = xy ? Int(bytes[at] unchecked as I8) : Int(bytes[at])
+                a2 = xy ? Int(bytes[at + 1] unchecked as I8) : Int(bytes[at + 1])
+                at += 2
+            }
+            var a: F32 = 1
+            var b: F32 = 0
+            var c: F32 = 0
+            var d: F32 = 1
+            var transformed = true
+            if (flags & 0x08) != 0 {
+                if at + 2 > end { throw .Truncated }
+                a = f2dot14(at)
+                d = a
+                at += 2
+            } else if (flags & 0x40) != 0 {
+                if at + 4 > end { throw .Truncated }
+                a = f2dot14(at)
+                d = f2dot14(at + 2)
+                at += 4
+            } else if (flags & 0x80) != 0 {
+                if at + 8 > end { throw .Truncated }
+                a = f2dot14(at)
+                b = f2dot14(at + 2)
+                c = f2dot14(at + 4)
+                d = f2dot14(at + 6)
+                at += 8
+            } else {
+                transformed = false
+            }
+            let childStart = p.count
+            try collect(child, depth + 1, &p)
+            if transformed {
+                for i in childStart..<p.count {
+                    let px = p.xs[i]
+                    let py = p.ys[i]
+                    p.xs[i] = a * px + c * py
+                    p.ys[i] = b * px + d * py
+                }
+            }
+            var dx: F32 = 0
+            var dy: F32 = 0
+            if xy {
+                dx = F32(a1)
+                dy = F32(a2)
+                if (flags & 0x800) != 0 && (flags & 0x1000) == 0 {
+                    let ox = dx
+                    dx = a * ox + c * dy
+                    dy = b * ox + d * dy
+                }
+            } else {
+                // The child's point a2 is put on the composite's point a1.
+                if a1 >= childStart - base || a2 >= p.count - childStart {
+                    throw .Corrupt("a component's anchor point")
+                }
+                dx = p.xs[base + a1] - p.xs[childStart + a2]
+                dy = p.ys[base + a1] - p.ys[childStart + a2]
+            }
+            if dx != 0 || dy != 0 {
+                for i in childStart..<p.count {
+                    p.xs[i] += dx
+                    p.ys[i] += dy
+                }
+            }
+            if p.count > 1 << 20 {
+                throw .Corrupt("more than 2^20 points")
+            }
+            if (flags & 0x20) == 0 {
+                return
+            }
+        }
+    }
+
+    fn f2dot14(_ at: Int) -> F32 => F32(fontI16(bytes, at)) / 16384
+
+    /// Appends a simple glyph's points: its contours' ends, then the
+    /// instructions skipped, the flags (run-length coded), and the x and
+    /// the y coordinates, each a delta from the one before.
+    fn collectSimple(_ start: Int, _ end: Int, _ contours: Int, _ p: inout GlyphPoints) throws(FontError) {
+        var at = start + 10
+        if at + 2 * contours + 2 > end {
+            throw .Truncated
+        }
+        let base = p.count
+        var last = -1
+        for k in 0..<contours {
+            let e = fontU16(bytes, at + 2 * k)
+            if e <= last {
+                throw .Corrupt("a contour's end before the one before it")
+            }
+            last = e
+            p.ends.append(base + e + 1)
+        }
+        at += 2 * contours
+        let total = last + 1
+        at += 2 + fontU16(bytes, at)
+        // The flags, in p.on's place for now: whether a point is on the
+        // curve is their bit 0.
+        p.flags.removeAll(keepingCapacity: true)
+        while p.flags.count < total {
+            if at >= end {
+                throw .Truncated
+            }
+            let f = bytes[at]
+            at += 1
+            p.flags.append(f)
+            if (f & 8) != 0 {
+                if at >= end {
+                    throw .Truncated
+                }
+                var repeats = Int(bytes[at])
+                at += 1
+                while repeats > 0 && p.flags.count < total {
+                    p.flags.append(f)
+                    repeats -= 1
+                }
+            }
+        }
+        var v = 0
+        for i in 0..<total {
+            let f = p.flags[i]
+            if (f & 2) != 0 {
+                if at >= end { throw .Truncated }
+                v += (f & 16) != 0 ? Int(bytes[at]) : -Int(bytes[at])
+                at += 1
+            } else if (f & 16) == 0 {
+                if at + 2 > end { throw .Truncated }
+                v += fontI16(bytes, at)
+                at += 2
+            }
+            p.xs.append(F32(v))
+            p.on.append((f & 1) != 0)
+        }
+        v = 0
+        for i in 0..<total {
+            let f = p.flags[i]
+            if (f & 4) != 0 {
+                if at >= end { throw .Truncated }
+                v += (f & 32) != 0 ? Int(bytes[at]) : -Int(bytes[at])
+                at += 1
+            } else if (f & 32) == 0 {
+                if at + 2 > end { throw .Truncated }
+                v += fontI16(bytes, at)
+                at += 2
+            }
+            p.ys.append(F32(v))
+        }
+    }
+}
+
+/// A glyph's points as they are collected, and where its contours end.
+struct GlyphPoints {
+    var xs: F32[>..] = []
+    var ys: F32[>..] = []
+    var on: Bool[>..] = []
+
+    /// Each contour's end: the index after its last point.
+    var ends: Int[>..] = []
+
+    /// A simple glyph's flags, while its coordinates are read.
+    var flags: U8[>..] = []
+
+    /// A CFF glyph's machine, in place of the points.
+    var charString: CharStringRun = CharStringRun()
+
+    var count: Int => xs.count
+
+    mutating fn clear() {
+        xs.removeAll(keepingCapacity: true)
+        ys.removeAll(keepingCapacity: true)
+        on.removeAll(keepingCapacity: true)
+        ends.removeAll(keepingCapacity: true)
+    }
+}
+
+/// Appends the contour of the points from `first` to before `end`, each
+/// put at (x + px × sx, y + py × sy).
+fn appendContour(_ path: inout Path2D, _ p: GlyphPoints, _ first: Int, _ end: Int, _ sx: F32, _ sy: F32, _ x: F32, _ y: F32) {
+    let n = end - first
+    if n <= 0 {
+        return
+    }
+    // Where it starts, and the points after it, `rest` of them from
+    // `from`; the start closes it.
+    var startX: F32 = 0
+    var startY: F32 = 0
+    var from = first
+    var rest = n
+    if p.on[first] {
+        startX = p.xs[first]
+        startY = p.ys[first]
+        from = first + 1
+        rest = n - 1
+    } else if p.on[end - 1] {
+        startX = p.xs[end - 1]
+        startY = p.ys[end - 1]
+        rest = n - 1
+    } else {
+        startX = (p.xs[end - 1] + p.xs[first]) / 2
+        startY = (p.ys[end - 1] + p.ys[first]) / 2
+    }
+    path.moveTo(PointF(x: x + startX * sx, y: y + startY * sy))
+    var k = 0
+    while k <= rest {
+        // The k-th point after the start, the start itself at `rest`.
+        let onK = k == rest ? true : p.on[from + k]
+        if onK {
+            if k < rest {
+                path.lineTo(PointF(x: x + p.xs[from + k] * sx, y: y + p.ys[from + k] * sy))
+            }
+            k += 1
+            continue
+        }
+        let cx = p.xs[from + k]
+        let cy = p.ys[from + k]
+        let nextOn = k + 1 == rest ? true : p.on[from + k + 1]
+        let nx = k + 1 == rest ? startX : p.xs[from + k + 1]
+        let ny = k + 1 == rest ? startY : p.ys[from + k + 1]
+        if nextOn {
+            path.quadTo(PointF(x: x + cx * sx, y: y + cy * sy), PointF(x: x + nx * sx, y: y + ny * sy))
+            k += 2
+        } else {
+            path.quadTo(PointF(x: x + cx * sx, y: y + cy * sy), PointF(x: x + (cx + nx) / 2 * sx, y: y + (cy + ny) / 2 * sy))
+            k += 1
+        }
+    }
+    path.close()
+}

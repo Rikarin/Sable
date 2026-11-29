@@ -75,7 +75,7 @@ struct Rasterizer {
         }
         let w = F32(width)
         if ax >= 0 && bx >= 0 && ax <= w && bx <= w {
-            accumulateArea(&cells, width, height, ax, ay, bx, by)
+            accumulate(ax, ay, bx, by)
             return
         }
         clipLeft(ax, ay, bx, by)
@@ -116,7 +116,81 @@ struct Rasterizer {
     /// by row of the window: a line inside the window, in its coordinates,
     /// downward lines positive.
     mutating fn accumulate(_ ax: F32, _ ay: F32, _ bx: F32, _ by: F32) {
-        accumulateArea(&cells, width, height, ax, ay, bx, by)
+        if ay == by {
+            return
+        }
+        let down = ay < by
+        let dir: F32 = down ? 1 : -1
+        let x0 = down ? ax : bx
+        let y0 = down ? ay : by
+        let x1 = down ? bx : ax
+        let y1 = down ? by : ay
+        let fh = F32(height)
+        if y1 <= 0 || y0 >= fh {
+            return
+        }
+        let dxdy = (x1 - x0) / (y1 - y0)
+        let rowFirst = y0 <= 0 ? 0 : Int(y0)
+        let rowEnd = y1 >= fh ? height : Int(y1.ceiling())
+        var x = x0
+        if y0 < 0 {
+            x -= y0 * dxdy
+        }
+        let maxX = F32(width)
+        x = x < 0 ? 0 : (x > maxX ? maxX : x)
+        let stride = width + 2
+        var row = rowFirst
+        while row < rowEnd {
+            let rowTop = F32(row)
+            let dy = minimumF(rowTop + 1, y1) - maximumF(rowTop, y0)
+            var xnext = x + dxdy * dy
+            if xnext < 0 {
+                xnext = 0
+            } else if xnext > maxX {
+                xnext = maxX
+            }
+            let d = dy * dir
+            let lo = x < xnext ? x : xnext
+            let hi = x < xnext ? xnext : x
+            let lineStart = row * stride
+            let loFloor = lo.floor()
+            let loCell = Int(loFloor)
+            let hiCeiling = hi.ceiling()
+            let hiCell = Int(hiCeiling)
+            if hiCell <= loCell + 1 {
+                // Within one pixel: a trapezoid, its area to the right the
+                // height times the distance from the mean x to the pixel's
+                // right side.
+                let mid = 0.5 * (x + xnext) - loFloor
+                cells[lineStart + loCell] += d - d * mid
+                cells[lineStart + loCell + 1] += d * mid
+            } else {
+                // Across pixels: a triangle in the first, a band of equal
+                // steps in the middle ones, and what is left in the last.
+                let s = 1 / (hi - lo)
+                let loFrac = lo - loFloor
+                let a0 = 0.5 * s * (1 - loFrac) * (1 - loFrac)
+                let hiFrac = hi - hiCeiling + 1
+                let am = 0.5 * s * hiFrac * hiFrac
+                cells[lineStart + loCell] += d * a0
+                if hiCell == loCell + 2 {
+                    cells[lineStart + loCell + 1] += d * (1 - a0 - am)
+                } else {
+                    let a1 = s * (1.5 - loFrac)
+                    cells[lineStart + loCell + 1] += d * (a1 - a0)
+                    var xi = loCell + 2
+                    while xi < hiCell - 1 {
+                        cells[lineStart + xi] += d * s
+                        xi += 1
+                    }
+                    let a2 = a1 + F32(hiCell - loCell - 3) * s
+                    cells[lineStart + hiCell - 1] += d * (1 - a2 - am)
+                }
+                cells[lineStart + hiCell] += d * am
+            }
+            x = xnext
+            row += 1
+        }
     }
 
     /// The coverage of a row of the window, 0 to 255 for each pixel, into
@@ -134,89 +208,6 @@ struct Rasterizer {
         }
         cells[lineStart + width] = 0
         cells[lineStart + width + 1] = 0
-    }
-}
-
-/// Adds to the cells of a window `width` by `height` the signed area the
-/// line covers to its right, row by row: a line inside the window, in its
-/// coordinates, downward lines positive. The cells are a parameter, not
-/// the rasteriser's own, so that a write to them is not checked for a copy
-/// each time.
-fn accumulateArea(_ cells: inout F32[>..], _ width: Int, _ height: Int, _ ax: F32, _ ay: F32, _ bx: F32, _ by: F32) {
-    if ay == by {
-        return
-    }
-    let down = ay < by
-    let dir: F32 = down ? 1 : -1
-    let x0 = down ? ax : bx
-    let y0 = down ? ay : by
-    let x1 = down ? bx : ax
-    let y1 = down ? by : ay
-    let fh = F32(height)
-    if y1 <= 0 || y0 >= fh {
-        return
-    }
-    let dxdy = (x1 - x0) / (y1 - y0)
-    let rowFirst = y0 <= 0 ? 0 : Int(y0)
-    let rowEnd = y1 >= fh ? height : Int(y1.ceiling())
-    var x = x0
-    if y0 < 0 {
-        x -= y0 * dxdy
-    }
-    let maxX = F32(width)
-    x = x < 0 ? 0 : (x > maxX ? maxX : x)
-    let stride = width + 2
-    var row = rowFirst
-    while row < rowEnd {
-        let rowTop = F32(row)
-        let dy = minimumF(rowTop + 1, y1) - maximumF(rowTop, y0)
-        var xnext = x + dxdy * dy
-        if xnext < 0 {
-            xnext = 0
-        } else if xnext > maxX {
-            xnext = maxX
-        }
-        let d = dy * dir
-        let lo = x < xnext ? x : xnext
-        let hi = x < xnext ? xnext : x
-        let lineStart = row * stride
-        let loFloor = lo.floor()
-        let loCell = Int(loFloor)
-        let hiCeiling = hi.ceiling()
-        let hiCell = Int(hiCeiling)
-        if hiCell <= loCell + 1 {
-            // Within one pixel: a trapezoid, its area to the right the
-            // height times the distance from the mean x to the pixel's
-            // right side.
-            let mid = 0.5 * (x + xnext) - loFloor
-            cells[lineStart + loCell] += d - d * mid
-            cells[lineStart + loCell + 1] += d * mid
-        } else {
-            // Across pixels: a triangle in the first, a band of equal
-            // steps in the middle ones, and what is left in the last.
-            let s = 1 / (hi - lo)
-            let loFrac = lo - loFloor
-            let a0 = 0.5 * s * (1 - loFrac) * (1 - loFrac)
-            let hiFrac = hi - hiCeiling + 1
-            let am = 0.5 * s * hiFrac * hiFrac
-            cells[lineStart + loCell] += d * a0
-            if hiCell == loCell + 2 {
-                cells[lineStart + loCell + 1] += d * (1 - a0 - am)
-            } else {
-                let a1 = s * (1.5 - loFrac)
-                cells[lineStart + loCell + 1] += d * (a1 - a0)
-                var xi = loCell + 2
-                while xi < hiCell - 1 {
-                    cells[lineStart + xi] += d * s
-                    xi += 1
-                }
-                let a2 = a1 + F32(hiCell - loCell - 3) * s
-                cells[lineStart + hiCell - 1] += d * (1 - a2 - am)
-            }
-            cells[lineStart + hiCell] += d * am
-        }
-        x = xnext
-        row += 1
     }
 }
 

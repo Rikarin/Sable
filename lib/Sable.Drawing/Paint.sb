@@ -1,0 +1,596 @@
+module Sable.Drawing
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// What a fill or a stroke paints with: a solid colour, a gradient, or an
+/// image repeated as a pattern. A gradient's or a pattern's coordinates are
+/// the path's, moved by its own `transform` and then by the canvas's.
+///
+/// ```sable
+/// let red = Paint.Solid(Color.rgba(1, 0, 0))
+/// assert(red == .Solid(Color(r: 1, g: 0, b: 0)))
+/// let fade = Paint.Linear(LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 10, y: 0), stops: [GradientStop(0, Color.red), GradientStop(1, Color.blue)]))
+/// var canvas = Canvas(width: 10, height: 1)
+/// canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 10, height: 1)), with: fade)
+/// assert(canvas.image[0, 0].r > canvas.image[9, 0].r)
+/// ```
+@derive(Equatable, Debug)
+public union Paint {
+    /// The one colour everywhere, its alpha the paint's.
+    Solid(Color),
+
+    /// A gradient along a line.
+    Linear(LinearGradient),
+
+    /// A gradient between two circles.
+    Radial(RadialGradient),
+
+    /// A gradient round a centre.
+    Conic(ConicGradient),
+
+    /// An image, repeated.
+    Pattern(ImagePattern),
+}
+
+/// What a gradient paints where its parameter is outside 0 to 1, and what
+/// a pattern paints outside its image.
+///
+/// ```sable
+/// assert(Spread.Reflect.apply(1.25) == 0.75 && Spread.Repeat.apply(1.25) == 0.25 && Spread.Pad.apply(1.25) == 1)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum Spread: Sendable {
+    /// The colour at the nearer end, on and on.
+    Pad
+
+    /// The gradient again, from its start.
+    Repeat
+
+    /// The gradient again, back the other way, then forward, and so on.
+    Reflect
+
+    /// The parameter, from 0 to 1, that the spread makes of any.
+    public fn apply(_ t: F32) -> F32 {
+        match self {
+            case .Pad    => return t < 0 ? 0 : (t > 1 ? 1 : t)
+            case .Repeat => return t - t.floor()
+            case .Reflect => {
+                let m = t - (t * 0.5).floor() * 2
+                return m > 1 ? 2 - m : m
+            }
+        }
+    }
+}
+
+/// A colour of a gradient and where along it, from 0 to 1, it is.
+///
+/// ```sable
+/// let stop = GradientStop(0.5, Color.white)
+/// assert(stop.offset == 0.5 && stop.color == Color.white)
+/// ```
+@derive(Equatable, Debug)
+public struct GradientStop: Sendable {
+    /// Where, from 0 at the gradient's start to 1 at its end.
+    public var offset: F32
+
+    /// The colour there.
+    public var color: Color
+
+    /// The stop of the colour at the offset.
+    public init(_ offset: F32, _ color: Color) {
+        self.offset = offset
+        self.color = color
+    }
+}
+
+/// A gradient from one point to another: the stops along the line between
+/// them, each line across it of one colour.
+///
+/// ```sable
+/// let g = LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 4, y: 0), stops: [GradientStop(0, Color.black), GradientStop(1, Color.white)])
+/// assert(g.color(at: PointF(x: 2, y: 9)) == Color(r: 0.5, g: 0.5, b: 0.5))
+/// ```
+@derive(Equatable, Debug)
+public struct LinearGradient: Sendable {
+    /// Where the parameter is 0.
+    public var start: PointF
+
+    /// Where the parameter is 1.
+    public var end: PointF
+
+    /// The colours, their offsets in order.
+    public var stops: GradientStop[>..]
+
+    /// What is painted beyond the ends.
+    public var spread: Spread
+
+    /// What moves the gradient's coordinates to the path's.
+    public var transform: Matrix3x2
+
+    /// The gradient from `start` to `end`.
+    public init(from start: PointF, to end: PointF, stops: GradientStop[>..], spread: Spread = .Pad, transform: Matrix3x2 = Matrix3x2.identity) {
+        self.start = start
+        self.end = end
+        self.stops = stops
+        self.spread = spread
+        self.transform = transform
+    }
+
+    /// The colour at the point, in the gradient's coordinates, interpolated
+    /// premultiplied.
+    public fn color(at point: PointF) -> Color {
+        let shader = Shader(.Linear(self), Matrix3x2.identity, 1)
+        return shader.colorAt(point.x, point.y)
+    }
+}
+
+/// A gradient from one circle to another, as SVG's and Skia's two-point
+/// conical gradients are: the parameter is the largest t for which the
+/// point is on the circle t of the way from the focal circle to the outer
+/// one, its radius not negative. A focus at the centre with no radius is
+/// the plain radial gradient.
+///
+/// ```sable
+/// let g = RadialGradient(center: PointF(x: 0, y: 0), radius: 10, stops: [GradientStop(0, Color.white), GradientStop(1, Color.black)])
+/// assert(g.color(at: PointF(x: 0, y: 5)) == Color(r: 0.5, g: 0.5, b: 0.5))
+/// let off = RadialGradient(center: PointF(x: 0, y: 0), radius: 10, focus: PointF(x: 5, y: 0), stops: [GradientStop(0, Color.white), GradientStop(1, Color.black)])
+/// assert(off.color(at: PointF(x: 5, y: 0)) == Color.white && off.color(at: PointF(x: -10, y: 0)) == Color.black)
+/// ```
+@derive(Equatable, Debug)
+public struct RadialGradient: Sendable {
+    /// The outer circle's centre, where the parameter is 1.
+    public var center: PointF
+
+    /// The outer circle's radius.
+    public var radius: F32
+
+    /// The focal circle's centre, where the parameter is 0.
+    public var focus: PointF
+
+    /// The focal circle's radius.
+    public var focalRadius: F32
+
+    /// The colours, their offsets in order.
+    public var stops: GradientStop[>..]
+
+    /// What is painted beyond the circles.
+    public var spread: Spread
+
+    /// What moves the gradient's coordinates to the path's.
+    public var transform: Matrix3x2
+
+    /// The gradient out from the focus (the centre unless given) to the
+    /// circle.
+    public init(center: PointF, radius: F32, focus: PointF? = none, focalRadius: F32 = 0, stops: GradientStop[>..], spread: Spread = .Pad, transform: Matrix3x2 = Matrix3x2.identity) {
+        self.center = center
+        self.radius = radius
+        self.focus = focus ?? center
+        self.focalRadius = focalRadius
+        self.stops = stops
+        self.spread = spread
+        self.transform = transform
+    }
+
+    /// The colour at the point, in the gradient's coordinates: transparent
+    /// where no circle of the gradient passes.
+    public fn color(at point: PointF) -> Color {
+        let shader = Shader(.Radial(self), Matrix3x2.identity, 1)
+        return shader.colorAt(point.x, point.y)
+    }
+}
+
+/// A gradient round a centre, as CSS's conic and Skia's sweep gradients
+/// are: the parameter is the angle from `startAngle`, clockwise as y grows
+/// downward, over the sweep from `startAngle` to `endAngle`.
+///
+/// ```sable
+/// let g = ConicGradient(center: PointF(x: 0, y: 0), stops: [GradientStop(0, Color.black), GradientStop(1, Color.white)])
+/// let left = g.color(at: PointF(x: -1, y: 0))
+/// let below = g.color(at: PointF(x: 0, y: 1))
+/// assert((left.r - 0.5).abs() < 0.0001 && (below.g - 0.25).abs() < 0.0001 && left.a == 1)
+/// ```
+@derive(Equatable, Debug)
+public struct ConicGradient: Sendable {
+    /// What it goes round.
+    public var center: PointF
+
+    /// The angle, in radians from the x axis, where the parameter is 0.
+    public var startAngle: F32
+
+    /// The angle where it is 1: a turn on from `startAngle` unless given.
+    public var endAngle: F32
+
+    /// The colours, their offsets in order.
+    public var stops: GradientStop[>..]
+
+    /// What is painted past the end angle.
+    public var spread: Spread
+
+    /// What moves the gradient's coordinates to the path's.
+    public var transform: Matrix3x2
+
+    /// The gradient round the centre.
+    public init(center: PointF, startAngle: F32 = 0, endAngle: F32? = none, stops: GradientStop[>..], spread: Spread = .Pad, transform: Matrix3x2 = Matrix3x2.identity) {
+        self.center = center
+        self.startAngle = startAngle
+        self.endAngle = endAngle ?? startAngle + 2 * F32.pi
+        self.stops = stops
+        self.spread = spread
+        self.transform = transform
+    }
+
+    /// The colour at the point, in the gradient's coordinates.
+    public fn color(at point: PointF) -> Color {
+        let shader = Shader(.Conic(self), Matrix3x2.identity, 1)
+        return shader.colorAt(point.x, point.y)
+    }
+}
+
+/// How a pattern reads its image between pixels.
+@derive(Equatable, Hashable, Debug)
+public enum SamplingFilter: Sendable {
+    /// The pixel the point is in.
+    Nearest
+
+    /// The four pixels nearest, weighted by how near, premultiplied.
+    Bilinear
+}
+
+/// An image painted as a pattern: its pixel (x, y) covers the square from
+/// (x, y) to (x + 1, y + 1) of the pattern's coordinates, and the spreads
+/// say what is beyond it across and down.
+///
+/// ```sable
+/// let image = Image<Rgba8>(width: 2, height: 1, pixels: [Rgba8(r: 255, g: 0, b: 0), Rgba8(r: 0, g: 0, b: 255)])
+/// let pattern = ImagePattern(image, spreadX: .Repeat)
+/// assert(pattern.color(at: PointF(x: 2.5, y: 0.5)) == Color.red && pattern.color(at: PointF(x: 3.5, y: 7)) == Color.blue)
+/// ```
+@derive(Equatable, Debug)
+public struct ImagePattern {
+    /// The pixels, premultiplied.
+    var pixels: Image<Rgba8>
+
+    /// How it is read between pixels.
+    public var filter: SamplingFilter
+
+    /// What is beyond the image across.
+    public var spreadX: Spread
+
+    /// What is beyond it down.
+    public var spreadY: Spread
+
+    /// What moves the image's coordinates, its pixels, to the path's.
+    public var transform: Matrix3x2
+
+    /// The pattern of the image, straight or premultiplied.
+    public init(_ image: Image<Rgba8>, filter: SamplingFilter = .Nearest, spreadX: Spread = .Pad, spreadY: Spread = .Pad, transform: Matrix3x2 = Matrix3x2.identity) {
+        precondition(image.width > 0 && image.height > 0, "a pattern of an image of \(image.width) by \(image.height)")
+        pixels = image.alphaMode == .Premultiplied ? image : image.premultiplied()
+        self.filter = filter
+        self.spreadX = spreadX
+        self.spreadY = spreadY
+        self.transform = transform
+    }
+
+    /// The image, with straight alpha.
+    public var image: Image<Rgba8> => pixels.unpremultiplied()
+
+    /// The colour at the point, in the image's coordinates.
+    public fn color(at point: PointF) -> Color {
+        let shader = Shader(.Pattern(self), Matrix3x2.identity, 1)
+        return shader.colorAt(point.x, point.y)
+    }
+}
+
+/// A paint made ready to colour the pixels of a fill: what moves the
+/// device's points back to the paint's, its stops premultiplied.
+struct Shader {
+    /// 0 solid, 1 linear, 2 radial, 3 conic, 4 pattern.
+    var kind: Int = 0
+
+    /// The device to the paint's coordinates.
+    var inverse: Matrix3x2 = Matrix3x2.identity
+
+    /// The solid colour, premultiplied, with the opacity.
+    var solid: Rgba8 = Rgba8(r: 0, g: 0, b: 0, a: 0)
+
+    /// The stops' offsets, and their colours premultiplied, four to a stop.
+    var offsets: F32[>..] = []
+    var colors: F32[>..] = []
+    var spread: Spread = .Pad
+
+    /// What the kind needs: a linear gradient's start and its direction
+    /// over its length squared; a radial one's focus, the centre less the
+    /// focus, the radii, and the quadratic's a; a conic one's centre, start
+    /// and sweep.
+    var p0: F32 = 0
+    var p1: F32 = 0
+    var p2: F32 = 0
+    var p3: F32 = 0
+    var p4: F32 = 0
+    var p5: F32 = 0
+    var p6: F32 = 0
+
+    var opacity: F32 = 1
+    var image: Image<Rgba8> = Image<Rgba8>(width: 0, height: 0, fill: Rgba8(r: 0, g: 0, b: 0, a: 0))
+    var filter: SamplingFilter = .Nearest
+    var spreadY: Spread = .Pad
+
+    /// Nothing painted, where the paint's transform cannot be undone.
+    var empty: Bool = false
+
+    /// The shader of the paint, its coordinates moved to the device by the
+    /// transform, with the opacity.
+    init(_ paint: Paint, _ device: Matrix3x2, _ opacity: F32) {
+        self.opacity = opacity
+        var local = Matrix3x2.identity
+        match paint {
+            case .Solid(let color) => {
+                kind = 0
+                solid = color.withAlpha(color.a * opacity).rgba8.premultiplied()
+                return
+            }
+            case .Linear(let g) => {
+                kind = 1
+                local = g.transform
+                prepareStops(g.stops, g.spread)
+                let dx = g.end.x - g.start.x
+                let dy = g.end.y - g.start.y
+                let squared = dx * dx + dy * dy
+                if !(squared > 0) {
+                    lastStopOnly()
+                    return
+                }
+                p0 = g.start.x
+                p1 = g.start.y
+                p2 = dx / squared
+                p3 = dy / squared
+            }
+            case .Radial(let g) => {
+                kind = 2
+                local = g.transform
+                prepareStops(g.stops, g.spread)
+                p0 = g.focus.x
+                p1 = g.focus.y
+                p2 = g.center.x - g.focus.x
+                p3 = g.center.y - g.focus.y
+                p4 = g.focalRadius
+                p5 = g.radius - g.focalRadius
+                p6 = p2 * p2 + p3 * p3 - p5 * p5
+                if p2 == 0 && p3 == 0 && p5 == 0 {
+                    lastStopOnly()
+                    return
+                }
+            }
+            case .Conic(let g) => {
+                kind = 3
+                local = g.transform
+                prepareStops(g.stops, g.spread)
+                p0 = g.center.x
+                p1 = g.center.y
+                p2 = g.startAngle
+                p3 = g.endAngle - g.startAngle
+                if p3 == 0 || !(p3 == p3) {
+                    lastStopOnly()
+                    return
+                }
+            }
+            case .Pattern(let p) => {
+                kind = 4
+                local = p.transform
+                image = p.pixels
+                filter = p.filter
+                spread = p.spreadX
+                spreadY = p.spreadY
+            }
+        }
+        if let back = (local * device).inverted() {
+            inverse = back
+        } else {
+            empty = true
+        }
+    }
+
+    /// The stops in order, each offset within 0 to 1 and no less than the
+    /// one before, as SVG reads them; their colours premultiplied.
+    mutating fn prepareStops(_ stops: GradientStop[>..], _ spread: Spread) {
+        self.spread = spread
+        var last: F32 = 0
+        for stop in stops {
+            var at = stop.offset < 0 ? 0 : (stop.offset > 1 ? 1 : stop.offset)
+            if !(at == at) || at < last {
+                at = last
+            }
+            last = at
+            offsets.append(at)
+            let a = stop.color.a < 0 ? 0 : (stop.color.a > 1 ? 1 : stop.color.a)
+            colors.append(stop.color.r * a)
+            colors.append(stop.color.g * a)
+            colors.append(stop.color.b * a)
+            colors.append(a)
+        }
+        if stops.isEmpty {
+            empty = true
+        }
+    }
+
+    /// A gradient of no extent paints its last stop's colour.
+    mutating fn lastStopOnly() {
+        if empty {
+            return
+        }
+        let i = colors.count - 4
+        let a = colors[i + 3]
+        let color = a > 0 ? Color(r: colors[i] / a, g: colors[i + 1] / a, b: colors[i + 2] / a, a: a) : Color(r: 0, g: 0, b: 0, a: 0)
+        kind = 0
+        solid = color.withAlpha(color.a * opacity).rgba8.premultiplied()
+    }
+
+    /// The parameter of the gradient at the point of its coordinates; NaN
+    /// where it paints nothing.
+    fn parameter(_ x: F32, _ y: F32) -> F32 {
+        match kind {
+            case 1 => return (x - p0) * p2 + (y - p1) * p3
+            case 2 => {
+                // |p - f - t·cd| = r0 + t·dr: a·t² - 2b·t + c = 0.
+                let px = x - p0
+                let py = y - p1
+                let b = px * p2 + py * p3 + p4 * p5
+                let c = px * px + py * py - p4 * p4
+                if p6 == 0 {
+                    if b == 0 {
+                        return F32.nan
+                    }
+                    let t = c / (2 * b)
+                    return p4 + t * p5 >= 0 ? t : F32.nan
+                }
+                let d = b * b - p6 * c
+                if d < 0 {
+                    return F32.nan
+                }
+                let root = d.squareRoot()
+                let t1 = (b + root) / p6
+                let t2 = (b - root) / p6
+                let hi = t1 > t2 ? t1 : t2
+                let lo = t1 > t2 ? t2 : t1
+                if p4 + hi * p5 >= 0 {
+                    return hi
+                }
+                return p4 + lo * p5 >= 0 ? lo : F32.nan
+            }
+            case _ => {
+                var angle = F32.atan2(y: y - p1, x: x - p0) - p2
+                let turn = 2 * F32.pi
+                angle -= (angle / turn).floor() * turn
+                return angle / p3
+            }
+        }
+    }
+
+    /// The colour, premultiplied, of the stops at the parameter, spread.
+    fn stopsAt(_ t: F32) -> (F32, F32, F32, F32) {
+        if !(t == t) {
+            return (0, 0, 0, 0)
+        }
+        let s = spread.apply(t)
+        let n = offsets.count
+        if s <= offsets[0] {
+            return (colors[0], colors[1], colors[2], colors[3])
+        }
+        if s >= offsets[n - 1] {
+            let k = (n - 1) * 4
+            return (colors[k], colors[k + 1], colors[k + 2], colors[k + 3])
+        }
+        var i = 0
+        while s >= offsets[i + 1] {
+            i += 1
+        }
+        let f = (s - offsets[i]) / (offsets[i + 1] - offsets[i])
+        let k = i * 4
+        return (colors[k] + (colors[k + 4] - colors[k]) * f, colors[k + 1] + (colors[k + 5] - colors[k + 1]) * f, colors[k + 2] + (colors[k + 6] - colors[k + 2]) * f, colors[k + 3] + (colors[k + 7] - colors[k + 3]) * f)
+    }
+
+    /// The colour, premultiplied from 0 to 1, of the paint at the point of
+    /// its coordinates, without the opacity.
+    fn premultipliedAt(_ x: F32, _ y: F32) -> (F32, F32, F32, F32) {
+        if empty {
+            return (0, 0, 0, 0)
+        }
+        if kind == 0 {
+            return (F32(solid.r) / 255, F32(solid.g) / 255, F32(solid.b) / 255, F32(solid.a) / 255)
+        }
+        if kind == 4 {
+            return sample(x, y)
+        }
+        return stopsAt(parameter(x, y))
+    }
+
+    /// The colour at the point of the paint's coordinates, straight.
+    fn colorAt(_ x: F32, _ y: F32) -> Color {
+        let (r, g, b, a) = premultipliedAt(x, y)
+        if !(a > 0) {
+            return Color(r: 0, g: 0, b: 0, a: 0)
+        }
+        return Color(r: r / a, g: g / a, b: b / a, a: a)
+    }
+
+    /// The image's pixel, its coordinates spread, premultiplied from 0 to 1.
+    fn texel(_ x: Int, _ y: Int) -> (F32, F32, F32, F32) {
+        let p = image[wrap(x, image.width, spread), wrap(y, image.height, spreadY)]
+        return (F32(p.r) / 255, F32(p.g) / 255, F32(p.b) / 255, F32(p.a) / 255)
+    }
+
+    /// The image at the point of its coordinates.
+    fn sample(_ x: F32, _ y: F32) -> (F32, F32, F32, F32) {
+        if !(x == x && y == y) {
+            return (0, 0, 0, 0)
+        }
+        if filter == .Nearest {
+            return texel(Int(x.floor()), Int(y.floor()))
+        }
+        let u = x - 0.5
+        let v = y - 0.5
+        let u0 = u.floor()
+        let v0 = v.floor()
+        let fx = u - u0
+        let fy = v - v0
+        let ix = Int(u0)
+        let iy = Int(v0)
+        let (r00, g00, b00, a00) = texel(ix, iy)
+        let (r10, g10, b10, a10) = texel(ix + 1, iy)
+        let (r01, g01, b01, a01) = texel(ix, iy + 1)
+        let (r11, g11, b11, a11) = texel(ix + 1, iy + 1)
+        let w00 = (1 - fx) * (1 - fy)
+        let w10 = fx * (1 - fy)
+        let w01 = (1 - fx) * fy
+        let w11 = fx * fy
+        return (r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11, g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11, b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11, a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11)
+    }
+
+    /// The colours of `count` pixels of a device row from x0, premultiplied
+    /// 8-bit with the opacity, into `pixels`, where `coverage` is not 0.
+    fn shadeRow(_ x0: Int, _ y: Int, _ count: Int, _ coverage: U8[>..], _ pixels: inout Rgba8[>..]) {
+        if kind == 0 || empty {
+            let p = empty ? Rgba8(r: 0, g: 0, b: 0, a: 0) : solid
+            for i in 0..<count {
+                pixels[i] = p
+            }
+            return
+        }
+        let fy = F32(y) + 0.5
+        var px = (F32(x0) + 0.5) * inverse.m11 + fy * inverse.m21 + inverse.m31
+        var py = (F32(x0) + 0.5) * inverse.m12 + fy * inverse.m22 + inverse.m32
+        let scale = opacity * 255
+        for i in 0..<count {
+            if coverage[i] != 0 {
+                let (r, g, b, a) = premultipliedAt(px, py)
+                pixels[i] = Rgba8(r: toByte(r * scale), g: toByte(g * scale), b: toByte(b * scale), a: toByte(a * scale))
+            }
+            px += inverse.m11
+            py += inverse.m12
+        }
+    }
+}
+
+/// A value from 0 to 255, rounded and clamped, as a byte.
+@inline(always)
+fn toByte(_ v: F32) -> U8 => v >= 255 ? 255 : (v > 0 ? U8(v + 0.5) : 0)
+
+/// The index within 0 to n of an image's row or column, spread.
+fn wrap(_ i: Int, _ n: Int, _ spread: Spread) -> Int {
+    match spread {
+        case .Pad => return i < 0 ? 0 : (i >= n ? n - 1 : i)
+        case .Repeat => {
+            let m = i % n
+            return m < 0 ? m + n : m
+        }
+        case .Reflect => {
+            var m = i % (2 * n)
+            if m < 0 {
+                m += 2 * n
+            }
+            return m < n ? m : 2 * n - 1 - m
+        }
+    }
+}

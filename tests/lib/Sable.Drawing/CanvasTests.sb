@@ -18,10 +18,17 @@ let goldenDirectory = "tests/lib/Sable.Drawing/golden/"
 /// what FreeType and AGG paint too.
 let tolerance = 3
 
-/// What a line of a scene draws.
+/// What a line of a scene draws or does.
 union Drawn {
-    Fill(FillRule, Color, Path2D),
-    Stroked(Stroke, Color, Path2D),
+    Fill(FillRule, Paint, Path2D),
+    Stroked(Stroke, Paint, Path2D),
+    Clip(FillRule, Path2D),
+    Transform(Matrix3x2),
+    Blend(BlendMode),
+    Layer(F32, BlendMode),
+    EndLayer,
+    Save,
+    Restore,
 }
 
 /// A scene of golden/scenes.txt.
@@ -37,6 +44,66 @@ struct Scene {
     var crossings: Int
 }
 
+fn number(_ text: String) -> F32 => try! F32.parse(text)
+
+fn numbers(_ text: String) -> F32[>..] => text.split(separator: ',').map { number($0) }
+
+fn matrix(_ text: String) -> Matrix3x2 {
+    let m = numbers(text)
+    return Matrix3x2(m[0], m[1], m[2], m[3], m[4], m[5])
+}
+
+fn spreadOf(_ text: String) -> Spread => text == "repeat" ? .Repeat : (text == "reflect" ? .Reflect : .Pad)
+
+/// The blend mode of W3C's name.
+fn blendOf(_ text: String) -> BlendMode {
+    let modes: (String, BlendMode)[>..] = [("clear", .Clear), ("copy", .Copy), ("destination", .Destination), ("source-over", .SourceOver), ("destination-over", .DestinationOver), ("source-in", .SourceIn), ("destination-in", .DestinationIn), ("source-out", .SourceOut), ("destination-out", .DestinationOut), ("source-atop", .SourceAtop), ("destination-atop", .DestinationAtop), ("xor", .Xor), ("lighter", .Lighter), ("multiply", .Multiply), ("screen", .Screen), ("overlay", .Overlay), ("darken", .Darken), ("lighten", .Lighten), ("color-dodge", .ColorDodge), ("color-burn", .ColorBurn), ("hard-light", .HardLight), ("soft-light", .SoftLight), ("difference", .Difference), ("exclusion", .Exclusion)]
+    return require(modes.first { $0.0 == text }, "no blend mode '\(text)'").1
+}
+
+/// The paint of a scene's text: a colour, or a gradient or a pattern as
+/// scenes.txt describes them.
+fn paintOf(_ text: String) -> Paint {
+    if text.hasPrefix("#") {
+        return .Solid(Color.parse(text)!)
+    }
+    let parts = text.split(separator: '|')
+    if parts[0] == "pattern" {
+        let size = numbers(parts[1])
+        var pixels: Rgba8[>..] = []
+        for hex in parts[2].split(separator: ',') {
+            pixels.append(Color.parse("#" + hex)!.rgba8)
+        }
+        let spreads = parts[4].split(separator: ',')
+        let image = Image<Rgba8>(width: Int(size[0]), height: Int(size[1]), pixels: pixels)
+        return .Pattern(ImagePattern(image, filter: parts[3] == "bilinear" ? .Bilinear : .Nearest, spreadX: spreadOf(spreads[0]), spreadY: spreadOf(spreads[1]), transform: parts.count > 5 ? matrix(parts[5]) : Matrix3x2.identity))
+    }
+    let g = numbers(parts[1])
+    let spread = spreadOf(parts[2])
+    var stops: GradientStop[>..] = []
+    for stop in parts[3].split(separator: ',') {
+        let pair = stop.split(separator: ':')
+        stops.append(GradientStop(number(pair[0]), Color.parse(pair[1])!))
+    }
+    let transform = parts.count > 4 ? matrix(parts[4]) : Matrix3x2.identity
+    if parts[0] == "linear" {
+        return .Linear(LinearGradient(from: PointF(x: g[0], y: g[1]), to: PointF(x: g[2], y: g[3]), stops: stops, spread: spread, transform: transform))
+    }
+    if parts[0] == "radial" {
+        return .Radial(RadialGradient(center: PointF(x: g[0], y: g[1]), radius: g[2], focus: PointF(x: g[3], y: g[4]), focalRadius: g[5], stops: stops, spread: spread, transform: transform))
+    }
+    let degrees = F32.pi / 180
+    return .Conic(ConicGradient(center: PointF(x: g[0], y: g[1]), startAngle: g[2] * degrees, endAngle: g[3] * degrees, stops: stops, spread: spread, transform: transform))
+}
+
+fn rest(_ words: String[>..], from start: Int) -> String {
+    var data = ""
+    for i in start..<words.count {
+        data += words[i] + " "
+    }
+    return data
+}
+
 fn scenes() -> Scene[>..] {
     let text = try! File.read(goldenDirectory + "scenes.txt")
     var found: Scene[>..] = []
@@ -46,28 +113,27 @@ fn scenes() -> Scene[>..] {
             continue
         }
         let words = line.split(separator: ' ')
-        if words[0] == "scene" {
-            found.append(Scene(name: words[1], width: try! Int.parse(words[2]), height: try! Int.parse(words[3]), background: Color.parse(words[4])!, fills: [], crossings: words.count > 5 ? try! Int.parse(words[5]) : 0))
-        } else if words[0] == "stroke" {
-            var data = ""
-            for i in 8..<words.count {
-                data += words[i] + " "
-            }
-            var dash: F32[>..] = []
-            if words[6] != "-" {
-                for d in words[6].split(separator: ',') {
-                    dash.append(try! F32.parse(d))
+        match words[0] {
+            case "scene" => found.append(Scene(name: words[1], width: try! Int.parse(words[2]), height: try! Int.parse(words[3]), background: Color.parse(words[4])!, fills: [], crossings: words.count > 5 ? try! Int.parse(words[5]) : 0))
+            case "stroke" => {
+                var dash: F32[>..] = []
+                if words[6] != "-" {
+                    dash = numbers(words[6])
                 }
+                let stroke = Stroke(width: number(words[2]), cap: words[3] == "round" ? .Round : (words[3] == "square" ? .Square : .Butt), join: words[4] == "round" ? .Round : (words[4] == "bevel" ? .Bevel : .Miter), miterLimit: number(words[5]), dash: dash, dashOffset: number(words[7]))
+                found[found.count - 1].fills.append(.Stroked(stroke, paintOf(words[1]), Path2D.parse(rest(words, from: 8))!))
             }
-            let stroke = Stroke(width: try! F32.parse(words[2]), cap: words[3] == "round" ? .Round : (words[3] == "square" ? .Square : .Butt), join: words[4] == "round" ? .Round : (words[4] == "bevel" ? .Bevel : .Miter), miterLimit: try! F32.parse(words[5]), dash: dash, dashOffset: try! F32.parse(words[7]))
-            found[found.count - 1].fills.append(.Stroked(stroke, Color.parse(words[1])!, Path2D.parse(data)!))
-        } else {
-            let rule: FillRule = words[1] == "evenodd" ? .EvenOdd : .NonZero
-            var data = ""
-            for i in 3..<words.count {
-                data += words[i] + " "
+            case "clip"      => found[found.count - 1].fills.append(.Clip(words[1] == "evenodd" ? .EvenOdd : .NonZero, Path2D.parse(rest(words, from: 2))!))
+            case "transform" => found[found.count - 1].fills.append(.Transform(matrix(words[1])))
+            case "blend"     => found[found.count - 1].fills.append(.Blend(blendOf(words[1])))
+            case "layer"     => found[found.count - 1].fills.append(.Layer(number(words[1]), blendOf(words[2])))
+            case "end"       => found[found.count - 1].fills.append(.EndLayer)
+            case "save"      => found[found.count - 1].fills.append(.Save)
+            case "restore"   => found[found.count - 1].fills.append(.Restore)
+            case _ => {
+                let rule: FillRule = words[1] == "evenodd" ? .EvenOdd : .NonZero
+                found[found.count - 1].fills.append(.Fill(rule, paintOf(words[2]), Path2D.parse(rest(words, from: 3))!))
             }
-            found[found.count - 1].fills.append(.Fill(rule, Color.parse(words[2])!, Path2D.parse(data)!))
         }
     }
     return found
@@ -77,8 +143,15 @@ fn render(_ scene: Scene) -> Canvas {
     var canvas = Canvas(width: scene.width, height: scene.height, background: scene.background)
     for drawn in scene.fills {
         match drawn {
-            case .Fill(let rule, let color, let path)      => canvas.fill(path, with: .Solid(color), rule: rule)
-            case .Stroked(let stroke, let color, let path) => canvas.stroke(path, stroke, with: .Solid(color))
+            case .Fill(let rule, let paint, let path)      => canvas.fill(path, with: paint, rule: rule)
+            case .Stroked(let stroke, let paint, let path) => canvas.stroke(path, stroke, with: paint)
+            case .Clip(let rule, let path)                 => canvas.clip(path, rule: rule)
+            case .Transform(let m)                         => { canvas.transform = m }
+            case .Blend(let mode)                          => { canvas.blendMode = mode }
+            case .Layer(let opacity, let mode)             => canvas.beginLayer(opacity: opacity, blend: mode)
+            case .EndLayer                                 => canvas.endLayer()
+            case .Save                                     => canvas.save()
+            case .Restore                                  => canvas.restore()
         }
     }
     return canvas
@@ -119,7 +192,7 @@ fn compare(_ actual: Image<Rgba8>, _ expected: Image<Rgba8>, tolerance: Int, out
 
 fn largest(_ a: Int, _ b: Int) -> Int => a > b ? a : b
 
-@test(arguments: ["rect-aligned", "rect-subpixel", "thin-lines", "triangle", "diagonal", "subpixel-triangle", "star-nonzero", "star-evenodd", "bowtie", "spiral-overlap", "rings-nonzero", "rings-same-direction", "rings-evenodd", "quads", "cubics", "arcs", "alpha-stack", "offscreen", "stroke-caps", "stroke-joins", "stroke-miter-limit", "stroke-closed", "stroke-curves", "stroke-thick", "stroke-dashes", "stroke-dots", "stroke-hairlines"])
+@test(arguments: ["rect-aligned", "rect-subpixel", "thin-lines", "triangle", "diagonal", "subpixel-triangle", "star-nonzero", "star-evenodd", "bowtie", "spiral-overlap", "rings-nonzero", "rings-same-direction", "rings-evenodd", "quads", "cubics", "arcs", "alpha-stack", "offscreen", "stroke-caps", "stroke-joins", "stroke-miter-limit", "stroke-closed", "stroke-curves", "stroke-thick", "stroke-dashes", "stroke-dots", "stroke-hairlines", "paint-linear", "paint-radial", "paint-radial-focal", "paint-radial-spread", "paint-radial-cone", "paint-conic", "paint-pattern", "paint-pattern-rotated", "paint-transformed", "paint-stroke", "clip-rect", "clip-nested", "clip-save-restore", "clip-transformed", "blend-porter-duff", "blend-separable", "layer-opacity", "layer-blend-clip", "layer-nested"])
 fn sceneMatchesItsGoldenImage(_ name: String) {
     let all = scenes()
     let scene = require(all.first { $0.name == name }, "scenes.txt has no scene '\(name)'")
@@ -133,7 +206,7 @@ fn sceneMatchesItsGoldenImage(_ name: String) {
 
 @test
 fn everySceneHasAGoldenTest() {
-    assertEqual(scenes().count, 27)
+    assertEqual(scenes().count, 46)
 }
 
 @test

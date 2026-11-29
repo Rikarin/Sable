@@ -25,6 +25,18 @@ by the union of the pieces the stroke is made of (a rectangle for each
 segment, a disc for each round join and cap, the miter or bevel polygon for
 each other join, a rectangle for each square cap), so that where pieces
 overlap they count once.
+
+A paint is found at each pixel's centre, in double precision, from its own
+definition: a linear gradient's projection, the largest root of a two-point
+conical gradient's quadratic whose radius is not negative, a conic one's
+angle, an image's texel or the four nearest weighted; stops interpolated
+premultiplied, spread padded, repeated or reflected. A clip is the product
+of its paths' exact coverages; a blend mode is W3C Compositing Level 1's
+formula on the premultiplied colours, taken as much of the way from what
+was there as the pixel is covered; a layer is its own image, composited
+with its opacity through the clip there is at its end. The SVG that
+--resvg makes has only solid fills and strokes so far: the other scenes
+have no resvg render yet.
 """
 
 import math
@@ -44,25 +56,41 @@ FLAT = 0.01
 
 
 def scenes():
-    """Each scene: name, width, height, background, and its fills (rule,
-    colour, path data) and strokes (a dictionary of the stroke), in order."""
+    """Each scene: name, width, height, background, and what it draws, in
+    order: fills (rule, paint, path data), strokes (a dictionary of the
+    stroke), and the canvas's clips, saves, restores, transforms, blend
+    modes and layers."""
     found = []
     for line in (GOLDEN / "scenes.txt").read_text().splitlines():
         words = line.split(None, 3)
         if not words or words[0].startswith("#"):
             continue
+        ops = found[-1]["fills"] if found else None
         if words[0] == "scene":
             name, size = words[1], line.split()
             found.append({"name": name, "width": int(size[2]), "height": int(size[3]),
                           "background": colour(size[4]), "fills": []})
         elif words[0] == "fill":
-            found[-1]["fills"].append((words[1], words[2], words[3]))
+            ops.append((words[1], words[2], words[3]))
         elif words[0] == "stroke":
             w = line.split(None, 8)
-            found[-1]["fills"].append(("stroke", w[1], {
+            ops.append(("stroke", w[1], {
                 "width": float(w[2]), "cap": w[3], "join": w[4], "limit": float(w[5]),
                 "dash": [] if w[6] == "-" else [float(v) for v in w[6].split(",")],
                 "offset": float(w[7]), "data": w[8]}))
+        elif words[0] == "clip":
+            w = line.split(None, 2)
+            ops.append(("clip", w[1], w[2]))
+        elif words[0] in ("save", "restore", "end"):
+            ops.append((words[0], None, None))
+        elif words[0] == "transform":
+            ops.append(("transform", None, [float(v) for v in words[1].split(",")]))
+        elif words[0] == "blend":
+            ops.append(("blend", words[1], None))
+        elif words[0] == "layer":
+            ops.append(("layer", words[2], float(words[1])))
+        else:
+            sys.exit(f"scenes.txt: '{words[0]}'")
     return found
 
 
@@ -486,28 +514,293 @@ def stroke_coverage(stroke, width, height):
     return cover
 
 
+# Paints: each a function from a point of the device to a colour,
+# premultiplied, from 0 to 1, or an 8-bit colour for a solid one.
+
+IDENTITY = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+
+def multiply(a, b):
+    """The transform that is a, then b: row vectors, as Matrix3x2 and SVG's
+    matrix(a b c d e f) are."""
+    return [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3],
+            a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3],
+            a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]]
+
+
+def invert(m):
+    d = m[0] * m[3] - m[1] * m[2]
+    if d == 0:
+        return None
+    return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d,
+            (m[2] * m[5] - m[4] * m[3]) / d, (m[4] * m[1] - m[0] * m[5]) / d]
+
+
+def apply(m, x, y):
+    return (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5])
+
+
+def spread(kind, t):
+    if kind == "pad":
+        return min(1.0, max(0.0, t))
+    if kind == "repeat":
+        return t - math.floor(t)
+    m = t % 2.0
+    return 2 - m if m > 1 else m
+
+
+def stops_of(text):
+    """The stops, offset:colour by commas, their offsets made each within 0
+    to 1 and no less than the one before, colours premultiplied."""
+    out, last = [], 0.0
+    for item in text.split(","):
+        at, c = item.split(":")
+        at = max(last, min(1.0, max(0.0, float(at))))
+        last = at
+        r, g, b, a = (v / 255 for v in colour(c))
+        out.append((at, (r * a, g * a, b * a, a)))
+    return out
+
+
+def at_stops(stops, t):
+    if t <= stops[0][0]:
+        return stops[0][1]
+    if t >= stops[-1][0]:
+        return stops[-1][1]
+    for (a, ca), (b, cb) in zip(stops, stops[1:]):
+        if a <= t < b:
+            f = (t - a) / (b - a)
+            return tuple(ca[k] + (cb[k] - ca[k]) * f for k in range(4))
+    return stops[-1][1]
+
+
+def paint(text, device):
+    """The paint of the scene's text, its coordinates moved to the device by
+    `device`: a function of a device point; or a solid colour, 8-bit."""
+    if text.startswith("#"):
+        return colour(text)
+    parts = text.split("|")
+    kind = parts[0]
+    if kind == "pattern":
+        w, h = (int(v) for v in parts[1].split(","))
+        texels = [premultiply(colour("#" + v)) for v in parts[2].split(",")]
+        filt = parts[3]
+        sx, sy = parts[4].split(",")
+        local = [float(v) for v in parts[5].split(",")] if len(parts) > 5 else IDENTITY
+    else:
+        g = [float(v) for v in parts[1].split(",")]
+        mode = parts[2]
+        stops = stops_of(parts[3])
+        local = [float(v) for v in parts[4].split(",")] if len(parts) > 4 else IDENTITY
+    back = invert(multiply(local, device))
+    if back is None:
+        return lambda x, y: (0.0, 0.0, 0.0, 0.0)
+
+    if kind == "linear":
+        x0, y0, x1, y1 = g
+        dx, dy = x1 - x0, y1 - y0
+        n = dx * dx + dy * dy
+
+        def at(x, y):
+            u, v = apply(back, x, y)
+            if n == 0:
+                return stops[-1][1]
+            return at_stops(stops, spread(mode, ((u - x0) * dx + (v - y0) * dy) / n))
+        return at
+    if kind == "radial":
+        cx, cy, r, fx, fy, fr = g
+
+        def at(x, y):
+            # The largest t for which (u, v) is on the circle t of the way
+            # from the focal circle to the outer one, its radius not negative.
+            u, v = apply(back, x, y)
+            ex, ey, dr = cx - fx, cy - fy, r - fr
+            px, py = u - fx, v - fy
+            a = ex * ex + ey * ey - dr * dr
+            b = px * ex + py * ey + fr * dr
+            c = px * px + py * py - fr * fr
+            ts = []
+            if abs(a) < 1e-12:
+                if b != 0:
+                    ts = [c / (2 * b)]
+            else:
+                d = b * b - a * c
+                if d >= 0:
+                    ts = sorted([(b + math.sqrt(d)) / a, (b - math.sqrt(d)) / a], reverse=True)
+            for t in ts:
+                if fr + t * dr >= 0:
+                    return at_stops(stops, spread(mode, t))
+            return (0.0, 0.0, 0.0, 0.0)
+        return at
+    if kind == "conic":
+        cx, cy, start, end = g
+
+        def at(x, y):
+            u, v = apply(back, x, y)
+            angle = (math.degrees(math.atan2(v - cy, u - cx)) - start) % 360.0
+            return at_stops(stops, spread(mode, angle / (end - start)))
+        return at
+
+    def wrap(i, n, how):
+        if how == "pad":
+            return min(n - 1, max(0, i))
+        if how == "repeat":
+            return i % n
+        m = i % (2 * n)
+        return m if m < n else 2 * n - 1 - m
+
+    def texel(i, j):
+        return [v / 255 for v in texels[wrap(j, h, sy) * w + wrap(i, w, sx)]]
+
+    def at(x, y):
+        u, v = apply(back, x, y)
+        if filt == "nearest":
+            return texel(math.floor(u), math.floor(v))
+        u, v = u - 0.5, v - 0.5
+        i, j = math.floor(u), math.floor(v)
+        fx, fy = u - i, v - j
+        q = [texel(i, j), texel(i + 1, j), texel(i, j + 1), texel(i + 1, j + 1)]
+        wt = [(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy]
+        return tuple(sum(q[k][c] * wt[k] for k in range(4)) for c in range(4))
+    return at
+
+
+# Blending, as W3C Compositing and Blending Level 1 defines it.
+
+PORTER_DUFF = {
+    "clear": lambda sa, da: (0, 0), "copy": lambda sa, da: (1, 0), "destination": lambda sa, da: (0, 1),
+    "source-over": lambda sa, da: (1, 1 - sa), "destination-over": lambda sa, da: (1 - da, 1),
+    "source-in": lambda sa, da: (da, 0), "destination-in": lambda sa, da: (0, sa),
+    "source-out": lambda sa, da: (1 - da, 0), "destination-out": lambda sa, da: (0, 1 - sa),
+    "source-atop": lambda sa, da: (da, 1 - sa), "destination-atop": lambda sa, da: (1 - da, sa),
+    "xor": lambda sa, da: (1 - da, 1 - sa), "lighter": lambda sa, da: (1, 1),
+}
+
+
+def hard_light(cb, cs):
+    return cb * 2 * cs if cs <= 0.5 else cb + (2 * cs - 1) - cb * (2 * cs - 1)
+
+
+def soft_light(cb, cs):
+    if cs <= 0.5:
+        return cb - (1 - 2 * cs) * cb * (1 - cb)
+    d = ((16 * cb - 12) * cb + 4) * cb if cb <= 0.25 else math.sqrt(cb)
+    return cb + (2 * cs - 1) * (d - cb)
+
+
+SEPARABLE = {
+    "multiply": lambda cb, cs: cb * cs,
+    "screen": lambda cb, cs: cb + cs - cb * cs,
+    "overlay": lambda cb, cs: hard_light(cs, cb),
+    "darken": min,
+    "lighten": max,
+    "color-dodge": lambda cb, cs: 0 if cb == 0 else (1 if cs >= 1 else min(1, cb / (1 - cs))),
+    "color-burn": lambda cb, cs: 1 if cb >= 1 else (0 if cs <= 0 else 1 - min(1, (1 - cb) / cs)),
+    "hard-light": hard_light,
+    "soft-light": soft_light,
+    "difference": lambda cb, cs: abs(cb - cs),
+    "exclusion": lambda cb, cs: cb + cs - 2 * cb * cs,
+}
+
+
+def blend(mode, s, d):
+    """The source onto the destination, both premultiplied from 0 to 1."""
+    sa, da = s[3], d[3]
+    if mode in SEPARABLE:
+        f = SEPARABLE[mode]
+        out = [s[k] * (1 - da) + d[k] * (1 - sa) + (sa * da * f(d[k] / da, s[k] / sa) if sa > 0 and da > 0 else 0) for k in range(3)]
+        return out + [sa + da * (1 - sa)]
+    fa, fb = PORTER_DUFF[mode](sa, da)
+    return [s[k] * fa + d[k] * fb for k in range(4)]
+
+
+def put(pixels, i, src, c, mode):
+    """The 8-bit source onto pixel i, through coverage c, by the mode: that
+    much of the way from what is there to the blend."""
+    d = pixels[i]
+    if mode == "source-over":
+        keep = 1 - src[3] / 255 * c
+        pixels[i] = [min(255, int(src[k] * c + d[k] * keep + 0.5)) for k in range(4)]
+        return
+    r = blend(mode, [v / 255 for v in src], [v / 255 for v in d])
+    pixels[i] = [min(255, max(0, int((d[k] / 255 + (r[k] - d[k] / 255) * c) * 255 + 0.5))) for k in range(4)]
+
+
+def moved(polys, m):
+    return [[apply(m, x, y) for x, y in poly] for poly in polys]
+
+
 def render(scene):
     """The scene's pixels, premultiplied 8-bit, as the canvas composites."""
     w, h = scene["width"], scene["height"]
     bg = premultiply(scene["background"])
     pixels = [list(bg) for _ in range(w * h)]
+    state = {"transform": IDENTITY, "clip": None, "blend": "source-over"}
+    saved, layers = [], []
     for rule, text, data in scene["fills"]:
+        if rule == "save":
+            saved.append(dict(state))
+            continue
+        if rule == "restore":
+            if len(saved) > (layers[-1][3] if layers else 0):
+                state = saved.pop()
+            continue
+        if rule == "transform":
+            state["transform"] = data
+            continue
+        if rule == "blend":
+            state["blend"] = text
+            continue
+        if rule == "clip":
+            cover = coverage(moved(contours(data), state["transform"]), text, w, h)
+            old = state["clip"]
+            state["clip"] = [[min(1.0, cover[y][x]) * (old[y][x] if old else 1) for x in range(w)] for y in range(h)]
+            continue
+        if rule == "layer":
+            saved.append(dict(state))
+            layers.append((pixels, data, text, len(saved)))
+            pixels = [[0, 0, 0, 0] for _ in range(w * h)]
+            continue
+        if rule == "end":
+            under, opacity, mode, depth = layers.pop()
+            while len(saved) >= depth:
+                state = saved.pop()
+            top, pixels = pixels, under
+            for y in range(h):
+                for x in range(w):
+                    c = state["clip"][y][x] if state["clip"] else 1.0
+                    if c <= 0:
+                        continue
+                    src = [v * opacity for v in top[y * w + x]]
+                    if mode == "source-over" and src[3] == 0:
+                        continue
+                    put(pixels, y * w + x, src, c, mode)
+            continue
+        faint = 1.0
         if rule == "stroke":
-            r, g, b, a = colour(text)
+            if state["transform"] != IDENTITY:
+                sys.exit("the reference strokes only without a transform")
             faint = min(1.0, data["width"])
-            src = premultiply((r, g, b, int(a * faint + 0.5)))
             cover = stroke_coverage(data, w, h) if data["width"] > 0 else [[0.0] * w for _ in range(h)]
         else:
-            src = premultiply(colour(text))
-            cover = coverage(contours(data), rule, w, h)
+            cover = coverage(moved(contours(data), state["transform"]), rule, w, h)
+        shade = paint(text, state["transform"])
+        if isinstance(shade, tuple):
+            r, g, b, a = shade
+            solid = premultiply((r, g, b, int(a * faint + 0.5)))
+            shade = None
         for y in range(h):
             for x in range(w):
                 c = min(1.0, cover[y][x])
+                if state["clip"]:
+                    c *= state["clip"][y][x]
                 if c <= 0:
                     continue
-                d = pixels[y * w + x]
-                keep = 1 - src[3] / 255 * c
-                pixels[y * w + x] = [min(255, int(src[i] * c + d[i] * keep + 0.5)) for i in range(4)]
+                if shade is None:
+                    src = solid
+                else:
+                    src = [min(255, max(0, int(v * faint * 255 + 0.5))) for v in shade(x + 0.5, y + 0.5)]
+                put(pixels, y * w + x, src, c, state["blend"])
     return pixels
 
 
@@ -588,6 +881,8 @@ def svg(scene):
     if a:
         parts.append(f'<rect width="{w}" height="{h}" fill="#{r:02x}{g:02x}{b:02x}" fill-opacity="{a / 255}"/>')
     for rule, text, data in scene["fills"]:
+        if rule not in ("stroke", "nonzero", "evenodd") or not text.startswith("#"):
+            sys.exit(f"{scene['name']}: the SVG of a scene has only solid fills and strokes so far")
         r, g, b, a = colour(text)
         if rule == "stroke":
             dash = ",".join(str(v) for v in data["dash"]) or "none"

@@ -437,6 +437,120 @@ public sealed class StackPromotionTests {
     }
 
     /// <summary>
+    ///     An array literal in the frame that is only counted, read and
+    ///     written in place, of elements with nothing to release, is its
+    ///     elements alone (#188): no header, the count the literal's, no call
+    ///     to make or destroy it, an index out of range still caught. One
+    ///     grown, iterated (which copies it), handed to a callee, of strings,
+    ///     or built with debug information keeps its header.
+    /// </summary>
+    [Fact]
+    public void AnArrayLiteralOnlyReadAndWrittenInPlaceIsItsElementsAlone() {
+        var source = Program(
+            """
+            @inline(never)
+            fn total(_ values: Int[>..]) -> Int {
+                var sum = 0
+                for v in values {
+                    sum = sum + v
+                }
+                return sum
+            }
+
+            @inline(never)
+            fn read(_ i: Int) -> Int {
+                let a = [i, i + 1, i + 2]
+                return a.count + a[i % 3]
+            }
+
+            @inline(never)
+            fn written(_ i: Int) -> Int {
+                var b: Int[>..] = [i, 2, 3, 4]
+                b[i % 4] = 7
+                b[(i + 1) % 4] += b[i % 4]
+                return b[0] + b[1] + b[2] + b[3] + b.count
+            }
+
+            @inline(never)
+            fn turns(_ n: Int) -> Int {
+                var sum = 0
+                for i in 0..<n {
+                    var c: F64[>..] = [F64(i), 0.5]
+                    c[1] = c[0] * 2.0
+                    sum = sum + Int(c[1])
+                }
+                return sum
+            }
+
+            @inline(never)
+            fn grown(_ i: Int) -> Int {
+                var c: Int[>..] = [i, 2]
+                c.append(i)
+                return c.count + c[2]
+            }
+
+            @inline(never)
+            fn lent(_ i: Int) -> Int {
+                let d: Int[>..] = [i, i]
+                return total(d)
+            }
+
+            @inline(never)
+            fn iterated(_ i: Int) -> Int {
+                let e = [i, 1, 2]
+                var sum = 0
+                for x in e {
+                    sum = sum + x
+                }
+                return sum
+            }
+
+            @inline(never)
+            fn outOfRange(_ i: Int) -> Int {
+                var f: Int[>..] = [1, i]
+                f[i] = 3
+                return f[0]
+            }
+            """,
+            """
+                var sum = 0
+                for i in 0..<100 {
+                    sum = sum + read(i) + written(i) + grown(i) + lent(i) + iterated(i)
+                }
+                print(sum)
+                print(turns(50))
+                print(outOfRange(1))
+                print(outOfRange(5))
+            """
+        );
+        var run = AssertAgree(source);
+        Assert.Equal("31974\n2450\n1\n", run.Stdout);
+        Assert.Contains("array index out of range", run.Stderr, StringComparison.Ordinal);
+
+        static string Body(string ir, string function) {
+            var start = ir.IndexOf($"@\"sable.Test.{function}\"(", StringComparison.Ordinal);
+            start = ir.LastIndexOf("define", start, StringComparison.Ordinal);
+            return ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+        }
+
+        var compiled = Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true);
+        var ir = compiled.LlvmIr!;
+        Assert.Contains("alloca [3 x i64]", Body(ir, "read"), StringComparison.Ordinal);
+        Assert.Contains("alloca [4 x i64]", Body(ir, "written"), StringComparison.Ordinal);
+        Assert.Contains("alloca [2 x double]", Body(ir, "turns"), StringComparison.Ordinal);
+        foreach (var function in new[] { "read", "written", "turns", "outOfRange" }) {
+            Assert.DoesNotContain("@sable_stack_array(", Body(ir, function), StringComparison.Ordinal);
+            Assert.DoesNotContain("@sable_destroy_uncounted(", Body(ir, function), StringComparison.Ordinal);
+        }
+
+        foreach (var function in new[] { "grown", "lent", "iterated" }) {
+            Assert.Contains("@sable_stack_array(", Body(ir, function), StringComparison.Ordinal);
+        }
+
+        Assert.Contains("@sable_stack_array(", Body(LlvmEmitter.EmitWithDebugInfo(compiled.Sil!, "."), "written"), StringComparison.Ordinal);
+    }
+
+    /// <summary>
     ///     A local function captures a 'let' that has its value where the
     ///     function is declared by value, as a closure does, with no box
     ///     (#188); its context, made each turn, is then in the frame.

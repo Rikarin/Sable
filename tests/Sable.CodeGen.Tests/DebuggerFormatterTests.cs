@@ -192,7 +192,8 @@ public sealed partial class DebuggerFormatterTests {
     ///     archive, compiled optimised (#298). Otherwise the program is
     ///     compiled whole, the library's code with it, unoptimised.
     /// </param>
-    static async Task<string> Run(string lldb, string source, string fileName, IReadOnlyList<string> commands, bool separately = false) {
+    /// <param name="optimised">Compiled whole with the optimising SIL passes, which inline (#183).</param>
+    static async Task<string> Run(string lldb, string source, string fileName, IReadOnlyList<string> commands, bool separately = false, bool optimised = false) {
         var directory = Directory.CreateTempSubdirectory("sable-formatters-");
         try {
             var sourcePath = Path.Combine(directory.FullName, fileName);
@@ -205,7 +206,7 @@ public sealed partial class DebuggerFormatterTests {
                 Assert.True(outcome.Succeeded, string.Join("\n", outcome.Errors));
                 Assert.Null(outcome.FellBack);
             } else {
-                var result = Pipeline.Compile(new SourceText(source, fileName), directory.FullName);
+                var result = Pipeline.Compile(new SourceText(source, fileName), directory.FullName, optimised: optimised);
                 Assert.True(result.Succeeded, string.Join("\n", result.Errors));
 
                 var build = NativeBuild.Build(result.LlvmIr!, executable, debug: true);
@@ -392,7 +393,12 @@ public sealed partial class DebuggerFormatterTests {
                                   print("\(loud) \(words.count)")
                               }
                               """;
-        var output = await Run(lldb, source, "library.sb", ["br set -r mappingCase", "run", "bt", "up", "frame variable words", "kill"], separately: true);
+        var output = await Run(lldb, source, "library.sb", [
+            "br set -r mappingCase", "run", "bt",
+            // The program's frame, however many inlined ones the library's has above it.
+            "script [lldb.thread.SetSelectedFrame(f.GetFrameID()) for f in lldb.thread if f.GetFunctionName() == 'Library.main']",
+            "frame variable words", "kill",
+        ], separately: true);
 
         Expect(output, "stop reason = breakpoint");
         // lldb shows the file by name, or (a newer lldb, which writes the
@@ -717,7 +723,7 @@ public sealed partial class DebuggerFormatterTests {
         }
     }
 
-    /// <summary>A generic function's instance is named as Sable writes it, its type arguments in brackets.</summary>
+    /// <summary>A generic function's instance is linked by the name Sable writes, its type arguments in brackets, and named as its generic (#183).</summary>
     [Fact]
     public void GenericInstancesAreNamedAsSableWritesThem() {
         var directory = Directory.CreateTempSubdirectory("sable-generic-names-");
@@ -727,9 +733,9 @@ public sealed partial class DebuggerFormatterTests {
             var result = Pipeline.Compile(new SourceText(Library, "gen.sb"), directory.FullName);
             Assert.True(result.Succeeded, string.Join("\n", result.Errors));
             var ir = result.LlvmIr!;
-            Assert.Contains("!DISubprogram(name: \"Gen.describe<Int>\"", ir, StringComparison.Ordinal);
-            Assert.Contains("!DISubprogram(name: \"Gen.describe<String>\"", ir, StringComparison.Ordinal);
-            Assert.Contains("!DISubprogram(name: \"Sable.Collections.Stack<Int>.push\"", ir, StringComparison.Ordinal);
+            Assert.Contains("!DISubprogram(name: \"Gen.describe\", linkageName: \"Gen.describe<Int>\"", ir, StringComparison.Ordinal);
+            Assert.Contains("!DISubprogram(name: \"Gen.describe\", linkageName: \"Gen.describe<String>\"", ir, StringComparison.Ordinal);
+            Assert.Contains("!DISubprogram(name: \"Sable.Collections.Stack.push\", linkageName: \"Sable.Collections.Stack<Int>.push\"", ir, StringComparison.Ordinal);
         } finally {
             directory.Delete(true);
         }

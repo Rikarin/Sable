@@ -838,13 +838,39 @@ its fields alone, the header's bytes left out of the frame (all 16 on a
 is at 16, so that every field stays aligned as on the heap); handed to
 one, it is laid out whole, the header never written. Its destroy is its
 deinits and its fields' releases, inline, with no call to the runtime.
-Arrays and inline blocks keep their headers: the runtime's operations on
-them read the count and whether the block is still in the frame. The JSON program loses
+An array literal in the frame of elements with nothing to release, that
+nothing copies and that is only counted, read, and written or addressed in
+place — it, the slots it is kept in, and what is borrowed or taken out of
+them — is its elements alone (`StackHeaders.FindArrays`): the only reference
+to elements that never grow or move, its count is the literal's, a constant,
+its index checked against it, and its destroy is nothing. One appended to,
+sliced, iterated (which copies it), handed to a callee or the runtime, of
+elements a destroy releases, or built with debug information keeps its
+header, which the runtime's operations read for the count, the capacity, the
+elements' address and whether they are still in the frame. Inline blocks
+keep theirs: every operation on one is the runtime's. The JSON program loses
 187 allocations; the order record of §3.8 loses all of them. A loop of
 100,000 turns that calls a closure capturing its counter, makes an object,
 and reads an array literal made 500,001 allocations and makes 1. Orders' four
 million releases, all of blocks in the frame, are none (#188); a loop
 whose body branches, and a local function's context, allocate nothing.
+
+The programs' frames, in bytes (`clang -O2 -fstack-usage` of the `-O2` IR,
+arm64 macOS): `main`'s, and in brackets every function of the program's own
+module's together. Before is the commit before the headers went
+(d760169c), after is with them (4e2770f5), and master is 3f24420c, after
+fields were reached by typed GEPs and much else; no program makes an array
+literal in its frame, so the arrays' change leaves these as they are.
+
+| Program      | Before      | After      | Master     |
+|--------------|-------------|------------|------------|
+| binary-trees | 480 (736)   | 320 (576)  | 320 (544)  |
+| kernels      | 528 (1104)  | 384 (960)  | 384 (960)  |
+| nbody        | 480 (736)   | 320 (672)  | 320 (656)  |
+| orders       | 784 (960)   | 688 (864)  | 688 (848)  |
+| shapes       | 480 (704)   | 320 (544)  | 320 (528)  |
+| sort         | 464 (1152)  | 304 (992)  | 320 (928)  |
+| words        | 544 (1040)  | 416 (912)  | 400 (640)  |
 
 ### 3.8 Exit criteria
 
@@ -1590,8 +1616,8 @@ in the frame. Not yet: hoisting a release out of a loop when the value it
 releases is not a `let` the loop borrows (the general case of docs/02
 §2.2's release hoisting and sinking); updating an entry in place rather
 than copying it out and back (words' remaining 400,000); the header of an
-array or inline block in the frame, which the runtime's operations on them
-read; a copy of an upcast of an object made
+array in the frame that is grown, sliced or lent, and of an inline block in
+the frame, which the runtime's operations on them read; a copy of an upcast of an object made
 in the function (shapes' boxes); and devirtualising a speculative call by
 profile rather than by class shape.
 
@@ -1686,6 +1712,21 @@ call and no trap in the body.
   context given as the argument itself (a sort's comparison) is not copied
   for: the copies cost FrozenCreate 1.5 %, Collate 0.4 % and OffsetAllocators
   0.3 % more instructions.
+- **Struct parameters read by field** (`ExplodeArguments`, Swift's argument
+  explosion). A struct is passed as its fields, a register or a stack slot
+  each, and a callee that is not inlined spills what it is given: a `Font`
+  of forty words, given to `glyph(for:)`, which reads five of them, was
+  forty words stored by the caller and loaded and spilled by the callee for
+  every character shaped. A guaranteed parameter whose every use is a
+  `struct_extract` is replaced by the fields extracted, and each call
+  extracts them from what it passed, where the struct's words are more than
+  the fields'. Callees go first, a round at a time: a struct a caller only
+  passes on to such a callee is then only read fields of too. Only in a
+  program compiled whole, and only a function every reference to which is a
+  direct call's callee (not a closure's code, a vtable's, a witness table's,
+  an export, or what the runtime names); not async, unspecialised,
+  vectorised, nor one whose result may refer into a parameter. text-shape:
+  2.16M instructions to 1.79M.
 - **Float sums** reassociate only when asked: `@reassociate` on a function
   (spec/SYNTAX.md §22, the compiler's attribute table) marks its F32 and F64
   additions, subtractions, multiplications and divisions `[reassoc]` in SIL,
@@ -3040,17 +3081,80 @@ shared library it has loaded.
 Not yet, for such values: an indirect capture seen from
 outside the closure, which is shown as the one-element array that holds it.
 
-Not yet: an `@inline_layout` value's variable-size fields (bounded and
-grow-only arrays, whose offsets are only found by walking the bytes); the
-library's text under CodeView, which has no place for it; expression
-evaluation in Sable syntax (`expression` is lldb's C); a language code of
-Sable's own (the unit says `DW_LANG_C`, which is what lets lldb evaluate
-expressions at all); `inlinedAt` (a debug build inlines nothing, and an
-optimised one's SIL inliner gives what it copies the call's place, while
-LLVM's own inlining writes `inlinedAt` itself); `b Demo.describe` finding
-every instance (`breakpoint set -r 'Demo\.describe<'` does); debugger tests
-against a PDB on Windows; the plugin loaded without importing it on Linux,
-where lldb reads no script from the binary; and gdb.
+Code the SIL inliner copies keeps the call's place, which every pass and a
+trap's message go by, and its own in the callee beside it
+(`SilLocation.Inlined`): the emitter writes a `DILocation` in the callee's
+scope `inlinedAt` the call, and on out for what the callee had inlined, so a
+backtrace shows the inlined frames (`[inlined]`) and `b Inl.twice` or a line
+of it stops in every copy. The callee's variables are not described in its
+inlined frames: their slots lose their names, which keep `SplitSlots` from
+splitting them. A generic instance's subprogram is named as its generic is
+(`Demo.describe`, `Demo.Box.get`) and linked by its own name
+(`Demo.describe<Int>`, `Demo.Box<Int>.get`), which a backtrace shows and
+`b 'Demo.describe<Int>'` takes; lldb matches a whole name against the linkage
+name only, so the plugin's `b` sets a breakpoint by a regular expression for
+a dotted name (`^Demo(<.*>)?\.describe(<.*>)?$`), stopping in every
+instance, specialised or not, and hands anything else to `_regexp-break`.
+The unit's language stays `DW_LANG_C`: one of Sable's own, from DWARF's user
+range (as Rust used `0x9000` before `DW_LANG_Rust`), is read with the C type
+system by the newest lldb only; lldb 18 and Xcode 16's give a unit of a
+language they do not know no type system, and show none of its variables.
+The plugin's `p` reads Sable: variables and globals,
+fields, subscripts (a list, a slice, an inline array, a dictionary by key),
+`.count`, literals, and arithmetic and comparison with Sable's rules (an Int
+result out of range is an error, `/` and `%` truncate); what it cannot parse
+goes to `dwim-print` as C, and `p/x` is lldb's to turn into an option a
+script command cannot take (`dwim-print/x` is the same). Verified with
+macOS's lldb alone: whether Linux's lldb 18 reads a unit of an unknown
+language with its C type system is CI's to show.
+
+Not yet:
+
+- Expressions: calls (a method, a computed property, an operator a type
+  defines), casts and `as?`, optional chaining and `!`, closures, and
+  assignment. A call needs the plugin to find the function by the Sable
+  name (`SBTarget.FindFunctions` on the instance's name), lay out the
+  arguments as the emitter does (a String or an object is a pointer whose
+  count the caller owns, an aggregate in memory past the C ABI's limit), and
+  run it with `SBFrame.EvaluateExpression` on a C call of the symbol, or by
+  `SBThread` stepping a hand-made call frame; a computed property is a call
+  of its getter.
+- An `@inline_layout` value's variable-size fields (bounded and grow-only
+  arrays, nested variable-size structs), whose offsets are only found by
+  walking the bytes. The runtime's descriptor (`SableInlineLayout`,
+  `@"sable.inline.<type>"`) has the walk's kinds, widths and counts, but not
+  what the plugin needs besides: the block holds no pointer to it, it has no
+  field names, and a scalar's kind does not say signed, unsigned or float.
+  The DWARF needs, for each variable-size field, a member of an
+  `S$variable` struct named by the field, typed for its element (a scalar
+  as itself, a struct as its `$fields`) with its count's encoding (a bounded
+  array's width, a varint); and the descriptor a `DIGlobalVariable`
+  (`S$layout`) for the plugin to walk the slots by, as `skip_value` does.
+- The library's text under CodeView, which has no place for it; debugger
+  tests against a PDB on Windows, which need a Windows runner with
+  `lldb.exe` or `cdb` and the PDB the linker writes (`/DEBUG`), and a test
+  of what
+  `cdb` shows of the `$ref`/`$list` typedefs, which no formatter there reads
+  (a `.natvis` file would be its plugin: one `<Type>` per suffix above,
+  embedded with `/NATVIS`).
+- The plugin loaded without importing it on Linux. lldb loads a program's
+  scripts only from a macOS `.dSYM`; on ELF it reads neither
+  `.debug_gdb_scripts` (gdb's) nor any other section of Python. Recent
+  lldbs (from about 19 and 20) read summary strings from an
+  `.lldbsummaries` section and formatter bytecode from `.lldbformatters`,
+  neither of which runs Python (not checked here: macOS's lldb loads the
+  `.dSYM`'s script): the formatters would have to be recompiled into that bytecode
+  (`lldb/examples/python/formatter_bytecode.py` compiles a subset of
+  Python), which these, reading the runtime's layouts with loops and
+  checks, are well beyond. What is left is `sable debug`, which imports
+  it, and a line in `~/.lldbinit`.
+- gdb (not tried here; there is none on this machine): the same DWARF
+  should read in gdb, but a dotted name is likely read as a member access
+  in C, so a breakpoint by name needs quoting or a command of its own; it needs the formatters as gdb's Python pretty
+  printers (`gdb.printing.RegexpCollectionPrettyPrinter` over the same
+  suffixes, `gdb.Value` in place of `SBValue`), loaded from a
+  `.debug_gdb_scripts` section the build writes on ELF, and the
+  breakpoint and `p` commands as `gdb.Command`s.
 
 ### Incremental builds, as implemented
 

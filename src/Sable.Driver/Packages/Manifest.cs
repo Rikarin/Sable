@@ -25,7 +25,8 @@ public sealed record DependencySpec(
     IReadOnlyList<string> Features,
     int Line,
     string? When = null,
-    GitReference? Reference = null) {
+    GitReference? Reference = null,
+    IReadOnlyList<string>? Executables = null) {
     /// <summary>What a resolver holds it to: the version written, or any version of a path dependency.</summary>
     public VersionReq Requirement => Version ?? VersionReq.Any;
 
@@ -82,7 +83,7 @@ public static class DependencyCondition {
 
         var (kind, value) = (text[..open], text[(open + 1)..^1]);
         return (kind, value) switch {
-            ("os", "macos" or "linux" or "windows" or "wasi") or ("arch", "arm64" or "x64" or "wasm32") => (kind, value),
+            ("os", "macos" or "linux" or "windows" or "wasi" or "ios" or "android") or ("arch", "arm64" or "x64" or "wasm32") => (kind, value),
             _ => null,
         };
     }
@@ -151,16 +152,15 @@ public sealed record Profile(
     ///     what the manifest wrote is warned about, not a default.
     /// </summary>
     public IEnumerable<string> UnmetFor(NativeTarget target) {
-        var platform = target.Platform;
         if (Optimise && Lto != LtoMode.Off && Recorded.ContainsKey("lto") && !NativeBuild.LinksBitcodeFor(target)) {
             yield return $"profile.{Name}.lto: the link for {target.Triple} cannot take LLVM bitcode (it needs lld, which clang cannot use here); built without link-time optimisation";
         }
 
-        if (Strip != StripMode.None && platform is not (NativePlatform.MacOS or NativePlatform.Linux)) {
+        if (Strip != StripMode.None && target.Family is not (NativePlatform.MacOS or NativePlatform.Linux)) {
             yield return $"profile.{Name}.strip: has no effect for {target.Triple}: only macOS and Linux links strip";
         }
 
-        if (Rpath && platform is not (NativePlatform.MacOS or NativePlatform.Linux)) {
+        if (Rpath && target.Family is not (NativePlatform.MacOS or NativePlatform.Linux)) {
             yield return $"profile.{Name}.rpath: has no effect for {target.Triple}, which looks for a shared library beside the executable already";
         }
     }
@@ -195,7 +195,10 @@ public sealed record WorkspaceInheritance(string Directory, string File, Workspa
 /// </summary>
 /// <param name="Reflection"><c>reflection</c>: false builds without reflection, as <c>--deny-reflection</c> does.</param>
 /// <param name="Runtime"><c>runtime</c>: the runtime profile (docs/06 §6.1), as <c>--runtime</c> names it; null for the full runtime unless asked.</param>
-public sealed record TargetSettings(NativeTarget Target, bool Reflection, RuntimeProfile? Runtime = null);
+public sealed record TargetSettings(NativeTarget Target, bool Reflection, RuntimeProfile? Runtime = null) {
+    /// <summary><c>min-os</c>: the oldest version of the target's system to build for, as written; null for the manifest's <c>[platforms]</c>.</summary>
+    public string? MinimumOs { get; init; }
+}
 
 /// <summary><c>[build]</c>: a build script and what it may touch (docs/05 §5.6), run by <see cref="BuildScripts" />.</summary>
 public sealed record BuildSpec(string Script, bool AllowNet, IReadOnlyList<string> AllowExec, IReadOnlyList<string> AllowRead, IReadOnlyList<string> AllowWrite);
@@ -224,6 +227,14 @@ public sealed partial class Manifest {
     public IReadOnlyList<DependencySpec> Dependencies { get; init; } = [];
     public IReadOnlyList<DependencySpec> DevDependencies { get; init; } = [];
     public IReadOnlyList<DependencySpec> BuildDependencies { get; init; } = [];
+
+    /// <summary>
+    ///     <c>[tools]</c>: packages whose executables the build runs, built for
+    ///     this machine at the version locked (docs/05 §5.2, §5.6). Each is a
+    ///     dependency with, in <see cref="DependencySpec.Executables" />, the
+    ///     executables it may run; with none, every one the package has.
+    /// </summary>
+    public IReadOnlyList<DependencySpec> Tools { get; init; } = [];
 
     /// <summary>Each feature and what it turns on, as written.</summary>
     public IReadOnlyDictionary<string, IReadOnlyList<string>> Features { get; init; } = new Dictionary<string, IReadOnlyList<string>>();
@@ -259,6 +270,14 @@ public sealed partial class Manifest {
 
     /// <summary><c>[targets.*]</c>: each target's settings, in the order written.</summary>
     public IReadOnlyList<TargetSettings> Targets { get; init; } = [];
+
+    /// <summary>
+    ///     <c>[platforms]</c>, from a package.sb's <c>platforms: [.macos("13")]</c>:
+    ///     the oldest version of each system the package is for (docs/05 §5.2.12),
+    ///     by the name <c>#if os(...)</c> gives it. A system not named is
+    ///     built for from its default.
+    /// </summary>
+    public IReadOnlyDictionary<string, Version> Platforms { get; init; } = new Dictionary<string, Version>();
 
     /// <summary>The settings for a build for <paramref name="target" />, if the manifest has any.</summary>
     public TargetSettings? TargetSettingsFor(NativeTarget target) =>
@@ -301,6 +320,7 @@ public sealed partial class Manifest {
         Dependencies = Dependencies,
         DevDependencies = DevDependencies,
         BuildDependencies = BuildDependencies,
+        Tools = Tools,
         Features = Features,
         Dev = Dev,
         Release = Release,
@@ -312,6 +332,7 @@ public sealed partial class Manifest {
         GeneratorInputs = GeneratorInputs,
         Modules = Modules,
         Targets = Targets,
+        Platforms = Platforms,
         Warnings = [..Warnings.Select(w => w with { File = file, Line = 1 })],
         InheritsFromWorkspace = InheritsFromWorkspace,
     };
@@ -402,7 +423,7 @@ public sealed partial class Manifest {
         }
 
         public Manifest Read(TomlTable root) {
-            string[] known = ["package", "lib", "bin", "dependencies", "dev-dependencies", "build-dependencies", "features", "profile", "workspace", "targets", "build", "registry", "lints", "generators", "modules"];
+            string[] known = ["package", "lib", "bin", "dependencies", "dev-dependencies", "build-dependencies", "tools", "features", "profile", "workspace", "targets", "build", "registry", "lints", "generators", "modules", "platforms"];
             foreach (var key in root.Keys.Where(k => !known.Contains(k))) {
                 switch (key) {
                     case "target":
@@ -435,8 +456,20 @@ public sealed partial class Manifest {
 
                     var reflection = true;
                     RuntimeProfile? runtime = null;
+                    string? minimumOs = null;
                     foreach (var key in settings.Keys) {
                         switch (key) {
+                            case "min-os" when settings[key] is TomlString { Value: var written }:
+                                if (MinimumOs.Check(parsed.Os, written, $"targets.{triple}.min-os", out _) is { } minimumError) {
+                                    Error(settings, key, $"targets.{triple}.min-os", minimumError);
+                                } else {
+                                    minimumOs = written;
+                                }
+
+                                break;
+                            case "min-os":
+                                Error(settings, key, $"targets.{triple}.min-os", "must be a version, as a string: \"14\"");
+                                break;
                             case "reflection" when settings[key] is TomlBoolean { Value: var allowed }:
                                 reflection = allowed;
                                 break;
@@ -455,7 +488,7 @@ public sealed partial class Manifest {
                         }
                     }
 
-                    targets.Add(new(parsed, reflection, runtime));
+                    targets.Add(new(parsed, reflection, runtime) { MinimumOs = minimumOs });
                 }
             }
 
@@ -526,6 +559,8 @@ public sealed partial class Manifest {
                 Warn(root, "build-dependencies", "build-dependencies",
                     "are for a build script, and there is no [build] script to use them (docs/05 §5.6)");
             }
+
+            var tools = ReadDependencies(root, "tools", tools: true);
             var features = ReadFeatures(root, dependencies);
             var (dev, release, customProfiles) = ReadProfiles(root);
             var build = Table(root, "build", "build") is { } b ? ReadBuild(b) : null;
@@ -581,6 +616,23 @@ public sealed partial class Manifest {
                 }
             }
 
+            var platforms = new Dictionary<string, Version>(StringComparer.Ordinal);
+            if (Table(root, "platforms", "platforms") is { } platformTable) {
+                foreach (var key in platformTable.Keys) {
+                    if (String(platformTable, key, $"platforms.{key}") is not { } written) {
+                        continue;
+                    }
+
+                    if (!Sable.Syntax.OsVersions.HasVersions(key)) {
+                        Error(platformTable, key, $"platforms.{key}", "a package names the oldest version of macos, ios, windows or android it is for: the other systems have no versions");
+                    } else if (MinimumOs.Check(key, written, $"platforms.{key}", out var version) is { } platformError) {
+                        Error(platformTable, key, $"platforms.{key}", platformError);
+                    } else {
+                        platforms[key] = version!;
+                    }
+                }
+            }
+
             if (_errors.Count > 0) {
                 throw new ManifestException(_errors);
             }
@@ -588,6 +640,7 @@ public sealed partial class Manifest {
             return new() {
                 File = file,
                 Package = package,
+                Platforms = platforms,
                 LibPath = libPath,
                 LibKind = libKind,
                 Bins = bins,
@@ -595,6 +648,7 @@ public sealed partial class Manifest {
                 Dependencies = dependencies,
                 DevDependencies = devDependencies,
                 BuildDependencies = buildDependencies,
+                Tools = tools,
                 Features = features,
                 Dev = dev,
                 Release = release,
@@ -808,7 +862,7 @@ public sealed partial class Manifest {
             };
         }
 
-        List<DependencySpec> ReadDependencies(TomlTable root, string section, string? fullName = null) {
+        List<DependencySpec> ReadDependencies(TomlTable root, string section, string? fullName = null, bool tools = false) {
             var result = new List<DependencySpec>();
             fullName ??= section;
             if (Table(root, section, fullName) is not { } table) {
@@ -826,7 +880,7 @@ public sealed partial class Manifest {
                 switch (value) {
                     case TomlString s:
                         if (Requirement(s.Value, value, path) is { } requirement) {
-                            result.Add(new(name, requirement, null, null, false, true, [], line));
+                            result.Add(new(name, requirement, null, null, false, true, [], line, Executables: tools ? [] : null));
                         }
 
                         break;
@@ -837,7 +891,7 @@ public sealed partial class Manifest {
 
                         break;
                     case TomlTable detail:
-                        string[] known = ["version", "path", "git", "tag", "branch", "rev", "optional", "default-features", "features", "when"];
+                        string[] known = ["version", "path", "git", "tag", "branch", "rev", "optional", "default-features", "features", "when", ..tools ? new[] { "executables" } : []];
                         foreach (var key in detail.Keys.Where(k => !known.Contains(k))) {
                             Error(detail, key, $"{path}.{key}", key switch {
                                 // Code imports a package's modules and never names the
@@ -897,7 +951,8 @@ public sealed partial class Manifest {
                             Strings(detail, "features", $"{path}.features") ?? [],
                             line,
                             when,
-                            reference));
+                            reference,
+                            tools ? Strings(detail, "executables", $"{path}.executables") ?? [] : null));
                         break;
                     default:
                         Error(table, name, path, $"must be a version requirement or a table, not {value.Kind}");

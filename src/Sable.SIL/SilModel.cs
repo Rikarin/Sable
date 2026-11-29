@@ -886,9 +886,24 @@ public sealed class SilArgument(SilBlock block, SilType type, bool guaranteed = 
 ///     column, and the lexical scope it is in — 0 for the function's own,
 ///     otherwise one of <see cref="SilFunction.Scopes" />, counted from 1.
 /// </summary>
+/// <remarks>
+///     Code the inliner copied keeps the call's position, which is what every
+///     pass and a trap's message go by; <see cref="Inlined" /> says where in
+///     the callee it was written, for a debugger to show the inlined frame.
+/// </remarks>
 public readonly record struct SilLocation(int Line, int Column, int Scope = 0) {
+    /// <summary>For code inlined at this position: the function it was copied from, and its place there; null for code written here.</summary>
+    public SilInlined? Inlined { get; init; }
+
     public override string ToString() => $"{Line}:{Column}";
 }
+
+/// <summary>
+///     Where inlined code was written: in <paramref name="Callee" />, at
+///     <paramref name="At" /> — whose own <see cref="SilLocation.Inlined" />
+///     goes on, for code the callee had inlined in turn.
+/// </summary>
+public sealed record SilInlined(SilFunction Callee, SilLocation At);
 
 /// <summary>A block of a function's source that its locals can be declared in: the scope it is inside (0 for the function's), and where it starts.</summary>
 public readonly record struct SilScope(int Parent, int Line, int Column);
@@ -936,6 +951,9 @@ public abstract class SilInstruction : SilValue {
     public IReadOnlyList<SilValue> Operands => _operands;
 
     internal void SetOperand(int index, SilValue value) => _operands[index] = value;
+
+    /// <summary>All its operands replaced: a call's, given other arguments (<see cref="ExplodeArguments" />).</summary>
+    internal void ReplaceOperands(SilValue[] operands) => _operands = operands;
 
     /// <summary>
     ///     A copy, for another block — what the inliner makes of a callee's
@@ -2382,6 +2400,9 @@ public static class SilBuiltins {
         ["net_connections"] = "i:i",
         ["net_connection"] = "i:ii",
         ["net_counters"] = "b:ip",
+        // '#available' where the build's minimum does not settle it: whether
+        // the system running the program is at least major.minor.patch.
+        ["os_version_at_least"] = "b:iii",
     };
 
     /// <summary>The kinds of a runtime call's result and parameters (<see cref="RuntimeCallKinds" />), or null for a builtin that is not one.</summary>

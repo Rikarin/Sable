@@ -1276,17 +1276,21 @@ public sealed class TypeExpressionSyntax : ExpressionSyntax
     public override void Accept(SyntaxVisitor visitor) => visitor.VisitTypeExpression(this);
 }
 
-/// <summary>A compiler builtin: `#file`, `#line`, `#column`, `#function`, `#module`, `#expression`.</summary>
+/// <summary>A compiler builtin: `#file`, `#line`, `#column`, `#function`, `#module`, `#expression`; and `#available(macos: "14", *)`, the one with arguments.</summary>
 public sealed class BuiltinExpressionSyntax : ExpressionSyntax
 {
+    private ArgumentListSyntax? _argumentList;
+
     internal BuiltinExpressionSyntax(GreenNode green, SyntaxNode? parent, int position)
         : base(green, parent, position) { }
 
     public SyntaxToken HashToken => GetToken(0);
     public SyntaxToken NameToken => GetToken(1);
+    public ArgumentListSyntax? ArgumentList => GetRedOptional(ref _argumentList, 2);
 
     internal override SyntaxNode? GetNodeSlot(int index) => index switch
     {
+        2 => ArgumentList,
         _ => null,
     };
 

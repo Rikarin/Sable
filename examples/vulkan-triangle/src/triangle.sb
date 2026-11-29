@@ -1,0 +1,584 @@
+module Triangle
+
+import Sable.Interop
+import Shaders
+import Vulkan
+
+/// What stopped the triangle being drawn.
+public union TriangleError: Error {
+    /// No Vulkan loader could be opened: the names tried.
+    NoLoader(tried: String)
+
+    /// A Vulkan call failed: its name and the VkResult it gave.
+    Failed(call: String, result: CInt)
+
+    /// No device could draw: why.
+    NoDevice(reason: String)
+
+    public fn description() -> String {
+        return match self {
+            case .NoLoader(let tried)          => "no Vulkan loader: tried \(tried)"
+            case .Failed(let call, let result) => "\(call) gave VkResult \(result)"
+            case .NoDevice(let reason)         => "no device: \(reason)"
+        }
+    }
+}
+
+/// The image drawn, read back: RGBA, a row after another.
+public struct Rendered {
+    public let width: Int
+    public let height: Int
+    public let pixels: U8[>..]
+
+    /// How many messages of error severity the validation layer gave.
+    public let validationErrors: Int
+
+    /// Whether the image was presented to a headless surface's swapchain too:
+    /// false where presenting was not asked for, or where the driver has no
+    /// VK_EXT_headless_surface (lavapipe, say).
+    public let presented: Bool
+
+    /// The pixel at (x, y): red, green, blue and alpha.
+    public fn pixel(x: Int, y: Int) -> (U8, U8, U8, U8) {
+        let at = (y * width + x) * 4
+        return (pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3])
+    }
+}
+
+/// Memory C reads the structs and strings it is given from, freed with it.
+final class Arena {
+    var blocks: RawPtr<Opaque>[>..<] = []
+    var strings: CString[>..<] = []
+
+    init() { }
+
+    /// The value, put where C can read it.
+    fn put<T>(_ value: T) -> RawPtr<T> {
+        unsafe {
+            let pointer = RawPtr<T>.allocate(count: 1)
+            pointer.initialize(to: value)
+            blocks.append(pointer.cast(to: Opaque.self))
+            return pointer
+        }
+    }
+
+    /// The values, one after another, where C can read them.
+    fn array<T>(_ values: T[>..<]) -> RawPtr<T> {
+        unsafe {
+            let pointer = RawPtr<T>.allocate(count: values.count + 1)
+            var i = 0
+            for value in values {
+                pointer.initialize(to: value, at: i)
+                i += 1
+            }
+            blocks.append(pointer.cast(to: Opaque.self))
+            return pointer
+        }
+    }
+
+    /// SPIR-V's words, where C can read them.
+    fn words(_ values: U32[]) -> RawPtr<U32> {
+        unsafe {
+            let pointer = RawPtr<U32>.allocate(count: values.count)
+            for i in 0..<values.count {
+                pointer.initialize(to: values[i], at: i)
+            }
+            blocks.append(pointer.cast(to: Opaque.self))
+            return pointer
+        }
+    }
+
+    /// Room for `count` values, each `value` until C writes them.
+    fn room<T>(_ count: Int, _ value: T) -> RawPtr<T> {
+        unsafe {
+            let pointer = RawPtr<T>.allocate(count: count + 1)
+            pointer.initialize(repeating: value, count: count + 1)
+            blocks.append(pointer.cast(to: Opaque.self))
+            return pointer
+        }
+    }
+
+    /// The text as a C string.
+    fn text(_ text: String) -> RawPtr<CChar> {
+        let copy = try! CString(text)
+        strings.append(copy)
+        return copy.pointer
+    }
+
+    /// The texts as C's array of C strings.
+    fn texts(_ texts: String[>..<]) -> RawPtr<RawPtr<CChar>> {
+        var pointers: RawPtr<CChar>[>..<] = []
+        for text in texts {
+            pointers.append(self.text(text))
+        }
+        return array(pointers)
+    }
+
+    deinit {
+        for block in blocks {
+            unsafe {
+                block.deallocate()
+            }
+        }
+    }
+}
+
+fn check(_ result: VkResult, _ call: String) throws(TriangleError) {
+    if result != .VK_SUCCESS {
+        throw TriangleError.Failed(call: call, result: result.rawValue)
+    }
+}
+
+/// The names the Vulkan loader goes by here.
+fn loaderNames() -> String[>..<] {
+    #if os(macos)
+    return ["libvulkan.1.dylib", "/opt/homebrew/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib"]
+    #elseif os(windows)
+    return ["vulkan-1.dll"]
+    #else
+    return ["libvulkan.so.1", "libvulkan.so"]
+    #endif
+}
+
+/// The loader's 'vkGetInstanceProcAddr', from which every other function is found.
+fn openLoader() throws(TriangleError) -> (VkInstance, RawPtr<CChar>) -> PFN_vkVoidFunction {
+    for name in loaderNames() {
+        unsafe {
+            if let library = try? DynamicLibrary.open(name) {
+                if let found = library.symbol("vkGetInstanceProcAddr") as ((VkInstance, RawPtr<CChar>) -> PFN_vkVoidFunction)? {
+                    return found
+                }
+            }
+        }
+    }
+    throw TriangleError.NoLoader(tried: loaderNames().joined(separator: ", "))
+}
+
+/// Whether a Vulkan loader is here.
+public fn loaderAvailable() -> Bool {
+    return (try? openLoader()) != none
+}
+
+/// The names of the instance's layers, or of its extensions.
+fn instanceNames(_ global: VkInstanceDispatch, layers: Bool) throws(TriangleError) -> String[>..<] {
+    var names: String[>..<] = []
+    unsafe {
+        let arena = Arena()
+        let count = arena.put(U32(0))
+        if layers {
+            try check(global.vkEnumerateInstanceLayerProperties(count, RawPtr<VkLayerProperties>.null), "vkEnumerateInstanceLayerProperties")
+            let found = arena.room(Int(count.load()), VkLayerProperties())
+            try check(global.vkEnumerateInstanceLayerProperties(count, found), "vkEnumerateInstanceLayerProperties")
+            for i in 0..<Int(count.load()) {
+                names.append(CStr.viewing(found.advanced(by: i).cast(to: CChar.self)).string)
+            }
+        } else {
+            try check(global.vkEnumerateInstanceExtensionProperties(RawPtr<CChar>.null, count, RawPtr<VkExtensionProperties>.null), "vkEnumerateInstanceExtensionProperties")
+            let found = arena.room(Int(count.load()), VkExtensionProperties())
+            try check(global.vkEnumerateInstanceExtensionProperties(RawPtr<CChar>.null, count, found), "vkEnumerateInstanceExtensionProperties")
+            for i in 0..<Int(count.load()) {
+                names.append(CStr.viewing(found.advanced(by: i).cast(to: CChar.self)).string)
+            }
+        }
+    }
+    return names
+}
+
+/// Whether the loader has the layer: 'VK_LAYER_KHRONOS_validation'.
+public fn hasLayer(_ name: String) -> Bool {
+    if let loader = try? openLoader() {
+        unsafe {
+            let global = VkInstanceDispatch(VkInstance.null, loader)
+            if let layers = try? instanceNames(global, layers: true) {
+                return layers.contains(name)
+            }
+        }
+    }
+    return false
+}
+
+/// The validation layer's messages: those of error severity counted where 'user' points.
+fn validationMessage(_ severity: VkDebugUtilsMessageSeverityFlagBitsEXT, _ types: VkDebugUtilsMessageTypeFlagsEXT,
+    _ data: RawPtr<VkDebugUtilsMessengerCallbackDataEXT>, _ user: RawPtr<Opaque>) -> U32 {
+    if severity.contains(.VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
+        unsafe {
+            let errors = user.cast(to: Int.self)
+            errors.store(errors.load() + 1)
+            print("validation: \(CStr.viewing(data.load().pMessage).string)")
+        }
+    }
+    return 0
+}
+
+fn memoryType(_ properties: VkPhysicalDeviceMemoryProperties, _ allowed: U32, _ wanted: VkMemoryPropertyFlags) throws(TriangleError) -> U32 {
+    for i in 0..<Int(properties.memoryTypeCount) {
+        if ((allowed >> U32(i)) & 1) == 1 && properties.memoryTypes[i].propertyFlags.contains(wanted) {
+            return U32(i)
+        }
+    }
+    throw TriangleError.NoDevice(reason: "no memory of the kind wanted")
+}
+
+/// Draws the triangle into an image of the size, offscreen, and reads it back;
+/// with `validation`, under the Khronos validation layer.
+public fn render(width: Int, height: Int, validation: Bool, present presenting: Bool = false) throws(TriangleError) -> Rendered {
+    let loader = try openLoader()
+    let arena = Arena()
+    let errors = arena.put(0)
+    var presented = false
+    var counted = 0
+    var pixels: U8[>..] = []
+    unsafe {
+        let global = VkInstanceDispatch(VkInstance.null, loader)
+        let available = try instanceNames(global, layers: false)
+        var extensions: String[>..<] = []
+        var flags: VkInstanceCreateFlags = []
+        // MoltenVK is a portability driver: the loader lists it only when asked to.
+        if available.contains("VK_KHR_portability_enumeration") {
+            extensions.append("VK_KHR_portability_enumeration")
+            flags = [.VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR]
+        }
+        let headless = presenting && available.contains("VK_EXT_headless_surface") && available.contains("VK_KHR_surface")
+        if headless {
+            extensions.append("VK_KHR_surface")
+            extensions.append("VK_EXT_headless_surface")
+        }
+        // What VK_KHR_portability_subset, which MoltenVK's device has, needs.
+        if available.contains("VK_KHR_get_physical_device_properties2") {
+            extensions.append("VK_KHR_get_physical_device_properties2")
+        }
+        if validation {
+            extensions.append("VK_EXT_debug_utils")
+        }
+
+        let application = VkApplicationInfo(pApplicationName: arena.text("triangle"), apiVersion: 1 << 22)
+        var instanceInfo = VkInstanceCreateInfo(flags: flags, pApplicationInfo: arena.put(application),
+            enabledExtensionCount: U32(extensions.count), ppEnabledExtensionNames: arena.texts(extensions))
+        var messenger = VkDebugUtilsMessengerCreateInfoEXT()
+        if validation {
+            instanceInfo.enabledLayerCount = 1
+            instanceInfo.ppEnabledLayerNames = arena.texts(["VK_LAYER_KHRONOS_validation"])
+            // The messenger, chained to the instance's create info, hears what creating the instance says too.
+            messenger = VkDebugUtilsMessengerCreateInfoEXT(
+                messageSeverity: [.VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, .VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT],
+                messageType: [.VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, .VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT],
+                pfnUserCallback: cFunction(validationMessage), pUserData: errors.cast(to: Opaque.self))
+            instanceInfo.chain(arena.put(messenger))
+        }
+        let instanceOut = arena.put(VkInstance.null)
+        try check(global.vkCreateInstance(arena.put(instanceInfo), RawPtr<VkAllocationCallbacks>.null, instanceOut), "vkCreateInstance")
+        let instance = instanceOut.load()
+        let vki = VkInstanceDispatch(instance, loader)
+        // And, for what the instance does after, a messenger of its own.
+        let messengerOut = arena.put(VkDebugUtilsMessengerEXT.null)
+        if validation {
+            try check(vki.vkCreateDebugUtilsMessengerEXT(instance, arena.put(messenger), RawPtr<VkAllocationCallbacks>.null, messengerOut), "vkCreateDebugUtilsMessengerEXT")
+        }
+
+        // The first device, and its first family of queues that draws.
+        let count = arena.put(U32(0))
+        try check(vki.vkEnumeratePhysicalDevices(instance, count, RawPtr<VkPhysicalDevice>.null), "vkEnumeratePhysicalDevices")
+        if count.load() == 0 {
+            throw TriangleError.NoDevice(reason: "the loader found none")
+        }
+        let devices = arena.room(Int(count.load()), VkPhysicalDevice.null)
+        try check(vki.vkEnumeratePhysicalDevices(instance, count, devices), "vkEnumeratePhysicalDevices")
+        let physical = devices.load()
+        vki.vkGetPhysicalDeviceQueueFamilyProperties(physical, count, RawPtr<VkQueueFamilyProperties>.null)
+        let families = arena.room(Int(count.load()), VkQueueFamilyProperties())
+        vki.vkGetPhysicalDeviceQueueFamilyProperties(physical, count, families)
+        var family: U32? = none
+        for i in 0..<Int(count.load()) {
+            if family == none && families.load(at: i).queueFlags.contains(.VK_QUEUE_GRAPHICS_BIT) {
+                family = U32(i)
+            }
+        }
+        guard let queueFamily = family else {
+            throw TriangleError.NoDevice(reason: "no queue draws")
+        }
+
+        try check(vki.vkEnumerateDeviceExtensionProperties(physical, RawPtr<CChar>.null, count, RawPtr<VkExtensionProperties>.null), "vkEnumerateDeviceExtensionProperties")
+        let deviceExtensionsFound = arena.room(Int(count.load()), VkExtensionProperties())
+        try check(vki.vkEnumerateDeviceExtensionProperties(physical, RawPtr<CChar>.null, count, deviceExtensionsFound), "vkEnumerateDeviceExtensionProperties")
+        var deviceExtensions: String[>..<] = []
+        var swapchainable = false
+        for i in 0..<Int(count.load()) {
+            let name = CStr.viewing(deviceExtensionsFound.advanced(by: i).cast(to: CChar.self)).string
+            if name == "VK_KHR_portability_subset" {
+                deviceExtensions.append(name)
+            }
+            if name == "VK_KHR_swapchain" && headless {
+                deviceExtensions.append(name)
+                swapchainable = true
+            }
+        }
+
+        let priority = arena.put(F32(1.0))
+        let queueInfo = VkDeviceQueueCreateInfo(queueFamilyIndex: queueFamily, queueCount: 1, pQueuePriorities: priority)
+        let deviceInfo = VkDeviceCreateInfo(queueCreateInfoCount: 1, pQueueCreateInfos: arena.put(queueInfo),
+            enabledExtensionCount: U32(deviceExtensions.count), ppEnabledExtensionNames: arena.texts(deviceExtensions))
+        let deviceOut = arena.put(VkDevice.null)
+        try check(vki.vkCreateDevice(physical, arena.put(deviceInfo), RawPtr<VkAllocationCallbacks>.null, deviceOut), "vkCreateDevice")
+        let device = deviceOut.load()
+        let vk = VkDeviceDispatch(device, vki.PFN_vkGetDeviceProcAddr!)
+        let queueOut = arena.put(VkQueue.null)
+        vk.vkGetDeviceQueue(device, queueFamily, 0, queueOut)
+        let queue = queueOut.load()
+        let none_ = RawPtr<VkAllocationCallbacks>.null
+
+        let memoryOut = arena.put(VkPhysicalDeviceMemoryProperties())
+        vki.vkGetPhysicalDeviceMemoryProperties(physical, memoryOut)
+        let memoryProperties = memoryOut.load()
+
+        // The image drawn into, and its memory.
+        let format = VkFormat.VK_FORMAT_R8G8B8A8_UNORM
+        let extent = VkExtent3D(width: U32(width), height: U32(height), depth: 1)
+        let imageInfo = VkImageCreateInfo(imageType: .VK_IMAGE_TYPE_2D, format: format, extent: extent, mipLevels: 1, arrayLayers: 1,
+            samples: [.VK_SAMPLE_COUNT_1_BIT], tiling: .VK_IMAGE_TILING_OPTIMAL,
+            usage: [.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .VK_IMAGE_USAGE_TRANSFER_SRC_BIT],
+            sharingMode: .VK_SHARING_MODE_EXCLUSIVE, initialLayout: .VK_IMAGE_LAYOUT_UNDEFINED)
+        let imageOut = arena.put(VkImage.null)
+        try check(vk.vkCreateImage(device, arena.put(imageInfo), none_, imageOut), "vkCreateImage")
+        let image = imageOut.load()
+        let requirementsOut = arena.put(VkMemoryRequirements())
+        vk.vkGetImageMemoryRequirements(device, image, requirementsOut)
+        let imageNeeds = requirementsOut.load()
+        let imageMemoryOut = arena.put(VkDeviceMemory.null)
+        let imageAllocation = VkMemoryAllocateInfo(allocationSize: imageNeeds.size,
+            memoryTypeIndex: try memoryType(memoryProperties, imageNeeds.memoryTypeBits, [.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT]))
+        try check(vk.vkAllocateMemory(device, arena.put(imageAllocation), none_, imageMemoryOut), "vkAllocateMemory")
+        let imageMemory = imageMemoryOut.load()
+        try check(vk.vkBindImageMemory(device, image, imageMemory, 0), "vkBindImageMemory")
+
+        let colour = VkImageSubresourceRange(aspectMask: [.VK_IMAGE_ASPECT_COLOR_BIT], levelCount: 1, layerCount: 1)
+        let viewInfo = VkImageViewCreateInfo(image: image, viewType: .VK_IMAGE_VIEW_TYPE_2D, format: format, subresourceRange: colour)
+        let viewOut = arena.put(VkImageView.null)
+        try check(vk.vkCreateImageView(device, arena.put(viewInfo), none_, viewOut), "vkCreateImageView")
+        let view = viewOut.load()
+
+        // The buffer the image is copied to, which the program reads.
+        let size = U64(width * height * 4)
+        let bufferInfo = VkBufferCreateInfo(size: size, usage: [.VK_BUFFER_USAGE_TRANSFER_DST_BIT], sharingMode: .VK_SHARING_MODE_EXCLUSIVE)
+        let bufferOut = arena.put(VkBuffer.null)
+        try check(vk.vkCreateBuffer(device, arena.put(bufferInfo), none_, bufferOut), "vkCreateBuffer")
+        let buffer = bufferOut.load()
+        vk.vkGetBufferMemoryRequirements(device, buffer, requirementsOut)
+        let bufferNeeds = requirementsOut.load()
+        let bufferAllocation = VkMemoryAllocateInfo(allocationSize: bufferNeeds.size,
+            memoryTypeIndex: try memoryType(memoryProperties, bufferNeeds.memoryTypeBits,
+                [.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, .VK_MEMORY_PROPERTY_HOST_COHERENT_BIT]))
+        let bufferMemoryOut = arena.put(VkDeviceMemory.null)
+        try check(vk.vkAllocateMemory(device, arena.put(bufferAllocation), none_, bufferMemoryOut), "vkAllocateMemory")
+        let bufferMemory = bufferMemoryOut.load()
+        try check(vk.vkBindBufferMemory(device, buffer, bufferMemory, 0), "vkBindBufferMemory")
+
+        // The render pass: cleared, drawn, left ready to be copied.
+        let attachment = VkAttachmentDescription(format: format, samples: [.VK_SAMPLE_COUNT_1_BIT],
+            loadOp: .VK_ATTACHMENT_LOAD_OP_CLEAR, storeOp: .VK_ATTACHMENT_STORE_OP_STORE,
+            stencilLoadOp: .VK_ATTACHMENT_LOAD_OP_DONT_CARE, stencilStoreOp: .VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initialLayout: .VK_IMAGE_LAYOUT_UNDEFINED, finalLayout: .VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        let reference = VkAttachmentReference(attachment: 0, layout: .VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        let subpass = VkSubpassDescription(pipelineBindPoint: .VK_PIPELINE_BIND_POINT_GRAPHICS, colorAttachmentCount: 1, pColorAttachments: arena.put(reference))
+        let passInfo = VkRenderPassCreateInfo(attachmentCount: 1, pAttachments: arena.put(attachment), subpassCount: 1, pSubpasses: arena.put(subpass))
+        let passOut = arena.put(VkRenderPass.null)
+        try check(vk.vkCreateRenderPass(device, arena.put(passInfo), none_, passOut), "vkCreateRenderPass")
+        let pass = passOut.load()
+
+        let framebufferInfo = VkFramebufferCreateInfo(renderPass: pass, attachmentCount: 1, pAttachments: arena.put(view),
+            width: U32(width), height: U32(height), layers: 1)
+        let framebufferOut = arena.put(VkFramebuffer.null)
+        try check(vk.vkCreateFramebuffer(device, arena.put(framebufferInfo), none_, framebufferOut), "vkCreateFramebuffer")
+        let framebuffer = framebufferOut.load()
+
+        // The pipeline, of the SPIR-V glslc made as the package was built.
+        let vertexInfo = VkShaderModuleCreateInfo(codeSize: CSize(vertexShader.count * 4), pCode: arena.words(vertexShader))
+        let fragmentInfo = VkShaderModuleCreateInfo(codeSize: CSize(fragmentShader.count * 4), pCode: arena.words(fragmentShader))
+        let moduleOut = arena.put(VkShaderModule.null)
+        try check(vk.vkCreateShaderModule(device, arena.put(vertexInfo), none_, moduleOut), "vkCreateShaderModule")
+        let vertexModule = moduleOut.load()
+        try check(vk.vkCreateShaderModule(device, arena.put(fragmentInfo), none_, moduleOut), "vkCreateShaderModule")
+        let fragmentModule = moduleOut.load()
+        let layoutOut = arena.put(VkPipelineLayout.null)
+        try check(vk.vkCreatePipelineLayout(device, arena.put(VkPipelineLayoutCreateInfo()), none_, layoutOut), "vkCreatePipelineLayout")
+        let layout = layoutOut.load()
+
+        let main = arena.text("main")
+        let stages = arena.array([
+            VkPipelineShaderStageCreateInfo(stage: [.VK_SHADER_STAGE_VERTEX_BIT], module_: vertexModule, pName: main),
+            VkPipelineShaderStageCreateInfo(stage: [.VK_SHADER_STAGE_FRAGMENT_BIT], module_: fragmentModule, pName: main),
+        ])
+        let area = VkRect2D(extent: VkExtent2D(width: U32(width), height: U32(height)))
+        let viewport = VkViewport(width: F32(width), height: F32(height), maxDepth: 1.0)
+        let viewportState = VkPipelineViewportStateCreateInfo(viewportCount: 1, pViewports: arena.put(viewport), scissorCount: 1, pScissors: arena.put(area))
+        let blend = VkPipelineColorBlendAttachmentState(colorWriteMask: [.VK_COLOR_COMPONENT_R_BIT, .VK_COLOR_COMPONENT_G_BIT, .VK_COLOR_COMPONENT_B_BIT, .VK_COLOR_COMPONENT_A_BIT])
+        let pipelineInfo = VkGraphicsPipelineCreateInfo(
+            stageCount: 2, pStages: stages,
+            pVertexInputState: arena.put(VkPipelineVertexInputStateCreateInfo()),
+            pInputAssemblyState: arena.put(VkPipelineInputAssemblyStateCreateInfo(topology: .VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)),
+            pViewportState: arena.put(viewportState),
+            pRasterizationState: arena.put(VkPipelineRasterizationStateCreateInfo(polygonMode: .VK_POLYGON_MODE_FILL, frontFace: .VK_FRONT_FACE_CLOCKWISE, lineWidth: 1.0)),
+            pMultisampleState: arena.put(VkPipelineMultisampleStateCreateInfo(rasterizationSamples: [.VK_SAMPLE_COUNT_1_BIT])),
+            pColorBlendState: arena.put(VkPipelineColorBlendStateCreateInfo(attachmentCount: 1, pAttachments: arena.put(blend))),
+            layout: layout, renderPass: pass)
+        let pipelineOut = arena.put(VkPipeline.null)
+        try check(vk.vkCreateGraphicsPipelines(device, VkPipelineCache.null, 1, arena.put(pipelineInfo), none_, pipelineOut), "vkCreateGraphicsPipelines")
+        let pipeline = pipelineOut.load()
+
+        // The commands: draw, copy to the buffer, make the copy visible to the host.
+        let poolOut = arena.put(VkCommandPool.null)
+        try check(vk.vkCreateCommandPool(device, arena.put(VkCommandPoolCreateInfo(queueFamilyIndex: queueFamily)), none_, poolOut), "vkCreateCommandPool")
+        let pool = poolOut.load()
+        let commandsOut = arena.put(VkCommandBuffer.null)
+        let allocation = VkCommandBufferAllocateInfo(commandPool: pool, level: .VK_COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount: 1)
+        try check(vk.vkAllocateCommandBuffers(device, arena.put(allocation), commandsOut), "vkAllocateCommandBuffers")
+        let commands = commandsOut.load()
+        try check(vk.vkBeginCommandBuffer(commands, arena.put(VkCommandBufferBeginInfo(flags: [.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT]))), "vkBeginCommandBuffer")
+        let clear = VkClearValue(color: VkClearColorValue(float32: [0.0, 0.0, 0.25, 1.0]))
+        let begin = VkRenderPassBeginInfo(renderPass: pass, framebuffer: framebuffer, renderArea: area, clearValueCount: 1, pClearValues: arena.put(clear))
+        vk.vkCmdBeginRenderPass(commands, arena.put(begin), .VK_SUBPASS_CONTENTS_INLINE)
+        vk.vkCmdBindPipeline(commands, .VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline)
+        vk.vkCmdDraw(commands, 3, 1, 0, 0)
+        vk.vkCmdEndRenderPass(commands)
+        let copyRegion = VkBufferImageCopy(imageSubresource: VkImageSubresourceLayers(aspectMask: [.VK_IMAGE_ASPECT_COLOR_BIT], layerCount: 1), imageExtent: extent)
+        vk.vkCmdCopyImageToBuffer(commands, image, .VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, arena.put(copyRegion))
+        let toHost = VkBufferMemoryBarrier(srcAccessMask: [.VK_ACCESS_TRANSFER_WRITE_BIT], dstAccessMask: [.VK_ACCESS_HOST_READ_BIT],
+            srcQueueFamilyIndex: U32.max, dstQueueFamilyIndex: U32.max, buffer: buffer, size: U64.max)
+        vk.vkCmdPipelineBarrier(commands, [.VK_PIPELINE_STAGE_TRANSFER_BIT], [.VK_PIPELINE_STAGE_HOST_BIT], [], 0, RawPtr<VkMemoryBarrier>.null,
+            1, arena.put(toHost), 0, RawPtr<VkImageMemoryBarrier>.null)
+        try check(vk.vkEndCommandBuffer(commands), "vkEndCommandBuffer")
+
+        let fenceOut = arena.put(VkFence.null)
+        try check(vk.vkCreateFence(device, arena.put(VkFenceCreateInfo()), none_, fenceOut), "vkCreateFence")
+        let fence = fenceOut.load()
+        let submit = VkSubmitInfo(commandBufferCount: 1, pCommandBuffers: commandsOut)
+        try check(vk.vkQueueSubmit(queue, 1, arena.put(submit), fence), "vkQueueSubmit")
+        try check(vk.vkWaitForFences(device, 1, fenceOut, 1, 10_000_000_000), "vkWaitForFences")
+
+        let mapped = arena.put(RawPtr<Opaque>.null)
+        try check(vk.vkMapMemory(device, bufferMemory, 0, size, [], mapped), "vkMapMemory")
+        let bytes = mapped.load().cast(to: U8.self)
+        for i in 0..<width * height * 4 {
+            pixels.append(bytes.load(at: i))
+        }
+        vk.vkUnmapMemory(device, bufferMemory)
+
+        if swapchainable {
+            presented = try present(vki, vk, instance, physical, device, queue, queueFamily, pool, image, width, height)
+        }
+
+        _ = vk.vkDeviceWaitIdle(device)
+        vk.vkDestroyFence(device, fence, none_)
+        vk.vkDestroyCommandPool(device, pool, none_)
+        vk.vkDestroyPipeline(device, pipeline, none_)
+        vk.vkDestroyPipelineLayout(device, layout, none_)
+        vk.vkDestroyShaderModule(device, vertexModule, none_)
+        vk.vkDestroyShaderModule(device, fragmentModule, none_)
+        vk.vkDestroyFramebuffer(device, framebuffer, none_)
+        vk.vkDestroyRenderPass(device, pass, none_)
+        vk.vkDestroyImageView(device, view, none_)
+        vk.vkDestroyImage(device, image, none_)
+        vk.vkFreeMemory(device, imageMemory, none_)
+        vk.vkDestroyBuffer(device, buffer, none_)
+        vk.vkFreeMemory(device, bufferMemory, none_)
+        vk.vkDestroyDevice(device, none_)
+        if validation {
+            vki.vkDestroyDebugUtilsMessengerEXT(instance, messengerOut.load(), RawPtr<VkAllocationCallbacks>.null)
+        }
+        vki.vkDestroyInstance(instance, RawPtr<VkAllocationCallbacks>.null)
+        counted = errors.load()
+    }
+    return Rendered(width: width, height: height, pixels: pixels, validationErrors: counted, presented: presented)
+}
+
+/// Presents the image drawn on a headless surface's swapchain: acquired,
+/// blitted to, and presented. False where the surface cannot be presented to.
+fn present(_ vki: VkInstanceDispatch, _ vk: VkDeviceDispatch, _ instance: VkInstance, _ physical: VkPhysicalDevice, _ device: VkDevice,
+    _ queue: VkQueue, _ family: U32, _ pool: VkCommandPool, _ drawn: VkImage, _ width: Int, _ height: Int) throws(TriangleError) -> Bool {
+    let arena = Arena()
+    let none_ = RawPtr<VkAllocationCallbacks>.null
+    unsafe {
+        let surfaceOut = arena.put(VkSurfaceKHR.null)
+        try check(vki.vkCreateHeadlessSurfaceEXT(instance, arena.put(VkHeadlessSurfaceCreateInfoEXT()), none_, surfaceOut), "vkCreateHeadlessSurfaceEXT")
+        let surface = surfaceOut.load()
+        defer {
+            vki.vkDestroySurfaceKHR(instance, surface, none_)
+        }
+        let supported = arena.put(U32(0))
+        try check(vki.vkGetPhysicalDeviceSurfaceSupportKHR(physical, family, surface, supported), "vkGetPhysicalDeviceSurfaceSupportKHR")
+        if supported.load() == 0 {
+            return false
+        }
+        let capabilitiesOut = arena.put(VkSurfaceCapabilitiesKHR())
+        try check(vki.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, capabilitiesOut), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+        let capabilities = capabilitiesOut.load()
+        let count = arena.put(U32(0))
+        try check(vki.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, count, RawPtr<VkSurfaceFormatKHR>.null), "vkGetPhysicalDeviceSurfaceFormatsKHR")
+        if count.load() == 0 {
+            return false
+        }
+        let formats = arena.room(Int(count.load()), VkSurfaceFormatKHR())
+        try check(vki.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, count, formats), "vkGetPhysicalDeviceSurfaceFormatsKHR")
+        let surfaceFormat = formats.load()
+
+        let extent = VkExtent2D(width: U32(width), height: U32(height))
+        let swapchainInfo = VkSwapchainCreateInfoKHR(
+            surface: surface, minImageCount: capabilities.minImageCount > 2 ? capabilities.minImageCount : 2,
+            imageFormat: surfaceFormat.format, imageColorSpace: surfaceFormat.colorSpace, imageExtent: extent, imageArrayLayers: 1,
+            imageUsage: [.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .VK_IMAGE_USAGE_TRANSFER_DST_BIT], imageSharingMode: .VK_SHARING_MODE_EXCLUSIVE,
+            preTransform: capabilities.currentTransform, compositeAlpha: [.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR],
+            presentMode: .VK_PRESENT_MODE_FIFO_KHR, clipped: 1)
+        let swapchainOut = arena.put(VkSwapchainKHR.null)
+        try check(vk.vkCreateSwapchainKHR(device, arena.put(swapchainInfo), none_, swapchainOut), "vkCreateSwapchainKHR")
+        let swapchain = swapchainOut.load()
+        defer {
+            vk.vkDestroySwapchainKHR(device, swapchain, none_)
+        }
+        try check(vk.vkGetSwapchainImagesKHR(device, swapchain, count, RawPtr<VkImage>.null), "vkGetSwapchainImagesKHR")
+        let images = arena.room(Int(count.load()), VkImage.null)
+        try check(vk.vkGetSwapchainImagesKHR(device, swapchain, count, images), "vkGetSwapchainImagesKHR")
+
+        let semaphoreOut = arena.put(VkSemaphore.null)
+        try check(vk.vkCreateSemaphore(device, arena.put(VkSemaphoreCreateInfo()), none_, semaphoreOut), "vkCreateSemaphore")
+        let acquired = semaphoreOut.load()
+        defer {
+            vk.vkDestroySemaphore(device, acquired, none_)
+        }
+        let indexOut = arena.put(U32(0))
+        try check(vk.vkAcquireNextImageKHR(device, swapchain, 10_000_000_000, acquired, VkFence.null, indexOut), "vkAcquireNextImageKHR")
+        let target = images.load(at: Int(indexOut.load()))
+
+        // The drawn image blitted to the swapchain's, which is then made ready to present.
+        let commandsOut = arena.put(VkCommandBuffer.null)
+        let allocation = VkCommandBufferAllocateInfo(commandPool: pool, level: .VK_COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount: 1)
+        try check(vk.vkAllocateCommandBuffers(device, arena.put(allocation), commandsOut), "vkAllocateCommandBuffers")
+        let commands = commandsOut.load()
+        try check(vk.vkBeginCommandBuffer(commands, arena.put(VkCommandBufferBeginInfo(flags: [.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT]))), "vkBeginCommandBuffer")
+        let colour = VkImageSubresourceRange(aspectMask: [.VK_IMAGE_ASPECT_COLOR_BIT], levelCount: 1, layerCount: 1)
+        let toCopy = VkImageMemoryBarrier(dstAccessMask: [.VK_ACCESS_TRANSFER_WRITE_BIT], oldLayout: .VK_IMAGE_LAYOUT_UNDEFINED,
+            newLayout: .VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, srcQueueFamilyIndex: U32.max, dstQueueFamilyIndex: U32.max,
+            image: target, subresourceRange: colour)
+        vk.vkCmdPipelineBarrier(commands, [.VK_PIPELINE_STAGE_TRANSFER_BIT], [.VK_PIPELINE_STAGE_TRANSFER_BIT], [], 0, RawPtr<VkMemoryBarrier>.null,
+            0, RawPtr<VkBufferMemoryBarrier>.null, 1, arena.put(toCopy))
+        let layers = VkImageSubresourceLayers(aspectMask: [.VK_IMAGE_ASPECT_COLOR_BIT], layerCount: 1)
+        let corner = VkOffset3D(x: CInt(width), y: CInt(height), z: 1)
+        let blit = VkImageBlit(srcSubresource: layers, srcOffsets: [VkOffset3D(), corner], dstSubresource: layers, dstOffsets: [VkOffset3D(), corner])
+        vk.vkCmdBlitImage(commands, drawn, .VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, .VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, arena.put(blit), .VK_FILTER_NEAREST)
+        let toPresent = VkImageMemoryBarrier(srcAccessMask: [.VK_ACCESS_TRANSFER_WRITE_BIT], oldLayout: .VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            newLayout: .VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, srcQueueFamilyIndex: U32.max, dstQueueFamilyIndex: U32.max,
+            image: target, subresourceRange: colour)
+        vk.vkCmdPipelineBarrier(commands, [.VK_PIPELINE_STAGE_TRANSFER_BIT], [.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT], [], 0, RawPtr<VkMemoryBarrier>.null,
+            0, RawPtr<VkBufferMemoryBarrier>.null, 1, arena.put(toPresent))
+        try check(vk.vkEndCommandBuffer(commands), "vkEndCommandBuffer")
+
+        let waitStage: VkPipelineStageFlags = [.VK_PIPELINE_STAGE_TRANSFER_BIT]
+        let submit = VkSubmitInfo(waitSemaphoreCount: 1, pWaitSemaphores: semaphoreOut, pWaitDstStageMask: arena.put(waitStage),
+            commandBufferCount: 1, pCommandBuffers: commandsOut)
+        try check(vk.vkQueueSubmit(queue, 1, arena.put(submit), VkFence.null), "vkQueueSubmit")
+        try check(vk.vkQueueWaitIdle(queue), "vkQueueWaitIdle")
+        let presentInfo = VkPresentInfoKHR(swapchainCount: 1, pSwapchains: swapchainOut, pImageIndices: indexOut)
+        try check(vk.vkQueuePresentKHR(queue, arena.put(presentInfo)), "vkQueuePresentKHR")
+        try check(vk.vkQueueWaitIdle(queue), "vkQueueWaitIdle")
+        vk.vkFreeCommandBuffers(device, pool, 1, commandsOut)
+    }
+    return true
+}

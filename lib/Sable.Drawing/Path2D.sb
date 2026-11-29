@@ -3,8 +3,8 @@ module Sable.Drawing
 import Sable.Math
 import Sable.Math.Geometry
 
-/// One step of a path, as `Path2D.elements` gives them: each continues from
-/// where the one before it ended.
+/// One step of a path, as `Path2D.steps` and `Path2D.elements` give them:
+/// each continues from where the one before it ended.
 ///
 /// ```sable
 /// var path = Path2D()
@@ -270,20 +270,39 @@ public struct Path2D: Sendable {
         drawing = other.drawing
     }
 
-    /// The steps, each with its points.
+    /// The steps to go through one at a time, allocating nothing, unlike
+    /// the array `elements` makes: how a path is read by anything walking
+    /// paths it did not build — a draw list recording a frame, a
+    /// serialiser, a hit test, another rasteriser. The points are the
+    /// path's own, absolute.
+    ///
+    /// ```sable
+    /// var path = Path2D()
+    /// path.moveTo(PointF(x: 0, y: 0))
+    /// path.lineTo(PointF(x: 10, y: 0))
+    /// path.quadTo(PointF(x: 10, y: 5), PointF(x: 0, y: 5))
+    /// path.close()
+    /// var contours = 0
+    /// var curves = 0
+    /// for step in path.steps {
+    ///     match step {
+    ///         case .MoveTo(_) => { contours += 1 }
+    ///         case .QuadTo(_, _), .CubicTo(_, _, _) => { curves += 1 }
+    ///         case _ => { }
+    ///     }
+    /// }
+    /// assert(contours == 1 && curves == 1 && path.steps.count == 4)
+    /// ```
+    public var steps: PathSteps => PathSteps(verbs: verbs, points: points)
+
+    /// The steps, each with its points, in an array of their own; `steps`
+    /// goes through them where that array would be waste.
     public var elements: PathElement[>..] {
         get {
             var result: PathElement[>..] = []
-            var at = 0
-            for verb in verbs {
-                match verb {
-                    case .MoveTo  => result.append(.MoveTo(points[at]))
-                    case .LineTo  => result.append(.LineTo(points[at]))
-                    case .QuadTo  => result.append(.QuadTo(points[at], points[at + 1]))
-                    case .CubicTo => result.append(.CubicTo(points[at], points[at + 1], points[at + 2]))
-                    case .Close   => result.append(.Close)
-                }
-                at += pointCount(verb)
+            result.reserveCapacity(verbs.count)
+            for step in steps {
+                result.append(step)
             }
             return result
         }
@@ -410,6 +429,49 @@ public struct Path2D: Sendable {
         }
         if inContour {
             sink.end(closed: false)
+        }
+    }
+}
+
+/// A path's steps to go through: `for step in path.steps`, which reads the
+/// path's own buffers and allocates nothing. A path it was made from is
+/// held as it was, so steps added later are not in it.
+public struct PathSteps: Sequence, Sendable {
+    var verbs: PathVerb[>..]
+    var points: PointF[>..]
+
+    /// How many steps there are.
+    public var count: Int => verbs.count
+
+    /// Whether there is no step at all.
+    public var isEmpty: Bool => verbs.isEmpty
+
+    public fn makeIterator() -> PathStepsIterator {
+        return PathStepsIterator(verbs: verbs, points: points, verb: 0, at: 0)
+    }
+}
+
+/// Goes through a path's steps, what `PathSteps` makes.
+public struct PathStepsIterator: Iterator, Sendable {
+    var verbs: PathVerb[>..]
+    var points: PointF[>..]
+    var verb: Int
+    var at: Int
+
+    public mutating fn next() -> PathElement? {
+        if verb >= verbs.count {
+            return none
+        }
+        let kind = verbs[verb]
+        let start = at
+        verb += 1
+        at += pointCount(kind)
+        return match kind {
+            case .MoveTo  => .MoveTo(points[start])
+            case .LineTo  => .LineTo(points[start])
+            case .QuadTo  => .QuadTo(points[start], points[start + 1])
+            case .CubicTo => .CubicTo(points[start], points[start + 1], points[start + 2])
+            case .Close   => .Close
         }
     }
 }

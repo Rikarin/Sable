@@ -13382,6 +13382,16 @@ public sealed partial class SilGen {
                 case "function":
                     return Emit(new StringLiteralInst(FunctionName(symbol)));
 
+                // What the build's minimum does not settle, the system running the program is asked.
+                case "available" when builtin.Version is { } version:
+                    return Emit(new BuiltinInst(
+                        "os_version_at_least",
+                        SilType.Bool,
+                        Emit(new IntegerLiteralInst(SilType.Int, version.Major)),
+                        Emit(new IntegerLiteralInst(SilType.Int, version.Minor)),
+                        Emit(new IntegerLiteralInst(SilType.Int, Math.Max(version.Build, 0)))
+                    ));
+
                 case "module": {
                     Symbol? container = symbol;
                     while (container is not null and not ModuleSymbol) {

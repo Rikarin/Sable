@@ -760,9 +760,6 @@ public sealed partial class Compilation {
         return null;
     }
 
-    /// <summary>The platforms <c>@available</c> may name: what <c>#if os(...)</c> tests (ParseOptions.TargetOs).</summary>
-    static readonly string[] Platforms = ["macos", "linux", "windows", "wasi"];
-
     /// <summary>
     ///     Whether a file is part of a package's generator program: under a
     ///     <c>generators/</c> directory, but not its <c>tests/</c>, whose cases
@@ -789,15 +786,8 @@ public sealed partial class Compilation {
                 Malformed("'@deprecated' takes at most a message, as a string: '@deprecated(\"use X\")'");
                 return;
 
-            // Platforms alone: a version would need a minimum one to build
-            // for, to compare it with, and there is none.
-            case "available" when arguments.Count == 0
-                || arguments.Any(static a => !a.NameToken.IsNone || a.Expression is not IdentifierNameSyntax):
-                Malformed($"'@available' names the platforms it is for, among {string.Join(", ", Platforms)}: '@available(macos, linux)'");
-                return;
-
-            case "available" when arguments.Select(static a => ((IdentifierNameSyntax)a.Expression).Identifier.Text).FirstOrDefault(p => !Platforms.Contains(p)) is { } unknown:
-                Malformed($"'{unknown}' is no platform: '@available' names some of {string.Join(", ", Platforms)}");
+            case "available" when Availability.Of(attribute.ArgumentList, out var error) is null:
+                Malformed("'@" + error);
                 return;
 
             case "inline" when arguments is not [{ Expression: IdentifierNameSyntax { Identifier.Text: "always" or "never" } }]:
@@ -833,28 +823,37 @@ public sealed partial class Compilation {
     /// <summary>
     ///     A use of a declaration, as <c>@deprecated</c> and <c>@available</c>
     ///     have it: a deprecated one is warned of, unless the use is in it or
-    ///     in something deprecated too; one available only on other platforms
-    ///     than the one being built for is an error.
+    ///     in something deprecated too. One available only on other platforms
+    ///     than the one being built for is an error (S3096), and so is one
+    ///     available only from a later version of the system than the build
+    ///     is for (S3668) — unless the use is in code that is itself only for
+    ///     those platforms or versions, or checked by <c>if #available</c>.
     /// </summary>
-    internal void ReportUse(DiagnosticBag diagnostics, Symbol used, TextSpan span, Symbol? context, FileScope? scope) {
-        var (deprecation, platforms) = AttributeFactsOf(used);
-        if (deprecation is null && platforms is null) {
+    /// <param name="at">Where the use is, for the <c>#available</c> checks around it.</param>
+    internal void ReportUse(DiagnosticBag diagnostics, Symbol used, TextSpan span, Symbol? context, FileScope? scope, SyntaxNode? at = null) {
+        var (deprecation, availability) = AttributeFactsOf(used);
+        if (deprecation is null && availability is null) {
             return;
         }
 
         var definition = used is NamedTypeSymbol named ? named.OriginalDefinition : used;
+        var options = scope?.Tree.Options ?? Options;
+        var target = options.TargetOs;
         var inDeprecated = false;
         var availableHere = false;
+        Version? known = null;
         for (var here = context; here is not null; here = here.ContainingSymbol) {
             if (ReferenceEquals(here, definition)) {
                 return;
             }
 
             // Code that is itself only for some of the platforms may use
-            // what is available on all of those.
+            // what is available on all of those; code only for a later
+            // version, what that version has.
             var facts = AttributeFactsOf(here);
             inDeprecated |= facts.Deprecation is not null;
-            availableHere |= platforms is { } needed && facts.Platforms is { } own && own.All(p => needed.Contains(p, StringComparer.Ordinal));
+            availableHere |= availability is { } needed && facts.Availability is { Others: false } own && own.Platforms.All(p => needed.IsOn(p.Platform));
+            known = Availability.Max(known, facts.Availability?.VersionOn(target));
         }
 
         if (deprecation is not null && !inDeprecated) {
@@ -865,24 +864,39 @@ public sealed partial class Compilation {
             ));
         }
 
-        var target = scope?.Tree.Options.TargetOs ?? Options.TargetOs;
-        if (platforms is { } on && !on.Contains(target, StringComparer.Ordinal) && !availableHere) {
+        if (availability is null) {
+            return;
+        }
+
+        if (!availability.IsOn(target) && !availableHere) {
             diagnostics.Error(
                 ErrorCode.ERR_NotAvailable,
                 span,
-                $"'{used.Name}' is available only on {string.Join(" and ", on)}, and this builds for {target}"
+                $"'{used.Name}' is available only on {string.Join(" and ", availability.Platforms.Select(static p => p.Platform))}, and this builds for {target}"
+            );
+            return;
+        }
+
+        if (availability.VersionOn(target) is { } required
+            && Availability.Max(Availability.Max(known, options.MinimumOsVersion), Availability.Checked(at, target)) is var guaranteed
+            && (guaranteed is null || guaranteed < required)) {
+            var shown = OsVersions.Display(required);
+            diagnostics.Error(
+                ErrorCode.ERR_AvailableFromLaterVersion,
+                span,
+                $"'{used.Name}' is available on {target} from {shown}, and this builds for {target} {(options.MinimumOsVersion is { } minimum ? OsVersions.Display(minimum) : "")} and later: check with 'if #available({target}: \"{shown}\", *)', or mark what uses it '@available({target}: \"{shown}\", *)'"
             );
         }
     }
 
-    readonly Dictionary<Symbol, (string? Deprecation, ImmutableArray<string>? Platforms)> _attributeFacts = new(ReferenceEqualityComparer.Instance);
+    readonly Dictionary<Symbol, (string? Deprecation, Availability? Availability)> _attributeFacts = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>
     ///     What <c>@deprecated</c> and <c>@available</c> say of a declaration:
     ///     the message it is deprecated with ("" for none), and the platforms
-    ///     it is available on — null for each it does not say.
+    ///     and versions it is available on — null for each it does not say.
     /// </summary>
-    internal (string? Deprecation, ImmutableArray<string>? Platforms) AttributeFactsOf(Symbol symbol) {
+    internal (string? Deprecation, Availability? Availability) AttributeFactsOf(Symbol symbol) {
         var definition = symbol is NamedTypeSymbol named ? named.OriginalDefinition : symbol;
         lock (_attributeFacts) {
             if (_attributeFacts.TryGetValue(definition, out var known)) {
@@ -891,7 +905,7 @@ public sealed partial class Compilation {
         }
 
         string? deprecation = null;
-        ImmutableArray<string>? platforms = null;
+        Availability? availability = null;
         if ((definition.HasAttribute("deprecated") || definition.HasAttribute("available")) && definition.DeclaringSyntax is [var declaration, ..]) {
             foreach (var attribute in AttributesOf(declaration)) {
                 var arguments = attribute.ArgumentList?.Arguments.ToList() ?? [];
@@ -901,20 +915,16 @@ public sealed partial class Compilation {
                         break;
 
                     case "available":
-                        platforms = [
-                            ..arguments.Select(static a => a.NameToken.IsNone
-                                ? a.Expression is IdentifierNameSyntax platform ? platform.Identifier.Text : ""
-                                : a.NameToken.Text)
-                        ];
+                        availability = Availability.Of(attribute.ArgumentList, out _);
                         break;
                 }
             }
         }
 
         lock (_attributeFacts) {
-            _attributeFacts[definition] = (deprecation, platforms);
+            _attributeFacts[definition] = (deprecation, availability);
         }
 
-        return (deprecation, platforms);
+        return (deprecation, availability);
     }
 }

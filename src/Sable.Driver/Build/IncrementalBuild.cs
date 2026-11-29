@@ -306,7 +306,7 @@ public static class IncrementalBuild {
         // found to need compiling again is parsed from its source.
         var target = settings.Native.TargetOrHost;
         // 'DEBUG' or 'RELEASE' follows from the settings, which key the cache.
-        var sources = new ProgramSources(units, texts, file => Pipeline.ParseOptionsFor(!settings.DebugAssertions, file.Options.ForTarget(target.Os, target.Arch)));
+        var sources = new ProgramSources(units, texts, file => Pipeline.ParseOptionsFor(!settings.DebugAssertions, file.Options.ForTarget(target.Os, target.Arch, target.MinimumOs)));
         var known = new InterfaceFile?[units.Count];
         using (BuildTimings.Of(timings, "parse")) {
             if (settings.Separate) {
@@ -1089,7 +1089,7 @@ public static class IncrementalBuild {
     /// </summary>
     public static BuildOutcome Warm(IReadOnlyList<string> imports, BuildSettings settings, BuildCache cache) {
         var target = settings.Native.TargetOrHost;
-        var options = Pipeline.ParseOptionsFor(!settings.DebugAssertions, ParseOptions.Default.ForTarget(target.Os, target.Arch));
+        var options = Pipeline.ParseOptionsFor(!settings.DebugAssertions, ParseOptions.Default.ForTarget(target.Os, target.Arch, target.MinimumOs));
         var program = SyntaxTree.Parse(new SourceText(string.Concat(imports.Select(static m => $"import {m}\n")), "warm.sb"), options);
         var library = Library.For([program]);
         // As a program's build has it (Separately): the program, with the

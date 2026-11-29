@@ -326,7 +326,16 @@ static char *user_name(void) {
         return strdup(entry->pw_name);
     }
 #endif
-    return environment_variable("USER");
+    char *user = environment_variable("USER");
+#if SABLE_IOS
+    // An app's sandbox has no user database, nor USER: every iOS app runs
+    // as the one user, mobile.
+    if (user == NULL || user[0] == '\0') {
+        free(user);
+        return strdup("mobile");
+    }
+#endif
+    return user;
 }
 
 static char *home_directory(void) {

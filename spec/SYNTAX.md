@@ -2230,7 +2230,7 @@ an optimised one; never both. A package's profile may choose with
 | `@Sendable` | type of a param of function type | Closure runs as a task: its captures are Sendable (§19) |
 | `@polymorphic` | generic fn | Single boxed instantiation |
 | `@deprecated("use X")` | any | Warning at use site |
-| `@available(macos, linux)` | any | Platform gate: a use in a build for another platform is S3096 |
+| `@available(macos, linux)`, `@available(macos: "14", *)` | any | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |
 | `@extern("c", "name")` | fn | Foreign import |
 | `@builtin("name")`, `@builtin` | fn, var | The standard library's alone: a body that is the SIL builtin named (a runtime call among them), or, with no name, one the compiler writes per type or call (`Sable.Core` and `Sable.Interop`) |
 | `@export("name")` | fn, var | Foreign export |
@@ -2282,6 +2282,53 @@ does not take S3094, and twice on one declaration S3513 (`@derive`,
 `@allow`, `@warn` and the program's own may be repeated). A public union
 matched from another module needs `default` unless it is `@frozen` (docs/03
 §3.3).
+
+### 22.1 Availability
+
+```sable
+@available(macos: "14", *)          // macOS from 14, every other platform
+fn newer() -> Int { return 14 }
+
+@available(macos, linux)            // only macOS and Linux, any version
+fn posixOnly() { }
+
+fn f() -> Int {
+    if #available(macos: "14", *) {
+        return newer()
+    }
+    guard #available(windows: "10.0.19041", *) else { return 0 }
+    return 1
+}
+```
+
+`@available` names platforms, as `#if os(...)` does (`macos`, `ios`,
+`linux`, `android`, `windows`, `wasi`); each of macOS, iOS, Windows and
+Android may say the oldest version that has the declaration, as a string
+of one to three numbers (`macos: "14.1"`; Android's is its API level,
+`android: "30"`). `*` stands for every platform not named, from any
+version; without it, the platforms named are the only ones. Linux and WASI
+have no versions; a version of them, an unknown platform, one named twice,
+or a version that is not one is S3094.
+
+A build is for the oldest version of its target's system that it names: the
+minimum (docs/05 §5.2.12; macOS 13, Windows 10, iOS 17 and Android API 28
+by default). A use of a
+declaration available on that system only from a later version is S3668,
+unless the version is known where the use is:
+
+- in the body of `if` or `while` whose conditions include
+  `#available(...)` for that version or a later one;
+- after `guard #available(...) else { ... }` in the same block or one
+  around it;
+- in a declaration marked `@available` with that version or a later one,
+  or anything inside one, closures and nested types included.
+
+`#available(...)` takes the same arguments and is a `Bool`: true where the
+minimum, a check around it or the declaration it is in already says the
+version is there; false on a platform it does not name (without `*`);
+otherwise asked of the system the program runs on — macOS's product
+version, Windows's `RtlGetVersion`. Only a condition's `#available`, not one
+negated or combined with `||`, says anything of the code it guards.
 
 ---
 
@@ -2362,9 +2409,14 @@ public fn entry(_ argc: CInt, _ argv: RawPtr<RawPtr<CChar>>) -> CInt { return 0 
 `@export("name")` alone takes the language to be C. Either is a function of
 the module, not generic, not `async`, not throwing; an `@extern` one has no
 body (S3223). What crosses is passed by value and must be something C has the
-same way — an integer type, `F32`, `F64`, `Bool`, a `RawPtr`, or a struct of
-those, which is passed as the platform's C passes the struct of the same
-fields (S3224). A struct whose one field is a pointer (`NonNull`, Sable.Interop's
+same way — an integer type, `F32`, `F64`, `Bool`, a `RawPtr`, a `@flags`
+enum (the integer it is), or a struct of those, which is passed as the
+platform's C passes the struct of the same fields (S3224). An inline array
+in a struct (C's `float color[4]`, `CFloat[4]`) is C's array there, and is
+passed as its elements: four floats are a homogeneous aggregate on arm64, two
+SSE eightbytes on x86-64. A union is bound as a struct of storage as large and
+aligned as C's, of floats when each member is floats of one kind, and is passed
+as that storage is. A struct whose one field is a pointer (`NonNull`, Sable.Interop's
 `CStr` and `CFunction`) is passed as the pointer. An `@extern` function given
 a pointer is declared `unsafe fn` (S3225): what C does with it, the caller
 vouches for. (On WebAssembly C's addresses are 32 bits: a pointer is passed as
@@ -2391,9 +2443,13 @@ is the recommended path for anything larger than a few functions.
 
 ### C++ and Objective-C
 
-Out of scope for v1 beyond `extern "C"` shims. The runtime's object header is
-deliberately layout-compatible with neither, to avoid the Swift/ObjC coupling
-that constrained Swift's evolution for a decade.
+C++ is called through `extern "C"` shims, which `sable bindgen --cpp`
+generates with the Sable side from the headers (docs/06, "Calling C++"): a C++
+class is a Sable class holding the object's address, and a C++ exception is
+caught in the shim and thrown as `CppError`; none crosses. There is no direct
+import of C++ or Objective-C. The runtime's object header is deliberately
+layout-compatible with neither, to avoid the Swift/ObjC coupling that
+constrained Swift's evolution for a decade.
 
 ---
 

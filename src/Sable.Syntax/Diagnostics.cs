@@ -299,6 +299,7 @@ public enum ErrorCode {
     ERR_FormatOptionNotForType = 3662,
     ERR_FormatSpecNeedsFormattable = 3663,
     ERR_ClosureRethrows = 3664,
+    ERR_AvailableFromLaterVersion = 3668,
 
     // ---- Patterns and flow (S6000-S6999) ---------------------------------
     ERR_PatternTypeMismatch = 6000,

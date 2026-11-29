@@ -105,6 +105,9 @@ public sealed record ResolvedPackage(
 
     /// <summary>What its build script is compiled with (docs/05 §5.6): libraries for the script, not for the package.</summary>
     public IReadOnlyList<string> BuildDependencies { get; init; } = [];
+
+    /// <summary>The packages whose executables it runs as tools (<c>[tools]</c>), built for this machine, not for the package.</summary>
+    public IReadOnlyList<string> Tools { get; init; } = [];
 }
 
 /// <summary>
@@ -114,8 +117,9 @@ public sealed record ResolvedPackage(
 public sealed partial class PackageGraph {
     readonly SourceStore _store;
 
-    PackageGraph(Workspace workspace, IReadOnlyDictionary<string, ResolvedPackage> packages, LockFile lockFile, SourceStore store) {
+    PackageGraph(Workspace workspace, IReadOnlyDictionary<string, ResolvedPackage> packages, LockFile lockFile, SourceStore store, (string Os, string Arch)? target) {
         Workspace = workspace;
+        Target = target;
         Packages = packages;
         Lock = lockFile;
         _store = store;
@@ -126,6 +130,13 @@ public sealed partial class PackageGraph {
 
     public Workspace Workspace { get; }
 
+    /// <summary>
+    ///     What the packages are built for, as <c>#if</c> names it; null for
+    ///     this machine. A tool is built for this machine whatever this is
+    ///     (<see cref="ToolBuilder" />).
+    /// </summary>
+    public (string Os, string Arch)? Target { get; }
+
     /// <summary>The packages, by name: members, path dependencies and registry packages.</summary>
     public IReadOnlyDictionary<string, ResolvedPackage> Packages { get; }
 
@@ -133,6 +144,9 @@ public sealed partial class PackageGraph {
 
     /// <summary>What the packages' build scripts left, by package: set once they have run (<see cref="BuildScripts" />).</summary>
     public IReadOnlyDictionary<string, BuildScriptOutput> BuildOutputs { get; internal set; } = new Dictionary<string, BuildScriptOutput>();
+
+    /// <summary>The packages whose build scripts have been run, or found to have none (<see cref="BuildScripts" />).</summary>
+    internal HashSet<string> ScriptsVisited { get; } = new(StringComparer.Ordinal);
 
     /// <summary>A package's library files: its own, then what its build script wrote.</summary>
     public IReadOnlyList<string> LibrarySources(ResolvedPackage package) =>
@@ -199,7 +213,7 @@ public sealed partial class PackageGraph {
         (root, rootVersion) = source.SetRoot(requests);
         var locked = lockFile.Packages.ToDictionary(static p => p.Name, static p => p.Version, StringComparer.Ordinal);
         var build = ResolveWithWeakFeatures(source, root, rootVersion, locked);
-        return new(workspace, source.Packages(build, root, lockFile, options.Target ?? (Sable.Syntax.ParseOptions.HostOs, Sable.Syntax.ParseOptions.HostArch)), lockFile, store);
+        return new(workspace, source.Packages(build, root, lockFile, options.Target ?? (Sable.Syntax.ParseOptions.HostOs, Sable.Syntax.ParseOptions.HostArch)), lockFile, store, options.Target);
     }
 
     /// <summary>
@@ -364,6 +378,9 @@ sealed class GraphSource(
     sealed record Spec(IReadOnlyList<DependencySpec> Normal, IReadOnlyList<DependencySpec> Dev, IReadOnlyDictionary<string, IReadOnlyList<string>> Features) {
         /// <summary>Its build script's dependencies, resolved with the rest — a package's own, wherever it comes from, since its script runs wherever it is built.</summary>
         public IReadOnlyList<DependencySpec> Build { get; init; } = [];
+
+        /// <summary>Its tools, resolved and locked with the rest, as its build-dependencies are.</summary>
+        public IReadOnlyList<DependencySpec> Tools { get; init; } = [];
     }
 
     readonly Dictionary<string, IReadOnlyList<IndexEntry>> _entries = new(StringComparer.Ordinal);
@@ -379,7 +396,7 @@ sealed class GraphSource(
         if (members is [var (single, features)] && !workspace.IsWorkspace) {
             _root = single.Name;
             _rootVersion = single.Version;
-            _rootDependencies = [..Expand(Of(single).Normal.Concat(Of(single).Dev).Concat(Of(single).Build).Where(static d => !d.Optional)), ..features.Select(f => (FeatureId(single.Name, f), VersionReq.Exactly(single.Version)))];
+            _rootDependencies = [..Expand(Of(single).Normal.Concat(Of(single).Dev).Concat(Of(single).Build).Concat(Of(single).Tools).Where(static d => !d.Optional)), ..features.Select(f => (FeatureId(single.Name, f), VersionReq.Exactly(single.Version)))];
         } else {
             _root = PackageGraph.WorkspaceRoot;
             _rootVersion = new(0, 0, 0);
@@ -461,7 +478,7 @@ sealed class GraphSource(
         var (name, feature) = Split(package);
         var spec = Of(name, version);
         if (feature is null) {
-            var dependencies = spec.Normal.Concat(spec.Build);
+            var dependencies = spec.Normal.Concat(spec.Build).Concat(spec.Tools);
             if (_members.Contains(name)) {
                 dependencies = dependencies.Concat(spec.Dev);
             }
@@ -560,7 +577,8 @@ sealed class GraphSource(
         }
     }
 
-    static Spec Of(LocalPackage package) => new(package.Manifest.Dependencies, package.Manifest.DevDependencies, package.Manifest.Features) { Build = package.Manifest.BuildDependencies };
+    static Spec Of(LocalPackage package) =>
+        new(package.Manifest.Dependencies, package.Manifest.DevDependencies, package.Manifest.Features) { Build = package.Manifest.BuildDependencies, Tools = package.Manifest.Tools };
 
     Spec Of(string name, SemVersion version) {
         if (locals.TryGetValue(name, out var local)) {
@@ -570,7 +588,7 @@ sealed class GraphSource(
         // A registry package as its manifest says, when on disk; else as the index says.
         var entry = Entries(name).FirstOrDefault(e => e.Version == version);
         if (entry is not null) {
-            return new([..entry.Specs("normal")], [..entry.Specs("dev")], entry.Features) { Build = [..entry.Specs("build")] };
+            return new([..entry.Specs("normal")], [..entry.Specs("dev")], entry.Features) { Build = [..entry.Specs("build")], Tools = [..entry.Specs("tool")] };
         }
 
         var directory = store.Present(name, version, Locked(name)?.Checksum)
@@ -579,7 +597,10 @@ sealed class GraphSource(
         return new(
             [..manifest.Dependencies.Select(static d => d with { Path = null, Git = null, Reference = null })],
             [..manifest.DevDependencies.Select(static d => d with { Path = null, Git = null, Reference = null })],
-            manifest.Features) { Build = [..manifest.BuildDependencies.Select(static d => d with { Path = null, Git = null, Reference = null })] };
+            manifest.Features) {
+            Build = [..manifest.BuildDependencies.Select(static d => d with { Path = null, Git = null, Reference = null })],
+            Tools = [..manifest.Tools.Select(static d => d with { Path = null, Git = null, Reference = null })],
+        };
     }
 
     /// <summary>The lock file for a resolution: each real package, its source, checksum and dependencies.</summary>
@@ -627,7 +648,7 @@ sealed class GraphSource(
         }
 
         if (includeBuild) {
-            dependencies = dependencies.Concat(spec.Build.Where(d => !d.Optional && Applies(d)).Select(static d => d.Name));
+            dependencies = dependencies.Concat(spec.Build.Concat(spec.Tools).Where(d => !d.Optional && Applies(d)).Select(static d => d.Name));
         }
 
         // An optional dependency counts only if one of this package's features turned it on.
@@ -638,7 +659,7 @@ sealed class GraphSource(
         return [
             ..dependencies.Distinct()
                 .Where(d => decisions.ContainsKey(d))
-                .Where(d => spec.Normal.Concat(spec.Dev).Concat(spec.Build).First(s => s.Name == d) is not { Optional: true } || turnedOn.Contains(d))
+                .Where(d => spec.Normal.Concat(spec.Dev).Concat(spec.Build).Concat(spec.Tools).First(s => s.Name == d) is not { Optional: true } || turnedOn.Contains(d))
                 .Order(StringComparer.Ordinal),
         ];
     }
@@ -652,11 +673,14 @@ sealed class GraphSource(
 
             // A build script runs on this machine, whatever the target.
             var build = Of(name, version).Build.Where(d => !d.Optional && d.AppliesHere && decisions.ContainsKey(d.Name)).Select(static d => d.Name).Distinct().Order(StringComparer.Ordinal).ToList();
+
+            // So does a tool.
+            var tools = Of(name, version).Tools.Where(d => !d.Optional && d.AppliesHere && decisions.ContainsKey(d.Name)).Select(static d => d.Name).Distinct().Order(StringComparer.Ordinal).ToList();
             var features = FeaturesOf(name, decisions);
             if (locals.TryGetValue(name, out var local)) {
                 // A package from git is, like a registry package, a workspace of its own.
                 var checkout = git.GetValueOrDefault(name);
-                result[name] = new(local, checkout is null, null, features, normal, dev, checkout) { BuildDependencies = build };
+                result[name] = new(local, checkout is null, null, features, normal, dev, checkout) { BuildDependencies = build, Tools = tools };
                 continue;
             }
 
@@ -667,7 +691,7 @@ sealed class GraphSource(
                 throw new RegistryException($"the archive of {name} {version} holds {package.Name} {package.Version}");
             }
 
-            result[name] = new(package, false, checksum, features, normal, dev) { BuildDependencies = build };
+            result[name] = new(package, false, checksum, features, normal, dev) { BuildDependencies = build, Tools = tools };
         }
 
         return result;

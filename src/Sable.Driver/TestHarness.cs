@@ -68,12 +68,13 @@ public static partial class TestHarness {
         Func<string, bool>? coverage = null,
         Func<string, bool>? coverLibrary = null,
         string? optLevel = null,
-        bool apart = false
+        bool apart = false,
+        NativeTarget? target = null
     ) {
         var warnings = new List<string>();
         CoverageMap? map = null;
         var result = Compile(trees, kind, out tests, docExamples, debugDirectory, checkExclusivity, warnings,
-            coverage is null && coverLibrary is null ? null : (coverage ?? (static _ => false), coverLibrary, m => map = m), optLevel, apart);
+            coverage is null && coverLibrary is null ? null : (coverage ?? (static _ => false), coverLibrary, m => map = m), optLevel, apart, target);
         return result with { Warnings = warnings, Coverage = map };
     }
 
@@ -90,7 +91,8 @@ public static partial class TestHarness {
         List<string> warnings,
         (Func<string, bool> Measured, Func<string, bool>? Library, Action<CoverageMap> Made)? coverage = null,
         string? optLevel = null,
-        bool apart = false
+        bool apart = false,
+        NativeTarget? target = null
     ) {
         tests = [];
         var program = trees.ToList();
@@ -111,7 +113,7 @@ public static partial class TestHarness {
         // library it imports is otherwise another profile's, beside the
         // program's own.
         var primary = program[0];
-        var options = ParseOptions.Default.ForTarget(primary.Options.TargetOs, primary.Options.TargetArch) with { Symbols = primary.Options.Symbols };
+        var options = ParseOptions.Default.ForTarget(primary.Options.TargetOs, primary.Options.TargetArch, primary.Options.MinimumOs) with { Symbols = primary.Options.Symbols };
         var testing = SyntaxTree.Parse(new SourceText($"module {HarnessModule}\nimport Sable.Testing\n", "<harness>"), options);
 
         // The standard library's bodies, once it is known to check cleanly
@@ -186,7 +188,7 @@ public static partial class TestHarness {
             }
         }
 
-        var ir = debugDirectory is null ? LlvmEmitter.Emit(module) : LlvmEmitter.EmitWithDebugInfo(module, debugDirectory, optimised: optLevel is not (null or "0"), sources: Pipeline.EmbeddedSources(compilation.SyntaxTrees, program));
+        var ir = debugDirectory is null ? LlvmEmitter.Emit(module, target) : LlvmEmitter.EmitWithDebugInfo(module, debugDirectory, target, optimised: optLevel is not (null or "0"), sources: Pipeline.EmbeddedSources(compilation.SyntaxTrees, program));
         if (standard is null) {
             check?.Passed();
         }

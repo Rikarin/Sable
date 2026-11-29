@@ -3650,7 +3650,7 @@ public sealed partial class Binder {
 
     /// <summary>A use of a declaration, which '@deprecated' warns of and '@available' may refuse.</summary>
     void ReportUse(Symbol used, SyntaxNode at) =>
-        _compilation.ReportUse(_diagnostics, used, at.Span, _containingSymbol, _scope);
+        _compilation.ReportUse(_diagnostics, used, at.Span, _containingSymbol, _scope, at);
 
     BoundExpression BindMemberGroup(
         SyntaxNode syntax,
@@ -9042,12 +9042,44 @@ public sealed partial class Binder {
         );
     }
 
+    /// <summary>
+    ///     <c>#available(macos: "14", *)</c>: true where the build's minimum,
+    ///     an enclosing check or the declaration it is in already says so,
+    ///     false on a platform it does not name, and otherwise asked of the
+    ///     system when the program runs (spec/SYNTAX.md §22.1).
+    /// </summary>
+    BoundExpression BindAvailable(BuiltinExpressionSyntax syntax) {
+        if (Availability.Of(syntax.ArgumentList, out var error) is not { } asked) {
+            _diagnostics.Error(ErrorCode.ERR_MalformedBuiltin, syntax.Span, "'#" + error);
+            return new BoundError(syntax);
+        }
+
+        var options = _scope?.Tree.Options ?? _compilation.Options;
+        var target = options.TargetOs;
+        if (!asked.IsOn(target)) {
+            return Record(syntax, new BoundLiteral(syntax, Core.Bool, false));
+        }
+
+        var known = Availability.Max(options.MinimumOsVersion, Availability.Checked(syntax, target));
+        for (var here = _containingSymbol; here is not null; here = here.ContainingSymbol) {
+            known = Availability.Max(known, _compilation.AttributeFactsOf(here).Availability?.VersionOn(target));
+        }
+
+        return asked.VersionOn(target) is not { } version || known is not null && known >= version
+            ? Record(syntax, new BoundLiteral(syntax, Core.Bool, true))
+            : Record(syntax, new BoundBuiltin(syntax, Core.Bool, "available", version));
+    }
+
     /// <summary>Binds <c>#file</c> and the rest, per spec/lexical.md §9.</summary>
     BoundExpression BindBuiltin(BuiltinExpressionSyntax syntax, TypeSymbol? expectedType) {
         var name = syntax.NameToken.Text;
 
         if (name == "expression") {
             return BindExpressionBuiltin(syntax, expectedType);
+        }
+
+        if (name == "available") {
+            return BindAvailable(syntax);
         }
 
         TypeSymbol type = name switch {

@@ -1107,8 +1107,8 @@ public sealed partial class LlvmEmitter {
     /// </remarks>
     string LibraryLifetime(SilModule module) {
         const string init = "$globals.init", deinit = "$globals.deinit";
-        var takesArguments = _target.Platform == NativePlatform.MacOS
-            || _target.Platform == NativePlatform.Linux && !_target.Triple.Contains("musl", StringComparison.Ordinal);
+        var takesArguments = _target.Family == NativePlatform.MacOS
+            || _target.Family == NativePlatform.Linux && !_target.Triple.Contains("musl", StringComparison.Ordinal);
         var text = new StringBuilder();
         text.Append("declare void @sable_runtime_start()\ndeclare void @sable_runtime_at_exit(ptr)\n\n")
             .Append("define internal void @\"sable.library.start\"(i32 %argc, ptr %argv) {\nentry:\n  call void @sable_runtime_start()\n  call void @sable_threads_begin()\n")
@@ -2294,6 +2294,33 @@ public sealed partial class LlvmEmitter {
 
         HeaderlessObjects? _headerless;
 
+        /// <summary>The array literals this function makes in its frame with no header, which a debugger, too, would read.</summary>
+        HeaderlessArrays FrameArrays => _frameArrays ??= module._debug is null ? StackHeaders.FindArrays(function) : HeaderlessArrays.None;
+
+        HeaderlessArrays? _frameArrays;
+
+        /// <summary>The headerless array literal a value is, or a slot holds: its elements alone, as many as its operands.</summary>
+        BuiltinInst? FrameArray(SilValue value) => FrameArrays.Holders.GetValueOrDefault(value);
+
+        /// <summary>An element's address in a headerless array: its index checked against the literal's count, unless proved in range.</summary>
+        string FrameElement(BuiltinInst literal, string elements, string index, bool check) {
+            var element = ((ArrayType)literal.Type).Element;
+            if (check) {
+                IndexTraps(index, literal.Operands.Count.ToString(CultureInfo.InvariantCulture), 1);
+            }
+
+            var address = Fresh();
+            Line($"{address} = {ElementAt(element, elements, index)}");
+            return address;
+        }
+
+        /// <summary>The address of an element of the headerless array a slot holds.</summary>
+        string FrameSlotElement(BuiltinInst literal, string slot, string index, bool check) {
+            var elements = Fresh();
+            Line($"{elements} = load ptr, ptr {slot}, !tbaa {TbaaReference}");
+            return FrameElement(literal, elements, index, check);
+        }
+
         /// <summary>Whether an object made with no header is its fields alone: not when a callee is handed it, which expects the object whole.</summary>
         bool FieldsAlone(AllocRefInst alloc) => Headerless.Objects.TryGetValue(alloc, out var lent) && !lent && CanBeFieldsAlone(alloc.ClassType);
 
@@ -2312,6 +2339,11 @@ public sealed partial class LlvmEmitter {
 
         /// <summary>The uncounted destroy of an object with no header: its deinits and its fields', in place.</summary>
         bool DestroyHeaderless(SilInstruction destroy, string pointer) {
+            // A headerless array's elements have nothing to release.
+            if (FrameArrays.Destroys.Contains(destroy)) {
+                return true;
+            }
+
             if (!Headerless.Destroys.TryGetValue(destroy, out var alloc)) {
                 return false;
             }
@@ -3116,26 +3148,8 @@ public sealed partial class LlvmEmitter {
         /// <summary>The function's subprogram, when there is debug information.</summary>
         string? _scope;
 
-        /// <summary>The lexical blocks' nodes, made as an instruction or a variable is first in one.</summary>
-        readonly Dictionary<int, string> _blocks = [];
-
-        /// <summary>
-        ///     The node for a lexical scope of the function: the subprogram
-        ///     for its own (0), else a block inside its parent's. One the
-        ///     function does not know — code a pass cloned — is the function's.
-        /// </summary>
-        string ScopeNode(int scope) {
-            if (scope <= 0 || scope > function.Scopes.Count) {
-                return _scope!;
-            }
-
-            if (!_blocks.TryGetValue(scope, out var node)) {
-                var (parent, line, column) = function.Scopes[scope - 1];
-                _blocks[scope] = node = Debug!.LexicalBlock(ScopeNode(parent), Debug.FileOf(function), line, column);
-            }
-
-            return node;
-        }
+        /// <summary>The node for a lexical scope of the function (<see cref="DebugInfo.Scope" />).</summary>
+        string ScopeNode(int scope) => Debug!.Scope(function, scope);
 
         /// <summary>The <c>!dbg</c> attachment for what is being written now.</summary>
         string _dbg = "";
@@ -3756,7 +3770,7 @@ public sealed partial class LlvmEmitter {
 
             // A slot is made where the function starts, whatever line declared its variable.
             if (_scope is not null && instruction.Location is { } location && instruction is not AllocStackInst) {
-                _dbg = $", !dbg {Debug!.Location(location.Line, location.Column, ScopeNode(location.Scope))}";
+                _dbg = $", !dbg {Debug!.Location(function, location)}";
             }
 
             switch (instruction) {
@@ -6980,6 +6994,46 @@ public sealed partial class LlvmEmitter {
                 case "array_literal" when SilBuiltins.IsConstantArray(builtin) && builtin.Operands.Select(ConstantText).ToList() is var texts
                     && texts.TrueForAll(static t => t is not null):
                     _names[builtin] = module.ArrayConstant((ArrayType)builtin.Type, texts!);
+                    return;
+
+                // One nothing reads the header of (StackHeaders.FindArrays): its elements alone.
+                case "array_literal_stack" when FrameArrays.Arrays.Contains(builtin): {
+                    var element = ((ArrayType)builtin.Type).Element;
+                    var memory = Scratch($"[{operands.Length} x {Type(element)}]", HeapAlign);
+                    _names[builtin] = memory;
+                    for (var i = 0; i < operands.Length; i++) {
+                        var at = Fresh();
+                        Line($"{at} = getelementptr inbounds [{operands.Length} x {Type(element)}], ptr {memory}, i64 0, i64 {i}");
+                        Line($"store {Type(element)} {operands[i]}, ptr {at}, !tbaa {TbaaOf(Type(element))}");
+                    }
+
+                    return;
+                }
+
+                case "array_count" when FrameArray(builtin.Operands[0]) is { } inFrame:
+                    _names[builtin] = inFrame.Operands.Count.ToString(CultureInfo.InvariantCulture);
+                    return;
+
+                case "array_get" or "array_get_borrowed" when FrameArray(builtin.Operands[0]) is { } frameRead: {
+                    var element = FrameElement(frameRead, operands[0], operands[1], check: !builtin.InBounds);
+                    Line($"{Result()} = load {Type(builtin.Type)}, ptr {element}, !tbaa {TbaaOf(Type(builtin.Type))}{NoAlias(builtin)}");
+                    return;
+                }
+
+                // The only reference to elements that never move: written where they are.
+                case "array_set" or "array_set_unique" when FrameArray(builtin.Operands[0]) is { } frameWritten: {
+                    var elementType = Type(((ArrayType)frameWritten.Type).Element);
+                    var element = FrameSlotElement(frameWritten, operands[0], operands[1], check: !builtin.InBounds);
+                    var scope = builtin.AliasScope > 0 ? $", !alias.scope {module.AliasScopeList(function, builtin.AliasScope)}" : "";
+                    Line($"store {elementType} {operands[2]}, ptr {element}, !tbaa {TbaaOf(elementType)}{scope}");
+                    return;
+                }
+
+                case "array_element_addr" or "array_element_addr_unique" when FrameArray(builtin.Operands[0]) is { } frameAddressed:
+                    _names[builtin] = FrameSlotElement(frameAddressed, operands[0], operands[1], check: !builtin.InBounds);
+                    return;
+
+                case "array_make_unique" when FrameArray(builtin.Operands[0]) is not null:
                     return;
 
                 // An array literal that does not escape its frame: made there,

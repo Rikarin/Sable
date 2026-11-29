@@ -29,6 +29,7 @@ sable search <query>               search the registry
 sable login / logout               keep or forget a network registry's token
 sable owner [<pkg>] [--add|--remove <key>]  who may publish a package
 sable install <pkg>[@<ver>]        build a package's binaries into ~/.sable/bin
+sable tool <run|list>              run or list the package's tools, built at their locked versions
 sable cache <list|prune|clean|warm> the package and build cache: list, collect, fill
 sable registry <serve|token>       run a network registry, issue its tokens
 sable clean                        remove the target directory
@@ -296,9 +297,12 @@ structs and integer constants, read from the header by clang itself. C's types
 are `Sable.Interop`'s (`CInt`, `CLong`, `CSize`), so the module is the same on
 every platform; a pointer is a `RawPtr` — of an empty enum, where C only names
 the struct — a function pointer a `CFunction`, `...` is `CVarArg...`, and a
-function given a pointer is `unsafe` (docs/06, "Calling C", has an example). What
-cannot cross — a union, a struct with an array or a bit-field in it, by value;
-`va_list` — is listed in a comment. `sable toolchain` installs
+function given a pointer is `unsafe` (docs/06, "Calling C", has an example). An
+array in a struct is an inline array (`CFloat[4]`), a union its storage with a
+property for each member, and bit-fields the units C packs them in, each by
+value; what cannot cross (`va_list`) is listed in a comment. `sable bindgen --cpp` binds C++ headers
+the same way, through a C++ shim it writes beside the module (docs/06,
+"Calling C++"). `sable toolchain` installs
 toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded
 from the GitHub release of that version for this platform and checked
 against its `SHA256SUMS` (or from `$SABLE_RELEASES`, a URL or a directory
@@ -381,6 +385,7 @@ let manifest = Package {
         .registry("metal-sys", "0.9", optional: true, when: .os(.MacOS)),
     ],
     devDependencies: [.registry("bench-harness", "0.3")],
+    tools: [.package(.registry("raven", "1.2"), executables: ["ravenc"])],
 
     features: [
         "default": ["vulkan"],
@@ -397,7 +402,7 @@ let manifest = Package {
 
 
     build: .script("build.sb",
-                   allowExec: ["pkg-config", "glslc"],
+                   allowExec: ["pkg-config", "ravenc"],
                    allowRead: ["$OUT_DIR", "shaders/"],
                    allowWrite: ["$OUT_DIR"]),
 }
@@ -426,6 +431,23 @@ let manifest = Package {
   another reference. A pinned commit already checked out builds offline.
   A package from git is, like a registry package, a workspace of its own,
   and a published package cannot depend on git alone.
+- `tools:` are packages whose executables the build runs, as .NET's local
+  tools and SwiftPM's build-tool plugins are: `.package(dependency,
+  executables: [...])`, where the dependency is written as any other
+  (`.registry`, `.path` or `.git`) and `executables` names those of the
+  package's `.executable(...)` targets that may be run (with none, every
+  one). In TOML they are `[tools]`, each a dependency with
+  `executables = ["ravenc"]`. They are resolved and locked with the other
+  dependencies (the lock file lists a tool among its package's
+  `dependencies`, at an exact version and checksum), `sable tree` shows them
+  under `[tools]`, and they are not part of the package's program. A tool is
+  built for the machine building — with `--target`, still for this machine,
+  from the workspace resolved again for it — with the release profile, into
+  `target/tools/<package>-<version>/`, incrementally and cached as any
+  binary is. It is built when it is first needed, by `sable tool run <name>
+  [args...]`, `sable tool list` or a build script that runs it (§5.6), and
+  found up to date after; there is no separate restore step. `sable install`
+  (the global tools in `$SABLE_HOME/bin`) is apart from this.
 - `.library(path:, native: .staticLibrary)` (or `.dynamicLibrary`; in TOML,
   `[lib] kind = "static"` or `"dynamic"`) also builds the library as one C
   links: `sable build` writes `libname.a` or `libname.so`/`.dylib`
@@ -640,7 +662,8 @@ values.
   `--runtime` asks — `targetSettings: [.target("wasm32-wasi", reflection:
   false, runtime: .minimal)]` in package.sb — the triple matched by its
   operating system and architecture. `--runtime` on the command line wins
-  over the manifest; without either, the full runtime.
+  over the manifest; without either, the full runtime. `min-os = "14"`
+  (`minimumOs:`) is the oldest version of the system to build for (§5.2.12).
 - The language server showing a manifest's evaluation errors (the effect
   rules, a trap) in the editor; it type-checks manifests, and logs the rest.
 - A manifest's `const`s and `comptime` blocks follow the manifest's rules
@@ -706,6 +729,148 @@ compiled optimised whatever it says: an unoptimised build compiles them at
 `s` (the SIL passes and clang's `-Os`), with the build's debug information
 and every check its profile asks for (§5.4, "Libraries compiled
 optimised").
+
+### 5.2.12 Platforms and the minimum OS
+
+A build is for the oldest version of its target's system it names — the
+*minimum* — and for that and every later one. It is SwiftPM's deployment
+target:
+
+```sable
+let manifest = Package {
+    name: "viewer",
+    version: "1.0.0",
+    platforms: [.macos("14"), .windows("10.0.19041")],
+    targetSettings: [.target("aarch64-apple-darwin", minimumOs: "15")],
+}
+```
+
+renders as
+
+```toml
+[platforms]
+macos = "14"
+windows = "10.0.19041"
+
+[targets."aarch64-apple-darwin"]
+reflection = true
+min-os = "15"
+```
+
+The minimum of a build is the first of: `--min-os <version>` (`sable build`,
+`run`, `check`, a single file's too); a version the `--target` triple
+names, `arm64-apple-macosx14.0`; the root manifest's `[targets."<triple>"]
+min-os`; its `[platforms]` entry for the system; and the system's default,
+macOS 13, Windows 10, iOS 17 and Android's API level 28 (§5.2.13). The
+default is also the oldest the standard library
+is for, so an older one is refused, and so is a minimum older than any
+package of the graph declares in its own `platforms` (the package could call
+what the older system lacks). Linux and WASI have no versions, and a
+minimum for them is an error.
+
+The minimum reaches the compiler as part of the target. On macOS it is the
+triple's version — the program's IR says `target triple =
+"arm64-apple-macosx13.0.0"`, clang is given `--target=arm64-apple-macosx13.0`
+for the runtime and the link, as `-mmacosx-version-min=13.0` would — so each
+object's and the executable's `LC_BUILD_VERSION` says `minos 13.0`. Windows's
+triple has no version: the minimum is the compiler's alone. The front end
+reads it from `ParseOptions.MinimumOs` and checks `@available` versions
+against it, folding `#available` where it settles the answer (SYNTAX.md
+§22.1, S3668). It is part of every key a cached result is kept under — the
+build cache's, the library interfaces' settings and the standard library's
+checked symbols (`ParseOptions.TargetKey`, `macos13-arm64`) — so a build for
+another minimum compiles anew.
+
+### 5.2.13 Phones: iOS and Android
+
+Three targets are phones' (#316): `aarch64-apple-ios` (a device),
+`arm64-apple-ios-simulator` (the simulator on an Apple-silicon Mac) and
+`aarch64-linux-android`. `#if os(ios)` and `#if os(android)` are their
+own, as Swift has them: Android is not `os(linux)` nor iOS `os(macos)`,
+and the library's tests of those that hold for both say so
+(`#if os(linux) || os(android)`). `NativeTarget.Family` is what each builds
+and links as — macOS for iOS (Mach-O, Apple's linker, frame pointers),
+Linux for Android (ELF, lld, unwind tables, a section per function).
+
+*Versions.* Both have them: iOS's, and Android's API level, which the
+triple carries as clang and the NDK write it — `arm64-apple-ios17.0-simulator`,
+`aarch64-linux-android28` — and `--min-os`, `platforms: [.ios("17"),
+.android("28")]` and `@available(ios: "17", android: "30", *)` name.
+The defaults, and the oldest the library is for, are iOS 17 and API 28
+(Android 9): the first whose Bionic has `posix_spawn`, `getrandom` and
+`aligned_alloc`, which the runtime calls.
+
+*The C library.* iOS's is Xcode's SDK, found with `xcrun --sdk
+iphonesimulator` (`iphoneos` for a device) and given as `-isysroot`.
+Android's is the NDK's `toolchains/llvm/prebuilt/<host>/sysroot`, found
+through `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT` or the newest under an SDK's
+`ndk/` (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, `~/Library/Android/sdk`,
+`~/Android/Sdk`). The clang that builds for the host builds for it too:
+the NDK's toolchain gives the clang resource directory (compiler-rt's
+builtins, libunwind), its `ld.lld` (`--ld-path`) and its `llvm-ar`. The
+NDK it was built and tested with is r30, `ndk;30.0.16248370`.
+
+*The runtime* is POSIX's, with what the systems keep from an app said
+unsupported, as WASI's is. iOS starts no other program
+(`ProcessError.Unsupported`; a harness runs its tests in its one process),
+has no process tree, connection list or hardware counters (libproc is
+not in its SDK), and an app's user is `mobile`. Bionic has `backtrace`
+only from API 33, so a trap's frames come from `_Unwind_Backtrace`; it has
+no POSIX shared memory (`SharedMemory` is unsupported); a file is copied by
+reading and writing, as `copy_file_range` is API 34's.
+
+*Running.* `sable run --target` and `sable test --target` (of the files or
+directories named) run the program where it runs (`DeviceRun`):
+
+- iOS's simulator: the executable is packaged as `<name>.app` with an
+  `Info.plist` (`dev.sable.<name>`, `MinimumOSVersion`, the
+  `iPhoneSimulator` platform), signed ad hoc by `codesign -s -`, installed
+  on the booted simulator (`SABLE_IOS_SIMULATOR` names one) with `simctl
+  install`, and the installed executable started with `simctl spawn`, which
+  gives its status; `simctl launch --console` starts it as iOS starts an
+  app but says nothing of how it ended. `sable build` writes the `.app`
+  beside the executable. A device's app is signed with a team's
+  certificate by Xcode, and is not run here.
+- Android: the executable is pushed to `/data/local/tmp` and run by `adb
+  shell`, whose status is the program's, on `ANDROID_SERIAL` or the first
+  device adb lists — an emulator booted with `emulator -avd <name>
+  -no-window`.
+
+The app's entry is `main`, which runs and returns: enough for a program
+and its tests. Not done yet: `UIApplication`'s lifecycle on iOS
+(`UIApplicationMain` with a delegate that runs `main` on a thread of its
+own and ends the app when it returns), and an Android app — an APK or AAB.
+The plan for the APK: the program built as a shared library
+(`lib<name>.so`, `--emit dylib`) for `android.app.NativeActivity`, which
+an `AndroidManifest.xml` with `android:hasCode="false"` names, so the APK
+has no Java of its own; its `ANativeActivity_onCreate` starts the runtime
+(`sable_runtime_start`, as `LibraryLifetime` does for a library) and runs
+`main` on a thread of its own, finishing the activity when it returns,
+with standard output to logcat. Packaged by the SDK's build-tools —
+`aapt2 link` with the manifest and `android.jar`, the library under
+`lib/arm64-v8a/`, `zipalign`, `apksigner` with a debug key — and installed
+with `adb install`, started with `am start -W`; an AAB is `bundletool`'s.
+`tools/android/apk.sh <file.sb>` is that plan by hand, until the compiler
+does it: the file exports `sable_app_main`, which
+`tools/android/native_activity.c` runs; it made an APK that ran on the
+API 36.1 emulator. A JNI entry (`JNI_OnLoad`, `Java_<class>_<method>`) is for an app that has
+Java of its own and calls into Sable, the same library with more exports.
+
+*CI.* iOS needs a macOS runner with Xcode and an iOS simulator runtime,
+which GitHub's macOS images have: ci.yml's `ios` job boots one, runs
+MobileTests with `SABLE_MOBILE_TESTS=ios` (they fail rather than pass
+without a simulator) and `sable test tests/lib/Sable.Core --target
+arm64-apple-ios-simulator`. Android needs an arm64 emulator, which needs an
+arm64 host with hardware virtualisation: GitHub's x86-64 Linux runners have
+KVM, but run x86-64 system images only, and its arm64 macOS runners have no
+nested virtualisation. So ci.yml's `android` job builds — the runtime with
+the image's NDK, MobileTests' parts that need no device, a program — and
+runs nothing. Running there needs a self-hosted Apple-silicon runner with
+the SDK's command-line tools, the NDK r30, the emulator and an arm64 system
+image (`avdmanager create avd`, `emulator -avd <name> -no-window -no-audio
+-gpu swiftshader_indirect`, `adb wait-for-device`), then
+`SABLE_MOBILE_TESTS=android`; or an `x86_64-linux-android` target, which
+the compiler does not build for yet, run on KVM.
 
 ### Deliberate departures from Cargo
 
@@ -1828,6 +1993,11 @@ the declaration is enforced, not trusted:
   the package's directory with links followed, so a link cannot lead out.
 - It runs only the programs `allowExec` names. Such a program is a process of
   its own, which the interpreter cannot confine: `allowExec` is the line.
+  A name in `allowExec` that is an executable of one of the package's
+  `tools:` (§5.2.2) runs that tool, built for this machine at the version the
+  lock file holds, before the script starts — exactly that executable, never
+  one found on `PATH`. An executable of a tool's package that its
+  `executables` leaves out is refused, not looked for on `PATH`.
 - It sees only the build's variables: `OUT_DIR`, `SABLE_PACKAGE_DIR`,
   `SABLE_PACKAGE_NAME`, `SABLE_PACKAGE_VERSION`, `SABLE_PROFILE`,
   `SABLE_FEATURES`, `SABLE_TARGET_OS`, `SABLE_TARGET_ARCH`; and its working
@@ -1841,7 +2011,9 @@ the package's library, and what it prints as `sable:link-lib=NAME`,
 `sable:link-search=DIR`, `sable:rerun-if-changed=PATH` and
 `sable:warning=TEXT` goes to the link (and the test harness's), the cache and
 the user. It runs again only when its text, the manifest, the profile, the
-features, the toolchain, or a file it read or directory it listed changed —
+features, the target, the toolchain, a tool it runs (its locked version and
+source; for a path tool, the executable built), or a file it read or
+directory it listed changed —
 the sandbox records those, so they need not be declared; what a program it ran
 read, it names with `rerun-if-changed`. Its `buildDependencies` are resolved
 and locked with the rest, and the script is compiled with their libraries (and

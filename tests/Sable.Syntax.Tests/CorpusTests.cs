@@ -50,7 +50,12 @@ public sealed class CorpusTests {
         var tree = SyntaxTree.Parse(new(File.ReadAllText(path), fileName));
 
         var unit = Assert.IsType<CompilationUnitSyntax>(tree.Root);
-        Assert.NotNull(unit.Module);
+        // A manifest (docs/05 §5.2.2) is a script of its own, in no module.
+        if (Path.GetFileName(fileName) is "package.sb" or "workspace.sb") {
+            Assert.Null(unit.Module);
+        } else {
+            Assert.NotNull(unit.Module);
+        }
         Assert.NotEmpty(unit.Members);
     }
 

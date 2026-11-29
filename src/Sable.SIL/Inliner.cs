@@ -51,8 +51,9 @@ namespace Sable.SIL;
 ///         function is inlined with what it has inlined already; a recursive
 ///         call stays a call, and a function that calls itself is not
 ///         inlined into its other callers either. The copied instructions take the call's source
-///         position, as the debugger would otherwise place them in the wrong
-///         function, and the callee's variables lose their names.
+///         position, which every later pass goes by, and carry their own in
+///         the callee beside it (<see cref="SilLocation.Inlined" />), for
+///         the debugger's inlined frame; the callee's variables lose their names.
 ///     </para>
 /// </remarks>
 public sealed class Inliner : ISilPass {
@@ -502,9 +503,12 @@ public sealed class Inliner : ISilPass {
                     _ => instruction.Clone(static v => v, b => blocks[b]),
                 };
 
-                // The debugger steps over the call as a line; a trap still names the line inside.
+                // Every pass goes by the call's line, and a trap names the
+                // line inside; a debugger is told both, for the inlined frame.
                 copy.InlinedSite = instruction.TrapSite(callee);
-                copy.Location = apply.Location;
+                copy.Location = apply.Location is { } site && instruction.Location is { } inside && callee.SourceFile is not null
+                    ? site with { Inlined = new SilInlined(callee, inside) }
+                    : apply.Location;
                 values[instruction] = copy;
                 into.Append(copy);
                 copied.Add(copy);

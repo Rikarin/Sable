@@ -182,6 +182,46 @@ public sealed class LibraryInterfaceTests {
         }
     }
 
+    /// <summary>
+    ///     A type no member list holds, named only by a type parameter of it
+    ///     (a module's function returning <c>Box</c>'s <c>T</c>), is written
+    ///     with the symbols, not as another unit's: what the interface fuzz
+    ///     target found, a section that read and wrote back as one naming
+    ///     'App' as a module it was compiled against.
+    /// </summary>
+    [Fact]
+    public void ATypeNamedOnlyByItsParameterIsWrittenAsTheModulesOwn() {
+        var compilation = Compilation.Create([SyntaxTree.Parse(new SourceText(
+            "module App\n\npublic struct Box<T> {\n    public fn first() -> T? => none\n}\n", "app.sb"))]);
+        var bytes = SymbolInterface.Write([compilation.GetModule("App")!], compilation.Modules);
+
+        // Box unlisted (its header's flag), and 'first' moved out of it into
+        // the module (its header's container, the module's id, 0): each
+        // header is its entry, its name, its container, its accessibility,
+        // two flags and its attributes' count, and a type's then says
+        // whether a member list holds it.
+        var box = Header(bytes, 2, "Box");
+        bytes[box + 5 + 4 + 1 + 1 + 1 + 4] = 0;
+        var first = Header(bytes, 4, "first");
+        BitConverter.GetBytes(0).CopyTo(bytes, first + 7);
+
+        var core = Core.Value.Interface.ReadSymbols();
+        var read = SymbolInterface.Read(bytes, core);
+        var app = Assert.Single(read);
+        Assert.Empty(app.GetMembers("Box"));
+        Assert.Single(app.GetMembers("first"));
+        var written = SymbolInterface.Write(read, core);
+        var again = SymbolInterface.Read(written, core = Core.Value.Interface.ReadSymbols());
+        Assert.Equal(written, SymbolInterface.Write(again, core));
+
+        static int Header(byte[] bytes, byte entry, string name) {
+            byte[] start = [entry, (byte)name.Length, ..Encoding.UTF8.GetBytes(name)];
+            var at = bytes.AsSpan().IndexOf(start);
+            Assert.True(at >= 0, $"no header of '{name}'");
+            return at;
+        }
+    }
+
     [Fact]
     public void AProgramWithOtherLibraryFilesIsRefused() {
         var core = Core.Value.Interface;

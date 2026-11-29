@@ -528,7 +528,13 @@ public static class SymbolInterface {
                         output.Write((byte)Tag.TypeParameter);
                         output.Write(parameterId);
                     } else if (parameter.ContainingSymbol is NamedTypeSymbol owner && IdOf(owner.OriginalDefinition) < 0) {
-                        // Another unit's type's parameter: its 'Element', by its owner and name.
+                        // Another unit's type's parameter: its 'Element', by its owner and name. One of
+                        // these modules' types no member list holds is declared, as a type named is,
+                        // and the parameter is then written as its own.
+                        if (owner.OriginalDefinition.ContainingModule is { } module && _own.Contains(module)) {
+                            _missing.Add(owner.OriginalDefinition);
+                        }
+
                         output.Write((byte)Tag.ExternalTypeParameter);
                         WriteExternal(output, owner.OriginalDefinition);
                         output.Write(parameter.Name);

@@ -1,0 +1,1034 @@
+module Sable.Drawing
+
+// CFF outlines (the `CFF ` table of an OpenType font whose version is
+// 'OTTO'), from Adobe's Technical Notes #5176 (the Compact Font Format)
+// and #5177 (Type 2 charstrings). The table is a header and four INDEXes:
+// the fonts' names, their Top DICTs, the strings and the global
+// subroutines. The Top DICT says where the CharStrings INDEX is (a
+// charstring a glyph), and the Private DICT, which has the local
+// subroutines and the widths' default and nominal values; a CID-keyed
+// font has an FDArray of Font DICTs, each with its own Private DICT, and
+// an FDSelect that says which a glyph uses. A charstring is a program of
+// a stack machine: numbers are pushed, and an operator takes them to move,
+// draw lines and cubic curves, call a subroutine or end the glyph. Hints
+// are skipped, as glyf's instructions are. CFF2 (variable fonts) is not
+// read.
+//
+// Every read is bounded by the table, the stack holds 48 numbers, and
+// subroutines nest 10 deep: what is malformed throws a FontError, at load
+// for the table's structure and when a glyph is outlined for its
+// charstring.
+
+/// An INDEX: `count` items, item i from offset i to offset i + 1 (counted
+/// from 1, as the format has them) of the data after the offsets.
+struct CffIndex: Sendable {
+    var count: Int = 0
+    var offSize: Int = 1
+    var offsetsAt: Int = 0
+
+    /// Where the data starts, less one, and where the INDEX ends.
+    var dataBase: Int = 0
+    var end: Int = 0
+
+    /// No items.
+    init() { }
+
+    /// The INDEX at `at`, checked to end by `limit`.
+    init(_ bytes: U8[:], _ at: Int, _ limit: Int) throws(FontError) {
+        if at < 0 || at + 2 > limit {
+            throw .Truncated
+        }
+        count = fontU16(bytes, at)
+        if count == 0 {
+            offsetsAt = at + 2
+            dataBase = at + 1
+            end = at + 2
+            return
+        }
+        if at + 3 > limit {
+            throw .Truncated
+        }
+        offSize = Int(bytes[at + 2])
+        if offSize < 1 || offSize > 4 {
+            throw .Corrupt("an INDEX's offsets of \(offSize) bytes")
+        }
+        offsetsAt = at + 3
+        let offsetsEnd = offsetsAt + (count + 1) * offSize
+        if offsetsEnd > limit {
+            throw .Truncated
+        }
+        dataBase = offsetsEnd - 1
+        let first = offset(bytes, 0)
+        let last = offset(bytes, count)
+        if first != 1 || last < 1 {
+            throw .Corrupt("an INDEX's first or last offset")
+        }
+        if last > limit - dataBase {
+            throw .Truncated
+        }
+        end = dataBase + last
+    }
+
+    /// The i-th offset, 0 to count.
+    fn offset(_ bytes: U8[:], _ i: Int) -> Int {
+        let at = offsetsAt + i * offSize
+        var v = 0
+        for k in 0..<offSize {
+            v = v << 8 | Int(bytes[at + k])
+        }
+        return v
+    }
+
+    /// Where item i, of 0 to count - 1, starts and ends in the bytes.
+    fn item(_ bytes: U8[:], _ i: Int) throws(FontError) -> (Int, Int) {
+        let a = offset(bytes, i)
+        let b = offset(bytes, i + 1)
+        if a < 1 || a > b || dataBase + b > end {
+            throw .Corrupt("an INDEX's offsets out of order")
+        }
+        return (dataBase + a, dataBase + b)
+    }
+}
+
+/// A DICT's entries: each operator (escaped ones 1200 and up) with its
+/// operands, in the order they came.
+struct CffDict {
+    var operators: Int[>..] = []
+    var starts: Int[>..] = []
+    var operands: F64[>..] = []
+
+    /// The DICT in the bytes from `start` to `end`.
+    init(_ bytes: U8[:], _ start: Int, _ end: Int) throws(FontError) {
+        var at = start
+        var pending = 0
+        while at < end {
+            let b0 = Int(bytes[at])
+            if b0 <= 21 {
+                var op = b0
+                at += 1
+                if b0 == 12 {
+                    if at >= end {
+                        throw .Corrupt("a DICT's escaped operator past its end")
+                    }
+                    op = 1200 + Int(bytes[at])
+                    at += 1
+                }
+                operators.append(op)
+                starts.append(operands.count - pending)
+                pending = 0
+                continue
+            }
+            if pending == 48 {
+                throw .Corrupt("a DICT's operator of more than 48 operands")
+            }
+            if b0 == 30 {
+                at = try cffReal(bytes, at + 1, end, &operands)
+            } else {
+                let (v, next) = try cffDictInt(bytes, at, end)
+                operands.append(F64(v))
+                at = next
+            }
+            pending += 1
+        }
+        starts.append(operands.count - pending)
+    }
+
+    /// The operands of the operator's first entry, from its start to the
+    /// next's; none when it has none.
+    fn find(_ op: Int) -> (Int, Int)? {
+        for k in 0..<operators.count {
+            if operators[k] == op {
+                return (starts[k], k + 1 < starts.count ? starts[k + 1] : operands.count)
+            }
+        }
+        return none
+    }
+
+    /// The operator's operands, `count` of them as integers: thrown when it
+    /// has another number of them or they are not integers that fit.
+    fn integers(_ op: Int, _ count: Int) throws(FontError) -> Int[>..]? {
+        guard let (a, b) = find(op) else { return none }
+        if b - a != count {
+            throw .Corrupt("a DICT's operator \(op) with \(b - a) operands")
+        }
+        var result: Int[>..] = []
+        for k in a..<b {
+            result.append(try cffWhole(operands[k]))
+        }
+        return result
+    }
+
+    /// The operator's one operand, or the default.
+    fn number(_ op: Int, _ otherwise: F64) throws(FontError) -> F64 {
+        guard let (a, b) = find(op) else { return otherwise }
+        if b - a != 1 {
+            throw .Corrupt("a DICT's operator \(op) with \(b - a) operands")
+        }
+        return operands[a]
+    }
+}
+
+/// A DICT's integer at `at`, and where what follows it starts.
+fn cffDictInt(_ bytes: U8[:], _ at: Int, _ end: Int) throws(FontError) -> (Int, Int) {
+    let b0 = Int(bytes[at])
+    if b0 >= 32 && b0 <= 246 {
+        return (b0 - 139, at + 1)
+    }
+    if b0 >= 247 && b0 <= 254 {
+        if at + 2 > end {
+            throw .Corrupt("a DICT's number past its end")
+        }
+        let b1 = Int(bytes[at + 1])
+        return (b0 <= 250 ? (b0 - 247) * 256 + b1 + 108 : -(b0 - 251) * 256 - b1 - 108, at + 2)
+    }
+    if b0 == 28 {
+        if at + 3 > end {
+            throw .Corrupt("a DICT's number past its end")
+        }
+        return (fontI16(bytes, at + 1), at + 3)
+    }
+    if b0 == 29 {
+        if at + 5 > end {
+            throw .Corrupt("a DICT's number past its end")
+        }
+        return (fontI32(bytes, at + 1), at + 5)
+    }
+    throw .Corrupt("a DICT's byte \(b0)")
+}
+
+/// A DICT's real number, its nibbles from `at` (after the 30): appended to
+/// the operands; where what follows it starts.
+fn cffReal(_ bytes: U8[:], _ at: Int, _ end: Int, _ operands: inout F64[>..]) throws(FontError) -> Int {
+    var text = ""
+    var k = at
+    while true {
+        if k >= end || text.utf8Count > 64 {
+            throw .Corrupt("a DICT's real number past its end")
+        }
+        let b = Int(bytes[k])
+        k += 1
+        for nibble in [b >> 4, b & 15] {
+            if nibble == 15 {
+                guard let v = try? F64.parse(text.isEmpty ? "0" : text) else {
+                    throw .Corrupt("a DICT's real number '\(text)'")
+                }
+                operands.append(v)
+                return k
+            }
+            if nibble == 13 {
+                throw .Corrupt("a DICT's real number's nibble 13")
+            }
+            text += match nibble {
+                case 10 => "."
+                case 11 => "E"
+                case 12 => "E-"
+                case 14 => "-"
+                case _  => "\(nibble)"
+            }
+        }
+    }
+}
+
+/// The number as an integer, thrown unless it is one and fits a font's
+/// offsets and counts.
+fn cffWhole(_ v: F64) throws(FontError) -> Int {
+    if !(v >= -2147483648 && v <= 2147483647) || v != v.truncated() {
+        throw .Corrupt("a DICT's operand \(v) where an integer is wanted")
+    }
+    return Int(v)
+}
+
+/// A Private DICT's subroutines and widths.
+struct CffPrivate: Sendable {
+    var subrs: CffIndex = CffIndex()
+    var defaultWidth: F64 = 0
+    var nominalWidth: F64 = 0
+
+    init() { }
+
+    /// The Private DICT a Top or Font DICT points at, of the CFF table from
+    /// `base` to `limit`.
+    init(_ bytes: U8[:], _ dict: CffDict, _ base: Int, _ limit: Int) throws(FontError) {
+        guard let place = try dict.integers(18, 2) else { return }
+        let size = place[0]
+        let at = base + place[1]
+        if size < 0 || place[1] < 0 || at > limit || size > limit - at {
+            throw .Truncated
+        }
+        let p = try CffDict(bytes, at, at + size)
+        defaultWidth = try p.number(20, 0)
+        nominalWidth = try p.number(21, 0)
+        if let subrs = try p.integers(19, 1) {
+            if subrs[0] < 0 {
+                throw .Corrupt("a Private DICT's Subrs before it")
+            }
+            self.subrs = try CffIndex(bytes, at + subrs[0], limit)
+        }
+    }
+}
+
+/// What the CFF table gives a font: its charstrings, its subroutines, the
+/// Private DICTs and which glyph uses which, and its charset, for seac.
+struct CffOutlines: Sendable {
+    var charStrings: CffIndex
+    var globalSubrs: CffIndex
+    var privates: CffPrivate[>..]
+
+    /// Each glyph's Private DICT, of a CID-keyed font: empty for one
+    /// that has one.
+    var fdSelect: U8[>..]
+
+    /// Where the charset is, or 0 for ISOAdobe's (the predefined 1 and 2
+    /// are the expert ones, which seac does not use).
+    var charset: Int
+    var limit: Int
+
+    /// The table from `base`, `length` long, of a font of `glyphs` glyphs.
+    init(_ bytes: U8[:], _ base: Int, _ length: Int, _ glyphs: Int) throws(FontError) {
+        let limit = base + length
+        self.limit = limit
+        if length < 4 {
+            throw .Truncated
+        }
+        let major = Int(bytes[base])
+        if major != 1 {
+            throw .Unsupported("CFF version \(major)")
+        }
+        let headerSize = Int(bytes[base + 2])
+        if headerSize < 4 {
+            throw .Corrupt("a CFF header of \(headerSize) bytes")
+        }
+        let names = try CffIndex(bytes, base + headerSize, limit)
+        let tops = try CffIndex(bytes, names.end, limit)
+        let strings = try CffIndex(bytes, tops.end, limit)
+        globalSubrs = try CffIndex(bytes, strings.end, limit)
+        if tops.count < 1 {
+            throw .Corrupt("no Top DICT")
+        }
+        let (topStart, topEnd) = try tops.item(bytes, 0)
+        let top = try CffDict(bytes, topStart, topEnd)
+        let kind = try top.number(1206, 2)
+        if kind != 2 {
+            throw .Unsupported("charstrings of type \(kind)")
+        }
+        guard let charStringsAt = try top.integers(17, 1) else { throw .Corrupt("a Top DICT without CharStrings") }
+        charStrings = try CffIndex(bytes, base + charStringsAt[0], limit)
+        if charStrings.count != glyphs {
+            throw .Corrupt("\(charStrings.count) charstrings for \(glyphs) glyphs")
+        }
+        charset = (try top.integers(15, 1) ?? [0])[0]
+        if charset > 2 {
+            if charset >= length {
+                throw .Truncated
+            }
+            charset += base
+        } else if charset < 0 {
+            throw .Corrupt("a charset before the table")
+        }
+        privates = []
+        fdSelect = []
+        if top.find(1230) != none {
+            guard let fdArrayAt = try top.integers(1236, 1) else { throw .Corrupt("a CID-keyed font without an FDArray") }
+            guard let fdSelectAt = try top.integers(1237, 1) else { throw .Corrupt("a CID-keyed font without an FDSelect") }
+            let fonts = try CffIndex(bytes, base + fdArrayAt[0], limit)
+            if fonts.count == 0 || fonts.count > 256 {
+                throw .Corrupt("an FDArray of \(fonts.count) fonts")
+            }
+            for k in 0..<fonts.count {
+                let (a, b) = try fonts.item(bytes, k)
+                privates.append(try CffPrivate(bytes, try CffDict(bytes, a, b), base, limit))
+            }
+            fdSelect = try readFdSelect(bytes, base + fdSelectAt[0], limit, glyphs, fonts.count)
+        } else {
+            privates.append(try CffPrivate(bytes, top, base, limit))
+        }
+    }
+
+    /// The glyph's Private DICT.
+    fn privateOf(_ glyph: Int) -> CffPrivate => fdSelect.isEmpty ? privates[0] : privates[Int(fdSelect[glyph])]
+
+    /// The glyph whose name is the standard string `sid`, by the charset;
+    /// none where none is.
+    fn glyph(named sid: Int, _ bytes: U8[:]) throws(FontError) -> Int? {
+        let glyphs = charStrings.count
+        if sid == 0 {
+            return 0
+        }
+        if charset == 0 {
+            return sid < glyphs && sid <= 228 ? sid : none
+        }
+        if charset <= 2 {
+            throw .Unsupported("seac in a font of an expert charset")
+        }
+        if charset >= limit {
+            throw .Truncated
+        }
+        let format = Int(bytes[charset])
+        var at = charset + 1
+        var g = 1
+        while g < glyphs {
+            if format == 0 {
+                if at + 2 > limit {
+                    throw .Truncated
+                }
+                if fontU16(bytes, at) == sid {
+                    return g
+                }
+                at += 2
+                g += 1
+            } else if format == 1 || format == 2 {
+                let size = format == 1 ? 3 : 4
+                if at + size > limit {
+                    throw .Truncated
+                }
+                let first = fontU16(bytes, at)
+                let left = format == 1 ? Int(bytes[at + 2]) : fontU16(bytes, at + 2)
+                if sid >= first && sid <= first + left {
+                    let found = g + sid - first
+                    return found < glyphs ? found : none
+                }
+                at += size
+                g += left + 1
+            } else {
+                throw .Corrupt("a charset of format \(format)")
+            }
+        }
+        return none
+    }
+}
+
+/// FDSelect, formats 0 and 3: which Font DICT, of `fonts`, each glyph uses.
+fn readFdSelect(_ bytes: U8[:], _ at: Int, _ limit: Int, _ glyphs: Int, _ fonts: Int) throws(FontError) -> U8[>..] {
+    if at >= limit {
+        throw .Truncated
+    }
+    let format = Int(bytes[at])
+    var result: U8[>..] = []
+    if format == 0 {
+        if glyphs > limit - at - 1 {
+            throw .Truncated
+        }
+        for g in 0..<glyphs {
+            let fd = bytes[at + 1 + g]
+            if Int(fd) >= fonts {
+                throw .Corrupt("glyph \(g)'s Font DICT \(fd) of \(fonts)")
+            }
+            result.append(fd)
+        }
+        return result
+    }
+    if format != 3 {
+        throw .Corrupt("an FDSelect of format \(format)")
+    }
+    if at + 3 > limit {
+        throw .Truncated
+    }
+    let ranges = fontU16(bytes, at + 1)
+    if ranges == 0 || 3 * ranges + 2 > limit - at - 3 {
+        throw .Truncated
+    }
+    for k in 0..<ranges {
+        let r = at + 3 + 3 * k
+        let first = fontU16(bytes, r)
+        let fd = bytes[r + 2]
+        let next = fontU16(bytes, r + 3)
+        if first != result.count || next <= first || next > glyphs || Int(fd) >= fonts {
+            throw .Corrupt("an FDSelect's range \(k)")
+        }
+        while result.count < next {
+            result.append(fd)
+        }
+    }
+    if result.count != glyphs {
+        throw .Corrupt("an FDSelect of \(result.count) glyphs for \(glyphs)")
+    }
+    return result
+}
+
+/// The subroutine bias: what a callsubr's operand is from the index.
+fn cffBias(_ count: Int) -> Int => count < 1240 ? 107 : (count < 33900 ? 1131 : 32768)
+
+/// A charstring's machine: its stack, its transient array, the hints seen,
+/// the point and where the outline goes.
+struct CharStringRun {
+    var stack: F64[>..] = []
+    var transient: F64[>..] = []
+    var x: F64 = 0
+    var y: F64 = 0
+    var stems: Int = 0
+    var widthSeen: Bool = false
+    var drawing: Bool = false
+    var ended: Bool = false
+
+    // Each point (px, py) goes to (ox + px × sx, oy + py × sy).
+    var sx: F32 = 1
+    var sy: F32 = 1
+    var ox: F32 = 0
+    var oy: F32 = 0
+
+    mutating fn reset(_ sx: F32, _ sy: F32, _ ox: F32, _ oy: F32) {
+        stack.removeAll(keepingCapacity: true)
+        transient.removeAll(keepingCapacity: true)
+        x = 0
+        y = 0
+        stems = 0
+        widthSeen = false
+        drawing = false
+        ended = false
+        self.sx = sx
+        self.sy = sy
+        self.ox = ox
+        self.oy = oy
+    }
+
+    fn point() -> PointF => PointF(x: ox + F32(x) * sx, y: oy + F32(y) * sy)
+
+    mutating fn push(_ v: F64) throws(FontError) {
+        if stack.count >= 48 {
+            throw .Corrupt("a charstring's stack of more than 48")
+        }
+        stack.append(v)
+    }
+
+    /// Takes the width from the front of the stack where the operator has
+    /// one more operand than it wants: once, at the first operator that
+    /// clears the stack.
+    mutating fn width(_ extra: Bool) {
+        if !widthSeen {
+            widthSeen = true
+            if extra && !stack.isEmpty {
+                for k in 1..<stack.count {
+                    stack[k - 1] = stack[k]
+                }
+                _ = stack.removeLast()
+            }
+        }
+    }
+
+    mutating fn moveTo(_ dx: F64, _ dy: F64, _ path: inout Path2D) {
+        if drawing {
+            path.close()
+        }
+        x += dx
+        y += dy
+        path.moveTo(point())
+        drawing = true
+    }
+
+    mutating fn lineTo(_ dx: F64, _ dy: F64, _ path: inout Path2D) throws(FontError) {
+        if !drawing {
+            throw .Corrupt("a charstring draws before it moves")
+        }
+        x += dx
+        y += dy
+        path.lineTo(point())
+    }
+
+    mutating fn curveTo(_ dx1: F64, _ dy1: F64, _ dx2: F64, _ dy2: F64, _ dx3: F64, _ dy3: F64, _ path: inout Path2D) throws(FontError) {
+        if !drawing {
+            throw .Corrupt("a charstring draws before it moves")
+        }
+        let x1 = x + dx1
+        let y1 = y + dy1
+        let x2 = x1 + dx2
+        let y2 = y1 + dy2
+        x = x2 + dx3
+        y = y2 + dy3
+        path.cubicTo(PointF(x: ox + F32(x1) * sx, y: oy + F32(y1) * sy), PointF(x: ox + F32(x2) * sx, y: oy + F32(y2) * sy), point())
+    }
+
+    /// Ends the glyph: its last contour closed.
+    mutating fn finish(_ path: inout Path2D) {
+        if drawing {
+            path.close()
+            drawing = false
+        }
+        ended = true
+    }
+}
+
+/// The operand as an integer for an operator that indexes: thrown unless
+/// it is within ±2^20.
+fn charStringIndex(_ v: F64) throws(FontError) -> Int {
+    if !(v > -1048576 && v < 1048576) {
+        throw .Corrupt("a charstring's index \(v)")
+    }
+    return Int(v.truncated())
+}
+
+/// The StandardEncoding's string of a code, for seac: 0 where it has none.
+fn standardEncodingSid(_ code: Int) -> Int {
+    if code >= 32 && code <= 126 {
+        return code - 31
+    }
+    if code >= 161 && code <= 175 {
+        return code - 65
+    }
+    if code >= 177 && code <= 180 {
+        return code - 66
+    }
+    if code >= 182 && code <= 189 {
+        return code - 67
+    }
+    return match code {
+        case 191                                    => 123
+        case 193, 194, 195, 196, 197, 198, 199, 200 => code - 69
+        case 202, 203                               => code - 70
+        case 205, 206, 207, 208                     => code - 71
+        case 225                                    => 138
+        case 227                                    => 139
+        case 232, 233, 234, 235                     => code - 92
+        case 241                                    => 144
+        case 245                                    => 145
+        case 248, 249, 250, 251                     => code - 102
+        case _                                      => 0
+    }
+}
+
+extension Font {
+    /// The glyph's charstring run into the path, each point put at
+    /// (x + px × scaleX, y + py × scaleY).
+    fn appendCharString(_ glyph: Int, to path: inout Path2D, scaleX: F32, scaleY: F32, x: F32, y: F32, using run: inout CharStringRun) throws(FontError) {
+        guard let c = cff else { return }
+        if glyph < 0 || glyph >= c.charStrings.count {
+            throw .Corrupt("glyph \(glyph) of \(c.charStrings.count)")
+        }
+        run.reset(scaleX, scaleY, x, y)
+        try runGlyph(c, glyph, &path, &run, true)
+    }
+
+    /// Runs the glyph's charstring; `accents` says whether its endchar may
+    /// be a seac.
+    fn runGlyph(_ c: CffOutlines, _ glyph: Int, _ path: inout Path2D, _ run: inout CharStringRun, _ accents: Bool) throws(FontError) {
+        let (start, end) = try c.charStrings.item(bytes, glyph)
+        let fd = c.privateOf(glyph)
+        if let seac = try execute(c, fd, start, end, &path, &run, 0) {
+            if !accents {
+                throw .Corrupt("a seac's glyph is itself a seac")
+            }
+            let (adx, ady, base, accent) = seac
+            if !c.fdSelect.isEmpty {
+                throw .Corrupt("a seac in a CID-keyed font")
+            }
+            guard let b = try c.glyph(named: standardEncodingSid(base), bytes) else { throw .Corrupt("a seac's base \(base) of no glyph") }
+            guard let a = try c.glyph(named: standardEncodingSid(accent), bytes) else { throw .Corrupt("a seac's accent \(accent) of no glyph") }
+            let (sx, sy, ox, oy) = (run.sx, run.sy, run.ox, run.oy)
+            run.reset(sx, sy, ox, oy)
+            try runGlyph(c, b, &path, &run, false)
+            run.reset(sx, sy, ox + F32(adx) * sx, oy + F32(ady) * sy)
+            try runGlyph(c, a, &path, &run, false)
+            return
+        }
+        if !run.ended {
+            throw .Corrupt("glyph \(glyph)'s charstring without endchar")
+        }
+    }
+
+    /// Runs the charstring from `start` to `end`, a subroutine `depth`
+    /// deep, until its return or endchar: the seac's operands where its
+    /// endchar is one.
+    fn execute(_ c: CffOutlines, _ fd: CffPrivate, _ start: Int, _ end: Int, _ path: inout Path2D, _ run: inout CharStringRun, _ depth: Int) throws(FontError) -> (F64, F64, Int, Int)? {
+        if depth > 10 {
+            throw .Corrupt("subroutines nested more than 10 deep")
+        }
+        var at = start
+        while at < end {
+            let b0 = Int(bytes[at])
+            at += 1
+            if b0 >= 32 || b0 == 28 {
+                // A number.
+                if b0 >= 32 && b0 <= 246 {
+                    try run.push(F64(b0 - 139))
+                } else if b0 == 28 || b0 == 255 {
+                    let size = b0 == 28 ? 2 : 4
+                    if at + size > end {
+                        throw .Corrupt("a charstring's number past its end")
+                    }
+                    try run.push(b0 == 28 ? F64(fontI16(bytes, at)) : F64(fontI32(bytes, at)) / 65536)
+                    at += size
+                } else {
+                    if at >= end {
+                        throw .Corrupt("a charstring's number past its end")
+                    }
+                    let b1 = Int(bytes[at])
+                    at += 1
+                    try run.push(F64(b0 <= 250 ? (b0 - 247) * 256 + b1 + 108 : -(b0 - 251) * 256 - b1 - 108))
+                }
+                continue
+            }
+            let n = run.stack.count
+            match b0 {
+                case 1, 3, 18, 23 => {
+                    // hstem, vstem, hstemhm, vstemhm.
+                    run.width(n % 2 == 1)
+                    run.stems += run.stack.count / 2
+                    run.stack.removeAll(keepingCapacity: true)
+                }
+                case 19, 20 => {
+                    // hintmask, cntrmask: the stems before it are vstems,
+                    // and its mask a bit a stem.
+                    run.width(n % 2 == 1)
+                    run.stems += run.stack.count / 2
+                    run.stack.removeAll(keepingCapacity: true)
+                    at += (run.stems + 7) / 8
+                    if at > end {
+                        throw .Corrupt("a hintmask past its charstring's end")
+                    }
+                }
+                case 21 => {
+                    run.width(n > 2)
+                    if run.stack.count < 2 {
+                        throw .Corrupt("rmoveto of \(run.stack.count) operands")
+                    }
+                    run.moveTo(run.stack[0], run.stack[1], &path)
+                    run.stack.removeAll(keepingCapacity: true)
+                }
+                case 22, 4 => {
+                    run.width(n > 1)
+                    if run.stack.isEmpty {
+                        throw .Corrupt("hmoveto or vmoveto of no operand")
+                    }
+                    if b0 == 22 {
+                        run.moveTo(run.stack[0], 0, &path)
+                    } else {
+                        run.moveTo(0, run.stack[0], &path)
+                    }
+                    run.stack.removeAll(keepingCapacity: true)
+                }
+                case 5 => {
+                    // rlineto: dx dy pairs.
+                    if n < 2 || n % 2 != 0 {
+                        throw .Corrupt("rlineto of \(n) operands")
+                    }
+                    var k = 0
+                    while k < n {
+                        try run.lineTo(run.stack[k], run.stack[k + 1], &path)
+                        k += 2
+                    }
+                    run.stack.removeAll(keepingCapacity: true)
+                }
+                case 6, 7 => {
+                    // hlineto, vlineto: alternating, from across or down.
+                    if n < 1 {
+                        throw .Corrupt("hlineto or vlineto of no operand")
+                    }
+                    var across = b0 == 6
+                    for k in 0..<n {
+                        if across {
+                            try run.lineTo(run.stack[k], 0, &path)
+                        } else {
+                            try run.lineTo(0, run.stack[k], &path)
+                        }
+                        across = !across
+                    }
+                    run.stack.removeAll(keepingCapacity: true)
+                }
+                case 8 => {
+                    // rrcurveto: six at a time.
+                    if n < 6 || n % 6 != 0 {
+                        throw .Corrupt("rrcurveto of \(n) operands")
+                    }
+                    try curves(&run, 0, n, &path)
+                    run.stack.removeAll(keepingCapacity: true)
+                }
+                case 24 => {
+                    // rcurveline: curves, then a line.
+                    if n < 8 || (n - 2) % 6 != 0 {
+                        throw .Corrupt("rcurveline of \(n) operands")
+                    }
+                    try curves(&run, 0, n - 2, &path)
+                    try run.lineTo(run.stack[n - 2], run.stack[n - 1], &path)
+                    run.stack.removeAll(keepingCapacity: true)
+                }
+                case 25 => {
+                    // rlinecurve: lines, then a curve.
+                    if n < 8 || (n - 6) % 2 != 0 {
+                        throw .Corrupt("rlinecurve of \(n) operands")
+                    }
+                    var k = 0
+                    while k < n - 6 {
+                        try run.lineTo(run.stack[k], run.stack[k + 1], &path)
+                        k += 2
+                    }
+                    try curves(&run, n - 6, n, &path)
+                    run.stack.removeAll(keepingCapacity: true)
+                }
+                case 26, 27 => {
+                    // vvcurveto, hhcurveto: four at a time, each curve
+                    // leaving and arriving down (or across), the first
+                    // given a sideways start by an odd operand first.
+                    if n < 4 || n % 4 > 1 {
+                        throw .Corrupt("vvcurveto or hhcurveto of \(n) operands")
+                    }
+                    var k = n % 4
+                    var side: F64 = k == 1 ? run.stack[0] : 0
+                    while k < n {
+                        let (a, b, c2, d) = (run.stack[k], run.stack[k + 1], run.stack[k + 2], run.stack[k + 3])
+                        if b0 == 26 {
+                            try run.curveTo(side, a, b, c2, 0, d, &path)
+                        } else {
+                            try run.curveTo(a, side, b, c2, d, 0, &path)
+                        }
+                        side = 0
+                        k += 4
+                    }
+                    run.stack.removeAll(keepingCapacity: true)
+                }
+                case 30, 31 => {
+                    // vhcurveto, hvcurveto: four at a time, alternating
+                    // which way a curve leaves, the last given a fifth.
+                    if n < 4 || n % 4 > 1 {
+                        throw .Corrupt("vhcurveto or hvcurveto of \(n) operands")
+                    }
+                    var across = b0 == 31
+                    var k = 0
+                    while k + 4 <= n {
+                        let last: F64 = k + 5 == n ? run.stack[k + 4] : 0
+                        let (a, b, c2, d) = (run.stack[k], run.stack[k + 1], run.stack[k + 2], run.stack[k + 3])
+                        if across {
+                            try run.curveTo(a, 0, b, c2, last, d, &path)
+                        } else {
+                            try run.curveTo(0, a, b, c2, d, last, &path)
+                        }
+                        across = !across
+                        k += 4
+                    }
+                    run.stack.removeAll(keepingCapacity: true)
+                }
+                case 10, 29 => {
+                    // callsubr, callgsubr.
+                    if n < 1 {
+                        throw .Corrupt("a call of no subroutine")
+                    }
+                    let subrs = b0 == 10 ? fd.subrs : c.globalSubrs
+                    let index = try charStringIndex(run.stack.removeLast()) + cffBias(subrs.count)
+                    if index < 0 || index >= subrs.count {
+                        throw .Corrupt("a call of subroutine \(index) of \(subrs.count)")
+                    }
+                    let (a, b) = try subrs.item(bytes, index)
+                    if let seac = try execute(c, fd, a, b, &path, &run, depth + 1) {
+                        return seac
+                    }
+                    if run.ended {
+                        return none
+                    }
+                }
+                case 11 => {
+                    if depth == 0 {
+                        throw .Corrupt("a return from no subroutine")
+                    }
+                    return none
+                }
+                case 14 => {
+                    // endchar, or a seac: adx ady bchar achar.
+                    run.width(n == 1 || n == 5)
+                    if run.stack.count == 4 {
+                        let s = run.stack
+                        let base = try charStringIndex(s[2])
+                        let accent = try charStringIndex(s[3])
+                        run.stack.removeAll(keepingCapacity: true)
+                        if run.drawing {
+                            throw .Corrupt("a seac after an outline")
+                        }
+                        run.ended = true
+                        return (s[0], s[1], base, accent)
+                    }
+                    if !run.stack.isEmpty {
+                        throw .Corrupt("endchar of \(run.stack.count) operands")
+                    }
+                    run.finish(&path)
+                    return none
+                }
+                case 12 => {
+                    if at >= end {
+                        throw .Corrupt("an escaped operator past its charstring's end")
+                    }
+                    let op = Int(bytes[at])
+                    at += 1
+                    try escaped(op, &run, &path)
+                }
+                case _ => throw .Corrupt("charstring operator \(b0)")
+            }
+        }
+        // A subroutine's end returns as its return does; a glyph's
+        // charstring must have ended with endchar, which runGlyph checks.
+        return none
+    }
+
+    /// rrcurveto's sextuples of the stack from `from` to `to`.
+    fn curves(_ run: inout CharStringRun, _ from: Int, _ to: Int, _ path: inout Path2D) throws(FontError) {
+        var k = from
+        while k < to {
+            let (a, b, c, d) = (run.stack[k], run.stack[k + 1], run.stack[k + 2], run.stack[k + 3])
+            try run.curveTo(a, b, c, d, run.stack[k + 4], run.stack[k + 5], &path)
+            k += 6
+        }
+    }
+
+    /// The operators after an escape (12): flex and the arithmetic.
+    fn escaped(_ op: Int, _ run: inout CharStringRun, _ path: inout Path2D) throws(FontError) {
+        let n = run.stack.count
+        let s = run.stack
+        match op {
+            case 35 => {
+                // flex: two curves, and a depth for hinting.
+                if n != 13 {
+                    throw .Corrupt("flex of \(n) operands")
+                }
+                try run.curveTo(s[0], s[1], s[2], s[3], s[4], s[5], &path)
+                try run.curveTo(s[6], s[7], s[8], s[9], s[10], s[11], &path)
+                run.stack.removeAll(keepingCapacity: true)
+            }
+            case 34 => {
+                // hflex: dx1 dx2 dy2 dx3 dx4 dx5 dx6, back to the start's y.
+                if n != 7 {
+                    throw .Corrupt("hflex of \(n) operands")
+                }
+                try run.curveTo(s[0], 0, s[1], s[2], s[3], 0, &path)
+                try run.curveTo(s[4], 0, s[5], -s[2], s[6], 0, &path)
+                run.stack.removeAll(keepingCapacity: true)
+            }
+            case 36 => {
+                // hflex1: dx1 dy1 dx2 dy2 dx3 dx4 dx5 dy5 dx6.
+                if n != 9 {
+                    throw .Corrupt("hflex1 of \(n) operands")
+                }
+                try run.curveTo(s[0], s[1], s[2], s[3], s[4], 0, &path)
+                try run.curveTo(s[5], 0, s[6], s[7], s[8], -(s[1] + s[3] + s[7]), &path)
+                run.stack.removeAll(keepingCapacity: true)
+            }
+            case 37 => {
+                // flex1: five points, the sixth's larger move d6 and the
+                // other back to the start.
+                if n != 11 {
+                    throw .Corrupt("flex1 of \(n) operands")
+                }
+                let dx = s[0] + s[2] + s[4] + s[6] + s[8]
+                let dy = s[1] + s[3] + s[5] + s[7] + s[9]
+                let wide = dx.abs() > dy.abs()
+                try run.curveTo(s[0], s[1], s[2], s[3], s[4], s[5], &path)
+                try run.curveTo(s[6], s[7], s[8], s[9], wide ? s[10] : -dx, wide ? -dy : s[10], &path)
+                run.stack.removeAll(keepingCapacity: true)
+            }
+            case 3, 4, 10, 11, 12, 15, 24 => {
+                // and, or, add, sub, div, eq, mul.
+                if n < 2 {
+                    throw .Corrupt("charstring operator 12 \(op) of \(n) operands")
+                }
+                let b = run.stack.removeLast()
+                let a = run.stack.removeLast()
+                run.stack.append(match op {
+                    case 3  => a != 0 && b != 0 ? 1.0 : 0.0
+                    case 4  => a != 0 || b != 0 ? 1.0 : 0.0
+                    case 10 => a + b
+                    case 11 => a - b
+                    case 12 => a / b
+                    case 15 => a == b ? 1.0 : 0.0
+                    case _  => a * b
+                })
+            }
+            case 5, 9, 14, 26, 27 => {
+                // not, abs, neg, sqrt, dup.
+                if n < 1 {
+                    throw .Corrupt("charstring operator 12 \(op) of no operand")
+                }
+                let a = run.stack[n - 1]
+                if op == 27 {
+                    try run.push(a)
+                } else {
+                    run.stack[n - 1] = match op {
+                        case 5  => a == 0 ? 1.0 : 0.0
+                        case 9  => a.abs()
+                        case 14 => -a
+                        case _  => a.squareRoot()
+                    }
+                }
+            }
+            case 18 => {
+                // drop.
+                if n < 1 {
+                    throw .Corrupt("drop of no operand")
+                }
+                _ = run.stack.removeLast()
+            }
+            case 28 => {
+                // exch.
+                if n < 2 {
+                    throw .Corrupt("exch of \(n) operands")
+                }
+                run.stack[n - 1] = s[n - 2]
+                run.stack[n - 2] = s[n - 1]
+            }
+            case 29 => {
+                // index: the i-th from the top, the top for a negative i.
+                if n < 1 {
+                    throw .Corrupt("index of no operand")
+                }
+                var i = try charStringIndex(s[n - 1])
+                if i < 0 {
+                    i = 0
+                }
+                if i >= n - 1 {
+                    throw .Corrupt("index \(i) of a stack of \(n - 1)")
+                }
+                run.stack[n - 1] = s[n - 2 - i]
+            }
+            case 30 => {
+                // roll: the top `count` rolled by `shift`.
+                if n < 2 {
+                    throw .Corrupt("roll of \(n) operands")
+                }
+                let count = try charStringIndex(s[n - 2])
+                let shift = try charStringIndex(s[n - 1])
+                if count < 0 || count > n - 2 {
+                    throw .Corrupt("roll of \(count) of a stack of \(n - 2)")
+                }
+                run.stack.removeLast(2)
+                if count > 0 {
+                    let first = n - 2 - count
+                    let j = ((shift % count) + count) % count
+                    for k in 0..<count {
+                        run.stack[first + (k + j) % count] = s[first + k]
+                    }
+                }
+            }
+            case 20 => {
+                // put: val i, into the transient array of 32.
+                if n < 2 {
+                    throw .Corrupt("put of \(n) operands")
+                }
+                let i = try charStringIndex(s[n - 1])
+                if i < 0 || i >= 32 {
+                    throw .Corrupt("put at \(i)")
+                }
+                while run.transient.count <= i {
+                    run.transient.append(0)
+                }
+                run.transient[i] = s[n - 2]
+                run.stack.removeLast(2)
+            }
+            case 21 => {
+                // get.
+                if n < 1 {
+                    throw .Corrupt("get of no operand")
+                }
+                let i = try charStringIndex(s[n - 1])
+                if i < 0 || i >= 32 {
+                    throw .Corrupt("get at \(i)")
+                }
+                run.stack[n - 1] = i < run.transient.count ? run.transient[i] : 0
+            }
+            case 22 => {
+                // ifelse: s1 s2 v1 v2, s1 if v1 <= v2 and s2 if not.
+                if n < 4 {
+                    throw .Corrupt("ifelse of \(n) operands")
+                }
+                let chosen = s[n - 2] <= s[n - 1] ? s[n - 4] : s[n - 3]
+                run.stack.removeLast(3)
+                run.stack[n - 4] = chosen
+            }
+            case 23 => throw .Unsupported("the charstring operator random")
+            case _  => throw .Corrupt("charstring operator 12 \(op)")
+        }
+    }
+}

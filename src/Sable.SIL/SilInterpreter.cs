@@ -2374,7 +2374,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
             // Elements [from, to) of an array or a slice: a view of the same
             // buffer, which it holds a count of; nothing is copied.
-            case "array_slice": {
+            case "array_slice" or "array_slice_borrowed": {
                 var (buffer, start, count) = ElementsOf(operands[0]);
                 var (from, to) = ((long)operands[1]!, (long)operands[2]!);
                 if (from < 0 || to > count || from > to) {
@@ -2385,7 +2385,10 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                     return SliceValue.Empty;
                 }
 
-                Retain(buffer.Type, buffer);
+                if (builtin.Name == "array_slice") {
+                    Retain(buffer.Type, buffer);
+                }
+
                 return new SliceValue(buffer, start + (int)from, (int)(to - from));
             }
 

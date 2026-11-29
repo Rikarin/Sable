@@ -5,7 +5,7 @@ namespace Sable.SIL;
 ///     that, borrowed: no retain, no release (docs/02 §2.2).
 /// </summary>
 /// <remarks>
-///     <para>Three are made where nothing on the way can end what is held:</para>
+///     <para>Four are made where nothing on the way can end what is held:</para>
 ///     <list type="bullet">
 ///         <item>
 ///             <b>An object's <c>let</c> field</b>, loaded. It is written
@@ -21,7 +21,9 @@ namespace Sable.SIL;
 ///         </item>
 ///         <item>
 ///             <b>An array viewed whole</b> (<c>slice_of</c>), for a member of
-///             <c>Element[:]</c>: <c>slice_of_borrowed</c>.
+///             <c>Element[:]</c>: <c>slice_of_borrowed</c>; and a range of an
+///             array or a slice (<c>array_slice</c>), <c>sum(xs[a..&lt;b])</c>
+///             of a borrowed <c>xs</c>: <c>array_slice_borrowed</c>.
 ///         </item>
 ///     </list>
 ///     <para>
@@ -92,7 +94,7 @@ public sealed class BorrowHeld : ISilPass {
                         break;
 
                     case BuiltinInst view:
-                        view.Rename("slice_of_borrowed");
+                        view.Rename(view.Name == "slice_of" ? "slice_of_borrowed" : "array_slice_borrowed");
                         foreach (var destroy in destroys) {
                             destroy.Block.Instructions.Remove(destroy);
                         }
@@ -122,6 +124,7 @@ public sealed class BorrowHeld : ISilPass {
             LoadInst { Kind: LoadKind.Copy } load => LetField(load.Address)?.Reference,
             CopyValueInst copy => copy.Value,
             BuiltinInst { Name: "slice_of" } view when view.Operands[0].Type is not FixedArrayType => view.Operands[0],
+            BuiltinInst { Name: "array_slice" } view when view.Operands[0].Type is ArrayType or SliceType => view.Operands[0],
             _ => null,
         };
 
@@ -162,7 +165,7 @@ public sealed class BorrowHeld : ISilPass {
                 case TupleExtractInst extract:
                     value = extract.Value;
                     break;
-                case BuiltinInst { Name: "array_get_borrowed" or "slice_of_borrowed" } part:
+                case BuiltinInst { Name: "array_get_borrowed" or "slice_of_borrowed" or "array_slice_borrowed" } part:
                     value = part.Operands[0];
                     break;
 

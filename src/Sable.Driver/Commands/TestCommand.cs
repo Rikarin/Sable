@@ -16,7 +16,9 @@ public sealed class TestCommand : HarnessCommand {
         usage: sable test [<file.sb>|<directory>...] [filter...] [--filter <expression>] [--doc] [--bless] [--list] [--exact] [--show-output] [--release] [-g] [-- <harness options>]
 
         Without a file, tests the package in this directory or the nearest above it: its
-        library with the files under tests/, and its dependencies. A directory stands for
+        library with the files under tests/, and its dependencies. Its executables are built
+        first, as 'sable build' builds them (with --release, the release profile's), for a test
+        to run: TestContext.executable("name") is the path of one. A directory stands for
         every .sb file under it, built as one program.
 
           filter             run the tests whose names (Module.function) contain it; a case of a
@@ -184,6 +186,11 @@ public sealed class TestCommand : HarnessCommand {
             environment["SABLE_UPDATE_SNAPSHOTS"] = "1";
         }
 
+        // The package's executables, a line each, 'name=path', for TestContext.executable.
+        if (Executables.Count > 0) {
+            environment["SABLE_TEST_EXECUTABLES"] = string.Join('\n', Executables.Select(static e => $"{e.Name}={Path.GetFullPath(e.Path)}"));
+        }
+
         // What 'sable fuzz' kept is run once each, as tests of its targets' names.
         var replays = FuzzReplays.List(ProgramDirectory, TargetDirectory);
         if (replays is null) {
@@ -292,6 +299,7 @@ public sealed class TestCommand : HarnessCommand {
     }
 
     protected override TestKind Kind => TestKind.Test;
+    protected override bool BuildsExecutables => true;
     protected override bool OptimiseByDefault => false;
 
     protected override IReadOnlyDictionary<string, bool> HarnessOptions { get; } = new Dictionary<string, bool>(StringComparer.Ordinal) {

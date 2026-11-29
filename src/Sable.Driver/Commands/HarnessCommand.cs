@@ -54,6 +54,16 @@ public abstract class HarnessCommand : Command {
     /// <summary>'--bless': what is compared with a file is written to it instead.</summary>
     protected bool Bless { get; private set; }
 
+    /// <summary>
+    ///     Whether a package's executables are built, in the profile the
+    ///     harness is (dev, or release with <c>--release</c>), before it is
+    ///     run: a test may run one (<c>TestContext.executable</c>).
+    /// </summary>
+    protected virtual bool BuildsExecutables => false;
+
+    /// <summary>The package's executables built for the run, by name; empty for files named, or a package with none.</summary>
+    protected IReadOnlyList<BuiltBinary> Executables { get; private set; } = [];
+
     /// <summary>What the command line asked for.</summary>
     protected sealed record Options(
         IReadOnlyList<string> Files,
@@ -201,6 +211,15 @@ public abstract class HarnessCommand : Command {
             return 1;
         }
 
+        Executables = [];
+        if (BuildsExecutables && options is { Files.Count: 0, Output: null, VectorizeReport: false } && !options.HarnessArguments.Contains("--list")) {
+            if (PackageExecutables(options.Optimise) is not { } built) {
+                return 1;
+            }
+
+            Executables = built;
+        }
+
         // Built to be run here, and then gone; or, with '--harness-out',
         // written there and kept, for a debugger to start.
         var executable = options.Output ?? Path.Combine(Path.GetTempPath(), $"sable-{Name}-{Guid.NewGuid():N}{(options.Target ?? NativeTarget.Host).ExecutableSuffix}");
@@ -310,6 +329,28 @@ public abstract class HarnessCommand : Command {
                 graph.LinkArguments(member.Name), graph.LinkInputs(member.Name), workspace.TargetDirectory);
         } catch (PackageException failure) {
             Console.Error.WriteLine($"error: {failure.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     The executables of the package in this directory, built as
+    ///     <c>sable build</c> builds them (incrementally, into
+    ///     <c>target/&lt;profile&gt;/</c>): none for a package without one,
+    ///     and null, having said why, when one does not build.
+    /// </summary>
+    static IReadOnlyList<BuiltBinary>? PackageExecutables(bool optimise) {
+        try {
+            var workspace = Workspace.Load(Directory.GetCurrentDirectory());
+            var member = workspace.Current ?? workspace.Members[0];
+            if (member.Bins.Count == 0) {
+                return [];
+            }
+
+            var request = new BuildRequest(Profile: optimise ? "release" : "dev", Package: member.Name) { BinariesOnly = true };
+            return PackageBuilder.Build(workspace, PackageEnvironment.FromProcess(), request);
+        } catch (Exception e) when (e is PackageException or ManifestException or IOException) {
+            Console.Error.WriteLine($"error: {e.Message}");
             return null;
         }
     }

@@ -33,6 +33,12 @@ public sealed record BuildRequest(
 
     /// <summary><c>--min-os</c>: the oldest version of the target's system to build for, as written; null for the manifest's.</summary>
     public string? MinimumOs { get; init; }
+
+    /// <summary>
+    ///     The binaries alone, not a <c>[lib] kind</c> library beside them:
+    ///     what <c>sable test</c> builds for its tests to run.
+    /// </summary>
+    public bool BinariesOnly { get; init; }
 }
 
 /// <summary>An executable a build made.</summary>
@@ -503,7 +509,7 @@ public static class PackageBuilder {
             }
 
             // '[lib] kind': the library, as one C links, beside the binaries.
-            if (request.Bin is null && member.Manifest.LibKind is { } libraryKind && member.LibraryFile is not null) {
+            if (request is { Bin: null, BinariesOnly: false } && member.Manifest.LibKind is { } libraryKind && member.LibraryFile is not null) {
                 if (!BuildNativeLibrary(graph, member, libraryKind, profile, request, generated, output, environment, timings)) {
                     environment.Error.WriteLine($"error: could not compile {member.Name}");
                     return null;

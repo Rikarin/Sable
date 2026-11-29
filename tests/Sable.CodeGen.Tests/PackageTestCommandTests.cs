@@ -131,6 +131,8 @@ public sealed class PackageTestCommandTests {
         Assert.True(first.ExitCode == 0, first.Output + first.Errors);
         var harness = Path.Combine(app, "target", "harness", "app", "test");
         Assert.True(File.Exists(harness));
+        // A package without executables builds none.
+        Assert.False(Directory.Exists(Path.Combine(app, "target", "dev")));
         var built = File.GetLastWriteTimeUtc(harness);
 
         var again = Sable(fixture, app, "test");
@@ -142,5 +144,76 @@ public sealed class PackageTestCommandTests {
         var edited = Sable(fixture, app, "test");
         Assert.Equal(1, edited.ExitCode);
         Assert.NotEqual(built, File.GetLastWriteTimeUtc(harness));
+    }
+
+    static string Greeter(string greeting) => $$"""
+        module Greeter
+
+        public fn greeting(_ name: String) -> String {
+            return "{{greeting}}, \(name)"
+        }
+
+        """;
+
+    static string GreeterTest(string expected) => $$"""
+        module Greeter
+
+        import Sable.Process
+        import Sable.Testing
+
+        @test
+        async fn theBuiltExecutableRunsTheCommand() {
+            let greeter = require(TestContext.executable("greeter"))
+            let done = try! await Command(greeter).argument("world").output()
+            expect(done.status.code == 3)
+            expect(done.output == "{{expected}}\n")
+            expect(TestContext.executable("other") == none)
+        }
+
+        """;
+
+    /// <summary>
+    ///     <c>sable test</c> builds the package's executables first, in the
+    ///     profile it tests, and a test finds one by name to run it as a user
+    ///     would; built again only when something changed.
+    /// </summary>
+    [Fact]
+    public void ATestRunsThePackagesOwnExecutable() {
+        if (!CanBuild) {
+            return;
+        }
+
+        using var fixture = new PackageFixture();
+        var app = fixture.Package("greeter", "greeter", "0.1.0", "",
+            ("src/lib.sb", Greeter("hello")),
+            ("src/main.sb", "module Main\n\nimport Greeter\nimport Sable.IO\n\nfn main() {\n    print(greeting(Environment.arguments()[0]))\n    Runtime.exit(3)\n}\n"),
+            ("tests/cli.sb", GreeterTest("hello, world")));
+
+        var first = Sable(fixture, app, "test");
+        Assert.True(first.ExitCode == 0, first.Output + first.Errors);
+        Assert.Contains("theBuiltExecutableRunsTheCommand ... ok", first.Output, StringComparison.Ordinal);
+        var executable = Path.Combine(app, "target", "dev", "greeter" + (OperatingSystem.IsWindows() ? ".exe" : ""));
+        Assert.True(File.Exists(executable));
+        var built = File.GetLastWriteTimeUtc(executable);
+
+        // Unchanged, it is not built again.
+        var again = Sable(fixture, app, "test");
+        Assert.True(again.ExitCode == 0, again.Output + again.Errors);
+        Assert.Equal(built, File.GetLastWriteTimeUtc(executable));
+
+        // Listing the tests builds nothing.
+        Assert.Equal(0, Sable(fixture, app, "test", "--list").ExitCode);
+
+        // A change to what it is built from is in the executable the test runs.
+        fixture.Write("greeter/src/lib.sb", Greeter("hi"));
+        fixture.Write("greeter/tests/cli.sb", GreeterTest("hi, world"));
+        var changed = Sable(fixture, app, "test");
+        Assert.True(changed.ExitCode == 0, changed.Output + changed.Errors);
+        Assert.NotEqual(built, File.GetLastWriteTimeUtc(executable));
+
+        // With --release, the release profile's.
+        var release = Sable(fixture, app, "test", "--release");
+        Assert.True(release.ExitCode == 0, release.Output + release.Errors);
+        Assert.True(File.Exists(Path.Combine(app, "target", "release", "greeter" + (OperatingSystem.IsWindows() ? ".exe" : ""))));
     }
 }

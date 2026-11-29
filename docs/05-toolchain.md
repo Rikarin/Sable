@@ -50,6 +50,13 @@ object a line on standard output — `severity`, `code`, `message`, `file`,
 `--offline`; and `sable -V` prints the version. None of them changes what a
 build produces.
 
+`sable test` of a package builds its executables first, as `sable build`
+does and incrementally (`target/dev/`, or `target/release/` with
+`--release`), so that a test that runs one, to see what a user sees, runs
+what the sources are now: `TestContext.executable("name")` is its path (none
+for a name the package has no executable of, or for files named rather than
+a package). A package without executables builds nothing more.
+
 `sable test` runs tests in processes of their own, as many at once as there
 are processors (`-j`, or `--max-parallel`): a process for each, but one for
 those that share a fixture (docs/06 §6.4) and for the cases of a suite's

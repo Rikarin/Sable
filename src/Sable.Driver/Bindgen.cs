@@ -13,8 +13,9 @@ public sealed class BindgenException(string message) : Exception(message);
 
 /// <summary>
 ///     <c>sable bindgen</c> (docs/05 §5.1): Sable declarations for what a C
-///     header declares — <c>@extern("c")</c> functions, structs, and the
-///     integer constants of its enums and <c>#define</c>s.
+///     header declares — <c>@extern("c")</c> functions, structs, unions,
+///     enums, handles, function-pointer tables and the integer constants of
+///     its <c>#define</c>s.
 /// </summary>
 /// <remarks>
 ///     <para>
@@ -25,24 +26,52 @@ public sealed class BindgenException(string message) : Exception(message);
 ///     </para>
 ///     <para>
 ///         What crosses to C is what the compiler can pass (SYNTAX.md §24):
-///         integers, <c>F32</c>, <c>F64</c>, <c>Bool</c>, pointers, and
-///         structs of those, by value. A pointer is a <c>RawPtr</c> of what it
-///         points at — an empty enum of the C type's name where that is
-///         nothing Sable has — and a function pointer a <c>CFunction</c>; a
-///         function that takes one is <c>unsafe</c>. A variadic function's
-///         <c>...</c> is <c>CVarArg...</c>. A function taking or giving
-///         anything else — a union, a struct with an array in it — is left out
-///         with a comment saying why. An enum is its constants and
-///         <c>CInt</c>, which is how C passes it.
+///         integers, <c>F32</c>, <c>F64</c>, <c>Bool</c>, pointers,
+///         <c>@flags</c> enums, and structs of those and of inline arrays of
+///         them, by value. A pointer is a <c>RawPtr</c> of what it points at —
+///         an empty enum of the C type's name where that is nothing Sable has
+///         — and a function pointer a <c>CFunction</c>, named by its typedef
+///         where it has one; a function that takes one is <c>unsafe</c>. A
+///         variadic function's <c>...</c> is <c>CVarArg...</c>.
+///     </para>
+///     <para>
+///         A C array in a struct is an inline array (<c>float c[4]</c> is
+///         <c>CFloat[4]</c>; one of more dimensions, its elements in a row).
+///         A union is a struct of storage as large and as aligned as C's,
+///         with a property and an initialiser for each member. A run of
+///         bit-fields is the integers C packs them in (<c>bits0</c>), with a
+///         property for each field. Every field has a default, zero, so a
+///         struct is made with the fields wanted alone.
+///     </para>
+///     <para>
+///         An enum whose name has <c>FlagBits</c> in it is a <c>@flags</c>
+///         enum, and a <c>…Flags</c> typedef of an integer is an alias of
+///         its <c>…FlagBits</c>; a 64-bit one is the typedef's <c>static
+///         const</c> values. Another named enum is a struct of the integer,
+///         its constants static properties of it, as C's enum may hold any
+///         value. A typedef of a pointer to a struct the header never
+///         defines (Vulkan's <c>VK_DEFINE_HANDLE</c>) is a handle: a struct of
+///         the pointer, a type of its own. A struct that starts with
+///         <c>sType</c> and <c>pNext</c> is <c>Chainable</c>: its
+///         <c>sType</c> is the constant its name says, and <c>chain</c> puts
+///         another chainable struct after it.
+///     </para>
+///     <para>
+///         A function <c>…Get&lt;Handle&gt;ProcAddr(handle, name)</c> loads
+///         the functions of that handle: a struct <c>&lt;Handle&gt;Dispatch</c>
+///         holds them, loaded as it is made, with a method calling each. A
+///         function is the table's of the handle it is given first, or of the
+///         handle declared before it that has a loader (a queue's is the
+///         device's); one given none of the header's handles is the first
+///         table's.
 ///     </para>
 ///     <para>
 ///         C's own types are Sable.Interop's names for them (<c>CInt</c>,
 ///         <c>CLong</c>, <c>CChar</c>, <c>CSize</c>), so a <c>long</c> has
 ///         each platform's width whichever the bindings were made on. The
 ///         fixed-width types of <c>stdint.h</c> are bound by their names, not
-///         by what the platform's headers make them: an <c>int64_t</c> is
-///         <c>I64</c> on Linux, where it is a <c>long</c>, as on macOS, where
-///         it is a <c>long long</c>.
+///         by what the platform's headers make them. The sizes of unions and
+///         bit-field units are a 64-bit target's.
 ///     </para>
 /// </remarks>
 public static partial class Bindgen {
@@ -89,6 +118,14 @@ public static partial class Bindgen {
     [GeneratedRegex(@"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+\(?(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\)?[ \t]*(?://.*|/\*.*\*/)?$", RegexOptions.Multiline)]
     private static partial Regex IntegerMacro();
 
+    /// <summary>A handle C passes to its functions to say which object: <c>VK_DEFINE_HANDLE(VkDevice)</c>.</summary>
+    [GeneratedRegex(@"\b[A-Z][A-Z0-9]*_DEFINE_HANDLE\((\w+)\)")]
+    private static partial Regex DispatchableHandle();
+
+    /// <summary>A loader of a handle's functions: <c>vkGetDeviceProcAddr</c>.</summary>
+    [GeneratedRegex(@"^\w*Get([A-Z]\w*)ProcAddr$")]
+    private static partial Regex Loader();
+
     /// <summary>A C type as Sable has it, or why it cannot cross.</summary>
     readonly record struct Mapped(string? Sable, string? Reason) {
         /// <summary>A pointer, or a struct with one in it.</summary>
@@ -98,31 +135,61 @@ public static partial class Bindgen {
         public static Mapped No(string reason) => new(null, reason);
     }
 
+    /// <summary>What a Sable name the binding declares is, for its zero.</summary>
+    enum Declared { Struct, Union, Enum, Flags, Handle }
+
+    /// <summary>A C type's size and alignment, and what its scalars are: "f32", "f64", "int" or "mixed".</summary>
+    readonly record struct CLayout(int Size, int Align, string Scalars);
+
     sealed class Context {
         /// <summary>Every typedef clang saw, the header's and its includes': what each name stands for.</summary>
         public readonly Dictionary<string, JsonObject> Typedefs = new(StringComparer.Ordinal);
 
-        /// <summary>The header's structs, by clang's id, with their Sable names.</summary>
+        /// <summary>The header's structs and unions, by clang's id, with their Sable names.</summary>
         public readonly Dictionary<string, string> Structs = new(StringComparer.Ordinal);
 
-        /// <summary>A struct's name by its C spelling: <c>struct Size</c>, and the typedef naming it.</summary>
+        /// <summary>A record's name by its C spelling: <c>struct Size</c>, <c>union Value</c>, and the typedef naming it.</summary>
         public readonly Dictionary<string, string> StructByName = new(StringComparer.Ordinal);
 
-        public readonly HashSet<string> Enums = new(StringComparer.Ordinal);
+        /// <summary>Every record clang saw with a body, by id.</summary>
+        public readonly Dictionary<string, JsonObject> Records = new(StringComparer.Ordinal);
+
+        /// <summary>The header's named enums, by clang's id and by their C spelling, with their Sable names.</summary>
+        public readonly Dictionary<string, string> Enums = new(StringComparer.Ordinal);
+
+        public readonly Dictionary<string, string> EnumByName = new(StringComparer.Ordinal);
+
+        /// <summary>Anonymous enums: their constants are the module's.</summary>
         public readonly HashSet<string> EnumIds = new(StringComparer.Ordinal);
+
+        /// <summary>Typedef names bound as themselves: handles, flags and function pointers.</summary>
+        public readonly Dictionary<string, Mapped> Named = new(StringComparer.Ordinal);
+
+        /// <summary>What each name the binding declares is.</summary>
+        public readonly Dictionary<string, Declared> Kinds = new(StringComparer.Ordinal);
 
         /// <summary>The bound structs with a pointer in them, by their Sable names.</summary>
         public readonly HashSet<string> WithPointers = new(StringComparer.Ordinal);
 
         /// <summary>What a pointer points at that Sable has nothing for: an empty enum of its name.</summary>
         public readonly SortedSet<string> Opaque = new(StringComparer.Ordinal);
+
+        /// <summary>The cases of each enum the binding declares, by its Sable name.</summary>
+        public readonly Dictionary<string, List<string>> Cases = new(StringComparer.Ordinal);
     }
+
+    /// <summary>A function bound: for the dispatch tables.</summary>
+    sealed record BoundFunction(string Name, string SableName, List<(string Name, string Type)> Parameters, string? Result, string? FirstType);
 
     static string FromAst(JsonObject root, string headerText, string headerName, string module) {
         var context = new Context();
         var all = root["inner"]?.AsArray().OfType<JsonObject>().ToList() ?? [];
         foreach (var node in all.Where(static n => Kind(n) == "TypedefDecl" && n["name"] is not null)) {
             context.Typedefs[node["name"]!.GetValue<string>()] = node;
+        }
+
+        foreach (var node in all.Where(static n => Kind(n) == "RecordDecl" && n["completeDefinition"] is not null)) {
+            context.Records[node["id"]!.GetValue<string>()] = node;
         }
 
         // The header's own declarations: clang marks those of an included
@@ -134,28 +201,79 @@ public static partial class Bindgen {
         output.Append("// Regenerate rather than edit.\n");
         output.Append(CultureInfo.InvariantCulture, $"module {module}\n\nimport Sable.Interop\n");
 
-        // Structs first, naming the anonymous ones after the typedef that owns them.
+        // Structs and unions first, naming the anonymous ones after the typedef that owns them.
         for (var i = 0; i < own.Count; i++) {
             var node = own[i];
-            if (Kind(node) != "RecordDecl" || node["tagUsed"]?.GetValue<string>() != "struct" || node["completeDefinition"] is null) {
+            if (Kind(node) != "RecordDecl" || node["tagUsed"]?.GetValue<string>() is not ("struct" or "union") || node["completeDefinition"] is null) {
                 continue;
             }
 
             var id = node["id"]!.GetValue<string>();
-            var name = node["name"]?.GetValue<string>() is { Length: > 0 } named ? named
-                : own.Skip(i + 1).FirstOrDefault(t => Kind(t) == "TypedefDecl" && t["inner"]?[0]?["ownedTagDecl"]?["id"]?.GetValue<string>() == id)?["name"]?.GetValue<string>();
+            var name = OwnName(node, own, i);
             if (name is null) {
                 continue;
             }
 
             context.Structs[id] = Identifier(name);
-            context.StructByName["struct " + name] = Identifier(name);
+            context.StructByName[node["tagUsed"]!.GetValue<string>() + " " + name] = Identifier(name);
+            context.Kinds[Identifier(name)] = node["tagUsed"]!.GetValue<string>() == "union" ? Declared.Union : Declared.Struct;
         }
 
-        foreach (var node in own.Where(static n => Kind(n) == "EnumDecl")) {
-            context.EnumIds.Add(node["id"]!.GetValue<string>());
-            if (node["name"]?.GetValue<string>() is { Length: > 0 } name) {
-                context.Enums.Add("enum " + name);
+        for (var i = 0; i < own.Count; i++) {
+            var node = own[i];
+            if (Kind(node) != "EnumDecl") {
+                continue;
+            }
+
+            var id = node["id"]!.GetValue<string>();
+            if (OwnName(node, own, i) is { } name) {
+                context.Enums[id] = Identifier(name);
+                context.EnumByName["enum " + name] = Identifier(name);
+                context.Kinds[Identifier(name)] = name.Contains("FlagBits", StringComparison.Ordinal) ? Declared.Flags : Declared.Enum;
+            } else {
+                context.EnumIds.Add(id);
+            }
+        }
+
+        // Handles: a typedef of a pointer to a struct nothing defines.
+        var dispatchable = DispatchableHandle().Matches(headerText).Select(static m => m.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
+        var handles = new List<string>();
+        foreach (var node in own.Where(static n => Kind(n) == "TypedefDecl" && n["name"] is not null)) {
+            var name = node["name"]!.GetValue<string>();
+            var spelled = Strip(node["type"]!["qualType"]!.GetValue<string>());
+            if (spelled.StartsWith("struct ", StringComparison.Ordinal) && spelled.EndsWith('*') && !spelled[..^1].Contains('*')
+                && !context.StructByName.ContainsKey(spelled[..^1].Trim())) {
+                context.Named[name] = Mapped.Of(Identifier(name)) with { Pointer = true };
+                context.Kinds[Identifier(name)] = Declared.Handle;
+                handles.Add(name);
+            }
+        }
+
+        // 64-bit flags: a typedef of a 64-bit integer, named '…FlagBits…', and its 'static const' values.
+        var wideFlags = new Dictionary<string, List<(string Name, string Value)>>(StringComparer.Ordinal);
+        foreach (var node in own.Where(static n => Kind(n) == "VarDecl" && n["storageClass"]?.GetValue<string>() == "static")) {
+            var type = Strip(node["type"]!["qualType"]!.GetValue<string>());
+            if (type.Contains("FlagBits", StringComparison.Ordinal) && context.Typedefs.ContainsKey(type) && FirstValue(node) is { } value) {
+                if (!wideFlags.TryGetValue(type, out var list)) {
+                    wideFlags[type] = list = [];
+                    context.Kinds[Identifier(type)] = Declared.Flags;
+                    context.Named[type] = Mapped.Of(Identifier(type));
+                }
+
+                list.Add((node["name"]!.GetValue<string>(), value));
+            }
+        }
+
+        // '…Flags' typedefs of an integer: their '…FlagBits', where there is one.
+        var flagAliases = new List<(string Alias, string Of)>();
+        foreach (var node in own.Where(static n => Kind(n) == "TypedefDecl" && n["name"] is not null)) {
+            var name = node["name"]!.GetValue<string>();
+            var bits = name.Replace("Flags", "FlagBits", StringComparison.Ordinal);
+            if (bits != name && !name.Contains("FlagBits", StringComparison.Ordinal)
+                && (context.EnumByName.TryGetValue("enum " + bits, out var named) || (named = wideFlags.ContainsKey(bits) ? Identifier(bits) : null) is not null)
+                && context.Kinds.GetValueOrDefault(named) == Declared.Flags) {
+                context.Named[name] = Mapped.Of(Identifier(name));
+                flagAliases.Add((Identifier(name), named));
             }
         }
 
@@ -183,8 +301,14 @@ public static partial class Bindgen {
                     continue;
                 }
 
+                if (parts.Exists(static p => Kind(p) == "RecordDecl")) {
+                    unbindable[id] = "it has a struct or union of its own inside it";
+                    changed = true;
+                    continue;
+                }
+
                 foreach (var field in parts.Where(static f => Kind(f) == "FieldDecl")) {
-                    var mapped = field["isBitfield"] is not null ? Mapped.No("a bit-field") : Map(field["type"]!.AsObject(), context, unbindable);
+                    var mapped = MapField(field, context, unbindable);
                     if (mapped.Sable is null) {
                         unbindable[id] = $"its field '{field["name"]?.GetValue<string>()}' is {mapped.Reason}";
                         changed = true;
@@ -198,29 +322,179 @@ public static partial class Bindgen {
             changed = false;
             foreach (var node in structs.Where(n => !unbindable.ContainsKey(n["id"]!.GetValue<string>()))) {
                 var fields = node["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl") ?? [];
-                if (fields.Any(f => Map(f["type"]!.AsObject(), context, unbindable).Pointer)) {
+                if (fields.Any(f => MapField(f, context, unbindable).Pointer)) {
                     changed |= context.WithPointers.Add(context.Structs[node["id"]!.GetValue<string>()]);
                 }
             }
         } while (changed);
 
+        // The enums, whose constants chained structs' 'sType' defaults are.
+        var constants = new StringBuilder();
+        for (var i = 0; i < own.Count; i++) {
+            var node = own[i];
+            if (Kind(node) != "EnumDecl") {
+                continue;
+            }
+
+            var id = node["id"]!.GetValue<string>();
+            var values = new List<(string Name, long Value)>();
+            long next = 0;
+            foreach (var constant in node["inner"]?.AsArray().OfType<JsonObject>().Where(static c => Kind(c) == "EnumConstantDecl") ?? []) {
+                var value = constant["inner"]?.AsArray().OfType<JsonObject>().Select(static v => v["value"]?.GetValue<string>()).FirstOrDefault(static v => v is not null) is { } text
+                    ? long.Parse(text, CultureInfo.InvariantCulture)
+                    : next;
+                next = value + 1;
+                values.Add((constant["name"]!.GetValue<string>(), value));
+            }
+
+            if (!context.Enums.TryGetValue(id, out var name)) {
+                foreach (var (constant, value) in values.Where(v => bound.Add(v.Name))) {
+                    constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(constant)}: CInt = {value}\n");
+                }
+
+                continue;
+            }
+
+            context.Cases[name] = values.Select(static v => Identifier(v.Name)).ToList();
+            if (context.Kinds[name] == Declared.Flags) {
+                body.Append(CultureInfo.InvariantCulture, $"\n/// C's flags '{name}': any set of them.\n@flags\npublic enum {name}: U32 {{\n");
+                foreach (var (constant, value) in values) {
+                    body.Append(CultureInfo.InvariantCulture, $"    {Identifier(constant)} = {(uint)value}\n");
+                }
+
+                body.Append("}\n");
+                continue;
+            }
+
+            // C's enum may hold a value none of its constants is: a struct of the integer.
+            body.Append(CultureInfo.InvariantCulture, $"\n/// C's enum '{name}': its integer, which may be one of the constants here or another.\n");
+            body.Append(CultureInfo.InvariantCulture, $"public struct {name}: Equatable {{\n    public var rawValue: CInt\n\n");
+            body.Append(CultureInfo.InvariantCulture, $"    public init(rawValue: CInt) {{\n        self.rawValue = rawValue\n    }}\n\n");
+            foreach (var (constant, value) in values) {
+                body.Append(CultureInfo.InvariantCulture, $"    public static var {Identifier(constant)}: {name} => {name}(rawValue: {value})\n");
+            }
+
+            body.Append(CultureInfo.InvariantCulture, $"\n    public operator == (lhs: {name}, rhs: {name}) -> Bool => lhs.rawValue == rhs.rawValue\n}}\n");
+        }
+
+        foreach (var (name, values) in wideFlags) {
+            var sable = Identifier(name);
+            body.Append(CultureInfo.InvariantCulture, $"\n/// C's 64-bit flags '{name}': any set of them.\n@flags\npublic enum {sable}: U64 {{\n");
+            foreach (var (constant, value) in values.Where(v => bound.Add(v.Name))) {
+                body.Append(CultureInfo.InvariantCulture, $"    {Identifier(constant)} = {value}\n");
+            }
+
+            body.Append("}\n");
+            context.Cases[sable] = values.Select(static v => Identifier(v.Name)).ToList();
+        }
+
+        foreach (var (alias, of) in flagAliases) {
+            body.Append(CultureInfo.InvariantCulture, $"\npublic alias {alias} = {of}\n");
+        }
+
+        foreach (var handle in handles) {
+            var name = Identifier(handle);
+            var kind = dispatchable.Contains(handle) ? "a handle C passes its functions" : "a handle";
+            body.Append(CultureInfo.InvariantCulture, $"""
+
+                /// C's '{handle}': {kind}, the address of what C alone knows.
+                public struct {name}: Equatable {"{"}
+                    public var raw: RawPtr<Opaque>
+
+                    public init(raw: RawPtr<Opaque>) {"{"}
+                        self.raw = raw
+                    {"}"}
+
+                    public static var null: {name} => {name}(raw: RawPtr<Opaque>.null)
+
+                    public var isNull: Bool => raw.isNull
+
+                    public operator == (lhs: {name}, rhs: {name}) -> Bool => lhs.raw == rhs.raw
+                {"}"}
+
+                """);
+        }
+
+        // Function-pointer typedefs: the CFunction type, by their name.
+        foreach (var node in own.Where(static n => Kind(n) == "TypedefDecl" && n["name"] is not null)) {
+            var name = node["name"]!.GetValue<string>();
+            if (context.Named.ContainsKey(name) || context.Structs.ContainsValue(Identifier(name)) || context.Enums.ContainsValue(Identifier(name))) {
+                continue;
+            }
+
+            var mapped = MapSpelling(Strip(node["type"]!["qualType"]!.GetValue<string>()), context, unbindable, 1);
+            if (mapped.Sable is { } function && function.StartsWith("CFunction<", StringComparison.Ordinal)) {
+                body.Append(CultureInfo.InvariantCulture, $"\npublic alias {Identifier(name)} = {function}\n");
+                context.Named[name] = Mapped.Of(Identifier(name)) with { Pointer = true };
+            }
+        }
+
         // Which types pointers name is known once which structs are bound is.
         context.Opaque.Clear();
+        var chained = false;
         foreach (var node in structs) {
             var id = node["id"]!.GetValue<string>();
             var name = context.Structs[id];
             if (unbindable.TryGetValue(id, out var reason)) {
-                skipped.Add($"struct {name}: {reason}");
+                skipped.Add($"{node["tagUsed"]!.GetValue<string>()} {name}: {reason}");
                 continue;
             }
 
-            body.Append(CultureInfo.InvariantCulture, $"\npublic struct {name} {{\n");
-            foreach (var field in node["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl") ?? []) {
-                var fieldName = field["name"]?.GetValue<string>() is { Length: > 0 } f ? Identifier(f) : "_";
-                body.Append(CultureInfo.InvariantCulture, $"    public var {fieldName}: {Map(field["type"]!.AsObject(), context, unbindable).Sable}\n");
+            if (node["tagUsed"]!.GetValue<string>() == "union") {
+                Union(body, node, name, context, unbindable);
+                continue;
+            }
+
+            var fields = node["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl").ToList() ?? [];
+            var sType = fields is [{ } first, { } second, ..] && first["name"]?.GetValue<string>() == "sType" && second["name"]?.GetValue<string>() == "pNext"
+                ? StructureType(name, MapField(first, context, unbindable).Sable!, context)
+                : null;
+            var chainable = fields is [{ } f0, { } f1, ..] && f0["name"]?.GetValue<string>() == "sType" && f1["name"]?.GetValue<string>() == "pNext"
+                            && MapField(f1, context, unbindable).Sable == "RawPtr<Opaque>";
+            chained |= chainable;
+            body.Append(CultureInfo.InvariantCulture, $"\npublic struct {name}{(chainable ? ": Chainable" : "")} {{\n");
+            var accessors = new StringBuilder();
+            var units = 0;
+            for (var f = 0; f < fields.Count; f++) {
+                var field = fields[f];
+                if (field["isBitfield"] is not null) {
+                    // A run of bit-fields: the integers C packs them in, and a property for each.
+                    var run = fields.Skip(f).TakeWhile(static b => b["isBitfield"] is not null).ToList();
+                    foreach (var (unit, members) in BitUnits(run, context)) {
+                        var storage = $"bits{units++}";
+                        body.Append(CultureInfo.InvariantCulture, $"    public var {storage}: {unit} = 0\n");
+                        foreach (var (member, offset, width) in members) {
+                            BitField(accessors, member, storage, unit, offset, width, context, unbindable);
+                        }
+                    }
+
+                    f += run.Count - 1;
+                    continue;
+                }
+
+                var fieldName = field["name"]?.GetValue<string>() is { Length: > 0 } given ? Identifier(given) : "_";
+                var type = MapField(field, context, unbindable).Sable!;
+                var zero = f == 0 && sType is not null ? $".{sType}" : Zero(type, context);
+                body.Append(CultureInfo.InvariantCulture, $"    public var {fieldName}: {type} = {zero}\n");
+            }
+
+            body.Append(accessors);
+            if (chainable) {
+                body.Append("""
+
+                        /// Puts 'next' after this struct in its chain, in place of what 'pNext' pointed at.
+                        public mutating fn chain<T: Chainable>(_ next: RawPtr<T>) {
+                            pNext = next.cast(to: Opaque.self)
+                        }
+
+                    """);
             }
 
             body.Append("}\n");
+        }
+
+        if (chained) {
+            body.Append("\n/// A struct that starts with 'sType' and 'pNext': one a chain of them can hold.\npublic protocol Chainable { }\n");
         }
 
         // A struct's other name: 'typedef struct point Point'.
@@ -228,28 +502,13 @@ public static partial class Bindgen {
             var inner = node["inner"]?[0];
             var id = inner?["ownedTagDecl"]?["id"]?.GetValue<string>() ?? inner?["inner"]?[0]?["decl"]?["id"]?.GetValue<string>() ?? inner?["decl"]?["id"]?.GetValue<string>();
             var alias = Identifier(node["name"]!.GetValue<string>());
-            if (id is not null && !unbindable.ContainsKey(id) && context.Structs.TryGetValue(id, out var named) && alias != named
-                && !node["type"]!["qualType"]!.GetValue<string>().Contains('*') && !context.Structs.ContainsValue(alias)) {
+            if (id is not null && !unbindable.ContainsKey(id) && (context.Structs.TryGetValue(id, out var named) || context.Enums.TryGetValue(id, out named)) && alias != named
+                && !node["type"]!["qualType"]!.GetValue<string>().Contains('*') && !context.Structs.ContainsValue(alias) && !context.Enums.ContainsValue(alias)) {
                 body.Append(CultureInfo.InvariantCulture, $"\npublic alias {alias} = {named}\n");
             }
         }
 
-        // The constants: each enum's, then the header's integer #defines.
-        var constants = new StringBuilder();
-        foreach (var node in own.Where(static n => Kind(n) == "EnumDecl")) {
-            long next = 0;
-            foreach (var constant in node["inner"]?.AsArray().OfType<JsonObject>().Where(static c => Kind(c) == "EnumConstantDecl") ?? []) {
-                var value = constant["inner"]?.AsArray().OfType<JsonObject>().Select(static v => v["value"]?.GetValue<string>()).FirstOrDefault(static v => v is not null) is { } text
-                    ? long.Parse(text, CultureInfo.InvariantCulture)
-                    : next;
-                next = value + 1;
-                var name = constant["name"]!.GetValue<string>();
-                if (bound.Add(name)) {
-                    constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(name)}: CInt = {value}\n");
-                }
-            }
-        }
-
+        // The constants: those of anonymous enums, then the header's integer #defines.
         foreach (Match macro in IntegerMacro().Matches(headerText)) {
             var name = macro.Groups[1].Value;
             var text = macro.Groups[2].Value;
@@ -267,6 +526,7 @@ public static partial class Bindgen {
             body.Append('\n').Append(constants);
         }
 
+        var functions = new List<BoundFunction>();
         foreach (var node in own.Where(static n => Kind(n) == "FunctionDecl")) {
             var name = node["name"]!.GetValue<string>();
             if (node["storageClass"]?.GetValue<string>() == "static" || !bound.Add(name)) {
@@ -276,6 +536,7 @@ public static partial class Bindgen {
 
             var parameters = node["inner"]?.AsArray().OfType<JsonObject>().Where(static p => Kind(p) == "ParmVarDecl").ToList() ?? [];
             var declaration = new StringBuilder();
+            var list = new List<(string Name, string Type)>();
             string? why = null;
             var pointers = false;
             var used = new HashSet<string>(StringComparer.Ordinal);
@@ -292,15 +553,18 @@ public static partial class Bindgen {
                 }
 
                 pointers |= mapped.Pointer;
+                list.Add((parameter, mapped.Sable));
                 declaration.Append(p == 0 ? "" : ", ").Append(CultureInfo.InvariantCulture, $"_ {parameter}: {mapped.Sable}");
             }
 
+            var variadic = false;
             if (why is null && node["variadic"] is not null) {
                 if (parameters.Count == 0) {
                     why = "it takes variable arguments (...) alone";
                 } else {
                     declaration.Append(CultureInfo.InvariantCulture, $", _ {(used.Contains("rest") ? "rest_" : "rest")}: CVarArg...");
                     pointers = true; // how many there are, and of what types, only the caller knows
+                    variadic = true;
                 }
             }
 
@@ -326,7 +590,12 @@ public static partial class Bindgen {
             body.Append('\n');
             body.Append(sableName == name ? "@extern(\"c\")\n" : $"@extern(\"c\", \"{name}\")\n");
             body.Append(CultureInfo.InvariantCulture, $"public {(pointers ? "unsafe " : "")}fn {sableName}({declaration}){(result is null ? "" : $" -> {result}")}\n");
+            if (!variadic) {
+                functions.Add(new(name, sableName, list, result, list.Count > 0 ? list[0].Type : null));
+            }
         }
+
+        Dispatch(body, functions, handles.Where(dispatchable.Contains).Select(Identifier).ToList());
 
         // What is only pointed at: nothing is known of it here.
         var boundStructs = structs.Where(n => !unbindable.ContainsKey(n["id"]!.GetValue<string>())).Select(n => context.Structs[n["id"]!.GetValue<string>()]);
@@ -344,6 +613,265 @@ public static partial class Bindgen {
 
         return output.ToString();
     }
+
+    /// <summary>A record's or enum's name: its own, or the typedef's that owns it.</summary>
+    static string? OwnName(JsonObject node, List<JsonObject> own, int at) {
+        if (node["name"]?.GetValue<string>() is { Length: > 0 } named) {
+            return named;
+        }
+
+        var id = node["id"]!.GetValue<string>();
+        return own.Skip(at + 1).FirstOrDefault(t => Kind(t) == "TypedefDecl" && t["inner"]?[0]?["ownedTagDecl"]?["id"]?.GetValue<string>() == id)?["name"]?.GetValue<string>();
+    }
+
+    /// <summary>The first integer value under a node: a constant's initial value.</summary>
+    static string? FirstValue(JsonObject node) {
+        if (node["value"]?.GetValue<string>() is { } value && Kind(node) is "IntegerLiteral" or "ConstantExpr") {
+            return value;
+        }
+
+        foreach (var inner in node["inner"]?.AsArray().OfType<JsonObject>() ?? []) {
+            if (FirstValue(inner) is { } found) {
+                return found;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    ///     A chained struct's 'sType' constant: the case of the enum whose
+    ///     name, its words joined, is the struct's after the enum's own name
+    ///     (<c>VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO</c> for <c>VkInstanceCreateInfo</c>).
+    /// </summary>
+    static string? StructureType(string structure, string enumName, Context context) {
+        if (!context.Cases.TryGetValue(enumName, out var cases)) {
+            return null;
+        }
+
+        var shared = 0;
+        while (shared < Math.Min(structure.Length, enumName.Length) && structure[shared] == enumName[shared]) {
+            shared++;
+        }
+
+        // At a word's start: 'VkStructureType' and 'VkSubmitInfo' share 'Vk', not 'VkS'.
+        while (shared > 0 && shared < enumName.Length && !char.IsUpper(enumName[shared])) {
+            shared--;
+        }
+
+        var stem = enumName[shared..].ToLowerInvariant();
+        var wanted = structure.ToLowerInvariant();
+        foreach (var @case in cases) {
+            var key = @case.Replace("_", "", StringComparison.Ordinal).ToLowerInvariant();
+            var at = key.IndexOf(stem, StringComparison.Ordinal);
+            if (at > 0 && key.Remove(at, stem.Length) == wanted) {
+                return @case;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>The value a field of the type starts as: zero, null, none.</summary>
+    static string Zero(string type, Context context) {
+        if (type.EndsWith(']')) {
+            var open = type.LastIndexOf('[');
+            var count = int.Parse(type[(open + 1)..^1], CultureInfo.InvariantCulture);
+            return "[" + string.Join(", ", Enumerable.Repeat(Zero(type[..open], context), count)) + "]";
+        }
+
+        if (type.StartsWith("RawPtr<", StringComparison.Ordinal) || type.StartsWith("CFunction<", StringComparison.Ordinal)) {
+            return $"{type}.null";
+        }
+
+        return type switch {
+            "Bool" => "false",
+            "CFloat" or "CDouble" or "F32" or "F64" => "0.0",
+            _ => context.Kinds.TryGetValue(type, out var kind) ? kind switch {
+                    Declared.Flags => "[]",
+                    Declared.Enum => $"{type}(rawValue: 0)",
+                    Declared.Handle => $"{type}.null",
+                    _ => $"{type}()",
+                }
+                : context.Named.TryGetValue(type, out var named) && named.Pointer ? $"{type}.null"
+                : context.Named.ContainsKey(type) ? "[]"
+                : "0",
+        };
+    }
+
+    /// <summary>
+    ///     A union: storage as large and as aligned as C's — of floats when
+    ///     every member is floats of one kind, as C passes it then — and a
+    ///     property and an initialiser for each member.
+    /// </summary>
+    static void Union(StringBuilder body, JsonObject node, string name, Context context, IReadOnlyDictionary<string, string> unbindable) {
+        var layout = RecordLayout(node, context, 0);
+        var (element, size) = layout.Scalars switch {
+            "f32" => ("F32", 4),
+            "f64" => ("F64", 8),
+            _ => layout.Align switch { 1 => ("U8", 1), 2 => ("U16", 2), 4 => ("U32", 4), _ => ("U64", 8) },
+        };
+        var count = Math.Max(1, layout.Size / size);
+        var zero = "[" + string.Join(", ", Enumerable.Repeat(element is "F32" or "F64" ? "0.0" : "0", count)) + "]";
+        body.Append(CultureInfo.InvariantCulture, $"\n/// C's union '{name}': its storage, and each member's view of it.\npublic struct {name} {{\n");
+        body.Append(CultureInfo.InvariantCulture, $"    public var storage: {element}[{count}]\n\n    public init() {{\n        storage = {zero}\n    }}\n");
+        foreach (var field in node["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl") ?? []) {
+            var member = Identifier(field["name"]!.GetValue<string>());
+            var type = MapField(field, context, unbindable).Sable!;
+            body.Append(CultureInfo.InvariantCulture, $"\n    public init({member}: {type}) {{\n        storage = {zero}\n        self.{member} = {member}\n    }}\n");
+            string get;
+            string set;
+            if (type.EndsWith(']')) {
+                var open = type.LastIndexOf('[');
+                var of = type[..open];
+                var n = int.Parse(type[(open + 1)..^1], CultureInfo.InvariantCulture);
+                get = "[" + string.Join(", ", Enumerable.Range(0, n).Select(i => $"p.cast(to: {of}.self).load(at: {i})")) + "]";
+                set = string.Join("; ", Enumerable.Range(0, n).Select(i => $"p.cast(to: {of}.self).store(newValue[{i}], at: {i})"));
+            } else {
+                get = $"p.cast(to: {type}.self).load()";
+                set = $"p.cast(to: {type}.self).store(newValue)";
+            }
+
+            body.Append(CultureInfo.InvariantCulture, $$"""
+
+                    public var {{member}}: {{type}} {
+                        get {
+                            var copy = self
+                            return Memory.withPointer(to: &copy) { (p: RawPtr<{{name}}>) -> {{type}} in unsafe { return {{get}} } }
+                        }
+                        set {
+                            Memory.withPointer(to: &self) { (p: RawPtr<{{name}}>) in unsafe { {{set}} } }
+                        }
+                    }
+
+                """);
+        }
+
+        body.Append("}\n");
+    }
+
+    /// <summary>A run of bit-fields as the units C packs them in: each unit's type, and each field's offset and width in it.</summary>
+    static List<(string Unit, List<(JsonObject Field, int Offset, int Width)> Members)> BitUnits(List<JsonObject> run, Context context) {
+        var units = new List<(string Unit, List<(JsonObject Field, int Offset, int Width)> Members)>();
+        var used = int.MaxValue;
+        var bits = 0;
+        foreach (var field in run) {
+            var width = int.Parse(FirstValue(field) ?? "0", CultureInfo.InvariantCulture);
+            var size = Layout(Strip(field["type"]!["qualType"]!.GetValue<string>()), context, 0).Size * 8;
+            if (units.Count == 0 || size != bits || used + width > bits) {
+                bits = size;
+                used = 0;
+                units.Add(($"U{size}", []));
+            }
+
+            units[^1].Members.Add((field, used, width));
+            used += width;
+        }
+
+        return units;
+    }
+
+    /// <summary>A bit-field's property: its bits of the unit, as the integer it is declared.</summary>
+    static void BitField(StringBuilder accessors, JsonObject field, string storage, string unit, int offset, int width, Context context, IReadOnlyDictionary<string, string> unbindable) {
+        if (field["name"]?.GetValue<string>() is not { Length: > 0 } given) {
+            return; // padding
+        }
+
+        var name = Identifier(given);
+        var declared = Map(field["type"]!.AsObject(), context, unbindable).Sable ?? unit;
+        var type = context.Kinds.ContainsKey(declared) || context.Named.ContainsKey(declared) ? unit : declared;
+        var bits = int.Parse(unit[1..], CultureInfo.InvariantCulture);
+        var all = bits == 64 ? ulong.MaxValue : (1UL << bits) - 1;
+        var ones = width == 64 ? ulong.MaxValue : (1UL << width) - 1;
+        var mask = ones.ToString(CultureInfo.InvariantCulture);
+        var keep = (all & ~(ones << offset)).ToString(CultureInfo.InvariantCulture);
+        var signed = type is "CInt" or "CShort" or "CLong" or "CLongLong" or "CSignedChar" or "I8" or "I16" or "I32" or "I64";
+        var get = signed
+            ? $"{type}.truncating(I{bits}.truncating({storage} << {bits - offset - width}) >> {bits - width})"
+            : $"{type}.truncating(({storage} >> {offset}) & {mask})";
+        accessors.Append(CultureInfo.InvariantCulture, $$"""
+
+                public var {{name}}: {{type}} {
+                    get => {{get}}
+                    set {
+                        {{storage}} = ({{storage}} & {{keep}}) | (({{unit}}.truncating(newValue) & {{mask}}) << {{offset}})
+                    }
+                }
+
+            """);
+    }
+
+    /// <summary>
+    ///     The dispatch tables: for each loader <c>…Get&lt;H&gt;ProcAddr(H, name)</c>,
+    ///     a struct <c>&lt;H&gt;Dispatch</c> of the functions of H, loaded as it is made.
+    /// </summary>
+    static void Dispatch(StringBuilder body, List<BoundFunction> functions, List<string> handles) {
+        var loaders = functions.Where(f => Loader().IsMatch(f.Name) && f.Parameters.Count == 2 && f.Parameters[1].Type == "RawPtr<CChar>"
+                                           && handles.Contains(f.Parameters[0].Type) && f.Result is not null)
+            .OrderBy(f => handles.IndexOf(f.Parameters[0].Type)).ToList();
+        if (loaders.Count == 0) {
+            return;
+        }
+
+        // A handle's functions are its loader's, or the loader's of the handle before it that has one.
+        BoundFunction LoaderOf(BoundFunction function) {
+            // Another handle's loader is found by the one before it: 'vkGetDeviceProcAddr' by the instance's.
+            if (loaders.IndexOf(function) is > 0 and var index) {
+                return loaders[index - 1];
+            }
+
+            var at = function.FirstType is { } first ? handles.IndexOf(first) : -1;
+            return at < 0 ? loaders[0] : loaders.LastOrDefault(l => handles.IndexOf(l.Parameters[0].Type) <= at) ?? loaders[0];
+        }
+
+        foreach (var loader in loaders) {
+            var handle = loader.Parameters[0].Type;
+            var table = $"{handle}Dispatch";
+            var members = functions.Where(f => !ReferenceEquals(f, loader) && LoaderOf(f) == loader).ToList();
+            var load = $"({handle}, RawPtr<CChar>) -> {loader.Result}";
+            body.Append(CultureInfo.InvariantCulture, $"\n/// The functions of '{handle}'{(ReferenceEquals(loader, loaders[0]) ? ", and of no handle," : "")} as '{loader.Name}' finds them, each made a\n/// function value once: none where it found none. A method of each calls it.\n");
+            body.Append(CultureInfo.InvariantCulture, $"public struct {table} {{\n");
+            foreach (var function in members) {
+                body.Append(CultureInfo.InvariantCulture, $"    public var PFN_{function.Name}: ({FunctionType(function)})?\n");
+            }
+
+            body.Append(CultureInfo.InvariantCulture, $$"""
+
+                    /// Each function '{{loader.Name}}' gives for 'handle'.
+                    public unsafe init(_ handle: {{handle}}, _ loader: {{load}}) {
+
+                """);
+            foreach (var function in members) {
+                body.Append(CultureInfo.InvariantCulture, $"        PFN_{function.Name} = {table}.find(loader, handle, \"{function.Name}\")\n");
+            }
+
+            body.Append(CultureInfo.InvariantCulture, $$"""
+                    }
+
+                    unsafe static fn find<F: CSignature>(_ loader: {{load}}, _ handle: {{handle}}, _ name: String) -> F? {
+                        let found = name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return loader(handle, text.pointer).pointer } }
+                        if found.isNull {
+                            return none
+                        }
+                        unsafe {
+                            return CFunction<F>(pointer: found).function()
+                        }
+                    }
+
+                """);
+            foreach (var function in members) {
+                var parameters = string.Join(", ", function.Parameters.Select(static p => $"_ {p.Name}: {p.Type}"));
+                var arguments = string.Join(", ", function.Parameters.Select(static p => p.Name));
+                body.Append(CultureInfo.InvariantCulture, $"\n    public unsafe fn {function.SableName}({parameters}){(function.Result is null ? "" : $" -> {function.Result}")} {{\n");
+                body.Append(CultureInfo.InvariantCulture, $"        {(function.Result is null ? "" : "return ")}PFN_{function.Name}!({arguments})\n    }}\n");
+            }
+
+            body.Append("}\n");
+        }
+    }
+
+    static string FunctionType(BoundFunction function) =>
+        $"({string.Join(", ", function.Parameters.Select(static p => p.Type))}) -> {function.Result ?? "()"}";
 
     static string? Kind(JsonObject node) => node["kind"]?.GetValue<string>();
 
@@ -367,9 +895,32 @@ public static partial class Bindgen {
         return MapSpelling(spelled, context, unbindable, depth);
     }
 
+    [GeneratedRegex(@"^(.+?)\s*((?:\[\d+\])+)$")]
+    private static partial Regex ArrayType();
+
+    /// <summary>A struct's field: as a parameter is, or an inline array, <c>CFloat[4]</c>, of C's array.</summary>
+    static Mapped MapField(JsonObject field, Context context, IReadOnlyDictionary<string, string> unbindable) {
+        var spelled = Strip(field["type"]!["qualType"]!.GetValue<string>());
+        if (ArrayType().Match(spelled) is not { Success: true } array) {
+            return MapSpelling(spelled, context, unbindable, 0);
+        }
+
+        var count = Regex.Matches(array.Groups[2].Value, @"\d+").Aggregate(1L, static (n, m) => n * long.Parse(m.Value, CultureInfo.InvariantCulture));
+        var element = MapSpelling(Strip(array.Groups[1].Value), context, unbindable, 0);
+        if (element.Sable is null) {
+            return element;
+        }
+
+        return count is <= 0 or > 1 << 20 ? Mapped.No($"an array of {count} elements") : element with { Sable = $"{element.Sable}[{count}]" };
+    }
+
     static Mapped MapSpelling(string spelled, Context context, IReadOnlyDictionary<string, string> unbindable, int depth) {
         if (depth > 32) {
             return Mapped.No("a typedef that never ends");
+        }
+
+        if (context.Named.TryGetValue(spelled, out var named)) {
+            return named;
         }
 
         if (spelled is "va_list" or "__builtin_va_list" or "__gnuc_va_list" or "__va_list_tag") {
@@ -407,7 +958,11 @@ public static partial class Bindgen {
 
         if (context.StructByName.TryGetValue(spelled, out var structName)) {
             var id = context.Structs.First(s => s.Value == structName).Key;
-            return unbindable.ContainsKey(id) ? Mapped.No($"struct {structName}, which is not bound") : Struct(structName, context);
+            return unbindable.ContainsKey(id) ? Mapped.No($"{spelled.Split(' ')[0]} {structName}, which is not bound") : Struct(structName, context);
+        }
+
+        if (context.EnumByName.TryGetValue(spelled, out var enumName)) {
+            return Mapped.Of(enumName);
         }
 
         if (spelled.StartsWith("enum ", StringComparison.Ordinal)) {
@@ -415,7 +970,7 @@ public static partial class Bindgen {
         }
 
         if (spelled.StartsWith("union ", StringComparison.Ordinal)) {
-            return Mapped.No($"a union ({spelled})");
+            return Mapped.No($"a union this header does not define ({spelled})");
         }
 
         if (spelled.StartsWith("struct ", StringComparison.Ordinal)) {
@@ -426,8 +981,12 @@ public static partial class Bindgen {
             // A typedef of a struct or enum is that struct or enum, by clang's id.
             var inner = typedef["inner"]?[0];
             var declared = inner?["ownedTagDecl"]?["id"]?.GetValue<string>() ?? inner?["inner"]?[0]?["decl"]?["id"]?.GetValue<string>();
-            if (declared is not null && context.Structs.TryGetValue(declared, out var named)) {
-                return unbindable.ContainsKey(declared) ? Mapped.No($"struct {named}, which is not bound") : Struct(named, context);
+            if (declared is not null && context.Structs.TryGetValue(declared, out var record)) {
+                return unbindable.ContainsKey(declared) ? Mapped.No($"{record}, which is not bound") : Struct(record, context);
+            }
+
+            if (declared is not null && context.Enums.TryGetValue(declared, out var enumType)) {
+                return Mapped.Of(enumType);
             }
 
             if (declared is not null && context.EnumIds.Contains(declared)) {
@@ -516,6 +1075,101 @@ public static partial class Bindgen {
 
         var type = $"({string.Join(", ", mapped.Select(static m => m.Sable))}) -> {(returned.Sable == "void" ? "()" : returned.Sable)}";
         return Mapped.Of($"CFunction<{type}>") with { Pointer = true };
+    }
+
+    /// <summary>A C type's size, alignment and scalars, on a 64-bit target.</summary>
+    static CLayout Layout(string spelled, Context context, int depth) {
+        if (depth > 32) {
+            return new(0, 1, "int");
+        }
+
+        if (spelled.EndsWith('*') || spelled.Contains("(*", StringComparison.Ordinal)) {
+            return new(8, 8, "int");
+        }
+
+        if (ArrayType().Match(spelled) is { Success: true } array) {
+            var count = Regex.Matches(array.Groups[2].Value, @"\d+").Aggregate(1, static (n, m) => n * int.Parse(m.Value, CultureInfo.InvariantCulture));
+            var element = Layout(Strip(array.Groups[1].Value), context, depth + 1);
+            return element with { Size = element.Size * count };
+        }
+
+        var size = spelled switch {
+            "char" or "signed char" or "unsigned char" or "_Bool" or "bool" or "int8_t" or "uint8_t" => 1,
+            "short" or "unsigned short" or "short int" or "unsigned short int" or "int16_t" or "uint16_t" => 2,
+            "int" or "unsigned" or "unsigned int" or "signed" or "signed int" or "int32_t" or "uint32_t" or "wchar_t" => OperatingSystem.IsWindows() && spelled == "wchar_t" ? 2 : 4,
+            "long" or "unsigned long" or "long int" or "unsigned long int" => OperatingSystem.IsWindows() ? 4 : 8,
+            "long long" or "unsigned long long" or "long long int" or "unsigned long long int" or "int64_t" or "uint64_t"
+                or "size_t" or "ssize_t" or "uintptr_t" or "intptr_t" or "ptrdiff_t" => 8,
+            _ => 0,
+        };
+        if (size > 0) {
+            return new(size, size, "int");
+        }
+
+        if (spelled == "float") {
+            return new(4, 4, "f32");
+        }
+
+        if (spelled == "double") {
+            return new(8, 8, "f64");
+        }
+
+        if (spelled.StartsWith("enum ", StringComparison.Ordinal)) {
+            return new(4, 4, "int");
+        }
+
+        if (context.Records.Values.FirstOrDefault(r => $"{r["tagUsed"]?.GetValue<string>()} {r["name"]?.GetValue<string>()}" == spelled) is { } named) {
+            return RecordLayout(named, context, depth + 1);
+        }
+
+        if (context.Typedefs.TryGetValue(spelled, out var typedef)) {
+            var inner = typedef["inner"]?[0];
+            var declared = inner?["ownedTagDecl"]?["id"]?.GetValue<string>() ?? inner?["inner"]?[0]?["decl"]?["id"]?.GetValue<string>();
+            if (declared is not null && context.Records.TryGetValue(declared, out var record)) {
+                return RecordLayout(record, context, depth + 1);
+            }
+
+            if (declared is not null && (context.Enums.ContainsKey(declared) || context.EnumIds.Contains(declared))) {
+                return new(4, 4, "int");
+            }
+
+            var underlying = typedef["type"]!["desugaredQualType"]?.GetValue<string>() ?? typedef["type"]!["qualType"]!.GetValue<string>();
+            if (Strip(underlying) != spelled) {
+                return Layout(Strip(underlying), context, depth + 1);
+            }
+        }
+
+        return new(0, 1, "int");
+    }
+
+    /// <summary>A struct's or union's layout as C makes it: fields in order, each at its alignment; a union's members over each other.</summary>
+    static CLayout RecordLayout(JsonObject record, Context context, int depth) {
+        var union = record["tagUsed"]?.GetValue<string>() == "union";
+        var fields = record["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl").ToList() ?? [];
+        var (size, align) = (0, 1);
+        string? scalars = null;
+        for (var f = 0; f < fields.Count; f++) {
+            CLayout layout;
+            if (fields[f]["isBitfield"] is not null) {
+                var run = fields.Skip(f).TakeWhile(static b => b["isBitfield"] is not null).ToList();
+                f += run.Count - 1;
+                foreach (var (unit, _) in BitUnits(run, context)) {
+                    var bytes = int.Parse(unit[1..], CultureInfo.InvariantCulture) / 8;
+                    size = (size + bytes - 1) / bytes * bytes + bytes;
+                    align = Math.Max(align, bytes);
+                }
+
+                scalars = scalars is null or "int" ? "int" : "mixed";
+                continue;
+            }
+
+            layout = Layout(Strip(fields[f]["type"]!["qualType"]!.GetValue<string>()), context, depth + 1);
+            scalars = scalars is null || scalars == layout.Scalars ? layout.Scalars : "mixed";
+            align = Math.Max(align, layout.Align);
+            size = union ? Math.Max(size, layout.Size) : (size + layout.Align - 1) / layout.Align * layout.Align + layout.Size;
+        }
+
+        return new((size + align - 1) / align * align, align, scalars ?? "int");
     }
 
     /// <summary>A C type's spelling without the qualifiers that do not change how it is passed.</summary>

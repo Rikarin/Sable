@@ -266,7 +266,7 @@ public sealed partial class LlvmEmitter {
 
             if (!_blocks.TryGetValue((function.Name, scope), out var node)) {
                 var (parent, line, column) = function.Scopes[scope - 1];
-                _blocks[(function.Name, scope)] = node = Node($"!DILexicalBlock(scope: {Scope(function, parent)}, file: {FileOf(function)}, line: {line}, column: {column})", distinct: true);
+                _blocks[(function.Name, scope)] = node = Node($"!DILexicalBlock(scope: {Scope(function, parent)}, file: {FileOf(function)}, line: {line}, column: {Column(column)})", distinct: true);
             }
 
             return node;
@@ -283,11 +283,14 @@ public sealed partial class LlvmEmitter {
         public string Location(SilFunction function, SilLocation location) {
             var here = Location(location.Line, location.Column, Scope(function, location.Scope));
             for (var at = location; at.Inlined is { } inlined; at = inlined.At) {
-                here = Node($"!DILocation(line: {inlined.At.Line}, column: {inlined.At.Column}, scope: {Scope(inlined.Callee, inlined.At.Scope)}, inlinedAt: {here})");
+                here = Node($"!DILocation(line: {inlined.At.Line}, column: {Column(inlined.At.Column)}, scope: {Scope(inlined.Callee, inlined.At.Scope)}, inlinedAt: {here})");
             }
 
             return here;
         }
+
+        /// <summary>A column as DWARF keeps one, 16 bits: one further along a long line (generated code's) is the last there is.</summary>
+        static int Column(int column) => Math.Min(column, ushort.MaxValue);
 
         readonly List<string> _globals = [];
 
@@ -313,7 +316,7 @@ public sealed partial class LlvmEmitter {
         }
 
         public string Location(int line, int column, string scope) =>
-            Node($"!DILocation(line: {line}, column: {column}, scope: {scope})");
+            Node($"!DILocation(line: {line}, column: {Column(column)}, scope: {scope})");
 
         /// <summary>
         ///     A local or a parameter. One the compiler added, whose name

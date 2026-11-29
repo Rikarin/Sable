@@ -616,6 +616,226 @@ public sealed class InteropTests {
         }
     }
 
+    // Structs with inline arrays in them, and unions as their storage (as
+    // bindgen binds them), of floats, of integers and of both: of one to four
+    // elements, which go in registers, and larger, which go through memory.
+    const string ArrayC = """
+                          #include <stdint.h>
+                          typedef struct { float q[4]; } Q4;
+                          typedef struct { double d[2]; } D2;
+                          typedef struct { float q[3]; } F3;
+                          typedef struct { float f[2]; int32_t n; } FN;
+                          typedef struct { int32_t i[4]; } I4;
+                          typedef struct { int8_t b[3]; } B3;
+                          typedef struct { float q[5]; } F5;
+                          typedef struct { int64_t a[3]; } L3;
+                          typedef struct { struct { float r[2]; } m[2]; } M22;
+                          typedef union { float f; uint32_t u; } FU;
+                          typedef union { float a[2]; float b; } FF;
+                          Q4 c_q4(Q4 v, float k) { Q4 r; for (int i = 0; i < 4; i++) r.q[i] = v.q[3 - i] * k; return r; }
+                          D2 c_d2(D2 v) { D2 r = {{ v.d[1], v.d[0] + 0.5 }}; return r; }
+                          F3 c_f3(F3 v) { F3 r = {{ v.q[2], v.q[0], v.q[1] + 0.25f }}; return r; }
+                          FN c_fn(FN v) { FN r = {{ v.f[1], v.f[0] }, v.n * 3}; return r; }
+                          I4 c_i4(I4 v) { I4 r; for (int i = 0; i < 4; i++) r.i[i] = v.i[i] * 10 + i; return r; }
+                          B3 c_b3(B3 v) { B3 r = {{ (int8_t)(v.b[2] - 1), v.b[0], (int8_t)-v.b[1] }}; return r; }
+                          F5 c_f5(F5 v) { F5 r; for (int i = 0; i < 5; i++) r.q[i] = v.q[i] + (float)i; return r; }
+                          L3 c_l3(L3 v, int64_t by) { L3 r = {{ v.a[0] + by, v.a[1] * by, v.a[2] - by }}; return r; }
+                          M22 c_m22(M22 v) { M22 r = {{ {{ v.m[0].r[0], v.m[1].r[0] }}, {{ v.m[0].r[1], v.m[1].r[1] }} }}; return r; }
+                          FU c_fu(FU v) { FU r; r.u = v.u ^ 0x80000000u; return r; }
+                          FF c_ff(FF v) { FF r = {{ v.a[1], v.a[0] * 2 }}; return r; }
+                          Q4 sable_q4(Q4 v);
+                          FN sable_fn(FN v);
+                          F5 sable_f5(F5 v);
+                          I4 sable_i4(I4 v, int32_t by);
+                          FF sable_ff(FF v);
+                          Q4 c_via_q4(Q4 v) { return sable_q4(v); }
+                          FN c_via_fn(FN v) { return sable_fn(v); }
+                          F5 c_via_f5(F5 v) { return sable_f5(v); }
+                          I4 c_via_i4(I4 v) { return sable_i4(v, 7); }
+                          FF c_via_ff(FF v) { return sable_ff(v); }
+                          """;
+
+    const string ArrayProgram = """
+                                module Main
+
+                                struct Q4 {
+                                    var q: F32[4]
+                                }
+                                struct D2 {
+                                    var d: F64[2]
+                                }
+                                struct F3 {
+                                    var q: F32[3]
+                                }
+                                struct FN {
+                                    var f: F32[2]
+                                    var n: I32
+                                }
+                                struct I4 {
+                                    var i: I32[4]
+                                }
+                                struct B3 {
+                                    var b: I8[3]
+                                }
+                                struct F5 {
+                                    var q: F32[5]
+                                }
+                                struct L3 {
+                                    var a: Int[3]
+                                }
+                                struct Row {
+                                    var r: F32[2]
+                                }
+                                struct M22 {
+                                    var m: Row[2]
+                                }
+                                struct FU {
+                                    var storage: U32[1]
+                                }
+                                struct FF {
+                                    var storage: F32[2]
+                                }
+
+                                @extern("c")
+                                fn c_q4(_ v: Q4, _ k: F32) -> Q4
+                                @extern("c")
+                                fn c_d2(_ v: D2) -> D2
+                                @extern("c")
+                                fn c_f3(_ v: F3) -> F3
+                                @extern("c")
+                                fn c_fn(_ v: FN) -> FN
+                                @extern("c")
+                                fn c_i4(_ v: I4) -> I4
+                                @extern("c")
+                                fn c_b3(_ v: B3) -> B3
+                                @extern("c")
+                                fn c_f5(_ v: F5) -> F5
+                                @extern("c")
+                                fn c_l3(_ v: L3, _ by: Int) -> L3
+                                @extern("c")
+                                fn c_m22(_ v: M22) -> M22
+                                @extern("c")
+                                fn c_fu(_ v: FU) -> FU
+                                @extern("c")
+                                fn c_ff(_ v: FF) -> FF
+                                @extern("c")
+                                fn c_via_q4(_ v: Q4) -> Q4
+                                @extern("c")
+                                fn c_via_fn(_ v: FN) -> FN
+                                @extern("c")
+                                fn c_via_f5(_ v: F5) -> F5
+                                @extern("c")
+                                fn c_via_i4(_ v: I4) -> I4
+                                @extern("c")
+                                fn c_via_ff(_ v: FF) -> FF
+
+                                @export("sable_q4")
+                                fn q4(_ v: Q4) -> Q4 => Q4(q: [v.q[1], v.q[0], v.q[3] + 1.0, v.q[2]])
+                                @export("sable_fn")
+                                fn fn_(_ v: FN) -> FN => FN(f: [v.f[0] + 0.5, v.f[1]], n: v.n - 1)
+                                @export("sable_f5")
+                                fn f5(_ v: F5) -> F5 => F5(q: [v.q[4], v.q[3], v.q[2], v.q[1], v.q[0]])
+                                @export("sable_i4")
+                                fn i4(_ v: I4, _ by: I32) -> I4 => I4(i: [v.i[0] + by, v.i[1] + by, v.i[2] - by, v.i[3]])
+                                @export("sable_ff")
+                                fn ff(_ v: FF) -> FF => FF(storage: [v.storage[1], v.storage[0] + 1.0])
+
+                                fn main() {
+                                    let q = c_q4(Q4(q: [1.0, 2.0, 3.0, 4.0]), 2.0)
+                                    print("q4 \(q.q[0]) \(q.q[1]) \(q.q[2]) \(q.q[3])")
+                                    let d = c_d2(D2(d: [1.5, 2.5]))
+                                    print("d2 \(d.d[0]) \(d.d[1])")
+                                    let f3 = c_f3(F3(q: [1.0, 2.0, 3.0]))
+                                    print("f3 \(f3.q[0]) \(f3.q[1]) \(f3.q[2])")
+                                    let n = c_fn(FN(f: [1.5, 2.5], n: 7))
+                                    print("fn \(n.f[0]) \(n.f[1]) \(n.n)")
+                                    let i = c_i4(I4(i: [1, 2, 3, 4]))
+                                    print("i4 \(i.i[0]) \(i.i[1]) \(i.i[2]) \(i.i[3])")
+                                    let b = c_b3(B3(b: [5, -6, 7]))
+                                    print("b3 \(b.b[0]) \(b.b[1]) \(b.b[2])")
+                                    let f5 = c_f5(F5(q: [1.0, 2.0, 3.0, 4.0, 5.0]))
+                                    print("f5 \(f5.q[0]) \(f5.q[1]) \(f5.q[2]) \(f5.q[3]) \(f5.q[4])")
+                                    let l = c_l3(L3(a: [10, 20, 30]), 3)
+                                    print("l3 \(l.a[0]) \(l.a[1]) \(l.a[2])")
+                                    let m = c_m22(M22(m: [Row(r: [1.0, 2.0]), Row(r: [3.0, 4.0])]))
+                                    print("m22 \(m.m[0].r[0]) \(m.m[0].r[1]) \(m.m[1].r[0]) \(m.m[1].r[1])")
+                                    let u = c_fu(FU(storage: [1065353216]))
+                                    print("fu \(u.storage[0])")
+                                    let ff = c_ff(FF(storage: [1.5, 2.5]))
+                                    print("ff \(ff.storage[0]) \(ff.storage[1])")
+                                    let vq = c_via_q4(Q4(q: [1.0, 2.0, 3.0, 4.0]))
+                                    print("via q4 \(vq.q[0]) \(vq.q[1]) \(vq.q[2]) \(vq.q[3])")
+                                    let vn = c_via_fn(FN(f: [1.0, 2.0], n: 9))
+                                    print("via fn \(vn.f[0]) \(vn.f[1]) \(vn.n)")
+                                    let v5 = c_via_f5(F5(q: [1.0, 2.0, 3.0, 4.0, 5.0]))
+                                    print("via f5 \(v5.q[0]) \(v5.q[1]) \(v5.q[2]) \(v5.q[3]) \(v5.q[4])")
+                                    let vi = c_via_i4(I4(i: [1, 2, 3, 4]))
+                                    print("via i4 \(vi.i[0]) \(vi.i[1]) \(vi.i[2]) \(vi.i[3])")
+                                    let vf = c_via_ff(FF(storage: [1.5, 2.5]))
+                                    print("via ff \(vf.storage[0]) \(vf.storage[1])")
+                                }
+                                """;
+
+    const string ArrayOutput = """
+                               q4 8.0 6.0 4.0 2.0
+                               d2 2.5 2.0
+                               f3 3.0 1.0 2.25
+                               fn 2.5 1.5 21
+                               i4 10 21 32 43
+                               b3 6 5 6
+                               f5 1.0 3.0 5.0 7.0 9.0
+                               l3 13 60 27
+                               m22 1.0 3.0 2.0 4.0
+                               fu 3212836864
+                               ff 2.5 3.0
+                               via q4 2.0 1.0 5.0 3.0
+                               via fn 1.5 2.0 8
+                               via f5 5.0 4.0 3.0 2.0 1.0
+                               via i4 8 9 -4 4
+                               via ff 2.5 2.5
+
+                               """;
+
+    /// <summary>
+    ///     A struct with an inline array in it, and a union as its storage,
+    ///     crosses by value both ways as C's compiler passes it (#398): on
+    ///     arm64 four floats are a homogeneous aggregate in v0–v3, on x86-64
+    ///     they are two SSE eightbytes; larger ones go through memory. Run on
+    ///     this machine, and on x86-64 where this one can run it (natively,
+    ///     or under Rosetta).
+    /// </summary>
+    [Fact]
+    public void InlineArraysAndUnionsCrossAsCs() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        Assert.Equal(ArrayOutput, BuildWithC(ArrayProgram, ArrayC));
+        if (NativeTarget.Host.Arch != "x86_64" && OperatingSystem.IsMacOS() && Rosetta()) {
+            Assert.Equal(ArrayOutput, BuildWithC(ArrayProgram, ArrayC, NativeTarget.Of("x86_64-apple-darwin")));
+        }
+    }
+
+    /// <summary>The declarations each target's C has for structs with inline arrays: as clang declares them.</summary>
+    [Theory]
+    [InlineData("aarch64-apple-darwin", "declare [4 x float] @\"c_q4\"([4 x float], float)")]
+    [InlineData("aarch64-apple-darwin", "declare [2 x i64] @\"c_fn\"([2 x i64])")]
+    [InlineData("aarch64-apple-darwin", "declare void @\"c_f5\"(ptr sret({ [5 x float] }) align 8, ptr noundef)")]
+    [InlineData("x86_64-unknown-linux-gnu", "declare { <2 x float>, <2 x float> } @\"c_q4\"({ <2 x float>, <2 x float> }, float)")]
+    [InlineData("x86_64-unknown-linux-gnu", "declare { <2 x float>, i32 } @\"c_fn\"({ <2 x float>, i32 })")]
+    [InlineData("x86_64-pc-windows-msvc", "declare void @\"c_q4\"(ptr sret({ [4 x float] }) align 8, ptr noundef, float)")]
+    [InlineData("x86_64-unknown-linux-gnu", "declare <2 x float> @\"c_ff\"(<2 x float>)")]
+    [InlineData("x86_64-unknown-linux-gnu", "declare void @\"c_f5\"(ptr sret({ [5 x float] }) align 8, ptr byval({ [5 x float] }) align 8)")]
+    [InlineData("x86_64-pc-windows-msvc", "declare i64 @\"c_ff\"(i64)")]
+    [InlineData("x86_64-pc-windows-msvc", "declare void @\"c_fn\"(ptr sret({ [2 x float], i32 }) align 8, ptr noundef)")]
+    public void EachTargetPassesInlineArraysAsItsC(string triple, string declaration) {
+        var target = NativeTarget.Of(triple);
+        var tree = SyntaxTree.Parse(new SourceText(ArrayProgram, "test.sb"), Pipeline.ParseOptionsFor(true, target));
+        var result = Pipeline.Compile([tree], target: target);
+        Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+        Assert.Contains(declaration + "\n", result.LlvmIr!, StringComparison.Ordinal);
+    }
+
     /// <summary>A pointer is C's pointer on every target, WebAssembly's 32 bits among them.</summary>
     [Theory]
     [InlineData("x86_64-unknown-linux-gnu")]

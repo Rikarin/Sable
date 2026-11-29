@@ -44,7 +44,9 @@ public class BuildCommand : Command {
           --exclusivity=...  keep the dynamic exclusivity checks, or drop them; by default
                              kept in a debug or -O0 build, dropped in an optimised one
           --target <triple>  build for another machine: aarch64-unknown-linux-gnu, x86_64-apple-darwin,
-                             x86_64-pc-windows-msvc, wasm32-wasi, ... (default: this one)
+                             x86_64-pc-windows-msvc, wasm32-wasi, arm64-apple-ios-simulator (also
+                             written out as <output>.app, signed ad hoc), aarch64-linux-android, ...
+                             (default: this one)
           --min-os <v>       the oldest version of the target's system to build for, "14" or
                              "10.0.19041" (default: macOS 13, Windows 10; or the triple's own,
                              arm64-apple-macosx14.0): what @available is checked against
@@ -193,7 +195,17 @@ public class BuildCommand : Command {
         var output = options.Output ?? (LibraryKindOf(options.Emit) is { } kind
             ? NativeBuild.LibraryFileName(name, kind, target)
             : name + (options.Emit == "obj" ? ".o" : target.ExecutableSuffix));
-        return Build(options, output) is { } failure ? Math.Max(failure, 0) : 0;
+        if (Build(options, output) is { } failure) {
+            return Math.Max(failure, 0);
+        }
+
+        // An iOS program is an app: its executable, packaged and signed beside it.
+        if (target.Platform == NativePlatform.IOS && options.Emit is null && DeviceRun.AppBundle(output, target, out var error) is null) {
+            Console.Error.WriteLine($"sable: {error}");
+            return 1;
+        }
+
+        return 0;
     }
 
     /// <summary>The library <c>--emit</c> asks for, if it asks for one.</summary>
@@ -428,11 +440,14 @@ public sealed class RunCommand : BuildCommand {
 
     public override string Usage => """
         usage: sable run [--release] [--features <a,b>] [-p <package>] [--bin <name>] [-- <arguments>]
-               sable run <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [-g] [--exclusivity=checked|unchecked] [-- <arguments>]
+               sable run <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [-g] [--exclusivity=checked|unchecked] [--target <triple>] [-- <arguments>]
 
         Without a file, builds and runs the package's binary (see 'sable build --help').
 
           what follows '--' is passed to the program
+          --target <triple>  build for a phone and run it there: arm64-apple-ios-simulator on a booted
+                             simulator (SABLE_IOS_SIMULATOR names one), aarch64-linux-android on the
+                             device or emulator adb lists (ANDROID_SERIAL names one)
         """;
 
     protected override bool TakesProgramArguments => true;
@@ -446,9 +461,23 @@ public sealed class RunCommand : BuildCommand {
             return BadUsage();
         }
 
-        var executable = Path.Combine(Path.GetTempPath(), $"sable-run-{Guid.NewGuid():N}{NativeTarget.Host.ExecutableSuffix}");
+        var target = options.Target ?? NativeTarget.Host;
+        var executable = Path.Combine(Path.GetTempPath(), $"sable-run-{Guid.NewGuid():N}{target.ExecutableSuffix}");
         try {
-            return Build(options, executable) is { } failure ? Math.Max(failure, 0) : Execute(executable, options.ProgramArguments);
+            if (Build(options, executable) is { } failure) {
+                return Math.Max(failure, 0);
+            }
+
+            if (!target.RunsOnDevice) {
+                return Execute(executable, options.ProgramArguments);
+            }
+
+            if (DeviceRun.Run(target, executable, options.ProgramArguments, null, capture: false, out var error) is not { } outcome) {
+                Console.Error.WriteLine($"sable: {error}");
+                return 1;
+            }
+
+            return outcome.ExitCode;
         } finally {
             File.Delete(executable);
         }

@@ -56,6 +56,35 @@ public static class TypeLayout {
     /// <summary>The bytes of the header every counted object starts with (docs/06 §6.2): its metadata, its count, its flags.</summary>
     public static int ObjectHeaderSize => PointerBytes + 8;
 
+    /// <summary>
+    ///     The bytes of an existential's inline buffer (#299 step 2), on every
+    ///     target: a value of a trivial type of at most this size and at most
+    ///     8-byte alignment is held there rather than in a box (<see cref="FitsExistentialBuffer" />).
+    /// </summary>
+    public const int ExistentialBufferBytes = 16;
+
+    /// <summary>
+    ///     Whether a value of the type is held in an existential's inline
+    ///     buffer rather than a box: trivial (copied, moved and destroyed as
+    ///     its bits, so the existential stays a struct whose one counted
+    ///     field is its box), of at most 16 bytes and 8-byte alignment as
+    ///     laid out on a 64-bit target — so on every target. An existential,
+    ///     an object and anything else counted is boxed.
+    /// </summary>
+    public static bool FitsExistentialBuffer(SilType type) {
+        if (!type.IsTrivial || type == SilType.Unit || type is OpaqueType || SilType.MentionsOpaque(type) || type == SilType.ExistentialBuffer) {
+            return false;
+        }
+
+        var was = _pointerBytes;
+        _pointerBytes = 8;
+        try {
+            return Size(type) is > 0 and <= ExistentialBufferBytes && Align(type) <= 8;
+        } finally {
+            _pointerBytes = was;
+        }
+    }
+
     /// <summary>How the runtime aligns every block it allocates.</summary>
     public const int HeapAlign = 16;
 
@@ -67,6 +96,7 @@ public static class TypeLayout {
         type switch {
             _ when type == SilType.Bool => 1,
             _ when type == SilType.Int || type == SilType.F64 => 8,
+            _ when type == SilType.ExistentialBuffer => ExistentialBufferBytes,
             _ when type == SilType.F32 => 4,
             _ when type == SilType.F16 || type == SilType.BF16 => 2,
             _ when SilType.IntegerInfo(type) is var (bits, _) => bits / 8,
@@ -125,7 +155,7 @@ public static class TypeLayout {
             _ when type == SilType.F32 => 4,
             _ when type == SilType.F16 || type == SilType.BF16 => 2,
             _ when SilType.IntegerInfo(type) is var (bits, _) => bits / 8,
-            _ when type == SilType.Int || type == SilType.F64 => 8,
+            _ when type == SilType.Int || type == SilType.F64 || type == SilType.ExistentialBuffer => 8,
             _ when type == SilType.Unit => 1,
             StructType { IsInline: true } => PointerBytes,
             StructType structType => Of(structType).Align,

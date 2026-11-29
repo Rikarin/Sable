@@ -249,6 +249,30 @@ public sealed partial class SilInterpreter {
         public object? Peek() => _value;
     }
 
+    /// <summary>
+    ///     A box for a trivial value an existential's buffer holds (#299 step
+    ///     2), of its type: what a cast, which asks of a box, is given. Its
+    ///     type's boxer's, or one made here, as <c>opaque_box</c> makes them.
+    /// </summary>
+    HeapObject BoxOf(object? value, MetadataModel type, int depth) {
+        if (module.Boxers.TryGetValue(type.Type.ToString(), out var boxer) && module.Find(boxer.Function) is { } box) {
+            return (HeapObject)Call(box, [value, type], depth + 1)!;
+        }
+
+        if (!_madeBoxes.TryGetValue(type.Type.ToString(), out var boxType)) {
+            boxType = new ClassType($"any$box$of${SilGen.Sanitise(type.Type.ToString())}") {
+                Superclass = module.FindType("any$box") as ClassType,
+                TypeArguments = [type.Type],
+            };
+            boxType.Fields.Add(("value", type.Type));
+            _madeBoxes[type.Type.ToString()] = boxType;
+        }
+
+        var made = Allocate(new HeapObject(boxType));
+        made.Fields[0] = value;
+        return made;
+    }
+
     sealed class Held(object? value) : IReference {
         public object? Get() => value ?? throw new SilTrap("load from uninitialised storage");
         public object? Peek() => value;
@@ -511,14 +535,59 @@ public sealed partial class SilInterpreter {
                 result = operands[0] is not null;
                 return true;
 
+            // An existential's held type: of a value its buffer holds, its metadata field.
+            case "existential_metadata": {
+                var existential = (object?[])operands[0]!;
+                if (existential[0] is not HeapObject box) {
+                    result = existential[1];
+                    return true;
+                }
+
+                var held = box.Type.TypeArguments is [var argument] ? argument : box.Type.Fields.Count > 0 ? box.Type.Fields[0].Type : null;
+                result = held is null ? MetadataOf(box.Type) : held is ClassType && box.Fields[0] is HeapObject inner ? MetadataOf(Alive(inner).Type) : MetadataOf(held);
+                return true;
+            }
+            // Its box, shared; or one made for the value its buffer holds.
+            case "existential_box": {
+                var existential = (object?[])operands[0]!;
+                if (existential[0] is HeapObject shared) {
+                    Retain(shared.Type, shared);
+                    result = shared;
+                    return true;
+                }
+
+                result = BoxOf(existential[^1], (MetadataModel)existential[1]!, depth);
+                return true;
+            }
+            case "existential_inline":
+                result = operands.Length == 0 ? null : operands[0];
+                return true;
+            case "existential_no_box":
+                result = null;
+                return true;
+            case "trivial_address":
+                result = new Held(operands[0]);
+                return true;
+
             // An existential's value, where its box holds it (#299); and its
             // storage, the box first made the existential's own — a new box
             // with the value copied, when another existential shares it.
-            case "box_project":
-                result = Alive((HeapObject)operands[0]!).Fields[0];
+            // Of an existential whose buffer holds its value (#299 step 2): the
+            // buffer's, which is the existential's own, with no box to make so.
+            case "box_project": {
+                var existential = (object?[])operands[0]!;
+                result = existential[0] is HeapObject held ? Alive(held).Fields[0] : existential[^1];
                 return true;
+            }
             case "box_project_unique": {
-                var slot = (IReference)operands[0]!;
+                var whole = (IReference)operands[0]!;
+                var fields = ((object?[])whole.Get()!).Length;
+                if (((object?[])whole.Get()!)[0] is null) {
+                    result = new Element(whole, fields - 1, fields);
+                    return true;
+                }
+
+                var slot = new Element(whole, 0, fields);
                 var box = Alive((HeapObject)slot.Get()!);
                 if (box is not { Strong: 1, Immortal: false }) {
                     var fresh = Allocate(new HeapObject(box.Type));
@@ -608,7 +677,7 @@ public sealed partial class SilInterpreter {
                 var type = (MetadataModel)operands[1]!;
                 var value = ((IReference)operands[0]!).Get();
                 if (type.Described.Kind == MetadataKind.Existential && value is object?[] existential) {
-                    result = existential[0];
+                    result = existential[0] ?? BoxOf(existential[^1], (MetadataModel)existential[1]!, depth);
                     return true;
                 }
 
@@ -676,7 +745,7 @@ public sealed partial class SilInterpreter {
 
                     if (!tables.Contains(null)) {
                         Retain(box.Type, box);
-                        place.Set(new object?[] { box, MetadataOf(dynamic) }.Concat(tables).ToArray());
+                        place.Set(new object?[] { box, MetadataOf(dynamic) }.Concat(tables).Append(null).ToArray());
                         result = true;
                     }
                 } else if (IsSubtype(MetadataOf(dynamic), to)) {

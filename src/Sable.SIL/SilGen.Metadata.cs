@@ -240,7 +240,7 @@ public sealed partial class SilGen {
             block = found;
         }
 
-        var existential = block.Append(new StructInst(layout, [block.Append(new CopyValueInst(box)), metadata, ..tables]));
+        var existential = block.Append(new StructInst(layout, [block.Append(new CopyValueInst(box)), metadata, ..tables, block.Append(new BuiltinInst("existential_inline", SilType.ExistentialBuffer))]));
         block.Append(new BranchInst(joined, [block.Append(new EnumInst(optional, optional.CaseIndex("Some"), existential))]));
     }
 
@@ -300,7 +300,7 @@ public sealed partial class SilGen {
                 // 'any Error' is a box class of its own, holding the error.
                 ClassType { Name: "any$Error" } => Emit(new BuiltinInst("box_metadata", SilType.Metadata, value)),
                 ClassType => Emit(new BuiltinInst("object_metadata", SilType.Metadata, value)),
-                _ => Emit(new BuiltinInst("box_metadata", SilType.Metadata, Emit(new StructExtractInst(value, 0)))),
+                _ => Emit(new BuiltinInst("existential_metadata", SilType.Metadata, value)),
             };
             End(value);
             return metadata;

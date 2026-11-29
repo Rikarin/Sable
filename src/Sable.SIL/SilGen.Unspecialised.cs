@@ -4239,7 +4239,7 @@ public sealed partial class SilGen {
                 }
 
                 var tables = protocols.Select(p => TableFor(CanonicalHere(type), p)).ToList();
-                return Emit(new StructInst(layout, [box, held, ..tables]));
+                return Emit(new StructInst(layout, [box, held, ..tables, Emit(new BuiltinInst("existential_inline", SilType.ExistentialBuffer))]));
             }
 
             var target = CastTo(conversion);
@@ -4279,7 +4279,12 @@ public sealed partial class SilGen {
             }
 
             var slot = NewSlot(wanted);
-            var isOne = Emit(new BuiltinInst("existential_cast", SilType.Bool, existential.Type is ClassType ? existential : Emit(new StructExtractInst(existential, 0)), metadata, slot));
+            var asked = existential.Type is ClassType ? existential : Emit(new BuiltinInst("existential_box", generator.ExistentialBoxRoot(), existential));
+            var isOne = Emit(new BuiltinInst("existential_cast", SilType.Bool, asked, metadata, slot));
+            if (asked != existential) {
+                Emit(new DestroyValueInst(asked));
+            }
+
             End(existential);
             if (Sub(conversion.Type) is not OptionalTypeSymbol) {
                 Emit(new CondFailInst(Emit(new BuiltinInst("not_Bool", SilType.Bool, isOne)), $"cast to '{target.ToDisplayString()}' failed"));

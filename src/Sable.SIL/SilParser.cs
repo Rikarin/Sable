@@ -977,6 +977,7 @@ public sealed class SilParser {
             "Region" => SilType.Region,
             "Metadata" => SilType.Metadata,
             "WitnessTable" => SilType.WitnessTable,
+            "ExistentialBuffer" => SilType.ExistentialBuffer,
             _ when SilType.Numbers.FirstOrDefault(n => n.ToString() == name) is { } number => number,
             _ => _module.FindType(name) ?? throw Error($"unknown type '{name}'"),
         };

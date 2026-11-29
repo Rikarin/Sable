@@ -164,6 +164,14 @@ const SableTypeMetadata *sable_box_value_metadata(const void *box) {
     return held;
 }
 
+// The bytes of an existential's inline buffer, its last (#299 step 2), on
+// every target: compiled code's 'ExistentialBuffer', TypeLayout's
+// ExistentialBufferBytes.
+#define SABLE_EXISTENTIAL_BUFFER 16
+
+const SableTypeMetadata *sable_existential_metadata(const void *box, const SableTypeMetadata *held);
+void *sable_box_unique(void **slot, const SableTypeMetadata *type);
+
 // ---- Types as values --------------------------------------------------------
 
 // Whether two records describe one type (docs/06 §6.2): within an image the
@@ -266,10 +274,11 @@ const SableTypeMetadata *sable_opaque_type(const void *value, const SableTypeMet
         }
     }
 
-    // What an existential holds, as its metadata says.
+    // What an existential holds, as its metadata says: its metadata field
+    // for a value its inline buffer holds, with no box (#299 step 2).
     if (type->kind == SABLE_KIND_EXISTENTIAL) {
         const SableTypeMetadata *held = *(const SableTypeMetadata *const *)((const char *)value + sizeof(void *));
-        return held == NULL ? type : sable_box_value_metadata(*(const void *const *)value);
+        return held == NULL ? type : sable_existential_metadata(*(const void *const *)value, held);
     }
 
     return type;
@@ -681,15 +690,30 @@ SableCallables sable_callable_members(int64_t index) {
 }
 
 static void *box_made(void *value, const SableTypeMetadata *type);
+static void *boxed_copy(void *value, const SableTypeMetadata *type);
 
 void *sable_opaque_box(void *buffer, const SableTypeMetadata *type) {
-    // An existential's value is in a box already: that one, taken.
+    // An existential's value is in a box already: that one, taken; or, held
+    // in its inline buffer — the last 16 bytes — with no box, a new box of it.
     if (type->kind == SABLE_KIND_EXISTENTIAL) {
         void *held = *(void **)buffer;
+        if (held == NULL) {
+            const SableTypeMetadata *of = *(const SableTypeMetadata *const *)((const char *)buffer + sizeof(void *));
+            held = boxed_copy((char *)buffer + type->size - SABLE_EXISTENTIAL_BUFFER, of);
+        }
+
         free(buffer);
         return held;
     }
 
+    void *boxed = boxed_copy(buffer, type);
+    type->witnesses->destroy(buffer, type);
+    free(buffer);
+    return boxed;
+}
+
+// The box of a copy of a value, by its type's boxer, or one made here.
+static void *boxed_copy(void *value, const SableTypeMetadata *type) {
     SableBoxer box = NULL;
     for (int64_t i = 0; i < boxer_count && box == NULL; i++) {
         if (boxers[i].type == type) {
@@ -704,10 +728,33 @@ void *sable_opaque_box(void *buffer, const SableTypeMetadata *type) {
     }
 
     // No image knows an instance of a generic type made at run time: its box's class is made here too.
-    void *boxed = box != NULL ? box(buffer, type) : box_made(buffer, type);
-    type->witnesses->destroy(buffer, type);
-    free(buffer);
-    return boxed;
+    return box != NULL ? box(value, type) : box_made(value, type);
+}
+
+// An existential's inline buffer (#299 step 2, docs/05 "The inline buffer"):
+// its last 16 bytes, which hold a value of a trivial type that fits, its box
+// then null. What follows asks of either: what a cast and a caster, which are
+// given a box, are given — the box, shared, or a new one of the buffer's value;
+// the held type; and where a witness that changes the value finds it.
+void *sable_existential_box(void *box, void *buffer, const SableTypeMetadata *held) {
+    if (box != NULL) {
+        sable_retain(box);
+        return box;
+    }
+
+    return boxed_copy(buffer, held);
+}
+
+const SableTypeMetadata *sable_existential_metadata(const void *box, const SableTypeMetadata *held) {
+    return box == NULL ? held : sable_box_value_metadata(box);
+}
+
+void *sable_existential_unique(void **existential, const SableTypeMetadata *type, int64_t buffer_offset) {
+    if (*existential == NULL) {
+        return (char *)existential + buffer_offset;
+    }
+
+    return sable_box_unique(existential, type);
 }
 
 // 'e as? T' in code that knows T only by its metadata (#297): an existential

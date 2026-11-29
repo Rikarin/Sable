@@ -203,11 +203,29 @@ public sealed class Simplify : ISilPass {
         var changed = false;
         foreach (var block in function.Blocks) {
             for (var i = 0; i < block.Instructions.Count; i++) {
-                if (block.Instructions[i] is not BuiltinInst { Name: "opaque_address", Operands: [BuiltinInst { Name: "box_project", Operands: [var box, _] }], Type: AddressType { Pointee: var held } } address) {
+                if (block.Instructions[i] is not BuiltinInst { Name: "opaque_address", Operands: [BuiltinInst { Name: "box_project", Operands: [var existential, _] }], Type: AddressType { Pointee: var held } } address) {
                     continue;
                 }
 
-                var known = box;
+                var made = existential;
+                while (made is CopyValueInst) {
+                    made = ((SilInstruction)made).Operands[0];
+                }
+
+                if (made is not StructInst { Type: StructType layout } existentialMade || existentialMade.Operands.Count != layout.Fields.Count) {
+                    continue;
+                }
+
+                // A value its buffer holds (#299 step 2): that value, where the existential is borrowed.
+                if (existentialMade.Operands[^1] is BuiltinInst { Name: "existential_inline", Operands: [var inline] } && inline.Type == held) {
+                    var at = new BuiltinInst("trivial_address", address.Type, inline) { Block = block, Location = address.Location };
+                    block.Instructions[i] = at;
+                    Uses.Replace(function, address, at);
+                    changed = true;
+                    continue;
+                }
+
+                var known = existentialMade.Operands[0];
                 while (known is UpcastInst or OwnedUpcastInst or CopyValueInst) {
                     known = ((SilInstruction)known).Operands[0];
                 }
@@ -217,12 +235,14 @@ public sealed class Simplify : ISilPass {
                 }
 
                 // The box itself, which the existential keeps alive, seen as its class.
+                var box = new StructExtractInst(existential, 0) { Block = block, Location = address.Location };
                 var cast = new UncheckedRefCastInst(box, boxClass) { Block = block, Location = address.Location };
                 var element = new RefElementAddrInst(cast, 0) { Block = block, Location = address.Location };
                 block.Instructions[i] = element;
                 block.Instructions.Insert(i, cast);
+                block.Instructions.Insert(i, box);
                 Uses.Replace(function, address, element);
-                i++;
+                i += 2;
                 changed = true;
             }
         }

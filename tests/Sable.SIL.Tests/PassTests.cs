@@ -1026,6 +1026,54 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     A small trivial value goes in an existential's inline buffer with
+    ///     no box (#299 step 2), and a call through an existential whose type
+    ///     is known is still made direct and inlined, reading the value from
+    ///     the buffer; a value that holds a reference is still boxed. The SIL
+    ///     reads back from its text as itself.
+    /// </summary>
+    [Fact]
+    public void ASmallTrivialValueIsHeldInlineAndItsWitnessStillMadeDirect() {
+        var module = Lowered(
+            """
+            protocol Shape {
+                fn area() -> Int
+            }
+            struct Rect: Shape {
+                var w: Int
+                var h: Int
+                fn area() -> Int { return w * h }
+            }
+            struct Named: Shape {
+                var name: String
+                fn area() -> Int { return name.count }
+            }
+            fn measure(_ shape: any Shape) -> Int { return shape.area() }
+            fn rect(_ w: Int) -> Int { return measure(Rect(w: w, h: 3)) }
+            fn named(_ name: String) -> Int { return measure(Named(name: name)) }
+            """
+        );
+
+        var rect = module.Find("M.rect")!;
+        Assert.Empty(Instructions(rect).OfType<AllocRefInst>());
+        Assert.Contains(Instructions(rect).OfType<BuiltinInst>(), static b => b.Name == "existential_inline" && b.Operands.Count == 1);
+        Assert.Contains(Instructions(module.Find("M.named")!).OfType<AllocRefInst>(), static a => a.Type.ToString().StartsWith("any$box$of$", StringComparison.Ordinal));
+        var text = SilPrinter.Print(module);
+        Assert.Equal(text, SilPrinter.Print(SilParser.Parse(text)));
+        Assert.Equal(21L, new SilInterpreter(module).Run("M.rect", 7L));
+        Assert.Equal(3L, new SilInterpreter(module).Run("M.named", "abc"));
+
+        SilPassManager.Run(module, SilPassManager.Optimising);
+
+        rect = module.Find("M.rect")!;
+        Assert.False(Calls(rect, "M.measure"));
+        Assert.DoesNotContain(Instructions(rect).OfType<FunctionRefInst>(), static r => r.Function.Contains("area", StringComparison.Ordinal));
+        Assert.Empty(Instructions(rect).OfType<AllocRefInst>());
+        Assert.Equal(21L, new SilInterpreter(module).Run("M.rect", 7L));
+        Assert.Equal(3L, new SilInterpreter(module).Run("M.named", "abc"));
+    }
+
+    /// <summary>
     ///     An initialiser is inlined into a loop: the object it returns has
     ///     left its frame anyway, and in the caller's it is gone before the
     ///     loop comes round, so it is made on the stack.

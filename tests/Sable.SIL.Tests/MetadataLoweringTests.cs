@@ -274,14 +274,14 @@ public sealed class MetadataLoweringTests {
     /// <summary>
     ///     <c>type(of:)</c> reads an object's own class from its header
     ///     (<c>object_metadata</c>), and what an existential's box holds
-    ///     (<c>box_metadata</c>); any other value's type is a constant.
+    ///     (<c>existential_metadata</c>: its box's, or its metadata field for a value its buffer holds); any other value's type is a constant.
     /// </summary>
     [Fact]
     public void TypeOfReadsAnObjectsClassAndAnExistentialsBox() {
         var module = Lower(Dynamic);
         var main = module.Find("M.main")!.Blocks.SelectMany(static b => b.Instructions).ToList();
         Assert.Contains(main, static i => i is BuiltinInst { Name: "object_metadata" });
-        Assert.Contains(main, static i => i is BuiltinInst { Name: "box_metadata" });
+        Assert.Contains(main, static i => i is BuiltinInst { Name: "existential_metadata" });
         Assert.Contains(main, static i => i is MetadataInst { Described: StructType { Name: "M.Point" } });
 
         var text = SilPrinter.Print(module);

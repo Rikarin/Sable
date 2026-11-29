@@ -1335,13 +1335,48 @@ protocol is three words, not one plus two per requirement, so copying one
 — what iterating an array of them does — is cheaper, and the existential
 benchmark is faster at both levels.
 
-*The inline buffer (#299 step 2)* is not built. A value of up to three
-words kept in the existential itself rather than in a box would save the
-box's allocation, but an existential would then no longer be what SIL, its
-ARC passes, the ownership checks and the interpreter take it to be — a
-struct whose one counted field is a reference — and copying, moving and
-destroying one would go through the value witnesses of what it holds. That
-is its own change, to be measured on its own.
+*The inline buffer (#299 step 2).* An existential ends with a buffer of
+16 bytes, aligned to 8, on every target, after its box, metadata and
+tables (docs/06 §6.2). A value goes in the buffer, with no box, when its
+type fits (`TypeLayout.FitsExistentialBuffer`):
+
+- **Trivial**: nothing in it is counted — no object, string, array,
+  closure or existential — so its bits are its copy, and taking it is
+  moving them. The existential stays what SIL, its ARC passes, the
+  ownership checks and the interpreter take it to be, a struct whose one
+  counted field is its box: the box is null when the buffer holds the
+  value, and null counts nothing. Copying, moving and destroying an
+  existential need no value witness of what it holds.
+- **At most 16 bytes, aligned to at most 8**, as laid out on a 64-bit
+  target, so that the choice is the same on every target, wasm32's
+  4-byte pointers among them: an `Int`, an `F64`, a pair of them, a small
+  enum.
+- Anything else — a type holding a reference, one larger, an object, an
+  `any Error`, a value of a type only its metadata knows (`opaque_box`
+  boxes it) — is boxed as before, the buffer unused.
+
+Swift's buffer is three words and holds anything bitwise-takable that fits,
+with value witnesses to copy and destroy it; Sable's holds two words of
+trivial values and keeps the box word, which keeps SIL's model and costs
+nothing for the values most worth it. A value that holds a reference stays
+boxed: inline, it would make the existential's copy and destroy a value
+witness call of what it holds, through every ARC pass — left for when a
+benchmark wants it.
+
+Where the box or the buffer is asked: `box_project` takes the existential
+(the box's field, or the buffer copied to a slot of the frame, chosen by a
+select on the box being null), `box_project_unique` its address (the
+buffer's, with no box, `sable_existential_unique`), `existential_metadata`
+the held type (the metadata field, with no box), and a cast, whose casters
+are given a box, `existential_box`: the box, shared, or a new one of the
+buffer's value (`sable_existential_box`: the type's boxer where an image
+has one, otherwise a box class made at run time, laid out the same), so
+that only a cast allocates; a caster asks a value's box for the type it
+holds by its metadata rather than by its class, as either box answers it. Simplify's
+`FoldBoxProjections` reads a value made inline in the same function from
+where it was put (`trivial_address`), so a witness made direct and inlined
+reads it with no box and no buffer.
+
 
 ### Symbols
 

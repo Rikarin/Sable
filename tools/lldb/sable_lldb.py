@@ -20,7 +20,8 @@ in a suffix saying what kind of thing it is:
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
     (A) -> R        -> (A) -> R$closure       $function, $context
-    any P           -> any P$existential      box (the value, in an any$box$of$T), type (its metadata), a witness table per protocol
+    any P           -> any P$existential      box (the value, in an any$box$of$T; null when buffer holds it), type (its metadata),
+                                              a witness table per protocol, buffer (16 bytes: a small trivial value, #299)
     M.Holder<T>     -> M.Holder<T>$generic    a struct of unspecialised code's: its fields
     T, T?, (T, Int) -> SableValue$dynamic     in unspecialised code: $address (where it is), $metadata (its type's)
     @inline_layout  -> S$inline               $block -> header, length, capacity, fields (the fixed-size ones, packed)
@@ -212,6 +213,9 @@ def _find_type(target, name):
 # ---------------------------------------------------------------------------
 
 CLASS, STRUCT, ENUM, UNION, OPTIONAL, TUPLE, FUNCTION, ARRAY, SLICE, EXISTENTIAL, METATYPE = range(1, 12)
+
+# The bytes of an existential's inline buffer, its last (#299 step 2): TypeLayout.ExistentialBufferBytes.
+EXISTENTIAL_BUFFER = 16
 
 FIELD_TYPES, NULLABLE, BOOL_NICHE, CHAR_NICHE = 16, 32, 64, 128
 
@@ -1092,13 +1096,22 @@ def closure_summary(valobj, internal_dict):
 
 
 def _existential_value(valobj):
-    """The dynamic type of what an existential holds, and the value: read from its box."""
+    """The dynamic type of what an existential holds, and the value: read from its box, or its inline buffer."""
     raw = _raw(valobj)
-    box = _object_address(raw.GetChildMemberWithName("box"))
-    if raw.GetNumChildren() == 0 or box == 0:
+    if raw.GetNumChildren() == 0:
         return None, None
+    box = _object_address(raw.GetChildMemberWithName("box"))
     process = raw.GetProcess()
     info = _type_info(process, raw.GetChildMemberWithName("type").GetValueAsUnsigned(0))
+    if box == 0:
+        # No box: a small trivial value its buffer holds (#299 step 2), or nothing.
+        buffer = raw.GetChildMemberWithName("buffer")
+        if info is None or not buffer.IsValid() or info.size > EXISTENTIAL_BUFFER:
+            return None, None
+        at = buffer.GetLoadAddress()
+        if at == lldb.LLDB_INVALID_ADDRESS or not _readable(process, at, info.size):
+            return "<invalid existential>", None
+        return info.name, _value_at(raw, "value", at, info)
     if info is None or _metadata_name(process, box) is None:
         return "<invalid existential at 0x%x>" % box, None
 
@@ -1207,7 +1220,7 @@ class DynamicView(object):
         elif info.kind in (ARRAY, SLICE):
             self._read_list(process, info)
         elif info.kind == EXISTENTIAL:
-            self._read_existential(process)
+            self._read_existential(process, info)
         elif info.kind == METATYPE:
             held = _type_info(process, _word(process, self.address))
             self.text = held.name if held is not None else "<invalid metadata>"
@@ -1281,9 +1294,14 @@ class DynamicView(object):
         # As many as lldb shows, at most: there is no provider of its own to ask for more.
         self.children = [_value_at(self.valobj, "[%d]" % i, base + (start + i) * element.stride, element) for i in range(min(count, 256))]
 
-    def _read_existential(self, process):
+    def _read_existential(self, process, existential):
         box, info = _word(process, self.address), _type_info(process, _word(process, self.address + 8))
-        if box == 0:
+        if box == 0 and info is not None and info.size <= EXISTENTIAL_BUFFER:
+            # Its inline buffer, the last 16 bytes (#299 step 2).
+            at = self.address + existential.size - EXISTENTIAL_BUFFER
+            self.text = info.name
+            self.children = [_value_at(self.valobj, "[value]", at, info)] if _readable(process, at, info.size) else []
+        elif box == 0:
             self.text = "<empty>"
         elif info is None or not _readable(process, box + max(16, info.alignment), info.size):
             self.text = "<invalid existential at 0x%x>" % box

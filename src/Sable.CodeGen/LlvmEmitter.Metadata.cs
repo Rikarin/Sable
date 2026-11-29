@@ -731,6 +731,9 @@ public sealed partial class LlvmEmitter {
                                         declare void @sable_register_error_eraser(ptr, ptr)
                                         declare ptr @sable_opaque_alloc(ptr)
                                         declare ptr @sable_opaque_box(ptr, ptr)
+                                        declare ptr @sable_existential_unique(ptr, ptr, i64)
+                                        declare ptr @sable_existential_metadata(ptr, ptr)
+                                        declare ptr @sable_existential_box(ptr, ptr, ptr)
                                         declare zeroext i1 @sable_existential_cast(ptr, ptr, ptr)
                                         declare void @sable_register_caster(ptr, ptr)
                                         declare ptr @sable_box_unique(ptr, ptr)
@@ -931,24 +934,100 @@ public sealed partial class LlvmEmitter {
                     Line($"{Result()} = call ptr @sable_box_value_metadata(ptr {operands[0]})");
                     return true;
 
-                // An existential's value, where its box holds it (#299): past
-                // the header, aligned as the value's type is.
+                // An existential's value (#299): where its box holds it, past
+                // the header, aligned as the value's type is; or, with no box,
+                // its inline buffer, copied to a slot of the frame's, which
+                // the value is borrowed from (step 2).
                 case "box_project": {
+                    var layout = (StructType)builtin.Operands[0].Type;
+                    var box = Fresh();
+                    Line($"{box} = extractvalue {Type(layout)} {operands[0]}, {FieldSlot(layout, 0)}");
+                    var buffer = Fresh();
+                    Line($"{buffer} = extractvalue {Type(layout)} {operands[0]}, {FieldSlot(layout, layout.Fields.Count - 1)}");
+                    var slot = Fresh();
+                    _entryAllocas.Append($"  {slot} = alloca {Type(SilType.ExistentialBuffer)}, align 8\n");
+                    Line($"store {Type(SilType.ExistentialBuffer)} {buffer}, ptr {slot}, align 8");
                     var alignment = Fresh();
                     var offset = Fresh();
                     Line($"{alignment} = load i64, ptr {Field(operands[1], MetadataAlignmentField)}");
                     var wider = Fresh();
                     Line($"{wider} = icmp ugt i64 {alignment}, {ObjectHeaderSize}");
                     Line($"{offset} = select i1 {wider}, i64 {alignment}, i64 {ObjectHeaderSize}");
-                    Line($"{Result()} = getelementptr inbounds i8, ptr {operands[0]}, i64 {offset}");
+                    var boxed = Fresh();
+                    Line($"{boxed} = getelementptr i8, ptr {box}, i64 {offset}");
+                    var inline = Fresh();
+                    Line($"{inline} = icmp eq ptr {box}, null");
+                    Line($"{Result()} = select i1 {inline}, ptr {slot}, ptr {boxed}");
                     return true;
                 }
 
-                // Its address, the box first made the existential's own.
-                case "box_project_unique":
+                // Its address: the inline buffer's, with no box; or the box's
+                // value, the box first made the existential's own.
+                case "box_project_unique": {
+                    var layout = (StructType)((AddressType)builtin.Operands[0].Type).Pointee;
                     SiteForRuntime();
-                    Line($"{Result()} = call ptr @sable_box_unique(ptr {operands[0]}, ptr {operands[1]})");
+                    Line($"{Result()} = call ptr @sable_existential_unique(ptr {operands[0]}, ptr {operands[1]}, i64 {TypeLayout.FieldOffset(layout, layout.Fields.Count - 1)})");
                     return true;
+                }
+
+                // What an existential holds, its dynamic type: its metadata
+                // field for a value held inline, the box's otherwise.
+                case "existential_metadata": {
+                    var layout = (StructType)builtin.Operands[0].Type;
+                    var box = Fresh();
+                    var held = Fresh();
+                    Line($"{box} = extractvalue {Type(layout)} {operands[0]}, {FieldSlot(layout, 0)}");
+                    Line($"{held} = extractvalue {Type(layout)} {operands[0]}, {FieldSlot(layout, 1)}");
+                    Line($"{Result()} = call ptr @sable_existential_metadata(ptr {box}, ptr {held})");
+                    return true;
+                }
+
+                // Its box, shared; or a new one, of the value its buffer holds.
+                case "existential_box": {
+                    var layout = (StructType)builtin.Operands[0].Type;
+                    var box = Fresh();
+                    var held = Fresh();
+                    var buffer = Fresh();
+                    Line($"{box} = extractvalue {Type(layout)} {operands[0]}, {FieldSlot(layout, 0)}");
+                    Line($"{held} = extractvalue {Type(layout)} {operands[0]}, {FieldSlot(layout, 1)}");
+                    Line($"{buffer} = extractvalue {Type(layout)} {operands[0]}, {FieldSlot(layout, layout.Fields.Count - 1)}");
+                    var slot = Fresh();
+                    _entryAllocas.Append($"  {slot} = alloca {Type(SilType.ExistentialBuffer)}, align 8\n");
+                    Line($"store {Type(SilType.ExistentialBuffer)} {buffer}, ptr {slot}, align 8");
+                    SiteForRuntime();
+                    Line($"{Result()} = call ptr @sable_existential_box(ptr {box}, ptr {slot}, ptr {held})");
+                    return true;
+                }
+
+                // A buffer holding a trivial value, its bits; or zeroed, unused.
+                case "existential_inline": {
+                    if (builtin.Operands.Count == 0) {
+                        _names[builtin] = "zeroinitializer";
+                        return true;
+                    }
+
+                    var held = builtin.Operands[0].Type;
+                    var slot = Fresh();
+                    _entryAllocas.Append($"  {slot} = alloca {Type(SilType.ExistentialBuffer)}, align 8\n");
+                    Line($"store {Type(SilType.ExistentialBuffer)} zeroinitializer, ptr {slot}, align 8");
+                    Line($"store {Type(held)} {operands[0]}, ptr {slot}, align 8");
+                    Line($"{Result()} = load {Type(SilType.ExistentialBuffer)}, ptr {slot}, align 8");
+                    return true;
+                }
+
+                case "existential_no_box":
+                    _names[builtin] = "null";
+                    return true;
+
+                // A trivial value's storage, borrowed: a slot of the frame's, holding a copy.
+                case "trivial_address": {
+                    var held = builtin.Operands[0].Type;
+                    var slot = Fresh();
+                    _entryAllocas.Append($"  {slot} = alloca {Type(held)}{StorageAlign(held)}\n");
+                    Line($"store {Type(held)} {operands[0]}, ptr {slot}{StorageAlign(held)}");
+                    _names[builtin] = slot;
+                    return true;
+                }
 
                 case "witness_table_exists":
                     Line($"{Result()} = icmp ne ptr {operands[0]}, null");

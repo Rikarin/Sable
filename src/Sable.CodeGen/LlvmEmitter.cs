@@ -1186,6 +1186,7 @@ public sealed partial class LlvmEmitter {
             _ when type == SilType.Object || type == SilType.Region => "ptr",
             _ when SilType.IsIndirect(type) => "ptr",
             _ when type == SilType.Metadata || type == SilType.WitnessTable => "ptr",
+            _ when type == SilType.ExistentialBuffer => "[2 x i64]",
             ThickFunctionType => "{ ptr, ptr }",
             VectorType vector => $"<{vector.Count} x {Type(vector.Element)}>",
             WeakStorageType or UnownedStorageType => "ptr",

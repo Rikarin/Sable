@@ -3424,11 +3424,10 @@ public sealed partial class SilGen {
         var context = entry.AddArgument(SilType.Object);
         var holder = entry.Append(new UncheckedRefCastInst(context, BoxType(layout)));
         var existential = entry.Append(new LoadBorrowInst(entry.Append(new RefElementAddrInst(holder, 0))));
-        var box = entry.Append(new StructExtractInst(existential, 0));
         var metadata = entry.Append(new StructExtractInst(existential, 1));
         var table = RequirementTable(i => entry.Append(i), entry.Append(new StructExtractInst(existential, ExistentialTables + requirement.Part)), requirement);
         var callee = entry.Append(new BuiltinInst($"witness_generic:{requirement.Entry}", type, table));
-        var self = entry.Append(new BuiltinInst("box_project", type.Parameters[0], box, metadata));
+        var self = entry.Append(new BuiltinInst("box_project", type.Parameters[0], existential, metadata));
         SilValue[] all = [self, ..arguments, metadata];
 
         if (type.Thrown is null) {
@@ -3908,6 +3907,9 @@ public sealed partial class SilGen {
             layout.Fields.Add((TypeName(protocol), SilType.WitnessTable));
         }
 
+        // Last, the inline buffer (#299 step 2): what a trivial value that fits is held in, the box then null.
+        layout.Fields.Add(("buffer", SilType.ExistentialBuffer));
+
         // Of an instance of a generic protocol, its type arguments are the
         // existential's, as its metadata lists them.
         if (protocols.Exists(static p => p.IsConstructed)
@@ -3924,6 +3926,9 @@ public sealed partial class SilGen {
 
     /// <summary>The field of an existential that holds its first protocol's witness table: after the box and the metadata.</summary>
     internal const int ExistentialTables = 2;
+
+    /// <summary>The field of an existential that is its inline buffer: the last.</summary>
+    internal static int ExistentialBufferField(StructType layout) => layout.Fields.Count - 1;
 
     /// <summary>The protocols an existential's layout holds a table for, in its order.</summary>
     internal List<NamedTypeSymbol> LayoutProtocols(StructType layout) => _layoutProtocols[layout];
@@ -4464,7 +4469,7 @@ public sealed partial class SilGen {
             SilValue Witnessed(SilBlock at, SilValue own) {
                 var metadata = at.Append(new MetadataInst(value));
                 var tables = LayoutProtocols(layout!).Select(p => at.Append(new BuiltinInst($"witness_table_known:{TableName(candidate, p)}", SilType.WitnessTable, metadata)));
-                return at.Append(new StructInst(layout!, [own, metadata, ..tables]));
+                return at.Append(new StructInst(layout!, [own, metadata, ..tables, at.Append(new BuiltinInst("existential_inline", SilType.ExistentialBuffer))]));
             }
 
             // Where a box may hold it: its own; and an object, the box of
@@ -4482,7 +4487,13 @@ public sealed partial class SilGen {
                 }
 
                 var holder = ExistentialBox(heldAs);
-                var isA = block.Append(new BuiltinInst($"class_is:{holder.Name}", SilType.Bool, box));
+                // A value's box is asked the type it holds, by its metadata:
+                // a box made at run time for a value an existential's buffer
+                // held (#299 step 2, sable_existential_box) is of a class of
+                // its own, laid out as this one. An object's, its class.
+                var isA = heldAs is ClassType
+                    ? block.Append(new BuiltinInst($"class_is:{holder.Name}", SilType.Bool, box))
+                    : block.Append(new BuiltinInst("metadata_equal", SilType.Bool, block.Append(new BuiltinInst("box_metadata", SilType.Metadata, box)), block.Append(new MetadataInst(heldAs))));
                 var yes = cast.AddBlock();
                 var no = cast.AddBlock();
                 block.Append(new CondBranchInst(isA, yes, [], no, []));
@@ -7378,7 +7389,12 @@ public sealed partial class SilGen {
                                                     && (value.Type == generator.AnyErrorType() || generator.IsExistentialLayout(value.Type))
                                                     && LowerType(test.TestedType) is { } held && MetadataOf(Sub(test.TestedType)) is { } heldMetadata: {
                     var slot = NewSlot(held);
-                    var isOne = Emit(new BuiltinInst("existential_cast", SilType.Bool, value.Type is ClassType ? value : Emit(new StructExtractInst(value, 0)), heldMetadata, slot));
+                    var asked = value.Type is ClassType ? value : Emit(new BuiltinInst("existential_box", generator.ExistentialBoxRoot(), value));
+                    var isOne = Emit(new BuiltinInst("existential_cast", SilType.Bool, asked, heldMetadata, slot));
+                    if (asked != value) {
+                        Emit(new DestroyValueInst(asked));
+                    }
+
                     var target = function.AddBlock();
                     Jump(new CondBranchInst(isOne, target, [], failed, []));
                     _current = target;
@@ -7428,7 +7444,9 @@ public sealed partial class SilGen {
                         return;
                     }
 
-                    var cast = Emit(new ApplyInst(Emit(new FunctionRefInst(name, type)), result, [Emit(new StructExtractInst(value, 0))]));
+                    var asked = Emit(new BuiltinInst("existential_box", generator.ExistentialBoxRoot(), value));
+                    var cast = Emit(new ApplyInst(Emit(new FunctionRefInst(name, type)), result, [asked]));
+                    Emit(new DestroyValueInst(asked));
                     var some = result.CaseIndex("Some");
                     var bound = function.AddBlock();
                     var payload = Payload(bound, result.Cases[some].Payload);
@@ -9552,7 +9570,9 @@ public sealed partial class SilGen {
                 return null;
             }
 
-            var result = Emit(new ApplyInst(Emit(new FunctionRefInst(name, type)), type.Result, [Emit(new StructExtractInst(existential, 0))]));
+            var held = Emit(new BuiltinInst("existential_box", generator.ExistentialBoxRoot(), existential));
+            var result = Emit(new ApplyInst(Emit(new FunctionRefInst(name, type)), type.Result, [held]));
+            Emit(new DestroyValueInst(held));
             End(existential);
             return result;
         }
@@ -9631,7 +9651,9 @@ public sealed partial class SilGen {
                 return Missing(at, $"the result of '{Describe(at.Syntax)}' as '{target.ToDisplayString()}'");
             }
 
-            var cast = Emit(new ApplyInst(Emit(new FunctionRefInst(name, type)), result, [Emit(new StructExtractInst(existential, 0))]));
+            var asked = Emit(new BuiltinInst("existential_box", generator.ExistentialBoxRoot(), existential));
+            var cast = Emit(new ApplyInst(Emit(new FunctionRefInst(name, type)), result, [asked]));
+            Emit(new DestroyValueInst(asked));
             Destroy(existential);
             var some = result.CaseIndex("Some");
             var present = function.AddBlock();
@@ -12451,6 +12473,12 @@ public sealed partial class SilGen {
                 return null;
             }
 
+            // A trivial value that fits is held in the buffer, with no box (#299 step 2).
+            if (TypeLayout.FitsExistentialBuffer(value.Type)) {
+                var inline = Emit(new BuiltinInst("existential_inline", SilType.ExistentialBuffer, Owned(value)));
+                return Existential(layout, concrete, value.Type, Emit(new BuiltinInst("existential_no_box", generator.ExistentialBoxRoot())), conversion, inline);
+            }
+
             var box = generator.ExistentialBox(value.Type);
             var boxed = Emit(new AllocRefInst(box));
             Emit(new StoreInst(Owned(value), Emit(new RefElementAddrInst(boxed, 0)), StoreKind.Assign));
@@ -12464,7 +12492,7 @@ public sealed partial class SilGen {
         ///     the box, the type's metadata and its witness tables, constants
         ///     here, where the type is known. Takes <paramref name="held" />.
         /// </summary>
-        SilValue? Existential(StructType layout, TypeSymbol concrete, SilType value, SilValue held, BoundNode at) {
+        SilValue? Existential(StructType layout, TypeSymbol concrete, SilType value, SilValue held, BoundNode at, SilValue? buffer = null) {
             var metadata = Emit(new MetadataInst(value));
             var tables = new List<SilValue>();
             foreach (var protocol in generator.LayoutProtocols(layout)) {
@@ -12480,7 +12508,7 @@ public sealed partial class SilGen {
 
             // The same tables are what a cast finds in the registry.
             generator.Boxed(concrete, value, layout, at.Syntax);
-            return Emit(new StructInst(layout, [held, metadata, ..tables]));
+            return Emit(new StructInst(layout, [held, metadata, ..tables, buffer ?? Emit(new BuiltinInst("existential_inline", SilType.ExistentialBuffer))]));
         }
 
         /// <summary>
@@ -12521,6 +12549,7 @@ public sealed partial class SilGen {
                 fields.Add(table);
             }
 
+            fields.Add(Emit(new StructExtractInst(source, SilGen.ExistentialBufferField(from))));
             Destroy(Unhold(source));
             return Emit(new StructInst(layout, [..fields]));
         }
@@ -12552,7 +12581,7 @@ public sealed partial class SilGen {
             var tables = generator.LayoutProtocols(layout)
                 .Select(p => (SilValue)Emit(new BuiltinInst($"witness_table_known:{QualifiedName(p)}", SilType.WitnessTable, metadata)))
                 .ToList();
-            return Emit(new StructInst(layout, [held, metadata, ..tables]));
+            return Emit(new StructInst(layout, [held, metadata, ..tables, Emit(new BuiltinInst("existential_inline", SilType.ExistentialBuffer))]));
         }
 
         /// <summary><c>any Error</c>, which is an object of its own, not an existential's box and slots.</summary>
@@ -12637,7 +12666,7 @@ public sealed partial class SilGen {
             if (existential is not null) {
                 metadata = Emit(new StructExtractInst(existential, 1));
                 table = Emit(new StructExtractInst(existential, SilGen.ExistentialTables + required.Part));
-                self = Emit(new BuiltinInst("box_project", type.Parameters[0], Emit(new StructExtractInst(existential, 0)), metadata));
+                self = Emit(new BuiltinInst("box_project", type.Parameters[0], existential, metadata));
             } else {
                 if (Address(receiver, borrows) is not { } address) {
                     EndAll(borrows);
@@ -12647,7 +12676,7 @@ public sealed partial class SilGen {
                 metadata = Emit(new LoadInst(Emit(new StructElementAddrInst(address, 1))));
                 table = Emit(new LoadInst(Emit(new StructElementAddrInst(address, SilGen.ExistentialTables + required.Part))));
                 BeginAccess(address, modify: true, borrows);
-                self = Emit(new BuiltinInst("box_project_unique", type.Parameters[0], Emit(new StructElementAddrInst(address, 0)), metadata));
+                self = Emit(new BuiltinInst("box_project_unique", type.Parameters[0], address, metadata));
             }
 
             var code = Emit(new BuiltinInst($"witness_generic:{required.Entry}", type, SilGen.RequirementTable(Emit, table, required)));

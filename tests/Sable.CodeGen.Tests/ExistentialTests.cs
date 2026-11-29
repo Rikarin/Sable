@@ -13,6 +13,79 @@ public sealed class ExistentialTests {
     static void Prints(string expected, string declarations, string body) =>
         Assert.Equal(expected, AssertAgree(Program(declarations, body)).Stdout);
 
+    /// <summary>
+    ///     A small trivial value lives in the existential's inline buffer
+    ///     (#299 step 2): called through, changed in place by a mutating
+    ///     requirement without changing a copy, cast back, tested, opened for
+    ///     generic code, its type asked, and put in an <c>any Any</c> — no
+    ///     box made for any of it. A value holding a reference, and one too
+    ///     big, are boxed as before, and a copy of one shares the box until
+    ///     it changes.
+    /// </summary>
+    [Fact]
+    public void ASmallTrivialValueIsHeldInlineWithNoBox() {
+        var source = Program(
+            """
+            protocol Shape {
+                fn area() -> F64
+                mutating fn grow()
+            }
+
+            struct Circle: Shape {
+                var r: F64
+                fn area() -> F64 { return 3.0 * r * r }
+                mutating fn grow() { r = r + 1.0 }
+            }
+
+            struct Rect: Shape {
+                var w: F64
+                var h: F64
+                fn area() -> F64 { return w * h }
+                mutating fn grow() { w = w * 2.0 }
+            }
+
+            struct Box3: Shape {
+                var a: F64
+                var b: F64
+                var c: F64
+                fn area() -> F64 { return a + b + c }
+                mutating fn grow() { c = c + 10.0 }
+            }
+
+            struct Named: Shape {
+                var label: String
+                fn area() -> F64 { return label.count as F64 }
+                mutating fn grow() { label = label + "!" }
+            }
+
+            fn opened<T: Shape>(_ s: T) -> F64 { return s.area() }
+            """,
+            """
+                let shapes: (any Shape)[>..] = [Circle { r: 1.0 }, Rect { w: 2.0, h: 3.0 }, Box3 { a: 1.0, b: 2.0, c: 3.0 }, Named { label: "ab" }]
+                var total = 0.0
+                for shape in shapes {
+                    total = total + shape.area() + opened(shape)
+                }
+                print(total)
+                for var shape in shapes {
+                    let before = shape
+                    shape.grow()
+                    print("\(shape.area()) \(before.area())")
+                }
+                let c: any Shape = Circle { r: 2.0 }
+                if let k = c as? Circle {
+                    print("circle \(k.r)")
+                }
+                print("\(c is Rect) \(c is Circle) \(type(of: c))")
+                let i: any Any = 42
+                if let n = i as? Int {
+                    print(n + 1)
+                }
+            """
+        );
+        Assert.Equal("34.0\n12.0 3.0\n12.0 6.0\n16.0 6.0\n3.0 2.0\ncircle 2.0\nfalse true M.Circle\n43\n", AssertAgree(source).Stdout);
+    }
+
     [Fact]
     public void ExistentialsOfStructsAndClasses() =>
         Prints(

@@ -288,23 +288,31 @@ An existential, `any P`, is its box — an object of a class for the value's
 type, `any$box$of$T`, each a subclass of one root class, whose metadata has
 T as its one type argument — then T's metadata, then a pointer to T's
 witness table for each of its protocols, one for `any P` and one per part
-of `any A & B` (#299, Swift's layout):
+of `any A & B`, then a 16-byte inline buffer (#299, Swift's layout):
 
 ```
-any P  =  [ box* | metadata* | witnessTable_P* ]      (+ one table pointer per extra protocol)
-             └─> heap object any$box$of$T { header, value: T }
+any P  =  [ box* | metadata* | witnessTable_P* | buffer (16 bytes) ]   (+ one table pointer per extra protocol)
+             └─> heap object any$box$of$T { header, value: T }      (box null: the buffer holds the value)
 ```
 
-Its size does not grow with the protocol: three words for `any P`, four
-for `any A & B`. Copying an existential shares the box. A call through it
-**opens** it: the value's address in the box (just past the header,
-aligned as its metadata says: `box_project`), the entry for the
+A value of a trivial type — no reference, nothing counted — of at most 16
+bytes and 8-byte alignment (an `Int`, an `F64`, a point of two) is held in
+the buffer, with no box: the box is null, and the existential is still a
+struct whose one counted field is its box, so copying, moving and
+destroying it are those of the box (null counts nothing), and its value is
+copied with its bits. Anything else is boxed and the buffer unused (docs/05
+"The inline buffer"). Its size does not grow with the protocol: five words
+for `any P` on a 64-bit target, six for `any A & B`; on wasm32 the buffer
+is still 16 bytes, aligned to 8. Copying an existential shares the box. A
+call through it **opens** it: the value's address — in the buffer, with no
+box, copied to the frame; otherwise in the box, just past the header,
+aligned as its metadata says (`box_project`) — the entry for the
 requirement loaded from the table (`witness_generic:i`), and the call
 given the address, the arguments and the metadata — the same entry, in the
 same convention, that unspecialised generic code calls. A requirement that
 changes the value (a setter, a mutating method) is given its address after
 the box is made the existential's own (`box_project_unique`,
-`sable_box_unique`): when another existential shares the box, a new box of
+`sable_existential_unique`, the buffer's address when there is no box): when another existential shares the box, a new box of
 the same class with a copy of the value, made by its value witnesses,
 takes its place. A call is two dependent loads — the table, then the
 entry — where the slots of the old layout were one; an existential built

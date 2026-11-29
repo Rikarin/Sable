@@ -163,7 +163,7 @@ async (A) -> C      // async function type
 (inout A) -> ()     // takes the caller's A, to change in place; '()' is Void
 A | B | C           // structural union
 some P              // opaque type conforming to P
-any P               // existential box conforming to P
+any P               // existential conforming to P: a small trivial value inline, else boxed
 any Any             // a value of any type; 'any Any.Type' is a 'Type'
 any P.Type          // a type that conforms to P
 (any P)[]           // an array of them: 'some' and 'any' take the whole

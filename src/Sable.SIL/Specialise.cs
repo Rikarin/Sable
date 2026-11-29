@@ -1649,7 +1649,7 @@ sealed partial class SpecialisedCopy(Specialiser specialiser, Specialiser.Plan p
                     throw new Refused($"{name} of an existential elsewhere");
                 }
 
-                Map(builtin, Emit(new BuiltinInst("box_metadata", SilType.Metadata, Emit(new StructExtractInst(Value(builtin.Operands[0]), 0), builtin)), builtin));
+                Map(builtin, Emit(new BuiltinInst("existential_metadata", SilType.Metadata, Value(builtin.Operands[0])), builtin));
                 return;
 
             case "opaque_type" when specialiser.KnownMetadata(operands[1]) is { } and not ClassType:

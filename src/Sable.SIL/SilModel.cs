@@ -111,6 +111,15 @@ public abstract class SilType : IEquatable<SilType> {
     /// </summary>
     public static readonly SilType WitnessTable = new ScalarType("WitnessTable");
 
+    /// <summary>
+    ///     An existential's inline buffer (#299 step 2, docs/05 "The inline
+    ///     buffer"): 16 bytes, aligned to 8, on every target. A value of a
+    ///     trivial type that fits lives here, and the existential's box is
+    ///     null; otherwise the box holds the value and the buffer is unused.
+    ///     Never counted: only trivial values are stored in it.
+    /// </summary>
+    public static readonly SilType ExistentialBuffer = new ScalarType("ExistentialBuffer");
+
     /// <summary><c>()</c>: no value. What a function that returns nothing returns.</summary>
     public static readonly SilType Unit = new ScalarType("()");
 
@@ -3045,10 +3054,32 @@ public static class SilBuiltins {
             // value, borrowed, as the opaque value a witness is given; and,
             // for a witness that changes it, its address, the box first made
             // the existential's own — copied, if another existential shares it.
-            case "box_project" when operands is [ClassType box, var m] && m == metadata && result is OpaqueType:
-                return new([box, metadata], result);
-            case "box_project_unique" when operands is [AddressType { Pointee: ClassType } slot, var m] && m == metadata && result is AddressType { Pointee: OpaqueType }:
+            // Of the existential itself (#299 step 2): its inline buffer when
+            // its box is null, and the box's field otherwise.
+            case "box_project" when operands is [StructType existential, var m] && m == metadata && TypeMetadata.IsExistential(existential) && result is OpaqueType:
+                return new([existential, metadata], result);
+            case "box_project_unique" when operands is [AddressType { Pointee: StructType existential } slot, var m] && m == metadata && TypeMetadata.IsExistential(existential) && result is AddressType { Pointee: OpaqueType }:
                 return new([slot, metadata], result);
+            // The dynamic type of what an existential holds: its metadata
+            // field for a value held inline, the box's otherwise (an object's own class).
+            case "existential_metadata" when operands is [StructType existential] && TypeMetadata.IsExistential(existential):
+                return new([existential], metadata);
+            // What an existential holds, in a box: its own, copied (shared),
+            // or a new one holding a copy of the value its buffer holds. What
+            // a cast and the casters, which are given a box, are given.
+            case "existential_box" when operands is [StructType existential] && TypeMetadata.IsExistential(existential) && result is ClassType:
+                return new([existential], result);
+            // An existential's buffer: holding a trivial value that fits, or
+            // empty (zeroed), for an existential whose box holds its value.
+            case "existential_inline" when result == SilType.ExistentialBuffer && operands is [] or [{ IsTrivial: true }]:
+                return new([..operands], result);
+            // No box: the box of an existential whose buffer holds its value.
+            case "existential_no_box" when operands is [] && result is ClassType:
+                return new([], result);
+            // A trivial value's own storage, borrowed: an inline buffer's value
+            // as an address, where a witness inlined reads it.
+            case "trivial_address" when operands is [{ IsTrivial: true } value] && result is AddressType { Pointee: var held } && held == value:
+                return new([value], result);
 
             // Unspecialised code's values (#297): an address seen as holding
             // a type parameter's value or the type it is; a borrowed value's

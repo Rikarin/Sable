@@ -214,7 +214,7 @@ public sealed partial class SilGen {
             var into = block.Append(new BuiltinInst("opaque_alloc", SilType.Address(opaque), metadata));
             block.Append(new StoreInst(owned, into, StoreKind.Init));
             var box = block.Append(new BuiltinInst("opaque_box", ExistentialBoxRoot(), into, metadata));
-            return block.Append(new StructInst(layout, [box, metadata, ..given]));
+            return block.Append(new StructInst(layout, [box, metadata, ..given, block.Append(new BuiltinInst("existential_inline", SilType.ExistentialBuffer))]));
         }
 
         if (optional is not null) {
@@ -479,7 +479,7 @@ public sealed partial class SilGen {
 
             var box = Emit(new BuiltinInst("opaque_box", generator.ExistentialBoxRoot(), buffer, metadata));
             var tables = ErasedTables(opened, protocols, metadata);
-            return Emit(new StructInst(layout, [box, metadata, ..tables]));
+            return Emit(new StructInst(layout, [box, metadata, ..tables, Emit(new BuiltinInst("existential_inline", SilType.ExistentialBuffer))]));
         }
         /// <summary>
         ///     The type parameters a call of generic code binds to existentials,
@@ -659,8 +659,8 @@ public sealed partial class SilGen {
                     // Each value where its box holds it, of the type it is opened as.
                     for (var i = 0; i < givens.Count; i++) {
                         _parameters[givens[i]] = changed.TryGetValue(i, out var at)
-                            ? Emit(new BuiltinInst("box_project_unique", SilType.Address(LowerType(openedTypes[i])!), Emit(new StructElementAddrInst(at, 0)), _genericMetadata[openedTypes[i]]))
-                            : Emit(new BuiltinInst("box_project", LowerType(openedTypes[i])!, Emit(new StructExtractInst(held[i], 0)), _genericMetadata[openedTypes[i]]));
+                            ? Emit(new BuiltinInst("box_project_unique", SilType.Address(LowerType(openedTypes[i])!), at, _genericMetadata[openedTypes[i]]))
+                            : Emit(new BuiltinInst("box_project", LowerType(openedTypes[i])!, held[i], _genericMetadata[openedTypes[i]]));
                     }
 
                     TypeSymbol? erased = erasedFrom >= 0 ? substitution.Lookup(layouts[erasedFrom].Parameter) : null;
@@ -859,8 +859,8 @@ public sealed partial class SilGen {
                 using (generator.Opaque(new GenericShape([opened], [..protocols.Select(p => (opened, p.OriginalDefinition))]))) {
                     var opaque = (OpaqueType)LowerType(opened)!;
                     SilValue held = changes
-                        ? Emit(new BuiltinInst("box_project_unique", SilType.Address(opaque), Emit(new StructElementAddrInst(existential, 0)), metadata))
-                        : Emit(new BuiltinInst("box_project", opaque, Emit(new StructExtractInst(existential, 0)), metadata));
+                        ? Emit(new BuiltinInst("box_project_unique", SilType.Address(opaque), existential, metadata))
+                        : Emit(new BuiltinInst("box_project", opaque, existential, metadata));
                     var parameter = ParameterSymbol.Synthetic("self", symbol, opened, changes ? ParameterModifier.InOut : ParameterModifier.None);
                     _parameters[parameter] = held;
                     try {

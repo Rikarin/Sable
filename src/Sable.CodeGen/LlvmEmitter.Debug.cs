@@ -436,6 +436,10 @@ public sealed partial class LlvmEmitter {
                 case var _ when type == SilType.Metadata:
                     return Typedef(DisplayName(type), Pointer(null));
 
+                // An existential's inline buffer: its bytes, which the plugin reads as the value its metadata says.
+                case var _ when type == SilType.ExistentialBuffer:
+                    return Typedef("ExistentialBuffer", Node($"!DICompositeType(tag: DW_TAG_array_type, baseType: {Basic("uint64_t", 64, "DW_ATE_unsigned")}, size: 128, elements: !{{{Node("!DISubrange(count: 2)")}}})"));
+
                 case AddressType address:
                     return Pointer(SilType.IsIndirect(address.Pointee) ? null : Type(address.Pointee));
 

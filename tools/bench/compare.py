@@ -174,8 +174,16 @@ class Runner:
         elif language == "rust":
             command = [self.tools["rust"], "--edition", "2021", "-C", "opt-level=3", "-C", "overflow-checks=on", "-A", "warnings", *(["--cfg", "bench_count"] if counting else []), benchmark.ports["rust"], "-o", path]
         elif language == "go":
-            # The port and its harness, as files: no module is needed.
-            command = [self.tools["go"], "build", "-o", path, benchmark.ports["go"], GO_SUPPORT]
+            # The port and its harness, as files: no module is needed, but Go
+            # builds named files of one directory only, so both are copied
+            # into one of their own.
+            sources = self.scratch / f"{path.name}-source"
+            files = [sources / file.name for file in (benchmark.ports["go"], GO_SUPPORT)]
+            if path not in self.built:
+                sources.mkdir(exist_ok=True)
+                for file, copy in zip((benchmark.ports["go"], GO_SUPPORT), files):
+                    shutil.copyfile(file, copy)
+            command = [self.tools["go"], "build", "-o", path, *files]
         else:
             command = [self.tools["c"], "-O2", "-pthread", *(["-DBENCH_COUNT"] if counting else []), benchmark.ports["c"], "-o", path, "-lm"]
         if path not in self.built:

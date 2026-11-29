@@ -1,8 +1,10 @@
 // What the Go ports share: the measuring, as Sable's Bencher does it
 // (../../README.md, "How it is measured"). A port is a 'package main'
-// built with this file beside it,
+// built with this file beside it: Go builds named files of one directory
+// only, so tools/bench/compare.py copies the two into one and builds them,
 //
-//     go build -o port benchmarks/library/<name>/<name>.go benchmarks/support/go/bench.go
+//     cp benchmarks/library/<name>/<name>.go benchmarks/support/go/bench.go <dir>
+//     go build -o port <dir>/<name>.go <dir>/bench.go
 //
 // and its main is 'benchRun(func() string { ... })', of a function that does
 // the work and gives what it computed. Run without arguments, the program

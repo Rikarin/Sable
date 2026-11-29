@@ -125,7 +125,9 @@ write, they write in the directory they are run in, and remove.
 - Rust: `bench::run(|| ...)` in `main`, after what makes the input.
 - C: `BENCH_MAIN(run)`, or `BENCH_MAIN_WITH(run, setup)`; the line is said
   with `bench_printf`.
-- Go: `package main`, built with `support/go/bench.go` beside it, and
+- Go: `package main`, built with `support/go/bench.go` beside it (Go
+  builds named files of one directory only: `compare.py` copies the two into
+  one), and
   `benchRun(func() string { ... })` in `main`, after what makes the input. A
   task is a goroutine, and its awaited value a channel of room for one. Go
   checks bounds but does not trap on overflow.

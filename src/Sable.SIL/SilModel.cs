@@ -2380,6 +2380,9 @@ public static class SilBuiltins {
         ["net_connections"] = "i:i",
         ["net_connection"] = "i:ii",
         ["net_counters"] = "b:ip",
+        // '#available' where the build's minimum does not settle it: whether
+        // the system running the program is at least major.minor.patch.
+        ["os_version_at_least"] = "b:iii",
     };
 
     /// <summary>The kinds of a runtime call's result and parameters (<see cref="RuntimeCallKinds" />), or null for a builtin that is not one.</summary>

@@ -71,6 +71,15 @@ public sealed partial class SilInterpreter {
             case "library_error":
                 return _libraryError != 0 ? _libraryError : RawCText("");
 
+            // macOS's product version and Windows's, as the runtime reads
+            // them (runtime/platform.c); no other system has versions to ask.
+            case "os_version_at_least": {
+                var asked = new Version((int)(long)operands[0]!, (int)(long)operands[1]!, (int)(long)operands[2]!);
+                var running = Environment.OSVersion.Version;
+                return (OperatingSystem.IsMacOS() || OperatingSystem.IsWindows())
+                    && new Version(running.Major, Math.Max(running.Minor, 0), Math.Max(running.Build, 0)) >= asked;
+            }
+
             default:
                 throw new SilTrap($"'sable_{name}' is the runtime's, which the interpreter does not have; build the program to run it");
         }

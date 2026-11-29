@@ -1492,7 +1492,7 @@ internal sealed class TypeBinder(Compilation compilation) {
             );
         }
 
-        compilation.ReportUse(_diagnostics, found, syntax.Identifier.Span, context, scope);
+        compilation.ReportUse(_diagnostics, found, syntax.Identifier.Span, context, scope, syntax);
 
         return Resolved(syntax, found, ApplyTypeArguments(found, syntax.TypeArgumentList, context, scope, syntax.Span));
     }
@@ -1544,7 +1544,7 @@ internal sealed class TypeBinder(Compilation compilation) {
                 ReportHidden(member, syntax.Right.Span);
             }
 
-            compilation.ReportUse(_diagnostics, member, syntax.Right.Span, context, scope);
+            compilation.ReportUse(_diagnostics, member, syntax.Right.Span, context, scope, syntax);
 
             return bare && IsBare(member, syntax.Right)
                 ? Resolved(syntax.Right, member, (NamedTypeSymbol)member)

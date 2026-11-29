@@ -598,6 +598,45 @@ SableString *sable_system_text(int64_t which) {
     return result;
 }
 
+// '#available(macos: "14", *)' where the build's minimum does not settle it:
+// whether the system running the program is at least major.minor.patch.
+// Only macOS and Windows have versions to ask; elsewhere the compiler folds
+// every check, so this is false.
+bool sable_os_version_at_least(int64_t major, int64_t minor, int64_t patch) {
+#if defined(__APPLE__) || defined(_WIN32)
+    char *text = os_version();
+    if (text == NULL) {
+        return false;
+    }
+
+    int64_t parts[3] = { 0, 0, 0 };
+    const char *at = text;
+    for (int i = 0; i < 3 && *at >= '0' && *at <= '9'; i++) {
+        while (*at >= '0' && *at <= '9') {
+            parts[i] = parts[i] * 10 + (*at++ - '0');
+        }
+        if (*at == '.') {
+            at++;
+        }
+    }
+
+    free(text);
+    int64_t asked[3] = { major, minor, patch };
+    for (int i = 0; i < 3; i++) {
+        if (parts[i] != asked[i]) {
+            return parts[i] > asked[i];
+        }
+    }
+
+    return true;
+#else
+    (void)major;
+    (void)minor;
+    (void)patch;
+    return false;
+#endif
+}
+
 // A number about the system: 0 its processors, 1 its page size, 2 its
 // physical memory in bytes.
 int64_t sable_system_number(int64_t which) {

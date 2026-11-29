@@ -330,7 +330,7 @@ public sealed class LibrarySymbols {
             return null;
         }
 
-        var key = string.Create(CultureInfo.InvariantCulture, $"{target.TargetOs} {target.TargetArch} {CoreLibrary.ProfileOf(target)} ")
+        var key = string.Create(CultureInfo.InvariantCulture, $"{target.TargetKey} {CoreLibrary.ProfileOf(target)} ")
             + string.Join(" ", library.Select(static t => $"{t.Text.FileName}:{t.Text.Text.GetHashCode(StringComparison.Ordinal)}"));
         return Made.GetOrAdd(key, _ => new(() => Of(library, target))).Value is { } made && made.Trees.Zip(CoreOf(library, target)).All(static p => ReferenceEquals(p.First, p.Second)) ? made : null;
 

@@ -151,7 +151,7 @@ public sealed class LibraryInterface {
 
     /// <summary>The settings a unit is compiled with, as an interface records them: its files' target and profile, and whether reflection is denied.</summary>
     public static string SettingsOf(ParseOptions options, bool denyReflection) =>
-        $"{options.TargetOs}-{options.TargetArch}-{CoreLibrary.ProfileOf(options)}{(denyReflection ? "-deny-reflection" : "")}{(SilGen.Generics == GenericsMode.Unspecialised ? "-unspecialised" : "")}";
+        $"{options.TargetKey}-{CoreLibrary.ProfileOf(options)}{(denyReflection ? "-deny-reflection" : "")}{(SilGen.Generics == GenericsMode.Unspecialised ? "-unspecialised" : "")}";
 
     /// <summary>The SHA-256 of a file's text, as <see cref="Sources" /> records it.</summary>
     public static string HashOf(SyntaxTree tree) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(tree.Text.Text)));

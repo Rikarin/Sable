@@ -45,11 +45,31 @@ public sealed record ParseOptions {
             var other => other.ToString().ToLowerInvariant(),
         };
 
-    /// <summary>These options for another target: what <c>os(...)</c> and <c>arch(...)</c> test.</summary>
-    public ParseOptions ForTarget(string os, string arch) => this with { TargetOs = os, TargetArch = arch };
+    /// <summary>
+    ///     The oldest version of <see cref="TargetOs" /> the build is for, as
+    ///     written (<c>"14"</c>, <c>"10.0.19041"</c>): what <c>@available</c>
+    ///     versions are checked against and <c>#available</c> folds by. Null
+    ///     for the system's default (<see cref="OsVersions.DefaultMinimum" />).
+    /// </summary>
+    public Version? MinimumOs { get; init; }
+
+    /// <summary>The oldest version of the target's system the build is for, or null for a system with no versions.</summary>
+    public Version? MinimumOsVersion =>
+        !OsVersions.HasVersions(TargetOs) ? null
+        : MinimumOs ?? OsVersions.DefaultMinimum(TargetOs);
+
+    /// <summary>
+    ///     The target as the caches key it: its system, with the oldest version
+    ///     of it built for, and its architecture — <c>macos13-arm64</c>.
+    /// </summary>
+    public string TargetKey => $"{TargetOs}{(MinimumOsVersion is { } minimum ? OsVersions.Display(minimum) : "")}-{TargetArch}";
+
+    /// <summary>These options for another target: what <c>os(...)</c> and <c>arch(...)</c> test, and the oldest version of the system.</summary>
+    public ParseOptions ForTarget(string os, string arch, Version? minimumOs = null) => this with { TargetOs = os, TargetArch = arch, MinimumOs = minimumOs };
 
     /// <summary>Whether two options are for the same target.</summary>
-    public bool SameTarget(ParseOptions other) => TargetOs == other.TargetOs && TargetArch == other.TargetArch;
+    public bool SameTarget(ParseOptions other) =>
+        TargetOs == other.TargetOs && TargetArch == other.TargetArch && Equals(MinimumOsVersion, other.MinimumOsVersion);
 
     /// <summary>Package features enabled, as <c>feature(...)</c> matches them.</summary>
     public ImmutableHashSet<string> Features { get; init; } =

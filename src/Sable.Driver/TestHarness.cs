@@ -111,7 +111,7 @@ public static partial class TestHarness {
         // library it imports is otherwise another profile's, beside the
         // program's own.
         var primary = program[0];
-        var options = ParseOptions.Default.ForTarget(primary.Options.TargetOs, primary.Options.TargetArch) with { Symbols = primary.Options.Symbols };
+        var options = ParseOptions.Default.ForTarget(primary.Options.TargetOs, primary.Options.TargetArch, primary.Options.MinimumOs) with { Symbols = primary.Options.Symbols };
         var testing = SyntaxTree.Parse(new SourceText($"module {HarnessModule}\nimport Sable.Testing\n", "<harness>"), options);
 
         // The standard library's bodies, once it is known to check cleanly

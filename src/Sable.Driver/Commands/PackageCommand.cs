@@ -133,6 +133,13 @@ public abstract class PackageCommand : Command {
 
                     request = request with { Target = target };
                     break;
+                case "--min-os":
+                    if (Value() is not { } minimum) {
+                        return null;
+                    }
+
+                    request = request with { MinimumOs = minimum };
+                    break;
                 case "--sysroot":
                     if (Value() is not { } sysroot) {
                         return null;
@@ -211,6 +218,8 @@ public abstract class PackageCommand : Command {
           --timings                print the time each phase of the build took
           --target <triple>        build for another machine (aarch64-unknown-linux-gnu, x86_64-apple-darwin,
                                    ...); output in target/<triple>/<profile>/
+          --min-os <version>       the oldest version of the target's system to build for, "14" (also
+                                   [targets.<triple>] min-os, and the manifest's platforms)
           --sysroot <dir>          where the target's C library is (default: $SABLE_HOME/sysroots/<triple>,
                                    or for WASI, wasi-sdk's or wasi-libc's where they are installed)
           --runtime <profile>      the runtime profile: minimal, standard or full (the default; also

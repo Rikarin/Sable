@@ -1854,22 +1854,26 @@ internal sealed class BuiltinExpressionGreen : GreenNode
 {
     private readonly GreenToken? _hashToken;
     private readonly GreenToken? _nameToken;
+    private readonly GreenNode? _argumentList;
 
-    public BuiltinExpressionGreen(GreenToken? hashToken, GreenToken? nameToken)
+    public BuiltinExpressionGreen(GreenToken? hashToken, GreenToken? nameToken, GreenNode? argumentList)
         : base(SyntaxKind.BuiltinExpression, 0)
     {
         _hashToken = hashToken;
         _nameToken = nameToken;
+        _argumentList = argumentList;
         FullWidth = (hashToken?.FullWidth ?? 0)
-                    + (nameToken?.FullWidth ?? 0);
+                    + (nameToken?.FullWidth ?? 0)
+                    + (argumentList?.FullWidth ?? 0);
     }
 
-    public override int SlotCount => 2;
+    public override int SlotCount => 3;
 
     public override GreenNode? GetSlot(int index) => index switch
     {
         0 => _hashToken,
         1 => _nameToken,
+        2 => _argumentList,
         _ => null,
     };
 

@@ -38,8 +38,66 @@ public sealed record NativeTarget {
         IsHost = isHost;
     }
 
-    /// <summary>The triple as given, or for the host the one clang reports.</summary>
-    public string Triple { get; }
+    /// <summary>
+    ///     The triple as given, or for the host the one clang reports; for
+    ///     macOS, with the oldest version built for, as clang's
+    ///     <c>arm64-apple-macosx13.0</c> has it — which LLVM writes into each
+    ///     object's build version (<c>LC_BUILD_VERSION</c>) and the linker
+    ///     into the program's.
+    /// </summary>
+    public string Triple { get; private init; }
+
+    /// <summary>
+    ///     The oldest version of the system the program is built for
+    ///     (docs/05 §5.2.5): what <c>@available</c> is checked against and
+    ///     <c>#available</c> folds by. Null for a system with no versions.
+    /// </summary>
+    public Version? MinimumOs { get; private init; }
+
+    /// <summary>Whether the triple, as written, named the version: <c>arm64-apple-macosx14.0</c>.</summary>
+    public bool NamesMinimumOs { get; private init; }
+
+    /// <summary>
+    ///     This target, for the oldest version <paramref name="minimum" /> of
+    ///     its system; null for the system's default. A system with no
+    ///     versions is as it was.
+    /// </summary>
+    public NativeTarget WithMinimumOs(Version? minimum) {
+        if (!Sable.Syntax.OsVersions.HasVersions(Os)) {
+            return this;
+        }
+
+        minimum ??= Sable.Syntax.OsVersions.DefaultMinimum(Os);
+        return this with {
+            MinimumOs = minimum,
+            Triple = Platform == NativePlatform.MacOS ? AppleTriple(Triple, minimum!) : Triple,
+        };
+    }
+
+    /// <summary>
+    ///     A macOS triple with its version: <c>arm64-apple-macosx13.0</c>, as
+    ///     clang's <c>-mmacosx-version-min=13.0</c> makes it. A Darwin version,
+    ///     <c>darwin24.1.0</c>, is the host's kernel, not a version to build for.
+    /// </summary>
+    static string AppleTriple(string triple, Version minimum) {
+        var parts = triple.Split('-');
+        var version = $"{minimum.Major}.{minimum.Minor}{(minimum.Build > 0 ? $".{minimum.Build}" : "")}";
+        return $"{parts[0]}-{(parts.Length > 2 ? parts[1] : "apple")}-macosx{version}";
+    }
+
+    /// <summary>The version a triple names its system with, <c>macosx14.0</c> or <c>macos14</c>; null for none.</summary>
+    static Version? TripleVersion(string[] rest) {
+        foreach (var part in rest) {
+            var name = part.StartsWith("macosx", StringComparison.Ordinal) ? part[6..]
+                : part.StartsWith("macos", StringComparison.Ordinal) ? part[5..]
+                : null;
+            if (name is { Length: > 0 } && Sable.Syntax.OsVersions.Parse(name) is { } version) {
+                return version;
+            }
+        }
+
+        return null;
+    }
 
     /// <summary>The architecture, as <c>#if arch(...)</c> names it: <c>arm64</c>, <c>x86_64</c> or <c>wasm32</c>.</summary>
     public string Arch { get; }
@@ -133,8 +191,9 @@ public sealed record NativeTarget {
     ///     Microsoft's compiler links it by default: the Universal C Runtime
     ///     is the system's, and a program carries none of it.
     /// </summary>
+    /// <remarks>On macOS the triple says the oldest version to build for, so it is given for the host too.</remarks>
     public IReadOnlyList<string> ClangFlags => [
-        ..IsHost ? [] : new[] { "--target=" + Triple },
+        ..IsHost && Platform != NativePlatform.MacOS ? [] : new[] { "--target=" + Triple },
         ..Platform == NativePlatform.Windows ? new[] { "-fms-runtime-lib=dll" } : [],
     ];
 
@@ -163,7 +222,7 @@ public sealed record NativeTarget {
             (_, NativePlatform.Windows) => $"{(arch == "arm64" ? "aarch64" : arch)}-pc-windows-msvc",
             _ => $"{arch}-unknown-unknown",
         };
-        return new(triple, arch, platform, isHost: true);
+        return new NativeTarget(triple, arch, platform, isHost: true).WithMinimumOs(null);
     });
 
     static string? HostTriple() {
@@ -221,7 +280,8 @@ public sealed record NativeTarget {
         // The host's own triple is the host, built without '--target'.
         var host = Host;
         var isHost = string.Equals(triple.Trim(), host.Triple, StringComparison.OrdinalIgnoreCase);
-        return new(triple.Trim(), arch, platform.Value, isHost);
+        var named = TripleVersion(rest);
+        return new NativeTarget(triple.Trim(), arch, platform.Value, isHost).WithMinimumOs(named) with { NamesMinimumOs = named is not null };
     }
 
     /// <summary>The target a triple names, or the host for null.</summary>

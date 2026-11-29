@@ -18,7 +18,7 @@ public class BuildCommand : Command {
     public override string Usage => """
         usage: sable build [--release] [--features <a,b>] [-p <package>] [--bin <name>]
                sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj|staticlib|dylib] [-O0|-O1|-O2|-O3|-Os|-Oz] [-g] [--exclusivity=checked|unchecked]
-                                     [--target <triple>] [--sysroot <dir>] [--runtime minimal|standard|full]
+                                     [--target <triple>] [--min-os <version>] [--sysroot <dir>] [--runtime minimal|standard|full]
                                      [--deny-reflection] [--deny-unsafe] [--vectorize-report]
                                      [--profile-generate[=<file>] | --profile-use <file>]
 
@@ -45,6 +45,9 @@ public class BuildCommand : Command {
                              kept in a debug or -O0 build, dropped in an optimised one
           --target <triple>  build for another machine: aarch64-unknown-linux-gnu, x86_64-apple-darwin,
                              x86_64-pc-windows-msvc, wasm32-wasi, ... (default: this one)
+          --min-os <v>       the oldest version of the target's system to build for, "14" or
+                             "10.0.19041" (default: macOS 13, Windows 10; or the triple's own,
+                             arm64-apple-macosx14.0): what @available is checked against
           --sysroot <dir>    where the target's C library is (default: $SABLE_HOME/sysroots/<triple>,
                              or for WASI, wasi-sdk's or wasi-libc's where they are installed)
           --runtime <p>      the runtime profile: minimal, standard or full (the default); what a
@@ -97,6 +100,7 @@ public class BuildCommand : Command {
         var debug = false;
         bool? exclusivity = null;
         string? triple = null;
+        string? minimumOs = null;
         string? sysroot = null;
         var denyReflection = false;
         var denyUnsafe = false;
@@ -115,6 +119,7 @@ public class BuildCommand : Command {
                 case "-o" when i + 1 < args.Count && !TakesProgramArguments: output = args[++i]; break;
                 case "--emit" when i + 1 < args.Count && !TakesProgramArguments: emit = args[++i]; break;
                 case "--target" when i + 1 < args.Count: triple = args[++i]; break;
+                case "--min-os" when i + 1 < args.Count: minimumOs = args[++i]; break;
                 case "--sysroot" when i + 1 < args.Count: sysroot = args[++i]; break;
                 case "--runtime" when i + 1 < args.Count: runtime = args[++i]; break;
                 case "--deny-reflection": denyReflection = true; break;
@@ -146,6 +151,11 @@ public class BuildCommand : Command {
         NativeTarget? target = null;
         if (triple is not null && (target = NativeTarget.Parse(triple, out var error)) is null) {
             Console.Error.WriteLine($"sable: {error}");
+            return null;
+        }
+
+        if (minimumOs is not null && (target = MinimumOs.Apply(target, minimumOs, "--min-os", out var minimumError)) is null) {
+            Console.Error.WriteLine($"sable: {minimumError}");
             return null;
         }
 

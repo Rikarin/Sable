@@ -30,6 +30,9 @@ public sealed record BuildRequest(
 
     /// <summary><c>--runtime</c>: the runtime profile, whatever the manifest says (docs/06 §6.1); null for the manifest's.</summary>
     public RuntimeProfile? Runtime { get; init; }
+
+    /// <summary><c>--min-os</c>: the oldest version of the target's system to build for, as written; null for the manifest's.</summary>
+    public string? MinimumOs { get; init; }
 }
 
 /// <summary>An executable a build made.</summary>
@@ -56,11 +59,47 @@ public static class PackageBuilder {
     /// </summary>
     internal static PackageGraph Resolve(Workspace workspace, PackageEnvironment environment, BuildRequest request) {
         ReportManifestWarnings(workspace, environment);
+        var minimum = (request.Target ?? NativeTarget.Host).MinimumOs;
         var graph = PackageGraph.ResolveCached(workspace, environment, new(
             request.Features, null, request.Locked, [..Selected(workspace, request.Package).Select(static m => m.Name)],
             request.Target is { } target ? (target.Os, target.Arch) : null));
+        // A package is for its own platforms' versions and later, so one
+        // built for an older version could call what that one does not have.
+        var os = (request.Target ?? NativeTarget.Host).Os;
+        foreach (var package in graph.Packages.Values) {
+            if (package.Package.Manifest.Platforms.TryGetValue(os, out var needed) && minimum is not null && minimum < needed) {
+                throw new PackageException(
+                    $"{package.Name} is for {os} {OsVersions.Display(needed)} and later, and this builds for {os} {OsVersions.Display(minimum)}: build for {OsVersions.Display(needed)} with --min-os, or give the root package `platforms: [.{os}(\"{OsVersions.Display(needed)}\")]`");
+            }
+        }
+
         graph.BuildOutputs = BuildScripts.Run(graph, workspace.RootManifest.ProfileNamed(request.Profile), environment);
         return graph;
+    }
+
+    /// <summary>
+    ///     The request with its target for the oldest version of the system
+    ///     to build for (docs/05 §5.2.5): <c>--min-os</c>, else the version the
+    ///     triple names, else the root manifest's <c>[targets."&lt;triple&gt;"]
+    ///     min-os</c>, else its <c>[platforms]</c>, else the system's default.
+    /// </summary>
+    /// <exception cref="PackageException">--min-os is no version for the system.</exception>
+    internal static BuildRequest WithMinimumOs(Workspace workspace, BuildRequest request) {
+        var target = request.Target ?? NativeTarget.Host;
+        if (request.MinimumOs is { } written) {
+            return request with { Target = MinimumOs.Apply(target, written, "--min-os", out var error) ?? throw new PackageException(error!) };
+        }
+
+        if (request.Target is { NamesMinimumOs: true }) {
+            return request;
+        }
+
+        var manifest = workspace.RootManifest;
+        if (manifest.TargetSettingsFor(target)?.MinimumOs is { } settings) {
+            return request with { Target = MinimumOs.Apply(target, settings, "min-os", out var error) ?? throw new PackageException(error!) };
+        }
+
+        return manifest.Platforms.TryGetValue(target.Os, out var declared) ? request with { Target = target.WithMinimumOs(declared) } : request;
     }
 
     /// <summary>
@@ -150,7 +189,7 @@ public static class PackageBuilder {
 
     /// <summary>A file parsed with its package's options, for <paramref name="target" /> (this machine when null).</summary>
     static SyntaxTree Parse(SourceFile source, bool optimise, NativeTarget? target = null) {
-        var options = target is null ? source.Options : source.Options.ForTarget(target.Os, target.Arch);
+        var options = target is null ? source.Options : source.Options.ForTarget(target.Os, target.Arch, target.MinimumOs);
         return SyntaxTree.Parse(new SourceText(File.ReadAllText(source.Path), source.Name), Pipeline.ParseOptionsFor(optimise, options));
     }
 
@@ -244,6 +283,7 @@ public static class PackageBuilder {
 
     /// <summary><c>sable check</c>: type-checks every target of the selected members, generating no code. Returns the exit code.</summary>
     public static int Check(Workspace workspace, PackageEnvironment environment, BuildRequest request) {
+        request = WithMinimumOs(workspace, request);
         var clock = Stopwatch.StartNew();
         var graph = Resolve(workspace, environment, request);
         var failed = false;
@@ -308,6 +348,7 @@ public static class PackageBuilder {
     ///     would change instead, and fails if anything. Returns the exit code.
     /// </summary>
     public static int Fix(Workspace workspace, PackageEnvironment environment, BuildRequest request, bool checkOnly) {
+        request = WithMinimumOs(workspace, request);
         var graph = Resolve(workspace, environment, request);
         var failed = false;
         foreach (var member in Selected(workspace, request.Package)) {
@@ -348,6 +389,7 @@ public static class PackageBuilder {
     ///     a member with only a library is type-checked. Null binaries mean it failed.
     /// </summary>
     public static IReadOnlyList<BuiltBinary>? Build(Workspace workspace, PackageEnvironment environment, BuildRequest request) {
+        request = WithMinimumOs(workspace, request);
         var clock = Stopwatch.StartNew();
         var timings = request.Timings ? new BuildTimings() : null;
 

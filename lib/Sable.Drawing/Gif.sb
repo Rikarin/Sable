@@ -571,26 +571,37 @@ fn lzwDecode(_ bytes: U8[:], _ start: Int, _ count: Int) throws(ImageError) -> (
         throw .Corrupt("an LZW code size of \(minimumBits)")
     }
     var output = U8[>..](repeating: 0, count: count)
+    var starts = U32[>..](repeating: 0, count: 4096)
+    var lengths = U16[>..](repeating: 0, count: 4096)
+    let made = try lzwRun(bytes, start + 1, minimumBits, &output, &starts, &lengths)
+    return (output, made)
+}
+
+/// The indices of the LZW codes in the sub-blocks from `from` written to
+/// `output`, and how many there are. A code of the table is a string the
+/// output has already, the one before and the first byte after it: it is
+/// copied from where it starts, so that no byte is found through its prefix,
+/// one by one from the end. `starts` and `lengths` are each code's, of 4096;
+/// a start is below the output's count, which is below 2^32, as a GIF's
+/// width and height are each below 2^16.
+fn lzwRun(_ bytes: U8[:], _ from: Int, _ minimumBits: Int, _ output: inout U8[:], _ starts: inout U32[:], _ lengths: inout U16[:]) throws(ImageError) -> Int {
+    let count = output.count
     let clearCode = 1 << minimumBits
     let endCode = clearCode + 1
-    var parent = U16[>..](repeating: 0, count: 4096)
-    var suffix = U8[>..](repeating: 0, count: 4096)
-    var first = U8[>..](repeating: 0, count: 4096)
-    var length = U16[>..](repeating: 1, count: 4096)
-    for k in 0..<clearCode {
-        suffix[k] = U8(k & 0xFF)
-        first[k] = U8(k & 0xFF)
-    }
     var width = minimumBits + 1
     var next = clearCode + 2
-    var previous = -1
+    // Where the string of the code before starts, and its length: 0 after
+    // a clear code.
+    var previousStart = 0
+    var previousLength = 0
     var made = 0
     var bits: U64 = 0
     var held = 0
-    var at = start + 1
+    var at = from
     var blockEnd = at
     while made < count {
-        // Fill the bits from the sub-blocks until a code is held.
+        // Fill the bits from the sub-blocks until a code is held: eight
+        // bytes at a time where the sub-block has them.
         while held < width {
             if at == blockEnd {
                 if at >= bytes.count {
@@ -598,81 +609,85 @@ fn lzwDecode(_ bytes: U8[:], _ start: Int, _ count: Int) throws(ImageError) -> (
                 }
                 let size = Int(bytes[at])
                 if size == 0 {
-                    return (output, made)
+                    return made
                 }
-                at += 1
-                blockEnd = at + size
+                at &+= 1
+                blockEnd = at &+ size
                 if blockEnd > bytes.count {
                     throw .Truncated
                 }
             }
-            bits |= U64(bytes[at]) << U64(held)
-            at += 1
-            held += 8
+            if blockEnd &- at >= 8 {
+                // The bytes past those taken are put where they will be
+                // again, as they are the same bytes.
+                bits |= bytes.readU64(at: at, endian: .Little) << U64(held)
+                let taken = (63 &- held) >> 3
+                at &+= taken
+                held &+= taken << 3
+            } else {
+                bits |= U64(bytes[at]) << U64(held)
+                at &+= 1
+                held &+= 8
+            }
         }
-        let code = Int(bits & ((1 << U64(width)) - 1))
+        let code = Int(bits & ((1 << U64(width)) &- 1))
         bits >>= U64(width)
-        held -= width
+        held &-= width
         if code == clearCode {
             width = minimumBits + 1
             next = clearCode + 2
-            previous = -1
+            previousLength = 0
             continue
         }
         if code == endCode {
-            return (output, made)
+            return made
         }
-        var emitted = code
-        if previous < 0 {
-            if code >= clearCode {
-                throw .Corrupt("LZW code \(code) before any entry")
+        var length = 1
+        if code < clearCode {
+            if code > 255 {
+                throw .Corrupt("LZW code \(code), no byte")
             }
+            output[made] = U8(code)
+        } else if previousLength == 0 {
+            throw .Corrupt("LZW code \(code) before any entry")
         } else if code < next {
-            if next < 4096 {
-                parent[next] = U16(previous)
-                suffix[next] = first[code]
-                first[next] = first[previous]
-                length[next] = length[previous] + 1
-                next += 1
-            }
+            let source = Int(starts[code])
+            length = Int(lengths[code])
+            let n = length < count &- made ? length : count &- made
+            copyWithin(&output, source, made, n)
         } else if code == next && next < 4096 {
-            parent[next] = U16(previous)
-            suffix[next] = first[previous]
-            first[next] = first[previous]
-            length[next] = length[previous] + 1
-            next += 1
+            // The string before and its first byte again.
+            length = previousLength &+ 1
+            let n = previousLength < count &- made ? previousLength : count &- made
+            copyWithin(&output, previousStart, made, n)
+            if made &+ previousLength < count {
+                output[made &+ previousLength] = output[previousStart]
+            }
         } else {
             throw .Corrupt("LZW code \(code) of \(next) in use")
         }
+        if previousLength > 0 && next < 4096 {
+            // The string before and the first byte of this one, which
+            // follows it.
+            starts[next] = U32(previousStart)
+            lengths[next] = U16(previousLength &+ 1)
+            next &+= 1
+        }
         if next == 1 << width && width < 12 {
-            width += 1
+            width &+= 1
         }
-        // The string, written from its end back.
-        let size = Int(length[emitted])
-        var p = made + size - 1
-        if p < count {
-            while emitted >= clearCode {
-                output[p] = suffix[emitted]
-                emitted = Int(parent[emitted])
-                p -= 1
-            }
-        } else {
-            while emitted >= clearCode {
-                if p < count {
-                    output[p] = suffix[emitted]
-                }
-                emitted = Int(parent[emitted])
-                p -= 1
-            }
-        }
-        if emitted > 255 {
-            throw .Corrupt("LZW code \(emitted), no byte")
-        }
-        if p < count {
-            output[p] = U8(emitted)
-        }
-        made = made + size > count ? count : made + size
-        previous = code
+        previousStart = made
+        previousLength = length
+        made = length < count &- made ? made &+ length : count
     }
-    return (output, made)
+    return made
+}
+
+/// The `n` bytes at `source` copied to `target`, which is at or after their
+/// end: at indices the loop is checked for once, before it.
+@inline(always)
+fn copyWithin(_ output: inout U8[:], _ source: Int, _ target: Int, _ n: Int) {
+    for k in 0..<n {
+        output[target &+ k] = output[source &+ k]
+    }
 }

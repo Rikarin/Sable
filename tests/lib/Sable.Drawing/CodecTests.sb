@@ -1,0 +1,536 @@
+module CodecTests
+
+// The codecs (Sable.Drawing): QOI, BMP and PNG, ImageFormat, ImageError and
+// ImageLimits. images/ has some of PngSuite (its LICENSE beside them); the
+// whole suite is tools/conformance/drawing's.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.IO.Compression
+import Sable.IO.Hashing
+import Sable.Testing
+
+fn image(_ name: String) -> U8[>..] => try! File.readBytes("tests/lib/Sable.Drawing/images/" + name)
+
+/// Each pixel as 16-bit RGBA, big-endian: what tools/conformance/drawing
+/// compares.
+fn wide(_ img: Image<Rgba16>) -> U8[>..] {
+    var bytes = ByteBuffer(endian: .Big)
+    for p in img.pixels {
+        bytes.writeU16(p.r)
+        bytes.writeU16(p.g)
+        bytes.writeU16(p.b)
+        bytes.writeU16(p.a)
+    }
+    return bytes.takeBytes()
+}
+
+/// An image of every kind of difference QOI and PNG's filters see.
+fn sample(_ width: Int, _ height: Int) -> Image<Rgba8> {
+    var state: U32 = 1
+    return Image<Rgba8>(width: width, height: height) { x, y in
+        state = state &* 1103515245 &+ 12345
+        let noise = U8(state >> 24)
+        if y % 4 == 0 {
+            return Rgba8(r: U8(x & 0xFF), g: U8(y & 0xFF), b: 40, a: 255)
+        }
+        if y % 4 == 1 {
+            return Rgba8(r: noise, g: noise / 2, b: 255 - noise, a: noise | 0x80)
+        }
+        if y % 4 == 2 {
+            return Rgba8(r: U8(x / 8 & 0xFF), g: U8(x / 8 & 0xFF) &+ 3, b: 7, a: 255)
+        }
+        return Rgba8(r: 0, g: 0, b: 0, a: 255)
+    }
+}
+
+// The pixels PngSuite's images hold, as tools/conformance/drawing's reader
+// makes them: the CRC-32 of them as 16-bit RGBA.
+@test(arguments: [
+    ("basi0g02.png", 32, 32, 0x7A800EB5),
+    ("basi2c16.png", 32, 32, 0x713936A2),
+    ("basi4a08.png", 32, 32, 0xC324CBC2),
+    ("basn0g01.png", 32, 32, 0x5B170CCA),
+    ("basn0g16.png", 32, 32, 0x055881E9),
+    ("basn3p04.png", 32, 32, 0x7EA4B933),
+    ("basn6a16.png", 32, 32, 0x632E0A2A),
+    ("s01i3p01.png", 1, 1, 0xBB99FF8A),
+    ("s07n3p02.png", 7, 7, 0xEDAA9FD4),
+    ("tbrn2c08.png", 32, 32, 0x96D7C541),
+    ("tp0n3p08.png", 32, 32, 0xB9303E4F),
+])
+fn decodesPngSuite(_ name: String, _ width: Int, _ height: Int, _ crc: U32) throws(ImageError) {
+    let img = try Image<Rgba16>.decode(image(name))
+    assertEqual(img.width, width)
+    assertEqual(img.height, height)
+    assertEqual(Crc32.hash(wide(img)), crc)
+    let again = try Png.decode(Png.encode(img)) as Image<Rgba16>
+    expect(again == img, "\(name) encoded again")
+}
+
+@test(arguments: [
+    ("xcrn0g04.png", ImageError.UnknownFormat),
+    ("xhdn0g08.png", .Corrupt("the CRC of chunk IHDR")),
+    ("xcsn0g01.png", .Corrupt("the CRC of chunk IDAT")),
+    ("xd0n2c08.png", .Corrupt("colour type 2 at 0 bits")),
+    ("xs1n0g01.png", .UnknownFormat),
+])
+fn refusesCorruptPngSuite(_ name: String, _ error: ImageError) {
+    expectThrows(error) { _ = try Image<Rgba8>.decode(image(name)) }
+}
+
+@test
+fn pngIsReadAsAnyKindOfPixel() throws(ImageError) {
+    let bytes = image("basn6a16.png")
+    let deep = try Image<Rgba16>.decode(bytes)
+    let narrow = try Image<Rgba8>.decode(bytes)
+    expect(narrow == Image<Rgba8>(converting: deep))
+    let grey = try Image<L8>.decode(image("basn0g16.png"))
+    assertEqual(grey[0, 0].value, 0)
+    let palette = try Image<Bgra8>.decode(image("tp0n3p08.png"))
+    expect(palette == Image<Bgra8>(converting: try Image<Rgba8>.decode(image("tp0n3p08.png"))))
+}
+
+@test
+fn everyKindOfPixelRoundTripsThroughEveryCodec() throws(ImageError) {
+    let source = sample(37, 19)
+    for format in [ImageFormat.Png, .Qoi, .Bmp] {
+        expect(try Image<Rgba8>.decode(source.encoded(as: format)) == source, "\(format) RGBA")
+        let rgb = Image<Rgb8>(converting: source)
+        expect(try Image<Rgb8>.decode(rgb.encoded(as: format)) == rgb, "\(format) RGB")
+        let bgra = Image<Bgra8>(converting: source)
+        expect(try Image<Bgra8>.decode(bgra.encoded(as: format)) == bgra, "\(format) BGRA")
+        let grey = Image<L8>(converting: source)
+        expect(try Image<L8>.decode(grey.encoded(as: format)) == grey, "\(format) grey")
+        let greyAlpha = Image<La8>(converting: source)
+        expect(try Image<La8>.decode(greyAlpha.encoded(as: format)) == greyAlpha, "\(format) grey and alpha")
+    }
+    let deep = Image<Rgba16>(width: 3, height: 2) { x, y in Rgba16(r: U16(x * 20000 + 1), g: U16(y * 30001), b: 65535, a: U16(40000 + x)) }
+    expect(try Image<Rgba16>.decode(Png.encode(deep)) == deep)
+    let floats = Image<RgbaF32>(converting: deep)
+    expect(try Image<Rgba16>.decode(Png.encode(floats)) == deep)
+}
+
+@test
+fn premultipliedImagesAreWrittenStraight() throws(ImageError) {
+    let straight = Image<Rgba8>(width: 2, height: 1, pixels: [Rgba8(r: 200, g: 100, b: 0, a: 128), Rgba8(r: 1, g: 2, b: 3, a: 255)])
+    let pre = straight.premultiplied()
+    for format in [ImageFormat.Png, .Qoi, .Bmp] {
+        let back = try Image<Rgba8>.decode(pre.encoded(as: format))
+        assertEqual(back.alphaMode, AlphaMode.Straight)
+        assertEqual(back[1, 0], straight[1, 0])
+        assertEqual(back[0, 0], pre.unpremultiplied()[0, 0])
+    }
+}
+
+@test
+fn everyPngCompressionLevelReads() throws(ImageError) {
+    let source = sample(20, 9)
+    for level in 0...9 {
+        expect(try Png.decode(Png.encode(source, level: level)) as Image<Rgba8> == source, "level \(level)")
+    }
+}
+
+@test
+fn qoiUsesEveryOperation() throws(ImageError) {
+    // Long runs, runs at the end, the index, small and luma differences,
+    // RGB and RGBA.
+    var pixels: Rgba8[>..] = []
+    for _ in 0..<100 {
+        pixels.append(Rgba8(r: 10, g: 10, b: 10, a: 255))
+    }
+    pixels.append(contentsOf: [Rgba8(r: 11, g: 9, b: 10, a: 255), Rgba8(r: 30, g: 25, b: 20, a: 255), Rgba8(r: 200, g: 0, b: 90, a: 255), Rgba8(r: 10, g: 10, b: 10, a: 255), Rgba8(r: 1, g: 1, b: 1, a: 7), Rgba8(r: 0, g: 0, b: 0, a: 7)])
+    for _ in 0..<70 {
+        pixels.append(Rgba8(r: 0, g: 0, b: 0, a: 7))
+    }
+    let img = Image<Rgba8>(width: pixels.count, height: 1, pixels: pixels)
+    let bytes = Qoi.encode(img)
+    expect(bytes.count < 48, "\(bytes.count) bytes")
+    expect(try Qoi.decode(bytes) as Image<Rgba8> == img)
+    let rgb = Qoi.encode(Image<Rgb8>(converting: img))
+    assertEqual(rgb[12], 3)
+}
+
+@test
+fn qoiRefusesWhatIsNotQoi() {
+    let good = Qoi.encode(sample(4, 4))
+    expectThrows(ImageError.UnknownFormat) { _ = try Qoi.decode([1, 2, 3, 4]) as Image<Rgba8> }
+    expectThrows(ImageError.Truncated) { _ = try Qoi.decode([0x71, 0x6F]) as Image<Rgba8> }
+    var channels = good
+    channels[12] = 5
+    expectThrows(ImageError.Corrupt("5 channels")) { _ = try Qoi.decode(channels) as Image<Rgba8> }
+    var space = good
+    space[13] = 2
+    expectThrows(ImageError.Corrupt("colour space 2")) { _ = try Qoi.decode(space) as Image<Rgba8> }
+    for cut in [15, 20, 30] {
+        expectThrows(ImageError.Truncated) { _ = try Qoi.decode(good[0..<cut]) as Image<Rgba8> }
+    }
+    // One pixel said, a run of two given.
+    let run: U8[>..] = [0x71, 0x6F, 0x69, 0x66, 0, 0, 0, 1, 0, 0, 0, 1, 4, 0, 0xC1, 0, 0, 0, 0, 0, 0, 0, 1]
+    expectThrows(ImageError.Corrupt("a run past the last pixel")) { _ = try Qoi.decode(run) as Image<Rgba8> }
+    for op in [0xFE as U8, 0xFF, 0x80] {
+        let cut: U8[>..] = [0x71, 0x6F, 0x69, 0x66, 0, 0, 0, 1, 0, 0, 0, 1, 4, 0, op, 0, 0, 0, 0, 0, 0, 0, 1]
+        expectThrows(ImageError.Truncated) { _ = try Qoi.decode(cut) as Image<Rgba8> }
+    }
+}
+
+@test
+fn decodersRefuseBombsBeforeMakingPixels() {
+    // 50000 by 50000 pixels said in a few bytes: 10 GB of RGBA.
+    var qoi: U8[>..] = [0x71, 0x6F, 0x69, 0x66, 0, 0, 0xC3, 0x50, 0, 0, 0xC3, 0x50, 4, 0]
+    qoi.append(contentsOf: [0, 0, 0, 0, 0, 0, 0, 1])
+    expectThrows(ImageError.TooLarge(width: 50000, height: 50000)) { _ = try Image<Rgba8>.decode(qoi) }
+    let png = Png.encode(Image<L8>(width: 4000, height: 4000, fill: L8(value: 0)))
+    expect(png.count < 100_000, "\(png.count) bytes of PNG")
+    expectThrows(ImageError.TooLarge(width: 4000, height: 4000)) { _ = try Image<Rgba8>.decode(png, limits: ImageLimits(maximumBytes: 1_000_000)) }
+    expectThrows(ImageError.TooLarge(width: 4000, height: 4000)) { _ = try Image<L8>.decode(png, limits: ImageLimits(maximumHeight: 100)) }
+    let bmp = Bmp.encode(Image<Rgb8>(width: 300, height: 2, fill: Rgb8(r: 0, g: 0, b: 0)))
+    expectThrows(ImageError.TooLarge(width: 300, height: 2)) { _ = try Image<Rgb8>.decode(bmp, limits: ImageLimits(maximumWidth: 299)) }
+    let unlimited = ImageLimits.unlimited
+    expect(unlimited.maximumBytes == Int.max)
+    expect((try? unlimited.check(width: 1 << 20, height: 1 << 20, bytesPerPixel: 16)) != none)
+}
+
+// PNG chunks put together by hand.
+fn chunk(_ name: String, _ data: U8[>..]) -> U8[>..] {
+    var bytes = ByteBuffer(endian: .Big)
+    bytes.writeU32(U32(data.count))
+    let kind = name.utf8Bytes()
+    bytes.write(bytes: kind)
+    bytes.write(bytes: data)
+    var crc = Crc32()
+    crc.update(kind)
+    crc.update(data)
+    bytes.writeU32(crc.value)
+    return bytes.takeBytes()
+}
+
+fn ihdr(_ width: U32, _ height: U32, depth: U8 = 8, colour: U8 = 0, interlace: U8 = 0) -> U8[>..] {
+    var bytes = ByteBuffer(endian: .Big)
+    bytes.writeU32(width)
+    bytes.writeU32(height)
+    bytes.write(bytes: [depth, colour, 0, 0, interlace])
+    return chunk("IHDR", bytes.takeBytes())
+}
+
+fn png(_ chunks: U8[>..][>..]) -> U8[>..] {
+    var bytes: U8[>..] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    for c in chunks {
+        bytes.append(contentsOf: c)
+    }
+    return bytes
+}
+
+/// One grey row of so many bytes, filtered so.
+fn data(_ rows: U8[>..]) -> U8[>..] => chunk("IDAT", Zlib.compress(rows))
+
+fn iend() -> U8[>..] => chunk("IEND", [])
+
+@test
+fn pngRefusesBrokenStructure() {
+    let row = data([0, 7])
+    let cases: (U8[>..], ImageError)[>..] = [
+        ([0x89, 0x50], .Truncated),
+        (png([]), .Truncated),
+        (png([row, iend()]), .Corrupt("IDAT before IHDR")),
+        (png([ihdr(1, 1), ihdr(1, 1), row, iend()]), .Corrupt("a second IHDR")),
+        (png([ihdr(1, 1), iend()]), .Corrupt("no IDAT")),
+        (png([ihdr(1, 1, colour: 3), row, iend()]), .Corrupt("a palette image without PLTE")),
+        (png([ihdr(0, 1), row, iend()]), .Corrupt("a size of 0 by 1")),
+        (png([ihdr(1, 1, depth: 3), row, iend()]), .Corrupt("colour type 0 at 3 bits")),
+        (png([ihdr(1, 1, depth: 16, colour: 3), row, iend()]), .Corrupt("colour type 3 at 16 bits")),
+        (png([ihdr(1, 1, colour: 5), row, iend()]), .Corrupt("colour type 5 at 8 bits")),
+        (png([ihdr(1, 1, interlace: 2), row, iend()]), .Corrupt("interlace method 2")),
+        (png([chunk("IHDR", [0, 0, 0, 1]), row, iend()]), .Corrupt("an IHDR of 4 bytes")),
+        (png([ihdr(1, 1), chunk("PLTE", [1, 2, 3]), row, iend()]), .Corrupt("a palette of 3 bytes")),
+        (png([ihdr(1, 1, colour: 3), chunk("PLTE", [1, 2]), row, iend()]), .Corrupt("a palette of 2 bytes")),
+        (png([ihdr(1, 1, colour: 3), chunk("PLTE", [1, 2, 3]), chunk("tRNS", [1, 2]), row, iend()]), .Corrupt("2 alphas for a palette of 1")),
+        (png([ihdr(1, 1), chunk("tRNS", [1]), row, iend()]), .Corrupt("a grey tRNS of 1 bytes")),
+        (png([ihdr(1, 1, colour: 2), chunk("tRNS", [1]), row, iend()]), .Corrupt("an RGB tRNS of 1 bytes")),
+        (png([ihdr(1, 1, colour: 6), chunk("tRNS", [1]), row, iend()]), .Corrupt("tRNS in an image with alpha")),
+        (png([ihdr(1, 1), chunk("CgBI", []), row, iend()]), .Unsupported("the critical chunk CgBI")),
+        (png([ihdr(1, 1), data([5, 7]), iend()]), .Corrupt("a row of filter 5")),
+        (png([ihdr(1, 1), data([0]), iend()]), .Truncated),
+        (png([ihdr(1, 1), data([0, 7, 7, 7]), iend()]), .Corrupt("more data than the image holds")),
+        (png([ihdr(1, 1), chunk("IDAT", [0x78, 0x9C, 0x63]), iend()]), .Truncated),
+        (png([ihdr(1, 1), chunk("IDAT", [0x78, 0x9C, 0xFF, 0xFF]), iend()]), .Corrupt("the data is corrupt: a block of no known type")),
+        (png([ihdr(2, 1, colour: 3), chunk("PLTE", [1, 2, 3]), data([0, 0, 1]), iend()]), .Corrupt("colour 1 of a palette of 1")),
+    ]
+    for (bytes, error) in cases {
+        expectThrows(error) { _ = try Png.decode(bytes) as Image<Rgba8> }
+    }
+    var badLength = png([ihdr(1, 1), row, iend()])
+    badLength[33] = 0x80
+    expectThrows(ImageError.Corrupt("a chunk of 2147483658 bytes")) { _ = try Png.decode(badLength) as Image<Rgba8> }
+    var longer = png([ihdr(1, 1), row, iend()])
+    longer[36] = 0x7F
+    expectThrows(ImageError.Truncated) { _ = try Png.decode(longer) as Image<Rgba8> }
+    var cut = png([ihdr(1, 1), row, iend()])
+    cut.removeLast()
+    expectThrows(ImageError.Truncated) { _ = try Png.decode(cut) as Image<Rgba8> }
+}
+
+@test
+fn pngReadsHandMadeImagesOfEveryFilterAndKey() throws(ImageError) {
+    // A 2 by 2 grey image with every filter, then one with a colour key.
+    let filtered = png([ihdr(3, 5), data([0, 10, 20, 30, 1, 10, 10, 10, 2, 1, 1, 1, 3, 4, 4, 4, 4, 1, 1, 1]), chunk("tEXt", [0x61, 0, 0x62]), iend()])
+    let img = try Png.decode(filtered) as Image<L8>
+    assertEqual(img[2, 1].value, 30)
+    assertEqual(img[2, 2].value, 31)
+    assertEqual(img[0, 3].value, 4 + 11 / 2 + 0)
+    let keyed = try Png.decode(png([ihdr(2, 1, depth: 16, colour: 0), chunk("tRNS", [0x12, 0x34]), data([0, 0x12, 0x34, 0x12, 0x35]), iend()])) as Image<Rgba16>
+    assertEqual(keyed[0, 0].a, 0)
+    assertEqual(keyed[1, 0].a, 65535)
+    let rgbKey = try Png.decode(png([ihdr(2, 1, colour: 2), chunk("tRNS", [0, 1, 0, 2, 0, 3]), data([0, 1, 2, 3, 1, 2, 4]), iend()])) as Image<Rgba8>
+    assertEqual(rgbKey[0, 0], Rgba8(r: 1, g: 2, b: 3, a: 0))
+    assertEqual(rgbKey[1, 0], Rgba8(r: 1, g: 2, b: 4, a: 255))
+    let rgbKey16 = try Png.decode(png([ihdr(1, 1, depth: 16, colour: 2), chunk("tRNS", [0, 1, 0, 2, 0, 3]), data([0, 0, 1, 0, 2, 0, 3]), iend()])) as Image<Rgba16>
+    assertEqual(rgbKey16[0, 0].a, 0)
+    let greyAlpha16 = try Png.decode(png([ihdr(1, 1, depth: 16, colour: 4), data([0, 1, 2, 3, 4]), iend()])) as Image<Rgba16>
+    assertEqual(greyAlpha16[0, 0], Rgba16(r: 258, g: 258, b: 258, a: 772))
+    // A tall interlaced image whose first passes are empty.
+    let tall = try Png.decode(png([ihdr(1, 3, interlace: 1), data([0, 1, 0, 2, 0, 3]), iend()])) as Image<L8>
+    assertEqual(tall[0, 0].value, 1)
+    assertEqual(tall[0, 1].value, 3)
+    assertEqual(tall[0, 2].value, 2)
+}
+
+@test
+fn bmpReadsWhatOthersWrite() throws(ImageError) {
+    // An 8-bit palette image, bottom-up, of a core header.
+    var core: U8[>..] = [0x42, 0x4D, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 12, 0, 0, 0, 2, 0, 2, 0, 1, 0, 1, 0]
+    core.append(contentsOf: [0, 0, 255, 255, 255, 255])
+    core.append(contentsOf: [0x40, 0, 0, 0, 0x80, 0, 0, 0])
+    let img = try Bmp.decode(core) as Image<Rgb8>
+    assertEqual(img[0, 1], Rgb8(r: 255, g: 0, b: 0))
+    assertEqual(img[0, 0], Rgb8(r: 255, g: 255, b: 255))
+    assertEqual(img[1, 0], Rgb8(r: 255, g: 0, b: 0))
+}
+
+/// A bitmap of an INFO header: so wide, high (negative, top-down), so many
+/// bits a pixel, compression, masks, palette and rows.
+fn bitmap(_ width: I32, _ height: I32, _ bits: U16, compression: U32 = 0, masks: U32[>..] = [], palette: U8[>..] = [], rows: U8[>..]) -> U8[>..] {
+    var bytes = ByteBuffer(endian: .Little)
+    let offset = 14 + 40 + masks.count * 4 + palette.count
+    bytes.write(bytes: [0x42, 0x4D])
+    bytes.writeU32(U32(offset + rows.count))
+    bytes.writeU32(0)
+    bytes.writeU32(U32(offset))
+    bytes.writeU32(40)
+    bytes.writeI32(width)
+    bytes.writeI32(height)
+    bytes.writeU16(1)
+    bytes.writeU16(bits)
+    bytes.writeU32(compression)
+    bytes.writeU32(U32(rows.count))
+    bytes.write(bytes: [0, 0, 0, 0, 0, 0, 0, 0])
+    bytes.writeU32(U32(palette.count / 4))
+    bytes.writeU32(0)
+    for m in masks {
+        bytes.writeU32(m)
+    }
+    bytes.write(bytes: palette)
+    bytes.write(bytes: rows)
+    return bytes.takeBytes()
+}
+
+@test
+fn bmpReadsEveryDepth() throws(ImageError) {
+    let mono = try Bmp.decode(bitmap(3, -1, 1, palette: [0, 0, 0, 0, 255, 255, 255, 0], rows: [0b1010_0000, 0, 0, 0])) as Image<L8>
+    assertEqual(mono.pixels, [L8(value: 255), L8(value: 0), L8(value: 255)])
+    let nibbles = try Bmp.decode(bitmap(2, 1, 4, palette: [1, 1, 1, 0, 2, 2, 2, 0, 3, 3, 3, 0], rows: [0x21, 0, 0, 0])) as Image<L8>
+    assertEqual(nibbles.pixels, [L8(value: 3), L8(value: 2)])
+    let rgb555 = try Bmp.decode(bitmap(2, 1, 16, rows: [0x00, 0x7C, 0x1F, 0x00])) as Image<Rgb8>
+    assertEqual(rgb555.pixels, [Rgb8(r: 255, g: 0, b: 0), Rgb8(r: 0, g: 0, b: 255)])
+    let rgb565 = try Bmp.decode(bitmap(1, 1, 16, compression: 3, masks: [0xF800, 0x07E0, 0x001F], rows: [0xE0, 0x07, 0, 0])) as Image<Rgb8>
+    assertEqual(rgb565.pixels, [Rgb8(r: 0, g: 255, b: 0)])
+    let opaque32 = try Bmp.decode(bitmap(1, 1, 32, rows: [1, 2, 3, 0])) as Image<Rgba8>
+    assertEqual(opaque32.pixels, [Rgba8(r: 3, g: 2, b: 1, a: 255)])
+    let alpha32 = try Bmp.decode(bitmap(1, 1, 32, compression: 6, masks: [0xFF00_0000, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF], rows: [4, 3, 2, 1])) as Image<Rgba8>
+    assertEqual(alpha32.pixels, [Rgba8(r: 1, g: 2, b: 3, a: 4)])
+    let wide = try Bmp.decode(bitmap(1, 1, 32, compression: 3, masks: [0x3FF0_0000, 0x000F_FC00, 0x0000_03FF], rows: [0xFF, 0x03, 0, 0])) as Image<Rgba8>
+    assertEqual(wide.pixels, [Rgba8(r: 0, g: 0, b: 255, a: 255)])
+}
+
+/// A palette of four greys: 0, 1, 2 and 3.
+let grey4: U8[>..] = [0, 0, 0, 0, 1, 1, 1, 0, 2, 2, 2, 0, 3, 3, 3, 0]
+
+@test
+fn bmpReadsRunLengths() throws(ImageError) {
+    let clear = Rgba8(r: 0, g: 0, b: 0, a: 0)
+    fn grey(_ v: U8) -> Rgba8 => Rgba8(r: v, g: v, b: v)
+    // RLE8 of 4 by 3, bottom row first: a run of three of colour 2, the end
+    // of the row; colours 1, 2 and 3 as they are, padded to a word, the end
+    // of the row; a move of (1, 0), a run of one of colour 1, and the end of
+    // the bitmap.
+    let eight = try Bmp.decode(bitmap(4, 3, 8, compression: 1, palette: grey4, rows: [3, 2, 0, 0, 0, 3, 1, 2, 3, 0, 0, 0, 0, 2, 1, 0, 1, 1, 0, 1])) as Image<Rgba8>
+    expect(eight.row(2).toArray() == [grey(2), grey(2), grey(2), clear])
+    expect(eight.row(1).toArray() == [grey(1), grey(2), grey(3), clear])
+    expect(eight.row(0).toArray() == [clear, grey(1), clear, clear])
+    // RLE4 of 5 by 1: a run of three of colours 1 and 2 in turn, then 3, 0
+    // and 1 as they are, and a run past the edge, both cut off there; no end
+    // of bitmap.
+    let four = try Bmp.decode(bitmap(5, 1, 4, compression: 2, palette: grey4, rows: [3, 0x12, 0, 3, 0x30, 0x10, 9, 0x11])) as Image<Rgba8>
+    expect(four.row(0).toArray() == [grey(1), grey(2), grey(1), grey(3), grey(0)])
+    // Absolutes of an odd count of nibbles take a padded word.
+    let odd = try Bmp.decode(bitmap(4, 1, 4, compression: 2, palette: grey4, rows: [0, 3, 0x12, 0x30, 1, 0x33, 0, 1])) as Image<L8>
+    expect(odd.pixels == [L8(value: 1), L8(value: 2), L8(value: 3), L8(value: 3)])
+    let info = try ImageInfo.read(bitmap(4, 1, 4, compression: 2, palette: grey4, rows: [0, 1]))
+    expect(info == ImageInfo(width: 4, height: 1, format: .Bmp, bitDepth: 4, hasAlpha: false))
+}
+
+@test
+fn bmpRefusesWhatItCannotRead() {
+    let cases: (U8[>..], ImageError)[>..] = [
+        ([0x42], .UnknownFormat),
+        ([0x42, 0x4D, 0], .Truncated),
+        (bitmap(1, 1, 24, compression: 1, rows: []), .Corrupt("RLE8 at 24 bits a pixel")),
+        (bitmap(1, -1, 4, compression: 2, rows: []), .Corrupt("RLE4 at 4 bits a pixel, top-down")),
+        (bitmap(2, 1, 8, compression: 1, palette: grey4, rows: [2, 4, 0, 1]), .Corrupt("colour 4 of a palette of 4")),
+        (bitmap(2, 1, 8, compression: 1, palette: grey4, rows: [0, 3, 1, 2]), .Truncated),
+        (bitmap(2, 1, 8, compression: 1, palette: grey4, rows: [0, 2, 1]), .Truncated),
+        (bitmap(1, 1, 24, compression: 4, rows: []), .Unsupported("JPEG or PNG inside a bitmap")),
+        (bitmap(1, 1, 24, compression: 9, rows: []), .Corrupt("compression 9")),
+        (bitmap(0, 1, 24, rows: []), .Corrupt("a size of 0 by 1")),
+        (bitmap(1, 1, 2, rows: [0, 0, 0, 0]), .Corrupt("2 bits a pixel")),
+        (bitmap(1, 1, 7, rows: [0, 0, 0, 0]), .Corrupt("7 bits a pixel")),
+        (bitmap(1, 1, 24, rows: [0, 0]), .Truncated),
+        (bitmap(1, 1, 8, palette: [0, 0, 0, 0], rows: [3, 0, 0, 0]), .Corrupt("colour 3 of a palette of 1")),
+    ]
+    for (bytes, error) in cases {
+        expectThrows(error) { _ = try Bmp.decode(bytes) as Image<Rgba8> }
+    }
+    var header = bitmap(1, 1, 24, rows: [0, 0, 0, 0])
+    header[14] = 20
+    expectThrows(ImageError.Corrupt("a header of 20 bytes")) { _ = try Bmp.decode(header) as Image<Rgba8> }
+    var palette = bitmap(1, 1, 8, rows: [0, 0, 0, 0])
+    palette.removeLast(4)
+    expectThrows(ImageError.Truncated) { _ = try Bmp.decode(palette) as Image<Rgba8> }
+}
+
+@test
+fn formatsAreDetectedNamedAndSaved() throws {
+    expect(ImageFormat.detect([]) == none && ImageFormat.detect([0x89, 0x50, 0x4E, 0x47, 0, 0, 0, 0]) == none)
+    expect(ImageFormat.forExtension("Png") == .Png && ImageFormat.forExtension("apng") == .Png && ImageFormat.forExtension("dib") == .Bmp && ImageFormat.forExtension("jpg") == none)
+    assertEqual(ImageFormat.Qoi.fileExtension, "qoi")
+    assertEqual(ImageFormat.Bmp.fileExtension, "bmp")
+    let dir = try Temp.directory()
+    let img = sample(5, 3)
+    try img.save(dir.path.appending("a.qoi"))
+    try img.save(dir.path.appending("b.data"), format: .Bmp)
+    expect(try Image<Rgba8>.load(dir.path.appending("a.qoi")) == img)
+    expect(try Image<Rgba8>.load(dir.path.appending("b.data")) == img)
+    expectThrows(ImageError.Unsupported("an image format for \(dir.path.appending("c.jpg"))")) { try img.save(dir.path.appending("c.jpg")) }
+    expect(expectThrows(ImageError.self) { _ = try Image<Rgba8>.load(dir.path.appending("missing.png")) } != none)
+    expect(expectThrows(ImageError.self) { try img.save(dir.path.appending("no/such/dir.png")) } != none)
+}
+
+@test
+fn errorsSayWhatWentWrong() {
+    assertEqual(ImageError.Corrupt("x").description(), "the image is corrupt: x")
+    assertEqual(ImageError.Truncated.description(), "the image ends before its data does")
+    assertEqual(ImageError.Unsupported("y").description(), "the image needs what is not supported: y")
+    assertEqual(ImageError.TooLarge(width: 1, height: 2).description(), "an image of 1 by 2 is more than the limits allow")
+    assertEqual(ImageError.Io("z").description(), "the file could not be used: z")
+    assertEqual(ImageError.UnknownFormat.description(), "the bytes are of no image format known")
+}
+
+/// IHDR's bit depth and colour type, and whether there is a tRNS.
+fn layout(_ png: U8[>..]) -> (U8, U8, Bool) {
+    var trns = false
+    var at = 8
+    while at + 8 <= png.count {
+        let length = Int(png[at]) << 24 | Int(png[at + 1]) << 16 | Int(png[at + 2]) << 8 | Int(png[at + 3])
+        trns = trns || (png[at + 4] == 0x74 && png[at + 5] == 0x52)
+        at += 12 + length
+    }
+    return (png[24], png[25], trns)
+}
+
+@test(arguments: [
+    ([0, 255], 1),
+    ([0, 85, 170, 255], 2),
+    ([0, 17, 34, 255], 4),
+    ([0, 17, 18], 8),
+])
+fn greyIsWrittenAtTheFewestBitsItsValuesAllow(_ values: U8[>..], _ depth: U8) throws(ImageError) {
+    let img = Image<L8>(width: 13, height: 3) { x, y in L8(value: values[(x + y) % values.count]) }
+    let bytes = Png.encode(img)
+    expect(layout(bytes) == (depth, 0, false))
+    expect(try Png.decode(bytes) as Image<L8> == img)
+    expect(try ImageInfo.read(bytes) == ImageInfo(width: 13, height: 3, format: .Png, bitDepth: Int(depth), hasAlpha: false))
+}
+
+@test
+fn fewColoursAreWrittenThroughAPalette() throws(ImageError) {
+    // Three colours, one translucent: 2 bits an index, and a tRNS.
+    let three = Image<Rgba8>(width: 20, height: 20) { x, y in x < 5 ? Rgba8(r: 9, g: 8, b: 7, a: 100) : (y < 10 ? Rgba8(r: 1, g: 2, b: 3) : Rgba8(r: 255, g: 255, b: 255)) }
+    let bytes = Png.encode(three)
+    expect(layout(bytes) == (2, 3, true))
+    expect(try Png.decode(bytes) as Image<Rgba8> == three)
+    expect(try ImageInfo.read(bytes) == ImageInfo(width: 20, height: 20, format: .Png, bitDepth: 2, hasAlpha: true))
+    // Two hundred opaque colours: 8 bits an index, no tRNS.
+    let many = Image<Rgb8>(width: 40, height: 40) { x, y in Rgb8(r: U8((x * 40 + y) % 200), g: 0, b: 1) }
+    expect(layout(Png.encode(many)) == (8, 3, false))
+    expect(try Png.decode(Png.encode(many)) as Image<Rgb8> == many)
+    // Grey and alpha of few values too.
+    let la = Image<La8>(width: 16, height: 16) { x, y in La8(value: U8(x % 2 * 200), a: 255) }
+    expect(layout(Png.encode(la)) == (1, 3, false))
+    expect(try Png.decode(Png.encode(la)) as Image<La8> == la)
+}
+
+@test
+fn aPaletteIsNotWrittenWhereItIsLarger() throws(ImageError) {
+    // Of 257 colours, and of 1 pixel: as they are.
+    let wide = Image<Rgba8>(width: 257, height: 1) { x, y in Rgba8(r: U8(x % 256), g: U8(x / 256), b: 0, a: 255) }
+    expect(layout(Png.encode(wide)) == (8, 6, false))
+    expect(try Png.decode(Png.encode(wide)) as Image<Rgba8> == wide)
+    let one = Image<Rgb8>(width: 1, height: 1, fill: Rgb8(r: 1, g: 2, b: 3))
+    expect(layout(Png.encode(one)) == (8, 2, false))
+    let deep = Image<Rgba16>(width: 2, height: 2, fill: Rgba16(r: 1, g: 2, b: 3, a: 4))
+    expect(layout(Png.encode(deep)) == (16, 6, false))
+}
+
+@test
+fn imageInfoReadsHeadersAlone() throws(ImageError) {
+    let rgba = Image<Rgba8>(width: 7, height: 5) { x, y in Rgba8(r: U8(x * 30), g: U8(y * 40), b: U8(x * y), a: U8(x * 20)) }
+    expect(try ImageInfo.read(Qoi.encode(rgba)) == ImageInfo(width: 7, height: 5, format: .Qoi, bitDepth: 8, hasAlpha: true))
+    expect(try ImageInfo.read(Bmp.encode(rgba)) == ImageInfo(width: 7, height: 5, format: .Bmp, bitDepth: 8, hasAlpha: true))
+    expect(try ImageInfo.read(Png.encode(Image<Rgba16>(converting: rgba))) == ImageInfo(width: 7, height: 5, format: .Png, bitDepth: 16, hasAlpha: true))
+    expect(try ImageInfo.read(bitmap(2, 1, 16, rows: [0, 0, 0, 0])).bitDepth == 5)
+    expect(try ImageInfo.read(bitmap(1, 1, 16, compression: 3, masks: [0xF800, 0x07E0, 0x001F], rows: [0, 0, 0, 0])).bitDepth == 6)
+    // A key, of grey or of colour, is alpha.
+    expect(try ImageInfo.read(image("tbrn2c08.png")).hasAlpha)
+    let animation = Animation(frames: [AnimationFrame(image: rgba, delay: 1), AnimationFrame(image: rgba.cropped(Rect(x: 0, y: 0, width: 7, height: 5)), delay: 2)])
+    expect(try ImageInfo.read(Png.encodeAnimation(animation)).frameCount == 2)
+    // The pixels are not read: a PNG whose data is not zlib still has a size.
+    expect(try ImageInfo.read(png([ihdr(3, 4), chunk("IDAT", [1, 2, 3]), iend()])) == ImageInfo(width: 3, height: 4, format: .Png, bitDepth: 8, hasAlpha: false))
+    let cases: (U8[>..], ImageError)[>..] = [
+        ([1, 2, 3], .UnknownFormat),
+        ([0x71, 0x6F, 0x69, 0x66, 0], .Truncated),
+        ([0x71, 0x6F, 0x69, 0x66, 0, 0, 0, 1, 0, 0, 0, 1, 5, 0], .Corrupt("5 channels")),
+        (png([ihdr(3, 4), iend()]), .Corrupt("no IDAT")),
+    ]
+    for (bytes, error) in cases {
+        expectThrows(error) { _ = try ImageInfo.read(bytes) }
+    }
+    expectThrows(ImageError.Io("nothing is at 'tests/lib/Sable.Drawing/images/none.png'")) { _ = try ImageInfo.load("tests/lib/Sable.Drawing/images/none.png") }
+}
+
+@test
+fn pngUnfiltersFourBytesAPixel() throws(ImageError) {
+    // RGBA of 2 by 4: Sub, Up, Average and Paeth, each from the row above.
+    let rows: U8[>..] = [1, 1, 2, 3, 4, 5, 6, 7, 8, 2, 1, 1, 1, 1, 1, 1, 1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 2, 0, 0, 0]
+    let img = try Png.decode(png([ihdr(2, 4, colour: 6), data(rows), iend()])) as Image<Rgba8>
+    expect(img.pixels == [
+        Rgba8(r: 1, g: 2, b: 3, a: 4), Rgba8(r: 6, g: 8, b: 10, a: 12),
+        Rgba8(r: 2, g: 3, b: 4, a: 5), Rgba8(r: 7, g: 9, b: 11, a: 13),
+        Rgba8(r: 1, g: 1, b: 2, a: 2), Rgba8(r: 4, g: 5, b: 6, a: 7),
+        Rgba8(r: 2, g: 1, b: 2, a: 2), Rgba8(r: 6, g: 5, b: 6, a: 7),
+    ])
+    // Average and Paeth of a first row, from zeros.
+    let average = try Png.decode(png([ihdr(2, 1, colour: 6), data([3, 10, 20, 30, 40, 4, 4, 4, 4]), iend()])) as Image<Rgba8>
+    expect(average.pixels == [Rgba8(r: 10, g: 20, b: 30, a: 40), Rgba8(r: 9, g: 14, b: 19, a: 24)])
+    let paeth = try Png.decode(png([ihdr(2, 1, colour: 6), data([4, 10, 20, 30, 40, 4, 4, 4, 4]), iend()])) as Image<Rgba8>
+    expect(paeth.pixels == [Rgba8(r: 10, g: 20, b: 30, a: 40), Rgba8(r: 14, g: 24, b: 34, a: 44)])
+}

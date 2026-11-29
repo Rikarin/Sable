@@ -1,0 +1,700 @@
+module Sable.Drawing
+
+/// The Graphics Interchange Format (GIF87a and GIF89a): images of up to 256
+/// colours from global or local colour tables, LZW-compressed, interlaced
+/// or not, a colour of each transparent, and animations by the graphic
+/// control extension's delays and disposal, looped as the NETSCAPE2.0
+/// extension says.
+///
+/// It reads the logical screen as its images are put on it, cleared to
+/// transparent black: `decode` the first frame, `decodeAnimation` each. A
+/// frame is what is shown until a delay: where the file has delays, the
+/// images without one are drawn with those after them; where it has none,
+/// each image is a frame if it says it loops, and all together are one if
+/// not. Disposal "restore to background" clears to transparent, as browsers
+/// do. An image's pixels outside the screen, and its pixels past its own,
+/// are not drawn; those its data stops short of are left as they are.
+///
+/// It writes GIF89a through `Quantizer`: an image of no more than 256
+/// colours, with no alpha but none or all, is kept exactly; alpha below 128
+/// is transparent.
+///
+/// ```sable
+/// let img = Image<Rgba8>(width: 4, height: 4) { x, y in Rgba8(r: U8(x * 60), g: U8(y * 60), b: 128) }
+/// let bytes = Gif.encode(img)
+/// assert(ImageFormat.detect(bytes) == .Gif)
+/// assert((try! Gif.decode(bytes) as Image<Rgba8>) == img)
+/// ```
+public struct Gif {
+    /// The first frame, the screen as it is shown, each pixel converted to
+    /// the kind asked for. Throws `.TooLarge` where the screen, or an image
+    /// on it, is larger than the limits, before decompressing.
+    public static fn decode<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits()) throws(ImageError) -> Image<P> {
+        let header = try GifHeader.read(bytes)
+        try limits.check(width: header.width, height: header.height, bytesPerPixel: MemoryLayout<P>.stride)
+        var frames: AnimationFrame<P>[>..] = []
+        try header.composite(bytes, limits, &frames, firstOnly: true)
+        return frames[0].image
+    }
+
+    /// Every frame, each the screen as it is shown, with its delay, and how
+    /// many times they play: 1 where the file says nothing of looping, 0
+    /// where NETSCAPE2.0 (or ANIMEXTS1.0) says 0, without end, and one more
+    /// than it says otherwise, as browsers play it. The limits bound every
+    /// frame together, as they are all held.
+    ///
+    /// ```sable
+    /// let a = Image<L8>(width: 2, height: 2, fill: L8(value: 0))
+    /// let b = Image<L8>(width: 2, height: 2, fill: L8(value: 255))
+    /// let animation = Animation(frames: [AnimationFrame(image: a, delay: 0.5), AnimationFrame(image: b, delay: 0.25)], loopCount: 0)
+    /// let read = try! Gif.decodeAnimation(Gif.encodeAnimation(animation)) as Animation<L8>
+    /// assert(read == animation)
+    /// ```
+    public static fn decodeAnimation<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits()) throws(ImageError) -> Animation<P> {
+        let header = try GifHeader.read(bytes)
+        let frameCount = header.frameCount
+        // Every frame is held, and the screen while they are put on it,
+        // twice for "restore to previous".
+        let held = frameCount * MemoryLayout<P>.stride + 2 * MemoryLayout<P>.stride
+        try limits.check(width: header.width, height: header.height, bytesPerPixel: held)
+        var frames: AnimationFrame<P>[>..] = []
+        frames.reserveCapacity(frameCount)
+        try header.composite(bytes, limits, &frames, firstOnly: false)
+        return Animation(frames: frames, loopCount: header.plays)
+    }
+
+    /// The image in GIF, its colours reduced by the quantizer: one image of a
+    /// global colour table, with a graphic control extension only where it
+    /// has a transparent colour.
+    public static fn encode<P: Pixel>(_ image: Image<P>, quantizer: Quantizer = Quantizer()) -> U8[>..] {
+        return encodeAnimation(Animation(frames: [AnimationFrame(image: image, delay: 0)], loopCount: 1), quantizer: quantizer)
+    }
+
+    /// The animation in GIF: each frame the whole screen, cleared after it is
+    /// shown, its delay to the hundredth of a second. One palette serves
+    /// every frame where their colours together are few enough to be kept
+    /// exactly; otherwise each has its own, by the quantizer. It loops as
+    /// `decodeAnimation` reads it, but that once is written as nothing,
+    /// which reads as one frame where no frame has a delay.
+    ///
+    /// ```sable
+    /// let frames = (0..<3).map { i in AnimationFrame(image: Image<Rgb8>(width: 8, height: 8, fill: Rgb8(r: U8(i * 100), g: 0, b: 0)), delay: 0.1) }
+    /// let bytes = Gif.encodeAnimation(Animation(frames: frames, loopCount: 2))
+    /// assert(try! ImageInfo.read(bytes).frameCount == 3)
+    /// assert((try! Gif.decodeAnimation(bytes) as Animation<Rgb8>).loopCount == 2)
+    /// ```
+    public static fn encodeAnimation<P: Pixel>(_ animation: Animation<P>, quantizer: Quantizer = Quantizer()) -> U8[>..] {
+        precondition(!animation.frames.isEmpty, "an animation of no frames")
+        let width = animation.frames[0].image.width
+        let height = animation.frames[0].image.height
+        precondition(width <= 65535 && height <= 65535, "a GIF of \(width) by \(height)")
+        var images: Image<Rgba8>[>..] = []
+        for frame in animation.frames {
+            precondition(frame.image.width == width && frame.image.height == height, "frames of \(frame.image.width) by \(frame.image.height) and \(width) by \(height)")
+            images.append(gifColours(frame.image))
+        }
+        var output = ByteBuffer(endian: .Little)
+        output.write(bytes: [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])
+        output.writeU16(U16(width))
+        output.writeU16(U16(height))
+        let views = images.map { $0.view }
+        let shared = exactColours(views, quantizer.maximumColors)
+        var sharedBits = 0
+        if let exact = shared {
+            let palette = exact.0
+            let bits = tableBits(palette.count)
+            sharedBits = bits
+            output.writeU8(0x80 | U8(bits - 1) << 4 | U8(bits - 1))
+            output.write(bytes: [0, 0])
+            writeTable(&output, palette, bits)
+        } else {
+            output.write(bytes: [0x70, 0, 0])
+        }
+        let animated = animation.frames.count > 1
+        if animation.loopCount != 1 {
+            let repeats = animation.loopCount == 0 ? 0 : (animation.loopCount - 1 > 65535 ? 65535 : animation.loopCount - 1)
+            output.write(bytes: [0x21, 0xFF, 0x0B, 0x4E, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2E, 0x30, 0x03, 0x01])
+            output.writeU16(U16(repeats))
+            output.writeU8(0)
+        }
+        for (i, frame) in animation.frames.enumerated() {
+            var indexed = IndexedImage(width: 0, height: 0, checkedPalette: [], indices: [])
+            if let exact = shared {
+                indexed = indexedImage(views[i], exact)
+            } else {
+                indexed = quantizer.quantized(images[i])
+            }
+            var clear = -1
+            for (k, c) in indexed.palette.enumerated() {
+                if c.a == 0 && clear < 0 {
+                    clear = k
+                }
+            }
+            let centiseconds = (frame.delay * 100).rounded()
+            let delay = centiseconds < 0 ? 0 : (centiseconds > 65535 ? 65535 : Int(centiseconds))
+            if animated || clear >= 0 || delay > 0 {
+                // Disposal 2: the screen is cleared after the frame.
+                let disposal: U8 = animated ? 2 << 2 : 0
+                output.write(bytes: [0x21, 0xF9, 0x04, disposal | (clear >= 0 ? 1 : 0)])
+                output.writeU16(U16(delay))
+                output.write(bytes: [clear >= 0 ? U8(clear) : 0, 0])
+            }
+            output.writeU8(0x2C)
+            output.write(bytes: [0, 0, 0, 0])
+            output.writeU16(U16(width))
+            output.writeU16(U16(height))
+            var bits = sharedBits
+            if sharedBits > 0 {
+                output.writeU8(0)
+            } else {
+                bits = tableBits(indexed.palette.count)
+                output.writeU8(0x80 | U8(bits - 1))
+                writeTable(&output, indexed.palette, bits)
+            }
+            lzwEncode(indexed.indices, bits < 2 ? 2 : bits, &output)
+        }
+        output.writeU8(0x3B)
+        return output.takeBytes()
+    }
+}
+
+/// The image as GIF can show it: straight, each pixel opaque, or else of
+/// alpha below 128 and (0, 0, 0, 0).
+fn gifColours<P: Pixel>(_ image: Image<P>) -> Image<Rgba8> {
+    let source = image.unpremultiplied()
+    var pixels: Rgba8[>..] = []
+    pixels.reserveCapacity(source.pixelCount)
+    for y in 0..<source.height {
+        for p in source.row(y) {
+            let c = p.rgba8
+            pixels.append(c.a < 128 ? Rgba8(r: 0, g: 0, b: 0, a: 0) : Rgba8(r: c.r, g: c.g, b: c.b, a: 255))
+        }
+    }
+    return Image(width: source.width, height: source.height, pixels: pixels)
+}
+
+/// The bits of a colour table of at least so many colours: 1 to 8.
+fn tableBits(_ count: Int) -> Int {
+    var bits = 1
+    while 1 << bits < count {
+        bits += 1
+    }
+    return bits
+}
+
+fn writeTable(_ output: inout ByteBuffer, _ palette: Rgba8[:], _ bits: Int) {
+    for c in palette {
+        output.write(bytes: [c.r, c.g, c.b])
+    }
+    for _ in palette.count..<(1 << bits) {
+        output.write(bytes: [0, 0, 0])
+    }
+}
+
+/// The indices as LZW of the code size, in sub-blocks: the code size, the
+/// blocks and the empty block that ends them. A clear code starts it, and
+/// another follows once 4095 codes are in use.
+fn lzwEncode(_ indices: U8[:], _ minimumBits: Int, _ output: inout ByteBuffer) {
+    output.writeU8(U8(minimumBits))
+    let clearCode = 1 << minimumBits
+    // Open addressing: each slot a parent code and a byte, and its code.
+    let slots = 8191
+    var keys = I32[>..](repeating: -1, count: slots)
+    var codes = U16[>..](repeating: 0, count: slots)
+    var writer = GifCodeWriter()
+    var width = minimumBits + 1
+    var next = clearCode + 2
+    writer.put(clearCode, width, &output)
+    if !indices.isEmpty {
+        var parent = Int(indices[0])
+        for i in 1..<indices.count {
+            let c = Int(indices[i])
+            let key = I32(parent << 8 | c)
+            var slot = (parent << 5 ^ c) % slots
+            var found = -1
+            while keys[slot] >= 0 {
+                if keys[slot] == key {
+                    found = Int(codes[slot])
+                    break
+                }
+                slot = slot + 1 == slots ? 0 : slot + 1
+            }
+            if found >= 0 {
+                parent = found
+                continue
+            }
+            writer.put(parent, width, &output)
+            if next < 4095 {
+                keys[slot] = key
+                codes[slot] = U16(next)
+                if next == 1 << width {
+                    width += 1
+                }
+                next += 1
+            } else {
+                writer.put(clearCode, width, &output)
+                for k in 0..<slots {
+                    keys[k] = -1
+                }
+                width = minimumBits + 1
+                next = clearCode + 2
+            }
+            parent = c
+        }
+        writer.put(parent, width, &output)
+        // The decoder adds an entry after this code, as if more followed.
+        if next < 4095 && next == 1 << width {
+            width += 1
+        }
+    }
+    writer.put(clearCode + 1, width, &output)
+    writer.finish(&output)
+    output.writeU8(0)
+}
+
+/// Codes written least significant bit first, in sub-blocks of 255 bytes.
+struct GifCodeWriter {
+    var block: U8[>..] = U8[>..](repeating: 0, count: 256)
+    var filled = 0
+    var bits: U64 = 0
+    var held = 0
+
+    @inline(always)
+    mutating fn put(_ code: Int, _ width: Int, _ output: inout ByteBuffer) {
+        bits |= U64(code) << U64(held)
+        held += width
+        while held >= 8 {
+            filled += 1
+            block[filled] = U8(bits & 0xFF)
+            bits >>= 8
+            held -= 8
+            if filled == 255 {
+                block[0] = 255
+                output.write(bytes: block[0..<256])
+                filled = 0
+            }
+        }
+    }
+
+    /// The bits left, and the last sub-block.
+    mutating fn finish(_ output: inout ByteBuffer) {
+        if held > 0 {
+            filled += 1
+            block[filled] = U8(bits & 0xFF)
+        }
+        if filled > 0 {
+            block[0] = U8(filled)
+            output.write(bytes: block[0..<filled + 1])
+        }
+    }
+}
+
+/// An image of a GIF: where it is on the screen, its colour table, where its
+/// data is, and its graphic control's delay, disposal and transparent index.
+struct GifImage {
+    var left: Int = 0
+    var top: Int = 0
+    var width: Int = 0
+    var height: Int = 0
+    var interlaced: Bool = false
+    // Where its colour table is in the file, and how many colours it has:
+    // the global one's, if it has none.
+    var table: Int = 0
+    var tableCount: Int = 0
+    // Where its LZW code size is: its sub-blocks follow.
+    var data: Int = 0
+    // In hundredths of a second.
+    var delay: Int = 0
+    // 0 or 1 left, 2 cleared, 3 put back as it was before.
+    var disposal: Int = 0
+    var transparent: Int = -1
+    // Whether the frame shown ends with it.
+    var endsFrame: Bool = true
+}
+
+/// What a GIF's blocks say, read without decompressing its images.
+struct GifHeader {
+    var width: Int = 0
+    var height: Int = 0
+    var tableCount: Int = 0
+    var tableBits: Int = 0
+    var images: GifImage[>..] = []
+    var plays: Int = 1
+    var looped: Bool = false
+    var hasTransparency: Bool = false
+
+    static fn read(_ bytes: U8[:]) throws(ImageError) -> GifHeader {
+        if bytes.count < 13 {
+            throw isPrefix(bytes[0..<(bytes.count < 4 ? bytes.count : 4)], of: [0x47, 0x49, 0x46, 0x38]) ? .Truncated : .UnknownFormat
+        }
+        if ImageFormat.detect(bytes) != .Gif {
+            throw .UnknownFormat
+        }
+        var header = GifHeader()
+        header.width = Int(readU16LittleEndian(bytes, 6))
+        header.height = Int(readU16LittleEndian(bytes, 8))
+        let packed = bytes[10]
+        var at = 13
+        if (packed & 0x80) != 0 {
+            header.tableBits = Int(packed & 7) + 1
+            header.tableCount = 1 << header.tableBits
+            at += 3 * header.tableCount
+            if at > bytes.count {
+                throw .Truncated
+            }
+        }
+        var control = GifImage()
+        // Ends where the trailer is, or where the bytes do between blocks.
+        while at < bytes.count && bytes[at] != 0x3B {
+            let introducer = bytes[at]
+            if introducer == 0x2C {
+                if at + 10 > bytes.count {
+                    throw .Truncated
+                }
+                var image = control
+                image.left = Int(readU16LittleEndian(bytes, at + 1))
+                image.top = Int(readU16LittleEndian(bytes, at + 3))
+                image.width = Int(readU16LittleEndian(bytes, at + 5))
+                image.height = Int(readU16LittleEndian(bytes, at + 7))
+                let flags = bytes[at + 9]
+                image.interlaced = (flags & 0x40) != 0
+                at += 10
+                image.table = 13
+                image.tableCount = header.tableCount
+                if (image.width == 0 || image.height == 0) && (at >= bytes.count || bytes[at] == 0x3B) {
+                    // An image of no pixels, and the file ends with neither
+                    // its table nor its data.
+                    image.data = -1
+                } else {
+                    if (flags & 0x80) != 0 {
+                        image.table = at
+                        image.tableCount = 1 << (Int(flags & 7) + 1)
+                        at += 3 * image.tableCount
+                    }
+                    if at >= bytes.count {
+                        throw .Truncated
+                    }
+                    image.data = at
+                    at = try skipBlocks(bytes, at + 1)
+                }
+                if image.transparent >= image.tableCount {
+                    image.transparent = -1
+                }
+                header.hasTransparency = header.hasTransparency || image.transparent >= 0
+                header.images.append(image)
+                control = GifImage()
+            } else if introducer == 0x21 {
+                if at + 2 > bytes.count {
+                    throw .Truncated
+                }
+                let label = bytes[at + 1]
+                at += 2
+                if label == 0xF9 {
+                    if at + 5 > bytes.count {
+                        throw .Truncated
+                    }
+                    if bytes[at] < 4 {
+                        throw .Corrupt("a graphic control extension of \(bytes[at]) bytes")
+                    }
+                    let flags = bytes[at + 1]
+                    control.disposal = Int(flags >> 2 & 7)
+                    control.delay = Int(readU16LittleEndian(bytes, at + 2))
+                    control.transparent = (flags & 1) != 0 ? Int(bytes[at + 4]) : -1
+                } else if label == 0xFF {
+                    if at + 12 <= bytes.count && bytes[at] == 11 && bytes[at + 12] >= 3 && at + 16 <= bytes.count && bytes[at + 13] == 1 {
+                        let name = bytes[at + 1..<at + 12]
+                        if isPrefix(name, of: [0x4E, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2E, 0x30]) || isPrefix(name, of: [0x41, 0x4E, 0x49, 0x4D, 0x45, 0x58, 0x54, 0x53, 0x31, 0x2E, 0x30]) {
+                            let repeats = Int(readU16LittleEndian(bytes, at + 14))
+                            header.plays = repeats == 0 ? 0 : repeats + 1
+                            header.looped = true
+                        }
+                    }
+                } else if label == 0x01 {
+                    // Plain text is drawn by no one, but takes the control.
+                    control = GifImage()
+                }
+                at = try skipBlocks(bytes, at)
+            } else {
+                throw .Corrupt("a block of \(introducer)")
+            }
+        }
+        var anyDelay = false
+        for image in header.images {
+            anyDelay = anyDelay || image.delay > 0
+        }
+        let count = header.images.count
+        for i in 0..<count {
+            header.images[i].endsFrame = i == count - 1 || (anyDelay ? header.images[i].delay > 0 : header.looped)
+        }
+        return header
+    }
+
+    /// How many frames are shown: 1 where there is no image.
+    var frameCount: Int {
+        get {
+            var count = 0
+            for image in images {
+                count += image.endsFrame ? 1 : 0
+            }
+            return count == 0 ? 1 : count
+        }
+    }
+
+    var bitDepth: Int => tableBits > 0 ? tableBits : (images.isEmpty ? 8 : tableBitsOf(images[0].tableCount))
+
+    /// The frames, each the screen as it is shown, put together as the
+    /// images and their controls say: only the first, if asked.
+    fn composite<P: Pixel>(_ bytes: U8[:], _ limits: ImageLimits, _ frames: inout AnimationFrame<P>[>..], firstOnly: Bool) throws(ImageError) {
+        let clear = P(rgba8: Rgba8(r: 0, g: 0, b: 0, a: 0))
+        var screen = P[>..](repeating: clear, count: width * height)
+        if images.isEmpty {
+            frames.append(AnimationFrame(image: Image(width: width, height: height, pixels: screen), delay: 0))
+            return
+        }
+        var indices: U8[>..] = []
+        var colours: P[>..] = []
+        for image in images {
+            try limits.check(width: image.width, height: image.height, bytesPerPixel: 1)
+            if image.tableCount == 0 && image.data >= 0 {
+                throw .Corrupt("an image without a colour table")
+            }
+            var decoded = 0
+            if image.data >= 0 {
+                let read = try lzwDecode(bytes, image.data, image.width * image.height)
+                indices = read.0
+                decoded = read.1
+            }
+            colours.removeAll(keepingCapacity: true)
+            for k in 0..<image.tableCount {
+                let at = image.table + 3 * k
+                colours.append(P(rgba8: Rgba8(r: bytes[at], g: bytes[at + 1], b: bytes[at + 2])))
+            }
+            // Of 256, whatever the table's count, so that a row's bytes index
+            // it checked once, before the row.
+            while colours.count < 256 {
+                colours.append(clear)
+            }
+            let before = image.disposal == 3 ? screen : []
+            // Where the codes' roots are all in the table, no index can be
+            // out of it.
+            let plain = image.transparent < 0 && image.data >= 0 && (1 << Int(bytes[image.data])) <= image.tableCount
+            // The part of the image on the screen.
+            var right = image.left + image.width > width ? width : image.left + image.width
+            var bottom = image.top + image.height > height ? height : image.top + image.height
+            right = right < image.left ? image.left : right
+            bottom = bottom < image.top ? image.top : bottom
+            for row in 0..<image.height {
+                let y = image.top + (image.interlaced ? interlacedRow(row, image.height) : row)
+                let start = row * image.width
+                if y >= bottom || start >= decoded {
+                    continue
+                }
+                let end = start + image.width > decoded ? decoded : start + image.width
+                var x = image.left
+                var i = start
+                let line = y * width
+                if plain {
+                    // Every index is in the table, and none transparent: at
+                    // offsets from before the loop, which checks them once.
+                    let n = right - x < end - i ? right - x : end - i
+                    let to = line + x
+                    for k in 0..<n {
+                        screen[to + k] = colours[Int(indices[i + k])]
+                    }
+                    continue
+                }
+                while x < right && i < end {
+                    let index = Int(indices[i])
+                    if index >= image.tableCount {
+                        throw .Corrupt("colour \(index) of a table of \(image.tableCount)")
+                    }
+                    if index != image.transparent {
+                        screen[line + x] = colours[index]
+                    }
+                    x += 1
+                    i += 1
+                }
+            }
+            if image.endsFrame {
+                frames.append(AnimationFrame(image: Image(width: width, height: height, pixels: screen), delay: F64(image.delay) / 100))
+                if firstOnly {
+                    return
+                }
+            }
+            if image.disposal == 2 {
+                for y in image.top..<bottom {
+                    for x in image.left..<right {
+                        screen[y * width + x] = clear
+                    }
+                }
+            } else if image.disposal == 3 {
+                screen = before
+            }
+        }
+    }
+}
+
+fn tableBitsOf(_ count: Int) -> Int => count <= 1 ? 1 : tableBits(count)
+
+/// The row of an interlaced image of the height that its row'th row of data
+/// is: every 8th from 0, every 8th from 4, every 4th from 2, every 2nd from 1.
+fn interlacedRow(_ row: Int, _ height: Int) -> Int {
+    let first = (height + 7) / 8
+    if row < first {
+        return row * 8
+    }
+    let second = first + (height + 3) / 8
+    if row < second {
+        return (row - first) * 8 + 4
+    }
+    let third = second + (height + 1) / 4
+    if row < third {
+        return (row - second) * 4 + 2
+    }
+    return (row - third) * 2 + 1
+}
+
+/// Where the sub-blocks that start there end: after the empty one.
+fn skipBlocks(_ bytes: U8[:], _ start: Int) throws(ImageError) -> Int {
+    var at = start
+    while true {
+        if at >= bytes.count {
+            throw .Truncated
+        }
+        let length = Int(bytes[at])
+        at += 1 + length
+        if length == 0 {
+            return at
+        }
+    }
+}
+
+/// The indices of the LZW data at `start` (its code size, then sub-blocks),
+/// at most `count` of them, and how many it holds, fewer where the data ends
+/// first. Codes past them are not read.
+fn lzwDecode(_ bytes: U8[:], _ start: Int, _ count: Int) throws(ImageError) -> (U8[>..], Int) {
+    let minimumBits = Int(bytes[start])
+    if minimumBits < 1 || minimumBits > 11 {
+        throw .Corrupt("an LZW code size of \(minimumBits)")
+    }
+    var output = U8[>..](repeating: 0, count: count)
+    var starts = U32[>..](repeating: 0, count: 4096)
+    var lengths = U16[>..](repeating: 0, count: 4096)
+    let made = try lzwRun(bytes, start + 1, minimumBits, &output, &starts, &lengths)
+    return (output, made)
+}
+
+/// The indices of the LZW codes in the sub-blocks from `from` written to
+/// `output`, and how many there are. A code of the table is a string the
+/// output has already, the one before and the first byte after it: it is
+/// copied from where it starts, so that no byte is found through its prefix,
+/// one by one from the end. `starts` and `lengths` are each code's, of 4096;
+/// a start is below the output's count, which is below 2^32, as a GIF's
+/// width and height are each below 2^16.
+fn lzwRun(_ bytes: U8[:], _ from: Int, _ minimumBits: Int, _ output: inout U8[:], _ starts: inout U32[:], _ lengths: inout U16[:]) throws(ImageError) -> Int {
+    let count = output.count
+    let clearCode = 1 << minimumBits
+    let endCode = clearCode + 1
+    var width = minimumBits + 1
+    var next = clearCode + 2
+    // Where the string of the code before starts, and its length: 0 after
+    // a clear code.
+    var previousStart = 0
+    var previousLength = 0
+    var made = 0
+    var bits: U64 = 0
+    var held = 0
+    var at = from
+    var blockEnd = at
+    while made < count {
+        // Fill the bits from the sub-blocks until a code is held: eight
+        // bytes at a time where the sub-block has them.
+        while held < width {
+            if at == blockEnd {
+                if at >= bytes.count {
+                    throw .Truncated
+                }
+                let size = Int(bytes[at])
+                if size == 0 {
+                    return made
+                }
+                at &+= 1
+                blockEnd = at &+ size
+                if blockEnd > bytes.count {
+                    throw .Truncated
+                }
+            }
+            if blockEnd &- at >= 8 {
+                // The bytes past those taken are put where they will be
+                // again, as they are the same bytes.
+                bits |= bytes.readU64(at: at, endian: .Little) << U64(held)
+                let taken = (63 &- held) >> 3
+                at &+= taken
+                held &+= taken << 3
+            } else {
+                bits |= U64(bytes[at]) << U64(held)
+                at &+= 1
+                held &+= 8
+            }
+        }
+        let code = Int(bits & ((1 << U64(width)) &- 1))
+        bits >>= U64(width)
+        held &-= width
+        if code == clearCode {
+            width = minimumBits + 1
+            next = clearCode + 2
+            previousLength = 0
+            continue
+        }
+        if code == endCode {
+            return made
+        }
+        var length = 1
+        if code < clearCode {
+            if code > 255 {
+                throw .Corrupt("LZW code \(code), no byte")
+            }
+            output[made] = U8(code)
+        } else if previousLength == 0 {
+            throw .Corrupt("LZW code \(code) before any entry")
+        } else if code < next {
+            let source = Int(starts[code])
+            length = Int(lengths[code])
+            let n = length < count &- made ? length : count &- made
+            copyWithin(&output, source, made, n)
+        } else if code == next && next < 4096 {
+            // The string before and its first byte again.
+            length = previousLength &+ 1
+            let n = previousLength < count &- made ? previousLength : count &- made
+            copyWithin(&output, previousStart, made, n)
+            if made &+ previousLength < count {
+                output[made &+ previousLength] = output[previousStart]
+            }
+        } else {
+            throw .Corrupt("LZW code \(code) of \(next) in use")
+        }
+        if previousLength > 0 && next < 4096 {
+            // The string before and the first byte of this one, which
+            // follows it.
+            starts[next] = U32(previousStart)
+            lengths[next] = U16(previousLength &+ 1)
+            next &+= 1
+        }
+        if next == 1 << width && width < 12 {
+            width &+= 1
+        }
+        previousStart = made
+        previousLength = length
+        made = length < count &- made ? made &+ length : count
+    }
+    return made
+}
+
+/// The `n` bytes at `source` copied to `target`, which is at or after their
+/// end: at indices the loop is checked for once, before it.
+@inline(always)
+fn copyWithin(_ output: inout U8[:], _ source: Int, _ target: Int, _ n: Int) {
+    for k in 0..<n {
+        output[target &+ k] = output[source &+ k]
+    }
+}

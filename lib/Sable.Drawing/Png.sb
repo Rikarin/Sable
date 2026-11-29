@@ -1,0 +1,1095 @@
+module Sable.Drawing
+
+import Sable.IO.Compression
+import Sable.IO.Hashing
+
+/// Portable Network Graphics (W3C PNG, third edition; RFC 2083). It reads
+/// every colour type at every bit depth the format allows, with a palette's
+/// or a colour key's transparency (tRNS), and Adam7 interlacing, checking
+/// each chunk's CRC. An APNG reads as its default image with `decode`, and
+/// as its frames with `decodeAnimation`. It writes 8 bits a
+/// channel, or 16 for pixels of more, grey or colour, with alpha where the
+/// pixels have it, each row with the filter that suits it best.
+///
+/// ```sable
+/// let img = Image<Rgba8>(width: 4, height: 4) { x, y in Rgba8(r: U8(x * 60), g: U8(y * 60), b: 128, a: U8(255 - x)) }
+/// let bytes = Png.encode(img)
+/// assert(ImageFormat.detect(bytes) == .Png)
+/// assert((try! Png.decode(bytes) as Image<Rgba8>) == img)
+/// ```
+public struct Png {
+    /// The image the bytes hold, each pixel converted to the kind asked for:
+    /// 16-bit samples through `init(rgba16:)`, the others through
+    /// `init(rgba8:)`. Throws `.TooLarge` where it, or the data it says it
+    /// decompresses to, is larger than the limits, before decompressing.
+    public static fn decode<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits()) throws(ImageError) -> Image<P> {
+        let header = try PngHeader.read(bytes, limits: limits, pixelSize: MemoryLayout<P>.stride)
+        return try decodeImage(bytes, header, header.data, limits)
+    }
+
+    /// The frames of an APNG (PNG's third edition, §4.9 and §11.3.6), each
+    /// the whole canvas as it is shown, put together as the frame controls
+    /// say: a PNG that is not animated is one frame. An animation that breaks
+    /// the rules is `.Corrupt`, though `decode` still reads its default
+    /// image. The limits bound every frame together, as they are all held.
+    ///
+    /// ```sable
+    /// let still = Png.encode(Image<L8>(width: 2, height: 2, fill: L8(value: 9)))
+    /// let animation = try! Png.decodeAnimation(still) as Animation<L8>
+    /// assert(animation.frames.count == 1 && animation.loopCount == 0)
+    /// ```
+    public static fn decodeAnimation<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits()) throws(ImageError) -> Animation<P> {
+        let header = try PngHeader.read(bytes, limits: limits, pixelSize: MemoryLayout<P>.stride)
+        if let broken = header.animationError {
+            throw broken
+        }
+        if !header.animated {
+            let still: Image<P> = try decodeImage(bytes, header, header.data, limits)
+            return Animation(frames: [AnimationFrame(image: still, delay: 0)], loopCount: 0)
+        }
+        // Every frame is held, and the canvas and a frame's own pixels
+        // while it is put on it, 16 bits a channel.
+        let held = header.frames.count * MemoryLayout<P>.stride + 16
+        if limits.maximumBytes / held / header.width < header.height {
+            throw .TooLarge(width: header.width, height: header.height)
+        }
+        let clear = Rgba16(r: 0, g: 0, b: 0, a: 0)
+        var area = Rgba16[>..](repeating: clear, count: header.width * header.height)
+        var frames: AnimationFrame<P>[>..] = []
+        frames.reserveCapacity(header.frames.count)
+        for (index, control) in header.frames.enumerated() {
+            var part = header
+            part.width = control.width
+            part.height = control.height
+            let image: Image<Rgba16> = try decodeImage(bytes, part, control.data, limits)
+            // What a frame put back as it was needs, before it is drawn.
+            let before = control.dispose == 2 && index > 0 ? area : []
+            for y in 0..<control.height {
+                let row = (control.y + y) * header.width + control.x
+                for x in 0..<control.width {
+                    let source = image.pixels[y * control.width + x]
+                    area[row + x] = control.blendOver ? over(source, area[row + x]) : source
+                }
+            }
+            var canvas: P[>..] = []
+            canvas.reserveCapacity(area.count)
+            for p in area {
+                canvas.append(P(rgba16: p))
+            }
+            let delay = F64(control.delayNumerator) / F64(control.delayDenominator == 0 ? 100 : control.delayDenominator)
+            frames.append(AnimationFrame(image: Image(width: header.width, height: header.height, pixels: canvas), delay: delay))
+            if control.dispose == 1 || (control.dispose == 2 && index == 0) {
+                // The first frame's "as before" is the canvas cleared.
+                for y in 0..<control.height {
+                    let row = (control.y + y) * header.width + control.x
+                    for x in 0..<control.width {
+                        area[row + x] = clear
+                    }
+                }
+            } else if control.dispose == 2 {
+                area = before
+            }
+        }
+        return Animation(frames: frames, loopCount: header.plays)
+    }
+
+    /// The pixels of the image the header describes, whose compressed data
+    /// is in those ranges of the bytes: the default image's or a frame's.
+    static fn decodeImage<P: Pixel>(_ bytes: U8[:], _ header: PngHeader, _ data: Range<Int>[>..], _ limits: ImageLimits) throws(ImageError) -> Image<P> {
+        var raw = try header.inflate(bytes, data, limits: limits)
+        var pixels = P[>..](repeating: P(rgba8: Rgba8(r: 0, g: 0, b: 0, a: 0)), count: header.width * header.height)
+        var at = 0
+        let bpp = header.filterStride
+        for pass in 0..<(header.interlaced ? 7 : 1) {
+            let (x0, y0, dx, dy) = header.interlaced ? adam7(pass) : (0, 0, 1, 1)
+            let passWidth = (header.width - x0 + dx - 1) / dx
+            let passHeight = (header.height - y0 + dy - 1) / dy
+            if passWidth == 0 || passHeight == 0 {
+                continue
+            }
+            let rowBytes = header.rowBytes(passWidth)
+            for j in 0..<passHeight {
+                let start = at + 1
+                // The row, and the one above where there is one.
+                let first = j == 0 ? start : at - rowBytes
+                try unfilter(raw[at], &raw[first..<start + rowBytes], j > 0, rowBytes, bpp)
+                let base = (y0 + j * dy) * header.width + x0
+                try header.emit(raw[start..<start + rowBytes], passWidth, &pixels[base..<base + (passWidth - 1) * dx + 1], dx)
+                at = start + rowBytes
+            }
+        }
+        return Image(width: header.width, height: header.height, pixels: pixels)
+    }
+
+    /// The image in PNG, compressed at a level from 0 to 9, in the smallest
+    /// layout that holds it exactly: grey for pixels of one channel, at 1, 2
+    /// or 4 bits where its values allow; a palette (PLTE, with tRNS for its
+    /// alphas) for pixels of more where there are 256 colours or fewer and
+    /// it is smaller; else grey and alpha for two channels, RGB for three
+    /// and RGBA for four. Pixels of more than 8 bits a channel are written at
+    /// 16. A premultiplied image is written straight.
+    ///
+    /// ```sable
+    /// let two = Image<Rgb8>(width: 64, height: 64) { x, y in (x + y) % 2 == 0 ? Rgb8(r: 255, g: 0, b: 0) : Rgb8(r: 0, g: 0, b: 255) }
+    /// let bytes = Png.encode(two)
+    /// assert(bytes[24] == 1 && bytes[25] == 3)  // 1 bit a pixel, through a palette
+    /// assert((try! Png.decode(bytes) as Image<Rgb8>) == two)
+    /// ```
+    public static fn encode<P: Pixel>(_ image: Image<P>, level: Int = 6) -> U8[>..] {
+        let source = image.unpremultiplied()
+        let layout = PngLayout.choose([source])
+        var output = ByteBuffer(endian: .Big)
+        layout.writeHeader(&output, source.width, source.height)
+        writeChunk(&output, [0x49, 0x44, 0x41, 0x54], layout.compress(source.view, level))
+        writeChunk(&output, [0x49, 0x45, 0x4E, 0x44], [])
+        return output.takeBytes()
+    }
+
+    /// The animation as an APNG, its first frame the default image, which a
+    /// reader of PNG that knows nothing of APNG shows. Each later frame is
+    /// written as the rectangle in which it differs from the one before it.
+    /// The frames are written in one layout, as `encode` chooses for them
+    /// all; each delay as the fraction of the fewest sixty-five-thousandths
+    /// that is equal to it, or else as near as thousandths are.
+    ///
+    /// ```sable
+    /// let frames = (0..<3).map { k in AnimationFrame(image: Image<L8>(width: 4, height: 4) { x, y in L8(value: x == k ? (255 as U8) : 0) }, delay: 0.25) }
+    /// let bytes = Png.encodeAnimation(Animation(frames: frames, loopCount: 0))
+    /// let read = try! Png.decodeAnimation(bytes) as Animation<L8>
+    /// assert(read.frames == frames && (try! Png.decode(bytes) as Image<L8>) == frames[0].image)
+    /// ```
+    public static fn encodeAnimation<P: Pixel>(_ animation: Animation<P>, level: Int = 6) -> U8[>..] {
+        precondition(animation.frames.count > 0, "an animation of no frames")
+        precondition(animation.loopCount >= 0 && animation.loopCount <= 0x7FFF_FFFF, "an animation played \(animation.loopCount) times")
+        let images = animation.frames.map { $0.image.unpremultiplied() }
+        let width = images[0].width
+        let height = images[0].height
+        for image in images {
+            precondition(image.width == width && image.height == height, "a frame of \(image.width) by \(image.height) in an animation of \(width) by \(height)")
+        }
+        let layout = PngLayout.choose(images)
+        var output = ByteBuffer(endian: .Big)
+        layout.writeHeader(&output, width, height)
+        var actl = ByteBuffer(endian: .Big)
+        actl.writeU32(U32(images.count))
+        actl.writeU32(U32(animation.loopCount))
+        writeChunk(&output, [0x61, 0x63, 0x54, 0x4C], actl.bytes)
+        var sequence: U32 = 0
+        for (index, image) in images.enumerated() {
+            let spot = index == 0 ? image.bounds : changed(images[index - 1], image)
+            var fctl = ByteBuffer(endian: .Big)
+            fctl.writeU32(sequence)
+            fctl.writeU32(U32(spot.width))
+            fctl.writeU32(U32(spot.height))
+            fctl.writeU32(U32(spot.x))
+            fctl.writeU32(U32(spot.y))
+            let (numerator, denominator) = delayFraction(animation.frames[index].delay)
+            fctl.writeU16(numerator)
+            fctl.writeU16(denominator)
+            // Left as it is, and drawn in the place of what is there.
+            fctl.write(bytes: [0, 0])
+            writeChunk(&output, [0x66, 0x63, 0x54, 0x4C], fctl.bytes)
+            sequence += 1
+            let data = layout.compress(image.view(of: spot), level)
+            if index == 0 {
+                writeChunk(&output, [0x49, 0x44, 0x41, 0x54], data)
+            } else {
+                var fdat = ByteBuffer(endian: .Big)
+                fdat.reserveCapacity(data.count + 4)
+                fdat.writeU32(sequence)
+                fdat.write(bytes: data)
+                writeChunk(&output, [0x66, 0x64, 0x41, 0x54], fdat.bytes)
+                sequence += 1
+            }
+        }
+        writeChunk(&output, [0x49, 0x45, 0x4E, 0x44], [])
+        return output.takeBytes()
+    }
+}
+
+/// The smallest rectangle outside which the images are the same: a pixel
+/// where they are the same everywhere.
+fn changed<P: Pixel>(_ a: Image<P>, _ b: Image<P>) -> Rect {
+    var minX = b.width
+    var minY = b.height
+    var maxX = -1
+    var maxY = -1
+    for y in 0..<b.height {
+        let ra = a.row(y)
+        let rb = b.row(y)
+        for x in 0..<b.width {
+            if ra[x] != rb[x] {
+                minX = minX.min(x)
+                maxX = maxX.max(x)
+                minY = minY.min(y)
+                maxY = y
+            }
+        }
+    }
+    if maxX < 0 {
+        return Rect(x: 0, y: 0, width: 1, height: 1)
+    }
+    return Rect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+}
+
+/// A delay in seconds as an fcTL's fraction: the smallest denominator that
+/// gives it exactly, or else thousandths.
+fn delayFraction(_ seconds: F64) -> (U16, U16) {
+    precondition(seconds >= 0 && seconds.isFinite, "a delay of \(seconds) seconds")
+    if seconds >= 65535 {
+        return (65535, 1)
+    }
+    var denominator = 1
+    while denominator <= 65535 && F64(denominator) * seconds <= 65535 {
+        let numerator = (seconds * F64(denominator)).rounded()
+        if numerator / F64(denominator) == seconds {
+            return (U16(numerator), U16(denominator))
+        }
+        denominator += 1
+    }
+    let thousandths = (seconds * 1000).rounded()
+    return thousandths <= 65535 ? (U16(thousandths), 1000) : (U16((seconds * 100).rounded().minimum(65535)), 100)
+}
+
+/// How a PNG's pixels are written: its colour type, bits a sample, and
+/// palette, which every image written in it fits.
+struct PngLayout {
+    var colourType: U8 = 0
+    var depth: Int = 8
+    var channels: Int = 1
+    var palette: Rgba8[>..] = []
+    var indices: [U32: U8] = [:]
+
+    /// The smallest layout that holds every pixel of the images exactly.
+    static fn choose<P: Pixel>(_ images: Image<P>[:]) -> PngLayout {
+        var layout = PngLayout()
+        let channels = P.channelCount
+        layout.channels = channels
+        layout.colourType = match channels {
+            case 1 => 0
+            case 2 => 4
+            case 3 => 2
+            case _ => 6
+        }
+        if P.bitDepth > 8 {
+            layout.depth = 16
+            return layout
+        }
+        if channels == 1 {
+            // The fewest bits whose levels, 255 / (2^bits - 1) apart, are
+            // every value.
+            var depth = 1
+            for image in images {
+                for y in 0..<image.height {
+                    for p in image.row(y) {
+                        let v = Int(p.rgba8.r)
+                        while depth < 8 && v % (255 / ((1 << depth) - 1)) != 0 {
+                            depth *= 2
+                        }
+                        if depth == 8 {
+                            return layout
+                        }
+                    }
+                }
+            }
+            layout.depth = depth
+            return layout
+        }
+        var colours: Rgba8[>..] = []
+        var seen: [U32: U8] = [:]
+        var pixelCount = 0
+        for image in images {
+            pixelCount += image.width * image.height
+            for y in 0..<image.height {
+                for p in image.row(y) {
+                    let c = p.rgba8
+                    let key = U32(c.r) << 24 | U32(c.g) << 16 | U32(c.b) << 8 | U32(c.a)
+                    if seen[key] == none {
+                        if colours.count == 256 {
+                            return layout
+                        }
+                        seen[key] = 0
+                        colours.append(c)
+                    }
+                }
+            }
+        }
+        var bits = 1
+        while (1 << bits) < colours.count {
+            bits *= 2
+        }
+        // The colours with alpha first, so that tRNS stops at the last.
+        var ordered = colours.filter { $0.a != 255 }
+        let translucent = ordered.count
+        ordered.append(contentsOf: colours.filter { $0.a == 255 })
+        // PLTE and tRNS cost their bytes and two chunks; the pixels save
+        // what they are smaller by.
+        let cost = ordered.count * 3 + 12 + (translucent > 0 ? translucent + 12 : 0)
+        if pixelCount * channels - (pixelCount * bits + 7) / 8 <= cost {
+            return layout
+        }
+        layout.colourType = 3
+        layout.depth = bits
+        layout.channels = 1
+        for (i, c) in ordered.enumerated() {
+            layout.indices[U32(c.r) << 24 | U32(c.g) << 16 | U32(c.b) << 8 | U32(c.a)] = U8(i)
+        }
+        layout.palette = ordered
+        return layout
+    }
+
+    /// The signature, IHDR, and the palette's PLTE and tRNS.
+    fn writeHeader(_ output: inout ByteBuffer, _ width: Int, _ height: Int) {
+        output.write(bytes: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        var ihdr = ByteBuffer(endian: .Big)
+        ihdr.writeU32(U32(width))
+        ihdr.writeU32(U32(height))
+        ihdr.writeU8(U8(depth))
+        ihdr.writeU8(colourType)
+        ihdr.write(bytes: [0, 0, 0])
+        writeChunk(&output, [0x49, 0x48, 0x44, 0x52], ihdr.bytes)
+        if colourType != 3 {
+            return
+        }
+        var plte: U8[>..] = []
+        var trns: U8[>..] = []
+        for c in palette {
+            plte.append(c.r)
+            plte.append(c.g)
+            plte.append(c.b)
+            if c.a != 255 {
+                trns.append(c.a)
+            }
+        }
+        writeChunk(&output, [0x50, 0x4C, 0x54, 0x45], plte)
+        if trns.count > 0 {
+            writeChunk(&output, [0x74, 0x52, 0x4E, 0x53], trns)
+        }
+    }
+
+    /// The view's rows packed, filtered and compressed: an IDAT's or an
+    /// fdAT's data.
+    fn compress<P: Pixel>(_ source: ImageView<P>, _ level: Int) -> U8[>..] {
+        let rowBytes = (source.width * channels * depth + 7) / 8
+        let pixelBytes = (channels * depth + 7) / 8
+        var raw: U8[>..] = []
+        raw.reserveCapacity((rowBytes + 1) * source.height)
+        var previous = U8[>..](repeating: 0, count: rowBytes)
+        var row = U8[>..](repeating: 0, count: rowBytes)
+        var trial = U8[>..](repeating: 0, count: rowBytes)
+        var best = U8[>..](repeating: 0, count: rowBytes)
+        for y in 0..<source.height {
+            pack(source.row(y), &row)
+            if depth < 8 || colourType == 3 {
+                // Images of a palette, or of fewer bits than a byte, are
+                // best left unfiltered (PNG's third edition, §12.7).
+                raw.append(0)
+                raw.append(contentsOf: row)
+                continue
+            }
+            // The filter whose bytes, read as signed, sum least (§12.8).
+            var bestFilter: U8 = 0
+            var bestScore = Int.max
+            for filter in (0 as U8)..<5 {
+                let score = applyFilter(filter, row, previous, pixelBytes, &trial)
+                if score < bestScore {
+                    bestScore = score
+                    bestFilter = filter
+                    let kept = best
+                    best = trial
+                    trial = kept
+                }
+            }
+            raw.append(bestFilter)
+            raw.append(contentsOf: best)
+            let done = previous
+            previous = row
+            row = done
+        }
+        return Zlib.compress(raw, level: level)
+    }
+
+    /// The pixels as the bytes of a row in the layout.
+    fn pack<P: Pixel>(_ pixels: P[:], _ row: inout U8[>..]) {
+        if colourType == 3 || depth < 8 {
+            for i in 0..<row.count {
+                row[i] = 0
+            }
+            let scale = 255 / ((1 << depth) - 1)
+            var bit = 0
+            for p in pixels {
+                let c = p.rgba8
+                let value = colourType == 3 ? indices[U32(c.r) << 24 | U32(c.g) << 16 | U32(c.b) << 8 | U32(c.a)]! : U8(Int(c.r) / scale)
+                row[bit >> 3] |= value << U8(8 - depth - (bit & 7))
+                bit += depth
+            }
+            return
+        }
+        var at = 0
+        for p in pixels {
+            if depth == 8 {
+                let c = p.rgba8
+                row[at] = c.r
+                if channels == 2 {
+                    row[at + 1] = c.a
+                } else if channels >= 3 {
+                    row[at + 1] = c.g
+                    row[at + 2] = c.b
+                    if channels == 4 {
+                        row[at + 3] = c.a
+                    }
+                }
+                at += channels
+            } else {
+                let c = p.rgba16
+                var samples: U16[4] = [c.r, c.a, 0, 0]
+                if channels >= 3 {
+                    samples = [c.r, c.g, c.b, c.a]
+                }
+                for k in 0..<channels {
+                    row[at + k * 2] = U8(samples[k] >> 8)
+                    row[at + k * 2 + 1] = U8(samples[k] & 0xFF)
+                }
+                at += channels * 2
+            }
+        }
+    }
+}
+
+fn writeChunk(_ output: inout ByteBuffer, _ kind: U8[:], _ data: U8[:]) {
+    output.writeU32(U32(data.count))
+    var crc = Crc32()
+    crc.update(kind)
+    crc.update(data)
+    output.write(bytes: kind)
+    output.write(bytes: data)
+    output.writeU32(crc.value)
+}
+
+/// Adam7's pass: its first column and row, and the steps between.
+fn adam7(_ pass: Int) -> (Int, Int, Int, Int) {
+    return match pass {
+        case 0 => (0, 0, 8, 8)
+        case 1 => (4, 0, 8, 8)
+        case 2 => (0, 4, 4, 8)
+        case 3 => (2, 0, 4, 4)
+        case 4 => (0, 2, 2, 4)
+        case 5 => (1, 0, 2, 2)
+        case _ => (0, 1, 1, 2)
+    }
+}
+
+/// Paeth's predictor: of the byte to the left, the one above and the one
+/// above the left (the corner), the nearest to left + above - corner, in
+/// that order where two are as near. Each distance is of two of them alone:
+/// left + above - corner - left is above - corner, and so on.
+@inline(always)
+fn paeth(_ a: U8, _ b: U8, _ c: U8) -> U8 {
+    let ia = Int(a)
+    let ib = Int(b)
+    let ic = Int(c)
+    let pa = ib > ic ? ib &- ic : ic &- ib
+    let pb = ia > ic ? ia &- ic : ic &- ia
+    let sum = ia &+ ib &- ic &- ic
+    let pc = sum < 0 ? 0 &- sum : sum
+    if pa <= pb && pa <= pc {
+        return a
+    }
+    return pb <= pc ? b : c
+}
+
+/// The filter of a row undone, in place: the last `n` bytes of the rows,
+/// where the first `n`, where there is a row above, are that one's,
+/// unfiltered already; a pass's first row is filtered from zeros.
+fn unfilter(_ filter: U8, _ rows: inout U8[:], _ hasAbove: Bool, _ n: Int, _ bpp: Int) throws(ImageError) {
+    // Where the row starts; the row above starts at 0.
+    let c = rows.count &- n
+    if filter == 0 {
+        return
+    }
+    // Of 4 bytes a pixel, the commonest, the four bytes to the left are
+    // kept as they are made rather than read back from where they were just
+    // written, which would make each byte wait for the store before it.
+    let four = bpp == 4
+    if filter == 1 || (filter == 4 && !hasAbove) {
+        // Paeth from a row of zeros is the byte to the left: Sub.
+        if four {
+            var a0 = rows[c]
+            var a1 = rows[c &+ 1]
+            var a2 = rows[c &+ 2]
+            var a3 = rows[c &+ 3]
+            for i in c &+ 4..<rows.count {
+                let v = rows[i] &+ a0
+                rows[i] = v
+                a0 = a1
+                a1 = a2
+                a2 = a3
+                a3 = v
+            }
+            return
+        }
+        for i in c &+ bpp..<rows.count {
+            rows[i] = rows[i] &+ rows[i &- bpp]
+        }
+        return
+    }
+    if filter == 2 {
+        if hasAbove {
+            for i in 0..<n {
+                rows[c &+ i] = rows[c &+ i] &+ rows[i]
+            }
+        }
+        return
+    }
+    if filter == 3 {
+        if !hasAbove {
+            for i in c &+ bpp..<rows.count {
+                rows[i] = rows[i] &+ (rows[i &- bpp] >> 1)
+            }
+            return
+        }
+        for i in 0..<bpp {
+            rows[c &+ i] = rows[c &+ i] &+ (rows[i] >> 1)
+        }
+        if four {
+            var a0 = rows[c]
+            var a1 = rows[c &+ 1]
+            var a2 = rows[c &+ 2]
+            var a3 = rows[c &+ 3]
+            for i in 4..<n {
+                let v = rows[c &+ i] &+ U8((U16(a0) &+ U16(rows[i])) >> 1)
+                rows[c &+ i] = v
+                a0 = a1
+                a1 = a2
+                a2 = a3
+                a3 = v
+            }
+            return
+        }
+        // Each index the loop's or one offset from it, so that the loop is
+        // checked once, before it.
+        let left = c &- bpp
+        for i in bpp..<n {
+            rows[c &+ i] = rows[c &+ i] &+ U8((U16(rows[left &+ i]) &+ U16(rows[i])) >> 1)
+        }
+        return
+    }
+    if filter == 4 {
+        for i in 0..<bpp {
+            rows[c &+ i] = rows[c &+ i] &+ rows[i]
+        }
+        if four {
+            var a0 = rows[c]
+            var a1 = rows[c &+ 1]
+            var a2 = rows[c &+ 2]
+            var a3 = rows[c &+ 3]
+            for i in 4..<n {
+                let v = rows[c &+ i] &+ paeth(a0, rows[i], rows[i &- 4])
+                rows[c &+ i] = v
+                a0 = a1
+                a1 = a2
+                a2 = a3
+                a3 = v
+            }
+            return
+        }
+        let left = c &- bpp
+        for i in bpp..<n {
+            rows[c &+ i] = rows[c &+ i] &+ paeth(rows[left &+ i], rows[i], rows[i &- bpp])
+        }
+        return
+    }
+    throw .Corrupt("a row of filter \(filter)")
+}
+
+/// The row filtered so into the output: the sum of its bytes' magnitudes,
+/// read as signed.
+fn applyFilter(_ filter: U8, _ row: U8[>..], _ above: U8[>..], _ bpp: Int, _ output: inout U8[>..]) -> Int {
+    var score = 0
+    for i in 0..<row.count {
+        let left: U8 = i >= bpp ? row[i - bpp] : 0
+        let corner: U8 = i >= bpp ? above[i - bpp] : 0
+        let value: U8 = match filter {
+            case 0 => row[i]
+            case 1 => row[i] &- left
+            case 2 => row[i] &- above[i]
+            case 3 => row[i] &- U8((Int(left) + Int(above[i])) >> 1)
+            case _ => row[i] &- paeth(left, above[i], corner)
+        }
+        output[i] = value
+        score += value < 128 ? Int(value) : 256 - Int(value)
+    }
+    return score
+}
+
+/// What a PNG's chunks say before its pixels: IHDR, the palette, the
+/// transparency, and where its compressed data is.
+struct PngHeader {
+    var width: Int = 0
+    var height: Int = 0
+    var depth: Int = 0
+    var colourType: Int = 0
+    var interlaced: Bool = false
+    var palette: Rgba8[>..] = []
+    // tRNS of a grey or RGB image: the samples of the colour that is transparent.
+    var key: U16[>..] = []
+    // Where the IDAT chunks' data are in the file.
+    var data: Range<Int>[>..] = []
+    // An APNG's: whether it has an acTL, how many frames and plays it says,
+    // each frame's fcTL with where its data is, and the sequence number the
+    // next fcTL or fdAT takes.
+    var animated = false
+    var sawAnimationControl = false
+    var frameCount = 0
+    var plays = 0
+    var frames: AnimationFrameControl[>..] = []
+    var sequence = 0
+    // Whether the default image is the first frame: an fcTL before IDAT.
+    var defaultIsFrame = false
+    // The first rule the animation breaks: `decode` shows the default image
+    // regardless, as APNG asks of a decoder.
+    var animationError: ImageError? = none
+
+    static fn read(_ bytes: U8[:], limits: ImageLimits, pixelSize: Int) throws(ImageError) -> PngHeader {
+        let signature: U8[8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        if bytes.count < 8 {
+            throw isPrefix(bytes, of: signature) ? .Truncated : .UnknownFormat
+        }
+        for i in 0..<8 {
+            if bytes[i] != signature[i] {
+                throw .UnknownFormat
+            }
+        }
+        var header = PngHeader()
+        var at = 8
+        var first = true
+        var seenData = false
+        var ended = false
+        while !ended {
+            if bytes.count - at < 12 {
+                throw .Truncated
+            }
+            let length = Int(readU32BigEndian(bytes, at))
+            if length > 0x7FFF_FFFF {
+                throw .Corrupt("a chunk of \(length) bytes")
+            }
+            if bytes.count - at - 12 < length {
+                throw .Truncated
+            }
+            let kind = bytes[at + 4..<at + 8]
+            let data = bytes[at + 8..<at + 8 + length]
+            if Crc32.hash(bytes[at + 4..<at + 8 + length]) != readU32BigEndian(bytes, at + 8 + length) {
+                throw .Corrupt("the CRC of chunk \(chunkName(kind))")
+            }
+            at += 12 + length
+            let name = chunkName(kind)
+            if first && name != "IHDR" {
+                throw .Corrupt("\(name) before IHDR")
+            }
+            match name {
+                case "IHDR" => {
+                    if !first {
+                        throw .Corrupt("a second IHDR")
+                    }
+                    try header.readIhdr(data, limits: limits, pixelSize: pixelSize)
+                }
+                case "PLTE" => {
+                    if length % 3 != 0 || length == 0 || length / 3 > 256 || header.colourType == 0 || header.colourType == 4 {
+                        throw .Corrupt("a palette of \(length) bytes")
+                    }
+                    for i in 0..<length / 3 {
+                        header.palette.append(Rgba8(r: data[i * 3], g: data[i * 3 + 1], b: data[i * 3 + 2], a: 255))
+                    }
+                }
+                case "tRNS" => try header.readTransparency(data)
+                case "IDAT" => {
+                    seenData = true
+                    header.data.append(at - 4 - length..<at - 4)
+                }
+                case "acTL" => header.readAnimationControl(data, seenData)
+                case "fcTL" => header.readFrameControl(data, seenData)
+                case "fdAT" => header.readFrameData(data, at - length..<at - 4)
+                case "IEND" => { ended = true }
+                case _ => {
+                    // An unknown chunk may be passed over where it is
+                    // ancillary: its first letter lower case.
+                    if (kind[0] & 0x20) == 0 {
+                        throw .Unsupported("the critical chunk \(name)")
+                    }
+                }
+            }
+            first = false
+        }
+        if !seenData {
+            throw .Corrupt("no IDAT")
+        }
+        if header.colourType == 3 && header.palette.count == 0 {
+            throw .Corrupt("a palette image without PLTE")
+        }
+        header.finishAnimation()
+        return header
+    }
+
+    mutating fn fail(_ why: String) {
+        if animationError == none {
+            animationError = .Corrupt(why)
+        }
+    }
+
+    /// The sequence number at the start of an fcTL's or fdAT's data, which
+    /// must be the next.
+    mutating fn checkSequence(_ chunk: U8[:]) {
+        let number = Int(readU32BigEndian(chunk, 0))
+        if number != sequence {
+            fail("sequence number \(number) where \(sequence) is next")
+        }
+        sequence += 1
+    }
+
+    mutating fn readAnimationControl(_ chunk: U8[:], _ seenData: Bool) {
+        sawAnimationControl = true
+        if animated {
+            fail("a second acTL")
+            return
+        }
+        if seenData || chunk.count != 8 {
+            fail(seenData ? "an acTL after IDAT" : "an acTL of \(chunk.count) bytes")
+            return
+        }
+        animated = true
+        frameCount = Int(readU32BigEndian(chunk, 0))
+        plays = Int(readU32BigEndian(chunk, 4))
+        if frameCount == 0 || frameCount > 0x7FFF_FFFF || plays > 0x7FFF_FFFF {
+            fail("an acTL of \(frameCount) frames, played \(plays) times")
+        }
+    }
+
+    /// Whether the last frame has data, or will: the default image's.
+    var lastFrameHasData: Bool => frames.count == 0 || frames[frames.count - 1].data.count > 0 || (defaultIsFrame && frames.count == 1)
+
+    mutating fn readFrameControl(_ chunk: U8[:], _ seenData: Bool) {
+        if chunk.count != 26 {
+            fail("an fcTL of \(chunk.count) bytes")
+            return
+        }
+        checkSequence(chunk)
+        if !lastFrameHasData {
+            fail("an fcTL whose frame before has no data")
+        }
+        if frames.count == 0 && !seenData {
+            defaultIsFrame = true
+        } else if !seenData {
+            fail("a second fcTL before IDAT")
+        }
+        do {
+            frames.append(try AnimationFrameControl(chunk, width, height))
+        } catch {
+            if animationError == none {
+                animationError = error
+            }
+        }
+    }
+
+    mutating fn readFrameData(_ chunk: U8[:], _ range: Range<Int>) {
+        if chunk.count < 4 {
+            fail("an fdAT of \(chunk.count) bytes")
+            return
+        }
+        checkSequence(chunk)
+        if frames.count == 0 || (defaultIsFrame && frames.count == 1) {
+            fail("an fdAT before its fcTL")
+            return
+        }
+        frames[frames.count - 1].data.append(range)
+    }
+
+    mutating fn finishAnimation() {
+        if !sawAnimationControl {
+            // Frames without acTL are not an animation, but chunks passed
+            // over; one before acTL is a frame.
+            frames = []
+            animationError = none
+            return
+        }
+        if frames.count != frameCount {
+            fail("\(frames.count) frames where acTL says \(frameCount)")
+        }
+        if !lastFrameHasData {
+            fail("an fcTL whose frame has no data")
+        }
+        if defaultIsFrame && frames.count > 0 {
+            let first = frames[0]
+            if first.width != width || first.height != height || first.x != 0 || first.y != 0 {
+                fail("a default image that is a frame of \(first.width) by \(first.height) at (\(first.x), \(first.y))")
+            }
+            frames[0].data = data
+        }
+    }
+
+    mutating fn readIhdr(_ data: U8[:], limits: ImageLimits, pixelSize: Int) throws(ImageError) {
+        if data.count != 13 {
+            throw .Corrupt("an IHDR of \(data.count) bytes")
+        }
+        width = Int(readU32BigEndian(data, 0))
+        height = Int(readU32BigEndian(data, 4))
+        depth = Int(data[8])
+        colourType = Int(data[9])
+        if width == 0 || height == 0 || width > 0x7FFF_FFFF || height > 0x7FFF_FFFF {
+            throw .Corrupt("a size of \(width) by \(height)")
+        }
+        let allowed = match colourType {
+            case 0       => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16
+            case 3       => depth == 1 || depth == 2 || depth == 4 || depth == 8
+            case 2, 4, 6 => depth == 8 || depth == 16
+            case _       => false
+        }
+        if !allowed {
+            throw .Corrupt("colour type \(colourType) at \(depth) bits")
+        }
+        if data[10] != 0 || data[11] != 0 {
+            throw .Corrupt("compression \(data[10]), filter method \(data[11])")
+        }
+        if data[12] > 1 {
+            throw .Corrupt("interlace method \(data[12])")
+        }
+        interlaced = data[12] == 1
+        try limits.check(width: width, height: height, bytesPerPixel: pixelSize)
+    }
+
+    mutating fn readTransparency(_ data: U8[:]) throws(ImageError) {
+        match colourType {
+            case 0 => {
+                if data.count != 2 {
+                    throw .Corrupt("a grey tRNS of \(data.count) bytes")
+                }
+                key = [readU16BigEndian(data, 0)]
+            }
+            case 2 => {
+                if data.count != 6 {
+                    throw .Corrupt("an RGB tRNS of \(data.count) bytes")
+                }
+                key = [readU16BigEndian(data, 0), readU16BigEndian(data, 2), readU16BigEndian(data, 4)]
+            }
+            case 3 => {
+                if data.count > palette.count {
+                    throw .Corrupt("\(data.count) alphas for a palette of \(palette.count)")
+                }
+                for i in 0..<data.count {
+                    palette[i].a = data[i]
+                }
+            }
+            case _ => throw .Corrupt("tRNS in an image with alpha")
+        }
+    }
+
+    var channels: Int {
+        get {
+            return match colourType {
+                case 2 => 3
+                case 4 => 2
+                case 6 => 4
+                case _ => 1
+            }
+        }
+    }
+
+    /// How many bytes a row of so many pixels takes, its filter byte apart.
+    fn rowBytes(_ pixels: Int) -> Int => (pixels * channels * depth + 7) / 8
+
+    /// How far back filters reach: a pixel's bytes, at least one.
+    var filterStride: Int => (channels * depth + 7) / 8
+
+    /// The data decompressed: as much as every pass's rows need, and no
+    /// more, which bounds a bomb.
+    fn inflate(_ bytes: U8[:], _ data: Range<Int>[>..], limits: ImageLimits) throws(ImageError) -> U8[>..] {
+        var expected = 0
+        for pass in 0..<(interlaced ? 7 : 1) {
+            let (x0, y0, dx, dy) = interlaced ? adam7(pass) : (0, 0, 1, 1)
+            let w = (width - x0 + dx - 1) / dx
+            let h = (height - y0 + dy - 1) / dy
+            if w > 0 && h > 0 {
+                expected += h * (1 + rowBytes(w))
+            }
+        }
+        if expected > limits.maximumBytes {
+            throw .TooLarge(width: width, height: height)
+        }
+        var raw = ByteBuffer()
+        raw.reserveCapacity(expected)
+        do {
+            let limit = DecompressionLimits(maximumLength: expected)
+            if data.count == 1 {
+                try Zlib.decompress(bytes[data[0]], into: &raw, limits: limit)
+            } else {
+                var joined = ByteBuffer()
+                for range in data {
+                    joined.write(bytes: bytes[range])
+                }
+                try Zlib.decompress(joined.bytes, into: &raw, limits: limit)
+            }
+        } catch {
+            throw match error {
+                case .Truncated     => ImageError.Truncated
+                case .LimitExceeded => ImageError.Corrupt("more data than the image holds")
+                case _              => ImageError.Corrupt(error.description())
+            }
+        }
+        if raw.count < expected {
+            throw .Truncated
+        }
+        return raw.takeBytes()
+    }
+
+    /// A sample of so many bits, the index'th of the row.
+    @inline(always)
+    fn sample(_ row: U8[:], _ index: Int) -> Int {
+        if depth == 8 {
+            return Int(row[index])
+        }
+        if depth == 16 {
+            return Int(row[index * 2]) << 8 | Int(row[index * 2 + 1])
+        }
+        let bit = index * depth
+        return Int(row[bit >> 3] >> U8(8 - depth - (bit & 7))) & ((1 << depth) - 1)
+    }
+
+    /// The row's pixels written to every `step`th of the pixels: the
+    /// common layouts of 8 bits a sample apart, the rest a pixel at a time.
+    fn emit<P: Pixel>(_ row: U8[:], _ count: Int, _ pixels: inout P[:], _ step: Int) throws(ImageError) {
+        if depth == 8 && colourType == 6 {
+            if step == 1 {
+                for i in 0..<count {
+                    let o = i &* 4
+                    pixels[i] = P(rgba8: Rgba8(r: row[o], g: row[o &+ 1], b: row[o &+ 2], a: row[o &+ 3]))
+                }
+                return
+            }
+            for i in 0..<count {
+                let o = i &* 4
+                pixels[i &* step] = P(rgba8: Rgba8(r: row[o], g: row[o &+ 1], b: row[o &+ 2], a: row[o &+ 3]))
+            }
+            return
+        }
+        if depth == 8 && colourType == 2 && key.count == 0 {
+            for i in 0..<count {
+                let o = i &* 3
+                pixels[i &* step] = P(rgba8: Rgba8(r: row[o], g: row[o &+ 1], b: row[o &+ 2], a: 255))
+            }
+            return
+        }
+        if depth == 8 && colourType == 0 && key.count == 0 {
+            for i in 0..<count {
+                let v = row[i]
+                pixels[i &* step] = P(rgba8: Rgba8(r: v, g: v, b: v, a: 255))
+            }
+            return
+        }
+        for i in 0..<count {
+            pixels[i &* step] = try pixel(row, i)
+        }
+    }
+
+    /// The i'th pixel of the unfiltered row.
+    fn pixel<P: Pixel>(_ row: U8[:], _ i: Int) throws(ImageError) -> P {
+        if colourType == 3 {
+            let index = sample(row, i)
+            if index >= palette.count {
+                throw .Corrupt("colour \(index) of a palette of \(palette.count)")
+            }
+            return P(rgba8: palette[index])
+        }
+        let c = channels
+        let first = sample(row, i * c)
+        if depth == 16 {
+            if colourType == 0 {
+                let v = U16(first)
+                return P(rgba16: Rgba16(r: v, g: v, b: v, a: key.count == 1 && key[0] == v ? (0 as U16) : 65535))
+            }
+            if colourType == 4 {
+                let v = U16(first)
+                return P(rgba16: Rgba16(r: v, g: v, b: v, a: U16(sample(row, i * c + 1))))
+            }
+            let r = U16(first)
+            let g = U16(sample(row, i * c + 1))
+            let b = U16(sample(row, i * c + 2))
+            if colourType == 2 {
+                return P(rgba16: Rgba16(r: r, g: g, b: b, a: key.count == 3 && key[0] == r && key[1] == g && key[2] == b ? (0 as U16) : 65535))
+            }
+            return P(rgba16: Rgba16(r: r, g: g, b: b, a: U16(sample(row, i * c + 3))))
+        }
+        if colourType == 0 {
+            let v = depth == 8 ? U8(first) : U8(first * 255 / ((1 << depth) - 1))
+            return P(rgba8: Rgba8(r: v, g: v, b: v, a: key.count == 1 && Int(key[0]) == first ? (0 as U8) : 255))
+        }
+        if colourType == 4 {
+            let v = U8(first)
+            return P(rgba8: Rgba8(r: v, g: v, b: v, a: U8(sample(row, i * c + 1))))
+        }
+        let g = sample(row, i * c + 1)
+        let b = sample(row, i * c + 2)
+        if colourType == 2 {
+            let transparent = key.count == 3 && Int(key[0]) == first && Int(key[1]) == g && Int(key[2]) == b
+            return P(rgba8: Rgba8(r: U8(first), g: U8(g), b: U8(b), a: transparent ? (0 as U8) : 255))
+        }
+        return P(rgba8: Rgba8(r: U8(first), g: U8(g), b: U8(b), a: U8(sample(row, i * c + 3))))
+    }
+}
+
+/// An APNG frame's fcTL: where on the canvas it goes, for how long, how it
+/// is put there and what is left of it after.
+struct AnimationFrameControl {
+    let width: Int
+    let height: Int
+    let x: Int
+    let y: Int
+    let delayNumerator: Int
+    let delayDenominator: Int
+    // 0 left, 1 cleared to transparent black, 2 put back as it was before.
+    let dispose: U8
+    // Drawn over what is there, or else in its place.
+    let blendOver: Bool
+    // Where its data is in the file: fdAT's, or the default image's.
+    var data: Range<Int>[>..] = []
+
+    init(_ chunk: U8[:], _ canvasWidth: Int, _ canvasHeight: Int) throws(ImageError) {
+        width = Int(readU32BigEndian(chunk, 4))
+        height = Int(readU32BigEndian(chunk, 8))
+        x = Int(readU32BigEndian(chunk, 12))
+        y = Int(readU32BigEndian(chunk, 16))
+        delayNumerator = Int(readU16BigEndian(chunk, 20))
+        delayDenominator = Int(readU16BigEndian(chunk, 22))
+        dispose = chunk[24]
+        blendOver = chunk[25] == 1
+        if width == 0 || height == 0 || width > canvasWidth || height > canvasHeight || x > canvasWidth - width || y > canvasHeight - height {
+            throw .Corrupt("a frame of \(width) by \(height) at (\(x), \(y)) on a canvas of \(canvasWidth) by \(canvasHeight)")
+        }
+        if dispose > 2 || chunk[25] > 1 {
+            throw .Corrupt("dispose \(dispose), blend \(chunk[25])")
+        }
+    }
+}
+
+/// Straight-alpha source over destination (Porter and Duff).
+fn over(_ s: Rgba16, _ d: Rgba16) -> Rgba16 {
+    if s.a == 65535 || d.a == 0 {
+        return s
+    }
+    if s.a == 0 {
+        return d
+    }
+    let sa = F64(s.a) / 65535
+    let k = F64(d.a) / 65535 * (1 - sa)
+    let a = sa + k
+    return Rgba16(r: mix(s.r, d.r, sa, k, a), g: mix(s.g, d.g, sa, k, a), b: mix(s.b, d.b, sa, k, a), a: U16((a * 65535).rounded()))
+}
+
+@inline(always)
+fn mix(_ x: U16, _ y: U16, _ sa: F64, _ k: F64, _ a: F64) -> U16 => U16(((F64(x) * sa + F64(y) * k) / a).rounded())
+
+fn chunkName(_ kind: U8[:]) -> String {
+    var name = ""
+    for byte in kind {
+        name += (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A) ? String.fromChar(character: Char.fromCodePoint(value: Int(byte))!) : "?"
+    }
+    return name
+}

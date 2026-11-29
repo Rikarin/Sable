@@ -1,0 +1,279 @@
+module ApngTests
+
+// APNG (Sable.Drawing): Png.decodeAnimation and Png.encodeAnimation,
+// Animation and AnimationFrame, of files put together by hand. The APNG test
+// images are tools/conformance/drawing's.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.IO.Compression
+import Sable.IO.Hashing
+import Sable.Testing
+
+fn chunk(_ name: String, _ data: U8[>..]) -> U8[>..] {
+    var bytes = ByteBuffer(endian: .Big)
+    bytes.writeU32(U32(data.count))
+    let kind = name.utf8Bytes()
+    bytes.write(bytes: kind)
+    bytes.write(bytes: data)
+    var crc = Crc32()
+    crc.update(kind)
+    crc.update(data)
+    bytes.writeU32(crc.value)
+    return bytes.takeBytes()
+}
+
+fn file(_ chunks: U8[>..][>..]) -> U8[>..] {
+    var bytes: U8[>..] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    for c in chunks {
+        bytes.append(contentsOf: c)
+    }
+    bytes.append(contentsOf: chunk("IEND", []))
+    return bytes
+}
+
+/// IHDR of RGBA at 8 bits.
+fn ihdr(_ width: U32, _ height: U32) -> U8[>..] {
+    var bytes = ByteBuffer(endian: .Big)
+    bytes.writeU32(width)
+    bytes.writeU32(height)
+    bytes.write(bytes: [8, 6, 0, 0, 0])
+    return chunk("IHDR", bytes.takeBytes())
+}
+
+fn actl(_ frames: U32, plays: U32 = 0) -> U8[>..] {
+    var bytes = ByteBuffer(endian: .Big)
+    bytes.writeU32(frames)
+    bytes.writeU32(plays)
+    return chunk("acTL", bytes.takeBytes())
+}
+
+fn fctl(_ sequence: U32, _ width: U32, _ height: U32, x: U32 = 0, y: U32 = 0, delay: (U16, U16) = (1, 10), dispose: U8 = 0, blend: U8 = 0) -> U8[>..] {
+    var bytes = ByteBuffer(endian: .Big)
+    bytes.writeU32(sequence)
+    bytes.writeU32(width)
+    bytes.writeU32(height)
+    bytes.writeU32(x)
+    bytes.writeU32(y)
+    bytes.writeU16(delay.0)
+    bytes.writeU16(delay.1)
+    bytes.write(bytes: [dispose, blend])
+    return chunk("fcTL", bytes.takeBytes())
+}
+
+/// Rows of RGBA pixels, unfiltered, compressed.
+fn pixels(_ width: Int, _ rgba: U8[>..]) -> U8[>..] {
+    var raw: U8[>..] = []
+    var at = 0
+    while at < rgba.count {
+        raw.append(0)
+        raw.append(contentsOf: rgba[at..<at + width * 4])
+        at += width * 4
+    }
+    return Zlib.compress(raw)
+}
+
+fn idat(_ width: Int, _ rgba: U8[>..]) -> U8[>..] => chunk("IDAT", pixels(width, rgba))
+
+fn fdat(_ sequence: U32, _ width: Int, _ rgba: U8[>..]) -> U8[>..] {
+    var bytes = ByteBuffer(endian: .Big)
+    bytes.writeU32(sequence)
+    bytes.write(bytes: pixels(width, rgba))
+    return chunk("fdAT", bytes.takeBytes())
+}
+
+let red: U8[>..] = [255, 0, 0, 255]
+let blue: U8[>..] = [0, 0, 255, 255]
+let clear: U8[>..] = [0, 0, 0, 0]
+
+fn repeated(_ pixel: U8[>..], _ count: Int) -> U8[>..] {
+    var all: U8[>..] = []
+    for _ in 0..<count {
+        all.append(contentsOf: pixel)
+    }
+    return all
+}
+
+@test
+fn framesAreComposedOnTheCanvas() throws(ImageError) {
+    let bytes = file([
+        ihdr(2, 2), actl(3, plays: 2),
+        fctl(0, 2, 2, delay: (1, 0)), idat(2, repeated(red, 4)),
+        fctl(1, 1, 1, x: 1, y: 1, delay: (3, 4), dispose: 1, blend: 1), fdat(2, 1, [0, 0, 255, 128]),
+        fctl(3, 1, 1, dispose: 2), fdat(4, 1, blue),
+    ])
+    let animation = try Png.decodeAnimation(bytes) as Animation<Rgba8>
+    expect(animation.loopCount == 2)
+    require(animation.frames.count == 3)
+    // A denominator of 0 is hundredths.
+    expect(animation.frames[0].delay == 0.01)
+    expect(animation.frames[1].delay == 0.75)
+    expect(animation.frames[0].image[1, 1] == Rgba8(r: 255, g: 0, b: 0))
+    // Half blue over red.
+    expect(animation.frames[1].image[1, 1] == Rgba8(r: 127, g: 0, b: 128, a: 255))
+    expect(animation.frames[1].image[0, 0] == Rgba8(r: 255, g: 0, b: 0))
+    // The second frame's place cleared after it, then the third over that.
+    expect(animation.frames[2].image[1, 1] == Rgba8(r: 0, g: 0, b: 0, a: 0))
+    expect(animation.frames[2].image[0, 0] == Rgba8(r: 0, g: 0, b: 255))
+    expect(try Png.decode(bytes) as Image<Rgba8> == animation.frames[0].image)
+}
+
+@test
+fn aDefaultImageApartIsNotAFrame() throws(ImageError) {
+    let bytes = file([
+        ihdr(1, 1), actl(2), idat(1, red),
+        fctl(0, 1, 1, dispose: 2), fdat(1, 1, blue),
+        fctl(2, 1, 1, blend: 1), fdat(3, 1, clear),
+    ])
+    let animation = try Png.decodeAnimation(bytes) as Animation<Rgba8>
+    require(animation.frames.count == 2)
+    expect(animation.frames[0].image[0, 0] == Rgba8(r: 0, g: 0, b: 255))
+    // The first frame put back as it was before it, cleared; nothing over it.
+    expect(animation.frames[1].image[0, 0] == Rgba8(r: 0, g: 0, b: 0, a: 0))
+    expect((try Png.decode(bytes) as Image<Rgba8>)[0, 0] == Rgba8(r: 255, g: 0, b: 0))
+}
+
+@test
+fn putBackRestoresTheCanvasBeforeTheFrame() throws(ImageError) {
+    let bytes = file([
+        ihdr(1, 1), actl(3),
+        fctl(0, 1, 1), idat(1, red),
+        fctl(1, 1, 1, dispose: 2), fdat(2, 1, blue),
+        fctl(3, 1, 1, blend: 1), fdat(4, 1, clear),
+    ])
+    let animation = try Png.decodeAnimation(bytes) as Animation<Rgba8>
+    expect(animation.frames[1].image[0, 0] == Rgba8(r: 0, g: 0, b: 255))
+    expect(animation.frames[2].image[0, 0] == Rgba8(r: 255, g: 0, b: 0))
+}
+
+@test
+fn chunksOfAnimationOutsideAnAnimationArePassedOver() throws(ImageError) {
+    // An fcTL before acTL is a frame; fcTL and fdAT with no acTL at all
+    // are passed over.
+    let early = file([ihdr(1, 1), fctl(0, 1, 1), actl(2), idat(1, red), fctl(1, 1, 1), fdat(2, 1, blue)])
+    let animation = try Png.decodeAnimation(early) as Animation<Rgba8>
+    require(animation.frames.count == 2)
+    expect(animation.frames[0].image[0, 0] == Rgba8(r: 255, g: 0, b: 0) && animation.frames[1].image[0, 0] == Rgba8(r: 0, g: 0, b: 255))
+    let still = try Png.decodeAnimation(file([ihdr(1, 1), fctl(0, 1, 1), idat(1, red), fdat(1, 1, blue)])) as Animation<Rgba8>
+    require(still.frames.count == 1)
+    expect(still.frames[0].image[0, 0] == Rgba8(r: 255, g: 0, b: 0) && still.frames[0].delay == 0 && still.loopCount == 0)
+}
+
+@test(arguments: [
+    (file([ihdr(1, 1), idat(1, red), actl(1)]), "an acTL after IDAT"),
+    (file([ihdr(1, 1), actl(1), actl(1), fctl(0, 1, 1), idat(1, red)]), "a second acTL"),
+    (file([ihdr(1, 1), chunk("acTL", [0]), idat(1, red)]), "an acTL of 1 bytes"),
+    (file([ihdr(1, 1), actl(0), idat(1, red)]), "an acTL of 0 frames, played 0 times"),
+    (file([ihdr(1, 1), actl(1), chunk("fcTL", [0]), idat(1, red)]), "an fcTL of 1 bytes"),
+    (file([ihdr(1, 1), actl(1), fctl(0, 2, 1), idat(1, red)]), "a frame of 2 by 1 at (0, 0) on a canvas of 1 by 1"),
+    (file([ihdr(1, 1), actl(1), fctl(0, 1, 1, y: 1), idat(1, red)]), "a frame of 1 by 1 at (0, 1) on a canvas of 1 by 1"),
+    (file([ihdr(1, 1), actl(1), fctl(0, 1, 1, dispose: 3), idat(1, red)]), "dispose 3, blend 0"),
+    (file([ihdr(1, 1), actl(1), fctl(0, 1, 1, blend: 2), idat(1, red)]), "dispose 0, blend 2"),
+    (file([ihdr(1, 1), actl(1), fctl(0, 1, 1), fctl(1, 1, 1), idat(1, red)]), "a second fcTL before IDAT"),
+    (file([ihdr(1, 1), actl(1), idat(1, red), fdat(0, 1, red)]), "an fdAT before its fcTL"),
+    (file([ihdr(1, 1), actl(1), fctl(0, 1, 1), idat(1, red), fdat(1, 1, red)]), "an fdAT before its fcTL"),
+    (file([ihdr(1, 1), actl(1), idat(1, red), fctl(0, 1, 1), chunk("fdAT", [0])]), "an fdAT of 1 bytes"),
+    (file([ihdr(2, 1), actl(1), fctl(0, 1, 1), idat(2, repeated(red, 2))]), "a default image that is a frame of 1 by 1 at (0, 0)"),
+    (file([ihdr(1, 1), actl(2), idat(1, red), fctl(0, 1, 1), fdat(1, 1, red)]), "1 frames where acTL says 2"),
+    (file([ihdr(1, 1), actl(1), idat(1, red), fctl(0, 1, 1)]), "an fcTL whose frame has no data"),
+    (file([ihdr(1, 1), actl(2), idat(1, red), fctl(0, 1, 1), fctl(1, 1, 1), fdat(2, 1, red)]), "an fcTL whose frame before has no data"),
+    (file([ihdr(1, 1), actl(1), idat(1, red), fctl(1, 1, 1), fdat(2, 1, red)]), "sequence number 1 where 0 is next"),
+    (file([ihdr(1, 1), actl(1), idat(1, red), fctl(0, 1, 1), fdat(0, 1, red)]), "sequence number 0 where 1 is next"),
+])
+fn brokenAnimationsAreRefused(_ bytes: U8[>..], _ why: String) {
+    expectThrows(ImageError.Corrupt(why)) { _ = try Png.decodeAnimation(bytes) as Animation<Rgba8> }
+}
+
+@test
+fn aBrokenAnimationStillDecodesItsDefaultImage() throws(ImageError) {
+    let bytes = file([ihdr(1, 1), actl(1), idat(1, red), fctl(0, 1, 1), fdat(2, 1, blue)])
+    expect((try Png.decode(bytes) as Image<Rgba8>)[0, 0] == Rgba8(r: 255, g: 0, b: 0))
+}
+
+@test
+fn framesWhoseDataIsNotTheirSizeAreRefused() {
+    let short = file([ihdr(1, 2), actl(1), idat(1, repeated(red, 2)), fctl(0, 1, 2), fdat(1, 1, red)])
+    expectThrows(ImageError.Truncated) { _ = try Png.decodeAnimation(short) as Animation<Rgba8> }
+    let long = file([ihdr(1, 1), actl(1), idat(1, red), fctl(0, 1, 1), fdat(1, 1, repeated(red, 2))])
+    expectThrows(ImageError.Corrupt("more data than the image holds")) { _ = try Png.decodeAnimation(long) as Animation<Rgba8> }
+}
+
+@test
+fn everyFrameCountsTowardTheLimits() {
+    let bytes = file([
+        ihdr(100, 100), actl(2),
+        fctl(0, 100, 100), idat(100, repeated(red, 10000)),
+        fctl(1, 1, 1), fdat(2, 1, blue),
+    ])
+    // Two frames of four bytes a pixel, and sixteen while they are made.
+    expectThrows(ImageError.TooLarge(width: 100, height: 100)) { _ = try Png.decodeAnimation(bytes, limits: ImageLimits(maximumBytes: 239_999)) as Animation<Rgba8> }
+    expect((try? Png.decodeAnimation(bytes, limits: ImageLimits(maximumBytes: 240_000)) as Animation<Rgba8>) != none)
+}
+
+fn moving<P: Pixel>(_ count: Int, _ make: (Int, Int, Int) -> P) -> AnimationFrame<P>[>..] {
+    var frames: AnimationFrame<P>[>..] = []
+    for k in 0..<count {
+        var pixels: P[>..] = []
+        for y in 0..<3 {
+            for x in 0..<5 {
+                pixels.append(make(k, x, y))
+            }
+        }
+        frames.append(AnimationFrame(image: Image(width: 5, height: 3, pixels: pixels), delay: F64(k) / 3))
+    }
+    return frames
+}
+
+@test
+fn animationsRoundTripInEveryLayout() throws(ImageError) {
+    // A palette with alpha, RGBA, grey at 1 bit and at 8, and 16 bits.
+    let few = Animation(frames: moving(4) { k, x, y in x == k ? Rgba8(r: 255, g: 0, b: 0, a: 128) : Rgba8(r: 0, g: 0, b: 0, a: 0) }, loopCount: 7)
+    expect(try Png.decodeAnimation(Png.encodeAnimation(few)) as Animation<Rgba8> == few)
+    let many = Animation(frames: moving(3) { k, x, y in Rgba8(r: U8(k * 80 + x * 13), g: U8(y * 70 + x), b: U8(x * y * 9), a: U8(255 - k)) })
+    expect(try Png.decodeAnimation(Png.encodeAnimation(many)) as Animation<Rgba8> == many)
+    let bits = Animation(frames: moving(3) { k, x, y in L8(value: (x + y + k) % 2 == 0 ? (255 as U8) : 0) })
+    expect(try Png.decodeAnimation(Png.encodeAnimation(bits)) as Animation<L8> == bits)
+    let grey = Animation(frames: moving(2) { k, x, y in L8(value: U8(x * 50 + y + k)) })
+    expect(try Png.decodeAnimation(Png.encodeAnimation(grey, level: 0)) as Animation<L8> == grey)
+    let wide = Animation(frames: moving(2) { k, x, y in Rgba16(r: U16(x * 1000 + k), g: 1, b: U16(y), a: 40000) })
+    expect(try Png.decodeAnimation(Png.encodeAnimation(wide)) as Animation<Rgba16> == wide)
+}
+
+@test
+fn laterFramesAreWrittenAsWhatChanged() throws(ImageError) {
+    let blank = Image<L8>(width: 64, height: 64, fill: L8(value: 0))
+    var dot = blank
+    dot[40, 30] = L8(value: 255)
+    let animation = Animation(frames: [AnimationFrame(image: blank, delay: 1), AnimationFrame(image: dot, delay: 1), AnimationFrame(image: dot, delay: 2)])
+    let bytes = Png.encodeAnimation(animation)
+    expect(try Png.decodeAnimation(bytes) as Animation<L8> == animation)
+    // The second frame's fcTL, after its sequence number: one pixel at (40, 30); the third's, one at (0, 0).
+    var fctls: U8[>..][>..] = []
+    var at = 8
+    while at < bytes.count {
+        let length = Int(bytes[at]) << 24 | Int(bytes[at + 1]) << 16 | Int(bytes[at + 2]) << 8 | Int(bytes[at + 3])
+        if bytes[at + 4] == 0x66 && bytes[at + 5] == 0x63 {
+            fctls.append(bytes[at + 12..<at + 28].toArray())
+        }
+        at += 12 + length
+    }
+    require(fctls.count == 3)
+    let one: U8[>..] = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 40, 0, 0, 0, 30]
+    let corner: U8[>..] = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    expect(fctls[1] == one && fctls[2] == corner)
+}
+
+@test(arguments: [(0.0, 0.0), (0.5, 0.5), (1.0 / 3, 1.0 / 3), (0.1, 0.1), (0.0123456, 0.012), (70000.0, 65535.0)])
+fn delaysAreWrittenAsFractions(_ delay: F64, _ read: F64) throws(ImageError) {
+    let frame = AnimationFrame(image: Image<L8>(width: 1, height: 1, fill: L8(value: 3)), delay: delay)
+    let animation = try Png.decodeAnimation(Png.encodeAnimation(Animation(frames: [frame]))) as Animation<L8>
+    expect(animation.frames[0].delay == read)
+}
+
+@test
+fn premultipliedFramesAreWrittenStraight() throws(ImageError) {
+    let straight = Image<Rgba8>(width: 2, height: 1, fill: Rgba8(r: 200, g: 100, b: 50, a: 255))
+    let animation = Animation(frames: [AnimationFrame(image: straight.premultiplied(), delay: 0)])
+    let read = try Png.decodeAnimation(Png.encodeAnimation(animation)) as Animation<Rgba8>
+    expect(read.frames[0].image == straight)
+}

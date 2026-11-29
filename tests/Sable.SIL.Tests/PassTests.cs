@@ -1687,6 +1687,64 @@ public sealed class PassTests {
         Assert.Equal("array index out of range", Assert.Throws<SilTrap>(() => new SilInterpreter(module).Run("M.same", -1L, 0L, 2L)).Message);
     }
 
+    /// <summary>
+    ///     A palette indexed by a pixel's byte, or a table by a U16, in a
+    ///     counted loop is checked once before it, against 2^8 or 2^16, with
+    ///     the loop's other arrays: of fewer, each index is checked as
+    ///     written, and one out of range traps as it did.
+    /// </summary>
+    [Fact]
+    public void AnIndexOfAByteIsCheckedOnceAgainstTheArraysCount() {
+        var module = Lowered(
+            """
+            fn paint(_ indices: U8[:], _ colours: Int[:], _ row: inout Int[:]) {
+                for k in 0..<row.count {
+                    row[k] = colours[Int(indices[k])]
+                }
+            }
+            fn wide(_ codes: U16[:], _ table: Int[:]) -> Int {
+                var sum = 0
+                for k in 0..<codes.count {
+                    sum = sum &+ table[Int(codes[k])]
+                }
+                return sum
+            }
+            fn run(_ size: Int) -> Int {
+                var colours: Int[>..] = []
+                for c in 0..<size {
+                    colours.append(c * 2)
+                }
+                var row: Int[>..] = [0, 0, 0]
+                paint([1, 7, 3], colours, &row)
+                return row[0] + row[1] + row[2]
+            }
+            fn runWide(_ size: Int, _ code: Int) -> Int {
+                let table = Int[>..](repeating: 1, count: size)
+                return wide([U16(code), 2, 3], table)
+            }
+            """
+        );
+        SilPassManager.Run(module, SilPassManager.Optimising);
+
+        BuiltinInst[] Reads(string function) =>
+            [..Instructions(module.Find(function)!).OfType<BuiltinInst>().Where(static b => b.Name == "array_get")];
+
+        // The copy's reads, of the index and of the palette, are both unchecked; the checks before take in 256.
+        Assert.Equal(4, Reads("M.paint").Length);
+        Assert.Equal(2, Reads("M.paint").Count(static r => r.InBounds));
+        Assert.Contains(Instructions(module.Find("M.paint")!), static i => i is IntegerLiteralInst { WideValue: var v } && v == 256);
+        Assert.Equal(2, Reads("M.wide").Count(static r => r.InBounds));
+        Assert.Contains(Instructions(module.Find("M.wide")!), static i => i is IntegerLiteralInst { WideValue: var v } && v == 65536);
+
+        Assert.Equal(22L, new SilInterpreter(module).Run("M.run", 256L));
+        // Fewer colours than 256: as written, each checked, and in range here.
+        Assert.Equal(22L, new SilInterpreter(module).Run("M.run", 8L));
+        Assert.Equal("array index out of range", Assert.Throws<SilTrap>(() => new SilInterpreter(module).Run("M.run", 7L)).Message);
+        Assert.Equal(3L, new SilInterpreter(module).Run("M.runWide", 65536L, 65535L));
+        Assert.Equal(3L, new SilInterpreter(module).Run("M.runWide", 4L, 1L));
+        Assert.Equal("array index out of range", Assert.Throws<SilTrap>(() => new SilInterpreter(module).Run("M.runWide", 4L, 4L)).Message);
+    }
+
     /// <summary>A program lowered as a release build lowers it: Sable.Core's '#if RELEASE' side.</summary>
     static SilModule LoweredForRelease(string source) {
         var options = ParseOptions.Default.WithSymbols("RELEASE");

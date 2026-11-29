@@ -1,0 +1,117 @@
+module DrawingConformance
+
+// Answers what run.py asks of Sable.Drawing: a line of a request, tabs
+// between what is wanted and the paths of what is read and written.
+//
+//     decode <image> <pixels>   the image as 16-bit RGBA, big-endian, row after
+//                               row, written to <pixels>; answered "<width>
+//                               <height>", after checking that it comes back
+//                               the same from each of the codecs it is
+//                               encoded with
+//     animation <image> <pixels>
+//                               an APNG's frames as 16-bit RGBA, one after
+//                               another, written to <pixels>; answered
+//                               "<frames> <width> <height> <plays>" and each
+//                               frame's delay in seconds, after checking that
+//                               it comes back the same from the APNG encoder
+//     gif <image> <pixels>
+//                               a GIF's frames as 8-bit RGBA, one after
+//                               another, written to <pixels>; answered as
+//                               animation is, after checking that ImageInfo
+//                               counts as many frames, and that frames of
+//                               256 colours or fewer, each opaque or clear,
+//                               come back the same from the GIF encoder
+//
+// What cannot be decoded is answered "error" and why.
+
+import Sable.Drawing
+import Sable.IO
+
+fn put(_ pixels: Rgba16[:], _ output: inout ByteBuffer) {
+    for p in pixels {
+        output.writeU16(p.r)
+        output.writeU16(p.g)
+        output.writeU16(p.b)
+        output.writeU16(p.a)
+    }
+}
+
+fn animation(_ request: String[>..]) throws -> String {
+    let bytes = try File.readBytes(request[1])
+    let animation = try Png.decodeAnimation(bytes) as Animation<Rgba16>
+    var output = ByteBuffer(endian: .Big)
+    var delays = ""
+    for frame in animation.frames {
+        put(frame.image.pixels, &output)
+        delays += " \(frame.delay)"
+    }
+    try File.writeBytes(request[2], output.bytes)
+    if (try Png.decodeAnimation(Png.encodeAnimation(animation)) as Animation<Rgba16>) != animation {
+        return "other when encoded as APNG"
+    }
+    let first = animation.frames[0].image
+    return "\(animation.frames.count) \(first.width) \(first.height) \(animation.loopCount)" + delays
+}
+
+fn gif(_ request: String[>..]) throws -> String {
+    let bytes = try File.readBytes(request[1])
+    let animation = try Gif.decodeAnimation(bytes) as Animation<Rgba8>
+    var output = ByteBuffer(endian: .Big)
+    var delays = ""
+    var exact = true
+    for frame in animation.frames {
+        var colours = Dictionary<U32, Bool>()
+        for p in frame.image.pixels {
+            output.write(bytes: [p.r, p.g, p.b, p.a])
+            exact = exact && (p.a == 0 || p.a == 255)
+            _ = colours.insert(true, forKey: p.a == 0 ? 0 : U32(p.r) << 16 | U32(p.g) << 8 | U32(p.b) | 0x1000000)
+        }
+        exact = exact && colours.count <= 256
+        delays += " \(frame.delay)"
+    }
+    try File.writeBytes(request[2], output.bytes)
+    if try ImageInfo.read(bytes).frameCount != animation.frames.count {
+        return "other frame count from ImageInfo"
+    }
+    if exact && (try Gif.decodeAnimation(Gif.encodeAnimation(animation)) as Animation<Rgba8>) != animation {
+        return "other when encoded as GIF"
+    }
+    let first = animation.frames[0].image
+    return "\(animation.frames.count) \(first.width) \(first.height) \(animation.loopCount)" + delays
+}
+
+fn answer(_ request: String[>..]) throws -> String {
+    if request[0] == "animation" {
+        return try animation(request)
+    }
+    if request[0] == "gif" {
+        return try gif(request)
+    }
+    let bytes = try File.readBytes(request[1])
+    let image = try Image<Rgba16>.decode(bytes)
+    var output = ByteBuffer(endian: .Big)
+    put(image.pixels, &output)
+    try File.writeBytes(request[2], output.bytes)
+    if (try Image<Rgba16>.decode(image.encoded(as: .Png))) != image {
+        return "other when encoded as PNG"
+    }
+    let narrow = Image<Rgba8>(converting: image)
+    if (try Image<Rgba8>.decode(narrow.encoded(as: .Qoi))) != narrow {
+        return "other when encoded as QOI"
+    }
+    if (try Image<Rgba8>.decode(narrow.encoded(as: .Bmp))) != narrow {
+        return "other when encoded as BMP"
+    }
+    return "\(image.width) \(image.height)"
+}
+
+@main
+fn main() {
+    while let line = Console.readLine() {
+        do {
+            print(try answer(line.split(separator: '\t').map { String($0) }))
+        } catch {
+            print("error \(error)")
+        }
+    }
+}

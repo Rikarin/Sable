@@ -1,0 +1,324 @@
+module Sable.Drawing
+
+import Sable.Math
+
+/// A colour in sRGB, its components from 0 to 1 as sRGB encodes them (not
+/// linear light), with an alpha that is straight: not multiplied into them.
+/// It converts to and from linear sRGB, HSL, HSV and OKLCH, and is read from
+/// CSS's hexadecimal and named colours.
+///
+/// ```sable
+/// let c = Color.rgba(0.2, 0.4, 1.0, 1.0)
+/// assert(Color.parse("#3366ff")! == c)
+/// assert(Color.parse("rebeccapurple")!.hex == "#663399")
+/// let (h, s, l) = Color.red.hsl
+/// assert(h == 0 && s == 1 && l == 0.5)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct Color: Sendable {
+    /// Red, from 0 to 1, sRGB-encoded.
+    public var r: F32
+
+    /// Green, from 0 to 1, sRGB-encoded.
+    public var g: F32
+
+    /// Blue, from 0 to 1, sRGB-encoded.
+    public var b: F32
+
+    /// How opaque, from 0, not at all, to 1.
+    public var a: F32
+
+    /// The colour of the sRGB components and the alpha.
+    public init(r: F32, g: F32, b: F32, a: F32 = 1) {
+        self.r = r
+        self.g = g
+        self.b = b
+        self.a = a
+    }
+
+    /// The colour of the 8-bit sRGB components and alpha.
+    ///
+    /// ```sable
+    /// assert(Color(Rgba8(r: 255, g: 0, b: 0, a: 255)) == Color.red)
+    /// ```
+    public init(_ pixel: Rgba8) {
+        self.init(r: F32(pixel.r) / 255, g: F32(pixel.g) / 255, b: F32(pixel.b) / 255, a: F32(pixel.a) / 255)
+    }
+
+    /// The colour of the sRGB components and the alpha.
+    public static fn rgba(_ red: F32, _ green: F32, _ blue: F32, _ alpha: F32 = 1) -> Color {
+        return Color(r: red, g: green, b: blue, a: alpha)
+    }
+
+    /// The colour of 0xRRGGBB, opaque.
+    ///
+    /// ```sable
+    /// assert(Color.rgb(hex: 0x3366FF) == Color.parse("#36f")!)
+    /// ```
+    public static fn rgb(hex: U32) -> Color {
+        return Color(Rgba8(r: U8(hex >> 16 & 0xFF), g: U8(hex >> 8 & 0xFF), b: U8(hex & 0xFF), a: 255))
+    }
+
+    /// The colour of linear-light sRGB components.
+    ///
+    /// ```sable
+    /// let grey = Color.linear(0.21586, 0.21586, 0.21586)
+    /// assert(grey.rgba8 == Rgba8(r: 128, g: 128, b: 128, a: 255))
+    /// ```
+    public static fn linear(_ red: F32, _ green: F32, _ blue: F32, _ alpha: F32 = 1) -> Color {
+        return Color(r: encodeSrgb(red), g: encodeSrgb(green), b: encodeSrgb(blue), a: alpha)
+    }
+
+    /// The colour of a hue in degrees, a saturation and a lightness from 0 to 1.
+    ///
+    /// ```sable
+    /// assert(Color.hsl(120, 1, 0.25).rgba8 == Rgba8(r: 0, g: 128, b: 0, a: 255))
+    /// ```
+    public static fn hsl(_ hue: F32, _ saturation: F32, _ lightness: F32, _ alpha: F32 = 1) -> Color {
+        let chroma = (1 - (2 * lightness - 1).abs()) * saturation
+        return fromChroma(hue, chroma, lightness - chroma / 2, alpha)
+    }
+
+    /// The colour of a hue in degrees, a saturation and a value from 0 to 1.
+    ///
+    /// ```sable
+    /// assert(Color.hsv(240, 1, 1) == Color.blue)
+    /// ```
+    public static fn hsv(_ hue: F32, _ saturation: F32, _ value: F32, _ alpha: F32 = 1) -> Color {
+        let chroma = value * saturation
+        return fromChroma(hue, chroma, value - chroma, alpha)
+    }
+
+    /// The colour of an OKLCH lightness from 0 to 1, chroma, and hue in
+    /// degrees; outside sRGB's gamut its components are clamped.
+    ///
+    /// ```sable
+    /// let (l, c, h) = Color.white.oklch
+    /// assert((l - 1).abs() < 0.0001 && c < 0.0001)
+    /// assert(Color.oklch(0.627955, 0.257683, 29.2339).rgba8 == Color.red.rgba8)
+    /// ```
+    public static fn oklch(_ lightness: F32, _ chroma: F32, _ hue: F32, _ alpha: F32 = 1) -> Color {
+        let radians = hue * F32.pi / 180
+        let a = chroma * F32.cos(radians)
+        let b = chroma * F32.sin(radians)
+        let l1 = lightness + 0.3963377774 * a + 0.2158037573 * b
+        let m1 = lightness - 0.1055613458 * a - 0.0638541728 * b
+        let s1 = lightness - 0.0894841775 * a - 1.2914855480 * b
+        let l3 = l1 * l1 * l1
+        let m3 = m1 * m1 * m1
+        let s3 = s1 * s1 * s1
+        let r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+        let g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+        let bl = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+        return Color.linear(clamp(r), clamp(g), clamp(bl), alpha)
+    }
+
+    /// The colour CSS writes so, or none: `#rgb`, `#rgba`, `#rrggbb` or
+    /// `#rrggbbaa` in hexadecimal, `transparent`, or one of CSS's named
+    /// colours, in any case.
+    ///
+    /// ```sable
+    /// assert(Color.parse("#3366ff80")!.a == F32(0x80) / 255)
+    /// assert(Color.parse("CornflowerBlue")! == Color.rgb(hex: 0x6495ED))
+    /// assert(Color.parse("#12345") == none && Color.parse("nocolour") == none)
+    /// ```
+    public static fn parse(_ text: String) -> Color? {
+        let bytes = text.utf8Bytes()
+        if bytes.count > 0 && bytes[0] == 0x23 {
+            return parseHex(bytes)
+        }
+        return named(text)
+    }
+
+    /// The colour of 8-bit components, each rounded.
+    public var rgba8: Rgba8 => Rgba8(r: toU8(r), g: toU8(g), b: toU8(b), a: toU8(a))
+
+    /// `#rrggbb`, or `#rrggbbaa` where it is not opaque, in lower case.
+    ///
+    /// ```sable
+    /// assert(Color.rgba(1, 0, 0, 0.5).hex == "#ff000080")
+    /// ```
+    public var hex: String {
+        get {
+            let p = rgba8
+            var text = "#" + hexByte(p.r) + hexByte(p.g) + hexByte(p.b)
+            if p.a != 255 {
+                text += hexByte(p.a)
+            }
+            return text
+        }
+    }
+
+    /// The components in linear light: red, green and blue.
+    public var linear: (F32, F32, F32) => (decodeSrgb(r), decodeSrgb(g), decodeSrgb(b))
+
+    /// The hue in degrees from 0 up to 360, the saturation and the lightness.
+    public var hsl: (F32, F32, F32) {
+        get {
+            let high = r.maximum(g).maximum(b)
+            let low = r.minimum(g).minimum(b)
+            let lightness = (high + low) / 2
+            let chroma = high - low
+            if chroma == 0 {
+                return (0, 0, lightness)
+            }
+            return (hueOf(high, chroma), chroma / (1 - (2 * lightness - 1).abs()), lightness)
+        }
+    }
+
+    /// The hue in degrees from 0 up to 360, the saturation and the value.
+    public var hsv: (F32, F32, F32) {
+        get {
+            let high = r.maximum(g).maximum(b)
+            let chroma = high - r.minimum(g).minimum(b)
+            if chroma == 0 {
+                return (0, 0, high)
+            }
+            return (hueOf(high, chroma), chroma / high, high)
+        }
+    }
+
+    /// The OKLCH lightness, chroma and hue in degrees from 0 up to 360.
+    public var oklch: (F32, F32, F32) {
+        get {
+            let (lr, lg, lb) = linear
+            let l = F32.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb)
+            let m = F32.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb)
+            let s = F32.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb)
+            let lightness = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+            let oa = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+            let ob = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+            var hue = F32.atan2(y: ob, x: oa) * 180 / F32.pi
+            if hue < 0 {
+                hue += 360
+            }
+            return (lightness, (oa * oa + ob * ob).squareRoot(), hue)
+        }
+    }
+
+    /// The colour with another alpha.
+    public fn withAlpha(_ alpha: F32) -> Color => Color(r: r, g: g, b: b, a: alpha)
+
+    /// The colour with its components multiplied by its alpha, as a
+    /// premultiplied image holds it.
+    ///
+    /// ```sable
+    /// assert(Color.rgba(1, 0.5, 0, 0.5).premultiplied() == Color.rgba(0.5, 0.25, 0, 0.5))
+    /// ```
+    public fn premultiplied() -> Color => Color(r: r * a, g: g * a, b: b * a, a: a)
+
+    /// The colour mixed with another, in linear light: all of this at 0, all
+    /// of the other at 1.
+    ///
+    /// ```sable
+    /// assert(Color.black.mixed(with: .white, by: 0.5).rgba8.r == 188)
+    /// ```
+    public fn mixed(with other: Color, by amount: F32) -> Color {
+        let (r0, g0, b0) = linear
+        let (r1, g1, b1) = other.linear
+        return Color.linear(r0 + (r1 - r0) * amount, g0 + (g1 - g0) * amount, b0 + (b1 - b0) * amount, a + (other.a - a) * amount)
+    }
+
+    fn hueOf(_ high: F32, _ chroma: F32) -> F32 {
+        var hue: F32 = 0
+        if high == r {
+            hue = (g - b) / chroma
+            if hue < 0 {
+                hue += 6
+            }
+        } else if high == g {
+            hue = (b - r) / chroma + 2
+        } else {
+            hue = (r - g) / chroma + 4
+        }
+        return hue * 60
+    }
+
+    static fn fromChroma(_ hue: F32, _ chroma: F32, _ low: F32, _ alpha: F32) -> Color {
+        var h = hue.truncatingRemainder(dividingBy: 360)
+        if h < 0 {
+            h += 360
+        }
+        let sector = h / 60
+        let x = chroma * (1 - (sector.truncatingRemainder(dividingBy: 2) - 1).abs())
+        var r: F32 = 0
+        var g: F32 = 0
+        var b: F32 = 0
+        if sector < 1 {
+            r = chroma
+            g = x
+        } else if sector < 2 {
+            r = x
+            g = chroma
+        } else if sector < 3 {
+            g = chroma
+            b = x
+        } else if sector < 4 {
+            g = x
+            b = chroma
+        } else if sector < 5 {
+            r = x
+            b = chroma
+        } else {
+            r = chroma
+            b = x
+        }
+        return Color(r: r + low, g: g + low, b: b + low, a: alpha)
+    }
+
+    static fn parseHex(_ bytes: U8[:]) -> Color? {
+        var digits: U32[>..] = []
+        var i = 1
+        while i < bytes.count {
+            guard let d = hexDigit(bytes[i]) else {
+                return none
+            }
+            digits.append(d)
+            i += 1
+        }
+        if digits.count == 3 || digits.count == 4 {
+            let a: U32 = digits.count == 4 ? digits[3] * 17 : 255
+            return Color(Rgba8(r: U8(digits[0] * 17), g: U8(digits[1] * 17), b: U8(digits[2] * 17), a: U8(a)))
+        }
+        if digits.count == 6 || digits.count == 8 {
+            let a: U32 = digits.count == 8 ? digits[6] << 4 | digits[7] : 255
+            return Color(Rgba8(r: U8(digits[0] << 4 | digits[1]), g: U8(digits[2] << 4 | digits[3]), b: U8(digits[4] << 4 | digits[5]), a: U8(a)))
+        }
+        return none
+    }
+}
+
+fn hexDigit(_ byte: U8) -> U32? {
+    if byte >= 0x30 && byte <= 0x39 {
+        return U32(byte - 0x30)
+    }
+    if byte >= 0x61 && byte <= 0x66 {
+        return U32(byte - 0x61 + 10)
+    }
+    if byte >= 0x41 && byte <= 0x46 {
+        return U32(byte - 0x41 + 10)
+    }
+    return none
+}
+
+fn hexByte(_ value: U8) -> String => "\(value:02x)"
+
+fn clamp(_ value: F32) -> F32 => value.maximum(0).minimum(1)
+
+fn toU8(_ value: F32) -> U8 => U8((clamp(value) * 255).rounded())
+
+/// sRGB's transfer function, from linear light to the encoded component.
+fn encodeSrgb(_ value: F32) -> F32 {
+    if value <= 0.0031308 {
+        return value * 12.92
+    }
+    return 1.055 * F32.pow(value, 1 / 2.4) - 0.055
+}
+
+/// sRGB's transfer function undone, from the encoded component to linear light.
+fn decodeSrgb(_ value: F32) -> F32 {
+    if value <= 0.04045 {
+        return value / 12.92
+    }
+    return F32.pow((value + 0.055) / 1.055, 2.4)
+}

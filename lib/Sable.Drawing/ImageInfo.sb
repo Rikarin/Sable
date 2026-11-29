@@ -1,0 +1,112 @@
+module Sable.Drawing
+
+import Sable.IO
+
+/// What an image file's headers say of it, read without decoding its
+/// pixels: its size, format, bits a sample and whether it has alpha.
+///
+/// ```sable
+/// let img = Image<La8>(width: 30, height: 20) { x, y in La8(value: U8(x * 8), a: U8(y * 12)) }
+/// let info = try! ImageInfo.read(Png.encode(img))
+/// assert(info.width == 30 && info.height == 20 && info.format == .Png)
+/// assert(info.bitDepth == 8 && info.hasAlpha && info.frameCount == 1)
+/// ```
+@derive(Equatable, Debug)
+public struct ImageInfo {
+    /// How many pixels wide it is.
+    public let width: Int
+
+    /// How many pixels high it is.
+    public let height: Int
+
+    /// The format it is in.
+    public let format: ImageFormat
+
+    /// How many bits a sample takes as it is stored: of a palette's image,
+    /// an index's; of a bitmap of 16 bits a pixel, its widest channel's.
+    public let bitDepth: Int
+
+    /// Whether it says its pixels have alpha: an alpha channel, or a
+    /// transparent colour or palette entry.
+    public let hasAlpha: Bool
+
+    /// How many frames it has: an APNG's or a GIF's frames, 1 for a still
+    /// image.
+    public let frameCount: Int
+
+    /// The fields as they are.
+    public init(width: Int, height: Int, format: ImageFormat, bitDepth: Int, hasAlpha: Bool, frameCount: Int = 1) {
+        self.width = width
+        self.height = height
+        self.format = format
+        self.bitDepth = bitDepth
+        self.hasAlpha = hasAlpha
+        self.frameCount = frameCount
+    }
+
+    /// The headers of the image the bytes hold, in whichever format they
+    /// start as. A PNG's chunks are each checked, and their CRCs, but its
+    /// data is not decompressed, nor a GIF's images.
+    ///
+    /// ```sable
+    /// let img = Image<Rgb8>(width: 3, height: 2, fill: Rgb8(r: 1, g: 2, b: 3))
+    /// assert(try! ImageInfo.read(Bmp.encode(img)) == ImageInfo(width: 3, height: 2, format: .Bmp, bitDepth: 8, hasAlpha: false))
+    /// assert(try! ImageInfo.read(Qoi.encode(img)).hasAlpha == false)
+    /// ```
+    public static fn read(_ bytes: U8[:]) throws(ImageError) -> ImageInfo {
+        guard let format = ImageFormat.detect(bytes) else {
+            throw .UnknownFormat
+        }
+        match format {
+            case .Png => {
+                let header = try PngHeader.read(bytes, limits: ImageLimits.unlimited, pixelSize: 1)
+                let alpha = header.colourType == 4 || header.colourType == 6 || header.key.count > 0 || header.palette.contains { $0.a != 255 }
+                let frames = header.animated && header.animationError == none ? header.frames.count : 1
+                return ImageInfo(width: header.width, height: header.height, format: .Png, bitDepth: header.depth, hasAlpha: alpha, frameCount: frames)
+            }
+            case .Qoi => {
+                if bytes.count < 14 {
+                    throw .Truncated
+                }
+                if bytes[12] != 3 && bytes[12] != 4 {
+                    throw .Corrupt("\(bytes[12]) channels")
+                }
+                return ImageInfo(width: Int(readU32BigEndian(bytes, 4)), height: Int(readU32BigEndian(bytes, 8)), format: .Qoi, bitDepth: 8, hasAlpha: bytes[12] == 4)
+            }
+            case .Gif => {
+                let header = try GifHeader.read(bytes)
+                return ImageInfo(width: header.width, height: header.height, format: .Gif, bitDepth: header.bitDepth, hasAlpha: header.hasTransparency, frameCount: header.frameCount)
+            }
+            case .Bmp => {
+                let header = try BmpHeader.read(bytes)
+                var depth = header.bitCount <= 8 ? header.bitCount : 8
+                if header.bitCount == 16 {
+                    depth = 0
+                    for i in 0..<3 {
+                        depth = depth.max(BmpChannel(header.masks[i]).bits)
+                    }
+                }
+                let alpha = header.bitCount >= 16 && header.masks[3] != 0
+                return ImageInfo(width: header.width, height: header.height, format: .Bmp, bitDepth: depth, hasAlpha: alpha)
+            }
+        }
+    }
+
+    /// The headers of the image in the file.
+    ///
+    /// ```sable
+    /// let dir = try! Temp.directory()
+    /// try! Image<L8>(width: 4, height: 4, fill: L8(value: 0)).save(dir.path.appending("black.png"))
+    /// let info = try! ImageInfo.load(dir.path.appending("black.png"))
+    /// assert(info.bitDepth == 1 && !info.hasAlpha)
+    /// ```
+    public static fn load(_ path: some PathLike) throws(ImageError) -> ImageInfo {
+        var bytes: U8[>..] = []
+        do {
+            bytes = try File.readBytes(path)
+        } catch {
+            throw .Io(error.description())
+        }
+        return try read(bytes)
+    }
+}

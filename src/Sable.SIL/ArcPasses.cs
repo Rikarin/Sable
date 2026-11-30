@@ -97,6 +97,7 @@ public sealed class BorrowLoads : ISilPass {
             }
         }
 
+        HashSet<SilBlock>? returning = null;
         foreach (var block in function.Blocks) {
             for (var i = 0; i < block.Instructions.Count; i++) {
                 if (block.Instructions[i] is not LoadInst { Kind: LoadKind.Copy } load) {
@@ -105,7 +106,7 @@ public sealed class BorrowLoads : ISilPass {
 
                 var ends = Destroyer(load, block, i, uses) is { } end
                     ? [end]
-                    : DestroyerAfterJoin(load, block, i, uses) is { } joined
+                    : DestroyerAfterJoin(load, block, i, uses, returning ??= BorrowFields.Returning(function)) is { } joined
                         ? [joined]
                         : DestroyersAcrossBranch(load, block, i, uses, predecessors);
                 if (ends is null) {
@@ -165,7 +166,7 @@ public sealed class BorrowLoads : ISilPass {
         var owner = Owner(load.Address);
         for (var k = index + 1; k < block.Instructions.Count; k++) {
             // A branch writes nothing; a call that can throw is a call.
-            if (block.Instructions[k] is { IsTerminator: false } or TryApplyInst && MayWrite(block.Instructions[k], slot, owner)) {
+            if (block.Instructions[k] is { IsTerminator: false } or TryApplyInst && MayWrite(block.Instructions[k], slot, owner, load, uses)) {
                 return null;
             }
         }
@@ -173,7 +174,7 @@ public sealed class BorrowLoads : ISilPass {
         foreach (var (successor, destroy) in ends) {
             var end = successor.Instructions.IndexOf(destroy);
             for (var k = 0; k < end; k++) {
-                if (MayWrite(successor.Instructions[k], slot, owner)) {
+                if (MayWrite(successor.Instructions[k], slot, owner, load, uses)) {
                     return null;
                 }
             }
@@ -232,9 +233,12 @@ public sealed class BorrowLoads : ISilPass {
     ///     value it is stored with is worked out,
     ///     <c>counts[word] = (counts[word] ?? 0) + 1</c>. Uses in the load's own block come after
     ///     it; in the later block, before the destroy. Nothing on the way may
-    ///     write the storage.
+    ///     write the storage. A way that leaves the region for blocks that only
+    ///     trap — a precondition's failure, inlined — is not followed, where
+    ///     nothing made from the value is used there: nothing that runs after
+    ///     it reads the value, and it need not end the borrow.
     /// </summary>
-    static DestroyValueInst? DestroyerAfterJoin(LoadInst load, SilBlock block, int index, Uses uses) {
+    static DestroyValueInst? DestroyerAfterJoin(LoadInst load, SilBlock block, int index, Uses uses, HashSet<SilBlock> returning) {
         if (block.Terminator is not (BranchInst or CondBranchInst or SwitchEnumInst)) {
             return null;
         }
@@ -286,13 +290,13 @@ public sealed class BorrowLoads : ISilPass {
         var slot = ExclusiveOf(load.Address);
         var owner = Owner(load.Address);
         for (var k = index + 1; k < block.Instructions.Count - 1; k++) {
-            if (MayWrite(block.Instructions[k], slot, owner)) {
+            if (MayWrite(block.Instructions[k], slot, owner, load, uses)) {
                 return null;
             }
         }
 
         for (var k = 0; k < end; k++) {
-            if (MayWrite(join.Instructions[k], slot, owner)) {
+            if (MayWrite(join.Instructions[k], slot, owner, load, uses)) {
                 return null;
             }
         }
@@ -301,8 +305,13 @@ public sealed class BorrowLoads : ISilPass {
         // writes nothing; none leads back to the load.
         var between = new HashSet<SilBlock>();
         var pending = new Stack<SilBlock>(block.Successors);
+        HashSet<SilBlock>? used = null;
         while (pending.TryPop(out var next)) {
             if (next == join || between.Contains(next)) {
+                continue;
+            }
+
+            if (!returning.Contains(next) && (used ??= UsedIn(load, uses)) is { } usedIn && !usedIn.Contains(next)) {
                 continue;
             }
 
@@ -313,7 +322,7 @@ public sealed class BorrowLoads : ISilPass {
             between.Add(next);
 
             for (var k = 0; k < next.Instructions.Count - 1; k++) {
-                if (MayWrite(next.Instructions[k], slot, owner)) {
+                if (MayWrite(next.Instructions[k], slot, owner, load, uses)) {
                     return null;
                 }
             }
@@ -345,6 +354,35 @@ public sealed class BorrowLoads : ISilPass {
         }
 
         return destroy;
+    }
+
+    /// <summary>
+    ///     The blocks the value, or anything made from it, is used in; every
+    ///     block where that is too much to follow.
+    /// </summary>
+    static HashSet<SilBlock> UsedIn(SilValue value, Uses uses) {
+        var blocks = new HashSet<SilBlock>();
+        var pending = new Stack<SilValue>([value]);
+        var seen = new HashSet<SilValue> { value };
+        while (pending.TryPop(out var next)) {
+            foreach (var user in uses.Of(next)) {
+                blocks.Add(user.Block);
+                // Handed to another block's argument, or more than is worth following: anywhere.
+                if (user.IsTerminator) {
+                    return [..user.Block.Function.Blocks];
+                }
+
+                if (user.HasResult && !user.Type.IsTrivial && seen.Add(user)) {
+                    if (seen.Count > 64) {
+                        return [..user.Block.Function.Blocks];
+                    }
+
+                    pending.Push(user);
+                }
+            }
+        }
+
+        return blocks;
     }
 
     /// <summary>The destroy that ends the load's life, if borrowing instead is safe.</summary>
@@ -395,7 +433,7 @@ public sealed class BorrowLoads : ISilPass {
                 continue;
             }
 
-            if (MayWrite(instruction, slot, owner)
+            if (MayWrite(instruction, slot, owner, load, uses)
                 || sunk is not null && owner is LoadBorrowInst outer && MayWrite(instruction, ExclusiveOf(outer.Address), Owner(outer.Address))) {
                 return null;
             }
@@ -467,7 +505,15 @@ public sealed class BorrowLoads : ISilPass {
     static bool SameStorage(SilValue? a, SilValue b) =>
         ReferenceEquals(a, b) || a is GlobalAddrInst x && b is GlobalAddrInst y && x.Global == y.Global;
 
-    internal static bool MayWrite(SilInstruction instruction, SilValue? slot, SilValue? owner) {
+    /// <remarks>
+    ///     With the value read out of the storage, <paramref name="borrowed" />,
+    ///     a call of a function that writes only where it then never returns —
+    ///     <c>precondition</c>, whose message is made and the program stopped
+    ///     only when it fails — leaves the borrow alone: if it writes, nothing
+    ///     after the call runs, and nothing it runs can reach the value unless
+    ///     it is given it, which <see cref="Lends" /> rules out.
+    /// </remarks>
+    internal static bool MayWrite(SilInstruction instruction, SilValue? slot, SilValue? owner, SilValue? borrowed = null, Uses? uses = null) {
         if (slot is not null) {
             // A stack slot, or an inout parameter, is written only by something given its address.
             foreach (var operand in instruction.Operands) {
@@ -493,8 +539,10 @@ public sealed class BorrowLoads : ISilPass {
                 module is null || module.MayRunDeinit(store.Value.Type),
             DestroyAddrInst destroy when SlotOf(destroy.Address) is not null =>
                 module is null || module.MayRunDeinit(((AddressType)destroy.Address.Type).Pointee),
+            // A closure's release runs what releasing its context runs: nothing, for a context of no deinit or none.
+            DestroyValueInst { Value: PartialApplyInst closure } => module is null || closure.Context is { } context && module.MayRunDeinit(context.Type),
             DestroyValueInst destroy => module is null || module.MayRunDeinit(destroy.Value.Type),
-            DeallocStackInst or AllocStackInst => false,
+            DeallocStackInst or AllocStackInst or PartialApplyInst => false,
             LoadInst { Kind: not LoadKind.Take } or LoadBorrowInst or EndBorrowInst => false,
             IntegerLiteralInst or FloatLiteralInst or StringLiteralInst or FunctionRefInst or MetadataInst => false,
             StructInst or TupleInst or EnumInst or StructExtractInst or TupleExtractInst => false,
@@ -505,10 +553,57 @@ public sealed class BorrowLoads : ISilPass {
                 && (SilBuiltins.RunsWork(builtin.Name) || builtin.Operands.Any(static o => o.Type is AddressType)),
             // A call of a function that writes no field and runs no deinit, nor calls one that may: a class's
             // array lent to it, as 'same(pool, ...)', stays in its field while it runs (BorrowFields.Summarise).
-            ApplyInst { Callee: FunctionRefInst { Function: var callee } } => WritesOf(module, callee),
-            TryApplyInst { Callee: FunctionRefInst { Function: var thrower } } => WritesOf(module, thrower),
+            ApplyInst { Callee: FunctionRefInst { Function: var callee } } => WritesOf(module, callee) && WritesBorrowed(module, instruction, callee, borrowed, uses),
+            TryApplyInst { Callee: FunctionRefInst { Function: var thrower } } => WritesOf(module, thrower) && WritesBorrowed(module, instruction, thrower, borrowed, uses),
             _ => true,
         };
+    }
+
+    /// <summary>
+    ///     Whether a call of a function that may write could change or free
+    ///     what <paramref name="borrowed" /> is borrowed from, for the caller
+    ///     to see: unless it writes only on its way to never returning
+    ///     (<see cref="BorrowFields.SummariseReturning" />) and is not given the
+    ///     value, or anything borrowed from it.
+    /// </summary>
+    static bool WritesBorrowed(SilModule? module, SilInstruction call, string callee, SilValue? borrowed, Uses? uses) =>
+        borrowed is null || uses is null || module is null || !ReferenceEquals(module, _summarised)
+        || _returning!.GetValueOrDefault(callee, true) || Lends(call, borrowed, uses);
+
+    /// <summary>
+    ///     True when <paramref name="call" /> may be given <paramref name="value" />
+    ///     or something borrowed from it: an operand that is the value or made
+    ///     from it, through any number of instructions. A use that makes no
+    ///     value — a store, a branch's argument — could hand it on anywhere, and
+    ///     counts as given; what is trivial holds no reference, and does not.
+    /// </summary>
+    static bool Lends(SilInstruction call, SilValue value, Uses uses) {
+        var pending = new Stack<SilValue>([value]);
+        var seen = new HashSet<SilValue> { value };
+        while (pending.TryPop(out var next)) {
+            foreach (var user in uses.Of(next)) {
+                if (ReferenceEquals(user, call)) {
+                    return true;
+                }
+
+                switch (user) {
+                    case DestroyValueInst or EndBorrowInst:
+                        continue;
+                    case { HasResult: false }:
+                        return true;
+                }
+
+                if (!user.Type.IsTrivial && seen.Add(user)) {
+                    if (seen.Count > 64) {
+                        return true;
+                    }
+
+                    pending.Push(user);
+                }
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -521,20 +616,24 @@ public sealed class BorrowLoads : ISilPass {
     ///     summary holds while it lasts.
     /// </summary>
     public void Run(SilModule module) {
-        var (outerModule, outerWrites) = (_summarised, _writes);
-        (_summarised, _writes) = (module, BorrowFields.Summarise(module));
+        var (outerModule, outerWrites, outerReturning) = (_summarised, _writes, _returning);
+        var writes = BorrowFields.Summarise(module);
+        (_summarised, _writes, _returning) = (module, writes, BorrowFields.SummariseReturning(module, writes));
         try {
             foreach (var function in module.Functions) {
                 Run(function);
             }
         } finally {
-            (_summarised, _writes) = (outerModule, outerWrites);
+            (_summarised, _writes, _returning) = (outerModule, outerWrites, outerReturning);
         }
     }
 
     // What the module this thread's run of the pass is over may write; outside a run, every call may write.
     [ThreadStatic] static SilModule? _summarised;
     [ThreadStatic] static Dictionary<string, bool>? _writes;
+
+    // The same of what each may write on a way that returns (BorrowFields.SummariseReturning).
+    [ThreadStatic] static Dictionary<string, bool>? _returning;
 
     static bool WritesOf(SilModule? module, string callee) =>
         module is null || !ReferenceEquals(module, _summarised) || _writes!.GetValueOrDefault(callee, true);

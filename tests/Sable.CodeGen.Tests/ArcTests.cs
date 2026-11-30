@@ -871,4 +871,135 @@ public sealed class ArcTests {
             }
         }
     }
+
+    /// <summary>
+    ///     A recursive walk generic over a class conformer, calling the
+    ///     protocol's methods — a selector matcher over its store — retains
+    ///     nothing per call (#407): the store is the caller's, and each
+    ///     accessor's read of one of its arrays is borrowed across the index's
+    ///     precondition — inlined, or a call — which writes only on its way to
+    ///     stopping the program.
+    ///     A struct holding a class reference and calling through it, as the
+    ///     matcher's own table is, borrows it too.
+    /// </summary>
+    [Fact]
+    public void AWalkGenericOverAClassConformerRetainsNothingPerCall() {
+        var source = Program(
+            """
+            @derive(Equatable)
+            struct NodeId {
+                let index: Int
+                init(_ index: Int) {
+                    self.index = index
+                }
+                var isValid: Bool => index >= 0
+            }
+
+            protocol Nodes {
+                fn parent(of node: NodeId) -> NodeId
+                fn tag(of node: NodeId) -> Int
+                fn classCount(of node: NodeId) -> Int
+                fn classId(of node: NodeId, at index: Int) -> Int
+            }
+
+            extension Nodes {
+                fn hasClass(_ node: NodeId, _ classId: Int) -> Bool {
+                    var index = 0
+                    while index < classCount(of: node) {
+                        if self.classId(of: node, at: index) == classId {
+                            return true
+                        }
+                        index += 1
+                    }
+                    return false
+                }
+            }
+
+            final class Tree: Nodes {
+                var parents: Int[>..] = []
+                var tags: Int[>..] = []
+                var classes: Int[>..] = []
+                fn parent(of node: NodeId) -> NodeId => NodeId(parents[slot(node)])
+                fn tag(of node: NodeId) -> Int => tags[slot(node)]
+                fn classCount(of node: NodeId) -> Int => 1
+                fn classId(of node: NodeId, at index: Int) -> Int => classes[checked(node)]
+                @inline(always)
+                fn slot(_ node: NodeId) -> Int {
+                    precondition(node.index >= 0 && node.index < tags.count, "an element of this tree")
+                    return node.index
+                }
+                fn checked(_ node: NodeId) -> Int {
+                    check(node.index >= 0 && node.index < classes.count, "an element of this tree")
+                    return node.index
+                }
+            }
+
+            @inline(never)
+            fn check(_ condition: Bool, _ message: @autoclosure () -> String) {
+                if !condition {
+                    preconditionFailure(message())
+                }
+            }
+
+            final class Table {
+                var wanted: Int[>..] = [0, 1, 2, 3]
+            }
+
+            struct Matcher {
+                let table: Table
+
+                @inline(never)
+                fn matches<N: Nodes>(_ nodes: N, _ node: NodeId, _ at: Int) -> Bool {
+                    let wanted = table.wanted[at]
+                    if !(at % 2 == 0 ? nodes.tag(of: node) == wanted : nodes.hasClass(node, wanted)) {
+                        return false
+                    }
+                    if at == 0 {
+                        return true
+                    }
+                    var ancestor = nodes.parent(of: node)
+                    while ancestor.isValid {
+                        if matches(nodes, ancestor, at - 1) {
+                            return true
+                        }
+                        ancestor = nodes.parent(of: ancestor)
+                    }
+                    return false
+                }
+            }
+            """,
+            """
+                let tree = Tree()
+                var i = 0
+                while i < 200 {
+                    tree.parents.append(i / 2 - 1)
+                    tree.tags.append(i % 3)
+                    tree.classes.append(i % 4)
+                    i += 1
+                }
+                let matcher = Matcher(table: Table())
+                var found = 0
+                for _ in 0..<10 {
+                    for n in 0..<200 {
+                        if matcher.matches(tree, NodeId(n), 3) {
+                            found += 1
+                        }
+                    }
+                }
+                print(found)
+            """
+        );
+        var expected = AssertAgree(source).Stdout;
+        Assert.Equal("90\n", expected);
+
+        if (CanBuild) {
+            // Was a retain and a release of an array for every accessor called.
+            foreach (var mode in new[] { GenericsMode.Specialised, GenericsMode.Unspecialised }) {
+                using var generics = SilGen.UseGenerics(mode);
+                var run = BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" });
+                Assert.Equal(expected, run.Stdout);
+                Assert.Contains("retains 0,", run.Stderr, StringComparison.Ordinal);
+            }
+        }
+    }
 }

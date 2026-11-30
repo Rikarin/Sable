@@ -895,7 +895,11 @@ literal in its frame, so the arrays' change leaves these as they are.
       in place where they are only looked at, the dictionary's key search
       among them (words: 7.9M to 0.8M); a `for` loop's element held
       unretained, since the loop walks a copy nothing else can change
-      (shapes: 903K to 2.6K); `return result` a move; and an optional class
+      (shapes: 903K to 2.6K); a field read across a call that writes only
+      on its way to stopping the program — a precondition, inlined or not —
+      borrowed rather than copied (`BorrowLoads`, #407: a CSS selector
+      matcher generic over its class store, 143K retains a pass to 1);
+      `return result` a move; and an optional class
       reference one nullable word rather than a tag and a payload. The C
       ports in `benchmarks/programs` — same allocations, checks and output — are
       timed beside it. Closing that gap was code generation, not ARC:

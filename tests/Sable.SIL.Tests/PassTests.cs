@@ -2295,6 +2295,97 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     A field's array is borrowed across a call that writes a field only
+    ///     on its way to stopping the program — a precondition's failure — as
+    ///     nothing after the call then runs (#407). Given the array itself, the
+    ///     callee could read it after the write, and it is copied; one that
+    ///     writes and returns is a call that writes, and it is copied too.
+    /// </summary>
+    [Fact]
+    public void AFieldIsBorrowedAcrossACallThatWritesOnlyToStop() {
+        var module = Lowered(
+            """
+            class Pool {
+                var bytes: U8[>..] = []
+            }
+            @inline(never)
+            fn checked(_ i: Int, _ pool: Pool) -> Int {
+                if i < 0 {
+                    pool.bytes = []
+                    preconditionFailure("negative")
+                }
+                return i
+            }
+            @inline(never)
+            fn checkedWith(_ bytes: U8[>..], _ i: Int, _ pool: Pool) -> Int {
+                if i < 0 {
+                    pool.bytes = []
+                    preconditionFailure("negative, of \(bytes.count)")
+                }
+                return Int(bytes[i])
+            }
+            @inline(never)
+            fn written(_ i: Int, _ pool: Pool) -> Int {
+                if i < 0 {
+                    pool.bytes = []
+                }
+                return 0
+            }
+            fn stopping(_ pool: Pool, _ i: Int) -> Int { return Int(pool.bytes[checked(i, pool)]) }
+            fn given(_ pool: Pool, _ i: Int) -> Int { return checkedWith(pool.bytes, i, pool) }
+            fn writing(_ pool: Pool, _ i: Int) -> Int { return Int(pool.bytes[written(i, pool)]) }
+            fn run() -> Int {
+                let pool = Pool()
+                pool.bytes = [7, 8, 9]
+                return stopping(pool, 1) * 100 + given(pool, 2) * 10 + writing(pool, 5)
+            }
+            """
+        );
+        new BorrowLoads().Run(module);
+
+        Assert.Equal(0, Copies(module, "M.stopping"));
+        Assert.Equal(1, Copies(module, "M.given"));
+        Assert.Equal(1, Copies(module, "M.writing"));
+        Assert.Equal(897L, new SilInterpreter(module).Run("M.run"));
+    }
+
+    /// <summary>
+    ///     A precondition inlined between a field's read and its last use —
+    ///     <c>tags[slot(node)]</c>, where <c>slot</c> checks the index — leaves
+    ///     a way out that only traps, which need not end the borrow: the field
+    ///     is borrowed, not copied, across the check (#407).
+    /// </summary>
+    [Fact]
+    public void AFieldIsBorrowedAcrossAnInlinedPrecondition() {
+        var module = Lowered(
+            """
+            final class Tree {
+                var tags: Int[>..] = []
+                @inline(always)
+                fn slot(_ node: Int) -> Int {
+                    precondition(node >= 0 && node < tags.count, "an element of this tree")
+                    return node
+                }
+                fn tag(of node: Int) -> Int => tags[slot(node)]
+            }
+            @inline(never)
+            fn sum(_ tree: Tree) -> Int {
+                return tree.tag(of: 0) + tree.tag(of: 2)
+            }
+            fn run() -> Int {
+                let tree = Tree()
+                tree.tags = [4, 5, 6]
+                return sum(tree)
+            }
+            """
+        );
+        SilPassManager.Run(module, SilPassManager.Optimising);
+
+        Assert.Equal(0, Copies(module, "M.sum"));
+        Assert.Equal(10L, new SilInterpreter(module).Run("M.run"));
+    }
+
+    /// <summary>
     ///     A <c>let</c> field of an object a caller lends is borrowed across a
     ///     call; a <c>var</c> field, which the call could change, is copied,
     ///     and so is one of an object that goes before the copy does.

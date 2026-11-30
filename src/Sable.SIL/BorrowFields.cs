@@ -177,6 +177,72 @@ public sealed class BorrowFields : ISilPass {
         return writes;
     }
 
+    /// <summary>
+    ///     For every function, whether it may write an object's field or run a
+    ///     deinit on a way that returns to its caller — <paramref name="writes" />
+    ///     less what it does only once it can no longer return: a precondition's
+    ///     message made, and the program stopped (<see cref="Returning" />).
+    /// </summary>
+    /// <remarks>
+    ///     What a caller borrowed is safe from such a write: the caller never
+    ///     runs again to use it, and the callee can reach it only if it is
+    ///     given it (<see cref="BorrowLoads" /> asks that it is not). A call
+    ///     counts as its callee does on its own ways back, to a fixed point.
+    /// </remarks>
+    internal static Dictionary<string, bool> SummariseReturning(SilModule module, Dictionary<string, bool> writes) {
+        var returning = module.Functions.ToDictionary(static f => f.Name, f => f.Blocks.Count == 0 && writes.GetValueOrDefault(f.Name, true));
+        var regions = new Dictionary<string, List<SilInstruction>>();
+        for (var changed = true; changed;) {
+            changed = false;
+            foreach (var function in module.Functions) {
+                if (returning[function.Name] || !writes.GetValueOrDefault(function.Name, true)) {
+                    continue;
+                }
+
+                if (!regions.TryGetValue(function.Name, out var region)) {
+                    regions[function.Name] = region = Returning(function).SelectMany(static b => b.Instructions).ToList();
+                }
+
+                if (MayWrite(module, region, returning, ignoring: null)) {
+                    returning[function.Name] = true;
+                    changed = true;
+                }
+            }
+        }
+
+        return returning;
+    }
+
+    /// <summary>
+    ///     The blocks of a function from which it may yet return or throw — or
+    ///     suspend, which lets other code run while it waits: all but those
+    ///     that lead only to <c>unreachable</c>, as a trap does.
+    /// </summary>
+    internal static HashSet<SilBlock> Returning(SilFunction function) {
+        var predecessors = function.Blocks.ToDictionary(static b => b, static _ => new List<SilBlock>());
+        var pending = new Stack<SilBlock>();
+        foreach (var block in function.Blocks) {
+            foreach (var successor in block.Successors) {
+                predecessors[successor].Add(block);
+            }
+
+            if (block.Terminator is null or ReturnInst or ThrowInst || block.Instructions.Any(AsyncLowering.IsSuspension)) {
+                pending.Push(block);
+            }
+        }
+
+        var returning = new HashSet<SilBlock>();
+        while (pending.TryPop(out var block)) {
+            if (returning.Add(block)) {
+                foreach (var predecessor in predecessors[block]) {
+                    pending.Push(predecessor);
+                }
+            }
+        }
+
+        return returning;
+    }
+
     static bool LocalSlot(SilValue address) =>
         address switch {
             AllocStackInst => true,

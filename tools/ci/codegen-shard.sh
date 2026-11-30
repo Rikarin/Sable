@@ -10,10 +10,10 @@
 # The classes are those the project's files declare at their top level;
 # ShardTests checks that every class with tests in the built assembly is
 # among them, so a test class this cannot see fails the build rather than
-# going unrun. Each class has a weight: the seconds its tests took on macOS
-# in CI, from tools/ci/codegen-weights.txt (tools/ci/codegen-weights.py
-# writes it from a run's test results), or the median of those for a class
-# it does not list. The heaviest class goes first, each to the shard with
+# going unrun. Each class has a weight: the seconds its tests took in CI,
+# from tools/ci/codegen-weights.txt (tools/ci/codegen-weights.py writes it
+# from a run's test results), or the median of those for a class it does
+# not list. The heaviest class goes first, each to the shard with
 # the least weight so far (the first of those that tie): the same
 # assignment on every OS, every class in exactly one shard, and shards
 # about as long as each other. N is also the matrix of the codegen job in

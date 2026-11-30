@@ -162,7 +162,7 @@ and run it, natively and in the interpreter. What keeps it quicker:
   expression that kept it specialised.
 - **Shards in CI.** CI runs the project in five jobs per OS, split by test
   class ([tools/ci/codegen-shard.sh](tools/ci/codegen-shard.sh)) and
-  balanced by the seconds each class took on macOS
+  balanced by the seconds each class took
   ([tools/ci/codegen-weights.txt](tools/ci/codegen-weights.txt), which
   `tools/ci/codegen-weights.py` writes again from a run's uploaded `.trx`
   results when the shards' times grow apart).

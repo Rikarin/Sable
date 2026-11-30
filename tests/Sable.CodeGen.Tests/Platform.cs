@@ -13,9 +13,33 @@ internal static class Platform {
     ///     PDB (the link always writes one, for a trap's backtrace).
     /// </summary>
     public static void DeleteExecutable(string path) {
-        File.Delete(path);
+        Delete(path);
         if (OperatingSystem.IsWindows()) {
-            File.Delete(Path.ChangeExtension(path, ".pdb"));
+            Delete(Path.ChangeExtension(path, ".pdb"));
+        }
+    }
+
+    /// <summary>
+    ///     A file built here, deleted. On Windows an executable cannot be
+    ///     deleted while a process started from it is still ending — a test's
+    ///     process just stopped, or a child it started that has not yet gone —
+    ///     so the delete is tried again a bounded number of times; a file still
+    ///     held after that is left in the temporary directory with a warning,
+    ///     since what the test checked has already passed or failed.
+    /// </summary>
+    static void Delete(string path) {
+        for (var attempt = 0; ; attempt++) {
+            try {
+                File.Delete(path);
+                return;
+            } catch (Exception e) when (OperatingSystem.IsWindows() && e is IOException or UnauthorizedAccessException) {
+                if (attempt == 100) {
+                    Console.Error.WriteLine($"warning: {path} is still in use and is left: {e.Message}");
+                    return;
+                }
+
+                Thread.Sleep(100);
+            }
         }
     }
 

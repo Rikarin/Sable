@@ -676,12 +676,21 @@ SABLE_SLOW void sable_array_make_unique(SableArray **slot, const SableMetadata *
     }
 }
 
+// The fewest elements an array grown by appending has room for: four, or
+// as many as 32 bytes hold. Its elements have a block of 32 bytes at least,
+// as when that was the smallest class, so that the first appends of a few
+// bytes at a time grow them in place; the 16-byte class (memory.c) is for
+// elements whose number is asked for, as a reserve's.
+static inline int64_t growth_least(int64_t size) {
+    return size > 0 && size < 8 ? 32 / size : 4;
+}
+
 // Room for one more element at the end; the caller stores it.
 SABLE_SLOW void *sable_array_append_slot(SableArray **slot, const SableMetadata *type) {
     SableArray *array = unique(slot, type, 1);
     if (array->count == array->capacity) {
         int64_t old = array->capacity * type->element_size;
-        array->capacity = array->capacity < 4 ? 4 : array->capacity * 2;
+        array->capacity = array->capacity < 4 ? growth_least(type->element_size) : array->capacity * 2;
         array->elements = resize_elements(array, old, array->capacity * type->element_size);
     }
 

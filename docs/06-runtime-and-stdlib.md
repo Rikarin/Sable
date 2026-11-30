@@ -275,8 +275,10 @@ protocols are known by name across images — by `sable_type_conformance`.
 The interpreter models the same records (src/Sable.SIL/TypeMetadata.cs), so
 a program interpreted answers as the native one does.
 
-The runtime's profiles are §6.1's. The allocator's size classes reach 1 KB;
-each class has 64 KiB slabs of its own, mapped from the system aligned to
+The runtime's profiles are §6.1's. The allocator's size classes reach 1 KB:
+an object's are steps of at most half again, an array's elements have the
+classes between those too (from 16 bytes, steps of at most a quarter above
+64), an array grown by appending starting at 32 bytes; each class has 64 KiB slabs of its own, mapped from the system aligned to
 their size, which count the blocks they have out and are unmapped when that
 reaches zero (but for one each class keeps): memory a program once held in
 small objects goes back to the system. `SABLE_STATS` reports the slabs held,

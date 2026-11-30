@@ -18,7 +18,7 @@
 // wait for a while (the executor's).
 
 // Sizes of the allocator's classes (memory.c), which each thread keeps blocks of.
-enum { SMALL_CLASSES = 12 };
+enum { SMALL_CLASSES = 21 };
 
 typedef struct BlockCache {
     void *head;    // blocks, each holding the next

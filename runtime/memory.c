@@ -30,8 +30,14 @@
 // freed with their size, which the array knows.
 
 // Classes up to a kilobyte: an array of a hundred numbers is as common as a
-// small object. Each step is at most half again the one before, so no more
-// than a third of a block is ever wasted.
+// small object. An object's class is one of the first eleven, each step at
+// most half again the one before, so no more than a third of a block is
+// ever wasted: the class is in four bits of its flags. An array's elements
+// are freed with their size, and have the classes between those too (at the
+// end of the table), from 16 bytes, each step at most a quarter again the
+// one before above 64, so that elements sized as asked (a reserve, a copy)
+// waste less than a fifth of their block there. An array grown by appending
+// starts at 32 bytes (arrays.c), as it did with those classes alone.
 // Built with AddressSanitizer ('sable fuzz'), every block is malloc's: ASan
 // knows nothing of the blocks of a slab, and would see neither a read past
 // one's end nor one after it was freed.
@@ -51,10 +57,20 @@ enum { SMALL_TABLED = 256, SMALL_LARGEST = 1024 };
 // How many free blocks of a class a thread keeps before giving a batch back.
 enum { CACHE_BATCH = 32, CACHE_LIMIT = 2 * CACHE_BATCH };
 
-static const int64_t small_sizes[SMALL_CLASSES] = { 0, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024 };
+static const int64_t small_sizes[SMALL_CLASSES] = {
+    0, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
+    16, 80, 112, 160, 224, 320, 448, 640, 896,
+};
 
 // The class for a size up to 256, by sixteenths: the smallest that holds it.
 static const uint8_t small_class_of[SMALL_TABLED / 16 + 1] = { 1, 1, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7 };
+
+// The same of elements, up to 256 by sixteenths and on to 1024 by
+// sixty-fourths.
+static const uint8_t buffer_class_of[SMALL_TABLED / 16 + 1] = { 12, 12, 1, 2, 3, 13, 4, 14, 5, 15, 15, 6, 6, 16, 16, 7, 7 };
+static const uint8_t buffer_class_above[SMALL_LARGEST / 64 + 1] = {
+    0, 0, 0, 0, 0, 17, 8, 18, 9, 19, 19, 10, 10, 20, 20, 11, 11,
+};
 
 // 64 KiB: sixty-three of the largest blocks, and Windows' allocation
 // granularity, so a slab is aligned as the system gives it there. The
@@ -95,6 +111,19 @@ static inline unsigned small_class(int64_t size) {
     }
 
     return size <= 384 ? 8 : size <= 512 ? 9 : size <= 768 ? 10 : 11;
+}
+
+// The class for an array's 'size' bytes of elements, or zero.
+static inline unsigned buffer_class(int64_t size) {
+    if (SABLE_ASAN || size <= 0 || size > SMALL_LARGEST) {
+        return 0;
+    }
+
+    if (size <= SMALL_TABLED) {
+        return buffer_class_of[(size + 15) >> 4];
+    }
+
+    return buffer_class_above[(size + 63) >> 6];
 }
 
 static inline Slab *slab_of(void *block) {
@@ -352,7 +381,7 @@ static void keep_spare(void *buffer, int64_t size) {
 
 // An array's elements: 'size' bytes, uninitialised.
 static void *buffer_alloc(int64_t size) {
-    unsigned class = small_class(size);
+    unsigned class = buffer_class(size);
     if (__builtin_expect(sable_counting, 0)) {
         count_allocated(class != 0 ? small_sizes[class] : size);
     }
@@ -378,7 +407,7 @@ static void buffer_free(void *buffer, int64_t size) {
         return;
     }
 
-    unsigned class = small_class(size);
+    unsigned class = buffer_class(size);
     if (class != 0) {
         small_release(current_thread(), buffer, class);
     } else if (size >= LARGE_BUFFER) {
@@ -390,7 +419,7 @@ static void buffer_free(void *buffer, int64_t size) {
 
 // Elements grown from 'old' bytes to 'size', kept as they were.
 static void *buffer_resize(void *buffer, int64_t old, int64_t size) {
-    unsigned from = buffer == NULL ? 0 : small_class(old), to = small_class(size);
+    unsigned from = buffer == NULL ? 0 : buffer_class(old), to = buffer_class(size);
     if (buffer != NULL && from == 0 && to == 0) {
         if (__builtin_expect(sable_counting, 0)) {
             count_allocated(size);

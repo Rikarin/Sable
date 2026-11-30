@@ -5,7 +5,10 @@
 // 128, made once from runs that tools/unicode-tables.py writes below), the
 // same uniform paragraphs that keep nothing, the same arrays kept from one
 // paragraph to the next, and the same rules (P2–P3, X1–X10, W1–W7, N0–N2,
-// I1–I2, L1–L2), checked for overflow as Sable's are.
+// I1–I2, L1–L2), checked for overflow as Sable's are. A paragraph keeps a
+// level for each UTF-16 unit, where Bidi.sb keeps one for each scalar: the
+// same number for text of the Basic Multilingual Plane, each found where
+// the language's own indices are (Bidi.sb's, from byte offsets).
 [Benchmark("library/text-bidi", 1)]
 [Benchmark("library/text-bidi", 8)]
 static class LibraryTextBidi {

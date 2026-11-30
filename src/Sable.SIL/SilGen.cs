@@ -10367,8 +10367,8 @@ public sealed partial class SilGen {
         /// <summary>
         ///     A protocol's static property read through a type: the type's own
         ///     property of that name when it is a requirement the type meets;
-        ///     otherwise the protocol extension's, its getter called with Self
-        ///     standing for the type.
+        ///     otherwise the protocol extension's, or the default the requirement
+        ///     is written with, its getter called with Self standing for the type.
         /// </summary>
         SilValue? StaticPropertyWitness(BoundFieldAccess access, BoundTypeExpression on) {
             var property = access.Field;
@@ -10381,7 +10381,8 @@ public sealed partial class SilGen {
                 });
             }
 
-            var chosen = IsExtensionOnly(property) ? property : DefaultStaticField(property);
+            // The requirement's own default ('static var kind: String { get => "" }') where no extension gives one.
+            var chosen = IsExtensionOnly(property) ? property : DefaultStaticField(property) ?? property;
             return chosen is not null && generator.GetterOf(chosen) is { } getter
                 ? Expression(new BoundCall(access.Syntax, on, getter, [], access.Type))
                 : Missing(access, $"'{property.Name}' on '{Sub(on.ReferencedType).ToDisplayString()}'");
@@ -13326,7 +13327,20 @@ public sealed partial class SilGen {
                         (self, opened) => new BoundFieldAccess(access.Syntax, self, access.Field, OpenedMember(access.Field, access.Field.Type, opened, access.Type)), access.Type);
             }
 
-            // A computed property of the program's own: a call to its getter.
+            // A protocol's property, read where Self is a known type that has
+            // one of its own: that one, stored or computed, before any default
+            // the requirement is written with ('var label: String { get => "" }').
+            if (access.Field.ContainingSymbol is NamedTypeSymbol { TypeKind: TypeKind.Protocol }
+                && Sub(receiver.Type) is NamedTypeSymbol { TypeKind: not TypeKind.Protocol } known
+                && FindField(known, access.Field.Name) is { } witness) {
+                return witness.Builtin is not null ? BuiltinProperty(access, witness)
+                    : witness.IsComputed && generator.GetterOf(witness) is { } witnessGetter
+                        ? Expression(new BoundCall(access.Syntax, receiver, witnessGetter, [], access.Type))
+                        : FieldAccess(access, receiver, witness);
+            }
+
+            // A computed property of the program's own, or the default a
+            // protocol's requirement is written with: a call to its getter.
             if (generator.GetterOf(access.Field) is { } getter) {
                 return Expression(new BoundCall(access.Syntax, receiver, getter, [], access.Type));
             }

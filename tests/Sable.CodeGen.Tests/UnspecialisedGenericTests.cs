@@ -2179,4 +2179,87 @@ public sealed partial class UnspecialisedGenericTests {
                 }
                 print(total)
             """);
+
+    const string DefaultedProperties = """
+        protocol Named {
+            var label: String { get => "default" }
+            static var kind: String { get => "default kind" }
+        }
+
+        extension Named {
+            fn shout() -> String => self.label + "!"
+        }
+
+        struct Stored: Named {
+            var label: String
+            static var kind: String => "stored kind"
+        }
+
+        struct Computed: Named {
+            var n: Int
+            var label: String => "computed \(n)"
+        }
+
+        struct Bare: Named {
+            var n: Int
+        }
+
+        class Base: Named {
+            var label: String => "base"
+            init() {}
+        }
+
+        final class Derived: Base {
+            override var label: String => "derived"
+            override init() { super.init() }
+        }
+
+        final class Holder: Named {
+            var label: String = "held"
+            init() {}
+        }
+
+        fn read<N: Named>(_ it: N) -> String => it.label
+
+        fn kind<N: Named>(_ type: N.Type) -> String => N.kind
+
+        fn readAny(_ it: any Named) -> String => it.label
+        """;
+
+    /// <summary>
+    ///     A property requirement written with its default is met by the
+    ///     conformer's own property, stored or computed, read through a type
+    ///     parameter as through an existential and directly; the default only
+    ///     where the conformer has none (#400). Compiled separately too, as a
+    ///     dev build is.
+    /// </summary>
+    [Fact]
+    public void ARequirementsDefaultGivesWayToTheConformersOwnProperty() {
+        const string expected = """
+            stored stored stored stored!
+            computed 2 computed 2 computed 2 computed 2!
+            default default default default!
+            held held held held!
+            derived derived base
+            stored kind default kind default kind
+
+            """;
+        const string body = """
+                let stored = Stored { label: "stored" }
+                print("\(read(stored)) \(readAny(stored)) \(stored.label) \(stored.shout())")
+                let computed = Computed { n: 2 }
+                print("\(read(computed)) \(readAny(computed)) \(computed.label) \(computed.shout())")
+                let bare = Bare { n: 1 }
+                print("\(read(bare)) \(readAny(bare)) \(bare.label) \(bare.shout())")
+                let holder = Holder()
+                print("\(read(holder)) \(readAny(holder)) \(holder.label) \(holder.shout())")
+                let base: Base = Derived()
+                print("\(read(Derived())) \(read(base)) \(read(Base()))")
+                print("\(kind(Stored.self)) \(kind(Computed.self)) \(Bare.kind)")
+            """;
+        Prints(expected, DefaultedProperties, body);
+        if (CanBuild && NativeMode.Wanted) {
+            Assert.Equal(expected, BuildSeparatelyAndRun(Program(DefaultedProperties, body)).Stdout);
+        }
+    }
 }

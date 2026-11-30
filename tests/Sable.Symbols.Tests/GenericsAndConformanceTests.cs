@@ -531,6 +531,66 @@ public sealed class GenericsAndConformanceTests {
             static e => e.Code == ErrorCode.ERR_DoesNotConform
         );
 
+    /// <summary>
+    ///     A property requirement written with its default is met by the
+    ///     conformer's own property, stored or computed, or by the default
+    ///     where it has none; one of the conformer's own is held to the
+    ///     requirement's type, as any witness is (#400).
+    /// </summary>
+    [Fact]
+    public void ADefaultedPropertyIsMetByTheConformersOwnOfItsType() {
+        AssertClean(
+            """
+            protocol Named {
+                var label: String { get => "default" }
+                static var kind: String { get => "kind" }
+                var me: Self { get => self }
+            }
+            struct Stored: Named {
+                var label: String
+                static var kind: String => "stored"
+            }
+            struct Computed: Named {
+                var label: String => "computed"
+            }
+            final class Held: Named {
+                let label: String = "held"
+            }
+            struct Bare: Named {}
+            fn read<N: Named>(_ it: N) -> String => it.label
+            """
+        );
+
+        var error = Assert.Single(
+            Errors(
+                """
+                protocol Named {
+                    var label: String { get => "default" }
+                }
+                struct Wrong: Named {
+                    var label: Int
+                }
+                """
+            ),
+            static e => e.Code == ErrorCode.ERR_RequirementSignatureMismatch
+        );
+        Assert.Contains("'Wrong.label' is 'Int' but 'Named' requires 'String'", error.Message, StringComparison.Ordinal);
+
+        Assert.Contains(
+            Errors(
+                """
+                protocol Named {
+                    static var kind: String { get => "kind" }
+                }
+                struct Wrong: Named {
+                    static var kind: Int => 1
+                }
+                """
+            ),
+            static e => e.Code == ErrorCode.ERR_RequirementSignatureMismatch
+        );
+    }
+
     [Fact]
     public void ADefaultImplementationIsNotARequirement() =>
         AssertClean(

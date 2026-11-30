@@ -161,6 +161,40 @@ public sealed class SpecialiseTests {
         AssertNothingGeneric(module.Find("M.largest$specialised$String")!);
     }
 
+    /// <summary>
+    ///     A property requirement written with its default, read through T in
+    ///     the copies: the conformer's own stored property, its computed one,
+    ///     or the default where it has none, as the specialised lowering's
+    ///     code reads them (#400).
+    /// </summary>
+    [Fact]
+    public void ARequirementsDefaultGivesWayToTheConformersOwnPropertyInTheCopies() {
+        const string source = """
+            protocol Named {
+                var label: String { get => "default" }
+            }
+            final class Held: Named {
+                var label: String = "held"
+                init() {}
+            }
+            struct Computed: Named {
+                var label: String => "computed"
+            }
+            struct Bare: Named {}
+            fn read<N: Named>(_ it: N) -> String => it.label
+            fn main() {
+                print("\(read(Held())) \(read(Computed())) \(read(Bare()))")
+            }
+            """;
+        const string expected = "held computed default\n";
+        Assert.Equal(expected, Run(Lower(source, GenericsMode.Specialised)));
+        Assert.Equal(expected, Run(Lower(source)));
+        var module = Specialised(source);
+        Assert.Equal(expected, Run(module));
+        AssertNothingGeneric(module.Find("M.read$specialised$M.Held")!);
+        AssertNothingGeneric(module.Find("M.read$specialised$M.Bare")!);
+    }
+
     /// <summary>The program the copies make prints what the specialised lowering's does, specialised alone and with every pass after.</summary>
     [Fact]
     public void SpecialisedCodeRunsAsTheSpecialisedLoweringDoes() {

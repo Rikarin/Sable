@@ -761,6 +761,14 @@ internal static class ConformanceChecker {
                 case FieldSymbol { IsAbstract: true } field:
                     CheckProperty(type, protocol, arguments, field, diagnostics, hasBuiltins);
                     break;
+
+                // A requirement written with its default ('var label: String
+                // { get => "" }') is met by the conformer's own property where
+                // it has one (#400), which is held to the requirement as any is.
+                case FieldSymbol { ContainingSymbol: NamedTypeSymbol } field
+                    when FindMembers(type, field.Name, hasBuiltins).OfType<FieldSymbol>().FirstOrDefault() is { ContainingSymbol: not (ExtensionSymbol or NamedTypeSymbol { TypeKind: TypeKind.Protocol }) }:
+                    CheckProperty(type, protocol, arguments, field, diagnostics, hasBuiltins);
+                    break;
             }
         }
     }

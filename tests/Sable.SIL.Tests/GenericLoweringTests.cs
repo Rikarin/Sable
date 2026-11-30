@@ -89,6 +89,38 @@ public sealed class GenericLoweringTests {
     }
 
     /// <summary>
+    ///     A property requirement written with its default, read through T:
+    ///     the conformer's own property, stored or computed, instance or
+    ///     static; the default's getter only for a conformer with none (#400).
+    /// </summary>
+    [Fact]
+    public void ARequirementsDefaultIsNotTheConformersOwnProperty() {
+        var module = Lower(
+            """
+            protocol Named {
+                var label: String { get => "default" }
+                static var kind: String { get => "default kind" }
+            }
+            final class Held: Named {
+                var label: String = "held"
+                init() {}
+            }
+            struct Computed: Named {
+                var label: String => "computed"
+                static var kind: String => "own kind"
+            }
+            struct Bare: Named {}
+            fn read<N: Named>(_ it: N) -> String => it.label
+            fn kind<N: Named>(_ type: N.Type) -> String => N.kind
+            fn test() -> String => "\(read(Held())) \(read(Computed())) \(read(Bare())) \(kind(Computed.self)) \(kind(Bare.self))"
+            """
+        );
+        Assert.Equal("held computed default own kind default kind", Run(module, "test"));
+        Assert.Null(module.Find("M.Named.label.get$of$M.Held"));
+        Assert.Null(module.Find("M.Named.label.get$of$M.Computed"));
+    }
+
+    /// <summary>
     ///     A protocol extension's property is its getter, not a conformer's
     ///     method that happens to be called 'get' (Outcome's 'get()').
     /// </summary>

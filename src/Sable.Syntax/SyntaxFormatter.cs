@@ -16,8 +16,16 @@ namespace Sable.Syntax;
 ///     </para>
 ///     <para>
 ///         Two properties are tested and must hold: formatting is idempotent,
-///         and formatting never changes the tree. Comments and the author's blank
-///         lines survive; everything else about the whitespace is decided here.
+///         and formatting never changes the tree. Comments survive, and so do the
+///         author's blank lines between members and statements, one at most;
+///         everything else about the whitespace is decided here.
+///     </para>
+///     <para>
+///         Blank lines are not only kept, though. A body never opens or closes on
+///         one, and a statement that closed an indented body is always followed by
+///         one — the line that says the <c>}</c> ended something and what comes
+///         next begins something else. The rule, and what it deliberately leaves
+///         alone, is with <c>BlankLinesRequiredBefore</c> below.
 ///     </para>
 /// </remarks>
 public static class SyntaxFormatter {
@@ -84,7 +92,7 @@ public static class SyntaxFormatter {
 
             var startsLine = StartsOnItsOwnLine(node, parentKind);
             if (startsLine && !InsideInlineBrace) {
-                BreakLine(BlankLinesBefore(node));
+                BreakLine(Math.Max(BlankLinesBefore(node), BlankLinesRequiredBefore(node)));
             }
 
             // A line the formatter starts is a unit for kept breaks: a
@@ -234,12 +242,14 @@ public static class SyntaxFormatter {
                     // body starts after 'in'.
                     if (parent is not BraceClosureExpressionSyntax { Header: not null }) {
                         BreakLine(0);
+                        _atBodyStart = true;
                     }
                 } else {
                     _groups.Push(new(SyntaxKind.CloseBraceToken, _tokens));
                 }
             } else if (token.Kind == SyntaxKind.InKeyword && parent is ClosureHeaderSyntax { Parent: BraceClosureExpressionSyntax closure } && OpensABody(closure)) {
                 BreakLine(0);
+                _atBodyStart = true;
             } else if (token.Kind is SyntaxKind.OpenParenToken or SyntaxKind.OpenBracketToken) {
                 _groups.Push(new(token.Kind == SyntaxKind.OpenParenToken ? SyntaxKind.CloseParenToken : SyntaxKind.CloseBracketToken, _tokens));
             }
@@ -458,6 +468,7 @@ public static class SyntaxFormatter {
             _builder.Append(text);
             _started = true;
             _structuralBreak = false;
+            _atBodyStart = false;
         }
 
         void WriteVerbatim(string text, bool indent = true) {
@@ -470,6 +481,7 @@ public static class SyntaxFormatter {
             _builder.Append(text.TrimEnd('\n', '\r'));
             _started = true;
             _structuralBreak = false;
+            _atBodyStart = false;
             BreakLine(0, structural: false);
         }
 
@@ -504,10 +516,24 @@ public static class SyntaxFormatter {
                 return;
             }
 
+            // A body never opens on a blank line: whatever the author left
+            // between '{' and the first thing inside is not a separation
+            // between two things. The gap before the body's '}' goes the same
+            // way, for free — a '}' asks for no blank line of its own.
+            if (_atBodyStart) {
+                blankLines = 0;
+            }
+
             _pendingSpace = false;
             _pendingLines = Math.Max(_pendingLines, 1 + blankLines);
             _structuralBreak |= structural;
         }
+
+        /// <summary>
+        ///     True between a body's '{' and the first thing written inside it,
+        ///     which is where a blank line is dropped rather than kept.
+        /// </summary>
+        bool _atBodyStart;
 
         /// <summary>True when the break about to be written is the formatter's own.</summary>
         bool _structuralBreak;
@@ -631,6 +657,77 @@ public static class SyntaxFormatter {
 
             return newLines >= 2 ? 1 : 0;
         }
+
+        /// <summary>
+        ///     Blank lines the style requires before a node, whatever the author
+        ///     left: one after a statement that closed an indented body.
+        /// </summary>
+        /// <remarks>
+        ///     <para>
+        ///         A body's closing brace ends something, and what follows it starts
+        ///         something else; the blank line is what says so. The requirement
+        ///         is the following statement's, not the brace's, which gives the
+        ///         two exceptions for free: nothing is asked before a body's own
+        ///         <c>}</c>, since a <c>}</c> is a token and asks for nothing, and
+        ///         nothing is asked before a <c>case</c>, which is a label rather
+        ///         than a statement.
+        ///     </para>
+        ///     <para>
+        ///         The question is asked of the statement above the gap, and asked
+        ///         of the tree: does its layout open a body anywhere, which is what
+        ///         <see cref="OpensABody" /> decides and therefore the same answer
+        ///         the writer will act on. So <c>if c { return 0 }</c> and
+        ///         <c>let ys = xs.map { $0 * 2 }</c>, which keep their braces on one
+        ///         line, require nothing after them, while the multi-line form of
+        ///         either requires a blank — and so does <c>repeat { … } while c</c>,
+        ///         which opens a body and then ends in its condition rather than a
+        ///         brace.
+        ///     </para>
+        ///     <para>
+        ///         Declarations are left to the author here. A member's blank lines
+        ///         are their own rule, and one that has to know whether the member
+        ///         came out on one line.
+        ///     </para>
+        /// </remarks>
+        static int BlankLinesRequiredBefore(SyntaxNode node) =>
+            node is StatementSyntax
+            && PreviousStatement(node) is { } above
+            && OpensAnIndentedBody(above)
+                ? 1
+                : 0;
+
+        /// <summary>The statement written before <paramref name="node" /> in the same body, if any.</summary>
+        static SyntaxNode? PreviousStatement(SyntaxNode node) {
+            if (node.Parent is not { } parent) {
+                return null;
+            }
+
+            SyntaxNode? previous = null;
+            foreach (var child in parent.ChildNodes()) {
+                if (ReferenceEquals(child, node)) {
+                    return previous as StatementSyntax;
+                }
+
+                previous = child;
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        ///     True when a statement's own layout opens an indented body, so it
+        ///     ends with a brace on a line of its own.
+        /// </summary>
+        /// <remarks>
+        ///     A bare block is a scope and not a statement that holds one, and
+        ///     reads as the statements it brackets: it asks for nothing after it.
+        ///     Anything else is asked of every node inside, which is sound in both
+        ///     directions — a statement whose own body stays on one line holds
+        ///     nothing that could open one.
+        /// </remarks>
+        static bool OpensAnIndentedBody(SyntaxNode statement) =>
+            statement is not BlockSyntax
+            && statement.DescendantNodesAndSelf().Any(static node => OpensABody(node));
 
         static bool StartsOnItsOwnLine(SyntaxNode node, SyntaxKind parentKind) =>
             // 'else if' is one line: the 'if' continues the 'else'.

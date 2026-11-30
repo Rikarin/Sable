@@ -40,7 +40,7 @@ public sealed class FormatterRuleTests {
             $"fn f(_ n: Int) -> Int {{\n    {keyword} n {{\n        case 0:\n        return 0\n        case 1: // one\n        let m = n\n"
             + $"        return m\n        // the rest\n        default:\n        if n < 0 {{\n        return -1\n        }}\n        return 2\n    }}\n}}\n",
             $"fn f(_ n: Int) -> Int {{\n    {keyword} n {{\n        case 0:\n            return 0\n        case 1: // one\n            let m = n\n"
-            + $"            return m\n        // the rest\n        default:\n            if n < 0 {{\n                return -1\n            }}\n"
+            + $"            return m\n        // the rest\n        default:\n            if n < 0 {{\n                return -1\n            }}\n\n"
             + $"            return 2\n    }}\n}}\n");
 
     [Fact]
@@ -233,4 +233,75 @@ public sealed class FormatterRuleTests {
         var flat = string.Join("\n", source.Split('\n').Select(static l => l.TrimStart()));
         AssertFormats(flat, source);
     }
+
+    // ---- Blank lines around a body -----------------------------------------
+
+    /// <summary>
+    ///     A statement that closed an indented body is followed by a blank line,
+    ///     whether or not the author left one.
+    /// </summary>
+    [Theory]
+    [InlineData("if a {\n        g()\n    }")]
+    [InlineData("for x in xs {\n        g(x)\n    }")]
+    [InlineData("while a {\n        g()\n    }")]
+    [InlineData("repeat {\n        g()\n    } while a")]
+    [InlineData("defer {\n        g()\n    }")]
+    [InlineData("if a {\n        g()\n    } else {\n        h()\n    }")]
+    [InlineData("each { x in\n        g(x)\n    }")]
+    [InlineData("match a {\n        case 0 => g()\n        case _ => h()\n    }")]
+    public void AStatementThatClosesABodyIsFollowedByABlankLine(string statement) {
+        AssertFormats($"fn f() {{\n    {statement}\n    done()\n}}\n", $"fn f() {{\n    {statement}\n\n    done()\n}}\n");
+
+        // One blank line, not the two the author left.
+        AssertFormats($"fn f() {{\n    {statement}\n\n\n    done()\n}}\n", $"fn f() {{\n    {statement}\n\n    done()\n}}\n");
+    }
+
+    /// <summary>
+    ///     Nothing is required after a statement whose braces stayed on one
+    ///     line: there is no body for the blank line to be after.
+    /// </summary>
+    [Theory]
+    [InlineData("if a { return }")]
+    [InlineData("let ys = xs.map { $0 * 2 }")]
+    [InlineData("guard let x = y else { return }")]
+    public void AStatementThatKeepsItsBracesOnOneLineRequiresNothing(string statement) {
+        var source = $"fn f() {{\n    {statement}\n    done()\n}}\n";
+        AssertFormats(source, source);
+    }
+
+    /// <summary>
+    ///     The requirement is the following statement's, so a brace that nothing
+    ///     follows pays it: a body's own '}' and a 'case' label take no blank
+    ///     line above them.
+    /// </summary>
+    [Fact]
+    public void NothingIsRequiredBeforeABraceOrACase() {
+        const string body = "fn f() {\n    if a {\n        g()\n    }\n}\n";
+        AssertFormats(body, body);
+
+        const string cases = "fn f() {\n    match a {\n        case 0 => {\n            g()\n        }\n        case _ => h()\n    }\n}\n";
+        AssertFormats(cases, cases);
+    }
+
+    /// <summary>The blank line goes above a comment that hangs from the statement below it.</summary>
+    [Fact]
+    public void TheRequiredBlankLineGoesAboveAComment() =>
+        AssertFormats("fn f() {\n    if a {\n        g()\n    }\n    // why\n    done()\n}\n",
+            "fn f() {\n    if a {\n        g()\n    }\n\n    // why\n    done()\n}\n");
+
+    /// <summary>
+    ///     A body does not open on a blank line, whatever the author left after
+    ///     the brace; the gap before its '}' was never kept.
+    /// </summary>
+    [Theory]
+    [InlineData("fn f() {\n\n    g()\n\n}\n", "fn f() {\n    g()\n}\n")]
+    [InlineData("fn f() {\n\n\n    g()\n}\n", "fn f() {\n    g()\n}\n")]
+    [InlineData("struct S {\n\n    var a: Int\n}\n", "struct S {\n    var a: Int\n}\n")]
+    [InlineData("fn f() {\n    each { x in\n\n        g(x)\n    }\n}\n", "fn f() {\n    each { x in\n        g(x)\n    }\n}\n")]
+    public void ABodyDoesNotOpenOrCloseOnABlankLine(string source, string expected) => AssertFormats(source, expected);
+
+    /// <summary>A comment is the first thing in a body like any other, and takes no blank line above it.</summary>
+    [Fact]
+    public void ABodyDoesNotOpenOnABlankLineAboveAComment() =>
+        AssertFormats("fn f() {\n\n    // first\n    g()\n}\n", "fn f() {\n    // first\n    g()\n}\n");
 }

@@ -12,6 +12,8 @@ named below, fetched by hand once, never at build time:
     GraphemeBreakProperty.txt  WordBreakProperty.txt
     SentenceBreakProperty.txt  (from auxiliary/)
     emoji-data.txt  (from emoji/)
+    DerivedBidiClass.txt  (from extracted/)
+    BidiBrackets.txt  BidiMirroring.txt
 
 from https://www.unicode.org/Public/<version>/ucd/. They are not committed
 (.gitignore); the tables made from them are. The UCD's conformance tests
@@ -19,12 +21,16 @@ from https://www.unicode.org/Public/<version>/ucd/. They are not committed
 SentenceBreakTest.txt and LineBreakTest.txt from auxiliary/) are committed
 in tests/lib/Sable.Text/ucd/, where Sable.Text's tests read them. To move to
 a new Unicode version: fetch that version's files into tools/unicode/, set
-UCD_VERSION below, run this, copy the five tests over, and run the Char,
-String and Sable.Text tests (tests/lib/Sable.Core/, tests/lib/Sable.Text/).
+UCD_VERSION below, run this, copy the five tests over, make the bidi
+subset again (tools/conformance/text/run.py <data> --subset), and run the
+Char, String and Sable.Text tests (tests/lib/Sable.Core/, tests/lib/Sable.Text/).
 
 It writes two files: lib/Sable.Core/UnicodeTables.sb, the properties of a
 scalar Char answers, and lib/Sable.Text/UnicodeTextTables.sb, what text
-segmentation and normalization need (described after the first's).
+segmentation, normalization and the bidirectional algorithm need (described
+after the first's). The bidirectional algorithm's conformance tests
+(BidiTest.txt, BidiCharacterTest.txt) are too big to commit:
+tools/conformance/text/run.py runs them, and a subset of them is committed.
 
 Why the tables are strings. A Sable array literal is built at run time, an
 append per element, and thousands of them would add seconds to every build
@@ -82,6 +88,18 @@ The text tables (Sable.Text):
 - compatibility, staged: the same for the code points whose compatibility
   decomposition is not their canonical one: where its scalars start (14
   bits), how many (5), and the bit (19) as normalization's 25.
+- bidiClass, staged: Bidi_Class (DerivedBidiClass.txt, whose @missing lines
+  give the classes of unassigned code points), plus 32 for an opening
+  bracket and 64 for a closing one (Bidi_Paired_Bracket_Type, of
+  BidiBrackets.txt). Each class's number is a constant (a U8) written beside it.
+  bidiClassLow is the same below U+0900, a byte each, plus 48. Every
+  paragraph separator (class B) is below U+0020, from U+0080 to U+00BF or
+  from U+2000 to U+2FFF (the script checks), so is found from its first
+  byte of UTF-8.
+- bidiMirror, staged: Bidi_Mirroring_Glyph (BidiMirroring.txt), as what is
+  added to the code point, plus 4096; 0 for none. A bracket's
+  Bidi_Paired_Bracket is always its mirroring glyph (the script checks), so
+  it is not kept apart.
 - compositionFirst, staged: for the first scalar of primary composites, where
   its pairs start in compositionPairs (10 bits) and how many there are. A
   pair is the second scalar and the composite, 3 digits of base 64 each, in
@@ -95,6 +113,11 @@ line, which names a block of <name>Blocks, a line of its own; the value is
 the block's record for those bits. Blocks alike are kept once, code points
 past the last block that is not all zero have none (<name>Limit), and the
 blocks end in a line of padding, so that eight bytes can always be read.
+
+The bidirectional algorithm's benchmark has a port in C#
+(benchmarks/library/text-bidi/text-bidi.cs), as .NET has none a program can
+call; its tables are written into it, between the comments that say so, so
+that it is of the same Unicode version.
 """
 
 import os
@@ -314,6 +337,17 @@ SENTENCE_BREAK = ["Other", "CR", "LF", "Extend", "Sep", "Format", "Sp", "Lower",
                   "Numeric", "ATerm", "SContinue", "STerm", "Close"]
 # Line_Break after LB1: AI, SG and XX are AL, SA is CM or AL, CJ is NS. QU
 # is split by general category, as LB15a, LB15b and LB19a ask.
+# Bidi_Class, in Idna.sb's order (tools/idna-tables.py), with the names
+# DerivedBidiClass.txt's @missing lines use.
+BIDI_CLASS = ["L", "R", "AL", "EN", "ES", "ET", "AN", "CS", "NSM", "BN", "B", "S", "WS", "ON",
+              "LRE", "LRO", "RLE", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"]
+BIDI_CLASS_NAMES = ["Left_To_Right", "Right_To_Left", "Arabic_Letter", "European_Number",
+                    "European_Separator", "European_Terminator", "Arabic_Number", "Common_Separator",
+                    "Nonspacing_Mark", "Boundary_Neutral", "Paragraph_Separator", "Segment_Separator",
+                    "White_Space", "Other_Neutral", "Left_To_Right_Embedding", "Left_To_Right_Override",
+                    "Right_To_Left_Embedding", "Right_To_Left_Override", "Pop_Directional_Format",
+                    "Left_To_Right_Isolate", "Right_To_Left_Isolate", "First_Strong_Isolate",
+                    "Pop_Directional_Isolate"]
 LINE_BREAK = ["AL", "BK", "CR", "LF", "NL", "CM", "ZWJ", "WJ", "ZW", "GL", "SP", "B2", "BA", "BB", "HY",
               "CB", "CL", "CP", "EX", "IN", "NS", "OP", "QU", "QU_Pi", "QU_Pf", "IS", "NU", "PO", "PR",
               "SY", "EB", "EM", "H2", "H3", "HL", "ID", "JL", "JV", "JT", "RI", "AK", "AP", "AS", "VF",
@@ -332,8 +366,9 @@ def ranged(ucd, file, default, field=1, where=None):
     return values
 
 
-def named(prefix, names):
-    return "".join(f"const {prefix}{n.replace('_', '')} = {i}\n" for i, n in enumerate(names))
+def named(prefix, names, type=None):
+    typed = f": {type}" if type else ""
+    return "".join(f"const {prefix}{n.replace('_', '')}{typed} = {i}\n" for i, n in enumerate(names))
 
 
 def unicode_data(ucd):
@@ -431,6 +466,98 @@ def normalization_tables(combining, canonical, compatible, compositions):
     ]
 
 
+def bidi_values(ucd):
+    """Bidi_Class with Bidi_Paired_Bracket_Type, Bidi_Mirroring_Glyph, and the brackets with their pairs."""
+    classes = [0] * 0x110000
+    # The @missing lines first, in order (each narrower than the one before),
+    # then the classes the file gives.
+    with open(os.path.join(ucd, "DerivedBidiClass.txt"), encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("# @missing:"):
+                field, name = (part.strip() for part in line[len("# @missing:"):].split(";"))
+                low, high = code_range(field)
+                classes[low:high + 1] = [BIDI_CLASS_NAMES.index(name)] * (high - low + 1)
+    for fields in data_lines(os.path.join(ucd, "DerivedBidiClass.txt")):
+        low, high = code_range(fields[0])
+        classes[low:high + 1] = [BIDI_CLASS.index(fields[1])] * (high - low + 1)
+    mirrors = [0] * 0x110000
+    for fields in data_lines(os.path.join(ucd, "BidiMirroring.txt")):
+        code, glyph = int(fields[0], 16), int(fields[1], 16)
+        assert abs(glyph - code) < 4096, code
+        mirrors[code] = glyph - code + 4096
+    brackets = []
+    for fields in data_lines(os.path.join(ucd, "BidiBrackets.txt")):
+        code, pair, kind = int(fields[0], 16), int(fields[1], 16), fields[2]
+        assert mirrors[code] == pair - code + 4096, f"U+{code:04X}'s pair is not its mirroring glyph"
+        assert classes[code] == BIDI_CLASS.index("ON"), code
+        classes[code] += 32 if kind == "o" else 64
+        brackets.append((code, pair))
+    # bidiClassLow's bytes are ASCII, none a backslash.
+    assert all(48 + v < 127 and 48 + v != 92 for v in classes[:BIDI_LOW])
+    # String.bidiParagraphs looks for paragraph separators among these alone.
+    assert all(c < 0x20 or 0x80 <= c < 0xC0 or 0x2000 <= c < 0x3000
+               for c in range(0x110000) if classes[c] == BIDI_CLASS.index("B"))
+    return classes, mirrors, brackets
+
+
+def bidi_tables(classes, mirrors):
+    return [
+        staged_table("bidiClass", classes,
+                     "Bidi_Class (DerivedBidiClass.txt), + 32 for an opening bracket, + 64 for a closing one "
+                     "(BidiBrackets.txt)."),
+        named("bidi", BIDI_CLASS, "U8"),
+        "// bidiClass's values below U+0900 (Latin to Arabic), a byte each, + 48.\n"
+        f"const bidiClassLow = {lines_literal([''.join(chr(48 + v) for v in classes[:BIDI_LOW])])}\n",
+        staged_table("bidiMirror", mirrors,
+                     "Bidi_Mirroring_Glyph (BidiMirroring.txt): what is added to the code point, + 4096; 0 for none."),
+    ]
+
+
+# The code points bidiClassLow has, a byte each.
+BIDI_LOW = 0x900
+BIDI_PORT = "benchmarks/library/text-bidi/text-bidi.cs"
+BIDI_PORT_START = "    // From here to its end, tools/unicode-tables.py writes this.\n"
+BIDI_PORT_END = "    // The end of what tools/unicode-tables.py writes.\n"
+
+
+def write_bidi_port(classes, brackets, rows):
+    """The bidirectional algorithm's .NET port's tables, in it: the class of
+    every code point as runs, the brackets with their pairs, and those
+    canonically equivalent to another."""
+    runs = []
+    for code in range(0x110000):
+        if not runs or runs[-1][1] != classes[code]:
+            runs.append((code, classes[code]))
+    records = [digits(code, 5) + digits(value, 2) for code, value in runs]
+    lines = ["".join(records[i:i + RECORDS_PER_LINE]) for i in range(0, len(records), RECORDS_PER_LINE)]
+    canonical = []
+    for code, _ in brackets:
+        mapping = rows[code][5]
+        if mapping and not mapping.startswith("<") and len(mapping.split()) == 1:
+            canonical.append((code, int(mapping, 16)))
+    text = (
+        BIDI_PORT_START
+        + f"    // Bidi_Class (as Bidi.sb's classes) + 32 for an opening bracket and 64 for a closing one, as runs:\n"
+        + f"    // the first code point (5 digits of base 32, '0' to 'O') and the value (2), from Unicode {UCD_VERSION}.\n"
+        + "    const string ClassRuns =\n"
+        + "".join(f'        "{line}"' + (" +\n" if i + 1 < len(lines) else ";\n") for i, line in enumerate(lines))
+        + "    // Each bracket and its pair (Bidi_Paired_Bracket).\n"
+        + "    static readonly int[] BracketPairs = [\n"
+        + "".join("        " + ", ".join(f"0x{c:04X}, 0x{p:04X}" for c, p in brackets[i:i + 6]) + ",\n"
+                  for i in range(0, len(brackets), 6))
+        + "    ];\n"
+        + "    // The brackets canonically equivalent to another, and that other.\n"
+        + "    static readonly int[] CanonicalBrackets = [" + ", ".join(f"0x{c:04X}, 0x{e:04X}" for c, e in canonical) + "];\n"
+        + BIDI_PORT_END
+    )
+    with open(BIDI_PORT, encoding="utf-8") as f:
+        port = f.read()
+    start, end = port.index(BIDI_PORT_START), port.index(BIDI_PORT_END) + len(BIDI_PORT_END)
+    with open(BIDI_PORT, "w", encoding="utf-8", newline="\n") as f:
+        f.write(port[:start] + text + port[end:])
+    print(f"wrote {BIDI_PORT}'s tables")
+
+
 def text_tables(ucd):
     rows = unicode_data(ucd)
     category = general_categories(ucd)
@@ -474,6 +601,8 @@ def text_tables(ucd):
         combining[code] = int(fields[3])
     # UnicodeData.txt's ranges (<CJK Ideograph, First> ...) are all class 0.
 
+    bidi_classes, bidi_mirrors, brackets = bidi_values(ucd)
+
     exclusions = property_set(ucd, "DerivedNormalizationProps.txt", "Full_Composition_Exclusion")
     full_canonical, full_compatible, compositions = decompositions(rows, exclusions)
 
@@ -493,6 +622,7 @@ def text_tables(ucd):
                      "Line_Break (LineBreak.txt) as LB1 resolves it, QU split by general category, "
                      "+ 64 for East_Asian_Width F, W or H, + 128 for an unassigned Extended_Pictographic."),
         named("lineBreak", LINE_BREAK),
+        *bidi_tables(bidi_classes, bidi_mirrors),
         *normalization_tables(combining, full_canonical, full_compatible, compositions),
     ]
 
@@ -506,6 +636,7 @@ def text_tables(ucd):
     with open(TEXT_OUTPUT, "w", encoding="utf-8", newline="\n") as f:
         f.write(header + "\n".join(parts))
     print(f"wrote {TEXT_OUTPUT}: {os.path.getsize(TEXT_OUTPUT)} bytes")
+    write_bidi_port(bidi_classes, brackets, rows)
 
 
 def main():

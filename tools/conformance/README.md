@@ -22,6 +22,7 @@ python3 -I tools/conformance/drawing/shape.py data/harfbuzz/test/shape/data
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
+python3 -I tools/conformance/text/run.py data/bidi
 ```
 
 A script builds the Sable program beside it (`answer.sb`, `stream.sb`), which
@@ -366,6 +367,20 @@ their use: `iana-ipv4-special-registry/iana-ipv4-special-registry-1.csv` and
 2025-10-09), and `service-names-port-numbers/service-names-port-numbers.csv`.
 `lib/Sable.Net/IpAddress+Classification.sb` says which it was last compared
 with.
+
+## text: the Unicode Bidirectional Algorithm's tests
+
+`data/bidi/`, `BidiTest.txt` and `BidiCharacterTest.txt` of Unicode 16.0.0,
+https://www.unicode.org/Public/16.0.0/ucd/ (SHA-256 `93e5eb9d…cb82b9520` and
+`d04a51a9…3c8f2804`), under Unicode's terms of use. Every case of both is
+asked of `BidiParagraph`: BidiCharacterTest's 91,707 as they are (the
+paragraph's level, each scalar's after L1, the order they are shown in),
+BidiTest's 490,845 lines of Bidi_Class values as text of a scalar of each
+class, none of them a bracket, at each paragraph level a line's bitset names
+(770,241 cases; levels and order). All 861,948 pass. `run.py --subset`
+writes the committed subset, `tests/lib/Sable.Text/ucd/BidiTest.txt` and
+`BidiCharacterTest.txt` (its docstring says which cases), which
+`tests/lib/Sable.Text/BidiTests.sb` reads.
 
 ## random: PractRand
 

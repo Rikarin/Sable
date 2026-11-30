@@ -1,0 +1,383 @@
+module BidiTests
+
+// The bidirectional algorithm (UAX #9, Sable.Text's Bidi.sb): BidiParagraph,
+// BidiLine and the Bidi_Class and mirroring of Char, against a subset of the
+// Unicode Character Database's conformance tests (tests/lib/Sable.Text/ucd/
+// BidiTest.txt and BidiCharacterTest.txt, Unicode 16; all of them are
+// tools/conformance/text/run.py's) and by example. Run with
+//     tools/stdlib-coverage.sh Sable.Text
+
+import Sable.IO
+import Sable.Testing
+import Sable.Text
+import TextSupport
+
+/// A scalar of each Bidi_Class, by its abbreviation, as the conformance
+/// script picks them: none is a bracket.
+fn scalarOfClass(_ name: String) -> String {
+    let code = match name {
+        case "L"   => 0x61
+        case "R"   => 0x5D0
+        case "AL"  => 0x627
+        case "EN"  => 0x31
+        case "ES"  => 0x2B
+        case "ET"  => 0x24
+        case "AN"  => 0x660
+        case "CS"  => 0x2C
+        case "NSM" => 0x300
+        case "BN"  => 0xAD
+        case "B"   => 0x2029
+        case "S"   => 0x09
+        case "WS"  => 0x20
+        case "ON"  => 0x21
+        case "LRE" => 0x202A
+        case "LRO" => 0x202D
+        case "RLE" => 0x202B
+        case "RLO" => 0x202E
+        case "PDF" => 0x202C
+        case "LRI" => 0x2066
+        case "RLI" => 0x2067
+        case "FSI" => 0x2068
+        case _     => 0x2069
+    }
+    return String.fromChar(Char.fromCodePoint(code)!)
+}
+
+fn isRemoved(_ kind: BidiClass) -> Bool {
+    return kind == .BoundaryNeutral || kind == .LeftToRightEmbedding || kind == .RightToLeftEmbedding
+        || kind == .LeftToRightOverride || kind == .RightToLeftOverride || kind == .PopDirectionalFormat
+}
+
+/// What the conformance tests compare of a paragraph that is one line: its
+/// level, each scalar's level ('x' for what X9 removes) and the order the
+/// rest are shown in, as the files write them.
+fn resolved(_ text: String, _ direction: TextDirection?) -> String {
+    let paragraph = BidiParagraph(text, direction: direction)
+    var places = Int[>..](repeating: -1, count: text.utf8Count + 1)
+    var removed: Bool[>..] = []
+    for (offset, scalar) in scalarsByOffset(text) {
+        places[offset] = removed.count
+        removed.append(isRemoved(scalar.bidiClass))
+    }
+    var levels = Int[>..](repeating: 0, count: removed.count)
+    var order: String[>..] = []
+    for run in paragraph.line(paragraph.range).runs {
+        var shown: Int[>..] = []
+        for (offset, _) in scalarsByOffset(text[run.range].toString()) {
+            let place = places[run.range.lowerBound.utf8Offset + offset]
+            levels[place] = run.level
+            shown.append(place)
+        }
+        if run.direction == .RightToLeft {
+            shown.reverse()
+        }
+        for place in shown {
+            if !removed[place] {
+                order.append("\(place)")
+            }
+        }
+    }
+    var shownLevels: String[>..] = []
+    for place in 0..<removed.count {
+        shownLevels.append(removed[place] ? "x" : "\(levels[place])")
+    }
+    return "\(paragraph.level);\(shownLevels.joined(separator: " "));\(order.joined(separator: " "))"
+}
+
+/// Each scalar of the text with its byte offset.
+fn scalarsByOffset(_ text: String) -> (Int, Char)[>..] {
+    var found: (Int, Char)[>..] = []
+    var index = text.startIndex
+    while index < text.endIndex {
+        found.append((index.utf8Offset, text[index]))
+        index = text.index(after: index)
+    }
+    return found
+}
+
+/// The fields of a line of a UCD test, comments left out; none for a line
+/// of none.
+fn dataOf(_ line: String) -> String? {
+    let data = line.split(separator: '#')[0].trimmed().toString()
+    return data.isEmpty ? none : data
+}
+
+fn spaced(_ field: String) -> String {
+    var words: String[>..] = []
+    for word in field.split(separator: ' ') {
+        let trimmed = word.trimmed().toString()
+        if !trimmed.isEmpty {
+            words.append(trimmed)
+        }
+    }
+    return words.joined(separator: " ")
+}
+
+@test
+fn everyCaseOfTheBidiTestSubsetResolves() throws {
+    var levels = ""
+    var order = ""
+    var cases = 0
+    var wrong: String[>..] = []
+    for line in try File.readLines(ucdFile("BidiTest.txt")) {
+        guard let data = dataOf(line) else {
+            continue
+        }
+        if data.hasPrefix("@Levels:") {
+            levels = spaced(data.slice(from: 8, to: data.utf8Count))
+            continue
+        }
+        if data.hasPrefix("@Reorder:") {
+            order = spaced(data.slice(from: 9, to: data.utf8Count))
+            continue
+        }
+        let fields = data.split(separator: ';')
+        var text = ""
+        for name in fields[0].split(separator: ' ') {
+            let trimmed = name.trimmed().toString()
+            if !trimmed.isEmpty {
+                text = text + scalarOfClass(trimmed)
+            }
+        }
+        let bits = try Int.parse(fields[1].trimmed().toString(), radix: 16)
+        for (bit, direction) in [(1, none), (2, .LeftToRight), (4, .RightToLeft)] as (Int, TextDirection?)[>..] {
+            if (bits & bit) == 0 {
+                continue
+            }
+            cases += 1
+            let got = resolved(text, direction).split(separator: ';')
+            let gotLevels = got[1].toString()
+            let gotOrder = got.count > 2 ? got[2].toString() : ""
+            if gotLevels != levels || gotOrder != order {
+                wrong.append("\(data) at \(bit): \(gotLevels) / \(gotOrder), not \(levels) / \(order)")
+            }
+        }
+    }
+    expect(cases > 1900, "the file is read")
+    expect(wrong.count == 0, "\(wrong.count) wrong: \(wrong.prefix(5).toArray())")
+}
+
+@test
+fn everyCaseOfTheBidiCharacterTestSubsetResolves() throws {
+    var cases = 0
+    var wrong: String[>..] = []
+    for line in try File.readLines(ucdFile("BidiCharacterTest.txt")) {
+        guard let data = dataOf(line) else {
+            continue
+        }
+        let fields = data.split(separator: ';')
+        let direction: TextDirection? = match fields[1].trimmed().toString() {
+            case "0" => .LeftToRight
+            case "1" => .RightToLeft
+            case _   => none
+        }
+        let expected = "\(fields[2].trimmed());\(spaced(fields[3].toString()));\(spaced(fields[4].toString()))"
+        let got = resolved(scalars(fields[0].toString()), direction)
+        cases += 1
+        if got != expected {
+            wrong.append("\(data): \(got)")
+        }
+    }
+    expect(cases > 1500, "the file is read")
+    expect(wrong.count == 0, "\(wrong.count) wrong: \(wrong.prefix(5).toArray())")
+}
+
+@test(arguments: [
+    ('a', BidiClass.LeftToRight, "L"), ('\u{5D0}', .RightToLeft, "R"), ('\u{627}', .ArabicLetter, "AL"),
+    ('7', .EuropeanNumber, "EN"), ('-', .EuropeanSeparator, "ES"), ('%', .EuropeanTerminator, "ET"),
+    ('\u{663}', .ArabicNumber, "AN"), (':', .CommonSeparator, "CS"), ('\u{301}', .NonspacingMark, "NSM"),
+    ('\u{200B}', .BoundaryNeutral, "BN"), ('\n', .ParagraphSeparator, "B"), ('\t', .SegmentSeparator, "S"),
+    (' ', .WhiteSpace, "WS"), ('(', .OtherNeutral, "ON"), ('\u{202A}', .LeftToRightEmbedding, "LRE"),
+    ('\u{202D}', .LeftToRightOverride, "LRO"), ('\u{202B}', .RightToLeftEmbedding, "RLE"),
+    ('\u{202E}', .RightToLeftOverride, "RLO"), ('\u{202C}', .PopDirectionalFormat, "PDF"),
+    ('\u{2066}', .LeftToRightIsolate, "LRI"), ('\u{2067}', .RightToLeftIsolate, "RLI"),
+    ('\u{2068}', .FirstStrongIsolate, "FSI"), ('\u{2069}', .PopDirectionalIsolate, "PDI"),
+])
+fn eachClassHasItsScalarsAndItsAbbreviation(_ scalar: Char, _ kind: BidiClass, _ abbreviation: String) {
+    expect(scalar.bidiClass == kind)
+    expect(kind.abbreviation == abbreviation)
+}
+
+@test
+fn unassignedCodePointsHaveTheirBlocksDefault() {
+    expect(Char.fromCodePoint(0x5FF)!.bidiClass == .RightToLeft, "the Hebrew block")
+    expect(Char.fromCodePoint(0x7BF)!.bidiClass == .ArabicLetter, "the Arabic blocks")
+    expect(Char.fromCodePoint(0x20CF)!.bidiClass == .EuropeanTerminator, "the currency symbols")
+    expect(Char.fromCodePoint(0xFDD0)!.bidiClass == .BoundaryNeutral, "a noncharacter")
+    expect(Char.fromCodePoint(0x10FFFD)!.bidiClass == .LeftToRight)
+}
+
+@test(arguments: [('(', ')'), (')', '('), ('[', ']'), ('«', '»'), ('<', '>'), ('\u{2329}', '\u{232A}'), ('\u{FF62}', '\u{FF63}')])
+fn mirrorsPairUp(_ scalar: Char, _ mirror: Char) {
+    expect(scalar.bidiMirror == mirror)
+    expect(mirror.bidiMirror == scalar)
+}
+
+@test
+fn mostScalarsHaveNoMirror() {
+    expect('a'.bidiMirror == none)
+    expect('\u{5D0}'.bidiMirror == none)
+    expect(Char.fromCodePoint(0x10FFFD)!.bidiMirror == none)
+}
+
+/// The text of each of the line's runs, with its level.
+fn shown(_ paragraph: BidiParagraph, _ line: BidiLine) -> String[>..] {
+    var pieces: String[>..] = []
+    for run in line.runs {
+        pieces.append("\(paragraph.text[run.range]):\(run.level)")
+    }
+    return pieces
+}
+
+@test
+fn aParagraphsLevelIsGivenOrItsFirstStrongCharactersOrLeftToRight() {
+    expect(BidiParagraph("abc").level == 0)
+    expect(BidiParagraph("123 אבג").level == 1)
+    expect(BidiParagraph("123 !").level == 0, "no strong character")
+    expect(BidiParagraph("\u{2067}abc\u{2069}אבג").level == 1, "what is isolated is passed over")
+    expect(BidiParagraph("\u{2067}abc").level == 0, "to the end, without a PDI")
+    expect(BidiParagraph("abc", direction: .RightToLeft).level == 1)
+    expect(BidiParagraph("אבג", direction: .LeftToRight).direction == .LeftToRight)
+    expect(BidiParagraph("").level == 0)
+    expect(BidiParagraph("").runs.count == 0)
+}
+
+@test
+fn oneDirectionsTextIsOneRunAtTheParagraphsLevel() {
+    let text = "Plain text, 12.5% of it (numbers) and \t tabs."
+    let paragraph = BidiParagraph(text)
+    expect(paragraph.runs == [BidiRun(range: paragraph.range, level: 0)])
+    expect(paragraph.level(at: String.Index(utf8Offset: 12)) == 0)
+    let hebrew = BidiParagraph("שלום, עולם!")
+    expect(hebrew.runs.count == 1)
+    expect(hebrew.runs[0].direction == .RightToLeft)
+    let part = String.Index(utf8Offset: 2)..<String.Index(utf8Offset: 8)
+    expect(hebrew.line(part).runs == [BidiRun(range: part, level: 1)])
+}
+
+@test
+fn runsAreInLogicalOrderAndALinesAreAsShown() {
+    let text = "he said \"\u{5E9}\u{5DC}\u{5D5}\u{5DD} 123\" twice"
+    let paragraph = BidiParagraph(text)
+    var logical: String[>..] = []
+    for run in paragraph.runs {
+        logical.append("\(text[run.range]):\(run.level)")
+    }
+    expect(logical == ["he said \":0", "\u{5E9}\u{5DC}\u{5D5}\u{5DD} :1", "123:2", "\" twice:0"])
+    let line = paragraph.line(paragraph.range)
+    expect(shown(paragraph, line) == ["he said \":0", "123:2", "\u{5E9}\u{5DC}\u{5D5}\u{5DD} :1", "\" twice:0"])
+    expect(line.visualText() == "he said \"123 \u{5DD}\u{5D5}\u{5DC}\u{5E9}\" twice")
+    expect(paragraph.level(at: String.Index(utf8Offset: 9)) == 1)
+    expect(paragraph.level(at: String.Index(utf8Offset: 17)) == 1, "the space after the Hebrew")
+}
+
+@test
+fn aLinesTrailingWhiteSpaceAndWhatIsBeforeATabAreAtTheParagraphsLevel() {
+    let text = "\u{5D0}\u{5D1} abc \tdef  "
+    let paragraph = BidiParagraph(text, direction: .RightToLeft)
+    let line = paragraph.line(paragraph.range)
+    expect(shown(paragraph, line) == ["  :1", "def:2", " \t:1", "abc:2", "\u{5D0}\u{5D1} :1"])
+    // A line that ends before the tab: its own trailing space.
+    let first = paragraph.line(paragraph.range.lowerBound..<String.Index(utf8Offset: 9))
+    expect(shown(paragraph, first) == [" :1", "abc:2", "\u{5D0}\u{5D1} :1"])
+    expect(paragraph.line(String.Index(utf8Offset: 4)..<String.Index(utf8Offset: 4)).runs.count == 0)
+}
+
+@test
+fn rightToLeftRunsAreMirroredWhenShown() {
+    let paragraph = BidiParagraph("\u{5D0} (\u{5D1}) < [x]", direction: .RightToLeft)
+    expect(paragraph.line(paragraph.range).visualText() == "[x] > (\u{5D1}) \u{5D0}")
+    let arabic = BidiParagraph("\u{627}\u{644}\u{639}\u{631}\u{628}\u{64A}\u{629} \u{663}\u{664}")
+    expect(arabic.line(arabic.range).visualText() == "\u{663}\u{664} \u{629}\u{64A}\u{628}\u{631}\u{639}\u{644}\u{627}")
+}
+
+@test
+fn embeddingsOverridesAndIsolatesNest() {
+    // RLO overrides even Latin letters to R; PDF ends it.
+    let overridden = BidiParagraph("ab\u{202E}cd\u{202C}ef")
+    expect(overridden.line(overridden.range).visualText() == "ab\u{202E}\u{202C}dcef")
+    // An isolate's content resolves apart from what is around it.
+    let text = "\u{5D0} \u{2066}abc 1\u{2069} \u{5D1}"
+    let isolated = BidiParagraph(text)
+    expect(isolated.level == 1)
+    expect(isolated.level(at: String.Index(utf8Offset: 6)) == 2)
+    expect(isolated.level(at: String.Index(utf8Offset: 3)) == 1, "the LRI is of the outside")
+    // FSI takes the direction of its first strong character.
+    let first = BidiParagraph("abc \u{2068}\u{5D0}b\u{2069}")
+    expect(first.level(at: String.Index(utf8Offset: 7)) == 1)
+    expect(first.level(at: String.Index(utf8Offset: 9)) == 2)
+}
+
+@test
+fn embeddingsStopAtTheDeepestLevel() {
+    // 63 RLEs reach level 125; those past it are overflow, and their PDFs too.
+    let embedded = BidiParagraph("\u{202B}".repeated(70) + "a" + "\u{202C}".repeated(70) + "b")
+    expect(embedded.level(at: String.Index(utf8Offset: 210)) == 126)
+    expect(embedded.level(at: String.Index(utf8Offset: 421)) == 0)
+    // 62 LRIs reach level 124; an RLE inside an overflowing isolate is passed over.
+    let isolates = "\u{2066}".repeated(65) + "\u{202B}a" + "\u{2069}".repeated(65) + "b"
+    let isolated = BidiParagraph(isolates)
+    expect(isolated.level(at: String.Index(utf8Offset: 198)) == 124)
+    expect(isolated.level(at: String.Index(utf8Offset: isolates.utf8Count - 1)) == 0)
+}
+
+@test
+fn aParagraphSeparatorInsideAParagraphEndsWhatIsEmbedded() {
+    let paragraph = BidiParagraph("\u{202B}a\nb")
+    expect(paragraph.level(at: String.Index(utf8Offset: 3)) == 2)
+    expect(paragraph.level(at: String.Index(utf8Offset: 4)) == 0)
+    expect(paragraph.level(at: String.Index(utf8Offset: 5)) == 0)
+}
+
+@test
+fn textIsSplitIntoParagraphsAfterEachSeparator() {
+    let text = "abc\r\n\u{5D0}\u{5D1}\rdef\u{2029}\u{1C}ghi"
+    var pieces: String[>..] = []
+    var levels: Int[>..] = []
+    for paragraph in text.bidiParagraphs() {
+        pieces.append(text[paragraph.range].toString())
+        levels.append(paragraph.level)
+    }
+    expect(pieces == ["abc\r\n", "\u{5D0}\u{5D1}\r", "def\u{2029}", "\u{1C}", "ghi"])
+    expect(levels == [0, 1, 0, 0, 0])
+    expect("".bidiParagraphs().count == 0)
+    expect("x\n".bidiParagraphs().count == 1)
+    let given = "abc\ndef".bidiParagraphs(direction: .RightToLeft)
+    expect(given[1].level == 1)
+    expect(given[1].level(at: String.Index(utf8Offset: 5)) == 2)
+}
+
+@test
+fn runsCompareAndDescribeThemselves() {
+    let run = BidiRun(range: String.Index(utf8Offset: 2)..<String.Index(utf8Offset: 5), level: 3)
+    expect(run.direction == .RightToLeft)
+    expect(run.debugDescription() == "BidiRun(2..<5, level 3)")
+    expect(run != BidiRun(range: run.range, level: 1))
+    expect(run != BidiRun(range: String.Index(utf8Offset: 2)..<String.Index(utf8Offset: 6), level: 3))
+}
+
+/// Text of every kind of class, brackets among them.
+let bidiTexts: Gen<String> = Gen.element(of: [
+    "a", "b", "\u{5D0}", "\u{627}", "1", "\u{663}", "+", "$", ",", "\u{301}", "\u{AD}", " ", "\t", "!", "(", ")",
+    "[", "]", "\u{202A}", "\u{202B}", "\u{202C}", "\u{202D}", "\u{202E}", "\u{2066}", "\u{2067}", "\u{2068}",
+    "\u{2069}", "\u{2329}", "\u{3009}",
+] as String[>..]).array(count: 0...24).map { $0.joined() }
+
+@test
+fn everyLineShowsEachOfItsScalarsOnce() {
+    forAll(bidiTexts, Gen.number(in: 0...24), cases: 400) { (text: String, cut: Int) in
+        let paragraph = BidiParagraph(text)
+        let scalars = scalarsByOffset(text)
+        let at = scalars.count == 0 ? 0 : scalars[cut % scalars.count].0
+        for range in [paragraph.range, text.startIndex..<String.Index(utf8Offset: at), String.Index(utf8Offset: at)..<text.endIndex] {
+            let line = paragraph.line(range)
+            var covered = 0
+            for run in line.runs {
+                expect(run.level >= paragraph.level && run.level <= 126)
+                covered += run.range.upperBound.utf8Offset - run.range.lowerBound.utf8Offset
+            }
+            expect(covered == range.upperBound.utf8Offset - range.lowerBound.utf8Offset)
+            expect(line.visualText().count == text[range].count)
+        }
+    }
+}

@@ -1,0 +1,1460 @@
+module Sable.Text
+
+// The Unicode Bidirectional Algorithm (UAX #9, Unicode 16): the order in
+// which text of mixed direction is shown. Each scalar has a Bidi_Class:
+// Hebrew and Arabic letters are right-to-left, Latin ones left-to-right,
+// digits, punctuation and spaces take a direction from what is around them,
+// and the explicit formatting characters (U+202A to U+202E, U+2066 to
+// U+2069) embed, override and isolate. A paragraph's scalars resolve to
+// embedding levels, even for left-to-right and odd for right-to-left:
+// the paragraph's own level (P2–P3, or given), the explicit levels (X1–X8),
+// with what X9 removes left out, the isolating run sequences (X10, BD13), the
+// weak types (W1–W7), the bracket pairs (BD16, N0) and other neutrals
+// (N1–N2), and the implicit levels (I1–I2). A line of the paragraph then
+// has its trailing whitespace put back at the paragraph's level (L1), and
+// its runs of a level reversed from the highest level down (L2); a scalar
+// shown right-to-left is shown as its mirror image, if it has one (L4).
+//
+// A paragraph keeps a level for each byte of its text, so that a level is
+// found where its scalar is; one whose scalars all resolve to its own level
+// (text of one direction, without explicit formatting) keeps nothing but
+// its range, and is known to be one from as far as its first scalar that is
+// not of that direction. A line looks for nothing but its trailing white
+// space: L1's tabs and paragraph separators are the paragraph's. A paragraph
+// without explicit formatting, or what X9 removes, is one isolating run
+// sequence, resolved where its levels are kept; the arrays the rest need are
+// kept from one paragraph of a text to the next (BidiScratch).
+
+/// The direction text is read in: a paragraph's, given or found from its
+/// text, and a run's.
+///
+/// ```sable
+/// assert(BidiParagraph("שלום").direction == .RightToLeft)
+/// assert(BidiParagraph("hello").direction == .LeftToRight)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum TextDirection {
+    /// Left to right, as Latin, Greek or Cyrillic: an even level.
+    LeftToRight
+    /// Right to left, as Hebrew or Arabic: an odd level.
+    RightToLeft
+}
+
+/// A scalar's Bidi_Class (UAX #9, Table 4): what the bidirectional
+/// algorithm makes of it, as `Char.bidiClass` gives it.
+///
+/// ```sable
+/// assert('a'.bidiClass == .LeftToRight)
+/// assert('א'.bidiClass == .RightToLeft)
+/// assert('٣'.bidiClass == .ArabicNumber)
+/// assert(BidiClass.EuropeanNumber.abbreviation == "EN")
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum BidiClass: U8 {
+    /// L: a strong left-to-right character, as a Latin letter.
+    LeftToRight
+    /// R: a strong right-to-left character, as a Hebrew letter.
+    RightToLeft
+    /// AL: a strong right-to-left character of the Arabic scripts.
+    ArabicLetter
+    /// EN: a European digit, '0' to '9' and their like.
+    EuropeanNumber
+    /// ES: a plus or minus sign.
+    EuropeanSeparator
+    /// ET: what follows or precedes a number: '#', '$', '%', '°'.
+    EuropeanTerminator
+    /// AN: an Arabic-Indic digit and its like.
+    ArabicNumber
+    /// CS: what separates the digits of a number: ',', '.', '/', ':'.
+    CommonSeparator
+    /// NSM: a nonspacing or enclosing mark, which takes its base's.
+    NonspacingMark
+    /// BN: a control or format character the algorithm passes over.
+    BoundaryNeutral
+    /// B: a paragraph separator, as a line feed.
+    ParagraphSeparator
+    /// S: a segment separator, as a tab.
+    SegmentSeparator
+    /// WS: white space.
+    WhiteSpace
+    /// ON: another neutral: most punctuation and symbols.
+    OtherNeutral
+    /// LRE: U+202A LEFT-TO-RIGHT EMBEDDING.
+    LeftToRightEmbedding
+    /// LRO: U+202D LEFT-TO-RIGHT OVERRIDE.
+    LeftToRightOverride
+    /// RLE: U+202B RIGHT-TO-LEFT EMBEDDING.
+    RightToLeftEmbedding
+    /// RLO: U+202E RIGHT-TO-LEFT OVERRIDE.
+    RightToLeftOverride
+    /// PDF: U+202C POP DIRECTIONAL FORMATTING.
+    PopDirectionalFormat
+    /// LRI: U+2066 LEFT-TO-RIGHT ISOLATE.
+    LeftToRightIsolate
+    /// RLI: U+2067 RIGHT-TO-LEFT ISOLATE.
+    RightToLeftIsolate
+    /// FSI: U+2068 FIRST STRONG ISOLATE.
+    FirstStrongIsolate
+    /// PDI: U+2069 POP DIRECTIONAL ISOLATE.
+    PopDirectionalIsolate
+
+    /// The standard's abbreviation: "L" for LeftToRight.
+    public var abbreviation: String {
+        get {
+            let names = "L  R  AL EN ES ET AN CS NSMBN B  S  WS ON LRELRORLERLOPDFLRIRLIFSIPDI"
+            let at = Int(self as U8) * 3
+            return names.slice(from: at, to: at + 3).trimmed()
+        }
+    }
+}
+
+extension Char {
+    /// The scalar's Bidi_Class, from Unicode's tables; a code point not yet
+    /// assigned has its block's default (R in the Hebrew block, AL in the
+    /// Arabic ones, L elsewhere).
+    ///
+    /// ```sable
+    /// assert('A'.bidiClass == .LeftToRight)
+    /// assert('ب'.bidiClass == .ArabicLetter)
+    /// assert(' '.bidiClass == .WhiteSpace)
+    /// assert('\u{2067}'.bidiClass == .RightToLeftIsolate)
+    /// ```
+    public var bidiClass: BidiClass => (bidiClassOf(self.codePoint) & 31) as BidiClass
+
+    /// The scalar's mirror image, what it is shown as in right-to-left text
+    /// (Bidi_Mirroring_Glyph): ')' for '(', '»' for '«'; none for a scalar
+    /// that has none. Each bracket's pair is its mirror (Bidi_Paired_Bracket).
+    ///
+    /// ```sable
+    /// assert('('.bidiMirror == ')')
+    /// assert('≤'.bidiMirror == '≥')
+    /// assert('a'.bidiMirror == none)
+    /// ```
+    public var bidiMirror: Char? {
+        get {
+            let value = bidiMirrorOf(self.codePoint)
+            return value == 0 ? none : Char.fromCodePoint(self.codePoint + value - 4096)
+        }
+    }
+}
+
+/// A run of a paragraph or a line: scalars next to each other that
+/// resolve to the same level, and so are shown in one direction.
+///
+/// ```sable
+/// let text = "abc אבג"
+/// let run = BidiParagraph(text).runs[1]
+/// assert(text[run.range].toString() == "אבג")
+/// assert(run.level == 1 && run.direction == .RightToLeft)
+/// assert(run == BidiRun(range: String.Index(utf8Offset: 4)..<text.endIndex, level: 1))
+/// ```
+public struct BidiRun: Equatable, Debug {
+    // Where the run starts and ends, in bytes, and its level, as small as
+    // they go: a line has a run for each change of level.
+    let start: U32
+    let end: U32
+    let embedding: U8
+
+    /// The run of the range, at the level.
+    public init(range: Range<String.Index>, level: Int) {
+        precondition(range.upperBound.utf8Offset <= 0xFFFF_FFFF && level >= 0 && level <= 126,
+            "a run of \(range.lowerBound.utf8Offset)..<\(range.upperBound.utf8Offset) at level \(level)")
+        self.start = U32(range.lowerBound.utf8Offset)
+        self.end = U32(range.upperBound.utf8Offset)
+        self.embedding = U8(level)
+    }
+
+    init(_ start: Int, _ end: Int, _ level: U8) {
+        self.start = U32(start)
+        self.end = U32(end)
+        self.embedding = level
+    }
+
+    /// Where the run is in the text.
+    public var range: Range<String.Index> => String.Index(utf8Offset: Int(start))..<String.Index(utf8Offset: Int(end))
+
+    /// The run's embedding level: even for left to right, odd for right to
+    /// left.
+    public var level: Int => Int(embedding)
+
+    /// The direction the run is shown in.
+    public var direction: TextDirection => embedding % 2 == 0 ? .LeftToRight : .RightToLeft
+
+    public operator == (lhs: BidiRun, rhs: BidiRun) -> Bool {
+        return lhs.start == rhs.start && lhs.end == rhs.end && lhs.embedding == rhs.embedding
+    }
+
+    public fn debugDescription() -> String {
+        return "BidiRun(\(start)..<\(end), level \(embedding))"
+    }
+}
+
+/// A line of a paragraph, as it is shown: its runs from left to right
+/// (L1–L2). A run that is right-to-left is shown with its scalars from the
+/// last to the first, each as its mirror image where it has one
+/// (`Char.bidiMirror`, L4).
+///
+/// ```sable
+/// let text = "1. אבג"
+/// let paragraph = BidiParagraph(text, direction: .RightToLeft)
+/// let line = paragraph.line(paragraph.range)
+/// assert(line.runs.count == 2)
+/// assert(text[line.runs[0].range].toString() == ". אבג")
+/// assert(line.visualText() == "גבא .1")
+/// ```
+public struct BidiLine {
+    /// The text the line is of.
+    public let text: String
+
+    /// The line's runs, from left to right.
+    public let runs: BidiRun[>..]
+
+    /// The line's scalars in the order they are shown, left to right, those
+    /// right-to-left mirrored: what a display that lays out each scalar on
+    /// its own would show. (Combining marks of a right-to-left run end up
+    /// before their base: L3 is a renderer's.)
+    ///
+    /// ```sable
+    /// let paragraph = BidiParagraph("abc (אבג) def")
+    /// let line = paragraph.line(paragraph.range)
+    /// assert(line.visualText() == "abc (גבא) def")
+    /// let hebrew = BidiParagraph("אבג (1-2)", direction: .RightToLeft)
+    /// assert(hebrew.line(hebrew.range).visualText() == "(1-2) גבא")
+    /// ```
+    public fn visualText() -> String {
+        unsafe {
+            var output = StringWriter.allocate(capacity: runs.count == 0 ? 0 : Int(runs[runs.count - 1].end))
+            for run in runs {
+                let start = Int(run.start)
+                let end = Int(run.end)
+                if run.embedding % 2 == 0 {
+                    output.append(utf8: text, from: start, to: end)
+                    continue
+                }
+                var at = end
+                while at > start {
+                    at -= 1
+                    while (text.utf8[at] & 0xC0) == 0x80 {
+                        at -= 1
+                    }
+                    let (code, _) = scalarIn(textWindow(text, at, end))
+                    let mirror = bidiMirrorOf(code)
+                    output.append(codePoint: mirror == 0 ? code : code + mirror - 4096)
+                }
+            }
+            return output.finish()
+        }
+    }
+}
+
+/// A paragraph of text with its scalars' embedding levels resolved by the
+/// Unicode Bidirectional Algorithm (UAX #9): what a layout engine shapes a
+/// run at a time (`runs`, in logical order) and lays out a line at a time
+/// (`line(_:)`, in visual order).
+///
+/// The paragraph's level is given, or found from its first strong
+/// character (P2–P3). Text of several paragraphs is split at its paragraph
+/// separators first, by `String.bidiParagraphs`; one inside a paragraph
+/// ends what is embedded, overridden or isolated before it (X8).
+///
+/// ```sable
+/// let paragraph = BidiParagraph("car means אוטו!")
+/// assert(paragraph.direction == .LeftToRight)
+/// assert(paragraph.runs.count == 3)
+/// assert(paragraph.runs[1].direction == .RightToLeft)
+/// assert(BidiParagraph("שלום world").level == 1)
+/// assert(BidiParagraph("123", direction: .RightToLeft).level(at: "123".startIndex) == 2)
+/// ```
+public struct BidiParagraph {
+    /// The text the paragraph is of.
+    public let text: String
+
+    /// Where the paragraph is in the text.
+    public let range: Range<String.Index>
+
+    /// The paragraph embedding level: 0 for left to right, 1 for right to
+    /// left.
+    public let level: Int
+
+    // Each byte's level, the same for each byte of a scalar, + 128 for a
+    // scalar that L1 puts at the paragraph's level at the end of a line
+    // (white space, isolates and what X9 removes); empty when every scalar
+    // is at the paragraph's level. A tab or a paragraph separator, and the
+    // white space before it, are at the paragraph's level already (L1).
+    let levels: U8[>..]
+
+    /// The paragraph that is the whole text, of the direction given, or of
+    /// its first strong character's (left to right when there is none).
+    public init(_ text: String, direction: TextDirection? = none) {
+        self.init(text, in: text.startIndex..<text.endIndex, direction: direction)
+    }
+
+    /// The paragraph that is the range of the text: indices and runs are of
+    /// the whole text.
+    public init(_ text: String, in range: Range<String.Index>, direction: TextDirection? = none) {
+        var scratch = BidiScratch()
+        self.init(text, in: range, direction: direction, scratch: &scratch)
+    }
+
+    /// The paragraph, resolved with the scratch arrays given, which are
+    /// given back for the next.
+    init(_ text: String, in range: Range<String.Index>, direction: TextDirection?, scratch: inout BidiScratch) {
+        let start = range.lowerBound.utf8Offset
+        let end = range.upperBound.utf8Offset
+        precondition(start >= 0 && start <= end && end <= text.utf8Count && end <= 0xFFFF_FFFF,
+            "a paragraph of \(start)..<\(end) of a text of \(text.utf8Count) bytes")
+        var given = -1
+        if let wanted = direction {
+            given = wanted == .LeftToRight ? 0 : 1
+        }
+        self.text = text
+        self.range = range
+        let uniform = bidiUniformLevel(text, start, end, given)
+        if uniform >= 0 {
+            self.level = uniform
+            self.levels = []
+            return
+        }
+        var resolver = BidiResolver(text, start, end, &scratch)
+        let level = given >= 0 ? given : resolver.firstStrong(from: 0, to: resolver.count) == 1 ? 1 : 0
+        resolver.resolve(U8(level))
+        self.level = level
+        self.levels = resolver.byteLevels(start, end)
+        resolver.giveBack(&scratch)
+    }
+
+    /// The direction of the paragraph's level.
+    public var direction: TextDirection => level % 2 == 0 ? .LeftToRight : .RightToLeft
+
+    /// The level the scalar at the index resolves to (I1–I2): a tab or a
+    /// paragraph separator, and the white space before it, at the
+    /// paragraph's level (L1), and a character X9 removes at the level of
+    /// the one before it, or the paragraph's. The level of a line's
+    /// trailing white space is `line(_:)`'s.
+    ///
+    /// ```sable
+    /// let text = "abc אבג"
+    /// let paragraph = BidiParagraph(text)
+    /// assert(paragraph.level(at: text.startIndex) == 0)
+    /// assert(paragraph.level(at: String.Index(utf8Offset: 4)) == 1)
+    /// ```
+    public fn level(at index: String.Index) -> Int {
+        precondition(index >= range.lowerBound && index < range.upperBound, "\(index.utf8Offset) is not in the paragraph")
+        if levels.count == 0 {
+            return level
+        }
+        return Int(levels[index.utf8Offset - range.lowerBound.utf8Offset] & 127)
+    }
+
+    /// The paragraph's runs of one level each, in logical order: the
+    /// pieces a shaper takes one at a time, each in its direction.
+    ///
+    /// ```sable
+    /// let text = "one שתיים three"
+    /// var pieces: String[>..] = []
+    /// for run in BidiParagraph(text).runs {
+    ///     pieces.append("\(text[run.range]):\(run.level)")
+    /// }
+    /// assert(pieces == ["one :0", "שתיים:1", " three:0"])
+    /// ```
+    public var runs: BidiRun[>..] {
+        get {
+            let count = range.upperBound.utf8Offset - range.lowerBound.utf8Offset
+            return self.runs(from: 0, to: count, trailing: count)
+        }
+    }
+
+    /// The line that is the range of the paragraph, with its runs in the
+    /// order they are shown (L1–L2): its trailing white space at the
+    /// paragraph's level, and each run of a level or more reversed, from
+    /// the highest level down to the lowest odd one.
+    ///
+    /// ```sable
+    /// let text = "abc אבג דהו def"
+    /// let paragraph = BidiParagraph(text)
+    /// var shown: String[>..] = []
+    /// for run in paragraph.line(paragraph.range).runs {
+    ///     shown.append(text[run.range].toString())
+    /// }
+    /// assert(shown == ["abc ", "אבג דהו", " def"])
+    /// ```
+    public fn line(_ lineRange: Range<String.Index>) -> BidiLine {
+        precondition(lineRange.lowerBound >= range.lowerBound && lineRange.upperBound <= range.upperBound,
+            "\(lineRange.lowerBound.utf8Offset)..<\(lineRange.upperBound.utf8Offset) is not in the paragraph")
+        let base = range.lowerBound.utf8Offset
+        let from = lineRange.lowerBound.utf8Offset - base
+        let to = lineRange.upperBound.utf8Offset - base
+        var trailing = to
+        if levels.count > 0 {
+            while trailing > from && levels[trailing - 1] >= 128 {
+                trailing -= 1
+            }
+        }
+        var runs = self.runs(from: from, to: to, trailing: trailing)
+        bidiReorder(&runs)
+        return BidiLine { text: text, runs: runs }
+    }
+
+    /// The runs, in logical order, of the bytes from 'from' to 'to' of the
+    /// paragraph, those from 'trailing' at the paragraph's level.
+    fn runs(from: Int, to: Int, trailing: Int) -> BidiRun[>..] {
+        var found: BidiRun[>..] = []
+        if from == to {
+            return found
+        }
+        let base = range.lowerBound.utf8Offset
+        if levels.count == 0 {
+            found.reserveCapacity(1)
+            found.append(BidiRun(base + from, base + to, U8(level)))
+            return found
+        }
+        let paragraphLevel = U8(level)
+        // How many there are, and then each.
+        var count = 1
+        var previous = from < trailing ? levels[from] & 127 : paragraphLevel
+        var i = from + 1
+        while i < trailing {
+            let here = levels[i] & 127
+            if here != previous {
+                count += 1
+                previous = here
+            }
+            i += 1
+        }
+        if trailing < to && previous != paragraphLevel {
+            count += 1
+        }
+        found.reserveCapacity(count)
+        var first = from
+        previous = from < trailing ? levels[from] & 127 : paragraphLevel
+        i = from + 1
+        while i < trailing {
+            let here = levels[i] & 127
+            if here != previous {
+                found.append(BidiRun(base + first, base + i, previous))
+                first = i
+                previous = here
+            }
+            i += 1
+        }
+        if trailing < to && previous != paragraphLevel {
+            found.append(BidiRun(base + first, base + trailing, previous))
+            first = trailing
+            previous = paragraphLevel
+        }
+        found.append(BidiRun(base + first, base + to, previous))
+        return found
+    }
+}
+
+extension String {
+    /// The text's paragraphs (P1), each resolved: a paragraph ends after
+    /// each paragraph separator (Bidi_Class B: a line feed, a carriage
+    /// return not before one, U+0085, U+2029 and the information
+    /// separators U+001C to U+001E). Empty text is no paragraph.
+    ///
+    /// ```sable
+    /// let text = "abc\nאבג"
+    /// let paragraphs = text.bidiParagraphs()
+    /// assert(paragraphs.count == 2)
+    /// assert(paragraphs[0].level == 0)
+    /// assert(paragraphs[1].level == 1)
+    /// assert(text[paragraphs[1].range].toString() == "אבג")
+    /// ```
+    public fn bidiParagraphs(direction: TextDirection? = none) -> BidiParagraph[>..] {
+        var found: BidiParagraph[>..] = []
+        let end = self.utf8Count
+        var count = 0
+        var i = 0
+        while i < end {
+            let next = self.bidiParagraphEnd(from: i)
+            count += 1
+            i = next
+        }
+        found.reserveCapacity(count)
+        // What resolving one leaves, for the next.
+        var scratch = BidiScratch()
+        i = 0
+        while i < end {
+            let next = self.bidiParagraphEnd(from: i)
+            found.append(BidiParagraph(self, in: String.Index(utf8Offset: i)..<String.Index(utf8Offset: next), direction: direction,
+                scratch: &scratch))
+            i = next
+        }
+        return found
+    }
+
+    /// Where the paragraph from the byte offset ends: after its separator,
+    /// or at the end.
+    fn bidiParagraphEnd(from start: Int) -> Int {
+        let end = self.utf8Count
+        let bytes = self.utf8
+        var i = start
+        while i < end {
+            // A separator's first byte is below 0x20, or 0xC2 or 0xE2
+            // (tools/unicode-tables.py checks): eight bytes with none are
+            // passed over at once.
+            if end - i >= 8 {
+                let word = bytes.readU64(at: i, endian: .Little)
+                let ones: U64 = 0x0101_0101_0101_0101
+                let high: U64 = 0x8080_8080_8080_8080
+                let low = (word &- ones &* 0x20) & ~word
+                let c2 = word ^ (ones &* 0xC2)
+                let e2 = word ^ (ones &* 0xE2)
+                if ((low | (c2 &- ones) & ~c2 | (e2 &- ones) & ~e2) & high) == 0 {
+                    i += 8
+                    continue
+                }
+            }
+            let byte = bytes[i]
+            if byte >= 0x20 && byte != 0xC2 && byte != 0xE2 {
+                i += 1
+                continue
+            }
+            let (code, width) = scalarIn(textWindow(self, i, end))
+            i += width
+            if bidiClassOf(code) == bidiB && !(code == 0x0D && i < end && bytes[i] == 0x0A) {
+                return i
+            }
+        }
+        return end
+    }
+}
+
+// The classes X9 removes: LRE, LRO, RLE, RLO, PDF and BN.
+const bidiRemovedMask: U32 = 0x7_C200
+
+// The classes L1 puts back at the paragraph's level before a separator and
+// at a line's end: WS, the isolates, and what X9 removes.
+const bidiTrailingMask: U32 = 0x7F_D200
+
+// The isolate initiators: LRI, RLI and FSI.
+const bidiInitiatorMask: U32 = 0x38_0000
+
+// The neutral and isolate types of N1: B, S, WS, ON, LRI, RLI, FSI and PDI.
+const bidiNeutralMask: U32 = 0x78_3C00
+
+// The classes that are strong right-to-left or numbers: R, AL, EN and AN.
+const bidiRightOrNumberMask: U32 = 0x4E
+
+// The classes of explicit formatting, from LRE to PDI.
+const bidiExplicitMask: U32 = 0x7F_C000
+
+// What keeps a paragraph of level 0 from being at it throughout: R, AL and
+// AN; and one of level 1: L, EN and AN.
+const bidiLeftLevelMask: U32 = 0x46
+const bidiRightLevelMask: U32 = 0x49
+
+/// The level of a paragraph whose every scalar resolves to it, which keeps
+/// nothing; -1 for one whose levels must be resolved. At level 0 that is
+/// text with nothing right-to-left, no Arabic number and no explicit
+/// formatting; at level 1, text with nothing left-to-right, no number and
+/// no explicit formatting. 'given' is the paragraph's level, or -1 for the
+/// first strong character's (P2–P3), which there is no isolate to pass
+/// over in text without explicit formatting. It stops at the first scalar
+/// that rules a uniform level out.
+fn bidiUniformLevel(_ text: String, _ start: Int, _ end: Int, _ given: Int) -> Int {
+    let ascii = bidiClassLow.utf8
+    var level = given
+    var seen: U32 = 0
+    var i = start
+    while i < end {
+        let word = textWindow(text, i, end)
+        var kinds: U32 = 0
+        if (word & 0x8080_8080_8080_8080) == 0 && end - i >= 8 {
+            var bytes = word
+            for _ in 0..<8 {
+                kinds |= 1 << U32((ascii[Int(bytes & 0x7F)] - 48) & 31)
+                bytes >>= 8
+            }
+            i += 8
+        } else if (word & 0x80) == 0 {
+            kinds = 1 << U32((ascii[Int(word & 0x7F)] - 48) & 31)
+            i += 1
+        } else {
+            let (code, width) = scalarIn(word)
+            kinds = 1 << U32(bidiClassOf(code) & 31)
+            i += width
+        }
+        if level < 0 {
+            // Eight ASCII bytes have no R, and a separator before their L
+            // leaves the level 0 as the L does.
+            if (kinds & (1 << U32(bidiL) | 1 << U32(bidiB))) != 0 {
+                level = 0
+            } else if (kinds & (1 << U32(bidiR) | 1 << U32(bidiAL))) != 0 {
+                level = 1
+            }
+        }
+        seen |= kinds
+        if (seen & (bidiExplicitMask | 1 << U32(bidiAN))) != 0 || level == 0 && (seen & bidiLeftLevelMask) != 0
+            || level == 1 && (seen & bidiRightLevelMask) != 0 {
+            return -1
+        }
+    }
+    return level < 0 ? 0 : level
+}
+
+/// L2: the runs, in logical order, reordered from left to right.
+fn bidiReorder(_ runs: inout BidiRun[>..]) {
+    var highest: U8 = 0
+    var lowestOdd: U8 = 127
+    for run in runs {
+        if run.embedding > highest {
+            highest = run.embedding
+        }
+        if run.embedding % 2 == 1 && run.embedding < lowestOdd {
+            lowestOdd = run.embedding
+        }
+    }
+    var level = highest
+    while level >= lowestOdd {
+        var i = 0
+        while i < runs.count {
+            if runs[i].embedding < level {
+                i += 1
+                continue
+            }
+            var end = i + 1
+            while end < runs.count && runs[end].embedding >= level {
+                end += 1
+            }
+            var low = i
+            var high = end - 1
+            while low < high {
+                runs.swapAt(low, high)
+                low += 1
+                high -= 1
+            }
+            i = end
+        }
+        level -= 1
+    }
+}
+
+/// The arrays a paragraph is resolved with, kept for the next paragraph of a
+/// text: those of BidiResolver of the same names.
+struct BidiScratch {
+    var classes: U8[>..] = []
+    var brackets: I32[>..] = []
+    var matching: I32[>..] = []
+    var sequence: I32[>..] = []
+    var work: U8[>..] = []
+    var pairs: I32[>..] = []
+    var openings: I32[>..] = []
+    var explicit: U8[>..] = []
+}
+
+/// What resolving a paragraph's levels works with: the paragraph's scalars,
+/// and the isolating run sequence it is resolving.
+struct BidiResolver {
+    let text: String
+    // How many scalars; each one's class as bidiClassOf gives it, which
+    // only a paragraph with explicit formatting or what X9 removes needs.
+    var count = 0
+    var classes: U8[>..] = []
+    // The brackets in order, three numbers each: the place, the code point,
+    // and 32 for an opening one or 64 for a closing one, + 128 for each
+    // nonspacing mark right after it.
+    var brackets: I32[>..] = []
+    // The bit of each class some scalar has (1 << class), and whether a
+    // bracket is among them.
+    var seen: U32 = 0
+    var hasBrackets = false
+    // The same of the scalars that are not ASCII.
+    var wideSeen: U32 = 0
+    // Each scalar's type as the rules leave it: its class, to begin with.
+    var types: U8[>..] = []
+    var levels: U8[>..] = []
+    // For an isolate initiator, its matching PDI (or the count, for none);
+    // for a PDI, its initiator (or -1). Empty without isolates.
+    var matching: I32[>..] = []
+    // The isolating run sequence being resolved: its scalars, and their types.
+    var sequence: I32[>..] = []
+    var work: U8[>..] = []
+    // The bracket pairs of the sequence, four numbers each: the opening's
+    // place and the closing's, and where each is in 'brackets'; and the
+    // openings not yet closed, three each: the closing bracket that pairs
+    // with it, its place, and where it is in 'brackets'.
+    var pairs: I32[>..] = []
+    var openings: I32[>..] = []
+    var paragraphLevel: U8 = 0
+    // The explicit levels' scratch array, of a paragraph that is not whole.
+    var explicit: U8[>..] = []
+    // Whether the sequence is the whole paragraph, and 'sequence' unused;
+    // how many of 'work' are the sequence's.
+    var whole = false
+    var length = 0
+
+    init(_ text: String, _ start: Int, _ end: Int, _ scratch: inout BidiScratch) {
+        self.text = text
+        Memory.swap(&classes, &scratch.classes)
+        Memory.swap(&matching, &scratch.matching)
+        Memory.swap(&sequence, &scratch.sequence)
+        Memory.swap(&work, &scratch.work)
+        Memory.swap(&pairs, &scratch.pairs)
+        Memory.swap(&openings, &scratch.openings)
+        Memory.swap(&explicit, &scratch.explicit)
+        // As many as there are scalars: the bytes that do not continue one.
+        var count = end - start
+        var at = start
+        while at < end {
+            let word = textWindow(text, at, end)
+            count -= (word & ~(word << 1) & 0x8080_8080_8080_8080).popCount
+            at += 8
+        }
+        // A byte each: the levels are made of them, in place, for the whole
+        // paragraph.
+        var types = U8[>..](repeating: 0, count: end - start)
+        var brackets: I32[>..] = []
+        Memory.swap(&brackets, &scratch.brackets)
+        brackets.removeAll(keepingCapacity: true)
+        let ascii = bidiClassLow.utf8
+        var seen: U32 = 0
+        var wideSeen: U32 = 0
+        var i = start
+        var n = 0
+        while i < end {
+            let word = textWindow(text, i, end)
+            if (word & 0x8080_8080_8080_8080) == 0 && end - i >= 8 {
+                // Eight ASCII bytes, none of them a bracket: these, and
+                // the rest of them one at a time.
+                var bytes = word
+                var plain = true
+                for at in 0..<8 {
+                    let value = ascii[Int(bytes & 0x7F)] - 48
+                    if value >= 32 {
+                        plain = false
+                        break
+                    }
+                    types[n + at] = value
+                    seen |= 1 << U32(value)
+                    bytes >>= 8
+                }
+                if plain {
+                    i += 8
+                    n += 8
+                    continue
+                }
+            }
+            var value: U8 = 0
+            var width = 1
+            var code = Int(word & 0x7F)
+            if (word & 0x80) == 0 {
+                value = ascii[code] - 48
+            } else {
+                let (scalar, length) = scalarIn(word)
+                code = scalar
+                value = bidiClassOf(code)
+                width = length
+                wideSeen |= 1 << U32(value & 31)
+            }
+            let kind = value & 31
+            if value >= 32 {
+                brackets.append(I32(n))
+                brackets.append(I32(code))
+                brackets.append(I32(value & 96))
+            } else if kind == bidiNSM && brackets.count > 0 {
+                // A mark right after a bracket, or after the marks after one.
+                let last = brackets.count - 3
+                if Int(brackets[last]) + Int(brackets[last + 2] >> 7) + 1 == n {
+                    brackets[last + 2] += 128
+                }
+            }
+            types[n] = kind
+            seen |= 1 << U32(value & 31)
+            i += width
+            n += 1
+        }
+        self.seen = seen
+        self.wideSeen = wideSeen
+        self.hasBrackets = brackets.count > 0
+        self.count = count
+        self.types = types
+        self.brackets = brackets
+    }
+
+    /// The scratch arrays given back, emptied, for the next paragraph.
+    mutating fn giveBack(_ scratch: inout BidiScratch) {
+        classes.removeAll(keepingCapacity: true)
+        brackets.removeAll(keepingCapacity: true)
+        matching.removeAll(keepingCapacity: true)
+        sequence.removeAll(keepingCapacity: true)
+        pairs.removeAll(keepingCapacity: true)
+        openings.removeAll(keepingCapacity: true)
+        // A whole paragraph's types became its levels, and its work buffer
+        // was left where they were.
+        if whole {
+            Memory.swap(&work, &types)
+        }
+        work.removeAll(keepingCapacity: true)
+        explicit.removeAll(keepingCapacity: true)
+        Memory.swap(&explicit, &scratch.explicit)
+        Memory.swap(&classes, &scratch.classes)
+        Memory.swap(&brackets, &scratch.brackets)
+        Memory.swap(&matching, &scratch.matching)
+        Memory.swap(&sequence, &scratch.sequence)
+        Memory.swap(&work, &scratch.work)
+        Memory.swap(&pairs, &scratch.pairs)
+        Memory.swap(&openings, &scratch.openings)
+    }
+
+    var hasIsolates: Bool => (seen & (bidiInitiatorMask | 1 << U32(bidiPDI))) != 0
+
+    @inline(always)
+    fn kind(_ i: Int) -> U8 {
+        return classes[i] & 31
+    }
+
+    @inline(always)
+    fn isRemoved(_ i: Int) -> Bool {
+        return bidiIn(bidiRemovedMask, classes[i] & 31)
+    }
+
+    /// P2–P3 from scalar 'from' to 'to': 0 for a first strong character
+    /// that is L, 1 for R or AL, -1 for none; what is isolated is passed
+    /// over, and a paragraph separator ends the search.
+    fn firstStrong(from: Int, to: Int) -> Int {
+        var depth = 0
+        var i = from
+        while i < to {
+            let kind = types[i]
+            if bidiIn(bidiInitiatorMask, kind) {
+                depth += 1
+            } else if kind == bidiPDI {
+                if depth > 0 {
+                    depth -= 1
+                }
+            } else if kind == bidiB {
+                return -1
+            } else if depth == 0 {
+                if kind == bidiL {
+                    return 0
+                }
+                if kind == bidiR || kind == bidiAL {
+                    return 1
+                }
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    /// Every scalar's level, at the paragraph level given.
+    mutating fn resolve(_ level: U8) {
+        paragraphLevel = level
+        if (seen & (bidiExplicitMask | 1 << U32(bidiBN))) == 0 {
+            // Every explicit level is the paragraph's, and nothing is
+            // removed: the paragraph is one level run and one sequence, its
+            // types resolved where its levels will be.
+            whole = true
+            Memory.swap(&work, &types)
+            length = count
+            let direction = level % 2 == 0 ? bidiL : bidiR
+            resolveWork(level, direction, direction)
+            Memory.swap(&levels, &work)
+            return
+        }
+        classes.append(repeating: 0, count: count)
+        for i in 0..<count {
+            classes[i] = types[i]
+        }
+        var b = 0
+        while b < brackets.count {
+            classes[Int(brackets[b])] |= U8(brackets[b + 2] & 96)
+            b += 3
+        }
+        // The explicit levels in a scratch array: the resolved ones are
+        // written over the types, which are a byte each.
+        Memory.swap(&levels, &explicit)
+        levels.append(repeating: level, count: count)
+        sequence.reserveCapacity(count)
+        work.reserveCapacity(count)
+        if hasIsolates {
+            matchIsolates()
+        }
+        explicitLevels()
+        resolveSequences()
+        // I1–I2, and X9's removed characters at the level of the one before.
+        for i in 0..<count {
+            if isRemoved(i) {
+                types[i] = i == 0 ? level : types[i - 1]
+                continue
+            }
+            types[i] = bidiImplicitLevel(levels[i], types[i])
+        }
+        Memory.swap(&levels, &types)
+        Memory.swap(&types, &explicit)
+    }
+
+    /// BD9: each isolate initiator's matching PDI, and each PDI's initiator.
+    mutating fn matchIsolates() {
+        let count = self.count
+        matching.append(repeating: -1, count: count)
+        // The initiators not yet matched, in 'sequence', unused until X10.
+        var unmatched: I32[>..] = []
+        Memory.swap(&unmatched, &sequence)
+        for i in 0..<count {
+            let kind = self.kind(i)
+            if bidiIn(bidiInitiatorMask, kind) {
+                matching[i] = I32(count)
+                unmatched.append(I32(i))
+            } else if kind == bidiPDI && unmatched.count > 0 {
+                let initiator = Int(unmatched.removeLast())
+                matching[initiator] = I32(i)
+                matching[i] = I32(initiator)
+            } else if kind == bidiB {
+                unmatched.removeAll(keepingCapacity: true)
+            }
+        }
+        unmatched.removeAll(keepingCapacity: true)
+        Memory.swap(&unmatched, &sequence)
+    }
+
+    /// X1–X8: the explicit levels, and the types overrides give.
+    mutating fn explicitLevels() {
+        if (seen & bidiExplicitMask) == 0 {
+            return // nothing explicit: every level is the paragraph's
+        }
+        let count = self.count
+        // The directional status stack: a level, + 256 for an override to L,
+        // + 512 for one to R, + 1024 for an isolate.
+        // In 'sequence', unused until X10.
+        var stack: I32[>..] = []
+        Memory.swap(&stack, &sequence)
+        stack.append(I32(paragraphLevel))
+        var overflowIsolates = 0
+        var overflowEmbeddings = 0
+        var validIsolates = 0
+        for i in 0..<count {
+            let kind = self.kind(i)
+            let top = stack[stack.count - 1]
+            let topLevel = U8(top & 0xFF)
+            if kind == bidiLRI || kind == bidiRLI || kind == bidiFSI {
+                levels[i] = topLevel
+                setOverride(i, top)
+                var rightToLeft = kind == bidiRLI
+                if kind == bidiFSI {
+                    rightToLeft = firstStrong(from: i + 1, to: Int(matching[i])) == 1
+                }
+                let next = rightToLeft ? (topLevel + 1) | 1 : (topLevel + 2) & 0xFE
+                if next <= 125 && overflowIsolates == 0 && overflowEmbeddings == 0 {
+                    validIsolates += 1
+                    stack.append(I32(next) | 1024)
+                } else {
+                    overflowIsolates += 1
+                }
+            } else if kind >= bidiLRE && kind <= bidiRLO {
+                levels[i] = topLevel
+                let rightToLeft = kind == bidiRLE || kind == bidiRLO
+                let next = rightToLeft ? (topLevel + 1) | 1 : (topLevel + 2) & 0xFE
+                if next <= 125 && overflowIsolates == 0 && overflowEmbeddings == 0 {
+                    let overriding: I32 = kind == bidiLRO ? 256 : kind == bidiRLO ? 512 : 0
+                    stack.append(I32(next) | overriding)
+                } else if overflowIsolates == 0 {
+                    overflowEmbeddings += 1
+                }
+            } else if kind == bidiPDI {
+                if overflowIsolates > 0 {
+                    overflowIsolates -= 1
+                } else if validIsolates > 0 {
+                    overflowEmbeddings = 0
+                    while (stack[stack.count - 1] & 1024) == 0 {
+                        _ = stack.removeLast()
+                    }
+                    _ = stack.removeLast()
+                    validIsolates -= 1
+                }
+                let now = stack[stack.count - 1]
+                levels[i] = U8(now & 0xFF)
+                setOverride(i, now)
+            } else if kind == bidiPDF {
+                levels[i] = topLevel
+                if overflowIsolates > 0 {
+                    // X7: nothing
+                } else if overflowEmbeddings > 0 {
+                    overflowEmbeddings -= 1
+                } else if (top & 1024) == 0 && stack.count >= 2 {
+                    _ = stack.removeLast()
+                }
+            } else if kind == bidiB {
+                // X8: a paragraph separator ends everything.
+                levels[i] = paragraphLevel
+                stack.removeAll(keepingCapacity: true)
+                stack.append(I32(paragraphLevel))
+                overflowIsolates = 0
+                overflowEmbeddings = 0
+                validIsolates = 0
+            } else {
+                levels[i] = topLevel
+                if kind != bidiBN {
+                    setOverride(i, top)
+                }
+            }
+        }
+        stack.removeAll(keepingCapacity: true)
+        Memory.swap(&stack, &sequence)
+    }
+
+    @inline(always)
+    mutating fn setOverride(_ i: Int, _ entry: I32) {
+        if (entry & 256) != 0 {
+            types[i] = bidiL
+        } else if (entry & 512) != 0 {
+            types[i] = bidiR
+        }
+    }
+
+    /// X10: each isolating run sequence, its level runs found and joined
+    /// across isolates, resolved.
+    mutating fn resolveSequences() {
+        let count = self.count
+        let isolates = matching.count > 0
+        var i = 0
+        while i < count {
+            if isRemoved(i) {
+                i += 1
+                continue
+            }
+            // A level run starts at i; one that starts with a matched PDI is
+            // part of the sequence its initiator is.
+            let skips = isolates && kind(i) == bidiPDI && matching[i] >= 0
+            sequence.removeAll(keepingCapacity: true)
+            var at = i
+            var next = count
+            while true {
+                let runLevel = levels[at]
+                var last = at
+                var j = at
+                while j < count {
+                    if isRemoved(j) {
+                        j += 1
+                        continue
+                    }
+                    if levels[j] != runLevel {
+                        break
+                    }
+                    if !skips {
+                        sequence.append(I32(j))
+                    }
+                    last = j
+                    j += 1
+                }
+                if at == i {
+                    next = j
+                }
+                if skips || !isolates || !bidiIn(bidiInitiatorMask, kind(last)) || Int(matching[last]) >= count {
+                    break
+                }
+                at = Int(matching[last])
+            }
+            if !skips {
+                resolveSequence()
+            }
+            i = next
+        }
+    }
+
+    /// The rules from W1 to N2 for the sequence: its types, for I1–I2.
+    mutating fn resolveSequence() {
+        let count = self.count
+        let length = sequence.count
+        let first = Int(sequence[0])
+        let last = Int(sequence[length - 1])
+        let level = levels[first]
+        var before = first - 1
+        while before >= 0 && isRemoved(before) {
+            before -= 1
+        }
+        let levelBefore = before >= 0 ? levels[before] : paragraphLevel
+        let sos = (levelBefore > level ? levelBefore : level) % 2 == 0 ? bidiL : bidiR
+        var levelAfter = paragraphLevel
+        if !bidiIn(bidiInitiatorMask, kind(last)) {
+            var after = last + 1
+            while after < count && isRemoved(after) {
+                after += 1
+            }
+            if after < count {
+                levelAfter = levels[after]
+            }
+        }
+        let eos = (levelAfter > level ? levelAfter : level) % 2 == 0 ? bidiL : bidiR
+        work.removeAll(keepingCapacity: true)
+        for k in 0..<length {
+            work.append(types[Int(sequence[k])])
+        }
+        self.length = length
+        resolveWork(level, sos, eos)
+        for k in 0..<length {
+            types[Int(sequence[k])] = work[k]
+        }
+    }
+
+    /// The scalar at place k of the sequence being resolved.
+    @inline(always)
+    fn at(_ k: Int) -> Int {
+        return whole ? k : Int(sequence[k])
+    }
+
+    /// W1 to N2 for the types of the sequence in 'work', at the level, from
+    /// 'sos' to 'eos'; for the whole paragraph, I1–I2 too, which leave the
+    /// levels in 'work'. Rules that look no further back than they have
+    /// been applied are applied in one pass: W1 to W4, W5 to W7, and N1 to
+    /// I2.
+    mutating fn resolveWork(_ level: U8, _ sos: U8, _ eos: U8) {
+        let length = self.length
+        let embedding = level % 2 == 0 ? bidiL : bidiR
+        var work: U8[>..] = []
+        Memory.swap(&work, &self.work)
+        bidiWeakTypes(&work, length, sos)
+        if hasBrackets {
+            resolveBrackets(&work, sos, embedding)
+        }
+        bidiNeutralTypes(&work, length, level, sos, eos, whole)
+        Memory.swap(&work, &self.work)
+    }
+
+    /// BD16 and N0: the sequence's bracket pairs, and the direction of each.
+    mutating fn resolveBrackets(_ work: inout U8[>..], _ sos: U8, _ embedding: U8) {
+        let length = self.length
+        pairs.removeAll(keepingCapacity: true)
+        openings.removeAll(keepingCapacity: true)
+        // BD16: openings on a stack of 63 at most, each closing matched with
+        // the nearest opening of its pair, those above it given up.
+        var b = 0
+        var k = -1
+        while true {
+            // The next bracket of the sequence: its place, and its entry.
+            if whole {
+                if b == brackets.count {
+                    break
+                }
+                k = Int(brackets[b])
+                b += 3
+            } else {
+                k += 1
+                if k == length {
+                    break
+                }
+                let at = sequence[k]
+                if classes[Int(at)] < 32 {
+                    continue
+                }
+                b = bracketEntry(Int(at)) + 3
+            }
+            if work[k] != bidiON {
+                continue
+            }
+            let code = Int(brackets[b - 2])
+            if (brackets[b - 1] & 32) != 0 {
+                if openings.count == 63 * 3 {
+                    break
+                }
+                openings.append(I32(bidiCanonicalBracket(code + bidiMirrorOf(code) - 4096)))
+                openings.append(I32(k))
+                openings.append(I32(b - 3))
+                continue
+            }
+            let closing = I32(bidiCanonicalBracket(code))
+            var top = openings.count - 3
+            while top >= 0 {
+                if openings[top] == closing {
+                    pairs.append(openings[top + 1])
+                    pairs.append(I32(k))
+                    pairs.append(openings[top + 2])
+                    pairs.append(I32(b - 3))
+                    openings.removeLast(openings.count - top)
+                    break
+                }
+                top -= 3
+            }
+        }
+        if pairs.count == 0 {
+            return
+        }
+        // In the order of their openings.
+        var i = 4
+        while i < pairs.count {
+            let opening = pairs[i]
+            let closing = pairs[i + 1]
+            let openingEntry = pairs[i + 2]
+            let closingEntry = pairs[i + 3]
+            var j = i
+            while j > 0 && pairs[j - 4] > opening {
+                pairs[j] = pairs[j - 4]
+                pairs[j + 1] = pairs[j - 3]
+                pairs[j + 2] = pairs[j - 2]
+                pairs[j + 3] = pairs[j - 1]
+                j -= 4
+            }
+            pairs[j] = opening
+            pairs[j + 1] = closing
+            pairs[j + 2] = openingEntry
+            pairs[j + 3] = closingEntry
+            i += 4
+        }
+        // N0: a pair with the embedding's direction inside is of it; one
+        // with only the other inside is of that where what is before it is
+        // too, else of the embedding's; one with nothing strong inside is
+        // left.
+        var p = 0
+        while p < pairs.count {
+            let opening = Int(pairs[p])
+            let closing = Int(pairs[p + 1])
+            let openingEntry = Int(pairs[p + 2])
+            let closingEntry = Int(pairs[p + 3])
+            p += 4
+            var found: U8 = bidiON
+            k = opening + 1
+            while k < closing {
+                let direction = bidiDirectionOf(work[k])
+                if direction == embedding {
+                    found = embedding
+                    break
+                }
+                if direction != bidiON {
+                    found = direction
+                }
+                k += 1
+            }
+            if found == bidiON {
+                continue
+            }
+            if found != embedding {
+                var context = sos
+                k = opening - 1
+                while k >= 0 {
+                    let direction = bidiDirectionOf(work[k])
+                    if direction != bidiON {
+                        context = direction
+                        break
+                    }
+                    k -= 1
+                }
+                if context != found {
+                    found = embedding
+                }
+            }
+            setBracket(&work, opening, openingEntry, found)
+            setBracket(&work, closing, closingEntry, found)
+        }
+    }
+
+    /// Where the bracket that is scalar 'at' is in 'brackets'.
+    fn bracketEntry(_ at: Int) -> Int {
+        var low = 0
+        var high = brackets.count / 3 - 1
+        while low < high {
+            let middle = (low + high) / 2
+            if Int(brackets[middle * 3]) < at {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        return low * 3
+    }
+
+    /// Each byte's level, as BidiParagraph keeps them: L1 applied to the
+    /// tabs and paragraph separators, and the white space before them; a
+    /// scalar that L1 puts at the paragraph's level at the end of a line
+    /// with 128 more; and the level of each scalar for each of its bytes.
+    mutating fn byteLevels(_ start: Int, _ end: Int) -> U8[>..] {
+        var levels: U8[>..] = []
+        Memory.swap(&levels, &self.levels)
+        let classes = self.classes
+        let utf8 = text.utf8
+        let ascii = bidiClassLow.utf8
+        // From the last scalar, whose bytes are at or after its place.
+        var resetting = false
+        var after = end - start
+        var k = count - 1
+        while k >= 0 {
+            var at = after - 1
+            var kind: U8 = 0
+            let lead = utf8[start + at]
+            if lead < 0x80 {
+                kind = whole ? (ascii[Int(lead)] - 48) & 31 : classes[k] & 31
+            } else {
+                while (utf8[start + at] & 0xC0) == 0x80 {
+                    at -= 1
+                }
+                if whole {
+                    kind = bidiON
+                    if (wideSeen & (1 << U32(bidiS) | 1 << U32(bidiB) | bidiTrailingMask)) != 0 {
+                        let (code, _) = scalarIn(textWindow(text, start + at, end))
+                        kind = bidiClassOf(code) & 31
+                    }
+                } else {
+                    kind = classes[k] & 31
+                }
+            }
+            var value = levels[k]
+            if kind == bidiS || kind == bidiB {
+                value = paragraphLevel
+                resetting = true
+            } else if bidiIn(bidiTrailingMask, kind) {
+                value = (resetting ? paragraphLevel : value) | 128
+            } else {
+                resetting = false
+            }
+            while after > at {
+                after -= 1
+                levels[after] = value
+            }
+            k -= 1
+        }
+        return levels
+    }
+
+    /// The bracket at k of the sequence is of the direction, and so are the
+    /// marks after it.
+    fn setBracket(_ work: inout U8[>..], _ k: Int, _ entry: Int, _ direction: U8) {
+        work[k] = direction
+        var j = k + 1
+        if whole {
+            let end = j + Int(brackets[entry + 2] >> 7)
+            while j < end {
+                work[j] = direction
+                j += 1
+            }
+            return
+        }
+        while j < length && kind(Int(sequence[j])) == bidiNSM {
+            work[j] = direction
+            j += 1
+        }
+    }
+}
+
+/// W1–W7 for the 'length' types from 'types', of a sequence from 'sos'.
+/// W1–W3: marks take the type before them, European numbers after an
+/// Arabic letter are Arabic, Arabic letters are R; and W4, a place behind:
+/// a separator between two numbers of a kind is of that kind. Then W5–W6:
+/// terminators next to a European number are European numbers, and
+/// separators and terminators left are neutral; and W7: European numbers
+/// after L, or at the start of L, are L.
+fn bidiWeakTypes(_ types: inout U8[>..], _ length: Int, _ sos: U8) {
+    var previous = sos
+    var strong = sos
+    for k in 0..<length {
+        var type = types[k]
+        if type == bidiNSM {
+            type = (previous >= bidiLRI && previous <= bidiPDI) ? bidiON : previous
+        }
+        previous = type
+        if type == bidiL || type == bidiR || type == bidiAL {
+            strong = type
+        } else if type == bidiEN && strong == bidiAL {
+            type = bidiAN
+        }
+        if type == bidiAL {
+            type = bidiR
+        }
+        types[k] = type
+        if k >= 2 {
+            let middle = types[k - 1]
+            if middle == bidiES || middle == bidiCS {
+                let left = types[k - 2]
+                if left == type && (left == bidiEN || middle == bidiCS && left == bidiAN) {
+                    types[k - 1] = left
+                }
+            }
+        }
+    }
+    strong = sos
+    var before = sos
+    var k = 0
+    while k < length {
+        var type = types[k]
+        if type == bidiET {
+            var end = k + 1
+            while end < length && types[end] == bidiET {
+                end += 1
+            }
+            type = k > 0 && before == bidiEN || end < length && types[end] == bidiEN ? bidiEN : bidiON
+            before = type
+            let shown = type == bidiEN && strong == bidiL ? bidiL : type
+            while k < end {
+                types[k] = shown
+                k += 1
+            }
+            continue
+        }
+        if type == bidiES || type == bidiCS {
+            type = bidiON
+        }
+        before = type
+        if type == bidiL || type == bidiR {
+            strong = type
+        } else if type == bidiEN && strong == bidiL {
+            type = bidiL
+        }
+        types[k] = type
+        k += 1
+    }
+}
+
+/// N1–N2 for the 'length' types from 'types', of a sequence at the level
+/// from 'sos' to 'eos': neutrals between two of a direction are of it,
+/// others of the embedding's. For the whole paragraph, I1–I2 too, which
+/// leave levels in place of the types.
+fn bidiNeutralTypes(_ types: inout U8[>..], _ length: Int, _ level: U8, _ sos: U8, _ eos: U8, _ whole: Bool) {
+    let embedding = level % 2 == 0 ? bidiL : bidiR
+    var leading = sos
+    var k = 0
+    while k < length {
+        let type = types[k]
+        if !bidiIn(bidiNeutralMask, type) {
+            leading = bidiDirectionOf(type)
+            types[k] = whole ? bidiImplicitLevel(level, type) : type
+            k += 1
+            continue
+        }
+        var end = k + 1
+        while end < length && bidiIn(bidiNeutralMask, types[end]) {
+            end += 1
+        }
+        let trailing = end == length ? eos : bidiDirectionOf(types[end])
+        let resolved = leading == trailing ? leading : embedding
+        let value = whole ? bidiImplicitLevel(level, resolved) : resolved
+        while k < end {
+            types[k] = value
+            k += 1
+        }
+    }
+}
+
+/// I1–I2: the level a resolved type (L, R, EN or AN) is at, from its
+/// embedding level.
+@inline(always)
+fn bidiImplicitLevel(_ level: U8, _ type: U8) -> U8 {
+    if level % 2 == 1 {
+        return type == bidiR ? level : level + 1
+    }
+    return type == bidiL ? level : type == bidiR ? level + 1 : level + 2
+}
+
+/// Whether the class is one of the mask's (1 << class).
+@inline(always)
+fn bidiIn(_ mask: U32, _ kind: U8) -> Bool {
+    return ((mask >> U32(kind)) & 1) == 1
+}
+
+/// The direction a resolved type gives N0 and N1: L, R for R and the
+/// numbers, ON for none.
+@inline(always)
+fn bidiDirectionOf(_ type: U8) -> U8 {
+    if type == bidiL {
+        return bidiL
+    }
+    return bidiIn(bidiRightOrNumberMask, type) ? bidiR : bidiON
+}
+
+/// The bracket a bracket is canonically equivalent to: U+3008 for U+2329.
+fn bidiCanonicalBracket(_ code: Int) -> Int {
+    let value = normalizationOf(code)
+    if (value >> 21 & 7) == 1 {
+        return decomposed(Int(value >> 8 & 0x1FFF))
+    }
+    return code
+}

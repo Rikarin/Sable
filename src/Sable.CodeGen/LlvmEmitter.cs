@@ -7931,11 +7931,6 @@ public sealed partial class LlvmEmitter {
         }
 
         /// <summary>
-        ///     The numeric protocols' builtins (SilBuiltins.IsNumericIntrinsic),
-        ///     at every width: each an LLVM intrinsic or a few instructions.
-        ///     Also a number converted to its own type, which is itself.
-        /// </summary>
-        /// <summary>
         ///     A float's or a double's IEEE 754-2019 minimum or maximum on
         ///     x86-64, which has no instruction for it below AVX-512: LLVM 18
         ///     tests the signs in general registers and branches on them, many
@@ -7946,8 +7941,22 @@ public sealed partial class LlvmEmitter {
         ///     is. Their bits or'd are the minimum: -0 of the zeros, and a NaN
         ///     where either is. The maximum is the or's but for the sign, which
         ///     is the and's: +0 of the zeros, and a NaN still where either is.
+        ///
+        ///     Where either is a constant once LLVM has inlined and folded
+        ///     (<c>llvm.is.constant</c>), the intrinsic is kept: LLVM sees a
+        ///     constant is no NaN and no zero, and makes it one instruction,
+        ///     as in a clamp.
         /// </summary>
         void X86Extremum(bool minimum, string t, string bitsType, int floatBits, string a, string b, string result) {
+            var isConstant = Intrinsic($"llvm.is.constant.f{floatBits}", "i1", t);
+            var aConstant = Fresh();
+            var bConstant = Fresh();
+            var constant = Fresh();
+            var known = Fresh();
+            Line($"{aConstant} = call i1 {isConstant}({t} {a})");
+            Line($"{bConstant} = call i1 {isConstant}({t} {b})");
+            Line($"{constant} = or i1 {aConstant}, {bConstant}");
+            Line($"{known} = call {t} @llvm.{(minimum ? "minimum" : "maximum")}.f{floatBits}({t} {a}, {t} {b})");
             var compare = minimum ? "olt" : "ogt";
             var ab = Fresh();
             var ba = Fresh();
@@ -7974,9 +7983,16 @@ public sealed partial class LlvmEmitter {
                 Line($"{bits} = and {bitsType} {either}, {sign}");
             }
 
-            Line($"{result} = bitcast {bitsType} {bits} to {t}");
+            var expanded = Fresh();
+            Line($"{expanded} = bitcast {bitsType} {bits} to {t}");
+            Line($"{result} = select i1 {constant}, {t} {known}, {t} {expanded}");
         }
 
+        /// <summary>
+        ///     The numeric protocols' builtins (SilBuiltins.IsNumericIntrinsic),
+        ///     at every width: each an LLVM intrinsic or a few instructions.
+        ///     Also a number converted to its own type, which is itself.
+        /// </summary>
         bool NumericIntrinsic(BuiltinInst builtin, string[] operands, Func<string> Result) {
             var name = builtin.Name;
             if ((name.StartsWith("wrap_", StringComparison.Ordinal) || name.StartsWith("convert_", StringComparison.Ordinal)) && builtin.Operands[0].Type == builtin.Type) {

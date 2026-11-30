@@ -269,26 +269,28 @@ public sealed class NumericIntrinsicTests {
     }
 
     /// <summary>
-    ///     A float's or a double's minimum and maximum are LLVM's intrinsics but
-    ///     on x86-64, where they are its min and max instructions both ways
-    ///     round (LlvmEmitter.X86Extremum). The answers are held to the
-    ///     interpreter's by TheFloatsMinimumAndMaximumPropagateNaN, on an
-    ///     x86-64 where the tests run on one.
+    ///     A float's or a double's minimum and maximum are LLVM's intrinsics; on
+    ///     x86-64 only where an operand is a constant, and otherwise its min
+    ///     and max instructions both ways round (LlvmEmitter.X86Extremum). The
+    ///     answers are held to the interpreter's by
+    ///     TheFloatsMinimumAndMaximumPropagateNaN, on an x86-64 where the tests
+    ///     run on one.
     /// </summary>
     [Theory]
-    [InlineData("aarch64-unknown-linux-gnu", true)]
-    [InlineData("x86_64-unknown-linux-gnu", false)]
-    [InlineData("x86_64-pc-windows-msvc", false)]
-    public void AMinimumIsTheIntrinsicButOnX86(string triple, bool intrinsic) {
+    [InlineData("aarch64-unknown-linux-gnu", false)]
+    [InlineData("x86_64-unknown-linux-gnu", true)]
+    [InlineData("x86_64-pc-windows-msvc", true)]
+    public void OnX86AMinimumIsTheIntrinsicOnlyOfAConstant(string triple, bool x86) {
         var target = NativeTarget.Of(triple);
         var source = Program("", "let x: F64 = 3.0\nlet y: F32 = 1.0\nprint(\"\\(x.minimum(2.0)) \\(y.maximum(4.0))\")");
         var tree = SyntaxTree.Parse(new SourceText(source, "test.sb"), Pipeline.ParseOptionsFor(false, target));
         var result = Pipeline.Compile([tree], optimised: false, target: target);
         Assert.True(result.Succeeded, string.Join("\n", result.Errors));
         var ir = result.LlvmIr!;
-        Assert.Equal(intrinsic, ir.Contains("call double @llvm.minimum.f64(", StringComparison.Ordinal));
-        Assert.Equal(intrinsic, ir.Contains("call float @llvm.maximum.f32(", StringComparison.Ordinal));
-        Assert.Equal(!intrinsic, ir.Contains("fcmp olt double", StringComparison.Ordinal));
-        Assert.Equal(!intrinsic, ir.Contains("fcmp ogt float", StringComparison.Ordinal));
+        Assert.Contains("call double @llvm.minimum.f64(", ir, StringComparison.Ordinal);
+        Assert.Contains("call float @llvm.maximum.f32(", ir, StringComparison.Ordinal);
+        Assert.Equal(x86, ir.Contains("call i1 @llvm.is.constant.f64(", StringComparison.Ordinal));
+        Assert.Equal(x86, ir.Contains("fcmp olt double", StringComparison.Ordinal));
+        Assert.Equal(x86, ir.Contains("fcmp ogt float", StringComparison.Ordinal));
     }
 }

@@ -201,8 +201,15 @@ public sealed partial class LlvmEmitter {
         ///     name: the symbol is the same name behind <c>sable.</c>, and the
         ///     prefix would only be noise in a backtrace.
         /// </remarks>
-        public string Subprogram(SilFunction function) {
-            if (_subprograms.TryGetValue(function.Name, out var known)) {
+        /// <param name="suffix">
+        ///     The variant's, for a function written more than once
+        ///     (<c>$baseline</c> and <c>$avx2</c> of a <c>@vectorised</c>
+        ///     one): each its own subprogram, as LLVM requires a subprogram
+        ///     to be attached to one function, and drops the whole module's
+        ///     debug information, with a warning, where one is not.
+        /// </param>
+        public string Subprogram(SilFunction function, string suffix = "") {
+            if (_subprograms.TryGetValue(function.Name + suffix, out var known)) {
                 return known;
             }
 
@@ -241,17 +248,17 @@ public sealed partial class LlvmEmitter {
             var display = function.DisplayName ?? function.Name;
             var generic = GenericName(display);
             var linkage = generic == display ? "" : $"linkageName: {Quote(display)}, ";
-            return _subprograms[function.Name] = Node(
+            return _subprograms[function.Name + suffix] = Node(
                 $"!DISubprogram(name: {Quote(generic)}, {linkage}scope: {file}, file: {file}, "
                 + $"line: {line}, type: {Subroutine(function.Type)}, scopeLine: {scopeLine}, {(artificial ? "flags: DIFlagArtificial, " : "")}spFlags: DISPFlagDefinition, unit: {Unit}, {trampoline})".Replace(", )", ")", StringComparison.Ordinal),
                 distinct: true
             );
         }
 
-        /// <summary>Each function's subprogram, by name: its own code and every copy the inliner made of it share it.</summary>
+        /// <summary>Each function's subprogram, by name and variant: its own code and every copy the inliner made of it share it.</summary>
         readonly Dictionary<string, string> _subprograms = new(StringComparer.Ordinal);
 
-        /// <summary>The lexical blocks' nodes, by function and scope, made as an instruction or a variable is first in one.</summary>
+        /// <summary>The lexical blocks' nodes, by function, variant and scope, made as an instruction or a variable is first in one.</summary>
         readonly Dictionary<(string Function, int Scope), string> _blocks = [];
 
         /// <summary>
@@ -259,14 +266,14 @@ public sealed partial class LlvmEmitter {
         ///     for its own (0), else a block inside its parent's. One the
         ///     function does not know — code a pass cloned — is the function's.
         /// </summary>
-        public string Scope(SilFunction function, int scope) {
+        public string Scope(SilFunction function, int scope, string suffix = "") {
             if (scope <= 0 || scope > function.Scopes.Count) {
-                return Subprogram(function);
+                return Subprogram(function, suffix);
             }
 
-            if (!_blocks.TryGetValue((function.Name, scope), out var node)) {
+            if (!_blocks.TryGetValue((function.Name + suffix, scope), out var node)) {
                 var (parent, line, column) = function.Scopes[scope - 1];
-                _blocks[(function.Name, scope)] = node = Node($"!DILexicalBlock(scope: {Scope(function, parent)}, file: {FileOf(function)}, line: {line}, column: {Column(column)})", distinct: true);
+                _blocks[(function.Name + suffix, scope)] = node = Node($"!DILexicalBlock(scope: {Scope(function, parent, suffix)}, file: {FileOf(function)}, line: {line}, column: {Column(column)})", distinct: true);
             }
 
             return node;
@@ -280,8 +287,9 @@ public sealed partial class LlvmEmitter {
         ///     that a backtrace shows the inlined frames, and a breakpoint on
         ///     a line or a function inlined is found in every copy.
         /// </summary>
-        public string Location(SilFunction function, SilLocation location) {
-            var here = Location(location.Line, location.Column, Scope(function, location.Scope));
+        /// <param name="suffix">The variant of <paramref name="function" /> being written (<see cref="Subprogram" />); a callee inlined in it is its own.</param>
+        public string Location(SilFunction function, SilLocation location, string suffix = "") {
+            var here = Location(location.Line, location.Column, Scope(function, location.Scope, suffix));
             for (var at = location; at.Inlined is { } inlined; at = inlined.At) {
                 here = Node($"!DILocation(line: {inlined.At.Line}, column: {Column(inlined.At.Column)}, scope: {Scope(inlined.Callee, inlined.At.Scope)}, inlinedAt: {here})");
             }

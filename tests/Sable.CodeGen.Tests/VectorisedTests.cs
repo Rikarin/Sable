@@ -79,6 +79,40 @@ public sealed class VectorisedTests {
         Assert.Contains("#9001 nounwind noinline", linked);
     }
 
+    /// <summary>
+    ///     With debug information, each variant has a subprogram of its own:
+    ///     LLVM takes one attached to two functions for invalid and drops the
+    ///     whole module's debug information, which a library's archive had
+    ///     lost on x86-64 that way (#183).
+    /// </summary>
+    [Fact]
+    public void EachVariantHasASubprogramOfItsOwn() {
+        var directory = Directory.CreateTempSubdirectory("sable-vectorised-debug-");
+        try {
+            var target = NativeTarget.Of("x86_64-unknown-linux-gnu");
+            var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(Source, "test.sb"), Pipeline.ParseOptionsFor(true, target))], directory.FullName, optimised: true, target: target);
+            Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+            var ir = result.LlvmIr!;
+            var attached = System.Text.RegularExpressions.Regex.Matches(ir, @"^define [^\n]*@""sable\.V\.least[^""]*""\([^\n]*!dbg (![0-9]+) \{$", System.Text.RegularExpressions.RegexOptions.Multiline)
+                .Select(static m => m.Groups[1].Value).ToList();
+            Assert.Equal(2, attached.Count);
+            Assert.Equal(attached.Count, attached.Distinct().Count());
+
+            if (!CanBuild) {
+                return;
+            }
+
+            // What clang says of debug information it cannot use, it says as a warning.
+            var objectPath = Path.Combine(directory.FullName, "test.o");
+            var compiled = NativeObjects.CompileIr(ir, objectPath, NativeOptions.Of(true, true) with { Target = target, Lto = LtoMode.Off });
+            Assert.True(compiled.Succeeded, compiled.Output);
+            Assert.DoesNotContain("invalid debug info", compiled.Output, StringComparison.Ordinal);
+            Assert.True(File.ReadAllBytes(objectPath).AsSpan().IndexOf(".debug_info"u8) >= 0, "the object has no DWARF");
+        } finally {
+            directory.Delete(true);
+        }
+    }
+
     [Fact]
     public void EachGivesTheSameHoweverItRuns() {
         var expected = AssertAgree(Source).Stdout;

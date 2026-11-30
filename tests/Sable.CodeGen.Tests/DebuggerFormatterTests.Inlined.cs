@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.RegularExpressions;
 
 namespace Sable.CodeGen.Tests;
@@ -67,9 +68,39 @@ public sealed partial class DebuggerFormatterTests {
 
         var output = await Run(lldb, Inlined, "inl.sb", ["b Inl.twice", "b inl.sb:10", "run", "bt", "continue", "bt", "kill"], optimised: true);
         Expect(output, "Inl.twice at inl.sb:4");
-        Assert.Matches(new Regex(@"frame #0: .*Inl\.twice at inl\.sb:4:\d+ \[opt\] \[inlined\]\n.*frame #1: .*Inl\.triple at inl\.sb:9:\d+ \[opt\] \[inlined\]\n.*frame #2: .*Inl\.main at inl\.sb:17:13"), output);
-        Assert.Matches(new Regex(@"frame #0: .*Inl\.triple at inl\.sb:10:\d+ \[opt\] \[inlined\]\n.*frame #1: .*Inl\.main at inl\.sb:17:13"), output);
+        // An inlined frame is its own, at the same address as the one it
+        // is inlined in. ' [opt]' comes from DW_AT_APPLE_optimized, which
+        // LLVM writes for Apple's targets only; ' [inlined]' only from an
+        // lldb whose frame format has it (MarksInlinedFrames).
+        var marks = (OperatingSystem.IsMacOS() ? @" \[opt\]" : "") + (MarksInlinedFrames(lldb) ? @" \[inlined\]" : "");
+        ExpectMatch(output, $@"frame #0: .*Inl\.twice at inl\.sb:4:\d+{marks}\n.*frame #1: .*Inl\.triple at inl\.sb:9:\d+{marks}\n.*frame #2: .*Inl\.main at inl\.sb:17:13");
+        ExpectMatch(output, $@"frame #0: .*Inl\.triple at inl\.sb:10:\d+{marks}\n.*frame #1: .*Inl\.main at inl\.sb:17:13");
     }
+
+    /// <summary>
+    ///     Whether the lldb marks an inlined frame ' [inlined]' in a
+    ///     backtrace: its default frame format says so with
+    ///     <c>function.is-inlined</c>, which an older lldb's has not
+    ///     (Ubuntu 24.04's lldb 18, Xcode 16's), though it shows the frame.
+    /// </summary>
+    static bool MarksInlinedFrames(string lldb) {
+        var start = new ProcessStartInfo(lldb) { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var argument in (string[]) ["--batch", "--no-lldbinit", "-o", "settings show frame-format"]) {
+            start.ArgumentList.Add(argument);
+        }
+
+        using var process = Process.Start(start)!;
+        var errors = process.StandardError.ReadToEndAsync();
+        var output = process.StandardOutput.ReadToEnd();
+        Assert.True(process.WaitForExit(TimeSpan.FromSeconds(60)), "lldb did not show its frame format");
+        _ = errors.Result;
+        Assert.Contains("frame-format", output, StringComparison.Ordinal);
+        return output.Contains("function.is-inlined", StringComparison.Ordinal);
+    }
+
+    /// <summary>That the session matches the pattern, and the whole session when it does not.</summary>
+    static void ExpectMatch(string output, string pattern) =>
+        Assert.True(Regex.IsMatch(output, pattern), $"lldb did not show: {pattern}\n--- the session ---\n{output}");
 
     /// <summary>'p' reads Sable: variables, fields, subscripts, '.count', literals and arithmetic, as Sable does it; what it cannot read goes to lldb's own.</summary>
     [PosixFact(NeedsLldb)]

@@ -3149,7 +3149,7 @@ public sealed partial class LlvmEmitter {
         string? _scope;
 
         /// <summary>The node for a lexical scope of the function (<see cref="DebugInfo.Scope" />).</summary>
-        string ScopeNode(int scope) => Debug!.Scope(function, scope);
+        string ScopeNode(int scope) => Debug!.Scope(function, scope, suffix);
 
         /// <summary>The <c>!dbg</c> attachment for what is being written now.</summary>
         string _dbg = "";
@@ -3177,7 +3177,7 @@ public sealed partial class LlvmEmitter {
             // Every function has a subprogram; one the compiler made, with no
             // source of its own, is artificial, its code all at line 0.
             if (Debug is not null) {
-                _scope = Debug.Subprogram(function);
+                _scope = Debug.Subprogram(function, suffix);
                 _dbg = EntryLocation;
             }
 
@@ -3770,7 +3770,7 @@ public sealed partial class LlvmEmitter {
 
             // A slot is made where the function starts, whatever line declared its variable.
             if (_scope is not null && instruction.Location is { } location && instruction is not AllocStackInst) {
-                _dbg = $", !dbg {Debug!.Location(function, location)}";
+                _dbg = $", !dbg {Debug!.Location(function, location, suffix)}";
             }
 
             switch (instruction) {

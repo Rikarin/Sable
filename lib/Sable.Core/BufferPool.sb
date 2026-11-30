@@ -8,8 +8,9 @@ module Sable.Core
 ///
 /// A buffer is given back with 'move', so that the pool holds the only
 /// reference to it. Arrays are values, so a pool cannot be wrong, only less
-/// useful: a buffer given back while a copy of it is still held is not
-/// shared by the next renter — emptying it copies it, without its room. Room comes in powers of
+/// useful: a buffer given back while a copy of it is still held is kept as
+/// it is, and rented only once that copy has gone — until then a rent
+/// passes over it, as it would have to copy it. Room comes in powers of
 /// two from 256 bytes; a buffer bigger than the largest kept is let go.
 ///
 /// A pool is a class, and not Sendable: each task keeps its own, or reaches
@@ -67,8 +68,22 @@ public final class BufferPool {
     public fn rent(minimumCapacity: Int) -> U8[>..] {
         precondition(minimumCapacity >= 0, "cannot rent \(minimumCapacity) bytes")
         let index = BufferPool.bucket(forAtLeast: minimumCapacity)
-        if index < buckets.count && !buckets[index].isEmpty {
-            return buckets[index].removeLast()
+        if index < buckets.count {
+            // The last given back first; one still held elsewhere is passed
+            // over, as emptying it would copy it.
+            var at = buckets[index].count - 1
+            while at >= 0 {
+                if buckets[index][at].isUniquelyReferenced() {
+                    let last = buckets[index].count - 1
+                    if at != last {
+                        buckets[index].swapAt(at, last)
+                    }
+                    var kept = buckets[index].removeLast()
+                    kept.removeAll(keepingCapacity: true)
+                    return kept
+                }
+                at -= 1
+            }
         }
 
         var fresh: U8[>..] = []
@@ -76,8 +91,9 @@ public final class BufferPool {
         return fresh
     }
 
-    /// The buffer kept for a later rent, emptied, its room intact; let go
-    /// when it is too small, too big, or the pool has enough of its size.
+    /// The buffer kept for a later rent, its room intact, to be emptied
+    /// then; let go when it is too small, too big, or the pool has enough of
+    /// its size that no one else holds.
     public fn giveBack(_ buffer: consuming U8[>..]) {
         let room = buffer.capacity
         if room < BufferPool.smallest || room > maximumCapacity {
@@ -91,13 +107,20 @@ public final class BufferPool {
             index += 1
         }
 
-        if buckets[index].count >= maximumPerSize {
+        if buckets[index].count < maximumPerSize {
+            buckets[index].append(move buffer)
             return
         }
-
-        var kept = move buffer
-        kept.removeAll(keepingCapacity: true)
-        buckets[index].append(kept)
+        // Full: in place of one still held elsewhere, which may never be
+        // rented again.
+        var at = 0
+        while at < buckets[index].count {
+            if !buckets[index][at].isUniquelyReferenced() {
+                buckets[index][at] = move buffer
+                return
+            }
+            at += 1
+        }
     }
 
     /// Every buffer let go.

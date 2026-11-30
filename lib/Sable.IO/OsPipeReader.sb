@@ -27,30 +27,77 @@ public final class OsPipeReader: AsyncReader, Sendable {
         var times = 0
         while true {
             let bytes = Runtime.readSocket(handle, count)
-            let status = Runtime.socketStatus()
-            if status == 0 && (!bytes.isEmpty || count <= 0 || writerSeen.load()) {
-                writerSeen.store(true)
+            if let next = try await retry(got: !bytes.isEmpty || count <= 0, times) {
+                times = next
+            } else {
                 return bytes
             }
-            if status == 0 {
-                // A FIFO no one has opened to write yet: looked at again in a
-                // while, to a tenth of a second.
-                if Task.isCancelled {
-                    throw IoError.Cancelled
-                }
-                do {
-                    try await Task.sleep(nanoseconds: (times < 7 ? 1 << times : 100) * 1_000_000)
-                } catch {
-                    throw IoError.Cancelled
-                }
-                times += 1
-                continue
-            }
-            if status == 1 {
-                writerSeen.store(true)
-            }
-            try await waitForOsPipe(handle, writable: false)
         }
+    }
+
+    /// Up to as many bytes as the slice has, read into its start as soon as
+    /// any have come, with no array made for them: how many. None at the
+    /// end, once every writer has closed its end, or when the slice is
+    /// empty. A task cancelled while it waits throws Cancelled, and no byte
+    /// is lost.
+    ///
+    /// ```sable
+    /// fn sum(_ reader: OsPipeReader) async throws(IoError) -> Int {
+    ///     var buffer = U8[>..](repeating: 0, count: 4096)
+    ///     var total = 0
+    ///     while true {
+    ///         let got = try await reader.read(into: &buffer)
+    ///         if got == 0 {
+    ///             return total
+    ///         }
+    ///         for byte in buffer[0..<got] {
+    ///             total += Int(byte)
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+        var times = 0
+        while true {
+            let got = Runtime.readSocket(handle, into: &bytes)
+            if let next = try await retry(got: got > 0, times) {
+                times = next
+            } else {
+                return got
+            }
+        }
+    }
+
+    // After a read that got bytes or not: none if what it read stands, or
+    // else, once the pipe may have more, how many times it has been looked
+    // at again.
+    fn retry(got: Bool, _ times: Int) async throws(IoError) -> Int? {
+        let status = Runtime.socketStatus()
+        if status == 0 && (got || writerSeen.load()) {
+            writerSeen.store(true)
+            return none
+        }
+        if status == 0 {
+            // A FIFO no one has opened to write yet: looked at again in a
+            // while, to a tenth of a second.
+            if Task.isCancelled {
+                throw IoError.Cancelled
+            }
+            do {
+                try await Task.sleep(nanoseconds: (times < 7 ? 1 << times : 100) * 1_000_000)
+            } catch {
+                throw IoError.Cancelled
+            }
+            return times + 1
+        }
+        if status == 1 {
+            writerSeen.store(true)
+        }
+        try await waitForOsPipe(handle, writable: false)
+        return times
     }
 
     /// Every byte to the end.

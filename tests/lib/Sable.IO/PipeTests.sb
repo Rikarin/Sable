@@ -171,6 +171,50 @@ fn aWriterWaitsWhileItsReaderIsBehind() async {
     assertEqual(await pipe.length, 0)
 }
 
+// What the pipe benchmark does, in one task so that nothing waits and the
+// thread that counts is the one that works: writes, a read held past its
+// advance, and its bytes looked at once the next writes have filled the
+// buffers it gave back. Those are filled again, not made anew nor copied
+// (#409): what a round allocates — a read's list of segments, and in an
+// unspecialised build what its calls box — is the same however many bytes
+// it carries. How many allocations 50 rounds of seven writes make.
+fn transfers(of size: Int) async throws -> Int {
+    let pipe = Pipe()
+    var line = U8[>..](repeating: 120, count: size)
+    line[size - 1] = 10
+    var held: ReadResult? = none
+    var made = 0
+    for round in 0..<60 {
+        var before = Runtime.allocationCount()
+        for _ in 0..<7 {
+            try await pipe.writer.write(line)
+        }
+        var counted = Runtime.allocationCount() - before
+        if let last = held {
+            // The buffers it lies in were given back and written again.
+            require(last.buffer.count == 7 * size && last.buffer[7 * size - 1] == 10 && last.buffer[size / 2] == 120, "round \(round)")
+        }
+        before = Runtime.allocationCount()
+        let result = await pipe.reader.read()
+        await pipe.reader.advance(consumed: result.buffer.count)
+        counted += Runtime.allocationCount() - before
+        require(result.buffer.count == 7 * size)
+        held = result
+        // The first rounds fill the pool.
+        if round >= 10 {
+            made += counted
+        }
+    }
+    return made
+}
+
+@test
+fn buffersConsumedAreFilledAgainWhileAReadOfThemIsHeld() async throws {
+    let small = try await transfers(of: 1000)
+    let large = try await transfers(of: 4000)
+    expect(large <= small + 10, "50 rounds of 7,000 bytes allocated \(small) time(s), of 28,000 \(large)")
+}
+
 @test
 fn committedBuffersAndAsyncReadsAndWrites() async throws {
     let pipe = Pipe()

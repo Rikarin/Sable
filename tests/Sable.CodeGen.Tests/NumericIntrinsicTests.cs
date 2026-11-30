@@ -257,12 +257,38 @@ public sealed class NumericIntrinsicTests {
     [InlineData("let x: F32 = 3.0\nprint(x.fusedMultiplyAdd(2.0, 1.0))", "call float @llvm.fma.f32(")]
     [InlineData("let x: F16 = 3.0\nprint(x.roundedToNearestOrEven())", "call half @llvm.nearbyint.f16(")]
     [InlineData("let x: F16 = 3.0\nprint(x.exponent)", "call { float, i32 } @llvm.frexp.f32.i32(")]
-    [InlineData("let x: F64 = 3.0\nprint(x.minimum(2.0))", "call double @llvm.minimum.f64(")]
+    [InlineData("let x: F16 = 3.0\nprint(x.minimum(2.0))", "call half @llvm.minimum.f16(")]
+    [InlineData("let x: F32 = 3.5\nprint(x unchecked as Int)", "call i64 @llvm.fptosi.sat.i64.f32(")]
+    [InlineData("let x: F16 = 3.5\nprint(x unchecked as U8)", "call i8 @llvm.fptoui.sat.i8.f32(")]
     [InlineData("let x: F64 = 3.0\nprint(x.scaled(byPowerOfTwo: 2))", "call double @llvm.ldexp.f64.i32(")]
     [InlineData("let x: F16 = 3.0\nprint(x.scaled(byPowerOfTwo: 2))", "call float @llvm.ldexp.f32.i32(")]
     public void EachIsItsIntrinsic(string body, string call) {
         var result = Pipeline.Compile(new SourceText(Program("", body), "test.sb"), optimised: false);
         Assert.True(result.Succeeded, string.Join("\n", result.Errors));
         Assert.Contains(call, result.LlvmIr!, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    ///     A float's or a double's minimum and maximum are LLVM's intrinsics but
+    ///     on x86-64, where they are its min and max instructions both ways
+    ///     round (LlvmEmitter.X86Extremum). The answers are held to the
+    ///     interpreter's by TheFloatsMinimumAndMaximumPropagateNaN, on an
+    ///     x86-64 where the tests run on one.
+    /// </summary>
+    [Theory]
+    [InlineData("aarch64-unknown-linux-gnu", true)]
+    [InlineData("x86_64-unknown-linux-gnu", false)]
+    [InlineData("x86_64-pc-windows-msvc", false)]
+    public void AMinimumIsTheIntrinsicButOnX86(string triple, bool intrinsic) {
+        var target = NativeTarget.Of(triple);
+        var source = Program("", "let x: F64 = 3.0\nlet y: F32 = 1.0\nprint(\"\\(x.minimum(2.0)) \\(y.maximum(4.0))\")");
+        var tree = SyntaxTree.Parse(new SourceText(source, "test.sb"), Pipeline.ParseOptionsFor(false, target));
+        var result = Pipeline.Compile([tree], optimised: false, target: target);
+        Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+        var ir = result.LlvmIr!;
+        Assert.Equal(intrinsic, ir.Contains("call double @llvm.minimum.f64(", StringComparison.Ordinal));
+        Assert.Equal(intrinsic, ir.Contains("call float @llvm.maximum.f32(", StringComparison.Ordinal));
+        Assert.Equal(!intrinsic, ir.Contains("fcmp olt double", StringComparison.Ordinal));
+        Assert.Equal(!intrinsic, ir.Contains("fcmp ogt float", StringComparison.Ordinal));
     }
 }

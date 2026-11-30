@@ -7935,6 +7935,48 @@ public sealed partial class LlvmEmitter {
         ///     at every width: each an LLVM intrinsic or a few instructions.
         ///     Also a number converted to its own type, which is itself.
         /// </summary>
+        /// <summary>
+        ///     A float's or a double's IEEE 754-2019 minimum or maximum on
+        ///     x86-64, which has no instruction for it below AVX-512: LLVM 18
+        ///     tests the signs in general registers and branches on them, many
+        ///     times x86's own min or max. This is that instruction both ways
+        ///     round, <c>minss a, b</c> (<c>a &lt; b ? a : b</c>) and
+        ///     <c>minss b, a</c>, whose results differ only where they are
+        ///     zeros of each sign or where one is NaN, which one of them then
+        ///     is. Their bits or'd are the minimum: -0 of the zeros, and a NaN
+        ///     where either is. The maximum is the or's but for the sign, which
+        ///     is the and's: +0 of the zeros, and a NaN still where either is.
+        /// </summary>
+        void X86Extremum(bool minimum, string t, string bitsType, int floatBits, string a, string b, string result) {
+            var compare = minimum ? "olt" : "ogt";
+            var ab = Fresh();
+            var ba = Fresh();
+            var first = Fresh();
+            var second = Fresh();
+            var firstBits = Fresh();
+            var secondBits = Fresh();
+            var either = Fresh();
+            Line($"{ab} = fcmp {compare} {t} {a}, {b}");
+            Line($"{first} = select i1 {ab}, {t} {a}, {t} {b}");
+            Line($"{ba} = fcmp {compare} {t} {b}, {a}");
+            Line($"{second} = select i1 {ba}, {t} {b}, {t} {a}");
+            Line($"{firstBits} = bitcast {t} {first} to {bitsType}");
+            Line($"{secondBits} = bitcast {t} {second} to {bitsType}");
+            Line($"{either} = or {bitsType} {firstBits}, {secondBits}");
+            var bits = either;
+            if (!minimum) {
+                var both = Fresh();
+                var sign = Fresh();
+                bits = Fresh();
+                var magnitude = floatBits == 32 ? "2147483647" : "9223372036854775807";
+                Line($"{both} = and {bitsType} {firstBits}, {secondBits}");
+                Line($"{sign} = or {bitsType} {both}, {magnitude}");
+                Line($"{bits} = and {bitsType} {either}, {sign}");
+            }
+
+            Line($"{result} = bitcast {bitsType} {bits} to {t}");
+        }
+
         bool NumericIntrinsic(BuiltinInst builtin, string[] operands, Func<string> Result) {
             var name = builtin.Name;
             if ((name.StartsWith("wrap_", StringComparison.Ordinal) || name.StartsWith("convert_", StringComparison.Ordinal)) && builtin.Operands[0].Type == builtin.Type) {
@@ -7970,6 +8012,10 @@ public sealed partial class LlvmEmitter {
                     // which Microsoft's C runtime does not have; nearbyint it has.
                     case "round_even":
                         Line($"{Result()} = call {t} @llvm.nearbyint.{suffix}({t} {operands[0]})");
+                        return true;
+
+                    case "minimum" or "maximum" when floatBits is 32 or 64 && module._target.Triple.StartsWith("x86_64", StringComparison.Ordinal):
+                        X86Extremum(op == "minimum", t, bitsType, floatBits, operands[0], operands[1], Result());
                         return true;
 
                     case "copysign" or "minimum" or "maximum":
@@ -8619,28 +8665,21 @@ public sealed partial class LlvmEmitter {
             }
 
             if (fromInteger is null && toInteger is var (bits, signed)) {
-                // fptosi of a value out of range is poison, but 'select'
-                // passes on only the operand it picks. The bounds compared
-                // are powers of two, which a float holds exactly.
-                var (low, high) = Bounds(bits, signed);
-                var lowFloat = FloatBound(low, from);
-                var pastHighFloat = FloatBound(high + 1, from);
+                // LLVM's saturating conversion, which is this: one instruction
+                // where the machine's saturates so (AArch64's fcvtzs), and
+                // elsewhere the compares it would be written with. A half is
+                // widened first, exactly, as a vector of them is.
+                var source = from;
+                if (from == SilType.F16) {
+                    source = SilType.F32;
+                    var widened = Fresh();
+                    Line($"{widened} = fpext half {value} to float");
+                    value = widened;
+                }
 
-                // As an LLVM constant: the bits, read as signed.
-                var highBits = high >= BigInteger.One << (bits - 1) ? high - (BigInteger.One << bits) : high;
-                var truncated = Fresh();
-                var isNaN = Fresh();
-                var below = Fresh();
-                var above = Fresh();
-                var clampedHigh = Fresh();
-                var clamped = Fresh();
-                Line($"{truncated} = {(signed ? "fptosi" : "fptoui")} {fromType} {value} to {toType}");
-                Line($"{isNaN} = fcmp uno {fromType} {value}, {value}");
-                Line($"{below} = fcmp olt {fromType} {value}, {lowFloat}");
-                Line($"{above} = fcmp oge {fromType} {value}, {pastHighFloat}");
-                Line($"{clampedHigh} = select i1 {above}, {toType} {highBits}, {toType} {truncated}");
-                Line($"{clamped} = select i1 {below}, {toType} {low}, {toType} {clampedHigh}");
-                Line($"{result} = select i1 {isNaN}, {toType} 0, {toType} {clamped}");
+                var sourceType = Type(source);
+                var callee = Intrinsic($"llvm.{(signed ? "fptosi" : "fptoui")}.sat.i{bits}.{ElementSuffix(source)}", toType, sourceType);
+                Line($"{result} = call {toType} {callee}({sourceType} {value})");
                 return;
             }
 

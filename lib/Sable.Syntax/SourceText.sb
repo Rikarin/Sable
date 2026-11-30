@@ -1,0 +1,211 @@
+module Sable.Syntax
+
+/// A text to parse, with the index of its lines, so that an offset maps to a
+/// line and a column (LinePosition) and back; and, when it was made by
+/// editing another, the edits, so that a reparse can ask what changed
+/// (`changes(since:)`, which SyntaxReuse takes). Offsets are UTF-8 bytes, as
+/// a tree's are; a line ends at `\r\n`, `\n` or `\r`.
+///
+/// ```sable
+/// let text = SourceText("ab\ncde\nf")
+/// assert(text.lineCount == 3)
+/// assert(text.linePosition(of: 4) == LinePosition(line: 1, character: 1))
+/// assert(text.offset(of: LinePosition(line: 1, character: 1)) == 4)
+/// assert(text.lineText(1) == "cde")
+/// let edited = text.withChanges([TextChange(TextSpan(start: 0, length: 2), "xy")])
+/// assert(edited.text == "xy\ncde\nf")
+/// assert(edited.changes(since: text) == [TextChange(TextSpan(start: 0, length: 2), "xy")])
+/// ```
+@immutable
+public final class SourceText: Sendable {
+    /// The text.
+    public let text: String
+    let lineStarts: Int[>..]
+    // What this text is, for the one edited from it to name: not the text
+    // itself, so that a text does not keep every one before it alive.
+    let identity: SourceTextIdentity
+    // The identity of the text it was edited from, and the edits.
+    let predecessor: SourceTextIdentity?
+    let edits: TextChange[>..]
+
+    /// A text with no history.
+    public init(_ text: String) {
+        self.text = text
+        self.lineStarts = SourceText.lines(of: text)
+        self.identity = SourceTextIdentity()
+        self.predecessor = none
+        self.edits = []
+    }
+
+    init(_ text: String, predecessor: SourceTextIdentity, edits: TextChange[>..]) {
+        self.text = text
+        self.lineStarts = SourceText.lines(of: text)
+        self.identity = SourceTextIdentity()
+        self.predecessor = predecessor
+        self.edits = edits
+    }
+
+    /// How many bytes it has.
+    public var length: Int => text.utf8Count
+
+    /// How many lines it has: one more than its line breaks, so a line break
+    /// at the end makes an empty last line.
+    public var lineCount: Int => lineStarts.count
+
+    // ---- Its history ------------------------------------------------------
+
+    /// The text with the changes made, which remembers them. The changes are
+    /// in this text's positions, in order and apart; changes that are not
+    /// trap. No change gives this text.
+    public fn withChanges(_ changes: TextChange[:]) -> SourceText {
+        if changes.isEmpty {
+            return self
+        }
+        return SourceText(TextChange.apply(changes, to: text), predecessor: identity, edits: changes.toArray())
+    }
+
+    /// Where this text differs from an older one, in the older one's
+    /// positions, for an incremental reparse: none for the same text; the
+    /// edits that made it when it was edited from the other
+    /// (`withChanges`); otherwise one change of what lies between the two
+    /// texts' common start and common end, which is never wrong.
+    public fn changes(since old: SourceText) -> TextChange[>..] {
+        if self === old {
+            return []
+        }
+        if let before = predecessor {
+            if before === old.identity {
+                return edits
+            }
+        }
+        let a = old.text.utf8
+        let b = text.utf8
+        let shorter = a.count.min(other: b.count)
+        var head = 0
+        while head < shorter && a[head] == b[head] {
+            head += 1
+        }
+        var tail = 0
+        while tail < shorter - head && a[a.count - 1 - tail] == b[b.count - 1 - tail] {
+            tail += 1
+        }
+        if head == a.count && head == b.count {
+            return []
+        }
+        // Not inside a scalar: a change's text is whole scalars.
+        while head > 0 && head < b.count && (b[head] & 0xC0) == 0x80 {
+            head -= 1
+        }
+        while tail > 0 && (b[b.count - tail] & 0xC0) == 0x80 {
+            tail -= 1
+        }
+        let inserted = TextSpan(from: head, to: b.count - tail).of(text)
+        return [TextChange(TextSpan(from: head, to: a.count - tail), inserted)]
+    }
+
+    // ---- Lines ------------------------------------------------------------
+
+    /// The text of a span.
+    public fn text(of span: TextSpan) -> String {
+        return span.of(text)
+    }
+
+    /// The line and column of an offset, both from 0, the column in UTF-16
+    /// units. An offset outside the text is taken to its nearer end.
+    public fn linePosition(of offset: Int) -> LinePosition {
+        let position = offset.max(other: 0).min(other: length)
+        let line = lineIndex(of: position)
+        let start = lineStarts[line]
+        var character = 0
+        for c in text[String.Index(utf8Offset: start)..<String.Index(utf8Offset: position)] {
+            character += c.utf16Length
+        }
+        return LinePosition(line: line, character: character)
+    }
+
+    /// The line positions of a span's start and end.
+    public fn linePositionSpan(of span: TextSpan) -> LinePositionSpan {
+        return LinePositionSpan(start: linePosition(of: span.start), end: linePosition(of: span.end))
+    }
+
+    /// The offset of a line and column: what an editor's position is in the
+    /// text. A column past the line's end is its end, before its line break;
+    /// a line that is not there traps.
+    public fn offset(of position: LinePosition) -> Int {
+        let start = lineStart(position.line)
+        let end = start + lineText(position.line).utf8Count
+        var at = start
+        var character = 0
+        for c in text[String.Index(utf8Offset: start)..<String.Index(utf8Offset: end)] {
+            if character >= position.character {
+                break
+            }
+            character += c.utf16Length
+            at += c.utf8Length
+        }
+        return at
+    }
+
+    /// The span of a pair of line positions.
+    public fn span(of span: LinePositionSpan) -> TextSpan {
+        return TextSpan(from: offset(of: span.start), to: offset(of: span.end))
+    }
+
+    /// The offset a line starts at, from 0; a line that is not there traps.
+    public fn lineStart(_ line: Int) -> Int {
+        precondition(line >= 0 && line < lineStarts.count, "a line of the text")
+        return lineStarts[line]
+    }
+
+    /// The text of a line, from 0, without its line break.
+    public fn lineText(_ line: Int) -> String {
+        let start = lineStart(line)
+        var end = line + 1 < lineStarts.count ? lineStarts[line + 1] : length
+        let bytes = text.utf8
+        while end > start && (bytes[end - 1] == 0x0A || bytes[end - 1] == 0x0D) {
+            end -= 1
+        }
+        return TextSpan(from: start, to: end).of(text)
+    }
+
+    // The last line that starts at the offset or before it.
+    fn lineIndex(of offset: Int) -> Int {
+        var low = 0
+        var high = lineStarts.count - 1
+        while low < high {
+            let middle = low + (high - low + 1) / 2
+            if lineStarts[middle] <= offset {
+                low = middle
+            } else {
+                high = middle - 1
+            }
+        }
+        return low
+    }
+
+    static fn lines(of text: String) -> Int[>..] {
+        var starts: Int[>..] = [0]
+        let bytes = text.utf8
+        let count = bytes.count
+        var i = 0
+        while i < count {
+            let byte = bytes[i]
+            if byte == 0x0D {
+                if i + 1 < count && bytes[i + 1] == 0x0A {
+                    i += 1
+                }
+                starts.append(i + 1)
+            } else if byte == 0x0A {
+                starts.append(i + 1)
+            }
+            i += 1
+        }
+        return starts
+    }
+}
+
+// Which text a SourceText is, held by the one edited from it.
+@immutable
+final class SourceTextIdentity: Sendable {
+    init() { }
+}

@@ -11,6 +11,8 @@ let comma: U16 = 2
 let space: U16 = 9
 let pair: U16 = 20
 let root: U16 = 30
+let expected = DiagnosticDescriptor("E1", "Expected", "expected {0}", "Syntax", .Error)
+let odd = DiagnosticDescriptor("E2", "Odd", "odd", "Syntax", .Warning)
 
 fn token(_ text: String, _ trailing: String = "") -> GreenNode {
     let trivia: GreenNode[>..] = trailing.isEmpty ? [] : [GreenNode.trivia(space, trailing)]
@@ -72,7 +74,7 @@ fn listsAndTheirItems() {
 
 @test
 fn missingTokensAndDiagnosticsAreMarkedUpTheTree() {
-    let missing = GreenNode.missing(comma, diagnostics: [SyntaxDiagnostic("E1", "expected ','", TextSpan(start: 0, length: 0))])
+    let missing = GreenNode.missing(comma, diagnostics: [SyntaxDiagnostic(expected, TextSpan(start: 0, length: 0), ["','"])])
     expect(missing.isMissing && missing.isToken && missing.containsMissing && missing.containsDiagnostics)
     assertEqual(missing.width, 0)
     let inner = GreenNode.node(pair, [token("a"), missing])
@@ -81,13 +83,13 @@ fn missingTokensAndDiagnosticsAreMarkedUpTheTree() {
     expect(!outer.slot(1)!.containsMissing)
     let silent = GreenNode.missing(comma)
     expect(silent.containsMissing && !silent.containsDiagnostics)
-    let marked = token("x").adding(diagnostics: [SyntaxDiagnostic("E2", "odd", TextSpan(start: 0, length: 1))])
+    let marked = token("x").adding(diagnostics: [SyntaxDiagnostic(odd, TextSpan(start: 0, length: 1))])
     expect(marked.containsDiagnostics && !marked.containsMissing)
     assertEqual(marked.ownDiagnostics.count, 1)
     let same = marked.adding(diagnostics: [])
     assertEqual(same.ownDiagnostics.count, 1)
     let red = SyntaxNode(GreenNode.node(root, [token("abc", " "), marked]))
-    assertEqual(red.diagnostics, [SyntaxDiagnostic("E2", "odd", TextSpan(start: 4, length: 1))])
+    assertEqual(red.diagnostics, [SyntaxDiagnostic(odd, TextSpan(start: 4, length: 1))])
     assertEqual(red.childToken(1)!.diagnostics.map({ $0.span.start }), [4])
 }
 
@@ -102,10 +104,29 @@ fn equivalenceComparesWhatTheTreesAreMadeOf() {
     expect(!a.isEquivalent(to: GreenNode.node(pair, [token("a", " "), token(""), token("b")])), "a slot filled")
     expect(!GreenNode.node(pair, [token("a", " "), token(""), token("b")]).isEquivalent(to: a), "a slot emptied")
     expect(!a.isEquivalent(to: GreenNode.node(pair, [token("a", " "), none])), "fewer slots")
-    expect(!token("a").isEquivalent(to: token("a").adding(diagnostics: [SyntaxDiagnostic("E", "e", TextSpan(start: 0, length: 0))])), "a diagnostic")
+    expect(!token("a").isEquivalent(to: token("a").adding(diagnostics: [SyntaxDiagnostic(odd, TextSpan(start: 0, length: 0))])), "a diagnostic")
     let lead = GreenNode.token(word, "a", leading: [GreenNode.trivia(space, " ")])
     expect(!lead.isEquivalent(to: GreenNode.token(word, "a", leading: [GreenNode.trivia(space, "\t")])), "other leading trivia")
     expect(!lead.isEquivalent(to: GreenNode.token(word, "a", leading: [GreenNode.trivia(space, " "), GreenNode.trivia(space, "")])), "more leading trivia")
+}
+
+@test
+fn equivalenceIgnoringTriviaComparesTheTokensAlone() {
+    let a = GreenNode.node(pair, [token("a", " "), none, token("b")])
+    let spaced = GreenNode.node(pair, [GreenNode.token(word, "a", leading: [GreenNode.trivia(space, "\n")], trailing: [GreenNode.trivia(space, "  ")]), none, token("b", " ")])
+    expect(!a.isEquivalent(to: spaced))
+    expect(a.isEquivalent(to: spaced, ignoringTrivia: true) && spaced.isEquivalent(to: a, ignoringTrivia: true))
+    expect(a.isEquivalent(to: a, ignoringTrivia: true))
+    // Diagnostics are placed by the trivia, so they are not compared either.
+    let marked = token("b").adding(diagnostics: [SyntaxDiagnostic(odd, TextSpan(start: 0, length: 1))])
+    expect(GreenNode.node(pair, [token("a"), none, marked]).isEquivalent(to: a, ignoringTrivia: true))
+    expect(!a.isEquivalent(to: GreenNode.node(pair, [token("a"), none, token("c")]), ignoringTrivia: true), "another text")
+    expect(!a.isEquivalent(to: GreenNode.node(root, [token("a"), none, token("b")]), ignoringTrivia: true), "another kind")
+    expect(!a.isEquivalent(to: GreenNode.node(pair, [token("a"), token(""), token("b")]), ignoringTrivia: true), "a slot filled")
+    expect(!GreenNode.node(pair, [token("a"), token(""), token("b")]).isEquivalent(to: a, ignoringTrivia: true), "a slot emptied")
+    expect(!a.isEquivalent(to: GreenNode.node(pair, [token("a"), none]), ignoringTrivia: true), "fewer slots")
+    expect(!GreenNode.missing(comma).isEquivalent(to: GreenNode.token(comma, ""), ignoringTrivia: true), "a missing token is not an empty one")
+    expect(!token("a").isEquivalent(to: GreenNode.trivia(word, "a"), ignoringTrivia: true), "a token is not trivia")
 }
 
 @test
@@ -165,14 +186,12 @@ fn linesAndColumns() {
     let text = "ab\r\ncé\rd\n"
     let tree = SyntaxTree(text, GreenNode.node(root, [GreenNode.token(word, text)]), path: "a.txt")
     assertEqual(tree.path, "a.txt")
-    assertEqual(tree.lineCount, 4)
-    let at = tree.position(of: 7)
-    assertEqual(at.line, 2)
-    assertEqual(at.column, 3)
-    assertEqual(tree.position(of: 0).column, 1)
-    assertEqual(tree.position(of: 8).line, 3)
-    assertEqual(tree.position(of: 10).line, 4)
-    assertEqual(tree.offset(ofLine: 3), 8)
+    assertEqual(tree.text.lineCount, 4)
+    assertEqual(tree.text.linePosition(of: 7), LinePosition(line: 1, character: 2))
+    assertEqual(tree.text.linePosition(of: 0).character, 0)
+    assertEqual(tree.text.linePosition(of: 8).line, 2)
+    assertEqual(tree.text.linePosition(of: 10).line, 3)
+    assertEqual(tree.text.lineStart(2), 8)
     assertEqual(tree.diagnostics.count, 0)
     expectPanic("takes the whole text") {
         _ = SyntaxTree("abc", GreenNode.node(root, [GreenNode.token(word, "ab")]))

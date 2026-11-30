@@ -1,0 +1,265 @@
+module Sable.Syntax
+
+/// One token as a lexer makes it, before a parser puts it in a tree: its
+/// kind (the lexer's, which need not be the tree's), its text, where it
+/// starts (a UTF-8 offset) and whether it is trivia, which a parser passes
+/// over. Every byte of the text is in one, so the list of them is the whole
+/// text; TokenStream reads them.
+///
+/// ```sable
+/// let space = LexedToken(2, " ", 1, isTrivia: true)
+/// assert(space.end == 2 && space.span == TextSpan(start: 1, length: 1))
+/// assert(LexedToken(1, "ab", 2).width == 2)
+/// ```
+@derive(Equatable, Debug)
+public struct LexedToken<Kind: Equatable & Sendable>: Sendable {
+    /// What it is, as the lexer says.
+    public let kind: Kind
+    /// Its text.
+    public let text: String
+    /// Where it starts.
+    public let position: Int
+    /// White space or a comment: what a parser does not see.
+    public let isTrivia: Bool
+
+    public init(_ kind: Kind, _ text: String, _ position: Int, isTrivia: Bool = false) {
+        self.kind = kind
+        self.text = text
+        self.position = position
+        self.isTrivia = isTrivia
+    }
+
+    /// How many bytes it takes.
+    public var width: Int => text.utf8Count
+
+    /// The offset just past it.
+    public var end: Int => position + text.utf8Count
+
+    /// Where it is.
+    public var span: TextSpan => TextSpan(start: position, length: text.utf8Count)
+}
+
+/// The tokens a hand-written parser reads: a lexer's, trivia among them,
+/// that it looks ahead over, consumes, marks and goes back to, and makes
+/// the tree's tokens of, with the trivia before each as its leading trivia.
+///
+/// - The parser stands on a token it sees (not trivia): `current`, `peek(n)`
+///   the n-th it sees after it. The last token is the end of the text, which
+///   is not trivia and which the stream never passes.
+/// - `index` is a mark: `reset(to:)` goes back to one, to parse again what a
+///   guess did not fit.
+/// - It keeps the furthest token any parse looked at (consumed, peeked or
+///   went back from), the high-water mark `reach`: how far the text a node's
+///   parse depended on goes, which may be past the node's end (a scan that
+///   looks ahead to decide), and what SyntaxReuse needs to know of a node
+///   to keep it.
+/// - `split` cuts the current token in two, as `>>` closes two lists of
+///   type arguments.
+/// - What it makes trivia in the tree is what `triviaKind` gives a kind of
+///   trivia for: a trivia token, a token the parser skipped in recovery
+///   (`skip`), and tokens the parser sees but the tree has as trivia, as a
+///   language's line breaks may be.
+///
+/// ```sable
+/// // Kinds: 1 a name, 2 white space, 3 '>', 4 '>>', 5 the end; 9 the
+/// // tree's white space, 8 its skipped tokens.
+/// let tokens: LexedToken<Int>[>..] = [LexedToken(1, "a", 0), LexedToken(2, " ", 1, isTrivia: true), LexedToken(4, ">>", 2), LexedToken(5, "", 4)]
+/// let stream = TokenStream(tokens, triviaKind: { (token: LexedToken<Int>, skipped: Bool) -> U16? in skipped ? 8 : token.isTrivia ? 9 : none })
+/// assert(stream.kind == 1 && stream.peek(1).kind == 4)
+/// let mark = stream.index
+/// let a = stream.take(20)
+/// assert(a.text == "a" && stream.kind == 4)
+/// stream.split(first: 3, width: 1, second: 3)
+/// let close = stream.take(21)
+/// assert(close.fullText == " >" && stream.current.text == ">")
+/// stream.reset(to: mark)
+/// assert(stream.kind == 1 && stream.reach == 4)
+/// ```
+public final class TokenStream<Kind: Equatable & Sendable> {
+    /// The tokens, trivia included, the end of the text last: the lexer's,
+    /// but for the splits made.
+    public private(set) var tokens: LexedToken<Kind>[>..]
+    /// The index of the token the parser stands on: one it sees. A mark to
+    /// go back to.
+    public private(set) var index: Int = 0
+    /// The index of the furthest token looked at so far.
+    public private(set) var reachIndex: Int = 0
+    // Which tokens were skipped in recovery: trivia of the next one taken.
+    var skipped: Bool[>..]
+    let triviaKind: (LexedToken<Kind>, Bool) -> U16?
+
+    /// A stream of a lexer's tokens, which end with the end of the text (a
+    /// token not trivia, of no width). `triviaKind` says what kind of the
+    /// tree's trivia a token is, given whether it was skipped, or none for
+    /// one the tree has as a token.
+    public init(_ tokens: LexedToken<Kind>[>..], triviaKind: @escaping (LexedToken<Kind>, Bool) -> U16?) {
+        precondition(!tokens.isEmpty && !tokens[tokens.count - 1].isTrivia, "the tokens end with the end of the text")
+        self.tokens = tokens
+        self.triviaKind = triviaKind
+        var flags: Bool[>..] = []
+        flags.reserveCapacity(tokens.count)
+        for _ in 0..<tokens.count {
+            flags.append(false)
+        }
+        self.skipped = flags
+        self.index = seen(from: 0)
+        self.reachIndex = index
+    }
+
+    // ---- Looking ----------------------------------------------------------
+
+    /// The token it stands on.
+    public var current: LexedToken<Kind> => tokens[index]
+
+    /// The kind of the token it stands on.
+    public var kind: Kind => tokens[index].kind
+
+    /// Whether the token it stands on is of that kind.
+    public fn at(_ kind: Kind) -> Bool {
+        return tokens[index].kind == kind
+    }
+
+    /// Whether it stands on the end of the text.
+    public var isAtEnd: Bool => index == tokens.count - 1
+
+    /// The n-th token the parser sees after the current one (0 the current
+    /// one), or the end of the text.
+    public fn peek(_ n: Int) -> LexedToken<Kind> {
+        return tokens[peekIndex(n)]
+    }
+
+    /// The kind of `peek(n)`.
+    public fn peekKind(_ n: Int) -> Kind {
+        return tokens[peekIndex(n)].kind
+    }
+
+    /// The index of `peek(n)`.
+    public fn peekIndex(_ n: Int) -> Int {
+        precondition(n >= 0, "a token ahead, not behind")
+        var at = index
+        var left = n
+        while left > 0 && at < tokens.count - 1 {
+            at = seen(from: at + 1)
+            left -= 1
+        }
+        reachIndex = reachIndex.max(other: at)
+        return at
+    }
+
+    /// The offset just past the furthest token looked at.
+    public var reach: Int => tokens[reachIndex].end
+
+    // ---- Moving -----------------------------------------------------------
+
+    /// Consumes the current token, and gives its index; at the end of the
+    /// text, it stays there.
+    public fn advance() -> Int {
+        let consumed = index
+        if consumed < tokens.count - 1 {
+            index = seen(from: consumed + 1)
+            reachIndex = reachIndex.max(other: index)
+        }
+        return consumed
+    }
+
+    /// Goes back (or on) to a mark read from `index`.
+    public fn reset(to mark: Int) {
+        precondition(mark >= 0 && mark < tokens.count, "a mark of the stream")
+        index = mark
+        reachIndex = reachIndex.max(other: mark)
+    }
+
+    /// Goes on from the first token the parser sees at that index or after
+    /// it: where a node taken whole from an old tree ends is often trivia.
+    public fn resume(at position: Int) {
+        precondition(position >= 0 && position < tokens.count, "an index of the stream")
+        index = seen(from: position)
+        reachIndex = reachIndex.max(other: index)
+    }
+
+    /// Consumes the current token as one skipped in recovery: it is trivia
+    /// of the next token taken.
+    public fn skip() {
+        skipped[advance()] = true
+    }
+
+    /// Makes the tokens of those indices skipped ones, as a parse that took
+    /// them and then gave up has them.
+    public fn markSkipped(_ indices: Range<Int>) {
+        for i in indices {
+            skipped[i] = true
+        }
+    }
+
+    /// Whether the token of that index was skipped.
+    public fn isSkipped(_ at: Int) -> Bool {
+        return skipped[at]
+    }
+
+    /// Splits the current token in two, the first that many bytes wide, and
+    /// stays on the first: `>>` is one token where it closes two lists. Every
+    /// index past it moves up by one, so a mark taken further on is no longer
+    /// right; one taken here or before is.
+    public fn split(first: Kind, width: Int, second: Kind) {
+        let token = current
+        precondition(width > 0 && width < token.width, "a split leaves both halves of the token")
+        let head = TextSpan(start: 0, length: width).of(token.text)
+        let tail = TextSpan(from: width, to: token.width).of(token.text)
+        tokens[index] = LexedToken(first, head, token.position, isTrivia: token.isTrivia)
+        if reachIndex > index {
+            reachIndex += 1
+        }
+        let next = index + 1
+        // An empty range replaced: an insertion.
+        tokens.replaceSubrange(next..<next, with: [LexedToken(second, tail, token.position + width, isTrivia: token.isTrivia)])
+        skipped.replaceSubrange(next..<next, with: [false])
+    }
+
+    // ---- The tree's tokens ------------------------------------------------
+
+    /// Consumes the current token as a token of the tree of that kind, its
+    /// leading trivia what comes before it.
+    public fn take(_ kind: U16, diagnostics: SyntaxDiagnostic[>..] = []) -> GreenNode {
+        return token(at: advance(), kind, diagnostics: diagnostics)
+    }
+
+    /// The tree's token of that kind for the token at that index, with the
+    /// trivia just before it (`triviaKind`) as its leading trivia.
+    public fn token(at position: Int, _ kind: U16, diagnostics: SyntaxDiagnostic[>..] = []) -> GreenNode {
+        let first = triviaStart(of: position)
+        var leading: GreenNode[>..] = []
+        if first < position {
+            leading.reserveCapacity(position - first)
+            for i in first..<position {
+                leading.append(GreenNode.trivia(triviaKind(tokens[i], skipped[i])!, tokens[i].text))
+            }
+        }
+        return GreenNode.token(kind, tokens[position].text, leading: leading, diagnostics: diagnostics)
+    }
+
+    /// Where the trivia before the current token starts: where what is
+    /// parsed next starts, its trivia counted, which is where a reparse asks
+    /// SyntaxReuse for an old node.
+    public var fullStart: Int => tokens[triviaStart(of: index)].position
+
+    // The index of the first of the run of tokens just before that index
+    // that the tree has as trivia.
+    fn triviaStart(of position: Int) -> Int {
+        var first = position
+        while first > 0 && triviaKind(tokens[first - 1], skipped[first - 1]) != none {
+            first -= 1
+        }
+        return first
+    }
+
+    // The first token at that index or after it that the parser sees: the
+    // last one is.
+    fn seen(from position: Int) -> Int {
+        let last = tokens.count - 1
+        var at = position
+        while at < last && tokens[at].isTrivia {
+            at += 1
+        }
+        return at.min(other: last)
+    }
+}

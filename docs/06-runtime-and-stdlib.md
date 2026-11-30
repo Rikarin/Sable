@@ -1263,8 +1263,14 @@ Sable.Syntax        Lossless syntax trees for languages parsed by hand
                     widths not positions, trivia on tokens, missing
                     tokens, diagnostics), SyntaxNode/SyntaxToken/
                     SyntaxTrivia made on demand with positions and parents,
-                    SyntaxTree (lines and columns), TextSpan, TextChange,
-                    SyntaxReuse for incremental reparses; '@syntax' on a
+                    SyntaxTree, SourceText (lines, UTF-16 columns,
+                    LinePosition, and the edits that made it), TextSpan,
+                    TextChange, TokenStream over a lexer's LexedTokens
+                    (lookahead, marks, reach, splits), SyntaxReuse for
+                    incremental reparses (reach and a lexing check);
+                    diagnostics: DiagnosticDescriptor, Diagnostic,
+                    SourceLocation, DiagnosticBag, DiagnosticFormatter;
+                    '@syntax' on a
                     union writes a language's kinds, typed views, green
                     factories and a visitor
 Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
@@ -1369,7 +1375,9 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     SpanExporter InMemorySpanExporter; metrics: Meter,
                     Counter UpDownCounter Histogram (explicit or exponential
                     buckets) Gauge and observable ones, MetricReader
-                    MetricExporter MetricData; ConsoleExporter (below)
+                    MetricExporter MetricData; ConsoleExporter (below);
+                    Severity (a validation's failure, a compiler's
+                    diagnostic)
 Sable.Testing       @test @bench; assert, assertEqual and the like; expect and
                     require, which show their expression's parts; requireAll;
                     expectEquivalent (deep, by path), expectAll,
@@ -1958,13 +1966,36 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   width) where it expected one, and a `SyntaxDiagnostic` on the token or node
   it is about, relative to it. A node knows whether anything in it has
   either.
+- **Diagnostics.** A language declares each kind of diagnostic once, a
+  `DiagnosticDescriptor`: a code, a title, a message with holes (`{0}`), a
+  category and a default `Severity` (Sable.Diagnostics', which validation
+  shares). A parser's `SyntaxDiagnostic` and a later phase's `Diagnostic`
+  (with a `SourceLocation`: file, span and text, outside any tree) are each
+  made from one; a `DiagnosticBag` collects them, `SyntaxTree.diagnostics`
+  gives the tree's own as `Diagnostic`s, and `DiagnosticFormatter` writes
+  them as `path(line,col): error CODE: message` with the source line
+  underlined.
+- **Text.** `SourceText` is a text with its line index (`LinePosition`:
+  line and UTF-16 column from 0, as an editor counts) and, when made by
+  `withChanges`, the edits that made it: `changes(since:)` is what a reparse
+  passes `SyntaxReuse`.
+- **A parser's tokens.** `TokenStream` reads a lexer's `LexedToken`s, trivia
+  among them: lookahead past trivia, marks to go back to, a high-water mark
+  of how far the parse looked (`reach`), splitting a token (`>>` into `>`
+  `>`), tokens skipped in recovery, and the tree's tokens made with the
+  trivia before them.
 - **Incremental reparse.** `SyntaxReuse` maps the new text's positions to the
   old one's across the edits, and gives the parser, where it asks, the largest
   old node that starts there, that no edit came within a margin of, and that
   has no missing token or diagnostic. The parser takes it whole and moves its
   lexer past it. So a reparse makes the nodes of what the edit touched and of
   the nodes holding it; it still walks the list the kept nodes are in, which
-  is not balanced.
+  is not balanced. A parser whose parse of a node looks past its end passes
+  each node's reach, and one that keeps its lexer's tokens asks with the old
+  and the new ones, so that a node is kept only if its text and the tokens up
+  to the next one the parser sees lex as they did.
+  `GreenNode.isEquivalent(to:ignoringTrivia:)` compares two trees, with or
+  without their trivia.
 - **`@syntax`** on a union describes a language: a case with no payload is a
   kind of token (`@trivia`: of trivia), one with a payload a kind of node,
   each labelled value a slot, `@category("...")` the categories it is in. For

@@ -1,0 +1,143 @@
+module DiagnosticTests
+
+// The diagnostics model: descriptors, diagnostics where they are, a bag of
+// them, how they are written, and a tree's own as diagnostics.
+
+import Sable.Diagnostics
+import Sable.Syntax
+import Sable.Testing
+
+let undefined = DiagnosticDescriptor("T2010", "Undefined name", "The name '{0}' does not exist in {1}", "Binding", .Error)
+let unused = DiagnosticDescriptor("T3001", "Unused", "'{0}' is never used", "Lint", .Warning)
+let note = DiagnosticDescriptor("T0001", "Note", "see here", "Lint", .Info)
+
+@test(arguments: [
+    ("{0} and {1}", "a and b"),
+    ("{1}{0}", "ba"),
+    ("{{0}} is {0}", "{0} is a"),
+    ("}} {{", "} {"),
+    ("{2} has no argument", "{2} has no argument"),
+    ("{x} {} {", "{x} {} {"),
+    ("{0", "{0"),
+    ("{01}", "b"),
+    ("{99999999999999999999}", "{99999999999999999999}"),
+    ("}", "}"),
+    ("", ""),
+])
+fn holesAreFilledInOrder(_ format: String, _ expected: String) {
+    assertEqual(DiagnosticDescriptor.message(format, ["a", "b"]), expected)
+}
+
+@test
+fn aDescriptorIsItsFields() {
+    assertEqual(undefined.message(["x", "f"]), "The name 'x' does not exist in f")
+    expect(undefined == DiagnosticDescriptor("T2010", "Undefined name", "The name '{0}' does not exist in {1}", "Binding", .Error))
+    expect(undefined != DiagnosticDescriptor("T2010", "Undefined name", "The name '{0}' does not exist in {1}", "Binding", .Warning))
+    expect(undefined != unused)
+    assertEqual("\(undefined:?)", "T2010 Undefined name")
+    assertEqual(undefined.category, "Binding")
+    assertEqual(undefined.title, "Undefined name")
+}
+
+@test
+fn aDiagnosticIsWrittenWithWhereItIs() {
+    let text = SourceText("let a = 1\nlet b = c\n")
+    let diagnostic = Diagnostic(undefined, SourceLocation("m.t", TextSpan(start: 18, length: 1), text), ["c", "main"])
+    assertEqual(diagnostic.code, "T2010")
+    expect(diagnostic.isError)
+    assertEqual(diagnostic.severity, Severity.Error)
+    assertEqual(diagnostic.message, "The name 'c' does not exist in main")
+    assertEqual("\(diagnostic)", "m.t(2,9): error T2010: The name 'c' does not exist in main")
+    assertEqual("\(diagnostic:?)", "m.t(2,9): error T2010: The name 'c' does not exist in main")
+    let nowhere = Diagnostic(unused, SourceLocation.nowhere, ["x"])
+    expect(!nowhere.isError)
+    assertEqual("\(nowhere)", "warning T3001: 'x' is never used")
+    // A warning made an error.
+    let stricter = Diagnostic(unused, SourceLocation.nowhere, ["x"], severity: .Error)
+    expect(stricter.isError)
+    assertEqual("\(stricter)", "error T3001: 'x' is never used")
+}
+
+@test
+fn aLocationNeedNotHaveAFileOrAText() {
+    let text = SourceText("ab\ncd")
+    assertEqual("\(SourceLocation("", TextSpan(start: 4, length: 1), text))", "<unknown>(2,2)")
+    let pathOnly = SourceLocation("a.t", TextSpan(start: 7, length: 2), none)
+    expect(!pathOnly.isNone)
+    assertEqual(pathOnly.lineSpan, LinePositionSpan(start: LinePosition(line: 0, character: 0), end: LinePosition(line: 0, character: 0)))
+    assertEqual("\(pathOnly:?)", "a.t(1,1)")
+    expect(SourceLocation.nowhere.isNone)
+    expect(!SourceLocation("", TextSpan(start: 0, length: 0), text).isNone, "a text is somewhere")
+    expect(!SourceLocation("", TextSpan(start: 1, length: 0), none).isNone, "a span is somewhere")
+    expectPanic("in its text") {
+        _ = SourceLocation("a.t", TextSpan(start: 4, length: 2), text)
+    }
+}
+
+@test
+fn aBagKeepsWhatIsAddedInOrder() {
+    let bag = DiagnosticBag()
+    expect(bag.isEmpty && !bag.hasErrors)
+    bag.add(unused, SourceLocation.nowhere, ["a"])
+    bag.add(Diagnostic(note, SourceLocation.nowhere))
+    expect(!bag.isEmpty && !bag.hasErrors, "a warning is not an error")
+    bag.add(contentsOf: [Diagnostic(undefined, SourceLocation.nowhere, ["b", "c"]), Diagnostic(note, SourceLocation.nowhere)])
+    expect(bag.hasErrors)
+    assertEqual(bag.count, 4)
+    assertEqual(bag.toArray().map({ $0.code }), ["T3001", "T0001", "T2010", "T0001"])
+}
+
+@test
+fn theFormatterUnderlinesTheSpan() {
+    let text = SourceText("first\n\tlet x = yy + 1\r\nlast")
+    let diagnostic = Diagnostic(undefined, SourceLocation("a.t", TextSpan(start: 15, length: 2), text), ["yy", "main"])
+    assertEqual(DiagnosticFormatter.format(diagnostic), "a.t(2,10): error T2010: The name 'yy' does not exist in main\n\n  2 | \tlet x = yy + 1\n    | \t        ^^\n")
+    assertEqual(DiagnosticFormatter.format(diagnostic, DiagnosticFormatterOptions.plain), "a.t(2,10): error T2010: The name 'yy' does not exist in main\n")
+    // A span of no width has a caret; one past its line is underlined to the line's end.
+    let empty = Diagnostic(unused, SourceLocation("a.t", TextSpan(start: 0, length: 0), text), ["z"])
+    assertEqual(DiagnosticFormatter.format(empty), "a.t(1,1): warning T3001: 'z' is never used\n\n  1 | first\n    | ^\n")
+    let long = Diagnostic(note, SourceLocation("a.t", TextSpan(start: 3, length: 10), text))
+    assertEqual(DiagnosticFormatter.format(long), "a.t(1,4): info T0001: see here\n\n  1 | first\n    |    ^^\n")
+    // At the very end, on the last line.
+    let end = Diagnostic(note, SourceLocation("a.t", TextSpan(start: 27, length: 0), text))
+    assertEqual(DiagnosticFormatter.format(end), "a.t(3,5): info T0001: see here\n\n  3 | last\n    |     ^\n")
+    // Nothing to show without a text.
+    assertEqual(DiagnosticFormatter.format(Diagnostic(note, SourceLocation.nowhere)), "info T0001: see here\n")
+}
+
+@test
+fn theFormatterColoursWhenAsked() {
+    let text = SourceText("ab")
+    let options = DiagnosticFormatterOptions(useColor: true)
+    let error = Diagnostic(undefined, SourceLocation("a.t", TextSpan(start: 1, length: 1), text), ["b", "m"])
+    assertEqual(DiagnosticFormatter.format(error, options), "a.t(1,2): \u{1B}[31merror T2010\u{1B}[0m: The name 'b' does not exist in m\n\n\u{1B}[90m  1 | \u{1B}[0mab\n\u{1B}[90m    | \u{1B}[0m \u{1B}[31m^\u{1B}[0m\n")
+    let warning = DiagnosticFormatter.format(Diagnostic(unused, SourceLocation.nowhere, ["a"]), options)
+    assertEqual(warning, "\u{1B}[33mwarning T3001\u{1B}[0m: 'a' is never used\n")
+    let info = DiagnosticFormatter.format(Diagnostic(note, SourceLocation.nowhere), options)
+    assertEqual(info, "\u{1B}[36minfo T0001\u{1B}[0m: see here\n")
+    expect(options != DiagnosticFormatterOptions())
+    assertEqual("\(DiagnosticFormatterOptions.plain:?)".isEmpty, false)
+}
+
+@test
+fn severalAreWrittenWithABlankLineBetween() {
+    let all = [Diagnostic(note, SourceLocation.nowhere), Diagnostic(unused, SourceLocation.nowhere, ["a"])]
+    assertEqual(DiagnosticFormatter.format(all: all), "info T0001: see here\n\nwarning T3001: 'a' is never used\n")
+    assertEqual(DiagnosticFormatter.format(all: []), "")
+}
+
+@test
+fn aTreesDiagnosticsAreDiagnosticsOfItsText() {
+    let expected = DiagnosticDescriptor("T1001", "Expected", "expected {0}", "Syntax", .Error)
+    let missing = GreenNode.missing(3, diagnostics: [SyntaxDiagnostic(expected, TextSpan(start: 0, length: 0), ["';'"])])
+    let root = GreenNode.node(20, [GreenNode.token(1, "ab", trailing: [GreenNode.trivia(9, "\n")]), GreenNode.token(1, "c"), missing])
+    let tree = SyntaxTree("ab\nc", root, path: "x.t")
+    assertEqual(tree.diagnostics.map({ "\($0)" }), ["x.t(2,2): error T1001: expected ';'"])
+    let inTree = tree.root.diagnostics[0]
+    assertEqual(inTree.code, "T1001")
+    assertEqual(inTree.severity, Severity.Error)
+    assertEqual(inTree.moved(by: 2).span, TextSpan(start: 6, length: 0))
+    assertEqual("\(inTree.located(in: tree.text))", "<unknown>(2,2): error T1001: expected ';'")
+    assertEqual(tree.location(of: TextSpan(start: 3, length: 1)).lineSpan.start, LinePosition(line: 1, character: 0))
+    assertEqual(tree.location(of: TextSpan(start: 3, length: 1)).path, "x.t")
+}

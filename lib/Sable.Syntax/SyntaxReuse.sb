@@ -13,6 +13,16 @@ module Sable.Syntax
 /// lexer looks further ahead than one byte past a token passes a wider
 /// margin.
 ///
+/// More than the span may decide a node. Its parse may have looked past its
+/// end (a scan ahead that chose what it is), so a parser passes each such
+/// node's reach, how far its parse looked (TokenStream's `reach`), by where
+/// it starts: a change within the margin of that part keeps it too. And text
+/// no change touched may lex otherwise once something before it changed (a
+/// quote opened above it), so a parser that keeps its lexer's tokens asks
+/// with them and the new ones (`take(at:old:new:where:)`), and gets a node
+/// only if its tokens, and those up to the next one the parser sees, lex as
+/// they did.
+///
 /// The parser asks with the new text's positions, in order as it goes; it
 /// may ask at a position again, or earlier, at the cost of looking again from
 /// the root.
@@ -35,6 +45,7 @@ public struct SyntaxReuse {
     let root: GreenNode?
     let changes: TextChange[>..]
     let margin: Int
+    let reach: [Int: Int]
     var path: ReuseStep[>..] = []
     var last: Int = -1
     /// How many nodes it has given.
@@ -43,18 +54,22 @@ public struct SyntaxReuse {
     public private(set) var reusedWidth: Int = 0
 
     /// What may be kept of the old tree after the changes, which are in the
-    /// old text's positions, in order and apart.
-    public init(_ old: SyntaxTree, _ changes: TextChange[:], margin: Int = 1) {
-        self.init(old: old.root.green, changes, margin: margin)
+    /// old text's positions, in order and apart (`SourceText.changes(since:)`
+    /// gives them). `reach` is, for each node whose parse looked past its
+    /// end, where it starts in the old text and the offset its parse looked
+    /// to.
+    public init(_ old: SyntaxTree, _ changes: TextChange[:], margin: Int = 1, reach: [Int: Int] = [:]) {
+        self.init(old: old.root.green, changes, margin: margin, reach: reach)
     }
 
     /// The same, of an old root.
-    public init(old root: GreenNode, _ changes: TextChange[:], margin: Int = 1) {
+    public init(old root: GreenNode, _ changes: TextChange[:], margin: Int = 1, reach: [Int: Int] = [:]) {
         TextChange.check(changes, within: root.width)
         precondition(margin >= 0, "a margin of 0 bytes or more")
         self.root = root
         self.changes = changes.toArray()
         self.margin = margin
+        self.reach = reach
     }
 
     /// Nothing to keep: what a first parse has.
@@ -64,7 +79,11 @@ public struct SyntaxReuse {
         self.root = root
         self.changes = changes
         self.margin = margin
+        self.reach = [:]
     }
+
+    /// Whether it may give anything: false for a first parse.
+    public var isActive: Bool => root != none
 
     /// Where a position of the new text was in the old one, or none for text
     /// a change put there.
@@ -137,13 +156,115 @@ public struct SyntaxReuse {
         }
     }
 
-    // Whether no change comes within the margin of the node there, and it has
-    // nothing a parse would make again.
+    /// The largest old node or token that `take(at:where:)` would give, of
+    /// which the new tokens read the text as the old ones did: kind for kind,
+    /// text for text, from its start up to and with the first token the
+    /// parser sees at its end or after it. The tokens are the lexer's, of the
+    /// old text and of the new one. It gives where the parser goes on from
+    /// in the new tokens (TokenStream's `resume(at:)`), and how far past its
+    /// end its parse had looked, for the reach the new tree keeps.
+    ///
+    /// ```sable
+    /// // 'a b' lexed: 1 a word, 2 a space, 3 the end; 5 a word's node.
+    /// fn lex(_ words: String[>..]) -> LexedToken<Int>[>..] {
+    ///     var tokens: LexedToken<Int>[>..] = []
+    ///     var at = 0
+    ///     for word in words {
+    ///         if at > 0 {
+    ///             tokens.append(LexedToken(2, " ", at, isTrivia: true))
+    ///             at += 1
+    ///         }
+    ///         tokens.append(LexedToken(1, word, at))
+    ///         at += word.utf8Count
+    ///     }
+    ///     tokens.append(LexedToken(3, "", at))
+    ///     return tokens
+    /// }
+    /// let a = GreenNode.node(5, [GreenNode.token(1, "a", trailing: [GreenNode.trivia(9, " ")])])
+    /// let old = GreenNode.node(20, [a, GreenNode.node(5, [GreenNode.token(1, "b")]), GreenNode.token(3, "")])
+    /// var reuse = SyntaxReuse(old: old, [TextChange(TextSpan(start: 3, length: 0), " c")])
+    /// let kept = reuse.take(at: 0, old: lex(["a", "b"]), new: lex(["a", "b", "c"]), where: { $0.kind == 5 })!
+    /// assert(kept.node === a && kept.resumeIndex == 2 && kept.reachPastEnd == 0)
+    /// ```
+    public mutating fn take<Kind: Equatable & Sendable>(at position: Int, old oldTokens: LexedToken<Kind>[>..], new newTokens: LexedToken<Kind>[>..], where accept: (GreenNode) -> Bool) -> ReusedNode? {
+        guard let oldStart = oldPosition(of: position) else {
+            return none
+        }
+        guard let node = take(at: position, where: { node in
+            accept(node) && SyntaxReuse.lexesTheSame(oldTokens, oldStart, node.width, newTokens, position) != none
+        }) else {
+            return none
+        }
+        let resumeIndex = SyntaxReuse.lexesTheSame(oldTokens, oldStart, node.width, newTokens, position)!
+        let end = oldStart + node.width
+        let looked = reach[oldStart] ?? end
+        return ReusedNode(node: node, resumeIndex: resumeIndex, reachPastEnd: (looked - end).max(other: 0))
+    }
+
+    // The index of the new tokens to go on from, if they read the node's
+    // text as the old ones did: kind for kind, text for text, up to and with
+    // the first token the parser sees at the node's end or after it.
+    static fn lexesTheSame<Kind: Equatable & Sendable>(_ oldTokens: LexedToken<Kind>[>..], _ oldStart: Int, _ width: Int, _ newTokens: LexedToken<Kind>[>..], _ newStart: Int) -> Int? {
+        guard var before = SyntaxReuse.index(oldTokens, at: oldStart) else {
+            return none
+        }
+        guard var after = SyntaxReuse.index(newTokens, at: newStart) else {
+            return none
+        }
+        let oldEnd = oldStart + width
+        var resumeIndex = -1
+        while before < oldTokens.count && after < newTokens.count {
+            let one = oldTokens[before]
+            let other = newTokens[after]
+            before += 1
+            after += 1
+            if one.kind != other.kind || one.isTrivia != other.isTrivia || one.text != other.text {
+                return none
+            }
+            if one.position < oldEnd {
+                continue
+            }
+            // The first token at the node's end or after it is where the
+            // parser takes the stream up again.
+            if resumeIndex < 0 {
+                if one.position != oldEnd {
+                    return none
+                }
+                resumeIndex = after - 1
+            }
+            if !one.isTrivia {
+                return resumeIndex
+            }
+        }
+        return none
+    }
+
+    // The index of the token that starts there, or none.
+    static fn index<Kind: Equatable & Sendable>(_ tokens: LexedToken<Kind>[>..], at position: Int) -> Int? {
+        var low = 0
+        var high = tokens.count - 1
+        while low <= high {
+            let middle = (low + high) / 2
+            let start = tokens[middle].position
+            if start == position {
+                return middle
+            }
+            if start < position {
+                low = middle + 1
+            } else {
+                high = middle - 1
+            }
+        }
+        return none
+    }
+
+    // Whether no change comes within the margin of the node there, or of as
+    // far as its parse looked, and it has nothing a parse would make again.
     fn isKept(_ node: GreenNode, at start: Int) -> Bool {
         if node.width == 0 || node.containsMissing || node.containsDiagnostics {
             return false
         }
-        let end = start + node.width
+        let end = (start + node.width).max(other: reach[start] ?? 0)
         for change in changes {
             let near = change.span.start - margin
             let far = change.span.end + margin
@@ -156,6 +277,20 @@ public struct SyntaxReuse {
         }
         return true
     }
+}
+
+/// An old node a reparse takes whole (SyntaxReuse's
+/// `take(at:old:new:where:)`), where the parser goes on from, and how far
+/// past its end its parse had looked.
+public struct ReusedNode {
+    /// The old node.
+    public let node: GreenNode
+    /// The index of the new tokens the parser goes on from: the first at the
+    /// node's end.
+    public let resumeIndex: Int
+    /// How many bytes past its end its parse had looked: what the new tree's
+    /// reach of it is past its new end.
+    public let reachPastEnd: Int
 }
 
 // A node on the way down to the last position asked for, and how far along

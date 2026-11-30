@@ -1,0 +1,265 @@
+module TokenStreamTests
+
+// TokenStream: a hand-written parser's lookahead, marks, reach and splits;
+// and Quip (Quip.sb), a parser on it whose reparse SyntaxReuse judges by a
+// statement's reach and by how its text lexes after the edit.
+
+import QuipSyntax
+import Sable.Syntax
+import Sable.Testing
+
+let gt: U8 = 40
+let shift: U8 = 41
+
+fn stream(_ text: String) -> TokenStream<U8> {
+    return TokenStream(lexQuip(text), triviaKind: { (token: LexedToken<U8>, skipped: Bool) -> U16? in
+        if token.isTrivia {
+            return QuipKind.space
+        }
+        return skipped ? QuipKind.skipped : none
+    })
+}
+
+fn triviaKinds(_ token: GreenNode) -> U16[>..] {
+    return token.leadingTrivia.map({ $0.kind })
+}
+
+@test
+fn lookingAheadPassesOverTrivia() {
+    let s = stream("  a \"b c\"\n;")
+    assertEqual(s.index, 1)
+    assertEqual(s.kind, QuipToken.name)
+    expect(s.at(QuipToken.name) && !s.at(QuipToken.string))
+    assertEqual(s.peek(1).text, "\"b c\"")
+    assertEqual(s.peekKind(2), QuipToken.semicolon)
+    assertEqual(s.reach, 11)
+    assertEqual(s.peekIndex(3), 6)
+    assertEqual(s.peek(9).kind, QuipToken.end, "the end, however far")
+    assertEqual(s.current.span, TextSpan(start: 2, length: 1))
+    expect(!s.isAtEnd)
+    expectPanic("ahead, not behind") {
+        _ = s.peek(-1)
+    }
+}
+
+@test
+fn takingMakesTheTreesTokensWithTheirLeadingTrivia() {
+    let s = stream("  a \"b\" ;")
+    assertEqual(s.fullStart, 0)
+    let a = s.take(QuipKind.name)
+    assertEqual(a.fullText, "  a")
+    assertEqual(triviaKinds(a), [QuipKind.space])
+    assertEqual(s.fullStart, 3)
+    let b = s.take(QuipKind.string)
+    assertEqual(b.text, "\"b\"")
+    assertEqual(s.advance(), 5)
+    expect(s.isAtEnd)
+    assertEqual(s.reach, 9)
+    // At the end it stays there.
+    assertEqual(s.advance(), 6)
+    assertEqual(s.index, 6)
+    let end = s.take(QuipKind.end)
+    expect(end.text == "" && end.width == 0)
+    let marked = stream("x").take(QuipKind.name, diagnostics: [SyntaxDiagnostic(QuipDiagnostics.bad, TextSpan(start: 0, length: 1), ["x"])])
+    expect(marked.containsDiagnostics)
+}
+
+@test
+fn aMarkIsGoneBackTo() {
+    let s = stream("a b c d")
+    let mark = s.index
+    _ = s.advance()
+    _ = s.advance()
+    assertEqual(s.current.text, "c")
+    s.reset(to: mark)
+    assertEqual(s.current.text, "a")
+    // How far it looked stays.
+    assertEqual(s.reach, 5)
+    // Resumed at white space: on from the next token it sees.
+    s.resume(at: 3)
+    assertEqual(s.current.text, "c")
+    s.resume(at: 4)
+    assertEqual(s.current.text, "c")
+    expectPanic("a mark of the stream") {
+        s.reset(to: 99)
+    }
+    expectPanic("an index of the stream") {
+        s.resume(at: -1)
+    }
+}
+
+@test
+fn skippedTokensAreTriviaOfTheNextOneTaken() {
+    let s = stream("$ a ; b")
+    s.skip()
+    expect(s.isSkipped(0) && !s.isSkipped(2))
+    let start = s.index
+    _ = s.advance()
+    _ = s.advance()
+    // A parse that took 'a ;' and gave up: they are skipped too.
+    s.markSkipped(start..<s.index)
+    let b = s.take(QuipKind.name)
+    assertEqual(b.fullText, "$ a ; b")
+    assertEqual(triviaKinds(b), [QuipKind.skipped, QuipKind.space, QuipKind.skipped, QuipKind.space, QuipKind.skipped, QuipKind.space])
+}
+
+@test
+fn aTokenIsSplitInTwo() {
+    let tokens: LexedToken<U8>[>..] = [LexedToken(QuipToken.name, "a", 0), LexedToken(shift, ">>", 1), LexedToken(QuipToken.space, " ", 3, isTrivia: true), LexedToken(QuipToken.name, "b", 4), LexedToken(QuipToken.end, "", 5)]
+    let s = TokenStream(tokens, triviaKind: { (token: LexedToken<U8>, _: Bool) -> U16? in token.isTrivia ? QuipKind.space : none })
+    let mark = s.index
+    _ = s.take(QuipKind.name)
+    _ = s.peek(1)
+    assertEqual(s.reachIndex, 3)
+    s.split(first: gt, width: 1, second: gt)
+    assertEqual(s.tokens.map({ $0.text }), ["a", ">", ">", " ", "b", ""])
+    assertEqual(s.tokens[2], LexedToken(gt, ">", 2))
+    // What it had looked at moved up with the tokens after the split.
+    assertEqual(s.reachIndex, 4)
+    assertEqual(s.reach, 5)
+    let first = s.take(4)
+    let second = s.take(4)
+    expect(first.text == ">" && second.text == ">")
+    assertEqual(s.current.text, "b")
+    s.reset(to: mark)
+    assertEqual(s.current.text, "a")
+    s.resume(at: 2)
+    expectPanic("both halves") {
+        s.split(first: gt, width: 1, second: gt)
+    }
+}
+
+@test
+fn theTokensEndWithTheEndOfTheText() {
+    expectPanic("end with the end of the text") {
+        _ = TokenStream([LexedToken(QuipToken.space, " ", 0, isTrivia: true)], triviaKind: { (_: LexedToken<U8>, _: Bool) -> U16? in none })
+    }
+    expectPanic("end with the end of the text") {
+        _ = TokenStream([] as LexedToken<U8>[>..], triviaKind: { (_: LexedToken<U8>, _: Bool) -> U16? in none })
+    }
+    let only = stream("")
+    expect(only.isAtEnd)
+    assertEqual(only.fullStart, 0)
+    let spaced = stream("  ")
+    assertEqual(spaced.index, 1)
+    assertEqual(spaced.take(QuipKind.end).fullText, "  ")
+}
+
+@test
+fn aLexedTokenIsItsKindTextAndPlace() {
+    let token = LexedToken(QuipToken.string, "\"é\"", 4)
+    assertEqual(token.width, 4)
+    assertEqual(token.end, 8)
+    expect(!token.isTrivia)
+    expect(token != LexedToken(QuipToken.string, "\"é\"", 5))
+    assertEqual("\(token:?)".isEmpty, false)
+}
+
+// ---- Reuse judged by reach and lexing ---------------------------------------
+
+// A reach map as text, in order of where each node starts.
+fn sorted(_ reach: [Int: Int]) -> String {
+    var starts: Int[>..] = []
+    for (start, _) in reach {
+        starts.append(start)
+    }
+    starts.sort()
+    return starts.map({ "\($0)..\(reach[$0]!)" }).joined(separator: " ")
+}
+
+fn reparsesAsAWholeParse(_ text: String, _ change: TextChange) {
+    let old = QuipTree.parse(text)
+    let tree = old.reparse([change])
+    let whole = QuipTree.parse(tree.tree.text.text)
+    require(tree.tree.root.green.isEquivalent(to: whole.tree.root.green), "the reparse of '\(text)' after \(change) is not the whole parse of '\(tree.tree.text.text)'")
+    assertEqual(sorted(tree.reach), sorted(whole.reach))
+}
+
+@test
+fn aStatementWhoseParseLookedPastItsEndIsParsedAgain() {
+    // 'a;' ends at 2, but its parse looked at 'b' and ';' to see that it is
+    // not loud.
+    let old = QuipTree.parse("a; b;  c;")
+    assertEqual(old.reach[0], 5)
+    let change = TextChange(TextSpan(start: 4, length: 1), "!")
+    let tree = old.reparse([change])
+    assertEqual(tree.tree.root.childNode(0)!.childNode(0)!.kind, QuipKind.loud)
+    reparsesAsAWholeParse("a; b;  c;", change)
+    // By its span alone it is kept, and wrong.
+    let spanOnly = old.reparse([change], checked: false)
+    assertEqual(spanOnly.tree.root.childNode(0)!.childNode(0)!.kind, QuipKind.plain)
+    assertEqual(spanOnly.reused, 1)
+    // Its tokens lex as they did, up to 'b': that alone would keep it too.
+    let isStatement = { (node: GreenNode) -> Bool in QuipKind.isStatement(node.kind) }
+    var lexedOnly = SyntaxReuse(old.tree, [change])
+    expect(lexedOnly.take(at: 0, old: old.tokens, new: lexQuip("a; b!  c;"), where: isStatement) != none)
+    var withReach = SyntaxReuse(old.tree, [change], reach: old.reach)
+    expect(withReach.take(at: 0, old: old.tokens, new: lexQuip("a; b!  c;"), where: isStatement) == none)
+}
+
+@test
+fn textThatLexesOtherwiseIsParsedAgain() {
+    // A quote at the start makes the rest one string.
+    let old = QuipTree.parse("a; b; c;")
+    let change = TextChange(TextSpan(start: 0, length: 0), "\"")
+    reparsesAsAWholeParse("a; b; c;", change)
+    assertEqual(old.reparse([change]).reused, 0)
+    // By its span alone, ' b;' would be kept.
+    let isStatement = { (node: GreenNode) -> Bool in QuipKind.isStatement(node.kind) }
+    var bySpan = SyntaxReuse(old.tree, [change])
+    assertEqual(bySpan.take(at: 3, where: isStatement)!.fullText, " b;")
+    var byTokens = SyntaxReuse(old.tree, [change], reach: old.reach)
+    expect(byTokens.take(at: 3, old: old.tokens, new: lexQuip("\"a; b; c;"), where: isStatement) == none)
+    expect(byTokens.take(at: 0, old: old.tokens, new: lexQuip("\"a; b; c;"), where: isStatement) == none, "new text")
+}
+
+@test
+fn aKeptStatementKeepsItsReach() {
+    let old = QuipTree.parse("a; b; c;")
+    assertEqual(old.reach[0], 5)
+    let tree = old.reparse([TextChange(TextSpan(start: 6, length: 1), "d")])
+    assertEqual(tree.reused, 1)
+    assertEqual(tree.reach[0], 5)
+    expect(tree.tree.root.childNode(0)!.childNode(0)!.green === old.tree.root.childNode(0)!.childNode(0)!.green)
+    let isStatement = { (node: GreenNode) -> Bool in QuipKind.isStatement(node.kind) }
+    var reuse = SyntaxReuse(old.tree, [TextChange(TextSpan(start: 6, length: 1), "d")], reach: old.reach)
+    let kept = reuse.take(at: 0, old: old.tokens, new: lexQuip("a; b; d;"), where: isStatement)!
+    assertEqual(kept.resumeIndex, 2)
+    assertEqual(kept.reachPastEnd, 3)
+    expect(SyntaxReuse.nothing.isActive == false && reuse.isActive)
+}
+
+@test(arguments: [
+    ("a; b; c;", 3, 1, "x"),
+    ("a; b;\nc d;", 5, 0, "!"),
+    ("a; \"b; c\"; d;", 3, 1, ""),
+    ("a; b c; d;", 2, 0, "\""),
+    ("a;! b;", 2, 1, ""),
+    ("ab; c;", 2, 0, "x"),
+    ("a; $ b;", 3, 1, "c"),
+    ("a b c", 5, 0, ";"),
+])
+fn editsOfQuipReparseAsAWholeParse(_ text: String, _ start: Int, _ length: Int, _ inserted: String) {
+    reparsesAsAWholeParse(text, TextChange(TextSpan(start: start, length: length), inserted))
+}
+
+let vocabulary: String[>..] = ["a", "bc", " ", "  ", "\n", ";", ";", "!", "\"", "$", "é"]
+
+@test
+fn anyEditOfAnyQuipReparsesAsAWholeParse() {
+    let piece = Gen.element(of: vocabulary)
+    let texts = piece.array(count: 0...40)
+    forAll(texts, Gen.number(in: 0...40).zip(Gen.number(in: 0...3)).zip(piece.array(count: 0...3)), cases: 500) { (pieces: String[>..], edit: ((Int, Int), String[>..])) in
+        let from = edit.0.0.min(other: pieces.count)
+        let to = (from + edit.0.1).min(other: pieces.count)
+        var start = 0
+        for i in 0..<from {
+            start += pieces[i].utf8Count
+        }
+        var end = start
+        for i in from..<to {
+            end += pieces[i].utf8Count
+        }
+        reparsesAsAWholeParse(pieces.joined(separator: ""), TextChange(TextSpan(from: start, to: end), edit.1.joined(separator: "")))
+    }
+}

@@ -1,0 +1,248 @@
+module Sable.Syntax
+
+import Sable.Diagnostics
+import Sable.Text
+
+/// What a kind of diagnostic is, shared by every one of that kind: its code,
+/// a title, a message with holes (`{0}`, `{1}` ...) for what each one says,
+/// a category and how bad one is. A language declares its descriptors once,
+/// as static constants; a parser's SyntaxDiagnostic and a later phase's
+/// Diagnostic are each made from one.
+///
+/// ```sable
+/// let unknown = DiagnosticDescriptor("RVN2010", "Undefined name", "The name '{0}' does not exist", "Binding", .Error)
+/// assert(unknown.message(["nrmalize"]) == "The name 'nrmalize' does not exist")
+/// assert(DiagnosticDescriptor.message("{0} of {{{1}}}", ["a", "b"]) == "a of {b}")
+/// ```
+@immutable
+public final class DiagnosticDescriptor: Sendable, Equatable, Debug {
+    /// Its code, which never changes: `RVN1001`.
+    public let code: String
+    /// A short title.
+    public let title: String
+    /// The message, with `{n}` where the n-th argument goes and `{{` and `}}`
+    /// for braces.
+    public let messageFormat: String
+    /// What it is about: `Syntax`.
+    public let category: String
+    /// How bad one is, unless it is made otherwise.
+    public let defaultSeverity: Severity
+
+    public init(_ code: String, _ title: String, _ messageFormat: String, _ category: String, _ defaultSeverity: Severity) {
+        self.code = code
+        self.title = title
+        self.messageFormat = messageFormat
+        self.category = category
+        self.defaultSeverity = defaultSeverity
+    }
+
+    /// Two are the same kind when everything of them is the same.
+    public operator == (lhs: DiagnosticDescriptor, rhs: DiagnosticDescriptor) -> Bool {
+        if lhs === rhs {
+            return true
+        }
+        return lhs.code == rhs.code && lhs.title == rhs.title && lhs.messageFormat == rhs.messageFormat && lhs.category == rhs.category && lhs.defaultSeverity == rhs.defaultSeverity
+    }
+
+    /// Its code and title: `RVN2010 Undefined name`.
+    public fn debugDescription() -> String {
+        return "\(code) \(title)"
+    }
+
+    /// The message with the arguments in its holes.
+    public fn message(_ arguments: String[:]) -> String {
+        return DiagnosticDescriptor.message(messageFormat, arguments)
+    }
+
+    /// A format with the arguments in its holes: `{n}` is the n-th, `{{` and
+    /// `}}` are braces, and a hole with no argument is left as it is.
+    public static fn message(_ format: String, _ arguments: String[:]) -> String {
+        let bytes = format.utf8
+        let builder = TextBuilder(capacity: bytes.count)
+        var i = 0
+        var start = 0
+        while i < bytes.count {
+            let byte = bytes[i]
+            if (byte == 0x7B || byte == 0x7D) && i + 1 < bytes.count && bytes[i + 1] == byte {
+                builder.append(TextSpan(from: start, to: i + 1).of(format))
+                i += 2
+                start = i
+                continue
+            }
+            if byte == 0x7B {
+                var j = i + 1
+                var number = 0
+                while j < bytes.count && bytes[j] >= 0x30 && bytes[j] <= 0x39 && number < 1_000_000 {
+                    number = number * 10 + Int(bytes[j] - 0x30)
+                    j += 1
+                }
+                if j > i + 1 && j < bytes.count && bytes[j] == 0x7D && number < arguments.count {
+                    builder.append(TextSpan(from: start, to: i).of(format))
+                    builder.append(arguments[number])
+                    i = j + 1
+                    start = i
+                    continue
+                }
+            }
+            i += 1
+        }
+        builder.append(TextSpan(from: start, to: bytes.count).of(format))
+        return builder.build()
+    }
+}
+
+/// Where in a text something is: the file, the span, and the text, which
+/// gives the span's lines and columns. A diagnostic's place.
+///
+/// ```sable
+/// let text = SourceText("ab\ncd")
+/// let location = SourceLocation("x.rvn", TextSpan(start: 3, length: 2), text)
+/// assert(location.lineSpan.start == LinePosition(line: 1, character: 0))
+/// assert("\(location)" == "x.rvn(2,1)")
+/// assert(SourceLocation.nowhere.isNone && "\(SourceLocation.nowhere)" == "<none>")
+/// ```
+public struct SourceLocation: Sendable, Formattable, Debug {
+    /// Nowhere in particular: what a compiler made up, with no source.
+    public static let nowhere: SourceLocation = SourceLocation("", TextSpan(start: 0, length: 0), none)
+
+    /// The file, or "".
+    public let path: String
+    /// The span, in UTF-8 bytes.
+    public let span: TextSpan
+    /// The text the span is of, or none.
+    public let text: SourceText?
+
+    public init(_ path: String, _ span: TextSpan, _ text: SourceText?) {
+        if let text = text {
+            precondition(span.end <= text.length, "a location's span is in its text")
+        }
+        self.path = path
+        self.span = span
+        self.text = text
+    }
+
+    /// Whether it is nowhere: no text, no file and an empty span at 0.
+    public var isNone: Bool => text == none && path.isEmpty && span.start == 0 && span.length == 0
+
+    /// The span's lines and columns, from 0; both at 0 without a text.
+    public var lineSpan: LinePositionSpan {
+        get {
+            guard let text = text else {
+                let zero = LinePosition(line: 0, character: 0)
+                return LinePositionSpan(start: zero, end: zero)
+            }
+            return text.linePositionSpan(of: span)
+        }
+    }
+
+    /// `path(line,column)`, from 1, or `<none>`.
+    public fn format(_ spec: FormatSpec) -> String {
+        return spec.padded(debugDescription())
+    }
+
+    public fn debugDescription() -> String {
+        if isNone {
+            return "<none>"
+        }
+        let file = path.isEmpty ? "<unknown>" : path
+        return "\(file)(\(lineSpan.start))"
+    }
+}
+
+/// A problem found, where a compiler's later phases report it (a binder, a
+/// code generator), outside any tree: what kind it is, where, and what fills
+/// its message. A parser's errors are SyntaxDiagnostics, kept in the tree;
+/// SyntaxTree gives them as these.
+///
+/// ```sable
+/// let invalid = DiagnosticDescriptor("RVN1002", "Invalid character", "Invalid character in input: {0}", "Syntax", .Error)
+/// let text = SourceText("package A`B\n")
+/// let diagnostic = Diagnostic(invalid, SourceLocation("A.rvn", TextSpan(start: 9, length: 1), text), ["'`'"])
+/// assert(diagnostic.code == "RVN1002" && diagnostic.isError)
+/// assert("\(diagnostic)" == "A.rvn(1,10): error RVN1002: Invalid character in input: '`'")
+/// ```
+@immutable
+public final class Diagnostic: Sendable, Formattable, Debug {
+    /// The kind it is.
+    public let descriptor: DiagnosticDescriptor
+    /// Where it is, or `SourceLocation.nowhere`.
+    public let location: SourceLocation
+    /// How bad it is: its kind's, unless it was made otherwise.
+    public let severity: Severity
+    /// What fills its message's holes.
+    public let arguments: String[>..]
+
+    /// One of that kind, there, saying that, as bad as its kind is unless
+    /// told otherwise (a warning made an error).
+    public init(_ descriptor: DiagnosticDescriptor, _ location: SourceLocation, _ arguments: String[:] = [], severity: Severity? = none) {
+        self.descriptor = descriptor
+        self.location = location
+        self.severity = severity ?? descriptor.defaultSeverity
+        self.arguments = arguments.toArray()
+    }
+
+    /// Its kind's code: `RVN2010`.
+    public var code: String => descriptor.code
+
+    /// Whether it stops a compilation.
+    public var isError: Bool => severity == .Error
+
+    /// Its message, its arguments in their holes.
+    public var message: String => descriptor.message(arguments)
+
+    /// `path(line,column): severity CODE: message`, as Roslyn writes one;
+    /// without the place when it is nowhere.
+    public fn format(_ spec: FormatSpec) -> String {
+        return spec.padded(debugDescription())
+    }
+
+    public fn debugDescription() -> String {
+        let place = location.isNone ? "" : "\(location): "
+        return "\(place)\(severity.name) \(code): \(message)"
+    }
+}
+
+/// The diagnostics a phase of a compilation finds, in the order it finds
+/// them.
+///
+/// ```sable
+/// let expected = DiagnosticDescriptor("RVN1001", "Syntax error", "Syntax error: {0}", "Syntax", .Error)
+/// let bag = DiagnosticBag()
+/// bag.add(expected, SourceLocation.nowhere, ["expected ')'"])
+/// assert(bag.count == 1 && bag.hasErrors)
+/// assert(bag.toArray()[0].message == "Syntax error: expected ')'")
+/// ```
+public final class DiagnosticBag {
+    var items: Diagnostic[>..] = []
+
+    public init() { }
+
+    /// Whether nothing is in it.
+    public var isEmpty: Bool => items.isEmpty
+
+    /// How many are in it.
+    public var count: Int => items.count
+
+    /// Whether one in it is an error.
+    public var hasErrors: Bool => items.contains(where: { $0.isError })
+
+    /// Adds one.
+    public fn add(_ diagnostic: Diagnostic) {
+        items.append(diagnostic)
+    }
+
+    /// Adds one of that kind, there, saying that.
+    public fn add(_ descriptor: DiagnosticDescriptor, _ location: SourceLocation, _ arguments: String[:] = []) {
+        items.append(Diagnostic(descriptor, location, arguments))
+    }
+
+    /// Adds those, in order.
+    public fn add(contentsOf diagnostics: Diagnostic[:]) {
+        items.append(contentsOf: diagnostics)
+    }
+
+    /// What is in it now.
+    public fn toArray() -> Diagnostic[>..] {
+        return items
+    }
+}

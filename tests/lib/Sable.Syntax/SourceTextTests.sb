@@ -1,0 +1,130 @@
+module SourceTextTests
+
+// SourceText: lines and columns of a text, and the edits that made it.
+
+import Sable.Syntax
+import Sable.Testing
+
+@test
+fn everyKindOfLineBreakEndsALine() {
+    let text = SourceText("ab\r\ncd\ref\ngh")
+    assertEqual(text.lineCount, 4)
+    assertEqual([0, 1, 2, 3].map({ text.lineText($0) }), ["ab", "cd", "ef", "gh"])
+    assertEqual([0, 1, 2, 3].map({ text.lineStart($0) }), [0, 4, 7, 10])
+    assertEqual(text.length, 12)
+    let ending = SourceText("a\n")
+    assertEqual(ending.lineCount, 2)
+    assertEqual(ending.lineText(1), "")
+    assertEqual(SourceText("").lineCount, 1)
+    expectPanic("a line of the text") {
+        _ = text.lineStart(4)
+    }
+}
+
+@test
+fn columnsAreUtf16Units() {
+    let text = SourceText("a😀b\ncé")
+    // The emoji takes four bytes and two UTF-16 units.
+    assertEqual(text.linePosition(of: 5), LinePosition(line: 0, character: 3))
+    assertEqual(text.linePosition(of: 7), LinePosition(line: 1, character: 0))
+    assertEqual(text.linePosition(of: 10), LinePosition(line: 1, character: 2))
+    // Outside the text: its nearer end.
+    assertEqual(text.linePosition(of: -3), LinePosition(line: 0, character: 0))
+    assertEqual(text.linePosition(of: 99), LinePosition(line: 1, character: 2))
+    assertEqual(text.linePositionSpan(of: TextSpan(start: 1, length: 4)), LinePositionSpan(start: LinePosition(line: 0, character: 1), end: LinePosition(line: 0, character: 3)))
+    assertEqual(text.text(of: TextSpan(start: 1, length: 4)), "😀")
+}
+
+@test
+fn anOffsetIsFoundFromItsLineAndColumn() {
+    let text = SourceText("a😀b\r\ncé\n")
+    assertEqual(text.offset(of: LinePosition(line: 0, character: 3)), 5)
+    assertEqual(text.offset(of: LinePosition(line: 1, character: 1)), 9)
+    // Past the line's end: its end, before the line break.
+    assertEqual(text.offset(of: LinePosition(line: 0, character: 40)), 6)
+    assertEqual(text.offset(of: LinePosition(line: 2, character: 5)), 12)
+    assertEqual(text.span(of: LinePositionSpan(start: LinePosition(line: 0, character: 1), end: LinePosition(line: 1, character: 2))), TextSpan(from: 1, to: 11))
+    expectPanic("a line of the text") {
+        _ = text.offset(of: LinePosition(line: 3, character: 0))
+    }
+}
+
+@test
+fn anOffsetOnALineGoesToItsPositionAndBack() {
+    for content in ["", "abc", "a\nb\r\nc\rd", "é😀\n\n x", "\r\n\r\n"] {
+        let text = SourceText(content)
+        for line in 0..<text.lineCount {
+            let start = text.lineStart(line)
+            var offset = start
+            for c in text.lineText(line) {
+                assertEqual(text.offset(of: text.linePosition(of: offset)), offset)
+                offset += c.utf8Length
+            }
+            assertEqual(text.offset(of: text.linePosition(of: offset)), offset)
+        }
+    }
+}
+
+@test
+fn anEditedTextKnowsItsEdits() {
+    let text = SourceText("let x = 1\n")
+    let edits: TextChange[>..] = [TextChange(TextSpan(start: 4, length: 1), "y"), TextChange(TextSpan(start: 8, length: 1), "22")]
+    let edited = text.withChanges(edits)
+    assertEqual(edited.text, "let y = 22\n")
+    assertEqual(edited.changes(since: text), edits)
+    expect(text.withChanges([]) === text, "no change is the same text")
+    assertEqual(edited.changes(since: edited).count, 0)
+    // Edited from the same text, but not from this one.
+    let other = text.withChanges([TextChange(TextSpan(start: 0, length: 0), "// \n")])
+    assertEqual(edited.changes(since: other), [TextChange(TextSpan(start: 0, length: 13), "let y = 22")])
+}
+
+@test
+fn textsWithNoHistoryDifferBetweenTheirCommonEnds() {
+    assertEqual(SourceText("abcdef").changes(since: SourceText("abcdef")).count, 0)
+    assertEqual(SourceText("abXYef").changes(since: SourceText("abcdef")), [TextChange(TextSpan(start: 2, length: 2), "XY")])
+    assertEqual(SourceText("abcdef").changes(since: SourceText("abef")), [TextChange(TextSpan(start: 2, length: 0), "cd")])
+    assertEqual(SourceText("abef").changes(since: SourceText("abcdef")), [TextChange(TextSpan(start: 2, length: 2), "")])
+    assertEqual(SourceText("aaa").changes(since: SourceText("aa")), [TextChange(TextSpan(start: 2, length: 0), "a")])
+    // é and è share their first byte; the change takes the whole scalar.
+    assertEqual(SourceText("xé").changes(since: SourceText("xè")), [TextChange(TextSpan(start: 1, length: 2), "é")])
+    assertEqual(SourceText("éx").changes(since: SourceText("èx")), [TextChange(TextSpan(start: 0, length: 2), "é")])
+}
+
+@test
+fn twoEditsAwayIsOneChangeThatMakesTheText() {
+    let first = SourceText("one two three")
+    let second = first.withChanges([TextChange(TextSpan(start: 0, length: 3), "1")])
+    let third = second.withChanges([TextChange(TextSpan(start: 6, length: 0), "+")])
+    let changes = third.changes(since: first)
+    assertEqual(changes.count, 1)
+    assertEqual(TextChange.apply(changes, to: first.text), third.text)
+}
+
+@test
+fn theChangesSinceAnyTextMakeThisOne() {
+    let piece = Gen.element(of: ["a", "b", "é", "è", "😀", "😁", "\n", " "] as String[>..])
+    forAll(piece.array(count: 0...12), piece.array(count: 0...12), cases: 300) { (old: String[>..], new: String[>..]) in
+        let before = SourceText(old.joined(separator: ""))
+        let after = SourceText(new.joined(separator: ""))
+        assertEqual(TextChange.apply(after.changes(since: before), to: before.text), after.text)
+    }
+}
+
+@test
+fn linePositionsAreWrittenFromOne() {
+    let at = LinePosition(line: 0, character: 4)
+    assertEqual("\(at)", "1,5")
+    assertEqual("\(at:?)", "1,5")
+    expect(at < LinePosition(line: 0, character: 5) && at < LinePosition(line: 1, character: 0))
+    expect(!(LinePosition(line: 1, character: 0) < at) && !(at < at))
+    let span = LinePositionSpan(start: at, end: LinePosition(line: 2, character: 0))
+    assertEqual("\(span)", "(1,5)-(3,1)")
+    assertEqual("\(span:?)", "(1,5)-(3,1)")
+    expectPanic("from 0") {
+        _ = LinePosition(line: -1, character: 0)
+    }
+    expectPanic("ends where it starts or after") {
+        _ = LinePositionSpan(start: LinePosition(line: 2, character: 0), end: at)
+    }
+}

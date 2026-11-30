@@ -634,4 +634,64 @@ public sealed class LoweringTests {
 
         Assert.Equal(10L, Run(module, "weigh", 3L));
     }
+
+    /// <summary>
+    ///     Two modules may each declare a 'Seen' in a function of the same
+    ///     name, as two test modules each have their 'aVisitorThatSaysNo':
+    ///     each is a type of its own, named from its module down, and each
+    ///     function reads its own's fields (#406). So are two in overloads.
+    /// </summary>
+    [Fact]
+    public void LocalTypesOfTheSameNameInFunctionsOfTheSameNameAreTwo() {
+        static string Counting(string module, string field, int by) =>
+            $$"""
+            module {{module}}
+            fn count() -> Int {
+                struct Seen {
+                    var {{field}}: Int = 0
+                }
+                var seen = Seen()
+                seen.{{field}} += {{by}}
+                return seen.{{field}}
+            }
+            """;
+
+        var compilation = Compilation.Create([
+            SyntaxTree.Parse(new SourceText(Counting("A", "declarations", 1), "a.sb")),
+            SyntaxTree.Parse(new SourceText(Counting("B", "seen", 2), "b.sb")),
+            SyntaxTree.Parse(new SourceText(
+                """
+                module C
+                fn tally(_ n: Int) -> Int {
+                    struct Seen { var count: Int = 0 }
+                    var seen = Seen()
+                    seen.count += n
+                    return seen.count
+                }
+                fn tally(_ s: String) -> Int {
+                    struct Seen { var text: String = "", var more: Int = 4 }
+                    var seen = Seen()
+                    seen.text += s
+                    return seen.text.count + seen.more
+                }
+                fn both() -> Int => tally(3) * 10 + tally("xy")
+                """, "c.sb")),
+        ]);
+        Assert.DoesNotContain(compilation.GetAllDiagnostics(), static d => d.Severity == DiagnosticSeverity.Error);
+        var (module, diagnostics) = SilGen.Lower(compilation);
+        Assert.True(diagnostics.Count == 0, string.Join("\n", diagnostics.Select(static d => $"{d.Id}: {d.Message}")));
+        Assert.Empty(SilVerifier.Verify(module));
+
+        var text = SilPrinter.Print(module);
+        Assert.Contains("A.count.Seen", text, StringComparison.Ordinal);
+        Assert.Contains("B.count.Seen", text, StringComparison.Ordinal);
+        Assert.Contains("C.tally$Int.Seen", text, StringComparison.Ordinal);
+        Assert.Contains("C.tally$String.Seen", text, StringComparison.Ordinal);
+
+        var reparsed = SilParser.Parse(text);
+        Assert.Empty(SilVerifier.Verify(reparsed));
+        Assert.Equal(1L, new SilInterpreter(reparsed).Run("A.count", []));
+        Assert.Equal(2L, new SilInterpreter(reparsed).Run("B.count", []));
+        Assert.Equal(36L, new SilInterpreter(reparsed).Run("C.both", []));
+    }
 }

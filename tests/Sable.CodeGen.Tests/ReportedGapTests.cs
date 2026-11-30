@@ -952,4 +952,96 @@ public sealed class ReportedGapTests {
                 print(written.name)
             }
             """).Stdout);
+
+    /// <summary>
+    ///     A generic type's fields defaulted to 'none' in its own terms — 'T?',
+    ///     'Own&lt;T&gt;?' — made by the implicit 'init()', a subclass's, and a
+    ///     record that leaves them out (#401); and local types of one name in
+    ///     overloads, each its own, named from the module down (#406).
+    /// </summary>
+    [Fact]
+    public void DefaultedGenericFieldsAndLocalTypesOfOneName() =>
+        Assert.Equal(
+            """
+            true true 7 5 1
+            true 2
+            true 1 x
+            true 3
+            Seen(count: 3) Defaults.tally$Int.Seen
+            Seen(text: "xy") Defaults.tally$String.Seen
+
+            """,
+            Programs.AssertAgree("""
+            module Defaults
+
+            final class Own<T> {
+                var value: T
+                init(_ value: T) { self.value = value }
+            }
+
+            final class Keeper<T> {
+                var held: T? = none
+                var own: Own<T>? = none
+                var calls = 0
+                fn take(_ own: Own<T>) {
+                    calls += 1
+                    self.own = own
+                }
+            }
+
+            open class Base<T> {
+                var held: T? = none
+            }
+
+            class Derived: Base<Int> {
+                var n: Int
+                init(n: Int) { self.n = n }
+            }
+
+            class Passed<U>: Base<U> {
+                var m = 1
+            }
+
+            struct Pair<T> {
+                var first: T? = none
+                var count: Int
+            }
+
+            fn passed<V>(_ v: V) -> String {
+                let made = Passed<V>()
+                let empty = made.held == none
+                made.held = v
+                return "\(empty) \(made.m) \(made.held!)"
+            }
+
+            fn tally(_ n: Int) -> String {
+                struct Seen { var count: Int = 0 }
+                var seen = Seen()
+                seen.count += n
+                return "\(seen) \(type(of: seen))"
+            }
+
+            fn tally(_ s: String) -> String {
+                struct Seen { var text: String = "" }
+                var seen = Seen()
+                seen.text += s
+                return "\(seen) \(type(of: seen))"
+            }
+
+            @main
+            fn main() {
+                let keeper = Keeper<Int>()
+                let empty = keeper.held == none && keeper.own == none
+                keeper.held = 7
+                keeper.take(Own(5))
+                print("\(empty) \(keeper.own != none) \(keeper.held!) \(keeper.own!.value) \(keeper.calls)")
+                let derived = Derived(n: 2)
+                print("\(derived.held == none) \(derived.n)")
+                print(passed("x"))
+                let pair = Pair<String> { count: 3 }
+                print("\(pair.first == none) \(pair.count)")
+                print(tally(3))
+                print(tally("xy"))
+            }
+            """).Stdout);
 }

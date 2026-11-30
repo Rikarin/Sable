@@ -238,4 +238,27 @@ public sealed class LocalTypeTests {
         Assert.Equal("Pair", symbol.Name);
         Assert.IsType<FunctionSymbol>(symbol.ContainingSymbol);
     }
+
+    /// <summary>
+    ///     Two modules' functions of one name may each declare a type of one
+    ///     name: each is its own, with its own members, in its own module's
+    ///     function (#406).
+    /// </summary>
+    [Fact]
+    public void LocalTypesOfOneNameInTwoModulesAreTwo() {
+        var compilation = Compilation.Create(
+            "module A\nfn probe() -> Int {\n    struct Seen { var declarations: Int = 0 }\n    return Seen().declarations\n}\n",
+            "module B\nfn probe() -> Int {\n    struct Seen { var seen: Int = 0 }\n    return Seen().seen\n}\n"
+        );
+        Assert.DoesNotContain(compilation.GetAllDiagnostics(), static d => d.Severity == DiagnosticSeverity.Error);
+
+        var types = compilation.SyntaxTrees.Take(2)
+            .Select(tree => Assert.IsType<NamedTypeSymbol>(compilation.GetDeclaredSymbol(tree.Root.DescendantNodes().OfType<StructDeclarationSyntax>().Single())))
+            .ToList();
+        Assert.NotEqual(types[0], types[1]);
+        Assert.Equal(["A", "B"], types.Select(static t => ((FunctionSymbol)t.ContainingSymbol!).ContainingSymbol!.Name));
+        Assert.Single(types[0].GetMembers("declarations"));
+        Assert.Empty(types[0].GetMembers("seen"));
+        Assert.Single(types[1].GetMembers("seen"));
+    }
 }

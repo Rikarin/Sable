@@ -274,6 +274,84 @@ public sealed class TestRunnerTests {
         Assert.Contains("test Second.two ... ok", run.Stdout, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    ///     Two test modules each with a local 'Shallow' in a test of the same
+    ///     name read each their own's fields (#406); and a generic class in a
+    ///     test module defaults its fields to 'none' (#401).
+    /// </summary>
+    [Fact]
+    public void TestModulesKeepTheirLocalTypesAndDefaultGenericFields() {
+        if (!CanBuild) {
+            return;
+        }
+
+        static string Visiting(string module, string field, int by) =>
+            $$"""
+            module {{module}}
+            import Sable.Testing
+            protocol Visitor {
+                mutating fn visit(_ n: Int) -> Bool
+            }
+            extension Visitor {
+                mutating fn walk(_ ns: Int[]) {
+                    for n in ns {
+                        _ = visit(n)
+                    }
+                }
+            }
+            @test
+            fn aVisitorThatSaysNo() {
+                struct Shallow: Visitor {
+                    var {{field}}: Int = 0
+                    mutating fn visit(_ n: Int) -> Bool {
+                        {{field}} += {{by}}
+                        return false
+                    }
+                }
+                var shallow = Shallow()
+                shallow.walk([1, 2])
+                expect(shallow.{{field}} == {{2 * by}})
+            }
+            """;
+
+        var run = Native([
+            new SourceText(Visiting("AcssLike", "declarations", 1), "acss.sb"),
+            new SourceText(Visiting("AxmlLike", "seen", 3), "axml.sb"),
+            new SourceText(
+                """
+                module KeeperTests
+                import Sable.Testing
+                final class Own<T> {
+                    var value: T
+                    init(_ value: T) { self.value = value }
+                }
+                final class Keeper<T: Sendable> {
+                    var held: T? = none
+                    var own: Own<T>? = none
+                    var calls = 0
+                    fn take(_ own: Own<T>) {
+                        calls += 1
+                        self.own = own
+                    }
+                }
+                @test
+                fn holds() {
+                    let keeper = Keeper<Int>()
+                    expect(keeper.held == none)
+                    keeper.held = 7
+                    keeper.take(Own(5))
+                    expect(keeper.held == 7)
+                    expect(keeper.own?.value == 5)
+                    expect(keeper.calls == 1)
+                }
+                """, "keeper.sb"),
+        ]);
+        Assert.True(run.ExitCode == 0, run.Stdout + run.Stderr);
+        Assert.Contains("test AcssLike.aVisitorThatSaysNo ... ok", run.Stdout, StringComparison.Ordinal);
+        Assert.Contains("test AxmlLike.aVisitorThatSaysNo ... ok", run.Stdout, StringComparison.Ordinal);
+        Assert.Contains("test KeeperTests.holds ... ok", run.Stdout, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ANameOfTheProgramsOwnDoesNotClashWithTheHarness() {
         if (!CanBuild) {

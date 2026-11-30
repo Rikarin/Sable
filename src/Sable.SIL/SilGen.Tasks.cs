@@ -561,7 +561,7 @@ public sealed partial class SilGen {
                 }
 
                 var index = classType.FieldIndex(field.Name);
-                if (index < 0 || Expression(initial) is not { } value) {
+                if (index < 0 || AsOwner(owner, () => Expression(initial)) is not { } value) {
                     continue;
                 }
 
@@ -585,6 +585,32 @@ public sealed partial class SilGen {
             }
 
             return made;
+        }
+
+        /// <summary>
+        ///     A field's initial value lowered where the type is made, not in
+        ///     its own initialiser: it is written in the type's own terms, so
+        ///     'var held: T? = none' of 'Keeper<Int>' reads 'T' as 'Int' there
+        ///     too, over what the function making it knows (#401).
+        ///     <paramref name="owner" /> is the type as this function sees it.
+        /// </summary>
+        T? AsOwner<T>(TypeSymbol owner, Func<T?> lower) where T : class {
+            if (TypeSubstitution.For(Sub(owner)) is not { IsEmpty: false } own) {
+                return lower();
+            }
+
+            var outer = substitution;
+            var map = outer.Parameters.ToDictionary(static p => p, p => outer.Lookup(p)!);
+            foreach (var parameter in own.Parameters) {
+                map[parameter] = own.Lookup(parameter)!;
+            }
+
+            substitution = new TypeSubstitution(map);
+            try {
+                return lower();
+            } finally {
+                substitution = outer;
+            }
         }
 
         /// <summary>'flags.contains(other)': '(flags & other) == other', on the integers they are.</summary>
@@ -626,7 +652,11 @@ public sealed partial class SilGen {
                 }
 
                 var self = new BoundSelfAccess(initial.Syntax, selfType, true);
-                Statement(new BoundExpressionStatement(initial.Syntax, new BoundAssignment(initial.Syntax, new BoundFieldAccess(initial.Syntax, self, field), initial)));
+                var assignment = new BoundExpressionStatement(initial.Syntax, new BoundAssignment(initial.Syntax, new BoundFieldAccess(initial.Syntax, self, field), initial));
+                AsOwner<object>(super.BaseType, () => {
+                    Statement(assignment);
+                    return null;
+                });
             }
 
             return UnitValue.Instance;

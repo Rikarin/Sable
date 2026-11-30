@@ -529,4 +529,66 @@ public sealed class GenericLoweringTests {
 
         Assert.Equal(4L, Run(module, "test"));
     }
+
+    /// <summary>
+    ///     A generic class's field given 'none' where it is declared, in the
+    ///     class's own terms — 'T?', 'Load&lt;T&gt;?' — is the instance's where the
+    ///     implicit 'init()' makes one: 'Int?', not 'T?' (#401).
+    /// </summary>
+    [Fact]
+    public void AGenericClassesDefaultedFieldsAreTheInstancesTypes() {
+        var module = Lower(
+            """
+            final class Load<T> {
+                var value: T
+                init(_ value: T) { self.value = value }
+            }
+            final class Keeper<T> {
+                var held: T? = none
+                var load: Load<T>? = none
+                var calls = 0
+                fn take(_ load: Load<T>) {
+                    calls += 1
+                    self.load = load
+                }
+            }
+            open class Base<T> {
+                var held: T? = none
+            }
+            class Derived: Base<Int> {
+                var n: Int
+                init(n: Int) { self.n = n }
+            }
+            class Passed<U>: Base<U> {
+                var m = 1
+            }
+            struct Pair<T> {
+                var first: T? = none
+                var count: Int
+            }
+            fn made<V>(_ v: V) -> Int {
+                let passed = Passed<V>()
+                if passed.held != none { return -1 }
+                passed.held = v
+                return passed.m
+            }
+            fn test() -> Int {
+                let keeper = Keeper<Int>()
+                if keeper.held != none || keeper.load != none { return -1 }
+                keeper.held = 7
+                keeper.take(Load(5))
+                return keeper.held! * 100 + keeper.load!.value * 10 + keeper.calls
+            }
+            fn inherited() -> Int {
+                let derived = Derived(n: 2)
+                let pair = Pair<String> { count: 3 }
+                if derived.held != none || pair.first != none { return -1 }
+                return derived.n * 100 + pair.count * 10 + made("x")
+            }
+            """
+        );
+
+        Assert.Equal(751L, Run(module, "test"));
+        Assert.Equal(231L, Run(module, "inherited"));
+    }
 }

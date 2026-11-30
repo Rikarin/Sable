@@ -2022,8 +2022,35 @@ public sealed partial class SilGen {
             NamedTypeSymbol container => $"{QualifiedName(container)}.{symbol.Name}",
             ExtensionSymbol { DeclaringModule: { } module } extension => $"{module.Name}.{NestedName(extension.ExtendedType)}.{symbol.Name}",
             ExtensionSymbol extension => $"{QualifiedName(extension.ExtendedType)}.{symbol.Name}",
+
+            // A type declared in a body is named after the whole path to it,
+            // module first: two test modules may each have a 'Shallow' in an
+            // 'aVisitorThatSaysNo()' of their own (#406).
+            FunctionSymbol function when symbol is NamedTypeSymbol => $"{PathOf(function)}.{symbol.Name}",
             var container => $"{container?.Name}.{symbol.Name}",
         };
+
+        // Where a function is: 'M.f', 'M.Box.inner', 'M.f.g' for one local
+        // to another, and 'M.f$Int' for one of several 'f's.
+        static string PathOf(Symbol symbol) {
+            var name = symbol.Name;
+            var siblings = symbol.ContainingSymbol switch {
+                ModuleSymbol module => module.GetMembers(name),
+                NamedTypeSymbol type => type.GetMembers(name),
+                _ => [],
+            };
+            if (symbol is FunctionSymbol function && siblings.Skip(1).Any()) {
+                name += string.Concat(function.Parameters.Select(static p => "$" + Sanitise(p.Type.ToDisplayString())));
+            }
+
+            return symbol.ContainingSymbol switch {
+                NamedTypeSymbol type => $"{QualifiedName(type)}.{name}",
+                ExtensionSymbol { DeclaringModule: { } module } extension => $"{module.Name}.{NestedName(extension.ExtendedType)}.{name}",
+                ExtensionSymbol extension => $"{QualifiedName(extension.ExtendedType)}.{name}",
+                FunctionSymbol or FieldSymbol => $"{PathOf(symbol.ContainingSymbol)}.{name}",
+                var container => $"{container?.Name}.{name}",
+            };
+        }
 
         // The type's name after those of the types it is nested in, with no module.
         static string NestedName(NamedTypeSymbol type) {
@@ -10192,7 +10219,7 @@ public sealed partial class SilGen {
                         continue;
                     }
 
-                    if (generator.FieldInitializer(field) is not { } initial || Expression(initial) is not { } value) {
+                    if (generator.FieldInitializer(field) is not { } initial || AsOwner(record.Type, () => Expression(initial)) is not { } value) {
                         foreach (var made in fields.OfType<SilValue>()) {
                             Destroy(made);
                         }

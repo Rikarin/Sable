@@ -3403,6 +3403,31 @@ public sealed partial class LlvmEmitter {
         string Fresh() => $"%t{_temporaries++}";
 
         /// <summary>
+        ///     Of a product by a constant 2^k (1 &lt;= k &lt;= n - 2) of n-bit
+        ///     integers, bits not zero where it overflowed: the other operand x
+        ///     fits when -2^(n-1-k) &lt;= x &lt; 2^(n-1-k), that is when
+        ///     x + 2^(n-1-k), wrapped, has none of its top k bits set. An
+        ///     addition and a logical shift, which SSE2 has for 64-bit lanes;
+        ///     the product made in twice the width is taken apart into scalar
+        ///     multiplications on every vector unit, and its test after is
+        ///     a 64-bit comparison, which SSE2 has not. Null for any other product.
+        /// </summary>
+        string? ByPowerOfTwo(BuiltinInst builtin, IReadOnlyList<string> operands) {
+            var n = SilType.IntegerInfo(builtin.Operands[0].Type)!.Value.Bits;
+            for (var side = 0; side < 2; side++) {
+                if (builtin.Operands[side] is IntegerLiteralInst { Value: > 1 and var c } && (c & (c - 1)) == 0 && BitOperations.Log2((ulong)c) is var k && k <= n - 2) {
+                    var t = Type(builtin.Operands[0].Type);
+                    var (biased, high) = (Fresh(), Fresh());
+                    Line($"{biased} = add {t} {operands[1 - side]}, {1L << (n - 1 - k)}");
+                    Line($"{high} = lshr {t} {biased}, {n - k}");
+                    return high;
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
         ///     Bits of a signed sum or difference whose sign is set where it
         ///     overflowed: a sum overflowed when it has the sign of neither
         ///     operand, a difference when the operands' signs differ and it
@@ -5839,7 +5864,9 @@ public sealed partial class LlvmEmitter {
                 case var overflowAt when overflowAt.StartsWith("overflow_at_", StringComparison.Ordinal): {
                     var overflowed = Fresh();
                     var t = Type(builtin.Operands[0].Type);
-                    if (builtin.Name[12..15] == "mul") {
+                    if (builtin.Name[12..15] == "mul" && ByPowerOfTwo(builtin, operands) is { } outside) {
+                        Line($"{overflowed} = icmp ne {t} {outside}, 0");
+                    } else if (builtin.Name[12..15] == "mul") {
                         var w = $"i{SilType.IntegerInfo(builtin.Operands[0].Type)!.Value.Bits * 2}";
                         var (left, right, wide, narrow, back) = (Fresh(), Fresh(), Fresh(), Fresh(), Fresh());
                         Line($"{left} = sext {t} {operands[0]} to {w}");
@@ -5863,11 +5890,15 @@ public sealed partial class LlvmEmitter {
                 // operation's: of a sum or a difference, the bits whose sign
                 // says so (above); of a product, its high half made in twice
                 // the width, which is its low half's sign where it fits, xor
-                // that sign: not zero where it overflowed.
+                // that sign: not zero where it overflowed. Of a product by a
+                // power of two, the high bits of an addition (ByPowerOfTwo),
+                // as no vector unit multiplies 64-bit lanes into 128 bits.
                 case var running when running.StartsWith("overflowed_", StringComparison.Ordinal): {
                     var t = Type(builtin.Operands[0].Type);
                     string bits;
-                    if (builtin.Name[11..14] == "mul") {
+                    if (builtin.Name[11..14] == "mul" && ByPowerOfTwo(builtin, operands) is { } outside) {
+                        bits = outside;
+                    } else if (builtin.Name[11..14] == "mul") {
                         var n = SilType.IntegerInfo(builtin.Operands[0].Type)!.Value.Bits;
                         var w = $"i{n * 2}";
                         var (left, right, wide, shifted, high, low, sign) = (Fresh(), Fresh(), Fresh(), Fresh(), Fresh(), Fresh(), Fresh());

@@ -468,8 +468,11 @@ public sealed class VersionLoops : ISilPass {
     ///         overflowed: a running <c>or</c>, in its own width, of the bits
     ///         that say so (a sum's or a difference's sign, a product's high
     ///         half xor its low half's sign). Where there are several and
-    ///         nothing runs again it keeps the first iteration it overflowed
-    ///         in instead, a running minimum of the 64-bit iteration. Both
+    ///         the loop cannot run again, as it writes an array it may read,
+    ///         it keeps the first iteration it overflowed in instead, a
+    ///         running minimum of the 64-bit iteration; a loop that writes
+    ///         only an array made for it runs again as written when any
+    ///         overflowed, and finds the first. Both
     ///         vectorise, but an I32's 64-bit lanes cost SSE2 enough that the
     ///         copy of an I32 product is not worth widening on x86-64; nor
     ///         are a Bool's, of which LLVM packs so many to a vector (128)
@@ -555,9 +558,14 @@ public sealed class VersionLoops : ISilPass {
         // which overflowed first does not matter (one operation, or the loop run again), whether it did: a running
         // 'or' of its overflow bits in the operation's own width (overflowed_), as a 64-bit minimum of the
         // iteration costs an I32's lanes too much on x86-64's SSE2 for the copy to vectorise there.
+        // A loop whose only writes are to an array made for it, which it does not read (CountAppends' scope: a map's
+        // result), can run again from its start as written: it finds the first overflow as it always did. Its
+        // copy then keeps a running 'or' of each operation, not a running minimum of 64-bit iterations, which
+        // SSE2 has no comparison for (map-array, 4.8 times C on x86-64 so).
+        var runsAgain = totals.Count > 0 || body.SelectMany(static b => b.Instructions).OfType<BuiltinInst>().All(static b => b.Name != "array_set_unique" || b.AliasScope > 0);
         var firsts = new List<(BuiltinInst Site, SilArgument First)>();
         var ofOneTurn = sites.Where(s => !totals.ContainsKey(s)).ToList();
-        var byTurn = totals.Count == 0 && ofOneTurn.Count > 1;
+        var byTurn = !runsAgain && ofOneTurn.Count > 1;
         foreach (var site in ofOneTurn) {
             var type = site.Operands[0].Type;
             var kept = byTurn ? Carry(SilType.Int, long.MaxValue, "min_Int") : Carry(type, 0, $"or_{type}");
@@ -647,12 +655,12 @@ public sealed class VersionLoops : ISilPass {
             });
         }
 
-        if (large.Count == 0 && !byTurn) {
+        if (large.Count == 0 && firsts.Count == 1) {
             // One operation: it traps if it ever overflowed.
             var (site, bits) = firsts[0];
             Add(new CondFailInst(Overflowed(site, bits), "integer overflow") { Location = site.Location, InlinedSite = site.InlinedSite });
             Add(new BranchInst(test.WhenFalse, [..test.FalseArguments]));
-        } else if (large.Count == 0) {
+        } else if (byTurn) {
             var none = Add(new IntegerLiteralInst(SilType.Int, long.MaxValue));
             // Every overflow of one iteration: the earliest traps.
             SilValue earliest = firsts[0].First;
@@ -683,10 +691,13 @@ public sealed class VersionLoops : ISilPass {
             }
 
             // Fewer turns than 2^31 for an Int total, 2^15 for an I32, and a start within 2^62 or 2^30 either way.
-            var trips = Add(new BuiltinInst("wrapping_sub_Int", SilType.Int, limit, start));
-            var turns = 1L << (totals.Values.Min(static t => Bits(t.Type)) / 2 - 1);
-            var many = Add(new BuiltinInst("cmp_ge_Int", SilType.Bool, trips, Add(new IntegerLiteralInst(SilType.Int, turns))));
-            Or(many);
+            if (totals.Count > 0) {
+                var trips = Add(new BuiltinInst("wrapping_sub_Int", SilType.Int, limit, start));
+                var turns = 1L << (totals.Values.Min(static t => Bits(t.Type)) / 2 - 1);
+                var many = Add(new BuiltinInst("cmp_ge_Int", SilType.Bool, trips, Add(new IntegerLiteralInst(SilType.Int, turns))));
+                Or(many);
+            }
+
             foreach (var total in totals.Values) {
                 var from = entry[header.Arguments.IndexOf(total)];
                 var reach = 1L << (Bits(total.Type) - 2);

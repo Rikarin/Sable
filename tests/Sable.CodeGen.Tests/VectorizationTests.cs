@@ -529,6 +529,8 @@ public sealed class VectorizationTests {
                             }
                             return b
                         }
+
+                        fn biased(_ a: Int[>..]) -> Int[>..] => a.map { 4611686018427387904 + $0 * 2 }
                         """;
 
     /// <summary>
@@ -589,6 +591,35 @@ public sealed class VectorizationTests {
         }
     }
 
+    /// <summary>
+    ///     A map's copy, of a product and a sum, keeps whether each overflowed
+    ///     as a running 'or', and runs the loop as written again if one did:
+    ///     its writes are to the new array alone, which it does not read. Not
+    ///     a running minimum of the iteration, whose 64-bit comparisons SSE2
+    ///     has not (map-array was 4.8 times C on x86-64 so); and a product by
+    ///     a power of two is tested with an addition, not made in 128 bits,
+    ///     which no vector unit has.
+    /// </summary>
+    [Fact]
+    public void AMapsCopyKeepsARunningOrOfItsOverflows() {
+        using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
+        var directory = Directory.CreateTempSubdirectory("sable-vectorize-");
+        try {
+            var x64 = NativeTarget.Parse("x86_64-unknown-linux-gnu", out var error) ?? throw new InvalidOperationException(error);
+            var source = Programs.Program(Maps, "    print(doubled([blackBox(1)])[0])");
+            var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "test.sb"))], directory.FullName, checkExclusivity: false, optimised: true, target: x64);
+            Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+            var ir = result.LlvmIr!;
+            var map = System.Text.RegularExpressions.Regex.Match(ir, @"\ndefine [^\n]*Sequence\.map[^\n]*\n(.*?)\n\}\n", System.Text.RegularExpressions.RegexOptions.Singleline);
+            Assert.True(map.Success, "no map");
+            Assert.Contains("smul.with.overflow.i64", map.Value, StringComparison.Ordinal); // the loop as written
+            Assert.DoesNotContain("@llvm.smin.i64", map.Value, StringComparison.Ordinal);
+            Assert.DoesNotContain("i128", map.Value, StringComparison.Ordinal);
+        } finally {
+            directory.Delete(true);
+        }
+    }
+
     /// <summary>A map's results, and its traps and errors, where the loop as written has them.</summary>
     [Theory]
     [InlineData("print(doubled([1, 2, 3]))", "[3, 5, 7]\n", null)]
@@ -600,14 +631,17 @@ public sealed class VectorizationTests {
     [InlineData("print(evens([1, 2, 3, 4]))", "[2, 4]\n", null)]
     [InlineData("print(doubled([1, 4611686018427387904, 3]))", "", "integer overflow")]
     [InlineData("print(doubled(long([1, 4611686018427387904, 3])))", "", "integer overflow")]
+    [InlineData("print(biased(long([1, 2305843009213693952, 4611686018427387904])))", "", "test.sb:34:49")] // the sum first
+    [InlineData("print(biased(long([1, 4611686018427387904, 2305843009213693952])))", "", "test.sb:34:71")] // the product first
     [InlineData("do {\n        print(try checked([1, 2]))\n        print(try checked([1, -2, 3]))\n    } catch let error as Refusal {\n        print(error.message)\n    } catch {\n        print(\"other\")\n    }", "[2, 3]\nnegative\n", null)]
     [InlineData("var a = long([5])\n    let b = doubled(a)\n    a[0] = 9\n    print(\"\\(a[0]) \\(b[0]) \\(b.count)\")", "9 11 20\n", null)]
     public void MapGivesWhatTheLoopAsWrittenDoes(string body, string output, string? trap) {
         var execution = Programs.AssertAgree(Programs.Program(Maps, "    " + body));
         Assert.Equal(output, execution.Stdout);
+        // A trap's message, at 'doubled''s line; or, given a place, an overflow there.
         if (trap is not null) {
-            Assert.Contains(trap, execution.Stderr, StringComparison.Ordinal);
-            Assert.Contains("test.sb:2:", execution.Stderr, StringComparison.Ordinal);
+            Assert.Contains(trap.StartsWith("test.sb:", StringComparison.Ordinal) ? "integer overflow" : trap, execution.Stderr, StringComparison.Ordinal);
+            Assert.Contains(trap.StartsWith("test.sb:", StringComparison.Ordinal) ? trap : "test.sb:2:", execution.Stderr, StringComparison.Ordinal);
         }
     }
 

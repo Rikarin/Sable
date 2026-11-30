@@ -109,12 +109,14 @@ public struct TlsServerConnection: Sendable {
         if records.isFailed {
             throw TlsError.Closed
         }
+
         var at = 0
         do {
             while true {
                 guard let message = try records.nextMessage(bytes, &at) else {
                     break
                 }
+
                 let keysBefore = state
                 try readMessage(Int(message[0]), message)
                 if !records.handshakeBytes.isEmpty && keysChange(from: keysBefore) {
@@ -153,6 +155,7 @@ public struct TlsServerConnection: Sendable {
                 if type != 1 {
                     throw TlsError.Failed(.unexpectedMessage, reason: "a handshake message of type \(type) where a ClientHello should be")
                 }
+
                 let earlier = transcript
                 transcript.append(contentsOf: message)
                 if try answer(try ClientHello.read(&body), message, earlier) {
@@ -163,12 +166,14 @@ public struct TlsServerConnection: Sendable {
                 if type != 11 {
                     throw TlsError.Failed(.unexpectedMessage, reason: "a handshake message of type \(type) where a Certificate should be")
                 }
+
                 let certificates = try readCertificateMessage(&body)
                 transcript.append(contentsOf: message)
                 if certificates.isEmpty {
                     if case .Required(_) = options.clientAuthentication {
                         throw TlsError.Failed(.certificateRequired, reason: "a client with no certificate")
                     }
+
                     state = .WaitFinished
                 } else {
                     do {
@@ -176,6 +181,7 @@ public struct TlsServerConnection: Sendable {
                     } catch {
                         throw TlsError.UntrustedCertificate(error)
                     }
+
                     peerCertificates = certificates
                     state = .WaitCertificateVerify
                 }
@@ -184,6 +190,7 @@ public struct TlsServerConnection: Sendable {
                 if type != 15 {
                     throw TlsError.Failed(.unexpectedMessage, reason: "a handshake message of type \(type) where a CertificateVerify should be")
                 }
+
                 try readCertificateVerify(&body, of: peerCertificates[0], server: false, transcriptHash: transcriptHash())
                 transcript.append(contentsOf: message)
                 state = .WaitFinished
@@ -192,11 +199,13 @@ public struct TlsServerConnection: Sendable {
                 if type != 20 {
                     throw TlsError.Failed(.unexpectedMessage, reason: "a handshake message of type \(type) where a Finished should be")
                 }
+
                 let data = try body.take(body.remaining)
                 let wanted = TlsKeySchedule.finishedData(cipherSuite!, trafficSecret: records.peerSecret!, transcriptHash: transcriptHash())
                 if !constantTimeEquals(data, wanted) {
                     throw TlsError.Failed(.decryptError, reason: "the client's Finished is not the handshake's")
                 }
+
                 transcript.append(contentsOf: message)
                 records.usePeerKey(clientApplicationSecret!)
                 clientApplicationSecret = none
@@ -217,6 +226,7 @@ public struct TlsServerConnection: Sendable {
         guard let key = options.ticketKey else {
             return
         }
+
         let suite = cipherSuite!
         let resumption = schedule!.deriveSecret("res master", transcriptHash: transcriptHash())
         let nonce: U8[>..] = [0]
@@ -227,6 +237,7 @@ public struct TlsServerConnection: Sendable {
         guard let ticket = SessionTicket(suite: suite, issued: time.secondsSinceEpoch, lifetime: lifetime, preSharedKey: preSharedKey).sealed(with: key) else {
             return
         }
+
         var body: U8[>..] = []
         appendNumber(&body, lifetime, 4)
         appendNumber(&body, ageAdd, 4)
@@ -245,25 +256,31 @@ public struct TlsServerConnection: Sendable {
         guard let key = options.ticketKey else {
             return none
         }
+
         if !hello.pskModes.contains(1) {
             return none
         }
+
         let now = time.secondsSinceEpoch
         for i in 0..<hello.identities.count {
             guard let ticket = SessionTicket.open(hello.identities[i], with: key) else {
                 continue
             }
+
             if ticket.suite.hashAlgorithm != suite.hashAlgorithm || now < ticket.issued || now - ticket.issued > ticket.lifetime {
                 continue
             }
+
             var partial = earlier.toArray()
             partial.append(contentsOf: message[0..<message.count - hello.bindersByteCount])
             let wanted = TlsClientConnection.binder(suite, ticket.preSharedKey, partial)
             if !constantTimeEquals(hello.binders[i], wanted) {
                 throw TlsError.Failed(.decryptError, reason: "a ticket's binder that is not the hello's")
             }
+
             return (ticket.preSharedKey, i)
         }
+
         return none
     }
 
@@ -290,6 +307,7 @@ public struct TlsServerConnection: Sendable {
         if !hello.sessionId.isEmpty {
             records.outgoing.append(contentsOf: [20, 3, 3, 0, 1, 1])
         }
+
         let hash = suite.hashAlgorithm.digest(of: message).bytes
         transcript = [254, 0, 0, U8(hash.count)]
         transcript.append(contentsOf: hash)
@@ -305,62 +323,76 @@ public struct TlsServerConnection: Sendable {
         if !hello.versions.contains(0x0304) {
             throw TlsError.Failed(.protocolVersion, reason: "a client that does not speak TLS 1.3")
         }
+
         var chosenSuite: TlsCipherSuite? = none
         for suite in options.cipherSuites {
             if chosenSuite == none && hello.cipherSuites.contains(suite.code) {
                 chosenSuite = suite
             }
         }
+
         guard let suite = chosenSuite else {
             throw TlsError.Failed(.handshakeFailure, reason: "no cipher suite the client offers is taken")
         }
+
         guard let scheme = TlsServerConnection.signatureScheme(for: options.privateKey, offered: hello.signatureSchemes) else {
             throw TlsError.Failed(.handshakeFailure, reason: "the client takes no signature the server's key makes")
         }
+
         if options.certificateChain.isEmpty {
             throw TlsError.Failed(.internalError, reason: "a server with no certificate")
         }
+
         if retriedGroup != 0 && suite != retriedSuite {
             throw TlsError.Failed(.illegalParameter, reason: "a second ClientHello whose suite is not its HelloRetryRequest's")
         }
+
         var takes: Int[>..] = hello.groups
         if takes.isEmpty {
             for (offered, _) in hello.keyShares {
                 takes.append(offered)
             }
         }
+
         var chosenGroup: TlsGroup? = none
         for each in options.groups {
             if chosenGroup == none && takes.contains(each.code) {
                 chosenGroup = each
             }
         }
+
         guard let group = chosenGroup else {
             throw TlsError.Failed(.handshakeFailure, reason: "the client takes no group the server does")
         }
+
         var clientShare: U8[>..]? = none
         for (offered, key) in hello.keyShares {
             if clientShare == none && offered == group.code {
                 clientShare = key
             }
         }
+
         guard let clientKey = clientShare else {
             if retriedGroup != 0 {
                 throw TlsError.Failed(.illegalParameter, reason: "a second ClientHello without a share of the group asked for")
             }
+
             try askAgain(hello, message, suite: suite, group: group)
             return false
         }
+
         if !options.applicationProtocols.isEmpty && !hello.applicationProtocols.isEmpty {
             for name in options.applicationProtocols {
                 if applicationProtocol == none && hello.applicationProtocols.contains(name) {
                     applicationProtocol = name
                 }
             }
+
             if applicationProtocol == none {
                 throw TlsError.Failed(.noApplicationProtocol, reason: "no application protocol the client offers is taken")
             }
         }
+
         serverName = hello.serverName
         var share: TlsKeyShare? = none
         for each in keyShares {
@@ -368,6 +400,7 @@ public struct TlsServerConnection: Sendable {
                 share = each
             }
         }
+
         let own = share ?? TlsKeyShare.generate(group)
         let shared = try own.sharedSecret(with: clientKey)
         let resumed = try resumption(hello, message, earlier, suite: suite)
@@ -401,6 +434,7 @@ public struct TlsServerConnection: Sendable {
             appendNumber(&serverHello, 2, 2)
             appendNumber(&serverHello, index, 2)
         }
+
         endVector(&serverHello, extensions, 2)
         endVector(&serverHello, message, 3)
 
@@ -414,12 +448,14 @@ public struct TlsServerConnection: Sendable {
         if !hello.sessionId.isEmpty && retriedGroup == 0 {
             records.outgoing.append(contentsOf: [20, 3, 3, 0, 1, 1])
         }
+
         transcript.append(contentsOf: serverHello)
 
         var preSharedKey: SymmetricKey? = none
         if let (key, _) = resumed {
             preSharedKey = key
         }
+
         var schedule = TlsKeySchedule(suite, preSharedKey: preSharedKey)
         schedule.advance(sharedSecret: shared)
         let helloHash = transcriptHash()
@@ -437,6 +473,7 @@ public struct TlsServerConnection: Sendable {
             appendNumber(&flight, 0, 2)
             appendNumber(&flight, 0, 2)
         }
+
         if let name = applicationProtocol {
             appendNumber(&flight, 16, 2)
             let data = beginVector(&flight, 2)
@@ -445,6 +482,7 @@ public struct TlsServerConnection: Sendable {
             endVector(&flight, list, 2)
             endVector(&flight, data, 2)
         }
+
         endVector(&flight, encrypted, 2)
         endVector(&flight, body, 3)
         transcript.append(contentsOf: flight[start..<flight.count])
@@ -456,11 +494,13 @@ public struct TlsServerConnection: Sendable {
             for root in verifier.roots.certificates {
                 appendVector(&names, root.subject.der, 2)
             }
+
             if !names.isEmpty {
                 var authorities: U8[>..] = []
                 appendVector(&authorities, names, 2)
                 appendExtension(&extensions, 47, authorities)
             }
+
             var request: U8[>..] = [0]
             appendVector(&request, extensions, 2)
             add(&flight, handshakeMessage(13, request))
@@ -476,6 +516,7 @@ public struct TlsServerConnection: Sendable {
                 appendVector(&flight, certificate.der, 3)
                 appendNumber(&flight, 0, 2)
             }
+
             endVector(&flight, entries, 3)
             endVector(&flight, body, 3)
             transcript.append(contentsOf: flight[start..<flight.count])
@@ -514,12 +555,14 @@ public struct TlsServerConnection: Sendable {
         if let name = applicationProtocol {
             room += 9 + name.utf8Count
         }
+
         if !isResumed {
             room += 8 + 8 + TlsServerConnection.signatureRoom(options.privateKey)
             for certificate in options.certificateChain {
                 room += certificate.der.count + 5
             }
         }
+
         return room
     }
 
@@ -550,11 +593,13 @@ public struct TlsServerConnection: Sendable {
             case .Rsa(_)     => [0x0804, 0x0805, 0x0806]
             default          => []
         }
+
         for scheme in schemes {
             if offered.contains(scheme) {
                 return scheme
             }
         }
+
         return none
     }
 
@@ -597,18 +642,22 @@ struct ClientHello {
         if hello.sessionId.count > 32 {
             throw TlsError.Failed(.illegalParameter, reason: "a session id of \(hello.sessionId.count) bytes")
         }
+
         var suites = try body.reader(2, "the cipher suites")
         while !suites.isAtEnd {
             hello.cipherSuites.append(try suites.number(2))
         }
+
         let compressions = try body.number(1)
         if compressions != 1 {
             try body.skip(compressions)
             throw TlsError.Failed(.illegalParameter, reason: "a ClientHello with compression")
         }
+
         if try body.number(1) != 0 {
             throw TlsError.Failed(.illegalParameter, reason: "a ClientHello with compression")
         }
+
         var extensions = try body.reader(2, "ClientHello's extensions")
         try body.finish()
         var seen: Int[>..] = []
@@ -620,6 +669,7 @@ struct ClientHello {
             if seen.contains(type) {
                 throw TlsError.Failed(.illegalParameter, reason: "a ClientHello with two extensions \(type)")
             }
+
             seen.append(type)
             var data = try extensions.reader(2, "a ClientHello extension")
             match type {
@@ -632,6 +682,7 @@ struct ClientHello {
                             guard let text = Runtime.decodeUtf8(bytes: name) else {
                                 throw TlsError.Failed(.illegalParameter, reason: "a server name that is not UTF-8")
                             }
+
                             hello.serverName = text
                         }
                     }
@@ -677,15 +728,18 @@ struct ClientHello {
                         hello.identities.append(try identities.vector(2))
                         _ = try identities.number(4)
                     }
+
                     let start = data.at
                     var binders = try data.reader(2, "pre_shared_key's binders")
                     while !binders.isAtEnd {
                         hello.binders.append(try binders.vector(1))
                     }
+
                     hello.bindersByteCount = data.at - start
                     if !extensions.isAtEnd {
                         throw TlsError.Failed(.illegalParameter, reason: "a pre_shared_key that is not the last extension")
                     }
+
                     if hello.identities.isEmpty || hello.identities.count != hello.binders.count {
                         throw TlsError.Failed(.illegalParameter, reason: "a pre_shared_key of \(hello.identities.count) identities and \(hello.binders.count) binders")
                     }
@@ -700,14 +754,18 @@ struct ClientHello {
                 }
                 default => try data.skip(data.remaining)
             }
+
             try data.finish()
         }
+
         if !sawVersions {
             throw TlsError.Failed(.protocolVersion, reason: "a client that does not speak TLS 1.3")
         }
+
         if !sawSchemes || !sawShares {
             throw TlsError.Failed(.missingExtension, reason: "a ClientHello without \(sawSchemes ? "key_share" : "signature_algorithms")")
         }
+
         return hello
     }
 }
@@ -738,9 +796,11 @@ struct SessionTicket {
         defer {
             secureZero(&plain)
         }
+
         guard let cipher = try? AesGcm(key: key), let box = try? cipher.seal(plain) else {
             return none
         }
+
         return box.combined
     }
 
@@ -750,13 +810,16 @@ struct SessionTicket {
         guard let cipher = try? AesGcm(key: key), let box = try? SealedBox(combined: bytes), var plain = try? cipher.open(box) else {
             return none
         }
+
         defer {
             secureZero(&plain)
         }
+
         var reader = TlsReader(plain, "a ticket")
         guard let code = try? reader.number(2), let suite = TlsCipherSuite.of(code: code), let issued = try? reader.number(8), let lifetime = try? reader.number(4), let secret = try? reader.vector(1) else {
             return none
         }
+
         return SessionTicket(suite: suite, issued: issued, lifetime: lifetime, preSharedKey: SymmetricKey(secret))
     }
 }

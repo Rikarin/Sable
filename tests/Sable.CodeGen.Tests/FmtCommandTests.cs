@@ -42,7 +42,7 @@ public sealed class FmtCommandTests : IDisposable {
 
         Assert.Equal(0, exit);
         Assert.Equal("", errors);
-        Assert.Equal("module M\nfn f() {\n    let x = 1\n    let y = x\n}\n", File.ReadAllText(messy));
+        Assert.Equal("module M\n\nfn f() {\n    let x = 1\n    let y = x\n}\n", File.ReadAllText(messy));
         Assert.Equal("module M\n\nfn g() { }\n", File.ReadAllText(tidy));
         Assert.Equal("module M\nfn f(){}", File.ReadAllText(built));
         Assert.Equal("module M\nfn f(){}", File.ReadAllText(hidden));
@@ -74,14 +74,14 @@ public sealed class FmtCommandTests : IDisposable {
         Assert.Equal(1, exit);
         Assert.Contains("has syntax errors", errors, StringComparison.Ordinal);
         Assert.Equal("module M\nfn f( {", File.ReadAllText(broken));
-        Assert.Equal("module M\nfn f() { }\n", File.ReadAllText(messy));
+        Assert.Equal("module M\n\nfn f() { }\n", File.ReadAllText(messy));
     }
 
     [Fact]
     public void AFileNamedDirectlyIsFormattedAndAMissingOneIsAnError() {
         var file = Write("one.sb", "module M\nfn f(){}");
         Assert.Equal(0, Run(file).Exit);
-        Assert.Equal("module M\nfn f() { }\n", File.ReadAllText(file));
+        Assert.Equal("module M\n\nfn f() { }\n", File.ReadAllText(file));
         Assert.Equal(1, Run(Path.Combine(_root, "missing.sb")).Exit);
     }
 }

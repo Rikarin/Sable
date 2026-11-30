@@ -304,4 +304,62 @@ public sealed class FormatterRuleTests {
     [Fact]
     public void ABodyDoesNotOpenOnABlankLineAboveAComment() =>
         AssertFormats("fn f() {\n\n    // first\n    g()\n}\n", "fn f() {\n    // first\n    g()\n}\n");
+
+    // ---- Blank lines around a member ---------------------------------------
+
+    /// <summary>A member that reads as a paragraph of its own is separated from its neighbours.</summary>
+    [Theory]
+    [InlineData("fn m() -> Int {\n        return 1\n    }")]
+    [InlineData("var total: Int {\n        get {\n            return 1\n        }\n    }")]
+    [InlineData("let table = [\n        1,\n        2,\n    ]")]
+    [InlineData("struct Inner { var x: Int }")]
+    [InlineData("enum Dir { north, south }")]
+    public void AMemberThatIsAParagraphIsSeparated(string member) {
+        AssertFormats($"struct S {{\n    var a: Int\n    {member}\n    var b: Int\n}}\n",
+            $"struct S {{\n    var a: Int\n\n    {member}\n\n    var b: Int\n}}\n");
+
+        // One blank line, not the three the author left.
+        AssertFormats($"struct S {{\n    var a: Int\n\n\n\n    {member}\n\n\n\n    var b: Int\n}}\n",
+            $"struct S {{\n    var a: Int\n\n    {member}\n\n    var b: Int\n}}\n");
+    }
+
+    /// <summary>
+    ///     Members that each came out on one line stay as tight as they were
+    ///     written, whether or not they have braces.
+    /// </summary>
+    [Fact]
+    public void OneLineMembersStayTight() {
+        const string source = "struct S {\n    var a: Int\n    let b = 1\n    var c: Int { get }\n"
+                              + "    var d: Bool => self.a == 0\n    fn e() -> Int { return a }\n    fn f() { }\n}\n";
+        AssertFormats(source, source);
+
+        // And are not pushed apart when the author wrote them apart either.
+        AssertFormats("struct S {\n    var a: Int\n\n    let b = 1\n}\n", "struct S {\n    var a: Int\n\n    let b = 1\n}\n");
+    }
+
+    /// <summary>
+    ///     A one-line member's own documentation takes the blank line above it,
+    ///     and the blank goes above the comment rather than under it. The member
+    ///     below such a one is still tight against it.
+    /// </summary>
+    [Fact]
+    public void DocumentationTakesTheBlankLineAboveAMember() =>
+        AssertFormats("struct S {\n    var a: Int\n    /// How many.\n    var count: Int\n    var b: Int\n}\n",
+            "struct S {\n    var a: Int\n\n    /// How many.\n    var count: Int\n    var b: Int\n}\n");
+
+    /// <summary>An attribute belongs to its member, so the blank line goes above the attribute.</summary>
+    [Fact]
+    public void TheBlankLineGoesAboveAnAttribute() =>
+        AssertFormats("struct S {\n    var a: Int\n    @inline\n    fn m() -> Int {\n        return a\n    }\n}\n",
+            "struct S {\n    var a: Int\n\n    @inline\n    fn m() -> Int {\n        return a\n    }\n}\n");
+
+    /// <summary>The module header and the import list are boundaries; within the list nothing is required.</summary>
+    [Fact]
+    public void TheModuleHeaderAndTheImportListAreBoundaries() =>
+        AssertFormats("module M\nimport A\nimport B\nfn f() { }\n", "module M\n\nimport A\nimport B\n\nfn f() { }\n");
+
+    /// <summary>A member's rule does not reach into a body: statements have their own.</summary>
+    [Fact]
+    public void AMembersRuleDoesNotReachItsFirstStatement() =>
+        AssertFormats("fn f() {\n    let a = 1\n    let b = 2\n}\n", "fn f() {\n    let a = 1\n    let b = 2\n}\n");
 }

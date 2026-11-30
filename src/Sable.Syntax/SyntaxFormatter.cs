@@ -22,10 +22,13 @@ namespace Sable.Syntax;
 ///     </para>
 ///     <para>
 ///         Blank lines are not only kept, though. A body never opens or closes on
-///         one, and a statement that closed an indented body is always followed by
+///         one; a statement that closed an indented body is always followed by
 ///         one — the line that says the <c>}</c> ended something and what comes
-///         next begins something else. The rule, and what it deliberately leaves
-///         alone, is with <c>BlankLinesRequiredBefore</c> below.
+///         next begins something else — and so is a member that reads as a
+///         paragraph of its own, which a type and anything with a body do and a
+///         run of one-line fields does not. The module header and the import list
+///         are boundaries too. <c>BlankLinesRequiredBefore</c> below has all of it,
+///         with what each rule deliberately leaves alone.
 ///     </para>
 /// </remarks>
 public static class SyntaxFormatter {
@@ -689,15 +692,34 @@ public static class SyntaxFormatter {
         ///         came out on one line.
         ///     </para>
         /// </remarks>
-        static int BlankLinesRequiredBefore(SyntaxNode node) =>
-            node is StatementSyntax
-            && PreviousStatement(node) is { } above
-            && OpensAnIndentedBody(above)
+        static int BlankLinesRequiredBefore(SyntaxNode node) {
+            if (PreviousSibling(node) is not { } above) {
+                return 0;
+            }
+
+            if (node is StatementSyntax) {
+                return above is StatementSyntax && OpensAnIndentedBody(above) ? 1 : 0;
+            }
+
+            // The module header and the import list are each a boundary of
+            // their own: what follows either of them starts the file's code.
+            // Within the list nothing is required, so the author keeps whatever
+            // grouping the imports have.
+            if (above.Kind == SyntaxKind.ModuleDeclaration) {
+                return 1;
+            }
+
+            if (above.Kind == SyntaxKind.ImportDeclaration) {
+                return node.Kind == SyntaxKind.ImportDeclaration ? 0 : 1;
+            }
+
+            return IsMember(node) && IsMember(above) && (TakesABlankLineBelow(above) || TakesABlankLineAbove(node))
                 ? 1
                 : 0;
+        }
 
-        /// <summary>The statement written before <paramref name="node" /> in the same body, if any.</summary>
-        static SyntaxNode? PreviousStatement(SyntaxNode node) {
+        /// <summary>The node written before <paramref name="node" /> among its parent's children, if any.</summary>
+        static SyntaxNode? PreviousSibling(SyntaxNode node) {
             if (node.Parent is not { } parent) {
                 return null;
             }
@@ -705,7 +727,7 @@ public static class SyntaxFormatter {
             SyntaxNode? previous = null;
             foreach (var child in parent.ChildNodes()) {
                 if (ReferenceEquals(child, node)) {
-                    return previous as StatementSyntax;
+                    return previous;
                 }
 
                 previous = child;
@@ -715,19 +737,122 @@ public static class SyntaxFormatter {
         }
 
         /// <summary>
-        ///     True when a statement's own layout opens an indented body, so it
-        ///     ends with a brace on a line of its own.
+        ///     A member that reads as a paragraph of its own, so the member
+        ///     above it is separated from it by a blank line.
         /// </summary>
         /// <remarks>
-        ///     A bare block is a scope and not a statement that holds one, and
-        ///     reads as the statements it brackets: it asks for nothing after it.
-        ///     Anything else is asked of every node inside, which is sound in both
-        ///     directions — a statement whose own body stays on one line holds
-        ///     nothing that could open one.
+        ///     Its own comment counts, which is the one thing that is asked of a
+        ///     member above a gap and not below it: a one-line member carrying
+        ///     documentation reads as a block, and the blank line goes above the
+        ///     documentation rather than between it and what it documents. Under
+        ///     that same member a bare one-liner still sits tight against it.
         /// </remarks>
-        static bool OpensAnIndentedBody(SyntaxNode statement) =>
-            statement is not BlockSyntax
-            && statement.DescendantNodesAndSelf().Any(static node => OpensABody(node));
+        static bool TakesABlankLineAbove(SyntaxNode member) =>
+            TakesABlankLineBelow(member) || member.GetFirstToken().LeadingTrivia.Any(static trivia => trivia.IsComment);
+
+        /// <summary>
+        ///     A member that reads as a paragraph of its own by its shape alone,
+        ///     so what follows it is separated from it by a blank line.
+        /// </summary>
+        /// <remarks>
+        ///     A type always is, however short: <c>struct P { var x: Int }</c>
+        ///     stands apart from the members around it even on one line. Anything
+        ///     else is a paragraph when it came out on more than one line, which
+        ///     is either because it opened a body or because its author broke it
+        ///     and the breaks are kept. So adjacent one-line fields, cases and
+        ///     accessors stay as tight as they were written, and the fields
+        ///     around a function with a body do not.
+        /// </remarks>
+        static bool TakesABlankLineBelow(SyntaxNode member) =>
+            IsTypeDeclaration(member) || OpensAnIndentedBody(member) || SpansLines(member);
+
+        /// <summary>
+        ///     True when a node's own text takes more than one line, whatever is
+        ///     above it.
+        /// </summary>
+        /// <remarks>
+        ///     Not <see cref="WrittenOnOneLine" />, which answers a different
+        ///     question — whether a construct may be joined — and so counts a
+        ///     missing token and the node's own documentation against it. Both
+        ///     would be wrong here: <c>var isEmpty: Bool =&gt; n == 0</c> has no
+        ///     <c>get</c> keyword and is one line, and a comment above a member is
+        ///     the gap above it, not a line of the member.
+        ///     <para>
+        ///         So a missing token is skipped rather than counted, and the line
+        ///         the node ends on is found from the tokens that are there. The
+        ///         braceless forms end on a missing brace, and taking that as the
+        ///         node's last token made the newline after its real last token an
+        ///         interior one, which read every one of them as several lines.
+        ///     </para>
+        /// </remarks>
+        static bool SpansLines(SyntaxNode node) {
+            SyntaxToken? previous = null;
+            foreach (var token in node.DescendantTokens()) {
+                if (token.IsMissing) {
+                    continue;
+                }
+
+                // A break between two tokens that are both there, written on
+                // either side of it, is a break inside the node.
+                if (previous is { } above && (Breaks(above.TrailingTrivia) || Breaks(token.LeadingTrivia))) {
+                    return true;
+                }
+
+                previous = token;
+            }
+
+            return false;
+
+            static bool Breaks(SyntaxTriviaList trivia) =>
+                trivia.Any(static item => item.Kind == SyntaxKind.NewLineTrivia
+                                          || item.IsComment
+                                          || item.Kind is SyntaxKind.DirectiveTrivia or SyntaxKind.DisabledTextTrivia);
+        }
+
+        /// <summary>
+        ///     True when a statement's or a member's own layout opens an indented
+        ///     body, so it ends with a brace on a line of its own.
+        /// </summary>
+        /// <remarks>
+        ///     <para>
+        ///         A bare block is a scope and not a statement that holds one, and
+        ///         reads as the statements it brackets: it asks for nothing after it.
+        ///         Anything else is asked of every node inside, which is sound in both
+        ///         directions — something whose own body stays on one line holds
+        ///         nothing that could open one.
+        ///     </para>
+        ///     <para>
+        ///         The brace has to be there. <see cref="OpensABody" /> answers for
+        ///         the brace the writer is holding and is never asked about one that
+        ///         is missing, so it says yes to the braceless forms —
+        ///         <c>var isEmpty: Bool =&gt; n == 0</c> and
+        ///         <c>case .some(let r) =&gt; return r</c>, whose block has no braces
+        ///         and therefore cannot be judged written on one line. Nothing is
+        ///         indented and nothing is closed in either, so neither opens a body.
+        ///     </para>
+        /// </remarks>
+        static bool OpensAnIndentedBody(SyntaxNode node) =>
+            node is not BlockSyntax
+            && node.DescendantTokens().Any(static token => token.Kind == SyntaxKind.OpenBraceToken
+                                                           && !token.IsMissing
+                                                           && OpensABody(token.Parent)
+                                                           && HoldsSomething(token.Parent));
+
+        /// <summary>
+        ///     True when there is something between a body's braces for the
+        ///     writer to indent.
+        /// </summary>
+        /// <remarks>
+        ///     An empty body stays as <c>{ }</c> on one line however it was
+        ///     written, so <c>fn a() { }</c> is a one-line member and not one with
+        ///     a body — and a body holding only a comment is not empty, which is
+        ///     the same line the writer draws when it takes its mark.
+        /// </remarks>
+        static bool HoldsSomething(SyntaxNode? body) =>
+            body is not BlockSyntax block
+            || block.Statements.Count > 0
+            || block.OpenBraceToken.TrailingTrivia.Any(static trivia => trivia.IsComment)
+            || block.CloseBraceToken.LeadingTrivia.Any(static trivia => trivia.IsComment);
 
         static bool StartsOnItsOwnLine(SyntaxNode node, SyntaxKind parentKind) =>
             // 'else if' is one line: the 'if' continues the 'else'.

@@ -837,8 +837,10 @@ directories named) run the program where it runs (`DeviceRun`):
   `iPhoneSimulator` platform), signed ad hoc by `codesign -s -`, installed
   on the booted simulator (`SABLE_IOS_SIMULATOR` names one) with `simctl
   install`, and the installed executable started with `simctl spawn`, which
-  gives its status; `simctl launch --console` starts it as iOS starts an
-  app but says nothing of how it ended. `sable build` writes the `.app`
+  gives its status; `simctl launch` starts it as iOS starts an app, its
+  output and errors sent to files in its data container as it is spawned,
+  and waits until the simulator's `launchctl` no longer lists it, but says
+  nothing of how it ended. `sable build` writes the `.app`
   beside the executable. A device's app is signed with a team's
   certificate by Xcode, and is not run here.
 - Android: the executable is pushed to `/data/local/tmp` and run by `adb

@@ -17,7 +17,7 @@ namespace Sable.CodeGen;
 ///         <c>codesign</c>, which is all the simulator asks. It is installed,
 ///         and the executable the simulator installed is started with
 ///         <c>simctl spawn</c>, which waits for it and gives its status, as
-///         <c>simctl launch --console</c> (<see cref="Launch" />) does not.
+///         <c>simctl launch</c> (<see cref="Launch" />) does not.
 ///         The app has a <c>main</c> that runs and returns: no
 ///         <c>UIApplication</c>, which is later work.
 ///     </para>
@@ -247,13 +247,63 @@ public static class DeviceRun {
 
     /// <summary>
     ///     Starts the installed app <paramref name="identifier" /> as iOS starts
-    ///     an app, with <c>simctl launch --console</c>, and waits for it to
-    ///     end: what it wrote. (simctl says nothing of its status.)
+    ///     an app, with <c>simctl launch</c>, and waits for it to end: what it
+    ///     wrote, its output then its errors. (simctl says nothing of its status.)
     /// </summary>
-    public static string Launch(string device, string identifier, IReadOnlyList<string> arguments) =>
-        Exec("xcrun", ["simctl", "launch", "--console", "--terminate-running-process", device, identifier, ..arguments], null, capture: true) is var (_, output, said)
-            ? output + said
-            : "";
+    /// <remarks>
+    ///     The app's output and errors go to files in its own data container,
+    ///     the one place outside the bundle it may write; <c>--stdout</c> and
+    ///     <c>--stderr</c> set them as the process is spawned, so nothing it
+    ///     writes is lost. <c>--console</c> attached to the app after it had
+    ///     started, and lost the output of one that ended at once. The app has
+    ///     ended when the simulator's <c>launchctl</c> no longer lists the pid
+    ///     the launch gave; that is asked a bounded number of times, and an
+    ///     app still running after <see cref="LaunchWait" /> is terminated.
+    /// </remarks>
+    public static string Launch(string device, string identifier, IReadOnlyList<string> arguments) {
+        var (exitCode, output, said) = Exec("xcrun", ["simctl", "get_app_container", device, identifier, "data"], null, capture: true);
+        if (exitCode != 0 || output.Trim() is not { Length: > 0 } container) {
+            return $"simctl cannot say where {identifier}'s data is:\n{output}{said}";
+        }
+
+        var directory = Path.Combine(container, "tmp");
+        Directory.CreateDirectory(directory);
+        var name = $"sable-launch-{Guid.NewGuid():N}";
+        var stdout = Path.Combine(directory, name + ".out");
+        var stderr = Path.Combine(directory, name + ".err");
+        try {
+            (exitCode, output, said) = Exec("xcrun", ["simctl", "launch", "--terminate-running-process", $"--stdout={stdout}", $"--stderr={stderr}", device, identifier, ..arguments], null, capture: true);
+            // 'dev.sable.app: 1234'
+            if (exitCode != 0 || output.Trim() is not { } line || !int.TryParse(line[(line.LastIndexOf(':') + 1)..], out var pid)) {
+                return $"simctl could not launch {identifier}:\n{output}{said}";
+            }
+
+            var ended = false;
+            for (var asked = 0; asked < LaunchWait.TotalMilliseconds / 100 && !(ended = !IsRunning(device, pid)); asked++) {
+                Thread.Sleep(100);
+            }
+
+            if (!ended) {
+                Exec("xcrun", ["simctl", "terminate", device, identifier], null, capture: true);
+            }
+
+            var wrote = (File.Exists(stdout) ? File.ReadAllText(stdout, Encoding.UTF8) : "") + (File.Exists(stderr) ? File.ReadAllText(stderr, Encoding.UTF8) : "");
+            return ended ? wrote : wrote + $"\n{identifier} was still running after {LaunchWait.TotalSeconds} seconds, and was terminated\n";
+        } finally {
+            File.Delete(stdout);
+            File.Delete(stderr);
+        }
+    }
+
+    /// <summary>How long <see cref="Launch" /> waits for an app to end.</summary>
+    static readonly TimeSpan LaunchWait = TimeSpan.FromMinutes(2);
+
+    /// <summary>Whether the simulator's <c>launchctl list</c>, whose first column is a job's pid, lists <paramref name="pid" />.</summary>
+    static bool IsRunning(string device, int pid) {
+        var (exitCode, output, _) = Exec("xcrun", ["simctl", "spawn", device, "launchctl", "list"], null, capture: true);
+        var text = pid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return exitCode != 0 || output.Split('\n').Any(line => line.Split('\t')[0] == text);
+    }
 
     // =======================================================================
     // Android

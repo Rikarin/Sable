@@ -172,7 +172,8 @@ public sealed class MobileTests {
             Assert.True(app is not null, error);
             var device = DeviceRun.BootedSimulator()!;
             Assert.True(DeviceRun.Install(device, app, out error) is not null, error);
-            Assert.Contains("7 true ios ios arm64 2\n", DeviceRun.Launch(device, DeviceRun.BundleIdentifier(app), []), StringComparison.Ordinal);
+            // All it wrote, though it ends at once: its output is sent to a file as it is spawned.
+            Assert.Equal("7 true ios ios arm64 2\nProcessError.Unsupported\n", DeviceRun.Launch(device, DeviceRun.BundleIdentifier(app), []));
         } finally {
             directory.Delete(true);
         }

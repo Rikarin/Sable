@@ -106,7 +106,7 @@ PATH_CLASSES = [
     ("examples/ssg", [("CodeGen", "StaticSiteTests")]),
     ("examples/", [("CodeGen", "ExampleProgramTests")]),
     ("benchmarks/", [("CodeGen", "BenchRunnerTests")]),
-    ("tools/ci/codegen-shard.sh", [("CodeGen", "ShardTests")]),
+    ("tools/ci/codegen-", [("CodeGen", "ShardTests")]),
     ("tools/lldb/", [("CodeGen", "DebuggerFormatterTests"), ("CodeGen", "DebuggerTests")]),
     ("tests/programs/", [("CodeGen", "LibraryTests")]),
     ("tests/negative/", [("Symbols", "NegativeCorpusTests")]),

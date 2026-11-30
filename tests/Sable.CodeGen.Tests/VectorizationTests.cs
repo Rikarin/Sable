@@ -446,6 +446,24 @@ public sealed class VectorizationTests {
                                 }
                                 return b
                             }
+
+                            fn dot64(_ a: Int[:], _ b: Int[:]) -> Int {
+                                var s = 0
+                                var i = 0
+                                while i < a.count {
+                                    s = s + a[i] * b[i]
+                                    i = i + 1
+                                }
+                                return s
+                            }
+
+                            fn long64(_ a: Int[>..]) -> Int[>..] {
+                                var b = a
+                                while b.count < 20 {
+                                    b.append(blackBox(0))
+                                }
+                                return b
+                            }
                             """;
 
     /// <summary>
@@ -488,6 +506,16 @@ public sealed class VectorizationTests {
     // Terms of -2^14, within the bound, and of 2^14, the loop as written again.
     [InlineData("print(dot32(long([-128, -128]), long([128, 128])))", "-32768\n", null)]
     [InlineData("print(dot32(long([128, 128]), long([128, 128])))", "32768\n", null)]
+    // A dot product's operands within 2^15 either way (2^31 of an Int's), the product fits; outside, the loop as
+    // written again, which finds a product that fits (by 0) or the one that does not.
+    [InlineData("print(dot32(long([65536, 1, -32769]), long([0, 3, 0])))", "3\n", null)]
+    [InlineData("print(dot32(long([-32768, 1]), long([0, 1])))", "1\n", null)]
+    [InlineData("print(dot32(long([1, 65536]), long([1, 65536])))", "", "test.sb:16:17")]
+    [InlineData("print(dot32(long([1, -65536]), long([1, 32769])))", "", "test.sb:16:17")]
+    [InlineData("print(dot64(long64([4294967296, 1, -2147483649]), long64([0, 5, 0])))", "5\n", null)]
+    [InlineData("print(dot64(long64([-3037000499, 7]), long64([3037000499, 1])))", "-9223372030926248994\n", null)]
+    [InlineData("print(dot64(long64([1, 4294967296]), long64([1, 4294967296])))", "", "test.sb:43:17")]
+    [InlineData("print(dot64(long64([1, 3037000500]), long64([1, 3037000500])))", "", "test.sb:43:17")]
     public void AnI32TotalOrProductTrapsWhereItAlwaysDid(string body, string output, string? trap) {
         var execution = Programs.AssertAgree(Programs.Program(Products, "    " + body));
         Assert.Equal(output, execution.Stdout);
@@ -672,6 +700,41 @@ public sealed class VectorizationTests {
         var choices = Report(Programs.Program(Choices, "    let one = blackBox(1)\n    print(positives([one, -one, one + 1]))"), x64);
         Assert.True(choices.Any(l => l.Line is >= 3 and <= 7 && l.Vectorized), VectorizationReport.Format(choices)); // a total in a choice
         AssertMapsVectorize(x64);
+    }
+
+    /// <summary>
+    ///     An I32 dot product's copy, built for x86-64's baseline, checks its
+    ///     products by their operands' bounds, an addition and an 'or' of
+    ///     I32s, not by a product made in 64 bits: SSE2 multiplies 64-bit
+    ///     lanes as three multiplications and their signs' corrections, which
+    ///     made dot-i32 1.28 times C's. It vectorises, at twice the I32s a
+    ///     turn as before.
+    /// </summary>
+    [Fact]
+    public void OnX64AnI32DotProductIsCheckedInI32s() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        var x64 = NativeTarget.Parse("x86_64-unknown-linux-gnu", out var error) ?? throw new InvalidOperationException(error);
+        var source = Programs.Program(Products, "    let h = I32(blackBox(1))\n    print(dot32([h, h], [h, h]))");
+        var directory = Directory.CreateTempSubdirectory("sable-vectorize-");
+        try {
+            var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "test.sb"))], directory.FullName, checkExclusivity: false, optimised: true, target: x64);
+            Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+            var ir = result.LlvmIr!;
+            var start = ir.IndexOf("@\"sable.Test.dot32\"(", StringComparison.Ordinal);
+            Assert.True(start >= 0, ir);
+            var dot = ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+            Assert.DoesNotContain("mul i64", dot, StringComparison.Ordinal);
+            Assert.DoesNotContain("to i64", dot, StringComparison.Ordinal);
+            Assert.Contains("mul i32", dot, StringComparison.Ordinal);
+        } finally {
+            directory.Delete(true);
+        }
+
+        var loops = Report(source, x64);
+        Assert.True(loops.Any(l => l.Line is >= 14 and <= 18 && l.Vectorized), VectorizationReport.Format(loops));
     }
 
     const string Filters = """

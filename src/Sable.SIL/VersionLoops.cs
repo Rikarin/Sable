@@ -476,7 +476,11 @@ public sealed class VersionLoops : ISilPass {
     ///         vectorise, but an I32's 64-bit lanes cost SSE2 enough that the
     ///         copy of an I32 product is not worth widening on x86-64; nor
     ///         are a Bool's, of which LLVM packs so many to a vector (128)
-    ///         that a loop spills.
+    ///         that a loop spills. A product of two variables that is a
+    ///         running total's term keeps instead whether either operand was
+    ///         outside 2^(n/2-1) either way, within which it fits: the loop
+    ///         runs again as written whenever one was, as it would for the
+    ///         term but where the other was 0.
     ///         On the way out the earliest traps, an earlier operation in the
     ///         body first where two overflowed in one iteration: the trap the
     ///         loop as written would have stopped at, with its message and
@@ -566,11 +570,31 @@ public sealed class VersionLoops : ISilPass {
         var firsts = new List<(BuiltinInst Site, SilArgument First)>();
         var ofOneTurn = sites.Where(s => !totals.ContainsKey(s)).ToList();
         var byTurn = !runsAgain && ofOneTurn.Count > 1;
+        // A product of two variables that is a running total's term (a dot product) keeps whether either operand is
+        // 2^(n/2-1) or more, or below -2^(n/2-1): a running 'or' of each plus that bound, in its own width, as a
+        // large term's is. Within it the product fits; outside it, the loop as written runs again, as it would for
+        // its term in all but a product by 0. Its high half made in twice the width is, for an I32, 64-bit lanes
+        // multiplied, which SSE2 takes apart into three multiplications and their signs' corrections (dot-i32,
+        // 1.28 times C on x86-64 so).
+        var bounded = new HashSet<BuiltinInst>(ofOneTurn.Where(s =>
+            Deferrable(s.Name)!.Value.Op == "mul" && s.Operands.All(static o => o is not IntegerLiteralInst)
+            && totals.Any(t => t.Key.Operands.Any(o => ReferenceEquals(o, s)))));
         foreach (var site in ofOneTurn) {
             var type = site.Operands[0].Type;
             var kept = byTurn ? Carry(SilType.Int, long.MaxValue, "min_Int") : Carry(type, 0, $"or_{type}");
             firsts.Add((site, kept.Head));
             var block = site.Block!;
+            if (bounded.Contains(site)) {
+                var bound = new IntegerLiteralInst(type, 1L << (Bits(type) / 2 - 1)) { Block = block, Location = site.Location };
+                var left = new BuiltinInst($"{SilBuiltins.WrappingPrefix}add_{type}", type, site.Operands[0], bound) { Block = block, Location = site.Location };
+                var right = new BuiltinInst($"{SilBuiltins.WrappingPrefix}add_{type}", type, site.Operands[1], bound) { Block = block, Location = site.Location };
+                var either = new BuiltinInst($"or_{type}", type, left, right) { Block = block, Location = site.Location };
+                var any = new BuiltinInst($"or_{type}", type, EntryOf(kept, block), either) { Block = block, Location = site.Location };
+                block.Instructions.InsertRange(block.Instructions.IndexOf(site), [bound, left, right, either, any]);
+                kept.Out[block] = any;
+                continue;
+            }
+
             var overflow = byTurn
                 ? new BuiltinInst($"overflow_at_{site.Name}", SilType.Int, site.Operands[0], site.Operands[1], index, EntryOf(kept, block)) {
                     Block = block, Location = site.Location, InlinedSite = site.InlinedSite,
@@ -649,6 +673,14 @@ public sealed class VersionLoops : ISilPass {
         SilValue Overflowed(BuiltinInst site, SilValue bits) {
             var type = site.Operands[0].Type;
             var zero = Add(new IntegerLiteralInst(type, 0));
+            if (bounded.Contains(site)) {
+                // An operand outside the bound either way: a bit at or above twice the bound.
+                var outside = Add(new IntegerLiteralInst(type, -(1L << (Bits(type) / 2))));
+                return Add(new BuiltinInst($"cmp_ne_{type}", SilType.Bool, Add(new BuiltinInst($"and_{type}", type, bits, outside)), zero) {
+                    Location = site.Location,
+                });
+            }
+
             var product = site.Name == $"{SilBuiltins.WrappingPrefix}mul_{type}";
             return Add(new BuiltinInst(product ? $"cmp_ne_{type}" : $"cmp_lt_{type}", SilType.Bool, bits, zero) {
                 Location = site.Location,

@@ -1759,7 +1759,14 @@ LLVM's cost model found the copy of an I32 product not worth widening for
 baseline x86-64 (SSE2), and with a running `or` of Bools it packed 128 of
 them to a vector, the I32 dot product's loop spilling. A running minimum is
 kept only where it is wanted, several operations of a turn that overflow and
-nothing run again, to trap at the first. Checked by building for
+nothing run again, to trap at the first. A product's high half made in twice
+the width is, for an I32, 64-bit lanes multiplied, which SSE2 takes apart into
+three multiplications and their signs' corrections; a product of two
+variables that is a total's term (a dot product) keeps instead a running `or`
+of each operand plus 2^15 (2^31 of an Int's), within which it fits, and the
+loop runs again as written when one was outside, as it would for the term
+but where the other was 0 (dot-i32: 33 instructions for four I32s to 41 for
+eight on x86-64; on arm64, 246M to 156M instructions). Checked by building for
 `x86_64-unknown-linux-gnu` (baseline SSE2), `x86_64-apple-darwin` and
 `x86_64-pc-windows-msvc` with `--vectorize-report`.
 

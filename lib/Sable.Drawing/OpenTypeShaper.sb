@@ -69,12 +69,16 @@ public struct OpenTypeShaper: Shaper, Sendable {
     }
 
     public fn shape(_ text: String, font: Font, direction: TextDirection?) -> ShapedGlyph[>..] {
-        let rightToLeft = (direction ?? textDirection(text)) == .RightToLeft
-        if !hasLayoutTables(font.bytes) && !rightToLeft {
+        if !hasLayoutTables(font.bytes) && (direction ?? textDirection(text)) == .LeftToRight {
             if let plain = shapePlain(text, font) {
                 return plain
             }
         }
+
+        // The direction given, or the first strong character's, found as
+        // the text is read.
+        var rightToLeft = direction == .RightToLeft
+        var strong = direction == none ? 0 : 1
 
         let layout = try? OpenTypeLayout(font)
         let gdef = layout?.gdef ?? GlyphDefinitions(LayoutBytes(font.bytes, none))
@@ -85,8 +89,17 @@ public struct OpenTypeShaper: Shaper, Sendable {
         var starts: Int[>..] = [0]
         var scripts: U32[>..] = [script == none ? 0 : layoutTag(script!)]
         var offset = 0
+        // What the text has that a run's shaping looks for only where it is
+        // there: marks or glyphs the font lacks (normalization), and
+        // fraction slashes.
+        var needs = 0
         for c in text.scalars {
             let code = c.codePoint
+            if strong == 0 {
+                strong = strongDirection(c)
+                rightToLeft = strong == 2
+            }
+
             if script == none {
                 let s = scriptTag(code)
                 if s != 0 && s != scripts[scripts.count - 1] {
@@ -99,14 +112,19 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 }
             }
 
-            glyphs.append(layoutGlyph(c, offset, glyphs.isEmpty ? -1 : glyphs[glyphs.count - 1].cluster, gdef, font))
+            let g = layoutGlyph(c, offset, glyphs.isEmpty ? -1 : glyphs[glyphs.count - 1].cluster, gdef, font)
+            if code >= 0xC0 {
+                needs |= runNeeds(g)
+            }
+
+            glyphs.append(g)
             offset += code < 0x80 ? 1 : (code < 0x800 ? 2 : (code < 0x10000 ? 3 : 4))
         }
 
         var result: ShapedGlyph[>..] = []
         result.reserveCapacity(glyphs.count)
         if starts.count == 1 {
-            shapeRun(&glyphs, scripts[0] == 0 ? layoutTag("DFLT") : scripts[0], rightToLeft, languageTag, layout, gdef, font, &result)
+            shapeRun(&glyphs, scripts[0] == 0 ? layoutTag("DFLT") : scripts[0], rightToLeft, needs, languageTag, layout, gdef, font, &result)
             return result
         }
 
@@ -120,7 +138,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
             }
 
             bounds.append(result.count)
-            shapeRun(&run, scripts[k], rightToLeft, languageTag, layout, gdef, font, &result)
+            shapeRun(&run, scripts[k], rightToLeft, needs, languageTag, layout, gdef, font, &result)
         }
 
         if !rightToLeft {
@@ -390,8 +408,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
     /// The glyphs of a run of the script shaped and appended to `result`,
     /// in the order they are drawn from the left: right to left
-    /// (`rightToLeft`) or left to right.
-    fn shapeRun(_ glyphs: inout LayoutGlyph[>..], _ scriptTag: U32, _ rightToLeft: Bool, _ languageTag: U32?, _ layout: OpenTypeLayout?, _ gdef: GlyphDefinitions, _ font: Font, _ result: inout ShapedGlyph[>..]) {
+    /// (`rightToLeft`) or left to right. `needs` is what the text has, as
+    /// `runNeeds` says.
+    fn shapeRun(_ glyphs: inout LayoutGlyph[>..], _ scriptTag: U32, _ rightToLeft: Bool, _ needs: Int, _ languageTag: U32?, _ layout: OpenTypeLayout?, _ gdef: GlyphDefinitions, _ font: Font, _ result: inout ShapedGlyph[>..]) {
         let shaper = shaperOf(scriptTag)
         let native = nativeDirection(scriptTag)
         // The run is shaped as its script is written, from its end where
@@ -406,26 +425,6 @@ public struct OpenTypeShaper: Shaper, Sendable {
             mirror(&glyphs, gdef, font)
         }
 
-        var positioning = false
-        var gposMarks = false
-        if let l = layout {
-            // The Hebrew shaper positions with GPOS only a font that has
-            // Hebrew's script in it.
-            positioning = l.hasPositioning && (shaper != hebrewShaper || l.gpos.hasScript(scriptTag))
-            if positioning && shaper == hebrewShaper {
-                // Whether marks are GPOS's, which decides the compositions.
-                let system = l.gpos.languageSystem(l.gpos.script(scriptTag), languageTag)
-                gposMarks = l.gpos.featureTags(system).contains(element: layoutTag("mark"))
-            }
-        }
-
-        normalize(&glyphs, shaper, gposMarks, gdef, font)
-        if shaper == arabicShaper {
-            joinGlyphs(&glyphs)
-        }
-
-        let fractions = markFractions(&glyphs, backward)
-
         var engine = LayoutEngine(glyphs, gdef: gdef, table: layout?.gsub ?? LayoutTable(LayoutBytes(font.bytes, none), extensionType: 7))
         // The engine's are then the only reference to them, and are changed
         // where they are.
@@ -433,8 +432,20 @@ public struct OpenTypeShaper: Shaper, Sendable {
         engine.rightToLeft = backward
         let kernOn = features[Feature("kern")] ?? true
         var gposKern = false
-        let staged = rightToLeft || shaper == arabicShaper || fractions
+        var positioning = false
         if let l = layout {
+            // The Hebrew shaper positions with GPOS only a font that has
+            // Hebrew's script in it.
+            positioning = l.hasPositioning && (shaper != hebrewShaper || l.gpos.hasScript(scriptTag))
+            var gposMarks = false
+            if positioning && shaper == hebrewShaper {
+                // Whether marks are GPOS's, which decides the compositions.
+                let system = l.gpos.languageSystem(l.gpos.script(scriptTag), languageTag)
+                gposMarks = l.gpos.featureTags(system).contains(element: layoutTag("mark"))
+            }
+
+            let fractions = prepare(&engine.glyphs, shaper, gposMarks, needs, backward, gdef, font)
+            let staged = rightToLeft || shaper == arabicShaper || fractions
             if l.hasSubstitutions {
                 let system = l.gsub.languageSystem(l.gsub.script(scriptTag), languageTag)
                 engine.applyLookups(l.gsub.lookups(system, wanted(["rvrn"], others: false)))
@@ -479,6 +490,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 }
             }
         } else {
+            _ = prepare(&engine.glyphs, shaper, false, needs, backward, gdef, font)
             engine.positions = advances(engine.glyphs, font)
         }
 
@@ -504,9 +516,13 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
         engine.finishOffsets()
         let space = font.glyph(for: ' ')
-        let count = engine.glyphs.count
-        for n in 0..<count {
-            let i = backward ? count - 1 - n : n
+        if backward {
+            // Drawn from the run's end.
+            engine.glyphs.reverse()
+            engine.positions.reverse()
+        }
+
+        for i in 0..<engine.glyphs.count {
             let g = engine.glyphs[i]
             var glyph = g.glyph
             if g.ignorable {
@@ -517,6 +533,22 @@ public struct OpenTypeShaper: Shaper, Sendable {
             let p = engine.positions[i]
             result.append(ShapedGlyph(glyph: GlyphID(U16(glyph)), cluster: g.cluster, xAdvance: p.xAdvance, yAdvance: p.yAdvance, xOffset: p.xOffset, yOffset: p.yOffset))
         }
+    }
+
+    /// The run's scalars made ready for the lookups: normalized where the
+    /// text has marks or scalars the font lacks (`needs`, as `runNeeds`
+    /// says), given the masks of their Arabic joining forms, and of the
+    /// automatic fractions; whether it has such a fraction.
+    fn prepare(_ glyphs: inout LayoutGlyph[>..], _ shaper: Int, _ gposMarks: Bool, _ needs: Int, _ backward: Bool, _ gdef: GlyphDefinitions, _ font: Font) -> Bool {
+        if (needs & 3) != 0 {
+            normalize(&glyphs, shaper, gposMarks, gdef, font)
+        }
+
+        if shaper == arabicShaper {
+            joinGlyphs(&glyphs)
+        }
+
+        return (needs & 4) != 0 && markFractions(&glyphs, backward)
     }
 
     /// The digits either side of each fraction slash (U+2044) given the
@@ -682,33 +714,33 @@ public struct OpenTypeShaper: Shaper, Sendable {
         }
 
         // Each mark composed with its base where the font has the
-        // composite.
-        var output: LayoutGlyph[>..] = []
-        var outClasses: Int[>..] = []
-        output.reserveCapacity(glyphs.count)
-        outClasses.reserveCapacity(glyphs.count)
+        // composite: the glyphs kept are written from the start, `kept` of
+        // them, with their classes.
+        var kept = 0
         var starter = 0
         for k in 0..<glyphs.count {
             let g = glyphs[k]
-            if k > 0 && isMarkScalar(Int(g.code)) && (starter == output.count - 1 || outClasses[outClasses.count - 1] < classes[k]) {
-                let composite = composeForShaping(Int(output[starter].code), Int(g.code), shaper, gposMarks)
+            let cls = classes[k]
+            if k > 0 && isMarkScalar(Int(g.code)) && (starter == kept - 1 || classes[kept - 1] < cls) {
+                let composite = composeForShaping(Int(glyphs[starter].code), Int(g.code), shaper, gposMarks)
                 if composite >= 0 && font.glyph(for: Char.fromCodePoint(value: composite)!) != none {
-                    output.append(g)
-                    mergeGlyphClusters(&output, starter, output.count)
-                    output.removeLast()
-                    output[starter] = remapped(output[starter], composite, gdef, font)
+                    glyphs[kept] = g
+                    mergeGlyphClusters(&glyphs, starter, kept + 1, limit: kept + 1)
+                    glyphs[starter] = remapped(glyphs[starter], composite, gdef, font)
                     continue
                 }
             }
 
-            output.append(g)
-            outClasses.append(classes[k])
-            if classes[k] == 0 {
-                starter = output.count - 1
+            glyphs[kept] = g
+            classes[kept] = cls
+            if cls == 0 {
+                starter = kept
             }
+
+            kept += 1
         }
 
-        glyphs = output
+        glyphs.removeLast(glyphs.count - kept)
     }
 
     /// The scalars a code point the font has no glyph for is shaped as,
@@ -757,31 +789,51 @@ public struct OpenTypeShaper: Shaper, Sendable {
     }
 }
 
+/// What a glyph of a scalar from U+00C0 makes its text need: 1 for a
+/// mark, which normalization orders and composes, 2 for a scalar the font
+/// has no glyph for, which it decomposes, 4 for a fraction slash.
+fn runNeeds(_ g: LayoutGlyph) -> Int {
+    var needs = (g.glyph == 0 || g.space != 0) ? 2 : 0
+    if g.code == 0x2044 {
+        needs |= 4
+    }
+
+    if g.code >= 0x300 && isMarkScalar(Int(g.code)) {
+        needs |= 1
+    }
+
+    return needs
+}
+
 /// The direction of the text's first strong character (UAX #9's P2, its
 /// isolates not passed over): right to left for a Hebrew or Arabic letter,
 /// left to right for any other, or where there is none.
 fn textDirection(_ text: String) -> TextDirection {
     for c in text.scalars {
-        let code = c.codePoint
-        if code < 0x80 {
-            if (code | 0x20) >= 0x61 && (code | 0x20) <= 0x7A {
-                return .LeftToRight
-            }
-
-            continue
-        }
-
-        let cls = c.bidiClass
-        if cls == .LeftToRight {
-            return .LeftToRight
-        }
-
-        if cls == .RightToLeft || cls == .ArabicLetter {
-            return .RightToLeft
+        let strong = strongDirection(c)
+        if strong != 0 {
+            return strong == 2 ? .RightToLeft : .LeftToRight
         }
     }
 
     return .LeftToRight
+}
+
+/// Whether the scalar is a strong character left to right (1), right to
+/// left (2, a Hebrew or Arabic letter), or neither (0).
+@inline(always)
+fn strongDirection(_ c: Char) -> Int {
+    let code = c.codePoint
+    if code < 0x80 {
+        return (code | 0x20) >= 0x61 && (code | 0x20) <= 0x7A ? 1 : 0
+    }
+
+    let cls = c.bidiClass
+    if cls == .LeftToRight {
+        return 1
+    }
+
+    return cls == .RightToLeft || cls == .ArabicLetter ? 2 : 0
 }
 
 /// Whether the font has GSUB, GPOS or GDEF: its table directory read

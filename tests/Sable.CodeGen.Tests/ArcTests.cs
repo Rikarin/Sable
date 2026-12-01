@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using static Sable.CodeGen.Tests.Programs;
 
 namespace Sable.CodeGen.Tests;
@@ -261,6 +262,117 @@ public sealed class ArcTests {
         var find = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).Sil!).Split("sil @Test.Node.find")[1].Split("\n}")[0];
         Assert.Contains("builtin \"array_get_borrowed\"", find, StringComparison.Ordinal);
         Assert.DoesNotContain("destroy_value", find, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    ///     <c>let p = items[i]</c> of a struct of several references, only
+    ///     read while the array stays as it is, holds the element where the
+    ///     array does, as <c>items[i].a</c> reads it: no copy, no destroy, in
+    ///     a function given the store or a closure that captured it (#408).
+    ///     Where the array is written while the binding lives, it is copied.
+    /// </summary>
+    [Fact]
+    public void AnElementBoundByLetIsReadInPlaceWhileTheArrayStaysAsItIs() {
+        var source = Program(
+            """
+            final class Tag {
+                let n: Int
+                init(_ n: Int) { self.n = n }
+                deinit { print("gone \(n)") }
+            }
+
+            struct Heavy {
+                var a: Int = 1
+                var tag: Tag? = none
+                var l0: Int[>..] = []
+                var l1: Int[>..] = []
+            }
+
+            final class Store {
+                var items: Heavy[>..] = []
+            }
+
+            fn total(_ s: Store) -> Int {
+                var sum = 0
+                var i = 0
+                while i < s.items.count {
+                    let p = s.items[i]
+                    if p.a > 1 {
+                        sum += p.l0.count
+                    }
+                    sum += p.a
+                    i += 1
+                }
+                return sum
+            }
+
+            fn run(_ body: () -> Int) -> Int {
+                return body()
+            }
+
+            fn captured(_ s: Store) -> Int {
+                return run {
+                    var sum = 0
+                    var i = 0
+                    while i < s.items.count {
+                        let p = s.items[i]
+                        sum += p.a
+                        i += 1
+                    }
+                    return sum
+                }
+            }
+
+            fn lent(_ items: Heavy[>..]) -> Int {
+                let p = items[1]
+                if let tag = p.tag {
+                    return tag.n
+                }
+                return 0
+            }
+
+            fn kept(_ s: Store) -> Int {
+                let p = s.items[0]
+                s.items = []
+                print("emptied")
+                if let tag = p.tag {
+                    return tag.n
+                }
+                return 0
+            }
+            """,
+            """
+                let s = Store()
+                var h = Heavy()
+                h.tag = Tag(10)
+                s.items.append(h)
+                h.a = 2
+                h.tag = Tag(20)
+                h.l0 = [1, 2, 3]
+                s.items.append(h)
+                h = Heavy()
+                print("\(total(s)) \(captured(s)) \(lent(s.items))")
+                print("\(kept(s))")
+            """
+        );
+        Assert.Equal("6 3 20\ngone 20\nemptied\ngone 10\n10\n", AssertAgree(source).Stdout);
+
+        foreach (var (mode, optimised) in new[] { (GenericsMode.Specialised, false), (GenericsMode.Specialised, true), (GenericsMode.Unspecialised, false) }) {
+            using var generics = SilGen.UseGenerics(mode);
+            var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: optimised).Sil!);
+            string Of(string function) => sil.Split($"sil @Test.{function} ")[1].Split("\n}")[0];
+            foreach (var function in new[] { "total", "captured$closure0", "lent" }) {
+                var body = Of(function);
+                var slot = Regex.Match(body, """(%\d+) = alloc_stack \[unmanaged\] \$Test.Heavy, var "p"(?!\w)""");
+                Assert.True(slot.Success, body);
+                Assert.Contains("builtin \"array_get_borrowed\"", body, StringComparison.Ordinal);
+                Assert.DoesNotContain("builtin \"array_get\"", body, StringComparison.Ordinal);
+                Assert.DoesNotMatch($@"destroy_addr {slot.Groups[1].Value}(?!\d)", body);
+            }
+
+            // Emptied while bound: the binding keeps its copy.
+            Assert.Contains("alloc_stack $Test.Heavy, var \"p\"", Of("kept"), StringComparison.Ordinal);
+        }
     }
 
     /// <summary>A loop's writes, checked for sharing once before it: a copy made then, as each write would have.</summary>

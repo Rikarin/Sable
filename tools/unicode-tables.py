@@ -13,7 +13,7 @@ named below, fetched by hand once, never at build time:
     SentenceBreakProperty.txt  (from auxiliary/)
     emoji-data.txt  (from emoji/)
     DerivedBidiClass.txt  (from extracted/)
-    BidiBrackets.txt  BidiMirroring.txt
+    BidiBrackets.txt  BidiMirroring.txt  ArabicShaping.txt
 
 from https://www.unicode.org/Public/<version>/ucd/. They are not committed
 (.gitignore); the tables made from them are. The UCD's conformance tests
@@ -100,6 +100,10 @@ The text tables (Sable.Text):
   added to the code point, plus 4096; 0 for none. A bracket's
   Bidi_Paired_Bracket is always its mirroring glyph (the script checks), so
   it is not kept apart.
+- joiningType, staged: Joining_Type (ArabicShaping.txt), its place in
+  JOINING_TYPE: U (0, every code point not listed), C, D, L, R, T. A code
+  point the file does not list is T if its general category is Mn, Me or
+  Cf, as DerivedJoiningType.txt has it, and U otherwise.
 - compositionFirst, staged: for the first scalar of primary composites, where
   its pairs start in compositionPairs (10 bits) and how many there are. A
   pair is the second scalar and the composite, 3 digits of base 64 each, in
@@ -501,6 +505,18 @@ def bidi_values(ucd):
     return classes, mirrors, brackets
 
 
+# Joining_Type's values, in the order Sable.Text's JoiningType has them.
+JOINING_TYPE = ["U", "C", "D", "L", "R", "T"]
+
+
+def joining_values(ucd, category):
+    """Joining_Type of every code point: ArabicShaping.txt's, else T for Mn, Me and Cf, else U."""
+    values = [JOINING_TYPE.index("T") if category[c] in ("Mn", "Me", "Cf") else 0 for c in range(0x110000)]
+    for fields in data_lines(os.path.join(ucd, "ArabicShaping.txt")):
+        values[int(fields[0], 16)] = JOINING_TYPE.index(fields[2])
+    return values
+
+
 def bidi_tables(classes, mirrors):
     return [
         staged_table("bidiClass", classes,
@@ -669,6 +685,9 @@ def text_tables(ucd):
         named("lineBreak", LINE_BREAK),
         line_low_table(line_values),
         *bidi_tables(bidi_classes, bidi_mirrors),
+        staged_table("joiningType", joining_values(ucd, category),
+                     "Joining_Type (ArabicShaping.txt; T for Mn, Me and Cf it does not list): "
+                     "U, C, D, L, R, T as 0 to 5."),
         *normalization_tables(combining, full_canonical, full_compatible, compositions),
     ]
 

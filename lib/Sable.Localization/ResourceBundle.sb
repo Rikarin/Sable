@@ -1,0 +1,354 @@
+module Sable.Localization
+
+import Sable.Globalization
+import Sable.Text
+
+/// One locale's messages: the Fluent resources read for it, formatted by its
+/// plural rules and its way of writing numbers. Fluent's FluentBundle.
+///
+/// A message is named by its id, and one of its attributes by the id, a dot
+/// and the attribute's name: `login.placeholder`. What a message needs and
+/// is not given is written as Fluent writes it, in braces: a variable not
+/// given as `{$name}`, a message or term that is not there as `{id}`.
+/// Unlike Fluent's bundles, placeables are not isolated with U+2068 and
+/// U+2069: the text is what the translator wrote.
+///
+/// ```sable
+/// let polish = try! ResourceBundle(locale: Locale.of("pl")!, [FluentResource.parse("""
+///     files = { $count ->
+///         [one] { $count } plik
+///         [few] { $count } pliki
+///        *[many] { $count } plików
+///     }
+///     """)])
+/// assert(polish.format("files", ["count": .Integer(1)]) == "1 plik")
+/// assert(polish.format("files", ["count": .Integer(3)]) == "3 pliki")
+/// assert(polish.format("files", ["count": .Integer(5)]) == "5 plików")
+/// assert(polish.format("files", ["count": .Integer(22)]) == "22 pliki")
+/// ```
+public struct ResourceBundle {
+    /// Whose messages they are.
+    public let locale: Locale
+    var messages: [String: FluentEntry] = [:]
+    var terms: [String: FluentEntry] = [:]
+    var order: String[>..] = []
+    let cardinal: PluralRules
+    let ordinal: PluralRules
+
+    /// No messages yet, for `add`.
+    public init(locale: Locale) {
+        self.locale = locale
+        self.cardinal = PluralRules(locale)
+        self.ordinal = PluralRules(locale, ordinal: true)
+    }
+
+    /// The resources' messages; Duplicate when two name the same one.
+    public init(locale: Locale, _ resources: FluentResource[>..]) throws(LocalizationError) {
+        self.init(locale: locale)
+        for resource in resources {
+            try add(resource)
+        }
+    }
+
+    /// Adds the resource's messages and terms; Duplicate, and nothing added,
+    /// when one is already there.
+    ///
+    /// ```sable
+    /// var bundle = ResourceBundle(locale: Locale.of("en")!)
+    /// try! bundle.add(FluentResource.parse("a = A", source: "one.ftl"))
+    /// do {
+    ///     try bundle.add(FluentResource.parse("a = again", source: "two.ftl"))
+    ///     fail("a second 'a' is an error")
+    /// } catch {
+    ///     assert(error == .Duplicate(source: "two.ftl", id: "a"))
+    /// }
+    /// ```
+    public mutating fn add(_ resource: FluentResource) throws(LocalizationError) {
+        for entry in resource.entries {
+            if entry.isTerm ? terms[entry.id] != none : messages[entry.id] != none {
+                throw LocalizationError.Duplicate(source: resource.source, id: entry.isTerm ? "-\(entry.id)" : entry.id)
+            }
+        }
+
+        for entry in resource.entries {
+            if entry.isTerm {
+                terms[entry.id] = entry
+            } else {
+                messages[entry.id] = entry
+                order.append(entry.id)
+            }
+        }
+    }
+
+    /// The names of its messages, in the order they were added.
+    public var messageIds: String[>..] => order
+
+    /// Whether it has the message, or the message's attribute
+    /// (`login.placeholder`), with a value.
+    ///
+    /// ```sable
+    /// let bundle = try! ResourceBundle(locale: Locale.of("en")!, [FluentResource.parse("login = Log in\n    .placeholder = e-mail\n")])
+    /// assert(bundle.has("login") && bundle.has("login.placeholder"))
+    /// assert(!bundle.has("login.title") && !bundle.has("logout"))
+    /// ```
+    public fn has(_ key: String) -> Bool {
+        return pattern(key) != none
+    }
+
+    /// The message (or attribute) with the arguments for its variables; none
+    /// when the bundle has no such message.
+    ///
+    /// ```sable
+    /// let english = try! ResourceBundle(locale: Locale.of("en")!, [FluentResource.parse("""
+    ///     -brand = Sable
+    ///     shipped = { $count ->
+    ///         [0] Nothing was shipped
+    ///         [one] One parcel was shipped by { -brand }
+    ///        *[other] { $count } parcels were shipped by { -brand }
+    ///     }
+    ///     """)])
+    /// assert(english.format("shipped", ["count": .Integer(0)]) == "Nothing was shipped")
+    /// assert(english.format("shipped", ["count": .Integer(1)]) == "One parcel was shipped by Sable")
+    /// assert(english.format("shipped", ["count": .Integer(1200)]) == "1,200 parcels were shipped by Sable")
+    /// assert(english.format("unknown") == none)
+    /// ```
+    public fn format(_ key: String, _ arguments: [String: MessageArgument] = [:]) -> String? {
+        guard let found = pattern(key) else {
+            return none
+        }
+
+        var scope = FluentScope(bundle: self, arguments: arguments, visiting: ["{\(key)}"])
+        return scope.text(found)
+    }
+
+    fn pattern(_ key: String) -> FluentPattern? {
+        if let (id, attribute) = key.splitOnce('.') {
+            return messages[id.toString()]?.attribute(attribute.toString())
+        }
+
+        return messages[key]?.value
+    }
+}
+
+// ---- Formatting ----------------------------------------------------------
+
+/// What a placeable stands for, before it is written.
+union FluentValue {
+    Text(String)
+    Number(FluentNumber)
+
+    /// What could not be found, as it is written in its place: `{$name}`.
+    Missing(String)
+}
+
+struct FluentNumber {
+    let value: MessageArgument
+    var format: NumberFormat
+    var ordinal: Bool = false
+}
+
+/// One formatting: the bundle, the variables in scope (a term's are the
+/// arguments it is called with), and the messages and terms being formatted,
+/// so that one that refers to itself, however far round, stops.
+struct FluentScope {
+    let bundle: ResourceBundle
+    var arguments: [String: MessageArgument]
+    var visiting: String[>..]
+
+    mutating fn text(_ pattern: FluentPattern) -> String {
+        // A message that is only text is that text.
+        if pattern.elements.count == 1 {
+            if case .Text(let only) = pattern.elements[0] {
+                return only
+            }
+        }
+
+        let written = TextBuilder()
+        for element in pattern.elements {
+            match element {
+                case .Text(let text)            => written.append(text)
+                case .Placeable(let expression) => written.append(write(resolve(expression)))
+            }
+        }
+
+        return written.build()
+    }
+
+    fn write(_ value: FluentValue) -> String {
+        return match value {
+            case .Text(let text)    => text
+            case .Missing(let text) => text
+            case .Number(let number) => match number.value {
+                case .Integer(let n) => n.format(number.format, locale: bundle.locale)
+                case .Float(let x)   => x.format(number.format, locale: bundle.locale)
+                case .Text(let t)    => t
+            }
+        }
+    }
+
+    mutating fn resolve(_ expression: FluentExpression) -> FluentValue {
+        match expression {
+            case .Literal(let text)  => return FluentValue.Text(text)
+            case .Number(let text)   => return FluentValue.Number(numberLiteral(text))
+            case .Variable(let name) => return variable(name)
+            case .Message(let id, let attribute) => {
+                guard let message = bundle.messages[id] else {
+                    return FluentValue.Missing("{\(id)}")
+                }
+
+                if let name = attribute {
+                    return reference(message.attribute(name), "{\(id).\(name)}", arguments)
+                }
+
+                return reference(message.value, "{\(id)}", arguments)
+            }
+            case .Term(let id, let attribute, let given) => {
+                guard let term = bundle.terms[id] else {
+                    return FluentValue.Missing("{-\(id)}")
+                }
+
+                // A term sees only what it is called with.
+                var own: [String: MessageArgument] = [:]
+                for argument in given {
+                    match resolve(argument.value) {
+                        case .Text(let text)     => { own[argument.name] = .Text(text) }
+                        case .Number(let number) => { own[argument.name] = number.value }
+                        case .Missing(_)         => { }
+                    }
+                }
+
+                if let name = attribute {
+                    return reference(term.attribute(name), "{-\(id).\(name)}", own)
+                }
+
+                return reference(term.value, "{-\(id)}", own)
+            }
+            case .Call(let function, let positional, let named) => return call(function, positional, named)
+            case .Select(let selector, let variants, let defaultIndex) => {
+                let chosen = choose(resolve(selector), variants, defaultIndex)
+                return FluentValue.Text(text(chosen.pattern))
+            }
+        }
+    }
+
+    fn variable(_ name: String) -> FluentValue {
+        guard let argument = arguments[name] else {
+            return FluentValue.Missing("{$\(name)}")
+        }
+
+        return match argument {
+            case .Text(let text) => FluentValue.Text(text)
+            case _               => FluentValue.Number(FluentNumber(value: argument, format: .decimal))
+        }
+    }
+
+    // A message's or a term's pattern, formatted with the variables; what
+    // stands for it when it is not there, or when references go round.
+    mutating fn reference(_ pattern: FluentPattern?, _ missing: String, _ scope: [String: MessageArgument]) -> FluentValue {
+        guard let found = pattern else {
+            return FluentValue.Missing(missing)
+        }
+
+        if visiting.contains(missing) {
+            return FluentValue.Missing(missing)
+        }
+
+        var inner = FluentScope(bundle: bundle, arguments: scope, visiting: visiting)
+        inner.visiting.append(missing)
+        return FluentValue.Text(inner.text(found))
+    }
+
+    fn numberLiteral(_ text: String) -> FluentNumber {
+        var format = NumberFormat.decimal
+        if let (_, fraction) = text.splitOnce('.') {
+            format.minimumFractionDigits = fraction.count
+            return FluentNumber(value: .Float((try? F64.parse(text)) ?? 0), format: format)
+        }
+
+        return FluentNumber(value: .Integer((try? Int.parse(text)) ?? 0), format: format)
+    }
+
+    // NUMBER: a number with the options of Intl.NumberFormat that matter
+    // here, and `type: "ordinal"` to choose by the ordinal rules.
+    mutating fn call(_ function: String, _ positional: FluentExpression[>..], _ named: FluentArgument[>..]) -> FluentValue {
+        if function != "NUMBER" || positional.count != 1 {
+            return FluentValue.Missing("{\(function)()}")
+        }
+
+        var number: FluentNumber
+        match resolve(positional[0]) {
+            case .Number(let given) => { number = given }
+            case .Text(let text) => {
+                guard let parsed = try? F64.parse(text) else {
+                    return FluentValue.Missing("{\(function)()}")
+                }
+
+                number = FluentNumber(value: .Float(parsed), format: .decimal)
+            }
+            case .Missing(let text) => return FluentValue.Missing(text)
+        }
+
+        for option in named {
+            let value = match option.value {
+                case .Literal(let text) => text
+                case .Number(let text)  => text
+                case _                  => ""
+            }
+
+            match option.name {
+                case "minimumFractionDigits" => { number.format.minimumFractionDigits = try? Int.parse(value) }
+                case "maximumFractionDigits" => { number.format.maximumFractionDigits = try? Int.parse(value) }
+                case "minimumIntegerDigits"  => { number.format.minimumIntegerDigits = (try? Int.parse(value)) ?? 1 }
+                case "useGrouping"           => { number.format.grouping = value == "false" ? .Never : value == "always" ? .Always : .Automatic }
+                case "style"                 => { number.format.kind = value == "percent" ? .Percent : .Decimal }
+                case "type"                  => { number.ordinal = value == "ordinal" }
+                case _                       => { }
+            }
+        }
+
+        return FluentValue.Number(number)
+    }
+
+    // The variant a value chooses: a number by its value, then by its plural
+    // category; text by its name; anything else, the default.
+    fn choose(_ value: FluentValue, _ variants: FluentVariant[>..], _ defaultIndex: Int) -> FluentVariant {
+        match value {
+            case .Number(let number) => {
+                let amount = match number.value {
+                    case .Integer(let n) => F64(n)
+                    case .Float(let x)   => x
+                    case .Text(_)        => F64.nan
+                }
+
+                for variant in variants {
+                    if variant.isNumber && (try? F64.parse(variant.key)) == amount {
+                        return variant
+                    }
+                }
+
+                let rules = number.ordinal ? bundle.ordinal : bundle.cardinal
+                let category = match number.value {
+                    case .Integer(let n) => rules.category(n, format: number.format)
+                    case .Float(let x)   => rules.category(x, format: number.format)
+                    case .Text(_)        => PluralCategory.Other
+                }
+
+                for variant in variants {
+                    if !variant.isNumber && variant.key == category.name {
+                        return variant
+                    }
+                }
+            }
+            case .Text(let text) => {
+                for variant in variants {
+                    if !variant.isNumber && variant.key == text {
+                        return variant
+                    }
+                }
+            }
+            case .Missing(_) => { }
+        }
+
+        return variants[defaultIndex]
+    }
+}

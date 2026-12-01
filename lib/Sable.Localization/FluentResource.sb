@@ -1,0 +1,744 @@
+module Sable.Localization
+
+/// A file of messages in Fluent's syntax (Project Fluent, syntax 1.0): what a
+/// locale's `.ftl` file holds, read. Messages are `id = pattern`, terms
+/// `-id = pattern` (used by the messages, never shown alone), each with
+/// `.attribute = pattern` lines after it. A pattern is text with
+/// placeables: `{ $name }` a variable, `{ -brand }` a term, `{ other }`
+/// another message, `{ "{" }` a literal, `{ NUMBER($n, minimumFractionDigits:
+/// 2) }` a function, and `{ $count -> [one] … *[other] … }` a choice by the
+/// locale's plural rules or by the text.
+///
+/// The reader is strict: what Fluent's own parsers would keep as junk and
+/// skip is an error here, with its line and column, so that a mistake in a
+/// translation is found when it is loaded rather than shown as a missing
+/// message.
+///
+/// ```sable
+/// let resource = try! FluentResource.parse("""
+///     -brand = Sable
+///     # A comment.
+///     welcome = Welcome to { -brand }, { $name }!
+///     login = Log in
+///         .placeholder = e-mail
+///     """)
+/// assert(resource.messageIds == ["welcome", "login"])
+/// assert(resource.termIds == ["brand"])
+/// ```
+public struct FluentResource {
+    let entries: FluentEntry[>..]
+
+    /// Where it was read from, for messages: a path or a name.
+    public let source: String
+
+    /// The text's messages and terms; Syntax, with the place, at the first
+    /// thing that is not Fluent.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try FluentResource.parse("hello = { $name", source: "en.ftl")
+    ///     fail("an unclosed placeable is not Fluent")
+    /// } catch {
+    ///     assert(error.description() == "en.ftl:1:16: '}' expected")
+    /// }
+    /// ```
+    public static fn parse(_ text: String, source: String = "") throws(LocalizationError) -> FluentResource {
+        var parser = FluentParser(text, source)
+        return FluentResource(entries: try parser.resource(), source: source)
+    }
+
+    /// The names of its messages, in the order they are written.
+    public var messageIds: String[>..] {
+        get {
+            var ids: String[>..] = []
+            for entry in entries {
+                if !entry.isTerm {
+                    ids.append(entry.id)
+                }
+            }
+
+            return ids
+        }
+    }
+
+    /// The names of its terms, without their '-', in order.
+    public var termIds: String[>..] {
+        get {
+            var ids: String[>..] = []
+            for entry in entries {
+                if entry.isTerm {
+                    ids.append(entry.id)
+                }
+            }
+
+            return ids
+        }
+    }
+}
+
+// ---- The reader ----------------------------------------------------------
+
+struct FluentParser {
+    let chars: Char[>..]
+    let source: String
+    var at: Int = 0
+
+    init(_ text: String, _ source: String) {
+        // Line ends are '\n' alone from here on.
+        var chars: Char[>..] = []
+        chars.reserveCapacity(text.utf8Count)
+        var carriage = false
+        for c in text {
+            if c == '\r' {
+                chars.append('\n')
+                carriage = true
+                continue
+            }
+
+            if !(c == '\n' && carriage) {
+                chars.append(c)
+            }
+
+            carriage = false
+        }
+
+        self.chars = chars
+        self.source = source
+    }
+
+    var current: Char? => at < chars.count ? chars[at] : none
+
+    fn char(_ index: Int) -> Char? {
+        return index < chars.count ? chars[index] : none
+    }
+
+    fn error(_ reason: String, at index: Int) -> LocalizationError {
+        var line = 1
+        var column = 1
+        var i = 0
+        while i < index && i < chars.count {
+            if chars[i] == '\n' {
+                line += 1
+                column = 1
+            } else {
+                column += 1
+            }
+
+            i += 1
+        }
+
+        return LocalizationError.Syntax(source: source, line: line, column: column, reason: reason)
+    }
+
+    fn lineOf(_ index: Int) -> Int {
+        var line = 1
+        var i = 0
+        while i < index {
+            if chars[i] == '\n' {
+                line += 1
+            }
+
+            i += 1
+        }
+
+        return line
+    }
+
+    // ---- Entries -----------------------------------------------------------
+
+    mutating fn resource() throws(LocalizationError) -> FluentEntry[>..] {
+        var entries: FluentEntry[>..] = []
+        while let c = current {
+            if c == '\n' {
+                at += 1
+            } else if c == '#' {
+                skipLine()
+            } else if c == ' ' || c == '\t' {
+                // A line of blanks alone is a blank line; anything after an
+                // indentation outside a pattern is not where it can be.
+                let start = at
+                skipBlankInline()
+                if current != none && current != '\n' {
+                    throw error("an entry begins at the start of a line", at: start)
+                }
+            } else {
+                entries.append(try entry())
+            }
+        }
+
+        return entries
+    }
+
+    mutating fn skipLine() {
+        while let c = current {
+            at += 1
+            if c == '\n' {
+                return
+            }
+        }
+    }
+
+    mutating fn entry() throws(LocalizationError) -> FluentEntry {
+        let start = at
+        let isTerm = current == '-'
+        if isTerm {
+            at += 1
+        }
+
+        let id = try identifier()
+        skipBlankInline()
+        try expect('=')
+        let value = try optionalPattern()
+        var attributes: FluentAttribute[>..] = []
+        while let pattern = try attribute() {
+            attributes.append(pattern)
+        }
+
+        if value == none && (isTerm || attributes.isEmpty) {
+            throw error(isTerm ? "the term '-\(id)' has no value" : "the message '\(id)' has neither a value nor an attribute", at: start)
+        }
+
+        return FluentEntry(id: id, isTerm: isTerm, value: value, attributes: attributes, line: lineOf(start))
+    }
+
+    // An attribute on the lines after an entry: '.name = pattern'.
+    mutating fn attribute() throws(LocalizationError) -> FluentAttribute? {
+        let start = at
+        skipBlankBlock()
+        skipBlankInline()
+        if current != '.' {
+            at = start
+            return none
+        }
+
+        at += 1
+        let name = try identifier()
+        skipBlankInline()
+        try expect('=')
+        guard let pattern = try optionalPattern() else {
+            throw error("the attribute '.\(name)' has no value", at: at)
+        }
+
+        return FluentAttribute(name: name, pattern: pattern)
+    }
+
+    // ---- Patterns ----------------------------------------------------------
+
+    // The pattern after '=' or a variant's key: on the same line, or
+    // beginning on an indented line after it; none when there is neither.
+    mutating fn optionalPattern() throws(LocalizationError) -> FluentPattern? {
+        skipBlankInline()
+        if let c = current {
+            if c != '\n' {
+                return try pattern(block: false)
+            }
+        }
+
+        let start = at
+        skipBlankBlock()
+        if isContinuation() {
+            return try pattern(block: true)
+        }
+
+        at = start
+        return none
+    }
+
+    // Whether a line that is indented, and not a variant, an attribute or a
+    // closing brace, begins here.
+    fn isContinuation() -> Bool {
+        var i = at
+        while char(i) == ' ' {
+            i += 1
+        }
+
+        if i == at {
+            return false
+        }
+
+        guard let c = char(i) else {
+            return false
+        }
+
+        return c != '\n' && c != '[' && c != '*' && c != '.' && c != '}'
+    }
+
+    mutating fn pattern(block: Bool) throws(LocalizationError) -> FluentPattern {
+        var pieces: PatternPiece[>..] = []
+        var common = Int.max
+        if block {
+            let indent = skipBlankInline()
+            common = indent
+            pieces.append(.Indent(lines: 0, spaces: indent))
+        }
+
+        while let c = current {
+            if c == '\n' {
+                let start = at
+                var lines = 0
+                while current == '\n' {
+                    at += 1
+                    lines += 1
+                    let line = at
+                    skipBlankInline()
+                    if current != '\n' {
+                        at = line
+                        break
+                    }
+                }
+
+                if !isContinuation() {
+                    at = start
+                    break
+                }
+
+                let indent = skipBlankInline()
+                if indent < common {
+                    common = indent
+                }
+
+                pieces.append(.Indent(lines: lines, spaces: indent))
+            } else if c == '{' {
+                pieces.append(.Placeable(try placeable()))
+            } else if c == '}' {
+                throw error("'}' without a '{' before it; write { \"}\" } for the character", at: at)
+            } else {
+                let start = at
+                while let t = current {
+                    if t == '{' || t == '}' || t == '\n' {
+                        break
+                    }
+
+                    at += 1
+                }
+
+                pieces.append(.Text(String(chars[start..<at])))
+            }
+        }
+
+        return dedent(pieces, common == Int.max ? 0 : common)
+    }
+
+    // ---- Placeables and expressions ------------------------------------------
+
+    mutating fn placeable() throws(LocalizationError) -> FluentExpression {
+        try expect('{')
+        skipBlank()
+        let expression = try inlineExpression()
+        skipBlank()
+        if current == '-' && char(at + 1) == '>' {
+            at += 2
+            let selected = try select(expression)
+            skipBlank()
+            try expect('}')
+            return selected
+        }
+
+        try expect('}')
+        return expression
+    }
+
+    mutating fn inlineExpression() throws(LocalizationError) -> FluentExpression {
+        guard let c = current else {
+            throw error("an expression expected", at: at)
+        }
+
+        if c == '{' {
+            return try placeable()
+        }
+
+        if c == '"' {
+            return .Literal(try stringLiteral())
+        }
+
+        if c.isAsciiDigit || c == '-' && (char(at + 1)?.isAsciiDigit ?? false) {
+            return .Number(try numberLiteral())
+        }
+
+        if c == '$' {
+            at += 1
+            return .Variable(try identifier())
+        }
+
+        if c == '-' {
+            at += 1
+            let id = try identifier()
+            let attribute = try optionalAttributeName()
+            var arguments: FluentArgument[>..] = []
+            if current == '(' {
+                let (positional, named) = try callArguments()
+                if !positional.isEmpty {
+                    throw error("a term is given named arguments only", at: at)
+                }
+
+                arguments = named
+            }
+
+            return .Term(id: id, attribute: attribute, arguments: arguments)
+        }
+
+        let start = at
+        let id = try identifier()
+        if current == '(' {
+            if !isFunctionName(id) {
+                throw error("a function's name is in capitals: '\(id)'", at: start)
+            }
+
+            let (positional, named) = try callArguments()
+            return .Call(function: id, positional: positional, named: named)
+        }
+
+        return .Message(id: id, attribute: try optionalAttributeName())
+    }
+
+    mutating fn optionalAttributeName() throws(LocalizationError) -> String? {
+        if current != '.' {
+            return none
+        }
+
+        at += 1
+        return try identifier()
+    }
+
+    mutating fn callArguments() throws(LocalizationError) -> (FluentExpression[>..], FluentArgument[>..]) {
+        try expect('(')
+        var positional: FluentExpression[>..] = []
+        var named: FluentArgument[>..] = []
+        skipBlank()
+        while current != ')' {
+            let start = at
+            let value = try inlineExpression()
+            skipBlank()
+            if current == ':' {
+                guard case .Message(let name, none) = value else {
+                    throw error("an argument's name is an identifier", at: start)
+                }
+
+                at += 1
+                skipBlank()
+                let literal = try inlineExpression()
+                match literal {
+                    case .Literal(_) => { }
+                    case .Number(_)  => { }
+                    case _           => throw error("a named argument's value is a literal", at: start)
+                }
+
+                for argument in named {
+                    if argument.name == name {
+                        throw error("the argument '\(name)' is given twice", at: start)
+                    }
+                }
+
+                named.append(FluentArgument(name: name, value: literal))
+            } else {
+                if !named.isEmpty {
+                    throw error("positional arguments go before named ones", at: start)
+                }
+
+                positional.append(value)
+            }
+
+            skipBlank()
+            if current == ',' {
+                at += 1
+                skipBlank()
+            } else if current != ')' {
+                throw error("',' or ')' expected", at: at)
+            }
+        }
+
+        at += 1
+        return (positional, named)
+    }
+
+    mutating fn select(_ selector: FluentExpression) throws(LocalizationError) -> FluentExpression {
+        match selector {
+            case .Message(_, _)    => throw error("a message cannot be chosen by; a variable, a term's attribute or a function can", at: at)
+            case .Term(_, none, _) => throw error("a term's value cannot be chosen by; its attributes can", at: at)
+            case _                 => { }
+        }
+
+        skipBlankInline()
+        if current != '\n' {
+            throw error("the variants begin on the next line", at: at)
+        }
+
+        var variants: FluentVariant[>..] = []
+        var defaultIndex = -1
+        while true {
+            skipBlank()
+            let start = at
+            if current == '*' {
+                if defaultIndex >= 0 {
+                    throw error("only one variant is the default", at: start)
+                }
+
+                defaultIndex = variants.count
+                at += 1
+            }
+
+            if current != '[' {
+                if defaultIndex == variants.count {
+                    throw error("'[' expected after '*'", at: at)
+                }
+
+                at = start
+                break
+            }
+
+            at += 1
+            skipBlank()
+            var key = ""
+            var isNumber = false
+            if let c = current {
+                if c.isAsciiDigit || c == '-' {
+                    key = try numberLiteral()
+                    isNumber = true
+                } else {
+                    key = try identifier()
+                }
+            }
+
+            skipBlank()
+            try expect(']')
+            guard let pattern = try optionalPattern() else {
+                throw error("the variant [\(key)] has no value", at: at)
+            }
+
+            variants.append(FluentVariant(key: key, isNumber: isNumber, pattern: pattern))
+        }
+
+        if variants.isEmpty {
+            throw error("a select expression has variants", at: at)
+        }
+
+        if defaultIndex < 0 {
+            throw error("one variant is the default, marked with '*'", at: at)
+        }
+
+        return .Select(selector: selector, variants: variants, defaultIndex: defaultIndex)
+    }
+
+    // ---- Tokens ------------------------------------------------------------
+
+    mutating fn identifier() throws(LocalizationError) -> String {
+        let start = at
+        guard let first = current else {
+            throw error("a name expected", at: at)
+        }
+
+        if !first.isAsciiLetter {
+            throw error("a name expected", at: at)
+        }
+
+        at += 1
+        while let c = current {
+            if !(c.isAsciiAlphanumeric || c == '_' || c == '-') {
+                break
+            }
+
+            at += 1
+        }
+
+        return String(chars[start..<at])
+    }
+
+    mutating fn numberLiteral() throws(LocalizationError) -> String {
+        let start = at
+        if current == '-' {
+            at += 1
+        }
+
+        if !(current?.isAsciiDigit ?? false) {
+            throw error("a number expected", at: at)
+        }
+
+        skipDigits()
+        if current == '.' {
+            at += 1
+            if !(current?.isAsciiDigit ?? false) {
+                throw error("a digit expected after '.'", at: at)
+            }
+
+            skipDigits()
+        }
+
+        return String(chars[start..<at])
+    }
+
+    mutating fn skipDigits() {
+        while let c = current {
+            if !c.isAsciiDigit {
+                return
+            }
+
+            at += 1
+        }
+    }
+
+    mutating fn stringLiteral() throws(LocalizationError) -> String {
+        try expect('"')
+        var value: Char[>..] = []
+        while let c = current {
+            if c == '\n' {
+                break
+            }
+
+            at += 1
+            if c == '"' {
+                return String(value)
+            }
+
+            if c != '\\' {
+                value.append(c)
+                continue
+            }
+
+            guard let escaped = current else {
+                break
+            }
+
+            if escaped == '"' || escaped == '\\' {
+                value.append(escaped)
+                at += 1
+            } else if escaped == 'u' || escaped == 'U' {
+                let count = escaped == 'u' ? 4 : 6
+                var code = 0
+                var i = 0
+                at += 1
+                while i < count {
+                    guard let digit = current?.digitValue(radix: 16) else {
+                        throw error("\\\(escaped) takes \(count) hexadecimal digits", at: at)
+                    }
+
+                    code = code * 16 + digit
+                    at += 1
+                    i += 1
+                }
+
+                guard let scalar = Char.fromCodePoint(code) else {
+                    throw error("the escape names no character", at: at)
+                }
+
+                value.append(scalar)
+            } else {
+                throw error("'\\\(escaped)' is no escape; there are \\\", \\\\, \\uXXXX and \\UXXXXXX", at: at - 1)
+            }
+        }
+
+        throw error("the string is not closed on its line", at: at)
+    }
+
+    mutating fn expect(_ c: Char) throws(LocalizationError) {
+        if current != c {
+            throw error("'\(c)' expected", at: at)
+        }
+
+        at += 1
+    }
+
+    @discardable
+    mutating fn skipBlankInline() -> Int {
+        let start = at
+        while current == ' ' {
+            at += 1
+        }
+
+        return at - start
+    }
+
+    // Blank lines: each a line of spaces alone. Stops at the start of the
+    // first line that has something else.
+    mutating fn skipBlankBlock() {
+        while true {
+            let line = at
+            skipBlankInline()
+            if current != '\n' {
+                at = line
+                return
+            }
+
+            at += 1
+        }
+    }
+
+    mutating fn skipBlank() {
+        while current == ' ' || current == '\n' {
+            at += 1
+        }
+    }
+}
+
+fn isFunctionName(_ id: String) -> Bool {
+    for c in id {
+        if c.isAsciiLowercase {
+            return false
+        }
+    }
+
+    return true
+}
+
+// A pattern as it is read, before its indentation is taken off.
+union PatternPiece {
+    Text(String)
+    Placeable(FluentExpression)
+
+    /// The start of a continuation line: how many line ends before it, and
+    /// its indentation.
+    Indent(lines: Int, spaces: Int)
+}
+
+// The pattern with the indentation every continuation line has taken off,
+// adjacent text joined, and blanks at its end removed.
+fn dedent(_ pieces: PatternPiece[>..], _ common: Int) -> FluentPattern {
+    var elements: FluentElement[>..] = []
+    var text: Char[>..] = []
+    var first = true
+    for piece in pieces {
+        match piece {
+            case .Text(let value) => {
+                for c in value {
+                    text.append(c)
+                }
+            }
+            case .Indent(let lines, let spaces) => {
+                // A block's first line has no line end before it.
+                if !first || lines > 0 {
+                    var i = 0
+                    while i < lines {
+                        text.append('\n')
+                        i += 1
+                    }
+                }
+
+                var i = common
+                while i < spaces {
+                    text.append(' ')
+                    i += 1
+                }
+            }
+            case .Placeable(let expression) => {
+                if !text.isEmpty {
+                    elements.append(.Text(String(text)))
+                    text = []
+                }
+
+                elements.append(.Placeable(expression))
+            }
+        }
+
+        first = false
+    }
+
+    var end = text.count
+    while end > 0 && (text[end - 1] == ' ' || text[end - 1] == '\n') {
+        end -= 1
+    }
+
+    if end > 0 {
+        elements.append(.Text(String(text[0..<end])))
+    }
+
+    return FluentPattern(elements: elements)
+}

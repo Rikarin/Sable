@@ -1383,6 +1383,12 @@ Sable.Validation    Validator and Rules over key paths, FieldRules' built-in
                     and custom rules, rule sets, MessageCatalog,
                     @derive(Validatable), ValidationResult, ProblemDetails
                     (RFC 9457), validatedOptions
+Sable.Localization  Fluent resources (FluentResource), ResourceBundle (one
+                    locale's, plural and select by Sable.Globalization),
+                    Localizer (fallback chains; embedded or loaded from a
+                    directory), LocalizedString, RequestLocalization
+                    (query, cookie, Accept-Language); @localizable, typed
+                    accessors checked as the program is compiled
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Insecure.Md5 and Sha1; SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
@@ -2642,6 +2648,45 @@ same rules.
   none; `problemDetails()` is what one answers with) and registration in a
   container (#81), which holds an `any Validator<T>` and asks
   `Rules(erased:)`.
+
+### Localization
+
+`Sable.Localization` is .NET's resources and `IStringLocalizer`, Swift's
+string catalogs, with Project Fluent's syntax for the files (issue #135).
+
+- **Fluent, not MessageFormat 2.** Both choose by plural category and by
+  text, and both are Unicode's or Mozilla's open work. MessageFormat 2 is a
+  syntax for one message; its file format, which a program's resources need,
+  is not settled. Fluent has one (`.ftl`: messages, terms, attributes,
+  comments), parsers in several languages and translation tools that read
+  it, and its messages refer to one another and to terms, which a
+  translator needs for grammatical case. The reader is strict where
+  Fluent's keep junk: a mistake is found as the file is loaded, or built.
+- **The library's plurals.** A number chooses `[one]`, `[few]`, `[many]` by
+  `PluralRules` (docs/09) of the bundle's locale, and `NUMBER($n, type:
+  "ordinal")` by the ordinal rules; numbers are written by its
+  `NumberFormatter`. A message found by falling back is formatted by the
+  locale it was found in, as Fluent's bundles do.
+- **Fallback.** `sk-SK` is looked for, then `sk`, then the default locale
+  and its language; a script stays until the language alone
+  (`zh-Hant-TW`, `zh-Hant`, `zh`). A message no locale has is its name, and
+  `LocalizedString.resourceNotFound` says so, as in .NET.
+- **Typed accessors.** `@localizable(defaultLocale: "en")` on an empty
+  struct or enum, with the resource directory in the package's
+  `[generators] inputs`, has the module's generator write a static function
+  for each message and attribute of the default locale, taking its
+  variables by name (a variable chosen by as a number is an `Int`, others a
+  `String`) and the locale, and embeds the files. A message that is not
+  there or a missing argument does not compile; a translation's message,
+  attribute or variable the default locale does not have, a reference to
+  what its locale lacks, a function other than `NUMBER` and a file that is
+  not Fluent are the generator's errors. The generator reads Fluent with a
+  scanner of its own, as a generator imports no other module (docs/08 §8.5).
+- **What is not here**: the HTTP middleware (there is no HTTP server yet;
+  `RequestLocalization` decides from the values a request has), Fluent's
+  isolation marks around placeables, `DATETIME`, and the CLDR's parent
+  locales other than by truncation (`es-MX` falls back to `es`, not
+  `es-419`).
 
 ### Hosting
 

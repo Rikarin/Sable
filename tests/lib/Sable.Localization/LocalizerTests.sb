@@ -1,0 +1,176 @@
+module LocalizerTests
+
+// Localizer (Sable.Localization): fallback chains and resource bundles,
+// embedded and side-loaded.
+
+import Sable.Globalization
+import Sable.IO
+import Sable.Localization
+import Sable.Testing
+
+let english = """
+    hello = Hello, { $name }!
+    shipped = { $count ->
+        [one] Your order of one item has shipped.
+       *[other] Your order of { $count } items has shipped.
+    }
+    only-english = Only in English
+    """
+
+let slovak = """
+    hello = Ahoj, { $name }!
+    shipped = { $count ->
+        [one] Vaša objednávka s jednou položkou bola odoslaná.
+        [few] Vaša objednávka s { $count } položkami bola odoslaná.
+       *[other] Vaša objednávka s { $count } položkami bola odoslaná.
+    }
+    """
+
+let slovakSlovakia = "hello = Dobrý deň, { $name }!"
+
+let polish = """
+    shipped = { $count ->
+        [one] Twoje zamówienie z jednym produktem zostało wysłane.
+        [few] Twoje zamówienie z { $count } produktami zostało wysłane.
+       *[many] Twoje zamówienie z { $count } produktami zostało wysłane.
+    }
+    """
+
+fn localizer() -> Localizer {
+    return try! Localizer.embedded(defaultLocale: "en", [("en", english), ("sk", slovak), ("sk-SK", slovakSlovakia), ("pl", polish)])
+}
+
+@test(arguments: [
+    ("sk-SK", ["sk-SK", "sk", "en"]),
+    ("sk", ["sk", "en"]),
+    ("sk-CZ", ["sk", "en"]),
+    ("pl-PL", ["pl", "en"]),
+    ("de-AT", ["en"]),
+    ("en-GB", ["en"]),
+])
+fn aLocaleFallsBackToItsLanguageThenTheDefault(_ tag: String, _ chain: String[>..]) {
+    assertEqual(localizer().fallbackChain(Locale.of(tag)!).map { $0.tag }, chain)
+}
+
+@test
+fn aScriptIsKeptUntilTheLanguageAlone() {
+    let chinese = try! Localizer.embedded(defaultLocale: "en", [("zh", "a = 中"), ("zh-Hant", "a = 繁"), ("en", "a = A")])
+    assertEqual(chinese.fallbackChain(Locale.of("zh-Hant-TW")!).map { $0.tag }, ["zh-Hant", "zh", "en"])
+    assertEqual(chinese.format("a", locale: Locale.of("zh-Hant-HK")!), "繁")
+    assertEqual(chinese.format("a", locale: Locale.of("zh-CN")!), "中")
+}
+
+@test
+fn eachMessageIsTakenFromTheFirstLocaleThatHasIt() {
+    let messages = localizer()
+    let name: [String: MessageArgument] = ["name": .Text("Jana")]
+    assertEqual(messages.format("hello", name, locale: Locale.of("sk-SK")!), "Dobrý deň, Jana!")
+    assertEqual(messages.format("hello", name, locale: Locale.of("sk")!), "Ahoj, Jana!")
+    assertEqual(messages.format("hello", name, locale: Locale.of("pl")!), "Hello, Jana!")
+
+    let shipped = messages.localize("shipped", ["count": .Integer(3)], locale: Locale.of("sk-SK")!)
+    assertEqual(shipped.value, "Vaša objednávka s 3 položkami bola odoslaná.")
+    assertEqual(shipped.locale?.tag, "sk")
+    let english = messages.localize("only-english", locale: Locale.of("pl")!)
+    assertEqual(english, LocalizedString(name: "only-english", value: "Only in English", resourceNotFound: false, locale: Locale.of("en")!))
+    assertEqual(english.toString(), "Only in English")
+}
+
+@test(arguments: [
+    ("en", 1, "Your order of one item has shipped."),
+    ("en", 3, "Your order of 3 items has shipped."),
+    ("sk", 1, "Vaša objednávka s jednou položkou bola odoslaná."),
+    ("sk", 3, "Vaša objednávka s 3 položkami bola odoslaná."),
+    ("pl", 1, "Twoje zamówienie z jednym produktem zostało wysłane."),
+    ("pl", 22, "Twoje zamówienie z 22 produktami zostało wysłane."),
+    ("pl", 5, "Twoje zamówienie z 5 produktami zostało wysłane."),
+])
+fn threeLocalesWithTheirPluralRules(_ tag: String, _ count: Int, _ expected: String) {
+    assertEqual(localizer().format("shipped", ["count": .Integer(count)], locale: Locale.of(tag)!), expected)
+}
+
+@test
+fn aMessageNoLocaleHasIsItsName() {
+    let missing = localizer().localize("nothing", locale: Locale.of("sk")!)
+    expect(missing.resourceNotFound)
+    assertEqual(missing.value, "nothing")
+    assertEqual(missing.locale, none)
+}
+
+@test
+fn aLaterBundleOfALocaleTakesThePlaceOfTheFirst() {
+    var messages = Localizer(defaultLocale: Locale.of("en")!, bundles: [
+        try! ResourceBundle(locale: Locale.of("en")!, [FluentResource.parse("a = first")]),
+        try! ResourceBundle(locale: Locale.of("en")!, [FluentResource.parse("a = second")]),
+    ])
+    assertEqual(messages.locales.count, 1)
+    assertEqual(messages.format("a", locale: Locale.of("en")!), "second")
+    messages.add(try! ResourceBundle(locale: Locale.of("de")!, [FluentResource.parse("a = zweite")]))
+    assertEqual(messages.bundle(for: Locale.of("de")!)?.format("a"), "zweite")
+    assertEqual(messages.bundle(for: Locale.of("fr")!)?.format("a"), none)
+}
+
+@test
+fn embeddedResourcesSayWhichIsWrong() {
+    expectThrows(LocalizationError.NotFound(source: "the locale 'not a tag'")) { _ = try Localizer.embedded(defaultLocale: "not a tag", []) }
+    expectThrows(LocalizationError.NotFound(source: "the locale '??' of ??#1")) { _ = try Localizer.embedded(defaultLocale: "en", [("??", "a = A")]) }
+    expectThrows(LocalizationError.Duplicate(source: "en#2", id: "a")) { _ = try Localizer.embedded(defaultLocale: "en", [("en", "a = A"), ("en", "a = B")]) }
+}
+
+// ---- Side-loaded ---------------------------------------------------------
+
+@test
+fn aDirectoryHasALocaleInAFileOrADirectoryOfFiles() throws(IoError) {
+    let temp = try Temp.directory()
+    try File.write(temp.path.appending("en.ftl"), english)
+    try File.write(temp.path.appending("pl.ftl"), polish)
+    try Directory.create(temp.path.appending("sk"))
+    try File.write(temp.path.appending("sk/main.ftl"), "hello = Ahoj, { $name }!")
+    try File.write(temp.path.appending("sk/orders.ftl"), slovak.replacing("hello = Ahoj, { $name }!\n", with: ""))
+    try File.write(temp.path.appending("sk/notes.txt"), "not a resource")
+    try File.write(temp.path.appending("README.md"), "not a resource")
+    try File.write(temp.path.appending("not-a-tag!.ftl"), "a = A")
+    try Directory.create(temp.path.appending("assets!"))
+
+    let messages = try! Localizer.load(temp.path, defaultLocale: Locale.of("en")!)
+    assertEqual(messages.locales.map { $0.tag }, ["en", "pl", "sk"])
+    assertEqual(messages.format("shipped", ["count": .Integer(4)], locale: Locale.of("sk-SK")!), "Vaša objednávka s 4 položkami bola odoslaná.")
+    assertEqual(messages.format("hello", ["name": .Text("Ola")], locale: Locale.of("pl")!), "Hello, Ola!")
+}
+
+@test
+fn aDirectoryThatCannotBeReadIsSaid() throws(IoError) {
+    let temp = try Temp.directory()
+    let missing = temp.path.appending("missing")
+    expectThrows(LocalizationError.NotFound(source: "\(missing)")) { _ = try Localizer.load(missing, defaultLocale: Locale.of("en")!) }
+
+    try File.write(temp.path.appending("en.ftl"), "a = {")
+    do {
+        _ = try Localizer.load(temp.path, defaultLocale: Locale.of("en")!)
+        fail("a resource that is not Fluent is an error")
+    } catch {
+        expect(error.description().hasSuffix("en.ftl:1:6: an expression expected"), error.description())
+    }
+}
+
+@test
+fn aResourceThatIsNoFileIsUnreadable() throws(IoError) {
+    let temp = try Temp.directory()
+    try Directory.create(temp.path.appending("sk/main.ftl"), recursive: true)
+    do {
+        _ = try Localizer.load(temp.path, defaultLocale: Locale.of("en")!)
+        fail("a directory where a file is is an error")
+    } catch {
+        expect(error.description().contains("main.ftl: not read: "), error.description())
+    }
+}
+
+@test(arguments: [
+    (LocalizationError.Syntax(source: "a.ftl", line: 1, column: 2, reason: "why"), "a.ftl:1:2: why"),
+    (LocalizationError.Duplicate(source: "a.ftl", id: "-t"), "a.ftl: '-t' is defined twice"),
+    (LocalizationError.NotFound(source: "locales"), "locales: not found"),
+    (LocalizationError.Unreadable(source: "a.ftl", reason: "denied"), "a.ftl: not read: denied"),
+])
+fn anErrorSaysWhereAndWhat(_ error: LocalizationError, _ description: String) {
+    assertEqual(error.description(), description)
+}

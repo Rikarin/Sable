@@ -307,8 +307,10 @@ def case_table(name, mapping, special, what):
         else:
             pairs.append(digits64((code ^ mapped) >> 6, 1) + digits64((code ^ mapped) & 63, 1))
     # One shape for the three, so that one loop reads whichever it is given.
+    # A blank line between the two, where sable fmt puts one.
     return staged_table(name, values, f"{what}: what is added, modulo 2^16, + 2^16 for a special one.", shifts=(6,)) + (
-        "// The same for U+0080 to U+07FF, as the bits of the two bytes that change.\n"
+        "
+// The same for U+0080 to U+07FF, as the bits of the two bytes that change.\n"
         f"const {name}Pairs = {lines_literal([''.join(pairs) + '0' * 8])}\n"
     )
 

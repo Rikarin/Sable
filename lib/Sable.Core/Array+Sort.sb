@@ -1,33 +1,38 @@
 module Sable.Core
 
-// Sorting an array in place, 'sort'; every sequence's 'sorted' (docs/06's
-// pairing) is this sort of an array of its own (Sequence+Algorithms.sb).
-// Every kind of array has it. The sort is stable — elements neither goes
-// before keep their order — and is a merge sort, O(n log n) comparisons,
-// with one scratch array of the array's size. The comparison may throw,
-// and then so does the sort, leaving the elements in some order.
+// Sorting an array in place, and selecting from it; every sequence's
+// 'sorted' (docs/06's pairing) is this sort of an array of its own
+// (Sequence+Algorithms.sb). Every kind of array has them.
+//
+// 'sort' is stable — elements neither goes before keep their order — and
+// adaptive: a driftsort (Peters and Bergdoll, Rust's stable sort). Runs
+// already in order, or strictly in the opposite order, at least about the
+// square root of n long are kept as found; what lies between them is
+// sorted by a stable quicksort, which puts the elements equal to a least
+// pivot aside in one pass, and runs are merged as powersort's powers say.
+// An array in order is one pass, n - 1 comparisons and no allocation; any
+// other is O(n log n) comparisons, O(n log k) for k distinct values, with
+// one scratch array of half its size.
+//
+// 'sortUnstable' is a pattern-defeating quicksort (Peters' pdqsort, Rust's
+// sort_unstable): a branchless partition about the median of three, or of
+// nine past 128 elements; the elements equal to an earlier pivot put aside
+// in one pass, so few distinct values cost linear time; a bad split
+// answered by scattering a few elements, and too many by heapsort, so that
+// no input takes O(n^2). It allocates nothing. 'selectNth' and
+// 'partialSort' are its partition again.
+//
+// A comparison may throw, and then so does the sort, leaving the array with
+// the elements in no particular order — a stable sort's merge may leave
+// some of them twice, and others not at all.
 //
 // The sort of Comparable elements is the same sort written again with '<'
 // for the closure: compiled for each element type, the comparison is then
 // the element's own, inlined, where a closure is called through on every
-// comparison. The two are kept alike.
+// comparison. The two are kept alike; the second's private helpers are the
+// first's with 'before(a, b)' read as 'a < b'.
 
 extension<Element> Element[:] {
-    /// Sorts the elements in place by 'before', which says whether its
-    /// first argument goes ahead of its second: a stable merge sort.
-    ///
-    /// Runs of 16 are put in order by insertion first; then runs are
-    /// merged pairwise, back and forth between the array and one scratch
-    /// array, until one run is left — a run already in order with the next
-    /// is copied, not merged. The merge does not branch on 'before': it
-    /// moves the element the comparison picks and steps both indices by it,
-    /// taking from the left run on a tie.
-    ///
-    /// ```sable
-    /// var words: String[>..] = ["pear", "fig", "banana"]
-    /// words.sort(by: (a: String, b: String) => a.count < b.count)
-    /// assert(words == ["fig", "pear", "banana"])
-    /// ```
     /// Sorts in place in the comparator's order: stable.
     ///
     /// ```sable
@@ -40,50 +45,586 @@ extension<Element> Element[:] {
     }
 
     /// Sorts in place in the order the closure says ('a' before 'b' when it
-    /// is true): stable, O(n log n) comparisons.
+    /// is true): stable, elements neither goes before keeping the order they
+    /// came in. Adaptive: long runs already in order, or strictly in the
+    /// opposite order, are found and merged, so an array in order costs
+    /// n - 1 comparisons; O(n log n) comparisons at most, fewer for few
+    /// distinct values, and a scratch array of half the count (Rust's
+    /// sort_by, a driftsort; Swift's sort(by:)).
+    ///
+    /// ```sable
+    /// var words: String[>..] = ["pear", "fig", "banana"]
+    /// words.sort(by: (a: String, b: String) => a.count < b.count)
+    /// assert(words == ["fig", "pear", "banana"])
+    /// ```
     public mutating fn sort(by before: (Element, Element) throws -> Bool) rethrows {
-        let n = self.count
-        if n < 2 {
+        var scratch: Element[:] = []
+        try self.driftsort(0, self.count, &scratch, by: before)
+    }
+
+    /// Sorts in place by a key of each element, computed once for each,
+    /// ascending: stable (Rust's sort_by_cached_key). For a key that costs
+    /// more than comparing it — a string lowered, a field reached through
+    /// references — it is the cheaper; it takes an array of the keys.
+    ///
+    /// ```sable
+    /// var words: String[>..] = ["Pear", "fig", "Banana"]
+    /// words.sort(byKey: (word: String) => word.lowercased())
+    /// assert(words == ["Banana", "fig", "Pear"])
+    /// ```
+    public mutating fn sort<K: Comparable>(byKey key: (Element) throws -> K) rethrows {
+        if self.count < 2 {
             return
         }
 
-        let run = 16
-        var start = 0
-        while start < n {
-            let end = start + run < n ? start + run : n
-            var i = start + 1
-            while i < end {
-                let held = self[i]
-                var j = i
-                while j > start && (try before(held, self[j - 1])) {
-                    self[j] = self[j - 1]
-                    j = j - 1
-                }
+        var keyed: (key: K, index: Int)[>..] = []
+        keyed.reserveCapacity(self.count)
+        var i = 0
+        while i < self.count {
+            keyed.append((key: try key(self[i]), index: i))
+            i = i + 1
+        }
 
-                if j != i {
-                    self[j] = held
-                }
+        keyed.sort(by: (a: (key: K, index: Int), b: (key: K, index: Int)) => a.key < b.key)
+        self.place(by: &keyed)
+    }
 
-                i = i + 1
+    /// Sorts in place in the order the closure says, not keeping equal
+    /// elements in their order: a pattern-defeating quicksort, O(n log n)
+    /// comparisons at most, linear for an array in order or in the
+    /// opposite order and for few distinct values, and no allocation
+    /// (Rust's sort_unstable_by; .NET's Sort is an introsort).
+    ///
+    /// ```sable
+    /// var xs: Int[>..] = [5, 1, 4, 2, 3]
+    /// xs.sortUnstable(by: (a: Int, b: Int) => a > b)
+    /// assert(xs == [5, 4, 3, 2, 1])
+    /// ```
+    public mutating fn sortUnstable(by before: (Element, Element) throws -> Bool) rethrows {
+        let n = self.count
+        if n <= 20 {
+            try self.insertionSort(0, n, 1, by: before)
+            return
+        }
+
+        // An array in order, or strictly in the opposite order, is found
+        // in one pass and left, or reversed.
+        let descending = try before(self[1], self[0])
+        var end = 2
+        if descending {
+            while end < n && (try before(self[end], self[end - 1])) {
+                end = end + 1
+            }
+        } else {
+            while end < n && !(try before(self[end], self[end - 1])) {
+                end = end + 1
+            }
+        }
+
+        if end == n {
+            if descending {
+                self.reverse(from: 0, to: n)
             }
 
+            return
+        }
+
+        try self.quicksort(0, n, sortDepth(n), by: before)
+    }
+
+    /// Sorts in place by a key of each element, computed once for each,
+    /// ascending, not keeping equal keys' elements in their order.
+    ///
+    /// ```sable
+    /// var xs: Int[>..] = [-3, 1, -2]
+    /// xs.sortUnstable(byKey: (x: Int) => x * x)
+    /// assert(xs == [1, -2, -3])
+    /// ```
+    public mutating fn sortUnstable<K: Comparable>(byKey key: (Element) throws -> K) rethrows {
+        if self.count < 2 {
+            return
+        }
+
+        var keyed: (key: K, index: Int)[>..] = []
+        keyed.reserveCapacity(self.count)
+        var i = 0
+        while i < self.count {
+            keyed.append((key: try key(self[i]), index: i))
+            i = i + 1
+        }
+
+        keyed.sortUnstable(by: (a: (key: K, index: Int), b: (key: K, index: Int)) => a.key < b.key)
+        self.place(by: &keyed)
+    }
+
+    /// Reorders the elements so that the one at 'index' is the one sorting
+    /// by 'before' would put there, those ahead of it none after it and
+    /// those behind it none before it, each side in no particular order
+    /// (Rust's select_nth_unstable_by, C++'s nth_element). The quicksort's
+    /// partition, followed into one side only: linear on average, and
+    /// O(n log n) at most. An index outside the array traps.
+    ///
+    /// ```sable
+    /// var xs: Int[>..] = [9, 1, 8, 2, 7]
+    /// xs.selectNth(1, by: (a: Int, b: Int) => a > b)
+    /// assert(xs[1] == 8)
+    /// ```
+    public mutating fn selectNth(_ index: Int, by before: (Element, Element) throws -> Bool) rethrows {
+        _ = self[index]
+        var low = 0
+        var high = self.count
+        var levels = sortDepth(high)
+        while high - low > 20 {
+            if levels == 0 {
+                try self.heapsort(low, high, by: before)
+                return
+            }
+
+            levels = levels - 1
+            try self.choosePivot(low, high, by: before)
+            if low > 0 && !(try before(self[low - 1], self[low])) {
+                low = try self.partitionEqual(low, high, by: before)
+                if index < low {
+                    return
+                }
+
+                continue
+            }
+
+            let split = try self.partition(low, high, by: before)
+            if split == index {
+                return
+            }
+
+            if index < split {
+                high = split
+            } else {
+                low = split + 1
+            }
+        }
+
+        try self.insertionSort(low, high, low + 1, by: before)
+    }
+
+    /// Puts the 'count' elements that sorting by 'before' would put first
+    /// at the front, in that order, and the rest after them in no
+    /// particular order (C++'s partial_sort): a selection, then a sort of
+    /// those, O(n + k log k) on average. Equal elements do not keep their
+    /// order; a count past the array's sorts it all, and a negative one
+    /// traps.
+    ///
+    /// ```sable
+    /// var xs: Int[>..] = [5, 9, 1, 7, 3]
+    /// xs.partialSort(2, by: (a: Int, b: Int) => a > b)
+    /// assert(xs[0..<2] == [9, 7])
+    /// ```
+    public mutating fn partialSort(_ count: Int, by before: (Element, Element) throws -> Bool) rethrows {
+        precondition(count >= 0, "partialSort of a negative count")
+        if count >= self.count {
+            try self.sortUnstable(by: before)
+            return
+        }
+
+        if count == 0 {
+            return
+        }
+
+        try self.selectNth(count, by: before)
+        try self.quicksort(0, count, sortDepth(count), by: before)
+    }
+
+    // Each element moved to where 'keyed' says, which has, for each place
+    // in turn, the index of the element that goes there: a permutation
+    // followed round its cycles, each element moved once. 'keyed' is left
+    // with each place's own index.
+    mutating fn place<K>(by keyed: inout (key: K, index: Int)[>..]) {
+        var start = 0
+        while start < self.count {
+            if keyed[start].index != start {
+                let held = self[start]
+                var j = start
+                while true {
+                    let source = keyed[j].index
+                    keyed[j].index = j
+                    if source == start {
+                        self[j] = held
+                        break
+                    }
+
+                    self[j] = self[source]
+                    j = source
+                }
+            }
+
+            start = start + 1
+        }
+    }
+
+    // The Comparable extension's copies of what follows, to 'sort-helpers
+    // end', are these with each comparison read as '<'.
+    // sort-helpers begin
+
+    // [low, high) put in order by insertion, of which [low, sorted) is in
+    // order already: stable.
+    mutating fn insertionSort(_ low: Int, _ high: Int, _ sorted: Int, by before: (Element, Element) throws -> Bool) rethrows {
+        var i = sorted > low ? sorted : low + 1
+        while i < high {
+            let held = self[i]
+            var j = i
+            while j > low && (try before(held, self[j - 1])) {
+                self[j] = self[j - 1]
+                j = j - 1
+            }
+
+            if j != i {
+                self[j] = held
+            }
+
+            i = i + 1
+        }
+    }
+
+    // [low, high) by driftsort (Peters and Bergdoll, Rust's stable sort): the
+    // runs at least 'sortRunLength' long already in order, or strictly in
+    // the opposite order, are kept; what lies between them is left as
+    // unsorted runs of that length, and two unsorted runs side by side are
+    // one. Runs are merged as their powers say, as in powersort, and an
+    // unsorted run is sorted by the stable quicksort only when it is to be
+    // merged with a sorted one, or is all that is left. Each run is its
+    // length twice, plus one if it is in order.
+    mutating fn driftsort(_ low: Int, _ high: Int, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows {
+        let n = high - low
+        if n <= 20 {
+            try self.insertionSort(low, high, low + 1, by: before)
+            return
+        }
+
+        let minimum = sortRunLength(n)
+        // The runs not yet merged, each with the power of the boundary
+        // after it, which rise from the bottom, so that 64 levels hold any
+        // array: the first is an empty run in order, never merged. Inline,
+        // where the sort is, so that it allocates nothing.
+        var stack: Int[..136] = []
+        var scan = low
+        var previous = 1
+        while true {
+            var next = 1
+            var power = 0
+            if scan < high {
+                next = try self.createRun(scan, high, minimum, by: before)
+                power = sortPower(scan - low - previous / 2, previous / 2, next / 2, n)
+            }
+
+            while stack.count > 2 && stack[stack.count - 1] >= power {
+                let left = stack[stack.count - 2]
+                let middle = scan - previous / 2
+                previous = try self.mergeLogical(middle - left / 2, middle, scan, left, previous, &scratch, by: before)
+                _ = stack.removeLast()
+                _ = stack.removeLast()
+            }
+
+            stack.append(previous)
+            stack.append(power)
+            if scan >= high {
+                break
+            }
+
+            scan = scan + next / 2
+            previous = next
+        }
+
+        if previous % 2 == 0 {
+            try self.stableQuicksort(low, high, sortDepth(n), &scratch, by: before)
+        }
+    }
+
+    // The run that starts at 'start', as 'driftsort' has it: one in order,
+    // or strictly in the opposite order and reversed, if it is at least
+    // 'minimum' long, and if not, the next 'minimum' elements, unsorted.
+    mutating fn createRun(_ start: Int, _ high: Int, _ minimum: Int, by before: (Element, Element) throws -> Bool) rethrows -> Int {
+        if high - start >= minimum {
+            var end = start + 2
+            if try before(self[start + 1], self[start]) {
+                while end < high && (try before(self[end], self[end - 1])) {
+                    end = end + 1
+                }
+
+                if end - start >= minimum {
+                    self.reverse(from: start, to: end)
+                    return (end - start) * 2 + 1
+                }
+            } else {
+                while end < high && !(try before(self[end], self[end - 1])) {
+                    end = end + 1
+                }
+
+                if end - start >= minimum {
+                    return (end - start) * 2 + 1
+                }
+            }
+        }
+
+        let length = high - start < minimum ? high - start : minimum
+        return length * 2
+    }
+
+    // The runs [start, middle) and [middle, end), as 'driftsort' has them,
+    // made one: two unsorted runs are one unsorted run; otherwise each
+    // unsorted one is sorted, and the two merged.
+    mutating fn mergeLogical(_ start: Int, _ middle: Int, _ end: Int, _ left: Int, _ right: Int, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows -> Int {
+        if left % 2 == 0 && right % 2 == 0 {
+            return (end - start) * 2
+        }
+
+        if left % 2 == 0 {
+            try self.stableQuicksort(start, middle, sortDepth(middle - start), &scratch, by: before)
+        }
+
+        if right % 2 == 0 {
+            try self.stableQuicksort(middle, end, sortDepth(end - middle), &scratch, by: before)
+        }
+
+        try self.mergeRuns(start, middle, end, &scratch, by: before)
+        return (end - start) * 2 + 1
+    }
+
+    // [low, high) by a stable quicksort where a sample of it has repeats,
+    // and by a merge sort where it has none: each part split, in order, into
+    // the elements that go before the pivot and the rest. A pivot that
+    // none goes before is the least, and the elements equal to it are put
+    // first, in order, and are done, so few distinct values take
+    // O(n log k). The smaller part is sorted first and the larger in the
+    // loop; past 'depth' levels a part is merge sorted, so that no input
+    // takes O(n^2).
+    mutating fn stableQuicksort(_ low: Int, _ high: Int, _ depth: Int, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows {
+        var lo = low
+        var hi = high
+        var levels = depth
+        while hi - lo > 20 {
+            if levels == 0 {
+                try self.mergeSort(lo, hi, &scratch, by: before)
+                return
+            }
+
+            // With no two of the sample equal, the keys are mostly distinct,
+            // and merging costs less than partitioning: the quicksort pays
+            // where there are repeats to put aside.
+            if !(try self.sampleRepeats(lo, hi, by: before)) {
+                try self.mergeSort(lo, hi, &scratch, by: before)
+                return
+            }
+
+            self.makeScratch(&scratch)
+            levels = levels - 1
+            let pivot = self[try self.pivotIndex(lo, hi, by: before)]
+            let split = try self.stablePartition(lo, hi, pivot, &scratch, by: before)
+            if split == lo {
+                lo = try self.stablePartitionEqual(lo, hi, pivot, &scratch, by: before)
+                continue
+            }
+
+            if split - lo < hi - split {
+                try self.stableQuicksort(lo, split, levels, &scratch, by: before)
+                lo = split
+            } else {
+                try self.stableQuicksort(split, hi, levels, &scratch, by: before)
+                hi = split
+            }
+        }
+
+        try self.insertionSort(lo, hi, lo + 1, by: before)
+    }
+
+    // Where the median of three elements of [low, high) is, or past 128
+    // elements the median of three such medians; nothing is moved.
+    mutating fn pivotIndex(_ low: Int, _ high: Int, by before: (Element, Element) throws -> Bool) rethrows -> Int {
+        let eighth = (high - low) / 8
+        if high - low > 128 {
+            let a = try self.medianIndex(low, low + eighth, low + 2 * eighth, by: before)
+            let b = try self.medianIndex(low + 3 * eighth, low + 4 * eighth, low + 5 * eighth, by: before)
+            let c = try self.medianIndex(low + 6 * eighth, low + 7 * eighth, high - 1, by: before)
+            return try self.medianIndex(a, b, c, by: before)
+        }
+
+        return try self.medianIndex(low + eighth, low + 4 * eighth, low + 7 * eighth, by: before)
+    }
+
+    // Whether two of a sample of [low, high) are equal: neither goes before
+    // the other. The sample is 16 elements past 1024, 9 past 128 and 3
+    // below, at the multiples of the golden ratio's fraction of the part,
+    // whose spacing no stride in the data keeps in step with.
+    mutating fn sampleRepeats(_ low: Int, _ high: Int, by before: (Element, Element) throws -> Bool) rethrows -> Bool {
+        let size = high - low
+        let count = size > 1024 ? 16 : size > 128 ? 9 : 3
+        var i = 0
+        while i < count {
+            let a = self[low + (i * 40503) % 65536 * size / 65536]
+            var j = i + 1
+            while j < count {
+                let b = self[low + (j * 40503) % 65536 * size / 65536]
+                if !(try before(a, b)) && !(try before(b, a)) {
+                    return true
+                }
+
+                j = j + 1
+            }
+
+            i = i + 1
+        }
+
+        return false
+    }
+
+    // Which of a, b and c holds the median of the three.
+    mutating fn medianIndex(_ a: Int, _ b: Int, _ c: Int, by before: (Element, Element) throws -> Bool) rethrows -> Int {
+        let ab = try before(self[a], self[b])
+        let bc = try before(self[b], self[c])
+        if ab == bc {
+            return b
+        }
+
+        let ac = try before(self[a], self[c])
+        return ab == ac ? c : a
+    }
+
+    // The elements of [low, high) that go before the pivot moved first and
+    // the rest after them, each side in the order it was: where the second
+    // starts. One pass counts them; the second moves the larger side
+    // along the array and the smaller to the scratch array, which then
+    // comes back, writing each element to both and stepping one of the
+    // two without a branch on the comparison.
+    mutating fn stablePartition(_ low: Int, _ high: Int, _ pivot: Element, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows -> Int {
+        var count = 0
+        var k = low
+        while k < high {
+            count = count + ((try before(self[k], pivot)) ? 1 : 0)
+            k = k + 1
+        }
+
+        if count == 0 || count == high - low {
+            return low + count
+        }
+
+        if count <= high - low - count {
+            var write = high - 1
+            var kept = count
+            var read = high - 1
+            while read >= low {
+                let value = self[read]
+                let below = try before(value, pivot)
+                scratch[kept] = value
+                self[write] = value
+                let step = below ? 1 : 0
+                kept = kept - step
+                write = write - 1 + step
+                read = read - 1
+            }
+
+            self[low..<low + count] = scratch[1..<count + 1]
+        } else {
+            var write = low
+            var kept = 0
+            var read = low
+            while read < high {
+                let value = self[read]
+                let below = try before(value, pivot)
+                self[write] = value
+                scratch[kept] = value
+                let step = below ? 1 : 0
+                write = write + step
+                kept = kept + 1 - step
+                read = read + 1
+            }
+
+            self[write..<high] = scratch[0..<high - write]
+        }
+
+        return low + count
+    }
+
+    // As 'stablePartition', with the elements the pivot does not go before
+    // first: after a pivot none goes before, those equal to it.
+    mutating fn stablePartitionEqual(_ low: Int, _ high: Int, _ pivot: Element, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows -> Int {
+        var count = 0
+        var k = low
+        while k < high {
+            count = count + (!(try before(pivot, self[k])) ? 1 : 0)
+            k = k + 1
+        }
+
+        if count == 0 || count == high - low {
+            return low + count
+        }
+
+        if count <= high - low - count {
+            var write = high - 1
+            var kept = count
+            var read = high - 1
+            while read >= low {
+                let value = self[read]
+                let notAfter = !(try before(pivot, value))
+                scratch[kept] = value
+                self[write] = value
+                let step = notAfter ? 1 : 0
+                kept = kept - step
+                write = write - 1 + step
+                read = read - 1
+            }
+
+            self[low..<low + count] = scratch[1..<count + 1]
+        } else {
+            var write = low
+            var kept = 0
+            var read = low
+            while read < high {
+                let value = self[read]
+                let notAfter = !(try before(pivot, value))
+                self[write] = value
+                scratch[kept] = value
+                let step = notAfter ? 1 : 0
+                write = write + step
+                kept = kept + 1 - step
+                read = read + 1
+            }
+
+            self[write..<high] = scratch[0..<high - write]
+        }
+
+        return low + count
+    }
+
+    // [low, high) by a merge sort, for a part whose keys are mostly
+    // distinct: runs of 32 sorted by insertion (16 for an element that is
+    // not copied as its bits, whose moves are retains), then merged
+    // pairwise, back and forth between the array and a scratch array of its
+    // size, the part at the same places in both, until one run is left; a
+    // run already in order with the next is copied, not merged. No run is
+    // copied out to be merged, which on random keys costs more than a
+    // smaller scratch array saves.
+    mutating fn mergeSort(_ low: Int, _ high: Int, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows {
+        if scratch.count < self.count {
+            scratch = self.toArray()
+        }
+
+        let type: Type = Element.self
+        let run = type.isTrivial ? 32 : 16
+        var start = low
+        while start < high {
+            let end = start + run < high ? start + run : high
+            try self.insertionSort(start, end, start + 1, by: before)
             start = end
         }
 
-        if n <= run {
-            return
-        }
-
-        // The scratch array shares the buffer until the first pass writes
-        // to it, which copies it: the one allocation the sort makes.
-        var scratch: Element[:] = self
+        // The scratch array held here for the passes, and given back.
+        var other = scratch
+        scratch = []
         var inScratch = false
         var width = run
-        while width < n {
+        while width < high - low {
             if inScratch {
-                try self.mergeRuns(of: width, from: scratch, by: before)
+                try self.mergePass(of: width, low, high, from: other, by: before)
             } else {
-                try scratch.mergeRuns(of: width, from: self, by: before)
+                try other.mergePass(of: width, low, high, from: self, by: before)
             }
 
             inScratch = !inScratch
@@ -91,29 +632,32 @@ extension<Element> Element[:] {
         }
 
         if inScratch {
-            self.copy(from: scratch)
+            self[low..<high] = other[low..<high]
         }
+
+        scratch = other
     }
 
-    /// Every pair of runs of 'width' in 'source', merged into one run of
-    /// twice the width here, at the same place; 'source' has as many
-    /// elements as this.
-    mutating fn mergeRuns(of width: Int, from source: Element[:], by before: (Element, Element) throws -> Bool) rethrows {
-        let n = source.count
-        var low = 0
-        while low < n {
-            let middle = low + width < n ? low + width : n
-            let high = middle + width < n ? middle + width : n
-            var k = low
-            if middle >= high || !(try before(source[middle], source[middle - 1])) {
-                while k < high {
+    // Every pair of runs of 'width' from 'low' in 'source' merged into one
+    // run of twice the width here, at the same places, up to 'high'. The
+    // merge does not branch on the comparison: it moves the element the
+    // comparison picks and steps both indices by it, taking from the left
+    // run on a tie.
+    mutating fn mergePass(of width: Int, _ low: Int, _ high: Int, from source: Element[:], by before: (Element, Element) throws -> Bool) rethrows {
+        var first = low
+        while first < high {
+            let middle = first + width < high ? first + width : high
+            let last = middle + width < high ? middle + width : high
+            var k = first
+            if middle >= last || !(try before(source[middle], source[middle - 1])) {
+                while k < last {
                     self[k] = source[k]
                     k = k + 1
                 }
             } else {
-                var x = low
+                var x = first
                 var y = middle
-                while x < middle && y < high {
+                while x < middle && y < last {
                     let takeRight = try before(source[y], source[x])
                     self[k] = source[takeRight ? y : x]
                     let step = takeRight ? 1 : 0
@@ -128,61 +672,466 @@ extension<Element> Element[:] {
                     k = k + 1
                 }
 
-                while y < high {
+                while y < last {
                     self[k] = source[y]
                     y = y + 1
                     k = k + 1
                 }
             }
 
-            low = high
+            first = last
         }
     }
 
-    /// Sorts in place in the order the closure says, not keeping equal
-    /// elements in their order: an introsort, O(n log n) comparisons at
-    /// most, and no scratch array, where the stable 'sort(by:)' takes one
-    /// the array's size. .NET's Sort and Rust's sort_unstable_by.
-    ///
-    /// ```sable
-    /// var xs: Int[>..] = [5, 1, 4, 2, 3]
-    /// xs.sortUnstable(by: (a: Int, b: Int) => a > b)
-    /// assert(xs == [5, 4, 3, 2, 1])
-    /// ```
-    public mutating fn sortUnstable(by before: (Element, Element) throws -> Bool) rethrows {
-        try self.introsortUnstable(0, self.count, sortDepth(self.count), by: before)
+    // The runs [low, middle) and [middle, high), each in order, merged into
+    // one: stable. Those of the left run that go before the right's first,
+    // and those of the right that go after the left's last, are where they
+    // belong already, and are found by binary search; of what is left, the
+    // shorter side is copied to the scratch array (made on the first merge,
+    // half the count) and merged back without a branch on the comparison.
+    mutating fn mergeRuns(_ low: Int, _ middle: Int, _ high: Int, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows {
+        let lastOfLeft = self[middle - 1]
+        if !(try before(self[middle], lastOfLeft)) {
+            return
+        }
+
+        let firstOfRight = self[middle]
+        var left = low
+        var span = middle - low
+        while span > 0 {
+            let half = span / 2
+            if try before(firstOfRight, self[left + half]) {
+                span = half
+            } else {
+                left = left + half + 1
+                span = span - half - 1
+            }
+        }
+
+        var right = middle
+        span = high - middle
+        while span > 0 {
+            let half = span / 2
+            if try before(self[right + half], lastOfLeft) {
+                right = right + half + 1
+                span = span - half - 1
+            } else {
+                span = half
+            }
+        }
+
+        self.makeScratch(&scratch)
+        // An element whose copy is its bits is read from both runs and
+        // the one taken chosen without a branch; any other is read once,
+        // from the run it is taken from, so that it is retained once.
+        let type: Type = Element.self
+        let plain = type.isTrivial
+        if middle - left <= right - middle {
+            let count = middle - left
+            scratch[0..<count] = self[left..<middle]
+            var x = 0
+            var y = middle
+            var k = left
+            if plain {
+                while x < count && y < right {
+                    let fromRight = self[y]
+                    let fromLeft = scratch[x]
+                    let takeRight = try before(fromRight, fromLeft)
+                    self[k] = takeRight ? fromRight : fromLeft
+                    let step = takeRight ? 1 : 0
+                    y = y + step
+                    x = x + 1 - step
+                    k = k + 1
+                }
+            } else {
+                while x < count && y < right {
+                    let takeRight = try before(self[y], scratch[x])
+                    self[k] = takeRight ? self[y] : scratch[x]
+                    let step = takeRight ? 1 : 0
+                    y = y + step
+                    x = x + 1 - step
+                    k = k + 1
+                }
+            }
+
+            while x < count {
+                self[k] = scratch[x]
+                x = x + 1
+                k = k + 1
+            }
+        } else {
+            let count = right - middle
+            scratch[0..<count] = self[middle..<right]
+            var x = middle - 1
+            var y = count - 1
+            var k = right - 1
+            if plain {
+                while x >= left && y >= 0 {
+                    let fromLeft = self[x]
+                    let fromRight = scratch[y]
+                    let takeLeft = try before(fromRight, fromLeft)
+                    self[k] = takeLeft ? fromLeft : fromRight
+                    let step = takeLeft ? 1 : 0
+                    x = x - step
+                    y = y - 1 + step
+                    k = k - 1
+                }
+            } else {
+                while x >= left && y >= 0 {
+                    let takeLeft = try before(scratch[y], self[x])
+                    self[k] = takeLeft ? self[x] : scratch[y]
+                    let step = takeLeft ? 1 : 0
+                    x = x - step
+                    y = y - 1 + step
+                    k = k - 1
+                }
+            }
+
+            while y >= 0 {
+                self[k] = scratch[y]
+                y = y - 1
+                k = k - 1
+            }
+        }
     }
 
-    // [low, high) by quicksort, the smaller part first and the larger
-    // in the loop, so the stack is O(log n) deep; past 'depth' levels a
-    // part is heapsorted, so that no input takes O(n^2); a short part is
-    // sorted by insertion.
-    mutating fn introsortUnstable(_ low: Int, _ high: Int, _ depth: Int, by before: (Element, Element) throws -> Bool) rethrows {
+    // [low, high) by quicksort, the smaller side first and the larger in
+    // the loop, so the stack is O(log n) deep. Every element before 'low'
+    // goes before none of [low, high), so a pivot that does not go after
+    // the one before 'low' is equal to it, and to everything not after it:
+    // those are put first in one pass and are done. A split worse than one
+    // in eight scatters a few elements of each side, to break the pattern
+    // that made it, and spends a level; with none left, a part is
+    // heapsorted. A short part is sorted by insertion.
+    mutating fn quicksort(_ low: Int, _ high: Int, _ depth: Int, by before: (Element, Element) throws -> Bool) rethrows {
         var lo = low
         var hi = high
         var levels = depth
-        while hi - lo > 16 {
+        while hi - lo > 20 {
             if levels == 0 {
-                try self.heapsortUnstable(lo, hi, by: before)
+                try self.heapsort(lo, hi, by: before)
                 return
             }
 
-            levels = levels - 1
-            let split = try self.partitionUnstable(lo, hi, by: before)
-            if split - lo < hi - split {
-                try self.introsortUnstable(lo, split, levels, by: before)
-                lo = split
+            try self.choosePivot(lo, hi, by: before)
+            if lo > 0 && !(try before(self[lo - 1], self[lo])) {
+                lo = try self.partitionEqual(lo, hi, by: before)
+                continue
+            }
+
+            let split = try self.partition(lo, hi, by: before)
+            let leftCount = split - lo
+            let rightCount = hi - split - 1
+            let eighth = (hi - lo) / 8
+            if leftCount < eighth || rightCount < eighth {
+                levels = levels - 1
+                self.scatter(lo, split, hi)
+            }
+
+            if leftCount < rightCount {
+                try self.quicksort(lo, split, levels, by: before)
+                lo = split + 1
             } else {
-                try self.introsortUnstable(split, hi, levels, by: before)
+                try self.quicksort(split + 1, hi, levels, by: before)
                 hi = split
             }
         }
 
-        var i = lo + 1
-        while i < hi {
+        try self.insertionSort(lo, hi, lo + 1, by: before)
+    }
+
+    // The pivot for [low, high), put at 'low': the median of the first,
+    // middle and last, or past 128 elements Tukey's ninther, the median of
+    // three such medians.
+    mutating fn choosePivot(_ low: Int, _ high: Int, by before: (Element, Element) throws -> Bool) rethrows {
+        let half = (high - low) / 2
+        if high - low > 128 {
+            try self.sort3(low, low + half, high - 1, by: before)
+            try self.sort3(low + 1, low + half - 1, high - 2, by: before)
+            try self.sort3(low + 2, low + half + 1, high - 3, by: before)
+            try self.sort3(low + half - 1, low + half, low + half + 1, by: before)
+            self.swapAt(low, low + half)
+        } else {
+            try self.sort3(low + half, low, high - 1, by: before)
+        }
+    }
+
+    // The elements at a, b and c put in order among themselves.
+    mutating fn sort3(_ a: Int, _ b: Int, _ c: Int, by before: (Element, Element) throws -> Bool) rethrows {
+        if try before(self[b], self[a]) {
+            self.swapAt(a, b)
+        }
+
+        if try before(self[c], self[b]) {
+            self.swapAt(b, c)
+            if try before(self[b], self[a]) {
+                self.swapAt(a, b)
+            }
+        }
+    }
+
+    // Lomuto's partition of [low, high) about the pivot at 'low', without a
+    // branch on the comparison: each element is swapped to the store
+    // position, which moves on only when it goes before the pivot, so a
+    // random order costs no mispredicted branch. The pivot then goes
+    // between the two sides; where it is.
+    mutating fn partition(_ low: Int, _ high: Int, by before: (Element, Element) throws -> Bool) rethrows -> Int {
+        let pivot = self[low]
+        var store = low + 1
+        var k = low + 1
+        while k < high {
+            let value = self[k]
+            let below = try before(value, pivot)
+            self[k] = self[store]
+            self[store] = value
+            store = store + (below ? 1 : 0)
+            k = k + 1
+        }
+
+        self.swapAt(low, store - 1)
+        return store - 1
+    }
+
+    // The elements of [low, high) the pivot at 'low' does not go before put
+    // first, after it, the same way; where the first it goes before is.
+    mutating fn partitionEqual(_ low: Int, _ high: Int, by before: (Element, Element) throws -> Bool) rethrows -> Int {
+        let pivot = self[low]
+        var store = low + 1
+        var k = low + 1
+        while k < high {
+            let value = self[k]
+            let notAfter = !(try before(pivot, value))
+            self[k] = self[store]
+            self[store] = value
+            store = store + (notAfter ? 1 : 0)
+            k = k + 1
+        }
+
+        return store
+    }
+
+    // [low, high) by heapsort: a max-heap made, then its top taken to the
+    // end again and again.
+    mutating fn heapsort(_ low: Int, _ high: Int, by before: (Element, Element) throws -> Bool) rethrows {
+        let n = high - low
+        var start = n / 2
+        while start > 0 {
+            start = start - 1
+            try self.siftDown(low, start, n, by: before)
+        }
+
+        var end = n
+        while end > 1 {
+            end = end - 1
+            self.swapAt(low, low + end)
+            try self.siftDown(low, 0, end, by: before)
+        }
+    }
+
+    // The heap of 'count' elements from 'base' put right again from 'root'
+    // down: the root's element moved down past each greater child, which
+    // moves up into the hole.
+    mutating fn siftDown(_ base: Int, _ root: Int, _ count: Int, by before: (Element, Element) throws -> Bool) rethrows {
+        let held = self[base + root]
+        var parent = root
+        while true {
+            var child = 2 * parent + 1
+            if child >= count {
+                break
+            }
+
+            if child + 1 < count && (try before(self[base + child], self[base + child + 1])) {
+                child = child + 1
+            }
+
+            if !(try before(held, self[base + child])) {
+                break
+            }
+
+            self[base + parent] = self[base + child]
+            parent = child
+        }
+
+        if parent != root {
+            self[base + parent] = held
+        }
+    }
+
+    // sort-helpers end
+
+    // The scratch array of the stable sort, made the first time a merge or
+    // a partition needs it: half the count and one, a copy of the first
+    // elements, which is enough for the shorter side of any merge and the
+    // smaller side of any partition with one slot over.
+    mutating fn makeScratch(_ scratch: inout Element[:]) {
+        if scratch.count == 0 {
+            scratch = self.slice(from: 0, to: self.count / 2 + 1).toArray()
+        }
+    }
+
+    // After a bad split of [low, high) at 'split', a few elements of each
+    // side of at least 20 swapped with others a quarter of the way along,
+    // so that the next pivots are not chosen from the same pattern.
+    mutating fn scatter(_ low: Int, _ split: Int, _ high: Int) {
+        let leftCount = split - low
+        if leftCount >= 20 {
+            let quarter = leftCount / 4
+            self.swapAt(low, low + quarter)
+            self.swapAt(split - 1, split - quarter)
+            if leftCount > 128 {
+                self.swapAt(low + 1, low + quarter + 1)
+                self.swapAt(low + 2, low + quarter + 2)
+                self.swapAt(split - 2, split - quarter - 1)
+                self.swapAt(split - 3, split - quarter - 2)
+            }
+        }
+
+        let rightCount = high - split - 1
+        if rightCount >= 20 {
+            let quarter = rightCount / 4
+            self.swapAt(split + 1, split + 1 + quarter)
+            self.swapAt(high - 1, high - quarter)
+            if rightCount > 128 {
+                self.swapAt(split + 2, split + 2 + quarter)
+                self.swapAt(split + 3, split + 3 + quarter)
+                self.swapAt(high - 2, high - 1 - quarter)
+                self.swapAt(high - 3, high - 2 - quarter)
+            }
+        }
+    }
+}
+
+extension<Element: Comparable> Element[:] {
+    /// Sorts the elements in place, ascending: stable and adaptive, as
+    /// 'sort(by:)' is.
+    ///
+    /// ```sable
+    /// var xs: Int[>..] = [5, 3, 9, 1]
+    /// xs.sort()
+    /// assert(xs == [1, 3, 5, 9])
+    /// ```
+    public mutating fn sort() {
+        var scratch: Element[:] = []
+        self.driftsort(0, self.count, &scratch)
+    }
+
+    /// Sorts the elements in place, ascending, not keeping equal ones in
+    /// their order: a pattern-defeating quicksort with no allocation, as
+    /// 'sortUnstable(by:)' is.
+    ///
+    /// ```sable
+    /// var xs: Int[>..] = [3, 1, 2, 1]
+    /// xs.sortUnstable()
+    /// assert(xs == [1, 1, 2, 3])
+    /// ```
+    public mutating fn sortUnstable() {
+        let n = self.count
+        if n <= 20 {
+            self.insertionSort(0, n, 1)
+            return
+        }
+
+        let descending = self[1] < self[0]
+        var end = 2
+        if descending {
+            while end < n && self[end] < self[end - 1] {
+                end = end + 1
+            }
+        } else {
+            while end < n && !(self[end] < self[end - 1]) {
+                end = end + 1
+            }
+        }
+
+        if end == n {
+            if descending {
+                self.reverse(from: 0, to: n)
+            }
+
+            return
+        }
+
+        self.quicksort(0, n, sortDepth(n))
+    }
+
+    /// Reorders the elements so that the one at 'index' is the one sorting
+    /// would put there, none ahead of it greater and none behind it less.
+    ///
+    /// ```sable
+    /// var xs: Int[>..] = [9, 1, 8, 2, 7]
+    /// xs.selectNth(2)
+    /// assert(xs[2] == 7)
+    /// ```
+    public mutating fn selectNth(_ index: Int) {
+        _ = self[index]
+        var low = 0
+        var high = self.count
+        var levels = sortDepth(high)
+        while high - low > 20 {
+            if levels == 0 {
+                self.heapsort(low, high)
+                return
+            }
+
+            levels = levels - 1
+            self.choosePivot(low, high)
+            if low > 0 && !(self[low - 1] < self[low]) {
+                low = self.partitionEqual(low, high)
+                if index < low {
+                    return
+                }
+
+                continue
+            }
+
+            let split = self.partition(low, high)
+            if split == index {
+                return
+            }
+
+            if index < split {
+                high = split
+            } else {
+                low = split + 1
+            }
+        }
+
+        self.insertionSort(low, high, low + 1)
+    }
+
+    /// Puts the 'count' least elements at the front, ascending, and the
+    /// rest after them in no particular order.
+    ///
+    /// ```sable
+    /// var xs: Int[>..] = [5, 9, 1, 7, 3]
+    /// xs.partialSort(3)
+    /// assert(xs[0..<3] == [1, 3, 5])
+    /// ```
+    public mutating fn partialSort(_ count: Int) {
+        precondition(count >= 0, "partialSort of a negative count")
+        if count >= self.count {
+            self.sortUnstable()
+            return
+        }
+
+        if count == 0 {
+            return
+        }
+
+        self.selectNth(count)
+        self.quicksort(0, count, sortDepth(count))
+    }
+
+    // sort-helpers-ascending begin (generated by tools/sort-helpers.py)
+
+    // [low, high) put in order by insertion, of which [low, sorted) is in
+    // order already: stable.
+    mutating fn insertionSort(_ low: Int, _ high: Int, _ sorted: Int) {
+        var i = sorted > low ? sorted : low + 1
+        while i < high {
             let held = self[i]
             var j = i
-            while j > lo && (try before(held, self[j - 1])) {
+            while j > low && (held < self[j - 1]) {
                 self[j] = self[j - 1]
                 j = j - 1
             }
@@ -195,158 +1144,347 @@ extension<Element> Element[:] {
         }
     }
 
-    // Hoare's partition of [low, high) about the median of its first,
-    // middle and last elements: every element of [low, split) is not
-    // after any of [split, high), and neither part is empty.
-    mutating fn partitionUnstable(_ low: Int, _ high: Int, by before: (Element, Element) throws -> Bool) rethrows -> Int {
-        // The median of the first, middle and last as the pivot, put last.
-        let middle = low + (high - low) / 2
-        let last = high - 1
-        if try before(self[middle], self[low]) {
-            let swapped = self[middle]
-            self[middle] = self[low]
-            self[low] = swapped
+    // [low, high) by driftsort (Peters and Bergdoll, Rust's stable sort): the
+    // runs at least 'sortRunLength' long already in order, or strictly in
+    // the opposite order, are kept; what lies between them is left as
+    // unsorted runs of that length, and two unsorted runs side by side are
+    // one. Runs are merged as their powers say, as in powersort, and an
+    // unsorted run is sorted by the stable quicksort only when it is to be
+    // merged with a sorted one, or is all that is left. Each run is its
+    // length twice, plus one if it is in order.
+    mutating fn driftsort(_ low: Int, _ high: Int, _ scratch: inout Element[:]) {
+        let n = high - low
+        if n <= 20 {
+            self.insertionSort(low, high, low + 1)
+            return
         }
 
-        if try before(self[last], self[middle]) {
-            let swapped = self[last]
-            self[last] = self[middle]
-            self[middle] = swapped
-            if try before(self[middle], self[low]) {
-                let moved = self[middle]
-                self[middle] = self[low]
-                self[low] = moved
+        let minimum = sortRunLength(n)
+        // The runs not yet merged, each with the power of the boundary
+        // after it, which rise from the bottom, so that 64 levels hold any
+        // array: the first is an empty run in order, never merged. Inline,
+        // where the sort is, so that it allocates nothing.
+        var stack: Int[..136] = []
+        var scan = low
+        var previous = 1
+        while true {
+            var next = 1
+            var power = 0
+            if scan < high {
+                next = self.createRun(scan, high, minimum)
+                power = sortPower(scan - low - previous / 2, previous / 2, next / 2, n)
+            }
+
+            while stack.count > 2 && stack[stack.count - 1] >= power {
+                let left = stack[stack.count - 2]
+                let middle = scan - previous / 2
+                previous = self.mergeLogical(middle - left / 2, middle, scan, left, previous, &scratch)
+                _ = stack.removeLast()
+                _ = stack.removeLast()
+            }
+
+            stack.append(previous)
+            stack.append(power)
+            if scan >= high {
+                break
+            }
+
+            scan = scan + next / 2
+            previous = next
+        }
+
+        if previous % 2 == 0 {
+            self.stableQuicksort(low, high, sortDepth(n), &scratch)
+        }
+    }
+
+    // The run that starts at 'start', as 'driftsort' has it: one in order,
+    // or strictly in the opposite order and reversed, if it is at least
+    // 'minimum' long, and if not, the next 'minimum' elements, unsorted.
+    mutating fn createRun(_ start: Int, _ high: Int, _ minimum: Int) -> Int {
+        if high - start >= minimum {
+            var end = start + 2
+            if self[start + 1] < self[start] {
+                while end < high && (self[end] < self[end - 1]) {
+                    end = end + 1
+                }
+
+                if end - start >= minimum {
+                    self.reverse(from: start, to: end)
+                    return (end - start) * 2 + 1
+                }
+            } else {
+                while end < high && !(self[end] < self[end - 1]) {
+                    end = end + 1
+                }
+
+                if end - start >= minimum {
+                    return (end - start) * 2 + 1
+                }
             }
         }
 
-        let pivotHeld = self[middle]
-        self[middle] = self[last]
-        self[last] = pivotHeld
-        let pivot = self[last]
-        // Lomuto's scheme without a branch on the comparison: each element
-        // is swapped to the store position, which moves on only when it is
-        // below the pivot, so a random order costs no mispredicted branch.
-        var store = low
+        let length = high - start < minimum ? high - start : minimum
+        return length * 2
+    }
+
+    // The runs [start, middle) and [middle, end), as 'driftsort' has them,
+    // made one: two unsorted runs are one unsorted run; otherwise each
+    // unsorted one is sorted, and the two merged.
+    mutating fn mergeLogical(_ start: Int, _ middle: Int, _ end: Int, _ left: Int, _ right: Int, _ scratch: inout Element[:]) -> Int {
+        if left % 2 == 0 && right % 2 == 0 {
+            return (end - start) * 2
+        }
+
+        if left % 2 == 0 {
+            self.stableQuicksort(start, middle, sortDepth(middle - start), &scratch)
+        }
+
+        if right % 2 == 0 {
+            self.stableQuicksort(middle, end, sortDepth(end - middle), &scratch)
+        }
+
+        self.mergeRuns(start, middle, end, &scratch)
+        return (end - start) * 2 + 1
+    }
+
+    // [low, high) by a stable quicksort where a sample of it has repeats,
+    // and by a merge sort where it has none: each part split, in order, into
+    // the elements that go before the pivot and the rest. A pivot that
+    // none goes before is the least, and the elements equal to it are put
+    // first, in order, and are done, so few distinct values take
+    // O(n log k). The smaller part is sorted first and the larger in the
+    // loop; past 'depth' levels a part is merge sorted, so that no input
+    // takes O(n^2).
+    mutating fn stableQuicksort(_ low: Int, _ high: Int, _ depth: Int, _ scratch: inout Element[:]) {
+        var lo = low
+        var hi = high
+        var levels = depth
+        while hi - lo > 20 {
+            if levels == 0 {
+                self.mergeSort(lo, hi, &scratch)
+                return
+            }
+
+            // With no two of the sample equal, the keys are mostly distinct,
+            // and merging costs less than partitioning: the quicksort pays
+            // where there are repeats to put aside.
+            if !self.sampleRepeats(lo, hi) {
+                self.mergeSort(lo, hi, &scratch)
+                return
+            }
+
+            self.makeScratch(&scratch)
+            levels = levels - 1
+            let pivot = self[self.pivotIndex(lo, hi)]
+            let split = self.stablePartition(lo, hi, pivot, &scratch)
+            if split == lo {
+                lo = self.stablePartitionEqual(lo, hi, pivot, &scratch)
+                continue
+            }
+
+            if split - lo < hi - split {
+                self.stableQuicksort(lo, split, levels, &scratch)
+                lo = split
+            } else {
+                self.stableQuicksort(split, hi, levels, &scratch)
+                hi = split
+            }
+        }
+
+        self.insertionSort(lo, hi, lo + 1)
+    }
+
+    // Where the median of three elements of [low, high) is, or past 128
+    // elements the median of three such medians; nothing is moved.
+    mutating fn pivotIndex(_ low: Int, _ high: Int) -> Int {
+        let eighth = (high - low) / 8
+        if high - low > 128 {
+            let a = self.medianIndex(low, low + eighth, low + 2 * eighth)
+            let b = self.medianIndex(low + 3 * eighth, low + 4 * eighth, low + 5 * eighth)
+            let c = self.medianIndex(low + 6 * eighth, low + 7 * eighth, high - 1)
+            return self.medianIndex(a, b, c)
+        }
+
+        return self.medianIndex(low + eighth, low + 4 * eighth, low + 7 * eighth)
+    }
+
+    // Whether two of a sample of [low, high) are equal: neither goes before
+    // the other. The sample is 16 elements past 1024, 9 past 128 and 3
+    // below, at the multiples of the golden ratio's fraction of the part,
+    // whose spacing no stride in the data keeps in step with.
+    mutating fn sampleRepeats(_ low: Int, _ high: Int) -> Bool {
+        let size = high - low
+        let count = size > 1024 ? 16 : size > 128 ? 9 : 3
+        var i = 0
+        while i < count {
+            let a = self[low + (i * 40503) % 65536 * size / 65536]
+            var j = i + 1
+            while j < count {
+                let b = self[low + (j * 40503) % 65536 * size / 65536]
+                if !(a < b) && !(b < a) {
+                    return true
+                }
+
+                j = j + 1
+            }
+
+            i = i + 1
+        }
+
+        return false
+    }
+
+    // Which of a, b and c holds the median of the three.
+    mutating fn medianIndex(_ a: Int, _ b: Int, _ c: Int) -> Int {
+        let ab = self[a] < self[b]
+        let bc = self[b] < self[c]
+        if ab == bc {
+            return b
+        }
+
+        let ac = self[a] < self[c]
+        return ab == ac ? c : a
+    }
+
+    // The elements of [low, high) that go before the pivot moved first and
+    // the rest after them, each side in the order it was: where the second
+    // starts. One pass counts them; the second moves the larger side
+    // along the array and the smaller to the scratch array, which then
+    // comes back, writing each element to both and stepping one of the
+    // two without a branch on the comparison.
+    mutating fn stablePartition(_ low: Int, _ high: Int, _ pivot: Element, _ scratch: inout Element[:]) -> Int {
+        var count = 0
         var k = low
-        while k < last {
-            let value = self[k]
-            let below = try before(value, pivot)
-            self[k] = self[store]
-            self[store] = value
-            store = store + (below ? 1 : 0)
+        while k < high {
+            count = count + ((self[k] < pivot) ? 1 : 0)
             k = k + 1
         }
 
-        let placed = self[store]
-        self[store] = self[last]
-        self[last] = placed
-        // Elements equal to the pivot after it are passed over, so that an
-        // array of few distinct values splits evenly rather than one by one.
-        var split = store + 1
-        while split < high - 1 && !(try before(pivot, self[split])) && split - store < (high - low) / 2 {
-            split = split + 1
+        if count == 0 || count == high - low {
+            return low + count
         }
 
-        return split
+        if count <= high - low - count {
+            var write = high - 1
+            var kept = count
+            var read = high - 1
+            while read >= low {
+                let value = self[read]
+                let below = value < pivot
+                scratch[kept] = value
+                self[write] = value
+                let step = below ? 1 : 0
+                kept = kept - step
+                write = write - 1 + step
+                read = read - 1
+            }
+
+            self[low..<low + count] = scratch[1..<count + 1]
+        } else {
+            var write = low
+            var kept = 0
+            var read = low
+            while read < high {
+                let value = self[read]
+                let below = value < pivot
+                self[write] = value
+                scratch[kept] = value
+                let step = below ? 1 : 0
+                write = write + step
+                kept = kept + 1 - step
+                read = read + 1
+            }
+
+            self[write..<high] = scratch[0..<high - write]
+        }
+
+        return low + count
     }
 
-    // [low, high) by heapsort: a max-heap made, then its top taken to the
-    // end again and again.
-    mutating fn heapsortUnstable(_ low: Int, _ high: Int, by before: (Element, Element) throws -> Bool) rethrows {
-        let n = high - low
-        var start = n / 2
-        while start > 0 {
-            start = start - 1
-            try self.siftDownUnstable(low, start, n, by: before)
+    // As 'stablePartition', with the elements the pivot does not go before
+    // first: after a pivot none goes before, those equal to it.
+    mutating fn stablePartitionEqual(_ low: Int, _ high: Int, _ pivot: Element, _ scratch: inout Element[:]) -> Int {
+        var count = 0
+        var k = low
+        while k < high {
+            count = count + (!(pivot < self[k]) ? 1 : 0)
+            k = k + 1
         }
 
-        var end = n
-        while end > 1 {
-            end = end - 1
-            let swapped = self[low]
-            self[low] = self[low + end]
-            self[low + end] = swapped
-            try self.siftDownUnstable(low, 0, end, by: before)
+        if count == 0 || count == high - low {
+            return low + count
         }
+
+        if count <= high - low - count {
+            var write = high - 1
+            var kept = count
+            var read = high - 1
+            while read >= low {
+                let value = self[read]
+                let notAfter = !(pivot < value)
+                scratch[kept] = value
+                self[write] = value
+                let step = notAfter ? 1 : 0
+                kept = kept - step
+                write = write - 1 + step
+                read = read - 1
+            }
+
+            self[low..<low + count] = scratch[1..<count + 1]
+        } else {
+            var write = low
+            var kept = 0
+            var read = low
+            while read < high {
+                let value = self[read]
+                let notAfter = !(pivot < value)
+                self[write] = value
+                scratch[kept] = value
+                let step = notAfter ? 1 : 0
+                write = write + step
+                kept = kept + 1 - step
+                read = read + 1
+            }
+
+            self[write..<high] = scratch[0..<high - write]
+        }
+
+        return low + count
     }
 
-    // The heap of 'count' elements from 'base' put right again from
-    // 'root' down.
-    mutating fn siftDownUnstable(_ base: Int, _ root: Int, _ count: Int, by before: (Element, Element) throws -> Bool) rethrows {
-        var parent = root
-        while true {
-            var child = 2 * parent + 1
-            if child >= count {
-                return
-            }
-
-            if child + 1 < count && (try before(self[base + child], self[base + child + 1])) {
-                child = child + 1
-            }
-
-            if !(try before(self[base + parent], self[base + child])) {
-                return
-            }
-
-            let swapped = self[base + parent]
-            self[base + parent] = self[base + child]
-            self[base + child] = swapped
-            parent = child
-        }
-    }
-}
-
-extension<Element: Comparable> Element[:] {
-    /// Sorts the elements in place, ascending: a stable merge sort.
-    ///
-    /// ```sable
-    /// var xs: Int[>..] = [5, 3, 9, 1]
-    /// xs.sort()
-    /// assert(xs == [1, 3, 5, 9])
-    /// ```
-    public mutating fn sort() {
-        let n = self.count
-        if n < 2 {
-            return
+    // [low, high) by a merge sort, for a part whose keys are mostly
+    // distinct: runs of 32 sorted by insertion (16 for an element that is
+    // not copied as its bits, whose moves are retains), then merged
+    // pairwise, back and forth between the array and a scratch array of its
+    // size, the part at the same places in both, until one run is left; a
+    // run already in order with the next is copied, not merged. No run is
+    // copied out to be merged, which on random keys costs more than a
+    // smaller scratch array saves.
+    mutating fn mergeSort(_ low: Int, _ high: Int, _ scratch: inout Element[:]) {
+        if scratch.count < self.count {
+            scratch = self.toArray()
         }
 
-        let run = 16
-        var start = 0
-        while start < n {
-            let end = start + run < n ? start + run : n
-            var i = start + 1
-            while i < end {
-                let held = self[i]
-                var j = i
-                while j > start && held < self[j - 1] {
-                    self[j] = self[j - 1]
-                    j = j - 1
-                }
-
-                if j != i {
-                    self[j] = held
-                }
-
-                i = i + 1
-            }
-
+        let type: Type = Element.self
+        let run = type.isTrivial ? 32 : 16
+        var start = low
+        while start < high {
+            let end = start + run < high ? start + run : high
+            self.insertionSort(start, end, start + 1)
             start = end
         }
 
-        if n <= run {
-            return
-        }
-
-        // The scratch array shares the buffer until the first pass writes
-        // to it, which copies it: the one allocation the sort makes.
-        var scratch: Element[:] = self
+        // The scratch array held here for the passes, and given back.
+        var other = scratch
+        scratch = []
         var inScratch = false
         var width = run
-        while width < n {
+        while width < high - low {
             if inScratch {
-                self.mergeRunsAscending(of: width, from: scratch)
+                self.mergePass(of: width, low, high, from: other)
             } else {
-                scratch.mergeRunsAscending(of: width, from: self)
+                try other.mergePass(of: width, low, high, from: self)
             }
 
             inScratch = !inScratch
@@ -354,27 +1492,32 @@ extension<Element: Comparable> Element[:] {
         }
 
         if inScratch {
-            self.copy(from: scratch)
+            self[low..<high] = other[low..<high]
         }
+
+        scratch = other
     }
 
-    // mergeRuns, comparing with '<'.
-    mutating fn mergeRunsAscending(of width: Int, from source: Element[:]) {
-        let n = source.count
-        var low = 0
-        while low < n {
-            let middle = low + width < n ? low + width : n
-            let high = middle + width < n ? middle + width : n
-            var k = low
-            if middle >= high || !(source[middle] < source[middle - 1]) {
-                while k < high {
+    // Every pair of runs of 'width' from 'low' in 'source' merged into one
+    // run of twice the width here, at the same places, up to 'high'. The
+    // merge does not branch on the comparison: it moves the element the
+    // comparison picks and steps both indices by it, taking from the left
+    // run on a tie.
+    mutating fn mergePass(of width: Int, _ low: Int, _ high: Int, from source: Element[:]) {
+        var first = low
+        while first < high {
+            let middle = first + width < high ? first + width : high
+            let last = middle + width < high ? middle + width : high
+            var k = first
+            if middle >= last || !(source[middle] < source[middle - 1]) {
+                while k < last {
                     self[k] = source[k]
                     k = k + 1
                 }
             } else {
-                var x = low
+                var x = first
                 var y = middle
-                while x < middle && y < high {
+                while x < middle && y < last {
                     let takeRight = source[y] < source[x]
                     self[k] = source[takeRight ? y : x]
                     let step = takeRight ? 1 : 0
@@ -389,106 +1532,214 @@ extension<Element: Comparable> Element[:] {
                     k = k + 1
                 }
 
-                while y < high {
+                while y < last {
                     self[k] = source[y]
                     y = y + 1
                     k = k + 1
                 }
             }
 
-            low = high
+            first = last
         }
     }
 
-    /// Sorts the elements in place, ascending, not keeping equal ones in
-    /// their order: an introsort with no scratch array (Rust's
-    /// sort_unstable, what .NET's Sort is).
-    ///
-    /// ```sable
-    /// var xs: Int[>..] = [3, 1, 2, 1]
-    /// xs.sortUnstable()
-    /// assert(xs == [1, 1, 2, 3])
-    /// ```
-    public mutating fn sortUnstable() {
-        self.introsortUnstableAscending(0, self.count, sortDepth(self.count))
+    // The runs [low, middle) and [middle, high), each in order, merged into
+    // one: stable. Those of the left run that go before the right's first,
+    // and those of the right that go after the left's last, are where they
+    // belong already, and are found by binary search; of what is left, the
+    // shorter side is copied to the scratch array (made on the first merge,
+    // half the count) and merged back without a branch on the comparison.
+    mutating fn mergeRuns(_ low: Int, _ middle: Int, _ high: Int, _ scratch: inout Element[:]) {
+        let lastOfLeft = self[middle - 1]
+        if !(self[middle] < lastOfLeft) {
+            return
+        }
+
+        let firstOfRight = self[middle]
+        var left = low
+        var span = middle - low
+        while span > 0 {
+            let half = span / 2
+            if firstOfRight < self[left + half] {
+                span = half
+            } else {
+                left = left + half + 1
+                span = span - half - 1
+            }
+        }
+
+        var right = middle
+        span = high - middle
+        while span > 0 {
+            let half = span / 2
+            if self[right + half] < lastOfLeft {
+                right = right + half + 1
+                span = span - half - 1
+            } else {
+                span = half
+            }
+        }
+
+        self.makeScratch(&scratch)
+        // An element whose copy is its bits is read from both runs and
+        // the one taken chosen without a branch; any other is read once,
+        // from the run it is taken from, so that it is retained once.
+        let type: Type = Element.self
+        let plain = type.isTrivial
+        if middle - left <= right - middle {
+            let count = middle - left
+            scratch[0..<count] = self[left..<middle]
+            var x = 0
+            var y = middle
+            var k = left
+            if plain {
+                while x < count && y < right {
+                    let fromRight = self[y]
+                    let fromLeft = scratch[x]
+                    let takeRight = fromRight < fromLeft
+                    self[k] = takeRight ? fromRight : fromLeft
+                    let step = takeRight ? 1 : 0
+                    y = y + step
+                    x = x + 1 - step
+                    k = k + 1
+                }
+            } else {
+                while x < count && y < right {
+                    let takeRight = self[y] < scratch[x]
+                    self[k] = takeRight ? self[y] : scratch[x]
+                    let step = takeRight ? 1 : 0
+                    y = y + step
+                    x = x + 1 - step
+                    k = k + 1
+                }
+            }
+
+            while x < count {
+                self[k] = scratch[x]
+                x = x + 1
+                k = k + 1
+            }
+        } else {
+            let count = right - middle
+            scratch[0..<count] = self[middle..<right]
+            var x = middle - 1
+            var y = count - 1
+            var k = right - 1
+            if plain {
+                while x >= left && y >= 0 {
+                    let fromLeft = self[x]
+                    let fromRight = scratch[y]
+                    let takeLeft = fromRight < fromLeft
+                    self[k] = takeLeft ? fromLeft : fromRight
+                    let step = takeLeft ? 1 : 0
+                    x = x - step
+                    y = y - 1 + step
+                    k = k - 1
+                }
+            } else {
+                while x >= left && y >= 0 {
+                    let takeLeft = scratch[y] < self[x]
+                    self[k] = takeLeft ? self[x] : scratch[y]
+                    let step = takeLeft ? 1 : 0
+                    x = x - step
+                    y = y - 1 + step
+                    k = k - 1
+                }
+            }
+
+            while y >= 0 {
+                self[k] = scratch[y]
+                y = y - 1
+                k = k - 1
+            }
+        }
     }
 
-    // [low, high) by quicksort, the smaller part first and the larger
-    // in the loop, so the stack is O(log n) deep; past 'depth' levels a
-    // part is heapsorted, so that no input takes O(n^2); a short part is
-    // sorted by insertion.
-    mutating fn introsortUnstableAscending(_ low: Int, _ high: Int, _ depth: Int) {
+    // [low, high) by quicksort, the smaller side first and the larger in
+    // the loop, so the stack is O(log n) deep. Every element before 'low'
+    // goes before none of [low, high), so a pivot that does not go after
+    // the one before 'low' is equal to it, and to everything not after it:
+    // those are put first in one pass and are done. A split worse than one
+    // in eight scatters a few elements of each side, to break the pattern
+    // that made it, and spends a level; with none left, a part is
+    // heapsorted. A short part is sorted by insertion.
+    mutating fn quicksort(_ low: Int, _ high: Int, _ depth: Int) {
         var lo = low
         var hi = high
         var levels = depth
-        while hi - lo > 16 {
+        while hi - lo > 20 {
             if levels == 0 {
-                self.heapsortUnstableAscending(lo, hi)
+                self.heapsort(lo, hi)
                 return
             }
 
-            levels = levels - 1
-            let split = self.partitionUnstableAscending(lo, hi)
-            if split - lo < hi - split {
-                self.introsortUnstableAscending(lo, split, levels)
-                lo = split
+            self.choosePivot(lo, hi)
+            if lo > 0 && !(self[lo - 1] < self[lo]) {
+                lo = self.partitionEqual(lo, hi)
+                continue
+            }
+
+            let split = self.partition(lo, hi)
+            let leftCount = split - lo
+            let rightCount = hi - split - 1
+            let eighth = (hi - lo) / 8
+            if leftCount < eighth || rightCount < eighth {
+                levels = levels - 1
+                self.scatter(lo, split, hi)
+            }
+
+            if leftCount < rightCount {
+                self.quicksort(lo, split, levels)
+                lo = split + 1
             } else {
-                self.introsortUnstableAscending(split, hi, levels)
+                self.quicksort(split + 1, hi, levels)
                 hi = split
             }
         }
 
-        var i = lo + 1
-        while i < hi {
-            let held = self[i]
-            var j = i
-            while j > lo && (held < self[j - 1]) {
-                self[j] = self[j - 1]
-                j = j - 1
-            }
+        self.insertionSort(lo, hi, lo + 1)
+    }
 
-            if j != i {
-                self[j] = held
-            }
-
-            i = i + 1
+    // The pivot for [low, high), put at 'low': the median of the first,
+    // middle and last, or past 128 elements Tukey's ninther, the median of
+    // three such medians.
+    mutating fn choosePivot(_ low: Int, _ high: Int) {
+        let half = (high - low) / 2
+        if high - low > 128 {
+            self.sort3(low, low + half, high - 1)
+            self.sort3(low + 1, low + half - 1, high - 2)
+            self.sort3(low + 2, low + half + 1, high - 3)
+            self.sort3(low + half - 1, low + half, low + half + 1)
+            self.swapAt(low, low + half)
+        } else {
+            self.sort3(low + half, low, high - 1)
         }
     }
 
-    // Hoare's partition of [low, high) about the median of its first,
-    // middle and last elements: every element of [low, split) is not
-    // after any of [split, high), and neither part is empty.
-    mutating fn partitionUnstableAscending(_ low: Int, _ high: Int) -> Int {
-        // The median of the first, middle and last as the pivot, put last.
-        let middle = low + (high - low) / 2
-        let last = high - 1
-        if self[middle] < self[low] {
-            let swapped = self[middle]
-            self[middle] = self[low]
-            self[low] = swapped
+    // The elements at a, b and c put in order among themselves.
+    mutating fn sort3(_ a: Int, _ b: Int, _ c: Int) {
+        if self[b] < self[a] {
+            self.swapAt(a, b)
         }
 
-        if self[last] < self[middle] {
-            let swapped = self[last]
-            self[last] = self[middle]
-            self[middle] = swapped
-            if self[middle] < self[low] {
-                let moved = self[middle]
-                self[middle] = self[low]
-                self[low] = moved
+        if self[c] < self[b] {
+            self.swapAt(b, c)
+            if self[b] < self[a] {
+                self.swapAt(a, b)
             }
         }
+    }
 
-        let pivotHeld = self[middle]
-        self[middle] = self[last]
-        self[last] = pivotHeld
-        let pivot = self[last]
-        // Lomuto's scheme without a branch on the comparison: each element
-        // is swapped to the store position, which moves on only when it is
-        // below the pivot, so a random order costs no mispredicted branch.
-        var store = low
-        var k = low
-        while k < last {
+    // Lomuto's partition of [low, high) about the pivot at 'low', without a
+    // branch on the comparison: each element is swapped to the store
+    // position, which moves on only when it goes before the pivot, so a
+    // random order costs no mispredicted branch. The pivot then goes
+    // between the two sides; where it is.
+    mutating fn partition(_ low: Int, _ high: Int) -> Int {
+        let pivot = self[low]
+        var store = low + 1
+        var k = low + 1
+        while k < high {
             let value = self[k]
             let below = value < pivot
             self[k] = self[store]
@@ -497,67 +1748,124 @@ extension<Element: Comparable> Element[:] {
             k = k + 1
         }
 
-        let placed = self[store]
-        self[store] = self[last]
-        self[last] = placed
-        // Elements equal to the pivot after it are passed over, so that an
-        // array of few distinct values splits evenly rather than one by one.
-        var split = store + 1
-        while split < high - 1 && !(pivot < self[split]) && split - store < (high - low) / 2 {
-            split = split + 1
+        self.swapAt(low, store - 1)
+        return store - 1
+    }
+
+    // The elements of [low, high) the pivot at 'low' does not go before put
+    // first, after it, the same way; where the first it goes before is.
+    mutating fn partitionEqual(_ low: Int, _ high: Int) -> Int {
+        let pivot = self[low]
+        var store = low + 1
+        var k = low + 1
+        while k < high {
+            let value = self[k]
+            let notAfter = !(pivot < value)
+            self[k] = self[store]
+            self[store] = value
+            store = store + (notAfter ? 1 : 0)
+            k = k + 1
         }
 
-        return split
+        return store
     }
 
     // [low, high) by heapsort: a max-heap made, then its top taken to the
     // end again and again.
-    mutating fn heapsortUnstableAscending(_ low: Int, _ high: Int) {
+    mutating fn heapsort(_ low: Int, _ high: Int) {
         let n = high - low
         var start = n / 2
         while start > 0 {
             start = start - 1
-            self.siftDownUnstableAscending(low, start, n)
+            self.siftDown(low, start, n)
         }
 
         var end = n
         while end > 1 {
             end = end - 1
-            let swapped = self[low]
-            self[low] = self[low + end]
-            self[low + end] = swapped
-            self.siftDownUnstableAscending(low, 0, end)
+            self.swapAt(low, low + end)
+            self.siftDown(low, 0, end)
         }
     }
 
-    // The heap of 'count' elements from 'base' put right again from
-    // 'root' down.
-    mutating fn siftDownUnstableAscending(_ base: Int, _ root: Int, _ count: Int) {
+    // The heap of 'count' elements from 'base' put right again from 'root'
+    // down: the root's element moved down past each greater child, which
+    // moves up into the hole.
+    mutating fn siftDown(_ base: Int, _ root: Int, _ count: Int) {
+        let held = self[base + root]
         var parent = root
         while true {
             var child = 2 * parent + 1
             if child >= count {
-                return
+                break
             }
 
             if child + 1 < count && (self[base + child] < self[base + child + 1]) {
                 child = child + 1
             }
 
-            if !(self[base + parent] < self[base + child]) {
-                return
+            if !(held < self[base + child]) {
+                break
             }
 
-            let swapped = self[base + parent]
             self[base + parent] = self[base + child]
-            self[base + child] = swapped
             parent = child
         }
+
+        if parent != root {
+            self[base + parent] = held
+        }
+    }
+
+    // sort-helpers-ascending end
+}
+
+/// The power of the boundary between the runs [start, start + first) and
+/// the next 'second' elements, of n: the first bit at which the binary
+/// fractions of their midpoints over n differ. Powersort merges a run on
+/// the stack while its boundary's power is greater than the new one's,
+/// which keeps the merges nearly balanced (CPython's powerloop).
+fn sortPower(_ start: Int, _ first: Int, _ second: Int, _ n: Int) -> Int {
+    // Twice each midpoint, so that halves are whole.
+    var a = 2 * start + first
+    var b = a + first + second
+    var power = 0
+    while true {
+        power = power + 1
+        if a >= n {
+            a = a - n
+            b = b - n
+        } else if b >= n {
+            return power
+        }
+
+        a = a * 2
+        b = b * 2
     }
 }
 
-/// How deep an introsort of n elements may go before it heapsorts a part:
-/// twice log2 n.
+/// The shortest run of n elements the stable sort keeps as it finds it:
+/// half of them up to 64 for 4096 or fewer, and about the square root of n
+/// past that, so that a short run in random input is not worth merging.
+fn sortRunLength(_ n: Int) -> Int {
+    if n <= 4096 {
+        let half = n - n / 2
+        return half < 64 ? half : 64
+    }
+
+    var root = n
+    var next = (root + 1) / 2
+    while next < root {
+        root = next
+        next = (root + n / root) / 2
+    }
+
+    return root
+}
+
+/// How many bad splits a quicksort of n elements may make before it
+/// heapsorts a part, and how many levels a selection may go down: twice
+/// log2 n.
 fn sortDepth(_ n: Int) -> Int {
     var depth = 0
     var m = n

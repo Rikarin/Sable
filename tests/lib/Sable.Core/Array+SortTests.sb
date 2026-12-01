@@ -35,15 +35,6 @@ fn sortOrdersALargeArrayInPlace() {
     expect(values.isSorted())
 }
 
-// 40 elements: runs of 16, then merges of width 16 and 32, two passes;
-// 20 elements: one pass, which leaves the result in the scratch.
-@test(arguments: [20, 40])
-fn sortOfAnOddNumberOfPassesEndsInTheArray(_ count: Int) {
-    var values = scrambled(count, 100)
-    values.sort()
-    expect(values.isSorted())
-}
-
 @test
 fn sortOfAnAlreadySortedArrayKeepsIt() {
     var values: Int[>..] = []
@@ -127,22 +118,62 @@ fn shapeSizes() -> Int[>..] {
     return sizes
 }
 
-@test(arguments: shapeSizes())
-fn sortUnstableAgreesWithSortOnManyShapes(_ size: Int) {
-    // Random, few distinct values, sorted, reversed, all equal, and
-    // an organ pipe: what defeats a quicksort's pivot.
+/// The values sorted by insertion, the plainest sort: what the others are
+/// checked against.
+fn insertionSorted(_ values: Int[>..]) -> Int[>..] {
+    var sorted = values
+    var i = 1
+    while i < sorted.count {
+        let held = sorted[i]
+        var j = i
+        while j > 0 && held < sorted[j - 1] {
+            sorted[j] = sorted[j - 1]
+            j = j - 1
+        }
+
+        sorted[j] = held
+        i = i + 1
+    }
+
+    return sorted
+}
+
+/// Random, few distinct values, in order, reversed, all equal, an organ
+/// pipe, a saw, in order but for one swap, and half in order: what defeats
+/// a quicksort's pivot, and what an adaptive sort finds runs in.
+fn shapes(_ size: Int) -> Int[>..][>..] {
     let up = (0..<size).toArray()
-    let shapes: Int[>..][>..] = [
+    var almost = up
+    if size > 3 {
+        almost.swapAt(1, size - 2)
+    }
+
+    var halfSorted = scrambled(size, 1000)
+    halfSorted[0..<size / 2].sort()
+    return [
         scrambled(size, 1000000), scrambled(size, 3), up, up.map { size - $0 },
-        Int[>..](repeating: 7, count: size), up.map { $0 < size / 2 ? $0 : size - $0 }
+        Int[>..](repeating: 7, count: size), up.map { $0 < size / 2 ? $0 : size - $0 },
+        up.map { $0 % 17 }, almost, halfSorted
     ]
-    for shape in shapes {
+}
+
+@test(arguments: shapeSizes())
+fn everySortAgreesWithInsertionOnManyShapes(_ size: Int) {
+    for shape in shapes(size) {
+        let expected = insertionSorted(shape)
+        var stable = shape
+        stable.sort()
+        expect(stable == expected)
         var unstable = shape
         unstable.sortUnstable()
-        expect(unstable == shape.sorted())
-        var descending = shape
-        descending.sortUnstable(by: (a: Int, b: Int) => a > b)
-        expect(descending == shape.sorted(by: { $0 > $1 }))
+        expect(unstable == expected)
+        let descending = expected.reversed().toArray()
+        var stableBy = shape
+        stableBy.sort(by: { $0 > $1 })
+        expect(stableBy == descending)
+        var unstableBy = shape
+        unstableBy.sortUnstable(by: (a: Int, b: Int) => a > b)
+        expect(unstableBy == descending)
     }
 }
 
@@ -238,4 +269,241 @@ fn anArraySortedIsItselfInOrder() {
 
         expect(sorted.count == values.count)
     }
+}
+
+// Runs in order and in the opposite order, of many lengths one after
+// another: what the stable sort finds and merges.
+@test
+fn sortMergesTheRunsItFinds() {
+    forAll(Gen.number(in: 1...300).array(count: 1...12)) { (lengths: Int[>..]) in
+        var values: Int[>..] = []
+        for (place, length) in lengths.enumerated() {
+            var i = 0
+            while i < length {
+                values.append(place % 2 == 0 ? i * 3 + place : (length - i) * 3 + place)
+                i = i + 1
+            }
+        }
+
+        var sorted = values
+        sorted.sort()
+        expect(sorted == insertionSorted(values))
+    }
+}
+
+// A key computed once for each element orders as comparing the keys does,
+// and keeps the order of equal keys' elements.
+@test
+fn aSortByCachedKeysIsStable() {
+    forAll(Gen.number(in: 0...9999).array(count: 0...300)) { (values: Int[>..]) in
+        var byKey = values
+        byKey.sort(byKey: (value: Int) => value / 1000)
+        var byComparing = values
+        byComparing.sort(by: (a: Int, b: Int) => a / 1000 < b / 1000)
+        expect(byKey == byComparing)
+        var unstable = values
+        unstable.sortUnstable(byKey: (value: Int) => value / 1000)
+        expect(unstable.map { $0 / 1000 } == byComparing.map { $0 / 1000 })
+        expect(insertionSorted(unstable) == insertionSorted(values))
+        expect(values.sorted(byKey: (value: Int) => value / 1000) == byComparing)
+    }
+}
+
+@test
+fn sortByKeyComputesEachKeyOnce() {
+    var words: String[>..] = ["Pear", "fig", "Banana", "apple"]
+    var calls = 0
+    words.sort(byKey: { (word: String) -> String in
+        calls = calls + 1
+        return word.lowercased()
+    })
+
+    expect(words == ["apple", "Banana", "fig", "Pear"])
+    expect(calls == 4)
+}
+
+@derive(Equatable)
+enum Refusal: Error {
+    Refused
+}
+
+// A comparison that throws stops the sort, which throws what it threw,
+// with the array as long as it was.
+@test(arguments: [5, 40, 500])
+fn aComparisonThatThrowsStopsTheSort(_ size: Int) {
+    var compared = 0
+    var values = scrambled(size, 1000)
+    expectThrows(Refusal.Refused) {
+        try values.sort(by: { (a: Int, b: Int) throws -> Bool in
+            compared = compared + 1
+            if compared > size {
+                throw Refusal.Refused
+            }
+
+            return a < b
+        })
+    }
+
+    compared = 0
+    values = scrambled(size, 1000)
+    expectThrows(Refusal.Refused) {
+        try values.sortUnstable(by: { (a: Int, b: Int) throws -> Bool in
+            compared = compared + 1
+            if compared > size {
+                throw Refusal.Refused
+            }
+
+            return a < b
+        })
+    }
+
+    expect(values.count == size)
+}
+
+// The element at the index is the sorted array's, none before it greater
+// and none after it less, whatever the array and the index.
+@test
+fn selectNthOfAnyArrayPartitionsAboutTheIndex() {
+    forAll(Gen.number(in: 0...50).array(count: 1...400).zip(Gen.number(in: 0...399))) { (drawn: (Int[>..], Int)) in
+        let values = drawn.0
+        let index = drawn.1 % values.count
+        var selected = values
+        selected.selectNth(index)
+        let sorted = insertionSorted(values)
+        require(selected[index] == sorted[index])
+        for value in selected[0..<index] {
+            expect(value <= selected[index])
+        }
+
+        for value in selected[index...] {
+            expect(value >= selected[index])
+        }
+
+        var descending = values
+        descending.selectNth(index, by: (a: Int, b: Int) => a > b)
+        expect(descending[index] == sorted[sorted.count - 1 - index])
+    }
+}
+
+// The first k are the k least, in order; the array holds what it did.
+@test
+fn partialSortOfAnyArrayPutsTheLeastFirstInOrder() {
+    forAll(Gen.number(in: -100...100).array(count: 0...400).zip(Gen.number(in: 0...450))) { (drawn: (Int[>..], Int)) in
+        let values = drawn.0
+        let count = drawn.1
+        var partial = values
+        partial.partialSort(count)
+        let sorted = insertionSorted(values)
+        let k = count < values.count ? count : values.count
+        expect(partial[0..<k] == sorted[0..<k])
+        expect(insertionSorted(partial) == sorted)
+        var descending = values
+        descending.partialSort(count, by: (a: Int, b: Int) => a > b)
+        let reversed = sorted.reversed().toArray()
+        expect(descending[0..<k] == reversed[0..<k])
+    }
+}
+
+@test
+fn partialSortOfNoneChangesNothing() {
+    var values: Int[>..] = [3, 1, 2]
+    values.partialSort(0)
+    expect(values == [3, 1, 2])
+    values.partialSort(3)
+    expect(values == [1, 2, 3])
+}
+
+// A heap made, pushed onto and popped from, of any array, gives its
+// elements back greatest first.
+@test
+fn heapOperationsOfAnyArrayKeepAHeap() {
+    forAll(Gen.arbitrary(I16.self).array(count: 0...200)) { (values: I16[>..]) in
+        var heap = values
+        heap.makeHeap()
+        require(heap.isHeap())
+        var n = heap.count
+        while n > 0 {
+            heap[0..<n].popHeap()
+            n = n - 1
+            expect(heap[0..<n].isHeap())
+        }
+
+        var sorted = values
+        sorted.sort()
+        expect(heap == sorted)
+        var pushed: I16[>..] = []
+        for value in values {
+            pushed.append(value)
+            pushed.pushHeap()
+            expect(pushed.isHeap())
+        }
+
+        var least: I16[>..] = []
+        for value in values {
+            least.append(value)
+            least.pushHeap(by: (a: I16, b: I16) => a > b)
+        }
+
+        expect(least.isHeap(by: (a: I16, b: I16) => a > b))
+        if least.count > 0 {
+            expect(least[0] == sorted[0])
+            least.popHeap(by: (a: I16, b: I16) => a > b)
+            expect(least[least.count - 1] == sorted[0])
+        }
+    }
+}
+
+@test
+fn makeHeapByUsesTheOrderGiven() {
+    var words: String[>..] = ["kiwi", "fig", "banana", "pear"]
+    words.makeHeap(by: (a: String, b: String) => a.count < b.count)
+    expect(words[0] == "banana")
+    expect(words.isHeap(by: (a: String, b: String) => a.count < b.count))
+}
+
+// Two arrays in order merged are the two sorted together, the first's
+// elements ahead of their equals in the second.
+@test
+fn mergeOfAnyTwoSortedArraysIsTheirStableSort() {
+    let lists = Gen.number(in: 0...20).array(count: 0...100)
+    forAll(lists.zip(lists)) { (drawn: (Int[>..], Int[>..])) in
+        var merged = insertionSorted(drawn.0)
+        let other = insertionSorted(drawn.1)
+        merged.merge(sorted: other)
+        var both = drawn.0
+        both.append(contentsOf: drawn.1)
+        expect(merged == insertionSorted(both))
+        // Even from the first, odd from the second, equal halved: the
+        // first's go first.
+        var tagged = insertionSorted(drawn.0).map { $0 * 2 }
+        tagged.merge(sorted: other.map { $0 * 2 + 1 }, by: (a: Int, b: Int) => a / 2 < b / 2)
+        expect(tagged == insertionSorted(tagged))
+    }
+}
+
+@test
+fn combinationsChooseInTheOrderOfPlaces() {
+    let letters: String[>..] = ["a", "b", "c", "d"]
+    expect(letters.combinations(ofCount: 2).toArray() == [["a", "b"], ["a", "c"], ["a", "d"], ["b", "c"], ["b", "d"], ["c", "d"]])
+    expect(letters.combinations(ofCount: 0).toArray() == [[]])
+    expect(letters.combinations(ofCount: 4).toArray() == [letters])
+    expect(letters.combinations(ofCount: 5).toArray().count == 0)
+    expect((0..<10).combinations(ofCount: 3).toArray().count == 120)
+}
+
+@test
+fn permutationsArrangeInTheOrderOfPlaces() {
+    expect([1, 2, 3].permutations().toArray() == [[1, 2, 3], [1, 3, 2], [2, 1, 3], [2, 3, 1], [3, 1, 2], [3, 2, 1]])
+    expect([1, 2, 3].permutations(ofCount: 2).toArray() == [[1, 2], [1, 3], [2, 1], [2, 3], [3, 1], [3, 2]])
+    expect([1, 2].permutations(ofCount: 0).toArray() == [[]])
+    expect([1, 2].permutations(ofCount: 3).toArray().count == 0)
+    let empty: Int[>..] = []
+    expect(empty.permutations().toArray() == [[]])
+    expect((0..<6).permutations(ofCount: 3).toArray().count == 120)
+}
+
+@bench
+fn sortUnstableAThousand(_ b: Bencher) {
+    let values = scrambled(1000, 1000000)
+    b.iterate(setup: { values }, { (copy: inout Int[>..]) in copy.sortUnstable() })
 }

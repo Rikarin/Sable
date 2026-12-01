@@ -119,15 +119,17 @@ public static class StackHeaders {
     ///     copies (<see cref="PromoteToStack" />) need none: it is the only
     ///     reference to its elements, which never grow or move, so its count
     ///     is the literal's, its elements are where it made them, and a write
-    ///     is in place. An array of elements with nothing to release is so
-    ///     made when it, the slots it is kept in, and what is borrowed or
-    ///     taken out of one are used for only these.
+    ///     is in place, the element it replaces released; its destroy
+    ///     releases its elements. An array of elements held in registers is
+    ///     so made when it, the slots it is kept in, and what is borrowed or
+    ///     taken out of one are used for only these. A loop over it borrows
+    ///     it (<see cref="BorrowLets" />), into a slot that only reads it.
     /// </summary>
     public static HeaderlessArrays FindArrays(SilFunction function) {
         var literals = function.Blocks.SelectMany(static b => b.Instructions)
             .OfType<BuiltinInst>()
             .Where(static b => b is { Name: "array_literal_stack", Type: ArrayType { Element: var element } }
-                && element.IsTrivial && !SilType.IsIndirect(element) && !SilType.IsInMemory(element))
+                && !SilType.IsIndirect(element) && !SilType.IsInMemory(element))
             .ToList();
         if (literals.Count == 0) {
             return HeaderlessArrays.None;
@@ -161,7 +163,9 @@ public static class StackHeaders {
                 result.Holders[holder] = literal;
             }
 
-            result.Destroys.UnionWith(flow.Destroys);
+            foreach (var destroy in flow.Destroys) {
+                result.Destroys[destroy] = literal;
+            }
         }
 
         return result;
@@ -187,7 +191,8 @@ public static class StackHeaders {
         Push(literal);
         while (pending.TryPop(out var current) && !flow.Reads) {
             if (current is AllocStackInst slot) {
-                flow.Reads = slot.Unmanaged || slot.ElementType is not ArrayType || !Slot(slot);
+                // An unmanaged slot holds a borrow of it (a loop's, BorrowLets): read, never released.
+                flow.Reads = slot.ElementType is not ArrayType || !Slot(slot);
                 continue;
             }
 
@@ -210,7 +215,8 @@ public static class StackHeaders {
 
         // A slot holds this array alone, and it is never stored over another, whose release would read that one's header.
         foreach (var store in stores) {
-            if (!flow.Values.Contains(store.Value) || store.Kind == StoreKind.Assign && MayHold((AllocStackInst)store.Address, store)) {
+            if (!flow.Values.Contains(store.Value)
+                || store.Kind == StoreKind.Assign && store.Address is AllocStackInst { Unmanaged: false } held && MayHold(held, store)) {
                 flow.Reads = true;
                 return flow;
             }
@@ -587,7 +593,8 @@ public sealed class HeaderlessObjects {
 /// <summary>
 ///     The array literals a function makes in its frame with no header
 ///     (<see cref="StackHeaders.FindArrays" />): each its elements alone, the
-///     values and slots that are it, and its destroys, which do nothing.
+///     values and slots that are it, and its destroys, which release its
+///     elements.
 /// </summary>
 public sealed class HeaderlessArrays {
     public static HeaderlessArrays None { get; } = new();
@@ -598,6 +605,6 @@ public sealed class HeaderlessArrays {
     /// <summary>The values that are such an array, and the slots that hold one.</summary>
     public Dictionary<SilValue, BuiltinInst> Holders { get; } = new(ReferenceEqualityComparer.Instance);
 
-    /// <summary>Their uncounted destroys: of elements with nothing to release, nothing.</summary>
-    public HashSet<SilInstruction> Destroys { get; } = new(ReferenceEqualityComparer.Instance);
+    /// <summary>Their uncounted destroys, each of the literal it destroys: its elements released, as many as its operands.</summary>
+    public Dictionary<SilInstruction, BuiltinInst> Destroys { get; } = new(ReferenceEqualityComparer.Instance);
 }

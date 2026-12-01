@@ -440,9 +440,9 @@ public sealed class StackPromotionTests {
     ///     An array literal in the frame that is only counted, read and
     ///     written in place, of elements with nothing to release, is its
     ///     elements alone (#188): no header, the count the literal's, no call
-    ///     to make or destroy it, an index out of range still caught. One
-    ///     grown, iterated (which copies it), handed to a callee, of strings,
-    ///     or built with debug information keeps its header.
+    ///     to make or destroy it, an index out of range still caught; so is
+    ///     one iterated, which the loop borrows. One grown, handed to a
+    ///     callee, or built with debug information keeps its header.
     /// </summary>
     [Fact]
     public void AnArrayLiteralOnlyReadAndWrittenInPlaceIsItsElementsAlone() {
@@ -538,16 +538,74 @@ public sealed class StackPromotionTests {
         Assert.Contains("alloca [3 x i64]", Body(ir, "read"), StringComparison.Ordinal);
         Assert.Contains("alloca [4 x i64]", Body(ir, "written"), StringComparison.Ordinal);
         Assert.Contains("alloca [2 x double]", Body(ir, "turns"), StringComparison.Ordinal);
-        foreach (var function in new[] { "read", "written", "turns", "outOfRange" }) {
+        Assert.Contains("alloca [3 x i64]", Body(ir, "iterated"), StringComparison.Ordinal);
+        foreach (var function in new[] { "read", "written", "turns", "outOfRange", "iterated" }) {
             Assert.DoesNotContain("@sable_stack_array(", Body(ir, function), StringComparison.Ordinal);
             Assert.DoesNotContain("@sable_destroy_uncounted(", Body(ir, function), StringComparison.Ordinal);
         }
 
-        foreach (var function in new[] { "grown", "lent", "iterated" }) {
+        foreach (var function in new[] { "grown", "lent" }) {
             Assert.Contains("@sable_stack_array(", Body(ir, function), StringComparison.Ordinal);
         }
 
         Assert.Contains("@sable_stack_array(", Body(LlvmEmitter.EmitWithDebugInfo(compiled.Sil!, "."), "written"), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    ///     An array literal in the frame of strings or objects is its
+    ///     elements alone too (#188): an element read is retained, one
+    ///     written over released, and its destroy releases what it holds, in
+    ///     order — each deinit where it would have run, nothing leaked.
+    /// </summary>
+    [Fact]
+    public void AnArrayLiteralOfElementsToReleaseIsItsElementsAlone() {
+        var source = Program(
+            """
+            class Noisy {
+                let name: String
+                init(_ name: String) {
+                    self.name = name
+                }
+                deinit {
+                    print("bye \(name)")
+                }
+            }
+
+            @inline(never)
+            fn names(_ s: String) -> Int {
+                let e = [s, s + "!"]
+                var n = 0
+                for x in e {
+                    n = n + x.count
+                }
+                return n + e[1].count
+            }
+
+            @inline(never)
+            fn objects(_ i: Int) -> Int {
+                var g = [Noisy("a\(i)"), Noisy("b")]
+                g[1] = Noisy("c")
+                print("set")
+                return g[0].name.count + g[1].name.count + g.count
+            }
+            """,
+            """
+                print(names("abc"))
+                print(objects(7))
+                print(objects(12))
+            """
+        );
+        var run = AssertAgree(source);
+        Assert.Equal("11\nbye b\nset\nbye a7\nbye c\n5\nbye b\nset\nbye a12\nbye c\n6\n", run.Stdout);
+
+        var ir = Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).LlvmIr!;
+        foreach (var function in new[] { "names", "objects" }) {
+            var start = ir.LastIndexOf("define", ir.IndexOf($"@\"sable.Test.{function}\"(", StringComparison.Ordinal), StringComparison.Ordinal);
+            var body = ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+            Assert.Contains("alloca [2 x ptr]", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("@sable_stack_array(", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("@sable_destroy_uncounted(", body, StringComparison.Ordinal);
+        }
     }
 
     /// <summary>

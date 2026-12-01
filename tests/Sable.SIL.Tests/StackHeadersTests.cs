@@ -206,6 +206,15 @@ public sealed class StackHeadersTests {
                               return total(d)
                           }
 
+                          fn iterated(_ i: Int) -> Int {
+                              let f = [i, 1, 2]
+                              var sum = 0
+                              for x in f {
+                                  sum = sum + x
+                              }
+                              return sum
+                          }
+
                           fn names(_ s: String) -> Int {
                               let e = [s, s]
                               return e.count
@@ -214,15 +223,17 @@ public sealed class StackHeadersTests {
 
     /// <summary>
     ///     An array literal in the frame that is only counted, read and
-    ///     written in place is its elements alone; one grown, handed to a
-    ///     callee, or of elements a destroy releases keeps its header.
+    ///     written in place, or iterated (the loop borrows it), is its
+    ///     elements alone, though they be strings; one grown or handed to a
+    ///     callee keeps its header.
     /// </summary>
     [Theory]
     [InlineData("M.read", true)]
     [InlineData("M.written", true)]
+    [InlineData("M.iterated", true)]
     [InlineData("M.grown", false)]
     [InlineData("M.lent", false)]
-    [InlineData("M.names", false)]
+    [InlineData("M.names", true)]
     public void AnArrayLiteralOnlyReadAndWrittenInPlaceHasNoHeader(string function, bool headerless) {
         var module = Lowered(Arrays, SilPassManager.Default);
         var literals = module.Find(function)!.Blocks.SelectMany(static b => b.Instructions.OfType<BuiltinInst>())

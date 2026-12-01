@@ -838,16 +838,21 @@ its fields alone, the header's bytes left out of the frame (all 16 on a
 is at 16, so that every field stays aligned as on the heap); handed to
 one, it is laid out whole, the header never written. Its destroy is its
 deinits and its fields' releases, inline, with no call to the runtime.
-An array literal in the frame of elements with nothing to release, that
+An array literal in the frame of elements held in registers, that
 nothing copies and that is only counted, read, and written or addressed in
 place — it, the slots it is kept in, and what is borrowed or taken out of
 them — is its elements alone (`StackHeaders.FindArrays`): the only reference
 to elements that never grow or move, its count is the literal's, a constant,
-its index checked against it, and its destroy is nothing. One appended to,
-sliced, iterated (which copies it), handed to a callee or the runtime, of
-elements a destroy releases, or built with debug information keeps its
-header, which the runtime's operations read for the count, the capacity, the
-elements' address and whether they are still in the frame. Inline blocks
+its index checked against it. An element read is retained, one written
+over released where it is, and its destroy releases its elements in order,
+inline (nothing, for elements with nothing to release). A loop over a
+local array borrows it rather than copying it (`BorrowLets`: the loop lets
+go of its slot before the array is destroyed), so one iterated is its
+elements alone too. One appended to, sliced, changed while a loop goes
+over it, handed to a callee or the runtime, of elements of a size known
+only at run time, or built with debug information keeps its header, which
+the runtime's operations read for the count, the capacity, the elements'
+address and whether they are still in the frame. Inline blocks
 keep theirs: every operation on one is the runtime's. The JSON program loses
 187 allocations; the order record of §3.8 loses all of them. A loop of
 100,000 turns that calls a closure capturing its counter, makes an object,

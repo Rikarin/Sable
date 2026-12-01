@@ -478,13 +478,18 @@ public sealed class CliTests {
                             }
                         }
                         """;
+        Assert.Equal("5\n9.0\n6 -9\n7\ntrue\ntrue\n4.0 2\n1002 -3 5\n9\n8.0\n7 true\n1065353216\n42\nx\n3\n10\n21\n42 true\n3\n", RunWithC(fixture, program, bound, "shapes"));
+    }
+
+    /// <summary>What <paramref name="program" /> prints, built with the binding <paramref name="bound" /> and the C of '<paramref name="name" />.c'.</summary>
+    static string RunWithC(PackageFixture fixture, string program, string bound, string name) {
         var result = Pipeline.Compile(
-            [SyntaxTree.Parse(new SourceText(program, "main.sb")), SyntaxTree.Parse(new SourceText(bound, "shapes.sb"))], null, false);
+            [SyntaxTree.Parse(new SourceText(program, "main.sb")), SyntaxTree.Parse(new SourceText(bound, name + ".sb"))], null, false);
         Assert.True(result.Succeeded, string.Join("\n", result.Errors));
 
         var directory = fixture.Root;
-        var cObject = Path.Combine(directory, "shapes.o");
-        using (var compile = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(NativeBuild.CompilerPath, ["-c", Path.Combine(directory, "shapes.c"), "-o", cObject]) { RedirectStandardError = true })!) {
+        var cObject = Path.Combine(directory, name + ".o");
+        using (var compile = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(NativeBuild.CompilerPath, ["-c", Path.Combine(directory, name + ".c"), "-o", cObject]) { RedirectStandardError = true })!) {
             var errors = compile.StandardError.ReadToEnd();
             compile.WaitForExit();
             Assert.True(compile.ExitCode == 0, errors);
@@ -497,7 +502,132 @@ public sealed class CliTests {
         var executable = Path.Combine(directory, "main");
         var linked = NativeObjects.Link([objectFile, runtime, cObject], executable);
         Assert.True(linked.Succeeded, linked.Output);
-        Assert.Equal("5\n9.0\n6 -9\n7\ntrue\ntrue\n4.0 2\n1002 -3 5\n9\n8.0\n7 true\n1065353216\n42\nx\n3\n10\n21\n42 true\n3\n", PackageFixture.Execute(executable).Output);
+        return PackageFixture.Execute(executable).Output;
+    }
+
+    /// <summary>The shapes of webgpu.h and jni.h, trimmed: flags of 'static const' values, chains by 'nextInChain', typedefs of handles.</summary>
+    const string GpuHeader = """
+                             #include <stdint.h>
+                             #include <stddef.h>
+                             typedef uint64_t WGPUFlags;
+                             typedef uint32_t TFlags;
+                             typedef struct WGPUStringView { char const * data; size_t length; } WGPUStringView;
+                             typedef enum WGPUSType { WGPUSType_ShaderSourceSPIRV = 1, WGPUSType_ShaderSourceWGSL = 2, WGPUSType_Force32 = 0x7FFFFFFF } WGPUSType;
+                             typedef struct WGPUChainedStruct { struct WGPUChainedStruct const * next; WGPUSType sType; } WGPUChainedStruct;
+                             typedef WGPUFlags WGPUBufferUsage;
+                             static const WGPUBufferUsage WGPUBufferUsage_None = 0x0000000000000000;
+                             static const WGPUBufferUsage WGPUBufferUsage_MapRead = 0x0000000000000001;
+                             static const WGPUBufferUsage WGPUBufferUsage_Vertex = 0x0000000000000020;
+                             static const WGPUBufferUsage WGPUBufferUsage_Huge = 0x8000000000000000;
+                             typedef TFlags TMode;
+                             static const TMode TMode_Read = 1;
+                             static const TMode TMode_Write = 4;
+                             static const int not_flags = 3;
+                             typedef struct WGPUShaderSourceWGSL { WGPUChainedStruct chain; WGPUStringView code; } WGPUShaderSourceWGSL;
+                             typedef struct WGPUShaderSourceSPIRV { WGPUChainedStruct chain; uint32_t codeSize; } WGPUShaderSourceSPIRV;
+                             typedef struct WGPUBufferDescriptor { WGPUChainedStruct const * nextInChain; WGPUBufferUsage usage; TMode mode; } WGPUBufferDescriptor;
+                             uint64_t describe(WGPUBufferDescriptor const * descriptor);
+
+                             typedef int32_t jint;
+                             typedef struct _jobject* jobject;
+                             typedef jobject jclass;
+                             typedef jclass jthrowable;
+                             struct JNINativeInterface_;
+                             typedef const struct JNINativeInterface_ *JNIEnv;
+                             struct JNINativeInterface_ {
+                                 void *reserved0;
+                                 jint (*GetVersion)(JNIEnv *env);
+                                 jclass (*FindClass)(JNIEnv *env, const char *name);
+                             };
+                             JNIEnv *make_env(void);
+                             jobject make_object(void);
+                             int same(jobject object, jthrowable thrown);
+                             """;
+
+    const string GpuImplementation = """
+                                     #include "gpu.h"
+                                     #include <string.h>
+                                     uint64_t describe(WGPUBufferDescriptor const * descriptor) {
+                                         uint64_t total = descriptor->usage * 1000 + descriptor->mode * 100;
+                                         for (const WGPUChainedStruct *link = descriptor->nextInChain; link; link = link->next) {
+                                             total += link->sType == WGPUSType_ShaderSourceWGSL ? ((const WGPUShaderSourceWGSL *)link)->code.length
+                                                    : link->sType == WGPUSType_ShaderSourceSPIRV ? ((const WGPUShaderSourceSPIRV *)link)->codeSize * 10 : 90000;
+                                         }
+                                         return total;
+                                     }
+                                     static struct _jobject { int v; } object;
+                                     static jint get_version(JNIEnv *env) { return 0x00150000; }
+                                     static jclass find_class(JNIEnv *env, const char *name) { return strcmp(name, "java/lang/Object") == 0 ? &object : 0; }
+                                     static const struct JNINativeInterface_ table = { 0, get_version, find_class };
+                                     static JNIEnv env = &table;
+                                     JNIEnv *make_env(void) { return &env; }
+                                     jobject make_object(void) { return &object; }
+                                     int same(jobject object, jthrowable thrown) { return object == thrown; }
+                                     """;
+
+    [Fact]
+    public void BindgenBindsWebGpuFlagsAndChainsAndJniHandles() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        using var fixture = new PackageFixture();
+        var header = fixture.Write("gpu.h", GpuHeader);
+        var bound = Bindgen.Generate(header, Bindgen.ModuleNameFor(header), []);
+
+        // 'static const' values of a typedef of the header's '…Flags' integer are flags, as wide as it.
+        Assert.Contains("@flags\npublic enum WGPUBufferUsage: U64 {\n    WGPUBufferUsage_None = 0\n", bound, StringComparison.Ordinal);
+        Assert.Contains("    WGPUBufferUsage_Huge = 9223372036854775808\n", bound, StringComparison.Ordinal);
+        Assert.Contains("@flags\npublic enum TMode: U32 {\n    TMode_Read = 1\n    TMode_Write = 4\n}", bound, StringComparison.Ordinal);
+        Assert.DoesNotContain("not_flags", bound, StringComparison.Ordinal);
+        Assert.Contains("public var usage: WGPUBufferUsage = []", bound, StringComparison.Ordinal);
+        // A struct starting with the chain's header is held by a chain, its 'sType' the one its name says.
+        Assert.Contains("public struct WGPUShaderSourceWGSL: Chainable {\n    public var chain: WGPUChainedStruct = WGPUChainedStruct(sType: .WGPUSType_ShaderSourceWGSL)", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct WGPUShaderSourceSPIRV: Chainable {\n    public var chain: WGPUChainedStruct = WGPUChainedStruct(sType: .WGPUSType_ShaderSourceSPIRV)", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct WGPUChainedStruct {", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct WGPUBufferDescriptor {", bound, StringComparison.Ordinal);
+        Assert.Contains("nextInChain = next.cast(to: WGPUChainedStruct.self)", bound, StringComparison.Ordinal);
+        Assert.DoesNotContain("pNext =", bound, StringComparison.Ordinal);
+        // A typedef of a handle is the handle, under its other name.
+        Assert.Contains("public alias jclass = jobject", bound, StringComparison.Ordinal);
+        Assert.Contains("public alias jthrowable = jclass", bound, StringComparison.Ordinal);
+        Assert.Contains("RawPtr<CChar>) -> jclass>", bound, StringComparison.Ordinal);
+        Assert.DoesNotContain("_jobject", bound, StringComparison.Ordinal);
+
+        fixture.Write("gpu.c", GpuImplementation);
+        const string program = """
+                               module Main
+
+                               import Sable.Interop
+                               import Gpu
+
+                               fn main() {
+                                   var wgsl = WGPUShaderSourceWGSL(code: WGPUStringView(data: RawPtr<CChar>.null, length: 7))
+                                   var spirv = WGPUShaderSourceSPIRV(codeSize: 5)
+                                   let described = Memory.withPointer(to: &spirv) { (second: RawPtr<WGPUShaderSourceSPIRV>) -> U64 in
+                                       wgsl.chain.next = second.cast(to: WGPUChainedStruct.self)
+                                       return Memory.withPointer(to: &wgsl) { (first: RawPtr<WGPUShaderSourceWGSL>) -> U64 in
+                                           var descriptor = WGPUBufferDescriptor(usage: [.WGPUBufferUsage_MapRead, .WGPUBufferUsage_Vertex], mode: [.TMode_Write])
+                                           descriptor.chain(first)
+                                           return Memory.withPointer(to: &descriptor) { (d: RawPtr<WGPUBufferDescriptor>) -> U64 in
+                                               unsafe { return describe(d) }
+                                           }
+                                       }
+                                   }
+                                   print(described)
+                                   print(WGPUBufferDescriptor().usage == [])
+                                   unsafe {
+                                       let env = make_env()
+                                       let table = env.load().load()
+                                       print(table.GetVersion.function()(env))
+                                       let found = "java/lang/Object".withCString { (name: CStr) -> jclass in
+                                           unsafe { return table.FindClass.function()(env, name.pointer) }
+                                       }
+                                       print("\(found == make_object()) \(same(make_object(), found)) \(jthrowable.null.isNull)")
+                                   }
+                               }
+                               """;
+        Assert.Equal("33457\ntrue\n1376256\ntrue 1 true\n", RunWithC(fixture, program, bound, "gpu"));
     }
 
     [Fact]

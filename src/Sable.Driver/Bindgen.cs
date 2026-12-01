@@ -47,14 +47,22 @@ public sealed class BindgenException(string message) : Exception(message);
 ///         An enum whose name has <c>FlagBits</c> in it is a <c>@flags</c>
 ///         enum, and a <c>…Flags</c> typedef of an integer is an alias of
 ///         its <c>…FlagBits</c>; a 64-bit one is the typedef's <c>static
-///         const</c> values. Another named enum is a struct of the integer,
-///         its constants static properties of it, as C's enum may hold any
-///         value. A typedef of a pointer to a struct the header never
-///         defines (Vulkan's <c>VK_DEFINE_HANDLE</c>) is a handle: a struct of
-///         the pointer, a type of its own. A struct that starts with
-///         <c>sType</c> and <c>pNext</c> is <c>Chainable</c>: its
-///         <c>sType</c> is the constant its name says, and <c>chain</c> puts
-///         another chainable struct after it.
+///         const</c> values, and so is a typedef of the header's
+///         <c>…Flags</c> integer that has such values (WebGPU's
+///         <c>typedef WGPUFlags WGPUBufferUsage</c>). Another named enum is a
+///         struct of the integer, its constants static properties of it, as
+///         C's enum may hold any value. A typedef of a pointer to a struct
+///         the header never defines (Vulkan's <c>VK_DEFINE_HANDLE</c>) is a
+///         handle: a struct of the pointer, a type of its own; a typedef of a
+///         handle (JNI's <c>typedef jobject jclass</c>) an alias of it. A
+///         struct that starts with <c>sType</c> and <c>pNext</c> is
+///         <c>Chainable</c>: its <c>sType</c> is the constant its name says,
+///         and <c>chain</c> puts another chainable struct after it. So is
+///         one that starts with a chain's header — a struct of a pointer to
+///         itself and an enum, WebGPU's <c>WGPUChainedStruct</c> — whose
+///         enum is the constant its name says; and a struct with a pointer
+///         to such a header (<c>nextInChain</c>) has <c>chain</c>, putting a
+///         chainable struct first in its chain.
 ///     </para>
 ///     <para>
 ///         A function <c>…Get&lt;Handle&gt;ProcAddr(handle, name)</c> loads
@@ -121,6 +129,10 @@ public static partial class Bindgen {
     /// <summary>A handle C passes to its functions to say which object: <c>VK_DEFINE_HANDLE(VkDevice)</c>.</summary>
     [GeneratedRegex(@"\b[A-Z][A-Z0-9]*_DEFINE_HANDLE\((\w+)\)")]
     private static partial Regex DispatchableHandle();
+
+    /// <summary>The integer a header's flags are of: <c>VkFlags64</c>, <c>WGPUFlags</c>.</summary>
+    [GeneratedRegex(@"^\w*Flags\d*$")]
+    private static partial Regex FlagsInteger();
 
     /// <summary>A loader of a handle's functions: <c>vkGetDeviceProcAddr</c>.</summary>
     [GeneratedRegex(@"^\w*Get([A-Z]\w*)ProcAddr$")]
@@ -238,22 +250,33 @@ public static partial class Bindgen {
         // Handles: a typedef of a pointer to a struct nothing defines.
         var dispatchable = DispatchableHandle().Matches(headerText).Select(static m => m.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
         var handles = new List<string>();
+        var handleAliases = new List<(string Alias, string Of)>();
+        var ownTypedefs = new HashSet<string>(StringComparer.Ordinal);
         foreach (var node in own.Where(static n => Kind(n) == "TypedefDecl" && n["name"] is not null)) {
             var name = node["name"]!.GetValue<string>();
             var spelled = Strip(node["type"]!["qualType"]!.GetValue<string>());
+            ownTypedefs.Add(name);
             if (spelled.StartsWith("struct ", StringComparison.Ordinal) && spelled.EndsWith('*') && !spelled[..^1].Contains('*')
                 && !context.StructByName.ContainsKey(spelled[..^1].Trim())) {
                 context.Named[name] = Mapped.Of(Identifier(name)) with { Pointer = true };
                 context.Kinds[Identifier(name)] = Declared.Handle;
                 handles.Add(name);
+            } else if (handles.Contains(spelled) || handleAliases.Exists(a => a.Alias == spelled)) {
+                // Another name of a handle, JNI's 'typedef jobject jclass': the same type.
+                context.Named[name] = Mapped.Of(Identifier(name)) with { Pointer = true };
+                context.Kinds[Identifier(name)] = Declared.Handle;
+                handleAliases.Add((name, spelled));
             }
         }
 
-        // 64-bit flags: a typedef of a 64-bit integer, named '…FlagBits…', and its 'static const' values.
+        // Flags of 'static const' values: a typedef of an integer, named '…FlagBits…' (Vulkan's
+        // 64-bit ones) or of the header's '…Flags' integer (WebGPU's 'typedef WGPUFlags WGPUBufferUsage').
         var wideFlags = new Dictionary<string, List<(string Name, string Value)>>(StringComparer.Ordinal);
         foreach (var node in own.Where(static n => Kind(n) == "VarDecl" && n["storageClass"]?.GetValue<string>() == "static")) {
             var type = Strip(node["type"]!["qualType"]!.GetValue<string>());
-            if (type.Contains("FlagBits", StringComparison.Ordinal) && context.Typedefs.ContainsKey(type) && FirstValue(node) is { } value) {
+            if (context.Typedefs.TryGetValue(type, out var flagType) && FirstValue(node) is { } value
+                && (type.Contains("FlagBits", StringComparison.Ordinal)
+                    || (ownTypedefs.Contains(type) && FlagsInteger().IsMatch(Strip(flagType["type"]!["qualType"]!.GetValue<string>()))))) {
                 if (!wideFlags.TryGetValue(type, out var list)) {
                     wideFlags[type] = list = [];
                     context.Kinds[Identifier(type)] = Declared.Flags;
@@ -379,7 +402,8 @@ public static partial class Bindgen {
 
         foreach (var (name, values) in wideFlags) {
             var sable = Identifier(name);
-            body.Append(CultureInfo.InvariantCulture, $"\n/// C's 64-bit flags '{name}': any set of them.\n@flags\npublic enum {sable}: U64 {{\n");
+            var bits = Layout(name, context, 0).Size switch { 1 => 8, 2 => 16, 4 => 32, _ => 64 };
+            body.Append(CultureInfo.InvariantCulture, $"\n/// C's {bits}-bit flags '{name}': any set of them.\n@flags\npublic enum {sable}: U{bits} {{\n");
             foreach (var (constant, value) in values.Where(v => bound.Add(v.Name))) {
                 body.Append(CultureInfo.InvariantCulture, $"    {Identifier(constant)} = {value}\n");
             }
@@ -415,6 +439,10 @@ public static partial class Bindgen {
                 """);
         }
 
+        foreach (var (alias, of) in handleAliases) {
+            body.Append(CultureInfo.InvariantCulture, $"\n/// C's '{alias}': another name of '{of}'.\npublic alias {Identifier(alias)} = {Identifier(of)}\n");
+        }
+
         // Function-pointer typedefs: the CFunction type, by their name.
         foreach (var node in own.Where(static n => Kind(n) == "TypedefDecl" && n["name"] is not null)) {
             var name = node["name"]!.GetValue<string>();
@@ -432,6 +460,26 @@ public static partial class Bindgen {
         // Which types pointers name is known once which structs are bound is.
         context.Opaque.Clear();
         var chained = false;
+
+        // WebGPU's chains: a header of two fields, the next header and an enum saying what follows it
+        // ('WGPUChainedStruct'); a struct starting with a header is one a chain holds, and one with a
+        // pointer to a header ('nextInChain') starts a chain. Vulkan's 'sType' and 'pNext' are below.
+        var headers = new Dictionary<string, (string Next, string SType, string Enum)>(StringComparer.Ordinal);
+        foreach (var node in structs.Where(n => n["tagUsed"]!.GetValue<string>() == "struct" && !unbindable.ContainsKey(n["id"]!.GetValue<string>()))) {
+            var name = context.Structs[node["id"]!.GetValue<string>()];
+            var fields = node["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl").ToList() ?? [];
+            if (fields.Count != 2 || fields.Exists(static f => f["isBitfield"] is not null || f["name"]?.GetValue<string>() is not { Length: > 0 })
+                || fields[0]["name"]!.GetValue<string>() == "sType") {
+                continue;
+            }
+
+            var types = fields.Select(f => MapField(f, context, unbindable).Sable!).ToList();
+            var next = types.IndexOf($"RawPtr<{name}>");
+            if (next >= 0 && context.Kinds.GetValueOrDefault(types[1 - next]) == Declared.Enum) {
+                headers[name] = (Identifier(fields[next]["name"]!.GetValue<string>()), Identifier(fields[1 - next]["name"]!.GetValue<string>()), types[1 - next]);
+            }
+        }
+
         foreach (var node in structs) {
             var id = node["id"]!.GetValue<string>();
             var name = context.Structs[id];
@@ -449,9 +497,24 @@ public static partial class Bindgen {
             var sType = fields is [{ } first, { } second, ..] && first["name"]?.GetValue<string>() == "sType" && second["name"]?.GetValue<string>() == "pNext"
                 ? StructureType(name, MapField(first, context, unbindable).Sable!, context)
                 : null;
-            var chainable = fields is [{ } f0, { } f1, ..] && f0["name"]?.GetValue<string>() == "sType" && f1["name"]?.GetValue<string>() == "pNext"
-                            && MapField(f1, context, unbindable).Sable == "RawPtr<Opaque>";
-            chained |= chainable;
+            var pNext = fields is [{ } f0, { } f1, ..] && f0["name"]?.GetValue<string>() == "sType" && f1["name"]?.GetValue<string>() == "pNext"
+                        && MapField(f1, context, unbindable).Sable == "RawPtr<Opaque>";
+            var chainable = pNext;
+
+            // WebGPU's: held by a chain when it starts with a header, starting one when it points at one.
+            string? held = null;
+            if (fields is [{ } head, ..] && head["isBitfield"] is null && headers.TryGetValue(MapField(head, context, unbindable).Sable!, out var header)) {
+                var heldType = StructureType(name, header.Enum, context);
+                held = heldType is null ? "" : $"{MapField(head, context, unbindable).Sable}({header.SType}: .{heldType})";
+                chainable = true;
+            }
+
+            var starts = headers.ContainsKey(name) || fields.Exists(static f => f["name"]?.GetValue<string>() == "chain")
+                ? null
+                : fields.Where(static f => f["isBitfield"] is null && f["name"]?.GetValue<string>() is { Length: > 0 })
+                    .Select(f => ((string Field, string Header)?)(Identifier(f["name"]!.GetValue<string>()), MapField(f, context, unbindable).Sable!))
+                    .FirstOrDefault(f => f!.Value.Header.StartsWith("RawPtr<", StringComparison.Ordinal) && headers.ContainsKey(f.Value.Header[7..^1]));
+            chained |= chainable || starts is not null;
             body.Append(CultureInfo.InvariantCulture, $"\npublic struct {name}{(chainable ? ": Chainable" : "")} {{\n");
             var accessors = new StringBuilder();
             var units = 0;
@@ -474,12 +537,12 @@ public static partial class Bindgen {
 
                 var fieldName = field["name"]?.GetValue<string>() is { Length: > 0 } given ? Identifier(given) : "_";
                 var type = MapField(field, context, unbindable).Sable!;
-                var zero = f == 0 && sType is not null ? $".{sType}" : Zero(type, context);
+                var zero = f == 0 && sType is not null ? $".{sType}" : f == 0 && held is { Length: > 0 } ? held : Zero(type, context);
                 body.Append(CultureInfo.InvariantCulture, $"    public var {fieldName}: {type} = {zero}\n");
             }
 
             body.Append(accessors);
-            if (chainable) {
+            if (pNext) {
                 body.Append("""
 
                         /// Puts 'next' after this struct in its chain, in place of what 'pNext' pointed at.
@@ -490,17 +553,28 @@ public static partial class Bindgen {
                     """);
             }
 
+            if (starts is ({ } startField, { } pointer)) {
+                body.Append(CultureInfo.InvariantCulture, $$"""
+
+                        /// Puts 'next' first in this struct's chain, in place of what '{{startField}}' pointed at.
+                        public mutating fn chain<T: Chainable>(_ next: RawPtr<T>) {
+                            {{startField}} = next.cast(to: {{pointer[7..^1]}}.self)
+                        }
+
+                    """);
+            }
+
             body.Append("}\n");
         }
 
         if (chained) {
-            body.Append("\n/// A struct that starts with 'sType' and 'pNext': one a chain of them can hold.\npublic protocol Chainable { }\n");
+            body.Append("\n/// A struct that starts with 'sType' and 'pNext', or with a chained struct's header: one a chain of them can hold.\npublic protocol Chainable { }\n");
         }
 
         // A struct's other name: 'typedef struct point Point'.
         foreach (var node in own.Where(static n => Kind(n) == "TypedefDecl" && n["name"] is not null)) {
             var inner = node["inner"]?[0];
-            var id = inner?["ownedTagDecl"]?["id"]?.GetValue<string>() ?? inner?["inner"]?[0]?["decl"]?["id"]?.GetValue<string>() ?? inner?["decl"]?["id"]?.GetValue<string>();
+            var id = OwnedTag(inner) ?? inner?["inner"]?[0]?["decl"]?["id"]?.GetValue<string>() ?? inner?["decl"]?["id"]?.GetValue<string>();
             var alias = Identifier(node["name"]!.GetValue<string>());
             if (id is not null && !unbindable.ContainsKey(id) && (context.Structs.TryGetValue(id, out var named) || context.Enums.TryGetValue(id, out named)) && alias != named
                 && !node["type"]!["qualType"]!.GetValue<string>().Contains('*') && !context.Structs.ContainsValue(alias) && !context.Enums.ContainsValue(alias)) {
@@ -621,8 +695,15 @@ public static partial class Bindgen {
         }
 
         var id = node["id"]!.GetValue<string>();
-        return own.Skip(at + 1).FirstOrDefault(t => Kind(t) == "TypedefDecl" && t["inner"]?[0]?["ownedTagDecl"]?["id"]?.GetValue<string>() == id)?["name"]?.GetValue<string>();
+        return own.Skip(at + 1).FirstOrDefault(t => Kind(t) == "TypedefDecl" && OwnedTag(t["inner"]?[0]) == id)?["name"]?.GetValue<string>();
     }
+
+    /// <summary>
+    ///     The struct, union or enum a typedef declares as it names it: clang's
+    ///     <c>ownedTagDecl</c>, or, in newer clangs (23), the type's <c>decl</c> where it is <c>isTagOwned</c>.
+    /// </summary>
+    static string? OwnedTag(JsonNode? type) =>
+        type?["ownedTagDecl"]?["id"]?.GetValue<string>() ?? (type?["isTagOwned"] is not null ? type["decl"]?["id"]?.GetValue<string>() : null);
 
     /// <summary>The first integer value under a node: a constant's initial value.</summary>
     static string? FirstValue(JsonObject node) {
@@ -642,7 +723,8 @@ public static partial class Bindgen {
     /// <summary>
     ///     A chained struct's 'sType' constant: the case of the enum whose
     ///     name, its words joined, is the struct's after the enum's own name
-    ///     (<c>VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO</c> for <c>VkInstanceCreateInfo</c>).
+    ///     (<c>VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO</c> for <c>VkInstanceCreateInfo</c>),
+    ///     or the enum's name and the rest of the struct's (<c>WGPUSType_ShaderSourceWGSL</c>).
     /// </summary>
     static string? StructureType(string structure, string enumName, Context context) {
         if (!context.Cases.TryGetValue(enumName, out var cases)) {
@@ -665,6 +747,12 @@ public static partial class Bindgen {
             var key = @case.Replace("_", "", StringComparison.Ordinal).ToLowerInvariant();
             var at = key.IndexOf(stem, StringComparison.Ordinal);
             if (at > 0 && key.Remove(at, stem.Length) == wanted) {
+                return @case;
+            }
+
+            // The enum's name and the struct's after its prefix: 'WGPUSType_ShaderSourceWGSL' for 'WGPUShaderSourceWGSL'.
+            if (@case.StartsWith(enumName + "_", StringComparison.Ordinal) && @case[(enumName.Length + 1)..] is { Length: > 0 } rest
+                && structure.Length > rest.Length && structure.EndsWith(rest, StringComparison.Ordinal) && enumName.StartsWith(structure[..^rest.Length], StringComparison.Ordinal)) {
                 return @case;
             }
         }
@@ -980,7 +1068,7 @@ public static partial class Bindgen {
         if (context.Typedefs.TryGetValue(spelled, out var typedef)) {
             // A typedef of a struct or enum is that struct or enum, by clang's id.
             var inner = typedef["inner"]?[0];
-            var declared = inner?["ownedTagDecl"]?["id"]?.GetValue<string>() ?? inner?["inner"]?[0]?["decl"]?["id"]?.GetValue<string>();
+            var declared = OwnedTag(inner) ?? inner?["inner"]?[0]?["decl"]?["id"]?.GetValue<string>() ?? inner?["decl"]?["id"]?.GetValue<string>();
             if (declared is not null && context.Structs.TryGetValue(declared, out var record)) {
                 return unbindable.ContainsKey(declared) ? Mapped.No($"{record}, which is not bound") : Struct(record, context);
             }
@@ -1124,7 +1212,7 @@ public static partial class Bindgen {
 
         if (context.Typedefs.TryGetValue(spelled, out var typedef)) {
             var inner = typedef["inner"]?[0];
-            var declared = inner?["ownedTagDecl"]?["id"]?.GetValue<string>() ?? inner?["inner"]?[0]?["decl"]?["id"]?.GetValue<string>();
+            var declared = OwnedTag(inner) ?? inner?["inner"]?[0]?["decl"]?["id"]?.GetValue<string>() ?? inner?["decl"]?["id"]?.GetValue<string>();
             if (declared is not null && context.Records.TryGetValue(declared, out var record)) {
                 return RecordLayout(record, context, depth + 1);
             }

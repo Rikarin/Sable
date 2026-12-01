@@ -308,7 +308,12 @@ the struct — a function pointer a `CFunction`, `...` is `CVarArg...`, and a
 function given a pointer is `unsafe` (docs/06, "Calling C", has an example). An
 array in a struct is an inline array (`CFloat[4]`), a union its storage with a
 property for each member, and bit-fields the units C packs them in, each by
-value; what cannot cross (`va_list`) is listed in a comment. `sable bindgen --cpp` binds C++ headers
+value. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
+`static const` values of a `…Flags` typedef), a typedef of a pointer to a
+struct C never defines a handle type of its own (and a typedef of one an
+alias), structs chained by `sType`/`pNext` or by WebGPU's `nextInChain`
+`Chainable`, and each `…Get<Handle>ProcAddr` loads a table of that handle's
+functions; what cannot cross (`va_list`) is listed in a comment. `sable bindgen --cpp` binds C++ headers
 the same way, through a C++ shim it writes beside the module (docs/06,
 "Calling C++"). `sable toolchain` installs
 toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded

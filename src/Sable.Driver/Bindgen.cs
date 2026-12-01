@@ -74,6 +74,22 @@ public sealed class BindgenException(string message) : Exception(message);
 ///         table's.
 ///     </para>
 ///     <para>
+///         An interface table, JNI's: a typedef <c>T</c> of a pointer to a
+///         struct of function pointers, each given <c>T *</c> first
+///         (<c>typedef const struct JNINativeInterface_ *JNIEnv</c>), makes
+///         <c>T *</c> a type <c>T</c> of its own, with a method of each
+///         function: <c>env.FindClass(name)</c> is C's
+///         <c>(*env)-&gt;FindClass(env, name)</c>.
+///     </para>
+///     <para>
+///         Several headers are bound as one module, their types shared: the
+///         NDK's <c>android/native_window_jni.h</c> with <c>jni.h</c>. With
+///         <c>objc</c> they are Objective-C's: each class and protocol is a
+///         struct of an object's pointer with a method of each message it
+///         takes, sent through <c>objc_msgSend</c> declared of the message's
+///         C type.
+///     </para>
+///     <para>
 ///         C's own types are Sable.Interop's names for them (<c>CInt</c>,
 ///         <c>CLong</c>, <c>CChar</c>, <c>CSize</c>), so a <c>long</c> has
 ///         each platform's width whichever the bindings were made on. The
@@ -85,31 +101,72 @@ public sealed class BindgenException(string message) : Exception(message);
 public static partial class Bindgen {
     /// <summary>The Sable source binding <paramref name="header" />, as module <paramref name="module" />.</summary>
     /// <param name="clangArguments">More for clang: include directories (<c>-I</c>), definitions (<c>-D</c>).</param>
-    public static string Generate(string header, string module, IReadOnlyList<string> clangArguments) {
-        if (!File.Exists(header)) {
-            throw new BindgenException($"no such file '{header}'");
-        }
+    public static string Generate(string header, string module, IReadOnlyList<string> clangArguments) =>
+        Generate([header], module, clangArguments, objc: false);
 
-        var start = new ProcessStartInfo(NativeBuild.CompilerPath) { RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (var argument in (string[])["-Xclang", "-ast-dump=json", "-fsyntax-only", "-x", "c", ..clangArguments, header]) {
-            start.ArgumentList.Add(argument);
-        }
-
-        NativeBuild.LogCommand(start.FileName, [..start.ArgumentList]);
-        string json;
-        try {
-            using var process = Process.Start(start) ?? throw new BindgenException($"could not run '{NativeBuild.CompilerPath}'");
-            var errors = process.StandardError.ReadToEndAsync();
-            json = process.StandardOutput.ReadToEnd();
-            process.WaitForExit();
-            if (process.ExitCode != 0) {
-                throw new BindgenException($"clang could not read '{header}':\n{errors.Result.TrimEnd()}");
+    /// <summary>
+    ///     The Sable source binding <paramref name="headers" /> together, as one
+    ///     module: what each declares, its types shared (JNI's <c>jni.h</c> and
+    ///     the NDK's <c>android/native_window_jni.h</c>, which uses them).
+    /// </summary>
+    /// <param name="objc">The headers are Objective-C's: their classes and protocols are bound too.</param>
+    public static string Generate(IReadOnlyList<string> headers, string module, IReadOnlyList<string> clangArguments, bool objc) {
+        foreach (var header in headers) {
+            if (!File.Exists(header)) {
+                throw new BindgenException($"no such file '{header}'");
             }
-        } catch (System.ComponentModel.Win32Exception) {
-            throw new BindgenException($"cannot run '{NativeBuild.CompilerPath}', which reads the header; set CC to a clang");
         }
 
-        return FromAst(JsonNode.Parse(json, documentOptions: new() { MaxDepth = 4096 })!.AsObject(), File.ReadAllText(header), Path.GetFileName(header), module);
+        // Several headers are read as one unit that includes each.
+        var umbrella = headers.Count > 1 ? Directory.CreateTempSubdirectory("sable-bindgen-") : null;
+        try {
+            var unit = headers[0];
+            if (umbrella is not null) {
+                unit = Path.Combine(umbrella.FullName, objc ? "bindgen.m" : "bindgen.c");
+                File.WriteAllText(unit, string.Concat(headers.Select(static h => $"#include \"{Path.GetFullPath(h).Replace('\\', '/')}\"\n")));
+            }
+
+            List<string> arguments = ["-Xclang", "-ast-dump=json", "-fsyntax-only", "-x", objc ? "objective-c" : "c"];
+
+            // Objective-C is Apple's: clang reads it for Windows' target as for
+            // none (clang 23 crashes dumping it), and the headers are Apple's.
+            if (objc && !OperatingSystem.IsMacOS() && !clangArguments.Any(static a => a.StartsWith("--target", StringComparison.Ordinal) || a == "-target")) {
+                arguments.Add("--target=arm64-apple-macosx14");
+            }
+
+            var start = new ProcessStartInfo(NativeBuild.CompilerPath) { RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var argument in (string[])[..arguments, ..clangArguments, unit]) {
+                start.ArgumentList.Add(argument);
+            }
+
+            NativeBuild.LogCommand(start.FileName, [..start.ArgumentList]);
+            string json;
+            try {
+                using var process = Process.Start(start) ?? throw new BindgenException($"could not run '{NativeBuild.CompilerPath}'");
+                var errors = process.StandardError.ReadToEndAsync();
+                json = process.StandardOutput.ReadToEnd();
+                process.WaitForExit();
+                if (process.ExitCode != 0) {
+                    throw new BindgenException($"clang could not read '{string.Join("', '", headers)}':\n{errors.Result.TrimEnd()}");
+                }
+            } catch (System.ComponentModel.Win32Exception) {
+                throw new BindgenException($"cannot run '{NativeBuild.CompilerPath}', which reads the header; set CC to a clang");
+            }
+
+            var root = JsonNode.Parse(json, documentOptions: new() { MaxDepth = 4096 })!.AsObject();
+            var sources = headers.Select(static h => new Source(Path.GetFullPath(h), File.ReadAllText(h))).ToList();
+            return FromAst(root, sources, umbrella is not null, string.Join(", ", headers.Select(Path.GetFileName)), module);
+        } finally {
+            umbrella?.Delete(true);
+        }
+    }
+
+    /// <summary>A header bound: its full path and its text.</summary>
+    sealed record Source(string Path, string Text) {
+        byte[]? _bytes;
+
+        /// <summary>Its text as clang's offsets count it, in bytes.</summary>
+        public byte[] Bytes => _bytes ??= Encoding.UTF8.GetBytes(Text);
     }
 
     /// <summary>The module name a header's file name suggests: <c>my_lib.h</c> is <c>MyLib</c>.</summary>
@@ -188,13 +245,29 @@ public static partial class Bindgen {
 
         /// <summary>The cases of each enum the binding declares, by its Sable name.</summary>
         public readonly Dictionary<string, List<string>> Cases = new(StringComparer.Ordinal);
+
+        /// <summary>
+        ///     Interface tables, JNI's: the typedef (<c>JNIEnv</c>) of a pointer to
+        ///     a table whose functions are given a pointer to it first
+        ///     (<c>JNIEnv *</c>), with the table's struct.
+        /// </summary>
+        public readonly Dictionary<string, JsonObject> Interfaces = new(StringComparer.Ordinal);
+
+        /// <summary>Objective-C's classes and protocols, every one clang saw, by name.</summary>
+        public readonly Dictionary<string, JsonObject> ObjCClasses = new(StringComparer.Ordinal);
+
+        public readonly Dictionary<string, JsonObject> ObjCProtocols = new(StringComparer.Ordinal);
+
+        /// <summary>Those the binding declares a type for: the headers' own.</summary>
+        public readonly HashSet<string> ObjCBound = new(StringComparer.Ordinal);
     }
 
     /// <summary>A function bound: for the dispatch tables.</summary>
     sealed record BoundFunction(string Name, string SableName, List<(string Name, string Type)> Parameters, string? Result, string? FirstType);
 
-    static string FromAst(JsonObject root, string headerText, string headerName, string module) {
+    static string FromAst(JsonObject root, List<Source> sources, bool several, string headerName, string module) {
         var context = new Context();
+        var headerText = string.Join("\n", sources.Select(static s => s.Text));
         var all = root["inner"]?.AsArray().OfType<JsonObject>().ToList() ?? [];
         foreach (var node in all.Where(static n => Kind(n) == "TypedefDecl" && n["name"] is not null)) {
             context.Typedefs[node["name"]!.GetValue<string>()] = node;
@@ -205,8 +278,20 @@ public static partial class Bindgen {
         }
 
         // The header's own declarations: clang marks those of an included
-        // file with where it was included from.
-        var own = all.Where(static n => n["loc"]?["includedFrom"] is null && n["loc"]?["expansionLoc"]?["includedFrom"] is null && n["isImplicit"] is null).ToList();
+        // file with where it was included from. Of several headers, those
+        // in any of them, wherever it was included from.
+        var files = Files(all);
+        var sourceOf = new Dictionary<JsonObject, Source>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < all.Count; i++) {
+            var path = files[i] is { Length: > 0 } file ? FullPath(file) : null;
+            if (sources.Find(s => path is not null && string.Equals(s.Path, path, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) is { } source) {
+                sourceOf[all[i]] = source;
+            } else if (!several && all[i]["loc"]?["includedFrom"] is null && all[i]["loc"]?["expansionLoc"]?["includedFrom"] is null) {
+                sourceOf[all[i]] = sources[0];
+            }
+        }
+
+        var own = all.Where(n => n["isImplicit"] is null && sourceOf.ContainsKey(n)).ToList();
 
         var output = new StringBuilder();
         output.Append(CultureInfo.InvariantCulture, $"// Generated by `sable bindgen` from {headerName}: what C declares there that Sable can call.\n");
@@ -244,6 +329,45 @@ public static partial class Bindgen {
                 context.Kinds[Identifier(name)] = name.Contains("FlagBits", StringComparison.Ordinal) ? Declared.Flags : Declared.Enum;
             } else {
                 context.EnumIds.Add(id);
+            }
+        }
+
+        // Interface tables, JNI's: a typedef 'T' of a pointer to one of the header's structs, each
+        // field of which is a pointer, and whose functions are given 'T *' first ('JNIEnv *env').
+        foreach (var node in own.Where(static n => Kind(n) == "TypedefDecl" && n["name"] is not null)) {
+            var name = node["name"]!.GetValue<string>();
+            var spelled = Strip(node["type"]!["qualType"]!.GetValue<string>());
+            if (!spelled.StartsWith("struct ", StringComparison.Ordinal) || !spelled.EndsWith('*') || spelled[..^1].Contains('*')
+                || !context.StructByName.TryGetValue(spelled[..^1].Trim(), out var table)) {
+                continue;
+            }
+
+            var record = own.FirstOrDefault(n => Kind(n) == "RecordDecl" && n["completeDefinition"] is not null && n["id"] is { } id && context.Structs.GetValueOrDefault(id.GetValue<string>()) == table);
+            var fields = record?["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl").ToList() ?? [];
+            if (fields.Count > 0 && fields.TrueForAll(static f => Strip(f["type"]!["qualType"]!.GetValue<string>()) is var t && (t.EndsWith('*') || t.Contains("(*)", StringComparison.Ordinal)) && f["isBitfield"] is null)
+                && fields.Exists(f => FunctionPointer().Match(Strip(f["type"]!["qualType"]!.GetValue<string>())) is { Success: true } function
+                                      && SplitParameters(function.Groups[2].Value) is [{ } first, ..] && Strip(first) == name + " *")) {
+                context.Interfaces[name] = record!;
+                context.Kinds[Identifier(name)] = Declared.Handle;
+            }
+        }
+
+        // Objective-C's classes and protocols: a type of each the headers declare, any other an object.
+        foreach (var node in all) {
+            // '@class C' and '@protocol P;' declare them too, with nothing in them.
+            if (Kind(node) is "ObjCInterfaceDecl" && node["name"]?.GetValue<string>() is { } objcClass
+                && (!context.ObjCClasses.ContainsKey(objcClass) || node["inner"] is not null || node["super"] is JsonObject { Count: > 0 })) {
+                context.ObjCClasses[objcClass] = node;
+            } else if (Kind(node) is "ObjCProtocolDecl" && node["name"]?.GetValue<string>() is { } protocol
+                       && (!context.ObjCProtocols.ContainsKey(protocol) || node["inner"] is not null || node["protocols"] is not null)) {
+                context.ObjCProtocols[protocol] = node;
+            }
+        }
+
+        foreach (var node in own.Where(static n => Kind(n) is "ObjCInterfaceDecl" or "ObjCProtocolDecl")) {
+            var name = node["name"]!.GetValue<string>();
+            if (context.ObjCBound.Add(name)) {
+                context.Kinds[Identifier(name)] = Declared.Handle;
             }
         }
 
@@ -441,6 +565,14 @@ public static partial class Bindgen {
 
         foreach (var (alias, of) in handleAliases) {
             body.Append(CultureInfo.InvariantCulture, $"\n/// C's '{alias}': another name of '{of}'.\npublic alias {Identifier(alias)} = {Identifier(of)}\n");
+        }
+
+        foreach (var (name, record) in context.Interfaces) {
+            Interface(body, name, record, sourceOf.GetValueOrDefault(record), context, unbindable, skipped);
+        }
+
+        if (context.ObjCBound.Count > 0) {
+            ObjC(body, all, context, unbindable, skipped);
         }
 
         // Function-pointer typedefs: the CFunction type, by their name.
@@ -641,7 +773,7 @@ public static partial class Bindgen {
                 }
             }
 
-            var returned = ReturnType(node["type"]!["qualType"]!.GetValue<string>());
+            var returned = ReturnType(Strip(node["type"]!["qualType"]!.GetValue<string>()));
             string? result = null;
             if (why is null && returned is not null && returned != "void") {
                 var mapped = Map(new JsonObject { ["qualType"] = returned }, context, unbindable);
@@ -685,6 +817,67 @@ public static partial class Bindgen {
         }
 
         return output.ToString();
+    }
+
+    /// <summary>
+    ///     The file each declaration is in. clang's JSON names a location's
+    ///     file only where it is not the file of the location written before
+    ///     it, anywhere in the dump, so the dump is read in order.
+    /// </summary>
+    static List<string?> Files(List<JsonObject> nodes) {
+        string? last = null;
+
+        void Visit(JsonNode? node) {
+            switch (node) {
+                case JsonObject location when location["offset"] is not null:
+                    last = location["file"]?.GetValue<string>() ?? last;
+                    foreach (var (_, inner) in location) {
+                        if (inner is JsonObject nested && nested["offset"] is not null) {
+                            Visit(nested);
+                        }
+                    }
+
+                    break;
+                case JsonObject value:
+                    foreach (var (key, inner) in value) {
+                        if (key != "includedFrom") {
+                            Visit(inner);
+                        }
+                    }
+
+                    break;
+                case JsonArray array:
+                    foreach (var inner in array) {
+                        Visit(inner);
+                    }
+
+                    break;
+            }
+        }
+
+        var files = new List<string?>();
+        foreach (var node in nodes) {
+            // A macro's expansion is where the declaration is; its spelling is written first.
+            if (node["loc"] is JsonObject loc) {
+                Visit(loc["spellingLoc"]);
+                var at = loc["expansionLoc"] as JsonObject ?? loc;
+                files.Add(at["offset"] is null ? null : at["file"]?.GetValue<string>() ?? last);
+            } else {
+                files.Add(null);
+            }
+
+            Visit(node);
+        }
+
+        return files;
+    }
+
+    static string FullPath(string file) {
+        try {
+            return Path.GetFullPath(file);
+        } catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) {
+            return file;
+        }
     }
 
     /// <summary>A record's or enum's name: its own, or the typedef's that owns it.</summary>
@@ -963,6 +1156,399 @@ public static partial class Bindgen {
         }
     }
 
+    /// <summary>
+    ///     An interface, JNI's <c>JNIEnv *</c>: a struct of the pointer to the
+    ///     table's pointer, with a method of each function of the table, which
+    ///     is given the interface first: <c>env.FindClass(name)</c> is C's
+    ///     <c>(*env)-&gt;FindClass(env, name)</c>. Every field of the table is a
+    ///     pointer, so a function is found by its place, and the table is not
+    ///     copied to call one.
+    /// </summary>
+    static void Interface(StringBuilder body, string interfaceName, JsonObject record, Source? source, Context context, IReadOnlyDictionary<string, string> unbindable, List<string> skipped) {
+        var name = Identifier(interfaceName);
+        var table = context.Structs.GetValueOrDefault(record["id"]!.GetValue<string>()) ?? interfaceName;
+        body.Append(CultureInfo.InvariantCulture, $$"""
+
+            /// C's '{{interfaceName}} *': where the pointer to the '{{table}}' table is, whose
+            /// functions are each given it first. A method of each calls it.
+            public struct {{name}}: Equatable {
+                public var raw: RawPtr<RawPtr<Opaque>>
+
+                public init(raw: RawPtr<RawPtr<Opaque>>) {
+                    self.raw = raw
+                }
+
+                public static var null: {{name}} => {{name}}(raw: RawPtr<RawPtr<Opaque>>.null)
+
+                public var isNull: Bool => raw.isNull
+
+                public operator == (lhs: {{name}}, rhs: {{name}}) -> Bool => lhs.raw == rhs.raw
+
+                // The function in the table's place 'index', of the type 'F'.
+                unsafe fn slot<F: CSignature>(_ index: Int) -> F {
+                    unsafe {
+                        return CFunction<F>(pointer: raw.load().cast(to: RawPtr<Opaque>.self).load(at: index)).function()
+                    }
+                }
+
+            """);
+        var fields = record["inner"]!.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl").ToList();
+        var members = new HashSet<string>(["raw", "null", "isNull", "slot"], StringComparer.Ordinal);
+        for (var index = 0; index < fields.Count; index++) {
+            var field = fields[index];
+            var fieldName = field["name"]?.GetValue<string>() ?? "";
+            if (FunctionPointer().Match(Strip(field["type"]!["qualType"]!.GetValue<string>())) is not { Success: true } function) {
+                continue;
+            }
+
+            var given = SplitParameters(function.Groups[2].Value);
+            if (given is not [{ } first, ..] || Strip(first) != interfaceName + " *") {
+                continue;
+            }
+
+            string? why = given.Contains("...") ? "it takes variable arguments (...)" : null;
+            var types = new List<string>();
+            foreach (var parameter in given.Skip(1)) {
+                if (why is not null) {
+                    break;
+                }
+
+                var mapped = MapSpelling(Strip(parameter), context, unbindable, 0);
+                if (mapped.Sable is null) {
+                    why = $"its parameter {types.Count + 2} is {mapped.Reason}";
+                } else {
+                    types.Add(mapped.Sable);
+                }
+            }
+
+            var returned = Strip(function.Groups[1].Value);
+            string? result = null;
+            if (why is null && returned != "void") {
+                var mapped = MapSpelling(returned, context, unbindable, 0);
+                why = mapped.Sable is null ? $"it returns {mapped.Reason}" : null;
+                result = mapped.Sable;
+            }
+
+            var method = Identifier(fieldName);
+            if (why is null && !members.Add(method)) {
+                why = $"'{method}' is the name of another of its members";
+            }
+
+            if (why is not null) {
+                skipped.Add($"{name}.{fieldName}: {why}");
+                continue;
+            }
+
+            var names = source is null ? null : ParameterNames(field, source, given.Count);
+            var parameters = new List<string>();
+            var used = new HashSet<string>(StringComparer.Ordinal) { "call" };
+            for (var p = 0; p < types.Count; p++) {
+                var parameter = names?[p + 1] is { } named ? Identifier(named) : $"p{p + 1}";
+                while (!used.Add(parameter)) {
+                    parameter += "_";
+                }
+
+                parameters.Add(parameter);
+            }
+
+            body.Append(CultureInfo.InvariantCulture, $"\n    public unsafe fn {method}({string.Join(", ", parameters.Select((p, i) => $"_ {p}: {types[i]}"))}){(result is null ? "" : $" -> {result}")} {{\n");
+            body.Append(CultureInfo.InvariantCulture, $"        unsafe {{\n            let call: ({string.Join(", ", [name, ..types])}) -> {result ?? "()"} = slot({index})\n");
+            body.Append(CultureInfo.InvariantCulture, $"            {(result is null ? "" : "return ")}call({string.Join(", ", ["self", ..parameters])})\n        }}\n    }}\n");
+        }
+
+        body.Append("}\n");
+    }
+
+    /// <summary>
+    ///     The names a function pointer's declaration gives its parameters, as
+    ///     the header spells it (clang's type has none); null where its text is
+    ///     not one name after each type.
+    /// </summary>
+    static string?[]? ParameterNames(JsonObject declaration, Source source, int count) {
+        if (declaration["range"] is not JsonObject range || Offset(range["begin"]) is not { } begin || Offset(range["end"]) is not { } end) {
+            return null;
+        }
+
+        var last = range["end"] as JsonObject;
+        var stop = end + ((last?["expansionLoc"] as JsonObject ?? last)?["tokLen"]?.GetValue<int>() ?? 0);
+        if (begin < 0 || stop > source.Bytes.Length || stop <= begin) {
+            return null;
+        }
+
+        var text = Encoding.UTF8.GetString(source.Bytes, begin, stop - begin);
+        var close = text.LastIndexOf(')');
+        var depth = 0;
+        var open = -1;
+        for (var i = close; i >= 0; i--) {
+            depth += text[i] switch { ')' => 1, '(' => -1, _ => 0 };
+            if (depth == 0) {
+                open = i;
+                break;
+            }
+        }
+
+        if (open < 0) {
+            return null;
+        }
+
+        var parts = SplitParameters(text[(open + 1)..close]);
+        if (parts.Count != count) {
+            return null;
+        }
+
+        return parts.Select(static part => ParameterName().Match(part) is { Success: true } match && part[..match.Index].Trim() is { Length: > 0 } type && type is not ("struct" or "union" or "enum" or "const")
+                                            && match.Groups[1].Value is not ("int" or "char" or "short" or "long" or "float" or "double" or "void" or "signed" or "unsigned" or "_Bool" or "bool" or "const")
+            ? match.Groups[1].Value
+            : null).ToArray();
+    }
+
+    static int? Offset(JsonNode? location) =>
+        location is JsonObject at ? (at["expansionLoc"] as JsonObject ?? at)["offset"]?.GetValue<int>() : null;
+
+    [GeneratedRegex(@"([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*$")]
+    private static partial Regex ParameterName();
+
+    /// <summary>
+    ///     An Objective-C type: an object of a class or protocol the headers
+    ///     declare is a struct of its pointer, of its name; another object,
+    ///     a class or a selector a pointer. Null for what is not Objective-C's.
+    /// </summary>
+    static Mapped? ObjCType(string spelled, Context context) {
+        if (context.ObjCClasses.Count == 0 && context.ObjCProtocols.Count == 0) {
+            return null;
+        }
+
+        static Mapped Object(string sable) => Mapped.Of(sable) with { Pointer = true };
+
+        spelled = spelled.Replace("__kindof ", "", StringComparison.Ordinal).Trim();
+        if (spelled is "id" or "Class" or "SEL" or "instancetype") {
+            return Object("RawPtr<Opaque>");
+        }
+
+        if (spelled.Contains('^')) {
+            return Mapped.No($"a block ({spelled})");
+        }
+
+        // 'id<P>', and 'C *' or 'C<P> *'.
+        if (spelled.StartsWith("id<", StringComparison.Ordinal) && spelled.EndsWith('>')) {
+            var protocols = SplitParameters(spelled[3..^1]);
+            return Object(protocols is [{ } one] && context.ObjCBound.Contains(one) ? Identifier(one) : "RawPtr<Opaque>");
+        }
+
+        if (spelled.EndsWith('*') && spelled[..^1].Trim() is var pointee && !pointee.Contains('*')) {
+            var name = pointee.Contains('<') ? pointee[..pointee.IndexOf('<')].Trim() : pointee;
+            if (context.ObjCClasses.ContainsKey(name)) {
+                return Object(context.ObjCBound.Contains(name) ? Identifier(name) : "RawPtr<Opaque>");
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    ///     Objective-C's classes and protocols the headers declare: a struct of
+    ///     an object's pointer for each, with a method of each message it
+    ///     takes — its own, its categories', its protocols' and its
+    ///     superclasses' — named by the selector's first part and labelled by
+    ///     the rest (<c>add:to:</c> is <c>add(_:to:)</c>), a class's own
+    ///     messages static. Each sends the message through
+    ///     <c>objc_msgSend</c> declared of the method's C type, as C must call
+    ///     it (<c>objc_msgSend_stret</c> on x86-64 for a struct returned in
+    ///     memory), its selector registered once, as the program starts.
+    /// </summary>
+    static void ObjC(StringBuilder body, List<JsonObject> all, Context context, IReadOnlyDictionary<string, string> unbindable, List<string> skipped) {
+        var categories = all.Where(static n => Kind(n) == "ObjCCategoryDecl" && n["interface"]?["name"] is not null)
+            .ToLookup(static n => n["interface"]!["name"]!.GetValue<string>(), StringComparer.Ordinal);
+        var senders = new Dictionary<string, string>(StringComparer.Ordinal);
+        var selectors = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        var declarations = new StringBuilder();
+
+        // Every message an object of the class or protocol takes, the nearest declaration of each.
+        List<JsonObject> Messages(JsonObject node, bool isClass) {
+            var seen = new HashSet<(string, bool)>();
+            var messages = new List<JsonObject>();
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+
+            void Add(JsonObject container) {
+                foreach (var method in container["inner"]?.AsArray().OfType<JsonObject>().Where(static m => Kind(m) == "ObjCMethodDecl") ?? []) {
+                    if (seen.Add((method["name"]!.GetValue<string>(), method["instance"]?.GetValue<bool>() == true))) {
+                        messages.Add(method);
+                    }
+                }
+            }
+
+            void Protocols(JsonObject container) {
+                foreach (var named in container["protocols"]?.AsArray().OfType<JsonObject>() ?? []) {
+                    if (named["name"]?.GetValue<string>() is { } name && visited.Add(name) && context.ObjCProtocols.TryGetValue(name, out var protocol)) {
+                        Add(protocol);
+                        Protocols(protocol);
+                    }
+                }
+            }
+
+            for (var at = node; at is not null;) {
+                Add(at);
+                Protocols(at);
+                if (!isClass) {
+                    break;
+                }
+
+                foreach (var category in categories[at["name"]!.GetValue<string>()]) {
+                    Add(category);
+                    Protocols(category);
+                }
+
+                at = at["super"]?["name"]?.GetValue<string>() is { } super && visited.Add("class " + super) ? context.ObjCClasses.GetValueOrDefault(super) : null;
+            }
+
+            return messages;
+        }
+
+        foreach (var (name, isClass) in context.ObjCBound.Select(n => (n, context.ObjCClasses.ContainsKey(n))).OrderBy(static n => n.Item1, StringComparer.Ordinal)) {
+            var node = isClass ? context.ObjCClasses[name] : context.ObjCProtocols[name];
+            var sable = Identifier(name);
+            var members = new HashSet<string>(["raw", "null", "isNull", "objcClass"], StringComparer.Ordinal);
+            var what = isClass ? $"class '{name}' ('{name} *'): an object of it, or of a class that inherits it" : $"protocol '{name}' ('id<{name}>'): an object that conforms to it";
+            body.Append(CultureInfo.InvariantCulture, $$"""
+
+                /// Objective-C's {{what}}.
+                public struct {{sable}}: Equatable {
+                    public var raw: RawPtr<Opaque>
+
+                    public init(raw: RawPtr<Opaque>) {
+                        self.raw = raw
+                    }
+
+                    public static var null: {{sable}} => {{sable}}(raw: RawPtr<Opaque>.null)
+
+                    public var isNull: Bool => raw.isNull
+
+                    public operator == (lhs: {{sable}}, rhs: {{sable}}) -> Bool => lhs.raw == rhs.raw
+
+                """);
+            if (isClass) {
+                body.Append(CultureInfo.InvariantCulture, $"\n    /// The class, as the runtime has it: null where no image loaded defines it.\n    public static var objcClass: RawPtr<Opaque> => objcClassNamed(\"{name}\")\n");
+            }
+
+            // What it is also: its superclasses and protocols that are bound.
+            var also = new List<string>();
+            for (var at = isClass ? node["super"]?["name"]?.GetValue<string>() : null; at is not null && !also.Contains(at); at = context.ObjCClasses.GetValueOrDefault(at)?["super"]?["name"]?.GetValue<string>()) {
+                also.Add(at);
+            }
+
+            also.AddRange(node["protocols"]?.AsArray().OfType<JsonObject>().Select(static p => p["name"]?.GetValue<string>()).OfType<string>() ?? []);
+            foreach (var other in also.Where(context.ObjCBound.Contains).Distinct(StringComparer.Ordinal)) {
+                if (members.Add("as" + Identifier(other))) {
+                    body.Append(CultureInfo.InvariantCulture, $"\n    /// This object, as {(context.ObjCClasses.ContainsKey(other) ? "its superclass" : "the protocol")} '{other}'.\n    public var as{Identifier(other)}: {Identifier(other)} => {Identifier(other)}(raw: raw)\n");
+                }
+            }
+
+            foreach (var method in Messages(node, isClass)) {
+                var selector = method["name"]!.GetValue<string>();
+                var instance = method["instance"]?.GetValue<bool>() == true;
+                var where = $"{(instance ? "-" : "+")}[{name} {selector}]";
+                if (!instance && !isClass) {
+                    continue;
+                }
+
+                var parameters = method["inner"]?.AsArray().OfType<JsonObject>().Where(static p => Kind(p) == "ParmVarDecl").ToList() ?? [];
+                string? why = method["variadic"] is not null ? "it takes variable arguments (...)" : null;
+                var types = new List<string>();
+                foreach (var parameter in parameters) {
+                    if (why is not null) {
+                        break;
+                    }
+
+                    var mapped = Map(parameter["type"]!.AsObject(), context, unbindable);
+                    if (mapped.Sable is null) {
+                        why = $"its parameter '{parameter["name"]?.GetValue<string>()}' is {mapped.Reason}";
+                    } else {
+                        types.Add(mapped.Sable);
+                    }
+                }
+
+                var returned = Strip(method["returnType"]?["qualType"]?.GetValue<string>() ?? "void");
+                string? result = null;
+                if (why is null && returned == "instancetype") {
+                    result = sable;
+                } else if (why is null && returned != "void") {
+                    var mapped = MapSpelling(returned, context, unbindable, 0);
+                    why = mapped.Sable is null ? $"it returns {mapped.Reason}" : null;
+                    result = mapped.Sable;
+                }
+
+                var parts = selector.Split(':');
+                var methodName = Identifier(parts[0]);
+                if (why is null && members.Contains(methodName)) {
+                    methodName += "_";
+                }
+
+                if (why is not null) {
+                    skipped.Add($"{where}: {why}");
+                    continue;
+                }
+
+                // The selector, registered as the program starts.
+                if (!selectors.TryGetValue(selector, out var selectorName)) {
+                    selectors[selector] = selectorName = "objcSelector_" + selector.Replace("_", "__", StringComparison.Ordinal).Replace(':', '_');
+                }
+
+                // objc_msgSend, of this method's C type: a struct C returns in memory comes back through
+                // objc_msgSend_stret on x86-64, where objc_msgSend does not write it.
+                var stret = result is not null && context.Kinds.TryGetValue(result, out var kind) && kind is Declared.Struct or Declared.Union && Layout(returned, context, 0).Size > 16;
+                var signature = $"({string.Join(", ", ["RawPtr<Opaque>", "RawPtr<Opaque>", ..types])}) -> {result ?? "()"}{(stret ? " stret" : "")}";
+                if (!senders.TryGetValue(signature, out var sender)) {
+                    senders[signature] = sender = $"objcSend{senders.Count}";
+                    var declared = $"unsafe fn {sender}({string.Join(", ", ["_ receiver: RawPtr<Opaque>", "_ selector: RawPtr<Opaque>", ..types.Select((t, i) => $"_ p{i}: {t}")])}){(result is null ? "" : $" -> {result}")}\n";
+                    declarations.Append('\n');
+                    declarations.Append(stret ? $"#if arch(x86_64)\n@extern(\"c\", \"objc_msgSend_stret\")\n{declared}#else\n@extern(\"c\", \"objc_msgSend\")\n{declared}#endif\n" : $"@extern(\"c\", \"objc_msgSend\")\n{declared}");
+                }
+
+                var names = new List<string>();
+                var used = new HashSet<string>(StringComparer.Ordinal);
+                for (var p = 0; p < parameters.Count; p++) {
+                    var parameter = parameters[p]["name"]?.GetValue<string>() is { Length: > 0 } given ? Identifier(given) : $"p{p}";
+                    while (!used.Add(parameter)) {
+                        parameter += "_";
+                    }
+
+                    names.Add(parameter);
+                }
+
+                var declaration = string.Join(", ", names.Select((n, i) => $"{(i == 0 || parts[i].Length == 0 ? "_" : Identifier(parts[i]))} {n}: {types[i]}"));
+                var receiver = instance ? "raw" : $"{sable}.objcClass";
+                body.Append(CultureInfo.InvariantCulture, $"\n    /// Sends '{where}'.\n    public unsafe {(instance ? "" : "static ")}fn {methodName}({declaration}){(result is null ? "" : $" -> {result}")} {{\n");
+                body.Append(CultureInfo.InvariantCulture, $"        unsafe {{\n            {(result is null ? "" : "return ")}{sender}({string.Join(", ", [receiver, selectorName, ..names])})\n        }}\n    }}\n");
+            }
+
+            body.Append("}\n");
+        }
+
+        body.Append("""
+
+            // Objective-C's runtime, which the messages are sent through.
+            @extern("c", "sel_registerName")
+            unsafe fn objcRegisterSelector(_ name: RawPtr<CChar>) -> RawPtr<Opaque>
+
+            @extern("c", "objc_getClass")
+            unsafe fn objcGetClass(_ name: RawPtr<CChar>) -> RawPtr<Opaque>
+
+            fn objcSelector(_ name: String) -> RawPtr<Opaque> {
+                return name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return objcRegisterSelector(text.pointer) } }
+            }
+
+            fn objcClassNamed(_ name: String) -> RawPtr<Opaque> {
+                return name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return objcGetClass(text.pointer) } }
+            }
+
+            """);
+        foreach (var (selector, selectorName) in selectors) {
+            body.Append(CultureInfo.InvariantCulture, $"let {selectorName}: RawPtr<Opaque> = objcSelector(\"{selector}\")\n");
+        }
+
+        body.Append(declarations);
+    }
+
     static string FunctionType(BoundFunction function) =>
         $"({string.Join(", ", function.Parameters.Select(static p => p.Type))}) -> {function.Result ?? "()"}";
 
@@ -1014,6 +1600,15 @@ public static partial class Bindgen {
 
         if (context.Named.TryGetValue(spelled, out var named)) {
             return named;
+        }
+
+        // A pointer to an interface's table pointer, JNI's 'JNIEnv *': the interface.
+        if (spelled.EndsWith('*') && Strip(spelled[..^1]) is var table && context.Interfaces.ContainsKey(table)) {
+            return Mapped.Of(Identifier(table)) with { Pointer = true };
+        }
+
+        if (ObjCType(spelled, context) is { } objc) {
+            return objc;
         }
 
         if (spelled is "va_list" or "__builtin_va_list" or "__gnuc_va_list" or "__va_list_tag") {
@@ -1142,21 +1737,7 @@ public static partial class Bindgen {
     /// <summary>A C function pointer, by its result and parameters as clang spells them.</summary>
     static Mapped Function(string result, string parameters, Context context, IReadOnlyDictionary<string, string> unbindable, int depth) {
         var pointer = Mapped.Of("RawPtr<Opaque>") with { Pointer = true };
-        var given = new List<string>();
-        var nesting = 0;
-        var start = 0;
-        for (var i = 0; i <= parameters.Length; i++) {
-            if (i == parameters.Length || parameters[i] == ',' && nesting == 0) {
-                given.Add(parameters[start..i].Trim());
-                start = i + 1;
-            } else {
-                nesting += parameters[i] switch { '(' => 1, ')' => -1, _ => 0 };
-            }
-        }
-
-        if (given is [""] or ["void"]) {
-            given.Clear();
-        }
+        var given = SplitParameters(parameters);
 
         // One Sable has no function type for is an address, and no more.
         var mapped = given.Select(p => p == "..." ? Mapped.No("...") : MapSpelling(Strip(p), context, unbindable, depth + 1)).ToList();
@@ -1167,6 +1748,27 @@ public static partial class Bindgen {
 
         var type = $"({string.Join(", ", mapped.Select(static m => m.Sable))}) -> {(returned.Sable == "void" ? "()" : returned.Sable)}";
         return Mapped.Of($"CFunction<{type}>") with { Pointer = true };
+    }
+
+    /// <summary>A parameter list as clang spells it, split at its commas: none for <c>void</c>.</summary>
+    static List<string> SplitParameters(string parameters) {
+        var given = new List<string>();
+        var nesting = 0;
+        var start = 0;
+        for (var i = 0; i <= parameters.Length; i++) {
+            if (i == parameters.Length || parameters[i] == ',' && nesting == 0) {
+                given.Add(parameters[start..i].Trim());
+                start = i + 1;
+            } else {
+                nesting += parameters[i] switch { '(' or '<' => 1, ')' or '>' => -1, _ => 0 };
+            }
+        }
+
+        if (given is [""] or ["void"]) {
+            given.Clear();
+        }
+
+        return given;
     }
 
     /// <summary>A C type's size, alignment and scalars, on a 64-bit target.</summary>
@@ -1263,8 +1865,17 @@ public static partial class Bindgen {
         return new((size + align - 1) / align * align, align, scalars ?? "int");
     }
 
-    /// <summary>A C type's spelling without the qualifiers that do not change how it is passed.</summary>
+    /// <summary>
+    ///     A C type's spelling without the qualifiers that do not change how it
+    ///     is passed, nor the calling conventions that x86-64 and arm64 do not
+    ///     have: Windows' headers' <c>__stdcall</c> (Vulkan's <c>VKAPI_CALL</c>,
+    ///     JNI's <c>JNICALL</c>), which clang spells after the function's type.
+    /// </summary>
     static string Strip(string spelled) {
+        foreach (var convention in (string[])[" __attribute__((stdcall))", " __attribute__((cdecl))", " __attribute__((fastcall))", " __attribute__((thiscall))"]) {
+            spelled = spelled.Replace(convention, "", StringComparison.Ordinal);
+        }
+
         foreach (var qualifier in (string[])["const ", "volatile ", "restrict ", "__restrict ", "_Nullable ", "_Nonnull ", "_Null_unspecified "]) {
             spelled = spelled.Replace(qualifier, "", StringComparison.Ordinal);
         }

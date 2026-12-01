@@ -482,7 +482,7 @@ public sealed class CliTests {
     }
 
     /// <summary>What <paramref name="program" /> prints, built with the binding <paramref name="bound" /> and the C of '<paramref name="name" />.c'.</summary>
-    static string RunWithC(PackageFixture fixture, string program, string bound, string name) {
+    static string RunWithC(PackageFixture fixture, string program, string bound, string name, params string[] link) {
         var result = Pipeline.Compile(
             [SyntaxTree.Parse(new SourceText(program, "main.sb")), SyntaxTree.Parse(new SourceText(bound, name + ".sb"))], null, false);
         Assert.True(result.Succeeded, string.Join("\n", result.Errors));
@@ -500,7 +500,7 @@ public sealed class CliTests {
         var runtime = Path.Combine(directory, "runtime.o");
         Assert.True(NativeObjects.CompileRuntime(runtime, false, false).Succeeded);
         var executable = Path.Combine(directory, "main");
-        var linked = NativeObjects.Link([objectFile, runtime, cObject], executable);
+        var linked = NativeObjects.Link([objectFile, runtime, cObject, ..link], executable);
         Assert.True(linked.Succeeded, linked.Output);
         return PackageFixture.Execute(executable).Output;
     }
@@ -592,6 +592,10 @@ public sealed class CliTests {
         Assert.Contains("public alias jclass = jobject", bound, StringComparison.Ordinal);
         Assert.Contains("public alias jthrowable = jclass", bound, StringComparison.Ordinal);
         Assert.Contains("RawPtr<CChar>) -> jclass>", bound, StringComparison.Ordinal);
+        // JNIEnv * is the interface, a method of each function of its table.
+        Assert.Contains("public struct JNIEnv: Equatable {", bound, StringComparison.Ordinal);
+        Assert.Contains("public unsafe fn FindClass(_ name: RawPtr<CChar>) -> jclass {", bound, StringComparison.Ordinal);
+        Assert.Contains("public fn make_env() -> JNIEnv\n", bound, StringComparison.Ordinal);
         Assert.DoesNotContain("_jobject", bound, StringComparison.Ordinal);
 
         fixture.Write("gpu.c", GpuImplementation);
@@ -618,16 +622,287 @@ public sealed class CliTests {
                                    print(WGPUBufferDescriptor().usage == [])
                                    unsafe {
                                        let env = make_env()
-                                       let table = env.load().load()
-                                       print(table.GetVersion.function()(env))
+                                       print(env.GetVersion())
                                        let found = "java/lang/Object".withCString { (name: CStr) -> jclass in
-                                           unsafe { return table.FindClass.function()(env, name.pointer) }
+                                           unsafe { return env.FindClass(name.pointer) }
                                        }
                                        print("\(found == make_object()) \(same(make_object(), found)) \(jthrowable.null.isNull)")
                                    }
                                }
                                """;
         Assert.Equal("33457\ntrue\n1376256\ntrue 1 true\n", RunWithC(fixture, program, bound, "gpu"));
+    }
+
+    /// <summary>jni.h trimmed: its two interfaces, a method by its place, one variadic, an array of arguments.</summary>
+    const string JniHeader = """
+                             #pragma once
+                             #include <stdint.h>
+                             #define JNICALL
+                             typedef int32_t jint;
+                             typedef float jfloat;
+                             typedef struct _jobject *jobject;
+                             typedef jobject jclass;
+                             typedef struct _jmethodID *jmethodID;
+                             typedef union jvalue { jint i; jfloat f; jobject l; } jvalue;
+                             struct JNINativeInterface_;
+                             struct JNIInvokeInterface_;
+                             typedef const struct JNINativeInterface_ *JNIEnv;
+                             typedef const struct JNIInvokeInterface_ *JavaVM;
+                             struct JNINativeInterface_ {
+                                 void *reserved0;
+                                 jint (JNICALL *GetVersion)(JNIEnv *env);
+                                 jclass (JNICALL *FindClass)(JNIEnv *env, const char *name);
+                                 jclass (JNICALL *GetObjectClass)(JNIEnv *env, jobject obj);
+                                 jmethodID (JNICALL *GetMethodID)(JNIEnv *env, jclass clazz, const char *name, const char *sig);
+                                 jfloat (JNICALL *CallFloatMethod)(JNIEnv *env, jobject obj, jmethodID methodID, ...);
+                                 jfloat (JNICALL *CallFloatMethodA)(JNIEnv *env, jobject obj, jmethodID methodID, const jvalue *args);
+                                 jint (JNICALL *GetJavaVM)(JNIEnv *env, JavaVM **vm);
+                             };
+                             struct JNIInvokeInterface_ {
+                                 void *reserved0;
+                                 jint (JNICALL *GetEnv)(JavaVM *vm, void **penv, jint version);
+                             };
+                             """;
+
+    /// <summary>The NDK's android/native_window_jni.h trimmed, which uses jni.h's types, and what the test's Java would give.</summary>
+    const string WindowHeader = """
+                                #include "jni.h"
+                                typedef struct ANativeWindow ANativeWindow;
+                                ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface);
+                                int32_t ANativeWindow_getWidth(ANativeWindow *window);
+                                void ANativeWindow_release(ANativeWindow *window);
+                                JavaVM *test_vm(void);
+                                jobject test_surface(void);
+                                jobject test_motion_event(void);
+                                int32_t __attribute__((stdcall)) windows_convention(int32_t x);
+                                """;
+
+    const string AndroidImplementation = """
+                                         #include "window.h"
+                                         #include <string.h>
+                                         struct _jobject { float x; };
+                                         struct _jmethodID { int which; };
+                                         struct ANativeWindow { int32_t width; };
+                                         static struct _jobject motion_class, event = { 12.5f }, surface;
+                                         static struct _jmethodID get_x;
+                                         static struct ANativeWindow window = { 1080 };
+                                         static JavaVM vm;
+                                         static jint get_version(JNIEnv *env) { return 0x00060000; }
+                                         static jclass find_class(JNIEnv *env, const char *name) { return strcmp(name, "android/view/MotionEvent") == 0 ? &motion_class : 0; }
+                                         static jclass get_object_class(JNIEnv *env, jobject obj) { return obj == &event ? &motion_class : 0; }
+                                         static jmethodID get_method_id(JNIEnv *env, jclass clazz, const char *name, const char *sig) {
+                                             return clazz == &motion_class && strcmp(name, "getX") == 0 && strcmp(sig, "(I)F") == 0 ? &get_x : 0;
+                                         }
+                                         static jfloat call_float_a(JNIEnv *env, jobject obj, jmethodID method, const jvalue *args) { return method == &get_x ? obj->x + args[0].i : -1; }
+                                         static jint get_java_vm(JNIEnv *env, JavaVM **out) { *out = &vm; return 0; }
+                                         static const struct JNINativeInterface_ table = { 0, get_version, find_class, get_object_class, get_method_id, 0, call_float_a, get_java_vm };
+                                         static JNIEnv env = &table;
+                                         static jint get_env(JavaVM *v, void **penv, jint version) { *penv = &env; return version == 0x00060000 ? 0 : -3; }
+                                         static const struct JNIInvokeInterface_ invoke = { 0, get_env };
+                                         static JavaVM vm = &invoke;
+                                         ANativeWindow *ANativeWindow_fromSurface(JNIEnv *e, jobject s) { return *e == &table && s == &surface ? &window : 0; }
+                                         int32_t ANativeWindow_getWidth(ANativeWindow *w) { return w->width; }
+                                         void ANativeWindow_release(ANativeWindow *w) { w->width = 0; }
+                                         JavaVM *test_vm(void) { return &vm; }
+                                         jobject test_surface(void) { return &surface; }
+                                         jobject test_motion_event(void) { return &event; }
+                                         int32_t __attribute__((stdcall)) windows_convention(int32_t x) { return x * 3; }
+                                         """;
+
+    [Fact]
+    public void BindgenBindsJniInterfacesAsMethodsWithAnAndroidWindowAndInput() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        using var fixture = new PackageFixture();
+        fixture.Write("jni.h", JniHeader);
+        fixture.Write("window.h", WindowHeader);
+        var result = SableProcess.Run(fixture.Root, fixture.Home, "bindgen", "jni.h", "window.h", "--module", "Android", "-o", "android.sb");
+        Assert.True(result.ExitCode == 0, result.Errors);
+        var bound = File.ReadAllText(Path.Combine(fixture.Root, "android.sb"));
+
+        // Both headers' declarations, in one module, jni.h's types shared.
+        Assert.Contains("public unsafe fn ANativeWindow_fromSurface(_ env: JNIEnv, _ surface: jobject) -> RawPtr<ANativeWindow>", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct JavaVM: Equatable {", bound, StringComparison.Ordinal);
+        // Each function of a table a method of its interface, its parameters named as the header names them.
+        Assert.Contains("public unsafe fn GetMethodID(_ clazz: jclass, _ name: RawPtr<CChar>, _ sig: RawPtr<CChar>) -> jmethodID {", bound, StringComparison.Ordinal);
+        Assert.Contains("let call: (JNIEnv, jobject, jmethodID, RawPtr<jvalue>) -> CFloat = slot(6)", bound, StringComparison.Ordinal);
+        Assert.Contains("public unsafe fn GetJavaVM(_ vm: RawPtr<JavaVM>) -> CInt {", bound, StringComparison.Ordinal);
+        Assert.Contains("public unsafe fn GetEnv(_ penv: RawPtr<RawPtr<Opaque>>, _ version: CInt) -> CInt {", bound, StringComparison.Ordinal);
+        Assert.Contains("//   JNIEnv.CallFloatMethod: it takes variable arguments (...)", bound, StringComparison.Ordinal);
+        Assert.DoesNotContain("int32_t", bound, StringComparison.Ordinal);
+        // __stdcall, which Windows' clang spells after the type and x64 does not have, is no convention of its own.
+        Assert.Contains("public fn windows_convention(_ x: I32) -> I32\n", bound, StringComparison.Ordinal);
+
+        File.WriteAllText(Path.Combine(fixture.Root, "android.c"), AndroidImplementation);
+        const string program = """
+                               module Main
+
+                               import Sable.Interop
+                               import Android
+
+                               fn main() {
+                                   unsafe {
+                                       // The thread's JNIEnv, as JNI_OnLoad would have it from the JavaVM.
+                                       let vm = test_vm()
+                                       var env = JNIEnv.null
+                                       let got = Memory.withPointer(to: &env) { (p: RawPtr<JNIEnv>) -> CInt in
+                                           unsafe { return vm.GetEnv(p.cast(to: RawPtr<Opaque>.self), 0x00060000) }
+                                       }
+                                       print("\(got) \(env.GetVersion())")
+
+                                       // The window of the Surface Java gives.
+                                       let window = ANativeWindow_fromSurface(env, test_surface())
+                                       print(ANativeWindow_getWidth(window))
+
+                                       // Input: a MotionEvent's getX(2), called through JNI.
+                                       let event = test_motion_event()
+                                       let motion = env.GetObjectClass(event)
+                                       let getX = "getX".withCString { (name: CStr) -> jmethodID in
+                                           "(I)F".withCString { (sig: CStr) -> jmethodID in unsafe { return env.GetMethodID(motion, name.pointer, sig.pointer) } }
+                                       }
+                                       var arguments = jvalue(i: 2)
+                                       let x = Memory.withPointer(to: &arguments) { (p: RawPtr<jvalue>) -> CFloat in unsafe { return env.CallFloatMethodA(event, getX, p) } }
+                                       print(x)
+
+                                       var back = JavaVM.null
+                                       _ = Memory.withPointer(to: &back) { (p: RawPtr<JavaVM>) -> CInt in unsafe { return env.GetJavaVM(p) } }
+                                       print(back == vm)
+                                       ANativeWindow_release(window)
+                                       print(ANativeWindow_getWidth(window))
+                                   }
+                                   print(windows_convention(14))
+                               }
+                               """;
+        Assert.Equal("0 393216\n1080\n14.5\ntrue\n0\n42\n", RunWithC(fixture, program, bound, "android"));
+    }
+
+    /// <summary>Objective-C's shapes: a root class, a subclass with a protocol and a category, properties, a struct returned in memory, a block.</summary>
+    const string ObjCHeader = """
+                              typedef struct Size2 { double width; double height; } Size2;
+                              typedef struct Box { double x; double y; double z; } Box;
+                              @class Counter;
+                              @protocol Shape
+                              - (double)area;
+                              @end
+                              @interface NSObject
+                              + (instancetype)alloc;
+                              - (instancetype)init;
+                              @end
+                              @interface Counter : NSObject <Shape>
+                              + (instancetype)counterWithStart:(int)start;
+                              - (int)add:(int)a to:(int)b;
+                              - (void)each:(void (^)(int))block;
+                              @property (nonatomic) int count;
+                              @property (nonatomic, readonly) Size2 size;
+                              @property (nonatomic, readonly) Box box;
+                              @end
+                              @interface Counter (Extra)
+                              - (Counter *)twin;
+                              - (id<Shape>)shape;
+                              - (void)reset_all;
+                              @end
+                              void make_classes(void);
+                              """;
+
+    /// <summary>The classes, made with the runtime's C functions (as no Objective-C compiler is assumed).</summary>
+    const string ObjCImplementation = """
+                                      #include <objc/runtime.h>
+                                      #include <objc/message.h>
+                                      typedef struct Size2 { double width; double height; } Size2;
+                                      typedef struct Box { double x; double y; double z; } Box;
+                                      static int count;
+                                      static id counter_with_start(id cls, SEL _cmd, int start) {
+                                          count = start;
+                                          id made = ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("alloc"));
+                                          return ((id (*)(id, SEL))objc_msgSend)(made, sel_registerName("init"));
+                                      }
+                                      static int add_to(id self, SEL _cmd, int a, int b) { return a + b + count; }
+                                      static int get_count(id self, SEL _cmd) { return count; }
+                                      static void set_count(id self, SEL _cmd, int value) { count = value; }
+                                      static Size2 size(id self, SEL _cmd) { Size2 s = { 2.5, count }; return s; }
+                                      static Box box(id self, SEL _cmd) { Box b = { 1, 2, count }; return b; }
+                                      static double area(id self, SEL _cmd) { return 6.25; }
+                                      static id twin(id self, SEL _cmd) { return self; }
+                                      static void reset_all(id self, SEL _cmd) { count = 0; }
+                                      void make_classes(void) {
+                                          Class counter = objc_allocateClassPair(objc_getClass("NSObject"), "Counter", 0);
+                                          class_addMethod(object_getClass((id)counter), sel_registerName("counterWithStart:"), (IMP)counter_with_start, "@@:i");
+                                          class_addMethod(counter, sel_registerName("add:to:"), (IMP)add_to, "i@:ii");
+                                          class_addMethod(counter, sel_registerName("count"), (IMP)get_count, "i@:");
+                                          class_addMethod(counter, sel_registerName("setCount:"), (IMP)set_count, "v@:i");
+                                          class_addMethod(counter, sel_registerName("size"), (IMP)size, "{Size2=dd}@:");
+                                          class_addMethod(counter, sel_registerName("box"), (IMP)box, "{Box=ddd}@:");
+                                          class_addMethod(counter, sel_registerName("area"), (IMP)area, "d@:");
+                                          class_addMethod(counter, sel_registerName("twin"), (IMP)twin, "@@:");
+                                          class_addMethod(counter, sel_registerName("shape"), (IMP)twin, "@@:");
+                                          class_addMethod(counter, sel_registerName("reset_all"), (IMP)reset_all, "v@:");
+                                          objc_registerClassPair(counter);
+                                      }
+                                      """;
+
+    [Fact]
+    public void BindgenSendsObjectiveCMessagesTypedBySelector() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        using var fixture = new PackageFixture();
+        var header = fixture.Write("counter.h", ObjCHeader);
+        var bound = Bindgen.Generate([header], "Objects", [], objc: true);
+
+        // A struct of each class and protocol, each message a method: labelled by the selector's parts,
+        // static for a class's own, those of its superclass, protocols and categories too.
+        Assert.Contains("public struct Counter: Equatable {", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct Shape: Equatable {", bound, StringComparison.Ordinal);
+        Assert.Contains("public unsafe fn add(_ a: CInt, to b: CInt) -> CInt {", bound, StringComparison.Ordinal);
+        Assert.Contains("public unsafe static fn counterWithStart(_ start: CInt) -> Counter {", bound, StringComparison.Ordinal);
+        Assert.Contains("public unsafe static fn alloc() -> Counter {", bound, StringComparison.Ordinal);
+        Assert.Contains("public unsafe fn setCount(_ count: CInt) {", bound, StringComparison.Ordinal);
+        Assert.Contains("public unsafe fn shape() -> Shape {", bound, StringComparison.Ordinal);
+        Assert.Contains("public var asShape: Shape => Shape(raw: raw)", bound, StringComparison.Ordinal);
+        Assert.Contains("public var asNSObject: NSObject => NSObject(raw: raw)", bound, StringComparison.Ordinal);
+        // objc_msgSend of each C type; a struct returned in memory through objc_msgSend_stret on x86-64.
+        Assert.Contains("@extern(\"c\", \"objc_msgSend\")\nunsafe fn objcSend1(_ receiver: RawPtr<Opaque>, _ selector: RawPtr<Opaque>, _ p0: CInt, _ p1: CInt) -> CInt\n", bound, StringComparison.Ordinal);
+        Assert.Contains("#if arch(x86_64)\n@extern(\"c\", \"objc_msgSend_stret\")\n", bound, StringComparison.Ordinal);
+        Assert.Contains("let objcSelector_add_to_: RawPtr<Opaque> = objcSelector(\"add:to:\")", bound, StringComparison.Ordinal);
+        Assert.Contains("let objcSelector_reset__all: RawPtr<Opaque> = objcSelector(\"reset_all\")", bound, StringComparison.Ordinal);
+        Assert.Contains("//   -[Counter each:]: its parameter 'block' is a block (void (^)(int))", bound, StringComparison.Ordinal);
+
+        const string program = """
+                               module Main
+
+                               import Sable.Interop
+                               import Objects
+
+                               fn main() {
+                                   make_classes()
+                                   unsafe {
+                                       let counter = Counter.counterWithStart(3)
+                                       print(counter.add(1, to: 2))
+                                       counter.setCount(10)
+                                       print(counter.count())
+                                       let size = counter.size()
+                                       let box = counter.box()
+                                       print("\(size.width) \(size.height) \(box.z)")
+                                       print("\(counter.twin() == counter) \(counter.shape().area()) \(counter.asShape.area())")
+                                       counter.reset_all()
+                                       print(counter.count())
+                                   }
+                               }
+                               """;
+
+        // The binding compiles anywhere; it runs where there is Objective-C's runtime.
+        var compiled = Pipeline.Compile(
+            [SyntaxTree.Parse(new SourceText(program, "main.sb")), SyntaxTree.Parse(new SourceText(bound, "objects.sb"))], null, false);
+        Assert.True(compiled.Succeeded, string.Join("\n", compiled.Errors));
+        if (!OperatingSystem.IsMacOS()) {
+            return;
+        }
+
+        fixture.Write("objects.c", ObjCImplementation);
+        Assert.Equal("13\n10\n2.5 10.0 10.0\ntrue 6.25 6.25\n0\n", RunWithC(fixture, program, bound, "objects", "-lobjc"));
     }
 
     [Fact]

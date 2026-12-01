@@ -313,7 +313,17 @@ value. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
 struct C never defines a handle type of its own (and a typedef of one an
 alias), structs chained by `sType`/`pNext` or by WebGPU's `nextInChain`
 `Chainable`, and each `…Get<Handle>ProcAddr` loads a table of that handle's
-functions; what cannot cross (`va_list`) is listed in a comment. `sable bindgen --cpp` binds C++ headers
+functions. An interface table, JNI's — a typedef `T` of a pointer to a struct
+of functions each given `T *` first — makes `T *` a type `T` with a method of
+each function (`env.FindClass(name)`). Several headers are bound together as
+one module, their types shared (`jni.h` with the NDK's
+`android/native_window_jni.h`); `--objc` reads Objective-C (Metal, AppKit,
+UIKit): each class and protocol is a struct of an object's pointer with a
+method of each message it takes, its superclasses', protocols' and
+categories' too, labelled by the selector (`add:to:` is `add(_:to:)`) and sent
+through `objc_msgSend` declared of the message's C type (`objc_msgSend_stret`
+on x86-64 for a struct returned in memory). What cannot cross (`va_list`, a
+block) is listed in a comment. `sable bindgen --cpp` binds C++ headers
 the same way, through a C++ shim it writes beside the module (docs/06,
 "Calling C++"). `sable toolchain` installs
 toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded

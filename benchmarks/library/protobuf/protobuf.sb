@@ -1,0 +1,81 @@
+module ProtobufBench
+
+import Sable.Serialize.Protobuf
+import Sable.Testing
+
+// Protocol Buffers: ten thousand orders of three items each, built as
+// ProtoMessages, written to the binary format and read back, and the same
+// through JSON, twice over. Sable only: .NET's runtime is a package
+// (Google.Protobuf).
+
+fn registry() -> ProtoRegistry {
+    let registry = ProtoRegistry()
+    registry.add(ProtoMessageDescriptor("bench.Item", fields: [
+        ProtoField(number: 1, name: "sku", type: .String),
+        ProtoField(number: 2, name: "quantity", type: .Int32),
+        ProtoField(number: 3, name: "price", type: .Double),
+    ]))
+    registry.add(ProtoMessageDescriptor("bench.Order", fields: [
+        ProtoField(number: 1, name: "id", type: .Int64),
+        ProtoField(number: 2, name: "customer", type: .String),
+        ProtoField(number: 3, name: "paid", type: .Bool),
+        ProtoField(number: 4, name: "items", type: .Message, typeName: "bench.Item", isRepeated: true),
+        ProtoField(number: 5, name: "tags", type: .SInt32, isRepeated: true),
+    ]))
+    registry.add(ProtoMessageDescriptor("bench.Orders", fields: [ProtoField(number: 1, name: "orders", type: .Message, typeName: "bench.Order", isRepeated: true)]))
+    return registry
+}
+
+fn orders(_ registry: ProtoRegistry) -> ProtoMessage {
+    let item = registry.message("bench.Item")!
+    let order = registry.message("bench.Order")!
+    var all: ProtoValue[>..] = []
+    for i in 0..<10000 {
+        var items: ProtoValue[>..] = []
+        for k in 0..<3 {
+            let made = ProtoMessage(item, registry: registry)
+            made.set("sku", .Text(value: "SKU-\(i % 977)-\(k)"))
+            made.set("quantity", .Signed(value: (i + k) % 7 + 1))
+            made.set("price", .Float(value: F64((i * 3 + k) % 1000) + 0.25))
+            items.append(.Message(value: made))
+        }
+
+        let made = ProtoMessage(order, registry: registry)
+        made.set("id", .Signed(value: i))
+        made.set("customer", .Text(value: "customer \(i % 5003)"))
+        made.set("paid", .Bool(value: i % 3 == 0))
+        made.set("items", .List(items: items))
+        made.set("tags", .List(items: [.Signed(value: -i % 50), .Signed(value: i % 13)]))
+        all.append(.Message(value: made))
+    }
+
+    let root = ProtoMessage(registry.message("bench.Orders")!, registry: registry)
+    root.set("orders", .List(items: all))
+    return root
+}
+
+fn run(_ root: ProtoMessage) throws(ProtoError) -> String {
+    let type = root.descriptor
+    var size = 0
+    var quantity = 0
+    for _ in 0..<2 {
+        let bytes = root.serialize()
+        size += bytes.count
+        let read = try ProtoMessage.parse(bytes, as: type, registry: root.registry)
+        let json = try ProtoJson.write(read)
+        size += json.utf8Count
+        for order in try ProtoJson.read(json, as: type, registry: root.registry).value("orders").items {
+            for item in order.message!.value("items").items {
+                quantity += item.message!.value("quantity").int
+            }
+        }
+    }
+
+    return "\(size) \(quantity)"
+}
+
+@bench
+fn measure(_ b: Bencher) {
+    let root = orders(registry())
+    b.check(b.iterate { try! run(root) })
+}

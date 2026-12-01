@@ -825,9 +825,11 @@ struct BidiResolver {
     // for a PDI, its initiator (or -1). Empty without isolates.
     var matching: I32[>..] = []
 
-    // The isolating run sequence being resolved: its scalars, and their
-    // types. Until X10, 'work' has each scalar's class, and for a whole
-    // paragraph it is the sequence, resolved in place to the levels.
+    // The isolating run sequence being resolved: its pieces, the scalars
+    // from one place to another of the paragraph, two numbers each, and
+    // their types, copied a piece at a time. Until X10, 'work' has each
+    // scalar's class, and for a whole paragraph it is the sequence, one
+    // piece, resolved in place to the levels.
     var sequence: I32[>..] = []
     var work: U8[>..] = []
 
@@ -839,8 +841,8 @@ struct BidiResolver {
     var openings: I32[>..] = []
     var paragraphLevel: U8 = 0
 
-    // Whether the sequence is the whole paragraph, and 'sequence' unused;
-    // how many of 'work' are the sequence's.
+    // Whether the sequence is the whole paragraph; how many of 'work' are
+    // the sequence's.
     var whole = false
     var length = 0
 
@@ -986,6 +988,8 @@ struct BidiResolver {
             // types resolved in place to its levels.
             whole = true
             length = count
+            sequence.append(0)
+            sequence.append(I32(count))
             let direction = level % 2 == 0 ? bidiL : bidiR
             resolveWork(level, direction, direction)
             return
@@ -1159,12 +1163,16 @@ struct BidiResolver {
             var at = i
             var next = count
             while true {
+                // The run's pieces: what X9 removes ends one.
                 let runLevel = levels[at]
                 var last = at
+                var piece = at
                 var j = at
                 while j < count {
                     if isRemoved(j) {
+                        addPiece(skips, piece, j)
                         j += 1
+                        piece = j
                         continue
                     }
 
@@ -1172,14 +1180,11 @@ struct BidiResolver {
                         break
                     }
 
-                    if !skips {
-                        sequence.append(I32(j))
-                    }
-
                     last = j
                     j += 1
                 }
 
+                addPiece(skips, piece, j)
                 if at == i {
                     next = j
                 }
@@ -1199,12 +1204,22 @@ struct BidiResolver {
         }
     }
 
+    /// The scalars from 'start' to 'end' added to the sequence, unless it
+    /// is skipped or they are none.
+    @inline(always)
+    mutating fn addPiece(_ skips: Bool, _ start: Int, _ end: Int) {
+        if !skips && start < end {
+            sequence.append(I32(start))
+            sequence.append(I32(end))
+        }
+    }
+
     /// The rules from W1 to N2 for the sequence: its types, for I1–I2.
     mutating fn resolveSequence() {
         let count = self.count
-        let length = sequence.count
+        let pieces = sequence.count
         let first = Int(sequence[0])
-        let last = Int(sequence[length - 1])
+        let last = Int(sequence[pieces - 1]) - 1
         let level = levels[first]
         var before = first - 1
         while before >= 0 && isRemoved(before) {
@@ -1227,21 +1242,40 @@ struct BidiResolver {
 
         let eos = (levelAfter > level ? levelAfter : level) % 2 == 0 ? bidiL : bidiR
         work.removeAll(keepingCapacity: true)
-        for k in 0..<length {
-            work.append(types[Int(sequence[k])])
+        var p = 0
+        while p < pieces {
+            work.append(contentsOf: types[Int(sequence[p])..<Int(sequence[p + 1])])
+            p += 2
         }
 
-        self.length = length
+        self.length = work.count
         resolveWork(level, sos, eos)
-        for k in 0..<length {
-            types[Int(sequence[k])] = work[k]
+        var k = 0
+        p = 0
+        while p < pieces {
+            let start = Int(sequence[p])
+            let end = Int(sequence[p + 1])
+            types[start..<end] = work[k..<k + end - start]
+            k += end - start
+            p += 2
         }
     }
 
     /// The scalar at place k of the sequence being resolved.
-    @inline(always)
-    fn at(_ k: Int) -> Int {
-        return whole ? k : Int(sequence[k])
+    fn scalar(at k: Int) -> Int {
+        var place = k
+        var p = 0
+        while p < sequence.count {
+            let size = Int(sequence[p + 1] - sequence[p])
+            if place < size {
+                return Int(sequence[p]) + place
+            }
+
+            place -= size
+            p += 2
+        }
+
+        return count
     }
 
     /// W1 to N2 for the types of the sequence in 'work', at the level, from
@@ -1262,36 +1296,33 @@ struct BidiResolver {
 
     /// BD16 and N0: the sequence's bracket pairs, and the direction of each.
     mutating fn resolveBrackets(_ sos: U8, _ embedding: U8) {
-        let length = self.length
         pairs.removeAll(keepingCapacity: true)
         openings.removeAll(keepingCapacity: true)
         // BD16: openings on a stack of 63 at most, each closing matched with
-        // the nearest opening of its pair, those above it given up.
+        // the nearest opening of its pair, those above it given up. The
+        // brackets and the sequence's pieces are both in order: the next
+        // bracket of the sequence is found from the piece that has it.
         var b = 0
-        var k = -1
-        while true {
-            // The next bracket of the sequence: its place, and its entry.
-            if whole {
-                if b == brackets.count {
-                    break
-                }
-
-                k = Int(brackets[b])
-                b += 3
-            } else {
-                k += 1
-                if k == length {
-                    break
-                }
-
-                let at = sequence[k]
-                if classes[Int(at)] < 32 {
-                    continue
-                }
-
-                b = bracketEntry(Int(at)) + 3
+        var k = 0
+        var p = 0
+        var placed = 0
+        while b < brackets.count {
+            let at = Int(brackets[b])
+            b += 3
+            while p < sequence.count && Int(sequence[p + 1]) <= at {
+                placed += Int(sequence[p + 1] - sequence[p])
+                p += 2
             }
 
+            if p == sequence.count {
+                break
+            }
+
+            if at < Int(sequence[p]) {
+                continue // not in this sequence
+            }
+
+            k = placed + at - Int(sequence[p])
             if work[k] != bidiON {
                 continue
             }
@@ -1405,22 +1436,6 @@ struct BidiResolver {
         }
     }
 
-    /// Where the bracket that is scalar 'at' is in 'brackets'.
-    fn bracketEntry(_ at: Int) -> Int {
-        var low = 0
-        var high = brackets.count / 3 - 1
-        while low < high {
-            let middle = (low + high) / 2
-            if Int(brackets[middle * 3]) < at {
-                low = middle + 1
-            } else {
-                high = middle
-            }
-        }
-
-        return low * 3
-    }
-
     /// The levels as BidiParagraph keeps them: each scalar's, L1 applied to
     /// the tabs and paragraph separators and the white space before them,
     /// with 128 more for a scalar that L1 puts at the paragraph's level at
@@ -1508,7 +1523,7 @@ struct BidiResolver {
             return
         }
 
-        while j < length && kind(Int(sequence[j])) == bidiNSM {
+        while j < length && kind(scalar(at: j)) == bidiNSM {
             work[j] = direction
             j += 1
         }

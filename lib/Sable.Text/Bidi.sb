@@ -480,20 +480,24 @@ public struct BidiParagraph {
         }
 
         let paragraphLevel = embedding
-        // How many there are, and then each.
+        // How many there are, a change of level each, eight scalars at a
+        // time; and then each.
         var count = 1
-        var previous = first < last ? levels[first] & 127 : paragraphLevel
         var k = first + 1
+        while k + 8 <= last {
+            count += bidiLevelSteps(levels, k).popCount
+            k += 8
+        }
+
         while k < last {
-            let here = levels[k] & 127
-            if here != previous {
+            if ((levels[k] ^ levels[k - 1]) & 127) != 0 {
                 count += 1
-                previous = here
             }
 
             k += 1
         }
 
+        var previous = first < last ? levels[last - 1] & 127 : paragraphLevel
         if trailing < to && previous != paragraphLevel {
             count += 1
         }
@@ -501,19 +505,26 @@ public struct BidiParagraph {
         found.reserveCapacity(count)
         // Each run's end, found from how many scalars it has.
         var runStart = from
-        previous = first < last ? levels[first] & 127 : paragraphLevel
         k = first
         var next = first + 1
         while next < last {
-            let here = levels[next] & 127
-            if here != previous {
-                let at = bidiAdvance(text, base + runStart, next - k, base + trailing) - base
-                found.append(BidiRun(base + runStart, base + at, previous))
-                runStart = at
-                previous = here
-                k = next
+            if next + 8 <= last {
+                let steps = bidiLevelSteps(levels, next)
+                if steps == 0 {
+                    next += 8
+                    continue
+                }
+
+                next += steps.trailingZeroCount / 8
+            } else if ((levels[next] ^ levels[next - 1]) & 127) == 0 {
+                next += 1
+                continue
             }
 
+            let at = bidiAdvance(text, base + runStart, next - k, base + trailing) - base
+            found.append(BidiRun(base + runStart, base + at, levels[k] & 127))
+            runStart = at
+            k = next
             next += 1
         }
 
@@ -623,6 +634,12 @@ const bidiNeutralMask: U32 = 0x78_3C00
 // The classes that are strong right-to-left or numbers: R, AL, EN and AN.
 const bidiRightOrNumberMask: U32 = 0x4E
 
+// The types W1–W4 change, or change what is before: NSM, AL, EN and AN.
+const bidiWeakMask: U32 = 0x14C
+
+// The types W5–W7 change: EN, ES, ET and CS.
+const bidiNumberMask: U32 = 0xB8
+
 // The classes of explicit formatting, from LRE to PDI.
 const bidiExplicitMask: U32 = 0x7F_C000
 
@@ -721,6 +738,15 @@ fn bidiAdvance(_ text: String, _ from: Int, _ count: Int, _ end: Int) -> Int {
     }
 
     return end
+}
+
+/// Of the levels of the eight scalars from 'at', those that differ from the
+/// level of the scalar before, L1's bit left out: the top bit of each byte.
+@inline(always)
+fn bidiLevelSteps(_ levels: U8[>..], _ at: Int) -> U64 {
+    let levelBits: U64 = 0x7F7F_7F7F_7F7F_7F7F
+    let changed = (levels.readU64(at: at, endian: .Little) ^ levels.readU64(at: at - 1, endian: .Little)) & levelBits
+    return (changed &+ levelBits) & 0x8080_8080_8080_8080
 }
 
 /// L2: the runs, in logical order, reordered from left to right.
@@ -1501,6 +1527,17 @@ fn bidiWeakTypes(_ types: inout U8[>..], _ length: Int, _ sos: U8) {
     var strong = sos
     for k in 0..<length {
         var type = types[k]
+        if !bidiIn(bidiWeakMask, type) {
+            // L, R, a separator, a terminator or a neutral: W1–W3 leave it,
+            // and W4 what is before it.
+            previous = type
+            if type <= bidiR {
+                strong = type
+            }
+
+            continue
+        }
+
         if type == bidiNSM {
             type = (previous >= bidiLRI && previous <= bidiPDI) ? bidiON : previous
         }
@@ -1533,6 +1570,17 @@ fn bidiWeakTypes(_ types: inout U8[>..], _ length: Int, _ sos: U8) {
     var k = 0
     while k < length {
         var type = types[k]
+        if !bidiIn(bidiNumberMask, type) {
+            // L, R, an Arabic number or a neutral: W5–W7 leave it.
+            before = type
+            if type <= bidiR {
+                strong = type
+            }
+
+            k += 1
+            continue
+        }
+
         if type == bidiET {
             var end = k + 1
             while end < length && types[end] == bidiET {
@@ -1578,7 +1626,10 @@ fn bidiNeutralTypes(_ types: inout U8[>..], _ length: Int, _ level: U8, _ sos: U
         let type = types[k]
         if !bidiIn(bidiNeutralMask, type) {
             leading = bidiDirectionOf(type)
-            types[k] = whole ? bidiImplicitLevel(level, type) : type
+            if whole {
+                types[k] = bidiImplicitLevel(level, type)
+            }
+
             k += 1
             continue
         }

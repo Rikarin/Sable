@@ -975,8 +975,9 @@ the network (`SysrootTests`): a sysroot made and found by a build for its
 target, a package that does not match its checksum, one with a file outside
 its root. The pins themselves were checked by hand: the x86-64 sysroot,
 made on Windows, built a program that ran on Ubuntu 22.04 (WSL), and the
-arm64 one linked one. Not done yet: CI cross-building a program for arm64
-Linux on the x86-64 runner and running it on the arm64 runner.
+arm64 one linked one. CI cross-builds programs for arm64 Linux on the
+x86-64 runner with the sysroot `sable target add` makes, and runs them on
+the arm64 runner (`linux-cross` in ci.yml).
 
 ### 5.2.15 Cross-building for Windows
 

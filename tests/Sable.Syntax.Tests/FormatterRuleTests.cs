@@ -362,4 +362,84 @@ public sealed class FormatterRuleTests {
     [Fact]
     public void AMembersRuleDoesNotReachItsFirstStatement() =>
         AssertFormats("fn f() {\n    let a = 1\n    let b = 2\n}\n", "fn f() {\n    let a = 1\n    let b = 2\n}\n");
+
+    /// <summary>
+    ///     Every branch of an '#if' is formatted alike whichever is active, so
+    ///     the text does not depend on the host 'sable fmt' runs on (#416): the
+    ///     inactive ones are written verbatim, a directive inside one among
+    ///     them, and no blank line is asked for across a directive.
+    /// </summary>
+    [Fact]
+    public void EveryBranchOfAnIfIsFormattedAlikeWhicheverIsActive() {
+        const string source = """
+            struct Platform {
+                /// The operating system.
+                #if os(macos)
+                public const os: String = "macos"
+                #elseif os(linux)
+                public const os: String = "linux"
+
+                #elseif os(windows)
+                public const os: String = "windows"
+                #else
+                public const os: String = "unknown"
+                #endif
+                /// The architecture.
+                #if arch(arm64)
+                public const arch: String = "arm64"
+                #elseif arch(x86_64)
+                fn arch() -> String {
+                    return "x86_64"
+                }
+                #endif
+                var tail: Int
+            }
+
+            fn f() {
+                #if os(macos)
+                if c {
+                    g()
+                }
+                #elseif os(windows)
+                g()
+                #endif
+                h()
+                #if arch(arm64)
+                h()
+                #else
+                if c {
+                    g()
+                }
+                #endif
+                g()
+            }
+
+            #if os(macos) || os(linux)
+            fn nested() {
+                #if os(linux)
+                g()
+                #elseif arch(arm64)
+                if c {
+                    g()
+                }
+                #else
+                h()
+                #endif
+            }
+            #endif
+
+            """;
+
+        var outputs = new List<string>();
+        foreach (var os in new[] { "macos", "windows", "linux" }) {
+            foreach (var arch in new[] { "arm64", "x86_64" }) {
+                var options = ParseOptions.Default with { TargetOs = os, TargetArch = arch };
+                var formatted = SyntaxFormatter.Format(source, options);
+                Assert.Equal(formatted, SyntaxFormatter.Format(formatted, options));
+                outputs.Add(formatted);
+            }
+        }
+
+        Assert.All(outputs, output => Assert.Equal(source, output));
+    }
 }

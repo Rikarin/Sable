@@ -137,7 +137,23 @@ public sealed class FormatterRepositoryTests {
         var source = Read(file);
         var formatted = SyntaxFormatter.Format(source);
         Assert.True(source == formatted, $"{file} is not formatted (run 'sable fmt {file}'); first difference:\n{FirstDifference(source, formatted)}");
+
+        // 'sable fmt' formats the branches the host takes, so a file with an
+        // '#if' has to come out the same on every host (#416).
+        if (!source.Contains("#if", StringComparison.Ordinal)) {
+            return;
+        }
+
+        foreach (var (os, arch) in Targets) {
+            formatted = SyntaxFormatter.Format(source, ParseOptions.Default.ForTarget(os, arch));
+            Assert.True(source == formatted, $"{file} is not formatted for {os}/{arch}; first difference:\n{FirstDifference(source, formatted)}");
+        }
     }
+
+    static readonly (string Os, string Arch)[] Targets = [
+        ("macos", "arm64"), ("macos", "x86_64"), ("linux", "x86_64"), ("linux", "arm64"),
+        ("windows", "x86_64"), ("windows", "arm64"), ("wasi", "wasm32"),
+    ];
 
     [Theory]
     [MemberData(nameof(Files))]

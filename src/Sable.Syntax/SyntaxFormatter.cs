@@ -383,6 +383,19 @@ public static class SyntaxFormatter {
                     case SyntaxKind.WhitespaceTrivia:
                         continue;
 
+                    case SyntaxKind.DirectiveTrivia when InsideAnInactiveRegion(trivia, index):
+                        // A directive the active text never reaches is part
+                        // of the inactive region around it, and is written as
+                        // that is: verbatim, with its own indentation. Indented
+                        // by the structure it would be in on another host and
+                        // not on this one (#416).
+                        BreakLine(0, structural: false);
+                        WriteVerbatim((previous == SyntaxKind.WhitespaceTrivia ? trivia[index - 1].Text : "") + item.Text.TrimEnd(), indent: false);
+                        wroteLine = true;
+                        sawNewLine = false;
+                        blankLines = 0;
+                        continue;
+
                     case SyntaxKind.LineCommentTrivia:
                     case SyntaxKind.DocCommentTrivia:
                     case SyntaxKind.ModuleDocCommentTrivia:
@@ -455,6 +468,52 @@ public static class SyntaxFormatter {
             // A blank line between a comment and what it precedes stays.
             if (leading && wroteLine && blankLines > 0) {
                 BreakLine(1, structural: false);
+            }
+        }
+
+        /// <summary>
+        ///     For each '#if' open at this point, whether it stands inside an
+        ///     inactive region, so that its '#elseif', '#else' and '#endif' do too.
+        /// </summary>
+        readonly Stack<bool> _conditionals = new();
+
+        /// <summary>
+        ///     True when the directive at <paramref name="index" /> belongs to an
+        ///     '#if' that stands inside an inactive region. Asked once of every
+        ///     directive, in order, since it keeps track of the open ones.
+        /// </summary>
+        /// <remarks>
+        ///     The lexer takes every line of an inactive region as disabled text,
+        ///     the rest of a directive's own line among them, so the region
+        ///     before a directive is inactive exactly when disabled text comes
+        ///     before it. A trivia list starts after a token, which is active.
+        /// </remarks>
+        bool InsideAnInactiveRegion(SyntaxTriviaList trivia, int index) {
+            var before = index - 1;
+            if (before >= 0 && trivia[before].Kind == SyntaxKind.WhitespaceTrivia) {
+                before--;
+            }
+
+            var inactive = before >= 0 && trivia[before].Kind == SyntaxKind.DisabledTextTrivia;
+            var text = trivia[index].Text.AsSpan(1);
+            var length = 0;
+            while (length < text.Length && SyntaxFacts.IsIdentifierContinue(text[length])) {
+                length++;
+            }
+
+            switch (text[..length]) {
+                case "if":
+                    _conditionals.Push(inactive);
+                    return inactive;
+
+                case "elseif" or "else":
+                    return _conditionals.TryPeek(out var enclosing) ? enclosing : inactive;
+
+                case "endif":
+                    return _conditionals.TryPop(out var closed) ? closed : inactive;
+
+                default:
+                    return inactive;
             }
         }
 
@@ -698,7 +757,7 @@ public static class SyntaxFormatter {
             }
 
             if (node is StatementSyntax) {
-                return above is StatementSyntax && OpensAnIndentedBody(above) ? 1 : 0;
+                return above is StatementSyntax && !CrossesADirective(node) && OpensAnIndentedBody(above) ? 1 : 0;
             }
 
             // The module header and the import list are each a boundary of
@@ -709,6 +768,16 @@ public static class SyntaxFormatter {
                 return 1;
             }
 
+            // Across a conditional directive nothing is required: which node is
+            // above the gap, and which is below it, depends on the branch that is
+            // active, and that is the host's. Asking would format the active
+            // branch unlike the inactive ones, which are written verbatim, so the
+            // text would differ from one platform to the next (#416). The
+            // author's blank lines there are kept, as the trivia's.
+            if (CrossesADirective(node)) {
+                return 0;
+            }
+
             if (above.Kind == SyntaxKind.ImportDeclaration) {
                 return node.Kind == SyntaxKind.ImportDeclaration ? 0 : 1;
             }
@@ -717,6 +786,13 @@ public static class SyntaxFormatter {
                 ? 1
                 : 0;
         }
+
+        /// <summary>
+        ///     True when a conditional directive, or a region one left inactive,
+        ///     stands between <paramref name="node" /> and what is written before it.
+        /// </summary>
+        static bool CrossesADirective(SyntaxNode node) =>
+            node.GetFirstToken().LeadingTrivia.Any(static trivia => trivia.Kind is SyntaxKind.DirectiveTrivia or SyntaxKind.DisabledTextTrivia);
 
         /// <summary>The node written before <paramref name="node" /> among its parent's children, if any.</summary>
         static SyntaxNode? PreviousSibling(SyntaxNode node) {

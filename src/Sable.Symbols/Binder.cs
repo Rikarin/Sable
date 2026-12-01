@@ -4011,10 +4011,15 @@ public sealed partial class Binder {
         var optionalChain = false;
 
         if (receiverType is OptionalTypeSymbol optional) {
+            // 'a?.items.first': a '.' after a link of the chain is still in
+            // the chain, reaching what the link holds, as in Swift (#438).
+            var throughChain = syntax.OperatorToken.Kind == SyntaxKind.QuestionDotToken
+                || ContinuesChain(syntax.Expression, receiver);
+
             // The optional's own members, lib/Sable.Core/Optional.sb's, are
             // reached with '.': 'p.map(f)' maps the optional, where 'p?.map'
             // would map what it holds.
-            if (syntax.OperatorToken.Kind != SyntaxKind.QuestionDotToken
+            if (!throughChain
                 && LookupMember(optional, name) is { } own) {
                 var ownMembers = own.Members.Where(static m => !IsStaticMember(m)).ToList();
                 if (ownMembers.Count > 0) {
@@ -4026,7 +4031,7 @@ public sealed partial class Binder {
 
             // Optionality is in the type system, so reaching through it is
             // written down: 'p?.x', not 'p.x'. docs/03 §3.7.
-            if (syntax.OperatorToken.Kind != SyntaxKind.QuestionDotToken) {
+            if (!throughChain) {
                 _diagnostics.Error(
                     ErrorCode.ERR_NotOptional,
                     syntax.OperatorToken.Span,
@@ -4184,6 +4189,24 @@ public sealed partial class Binder {
             _ => member,
         };
     }
+
+    /// <summary>
+    ///     True when <paramref name="receiver" /> is optional only because a
+    ///     <c>?.</c> before it made it so: a link of a chain whose member is
+    ///     not optional itself, written without parentheses. A <c>.</c> after
+    ///     it continues the chain: <c>a?.items.first</c> is items' first, and
+    ///     <c>(a?.items).first</c> the optional's, as in Swift.
+    /// </summary>
+    bool ContinuesChain(ExpressionSyntax written, BoundExpression receiver) =>
+        written is not ParenthesizedExpressionSyntax
+        && receiver switch {
+            BoundFieldAccess { FlattensChain: false, Receiver.Type: OptionalTypeSymbol } => true,
+            BoundConversion { ConversionKind: ConversionKind.OptionalWrap, Operand: BoundCall { Receiver.Type: OptionalTypeSymbol } call } =>
+                !(call.Function.ContainingSymbol is NamedTypeSymbol owner && ReferenceEquals(owner.OriginalDefinition, Core.Optional)),
+            BoundTupleElementAccess { Receiver.Type: OptionalTypeSymbol { UnderlyingType: TupleTypeSymbol tuple } } element =>
+                tuple.ElementTypes[element.Index] is not OptionalTypeSymbol,
+            _ => false,
+        };
 
     /// <summary>
     ///     A static member of P's on an <c>any P.Type</c>: of the type the

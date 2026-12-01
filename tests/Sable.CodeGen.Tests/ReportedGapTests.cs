@@ -1090,4 +1090,45 @@ public sealed class ReportedGapTests {
                 print("\(store.value) \(store.bump(5))")
             }
             """).Stdout);
+
+    /// <summary>A '.' after a link of an optional chain continues it, as in Swift (#438).</summary>
+    [Fact]
+    public void AnOptionalChainContinuesThroughANonOptionalMember() =>
+        Assert.Equal(
+            "4 0 0 none 4 2\n",
+            Programs.AssertAgree("""
+            module Chain
+
+            struct Item {
+                var number: Int
+            }
+
+            final class Box {
+                let items: Item[>..]
+
+                init(_ items: Item[>..]) {
+                    self.items = items
+                }
+
+                fn top() -> Item {
+                    return items[0]
+                }
+            }
+
+            fn find(_ yes: Bool) -> Box? {
+                return yes ? Box([Item(number: 4), Item(number: 2)]) : none
+            }
+
+            @main
+            fn main() {
+                let found = find(true)?.items.first?.number ?? 0
+                let missing = find(false)?.items.first?.number ?? 0
+                let empty: Box? = Box([])
+                let count = empty?.items.count ?? -1
+                let top = find(false)?.top().number
+                let called = find(true)?.top().number ?? 0
+                let counted = find(true)?.items.count ?? 0
+                print("\(found) \(missing) \(count) \(top == none ? "none" : "some") \(called) \(counted)")
+            }
+            """).Stdout);
 }

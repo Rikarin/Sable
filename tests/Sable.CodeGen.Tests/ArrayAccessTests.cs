@@ -30,7 +30,7 @@ public sealed class ArrayAccessTests {
 
             var run = ChildProcess.Run(start, ChildProcess.ProgramLimit, "");
             Assert.True(run.ExitCode == 0, run.Stderr);
-            var body = Regex.Match(File.ReadAllText(output), $@"define [^\n]*\.{Regex.Escape(function)}\([^\n]*\{{\n(.*?)\n\}}", RegexOptions.Singleline).Groups[1].Value;
+            var body = Regex.Match(File.ReadAllText(output).ReplaceLineEndings("\n"),$@"define [^\n]*\.{Regex.Escape(function)}\([^\n]*\{{\n(.*?)\n\}}", RegexOptions.Singleline).Groups[1].Value;
             Assert.NotEmpty(body);
             return body;
         } finally {

@@ -65,10 +65,12 @@ fn arange(_ shape: Int[:], from start: Int = 0) -> Tensor<Int> {{
     for length in shape {{
         count *= length
     }}
+
     var elements: Int[>..] = []
     for i in 0..<count {{
         elements.append(start + i)
     }}
+
     return Tensor<Int>(shape: shape, elements: elements)
 }}
 
@@ -86,6 +88,7 @@ fn expectClose(_ actual: Tensor<F64>, _ shape: Int[:], _ elements: F64[:], file:
         near = (got[i] - elements[i]).abs() <= 1e-12 * (elements[i].abs() > 1 ? elements[i].abs() : 1)
         i += 1
     }}
+
     expect(near, "elements \\(got), not \\(elements)", file: file, line: line)
 }}
 """)

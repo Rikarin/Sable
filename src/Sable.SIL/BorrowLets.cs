@@ -91,7 +91,7 @@ public sealed class BorrowLets : ISilPass {
                 // An element of an array that stays as it is while the binding
                 // holds it — 'let p = items[i]' — is read in place, as 'for p
                 // in items' reads it: the slot holds it unretained.
-                case BuiltinInst { Name: "array_get" } read when ArraySteady(read, store, slot, function):
+                case BuiltinInst { Name: "array_get" } read when ArraySteady(read, store, slot, emptied, function):
                     Unmanage(slot, uses);
                     read.Rename("array_get_borrowed");
                     // The array's borrow lasts to the store at least.
@@ -121,7 +121,7 @@ public sealed class BorrowLets : ISilPass {
                     copy.Block.Instructions.Remove(copy);
                     break;
 
-                case LoadInst { Kind: LoadKind.Copy } load when Steady(load.Address, load, store, slot, function):
+                case LoadInst { Kind: LoadKind.Copy } load when Steady(load.Address, load, store, slot, emptied, function):
                     Unmanage(slot, uses);
                     var borrow = new LoadBorrowInst(load.Address) { Block = load.Block, Location = load.Location };
                     var instructions = load.Block.Instructions;
@@ -197,10 +197,12 @@ public sealed class BorrowLets : ISilPass {
     /// <summary>
     ///     True when the storage a copy is loaded from is not changed, nor
     ///     its object released, between the load and the store and wherever
-    ///     after the slot may hold the copy. The storage is a stack slot, an
-    ///     inout parameter, or a field of an object a parameter lends.
+    ///     after the slot may hold the copy — until it is destroyed or
+    ///     emptied (<c>for x in array</c> as the loop ends, before the array
+    ///     it copied is destroyed). The storage is a stack slot, an inout
+    ///     parameter, or a field of an object a parameter lends.
     /// </summary>
-    static bool Steady(SilValue address, SilInstruction load, StoreInst store, AllocStackInst slot, SilFunction function) {
+    static bool Steady(SilValue address, SilInstruction load, StoreInst store, AllocStackInst slot, List<StoreInst> emptied, SilFunction function) {
         var exclusive = BorrowLoads.ExclusiveOf(address);
         if (exclusive is null && !OfParameter(address, function)) {
             return false;
@@ -234,7 +236,7 @@ public sealed class BorrowLets : ISilPass {
             var holding = true;
             for (var i = start; i < from.Instructions.Count && holding; i++) {
                 var instruction = from.Instructions[i];
-                if (instruction is DestroyAddrInst { Address: var destroyed } && ReferenceEquals(destroyed, slot)) {
+                if (instruction is DestroyAddrInst { Address: var destroyed } && ReferenceEquals(destroyed, slot) || emptied.Contains(instruction)) {
                     holding = false;
                 } else if (instruction == store || Changes(instruction)) {
                     return false;
@@ -274,14 +276,14 @@ public sealed class BorrowLets : ISilPass {
     ///     An async function's is left alone: what it holds across a
     ///     suspension, its frame keeps.
     /// </summary>
-    static bool ArraySteady(BuiltinInst read, StoreInst store, AllocStackInst slot, SilFunction function) {
+    static bool ArraySteady(BuiltinInst read, StoreInst store, AllocStackInst slot, List<StoreInst> emptied, SilFunction function) {
         if (function.Type.IsAsync) {
             return false;
         }
 
         var array = read.Operands[0];
         return array switch {
-            LoadBorrowInst lent => lent.Block == store.Block && Steady(lent.Address, lent, store, slot, function),
+            LoadBorrowInst lent => lent.Block == store.Block && Steady(lent.Address, lent, store, slot, emptied, function),
             _ => SilVerifier.OwnershipOf(array) == Ownership.Guaranteed && ForwardCopies.IsParameterBorrow(array),
         };
     }

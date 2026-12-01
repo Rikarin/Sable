@@ -2321,6 +2321,36 @@ public sealed partial class LlvmEmitter {
             return FrameElement(literal, elements, index, check);
         }
 
+        /// <summary>The elements of a headerless array released, each where it is.</summary>
+        void DestroyFrameArray(BuiltinInst literal, string elements, bool mayBeNull) {
+            var element = ((ArrayType)literal.Type).Element;
+            if (element.IsTrivial) {
+                return;
+            }
+
+            var done = mayBeNull ? NewLabel("arraydone") : null;
+            if (done is not null) {
+                var empty = Fresh();
+                var release = NewLabel("arrayrelease");
+                Line($"{empty} = icmp eq ptr {elements}, null");
+                Line($"br i1 {empty}, label %{done}, label %{release}");
+                Continue(release);
+            }
+
+            for (var i = 0; i < literal.Operands.Count; i++) {
+                var at = Fresh();
+                var value = Fresh();
+                Line($"{at} = {ElementAt(element, elements, i.ToString(CultureInfo.InvariantCulture))}");
+                Line($"{value} = load {Type(element)}, ptr {at}, !tbaa {TbaaOf(Type(element))}");
+                Own(false, element, value);
+            }
+
+            if (done is not null) {
+                Line($"br label %{done}");
+                Continue(done);
+            }
+        }
+
         /// <summary>Whether an object made with no header is its fields alone: not when a callee is handed it, which expects the object whole.</summary>
         bool FieldsAlone(AllocRefInst alloc) => Headerless.Objects.TryGetValue(alloc, out var lent) && !lent && CanBeFieldsAlone(alloc.ClassType);
 
@@ -2339,8 +2369,10 @@ public sealed partial class LlvmEmitter {
 
         /// <summary>The uncounted destroy of an object with no header: its deinits and its fields', in place.</summary>
         bool DestroyHeaderless(SilInstruction destroy, string pointer) {
-            // A headerless array's elements have nothing to release.
-            if (FrameArrays.Destroys.Contains(destroy)) {
+            // A headerless array: its elements released, where it may be in a
+            // slot that never held it.
+            if (FrameArrays.Destroys.TryGetValue(destroy, out var array)) {
+                DestroyFrameArray(array, pointer, mayBeNull: destroy is DestroyAddrInst);
                 return true;
             }
 
@@ -7047,7 +7079,12 @@ public sealed partial class LlvmEmitter {
 
                 case "array_get" or "array_get_borrowed" when FrameArray(builtin.Operands[0]) is { } frameRead: {
                     var element = FrameElement(frameRead, operands[0], operands[1], check: !builtin.InBounds);
-                    Line($"{Result()} = load {Type(builtin.Type)}, ptr {element}, !tbaa {TbaaOf(Type(builtin.Type))}{NoAlias(builtin)}");
+                    var value = Result();
+                    Line($"{value} = load {Type(builtin.Type)}, ptr {element}, !tbaa {TbaaOf(Type(builtin.Type))}{NoAlias(builtin)}");
+                    if (builtin.Name == "array_get") {
+                        Own(true, builtin.Type, value);
+                    }
+
                     return;
                 }
 
@@ -7056,7 +7093,17 @@ public sealed partial class LlvmEmitter {
                     var elementType = Type(((ArrayType)frameWritten.Type).Element);
                     var element = FrameSlotElement(frameWritten, operands[0], operands[1], check: !builtin.InBounds);
                     var scope = builtin.AliasScope > 0 ? $", !alias.scope {module.AliasScopeList(function, builtin.AliasScope)}" : "";
+                    var replaced = ((ArrayType)frameWritten.Type).Element;
+                    if (replaced.IsTrivial) {
+                        Line($"store {elementType} {operands[2]}, ptr {element}, !tbaa {TbaaOf(elementType)}{scope}");
+                        return;
+                    }
+
+                    // Nothing else can see the elements: the new one needs no sharing, the old one is released.
+                    var old = Fresh();
+                    Line($"{old} = load {elementType}, ptr {element}, !tbaa {TbaaOf(elementType)}");
                     Line($"store {elementType} {operands[2]}, ptr {element}, !tbaa {TbaaOf(elementType)}{scope}");
+                    Own(false, replaced, old);
                     return;
                 }
 

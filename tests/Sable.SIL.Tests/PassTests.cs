@@ -2177,6 +2177,47 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     <c>for x in a</c> over a local array iterates it without a copy:
+    ///     the loop lets go of its slot before <c>a</c> is destroyed, which
+    ///     ends the borrow, not changes what it borrows. One changed in the
+    ///     loop is copied, so that the loop goes over it as it was.
+    /// </summary>
+    [Fact]
+    public void ALoopOverALocalArrayIteratesItWithoutACopy() {
+        var module = Lowered(
+            """
+            fn names(_ s: String) -> Int {
+                let a: String[>..] = [s, "c", s]
+                var n = 0
+                for x in a {
+                    n = n + x.count
+                }
+                return n
+            }
+            fn grows(_ s: String) -> Int {
+                var b: String[>..] = [s, "c"]
+                var n = 0
+                for x in b {
+                    b.append(x)
+                    n = n + x.count
+                }
+                return n * 10 + b.count
+            }
+            """
+        );
+
+        SilPassManager.Run(module, SilPassManager.Optimising);
+        var names = module.Find("M.names")!;
+        Assert.True(Instructions(names).OfType<AllocStackInst>().Any(static s => s is { Unmanaged: true, ElementType: ArrayType }), SilPrinter.Print(names));
+        Assert.DoesNotContain(Instructions(names), static i => i is LoadInst { Kind: LoadKind.Copy, Type: ArrayType });
+        var grows = module.Find("M.grows")!;
+        Assert.Contains(Instructions(grows), static i => i is LoadInst { Kind: LoadKind.Copy, Type: ArrayType });
+        var interpreter = new SilInterpreter(module);
+        Assert.Equal(5L, interpreter.Run("M.names", "ab"));
+        Assert.Equal(34L, interpreter.Run("M.grows", "ab"));
+    }
+
+    /// <summary>
     ///     An object's fields are initialised where its allocation is in
     ///     view, with nothing to destroy there and nothing to share it into;
     ///     a field stored again is assigned, and so is one stored once the

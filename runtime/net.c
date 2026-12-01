@@ -490,6 +490,7 @@ static void lookup_main(void *argument) {
     }
 }
 
+#if PLATFORM_THREADS
 // No thread could be started: what waits is another's that runs, or, when
 // none does, has failed.
 static void lookups_without_thread(void) {
@@ -513,6 +514,7 @@ static void lookups_without_thread(void) {
         lookup = next;
     }
 }
+#endif
 
 // The host's addresses looked for, of the family (0: any): the lookup, to
 // be ended once with net_resolve_end; or 0.
@@ -545,9 +547,17 @@ int64_t sable_net_resolve(const SableString *host, int64_t family) {
     bool more = lookups_running < LOOKUPS_MOST;
     lookups_running += more ? 1 : 0;
     spin_unlock(&lookups_lock);
+#if PLATFORM_THREADS
     if (more && !thread_start(lookup_main, NULL)) {
         lookups_without_thread();
     }
+#else
+    // One thread (WASI without threads): the lookup is made here, and waits,
+    // as the blocking pool's work does.
+    if (more) {
+        lookup_main(NULL);
+    }
+#endif
 
     net_last_status = NET_DONE;
     return (int64_t)(intptr_t)lookup;

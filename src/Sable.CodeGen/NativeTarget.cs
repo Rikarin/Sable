@@ -183,8 +183,9 @@ public sealed record NativeTarget {
     ///     linked: the runtime's platform layer (threads, a trap's backtrace,
     ///     files, processes) is POSIX on macOS and Linux, Win32 on Windows,
     ///     and WASI's on WebAssembly, with one thread unless it has
-    ///     <see cref="HasThreads" />, and no sockets or processes
-    ///     (runtime/platform_wasi.c).
+    ///     <see cref="HasThreads" />, no processes, and sockets only for
+    ///     <c>wasm32-wasip2</c>, a component, whose wasi-libc has
+    ///     wasi:sockets' TCP (runtime/platform_wasi.c).
     /// </summary>
     /// <remarks>
     ///     iOS's and Android's are POSIX's, with what their systems keep from

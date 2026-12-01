@@ -2996,6 +2996,15 @@ other libraries, differ:
   32 at once; one whose task was cancelled or ran out of time is left to end
   by itself, and the program's end does not wait for it.
 - *SIGPIPE* is never raised and every descriptor is closed on exec.
+- *WASI.* `wasm32-wasip2`, a component, has wasi:sockets' TCP, through
+  wasi-libc's POSIX calls, if the engine gives it the network
+  (`wasmtime run -S inherit-network=y,allow-ip-name-lookup=y`, as `sable run`
+  and `sable test` do); its reactor is poll() over wasi:io's pollables, made
+  edge-triggered by reporting a direction once until a call finds it would
+  block. An IPv6 socket there takes IPv6 alone, and every listener takes its
+  port again past TIME_WAIT. Datagrams, Unix sockets, multicast, linger and
+  `sharePort` are Unsupported there; preview 1 (`wasm32-wasi`,
+  `wasm32-wasip1-threads`) opens no socket at all.
 
 `IoError` says why, in cases the systems' codes are sorted into.
 
@@ -3445,7 +3454,8 @@ recover at the task boundary.
   whichever worker looks for work serves. `SABLE_WORKERS` sets the size;
   0 runs every task on the main thread, in a deterministic order. (See
   docs/04, "Async, as implemented".)
-- An I/O reactor — kqueue, epoll, or an I/O completion port — which the
+- An I/O reactor — kqueue, epoll, an I/O completion port, or poll() for
+  WASI preview 2's sockets — which the
   parked worker waits in until the earliest timer: a task waiting for a
   socket, a child's pipe, its end or a signal suspends, and no worker blocks. Work that must block runs on a
   blocking pool (`Task.blocking`). (See docs/04, "Async, as implemented".)

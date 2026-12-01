@@ -47,6 +47,7 @@ public sealed class TargetTests {
     [InlineData("wasm32-wasi", "wasm32", "wasi", 32, ".wasm")]
     [InlineData("wasm32-unknown-wasip1", "wasm32", "wasi", 32, ".wasm")]
     [InlineData("wasm32-wasip1-threads", "wasm32", "wasi", 32, ".wasm")]
+    [InlineData("wasm32-wasip2", "wasm32", "wasi", 32, ".wasm")]
     public void ATripleNamesItsArchitectureAndSystem(string triple, string arch, string os, int pointerBits, string suffix) {
         var target = NativeTarget.Parse(triple, out var error);
         Assert.True(target is not null, error);
@@ -92,6 +93,7 @@ public sealed class TargetTests {
     [InlineData("wasm32-unknown-wasip1", false)]
     [InlineData("wasm32-wasip1-threads", true)]
     [InlineData("wasm32-unknown-wasip1-threads", true)]
+    [InlineData("wasm32-wasip2", false)]
     [InlineData("x86_64-unknown-linux-gnu", true)]
     public void WasiHasThreadsWhereItsTripleSaysSo(string triple, bool threads) {
         var target = NativeTarget.Of(triple);
@@ -141,6 +143,7 @@ public sealed class TargetTests {
     [InlineData("x86_64-pc-windows-msvc")]
     [InlineData("wasm32-wasi")]
     [InlineData("wasm32-wasip1-threads")]
+    [InlineData("wasm32-wasip2")]
     [InlineData("arm64-apple-ios-simulator")]
     [InlineData("aarch64-apple-ios")]
     [InlineData("aarch64-linux-android")]

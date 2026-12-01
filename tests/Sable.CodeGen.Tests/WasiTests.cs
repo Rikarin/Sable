@@ -20,6 +20,7 @@ namespace Sable.CodeGen.Tests;
 /// </remarks>
 public sealed class WasiTests {
     const string Threads = "wasm32-wasip1-threads";
+    const string Sockets = "wasm32-wasip2";
 
     static bool CanRun {
         get {
@@ -33,6 +34,7 @@ public sealed class WasiTests {
     [Theory]
     [InlineData("wasm32-wasi")]
     [InlineData(Threads)]
+    [InlineData(Sockets)]
     public void AProgramRunsUnderWasmtime(string triple) {
         if (!CanRun) {
             return;
@@ -62,6 +64,7 @@ public sealed class WasiTests {
     [Theory]
     [InlineData("wasm32-wasi")]
     [InlineData(Threads)]
+    [InlineData(Sockets)]
     public void TasksRunOnTheOneThread(string triple) {
         if (!CanRun) {
             return;
@@ -88,6 +91,7 @@ public sealed class WasiTests {
     [Theory]
     [InlineData("wasm32-wasi")]
     [InlineData(Threads)]
+    [InlineData(Sockets)]
     public void ATrapEndsTheModuleAsAnAbortDoes(string triple) {
         if (!CanRun) {
             return;
@@ -104,7 +108,8 @@ public sealed class WasiTests {
             """);
         Assert.Equal("before\n", stdout);
         Assert.Contains("fatal error: array index out of range", stderr, StringComparison.Ordinal);
-        Assert.Equal(134, exitCode);
+        // wasmtime exits as the system reports an abort: 134, and 3 on Windows.
+        Assert.Equal(OperatingSystem.IsWindows() ? 3 : 134, exitCode);
     }
 
     /// <summary>
@@ -143,6 +148,57 @@ public sealed class WasiTests {
             """, "SABLE_WORKERS=2");
         Assert.True(exitCode == 0, stderr);
         Assert.Equal("1240 true true\n", stdout);
+    }
+
+    /// <summary>
+    ///     TCP over loopback on wasm32-wasip2 (wasi:sockets): a listener on a
+    ///     port the engine's system chose, a client that connects to it on a
+    ///     task of its own, and bytes both ways — each wait the reactor's,
+    ///     on poll(). Preview 1 opens no socket, and says so.
+    /// </summary>
+    [Theory]
+    [InlineData(Sockets, "2 3 4 | 127.0.0.1 true")]
+    [InlineData("wasm32-wasi", "'127.0.0.1:0' is not supported here")]
+    public void ATcpConnectionOverLoopback(string triple, string expected) {
+        if (!CanRun) {
+            return;
+        }
+
+        var (stdout, stderr, exitCode) = BuildAndRun(triple, """
+            module Main
+
+            import Sable.IO
+            import Sable.Net
+
+            fn echo(_ listener: TcpListener) async throws(IoError) {
+                let connection = try await listener.accept()
+                var reply: U8[>..] = []
+                for b in try await connection.readAll() {
+                    reply.append(b + 1)
+                }
+
+                try await connection.write(reply)
+                connection.finishWriting()
+            }
+
+            @main
+            fn main() async {
+                do {
+                    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+                    let server = Task.spawn { try? await echo(listener) }
+                    let stream = try await TcpStream.connect(SocketAddress(.v4Loopback, port: listener.port))
+                    try await stream.write([1, 2, 3])
+                    stream.finishWriting()
+                    let got = try await stream.readAll()
+                    _ = await server.value
+                    print("\(got.map { $0.toString() }.joined(separator: " ")) | \(stream.peerAddress!.ip) \(stream.localAddress!.port > 0)")
+                } catch {
+                    print(error.description())
+                }
+            }
+            """);
+        Assert.True(exitCode == 0, stderr);
+        Assert.Equal(expected + "\n", stdout);
     }
 
     /// <summary>

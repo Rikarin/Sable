@@ -1,0 +1,117 @@
+module Sable.Serialize
+
+/// Bits written one value after another into bytes, each value in as few as
+/// it needs: what a game's state is sent in, many times a second (the
+/// bit streams of Unreal's and Quake's networking, .NET's none). The
+/// first bit written is the lowest of the first byte, and a value's bits go
+/// low first, so a stream is the same bytes on every platform; the last
+/// byte is filled with zeros. A value of a type is written through
+/// BitPackable (`pack(into:)`, or `pack(_:into:)` with a precision), and
+/// read back by a BitReader.
+///
+/// ```sable
+/// var writer = BitWriter()
+/// writer.write(true)
+/// writer.write(bits: 5, count: 3)
+/// writer.writeVarUInt(300)
+/// assert(writer.bitCount == 1 + 3 + 16)
+/// let bytes = writer.takeBytes()
+/// var reader = BitReader(bytes)
+/// assert(try! reader.readBool())
+/// assert(try! reader.read(bits: 3) == 5)
+/// assert(try! reader.readVarUInt() == 300)
+/// ```
+public struct BitWriter {
+    var storage: U8[>..]
+
+    // The bits written and not yet a whole byte: fewer than 8, low first.
+    var pending: U64
+    var pendingCount: Int
+
+    /// An empty stream.
+    public init() {
+        storage = []
+        pending = 0
+        pendingCount = 0
+    }
+
+    /// An empty stream that writes into the bytes given, whose contents are
+    /// dropped and whose capacity is kept: a buffer reused for every
+    /// message.
+    public init(reusing bytes: consuming U8[>..]) {
+        storage = move bytes
+        storage.removeAll(keepingCapacity: true)
+        pending = 0
+        pendingCount = 0
+    }
+
+    /// How many bits have been written.
+    public var bitCount: Int => storage.count * 8 + pendingCount
+
+    /// How many bytes the stream takes: its bits, rounded up to a byte.
+    public var byteCount: Int => storage.count + (pendingCount > 0 ? 1 : 0)
+
+    /// Writes the low `count` bits of the value, from 0 to 64 of them; the
+    /// bits above them are ignored.
+    public mutating fn write(bits value: U64, count: Int) {
+        precondition(count >= 0 && count <= 64, "a BitWriter writes from 0 to 64 bits at a time")
+        if count > 56 {
+            // What is pending and what is written must fit 64 bits.
+            self.write(bits: value, count: 32)
+            self.write(bits: value >> 32, count: count - 32)
+            return
+        }
+
+        let kept = count == 64 ? value : value & ((U64(1) << U64(count)) &- 1)
+        pending = pending | kept << U64(pendingCount)
+        pendingCount = pendingCount + count
+        while pendingCount >= 8 {
+            storage.append(pending unchecked as U8)
+            pending = pending >> 8
+            pendingCount = pendingCount - 8
+        }
+    }
+
+    /// Writes one bit: 1 for true.
+    public mutating fn write(_ value: Bool) {
+        self.write(bits: value ? 1 : 0, count: 1)
+    }
+
+    /// Writes a U64 as ByteBuffer.writeVarUInt does, as an unsigned LEB128
+    /// variable-length integer: seven bits a group of eight, low bits
+    /// first, the top bit of each group but the last set. Eight bits below
+    /// 128, at most eighty; aligned to a byte, the same bytes as
+    /// ByteBuffer's.
+    public mutating fn writeVarUInt(_ value: U64) {
+        var rest = value
+        while rest >= 0x80 {
+            self.write(bits: (rest & 0x7F) | 0x80, count: 8)
+            rest = rest >> 7
+        }
+
+        self.write(bits: rest, count: 8)
+    }
+
+    /// Writes an I64 ZigZag-encoded as a variable-length integer, as
+    /// ByteBuffer.writeVarInt does: 0, -1, 1, -2 are 0, 1, 2, 3.
+    public mutating fn writeVarInt(_ value: I64) {
+        self.writeVarUInt((value << 1 ^ value >> 63) unchecked as U64)
+    }
+
+    /// Fills the byte begun with zeros, so that what is written next
+    /// starts a byte.
+    public mutating fn alignToByte() {
+        if pendingCount > 0 {
+            self.write(bits: 0, count: 8 - pendingCount)
+        }
+    }
+
+    /// The bytes written, the last filled with zeros, leaving the writer
+    /// empty.
+    public mutating fn takeBytes() -> U8[>..] {
+        self.alignToByte()
+        let taken = storage
+        storage = []
+        return taken
+    }
+}

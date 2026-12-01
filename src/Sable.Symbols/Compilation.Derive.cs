@@ -37,6 +37,18 @@ public enum DerivedMember {
 
     /// <summary><c>static callMemberAsync(_:on:with:)</c>, one that waits called: <c>Callable</c>.</summary>
     CallMemberAsync,
+
+    /// <summary><c>pack(into:)</c>, field by field to a BitWriter: Sable.Serialize's <c>BitPackable</c>.</summary>
+    Pack,
+
+    /// <summary><c>static unpack(from:)</c>, field by field from a BitReader: <c>BitPackable</c>.</summary>
+    Unpack,
+
+    /// <summary><c>pack(into:against:)</c>, each field against the baseline's: <c>BitPackable</c>.</summary>
+    PackAgainst,
+
+    /// <summary><c>static unpack(from:against:)</c>: <c>BitPackable</c>.</summary>
+    UnpackAgainst,
 }
 
 /// <summary>One member <c>@derive</c> made, and where it was asked for.</summary>
@@ -92,6 +104,10 @@ public sealed partial class Compilation {
         ("Serializable", DerivedMember.Decode),
         ("Arbitrary", DerivedMember.Arbitrary),
         ("Validatable", DerivedMember.Rules),
+        ("BitPackable", DerivedMember.Pack),
+        ("BitPackable", DerivedMember.Unpack),
+        ("BitPackable", DerivedMember.PackAgainst),
+        ("BitPackable", DerivedMember.UnpackAgainst),
     ];
 
     readonly List<(NamedTypeSymbol Type, AttributeSyntax Attribute, FileScope? Scope)> _derivations = [];
@@ -129,10 +145,10 @@ public sealed partial class Compilation {
     internal NamedTypeSymbol? CoreProtocol(string name) =>
         GetModule("Sable.Core")?.GetType(name) is { TypeKind: TypeKind.Protocol } protocol ? protocol : null;
 
-    /// <summary>A protocol <c>@derive</c> knows: Sable.Core's, Sable.Serialize's <c>Serializable</c>, Sable.Testing's <c>Arbitrary</c> or Sable.Validation's <c>Validatable</c>.</summary>
+    /// <summary>A protocol <c>@derive</c> knows: Sable.Core's, Sable.Serialize's <c>Serializable</c> and <c>BitPackable</c>, Sable.Testing's <c>Arbitrary</c> or Sable.Validation's <c>Validatable</c>.</summary>
     NamedTypeSymbol? DerivableProtocol(string name) =>
         name switch {
-            "Serializable" => SerializeType(name),
+            "Serializable" or "BitPackable" => SerializeType(name),
             "Arbitrary" => TestingType(name),
             "Validatable" => ValidationType(name),
             _ => CoreProtocol(name),
@@ -166,6 +182,46 @@ public sealed partial class Compilation {
 
         _derivedBodies[derivation.Function] = body;
     }
+
+    /// <summary>
+    ///     Binds a derived <c>BitPackable</c> member, each field's <c>@bits</c>
+    ///     bound where it is written.
+    /// </summary>
+    void BindBitPacking(Derivation derivation, FileScope scope) {
+        var type = derivation.Type;
+        var self = type.IsGenericDefinition ? type.Construct([..type.TypeParameters]) : type;
+        var fields = DerivedConformance.StoredFields(type)
+            .Select(f => (Field: f, Bits: BitsOf(f)))
+            .ToList();
+        var binder = new Binder(this, scope, derivation.Function);
+        var body = binder.BindBitPacking(derivation, self, fields, SerializeType("BitPackable")!);
+
+        // Each '@bits' is bound by four members; what is wrong with one is said once.
+        foreach (var diagnostic in binder.Diagnostics) {
+            if (_bitsReported.Add((diagnostic.Span, diagnostic.Message))) {
+                _declarationDiagnostics.Add(diagnostic);
+            }
+        }
+
+        _derivedBodies[derivation.Function] = body;
+    }
+
+    readonly HashSet<(TextSpan, string)> _bitsReported = [];
+
+    /// <summary>A field's <c>@bits(…)</c>, if it has one.</summary>
+    static AttributeSyntax? BitsOf(FieldSymbol field) =>
+        field.DeclaringSyntax is [FieldDeclarationSyntax declaration]
+            ? AttributesOf(declaration).FirstOrDefault(static a => AttributeName(a) == "bits")
+            : null;
+
+    /// <summary>
+    ///     True for an attribute on a field of a struct that derives
+    ///     <c>BitPackable</c>, by what is written.
+    /// </summary>
+    static bool IsOnBitPackableField(AttributeSyntax attribute) =>
+        attribute.Parent is FieldDeclarationSyntax { Parent: StructDeclarationSyntax type }
+        && AttributesOf(type).Any(static a =>
+            AttributeName(a) == "derive" && a.ArgumentList is { } list && list.Arguments.Any(static d => d.Expression.ToString().Trim() == "BitPackable"));
 
     /// <summary>The attributes of a field that are rules: those that are nothing else.</summary>
     IEnumerable<AttributeSyntax> ValidationRulesOf(FieldSymbol field) =>
@@ -316,7 +372,7 @@ public sealed partial class Compilation {
                 ReportDeclaration(
                     ErrorCode.ERR_UnknownDerivation,
                     argument.Span,
-                    $"'{name}' cannot be derived; '@derive' knows Equatable, Hashable, Comparable, Debug, Serializable, Arbitrary, Validatable and Copy"
+                    $"'{name}' cannot be derived; '@derive' knows Equatable, Hashable, Comparable, Debug, Serializable, BitPackable, Arbitrary, Validatable and Copy"
                 );
                 continue;
             }
@@ -347,12 +403,19 @@ public sealed partial class Compilation {
 
             var isExplicit = argument is not null;
             var at = argument?.Span ?? attribute.Span;
+
+            // A protocol of several members is reported of once, as its first is made.
+            var firstOfProtocol = Derivable.First(d => d.Protocol == protocolName).Member == member;
             if (DerivableProtocol(protocolName) is not { } protocol) {
+                if (!firstOfProtocol) {
+                    continue;
+                }
+
                 ReportDeclaration(
                     ErrorCode.ERR_CannotDerive,
                     at,
-                    protocolName == "Serializable"
-                        ? "'@derive(Serializable)' needs Sable.Serialize: 'import Sable.Serialize'"
+                    protocolName is "Serializable" or "BitPackable"
+                        ? $"'@derive({protocolName})' needs Sable.Serialize: 'import Sable.Serialize'"
                         : protocolName == "Arbitrary"
                         ? "'@derive(Arbitrary)' needs Sable.Testing: 'import Sable.Testing'"
                         : protocolName == "Validatable" ? "'@derive(Validatable)' needs Sable.Validation: 'import Sable.Validation'"
@@ -364,6 +427,16 @@ public sealed partial class Compilation {
             if (member == DerivedMember.Rules && (type.TypeKind != TypeKind.Struct || ValidationType("Rules") is null)) {
                 ReportDeclaration(ErrorCode.ERR_CannotDerive, at, $"'@derive(Validatable)' is for structs, whose fields' attributes are the rules; '{type.Name}' is not one");
                 continue;
+            }
+
+            var packs = member is DerivedMember.Pack or DerivedMember.Unpack or DerivedMember.PackAgainst or DerivedMember.UnpackAgainst;
+            if (packs && (SerializeType("BitWriter") is null || SerializeType("BitReader") is null || SerializeType("BitReadError") is null)) {
+                continue;
+            }
+
+            if (member == DerivedMember.Pack && type.TypeKind != TypeKind.Struct) {
+                ReportDeclaration(ErrorCode.ERR_CannotDerive, at, $"'@derive(BitPackable)' is for structs, written field by field; '{type.Name}' is not one");
+                break;
             }
 
             var serialize = member is DerivedMember.Encode or DerivedMember.Decode;
@@ -384,7 +457,9 @@ public sealed partial class Compilation {
                 continue;
             }
 
-            if (type.GetMembers(memberName).Any()) {
+            // 'pack(into:)' and 'pack(into:against:)' share a name, and are
+            // told apart by their labels: one the type declares is not made.
+            if (type.GetMembers(memberName).Any(m => m is not FunctionSymbol f || !_derivedByFunction.ContainsKey(f) && (!packs || HasLabels(f, PackLabels(member))))) {
                 // An implied '==' the type already has is the one to use.
                 if (isExplicit) {
                     ReportDeclaration(
@@ -398,7 +473,7 @@ public sealed partial class Compilation {
             }
 
             var function = DeclareDerivedMember(type, self, member, attribute, hasher);
-            if (protocolName == "Serializable" && member == DerivedMember.Decode) {
+            if (!firstOfProtocol && protocolName is "Serializable" or "BitPackable") {
                 isExplicit = false;
             }
             var derivation = new Derivation(function, type, protocol, member, tree);
@@ -417,6 +492,12 @@ public sealed partial class Compilation {
                 }
             );
 
+            // A field's '@bits' is bound where it is written, as part of the body.
+            if (packs) {
+                var packScope = GetFileScope(tree);
+                TypeBinder.DeferLate(() => BindBitPacking(derivation, packScope));
+            }
+
             // Its fields conform to nothing; its attributes are its body.
             if (member == DerivedMember.Rules) {
                 var scope = GetFileScope(tree);
@@ -432,6 +513,18 @@ public sealed partial class Compilation {
         }
     }
 
+    /// <summary>The labels of a member of BitPackable: what tells its two 'pack's, and two 'unpack's, apart.</summary>
+    static string[] PackLabels(DerivedMember member) =>
+        member switch {
+            DerivedMember.Pack => ["into"],
+            DerivedMember.PackAgainst => ["into", "against"],
+            DerivedMember.Unpack => ["from"],
+            _ => ["from", "against"],
+        };
+
+    static bool HasLabels(FunctionSymbol function, string[] labels) =>
+        function.Parameters.Select(static p => p.Label ?? p.Name).SequenceEqual(labels);
+
     static string NameOf(DerivedMember member) =>
         member switch {
             DerivedMember.Equals => "==",
@@ -444,6 +537,8 @@ public sealed partial class Compilation {
             DerivedMember.DescribeCallables => "describeCallables",
             DerivedMember.CallMember => "callMember",
             DerivedMember.CallMemberAsync => "callMemberAsync",
+            DerivedMember.Pack or DerivedMember.PackAgainst => "pack",
+            DerivedMember.Unpack or DerivedMember.UnpackAgainst => "unpack",
             _ => "debugDescription",
         };
 
@@ -461,8 +556,34 @@ public sealed partial class Compilation {
             type.DeclaredAccessibility,
             isOperator ? FunctionKind.Operator : FunctionKind.Ordinary
         ) {
-            IsStatic = isOperator || member is DerivedMember.Decode or DerivedMember.Arbitrary or DerivedMember.Rules,
+            IsStatic = isOperator || member is DerivedMember.Decode or DerivedMember.Arbitrary or DerivedMember.Rules or DerivedMember.Unpack or DerivedMember.UnpackAgainst,
         };
+
+        // 'pack(into writer: inout BitWriter)', 'static unpack(from reader:
+        // inout BitReader) throws(BitReadError) -> Self', and each with
+        // 'against baseline: Self' after.
+        if (member is DerivedMember.Pack or DerivedMember.Unpack or DerivedMember.PackAgainst or DerivedMember.UnpackAgainst) {
+            var reads = member is DerivedMember.Unpack or DerivedMember.UnpackAgainst;
+            var stream = SerializeType(reads ? "BitReader" : "BitWriter")!;
+            List<ParameterSymbol> parameters = [
+                new(reads ? "reader" : "writer", reads ? "from" : "into", function, null, 0) { TypeResolver = () => stream, Modifier = ParameterModifier.InOut },
+            ];
+            if (member is DerivedMember.PackAgainst or DerivedMember.UnpackAgainst) {
+                parameters.Add(new("baseline", "against", function, null, 1) { TypeResolver = () => self });
+            }
+
+            function.Parameters = [..parameters];
+            if (reads) {
+                var error = SerializeType("BitReadError")!;
+                function.ThrownTypeResolver = () => error;
+                function.ReturnTypeResolver = () => self;
+            } else {
+                function.ReturnTypeResolver = () => Core.Void;
+            }
+
+            type.AddMember(function);
+            return function;
+        }
 
         if (member == DerivedMember.Arbitrary) {
             // 'static arbitrary(from choices: Choices) -> Self'.

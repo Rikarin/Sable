@@ -1,0 +1,708 @@
+module BitPackableTests
+
+// BitPackable: values in as few bits as their precision needs, read back
+// within the error it states; against a baseline, what did not change is a
+// bit; '@derive(BitPackable)' with '@bits' on a field.
+
+import Sable.Math.Geometry
+import Sable.Serialize
+import Sable.Testing
+
+/// The value packed and read back, every bit of the stream read.
+fn roundTrip<T: BitPackable>(_ value: T) throws -> T {
+    var writer = BitWriter()
+    value.pack(into: &writer)
+    var reader = BitReader(writer.takeBytes())
+    let back = try T.unpack(from: &reader)
+    try reader.expectEnd()
+    return back
+}
+
+/// The value packed against the baseline and read back against it, and
+/// how many bits that took.
+fn roundTrip<T: BitPackable>(_ value: T, against baseline: T) throws -> (T, Int) {
+    var writer = BitWriter()
+    value.pack(into: &writer, against: baseline)
+    let bits = writer.bitCount
+    var reader = BitReader(writer.takeBytes())
+    let back = try T.unpack(from: &reader, against: baseline)
+    try reader.expectEnd()
+    return (back, bits)
+}
+
+/// What the reader holds, of the type asked for.
+fn read<T: BitPackable>(_ reader: inout BitReader) throws(BitReadError) -> T {
+    return try T.unpack(from: &reader)
+}
+
+/// Half a step of `2^bits` over the range, and what F64 rounding adds.
+fn halfStep(_ range: ClosedRange<F64>, bits: Int) -> F64 {
+    return (range.upperBound - range.lowerBound) / F64((U64(1) << U64(bits)) - 1) / 2 * (1 + 1e-12)
+}
+
+// ---- Integers ----------------------------------------------------------------
+
+@test
+fn integersComeBackInFull() throws {
+    forAll { (a: Int, b: I8, c: I16) in
+        expect(try roundTrip(a) == a)
+        expect(try roundTrip(b) == b)
+        expect(try roundTrip(c) == c)
+    }
+
+    forAll { (d: I32, e: I64, f: UInt) in
+        expect(try roundTrip(d) == d)
+        expect(try roundTrip(e) == e)
+        expect(try roundTrip(f) == f)
+    }
+
+    forAll { (b: U8, c: U16, d: U32) in
+        expect(try roundTrip(b) == b)
+        expect(try roundTrip(c) == c)
+        expect(try roundTrip(d) == d)
+    }
+
+    forAll { (e: U64) in
+        expect(try roundTrip(e) == e)
+    }
+}
+
+@test
+fn integersTakeTheirTypesBits() {
+    var writer = BitWriter()
+    (1 as I8).pack(into: &writer)
+    (1 as U16).pack(into: &writer)
+    (1 as I32).pack(into: &writer)
+    (1 as Int).pack(into: &writer)
+    (1 as UInt).pack(into: &writer)
+    expect(writer.bitCount == 8 + 16 + 32 + 64 + 64)
+}
+
+@test
+fn aRangedIntegerTakesTheBitsOfItsRange() throws {
+    forAll(Gen<Int>.number(in: -3...1000), Gen<Int>.number(in: 0...100)) { (value: Int, small: Int) in
+        var writer = BitWriter()
+        value.pack(.Ranged(-3...1000), into: &writer)
+        I16(small).pack(.Ranged(0...100), into: &writer)
+        U8(small).pack(.Ranged(0...100), into: &writer)
+        expect(writer.bitCount == 10 + 7 + 7)
+        var reader = BitReader(writer.takeBytes())
+        expect(try Int.unpack(.Ranged(-3...1000), from: &reader) == value)
+        expect(try I16.unpack(.Ranged(0...100), from: &reader) == I16(small))
+        expect(try U8.unpack(.Ranged(0...100), from: &reader) == U8(small))
+    }
+}
+
+@test
+fn aRangeOfOneValueTakesNoBits() throws {
+    var writer = BitWriter()
+    (7 as Int).pack(.Ranged(7...7), into: &writer)
+    expect(writer.bitCount == 0)
+    var reader = BitReader([])
+    expect(try Int.unpack(.Ranged(7...7), from: &reader) == 7)
+}
+
+@test
+fn theWholeRangeOfAnI64Packs() throws {
+    let all: IntegerPrecision = .Ranged(I64.min...I64.max)
+    let values: I64[>..] = [I64.min, -1, 0, I64.max]
+    for value in values {
+        var writer = BitWriter()
+        value.pack(all, into: &writer)
+        expect(writer.bitCount == 64)
+        var reader = BitReader(writer.takeBytes())
+        expect(try I64.unpack(all, from: &reader) == value)
+    }
+}
+
+@test
+fn aRangedValuePastItsRangeIsRefused() throws {
+    // 0...100 is 7 bits, whose 101 to 127 are none of its values.
+    var writer = BitWriter()
+    writer.write(bits: 101, count: 7)
+    var reader = BitReader(writer.takeBytes())
+    let error = expectThrows(BitReadError.self) {
+        _ = try Int.unpack(.Ranged(0...100), from: &reader)
+    }
+    expect(error == BitReadError.Invalid(at: 0, reason: "101 past the range 0...100"))
+    expect(reader.position == 0)
+}
+
+@test
+fn aValueOutsideItsRangeTrapsAsItIsPacked() {
+    expectPanic("outside the range") {
+        var writer = BitWriter()
+        (101 as Int).pack(.Ranged(0...100), into: &writer)
+    }
+    expectPanic("outside the range") {
+        var writer = BitWriter()
+        U64.max.pack(.Ranged(0...100), into: &writer)
+    }
+}
+
+@test
+fn aNegativeRangedValueIsRefusedForAnUnsignedType() throws {
+    var writer = BitWriter()
+    (-2 as Int).pack(.Ranged(-5...5), into: &writer)
+    var reader = BitReader(writer.takeBytes())
+    expectThrows(BitReadError.self) {
+        _ = try U32.unpack(.Ranged(-5...5), from: &reader)
+    }
+}
+
+@test
+fn variableLengthIntegersAreShortNearZero() throws {
+    forAll { (a: I32, b: U16, c: Int) in
+        var writer = BitWriter()
+        a.pack(.VarInt, into: &writer)
+        b.pack(.VarInt, into: &writer)
+        c.pack(.VarInt, into: &writer)
+        var reader = BitReader(writer.takeBytes())
+        expect(try I32.unpack(.VarInt, from: &reader) == a)
+        expect(try U16.unpack(.VarInt, from: &reader) == b)
+        expect(try Int.unpack(.VarInt, from: &reader) == c)
+    }
+
+    var writer = BitWriter()
+    (-1 as I32).pack(.VarInt, into: &writer)
+    (5 as U64).pack(.VarInt, into: &writer)
+    expect(writer.bitCount == 16)
+}
+
+@test
+fn aVariableLengthIntegerWiderThanItsTypeIsRefused() throws {
+    var writer = BitWriter()
+    writer.writeVarInt(200)
+    writer.writeVarUInt(300)
+    var reader = BitReader(writer.takeBytes())
+    expectThrows(BitReadError.self) {
+        _ = try I8.unpack(.VarInt, from: &reader)
+    }
+    expect(reader.position == 0)
+    _ = try reader.readVarInt()
+    expectThrows(BitReadError.self) {
+        _ = try U8.unpack(.VarInt, from: &reader)
+    }
+}
+
+@test
+fn integersAgainstABaselineWriteTheDifference() throws {
+    forAll { (value: I32, baseline: I32, small: U8) in
+        let before = small &+ U8.truncating(value)
+        expect(try roundTrip(value, against: baseline).0 == value)
+        expect(try roundTrip(small, against: before).0 == small)
+        var writer = BitWriter()
+        small.pack(.Ranged(0...255), into: &writer, against: before)
+        value.pack(.VarInt, into: &writer, against: baseline)
+        var reader = BitReader(writer.takeBytes())
+        expect(try U8.unpack(.Ranged(0...255), from: &reader, against: before) == small)
+        expect(try I32.unpack(.VarInt, from: &reader, against: baseline) == value)
+    }
+
+    expect(try roundTrip(1000 as Int, against: 1000).1 == 1)
+    expect(try roundTrip(1001 as Int, against: 1000).1 == 1 + 8)
+    expect(try roundTrip(U64.max, against: 0).1 == 1 + 8)
+    expect(try roundTrip(I64.min, against: I64.max).1 == 1 + 8)
+}
+
+@test
+fn aDifferenceThatLeavesTheTypeIsRefused() throws {
+    var writer = BitWriter()
+    writer.write(true)
+    writer.writeVarInt(100)
+    let bytes = writer.takeBytes()
+    var reader = BitReader(bytes)
+    expectThrows(BitReadError.self) {
+        _ = try I8.unpack(from: &reader, against: 100)
+    }
+    expect(reader.position == 0)
+    var unsigned = BitReader(bytes)
+    expectThrows(BitReadError.self) {
+        _ = try U8.unpack(from: &unsigned, against: 200)
+    }
+    expect(unsigned.position == 0)
+}
+
+@test
+fn boolsAreABitWithOrWithoutABaseline() throws {
+    expect(try roundTrip(true))
+    expect(try roundTrip(false, against: true) == (false, 1))
+}
+
+// ---- Floats ------------------------------------------------------------------
+
+@test
+fn floatsComeBackInFull() throws {
+    forAll { (a: F32, b: F64) in
+        expect(try roundTrip(a).bits == a.bits)
+        expect(try roundTrip(b).bits == b.bits)
+        expect(try roundTrip(a, against: 1).0.bits == a.bits)
+        expect(try roundTrip(b, against: 1).0.bits == b.bits)
+    }
+}
+
+@test(arguments: [1, 4, 10, 16, 24, 32])
+fn quantizedFloatsComeBackWithinHalfAStep(bits: Int) throws {
+    let range: ClosedRange<F64> = -250.0...750.0
+    let precision: FloatPrecision = .Quantized(range, bits: bits)
+    forAll(Gen<F64>.float(in: range), cases: 60) { (value: F64) in
+        var writer = BitWriter()
+        value.pack(precision, into: &writer)
+        F32(value).pack(precision, into: &writer)
+        expect(writer.bitCount == 2 * bits)
+        var reader = BitReader(writer.takeBytes())
+        let wide = try F64.unpack(precision, from: &reader)
+        let narrow = try F32.unpack(precision, from: &reader)
+        expect((wide - value).abs() <= halfStep(range, bits: bits))
+        // An F32 is rounded twice: to itself, and from what is read.
+        expect((F64(narrow) - value).abs() <= halfStep(range, bits: bits) + 2 * (value.abs() + 750) * 6e-8)
+    }
+}
+
+@test
+fn quantizedFloatsOutsideTheRangeAreItsBounds() throws {
+    let precision: FloatPrecision = .Quantized(0...1, bits: 8)
+    var writer = BitWriter()
+    (-5.0 as F64).pack(precision, into: &writer)
+    (5.0 as F64).pack(precision, into: &writer)
+    F64.nan.pack(precision, into: &writer)
+    F64.infinity.pack(precision, into: &writer)
+    var reader = BitReader(writer.takeBytes())
+    expect(try F64.unpack(precision, from: &reader) == 0)
+    expect(try F64.unpack(precision, from: &reader) == 1)
+    expect(try F64.unpack(precision, from: &reader) == 0)
+    expect(try F64.unpack(precision, from: &reader) == 1)
+}
+
+@test
+fn quantizationIsTheSameBitsEverywhere() {
+    // Pinned: a platform that rounds otherwise would write other bytes.
+    var writer = BitWriter()
+    let precision: FloatPrecision = .Quantized(-1...1, bits: 12)
+    let values: F64[>..] = [-1, -0.3, 0, 0.1, 0.5, 1 / 3, 0.999]
+    for value in values {
+        value.pack(precision, into: &writer)
+    }
+
+    expect(writer.takeBytes() == [0x00, 0x90, 0x59, 0x00, 0xC8, 0x8C, 0xFF, 0xAB, 0xAA, 0xFD, 0x0F])
+}
+
+@test
+fn halfFloatsAreBinary16() throws {
+    var writer = BitWriter()
+    (1.5 as F32).pack(.Half, into: &writer)
+    (65504.0 as F64).pack(.Half, into: &writer)
+    expect(writer.bitCount == 32)
+    var reader = BitReader(writer.takeBytes())
+    expect(try F32.unpack(.Half, from: &reader) == 1.5)
+    expect(try F64.unpack(.Half, from: &reader) == 65504)
+}
+
+@test
+fn aFloatAgainstABaselineIsABitWhenItQuantizesAlike() throws {
+    let precision: FloatPrecision = .Quantized(0...100, bits: 10)
+    var writer = BitWriter()
+    (50.01 as F32).pack(precision, into: &writer, against: 50.0)
+    (60.0 as F64).pack(precision, into: &writer, against: 50.0)
+    expect(writer.bitCount == 1 + 1 + 10)
+    var reader = BitReader(writer.takeBytes())
+    expect(try F32.unpack(precision, from: &reader, against: 50.0) == 50.0)
+    expect((try F64.unpack(precision, from: &reader, against: 50.0) - 60).abs() <= halfStep(0...100, bits: 10))
+}
+
+@test
+fn aQuantizedPrecisionMustBeSound() {
+    expectPanic("from 1 to 32 bits") {
+        var writer = BitWriter()
+        (1.0 as F64).pack(.Quantized(0...1, bits: 33), into: &writer)
+    }
+    expectPanic("finite and not empty") {
+        var writer = BitWriter()
+        (1.0 as F64).pack(.Quantized(1...1, bits: 8), into: &writer)
+    }
+}
+
+// ---- Text and collections ----------------------------------------------------
+
+@test
+fn stringsComeBack() throws {
+    forAll { (text: String, other: String) in
+        expect(try roundTrip(text) == text)
+        expect(try roundTrip(text, against: other).0 == text)
+    }
+
+    expect(try roundTrip("héllo", against: "héllo").1 == 1)
+}
+
+@test
+fn bytesThatAreNotUtf8AreRefused() throws {
+    var writer = BitWriter()
+    writer.writeVarUInt(2)
+    writer.write(bits: 0xC3, count: 8)
+    writer.write(bits: 0x28, count: 8)
+    var reader = BitReader(writer.takeBytes())
+    let error = expectThrows(BitReadError.self) {
+        _ = try String.unpack(from: &reader)
+    }
+    expect(error == BitReadError.Invalid(at: 0, reason: "text that is not UTF-8"))
+    expect(reader.position == 0)
+}
+
+@test
+fn aStringLongerThanWhatIsLeftIsRefusedBeforeAnythingIsMade() {
+    var writer = BitWriter()
+    writer.writeVarUInt(1 << 40)
+    var reader = BitReader(writer.takeBytes())
+    expectThrows(BitReadError.self) {
+        _ = try String.unpack(from: &reader)
+    }
+}
+
+@test
+fn optionalsAndArraysComeBack() throws {
+    forAll { (values: I16[>..], other: I16[>..]) in
+        expect(try roundTrip(values) == values)
+        expect(try roundTrip(values, against: other).0 == values)
+    }
+
+    forAll { (maybe: Int?, before: Int?) in
+        expect(try roundTrip(maybe) == maybe)
+        expect(try roundTrip(maybe, against: before).0 == maybe)
+    }
+}
+
+@test
+fn anArrayAgainstOneAsLongIsEachElementAgainstItsOwn() throws {
+    let values: Int[>..] = [1, 2, 3, 4]
+    expect(try roundTrip(values, against: values).1 == 1 + 4)
+    let three: Int[>..] = [1, 2, 3]
+    expect(try roundTrip(three, against: values).0 == three)
+    expect(try roundTrip(none as Int?, against: 5) == (none, 1))
+}
+
+@test
+fn anArrayLongerThanTheMaximumIsRefused() {
+    var writer = BitWriter()
+    writer.writeVarUInt(5000)
+    var reader = BitReader(writer.takeBytes(), maximumCount: 1000)
+    expectThrows(BitReadError.self) {
+        let _: Bool[>..] = try read(&reader)
+    }
+
+    var cut = BitWriter()
+    cut.writeVarUInt(3)
+    var short = BitReader(cut.takeBytes())
+    expectThrows(BitReadError.self) {
+        let _: I32[>..] = try read(&short)
+    }
+}
+
+// ---- Vectors and rotations -----------------------------------------------------
+
+/// Vectors of length 1 in every direction.
+fn directions() -> Gen<Vector4> {
+    let part = Gen<F32>.float(in: -1.0...1.0)
+    return part.zip(part).zip(part.zip(part)).map { pair in
+        let v = Vector4(pair.0.0, pair.0.1, pair.1.0, pair.1.1)
+        return v.lengthSquared > 0.0001 ? v.normalized() : Vector4(0, 0, 0, 1)
+    }
+}
+
+/// How far apart two vectors are, in F64.
+fn distance(_ a: Vector4, _ b: Vector4) -> F64 {
+    let d = a - b
+    let sum = F64(d.x) * F64(d.x) + F64(d.y) * F64(d.y) + F64(d.z) * F64(d.z) + F64(d.w) * F64(d.w)
+    return sum.squareRoot()
+}
+
+@test
+fn vectorsComeBackInFullAndInHalves() throws {
+    forAll { (x: F32, y: F32, z: F32) in
+        let v = Vector3(x, y, z)
+        let back = try roundTrip(v)
+        expect(back.x.bits == x.bits && back.y.bits == y.bits && back.z.bits == z.bits)
+        expect(try roundTrip(Vector2(x, y)).x.bits == x.bits)
+        expect(try roundTrip(Vector4(x, y, z, x)).w.bits == x.bits)
+    }
+
+    var writer = BitWriter()
+    Vector3(1, 2.5, -4).pack(.Half, into: &writer)
+    expect(writer.bitCount == 48)
+    var reader = BitReader(writer.takeBytes())
+    expect(try Vector3.unpack(.Half, from: &reader) == Vector3(1, 2.5, -4))
+}
+
+@test
+fn quantizedVectorsComeBackWithinHalfAStepEachComponent() throws {
+    let range: ClosedRange<F64> = -1000.0...1000.0
+    let precision: VectorPrecision = .Quantized(range, bits: 18)
+    let near = halfStep(range, bits: 18) + 1000 * 1.2e-7
+    forAll(Gen<F32>.float(in: -1000.0...1000.0), Gen<F32>.float(in: -1000.0...1000.0)) { (x: F32, y: F32) in
+        var writer = BitWriter()
+        Vector2(x, y).pack(precision, into: &writer)
+        Vector3(x, y, x).pack(precision, into: &writer)
+        Vector4(y, x, y, x).pack(precision, into: &writer)
+        expect(writer.bitCount == 9 * 18)
+        var reader = BitReader(writer.takeBytes())
+        let two = try Vector2.unpack(precision, from: &reader)
+        let three = try Vector3.unpack(precision, from: &reader)
+        let four = try Vector4.unpack(precision, from: &reader)
+        expect(F64((two.x - x).abs()) <= near && F64((two.y - y).abs()) <= near)
+        expect(F64((three.z - x).abs()) <= near)
+        expect(F64((four.w - x).abs()) <= near)
+    }
+}
+
+/// The greatest distance a unit vector or a rotation of `bits` a
+/// component comes back at, in steps of `1/(2^bits - 2)`, as VectorPrecision
+/// and RotationPrecision state them: about 2, 4.1 and 2 measured.
+const twoSteps: F64 = 2.5
+const threeSteps: F64 = 5
+const fourSteps: F64 = 2.5
+
+@test(arguments: [4, 8, 12, 16, 22])
+fn unitVectorsComeBackWithinTheirStatedError(bits: Int) throws {
+    let step = 1.0 / F64((U64(1) << U64(bits)) - 2)
+    forAll(directions(), cases: 80) { (v: Vector4) in
+        let two = Vector2(v.x, v.y).lengthSquared > 0.0001 ? Vector2(v.x, v.y).normalized() : Vector2(1, 0)
+        let three = Vector3(v.x, v.y, v.z).lengthSquared > 0.0001 ? Vector3(v.x, v.y, v.z).normalized() : Vector3(0, 0, 1)
+        var writer = BitWriter()
+        two.pack(.Unit(bits: bits), into: &writer)
+        three.pack(.Unit(bits: bits), into: &writer)
+        v.pack(.Unit(bits: bits), into: &writer)
+        expect(writer.bitCount == 1 + bits + 2 * bits + 3 + 3 * bits)
+        var reader = BitReader(writer.takeBytes())
+        let backTwo = try Vector2.unpack(.Unit(bits: bits), from: &reader)
+        let backThree = try Vector3.unpack(.Unit(bits: bits), from: &reader)
+        let backFour = try Vector4.unpack(.Unit(bits: bits), from: &reader)
+        expect(distance(Vector4(backTwo.x, backTwo.y, 0, 0), Vector4(two.x, two.y, 0, 0)) <= twoSteps * step + 1e-6)
+        expect(distance(Vector4(backThree, 0), Vector4(three, 0)) <= threeSteps * step + 1e-6)
+        expect(distance(backFour, v) <= fourSteps * step + 1e-6)
+        expect((F64(backThree.length) - 1).abs() < 1e-6)
+    }
+}
+
+@test
+fn aUnitVectorOfNoLengthIsTheLastAxis() throws {
+    var writer = BitWriter()
+    Vector2.zero.pack(.Unit(bits: 8), into: &writer)
+    Vector3.zero.pack(.Unit(bits: 8), into: &writer)
+    Vector4.zero.pack(.Unit(bits: 8), into: &writer)
+    var reader = BitReader(writer.takeBytes())
+    expect(try Vector2.unpack(.Unit(bits: 8), from: &reader) == Vector2(0, 1))
+    expect(try Vector3.unpack(.Unit(bits: 8), from: &reader) == Vector3(0, 0, 1))
+    expect(try Vector4.unpack(.Unit(bits: 8), from: &reader) == Vector4(0, 0, 0, 1))
+}
+
+@test(arguments: [6, 9, 12, 16, 20])
+fn rotationsComeBackWithinTheirStatedError(bits: Int) throws {
+    let step = 1.0 / F64((U64(1) << U64(bits)) - 2)
+    forAll(directions(), cases: 80) { (v: Vector4) in
+        let q = Quaternion(v)
+        var writer = BitWriter()
+        q.pack(.SmallestThree(bits: bits), into: &writer)
+        expect(writer.bitCount == 2 + 3 * bits)
+        var reader = BitReader(writer.takeBytes())
+        let back = try Quaternion.unpack(.SmallestThree(bits: bits), from: &reader)
+        let same = back.dot(q) < 0 ? Quaternion(-back.x, -back.y, -back.z, -back.w) : back
+        expect(distance(same.components, q.components) <= fourSteps * step + 1e-6)
+        expect(back.sameRotation(as: q, tolerance: F32(4 * step) + 0.00001))
+    }
+}
+
+@test
+fn rotationsComeBackInFullAndInHalves() throws {
+    let q = Quaternion(axis: Vector3(1, 2, 3), angle: 0.7)
+    expect(try roundTrip(q) == q)
+    var writer = BitWriter()
+    q.pack(.Half, into: &writer)
+    expect(writer.bitCount == 64)
+    var reader = BitReader(writer.takeBytes())
+    expect(try Quaternion.unpack(.Half, from: &reader).sameRotation(as: q, tolerance: 0.001))
+}
+
+@test
+fn vectorsAndRotationsAgainstABaselineAreABitWhenTheyPackAlike() throws {
+    let p = Vector3(10, 20, 30)
+    expect(try roundTrip(p, against: p).1 == 1)
+    expect(try roundTrip(Vector2(1, 2), against: Vector2(1, 3)) == (Vector2(1, 2), 1 + 64))
+    expect(try roundTrip(Vector4(1, 2, 3, 4), against: Vector4.zero).0 == Vector4(1, 2, 3, 4))
+    let q = Quaternion(axis: Vector3(0, 1, 0), angle: 1)
+    expect(try roundTrip(q, against: q).1 == 1)
+
+    let precision: VectorPrecision = .Quantized(-100...100, bits: 12)
+    var writer = BitWriter()
+    Vector3(5, 5, 5).pack(precision, into: &writer, against: Vector3(5.001, 5, 5))
+    Vector2(5, 5).pack(.Unit(bits: 10), into: &writer, against: Vector2(0, 1))
+    Vector4(0, 0, 0, 1).pack(.Unit(bits: 10), into: &writer, against: Vector4(0, 0, 0, 1))
+    q.pack(.SmallestThree(bits: 11), into: &writer, against: Quaternion.identity)
+    q.pack(.SmallestThree(bits: 11), into: &writer, against: q)
+    expect(writer.bitCount == 1 + (1 + 1 + 10) + 1 + (1 + 2 + 33) + 1)
+    var reader = BitReader(writer.takeBytes())
+    expect(try Vector3.unpack(precision, from: &reader, against: Vector3(5.001, 5, 5)) == Vector3(5.001, 5, 5))
+    expect(try Vector2.unpack(.Unit(bits: 10), from: &reader, against: Vector2(0, 1)).x > 0.7)
+    expect(try Vector4.unpack(.Unit(bits: 10), from: &reader, against: Vector4(0, 0, 0, 1)) == Vector4(0, 0, 0, 1))
+    expect(try Quaternion.unpack(.SmallestThree(bits: 11), from: &reader, against: Quaternion.identity).sameRotation(as: q, tolerance: 0.01))
+    expect(try Quaternion.unpack(.SmallestThree(bits: 11), from: &reader, against: q) == q)
+}
+
+@test
+fn aVectorCutShortIsRefusedAndMovesNothing() {
+    var reader = BitReader([1, 2, 3])
+    expectThrows(BitReadError.self) {
+        _ = try Vector3.unpack(.Quantized(0...1, bits: 9), from: &reader)
+    }
+    expect(reader.position == 0)
+    expectThrows(BitReadError.self) {
+        _ = try Quaternion.unpack(from: &reader)
+    }
+}
+
+@test
+fn axesAndTheIdentityComeBackExactly() throws {
+    var writer = BitWriter()
+    Vector2(0, -1).pack(.Unit(bits: 6), into: &writer)
+    Vector3(1, 0, 0).pack(.Unit(bits: 6), into: &writer)
+    Vector3(0, 0, -1).pack(.Unit(bits: 6), into: &writer)
+    Vector4(0, 0, -1, 0).pack(.Unit(bits: 6), into: &writer)
+    Quaternion.identity.pack(.SmallestThree(bits: 6), into: &writer)
+    var reader = BitReader(writer.takeBytes())
+    expect(try Vector2.unpack(.Unit(bits: 6), from: &reader) == Vector2(0, -1))
+    expect(try Vector3.unpack(.Unit(bits: 6), from: &reader) == Vector3(1, 0, 0))
+    expect(try Vector3.unpack(.Unit(bits: 6), from: &reader) == Vector3(0, 0, -1))
+    expect(try Vector4.unpack(.Unit(bits: 6), from: &reader) == Vector4(0, 0, -1, 0))
+    expect(try Quaternion.unpack(.SmallestThree(bits: 6), from: &reader) == Quaternion.identity)
+}
+
+@test
+fn aComponentPastItsStepsIsRefused() {
+    // Of 4 bits a component, 15 is no step: there are 15, from 0 to 14.
+    var writer = BitWriter()
+    writer.write(bits: 15, count: 4)
+    writer.write(bits: 7, count: 4)
+    var reader = BitReader(writer.takeBytes())
+    expectThrows(BitReadError.self) {
+        _ = try Vector3.unpack(.Unit(bits: 4), from: &reader)
+    }
+    expect(reader.position == 0)
+    var bad = BitWriter()
+    bad.write(bits: 2, count: 2)
+    bad.write(bits: 3, count: 4)
+    bad.write(bits: 15, count: 4)
+    bad.write(bits: 3, count: 4)
+    var rotation = BitReader(bad.takeBytes())
+    expectThrows(BitReadError.self) {
+        _ = try Quaternion.unpack(.SmallestThree(bits: 4), from: &rotation)
+    }
+    expect(rotation.position == 0)
+}
+
+@test
+fn aUnitPrecisionMustBeSound() {
+    expectPanic("from 2 to 32 bits") {
+        var writer = BitWriter()
+        Vector3(0, 0, 1).pack(.Unit(bits: 1), into: &writer)
+    }
+    expectPanic("from 2 to 32 bits") {
+        var writer = BitWriter()
+        Quaternion.identity.pack(.SmallestThree(bits: 40), into: &writer)
+    }
+}
+
+// ---- Derived -------------------------------------------------------------------
+
+@derive(BitPackable, Equatable, Debug, Arbitrary)
+struct Stats {
+    @bits(.Ranged(0...100))
+    var health: Int
+    @bits(.VarInt)
+    var score: I32
+    var alive: Bool
+}
+
+@derive(BitPackable, Equatable, Debug)
+struct Player {
+    var stats: Stats
+    @bits(.Quantized(-512...512, bits: 16))
+    var x: F32
+    @bits(.Unit(bits: 12))
+    var facing: Vector3
+    @bits(.SmallestThree(bits: 10))
+    var turn: Quaternion
+    var name: String
+    var items: U16[>..]
+    var target: I32?
+}
+
+@derive(BitPackable, Equatable, Debug)
+struct Pair<T> {
+    var first: T
+    var second: T
+}
+
+@test
+fn aDerivedStructIsItsFieldsInOrderAtTheirPrecision() throws {
+    let stats = Stats(health: 75, score: -3, alive: true)
+    var writer = BitWriter()
+    stats.pack(into: &writer)
+    expect(writer.bitCount == 7 + 8 + 1)
+    expect(writer.takeBytes() == [0xCB, 0x82])
+    expect(try roundTrip(stats) == stats)
+}
+
+@test
+fn derivedStructsComeBack() throws {
+    forAll { (stats: Stats, before: Stats) in
+        let fixed = Stats(health: (stats.health % 101 + 101) % 101, score: stats.score, alive: stats.alive)
+        let base = Stats(health: (before.health % 101 + 101) % 101, score: before.score, alive: before.alive)
+        expect(try roundTrip(fixed) == fixed)
+        expect(try roundTrip(fixed, against: base).0 == fixed)
+        expect(try roundTrip(fixed, against: fixed).1 == 3)
+    }
+}
+
+@test
+fn aDerivedStructAgainstABaselineSendsWhatChanged() throws {
+    let player = Player(
+        stats: Stats(health: 75, score: 1200, alive: true),
+        x: 3.25,
+        facing: Vector3(0, 0.6, 0.8),
+        turn: Quaternion(axis: Vector3(0, 1, 0), angle: 0.5),
+        name: "ada",
+        items: [3, 9],
+        target: 7
+    )
+    let full = try roundTrip(player)
+    expect(full.stats == player.stats && full.name == "ada" && full.items == [3, 9] && full.target == 7)
+    expect((full.x - 3.25).abs() <= 1024.0 / 65535 / 2)
+    expect(full.turn.sameRotation(as: player.turn, tolerance: 0.01))
+
+    // Every field but one the same: a bit each, and the one that changed.
+    var moved = full
+    moved.x = 4.5
+    let (back, bits) = try roundTrip(moved, against: full)
+    expect((back.x - 4.5).abs() <= 1024.0 / 65535 / 2)
+    moved.x = back.x
+    expect(back == moved)
+    expect(bits == 3 + 1 + 16 + 1 + 1 + 1 + (1 + 2) + 2)
+}
+
+@test
+fn aGenericDerivedStructPacksWhereItsFieldsDo() throws {
+    expect(try roundTrip(Pair(first: 1 as I8, second: -1)) == Pair(first: 1, second: -1))
+    expect(try roundTrip(Pair(first: "a", second: "b"), against: Pair(first: "a", second: "c")).1 == 1 + 1 + 8 + 8)
+}
+
+@test
+fn hostileBytesAreRefusedNeverTrapped() {
+    forAll(cases: 200) { (bytes: U8[>..]) in
+        var reader = BitReader(bytes, maximumCount: 256)
+        _ = try? Player.unpack(from: &reader)
+        var again = BitReader(bytes, maximumCount: 256)
+        do {
+            let _: Stats[>..] = try read(&again)
+        } catch {
+            expect(again.position <= again.bitCount)
+        }
+    }
+}

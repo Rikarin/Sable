@@ -1,0 +1,148 @@
+module BitReaderTests
+
+// BitReader: hostile bits are refused, and a refused read moves nothing.
+
+import Sable.Serialize
+import Sable.Testing
+
+@test
+fn readingPastTheEndIsRefusedAndMovesNothing() throws {
+    var reader = BitReader([0xFF])
+    expect(try reader.read(bits: 5) == 31)
+    let error = expectThrows(BitReadError.self) {
+        _ = try reader.read(bits: 4)
+    }
+    expect(error == BitReadError.EndOfData(at: 5, needed: 4, remaining: 3))
+    expect(reader.position == 5)
+    expect(try reader.read(bits: 3) == 7)
+    expect(reader.remaining == 0)
+}
+
+@test
+fn anEmptyStreamHasNothingToRead() {
+    var reader = BitReader([])
+    expect(reader.bitCount == 0)
+    expectThrows(BitReadError.self) {
+        _ = try reader.readBool()
+    }
+}
+
+@test
+fn aVariableLengthIntegerCutShortIsRefused() {
+    var reader = BitReader([0x80, 0x80])
+    let error = expectThrows(BitReadError.self) {
+        _ = try reader.readVarUInt()
+    }
+    expect(error == BitReadError.EndOfData(at: 0, needed: 24, remaining: 16))
+    expect(reader.position == 0)
+}
+
+@test
+fn aVariableLengthIntegerPastSixtyFourBitsIsRefused() {
+    var past: U8[>..] = []
+    for _ in 0..<9 {
+        past.append(0xFF)
+    }
+
+    past.append(0x02)
+    var reader = BitReader(past)
+    expectThrows(BitReadError.VarIntTooLong(at: 0)) {
+        _ = try reader.readVarUInt()
+    }
+
+    var eleven: U8[>..] = []
+    for _ in 0..<10 {
+        eleven.append(0x80)
+    }
+
+    eleven.append(0x01)
+    var longer = BitReader(eleven)
+    expectThrows(BitReadError.self) {
+        _ = try longer.readVarUInt()
+    }
+    expect(longer.position == 0)
+}
+
+@test
+fn aVariableLengthIntegerLongerThanItNeedsIsRefused() {
+    var reader = BitReader([0x81, 0x00])
+    expectThrows(BitReadError.VarIntTooLong(at: 0)) {
+        _ = try reader.readVarUInt()
+    }
+    expect(reader.position == 0)
+}
+
+@test
+fn theLargestVariableLengthIntegerIsRead() throws {
+    var bytes: U8[>..] = []
+    for _ in 0..<9 {
+        bytes.append(0xFF)
+    }
+
+    bytes.append(0x01)
+    var reader = BitReader(bytes)
+    expect(try reader.readVarUInt() == U64.max)
+}
+
+@test
+fn aCountIsHeldToTheMaximumAndToWhatIsLeft() throws {
+    var writer = BitWriter()
+    writer.writeVarUInt(100)
+    writer.writeVarUInt(3)
+    var reader = BitReader(writer.takeBytes(), maximumCount: 10)
+    expectThrows(BitReadError.self) {
+        _ = try reader.readCount()
+    }
+    expect(reader.position == 0)
+
+    var roomy = BitReader([5, 0], maximumCount: 10)
+    expectThrows(BitReadError.self) {
+        _ = try roomy.readCount(bitsEach: 8)
+    }
+    expect(try roomy.readCount() == 5)
+}
+
+@test
+fn theEndIsOnlyZerosFillingTheLastByte() throws {
+    var reader = BitReader([0b0000_0101])
+    expectThrows(BitReadError.self) {
+        try reader.expectEnd()
+    }
+    _ = try reader.read(bits: 1)
+    expectThrows(BitReadError.self) {
+        try reader.expectEnd()
+    }
+    _ = try reader.read(bits: 2)
+    try reader.expectEnd()
+}
+
+@test
+fn errorsSayWhereAndWhat() {
+    expect(BitReadError.EndOfData(at: 3, needed: 8, remaining: 2).description() == "8 bits wanted at bit 3, and 2 left")
+    expect(BitReadError.VarIntTooLong(at: 9).description().contains("bit 9"))
+    expect(BitReadError.Invalid(at: 4, reason: "no").description() == "bit 4: no")
+}
+
+@test
+fn aCountPastSixtyFourTraps() {
+    expectPanic("0 to 64 bits") {
+        var reader = BitReader([0])
+        _ = try? reader.read(bits: 65)
+    }
+}
+
+@test
+fn arbitraryBytesAreReadOrRefusedNeverTrapped() {
+    forAll(cases: 300) { (bytes: U8[>..]) in
+        var reader = BitReader(bytes, maximumCount: 64)
+        while reader.remaining > 0 {
+            let before = reader.position
+            do {
+                _ = try reader.readVarInt()
+            } catch {
+                expect(reader.position == before)
+                _ = try? reader.read(bits: 1)
+            }
+        }
+    }
+}

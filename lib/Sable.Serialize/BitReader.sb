@@ -1,0 +1,144 @@
+module Sable.Serialize
+
+/// A cursor over bits that a BitWriter wrote, value by value, in the order
+/// written. A read that cannot be made — the bits running out, a value no
+/// value of its type is — throws a BitReadError and moves nothing, so the
+/// reader is where it was. A length read from the stream is held to
+/// `maximumCount` before anything is made of it, so hostile bits cannot ask
+/// for more memory than that.
+///
+/// ```sable
+/// var writer = BitWriter()
+/// writer.write(bits: 0b101, count: 3)
+/// writer.writeVarInt(-2)
+/// var reader = BitReader(writer.takeBytes())
+/// assert(try! reader.read(bits: 3) == 0b101)
+/// assert(try! reader.readVarInt() == -2)
+/// assert(reader.remaining < 8)
+/// ```
+public struct BitReader {
+    let bytes: U8[:]
+    var cursor: Int
+
+    /// The most elements an array, or bytes a string, read from the stream
+    /// may have: a length past it is BitReadError.Invalid.
+    public var maximumCount: Int
+
+    /// A reader at the first bit of the bytes.
+    public init(_ bytes: U8[:], maximumCount: Int = 1 << 20) {
+        self.bytes = bytes
+        cursor = 0
+        self.maximumCount = maximumCount
+    }
+
+    /// How many bits the reader reads from, in all.
+    public var bitCount: Int => bytes.count * 8
+
+    /// Where the next read begins: how many bits have been read.
+    public var position: Int => cursor
+
+    /// How many bits are left to read, the zeros filling the last byte among them.
+    public var remaining: Int => bytes.count * 8 - cursor
+
+    /// Reads `count` bits, from 0 to 64, as the low bits of a U64.
+    public mutating fn read(bits count: Int) throws(BitReadError) -> U64 {
+        precondition(count >= 0 && count <= 64, "a BitReader reads from 0 to 64 bits at a time")
+        if count > bytes.count * 8 - cursor {
+            throw BitReadError.EndOfData(at: cursor, needed: count, remaining: bytes.count * 8 - cursor)
+        }
+
+        var result: U64 = 0
+        var got = 0
+        var at = cursor
+        while got < count {
+            let offset = at & 7
+            let take = (8 - offset).min(other: count - got)
+            let part = (U64(bytes[at >> 3]) >> U64(offset)) & ((U64(1) << U64(take)) &- 1)
+            result = result | part << U64(got)
+            got = got + take
+            at = at + take
+        }
+
+        cursor = at
+        return result
+    }
+
+    /// Reads one bit: true for 1.
+    public mutating fn readBool() throws(BitReadError) -> Bool {
+        return try self.read(bits: 1) == 1
+    }
+
+    /// Reads a variable-length integer, as BitWriter.writeVarUInt writes
+    /// one. More than ten groups, a tenth with bits past the 64th, or a
+    /// last group of zeros after the first (a number written longer than
+    /// it needs) is VarIntTooLong; the bits running out first is EndOfData.
+    public mutating fn readVarUInt() throws(BitReadError) -> U64 {
+        let start = cursor
+        var result: U64 = 0
+        var shift: U64 = 0
+        while true {
+            if bytes.count * 8 - cursor < 8 {
+                let needed = cursor - start + 8
+                cursor = start
+                throw BitReadError.EndOfData(at: start, needed: needed, remaining: bytes.count * 8 - start)
+            }
+
+            let group = try self.read(bits: 8)
+
+            // The tenth group holds the 64th bit alone.
+            if (shift == 63 && group > 1) || (shift > 0 && group == 0) {
+                cursor = start
+                throw BitReadError.VarIntTooLong(at: start)
+            }
+
+            result = result | (group & 0x7F) << shift
+            if group < 0x80 {
+                return result
+            }
+
+            shift = shift + 7
+        }
+    }
+
+    /// Reads a ZigZag-encoded variable-length integer, as
+    /// BitWriter.writeVarInt writes one.
+    public mutating fn readVarInt() throws(BitReadError) -> I64 {
+        let zigzag = try self.readVarUInt()
+        return I64(zigzag >> 1) ^ -I64(zigzag & 1)
+    }
+
+    /// Moves to the start of the next byte, unless at one: past the zeros
+    /// BitWriter.alignToByte wrote.
+    public mutating fn alignToByte() {
+        cursor = (cursor + 7) & ~7
+        if cursor > bytes.count * 8 {
+            cursor = bytes.count * 8
+        }
+    }
+
+    /// Reads a length written as a variable-length integer: Invalid past
+    /// `maximumCount`, or past what `bitsEach` bits an element leave room
+    /// for.
+    public mutating fn readCount(bitsEach: Int = 0) throws(BitReadError) -> Int {
+        let start = cursor
+        let count = try self.readVarUInt()
+        if count > U64(maximumCount) || bitsEach > 0 && count > U64(self.remaining / bitsEach) {
+            cursor = start
+            throw BitReadError.Invalid(at: start, reason: "a length of \(count), past what is allowed or left")
+        }
+
+        return Int(count)
+    }
+
+    /// Fails unless every bit has been read but the zeros that fill the last byte.
+    public fn expectEnd() throws(BitReadError) {
+        if self.remaining >= 8 {
+            throw BitReadError.Invalid(at: cursor, reason: "\(self.remaining) bits left unread")
+        }
+
+        let rest = bytes.count * 8 - cursor
+        if rest > 0 && U64(bytes[bytes.count - 1]) >> U64(8 - rest) != 0 {
+            throw BitReadError.Invalid(at: cursor, reason: "the bits filling the last byte are not zeros")
+        }
+    }
+}

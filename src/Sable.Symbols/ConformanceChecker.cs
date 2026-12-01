@@ -261,6 +261,20 @@ internal static class ConformanceChecker {
                     continue;
                 }
 
+                // #466: a call of a generic method is made direct, for the
+                // vtable has no slot for its instances, so none can replace it.
+                if (GenericNamesake(type, function) is { } generic) {
+                    Report(
+                        diagnostics,
+                        ErrorCode.ERR_NothingToOverride,
+                        function,
+                        $"'{type.Name}.{function.Name}' is marked 'override', but a generic method cannot be overridden "
+                        + $"('{generic.ContainingSymbol?.Name}.{generic.Name}' has type parameters of its own)",
+                        generic.DeclaredHere("the generic method")
+                    );
+                    continue;
+                }
+
                 Report(
                     diagnostics,
                     ErrorCode.ERR_NothingToOverride,
@@ -321,6 +335,31 @@ internal static class ConformanceChecker {
             ReportEscapingAdded(function, overridden, $"'{type.Name}.{function.Name}' overrides '{overridden.ContainingSymbol?.Name}.{overridden.Name}'",
                 "a call through the base", "the member it overrides", diagnostics);
         }
+    }
+
+    /// <summary>
+    ///     The method an override that replaces nothing would replace but that
+    ///     one of the two is generic over its own type parameters: a base
+    ///     method of its name and arity, where either has type parameters.
+    /// </summary>
+    static FunctionSymbol? GenericNamesake(NamedTypeSymbol type, FunctionSymbol function) {
+        var seen = new HashSet<NamedTypeSymbol>(ReferenceEqualityComparer.Instance);
+        for (var queue = new Queue<NamedTypeSymbol>([type]); queue.Count > 0;) {
+            foreach (var baseType in queue.Dequeue().BaseTypes) {
+                if (baseType is not NamedTypeSymbol { TypeKind: TypeKind.Class } baseClass || !seen.Add(baseClass.OriginalDefinition)) {
+                    continue;
+                }
+
+                if (baseClass.OriginalDefinition.GetMembers(function.Name).OfType<FunctionSymbol>()
+                        .FirstOrDefault(m => m.Parameters.Length == function.Parameters.Length && (!m.TypeParameters.IsEmpty || !function.TypeParameters.IsEmpty)) is { } found) {
+                    return found;
+                }
+
+                queue.Enqueue(baseClass.OriginalDefinition);
+            }
+        }
+
+        return null;
     }
 
     /// <summary>

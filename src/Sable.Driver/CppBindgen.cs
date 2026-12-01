@@ -140,7 +140,8 @@ public static partial class CppBindgen {
             var values = new List<JsonObject>();
             var reader = new Utf8JsonReader(output, new JsonReaderOptions { AllowMultipleValues = true, MaxDepth = 4096 });
             while (reader.Read()) {
-                if (JsonNode.Parse(ref reader, new JsonNodeOptions()) is JsonObject value) {
+                using var document = JsonDocument.ParseValue(ref reader);
+                if (NodeOf(document.RootElement) is JsonObject value) {
                     values.Add(value);
                 }
             }
@@ -148,6 +149,39 @@ public static partial class CppBindgen {
             return values;
         } finally {
             directory.Delete(true);
+        }
+    }
+
+    /// <summary>
+    /// A JSON value as a node, a key written twice the last's: clang writes a
+    /// UsingType's <c>type</c> twice (its spelling, then the type it names),
+    /// which <see cref="JsonNode.Parse(ref Utf8JsonReader, JsonNodeOptions?)" /> throws on.
+    /// </summary>
+    static JsonNode? NodeOf(JsonElement element) {
+        switch (element.ValueKind) {
+            case JsonValueKind.Object:
+                var made = new JsonObject();
+                foreach (var property in element.EnumerateObject()) {
+                    made[property.Name] = NodeOf(property.Value);
+                }
+
+                return made;
+            case JsonValueKind.Array:
+                var items = new JsonArray();
+                foreach (var item in element.EnumerateArray()) {
+                    items.Add(NodeOf(item));
+                }
+
+                return items;
+            case JsonValueKind.String:
+                return JsonValue.Create(element.GetString());
+            case JsonValueKind.True or JsonValueKind.False:
+                return JsonValue.Create(element.GetBoolean());
+            case JsonValueKind.Number:
+                // Its own copy: the document is let go once read.
+                return JsonValue.Create(element.Clone());
+            default:
+                return null;
         }
     }
 

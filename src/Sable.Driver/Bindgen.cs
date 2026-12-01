@@ -573,8 +573,7 @@ public static partial class Bindgen {
 
         // A struct's other name: 'typedef struct point Point'.
         foreach (var node in own.Where(static n => Kind(n) == "TypedefDecl" && n["name"] is not null)) {
-            var inner = node["inner"]?[0];
-            var id = OwnedTag(inner) ?? inner?["inner"]?[0]?["decl"]?["id"]?.GetValue<string>() ?? inner?["decl"]?["id"]?.GetValue<string>();
+            var id = TaggedId(node);
             var alias = Identifier(node["name"]!.GetValue<string>());
             if (id is not null && !unbindable.ContainsKey(id) && (context.Structs.TryGetValue(id, out var named) || context.Enums.TryGetValue(id, out named)) && alias != named
                 && !node["type"]!["qualType"]!.GetValue<string>().Contains('*') && !context.Structs.ContainsValue(alias) && !context.Enums.ContainsValue(alias)) {
@@ -696,6 +695,12 @@ public static partial class Bindgen {
 
         var id = node["id"]!.GetValue<string>();
         return own.Skip(at + 1).FirstOrDefault(t => Kind(t) == "TypedefDecl" && OwnedTag(t["inner"]?[0]) == id)?["name"]?.GetValue<string>();
+    }
+
+    /// <summary>The id of the struct, union or enum a typedef names, whether or not it declares it too.</summary>
+    static string? TaggedId(JsonNode typedef) {
+        var inner = typedef["inner"]?[0];
+        return OwnedTag(inner) ?? inner?["inner"]?[0]?["decl"]?["id"]?.GetValue<string>() ?? inner?["decl"]?["id"]?.GetValue<string>();
     }
 
     /// <summary>
@@ -1067,8 +1072,7 @@ public static partial class Bindgen {
 
         if (context.Typedefs.TryGetValue(spelled, out var typedef)) {
             // A typedef of a struct or enum is that struct or enum, by clang's id.
-            var inner = typedef["inner"]?[0];
-            var declared = OwnedTag(inner) ?? inner?["inner"]?[0]?["decl"]?["id"]?.GetValue<string>() ?? inner?["decl"]?["id"]?.GetValue<string>();
+            var declared = TaggedId(typedef);
             if (declared is not null && context.Structs.TryGetValue(declared, out var record)) {
                 return unbindable.ContainsKey(declared) ? Mapped.No($"{record}, which is not bound") : Struct(record, context);
             }
@@ -1211,8 +1215,7 @@ public static partial class Bindgen {
         }
 
         if (context.Typedefs.TryGetValue(spelled, out var typedef)) {
-            var inner = typedef["inner"]?[0];
-            var declared = OwnedTag(inner) ?? inner?["inner"]?[0]?["decl"]?["id"]?.GetValue<string>() ?? inner?["decl"]?["id"]?.GetValue<string>();
+            var declared = TaggedId(typedef);
             if (declared is not null && context.Records.TryGetValue(declared, out var record)) {
                 return RecordLayout(record, context, depth + 1);
             }

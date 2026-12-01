@@ -50,138 +50,193 @@ public struct LineBreakView: Sequence {
     let text: String
 
     public fn makeIterator() -> LineBreakIterator {
-        var units = LineUnits(text)
-        return LineBreakIterator { text: text, breaks: units.breaks(), next: 0 }
+        return LineBreakIterator(text)
     }
 }
 
-/// Gives a text's line-break opportunities, from the first.
+// A unit, as LineBreakIterator keeps it, is an Int: its class (the low six
+// bits, lineBreakOf's), the flags below, and the byte offset it starts at,
+// shifted by lineUnitShift; lineUnitNone is before the start and past the
+// end, sot and eot. The first two flags are lineBreakOf's own.
+const lineUnitEastAsian = 64
+const lineUnitPictographic = 128
+const lineUnitJoined = 256
+const lineUnitDottedCircle = 512
+const lineUnitHyphen = 1024
+const lineUnitShift = 11
+const lineUnitNone = -1
+
+/// Gives a text's line-break opportunities, from the first, as it reads
+/// the text, and allocates nothing.
+///
+/// The rules see the text as LB9 and LB10 make it: units, each a scalar
+/// but a combining mark or ZWJ, with the marks and ZWJs after it; a mark or
+/// ZWJ with nothing it can attach to is a unit of class AL. The iterator
+/// keeps the units from two before the place it decides to two after it,
+/// and of those further back what the rules ask: the last that is not a
+/// space, how many regional indicators end them, and whether they end a
+/// number.
 public struct LineBreakIterator: Iterator {
     let text: String
 
-    // Byte offsets, negative for a mandatory break (-1 - offset).
-    let breaks: Int[>..]
-    var next: Int
+    // Where the next scalar to read starts.
+    var index: String.Index
+
+    // A scalar read but not yet in a unit: its code (-1 for none),
+    // lineBreakOf's value and where it starts.
+    var pendingCode: Int = -1
+    var pendingValue: Int = 0
+    var pendingOffset: Int = 0
+
+    // Units i - 2 to i + 2, where i is the unit the line may break before.
+    var beforeLast: Int = lineUnitNone
+    var last: Int = lineUnitNone
+    var current: Int = lineUnitNone
+    var following: Int = lineUnitNone
+    var afterFollowing: Int = lineUnitNone
+
+    // Of the units before i: the last that is not SP and the one before it
+    // (LB8, LB14 to LB17), how many RI end them (LB30a), and whether they
+    // end NU (SY | IS)*, and did without unit i - 1 (LB25).
+    var spaced: Int = lineUnitNone
+    var beforeSpaced: Int = lineUnitNone
+    var regionalRun: Int = 0
+    var inNumber: Bool = false
+    var wasInNumber: Bool = false
+
+    var started: Bool = false
+    var finished: Bool = false
+
+    init(_ text: String) {
+        self.text = text
+        self.index = text.startIndex
+    }
 
     public mutating fn next() -> LineBreak? {
-        if next >= breaks.count {
+        if finished {
             return none
         }
 
-        let found = breaks[next]
-        next = next + 1
-        let offset = found < 0 ? -1 - found : found
-        return LineBreak { index: String.Index(utf8Offset: offset), isMandatory: found < 0 }
+        if !started {
+            started = true
+            current = readUnit()
+            following = readUnit()
+            afterFollowing = readUnit()
+            if current == lineUnitNone {
+                finished = true
+                return none
+            }
+        }
+
+        while true {
+            advance()
+            if current == lineUnitNone {
+                // The end, a break; a mandatory one after BK, CR, LF or NL.
+                finished = true
+                let kind = lineUnitKind(last)
+                let mandatory = kind == lineBreakBK || kind == lineBreakCR || kind == lineBreakLF || kind == lineBreakNL
+                return LineBreak { index: String.Index(utf8Offset: text.utf8Count), isMandatory: mandatory }
+            }
+
+            let decision = decide()
+            if decision != 0 {
+                return LineBreak { index: String.Index(utf8Offset: current >> lineUnitShift), isMandatory: decision < 0 }
+            }
+        }
+
+        return none
     }
-}
 
-// lineBreakOf's flags beside the class.
-const eastAsianFlag = 64
-const pictographicFlag = 128
+    /// Moves on a unit: unit i joins those before, and one more is read.
+    mutating fn advance() {
+        let kind = lineUnitKind(current)
+        if kind != lineBreakSP {
+            beforeSpaced = last
+            spaced = current
+        }
 
-/// The text as LB9 and LB10 see it: each scalar but a combining mark or
-/// ZWJ, with the marks and ZWJs after it; a mark or ZWJ with nothing it
-/// can attach to is a unit of class AL.
-struct LineUnits {
-    var classes: Int[>..] = []
-    var eastAsian: Bool[>..] = []
-    var pictographic: Bool[>..] = []
-    var codes: Int[>..] = []
-    var joined: Bool[>..] = []
+        regionalRun = kind == lineBreakRI ? regionalRun + 1 : 0
+        wasInNumber = inNumber
+        if kind == lineBreakNU {
+            inNumber = true
+        } else if kind != lineBreakSY && kind != lineBreakIS {
+            inNumber = false
+        }
 
-    // Where each unit starts; one more for the end.
-    var offsets: Int[>..] = []
+        beforeLast = last
+        last = current
+        current = following
+        following = afterFollowing
+        afterFollowing = readUnit()
+    }
 
-    init(_ text: String) {
-        var index = text.startIndex
+    /// The text's next unit, with the marks and ZWJs it takes; lineUnitNone
+    /// at the end.
+    mutating fn readUnit() -> Int {
+        var code = pendingCode
+        var value = pendingValue
+        var offset = pendingOffset
+        if code < 0 {
+            if index.utf8Offset >= text.utf8Count {
+                return lineUnitNone
+            }
+
+            offset = index.utf8Offset
+            code = text[index].codePoint
+            value = lineBreakOf(code)
+            index = text.index(after: index)
+        }
+
+        pendingCode = -1
+        var kind = value & 63
+        let attaches = kind == lineBreakCM || kind == lineBreakZWJ
+        let base = attaches ? lineBreakAL : kind // LB10
+        var unit = base + (value & (lineUnitEastAsian + lineUnitPictographic))
+        if kind == lineBreakZWJ {
+            unit += lineUnitJoined
+        }
+
+        if code == 0x25CC {
+            unit += lineUnitDottedCircle
+        } else if code == 0x2010 {
+            unit += lineUnitHyphen
+        }
+
+        let takesMarks = base != lineBreakBK && base != lineBreakCR && base != lineBreakLF && base != lineBreakNL
+            && base != lineBreakSP && base != lineBreakZW
         while index.utf8Offset < text.utf8Count {
-            let code = text[index].codePoint
-            let value = lineBreakOf(code)
-            let kind = value % 64
-            let attaches = kind == lineBreakCM || kind == lineBreakZWJ
-            let base = classes.count == 0 ? -1 : classes[classes.count - 1]
-            if attaches && classes.count > 0 && base != lineBreakBK && base != lineBreakCR && base != lineBreakLF
-                && base != lineBreakNL && base != lineBreakSP && base != lineBreakZW {
-                joined[joined.count - 1] = kind == lineBreakZWJ // LB9
-            } else {
-                classes.append(attaches ? lineBreakAL : kind) // LB10
-                eastAsian.append((value / eastAsianFlag) % 2 == 1)
-                pictographic.append(value >= pictographicFlag)
-                codes.append(code)
-                joined.append(kind == lineBreakZWJ)
-                offsets.append(index.utf8Offset)
+            let next = text[index].codePoint
+            let nextValue = lineBreakOf(next)
+            kind = nextValue & 63
+            if !takesMarks || kind != lineBreakCM && kind != lineBreakZWJ {
+                pendingCode = next
+                pendingValue = nextValue
+                pendingOffset = index.utf8Offset
+                index = text.index(after: index)
+                break
+            }
+
+            // LB9: the unit takes the mark, and is what it was but for
+            // whether it ends in a ZWJ.
+            if (unit & lineUnitJoined) != 0 {
+                unit -= lineUnitJoined
+            }
+
+            if kind == lineBreakZWJ {
+                unit += lineUnitJoined
             }
 
             index = text.index(after: index)
         }
 
-        offsets.append(text.utf8Count)
-    }
-
-    var count: Int => classes.count
-
-    /// The class of unit i; -1 past either end, as sot and eot.
-    fn at(_ i: Int) -> Int {
-        return i >= 0 && i < classes.count ? classes[i] : -1
-    }
-
-    fn isQuote(_ i: Int) -> Bool {
-        let kind = at(i)
-        return kind == lineBreakQU || kind == lineBreakQUPi || kind == lineBreakQUPf
-    }
-
-    /// Whether unit i is East Asian (East_Asian_Width F, W or H); not past
-    /// either end.
-    fn wide(_ i: Int) -> Bool {
-        return i >= 0 && i < classes.count && eastAsian[i]
-    }
-
-    /// The unit before i and any spaces before it: the first before i that
-    /// is not SP, or -1.
-    fn beforeSpaces(_ i: Int) -> Int {
-        var j = i - 1
-        while j >= 0 && classes[j] == lineBreakSP {
-            j = j - 1
-        }
-
-        return j
-    }
-
-    /// Whether unit i is an orthographic syllable's base for LB28a: AK, AS
-    /// or U+25CC DOTTED CIRCLE.
-    fn syllableBase(_ i: Int) -> Bool {
-        let kind = at(i)
-        return kind == lineBreakAK || kind == lineBreakAS || kind == lineBreakAL && codes[i] == 0x25CC
-    }
-
-    /// The byte offsets after the start where a line may break, negated
-    /// (-1 - offset) where it must: the end is always one.
-    mutating fn breaks() -> Int[>..] {
-        var found: Int[>..] = []
-        var i = 1
-        while i < classes.count {
-            let decision = decide(i)
-            if decision != 0 {
-                found.append(decision > 0 ? offsets[i] : -1 - offsets[i])
-            }
-
-            i = i + 1
-        }
-
-        if classes.count > 0 {
-            let last = classes[classes.count - 1]
-            let mandatory = last == lineBreakBK || last == lineBreakCR || last == lineBreakLF || last == lineBreakNL
-            found.append(mandatory ? -1 - offsets[classes.count] : offsets[classes.count])
-        }
-
-        return found
+        return unit + (offset << lineUnitShift)
     }
 
     /// Between unit i - 1 and unit i: -1 for a mandatory break, 1 for a
     /// break the line may take, 0 for none.
-    fn decide(_ i: Int) -> Int {
-        let a = classes[i - 1]
-        let b = classes[i]
+    fn decide() -> Int {
+        let a = lineUnitKind(last)
+        let b = lineUnitKind(current)
         if a == lineBreakBK {
             return -1 // LB4
         }
@@ -202,12 +257,12 @@ struct LineUnits {
             return 0 // LB7
         }
 
-        let beforeSpaces = self.beforeSpaces(i)
-        if at(beforeSpaces) == lineBreakZW {
+        let spacedFrom = lineUnitKind(spaced)
+        if spacedFrom == lineBreakZW {
             return 1 // LB8
         }
 
-        if joined[i - 1] {
+        if lineUnitHas(last, lineUnitJoined) {
             return 0 // LB8a
         }
 
@@ -227,33 +282,33 @@ struct LineUnits {
             return 0 // LB13
         }
 
-        if at(beforeSpaces) == lineBreakOP {
+        if spacedFrom == lineBreakOP {
             return 0 // LB14
         }
 
-        if at(beforeSpaces) == lineBreakQUPi {
+        if spacedFrom == lineBreakQUPi {
             // LB15a: an initial quotation mark after what opens, with any
             // spaces after it.
-            let opener = at(beforeSpaces - 1)
+            let opener = lineUnitKind(beforeSpaced)
             if opener == -1 || opener == lineBreakBK || opener == lineBreakCR || opener == lineBreakLF
-                || opener == lineBreakNL || opener == lineBreakOP || isQuote(beforeSpaces - 1)
+                || opener == lineBreakNL || opener == lineBreakOP || isLineQuote(opener)
                 || opener == lineBreakGL || opener == lineBreakSP || opener == lineBreakZW {
                 return 0
             }
         }
 
+        let next = lineUnitKind(following)
         if b == lineBreakQUPf {
             // LB15b: a final quotation mark before what closes.
-            let closer = at(i + 1)
-            if closer == -1 || closer == lineBreakSP || closer == lineBreakGL || closer == lineBreakWJ
-                || closer == lineBreakCL || isQuote(i + 1) || closer == lineBreakCP || closer == lineBreakEX
-                || closer == lineBreakIS || closer == lineBreakSY || closer == lineBreakBK || closer == lineBreakCR
-                || closer == lineBreakLF || closer == lineBreakNL || closer == lineBreakZW {
+            if next == -1 || next == lineBreakSP || next == lineBreakGL || next == lineBreakWJ
+                || next == lineBreakCL || isLineQuote(next) || next == lineBreakCP || next == lineBreakEX
+                || next == lineBreakIS || next == lineBreakSY || next == lineBreakBK || next == lineBreakCR
+                || next == lineBreakLF || next == lineBreakNL || next == lineBreakZW {
                 return 0
             }
         }
 
-        if a == lineBreakSP && b == lineBreakIS && at(i + 1) == lineBreakNU {
+        if a == lineBreakSP && b == lineBreakIS && next == lineBreakNU {
             return 1 // LB15c
         }
 
@@ -261,7 +316,6 @@ struct LineUnits {
             return 0 // LB15d
         }
 
-        let spacedFrom = at(beforeSpaces)
         if (spacedFrom == lineBreakCL || spacedFrom == lineBreakCP) && b == lineBreakNS {
             return 0 // LB16
         }
@@ -278,11 +332,11 @@ struct LineUnits {
             return 0 // LB19
         }
 
-        if isQuote(i) && (!wide(i - 1) || !wide(i + 1)) {
+        if isLineQuote(b) && (!lineUnitHas(last, lineUnitEastAsian) || !lineUnitHas(following, lineUnitEastAsian)) {
             return 0 // LB19a
         }
 
-        if isQuote(i - 1) && (!wide(i) || !wide(i - 2)) {
+        if isLineQuote(a) && (!lineUnitHas(current, lineUnitEastAsian) || !lineUnitHas(beforeLast, lineUnitEastAsian)) {
             return 0 // LB19a
         }
 
@@ -290,9 +344,9 @@ struct LineUnits {
             return 1 // LB20
         }
 
-        if (a == lineBreakHY || codes[i - 1] == 0x2010) && b == lineBreakAL {
+        let before = lineUnitKind(beforeLast)
+        if (a == lineBreakHY || lineUnitHas(last, lineUnitHyphen)) && b == lineBreakAL {
             // LB20a: a hyphen that starts a word.
-            let before = at(i - 2)
             if before == -1 || before == lineBreakBK || before == lineBreakCR || before == lineBreakLF
                 || before == lineBreakNL || before == lineBreakSP || before == lineBreakZW
                 || before == lineBreakCB || before == lineBreakGL {
@@ -304,7 +358,8 @@ struct LineUnits {
             return 0 // LB21
         }
 
-        if (a == lineBreakHY || a == lineBreakBA && !wide(i - 1)) && at(i - 2) == lineBreakHL && b != lineBreakHL {
+        if (a == lineBreakHY || a == lineBreakBA && !lineUnitHas(last, lineUnitEastAsian)) && before == lineBreakHL
+            && b != lineBreakHL {
             return 0 // LB21a
         }
 
@@ -331,7 +386,7 @@ struct LineUnits {
             return 0 // LB24
         }
 
-        if numberJoins(i) {
+        if numberJoins(a, b, next) {
             return 0 // LB25
         }
 
@@ -351,10 +406,11 @@ struct LineUnits {
             return 0 // LB28
         }
 
-        if a == lineBreakAP && syllableBase(i)
-            || syllableBase(i - 1) && (b == lineBreakVF || b == lineBreakVI)
-            || a == lineBreakVI && syllableBase(i - 2) && (b == lineBreakAK || b == lineBreakAL && codes[i] == 0x25CC)
-            || syllableBase(i - 1) && syllableBase(i) && at(i + 1) == lineBreakVF {
+        if a == lineBreakAP && isSyllableBase(current)
+            || isSyllableBase(last) && (b == lineBreakVF || b == lineBreakVI)
+            || a == lineBreakVI && isSyllableBase(beforeLast)
+            && (b == lineBreakAK || b == lineBreakAL && lineUnitHas(current, lineUnitDottedCircle))
+            || isSyllableBase(last) && isSyllableBase(current) && next == lineBreakVF {
             return 0 // LB28a
         }
 
@@ -362,24 +418,17 @@ struct LineUnits {
             return 0 // LB29
         }
 
-        if (letter || a == lineBreakNU) && b == lineBreakOP && !wide(i)
-            || a == lineBreakCP && !wide(i - 1) && (toLetter || b == lineBreakNU) {
+        if (letter || a == lineBreakNU) && b == lineBreakOP && !lineUnitHas(current, lineUnitEastAsian)
+            || a == lineBreakCP && !lineUnitHas(last, lineUnitEastAsian) && (toLetter || b == lineBreakNU) {
             return 0 // LB30
         }
 
         if a == lineBreakRI && b == lineBreakRI {
             // LB30a: regional indicators pair off from the first of a run.
-            var run = 0
-            var j = i - 1
-            while j >= 0 && classes[j] == lineBreakRI {
-                run = run + 1
-                j = j - 1
-            }
-
-            return run % 2 == 1 ? 0 : 1
+            return regionalRun % 2 == 1 ? 0 : 1
         }
 
-        if b == lineBreakEM && (a == lineBreakEB || pictographic[i - 1]) {
+        if b == lineBreakEM && (a == lineBreakEB || lineUnitHas(last, lineUnitPictographic)) {
             return 0 // LB30b
         }
 
@@ -387,22 +436,12 @@ struct LineUnits {
     }
 
     /// LB25: no break inside a number with its prefix, suffix, separators
-    /// and brackets, as its regular expressions say.
-    fn numberJoins(_ i: Int) -> Bool {
-        let a = classes[i - 1]
-        let b = classes[i]
+    /// and brackets, as its regular expressions say; a and b are the
+    /// classes of units i - 1 and i, next that of unit i + 1.
+    fn numberJoins(_ a: Int, _ b: Int, _ next: Int) -> Bool {
         if b == lineBreakPO || b == lineBreakPR {
             // NU (SY | IS)* (CL | CP)? × (PO | PR)
-            var j = i - 1
-            if a == lineBreakCL || a == lineBreakCP {
-                j = j - 1
-            }
-
-            while j >= 0 && (classes[j] == lineBreakSY || classes[j] == lineBreakIS) {
-                j = j - 1
-            }
-
-            return at(j) == lineBreakNU
+            return a == lineBreakCL || a == lineBreakCP ? wasInNumber : inNumber
         }
 
         if a == lineBreakPO || a == lineBreakPR {
@@ -412,7 +451,7 @@ struct LineUnits {
             }
 
             if b == lineBreakOP {
-                return at(i + 1) == lineBreakNU || at(i + 1) == lineBreakIS && at(i + 2) == lineBreakNU
+                return next == lineBreakNU || next == lineBreakIS && lineUnitKind(afterFollowing) == lineBreakNU
             }
 
             return false
@@ -422,16 +461,28 @@ struct LineUnits {
             return true
         }
 
-        if b == lineBreakNU {
-            // NU (SY | IS)* × NU
-            var j = i - 1
-            while j >= 0 && (classes[j] == lineBreakSY || classes[j] == lineBreakIS) {
-                j = j - 1
-            }
-
-            return at(j) == lineBreakNU
-        }
-
-        return false
+        // NU (SY | IS)* × NU
+        return b == lineBreakNU && inNumber
     }
+}
+
+/// A unit's class; -1 for none.
+fn lineUnitKind(_ unit: Int) -> Int {
+    return unit < 0 ? -1 : unit & 63
+}
+
+/// Whether there is the unit and it has the flag.
+fn lineUnitHas(_ unit: Int, _ flag: Int) -> Bool {
+    return unit >= 0 && (unit & flag) != 0
+}
+
+fn isLineQuote(_ kind: Int) -> Bool {
+    return kind == lineBreakQU || kind == lineBreakQUPi || kind == lineBreakQUPf
+}
+
+/// Whether the unit is an orthographic syllable's base for LB28a: AK, AS
+/// or U+25CC DOTTED CIRCLE.
+fn isSyllableBase(_ unit: Int) -> Bool {
+    let kind = lineUnitKind(unit)
+    return kind == lineBreakAK || kind == lineBreakAS || kind == lineBreakAL && lineUnitHas(unit, lineUnitDottedCircle)
 }

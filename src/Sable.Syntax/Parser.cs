@@ -352,7 +352,10 @@ internal sealed class Parser {
         CompoundType,
 
         /// <summary>Whether a <c>where</c> item is a constraint, <see cref="ParseWhereItem" />; errors do not matter.</summary>
-        WhereConstraint
+        WhereConstraint,
+
+        /// <summary>Whether a <c>move(</c> is a call, <see cref="IsMoveCall" />; errors do not matter.</summary>
+        MoveCall
     }
 
     /// <summary>What an answer depends on besides the tokens and the nesting limit.</summary>
@@ -780,6 +783,13 @@ internal sealed class Parser {
             return new TryExpressionGreen(tryKeyword, marker, operand, catchKeyword, catchBody);
         }
 
+        // 'move(child, to: i)' calls a function named 'move': a labelled
+        // tuple, or one of several elements, moved and dropped is never what
+        // is meant. 'move(x)' and 'move (a, b)' are still the operator.
+        if (IsMoveCall()) {
+            return ParsePostfix(new IdentifierNameGreen(EatToken()));
+        }
+
         if (IsPrefixOperator(Current.Kind)) {
             var op = EatToken();
             return new PrefixUnaryExpressionGreen(op, ParseUnary());
@@ -787,6 +797,24 @@ internal sealed class Parser {
 
         return ParsePostfix(ParsePrimary());
     }
+
+    /// <summary>
+    ///     True at a <c>move</c> written against a <c>(</c> whose group is a
+    ///     tuple rather than a parenthesised expression: <c>move()</c>,
+    ///     <c>move(a, b)</c>, <c>move(x, to: i)</c>. That is a call.
+    /// </summary>
+    bool IsMoveCall() =>
+        At(SyntaxKind.MoveKeyword)
+        && Peek(1).Kind == SyntaxKind.OpenParenToken
+        && Current.TrailingTriviaWidth == 0
+        && Peek(1).LeadingTriviaWidth == 0
+        && Lookahead(
+            LookaheadKind.MoveCall,
+            static parser => {
+                parser.EatToken();
+                return parser.ParseParenthesizedOrTuple().Kind == SyntaxKind.TupleExpression;
+            }
+        );
 
     static bool IsPrefixOperator(SyntaxKind kind) =>
         kind switch {
@@ -1539,7 +1567,7 @@ internal sealed class Parser {
 
         var modifier = Current.Kind is SyntaxKind.AmpersandToken
             or SyntaxKind.OutKeyword
-            or SyntaxKind.MoveKeyword
+            || At(SyntaxKind.MoveKeyword) && !IsMoveCall()
             ? EatToken()
             : null;
 

@@ -347,7 +347,7 @@ public sealed class VectorizationTests {
                         }
                         """;
 
-    /// <summary>Integer sums, differences and element-wise products vectorise, their overflow checked after the loop.</summary>
+    /// <summary>Integer sums, differences and element-wise products vectorise, their overflow checked after the loop (the products not on x86-64's baseline).</summary>
     [Fact]
     public void IntegerReductionsAndElementWiseArithmeticVectorize() {
         if (!Programs.CanBuild) {
@@ -362,7 +362,14 @@ public sealed class VectorizationTests {
             "    let one = blackBox(1)\n    var c: Int[>..] = [one - 1]\n    scaled([one], [one + 1], [one + 2], &c)\n    print(sum([one, one + 1]) + fall([one], 0) + c[0])"));
         Assert.True(loops.Any(l => l.Line is >= 3 and <= 6 && l.Vectorized), VectorizationReport.Format(loops));
         Assert.True(loops.Any(l => l.Line is >= 11 and <= 16 && l.Vectorized), VectorizationReport.Format(loops));
-        Assert.True(loops.Any(l => l.Line is >= 21 and <= 25 && l.Vectorized), VectorizationReport.Format(loops));
+        // Int products into a third array: not on x86-64's baseline, where
+        // SSE2 multiplies 64-bit lanes as three multiplications and their
+        // signs' corrections, and clang 23 finds the checked copy no gain
+        // (an older clang's cost model took it; I32 products vectorise there,
+        // OnX64TheGoldensVectorizeAsThatTargetCan).
+        if (System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64) {
+            Assert.True(loops.Any(l => l.Line is >= 21 and <= 25 && l.Vectorized), VectorizationReport.Format(loops));
+        }
     }
 
     /// <summary>Totals that need the loop as written: large terms, a total that starts large, one that overflows only on the way.</summary>

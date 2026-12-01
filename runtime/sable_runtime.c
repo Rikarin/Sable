@@ -22,7 +22,7 @@
 // threads (frames, tasks, watchdog, locks, foreign threads, parallel loops),
 // the system (sockets, files, watching, processes, the terminal, IPC, trust)
 // and the processor's kernels (vectors, DLPack, crypto, ciphers, codecs,
-// checksums, validation). Full adds the tools: backtraces named by the
+// checksums, validation) and the diagnostics endpoint. Full adds the tools: backtraces named by the
 // source's lines, coverage and call profiles. What a part left out exports is
 // a stub the build makes (NativeBuild.Runtime), which traps by
 // sable_runtime_absent; what the core calls of it is below, at the end.
@@ -124,6 +124,7 @@ static void coverage_write(void) {}
 #include "plugins.c"
 #include "parallel.c"
 #endif
+#include "diagnostics.c"
 
 #if !SABLE_RUNTIME_STANDARD
 // ---- Without the executor --------------------------------------------------
@@ -150,6 +151,12 @@ void sable_register_globals(void (*share)(void)) {
 }
 
 void sable_threads_begin(void) {}
+
+// No executor: no task, no worker.
+int64_t sable_task_statistic(int64_t which) {
+    (void)which;
+    return 0;
+}
 
 void sable_tasks_drain(void) {}
 
@@ -218,6 +225,7 @@ void sable_runtime_start(void) {
     observing = tracking || sable_counting;
     hashing_start();
     tasks_start();
+    diagnostics_start();
 }
 
 __attribute__((constructor)) static void sable_runtime_constructor(void) {

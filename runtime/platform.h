@@ -121,6 +121,21 @@ static void unmap_slab(void *slab, size_t size);
 // counts it (its peak resident set); 0 where the system does not say.
 static int64_t peak_memory(void);
 
+// The memory the process holds now, in bytes (its resident set, its working
+// set); 0 where the system does not say.
+static int64_t resident_memory(void);
+
+// The diagnostics endpoint (diagnostics.c): a local socket or named pipe,
+// named for the process, its name written to 'path'; -1 where there is none
+// (WASI). Accepted one connection at a time, read and written blocking, and
+// hung up; unlistened as the program ends.
+static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size);
+static intptr_t diagnostics_accept(intptr_t listener);
+static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size);
+static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size);
+static void diagnostics_hang_up(intptr_t connection);
+static void diagnostics_unlisten(const char *path);
+
 // The processor time this process has used, or those it has waited for, in
 // nanoseconds; and the instructions it has run or the cycles it took, by the
 // processor's own counters. -1 where the system does not say.

@@ -334,6 +334,16 @@ static int64_t peak_memory(void) {
     return (int64_t)counters.PeakWorkingSetSize;
 }
 
+// The memory the process holds now: its working set.
+static int64_t resident_memory(void) {
+    PROCESS_MEMORY_COUNTERS counters;
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters)) {
+        return 0;
+    }
+
+    return (int64_t)counters.WorkingSetSize;
+}
+
 // Windows keeps no sum of the processes waited for.
 static int64_t processor_time(bool children) {
     FILETIME created, exited, kernel, user;

@@ -750,9 +750,12 @@ static void report_tasks(void);
 static void report_epochs(void);
 static void forget_immortal_reach(void);
 static void trap_hook_forget(void);
+// Whether objects are kept in a set: for SABLE_CHECK_LEAKS, a plugin's, or a
+// watch of the heap (leaks.c).
 static bool tracking, checking_shared;
 // Whether every object is tracked, for SABLE_CHECK_LEAKS; else only those of
-// a plugin's types are, once one is loaded (plugins.c).
+// a plugin's types are, once one is loaded (plugins.c), and those made
+// while a watch of the heap is open.
 static bool tracking_all;
 
 // Whether an allocation is looked at: tracked, or its bytes counted.
@@ -834,7 +837,7 @@ SABLE_AT_EXIT(sable_report) {
     if (live_objects != 0 && !process_exiting && getenv("SABLE_CHECK_LEAKS") != NULL) {
         fflush(stdout);
         fprintf(stderr, "sable: %lld object(s) leaked\n", (long long)live_objects);
-        if (tracking) {
+        if (tracking_all) {
             report_leaks();
         }
     }

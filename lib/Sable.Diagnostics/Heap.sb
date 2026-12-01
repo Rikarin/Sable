@@ -1,0 +1,83 @@
+module Sable.Diagnostics
+
+/// The heap, looked at from inside the program: which objects a piece of
+/// code made that outlived it, and the reference cycles that keep them —
+/// under reference counting the usual leak, which Xcode's memory graph and
+/// Instruments' Leaks find for Swift. `Sable.Testing`'s
+/// `expect(noLeaks:)` is a test's way to ask.
+///
+/// A watch sees every object made while it is open, by any thread, and
+/// reports those still alive when it closes. That is more than a leak: an
+/// object the body stored somewhere that outlives it — a global, a cache,
+/// a lazily made static — is reported too, as is what another thread made
+/// meanwhile. Each cycle is written from the object made first, and the
+/// reference back to it, most often a child's to its parent, is the one
+/// suggested to be `weak` or `unowned`.
+///
+/// ```sable
+/// class Parent {
+///     var child: Child? = none
+/// }
+///
+/// class Child {
+///     var parent: Parent? = none
+/// }
+///
+/// var kept: Parent? = none
+/// let report = Heap.watch {
+///     let parent = Parent()
+///     let child = Child()
+///     parent.child = child
+///     child.parent = parent
+///     kept = parent
+/// }
+/// assert(report.objectCount == 2)
+/// assert(report.cycles.count == 1)
+/// let cycle = report.cycles[0]
+/// assert(cycle.steps[0].field == "child" && cycle.steps[1].field == "parent")
+/// assert(cycle.suggested!.field == "parent")
+/// kept!.child = none
+/// ```
+public struct Heap {
+    /// What the body made that is still alive once it returns, and the
+    /// reference cycles among those objects. Watches nest: each sees what
+    /// was made since it opened. The objects are looked at as they are
+    /// when it returns, so other threads should not change them then.
+    public static fn watch<E: Error>(_ body: () throws(E) -> Void) throws(E) -> HeapReport {
+        Heap.open(true)
+        do {
+            try body()
+        } catch {
+            Heap.open(false)
+            throw error
+        }
+
+        let report = HeapReport.parse(Heap.report(0))
+        Heap.open(false)
+        return report
+    }
+
+    /// Every object alive now, by type, the most first: kept only when the
+    /// program runs with SABLE_CHECK_LEAKS set, as tests do, and none
+    /// otherwise. What `sable diag heap` reads from a running program.
+    ///
+    /// ```sable
+    /// if let types = Heap.liveObjects() {
+    ///     assert(types.allSatisfy { $0.count > 0 })
+    /// }
+    /// ```
+    public static fn liveObjects() -> TypeCount[>..]? {
+        let text = Heap.report(1)
+        if text.hasPrefix("unavailable") {
+            return none
+        }
+
+        return HeapReport.parse(text).types
+    }
+
+    @builtin("heap_watch")
+    static fn open(_ open: Bool)
+
+    @builtin("heap_report")
+    static fn report(_ which: Int) -> String
+}

@@ -1017,3 +1017,61 @@ static bool protocol_counters(int protocol, int64_t counters[8]) {
 
     return any;
 }
+
+// ---- The diagnostics endpoint ----------------------------------------------
+
+// A named pipe, named for the process, local clients only: 'sable diag'
+// finds it by the pid. One instance, which each connection uses in turn.
+static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size) {
+    int written = snprintf(path, size, "\\\\.\\pipe\\sable-diagnostics-%lld", (long long)pid);
+    if (written < 0 || (size_t)written >= size) {
+        return -1;
+    }
+
+    HANDLE pipe = CreateNamedPipeA(path, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 64 * 1024, 4096, 0, NULL);
+    return pipe == INVALID_HANDLE_VALUE ? -1 : (intptr_t)pipe;
+}
+
+static intptr_t diagnostics_accept(intptr_t listener) {
+    HANDLE pipe = (HANDLE)listener;
+    if (!ConnectNamedPipe(pipe, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) {
+        return -1;
+    }
+
+    return listener;
+}
+
+static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size) {
+    DWORD got = 0;
+    if (!ReadFile((HANDLE)connection, bytes, (DWORD)size, &got, NULL)) {
+        return GetLastError() == ERROR_BROKEN_PIPE ? 0 : -1;
+    }
+
+    return got;
+}
+
+static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size) {
+    while (size > 0) {
+        DWORD sent = 0;
+        if (!WriteFile((HANDLE)connection, bytes, size > 65536 ? 65536 : (DWORD)size, &sent, NULL) || sent == 0) {
+            return false;
+        }
+
+        bytes += sent;
+        size -= sent;
+    }
+
+    return true;
+}
+
+// The client has read all before the pipe is let go of, and the instance is
+// ready for the next.
+static void diagnostics_hang_up(intptr_t connection) {
+    FlushFileBuffers((HANDLE)connection);
+    DisconnectNamedPipe((HANDLE)connection);
+}
+
+static void diagnostics_unlisten(const char *path) {
+    (void)path;
+}

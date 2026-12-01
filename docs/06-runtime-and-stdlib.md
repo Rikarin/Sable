@@ -2557,8 +2557,8 @@ console's and the kitty protocol's.
 
 `Sable.Diagnostics` has OpenTelemetry's API, in the library: what libraries and
 programs say of their work, and an exporter protocol for where it goes (the
-console exporter here; OTLP, Prometheus and the SDK are #249's, runtime
-counters #244's).
+console exporter here; OTLP, Prometheus and the SDK are #249's; the runtime's
+own counters are `RuntimeMetrics`, below).
 
 - **Nothing listening costs one load.** `Tracing.isListening` and
   `Metrics.isCollecting` read a cell of their own, by its address, with a
@@ -2582,6 +2582,55 @@ counters #244's).
   they are collected, to `maxSize` buckets and `maxScale`.
 - **Collection** is cumulative, from the first reader on; a reader exports
   when asked or every so often.
+### Runtime diagnostics
+
+What .NET's `EventSource`, `dotnet-counters`, `dotnet-trace` and
+`dotnet-gcdump` do, and what Xcode's memory graph does for Swift's cycles, for
+a reference-counted runtime (#244):
+
+- **Counters.** `MemoryStatistics` (Sable.Core) has the memory manager's
+  counts — allocations and frees, objects alive, bytes, retains and releases
+  (counted only while counting is on: `SABLE_STATS`, a benchmark's memory
+  pass, or a tool reading them), and the memory the process holds now and at
+  most, as the system says (`/proc/self/statm` and `VmHWM`, `task_info`, the
+  working set). `TaskStatistics` (Sable.Concurrency) has the executor's: tasks
+  spawned, alive and queued, workers, tasks stolen. `RuntimeMetrics.observe(on:)`
+  makes both a meter's observable instruments.
+- **Events.** An `EventSource` writes named events with attributes to the
+  listeners in the program (`Events.addListener`; `InMemoryEventListener`
+  for a test) and, while a tool traces it, into a buffer the runtime keeps
+  (`runtime/diagnostics.c`) as lines of the Chrome trace format. With neither,
+  a write costs two loads. Unlike a log or a span, an event is for tools.
+- **The endpoint.** A program run with `SABLE_DIAGNOSTICS=1` listens, from its
+  start, on a Unix domain socket in the temporary directory
+  (`sable-diagnostics-<pid>.sock`, mode 0700, removed at exit) or a named pipe
+  (`\\.\pipe\sable-diagnostics-<pid>`, local clients only), answered by a
+  thread of its own, one command a connection: `counters`, `trace-start`,
+  `trace-stop`, `heap`. It is the standard runtime's (not the minimal one's),
+  and WASI has none: the program says so. `sable diag counters <pid>`
+  prints the counters (and `--refresh`), `sable diag trace <pid>` records the
+  events with samples of the counters into a file Perfetto and speedscope
+  open, `sable diag heap <pid>` the objects alive by type — kept only under
+  `SABLE_CHECK_LEAKS`, the leak check's set.
+- **Cycles.** `Heap.watch { … }` reports what its body made that outlives it:
+  by type, and each reference cycle among those objects, by Tarjan's
+  algorithm over the strong references the compiler's visitors give, written
+  from the object made first with the field of each step, and the reference
+  back to that first object — most often a child's to its parent — suggested
+  to be `weak` or `unowned`. The runtime numbers every object as it is made
+  while a watch is open (watches nest), as it already keeps the set of live
+  objects for `SABLE_CHECK_LEAKS`, whose report at exit is the same analysis
+  and suggests the same reference. `Sable.Testing`'s `expect(noLeaks:)` fails
+  a test with the report. The interpreter keeps the same numbers and finds
+  the same cycles, so both agree.
+- **Debuggers.** `Debugger.isAttached` and `Debugger.break()`; lldb's
+  formatters are `tools/lldb/sable_lldb.py` (docs/04), which the VS Code
+  extension's debug configuration loads.
+
+Not yet: an allocation's backtrace in the cycle report, sampled CPU stacks in
+a trace, `sable diag dump` and `tasks`, and `@event` functions generated at
+compile time (#473).
+
 ### Pipes, local streams, shared memory and serial ports
 
 The operating system's own channels between processes (#239), over

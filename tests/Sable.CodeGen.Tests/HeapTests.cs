@@ -370,9 +370,19 @@ public sealed class HeapTests {
         );
 
         // Each step names the field that holds the next object; an array's element has no name.
-        Assert.Single(cycles, static c => c.Contains("Test.Node.children -> [Test.Node] -> Test.Node.next", StringComparison.Ordinal)
-            || c.Contains("[Test.Node] -> Test.Node.next -> Test.Node.children -> [Test.Node]", StringComparison.Ordinal)
-            || c.Contains("Test.Node.next -> Test.Node.children -> [Test.Node]", StringComparison.Ordinal));
+        // A cycle is written from the object of it made first: the parent, not its child or their array.
+        Assert.Single(cycles, static c => c == "  a reference cycle: Test.Node.children -> [Test.Node] -> Test.Node.next -> Test.Node");
+
+        // Under each, the reference back to the first made, which could be weak: the toy's to its pet, the child's to its parent.
+        var suggestions = run.Stderr.Split('\n').Where(static l => l.StartsWith("    to break it, make ", StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToList();
+        Assert.Equal(
+            [
+                "    to break it, make Test.Node.next weak or unowned",
+                "    to break it, make Test.Node.next weak or unowned",
+                "    to break it, make Test.Toy.pet weak or unowned",
+            ],
+            suggestions
+        );
     }
 
     /// <summary>Small blocks freed together give their slabs back: up to 128 kept as spares for the next round, the rest to the system.</summary>

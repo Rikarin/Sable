@@ -97,6 +97,17 @@ public sealed partial class SilInterpreter {
 
             // macOS's product version and Windows's, as the runtime reads
             // them (runtime/platform.c); no other system has versions to ask.
+            // No executor: the interpreter runs tasks one at a time, on its own.
+            case "task_statistic":
+                return 0L;
+
+            case "heap_watch":
+                HeapWatch((bool)operands[0]!);
+                return null;
+
+            case "diagnostics_tracing":
+                return false;
+
             case "os_version_at_least": {
                 var asked = new Version((int)(long)operands[0]!, (int)(long)operands[1]!, (int)(long)operands[2]!);
                 var running = Environment.OSVersion.Version;

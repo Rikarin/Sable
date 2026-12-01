@@ -313,7 +313,7 @@ static _Alignas(128) AliveList alive_lists[ALIVE_LISTS];
 // What the executor has done, for SABLE_STATS: counted
 // only if it asks, how many there are and were at most; and, under the tree's
 // lock, how many were dropped, and actors' holders escalated.
-static int64_t worker_wakes, reactor_wakes, main_wakes, worker_watches;
+static int64_t worker_wakes, reactor_wakes, main_wakes, worker_watches, task_steals;
 static int64_t locks_contended, locks_slept; // locks.c's
 static int64_t tasks_alive, tasks_most, tasks_dropped, actor_escalations;
 
@@ -1252,6 +1252,9 @@ static SableTask *find_work(Worker *self, bool patient) {
             Deque *queue = &workers[(self->index + i) % worker_count].queues[band];
             if (patient || deque_count(queue) > 1) {
                 task = deque_take(queue);
+                if (task != NULL) {
+                    count_executor(&task_steals);
+                }
             }
         }
 
@@ -3727,6 +3730,51 @@ static void print_task_backtrace(void) {
 
         index = print_async_calls(frames, count, index, depth == 0);
         task = task->parent;
+    }
+}
+
+// The executor's counts (TaskStatistics): 0 tasks spawned, 1 alive now, 2
+// the most alive at once (counted only under SABLE_STATS), 3 workers, 4
+// tasks queued now, 5 taken from another worker's queue and 6 wakes of the
+// reactor (both counted only so).
+int64_t sable_task_statistic(int64_t which) {
+    switch (which) {
+        case 0:
+            return thread_sum(offsetof(SableThread, tasks_spawned));
+        case 1: {
+            int64_t alive = 0;
+            for (int i = 0; i < ALIVE_LISTS; i++) {
+                spin_lock(&alive_lists[i].lock);
+                for (SableTask *task = alive_lists[i].head; task != NULL; task = task->next_alive) {
+                    alive++;
+                }
+
+                spin_unlock(&alive_lists[i].lock);
+            }
+
+            return alive;
+        }
+        case 2:
+            return __atomic_load_n(&tasks_most, __ATOMIC_RELAXED);
+        case 3: {
+            int count = __atomic_load_n(&worker_count, __ATOMIC_ACQUIRE);
+            return count < 0 ? 0 : count;
+        }
+        case 4: {
+            int count = __atomic_load_n(&worker_count, __ATOMIC_ACQUIRE);
+            int64_t queued = __atomic_load_n(&hot.injected, __ATOMIC_RELAXED);
+            for (int i = 0; i < count; i++) {
+                queued += own_queued(&workers[i]);
+            }
+
+            return queued;
+        }
+        case 5:
+            return __atomic_load_n(&task_steals, __ATOMIC_RELAXED);
+        case 6:
+            return __atomic_load_n(&reactor_wakes, __ATOMIC_RELAXED);
+        default:
+            return 0;
     }
 }
 

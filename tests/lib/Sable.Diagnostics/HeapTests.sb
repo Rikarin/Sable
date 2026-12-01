@@ -1,0 +1,240 @@
+module HeapTests
+
+// Heap, HeapReport and Sable.Testing's expect(noLeaks:) (Sable.Diagnostics),
+// tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics
+// Each test that makes a cycle breaks it before it ends: the tests run with
+// SABLE_CHECK_LEAKS, and a cycle left would be the program's leak.
+
+import Sable.Diagnostics
+import Sable.Testing
+
+// The compiler warns of these two (S3460): the cycle they make is the
+// test's to find.
+class Parent {
+    var name: String = ""
+    var children: Child[>..] = []
+}
+
+class Child {
+    var parent: Parent? = none
+}
+
+class Ring {
+    var next: Ring? = none
+}
+
+class Owner {
+    var pet: Pet? = none
+}
+
+class Pet {
+    weak var owner: Owner? = none
+}
+
+@test
+fn whatIsFreedIsNotReported() {
+    let report = Heap.watch {
+        let parent = Parent()
+        parent.children.append(Child())
+        let ring = Ring()
+        ring.next = Ring()
+    }
+
+    expect(report.isEmpty, report.description())
+    assertEqual(report.objectCount, 0)
+    expect(report.cycles.isEmpty)
+    assertEqual(report.description(), "nothing outlived what was watched")
+}
+
+@test
+fn aCycleIsReportedWithItsTypesAndFields() {
+    var kept: Ring? = none
+    let report = Heap.watch {
+        let a = Ring()
+        let b = Ring()
+        let c = Ring()
+        a.next = b
+        b.next = c
+        c.next = a
+        kept = a
+    }
+
+    assertEqual(report.types, [TypeCount(name: "HeapTests.Ring", count: 3)])
+    assertEqual(report.cycles.count, 1)
+    let cycle = report.cycles[0]
+    assertEqual(cycle.description(), "HeapTests.Ring.next -> HeapTests.Ring.next -> HeapTests.Ring.next -> HeapTests.Ring")
+    // The reference back to the first made: c's.
+    assertEqual(cycle.suggestedIndex, 2)
+    assertEqual(cycle.suggested, CycleStep(typeName: "HeapTests.Ring", field: "next"))
+    kept!.next = none
+}
+
+@test
+fn aChildHoldingItsParentIsToldToHoldItWeakly() {
+    var kept: Parent? = none
+    let report = Heap.watch {
+        let parent = Parent()
+        let child = Child()
+        parent.children.append(child)
+        child.parent = parent
+        kept = parent
+    }
+
+    // The parent, its child and the array of its children; through the
+    // array the step has no field.
+    assertEqual(report.objectCount, 3)
+    assertEqual(report.cycles.count, 1)
+    let cycle = report.cycles[0]
+    assertEqual(cycle.steps.count, 3)
+    assertEqual(cycle.steps[0], CycleStep(typeName: "HeapTests.Parent", field: "children"))
+    expect(cycle.steps[1].field == none)
+    assertEqual(cycle.steps[2], CycleStep(typeName: "HeapTests.Child", field: "parent"))
+    assertEqual(cycle.suggested!.description(), "HeapTests.Child.parent")
+    expect(report.description().contains("a reference cycle: HeapTests.Parent.children -> "))
+    expect(report.description().contains("(make HeapTests.Child.parent weak or unowned to break it)"))
+    kept!.children = []
+}
+
+@test
+fn aWeakReferenceMakesNoCycle() {
+    var kept: Owner? = none
+    let report = Heap.watch {
+        let owner = Owner()
+        let pet = Pet()
+        owner.pet = pet
+        pet.owner = owner
+        kept = owner
+    }
+
+    // Both are alive, held from outside, but nothing holds the owner in a ring.
+    assertEqual(report.objectCount, 2)
+    expect(report.cycles.isEmpty)
+    expect(kept!.pet!.owner === kept!)
+}
+
+@test
+fn anObjectHoldingItselfIsACycle() {
+    var kept: Ring? = none
+    let report = Heap.watch {
+        let ring = Ring()
+        ring.next = ring
+        kept = ring
+    }
+
+    assertEqual(report.cycles.count, 1)
+    assertEqual(report.cycles[0].description(), "HeapTests.Ring.next -> HeapTests.Ring")
+    kept!.next = none
+}
+
+@test
+fn whatWasMadeBeforeTheWatchIsNotItsConcern() {
+    let before = Ring()
+    let report = Heap.watch {
+        before.next = before
+    }
+
+    expect(report.isEmpty)
+    before.next = none
+}
+
+@test
+fn watchesNest() {
+    var outer: Ring? = none
+    var inner: Ring? = none
+    var innerReport: HeapReport? = none
+    let report = Heap.watch {
+        outer = Ring()
+        innerReport = Heap.watch {
+            inner = Ring()
+        }
+    }
+
+    assertEqual(innerReport!.types, [TypeCount(name: "HeapTests.Ring", count: 1)])
+    // The outer sees both rings, and the inner report the body kept.
+    expect(report.types.contains(TypeCount(name: "HeapTests.Ring", count: 2)), report.description())
+    expect(outer !== inner)
+}
+
+@test
+fn aWatchClosesWhenItsBodyThrows() {
+    var threw = false
+    do {
+        _ = try Heap.watch {
+            _ = Ring()
+            throw CancellationError()
+        }
+    } catch {
+        threw = true
+    }
+
+    expect(threw)
+    let after = Heap.watch({ })
+    expect(after.isEmpty)
+}
+
+@test
+fn theLiveObjectsAreKeptUnderTheLeakCheck() {
+    let ring = Ring()
+    guard let types = Heap.liveObjects() else {
+        expect(Runtime.environment("SABLE_CHECK_LEAKS") == none)
+        return
+    }
+
+    expect(types.contains { $0.name == "HeapTests.Ring" && $0.count >= 1 })
+    expect(ring.next == none)
+}
+
+@test
+fn noLeaksPassesWhenNothingOutlivesTheBody() {
+    let report = expect(noLeaks: {
+        let ring = Ring()
+        ring.next = Ring()
+    })
+
+    expect(report.isEmpty)
+}
+
+// A test that leaks as it is asked to by a variable, and passes when it is
+// not asked: run by 'aLeakFailsTheTest', in a process of its own.
+@test
+fn leaks() {
+    if Runtime.environment("SABLE_TESTING_LEAKS") == none {
+        return
+    }
+
+    var kept: Parent? = none
+    expect(noLeaks: {
+        let parent = Parent()
+        let child = Child()
+        parent.children.append(child)
+        child.parent = parent
+        kept = parent
+    })
+
+    kept!.children = []
+}
+
+@test
+fn aLeakFailsTheTest() {
+    let program = Runtime.executablePath()
+    if program.isEmpty {
+        return
+    }
+
+    unsafe {
+        _ = Runtime.setEnvironment("SABLE_TESTING_LEAKS", "1")
+    }
+
+    _ = require(Runtime.run(program, ["--run-test", "HeapTests.leaks"], ""))
+    unsafe {
+        _ = Runtime.removeEnvironment("SABLE_TESTING_LEAKS")
+    }
+
+    let errors = Runtime.lastErrorOutput()
+    expect(Runtime.lastExitStatus() == 134, errors)
+    expect(errors.contains("3 object(s) outlived the body:"), errors)
+    expect(errors.contains("1 HeapTests.Child"), errors)
+    expect(errors.contains("a reference cycle: HeapTests.Parent.children -> "), errors)
+    expect(errors.contains("(make HeapTests.Child.parent weak or unowned to break it)"), errors)
+}

@@ -1,0 +1,161 @@
+module Sable.Diagnostics
+
+/// What a watch of the heap found (`Heap.watch`): the objects still alive,
+/// by type, and the reference cycles among them.
+///
+/// ```sable
+/// let report = Heap.watch({ })
+/// assert(report.isEmpty && report.objectCount == 0)
+/// assert(report.description() == "nothing outlived what was watched")
+/// ```
+@derive(Equatable, Debug)
+public struct HeapReport {
+    /// Each type and how many of its objects, the most first, then by name.
+    public let types: TypeCount[>..]
+
+    /// Each cycle, from the object of it made first, the first made first.
+    public let cycles: ReferenceCycle[>..]
+
+    /// How many objects: the sum of `types`' counts.
+    public var objectCount: Int {
+        get {
+            var sum = 0
+            for type in types {
+                sum += type.count
+            }
+
+            return sum
+        }
+    }
+
+    /// Whether nothing outlived what was watched.
+    public var isEmpty: Bool => types.isEmpty
+
+    /// What a program would print about it: a line for each type, then one
+    /// for each cycle, with the reference that could be weak.
+    public fn description() -> String {
+        if isEmpty {
+            return "nothing outlived what was watched"
+        }
+
+        var lines: String[>..] = []
+        for type in types {
+            lines.append("\(type.count) \(type.name)")
+        }
+
+        for cycle in cycles {
+            var line = "a reference cycle: \(cycle.description())"
+            if let step = cycle.suggested {
+                line = line + " (make \(step.description()) weak or unowned to break it)"
+            }
+
+            lines.append(line)
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    // The runtime's lines, tab-separated (runtime/leaks.c): "type", a count
+    // and a name; "cycle", the step suggested (-1 for none), then each
+    // step's type and field, the field empty where an array's element is
+    // what holds the next.
+    static fn parse(_ text: String) -> HeapReport {
+        var types: TypeCount[>..] = []
+        var cycles: ReferenceCycle[>..] = []
+        for line in text.split(separator: '\n') {
+            let parts = line.split(separator: '\t')
+            if parts.count == 3 && parts[0] == "type" {
+                types.append(TypeCount(name: parts[2], count: (try? Int.parse(parts[1])) ?? 0))
+            } else if parts.count >= 4 && parts[0] == "cycle" {
+                var steps: CycleStep[>..] = []
+                var i = 2
+                while i + 1 < parts.count {
+                    steps.append(CycleStep(typeName: parts[i], field: parts[i + 1].isEmpty ? none : parts[i + 1]))
+                    i += 2
+                }
+
+                let suggested = (try? Int.parse(parts[1])) ?? -1
+                cycles.append(ReferenceCycle(steps: steps, suggestedIndex: suggested >= 0 && suggested < steps.count ? suggested : none))
+            }
+        }
+
+        return HeapReport(types: types, cycles: cycles)
+    }
+}
+
+/// A type, by its full name, and how many of its objects.
+@derive(Equatable, Hashable, Debug)
+public struct TypeCount {
+    public let name: String
+    public let count: Int
+}
+
+/// Objects that hold each other strongly, in a ring: none can go before
+/// the others, so all outlive what made them. Written from the object made
+/// first: `Test.Parent.child -> Test.Child.parent -> Test.Parent`.
+@derive(Equatable, Debug)
+public struct ReferenceCycle {
+    /// Each object of the ring and the field by which it holds the next;
+    /// the last holds the first.
+    public let steps: CycleStep[>..]
+
+    /// Which of the steps is `suggested`.
+    public let suggestedIndex: Int?
+
+    public init(steps: CycleStep[>..], suggestedIndex: Int?) {
+        self.steps = steps
+        self.suggestedIndex = suggestedIndex
+    }
+
+    /// The reference to make `weak` or `unowned` to break the ring: the
+    /// last that a field holds, which leads back to the object made first —
+    /// most often a child's reference to its parent. None where no field is
+    /// named, as when only arrays' elements hold the objects.
+    public var suggested: CycleStep? {
+        get {
+            if let index = suggestedIndex {
+                return steps[index]
+            }
+
+            return none
+        }
+    }
+
+    /// Each step, then the first type again: `A.next -> B.back -> A`.
+    ///
+    /// ```sable
+    /// let cycle = ReferenceCycle(steps: [CycleStep(typeName: "A", field: "next"), CycleStep(typeName: "B", field: "back")], suggestedIndex: 1)
+    /// assert(cycle.description() == "A.next -> B.back -> A")
+    /// assert(cycle.suggested == CycleStep(typeName: "B", field: "back"))
+    /// ```
+    public fn description() -> String {
+        var text = ""
+        for step in steps {
+            text = text + step.description() + " -> "
+        }
+
+        return steps.isEmpty ? "" : text + steps[0].typeName
+    }
+}
+
+/// One object of a reference cycle: its type, and the field that holds the
+/// next object; none where an array holds it as an element.
+@derive(Equatable, Hashable, Debug)
+public struct CycleStep {
+    public let typeName: String
+    public let field: String?
+
+    public init(typeName: String, field: String?) {
+        self.typeName = typeName
+        self.field = field
+    }
+
+    /// `Type.field`, or the type alone.
+    public fn description() -> String {
+        if let field = field {
+            return "\(typeName).\(field)"
+        }
+
+        return typeName
+    }
+}

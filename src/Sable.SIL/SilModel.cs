@@ -2440,6 +2440,12 @@ public static class SilBuiltins {
         // '#available' where the build's minimum does not settle it: whether
         // the system running the program is at least major.minor.patch.
         ["os_version_at_least"] = "b:iii",
+        // Sable.Concurrency's TaskStatistics, and Sable.Diagnostics': a watch
+        // of the heap opened or closed, and whether a tool is tracing the
+        // program's events.
+        ["task_statistic"] = "i:i",
+        ["heap_watch"] = "v:b",
+        ["diagnostics_tracing"] = "b:",
     };
 
     /// <summary>The kinds of a runtime call's result and parameters (<see cref="RuntimeCallKinds" />), or null for a builtin that is not one.</summary>
@@ -3532,6 +3538,8 @@ public static class SilBuiltins {
         Add("system_number", SilType.Int, SilType.Int);
         Add("memory_statistic", SilType.Int, SilType.Int);
         Add("memory_counting", SilType.Unit, SilType.Bool);
+        Add("heap_report", SilType.String, SilType.Int);
+        Add("diagnostics_event", SilType.Unit, SilType.String);
         Add("measurement", SilType.Int, SilType.Int);
         Add("io_succeeded", SilType.Bool);
         // Files by handle (runtime/io.c, "File handles"): a call that fails

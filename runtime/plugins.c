@@ -263,8 +263,8 @@ static int64_t image_objects(int64_t image, char *list, size_t size) {
     size_t used = 0;
     list[0] = 0;
     spin_lock(&tracked_lock);
-    for (size_t i = 0; i < tracked_capacity; i++) {
-        SableObject *object = tracked[i];
+    for (size_t i = 0; i < leak_set.capacity; i++) {
+        SableObject *object = leak_set.slots[i];
         if (object == NULL || object == TRACKED_GONE || !image_owns(image, object->type)) {
             continue;
         }
@@ -324,7 +324,7 @@ int64_t sable_plugin_unload(int64_t image) {
         any = any || plugins[i].image != 0;
     }
 
-    if (!any && !tracking_all) {
+    if (!any && !tracking_all && watch_depth == 0) {
         tracking = false;
     }
 

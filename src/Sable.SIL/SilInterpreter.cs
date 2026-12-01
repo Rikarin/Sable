@@ -428,6 +428,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
     T Allocate<T>(T value, bool onStack = false) where T : Counted {
         _live.Add(value);
+        Born(value);
         value.OnStack = onStack;
         if (!onStack) {
             Allocations++;
@@ -2218,14 +2219,24 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                     _ => -1L,
                 };
 
+            // The process's memory is the interpreter's.
             case "memory_statistic":
                 return (long)operands[0]! switch {
                     0 => Allocations,
                     1 => _live.Count(static c => !c.Freed),
                     10 => _blocksRetired,
                     11 => _blocksReclaimed,
+                    12 => Environment.WorkingSet,
+                    13 => System.Diagnostics.Process.GetCurrentProcess().PeakWorkingSet64,
                     _ => 0L,
                 };
+
+            case "heap_report":
+                return Allocate(new HeapString(HeapReport((long)operands[0]!)));
+
+            // No tool traces an interpreted program.
+            case "diagnostics_event":
+                return null;
 
             case "io_argument": {
                 var index = (long)operands[0]!;

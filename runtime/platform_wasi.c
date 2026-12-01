@@ -102,6 +102,11 @@ static int64_t peak_memory(void) {
     return (int64_t)__builtin_wasm_memory_size(0) * 65536;
 }
 
+// Linear memory is all the process holds.
+static int64_t resident_memory(void) {
+    return (int64_t)__builtin_wasm_memory_size(0) * 65536;
+}
+
 static int64_t processor_time(bool children) {
     (void)children;
     return -1;
@@ -1739,4 +1744,33 @@ static bool watch_read(void *state) {
 
 static void watch_close(void *state) {
     (void)state;
+}
+
+// No diagnostics endpoint: WASI has no local sockets to listen on.
+static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size) {
+    (void)pid, (void)path, (void)size;
+    return -1;
+}
+
+static intptr_t diagnostics_accept(intptr_t listener) {
+    (void)listener;
+    return -1;
+}
+
+static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size) {
+    (void)connection, (void)bytes, (void)size;
+    return -1;
+}
+
+static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size) {
+    (void)connection, (void)bytes, (void)size;
+    return false;
+}
+
+static void diagnostics_hang_up(intptr_t connection) {
+    (void)connection;
+}
+
+static void diagnostics_unlisten(const char *path) {
+    (void)path;
 }

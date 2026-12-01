@@ -769,6 +769,35 @@ static int64_t peak_memory(void) {
 #endif
 }
 
+// The memory the process holds now: its resident set. Linux says so in
+// /proc/self/statm (in pages, the second number), macOS in its task's basic
+// information; elsewhere 0.
+static int64_t resident_memory(void) {
+#if defined(__linux__)
+    FILE *statm = fopen("/proc/self/statm", "re");
+    if (statm != NULL) {
+        long long size = 0, resident = -1;
+        int read = fscanf(statm, "%lld %lld", &size, &resident);
+        fclose(statm);
+        if (read == 2 && resident >= 0) {
+            return (int64_t)resident * (int64_t)sysconf(_SC_PAGESIZE);
+        }
+    }
+
+    return 0;
+#elif defined(__APPLE__)
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) {
+        return 0;
+    }
+
+    return (int64_t)info.resident_size;
+#else
+    return 0;
+#endif
+}
+
 // The children's is in microseconds, as getrusage has it; the process's own
 // from its clock, which is finer.
 static int64_t processor_time(bool children) {

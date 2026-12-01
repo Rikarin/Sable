@@ -707,6 +707,8 @@ public sealed partial class LlvmEmitter {
                                 declare i64 @sable_system_number(i64)
                                 declare i64 @sable_memory_statistic(i64)
                                 declare void @sable_memory_counting(i1 zeroext)
+                                declare ptr @sable_heap_report(i64)
+                                declare void @sable_diagnostics_event(ptr)
                                 declare i64 @sable_measurement(i64)
                                 declare zeroext i1 @sable_io_succeeded()
                                 declare void @sable_set_arguments(i32, ptr)
@@ -6982,8 +6984,8 @@ public sealed partial class LlvmEmitter {
                     Line($"{Result()} = call ptr @sable_env_all()");
                     return;
 
-                case "system_text":
-                    Line($"{Result()} = call ptr @sable_system_text(i64 {operands[0]})");
+                case "system_text" or "heap_report":
+                    Line($"{Result()} = call ptr @sable_{builtin.Name}(i64 {operands[0]})");
                     return;
 
                 case "system_number" or "memory_statistic" or "measurement":
@@ -6992,6 +6994,10 @@ public sealed partial class LlvmEmitter {
 
                 case "memory_counting":
                     Line($"call void @sable_memory_counting(i1 zeroext {operands[0]})");
+                    return;
+
+                case "diagnostics_event":
+                    Line($"call void @sable_diagnostics_event(ptr {operands[0]})");
                     return;
 
                 case "io_argument":

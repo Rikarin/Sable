@@ -1,0 +1,96 @@
+module Sable.Diagnostics
+
+import Sable.Concurrency
+
+/// The program's event listeners (`EventSource`): who hears of events, and
+/// whether a tool is tracing them.
+///
+/// ```sable
+/// let listener = InMemoryEventListener()
+/// let listening = Events.addListener(listener)
+/// assert(Events.isListening)
+/// listening.cancel()
+/// EventSource("Quiet").write("Unheard")
+/// assert(listener.events.isEmpty)
+/// ```
+public struct Events {
+    // How many listen, in a cell of its own (Tracing.listening).
+    static let listening: Int = flagCell()
+    static let listeners: Mutex<ListeningEntry[>..]> = Mutex([])
+    static let nextId: Atomic<Int> = Atomic<Int>(1)
+
+    /// Whether anything in the program listens for events.
+    public static var isListening: Bool {
+        @inline(always)
+        get {
+            return unlikely(Int.atomicLoad(Events.listening, 0) != 0)
+        }
+    }
+
+    /// The listener told of events from now on, until the registration is
+    /// cancelled.
+    @discardable
+    public static fn addListener(_ listener: any EventListener) -> ListenerRegistration {
+        let id = Events.nextId.add(1)
+        Events.listeners.withLock { listeners in
+            listeners.append(ListeningEntry(id: id, listener: listener))
+            _ = Int.atomicAdd(Events.listening, 1, 4)
+        }
+
+        return ListenerRegistration { Events.remove(id) }
+    }
+
+    static fn remove(_ id: Int) {
+        Events.listeners.withLock { listeners in
+            var left: ListeningEntry[>..] = []
+            for entry in listeners {
+                if entry.id != id {
+                    left.append(entry)
+                }
+            }
+
+            if left.count != listeners.count {
+                listeners = left
+                _ = Int.atomicSub(Events.listening, 1, 4)
+            }
+        }
+    }
+
+    static fn current() -> (any EventListener)[>..] {
+        return Events.listeners.withLock { listeners in
+            listeners.map { $0.listener }
+        }
+    }
+
+    /// Whether a tool traces the program's events (`sable diag trace`).
+    @builtin("diagnostics_tracing")
+    static fn tracing() -> Bool
+
+    // The event as the runtime keeps it for the tool (runtime/diagnostics.c):
+    // the source, the name, and each attribute's key and value, its kind
+    // first ('s' text, 'i' an integer, 'f' a number, 'b' a truth), all
+    // separated by U+001F.
+    static fn send(_ source: String, _ name: String, _ attributes: KeyValue[>..]) {
+        var fields = "\(source)\u{1f}\(name)"
+        for attribute in attributes {
+            let value = match attribute.value {
+                case .Text(let text) => "s\(text)"
+                case .Integer(let n) => "i\(n)"
+                case .Number(let x)  => x.isFinite ? "f\(x)" : "s\(x)"
+                case .Boolean(let b) => b ? "bt" : "bf"
+            }
+
+            fields = fields + "\u{1f}\(attribute.key)\u{1f}\(value)"
+        }
+
+        Events.event(fields)
+    }
+
+    @builtin("diagnostics_event")
+    static fn event(_ fields: String)
+}
+
+struct ListeningEntry {
+    let id: Int
+    let listener: any EventListener
+}

@@ -1576,8 +1576,13 @@ loop versioning, simplification again (#179, #228).
   release at the bottom pair across the turn and go (`BorrowLets`; never
   past a call, a write outside the function's slots, or a release that
   could run a deinit, and a copy made from the binding to publish to
-  another task is its own); an element switched on is read in place when
-  the array's borrow outlives the switch, a load switched on is borrowed
+  another task is its own). The same holds an array's element bound by
+  `let p = items[i]` — a struct of any number of references, only read
+  through its fields — where the array was: no copy and no destroy, as
+  `for p in items` holds one, when the array is lent or its storage stays
+  as it is (#408; what a closure captured is a `let` field of its context,
+  so the store a closure reads through stays too); an element switched on
+  is read in place when the array's borrow outlives the switch, a load switched on is borrowed
   when the case it does not destroy in only traps (`!`), and a copy loaded
   out of a slot destroyed after it is put away whole — into an enum, an
   array — is taken instead (`entries[i]!.value = v`).

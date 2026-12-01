@@ -27,6 +27,13 @@ namespace Sable.SIL;
 ///         own, and is untouched.
 ///     </para>
 ///     <para>
+///         An element read out of an array, <c>let p = items[i]</c>, is held
+///         the same way whatever it is — a struct of several references, read
+///         a field at a time (#408) — when the array is one the caller lends
+///         or is borrowed from storage that stays as it is: read in place, as
+///         <c>items[i].a</c> and <c>for p in items</c> read it.
+///     </para>
+///     <para>
 ///         Then the slot holds the value unretained, as
 ///         <see cref="BorrowFields" /> leaves one: <c>alloc_stack [unmanaged]</c>,
 ///         stored with a borrow, never destroyed.
@@ -42,9 +49,13 @@ public sealed class BorrowLets : ISilPass {
 
         var uses = new Uses(function);
         foreach (var slot in function.Blocks.SelectMany(static b => b.Instructions).OfType<AllocStackInst>().ToList()) {
-            if (slot.Unmanaged || !OnePointer(slot.ElementType)) {
+            if (slot.Unmanaged || slot.ElementType.IsTrivial || slot.ElementType is NominalType { IsNoncopyable: true }) {
                 continue;
             }
+
+            // A value of one reference is borrowed from wherever it is loaded;
+            // a struct of several, only from an array (#408).
+            var onePointer = OnePointer(slot.ElementType);
 
             StoreInst? store = null;
             List<StoreInst> emptied = [];
@@ -62,6 +73,9 @@ public sealed class BorrowLets : ISilPass {
                         break;
                     case LoadBorrowInst or LoadInst { Kind: LoadKind.Copy } or DestroyAddrInst or DeallocStackInst:
                         break;
+                    // A field of it, only read: 'p.a'.
+                    case StructElementAddrInst or TupleElementAddrInst when OnlyRead(user, uses):
+                        break;
                     default:
                         fits = false;
                         break;
@@ -74,6 +88,30 @@ public sealed class BorrowLets : ISilPass {
             }
 
             switch (copied) {
+                // An element of an array that stays as it is while the binding
+                // holds it — 'let p = items[i]' — is read in place, as 'for p
+                // in items' reads it: the slot holds it unretained.
+                case BuiltinInst { Name: "array_get" } read when ArraySteady(read, store, slot, function):
+                    Unmanage(slot, uses);
+                    read.Rename("array_get_borrowed");
+                    // The array's borrow lasts to the store at least.
+                    if (read.Operands[0] is LoadBorrowInst lent) {
+                        var body = store.Block.Instructions;
+                        var at = body.IndexOf(store);
+                        for (var k = body.IndexOf(read) + 1; k < at; k++) {
+                            if (body[k] is EndBorrowInst { Borrowed: var ended } end && ReferenceEquals(ended, lent)) {
+                                body.RemoveAt(k);
+                                body.Insert(body.IndexOf(store) + 1, end);
+                                break;
+                            }
+                        }
+                    }
+
+                    break;
+
+                case not null when !onePointer:
+                    break;
+
                 // A parameter the caller lends, or part of one: alive, and the
                 // same, for the whole call.
                 case CopyValueInst { Value: var parameter } copy
@@ -83,7 +121,7 @@ public sealed class BorrowLets : ISilPass {
                     copy.Block.Instructions.Remove(copy);
                     break;
 
-                case LoadInst { Kind: LoadKind.Copy } load when Steady(load, store, slot, function):
+                case LoadInst { Kind: LoadKind.Copy } load when Steady(load.Address, load, store, slot, function):
                     Unmanage(slot, uses);
                     var borrow = new LoadBorrowInst(load.Address) { Block = load.Block, Location = load.Location };
                     var instructions = load.Block.Instructions;
@@ -162,14 +200,14 @@ public sealed class BorrowLets : ISilPass {
     ///     after the slot may hold the copy. The storage is a stack slot, an
     ///     inout parameter, or a field of an object a parameter lends.
     /// </summary>
-    static bool Steady(LoadInst load, StoreInst store, AllocStackInst slot, SilFunction function) {
-        var exclusive = BorrowLoads.ExclusiveOf(load.Address);
-        if (exclusive is null && !OfParameter(load.Address, function)) {
+    static bool Steady(SilValue address, SilInstruction load, StoreInst store, AllocStackInst slot, SilFunction function) {
+        var exclusive = BorrowLoads.ExclusiveOf(address);
+        if (exclusive is null && !OfParameter(address, function)) {
             return false;
         }
 
         // A 'let' field of what the caller lends never changes.
-        if (BorrowHeld.LetField(load.Address) is not null) {
+        if (BorrowHeld.LetField(address) is not null) {
             return true;
         }
 
@@ -227,6 +265,35 @@ public sealed class BorrowLets : ISilPass {
         return true;
     }
 
+    /// <summary>
+    ///     True when the array an element is read from stays as it is, and
+    ///     alive, wherever the slot may hold the element: an array the caller
+    ///     lends, which nothing the function does can change or release
+    ///     (<see cref="ForwardCopies" />' rule for reading one in place), or
+    ///     one borrowed from storage that <see cref="Steady" /> holds still.
+    ///     An async function's is left alone: what it holds across a
+    ///     suspension, its frame keeps.
+    /// </summary>
+    static bool ArraySteady(BuiltinInst read, StoreInst store, AllocStackInst slot, SilFunction function) {
+        if (function.Type.IsAsync) {
+            return false;
+        }
+
+        var array = read.Operands[0];
+        return array switch {
+            LoadBorrowInst lent => lent.Block == store.Block && Steady(lent.Address, lent, store, slot, function),
+            _ => SilVerifier.OwnershipOf(array) == Ownership.Guaranteed && ForwardCopies.IsParameterBorrow(array),
+        };
+    }
+
+    /// <summary>A field's address only read through, a field of it at a time: <c>p.a</c>, <c>p.b.c</c>.</summary>
+    static bool OnlyRead(SilInstruction field, Uses uses) =>
+        uses.Of(field).All(user => user switch {
+            LoadInst { Kind: LoadKind.Trivial or LoadKind.Copy } or LoadBorrowInst => true,
+            StructElementAddrInst or TupleElementAddrInst => OnlyRead(user, uses),
+            _ => false,
+        });
+
     /// <summary>A field of an object a parameter lends, reached through fields and casts.</summary>
     static bool OfParameter(SilValue address, SilFunction function) =>
         address switch {
@@ -242,6 +309,9 @@ public sealed class BorrowLets : ISilPass {
             SilArgument argument => argument.Block == function.Entry && SilVerifier.OwnershipOf(argument) == Ownership.Guaranteed,
             UpcastInst upcast => Lent(upcast.Value, function),
             UncheckedRefCastInst cast => Lent(cast.Value, function),
+            // An object held in a 'let' field of what is lent, as a closure's
+            // context holds what it captured: alive, and the same, for the call.
+            LoadBorrowInst { Address: RefElementAddrInst held } when BorrowHeld.LetField(held) == held => Lent(held.Reference, function),
             _ => false,
         };
 }

@@ -12843,6 +12843,14 @@ public sealed partial class SilGen {
                     (CaptureKind.Unowned, ClassType referent) => new UnownedStorageType(referent),
                     _ => fieldType,
                 };
+                // What a context holds is set as the closure is made and
+                // changed by nothing after (a 'var' is captured in a box,
+                // which this holds): a 'let' field, but for a weak or unowned
+                // reference, which its referent's end can change.
+                if (stored is not (WeakStorageType or UnownedStorageType)) {
+                    contextType.LetFields.Add(contextType.Fields.Count);
+                }
+
                 contextType.Fields.Add((fieldName, stored));
             }
 

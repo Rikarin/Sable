@@ -124,6 +124,25 @@ others. Mistakes that have broken CI before:
 - The issues are the roadmap: #1 (standard library parity) and #328 (what
   the Vixen port needs).
 
+## Several issues at once
+
+CI runners are the bottleneck: a pull request per issue costs an hour or two
+of CI each. Several issues go to master through one pull request:
+
+- One commit per issue (small, related issues may share one), each from its
+  own session or branch.
+- The commits are cherry-picked onto one integration branch. Conflicts and
+  the tests they break are fixed there, each fix folded into the commit of
+  the issue it belongs to (`fixup!` and `rebase --autosquash`), not left as
+  a commit of its own.
+- Locally, run what the batch can reach (`tools/affected-tests.py`), not
+  every project; CI runs the rest once, for the whole batch.
+- The pull request lists each commit with its issue and says what was run,
+  what was not, and where conflicts were resolved.
+- It merges with a merge commit, never squashed, so each issue keeps its
+  commit.
+- A job that found no runner or hit its time limit is re-run, not "fixed".
+
 ## CI
 
 `ci.yml` (every platform, sharded CodeGen tests, WASI, the VS Code extension,

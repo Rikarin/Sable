@@ -215,7 +215,9 @@ class Runner:
                     shutil.copyfile(file, copy)
             command = [self.tools["go"], "build", "-o", path, *files]
         else:
-            command = [self.tools["c"], "-O2", "-pthread", *(["-DBENCH_COUNT"] if counting else []), benchmark.ports["c"], "-o", path, "-lm"]
+            # Maths and threads are the C library's own on Windows, which has no m.lib to link.
+            posix = sys.platform != "win32"
+            command = [self.tools["c"], "-O2", *(["-pthread"] if posix else []), *(["-DBENCH_COUNT"] if counting else []), benchmark.ports["c"], "-o", path, *(["-lm"] if posix else [])]
         if path not in self.built:
             run_command(command)
             self.built[path] = [path]

@@ -230,6 +230,85 @@ fn buffersConsumedAreFilledAgainWhileAReadOfThemIsHeld() async throws {
     expect(large <= small + 10, "50 rounds of 7,000 bytes allocated \(small) time(s), of 28,000 \(large)")
 }
 
+// Rounds of seven writes, a read and an advance that leaves some bytes
+// behind, so that the pipe's segments never run out and the reader moves
+// on through them, the pipe compacting its list as it goes. The read is
+// given the pipe's own list, filled again in place, and the compaction
+// moves the segments down: neither allocates (#409), where a list a read
+// and one a compaction did, growing with the segments in them. What reads
+// and advances allocate unoptimised, a box or two a call, is the same
+// however many segments there are. How many allocations the reads and
+// advances of 50 rounds make, after 20 that fill the pool.
+fn roundsLeavingSome(segmentSize: Int) async throws -> Int {
+    let pipe = Pipe(segmentSize: segmentSize)
+    let line = U8[>..](repeating: 120, count: 1000)
+    var made = 0
+    for round in 0..<70 {
+        for _ in 0..<7 {
+            try await pipe.writer.write(line)
+        }
+
+        var before = Runtime.allocationCount()
+        let result = await pipe.reader.read()
+        var counted = Runtime.allocationCount() - before
+        require(result.buffer.count >= 7000 && result.buffer[result.buffer.count - 1] == 120)
+        let consumed = result.buffer.count - 100
+        before = Runtime.allocationCount()
+        await pipe.reader.advance(consumed: consumed)
+        counted += Runtime.allocationCount() - before
+        if round >= 20 {
+            made += counted
+        }
+    }
+
+    return made
+}
+
+@test
+fn readsAndTheirAdvancesAllocateNoListOfSegments() async throws {
+    let many = try await roundsLeavingSome(segmentSize: 256)
+    let few = try await roundsLeavingSome(segmentSize: 4096)
+    expect(many <= few, "50 reads and advances allocated \(many) time(s) in segments of 256 bytes, \(few) in segments of 4,096")
+}
+
+// A pipe that is gone leaves its buffers to the pipes after it, as .NET's
+// share one pool: a pipe made for each request allocates none (#409).
+fn carry(_ buffers: Int) async {
+    let pipe = Pipe()
+    for _ in 0..<buffers {
+        var buffer = await pipe.writer.rentBuffer(minimumCapacity: 4096)
+        buffer.append(contentsOf: [1, 2, 3])
+        await pipe.writer.commit(move buffer)
+    }
+
+    _ = await pipe.writer.flush()
+    let result = await pipe.reader.read()
+    await pipe.reader.advance(consumed: result.buffer.count)
+    await pipe.writer.complete()
+    await pipe.reader.complete()
+}
+
+@test
+fn aPipeRentsTheBuffersOfOnesBeforeIt() async {
+    await carry(10)
+    let pipe = Pipe()
+    var made = 0
+    for _ in 0..<10 {
+        let before = Runtime.allocationCount()
+        var buffer = await pipe.writer.rentBuffer(minimumCapacity: 4096)
+        made += Runtime.allocationCount() - before
+        expect(buffer.isEmpty && buffer.capacity >= 4096)
+        buffer.append(9)
+        await pipe.writer.commit(move buffer)
+    }
+
+    expect(made == 0, "ten buffers rented by a new pipe allocated \(made) time(s)")
+    _ = await pipe.writer.flush()
+    let result = await pipe.reader.read()
+    assertEqual(result.buffer.count, 10)
+    assertEqual(result.buffer[9], 9)
+}
+
 @test
 fn committedBuffersAndAsyncReadsAndWrites() async throws {
     let pipe = Pipe()

@@ -2,13 +2,14 @@ module Sable.IO
 
 import Sable.Concurrency
 
-/// Bytes passed from a writing task to a reading one through buffers of
-/// the pipe's own, rented from a BufferPool: .NET's System.IO.Pipelines,
-/// what a server reads requests through. The writer fills buffers and
-/// flushes them to the reader; the reader is given every byte not yet
-/// consumed, in the buffers they lie in, and says how far it consumed and
-/// how far it looked — so a parser that needs more than it has asks for
-/// more without copying what it has, and gets it when more is written.
+/// Bytes passed from a writing task to a reading one through buffers
+/// rented from a BufferPool, which a pipe leaves to the pipes after it:
+/// .NET's System.IO.Pipelines, what a server reads requests through. The
+/// writer fills buffers and flushes them to the reader; the reader is given
+/// every byte not yet consumed, in the buffers they lie in, and says how
+/// far it consumed and how far it looked — so a parser that needs more than
+/// it has asks for more without copying what it has, and gets it when more
+/// is written.
 ///
 /// A writer that gets `pauseWriterThreshold` bytes ahead of its reader
 /// waits in its flush until the reader is back at or under
@@ -57,6 +58,16 @@ public final class Pipe {
         self.state = Mutex(PipeState(segmentSize))
         self.readers = WaitList()
         self.writers = WaitList()
+    }
+
+    // Its buffers, for the pipes after it.
+    deinit {
+        let pool = state.withLock { (state: inout PipeState) -> BufferPool in
+            state.completeReading()
+            return state.pool
+        }
+
+        sharedSegments.withLock { pool.giveAll(to: $0) }
     }
 
     /// The end bytes are read from.
@@ -142,7 +153,7 @@ public final class Pipe {
 
     fn rentBuffer(_ minimumCapacity: Int) -> U8[>..] {
         let least = minimumCapacity < segmentSize ? segmentSize : minimumCapacity
-        return state.withLock { $0.pool.rent(minimumCapacity: least) }
+        return state.withLock { $0.rent(least) }
     }
 
     // ---- Reading -----------------------------------------------------------
@@ -193,6 +204,12 @@ public final class Pipe {
 // may be ahead by take, of writes that fill a good part of one each.
 const segmentsKept = 64
 
+// Segments of pipes that are gone, for the pipes after them, as .NET's share
+// MemoryPool<byte>.Shared: a pipe rents from it only when its own pool has
+// none to give, so that a pipe made for each request allocates no buffers
+// once there have been pipes before it. Its lock is taken under a pipe's.
+let sharedSegments: Mutex<BufferPool> = Mutex(BufferPool(maximumPerSize: segmentsKept, maximumCapacity: 1 << 16))
+
 // What a pipe holds.
 struct PipeState {
     let segmentSize: Int
@@ -201,6 +218,7 @@ struct PipeState {
     // Flushed, for the reader: segments[first...], the first read from
     // 'head' on, 'buffered' bytes in all.
     var segments: U8[>..][>..]
+    var lent: U8[>..][>..]
     var first: Int
     var head: Int
     var buffered: Int
@@ -231,6 +249,7 @@ struct PipeState {
         self.segmentSize = segmentSize
         pool = BufferPool(maximumPerSize: segmentsKept)
         segments = []
+        lent = []
         first = 0
         head = 0
         buffered = 0
@@ -285,7 +304,7 @@ struct PipeState {
                     unflushed.append(tail)
                 }
 
-                tail = pool.rent(minimumCapacity: segmentSize)
+                tail = rent(segmentSize)
             }
 
             let room = tail.capacity - tail.count
@@ -328,15 +347,40 @@ struct PipeState {
         return added
     }
 
-    fn current() -> ByteSequence {
-        var live: U8[>..][>..] = []
+    // The buffered bytes, in the list lent to the reader: refilled in place
+    // once the reader has let go of what it was given before, so that a read
+    // allocates nothing.
+    mutating fn current() -> ByteSequence {
+        if !lent.isUniquelyReferenced() {
+            lent = []
+        }
+
+        lent.removeAll(keepingCapacity: true)
         var i = first
         while i < segments.count {
-            live.append(segments[i])
+            lent.append(segments[i])
             i += 1
         }
 
-        return ByteSequence(segments: live, start: head, count: buffered)
+        return ByteSequence(segments: lent, start: head, count: buffered)
+    }
+
+    // A buffer for the writer to fill: the pool's, or the pipes' shared one's.
+    mutating fn rent(_ minimumCapacity: Int) -> U8[>..] {
+        release()
+        if let kept = pool.rentKept(minimumCapacity: minimumCapacity) {
+            return kept
+        }
+
+        return sharedSegments.withLock { $0.rent(minimumCapacity: minimumCapacity) }
+    }
+
+    // The lent list emptied if the reader has let go of it, so that the
+    // segments it held are the pool's alone again.
+    mutating fn release() {
+        if lent.isUniquelyReferenced() {
+            lent.removeAll(keepingCapacity: true)
+        }
     }
 
     // The result of a read, or none while it must wait.
@@ -356,6 +400,7 @@ struct PipeState {
     mutating fn advance(_ consumed: Int, _ seen: Int) {
         precondition(consumed >= 0 && consumed <= seen && seen <= buffered, "a pipe advanced by \(consumed) consumed and \(seen) examined of \(buffered)")
         held = 0
+        release()
         var left = consumed
         while left > 0 {
             let inFirst = segments[first].count - head
@@ -377,14 +422,14 @@ struct PipeState {
             segments.removeAll(keepingCapacity: true)
             first = 0
         } else if first > 32 && first * 2 > segments.count {
-            var kept: U8[>..][>..] = []
+            // Moved down in place, the emptied ones behind them cut off.
             var i = first
             while i < segments.count {
-                kept.append(segments[i])
+                segments.swapAt(i - first, i)
                 i += 1
             }
 
-            segments = kept
+            segments.removeLast(first)
             first = 0
         }
 
@@ -394,6 +439,21 @@ struct PipeState {
 
     mutating fn completeReading() {
         readerCompleted = true
+        lent = []
+        for segment in segments {
+            pool.giveBack(segment)
+        }
+
+        if !tail.isEmpty {
+            unflushed.append(tail)
+            tail = []
+        }
+
+        for segment in unflushed {
+            pool.giveBack(segment)
+        }
+
+        unflushed = []
         segments = []
         first = 0
         head = 0

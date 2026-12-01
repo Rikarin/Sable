@@ -1445,7 +1445,8 @@ public sealed partial class SilGen {
     /// <summary>A subscript's <c>modify</c>, which changing part of what it gives goes through; null when it has none.</summary>
     readonly Dictionary<FunctionSymbol, FunctionSymbol> _subscriptModifies = [];
 
-    internal FunctionSymbol? SubscriptModify(FunctionSymbol subscript) => _subscriptModifies.GetValueOrDefault(subscript);
+    internal FunctionSymbol? SubscriptModify(FunctionSymbol subscript) =>
+        _subscriptModifies.GetValueOrDefault(subscript) is { } modify && !SemanticModel.IsYieldingModify(modify) ? modify : null;
 
     /// <summary>The type a member belongs to, whether declared in it or in an extension of it.</summary>
     internal static NamedTypeSymbol? OwnerOf(FunctionSymbol symbol) => Owner(symbol);
@@ -5576,6 +5577,10 @@ public sealed partial class SilGen {
                 return once.Type.IsTrivial ? once : Hold(Emit(new CopyValueInst(once)));
             }
 
+            if (StandIn(expression) is { } standIn) {
+                return Borrow(standIn);
+            }
+
             if (UsesLent(expression)) {
                 return null;
             }
@@ -7638,6 +7643,14 @@ public sealed partial class SilGen {
                 return once.Type.IsTrivial ? once : Emit(new CopyValueInst(once));
             }
 
+            if (StandIn(expression) is { } standIn) {
+                return Expression(standIn);
+            }
+
+            if (expression is BoundYieldBody yieldBody) {
+                return YieldBody(yieldBody);
+            }
+
             if (UsesLent(expression)) {
                 return null;
             }
@@ -8426,6 +8439,10 @@ public sealed partial class SilGen {
 
             bool Visit(BoundExpression? place) {
                 switch (place) {
+                    // What a yielding 'modify' gave: there already.
+                    case not null when StandIn(place) is not null:
+                        return true;
+
                     case BoundIndexAccess index:
                         return Visit(index.Receiver) && index.Indices.All(i => IsRead(i) && !(i is not BoundLiteral && RightSideChanges()) || Once(i));
 
@@ -8497,13 +8514,27 @@ public sealed partial class SilGen {
         ///     sometimes (<c>??=</c>), which reads and stores as an assignment does.
         /// </summary>
         (List<BoundExpression> Operands, BoundExpression Place)? ModifiedInPlace(BoundAssignment assignment) {
-            if (assignment.Syntax is not AssignmentExpressionSyntax { OperatorToken.Kind: not SyntaxKind.EqualsToken }
-                || !ThroughModify(assignment.Target)) {
+            if (!ThroughModify(assignment.Target) || CompoundOperands(assignment) is not { } operands) {
+                return null;
+            }
+
+            return (operands, assignment.Target);
+        }
+
+        /// <summary>
+        ///     What a compound assignment combines with its target, evaluated
+        ///     whatever the target is: the right side, and the operands of the
+        ///     operators and conversions between it and the target. Null for
+        ///     a plain assignment, or one whose right side is evaluated only
+        ///     sometimes (<c>??=</c>).
+        /// </summary>
+        List<BoundExpression>? CompoundOperands(BoundAssignment assignment) {
+            if (assignment.Syntax is not AssignmentExpressionSyntax { OperatorToken.Kind: not SyntaxKind.EqualsToken }) {
                 return null;
             }
 
             var operands = new List<BoundExpression>();
-            return Spine(assignment.Value) ? (operands, assignment.Target) : null;
+            return Spine(assignment.Value) ? operands : null;
 
             // True when the node is the target, or combines it — once — with
             // operands that are evaluated whatever it is.
@@ -8612,9 +8643,15 @@ public sealed partial class SilGen {
                 return CompoundInPlace(assignment, operands, place);
             }
 
+            // 'd[k]! += 1', 'd[k] = (d[k] ?? 0) + 1' through a 'modify' that
+            // yields: one call, given what is done with the value (SilGen.YieldingModify.cs).
+            if (ThroughYield(assignment) is { } yielding) {
+                return AssignThroughYield(assignment, yielding);
+            }
+
             // 'grid[x, y] = v': a call to the subscript's setter, which takes
             // the receiver where it is, as any mutating method does.
-            if (assignment.Target is BoundIndexAccess { Subscript: { } subscript } subscripted) {
+            if (assignment.Target is BoundIndexAccess { Subscript: { } subscript } subscripted && StandIn(subscripted) is null) {
                 subscript = SubscriptWitness(subscript, subscripted.Receiver);
                 if (generator.SubscriptSetter(subscript) is not { } setter) {
                     return Missing(assignment, $"storing through the subscript of '{subscripted.Receiver.Type.ToDisplayString()}'");
@@ -9048,6 +9085,10 @@ public sealed partial class SilGen {
                 return placedAt;
             }
 
+            if (StandIn(target) is { } standIn) {
+                return Address(standIn, borrows);
+            }
+
             switch (target) {
                 case BoundLocalAccess local:
                     return LocalAddress(local.Local, local.Syntax, borrows);
@@ -9319,6 +9360,7 @@ public sealed partial class SilGen {
         /// <summary>Whether a place is part of what a subscript with a 'modify' gives.</summary>
         bool ThroughModify(BoundExpression place) =>
             place switch {
+                _ when StandIn(place) is not null => false,
                 BoundIndexAccess { Subscript: { } subscript } subscripted when AsArrayIndexing(subscripted) is null
                     && generator.SubscriptModify(SubscriptWitness(subscript, subscripted.Receiver)) is not null => true,
                 BoundFieldAccess { Receiver: { } receiver } => ThroughModify(receiver),
@@ -13061,7 +13103,10 @@ public sealed partial class SilGen {
         ///     Code and a context: a closure's, or a local function's that
         ///     captures — the two differ only in how they are reached.
         /// </summary>
-        SilValue? ClosureOf(BoundNode closureExpression, FunctionSymbol codeSymbol, BoundBlock body, ThickFunctionType thick, List<Capture> captures, string name) {
+        SilValue? ClosureOf(
+            BoundNode closureExpression, FunctionSymbol codeSymbol, BoundBlock body, ThickFunctionType thick, List<Capture> captures, string name,
+            Dictionary<BoundExpression, BoundExpression>? standIns = null
+        ) {
             ClassType? contextType = null;
             if (captures.Count > 0) {
                 contextType = ContextType(closureExpression, captures, name);
@@ -13080,7 +13125,7 @@ public sealed partial class SilGen {
             };
             code.ParameterNames.AddRange(codeSymbol.Parameters.Select(static p => p.Name));
             var info = new ClosureInfo(contextType, captures.ToDictionary(static c => c.Key, static c => c));
-            new FunctionLowering(generator, codeSymbol, code, source, substitution, info).Lower(body);
+            new FunctionLowering(generator, codeSymbol, code, source, substitution, info) { StandIns = standIns }.Lower(body);
             code.RemoveUnreachableBlocks();
             generator._module.Add(code);
 

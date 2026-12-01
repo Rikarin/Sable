@@ -129,7 +129,7 @@ public sealed class SubscriptModifyTests {
         var result = Pipeline.Compile(new SourceText(source, "test.sb"));
         Assert.True(result.Succeeded, string.Join("\n", result.Errors));
         var sil = SilPrinter.Print(result.Sil!);
-        var body = Regex.Match(sil, $@"sil @Test\.{Regex.Escape(function)}\b[^\n]*\n(.*?)\n\}}", RegexOptions.Singleline).Groups[1].Value;
+        var body = Regex.Match(sil, $@"sil @Test\.{Regex.Escape(function)} [^\n]*\n(.*?)\n\}}", RegexOptions.Singleline).Groups[1].Value;
         Assert.NotEmpty(body);
         return [..Regex.Matches(body, @"function_ref @([^\s:]+)").Select(static m => m.Groups[1].Value)];
     }
@@ -314,5 +314,144 @@ public sealed class SubscriptModifyTests {
                                                              """, "    var s = S()\n    s[0] += 1"), "test.sb"));
         Assert.False(result.Succeeded);
         Assert.Contains(result.Errors, static e => e.Contains("S3061", StringComparison.Ordinal));
+    }
+
+    /// <summary>A table of optional values whose 'modify' yields, and says what ran: '&lt;' before the change, '&gt;' after.</summary>
+    const string Sparse = """
+                          final class Log {
+                              var text: String = ""
+                          }
+
+                          struct Sparse {
+                              var values: Int[>..] = [0, 0, 0]
+                              let log = Log()
+
+                              subscript(at: Int) -> Int? {
+                                  get {
+                                      log.text += "g"
+                                      return values[at] == 0 ? none : values[at]
+                                  }
+                                  set {
+                                      log.text += "s"
+                                      values[at] = newValue ?? 0
+                                  }
+                                  modify {
+                                      log.text += "<"
+                                      var value: Int? = values[at] == 0 ? none : values[at]
+                                      yield &value
+                                      values[at] = value ?? 0
+                                      log.text += ">"
+                                  }
+                              }
+                          }
+
+                          fn noted(_ log: Log, _ value: Int) -> Int {
+                              log.text += "r"
+                              return value
+                          }
+
+                          fn dropTwo(_ value: Int?) -> Int? {
+                              return value == 2 ? none : value
+                          }
+
+                          struct Pair {
+                              var a: Int
+                              var b: Int
+                          }
+                          """;
+
+    [Fact]
+    public void AModifyThatYieldsRunsItsCodeBeforeAndAfterTheChange() {
+        var output = AssertAgree(Program(Sparse, """
+                                                     var s = Sparse()
+                                                     s[0] = 1
+                                                     s[0]! += noted(s.log, 4)
+                                                     s[1] = (s[1] ?? 0) + 2
+                                                     s[1] = dropTwo(s[1])
+                                                     s[2] = (s[0] ?? 0) + 1
+                                                     var i = 0
+                                                     s[i] = s[i]! * 2
+                                                     print("\(s.values) \(s.log.text)")
+                                                 """)).Stdout;
+        // '=' sets; '+=' evaluates its right side, then yields; an assignment
+        // that reads the same index yields, a call in it too; one that reads
+        // another index gets, then sets.
+        Assert.Equal("[10, 0, 6] sr<><><>gs<>\n", output);
+    }
+
+    [Fact]
+    public void ADictionarysValueIsChangedAddedAndRemovedWhereItIs() {
+        var output = AssertAgree(Program(Sparse, """
+                                                     var d: [String: Pair] = ["p": Pair { a: 1, b: 2 }]
+                                                     d["p"]!.b += 40
+                                                     d["q"] = d["q"] ?? Pair { a: 0, b: 0 }
+                                                     let n = 3
+                                                     d["q"]!.a -= n
+                                                     var words: [String: Int] = [:]
+                                                     for w in ["a", "b", "a", "b"] {
+                                                         words[w] = (words[w] ?? 0) + 1
+                                                     }
+
+                                                     let shared = words
+                                                     words["a"]! += 5
+                                                     words["b"] = dropTwo(words["b"])
+                                                     print("\(d["p"]!.b) \(d["q"]!.a) \(d.count)")
+                                                     print("\(words["a"] ?? -1) \(words["b"] ?? -1) \(words.count) \(shared["a"]!) \(shared.count)")
+                                                 """)).Stdout;
+        Assert.Equal("42 -3 2\n7 -1 1 2 2\n", output);
+    }
+
+    [Fact]
+    public void ChangingADictionarysOptionalValueIsOneProbe() {
+        var source = Program("""
+                             @inline(never)
+                             fn bump(_ d: inout [String: Int], _ k: String) {
+                                 d[k]! += 1
+                             }
+
+                             @inline(never)
+                             fn tally(_ d: inout [String: Int], _ k: String) {
+                                 d[k] = (d[k] ?? 0) + 1
+                             }
+                             """, """
+                                      var d: [String: Int] = ["a": 1]
+                                      bump(&d, "a")
+                                      tally(&d, "b")
+                                  """);
+        // One call, of the 'modify', given what to do with the value: one
+        // probe, with no getter or setter.
+        foreach (var function in new[] { "bump", "tally" }) {
+            var calls = Calls(source, function);
+            Assert.Single(calls, static c => IsAccessor(c, "modify"));
+            Assert.DoesNotContain(calls, static c => IsAccessor(c, "get") || IsAccessor(c, "set"));
+        }
+    }
+
+    [Theory]
+    [InlineData("var value = values[at] | yield &value | yield &value", "yields once")]
+    [InlineData("var value = values[at] | if at > 0 { yield &value }", "as a statement of its body")]
+    [InlineData("var value = values[at] | yield &value | return", "does not return")]
+    [InlineData("yield values[at]", "'yield &value'")]
+    public void AModifyThatYieldsYieldsOnceInPlace(string body, string message) {
+        // Each '|' is a line of the body.
+        var source = $$"""
+                       module Test
+                       struct S {
+                           var values: Int[>..] = [0]
+                           subscript(at: Int) -> Int {
+                               get { return values[at] }
+                               set { values[at] = newValue }
+                               modify {
+                                   {{body.Replace(" | ", "\n        ", StringComparison.Ordinal)}}
+                               }
+                           }
+                       }
+                       """;
+        var tree = SyntaxTree.Parse(new SourceText(source, "test.sb"));
+        var diagnostics = Compilation.Create([tree, ..Library.For(tree)]).GetAllDiagnosticsByFile()
+            .Where(d => d.Tree == tree).Select(static d => d.Diagnostic).Where(static d => d.Severity == DiagnosticSeverity.Error).ToList();
+        var error = Assert.Single(diagnostics);
+        Assert.Equal("S3669", error.Id);
+        Assert.Contains(message, error.Message, StringComparison.Ordinal);
     }
 }

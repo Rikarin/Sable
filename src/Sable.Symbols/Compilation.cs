@@ -1359,11 +1359,46 @@ public sealed partial class Compilation {
             wrong = "'modify' is written alone: it is mutating, and does not wait";
         } else if (!modify.OpenParenToken.IsNone) {
             wrong = "'modify' takes no value: it gives a reference to the value where it is kept";
+        } else if (SemanticModel.YieldsInPlace(modify)) {
+            wrong = YieldsOnce(modify.Body!);
         }
 
         if (wrong is not null) {
             ReportDeclaration(ErrorCode.ERR_InvalidModifyAccessor, modify.Keyword.Span, wrong);
         }
+    }
+
+    /// <summary>
+    ///     What is wrong with a yielding <c>modify</c>'s body, or null: it
+    ///     yields once, as a statement of its own — not in a branch or a loop,
+    ///     where it could be passed over or run twice — and does not return,
+    ///     which would leave the caller's change undone or the code after
+    ///     the yield unrun.
+    /// </summary>
+    static string? YieldsOnce(BlockSyntax body) {
+        var yields = new List<YieldStatementSyntax>();
+        var pending = new Stack<SyntaxNode>([body]);
+        while (pending.TryPop(out var node)) {
+            switch (node) {
+                case YieldStatementSyntax yield:
+                    yields.Add(yield);
+                    continue;
+                case ReturnStatementSyntax:
+                    return "a 'modify' that yields does not return: the code after its 'yield' runs once the caller has changed the value";
+                case ClosureExpressionSyntax or BraceClosureExpressionSyntax or DeclarationStatementSyntax:
+                    continue;
+            }
+
+            foreach (var child in node.ChildNodes()) {
+                pending.Push(child);
+            }
+        }
+
+        return yields switch {
+            [var once] when ReferenceEquals(once.Parent, body) => null,
+            [_] => "a 'modify' yields once, as a statement of its body: not in a branch or a loop, which could pass it over or yield again",
+            _ => "a 'modify' yields once: the caller changes the value once",
+        };
     }
 
     void RequireBody(SyntaxNode declaration, TextSpan at, SyntaxList<AttributeSyntax> attributes, SyntaxTokenList modifiers, Symbol container, string what) {

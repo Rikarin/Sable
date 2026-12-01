@@ -1170,6 +1170,39 @@ read out by `get` and stored back by `set` instead. `modify` is a word only
 in a subscript's accessors; a property, a protocol's subscript and a static
 one have none (S3669).
 
+A `modify` may yield instead of returning: `yield &value` hands the caller
+the place to change, and the code after it runs once the caller is done.
+That suits a subscript whose value is not kept as it is given, as
+`Dictionary`'s `Value?` is a key's value or its absence: the body finds the
+key once, yields its value (or `none`), and then stores what the caller
+left, adds the key, or removes it.
+
+```sable
+subscript(key: Key) -> Value? {
+    get { value(at: place(key)) }
+    set { store(newValue, for: key) }
+    modify {
+        let found = place(key)
+        var value: Value? = found >= 0 ? entries[found].value : none
+        yield &value
+        store(value, for: key)
+    }
+}
+```
+
+It yields once, as a statement of its body — not in a branch or a loop —
+and does not `return` (S3669). A compound assignment goes through it
+(`d[k]! += 1`, `d[k]!.count -= 1`), its right side evaluated before the
+access begins, and so does an assignment whose right side reads the same
+subscript with the same indices, each read again giving what it gave — a
+literal, a local or a parameter: `d[k] = (d[k] ?? 0) + 1` is one access, the
+reads of `d[k]` being the value yielded. What else that right side reads is
+read first: only literals, locals and parameters, and its calls only where
+the receiver is a local or an `inout` parameter, which they cannot reach.
+Anything else, and a mutating member or an `inout` argument, reads with `get`
+and stores with `set`. A call through it is a call given a closure; inlined,
+as `Dictionary`'s is, nothing of the closure is left.
+
 ### Operators
 
 ```sable

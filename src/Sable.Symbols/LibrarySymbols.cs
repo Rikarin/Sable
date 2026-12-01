@@ -229,7 +229,7 @@ public sealed class LibrarySymbols {
             output.Write(function.IsAsync);
             output.Write(function.HasBody);
             output.Write(function.IsNonisolated);
-            output.Write(function.IsMutating && !SemanticModel.IsModify(function) ? function.Parameters[^1].Name : "");
+            output.Write(function.IsMutating && (!SemanticModel.IsModify(function) || SemanticModel.IsYieldingModify(function)) ? function.Parameters[^1].Name : "");
             output.Write7BitEncodedInt(function.Attributes.Length);
             foreach (var attribute in function.Attributes) {
                 output.Write(attribute.Name);
@@ -434,8 +434,10 @@ public sealed class LibrarySymbols {
                     attributes.Add(new(attributeName, hasList ? list : null, input.ReadBoolean()));
                 }
 
-                var accessor = SemanticModel.Accessor(compilation, name, owner, null, isAsync, value.Length == 0 ? null : value,
-                    owner is FieldSymbol field ? () => field.Type : () => ((FunctionSymbol)owner).ReturnType);
+                // A yielding 'modify' is written with its hidden parameter's name.
+                var yields = value == SemanticModel.YieldParameterName;
+                var accessor = SemanticModel.Accessor(compilation, name, owner, null, isAsync, value.Length == 0 || yields ? null : value,
+                    owner is FieldSymbol field ? () => field.Type : () => ((FunctionSymbol)owner).ReturnType, yields);
                 accessor.Source = source;
                 accessor.IsSynthesized = false;
                 accessor.IsGenerator = false;

@@ -135,7 +135,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
     /// <summary>What <c>Runtime.writeError</c> writes, as the native runtime writes to standard error.</summary>
     public StringBuilder ErrorOutput { get; } = new();
 
-    /// <summary>Standard input, for <c>Runtime.readLine</c>.</summary>
+    /// <summary>Standard input, for <c>Runtime.readLine</c> and reads of handle 0, as UTF-8.</summary>
     public TextReader Input { get; init; } = TextReader.Null;
 
     /// <summary>The program's arguments, after its own name.</summary>
@@ -1955,7 +1955,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                 return !_ioFailed;
 
             case "io_read_line": {
-                var line = Input.ReadLine();
+                var line = ReadInputLine();
                 _ioFailed = line is null;
                 return Allocate(new HeapString(line ?? ""));
             }

@@ -14,11 +14,20 @@
 #ifndef SABLE_RUNTIME_PLATFORM_H
 #define SABLE_RUNTIME_PLATFORM_H
 
+// WASI with threads (wasm32-wasip1-threads): wasi-libc's pthreads, each
+// thread an instance the engine starts on the module's shared memory
+// (wasi_thread_spawn). Compiled with atomics, which the target implies.
+#if defined(__wasi__) && defined(__wasm_atomics__)
+#define SABLE_WASI_THREADS 1
+#else
+#define SABLE_WASI_THREADS 0
+#endif
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#elif !defined(__wasi__)
+#elif !defined(__wasi__) || SABLE_WASI_THREADS
 #include <pthread.h>
 #endif
 
@@ -35,12 +44,12 @@
 #define SABLE_IOS 0
 #endif
 
-// Whether the system runs more than one thread. WASI's does not: the
-// executor has no pool (as with SABLE_WORKERS=0), and the blocking pool's
-// work runs where it is asked for. (-DPLATFORM_THREADS=0 makes any
-// system's runtime so, which is how that path is tried off WASI.)
+// Whether the system runs more than one thread. WASI's does not, but with
+// its threads: the executor has no pool (as with SABLE_WORKERS=0), and the
+// blocking pool's work runs where it is asked for. (-DPLATFORM_THREADS=0
+// makes any system's runtime so, which is how that path is tried off WASI.)
 #ifndef PLATFORM_THREADS
-#ifdef __wasi__
+#if defined(__wasi__) && !SABLE_WASI_THREADS
 #define PLATFORM_THREADS 0
 #else
 #define PLATFORM_THREADS 1
@@ -132,13 +141,13 @@ void sable_time_sleep(int64_t nanoseconds);
 
 // The executor's pool (tasks.c) is a few threads, one per core, that wait
 // for work on a condition. A mutex and a condition are the system's own:
-// pthread's here, a slim reader/writer lock and a condition variable on
-// Windows, and on WASI, with its one thread, a flag each. Each is set up
-// once, by its init, before any thread uses it.
+// pthread's here (and on WASI with threads), a slim reader/writer lock and
+// a condition variable on Windows, and on WASI, with its one thread, a flag
+// each. Each is set up once, by its init, before any thread uses it.
 #ifdef _WIN32
 typedef SRWLOCK PlatformMutex;
 typedef CONDITION_VARIABLE PlatformCondition;
-#elif defined(__wasi__)
+#elif defined(__wasi__) && !SABLE_WASI_THREADS
 typedef struct { int held; } PlatformMutex;
 typedef struct { int signalled; } PlatformCondition;
 #else

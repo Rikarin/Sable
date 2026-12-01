@@ -3583,8 +3583,8 @@ recover at the task boundary.
   chunks are handed out. `degree` is how many threads at most, `grain` the
   least a chunk has. A thread whose last loops were each over in some
   microseconds wakes no worker for the next until that has gone on for ten.
-  With no pool (`SABLE_WORKERS=0`, WASI, the interpreter) a loop is run in
-  order by its thread.
+  With no pool (`SABLE_WORKERS=0`, WASI without threads, the interpreter) a
+  loop is run in order by its thread.
 - **`parallel`** on an array or a range of `Int` gives `map`, `filter`,
   `compactMap`, `flatMap`, `forEach`, `reduce`, `sum`, `min`, `max`,
   `count(where:)`, `first`, `contains`, `allSatisfy`, `sorted`: each an

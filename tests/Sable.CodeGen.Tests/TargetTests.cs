@@ -46,6 +46,7 @@ public sealed class TargetTests {
     [InlineData("x86_64-pc-windows-msvc", "x86_64", "windows", 64, ".exe")]
     [InlineData("wasm32-wasi", "wasm32", "wasi", 32, ".wasm")]
     [InlineData("wasm32-unknown-wasip1", "wasm32", "wasi", 32, ".wasm")]
+    [InlineData("wasm32-wasip1-threads", "wasm32", "wasi", 32, ".wasm")]
     public void ATripleNamesItsArchitectureAndSystem(string triple, string arch, string os, int pointerBits, string suffix) {
         var target = NativeTarget.Parse(triple, out var error);
         Assert.True(target is not null, error);
@@ -78,6 +79,31 @@ public sealed class TargetTests {
         Assert.Equal(ParseOptions.HostArch, NativeTarget.Host.Arch);
         Assert.Equal(["--target=x86_64-unknown-linux-gnu"], NativeTarget.Of("x86_64-unknown-linux-gnu").ClangFlags);
         Assert.Equal(["--target=aarch64-pc-windows-msvc", "-fms-runtime-lib=dll"], NativeTarget.Of("aarch64-pc-windows-msvc").ClangFlags);
+    }
+
+    /// <summary>
+    ///     WASI has threads where its triple says so (wasi-threads): compiled
+    ///     with atomics, as clang's <c>-pthread</c> has it, and linked with a
+    ///     shared memory the module imports, for the engine to give each
+    ///     thread's instance; every other system has them.
+    /// </summary>
+    [Theory]
+    [InlineData("wasm32-wasi", false)]
+    [InlineData("wasm32-unknown-wasip1", false)]
+    [InlineData("wasm32-wasip1-threads", true)]
+    [InlineData("wasm32-unknown-wasip1-threads", true)]
+    [InlineData("x86_64-unknown-linux-gnu", true)]
+    public void WasiHasThreadsWhereItsTripleSaysSo(string triple, bool threads) {
+        var target = NativeTarget.Of(triple);
+        Assert.Equal(threads, target.HasThreads);
+        var wasiThreads = threads && target.Platform == NativePlatform.Wasi;
+        Assert.Equal(wasiThreads, target.ClangFlags.Contains("-pthread"));
+        var link = NativeBuild.CrossLinkFlags(target, NativeOptions.Of(true, false) with { Target = target });
+        Assert.Equal(wasiThreads, link.Contains("-Wl,--import-memory"));
+        Assert.Equal(wasiThreads, link.Contains("-Wl,--max-memory=4294967296"));
+        if (target.Platform == NativePlatform.Wasi && CanBuild && target.Describe() is { FunctionAttributes: { } attributes }) {
+            Assert.Equal(threads, attributes.Contains("+atomics", StringComparison.Ordinal));
+        }
     }
 
     // ---- The IR ------------------------------------------------------------
@@ -114,6 +140,7 @@ public sealed class TargetTests {
     [InlineData("x86_64-apple-darwin")]
     [InlineData("x86_64-pc-windows-msvc")]
     [InlineData("wasm32-wasi")]
+    [InlineData("wasm32-wasip1-threads")]
     [InlineData("arm64-apple-ios-simulator")]
     [InlineData("aarch64-apple-ios")]
     [InlineData("aarch64-linux-android")]

@@ -26,8 +26,9 @@
 // The Microsoft C runtime's names for holding a stream across calls.
 #define flockfile _lock_file
 #define funlockfile _unlock_file
-#elif defined(__wasi__)
-// WASI's C library has one thread and no stream locks to hold.
+#elif defined(__wasi__) && !defined(__wasm_atomics__)
+// WASI's C library has one thread and no stream locks to hold (but with
+// threads, wasm32-wasip1-threads, when it has them).
 #define flockfile(stream) ((void)(stream))
 #define funlockfile(stream) ((void)(stream))
 #endif

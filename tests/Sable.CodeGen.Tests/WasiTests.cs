@@ -7,33 +7,38 @@ namespace Sable.CodeGen.Tests;
 ///     <c>wasm32-wasi</c>, with wasi-libc's sysroot, and run by wasmtime —
 ///     one thread, so the executor runs every task on it and the blocking
 ///     pool's work runs where it is asked for; a trap ends the module as an
-///     abort ends a process.
+///     abort ends a process. And for <c>wasm32-wasip1-threads</c>, where the
+///     executor's pool, the blocking pool and <c>Thread</c> are threads the
+///     engine starts (wasi-threads), on the module's shared memory.
 /// </summary>
 /// <remarks>
 ///     Only where wasmtime is on the path and a WASI sysroot is found
 ///     (<see cref="NativeTarget.FindSysroot" />), as in CI's WASI job, which
 ///     sets <c>SABLE_WASI_TESTS=required</c> so that they cannot pass
-///     vacuously there; elsewhere they do.
+///     vacuously there; elsewhere they do. Threads need a wasmtime that has
+///     wasi-threads, which 47 took out: CI's is 46.
 /// </remarks>
 public sealed class WasiTests {
-    static readonly NativeTarget Wasi = NativeTarget.Of("wasm32-wasi");
+    const string Threads = "wasm32-wasip1-threads";
 
     static bool CanRun {
         get {
-            var can = NativeBuild.IsAvailable() && Wasi.FindSysroot() is not null && Wasmtime() is not null;
+            var can = NativeBuild.IsAvailable() && NativeTarget.Of("wasm32-wasi").FindSysroot() is not null && Wasmtime() is not null;
             // CI's WASI job sets it: there, not running is a failure.
             Assert.True(can || Environment.GetEnvironmentVariable("SABLE_WASI_TESTS") != "required", "SABLE_WASI_TESTS=required, but there is no clang, WASI sysroot or wasmtime");
             return can;
         }
     }
 
-    [Fact]
-    public void AProgramRunsUnderWasmtime() {
+    [Theory]
+    [InlineData("wasm32-wasi")]
+    [InlineData(Threads)]
+    public void AProgramRunsUnderWasmtime(string triple) {
         if (!CanRun) {
             return;
         }
 
-        var (stdout, stderr, exitCode) = BuildAndRun("""
+        var (stdout, stderr, exitCode) = BuildAndRun(triple, """
             module Main
 
             class Box {
@@ -53,14 +58,16 @@ public sealed class WasiTests {
         Assert.Equal("7 true wasi wasm32 32\n", stdout);
     }
 
-    /// <summary>Tasks, a sleep and blocking work, all on the one thread, in the order a single executor runs them.</summary>
-    [Fact]
-    public void TasksRunOnTheOneThread() {
+    /// <summary>Tasks, a sleep and blocking work: on the one thread, in the order a single executor runs them, or on WASI's threads.</summary>
+    [Theory]
+    [InlineData("wasm32-wasi")]
+    [InlineData(Threads)]
+    public void TasksRunOnTheOneThread(string triple) {
         if (!CanRun) {
             return;
         }
 
-        var (stdout, stderr, exitCode) = BuildAndRun("""
+        var (stdout, stderr, exitCode) = BuildAndRun(triple, """
             module Main
 
             @main
@@ -78,13 +85,15 @@ public sealed class WasiTests {
         Assert.Equal("43\n", stdout);
     }
 
-    [Fact]
-    public void ATrapEndsTheModuleAsAnAbortDoes() {
+    [Theory]
+    [InlineData("wasm32-wasi")]
+    [InlineData(Threads)]
+    public void ATrapEndsTheModuleAsAnAbortDoes(string triple) {
         if (!CanRun) {
             return;
         }
 
-        var (stdout, stderr, exitCode) = BuildAndRun("""
+        var (stdout, stderr, exitCode) = BuildAndRun(triple, """
             module Main
 
             fn main() {
@@ -98,18 +107,61 @@ public sealed class WasiTests {
         Assert.Equal(134, exitCode);
     }
 
-    static (string Stdout, string Stderr, int ExitCode) BuildAndRun(string source) {
+    /// <summary>
+    ///     A thread of its own, the executor's pool (two workers, as the engine
+    ///     tells wasi-libc of no processors) and the blocking pool: each on a
+    ///     thread that is not the main one, all on the one memory.
+    /// </summary>
+    [Fact]
+    public void ThreadsRunOnWasiThreads() {
+        if (!CanRun) {
+            return;
+        }
+
+        var (stdout, stderr, exitCode) = BuildAndRun(Threads, """
+            module Main
+
+            import Sable.Concurrency
+
+            @main
+            fn main() async {
+                let main = Thread.current.id
+                let spawned = Thread.spawn { () -> Int in Thread.current.id }.join()
+                var tasks: Task<Int>[>..] = []
+                for i in 0..<16 {
+                    tasks.append(Task.spawn { () -> Int in i * i })
+                }
+
+                var sum = 0
+                for task in tasks {
+                    sum += await task.value
+                }
+
+                let blocked = await Task.blocking { () -> Int in Thread.current.id }
+                print("\(sum) \(spawned != main) \(blocked != main)")
+            }
+            """, "SABLE_WORKERS=2");
+        Assert.True(exitCode == 0, stderr);
+        Assert.Equal("1240 true true\n", stdout);
+    }
+
+    static (string Stdout, string Stderr, int ExitCode) BuildAndRun(string triple, string source, params string[] environment) {
+        var target = NativeTarget.Of(triple);
         var directory = Directory.CreateTempSubdirectory("sable-wasi-");
         try {
-            var tree = SyntaxTree.Parse(new SourceText(source, "main.sb"), Pipeline.ParseOptionsFor(true, Wasi));
-            var result = Pipeline.Compile([tree], target: Wasi);
+            var tree = SyntaxTree.Parse(new SourceText(source, "main.sb"), Pipeline.ParseOptionsFor(true, target));
+            var result = Pipeline.Compile([tree], target: target);
             Assert.True(result.Succeeded, string.Join("\n", result.Errors));
 
             var module = Path.Combine(directory.FullName, "program.wasm");
-            var build = NativeBuild.Build(result.LlvmIr!, module, NativeOptions.Of(true, false) with { Target = Wasi });
+            var build = NativeBuild.Build(result.LlvmIr!, module, NativeOptions.Of(true, false) with { Target = target });
             Assert.True(build.Succeeded, build.Output);
 
-            var start = new ProcessStartInfo(Wasmtime()!, ["run", module]) { RedirectStandardOutput = true, RedirectStandardError = true }.Utf8();
+            // Threads are the engine's to start, on a shared memory, which wasmtime makes only when asked.
+            string[] threads = target.HasThreads ? ["-W", "threads=y,shared-memory=y", "-S", "threads=y"] : [];
+            var start = new ProcessStartInfo(Wasmtime()!, ["run", ..threads, ..environment.SelectMany(static e => new[] { "--env", e }), module]) {
+                RedirectStandardOutput = true, RedirectStandardError = true,
+            }.Utf8();
             using var process = Process.Start(start)!;
             var stdout = process.StandardOutput.ReadToEndAsync();
             var stderr = process.StandardError.ReadToEnd();

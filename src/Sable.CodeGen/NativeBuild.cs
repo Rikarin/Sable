@@ -716,11 +716,16 @@ public static class NativeBuild {
     ///     at (<c>--ld-path</c>). Windows's is lld-link, which
     ///     <see cref="PlatformLinkFlags" /> asks for already; from another
     ///     machine the link takes the target's compiler-rt builtins
-    ///     (<see cref="WindowsBuiltins" />), not this machine's.
+    ///     (<see cref="WindowsBuiltins" />), not this machine's. WASI with
+    ///     threads: the module's memory, shared (as <c>-pthread</c> links it),
+    ///     imported, so that the engine gives each thread's instance the same
+    ///     one (wasi-threads), and exported; 4 GiB, as far as wasm32 addresses
+    ///     go, the most a shared memory, which must say, may grow to.
     /// </remarks>
     public static IReadOnlyList<string> CrossLinkFlags(NativeTarget target, NativeOptions options) =>
         target.Platform == NativePlatform.Android && SysrootFor(options) is { } sysroot && NativeTarget.AndroidToolchain(sysroot) is { } ndk
             ? ["-fuse-ld=lld", "--ld-path=" + ndk.Linker]
+            : target.Platform == NativePlatform.Wasi && target.HasThreads ? WasiThreadsLinkFlags
             : !target.IsHost && target.Family == NativePlatform.Linux ? ["-fuse-ld=lld"]
             : target.Platform == NativePlatform.Windows && Host != NativePlatform.Windows && WindowsBuiltins(target, SysrootFor(options)) is { } builtins ? [builtins]
             : [];
@@ -746,6 +751,8 @@ public static class NativeBuild {
             return null;
         }
     }
+
+    static readonly string[] WasiThreadsLinkFlags = ["-Wl,--import-memory", "-Wl,--export-memory", "-Wl,--max-memory=4294967296"];
 
     /// <summary>Whether the link for <paramref name="target" /> takes LLVM bitcode: this machine's answer, or lld's for another's Linux.</summary>
     public static bool LinksBitcodeFor(NativeTarget target) =>

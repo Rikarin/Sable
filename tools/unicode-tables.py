@@ -117,7 +117,8 @@ blocks end in a line of padding, so that eight bytes can always be read.
 The bidirectional algorithm's benchmark has a port in C#
 (benchmarks/library/text-bidi/text-bidi.cs), as .NET has none a program can
 call; its tables are written into it, between the comments that say so, so
-that it is of the same Unicode version.
+that it is of the same Unicode version. So are the line-break benchmark's
+port's (benchmarks/library/text-linebreaks/text-linebreaks.cs).
 """
 
 import os
@@ -558,6 +559,37 @@ def write_bidi_port(classes, brackets, rows):
     print(f"wrote {BIDI_PORT}'s tables")
 
 
+LINE_PORT = "benchmarks/library/text-linebreaks/text-linebreaks.cs"
+LINE_PORT_START = "    // From here to its end, tools/unicode-tables.py writes this.\n"
+LINE_PORT_END = "    // The end of what tools/unicode-tables.py writes.\n"
+
+
+def write_line_port(values):
+    """The line-break benchmark's .NET port's table, in it: lineBreak's value
+    of every code point as runs."""
+    runs = []
+    for code in range(0x110000):
+        if not runs or runs[-1][1] != values[code]:
+            runs.append((code, values[code]))
+    records = [digits(code, 5) + digits(value, 2) for code, value in runs]
+    lines = ["".join(records[i:i + RECORDS_PER_LINE]) for i in range(0, len(records), RECORDS_PER_LINE)]
+    text = (
+        LINE_PORT_START
+        + "    // Line_Break as LB1 resolves it (as LineBreaks.sb's classes) + 64 for East_Asian_Width F, W or H and\n"
+        + "    // 128 for an unassigned Extended_Pictographic code point, as runs: the first code point (5 digits of\n"
+        + f"    // base 32, '0' to 'O') and the value (2), from Unicode {UCD_VERSION}.\n"
+        + "    const string ClassRuns =\n"
+        + "".join(f'        "{line}"' + (" +\n" if i + 1 < len(lines) else ";\n") for i, line in enumerate(lines))
+        + LINE_PORT_END
+    )
+    with open(LINE_PORT, encoding="utf-8") as f:
+        port = f.read()
+    start, end = port.index(LINE_PORT_START), port.index(LINE_PORT_END) + len(LINE_PORT_END)
+    with open(LINE_PORT, "w", encoding="utf-8", newline="\n") as f:
+        f.write(port[:start] + text + port[end:])
+    print(f"wrote {LINE_PORT}'s table")
+
+
 def text_tables(ucd):
     rows = unicode_data(ucd)
     category = general_categories(ucd)
@@ -637,6 +669,7 @@ def text_tables(ucd):
         f.write(header + "\n".join(parts))
     print(f"wrote {TEXT_OUTPUT}: {os.path.getsize(TEXT_OUTPUT)} bytes")
     write_bidi_port(bidi_classes, brackets, rows)
+    write_line_port(line_values)
 
 
 def main():

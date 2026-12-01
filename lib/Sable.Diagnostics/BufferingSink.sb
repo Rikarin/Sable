@@ -1,0 +1,111 @@
+module Sable.Diagnostics
+
+import Sable.Concurrency
+
+/// A sink that holds back the records of a level and below, the last so
+/// many of them, and writes them to another only when one of a higher
+/// level comes, or when it is flushed: the detail of what led up to an
+/// error, at no cost to the output where there is none. .NET's log
+/// buffering (`GlobalLogBuffer`).
+///
+/// ```sable
+/// let kept = InMemoryLogSink()
+/// let buffered = BufferingSink(kept, capacity: 2, upTo: .Info, flushOn: .Error)
+/// let log = Logger("jobs", sinks: [buffered])
+/// log.info("step 1")
+/// log.info("step 2")
+/// log.info("step 3")
+/// assert(kept.records.isEmpty && buffered.count == 2)
+/// log.error("failed")
+/// assert(kept.records.map { $0.message } == ["step 2", "step 3", "failed"])
+/// ```
+@immutable
+public final class BufferingSink: LogSink {
+    /// Where the records go.
+    public let inner: any LogSink
+
+    /// How many are held at most: the oldest goes for each one more.
+    public let capacity: Int
+
+    /// The highest level held back: those above go straight through.
+    public let upTo: Level
+
+    /// The level, and up, at which what is held is written first; none for
+    /// only when flushed.
+    public let flushOn: Level?
+
+    let held: Mutex<HeldRecords> = Mutex(HeldRecords())
+
+    public init(_ inner: any LogSink, capacity: Int = 1000, upTo: Level = Level.Info, flushOn: Level? = Level.Error) {
+        self.inner = inner
+        self.capacity = capacity < 1 ? 1 : capacity
+        self.upTo = upTo
+        self.flushOn = flushOn
+    }
+
+    /// How many records are held.
+    public var count: Int => held.withLock { $0.records.count }
+
+    public fn write(_ record: LogRecord) {
+        if rank(record.level) <= rank(upTo) {
+            let capacity = self.capacity
+            held.withLock { $0.add(record, capacity) }
+            return
+        }
+
+        if let level = flushOn {
+            if rank(record.level) >= rank(level) {
+                writeHeld()
+            }
+        }
+
+        inner.write(record)
+    }
+
+    /// Writes what is held, in order, and flushes the sink it writes to.
+    public fn flush() {
+        writeHeld()
+        inner.flush()
+    }
+
+    /// Lets go of what is held, unwritten.
+    public fn discard() {
+        held.withLock { _ = $0.take() }
+    }
+
+    fn writeHeld() {
+        let records = held.withLock { $0.take() }
+        for record in records {
+            inner.write(record)
+        }
+    }
+}
+
+// The records held, a ring: the oldest at 'start' once it is full.
+struct HeldRecords {
+    var records: LogRecord[>..] = []
+    var start: Int = 0
+
+    mutating fn add(_ record: LogRecord, _ capacity: Int) {
+        if records.count < capacity {
+            records.append(record)
+        } else {
+            records[start] = record
+            start = (start + 1) % records.count
+        }
+    }
+
+    // The records, oldest first, none left held.
+    mutating fn take() -> LogRecord[>..] {
+        var all: LogRecord[>..] = []
+        var i = 0
+        while i < records.count {
+            all.append(records[(start + i) % records.count])
+            i += 1
+        }
+
+        records = []
+        start = 0
+        return all
+    }
+}

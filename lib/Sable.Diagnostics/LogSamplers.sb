@@ -1,0 +1,79 @@
+module Sable.Diagnostics
+
+import Sable.Concurrency
+
+/// Keeps a share of the records at a level and below, chosen at random, and
+/// every record above it. .NET's `RandomProbabilisticSampler`. A test gives
+/// it a seed, so that the records kept are always the same.
+///
+/// ```sable
+/// let kept = InMemoryLogSink()
+/// let log = Logger("hot", sinks: [kept])
+/// log.threshold = .Debug
+/// log.sampler = ProbabilisticSampler(probability: 0.25, upTo: .Debug, seed: 7)
+/// for i in 0..<1000 {
+///     log.debug("tick \(i)")
+/// }
+/// log.warning("kept always")
+/// let debug = kept.messages(at: .Debug).count
+/// assert(debug > 150 && debug < 350)
+/// assert(kept.messages(at: .Warning) == ["kept always"])
+/// ```
+@immutable
+public final class ProbabilisticSampler: LogSampler {
+    /// The share kept, 0 to 1.
+    public let probability: F64
+
+    /// The highest level sampled: those above are all kept.
+    public let upTo: Level
+
+    // Draws below this are kept: the probability in 53 bits.
+    let bound: U64
+    let generator: Mutex<SeededRandomNumberGenerator>
+
+    /// Keeping the share of the records at the level and below, drawn from
+    /// the seed, or from the system's randomness.
+    public init(probability: F64, upTo: Level = Level.Info, seed: U64? = none) {
+        self.probability = probability < 0.0 ? 0.0 : (probability > 1.0 ? 1.0 : probability)
+        self.upTo = upTo
+        bound = U64(self.probability * 9007199254740992.0)
+        var system = SystemRandomNumberGenerator()
+        generator = Mutex(SeededRandomNumberGenerator(seed: seed ?? system.next()))
+    }
+
+    public fn shouldSample(_ level: Level, category: String) -> Bool {
+        if rank(level) > rank(upTo) {
+            return true
+        }
+
+        let draw = generator.withLock { $0.next() } >> 11
+        return draw < bound
+    }
+}
+
+/// Keeps a record where the trace it is logged in is sampled, or where it
+/// is logged in none: so that a trace's records are all kept or all not,
+/// as its spans are. .NET's `TraceBasedSampler`.
+///
+/// ```sable
+/// let kept = InMemoryLogSink()
+/// let log = Logger("api", sinks: [kept])
+/// log.sampler = TraceBasedSampler()
+/// let sampled = SpanContext.parse(traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")!
+/// let unsampled = SpanContext.parse(traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4737-00f067aa0ba902b7-00")!
+/// Tracing.withContext(sampled) { log.info("in a sampled trace") }
+/// Tracing.withContext(unsampled) { log.info("in an unsampled one") }
+/// log.info("in none")
+/// assert(kept.records.map { $0.message } == ["in a sampled trace", "in none"])
+/// ```
+public struct TraceBasedSampler: LogSampler {
+    public init() { }
+
+    public fn shouldSample(_ level: Level, category: String) -> Bool {
+        if let context = Tracing.currentContext {
+            return context.isSampled
+        }
+
+        return true
+    }
+}

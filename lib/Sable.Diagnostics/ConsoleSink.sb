@@ -1,0 +1,75 @@
+module Sable.Diagnostics
+
+import Sable.Concurrency
+
+/// The sink that writes each record as a line: to standard error, or to
+/// where it is told, in the simple form (what a `Logger` has unless told
+/// otherwise), systemd's, or JSON (Sable.Serialize's `JsonLogFormatter`).
+/// .NET's console logger provider.
+///
+/// ```sable
+/// let lines: Mutex<String[>..]> = Mutex([])
+/// let console = ConsoleSink(formatter: SystemdLogFormatter()) { line in
+///     lines.withLock { $0.append(line) }
+/// }
+/// Logger("db", sinks: [console]).error("lost")
+/// assert(lines.withLock { $0 } == ["<3>db: lost"])
+/// ConsoleSink().write(LogRecord(level: .Info, name: "demo", message: "to standard error", fields: []))
+/// ```
+@immutable
+public final class ConsoleSink: LogSink {
+    public let formatter: any LogFormatter
+    let output: (String) -> Void
+
+    /// Writing each line to standard error.
+    public init(formatter: any LogFormatter = SimpleLogFormatter()) {
+        self.formatter = formatter
+        output = { (line: String) in Runtime.writeError(line + "\n") }
+    }
+
+    /// Giving each line, without its break, to the closure.
+    public init(formatter: any LogFormatter = SimpleLogFormatter(), _ write: @escaping @Sendable (String) -> Void) {
+        self.formatter = formatter
+        output = write
+    }
+
+    public fn write(_ record: LogRecord) {
+        output(formatter.format(record))
+    }
+}
+
+/// A sink that keeps the records it is given, for a test to look at.
+/// Sable.Testing's `FakeLogger` keeps its records in one.
+///
+/// ```sable
+/// let kept = InMemoryLogSink()
+/// let log = Logger("orders", sinks: [kept])
+/// log.info("paid", [field("order", "o-7")])
+/// assert(kept.records[0].field("order") == "o-7")
+/// assert(kept.messages(at: .Info) == ["paid"])
+/// kept.clear()
+/// assert(kept.records.isEmpty)
+/// ```
+@immutable
+public final class InMemoryLogSink: LogSink {
+    let kept: Mutex<LogRecord[>..]> = Mutex([])
+
+    public init() { }
+
+    public fn write(_ record: LogRecord) {
+        kept.withLock { $0.append(record) }
+    }
+
+    /// The records given so far, in order.
+    public var records: LogRecord[>..] => kept.withLock { $0 }
+
+    /// The messages of the records at the level.
+    public fn messages(at level: Level) -> String[>..] {
+        return records.filter({ $0.level == level }).map({ $0.message }).toArray()
+    }
+
+    /// Every record let go of.
+    public fn clear() {
+        kept.withLock { $0.removeAll() }
+    }
+}

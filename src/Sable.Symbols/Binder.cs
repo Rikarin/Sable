@@ -10538,6 +10538,15 @@ public sealed partial class Binder {
             return new BoundBinaryOperator(syntax, Core.Bool, kind, left, right);
         }
 
+        // 'parent === none': the none is the other side's optional.
+        if (kind is BinaryOperatorKind.ReferenceEqual or BinaryOperatorKind.ReferenceNotEqual) {
+            if (IsNone(right) && left.Type is OptionalTypeSymbol) {
+                right = Convert(right, left.Type, right.Syntax);
+            } else if (IsNone(left) && right.Type is OptionalTypeSymbol) {
+                left = Convert(left, right.Type, left.Syntax);
+            }
+        }
+
         if (kind is BinaryOperatorKind.Equal or BinaryOperatorKind.NotEqual
             && StructuralEquality(syntax, kind, left, right, operatorToken) is { } structural) {
             return structural;
@@ -10707,8 +10716,10 @@ public sealed partial class Binder {
                     ? Core.Bool
                     : null,
 
+            // 'a === b' on class references, either optional, as Swift's on
+            // 'AnyObject?': none is identical only to none (#447).
             BinaryOperatorKind.ReferenceEqual or BinaryOperatorKind.ReferenceNotEqual =>
-                left.IsReferenceType && right.IsReferenceType ? Core.Bool : null,
+                IsIdentityOperand(left) && IsIdentityOperand(right) ? Core.Bool : null,
 
             BinaryOperatorKind.LogicalAnd or BinaryOperatorKind.LogicalOr =>
                 left.Equals(Core.Bool) && right.Equals(Core.Bool) ? Core.Bool : null,
@@ -10795,6 +10806,10 @@ public sealed partial class Binder {
         || type is NamedTypeSymbol { TypeKind: TypeKind.Union } union
         && union.Members.OfType<UnionCaseSymbol>().All(static c => !c.HasPayload)
         || type is TupleTypeSymbol tuple && tuple.ElementTypes.All(HasBuiltinEquality);
+
+    /// <summary>What <c>===</c> compares: a class reference, or an optional one.</summary>
+    static bool IsIdentityOperand(TypeSymbol type) =>
+        (type is OptionalTypeSymbol optional ? optional.UnderlyingType : type).IsReferenceType;
 
     bool IsBuiltinOperand(TypeSymbol type) =>
         Core.IsNumeric(type) || type.Equals(Core.String) || type.Equals(Core.Bool) || type.Equals(Core.Char)

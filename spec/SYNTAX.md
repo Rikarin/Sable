@@ -1395,7 +1395,7 @@ is written, runs when none is equal. A case ends where the next begins:
  16  a = b   a += b   (and all compound assignments)   — right associative
 ```
 
-`&&`, `||` and `??` short-circuit. `===` is reference identity (Tier 2 only).
+`&&`, `||` and `??` short-circuit. `===` is reference identity (Tier 2 only); either side may be an optional reference, and `none` is identical only to `none`.
 
 `&+`, `&-` and `&*` are the wrapping operators: a fixed-width integer's sum,
 difference and product with the low bits kept, never trapping (where `+`,

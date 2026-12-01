@@ -11189,13 +11189,8 @@ public sealed partial class SilGen {
 
             // 'a === b': the one object, whatever class each is seen as.
             if (binary.OperatorKind is BinaryOperatorKind.ReferenceEqual or BinaryOperatorKind.ReferenceNotEqual
-                && left.Type is ClassType leftClass && right.Type is ClassType rightClass) {
-                // Seen as the same class: the subclass's side as its base.
-                // Two classes neither derives from never share an object.
-                SilValue same = leftClass == rightClass ? Emit(new BuiltinInst("ref_identical", SilType.Bool, left, right))
-                    : rightClass.IsSubclassOf(leftClass) ? Emit(new BuiltinInst("ref_identical", SilType.Bool, left, Emit(new UpcastInst(right, leftClass))))
-                    : leftClass.IsSubclassOf(rightClass) ? Emit(new BuiltinInst("ref_identical", SilType.Bool, Emit(new UpcastInst(left, rightClass)), right))
-                    : Emit(new IntegerLiteralInst(SilType.Bool, 0));
+                && IsIdentityOperand(left.Type) && IsIdentityOperand(right.Type)) {
+                var same = Identical(left, right);
                 End(right);
                 End(left);
                 return binary.OperatorKind == BinaryOperatorKind.ReferenceEqual
@@ -11426,6 +11421,69 @@ public sealed partial class SilGen {
             _current = after;
             return result;
         }
+
+        /// <summary>What <c>===</c> compares: a class reference, or an optional one.</summary>
+        static bool IsIdentityOperand(SilType type) =>
+            type is ClassType || OptionalClass(type) is not null;
+
+        static EnumType? OptionalClass(SilType type) =>
+            type is EnumType { Cases: [("Some", ClassType), ("None", null)] } optional ? optional : null;
+
+        /// <summary>
+        ///     Whether two class references, either optional, are the one
+        ///     object: none is only none, as Swift's <c>===</c> on
+        ///     <c>AnyObject?</c> has it (#447).
+        /// </summary>
+        SilValue Identical(SilValue left, SilValue right) {
+            if (OptionalClass(left.Type) is not { } optional) {
+                if (OptionalClass(right.Type) is not { } other) {
+                    return IdenticalObjects((ClassType)left.Type, left, (ClassType)right.Type, right);
+                }
+
+                // An object is never none: only the other's object can be it.
+                (left, right, optional) = (right, left, other);
+            }
+
+            var some = optional.CaseIndex("Some");
+            var leftSome = function.AddBlock();
+            var leftObject = Payload(leftSome, optional.Cases[some].Payload!);
+            var leftNone = function.AddBlock();
+            var after = function.AddBlock();
+            var result = after.AddArgument(SilType.Bool);
+            Jump(new SwitchEnumInst(left, [(some, leftSome)], leftNone));
+
+            _current = leftSome;
+            Branch(after, Identical(leftObject, right));
+
+            // None: identical only to another none.
+            _current = leftNone;
+            if (OptionalClass(right.Type) is { } rightOptional) {
+                var rightSomeCase = rightOptional.CaseIndex("Some");
+                var rightSome = function.AddBlock();
+                Payload(rightSome, rightOptional.Cases[rightSomeCase].Payload!);
+                var bothNone = function.AddBlock();
+                Jump(new SwitchEnumInst(right, [(rightSomeCase, rightSome)], bothNone));
+                _current = rightSome;
+                Branch(after, Emit(new IntegerLiteralInst(SilType.Bool, 0)));
+                _current = bothNone;
+                Branch(after, Emit(new IntegerLiteralInst(SilType.Bool, 1)));
+            } else {
+                Branch(after, Emit(new IntegerLiteralInst(SilType.Bool, 0)));
+            }
+
+            _current = after;
+            return result;
+        }
+
+        /// <summary>
+        ///     Two objects seen as the same class, the subclass's side as its
+        ///     base. Two classes neither derives from never share an object.
+        /// </summary>
+        SilValue IdenticalObjects(ClassType leftClass, SilValue left, ClassType rightClass, SilValue right) =>
+            leftClass == rightClass ? Emit(new BuiltinInst("ref_identical", SilType.Bool, left, right))
+            : rightClass.IsSubclassOf(leftClass) ? Emit(new BuiltinInst("ref_identical", SilType.Bool, left, Emit(new UpcastInst(right, leftClass))))
+            : leftClass.IsSubclassOf(rightClass) ? Emit(new BuiltinInst("ref_identical", SilType.Bool, Emit(new UpcastInst(left, rightClass)), right))
+            : Emit(new IntegerLiteralInst(SilType.Bool, 0));
 
         SilValue? OptionalEquals(EnumType optional, SilType payloadType, SilValue left, SilValue right, BoundNode at, StructuralComparison? byPayload = null) {
             var compare = $"cmp_eq_{payloadType}";

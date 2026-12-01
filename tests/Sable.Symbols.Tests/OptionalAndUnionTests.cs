@@ -252,6 +252,25 @@ public sealed class OptionalAndUnionTests {
         Assert.Equal(ErrorCode.ERR_TypeMismatch, error.Code);
     }
 
+    // ---- Identity (#447) ------------------------------------------------------
+
+    [Fact]
+    public void IdentityTakesOptionalReferencesOnEitherSide() =>
+        AssertClean(
+            """
+            class Node { var parent: Node?, init() { parent = none } }
+            fn f(_ a: Node, _ b: Node?) -> Bool {
+                return a.parent === a && b === a && b !== b && a.parent === b && b === none
+            }
+            """
+        );
+
+    [Fact]
+    public void IdentityStillWantsReferences() {
+        var error = Assert.Single(ErrorsIn("fn f(_ a: Int?, _ b: Int?) -> Bool { return a === b }"));
+        Assert.Equal(ErrorCode.ERR_OperatorNotDefined, error.Code);
+    }
+
     // ---- Chains and T! (#152) -----------------------------------------------
 
     [Fact]

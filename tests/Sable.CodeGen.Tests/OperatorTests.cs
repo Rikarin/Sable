@@ -170,6 +170,47 @@ public sealed class OperatorTests {
             """
         );
 
+    // #447: '===' takes optional class references on either side, as
+    // Swift's on 'AnyObject?': none is identical only to none.
+    [Fact]
+    public void IdentityComparesOptionalReferences() =>
+        Prints(
+            "true false false true true false true false true true\n",
+            """
+            class Node {
+                weak var parent: Node?
+                var sibling: Node?
+                init() {
+                    parent = none
+                    sibling = none
+                }
+            }
+            final class Leaf: Node {
+                override init() { super.init() }
+            }
+            """,
+            """
+                let root = Node()
+                let child = Node()
+                child.parent = root
+                let leaf = Leaf()
+                leaf.parent = child
+                let orphan: Node? = none
+                let a = child.parent === root
+                let b = root.parent === root
+                let c = root === orphan
+                let d = orphan === root.parent
+                let e = leaf.parent === (child.sibling ?? child)
+                let f = child.parent === leaf
+                let g = leaf.parent !== root
+                let h = root.parent !== none
+                let i = orphan === none
+                let held: Leaf? = leaf
+                let j = held === (leaf as Node)
+                print("\(a) \(b) \(c) \(d) \(e) \(f) \(g) \(h) \(i) \(j)")
+            """
+        );
+
     [Fact]
     public void LiteralsInArgumentsAndArraysTakeTheParametersOrTheOthersType() =>
         Prints(

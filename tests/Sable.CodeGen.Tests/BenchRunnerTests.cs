@@ -403,6 +403,46 @@ public sealed class BenchRunnerTests {
         }
     }
 
+    /// <summary>
+    ///     A commit's tree, as git archives it, is extracted with its symbolic
+    ///     links as copies of what they name: Windows lets few users make
+    ///     links (#415). A link out of the tree, or to nothing, is left out.
+    /// </summary>
+    [Fact]
+    public void ACommitsSymbolicLinksAreExtractedAsCopies() {
+        var directory = Directory.CreateTempSubdirectory("sable-bench-tar-");
+        try {
+            var archive = Path.Combine(directory.FullName, "tree.tar");
+            using (var writer = new System.Formats.Tar.TarWriter(File.Create(archive))) {
+                writer.WriteEntry(new System.Formats.Tar.PaxTarEntry(System.Formats.Tar.TarEntryType.Directory, "queries/"));
+                var file = new System.Formats.Tar.PaxTarEntry(System.Formats.Tar.TarEntryType.RegularFile, "queries/highlights.scm") {
+                    DataStream = new MemoryStream("(comment) @comment"u8.ToArray()),
+                };
+                writer.WriteEntry(file);
+                // Named before what it names is written, as an archive may.
+                writer.WriteEntry(new System.Formats.Tar.PaxTarEntry(System.Formats.Tar.TarEntryType.SymbolicLink, "vim/again") { LinkName = "../vim/queries" });
+                writer.WriteEntry(new System.Formats.Tar.PaxTarEntry(System.Formats.Tar.TarEntryType.SymbolicLink, "vim/queries") { LinkName = "../queries" });
+                writer.WriteEntry(new System.Formats.Tar.PaxTarEntry(System.Formats.Tar.TarEntryType.SymbolicLink, "vim/one.scm") { LinkName = "../queries/highlights.scm" });
+                writer.WriteEntry(new System.Formats.Tar.PaxTarEntry(System.Formats.Tar.TarEntryType.SymbolicLink, "vim/out") { LinkName = "../../outside" });
+                writer.WriteEntry(new System.Formats.Tar.PaxTarEntry(System.Formats.Tar.TarEntryType.SymbolicLink, "vim/none") { LinkName = "missing" });
+            }
+
+            var tree = Path.Combine(directory.FullName, "tree");
+            BenchCommand.ExtractTree(archive, tree);
+            foreach (var copy in new[] { "vim/one.scm", "vim/queries/highlights.scm", "vim/again/highlights.scm" }) {
+                var path = Path.Combine(tree, copy);
+                Assert.Null(new FileInfo(path).LinkTarget);
+                Assert.Equal("(comment) @comment", File.ReadAllText(path));
+            }
+
+            Assert.Null(new DirectoryInfo(Path.Combine(tree, "vim", "queries")).LinkTarget);
+            Assert.False(Path.Exists(Path.Combine(tree, "vim", "out")));
+            Assert.False(Path.Exists(Path.Combine(tree, "vim", "none")));
+        } finally {
+            directory.Delete(true);
+        }
+    }
+
     static (int ExitCode, string Output, string Errors) Sable(string directory, params string[] arguments) =>
         Start(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } host ? host : "dotnet", directory, [typeof(Command).Assembly.Location, ..arguments]);
 

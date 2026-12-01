@@ -289,7 +289,7 @@ public sealed class BorrowLets : ISilPass {
     }
 
     /// <summary>A field's address only read through, a field of it at a time: <c>p.a</c>, <c>p.b.c</c>.</summary>
-    static bool OnlyRead(SilInstruction field, Uses uses) =>
+    internal static bool OnlyRead(SilInstruction field, Uses uses) =>
         uses.Of(field).All(user => user switch {
             LoadInst { Kind: LoadKind.Trivial or LoadKind.Copy } or LoadBorrowInst => true,
             StructElementAddrInst or TupleElementAddrInst => OnlyRead(user, uses),
@@ -297,7 +297,7 @@ public sealed class BorrowLets : ISilPass {
         });
 
     /// <summary>A field of an object a parameter lends, reached through fields and casts.</summary>
-    static bool OfParameter(SilValue address, SilFunction function) =>
+    internal static bool OfParameter(SilValue address, SilFunction function) =>
         address switch {
             RefElementAddrInst field => Lent(field.Reference, function),
             StructElementAddrInst element => OfParameter(element.Address, function),

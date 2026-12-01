@@ -180,7 +180,7 @@ public sealed class SpecialiseClosures : ISilPass {
     ///     sequence holds its filter's and its map's — a call of its copy for
     ///     them.
     /// </summary>
-    static bool Specialise(SilFunction function, SilModule module, SilInstruction call) {
+    static bool Specialise(SilFunction function, SilModule module, SilInstruction call, IReadOnlyDictionary<SilValue, PartialApplyInst>? passed = null) {
         if (call.Operands[0] is not FunctionRefInst reference || module.Find(reference.Function) is not { } callee || callee == function || !Copyable(callee)) {
             return false;
         }
@@ -192,7 +192,7 @@ public sealed class SpecialiseClosures : ISilPass {
             // A closure with a context is called directly only where a struct holds it: given as the argument
             // itself (a sort's comparison, an iterate's body), copies for it cost instructions where LLVM
             // had already inlined well (FrozenCreate 1.5 %, Collate 0.4 %, OffsetAllocators 0.3 % more).
-            foreach (var (path, closure) in Closures(given, call.Operands[i + 1], call, [], 0)) {
+            foreach (var (path, closure) in Closures(given, call.Operands[i + 1], call, [], 0, passed)) {
                 if (CodeOf(closure, module) is { } code && (closure.Context is null || path.Length > 0)) {
                     known.Add((i, path, closure, code));
                 }
@@ -203,9 +203,20 @@ public sealed class SpecialiseClosures : ISilPass {
             return false;
         }
 
+        // What the callee does with each: calls it, or passes it on to
+        // another function, which a copy then calls a copy of, given it.
         var called = new Tracer(callee);
-        known.RemoveAll(k => Called(callee, called, k.Index, k.Path).Count == 0);
+        known.RemoveAll(k => Called(callee, called, k.Index, k.Path).Count == 0 && !PassesOn(callee, called, k));
         if (known.Count == 0) {
+            return false;
+        }
+
+        // Copied for its loop, or for the copies it passes the closure on
+        // to, and not too big; one given the closure by a copy is copied as
+        // its caller was, whatever it costs: the closure's way down a
+        // sort's helpers, each then the code written for that comparison.
+        if (passed is null
+            && (Inliner.Cost(callee, Limit) > Limit || !Inliner.Loops(callee) && !known.Any(k => PassesOn(callee, called, k)))) {
             return false;
         }
 
@@ -246,6 +257,27 @@ public sealed class SpecialiseClosures : ISilPass {
             // the closure is then read in place (BorrowLoads' kin).
             module.Add(copy);
             new Simplify().Run(copy);
+
+            // The closures with no context it passes on, to another function
+            // or to itself, are given to copies of those too: found by name
+            // once made, so that a recursion calls its own copy.
+            var passedOn = new Dictionary<SilValue, PartialApplyInst>();
+            foreach (var (index, path, closure, _) in known) {
+                if (path.Length == 0 && closure.Context is null) {
+                    passedOn[copy.Entry.Arguments[index]] = closure;
+                }
+            }
+
+            if (passedOn.Count > 0) {
+                var changed = false;
+                foreach (var inner in copy.Blocks.SelectMany(static b => b.Instructions).Where(static i => i is ApplyInst or TryApplyInst).ToList()) {
+                    changed |= Specialise(copy, module, inner, passedOn);
+                }
+
+                if (changed) {
+                    new Simplify().Run(copy);
+                }
+            }
         }
 
         var specialised = module.Find(name)!;
@@ -263,7 +295,7 @@ public sealed class SpecialiseClosures : ISilPass {
             : null;
 
     /// <summary>The closures an argument is, or holds in the structs it is made of, each with the path of fields to it.</summary>
-    static IEnumerable<(int[] Path, PartialApplyInst Closure)> Closures(Tracer tracer, SilValue argument, SilInstruction at, int[] path, int depth) {
+    static IEnumerable<(int[] Path, PartialApplyInst Closure)> Closures(Tracer tracer, SilValue argument, SilInstruction at, int[] path, int depth, IReadOnlyDictionary<SilValue, PartialApplyInst>? passed = null) {
         if (depth > 4 || tracer.Trace(argument, [], at) is not ({ } value, [])) {
             yield break;
         }
@@ -271,6 +303,11 @@ public sealed class SpecialiseClosures : ISilPass {
         switch (value) {
             case PartialApplyInst closure:
                 yield return (path, closure);
+                break;
+
+            // A parameter of a copy, given a closure with no context.
+            case var parameter when path.Length == 0 && passed is not null && passed.TryGetValue(parameter, out var given):
+                yield return (path, given);
                 break;
 
             case StructInst structure:
@@ -298,6 +335,27 @@ public sealed class SpecialiseClosures : ISilPass {
         }
 
         return calls;
+    }
+
+    /// <summary>
+    ///     Whether a function passes a closure with no context, a parameter of
+    ///     its own, to a function it calls, itself included: what a copy of it
+    ///     then passes to a copy of that one.
+    /// </summary>
+    static bool PassesOn(SilFunction function, Tracer tracer, (int Index, int[] Path, PartialApplyInst Closure, SilFunction Code) known) {
+        if (known.Path.Length > 0 || known.Closure.Context is not null) {
+            return false;
+        }
+
+        var parameter = function.Entry.Arguments[known.Index];
+        foreach (var call in function.Blocks.SelectMany(static b => b.Instructions)) {
+            if (call is ApplyInst or TryApplyInst && call.Operands[0] is FunctionRefInst
+                && call.Operands.Skip(1).Any(o => tracer.Trace(o, [], call) is ({ } found, []) && ReferenceEquals(found, parameter))) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -441,12 +499,10 @@ public sealed class SpecialiseClosures : ISilPass {
         }
     }
 
-    /// <summary>Whether a callee is one to copy: a loop, not too big, nothing that makes it unlike any other function.</summary>
+    /// <summary>Whether a callee is one to copy: nothing that makes it unlike any other function.</summary>
     static bool Copyable(SilFunction callee) =>
         callee.Blocks.Count > 0 && callee.Inline != SilInline.Never && !callee.Vectorised && !callee.IsUnspecialised
-        && !callee.Type.IsAsync && callee.HiddenFrame is null && callee.TrampolineTarget is null
-        && !callee.Blocks.SelectMany(static b => b.Instructions).Any(i => i is FunctionRefInst r && r.Function == callee.Name)
-        && Inliner.Loops(callee) && Inliner.Cost(callee, Limit) <= Limit;
+        && !callee.Type.IsAsync && callee.HiddenFrame is null && callee.TrampolineTarget is null;
 
     /// <summary>A call through a closure made a call of its code in its place, given the context, or none.</summary>
     static SilInstruction CallDirectly(SilFunction function, SilInstruction call, FunctionRefInst code, ThickFunctionType type, SilValue? context = null) {

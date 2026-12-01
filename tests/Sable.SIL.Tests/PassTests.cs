@@ -1147,6 +1147,53 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     A closure with no context passed on, down a recursion and into the
+    ///     helpers it calls, as a sort's comparison is (#444): each is copied
+    ///     for the code, the recursion calls its own copy, and none calls
+    ///     through a function value; the function as written is left as it was.
+    /// </summary>
+    [Fact]
+    public void AClosurePassedOnIsGivenToCopiesAllTheWayDown() {
+        var module = Lowered(
+            """
+            fn leaf(_ low: Int, _ high: Int, _ f: (Int) throws -> Int) rethrows -> Int {
+                var total = 0
+                var i = low
+                while i < high {
+                    total += try f(i)
+                    i += 1
+                }
+                return total
+            }
+            fn split(_ low: Int, _ high: Int, _ f: (Int) throws -> Int) rethrows -> Int {
+                if high - low <= 4 {
+                    return try leaf(low, high, f)
+                }
+                let middle = (low + high) / 2
+                return try split(low, middle, f) + split(middle, high, f)
+            }
+            fn total(_ n: Int, by f: (Int) throws -> Int) rethrows -> Int {
+                return try split(0, n, f)
+            }
+            fn literal() -> Int { return total(100) { $0 * 3 } }
+            fn captured(_ k: Int) -> Int { return total(10) { $0 * k } }
+            """
+        );
+
+        SilPassManager.Run(module, SilPassManager.Optimising);
+
+        var copies = module.Functions.Where(static f => f.Name.Contains("$closures$", StringComparison.Ordinal)).ToList();
+        Assert.Contains(copies, static c => c.Name.StartsWith("M.split$closures$", StringComparison.Ordinal));
+        Assert.All(copies, static c => Assert.Equal(0, Indirect(c)));
+        var split = copies.Single(static c => c.Name.StartsWith("M.split$closures$", StringComparison.Ordinal));
+        Assert.Contains(Instructions(split).OfType<FunctionRefInst>(), r => r.Function == split.Name);
+        Assert.DoesNotContain(Instructions(split).OfType<FunctionRefInst>(), static r => r.Function == "M.split");
+        Assert.Equal(1, Indirect(module.Find("M.leaf")!));
+        Assert.Equal(14850L, new SilInterpreter(module).Run("M.literal"));
+        Assert.Equal(90L, new SilInterpreter(module).Run("M.captured", 2L));
+    }
+
+    /// <summary>
     ///     A struct parameter only read fields of is passed as those fields:
     ///     a method's self too, and one passed on to such a callee, which is
     ///     changed first; the code of a function used as a value keeps its

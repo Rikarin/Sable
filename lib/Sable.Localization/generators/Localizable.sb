@@ -1,0 +1,1058 @@
+module LocalizationGenerators
+
+import Sable.Generators
+import Sable.Text
+
+// '@localizable(defaultLocale: "en", resources: "locales")' on an empty
+// struct or enum: a static function for each message of the default
+// locale's Fluent files and each of their attributes, which takes the
+// message's variables by name and the locale, and the resources embedded in
+// the program as a Localizer. The package's manifest lists the directory
+// for its generators ('[generators] inputs = ["locales"]'): under it a
+// locale is a file ('sk.ftl') or a directory of them ('sk/main.ftl').
+//
+// What a translation says that the default locale does not, a message, an
+// attribute, a variable or a number where text is, is an error here, as is
+// a file that is not Fluent, a reference to what its locale does not have
+// and a function there is none of; so is calling an accessor without a
+// variable, as it is a parameter.
+@generator("localizable")
+fn localizable(_ pkg: Package, into output: inout Output) {
+    for declaration in pkg.declarations {
+        if declaration.packageName.isEmpty {
+            writeLocalizable(declaration, pkg, &output)
+        }
+    }
+}
+
+fn writeLocalizable(_ declaration: Declaration, _ pkg: Package, _ output: inout Output) {
+    if declaration.keyword != "struct" && declaration.keyword != "enum" || !declaration.typeParameters.isEmpty {
+        output.error("'@localizable' is put on a struct or an enum that is not generic, which its accessors extend; '\(declaration.name)' is not one", at: declaration.location)
+        return
+    }
+
+    guard let defaultTag = declaration.trigger.string(named: "defaultLocale") else {
+        output.error("'@localizable' names the locale whose messages are complete: '@localizable(defaultLocale: \"en\")'", at: declaration.location)
+        return
+    }
+
+    let directory = trimSlashes(declaration.trigger.string(named: "resources") ?? "locales")
+    var locales: FtlLocale[>..] = []
+    for input in pkg.inputs {
+        if !input.path.hasPrefix(directory + "/") || !input.path.hasSuffix(".ftl") {
+            continue
+        }
+
+        let rest = input.path.trimmingPrefix(directory + "/")
+        let tag = match rest.splitOnce('/') {
+            case .Some((let folder, _)) => folder.toString()
+            case .None                  => rest.trimmingSuffix(".ftl")
+        }
+
+        var scanner = FtlScanner(input.text)
+        let scanned = scanner.resource()
+        if let problem = scanner.problem {
+            output.error("\(input.path):\(problem)", at: declaration.location)
+            return
+        }
+
+        var found = false
+        for i in 0..<locales.count {
+            if locales[i].tag == tag {
+                locales[i].files.append((input.path, input.text))
+                locales[i].entries.append(contentsOf: scanned)
+                found = true
+            }
+        }
+
+        if !found {
+            locales.append(FtlLocale(tag: tag, files: [(input.path, input.text)], entries: scanned))
+        }
+    }
+
+    guard let defaults = locales.first(where: { $0.tag == defaultTag }) else {
+        output.error("there are no messages for the default locale '\(defaultTag)' under '\(directory)/': a file '\(directory)/\(defaultTag).ftl' or files in '\(directory)/\(defaultTag)/', with the directory listed in the manifest's '[generators] inputs'", at: declaration.location)
+        return
+    }
+
+    var problems: String[>..] = []
+    for locale in locales {
+        checkLocale(locale, defaults, &problems)
+    }
+
+    for problem in problems {
+        output.error(problem, at: declaration.location)
+    }
+
+    if problems.isEmpty {
+        output.add(file: "\(declaration.qualifiedName).localizable.sb", accessors(declaration, defaults, locales, directory, &output))
+    }
+}
+
+fn trimSlashes(_ path: String) -> String {
+    var trimmed = path
+    while trimmed.hasSuffix("/") {
+        trimmed = trimmed.trimmingSuffix("/")
+    }
+
+    while trimmed.hasPrefix("./") {
+        trimmed = trimmed.trimmingPrefix("./")
+    }
+
+    return trimmed
+}
+
+struct FtlLocale {
+    let tag: String
+    var files: (String, String)[>..]
+    var entries: FtlEntry[>..]
+
+    fn message(_ id: String) -> FtlEntry? {
+        return entries.first(where: { !$0.isTerm && $0.id == id })
+    }
+
+    fn term(_ id: String) -> FtlEntry? {
+        return entries.first(where: { $0.isTerm && $0.id == id })
+    }
+
+    // The pattern a reference names: 'id', or 'id.attribute'.
+    fn pattern(_ reference: String, term: Bool) -> FtlPattern? {
+        let (id, attribute) = match reference.splitOnce('.') {
+            case .Some((let i, let a)) => (i.toString(), a.toString())
+            case .None                 => (reference, "")
+        }
+
+        guard let entry = term ? self.term(id) : message(id) else {
+            return none
+        }
+
+        if attribute.isEmpty {
+            return entry.value
+        }
+
+        return entry.attributes.first(where: { $0.name == attribute })?.pattern
+    }
+
+    // The variables a message needs: its own and those of the messages it
+    // refers to (which are given the same), each marked as a number where
+    // one of them chooses by it as a number.
+    fn variables(_ reference: String) -> FtlVariable[>..] {
+        var found: FtlVariable[>..] = []
+        var seen: String[>..] = []
+        collect(reference, &found, &seen)
+        return found
+    }
+
+    fn collect(_ reference: String, _ found: inout FtlVariable[>..], _ seen: inout String[>..]) {
+        if seen.contains(reference) {
+            return
+        }
+
+        seen.append(reference)
+        guard let pattern = self.pattern(reference, term: false) else {
+            return
+        }
+
+        for variable in pattern.variables {
+            add(variable, &found)
+        }
+
+        for message in pattern.messages {
+            collect(message, &found, &seen)
+        }
+    }
+}
+
+struct FtlVariable {
+    let name: String
+    var isNumber: Bool
+}
+
+fn add(_ variable: FtlVariable, _ found: inout FtlVariable[>..]) {
+    for i in 0..<found.count {
+        if found[i].name == variable.name {
+            found[i].isNumber = found[i].isNumber || variable.isNumber
+            return
+        }
+    }
+
+    found.append(variable)
+}
+
+// What a locale says that it cannot: twice the same message, references to
+// what it does not have, functions there are none of; and of a translation,
+// what the default locale does not say.
+fn checkLocale(_ locale: FtlLocale, _ defaults: FtlLocale, _ problems: inout String[>..]) {
+    var names: String[>..] = []
+    for entry in locale.entries {
+        let name = entry.isTerm ? "-\(entry.id)" : entry.id
+        if names.contains(name) {
+            problems.append("'\(name)' is defined twice in the locale '\(locale.tag)'")
+        }
+
+        names.append(name)
+        var parts: (String, FtlPattern)[>..] = []
+        if let value = entry.value {
+            parts.append((name, value))
+        }
+
+        for attribute in entry.attributes {
+            parts.append(("\(name).\(attribute.name)", attribute.pattern))
+        }
+
+        for (key, pattern) in parts {
+            for message in pattern.messages {
+                if locale.pattern(message, term: false) == none {
+                    problems.append("'\(key)' in the locale '\(locale.tag)' refers to the message '\(message)', which that locale does not have")
+                }
+            }
+
+            for term in pattern.terms {
+                if locale.pattern(term, term: true) == none {
+                    problems.append("'\(key)' in the locale '\(locale.tag)' refers to the term '-\(term)', which that locale does not have")
+                }
+            }
+
+            for function in pattern.functions {
+                if function != "NUMBER" {
+                    problems.append("'\(key)' in the locale '\(locale.tag)' calls '\(function)', and the functions are NUMBER alone")
+                }
+            }
+        }
+
+        if entry.isTerm || locale.tag == defaults.tag {
+            continue
+        }
+
+        for (key, _) in parts {
+            if defaults.pattern(key, term: false) == none {
+                problems.append("'\(key)' in the locale '\(locale.tag)' is no message of the default locale '\(defaults.tag)'")
+                continue
+            }
+
+            let wanted = defaults.variables(key)
+            for variable in locale.variables(key) {
+                guard let declared = wanted.first(where: { $0.name == variable.name }) else {
+                    problems.append("'\(key)' in the locale '\(locale.tag)' uses '$\(variable.name)', which the default locale's '\(key)' does not take")
+                    continue
+                }
+
+                if variable.isNumber && !declared.isNumber {
+                    problems.append("'\(key)' in the locale '\(locale.tag)' uses '$\(variable.name)' as a number, which the default locale's '\(key)' takes as text")
+                }
+            }
+        }
+    }
+}
+
+// ---- What is written -----------------------------------------------------
+
+fn accessors(_ declaration: Declaration, _ defaults: FtlLocale, _ locales: FtlLocale[>..], _ directory: String, _ output: inout Output) -> String {
+    let access = declaration.isPublic ? "public " : ""
+    let storage = "localizable\(declaration.qualifiedName.replacing(".", with: ""))"
+    let t = TextBuilder()
+    t.appendLine("import Sable.Globalization")
+    t.appendLine("import Sable.Localization")
+    t.appendLine()
+    t.appendLine("// The Fluent files under '\(directory)/', as they were when the program was built.")
+    t.appendLine("let \(storage): Localizer = try! Localizer.embedded(defaultLocale: \(literal(defaults.tag)), [")
+    for locale in locales {
+        for (_, text) in locale.files {
+            t.appendLine("    (\(literal(locale.tag)), \(literal(text))),")
+        }
+    }
+
+    t.appendLine("])")
+    t.appendLine()
+    t.appendLine("extension \(declaration.qualifiedName) {")
+    t.appendLine("    /// Every locale's messages, from the files under '\(directory)/'.")
+    t.appendLine("    \(access)static var localizer: Localizer => \(storage)")
+    var names: String[>..] = ["localizer"]
+    for entry in defaults.entries {
+        if entry.isTerm {
+            continue
+        }
+
+        var parts: (String, String, FtlPattern)[>..] = []
+        if let value = entry.value {
+            parts.append((entry.id, camelCase(entry.id), value))
+        }
+
+        for attribute in entry.attributes {
+            parts.append(("\(entry.id).\(attribute.name)", camelCase(entry.id) + pascalCase(attribute.name), attribute.pattern))
+        }
+
+        for (key, name, pattern) in parts {
+            if names.contains(name) {
+                output.error("'\(key)' would be the accessor '\(name)', which another message's is already", at: declaration.location)
+                continue
+            }
+
+            names.append(name)
+            var parameters: String[>..] = []
+            var arguments: String[>..] = []
+            for variable in defaults.variables(key) {
+                let parameter = camelCase(variable.name)
+                if parameter == "locale" {
+                    output.error("'\(key)' takes '$\(variable.name)', which would be the accessor's parameter 'locale'; it needs another name", at: declaration.location)
+                }
+
+                parameters.append("\(escaped(parameter)): \(variable.isNumber ? "Int" : "String")")
+                arguments.append("\(literal(variable.name)): .\(variable.isNumber ? "Integer" : "Text")(\(escaped(parameter)))")
+            }
+
+            parameters.append("locale: Locale")
+            t.appendLine()
+            t.appendLine("    /// \(defaults.tag): \(pattern.source.replacing("\n", with: " "))")
+            t.appendLine("    \(access)static fn \(escaped(name))(\(parameters.joined(separator: ", "))) -> String {")
+            let given = arguments.isEmpty ? "" : ", [\(arguments.joined(separator: ", "))]"
+            t.appendLine("        return \(storage).format(\(literal(key))\(given), locale: locale)")
+            t.appendLine("    }")
+        }
+    }
+
+    t.appendLine("}")
+    return t.build()
+}
+
+// 'order-shipped' as 'orderShipped'.
+fn camelCase(_ id: String) -> String {
+    var written: Char[>..] = []
+    var upper = false
+    for c in id {
+        if c == '-' || c == '_' {
+            upper = !written.isEmpty
+            continue
+        }
+
+        written.append(upper ? c.asciiUppercased() : written.isEmpty ? c.asciiLowercased() : c)
+        upper = false
+    }
+
+    return String(written)
+}
+
+fn pascalCase(_ id: String) -> String {
+    let camel = camelCase(id)
+    var written: Char[>..] = []
+    for c in camel {
+        written.append(written.isEmpty ? c.asciiUppercased() : c)
+    }
+
+    return String(written)
+}
+
+let keywords: String[>..] = [
+    "abstract", "actor", "alias", "any", "as", "async", "await", "borrowing", "break", "case", "catch", "class", "const",
+    "consuming", "continue", "default", "defer", "deinit", "do", "else", "enum", "extension", "fallthrough", "false", "final",
+    "fn", "for", "guard", "if", "import", "in", "init", "inout", "internal", "is", "lazy", "let", "match", "module", "move",
+    "mutating", "none", "nonisolated", "nonmutating", "open", "operator", "out", "override", "package", "postfix", "prefix",
+    "private", "protocol", "public", "ref", "region", "repeat", "required", "rethrows", "return", "sealed", "self", "Self",
+    "some", "static", "struct", "subscript", "super", "switch", "throw", "throws", "true", "try", "typealias", "union",
+    "unowned", "unsafe", "using", "var", "weak", "where", "while", "yield",
+]
+
+fn escaped(_ name: String) -> String {
+    return keywords.contains(name) ? "`\(name)`" : name
+}
+
+// The text as a string literal of Sable's.
+fn literal(_ text: String) -> String {
+    var written: Char[>..] = ['"']
+    for c in text {
+        if c == '\\' || c == '"' {
+            written.append('\\')
+            written.append(c)
+        } else if c == '\n' {
+            written.append('\\')
+            written.append('n')
+        } else if c == '\t' {
+            written.append('\\')
+            written.append('t')
+        } else if c == '\r' {
+            written.append('\\')
+            written.append('r')
+        } else if c.codePoint < 0x20 || c.codePoint == 0x7F {
+            // '\u{7F}': two hexadecimal digits are enough for these.
+            let digits: Char[>..] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+            written.append(contentsOf: ['\\', 'u', '{', digits[c.codePoint / 16], digits[c.codePoint % 16], '}'])
+        } else {
+            written.append(c)
+        }
+    }
+
+    written.append('"')
+    return String(written)
+}
+
+// ---- Fluent, read for what it names ----------------------------------------
+//
+// The grammar is Sable.Localization's FluentParser's, which a generator
+// cannot import (docs/08 §8.5): what one reads, the other does, and a file
+// this reads is one the program can.
+
+struct FtlEntry {
+    let id: String
+    let isTerm: Bool
+    let value: FtlPattern?
+    let attributes: FtlAttribute[>..]
+}
+
+struct FtlAttribute {
+    let name: String
+    let pattern: FtlPattern
+}
+
+/// What a pattern names: its variables (numbers where it chooses by them as
+/// numbers), the messages and terms it refers to ('id' or 'id.attribute'),
+/// the functions it calls; and its text, for the accessor's comment.
+struct FtlPattern {
+    var variables: FtlVariable[>..] = []
+    var messages: String[>..] = []
+    var terms: String[>..] = []
+    var functions: String[>..] = []
+    var source: String = ""
+}
+
+// What an expression is, as far as choosing by it goes.
+struct FtlExpression {
+    var variable: String = ""
+    var isMessage: Bool = false
+    var isTermValue: Bool = false
+    var isLiteral: Bool = false
+}
+
+struct FtlScanner {
+    let chars: Char[>..]
+    var at: Int = 0
+    var problem: String? = none
+    var found: FtlPattern = FtlPattern()
+
+    init(_ text: String) {
+        var chars: Char[>..] = []
+        var carriage = false
+        for c in text {
+            if c == '\r' {
+                chars.append('\n')
+                carriage = true
+                continue
+            }
+
+            if !(c == '\n' && carriage) {
+                chars.append(c)
+            }
+
+            carriage = false
+        }
+
+        self.chars = chars
+    }
+
+    var current: Char? => at < chars.count ? chars[at] : none
+
+    fn char(_ index: Int) -> Char? {
+        return index < chars.count ? chars[index] : none
+    }
+
+    // The first problem is kept; reading stops at it.
+    mutating fn fail(_ reason: String, at index: Int) {
+        if problem != none {
+            return
+        }
+
+        var line = 1
+        var column = 1
+        var i = 0
+        while i < index && i < chars.count {
+            if chars[i] == '\n' {
+                line += 1
+                column = 1
+            } else {
+                column += 1
+            }
+
+            i += 1
+        }
+
+        problem = "\(line):\(column): \(reason)"
+        at = chars.count
+    }
+
+    var failed: Bool => problem != none
+
+    mutating fn resource() -> FtlEntry[>..] {
+        var entries: FtlEntry[>..] = []
+        while let c = current {
+            if c == '\n' {
+                at += 1
+            } else if c == '#' {
+                skipLine()
+            } else if c == ' ' || c == '\t' {
+                let start = at
+                skipBlankInline()
+                if current != none && current != '\n' {
+                    fail("an entry begins at the start of a line", at: start)
+                }
+            } else if let entry = entry() {
+                entries.append(entry)
+            }
+        }
+
+        return entries
+    }
+
+    mutating fn skipLine() {
+        while let c = current {
+            at += 1
+            if c == '\n' {
+                return
+            }
+        }
+    }
+
+    mutating fn entry() -> FtlEntry? {
+        let start = at
+        let isTerm = current == '-'
+        if isTerm {
+            at += 1
+        }
+
+        let id = identifier()
+        skipBlankInline()
+        expect('=')
+        let value = optionalPattern()
+        var attributes: FtlAttribute[>..] = []
+        while !failed {
+            guard let attribute = attribute() else {
+                break
+            }
+
+            attributes.append(attribute)
+        }
+
+        if failed {
+            return none
+        }
+
+        if value == none && (isTerm || attributes.isEmpty) {
+            fail(isTerm ? "the term '-\(id)' has no value" : "the message '\(id)' has neither a value nor an attribute", at: start)
+            return none
+        }
+
+        return FtlEntry(id: id, isTerm: isTerm, value: value, attributes: attributes)
+    }
+
+    mutating fn attribute() -> FtlAttribute? {
+        let start = at
+        skipBlankBlock()
+        skipBlankInline()
+        if current != '.' {
+            at = start
+            return none
+        }
+
+        at += 1
+        let name = identifier()
+        skipBlankInline()
+        expect('=')
+        guard let pattern = optionalPattern() else {
+            fail("the attribute '.\(name)' has no value", at: at)
+            return none
+        }
+
+        return FtlAttribute(name: name, pattern: pattern)
+    }
+
+    // A pattern, with what it names gathered while it is read.
+    mutating fn optionalPattern() -> FtlPattern? {
+        let outer = found
+        found = FtlPattern()
+        let start = at
+        let read = readPattern()
+        var pattern = found
+        found = outer
+        if !read {
+            return none
+        }
+
+        pattern.source = String(chars[start..<at]).trimmed().toString()
+        // What a variant's pattern names, the pattern it is in names too.
+        merge(pattern, into: &found)
+        return pattern
+    }
+
+    mutating fn readPattern() -> Bool {
+        skipBlankInline()
+        if let c = current {
+            if c != '\n' {
+                pattern(block: false)
+                return !failed
+            }
+        }
+
+        let start = at
+        skipBlankBlock()
+        if isContinuation() {
+            pattern(block: true)
+            return !failed
+        }
+
+        at = start
+        return false
+    }
+
+    fn isContinuation() -> Bool {
+        var i = at
+        while char(i) == ' ' {
+            i += 1
+        }
+
+        if i == at {
+            return false
+        }
+
+        guard let c = char(i) else {
+            return false
+        }
+
+        return c != '\n' && c != '[' && c != '*' && c != '.' && c != '}'
+    }
+
+    mutating fn pattern(block: Bool) {
+        if block {
+            skipBlankInline()
+        }
+
+        while let c = current {
+            if c == '\n' {
+                let start = at
+                while current == '\n' {
+                    at += 1
+                    let line = at
+                    skipBlankInline()
+                    if current != '\n' {
+                        at = line
+                        break
+                    }
+                }
+
+                if !isContinuation() {
+                    at = start
+                    return
+                }
+
+                skipBlankInline()
+            } else if c == '{' {
+                _ = placeable()
+            } else if c == '}' {
+                fail("'}' without a '{' before it; write { \"}\" } for the character", at: at)
+            } else {
+                while let t = current {
+                    if t == '{' || t == '}' || t == '\n' {
+                        break
+                    }
+
+                    at += 1
+                }
+            }
+        }
+    }
+
+    mutating fn placeable() -> FtlExpression {
+        expect('{')
+        skipBlank()
+        let expression = inlineExpression()
+        skipBlank()
+        if current == '-' && char(at + 1) == '>' {
+            at += 2
+            select(expression)
+            skipBlank()
+            expect('}')
+            return FtlExpression()
+        }
+
+        expect('}')
+        return expression
+    }
+
+    mutating fn inlineExpression() -> FtlExpression {
+        guard let c = current else {
+            fail("an expression expected", at: at)
+            return FtlExpression()
+        }
+
+        if failed {
+            return FtlExpression()
+        }
+
+        if c == '{' {
+            return placeable()
+        }
+
+        if c == '"' {
+            stringLiteral()
+            return FtlExpression { isLiteral: true }
+        }
+
+        if c.isAsciiDigit || c == '-' && (char(at + 1)?.isAsciiDigit ?? false) {
+            numberLiteral()
+            return FtlExpression { isLiteral: true }
+        }
+
+        if c == '$' {
+            at += 1
+            let name = identifier()
+            add(FtlVariable(name: name, isNumber: false), &found.variables)
+            return FtlExpression { variable: name }
+        }
+
+        if c == '-' {
+            at += 1
+            let id = identifier()
+            let attribute = optionalAttributeName()
+            if current == '(' {
+                let (positional, _) = callArguments()
+                if positional > 0 {
+                    fail("a term is given named arguments only", at: at)
+                }
+            }
+
+            found.terms.append(attribute == none ? id : "\(id).\(attribute!)")
+            return FtlExpression { isTermValue: attribute == none }
+        }
+
+        let start = at
+        let id = identifier()
+        if current == '(' {
+            for ch in id {
+                if ch.isAsciiLowercase {
+                    fail("a function's name is in capitals: '\(id)'", at: start)
+                    return FtlExpression()
+                }
+            }
+
+            _ = callArgumentsNumbering(id)
+            found.functions.append(id)
+            return FtlExpression()
+        }
+
+        let attribute = optionalAttributeName()
+        found.messages.append(attribute == none ? id : "\(id).\(attribute!)")
+        return FtlExpression { isMessage: true }
+    }
+
+    mutating fn optionalAttributeName() -> String? {
+        if current != '.' {
+            return none
+        }
+
+        at += 1
+        return identifier()
+    }
+
+    // NUMBER's first argument, a variable, is a number.
+    mutating fn callArgumentsNumbering(_ function: String) -> (Int, Int) {
+        let before = found.variables.count
+        let counts = callArguments()
+        if function == "NUMBER" {
+            for i in before..<found.variables.count {
+                found.variables[i].isNumber = true
+            }
+        }
+
+        return counts
+    }
+
+    mutating fn callArguments() -> (Int, Int) {
+        expect('(')
+        var positional = 0
+        var named: String[>..] = []
+        skipBlank()
+        while !failed && current != ')' {
+            let start = at
+            let value = inlineExpression()
+            skipBlank()
+            if current == ':' {
+                if !value.isMessage {
+                    fail("an argument's name is an identifier", at: start)
+                    return (positional, named.count)
+                }
+
+                // The name was read as a reference to a message; it is none.
+                _ = found.messages.removeLast()
+                let name = String(chars[start..<at]).trimmed().toString()
+                at += 1
+                skipBlank()
+                let literal = inlineExpression()
+                if !literal.isLiteral {
+                    fail("a named argument's value is a literal", at: start)
+                    return (positional, named.count)
+                }
+
+                if named.contains(name) {
+                    fail("the argument '\(name)' is given twice", at: start)
+                    return (positional, named.count)
+                }
+
+                named.append(name)
+            } else {
+                if !named.isEmpty {
+                    fail("positional arguments go before named ones", at: start)
+                    return (positional, named.count)
+                }
+
+                positional += 1
+            }
+
+            skipBlank()
+            if current == ',' {
+                at += 1
+                skipBlank()
+            } else if current != ')' {
+                fail("',' or ')' expected", at: at)
+            }
+        }
+
+        at += 1
+        return (positional, named.count)
+    }
+
+    mutating fn select(_ selector: FtlExpression) {
+        if selector.isMessage {
+            fail("a message cannot be chosen by; a variable, a term's attribute or a function can", at: at)
+            return
+        }
+
+        if selector.isTermValue {
+            fail("a term's value cannot be chosen by; its attributes can", at: at)
+            return
+        }
+
+        skipBlankInline()
+        if current != '\n' {
+            fail("the variants begin on the next line", at: at)
+            return
+        }
+
+        var count = 0
+        var defaults = 0
+        var byNumber = false
+        while !failed {
+            skipBlank()
+            let start = at
+            if current == '*' {
+                if defaults > 0 {
+                    fail("only one variant is the default", at: start)
+                    return
+                }
+
+                defaults += 1
+                at += 1
+            }
+
+            if current != '[' {
+                if at != start {
+                    fail("'[' expected after '*'", at: at)
+                    return
+                }
+
+                break
+            }
+
+            at += 1
+            skipBlank()
+            if let c = current {
+                if c.isAsciiDigit || c == '-' {
+                    numberLiteral()
+                    byNumber = true
+                } else {
+                    let key = identifier()
+                    byNumber = byNumber || key == "zero" || key == "one" || key == "two" || key == "few" || key == "many"
+                }
+            }
+
+            skipBlank()
+            expect(']')
+            if failed {
+                return
+            }
+
+            if optionalPattern() == none {
+                fail("the variant has no value", at: at)
+                return
+            }
+
+            count += 1
+        }
+
+        if failed {
+            return
+        }
+
+        if count == 0 {
+            fail("a select expression has variants", at: at)
+            return
+        }
+
+        if defaults == 0 {
+            fail("one variant is the default, marked with '*'", at: at)
+            return
+        }
+
+        // A variable chosen by numbers or plural categories is a number.
+        if byNumber && !selector.variable.isEmpty {
+            add(FtlVariable(name: selector.variable, isNumber: true), &found.variables)
+        }
+    }
+
+    mutating fn identifier() -> String {
+        let start = at
+        guard let first = current else {
+            fail("a name expected", at: at)
+            return ""
+        }
+
+        if !first.isAsciiLetter {
+            fail("a name expected", at: at)
+            return ""
+        }
+
+        at += 1
+        while let c = current {
+            if !(c.isAsciiAlphanumeric || c == '_' || c == '-') {
+                break
+            }
+
+            at += 1
+        }
+
+        return String(chars[start..<at])
+    }
+
+    mutating fn numberLiteral() {
+        if current == '-' {
+            at += 1
+        }
+
+        if !(current?.isAsciiDigit ?? false) {
+            fail("a number expected", at: at)
+            return
+        }
+
+        skipDigits()
+        if current == '.' {
+            at += 1
+            if !(current?.isAsciiDigit ?? false) {
+                fail("a digit expected after '.'", at: at)
+                return
+            }
+
+            skipDigits()
+        }
+    }
+
+    mutating fn skipDigits() {
+        while let c = current {
+            if !c.isAsciiDigit {
+                return
+            }
+
+            at += 1
+        }
+    }
+
+    mutating fn stringLiteral() {
+        expect('"')
+        while let c = current {
+            if c == '\n' {
+                break
+            }
+
+            at += 1
+            if c == '"' {
+                return
+            }
+
+            if c != '\\' {
+                continue
+            }
+
+            guard let escaped = current else {
+                break
+            }
+
+            if escaped == '"' || escaped == '\\' {
+                at += 1
+            } else if escaped == 'u' || escaped == 'U' {
+                let count = escaped == 'u' ? 4 : 6
+                var code = 0
+                var i = 0
+                at += 1
+                while i < count {
+                    guard let digit = current?.digitValue(radix: 16) else {
+                        fail("\\\(escaped) takes \(count) hexadecimal digits", at: at)
+                        return
+                    }
+
+                    code = code * 16 + digit
+                    at += 1
+                    i += 1
+                }
+
+                if Char.fromCodePoint(code) == none {
+                    fail("the escape names no character", at: at)
+                    return
+                }
+            } else {
+                fail("'\\\(escaped)' is no escape; there are \\\", \\\\, \\uXXXX and \\UXXXXXX", at: at - 1)
+                return
+            }
+        }
+
+        fail("the string is not closed on its line", at: at)
+    }
+
+    mutating fn expect(_ c: Char) {
+        if current != c {
+            fail("'\(c)' expected", at: at)
+            return
+        }
+
+        at += 1
+    }
+
+    mutating fn skipBlankInline() {
+        while current == ' ' {
+            at += 1
+        }
+    }
+
+    mutating fn skipBlankBlock() {
+        while true {
+            let line = at
+            skipBlankInline()
+            if current != '\n' {
+                at = line
+                return
+            }
+
+            at += 1
+        }
+    }
+
+    mutating fn skipBlank() {
+        while current == ' ' || current == '\n' {
+            at += 1
+        }
+    }
+}
+
+fn merge(_ pattern: FtlPattern, into found: inout FtlPattern) {
+    for variable in pattern.variables {
+        add(variable, &found.variables)
+    }
+
+    found.messages.append(contentsOf: pattern.messages)
+    found.terms.append(contentsOf: pattern.terms)
+    found.functions.append(contentsOf: pattern.functions)
+}

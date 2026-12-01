@@ -1,0 +1,176 @@
+module Sable.Localization
+
+import Sable.Globalization
+
+/// Which of a program's locales a request is answered in: what ASP.NET
+/// Core's RequestLocalizationMiddleware decides, by the same providers in
+/// the same order. A query's `culture` comes first, then a cookie, then the
+/// `Accept-Language` header, each matched to the supported locales by RFC
+/// 4647's lookup ("sk-SK" is answered in "sk" when there is no "sk-SK"),
+/// and the default locale when none matches.
+///
+/// It takes the values, not a request: the library has no HTTP server yet,
+/// and a server's middleware reads the query, the cookie and the header and
+/// asks this.
+///
+/// ```sable
+/// let localization = RequestLocalization(supported: ["en", "sk", "pl"].map { Locale.of($0)! }, defaultLocale: Locale.of("en")!)
+/// assert(localization.resolve(acceptLanguage: "cs, sk-SK;q=0.9, en;q=0.8").tag == "sk")
+/// assert(localization.resolve(query: "pl", acceptLanguage: "sk").tag == "pl")
+/// assert(localization.resolve(cookie: "c=sk-SK|uic=sk-SK").tag == "sk")
+/// assert(localization.resolve(acceptLanguage: "de-AT, fr").tag == "en")
+/// ```
+public struct RequestLocalization {
+    /// The locales a request may be answered in.
+    public let supported: Locale[>..]
+
+    /// What a request is answered in when nothing it says is supported.
+    public let defaultLocale: Locale
+
+    public init(supported: Locale[>..], defaultLocale: Locale) {
+        self.supported = supported
+        self.defaultLocale = defaultLocale
+    }
+
+    /// The locales the localizer has messages in, its default locale the
+    /// default.
+    public init(_ localizer: Localizer) {
+        self.init(supported: localizer.locales, defaultLocale: localizer.defaultLocale)
+    }
+
+    /// The locale to answer in: the first of what the query's `culture`
+    /// names, the cookie (a tag, or ASP.NET's `c=…|uic=…`, whose `uic` is
+    /// taken) and the `Accept-Language` header's ranges, best first, that
+    /// matches a supported locale; else the default.
+    public fn resolve(query: String? = none, cookie: String? = none, acceptLanguage: String? = none) -> Locale {
+        if let tag = query {
+            if let found = self.match(tag.trimmed()) {
+                return found
+            }
+        }
+
+        if let value = cookie {
+            if let found = self.match(cookieLocale(value)) {
+                return found
+            }
+        }
+
+        if let header = acceptLanguage {
+            for range in RequestLocalization.languageRanges(header) {
+                if let found = self.match(range) {
+                    return found
+                }
+            }
+        }
+
+        return defaultLocale
+    }
+
+    /// The supported locale a tag comes to by RFC 4647's lookup: the tag,
+    /// then without its last part, until one is supported; none when none
+    /// is, or when the tag is no tag.
+    ///
+    /// ```sable
+    /// let localization = RequestLocalization(supported: [Locale.of("zh-Hant")!], defaultLocale: Locale.of("en")!)
+    /// assert(localization.match("zh-hant-TW")!.tag == "zh-Hant")
+    /// assert(localization.match("zh") == none && localization.match("*") == none)
+    /// ```
+    public fn match(_ tag: String) -> Locale? {
+        var parts: String[>..] = []
+        for part in tag.split('-') {
+            parts.append(part.toString())
+        }
+
+        while !parts.isEmpty {
+            if let locale = Locale.of(parts.joined(separator: "-")) {
+                for candidate in supported {
+                    if candidate.tag == locale.tag {
+                        return candidate
+                    }
+                }
+            }
+
+            _ = parts.removeLast()
+            // A singleton ('u', 'x') is never the last part left.
+            if let last = parts.last {
+                if last.count == 1 {
+                    _ = parts.removeLast()
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// An `Accept-Language` header's language ranges (RFC 9110 §12.5.4),
+    /// the most wanted first, in the order they are written among equals;
+    /// those with `q=0`, a `*`, and what cannot be read are left out.
+    ///
+    /// ```sable
+    /// assert(RequestLocalization.languageRanges("da, en-gb;q=0.8, en;q=0.7, *;q=0.5, fr;q=0") == ["da", "en-gb", "en"])
+    /// assert(RequestLocalization.languageRanges("en;q=0.5, sk") == ["sk", "en"])
+    /// ```
+    public static fn languageRanges(_ header: String) -> String[>..] {
+        var ranges: String[>..] = []
+        var qualities: F64[>..] = []
+        for item in header.split(',') {
+            let parts = item.split(';')
+            let range = parts[0].trimmed().toString()
+            if range.isEmpty || range == "*" {
+                continue
+            }
+
+            var quality = 1.0
+            for parameter in parts[1...] {
+                if let (name, value) = parameter.trimmed().splitOnce('=') {
+                    if name.trimmed().lowercased() == "q" {
+                        quality = (try? F64.parse(value.trimmed().toString())) ?? -1.0
+                    }
+                }
+            }
+
+            if quality > 0 && quality <= 1 {
+                ranges.append(range)
+                qualities.append(quality)
+            }
+        }
+
+        // The most wanted first; among equals, the first written.
+        var ordered: String[>..] = []
+        var taken = Bool[>..](repeating: false, count: ranges.count)
+        while ordered.count < ranges.count {
+            var best = -1
+            for i in 0..<ranges.count {
+                if !taken[i] && (best < 0 || qualities[i] > qualities[best]) {
+                    best = i
+                }
+            }
+
+            taken[best] = true
+            ordered.append(ranges[best])
+        }
+
+        return ordered
+    }
+}
+
+// The locale a cookie names: a tag, or ASP.NET's 'c=sk-SK|uic=sk-SK'.
+fn cookieLocale(_ value: String) -> String {
+    var culture = ""
+    var interface = ""
+    for part in value.split('|') {
+        if let (name, tag) = part.splitOnce('=') {
+            if name.trimmed() == "uic" {
+                interface = tag.trimmed().toString()
+            } else if name.trimmed() == "c" {
+                culture = tag.trimmed().toString()
+            }
+        }
+    }
+
+    if !interface.isEmpty {
+        return interface
+    }
+
+    return culture.isEmpty ? value.trimmed() : culture
+}

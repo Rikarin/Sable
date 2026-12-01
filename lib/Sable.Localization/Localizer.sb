@@ -1,0 +1,246 @@
+module Sable.Localization
+
+import Sable.Globalization
+import Sable.IO
+
+/// A program's messages in every locale it has them in, and the way from a
+/// locale asked for to one that has a message: .NET's IStringLocalizer with
+/// its resource files, Swift's `String(localized:)` with a string catalog.
+///
+/// A message is looked for in the locale asked for, then in the locales it
+/// falls back to, and last in the default locale: "sk-SK", then "sk", then
+/// "en" (`fallbackChain`). Each locale's messages are a `ResourceBundle` of
+/// Fluent resources, embedded in the program as text (`embedded`, which is
+/// what the typed accessors of `@localizable` use) or read from a directory
+/// beside it (`load`).
+///
+/// ```sable
+/// let localizer = try! Localizer.embedded(defaultLocale: "en", [
+///     ("en", "hello = Hello, { $name }!\nbye = Goodbye"),
+///     ("sk", "hello = Ahoj, { $name }!"),
+/// ])
+/// let slovak = Locale.of("sk-SK")!
+/// assert(localizer.format("hello", ["name": .Text("Jana")], locale: slovak) == "Ahoj, Jana!")
+/// assert(localizer.format("bye", locale: slovak) == "Goodbye")
+/// ```
+public struct Localizer {
+    /// Where every chain ends: the locale whose messages are complete.
+    public let defaultLocale: Locale
+    var bundles: ResourceBundle[>..]
+
+    /// The bundles, one a locale; a later bundle of a locale already there
+    /// takes its place.
+    public init(defaultLocale: Locale, bundles: ResourceBundle[>..] = []) {
+        self.defaultLocale = defaultLocale
+        self.bundles = []
+        for bundle in bundles {
+            add(bundle)
+        }
+    }
+
+    /// Resources embedded in the program as text, each a locale's tag and a
+    /// file's text; a locale's several files make one bundle. Syntax or
+    /// Duplicate, naming the locale and the file's place in the list, when
+    /// one is not Fluent or names a message twice.
+    ///
+    /// ```sable
+    /// let localizer = try! Localizer.embedded(defaultLocale: "en", [("en", "a = A"), ("en", "b = B")])
+    /// assert(localizer.format("b", locale: Locale.of("en")!) == "B")
+    /// do {
+    ///     _ = try Localizer.embedded(defaultLocale: "en", [("en", "a = A"), ("de", "a = {")])
+    ///     fail("the German text is not Fluent")
+    /// } catch {
+    ///     assert(error.description() == "de#2:1:6: an expression expected")
+    /// }
+    /// ```
+    public static fn embedded(defaultLocale: String, _ resources: (String, String)[>..]) throws(LocalizationError) -> Localizer {
+        guard let fallback = Locale.of(defaultLocale) else {
+            throw LocalizationError.NotFound(source: "the locale '\(defaultLocale)'")
+        }
+
+        var localizer = Localizer(defaultLocale: fallback)
+        for (i, (tag, text)) in resources.enumerated() {
+            let source = "\(tag)#\(i + 1)"
+            guard let locale = Locale.of(tag) else {
+                throw LocalizationError.NotFound(source: "the locale '\(tag)' of \(source)")
+            }
+
+            try localizer.add(FluentResource.parse(text, source: source), locale: locale)
+        }
+
+        return localizer
+    }
+
+    /// The resources in a directory, a locale to a file or to a directory
+    /// of files: `fr.ftl` and `fr-CA.ftl`, or `fr/main.ftl` and
+    /// `fr/errors.ftl`, or both. Files that do not end in `.ftl`, and names
+    /// that are no locale's tag, are left alone. NotFound when the directory
+    /// is not there; Unreadable, Syntax or Duplicate, with the file's path,
+    /// when one cannot be read.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.directory()
+    /// try! File.write(temp.path.appending("en.ftl"), "hello = Hello")
+    /// try! Directory.create(temp.path.appending("sk"))
+    /// try! File.write(temp.path.appending("sk/main.ftl"), "hello = Ahoj")
+    /// let localizer = try! Localizer.load(temp.path, defaultLocale: Locale.of("en")!)
+    /// assert(localizer.locales.map { $0.tag } == ["en", "sk"])
+    /// assert(localizer.format("hello", locale: Locale.of("sk")!) == "Ahoj")
+    /// ```
+    public static fn load(_ directory: FilePath, defaultLocale: Locale) throws(LocalizationError) -> Localizer {
+        var localizer = Localizer(defaultLocale: defaultLocale)
+        if !Directory.exists(directory) {
+            throw LocalizationError.NotFound(source: "\(directory)")
+        }
+
+        for name in try listed(directory) {
+            let path = directory.appending(name)
+            if Directory.exists(path) {
+                guard let locale = Locale.of(name) else {
+                    continue
+                }
+
+                for file in try listed(path) {
+                    if file.hasSuffix(".ftl") {
+                        try localizer.add(read(path.appending(file)), locale: locale)
+                    }
+                }
+            } else if name.hasSuffix(".ftl") {
+                guard let locale = Locale.of(name.trimmingSuffix(".ftl")) else {
+                    continue
+                }
+
+                try localizer.add(read(path), locale: locale)
+            }
+        }
+
+        return localizer
+    }
+
+    /// Adds the bundle, in place of one of its locale that is there.
+    public mutating fn add(_ bundle: ResourceBundle) {
+        for (i, existing) in bundles.enumerated() {
+            if existing.locale.tag == bundle.locale.tag {
+                bundles[i] = bundle
+                return
+            }
+        }
+
+        bundles.append(bundle)
+    }
+
+    /// Adds the resource to its locale's bundle, made if there is none;
+    /// Duplicate when the bundle has one of its messages.
+    public mutating fn add(_ resource: FluentResource, locale: Locale) throws(LocalizationError) {
+        for i in 0..<bundles.count {
+            if bundles[i].locale.tag == locale.tag {
+                try bundles[i].add(resource)
+                return
+            }
+        }
+
+        bundles.append(try ResourceBundle(locale: locale, [resource]))
+    }
+
+    /// The locales it has messages in, in the order they were added.
+    public var locales: Locale[>..] => bundles.map { $0.locale }
+
+    /// The bundle of exactly that locale (by its tag), if there is one.
+    public fn bundle(for locale: Locale) -> ResourceBundle? {
+        for bundle in bundles {
+            if bundle.locale.tag == locale.tag {
+                return bundle
+            }
+        }
+
+        return none
+    }
+
+    /// The locales a message is looked for in, in order, of those it has
+    /// bundles for: the locale, then without its region and its script
+    /// ("zh-Hant-TW", "zh-Hant", "zh"), then the default locale and its
+    /// language. Extensions and variants are no part of the way.
+    ///
+    /// ```sable
+    /// let localizer = try! Localizer.embedded(defaultLocale: "en-US", [("en-US", "a = A"), ("en", "a = A"), ("sk", "a = A")])
+    /// let chain = localizer.fallbackChain(Locale.of("sk-SK-u-nu-latn")!)
+    /// assert(chain.map { $0.tag } == ["sk", "en-US", "en"])
+    /// ```
+    public fn fallbackChain(_ locale: Locale) -> Locale[>..] {
+        var tags: String[>..] = []
+        for tag in candidates(locale) {
+            tags.append(tag)
+        }
+
+        for tag in candidates(defaultLocale) {
+            if !tags.contains(tag) {
+                tags.append(tag)
+            }
+        }
+
+        var chain: Locale[>..] = []
+        for tag in tags {
+            for bundle in bundles {
+                if bundle.locale.tag == tag {
+                    chain.append(bundle.locale)
+                }
+            }
+        }
+
+        return chain
+    }
+
+    /// The message (or `id.attribute`) in the first locale of the chain that
+    /// has it, with the arguments, and where it was found.
+    public fn localize(_ key: String, _ arguments: [String: MessageArgument] = [:], locale: Locale) -> LocalizedString {
+        for found in fallbackChain(locale) {
+            if let value = bundle(for: found)!.format(key, arguments) {
+                return LocalizedString(name: key, value: value, resourceNotFound: false, locale: found)
+            }
+        }
+
+        return LocalizedString(name: key, value: key, resourceNotFound: true, locale: none)
+    }
+
+    /// The message's text in the first locale of the chain that has it; its
+    /// name when none has it.
+    public fn format(_ key: String, _ arguments: [String: MessageArgument] = [:], locale: Locale) -> String {
+        return localize(key, arguments, locale: locale).value
+    }
+}
+
+// The tags a locale falls back through, most particular first.
+fn candidates(_ locale: Locale) -> String[>..] {
+    var tags: String[>..] = []
+    if let script = locale.script {
+        if let area = locale.region {
+            tags.append("\(locale.language)-\(script)-\(area)")
+        }
+
+        tags.append("\(locale.language)-\(script)")
+    } else if let area = locale.region {
+        tags.append("\(locale.language)-\(area)")
+    }
+
+    tags.append(locale.language)
+    return tags
+}
+
+fn listed(_ directory: FilePath) throws(LocalizationError) -> String[>..] {
+    do {
+        return try Directory.list(directory)
+    } catch {
+        throw LocalizationError.Unreadable(source: "\(directory)", reason: error.description())
+    }
+}
+
+fn read(_ path: FilePath) throws(LocalizationError) -> FluentResource {
+    var text = ""
+    do {
+        text = try File.read(path)
+    } catch {
+        throw LocalizationError.Unreadable(source: "\(path)", reason: error.description())
+    }
+
+    return try FluentResource.parse(text, source: "\(path)")
+}

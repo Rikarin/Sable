@@ -252,6 +252,25 @@ public sealed class OptionalAndUnionTests {
         Assert.Equal(ErrorCode.ERR_TypeMismatch, error.Code);
     }
 
+    // ---- Identity (#447) ------------------------------------------------------
+
+    [Fact]
+    public void IdentityTakesOptionalReferencesOnEitherSide() =>
+        AssertClean(
+            """
+            class Node { var parent: Node?, init() { parent = none } }
+            fn f(_ a: Node, _ b: Node?) -> Bool {
+                return a.parent === a && b === a && b !== b && a.parent === b && b === none
+            }
+            """
+        );
+
+    [Fact]
+    public void IdentityStillWantsReferences() {
+        var error = Assert.Single(ErrorsIn("fn f(_ a: Int?, _ b: Int?) -> Bool { return a === b }"));
+        Assert.Equal(ErrorCode.ERR_OperatorNotDefined, error.Code);
+    }
+
     // ---- Chains and T! (#152) -----------------------------------------------
 
     [Fact]
@@ -266,6 +285,51 @@ public sealed class OptionalAndUnionTests {
             }
             """
         );
+
+    // #438: a '.' after a link of the chain is still in it, reaching what
+    // the link holds; the chain is one optional at its end.
+    [Fact]
+    public void AChainContinuesThroughANonOptionalMember() =>
+        AssertClean(
+            """
+            struct Item { var number: Int }
+            final class Box {
+                let items: Item[>..]
+                init(_ items: Item[>..]) { self.items = items }
+                fn top() -> Item { return items[0] }
+            }
+            struct Pair { var box: Box }
+            fn first(_ box: Box?, _ pair: Pair?) -> Int {
+                let count: Int? = box?.items.count
+                let called: Int? = box?.top().number
+                let deep: Int? = pair?.box.items.count
+                return box?.items.first?.number ?? 0
+            }
+            """
+        );
+
+    // What a member gives optional itself is reached with '?.', and a
+    // parenthesised chain has ended, as in Swift.
+    [Theory]
+    [InlineData("box?.items.first.number")]
+    [InlineData("(box?.items).count")]
+    public void AChainDoesNotContinueThroughAnOptionalItGivesOrPastParentheses(string expression) {
+        var error = Assert.Single(
+            ErrorsIn(
+                $$"""
+                struct Item { var number: Int }
+                final class Box {
+                    let items: Item[>..]
+                    init(_ items: Item[>..]) { self.items = items }
+                }
+                fn f(_ box: Box?) {
+                    _ = {{expression}}
+                }
+                """
+            )
+        );
+        Assert.Equal(ErrorCode.ERR_NotOptional, error.Code);
+    }
 
     [Fact]
     public void ATupleElementReachedThroughAnOptionalIsOptional() =>

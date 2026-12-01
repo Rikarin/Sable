@@ -12,11 +12,14 @@ public sealed class CheckCommand : PackageCommand {
     public override string Usage => """
         usage: sable check [--features <a,b>] [--no-default-features] [--all-features] [-p <package>] [--locked]
                sable check <file.sb>
+               sable check <directory>
 
         Without a file, checks each target of the package in this directory or the nearest
         above it: its library, its binaries, and the files under tests/ and benches/ as
         'sable test' builds them, with the dev-dependencies. The lints run over the library
-        and the binaries. A file is checked alone, without the package.
+        and the binaries. A file is checked alone, without the package; a directory, its
+        files together, as one program: 'sable check lib/Sable.Core' checks the standard
+        library's own files, read from disk, and reports their warnings.
         """;
 
     public override int Run(IReadOnlyList<string> arguments) {
@@ -38,10 +41,50 @@ public sealed class CheckCommand : PackageCommand {
             return errors.Count == 0 ? 0 : 1;
         }
 
+        if (arguments is [var directory] && Directory.Exists(directory)) {
+            var (errors, warnings) = CheckDirectory(directory);
+            foreach (var diagnostic in errors.Concat(warnings)) {
+                Console.Error.WriteLine(diagnostic);
+                Console.Error.WriteLine();
+            }
+
+            DiagnosticDocs.WriteHint(Console.Error, errors.Concat(warnings));
+            return errors.Count == 0 ? 0 : 1;
+        }
+
         if (ParseBuildRequest(arguments) is not { } request) {
             return BadUsage();
         }
 
         return Guard(() => PackageBuilder.Check(LoadWorkspace(), Environment, request));
+    }
+
+    /// <summary>
+    ///     The errors and warnings of every source file under
+    ///     <paramref name="directory" />, checked together as one program, as
+    ///     a debug build is, each formatted against its file. A file of a
+    ///     standard library module — <c>lib/Sable.Core</c> read from disk —
+    ///     stands in for the embedded one of its name, in the library's
+    ///     workspace, so its warnings are its own program's: the library's
+    ///     own check, which a program that only uses the library never
+    ///     reports. A module's <c>generators/</c> are programs of their own,
+    ///     and a <c>package.sb</c> a manifest: neither is checked.
+    /// </summary>
+    public static (IReadOnlyList<string> Errors, IReadOnlyList<string> Warnings) CheckDirectory(string directory) {
+        var options = Pipeline.ParseOptionsFor(optimise: false);
+        var trees = new List<SyntaxTree>();
+        foreach (var path in Directory.GetFiles(directory, "*.sb", SearchOption.AllDirectories).Order(StringComparer.Ordinal)) {
+            var relative = Path.GetRelativePath(directory, path).Replace('\\', '/');
+            if (relative == "package.sb" || relative.StartsWith("generators/", StringComparison.Ordinal) || relative.Contains("/generators/", StringComparison.Ordinal)) {
+                continue;
+            }
+
+            var text = File.ReadAllText(path);
+            var name = Path.GetRelativePath(Directory.GetCurrentDirectory(), path).Replace('\\', '/');
+            var module = SourceHeader.Scan(text) is { } header ? header.Module : SyntaxTree.Parse(new SourceText(text, name), options).Header.Module;
+            trees.Add(SyntaxTree.Parse(new SourceText(text, name), CoreLibrary.IsStandardLibrary(module) ? options with { Workspace = "sable" } : options));
+        }
+
+        return trees.Count == 0 ? (["error: no .sb files under '" + directory + "'"], []) : Pipeline.Diagnose(trees);
     }
 }

@@ -25,10 +25,11 @@ UCD_VERSION below, run this, copy the five tests over, make the bidi
 subset again (tools/conformance/text/run.py <data> --subset), and run the
 Char, String and Sable.Text tests (tests/lib/Sable.Core/, tests/lib/Sable.Text/).
 
-It writes two files: lib/Sable.Core/UnicodeTables.sb, the properties of a
-scalar Char answers, and lib/Sable.Text/UnicodeTextTables.sb, what text
+It writes three files: lib/Sable.Core/UnicodeTables.sb, the properties of a
+scalar Char answers, lib/Sable.Text/UnicodeTextTables.sb, what text
 segmentation, normalization and the bidirectional algorithm need (described
-after the first's). The bidirectional algorithm's conformance tests
+after the first's), and lib/Sable.Drawing/ArabicFallbackTables.sb, the
+Arabic presentation forms OpenTypeShaper falls back on (described last). The bidirectional algorithm's conformance tests
 (BidiTest.txt, BidiCharacterTest.txt) are too big to commit:
 tools/conformance/text/run.py runs them, and a subset of them is committed.
 
@@ -118,6 +119,17 @@ the block's record for those bits. Blocks alike are kept once, code points
 past the last block that is not all zero have none (<name>Limit), and the
 blocks end in a line of padding, so that eight bytes can always be read.
 
+The Arabic fallback tables (Sable.Drawing), from UnicodeData.txt's
+decompositions tagged <initial>, <medial>, <final> and <isolated>, as
+HarfBuzz's gen-arabic-table.py makes its own:
+
+- arabicFormsTable: for each letter from arabicFormsFirst (U+0621) to
+  U+06D3, its four presentation forms (4 digits each, 0 for none).
+- arabicLigatureTable: the ligatures of the presentation forms HarfBuzz's
+  fallback makes (ARABIC_LIGATURES): a kind (0 three letters, 1 two, 2 two
+  marks), three components (the third 0 for two) and the ligature, sorted
+  by kind and first component.
+
 The bidirectional algorithm's benchmark has a port in C#
 (benchmarks/library/text-bidi/text-bidi.cs), as .NET has none a program can
 call; its tables are written into it, between the comments that say so, so
@@ -133,6 +145,7 @@ RECORDS_PER_LINE = 12
 TEXT_OUTPUT = "lib/Sable.Text/UnicodeTextTables.sb"
 DIGITS = "".join(chr(0x30 + i) for i in range(32))  # '0'..'O'
 OUTPUT = "lib/Sable.Core/UnicodeTables.sb"
+ARABIC_OUTPUT = "lib/Sable.Drawing/ArabicFallbackTables.sb"
 
 # The order Char.generalCategory's GeneralCategory cases are in.
 CATEGORIES = [
@@ -307,8 +320,10 @@ def case_table(name, mapping, special, what):
         else:
             pairs.append(digits64((code ^ mapped) >> 6, 1) + digits64((code ^ mapped) & 63, 1))
     # One shape for the three, so that one loop reads whichever it is given.
+    # A blank line between the two, where sable fmt puts one.
     return staged_table(name, values, f"{what}: what is added, modulo 2^16, + 2^16 for a special one.", shifts=(6,)) + (
-        "// The same for U+0080 to U+07FF, as the bits of the two bytes that change.\n"
+        "
+// The same for U+0080 to U+07FF, as the bits of the two bytes that change.\n"
         f"const {name}Pairs = {lines_literal([''.join(pairs) + '0' * 8])}\n"
     )
 
@@ -705,6 +720,104 @@ def text_tables(ucd):
     write_line_port(line_values)
 
 
+# ---- Sable.Drawing's Arabic fallback ----------------------------------------
+
+# The ligatures of presentation forms HarfBuzz's Arabic fallback shaping
+# makes (its gen-arabic-table.py), and the three of its own, in the Private
+# Use Area, that legacy fonts have glyphs for.
+ARABIC_LIGATURES = (
+    0xF2EE, 0xFC08, 0xFC0E, 0xFC12, 0xFC32, 0xFC3F, 0xFC40, 0xFC41, 0xFC42,
+    0xFC44, 0xFC4E, 0xFC5E, 0xFC60, 0xFC61, 0xFC62, 0xFC6A, 0xFC6D, 0xFC6F,
+    0xFC70, 0xFC73, 0xFC75, 0xFC86, 0xFC8F, 0xFC91, 0xFC94, 0xFC9C, 0xFC9D,
+    0xFC9E, 0xFC9F, 0xFCA1, 0xFCA2, 0xFCA3, 0xFCA4, 0xFCA8, 0xFCAA, 0xFCAC,
+    0xFCB0, 0xFCC9, 0xFCCA, 0xFCCB, 0xFCCC, 0xFCCD, 0xFCCE, 0xFCCF, 0xFCD0,
+    0xFCD1, 0xFCD2, 0xFCD3, 0xFCD5, 0xFCDA, 0xFCDB, 0xFCDC, 0xFCDD, 0xFD30,
+    0xFD88, 0xFEF5, 0xFEF6, 0xFEF7, 0xFEF8, 0xFEF9, 0xFEFA, 0xFEFB, 0xFEFC,
+    0xF201, 0xF211, 0xF2EE,
+)
+ARABIC_PUA_LIGATURES = [
+    ["F201", "", "", "", "", "<isolated> 0644 0644 0647"],
+    ["F211", "", "", "", "", "<initial> 0644 0645 062C"],
+    ["F2EE", "", "", "", "", "<isolated> 0020 064B 0651"],
+]
+ARABIC_FORMS = ["initial", "medial", "final", "isolated"]
+
+
+def arabic_fallback_tables(ucd):
+    """The presentation forms of each Arabic letter, and the ligatures of
+    them, as HarfBuzz's gen-arabic-table.py makes them from UnicodeData.txt."""
+    shapes, ligatures = {}, {}
+    rows = list(data_lines(os.path.join(ucd, "UnicodeData.txt"))) + ARABIC_PUA_LIGATURES
+    for fields in rows:
+        if not fields[5].startswith("<"):
+            continue
+        items = fields[5].split(" ")
+        shape, items = items[0][1:-1], tuple(int(x, 16) for x in items[1:])
+        c = int(fields[0], 16)
+        if shape not in ARABIC_FORMS:
+            continue
+        if len(items) != 1:
+            # A ligature of marks starts with a space and is in visual
+            # order: the space dropped, the marks reversed.
+            if items[0] == 0x20:
+                items, shape = items[:0:-1], None
+            if c not in ARABIC_LIGATURES:
+                continue
+            ligatures.setdefault(items, {})[shape] = c
+        else:
+            shapes.setdefault(items[0], {})[shape] = c
+
+    first, last = min(shapes), max(shapes)
+    forms = []
+    for u in range(first, last + 1):
+        forms.append("".join(digits(shapes.get(u, {}).get(shape, 0), 4) for shape in ARABIC_FORMS))
+
+    # Kind 0: three letters; 1: two letters; 2: two marks. The components
+    # are presentation forms (marks as they are), and a ligature of each
+    # first component keeps the order the file gives them.
+    kinds = [{}, {}, {}]
+    for key, by_shape in ligatures.items():
+        for shape, c in by_shape.items():
+            if shape is None:
+                kinds[2].setdefault(key[0], []).append((key[1], 0, c))
+                continue
+            if len(key) == 3:
+                order = {"isolated": ("initial", "medial", "final"), "final": ("medial", "medial", "final"),
+                         "initial": ("initial", "medial", "medial")}[shape]
+                liga = tuple(shapes[key[k]][order[k]] for k in range(3))
+                kinds[0].setdefault(liga[0], []).append((liga[1], liga[2], c))
+            else:
+                order = {"isolated": ("initial", "final"), "final": ("medial", "final"),
+                         "initial": ("initial", "medial")}[shape]
+                liga = tuple(shapes[key[k]][order[k]] for k in range(2))
+                kinds[1].setdefault(liga[0], []).append((liga[1], 0, c))
+    records = []
+    for kind, sets in enumerate(kinds):
+        for lead in sorted(sets):
+            for second, third, c in sets[lead]:
+                records.append(digits(kind, 1) + "".join(digits(v, 4) for v in (lead, second, third, c)))
+
+    header = (
+        "module Sable.Drawing\n\n"
+        f"// Generated by tools/unicode-tables.py from the Unicode Character Database\n"
+        f"// {UCD_VERSION}; do not edit. To regenerate, see that script.\n"
+        "// OpenTypeFallback.sb reads them, for a font without Arabic's forms in GSUB.\n\n"
+        f"// Records per line of each table: record r starts at byte r * width + r / {RECORDS_PER_LINE}.\n\n"
+        f"const arabicFormsFirst = 0x{first:04X}\n\n"
+    )
+    parts = [
+        table("arabicFormsTable", forms, 16,
+              f"The presentation forms of U+{first:04X} to U+{last:04X}: initial, medial, final and isolated, "
+              "0 for none."),
+        table("arabicLigatureTable", records, 17,
+              "The ligatures of presentation forms: a kind (0 three letters, 1 two, 2 two marks), "
+              "three components (0 for none) and the ligature."),
+    ]
+    with open(ARABIC_OUTPUT, "w", encoding="utf-8", newline="\n") as f:
+        f.write(header + "\n".join(parts))
+    print(f"wrote {ARABIC_OUTPUT}: {os.path.getsize(ARABIC_OUTPUT)} bytes")
+
+
 def main():
     ucd = sys.argv[1] if len(sys.argv) > 1 else "tools/unicode"
     category = general_categories(ucd)
@@ -770,6 +883,7 @@ def main():
     size = os.path.getsize(OUTPUT)
     print(f"wrote {OUTPUT}: {size} bytes")
     text_tables(ucd)
+    arabic_fallback_tables(ucd)
 
 
 if __name__ == "__main__":

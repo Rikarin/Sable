@@ -153,12 +153,24 @@ public sealed class ExpressionParserTests {
     [Fact]
     public void MovePrefixKeywordShadowsACallToAFunctionNamedMove() {
         // 'move' is a prefix operator, so 'move(x)' is a move of a parenthesised
-        // expression, not a call. Naming a function 'move' is not possible.
+        // expression, not a call.
         Assert.Equal(
             "(PrefixUnary move (Parenthesized (IdentifierName x)))",
             Parse("move(x)")
         );
     }
+
+    // #448: a labelled tuple, or one of several elements, moved and dropped
+    // is never meant; written against the 'move', it is a call to a function
+    // named so. Spaced, it is still the operator on a tuple.
+    [Theory]
+    [InlineData("move(child, to: i)", "(Invocation (IdentifierName move) (ArgumentList (Argument (IdentifierName child)) (Argument to (IdentifierName i))))")]
+    [InlineData("move(a, b)", "(Invocation (IdentifierName move) (ArgumentList (Argument (IdentifierName a)) (Argument (IdentifierName b))))")]
+    [InlineData("move()", "(Invocation (IdentifierName move) (ArgumentList))")]
+    [InlineData("f(move(a, b))", "(Invocation (IdentifierName f) (ArgumentList (Argument (Invocation (IdentifierName move) (ArgumentList (Argument (IdentifierName a)) (Argument (IdentifierName b)))))))")]
+    [InlineData("move (a, b)", "(PrefixUnary move (Tuple (TupleElement (IdentifierName a)) (TupleElement (IdentifierName b))))")]
+    public void MoveAgainstALabelledOrSeveralElementGroupIsACall(string source, string expected) =>
+        Assert.Equal(expected, Parse(source));
 
     [Fact]
     public void ParsesTrailingCommaInArgumentList() =>

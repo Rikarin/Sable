@@ -30,9 +30,19 @@ public sealed partial class SemanticModel {
     public SyntaxTree SyntaxTree { get; }
     public Compilation Compilation => _compilation;
 
-    /// <summary>Diagnostics from binding this file's bodies.</summary>
+    /// <summary>
+    ///     Diagnostics from binding this file's bodies, each anchored in this
+    ///     file unless it knows its own: a span is an offset into one file,
+    ///     and a list of every file's — <see cref="Compilation.GetAllDiagnostics" />
+    ///     — would otherwise leave a library body's in whichever file its
+    ///     reader guesses.
+    /// </summary>
     public IReadOnlyList<Diagnostic> GetDiagnostics() {
         EnsureBound();
+        for (var i = 0; i < _diagnostics.Count; i++) {
+            _diagnostics[i] = _diagnostics[i].AnchoredAt(SyntaxTree.Root);
+        }
+
         return _diagnostics;
     }
 
@@ -472,6 +482,15 @@ public sealed partial class SemanticModel {
             _diagnostics.AddRange(_compilation.CheckForeignSignature(function, written));
         }
 
+        if (declaration is FunctionDeclarationSyntax logged && Binder.LogMessageOf(logged) is { } logMessage) {
+            if (body is null && expressionBody is null) {
+                BindLogMessage(function, logged, logMessage, scope);
+                return;
+            }
+
+            _diagnostics.Add(Binder.LogMessageWithBody(logMessage));
+        }
+
         if (body is null && expressionBody is null) {
             return;
         }
@@ -664,10 +683,20 @@ public sealed partial class SemanticModel {
         _lazyBodies[setter] = new BoundBlock(at, [..locals], [..statements]);
     }
 
+    /// <summary>A <c>@logMessage</c> function's body, which logs its template (<see cref="Binder.BindLogMessage" />).</summary>
+    void BindLogMessage(FunctionSymbol function, FunctionDeclarationSyntax declaration, AttributeSyntax attribute, FileScope scope) {
+        var binder = NewBinder(scope, function);
+        if (binder.BindLogMessage(function, declaration, attribute) is { } body) {
+            _lazyBodies[function] = body;
+        }
+
+        Collect(binder);
+    }
+
     readonly Dictionary<FunctionSymbol, BoundBlock> _lazyBodies = [];
 
-    /// <summary>The body the compiler wrote for a lazy or observed property's getter or setter.</summary>
-    public BoundBlock? GetLazyBody(FunctionSymbol accessor) {
+    /// <summary>The body the compiler wrote for a lazy or observed property's getter or setter, or a <c>@logMessage</c> function.</summary>
+    public BoundBlock? GetWrittenBody(FunctionSymbol accessor) {
         EnsureBound();
         return _lazyBodies.GetValueOrDefault(accessor);
     }
@@ -889,15 +918,18 @@ public sealed partial class SemanticModel {
             : accessor.ParameterName.Text;
         // 'var area: F64 => width * height' is a getter whose keyword is not written: it is named 'get' all the same.
         return made[accessor] = Accessor(
-            _compilation, SyntaxFacts.GetText(accessor.Keyword.Kind) ?? accessor.Keyword.Text, owner, accessor, isGetter && accessor.Modifiers.Any(SyntaxKind.AsyncKeyword), parameterName, () => valueType
+            _compilation, SyntaxFacts.GetText(accessor.Keyword.Kind) ?? accessor.Keyword.Text, owner, accessor, isGetter && accessor.Modifiers.Any(SyntaxKind.AsyncKeyword), parameterName, () => valueType,
+            yields: YieldsInPlace(accessor)
         );
     }
 
     /// <summary>A property's or a subscript's accessor.</summary>
     /// <param name="valueName">What a setter calls its incoming value; null for a getter.</param>
     /// <param name="valueType">The type of the value it reads or writes.</param>
+    /// <param name="yields">A subscript's 'modify' that yields the value rather than giving a reference to it.</param>
     internal static FunctionSymbol Accessor(
-        Compilation compilation, string name, Symbol owner, AccessorSyntax? accessor, bool isAsync, string? valueName, Func<TypeSymbol> valueType
+        Compilation compilation, string name, Symbol owner, AccessorSyntax? accessor, bool isAsync, string? valueName, Func<TypeSymbol> valueType,
+        bool yields = false
     ) {
         var function = new FunctionSymbol(
             name,
@@ -927,12 +959,43 @@ public sealed partial class SemanticModel {
             parameters = parameters.Add(parameter);
         }
 
+        // A 'modify' that yields is given what the caller does with the
+        // value, to call where it yields: '(inout Value) -> ()'.
+        yields &= IsModify(name, owner);
+        if (yields) {
+            var parameter = new ParameterSymbol(YieldParameterName, null, function, accessor, parameters.Length);
+            parameter.TypeResolver = () => new FunctionTypeSymbol([valueType()], compilation.Core.Void) { InOutParameters = [true] };
+            parameters = parameters.Add(parameter);
+        }
+
         function.Parameters = parameters;
-        function.ReturnTypeResolver = IsModify(name, owner) ? () => new ReferenceTypeSymbol(valueType())
+        function.ReturnTypeResolver = yields ? () => compilation.Core.Void
+            : IsModify(name, owner) ? () => new ReferenceTypeSymbol(valueType())
             : valueName is null ? valueType
             : () => compilation.Core.Void;
         return function;
     }
+
+    /// <summary>
+    ///     What a yielding <c>modify</c> calls its hidden last parameter: what
+    ///     the caller does with the value, which <c>yield &amp;value</c> calls.
+    ///     No name a program can write.
+    /// </summary>
+    public const string YieldParameterName = "$yield";
+
+    /// <summary>
+    ///     A subscript's <c>modify</c> whose body yields: <c>yield &amp;value</c>
+    ///     once, between code that runs before the caller changes the value
+    ///     and code that runs after. Its value need not be kept as it is
+    ///     given: <c>Dictionary</c>'s <c>Value?</c> is a key's value or its
+    ///     absence, which the code after the yield stores or removes.
+    /// </summary>
+    internal static bool YieldsInPlace(AccessorSyntax accessor) =>
+        SyntaxFacts.IsModifyAccessor(accessor.Keyword) && accessor.Body is { } body && Binder.Yields(body);
+
+    /// <summary>Whether an accessor function is a subscript's <c>modify</c> that yields (<see cref="YieldsInPlace" />).</summary>
+    public static bool IsYieldingModify(FunctionSymbol accessor) =>
+        IsModify(accessor) && accessor.Parameters is [.., { Name: YieldParameterName }];
 
     /// <summary>
     ///     A subscript's <c>modify</c>: a mutating accessor that takes the

@@ -265,6 +265,104 @@ public sealed class ArcTests {
     }
 
     /// <summary>
+    ///     <c>let p = &amp;s.items[i]</c> only read through, while the array
+    ///     stays as it is, is a read: a read access and the element read in
+    ///     place, as <c>let p = s.items[i]</c> is, not a modify access and the
+    ///     element's address (#414) — of a field of a store a closure
+    ///     captured, of an inout parameter and of a local array. Written through, it stays the
+    ///     element's address.
+    /// </summary>
+    [Fact]
+    public void AnElementBoundByReferenceAndOnlyReadIsRead() {
+        var source = Program(
+            """
+            struct Heavy {
+                var a: Int = 1
+                var l0: Int[>..] = []
+                var l1: Int[>..] = []
+            }
+
+            final class Store {
+                var items: Heavy[>..] = []
+            }
+
+            fn run(_ body: () -> Int) -> Int {
+                return body()
+            }
+
+            fn captured() -> Int {
+                let s = Store()
+                s.items.append(Heavy())
+                s.items.append(Heavy(a: 2, l0: [1, 2, 3], l1: []))
+                return run {
+                    var sum = 0
+                    var i = 0
+                    while i < s.items.count {
+                        let p = &s.items[i]
+                        sum += p.a
+                        i += 1
+                    }
+                    return sum
+                }
+            }
+
+            fn lent(_ items: inout Heavy[>..]) -> Int {
+                var sum = 0
+                var i = 0
+                while i < items.count {
+                    let p = &items[i]
+                    if p.a > 1 {
+                        sum += p.l0.count
+                    }
+                    sum += p.a
+                    i += 1
+                }
+                return sum
+            }
+
+            fn local(_ n: Int) -> Int {
+                var items: Heavy[>..] = []
+                var i = 0
+                while i < n {
+                    items.append(Heavy(a: i, l0: [i], l1: []))
+                    i += 1
+                }
+                let p = &items[n - 1]
+                return p.a + p.l0[0]
+            }
+
+            fn written() -> Int {
+                var items = [Heavy(), Heavy()]
+                let p = &items[1]
+                p.a = 5
+                return items[1].a
+            }
+            """,
+            """
+                var items: Heavy[>..] = [Heavy(), Heavy(a: 2, l0: [1, 2, 3], l1: [])]
+                print("\(captured()) \(lent(&items)) \(local(4)) \(written())")
+            """
+        );
+        Assert.Equal("3 6 6 5\n", AssertAgree(source).Stdout);
+
+        foreach (var (mode, optimised) in new[] { (GenericsMode.Specialised, false), (GenericsMode.Specialised, true), (GenericsMode.Unspecialised, false) }) {
+            using var generics = SilGen.UseGenerics(mode);
+            var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: optimised).Sil!);
+            string Of(string function) => sil.Split($"sil @Test.{function} ")[1].Split("\n}")[0];
+            foreach (var function in new[] { "captured$closure0", "lent", "local" }) {
+                var body = Of(function);
+                Assert.True(Regex.IsMatch(body, """alloc_stack \[unmanaged\] \$Test.Heavy, var "p"(?!\w)"""), $"{mode} {optimised}\n{body}");
+                Assert.Contains("builtin \"array_get_borrowed\"", body, StringComparison.Ordinal);
+                Assert.DoesNotContain("builtin \"array_element_addr", body, StringComparison.Ordinal);
+                Assert.DoesNotContain("builtin \"access_check_modify\"", body, StringComparison.Ordinal);
+            }
+
+            // Written through: the element's address.
+            Assert.Contains("builtin \"array_element_addr\"", Of("written"), StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
     ///     <c>let p = items[i]</c> of a struct of several references, only
     ///     read while the array stays as it is, holds the element where the
     ///     array does, as <c>items[i].a</c> reads it: no copy, no destroy, in

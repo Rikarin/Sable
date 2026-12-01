@@ -235,6 +235,32 @@ fn main() {
         );
 
     /// <summary>
+    ///     Standard input read as bytes, through <c>Console.standardInput</c>
+    ///     and a small <c>BufferedReader</c>, sees the input in the interpreter
+    ///     as natively (#437), a character of two bytes split across reads.
+    /// </summary>
+    [Fact]
+    public void StandardInputIsReadAsBytes() =>
+        Assert.Equal(
+            "got a\ngot bé\ngot \ngot last\n",
+            AssertAgree(
+                """
+                module P
+                import Sable.IO
+
+                @main
+                fn main() {
+                    var input = BufferedReader(Console.standardInput, capacity: 3)
+                    while let line = try! input.readLine() {
+                        print("got " + line)
+                    }
+                }
+                """,
+                input: "a\nbé\n\nlast"
+            ).Stdout
+        );
+
+    /// <summary>
     ///     Sable.IO over the runtime's calls: files, directories, paths, the
     ///     standard streams and the environment — the same answers natively
     ///     and interpreted, from the same directory and the same input.

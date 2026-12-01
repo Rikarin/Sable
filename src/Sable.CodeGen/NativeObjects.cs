@@ -69,6 +69,10 @@ public static class NativeObjects {
                 return new(false, output);
             }
 
+            if (DroppedDebugInfo(output)) {
+                return new(false, $"error: the compiler wrote debug information clang could not use, and clang dropped all of it from the object (a compiler bug):\n{output}");
+            }
+
             File.Move(temporary, objectPath, overwrite: true);
             return new(true, output);
         } finally {
@@ -76,6 +80,16 @@ public static class NativeObjects {
             File.Delete(temporary);
         }
     }
+
+    /// <summary>
+    ///     Whether clang said it dropped a unit's debug information: what its
+    ///     IR verifier rejects (a subprogram two functions share, a location
+    ///     outside its function's scope) it strips, says so in a warning no
+    ///     <c>-W</c> flag turns into an error, and goes on to write an object
+    ///     with no debug information at all.
+    /// </summary>
+    static bool DroppedDebugInfo(string clangOutput) =>
+        clangOutput.Contains("warning: ignoring invalid debug info in ", StringComparison.Ordinal);
 
     /// <summary>Compiles the runtime's C source to an object file for the options' target.</summary>
     public static NativeBuildResult CompileRuntime(string objectPath, NativeOptions options) {

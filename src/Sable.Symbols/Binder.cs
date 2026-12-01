@@ -1609,6 +1609,12 @@ public sealed partial class Binder {
             body = BindFunctionBody(function, block);
         } else if (declaration.ExpressionBody is { } expression) {
             body = BindExpressionBody(function, expression);
+        } else if (LogMessageOf(declaration) is { } logMessage) {
+            body = BindLogMessage(function, declaration, logMessage);
+        }
+
+        if ((declaration.Body is not null || declaration.ExpressionBody is not null) && LogMessageOf(declaration) is { } written) {
+            ReportLogMessageWithBody(written);
         }
 
         ExitNestedBody(outerNarrowing);
@@ -4005,10 +4011,15 @@ public sealed partial class Binder {
         var optionalChain = false;
 
         if (receiverType is OptionalTypeSymbol optional) {
+            // 'a?.items.first': a '.' after a link of the chain is still in
+            // the chain, reaching what the link holds, as in Swift (#438).
+            var throughChain = syntax.OperatorToken.Kind == SyntaxKind.QuestionDotToken
+                || ContinuesChain(syntax.Expression, receiver);
+
             // The optional's own members, lib/Sable.Core/Optional.sb's, are
             // reached with '.': 'p.map(f)' maps the optional, where 'p?.map'
             // would map what it holds.
-            if (syntax.OperatorToken.Kind != SyntaxKind.QuestionDotToken
+            if (!throughChain
                 && LookupMember(optional, name) is { } own) {
                 var ownMembers = own.Members.Where(static m => !IsStaticMember(m)).ToList();
                 if (ownMembers.Count > 0) {
@@ -4020,7 +4031,7 @@ public sealed partial class Binder {
 
             // Optionality is in the type system, so reaching through it is
             // written down: 'p?.x', not 'p.x'. docs/03 §3.7.
-            if (syntax.OperatorToken.Kind != SyntaxKind.QuestionDotToken) {
+            if (!throughChain) {
                 _diagnostics.Error(
                     ErrorCode.ERR_NotOptional,
                     syntax.OperatorToken.Span,
@@ -4178,6 +4189,24 @@ public sealed partial class Binder {
             _ => member,
         };
     }
+
+    /// <summary>
+    ///     True when <paramref name="receiver" /> is optional only because a
+    ///     <c>?.</c> before it made it so: a link of a chain whose member is
+    ///     not optional itself, written without parentheses. A <c>.</c> after
+    ///     it continues the chain: <c>a?.items.first</c> is items' first, and
+    ///     <c>(a?.items).first</c> the optional's, as in Swift.
+    /// </summary>
+    bool ContinuesChain(ExpressionSyntax written, BoundExpression receiver) =>
+        written is not ParenthesizedExpressionSyntax
+        && receiver switch {
+            BoundFieldAccess { FlattensChain: false, Receiver.Type: OptionalTypeSymbol } => true,
+            BoundConversion { ConversionKind: ConversionKind.OptionalWrap, Operand: BoundCall { Receiver.Type: OptionalTypeSymbol } call } =>
+                !(call.Function.ContainingSymbol is NamedTypeSymbol owner && ReferenceEquals(owner.OriginalDefinition, Core.Optional)),
+            BoundTupleElementAccess { Receiver.Type: OptionalTypeSymbol { UnderlyingType: TupleTypeSymbol tuple } } element =>
+                tuple.ElementTypes[element.Index] is not OptionalTypeSymbol,
+            _ => false,
+        };
 
     /// <summary>
     ///     A static member of P's on an <c>any P.Type</c>: of the type the
@@ -4351,9 +4380,10 @@ public sealed partial class Binder {
     /// <summary>
     ///     True for an argument that waits for its parameter's type and could
     ///     not be bound to it whatever is in it: an array literal where a
-    ///     struct, a class or a union is wanted, a dictionary literal where a
-    ///     value that is no dictionary is, a leading dot where an array is, or
-    ///     where the type has no member of its name.
+    ///     struct, a class, a union or a builtin type as String is wanted, a
+    ///     dictionary literal where a value that is no dictionary is, a
+    ///     leading dot where an array is, or where the type has no member of
+    ///     its name.
     ///     <c>on([.Interrupt, .Quit])</c> means the <c>on</c> that takes
     ///     an array, and <c>on(.Interrupt)</c> the other; <c>.decimal</c> is
     ///     of the one whose type has a <c>decimal</c>.
@@ -4376,7 +4406,7 @@ public sealed partial class Binder {
         }
 
         return argument switch {
-            ArrayExpressionSyntax => type is NamedTypeSymbol { IsFlags: false, TypeKind: TypeKind.Struct or TypeKind.Class or TypeKind.Union or TypeKind.Enum },
+            ArrayExpressionSyntax => type is NamedTypeSymbol { IsFlags: false, TypeKind: TypeKind.Struct or TypeKind.Class or TypeKind.Union or TypeKind.Enum or TypeKind.Builtin },
             DictionaryExpressionSyntax => type is ArrayTypeSymbol or FunctionTypeSymbol or TupleTypeSymbol
                 || type is NamedTypeSymbol { TypeKind: TypeKind.Struct or TypeKind.Class or TypeKind.Union or TypeKind.Enum or TypeKind.Builtin } named && !Core.IsDictionary(named),
             ImplicitMemberAccessExpressionSyntax member => LacksMember(member),
@@ -5844,7 +5874,9 @@ public sealed partial class Binder {
             : InitializerOwnerTypeParameters(group, outer);
 
         try {
-            return BindResolvedCall(syntax, group, arguments, labels, syntaxes, expectedType, outer);
+            var call = BindResolvedCall(syntax, group, arguments, labels, syntaxes, expectedType, outer);
+            CheckLogTemplate(call);
+            return call;
         } finally {
             _ownerTypeParameters = savedOwner;
         }
@@ -6699,9 +6731,18 @@ public sealed partial class Binder {
             ? extension.Unmet(substitution, _conversions.Equivalence)
             : null;
 
-    /// <summary>How many of a call's arguments leave out a label their parameter has.</summary>
-    static int LabelsLeftOut(FunctionSymbol function, ImmutableArray<string?> labels) =>
-        function.Parameters.Zip(labels).Count(static p => p.Second is null && p.First.Label != "_");
+    /// <summary>How many of a call's arguments leave out a label the parameter each is passed to (<see cref="Align" />) has.</summary>
+    static int LabelsLeftOut(FunctionSymbol function, ImmutableArray<string?> labels) {
+        var slots = Align(function, labels, labels.Length);
+        var leftOut = 0;
+        for (var i = 0; i < slots.Length; i++) {
+            if (labels[i] is null && slots[i] < function.Parameters.Length && function.Parameters[slots[i]].Label != "_") {
+                leftOut++;
+            }
+        }
+
+        return leftOut;
+    }
 
     /// <summary>
     ///     What a type says where <paramref name="inferrable" /> are to be
@@ -7605,7 +7646,23 @@ public sealed partial class Binder {
                 // parameters after it that need one, as a trailing closure
                 // would: 'cast(ray, { … })' of 'cast(_ ray: Ray, within:
                 // F32 = .infinity, _ visit: (Hit) -> Bool)' leaves 'within'
+                // its default. It passes over such parameters, too, to reach
+                // a parameter that asks for no label, when the arguments left
+                // are no more than the parameters from there on that ask for
+                // none: 'E("a", [1, 2])' of 'init(_ name: String, tags:
+                // String[>..] = [], _ children: Int[>..] = [])' leaves 'tags'
                 // its default.
+                var reach = next;
+                while (reach < parameters.Length - 1
+                       && parameters[reach] is { HasDefaultValue: true, IsDeclared: true, IsVariadic: false, Label: not "_" }) {
+                    reach++;
+                }
+
+                if (reach > next && parameters[reach].Label == "_" && Unlabelled(parameters, reach) is var unlabelled
+                    && (unlabelled < 0 || count - i <= unlabelled)) {
+                    next = reach;
+                }
+
                 while (next < parameters.Length - 1
                        && parameters[next] is { HasDefaultValue: true, IsDeclared: true, IsVariadic: false, Label: not "_" }
                        && count - i <= Needed(parameters, next + 1)) {
@@ -7637,6 +7694,23 @@ public sealed partial class Binder {
             }
 
             return needed;
+        }
+
+        // The parameters from 'from' on that ask for no label; with a
+        // variadic one among them, which takes what is left, -1.
+        static int Unlabelled(ImmutableArray<ParameterSymbol> parameters, int from) {
+            var unlabelled = 0;
+            for (var p = from; p < parameters.Length; p++) {
+                if (parameters[p].Label == "_") {
+                    if (parameters[p].IsVariadic) {
+                        return -1;
+                    }
+
+                    unlabelled++;
+                }
+            }
+
+            return unlabelled;
         }
 
         static bool ResemblesFunction(TypeSymbol type) =>
@@ -9923,6 +9997,11 @@ public sealed partial class Binder {
             );
         }
 
+        // 'wide ? [3, 1, 1, 1] : [2, 1, 1, 1]' where an 'Int[4]' is wanted:
+        // each array literal is one, as it would be alone.
+        whenTrue = AsWantedArray(whenTrue, expectedType);
+        whenFalse = AsWantedArray(whenFalse, expectedType);
+
         var type = whenTrue.Type;
         if (!whenFalse.Type.Equals(type)) {
             if (_conversions.HasImplicitConversion(whenFalse.Type, type, IsLiteral(whenFalse))) {
@@ -9943,6 +10022,17 @@ public sealed partial class Binder {
 
         return new BoundConditional(syntax, type, condition, whenTrue, whenFalse);
     }
+
+    /// <summary>
+    ///     An array literal in an arm, converted to the array type the context
+    ///     wants: it has no length or storage kind of its own, so
+    ///     <c>[1, 0]</c> is the <c>F64[2]</c> asked for, not an <c>F64[]</c>.
+    /// </summary>
+    BoundExpression AsWantedArray(BoundExpression arm, TypeSymbol? expectedType) =>
+        arm is BoundArray && expectedType is ArrayTypeSymbol wanted && !arm.Type.Equals(wanted) && !arm.Type.IsError
+        && _conversions.HasImplicitConversion(arm.Type, wanted, true)
+            ? Convert(arm, wanted, arm.Syntax)
+            : arm;
 
     static bool IsImplicitMember(ExpressionSyntax expression) =>
         Unparenthesised(expression) is ImplicitMemberAccessExpressionSyntax or InvocationExpressionSyntax { Expression: ImplicitMemberAccessExpressionSyntax };
@@ -10448,6 +10538,15 @@ public sealed partial class Binder {
             return new BoundBinaryOperator(syntax, Core.Bool, kind, left, right);
         }
 
+        // 'parent === none': the none is the other side's optional.
+        if (kind is BinaryOperatorKind.ReferenceEqual or BinaryOperatorKind.ReferenceNotEqual) {
+            if (IsNone(right) && left.Type is OptionalTypeSymbol) {
+                right = Convert(right, left.Type, right.Syntax);
+            } else if (IsNone(left) && right.Type is OptionalTypeSymbol) {
+                left = Convert(left, right.Type, left.Syntax);
+            }
+        }
+
         if (kind is BinaryOperatorKind.Equal or BinaryOperatorKind.NotEqual
             && StructuralEquality(syntax, kind, left, right, operatorToken) is { } structural) {
             return structural;
@@ -10617,8 +10716,10 @@ public sealed partial class Binder {
                     ? Core.Bool
                     : null,
 
+            // 'a === b' on class references, either optional, as Swift's on
+            // 'AnyObject?': none is identical only to none (#447).
             BinaryOperatorKind.ReferenceEqual or BinaryOperatorKind.ReferenceNotEqual =>
-                left.IsReferenceType && right.IsReferenceType ? Core.Bool : null,
+                IsIdentityOperand(left) && IsIdentityOperand(right) ? Core.Bool : null,
 
             BinaryOperatorKind.LogicalAnd or BinaryOperatorKind.LogicalOr =>
                 left.Equals(Core.Bool) && right.Equals(Core.Bool) ? Core.Bool : null,
@@ -10705,6 +10806,10 @@ public sealed partial class Binder {
         || type is NamedTypeSymbol { TypeKind: TypeKind.Union } union
         && union.Members.OfType<UnionCaseSymbol>().All(static c => !c.HasPayload)
         || type is TupleTypeSymbol tuple && tuple.ElementTypes.All(HasBuiltinEquality);
+
+    /// <summary>What <c>===</c> compares: a class reference, or an optional one.</summary>
+    static bool IsIdentityOperand(TypeSymbol type) =>
+        (type is OptionalTypeSymbol optional ? optional.UnderlyingType : type).IsReferenceType;
 
     bool IsBuiltinOperand(TypeSymbol type) =>
         Core.IsNumeric(type) || type.Equals(Core.String) || type.Equals(Core.Bool) || type.Equals(Core.Char)
@@ -11830,7 +11935,8 @@ public sealed partial class Binder {
                         sawValue = true;
 
                         if (!value.Type.Equals(resultType)) {
-                            if (_conversions.HasImplicitConversion(value.Type, resultType, value is BoundLiteral)) {
+                            // An array literal bends as a number does: '[1, 0]' is the 'F64[2]' wanted.
+                            if (_conversions.HasImplicitConversion(value.Type, resultType, IsLiteral(value))) {
                                 value = Convert(value, resultType, expression);
                             } else {
                                 _diagnostics.Error(

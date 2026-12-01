@@ -169,11 +169,22 @@ public sealed record NativeTarget {
     public int PointerBits => Arch == "wasm32" ? 32 : 64;
 
     /// <summary>
+    ///     Whether a program runs more than one thread: everywhere but WASI
+    ///     without its threads, <c>wasm32-wasip1-threads</c> (WASI's
+    ///     <c>wasi_thread_spawn</c> under wasi-libc's pthreads), which is
+    ///     compiled with atomics and linked with a shared memory the module
+    ///     imports, as an engine with threads (<c>wasmtime run -W threads=y
+    ///     -S threads=y</c>) gives each thread's instance.
+    /// </summary>
+    public bool HasThreads => Platform != NativePlatform.Wasi || Given.ToLowerInvariant().Split('-').Skip(1).Contains("threads");
+
+    /// <summary>
     ///     Whether the runtime can be built for it, and so an executable
     ///     linked: the runtime's platform layer (threads, a trap's backtrace,
     ///     files, processes) is POSIX on macOS and Linux, Win32 on Windows,
-    ///     and WASI's on WebAssembly, with one thread and no sockets or
-    ///     processes (runtime/platform_wasi.c).
+    ///     and WASI's on WebAssembly, with one thread unless it has
+    ///     <see cref="HasThreads" />, and no sockets or processes
+    ///     (runtime/platform_wasi.c).
     /// </summary>
     /// <remarks>
     ///     iOS's and Android's are POSIX's, with what their systems keep from
@@ -340,10 +351,16 @@ public sealed record NativeTarget {
     ///     Microsoft's compiler links it by default: the Universal C Runtime
     ///     is the system's, and a program carries none of it.
     /// </summary>
-    /// <remarks>On macOS the triple says the oldest version to build for, so it is given for the host too.</remarks>
+    /// <remarks>
+    ///     On macOS the triple says the oldest version to build for, so it is
+    ///     given for the host too. WASI with threads is <c>-pthread</c>, which
+    ///     a newer clang implies by the triple: atomics and bulk memory in
+    ///     what it compiles, and a shared memory where it links.
+    /// </remarks>
     public IReadOnlyList<string> ClangFlags => [
         ..IsHost && Platform != NativePlatform.MacOS ? [] : new[] { "--target=" + Triple },
         ..Platform == NativePlatform.Windows ? new[] { "-fms-runtime-lib=dll" } : [],
+        ..Platform == NativePlatform.Wasi && HasThreads ? new[] { "-pthread" } : [],
     ];
 
     public override string ToString() => Triple;

@@ -11,6 +11,14 @@ public sealed class FormatterRuleTests {
         Assert.Equal(formatted, SyntaxFormatter.Format(formatted));
     }
 
+    // #448: a call to a method named 'move' stays a call; 'move (x, to: i)'
+    // was the operator on a tuple.
+    [Fact]
+    public void ACallToAMethodNamedMoveStaysACall() =>
+        AssertFormats(
+            "fn f() {\n    move(child, to: target)\n}\n",
+            "fn f() {\n    move(child, to: target)\n}\n");
+
     [Fact]
     public void ElseIfStaysOnTheLineOfTheBrace() =>
         AssertFormats(

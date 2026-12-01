@@ -46,6 +46,7 @@ public sealed class TargetTests {
     [InlineData("x86_64-pc-windows-msvc", "x86_64", "windows", 64, ".exe")]
     [InlineData("wasm32-wasi", "wasm32", "wasi", 32, ".wasm")]
     [InlineData("wasm32-unknown-wasip1", "wasm32", "wasi", 32, ".wasm")]
+    [InlineData("wasm32-wasip1-threads", "wasm32", "wasi", 32, ".wasm")]
     public void ATripleNamesItsArchitectureAndSystem(string triple, string arch, string os, int pointerBits, string suffix) {
         var target = NativeTarget.Parse(triple, out var error);
         Assert.True(target is not null, error);
@@ -78,6 +79,31 @@ public sealed class TargetTests {
         Assert.Equal(ParseOptions.HostArch, NativeTarget.Host.Arch);
         Assert.Equal(["--target=x86_64-unknown-linux-gnu"], NativeTarget.Of("x86_64-unknown-linux-gnu").ClangFlags);
         Assert.Equal(["--target=aarch64-pc-windows-msvc", "-fms-runtime-lib=dll"], NativeTarget.Of("aarch64-pc-windows-msvc").ClangFlags);
+    }
+
+    /// <summary>
+    ///     WASI has threads where its triple says so (wasi-threads): compiled
+    ///     with atomics, as clang's <c>-pthread</c> has it, and linked with a
+    ///     shared memory the module imports, for the engine to give each
+    ///     thread's instance; every other system has them.
+    /// </summary>
+    [Theory]
+    [InlineData("wasm32-wasi", false)]
+    [InlineData("wasm32-unknown-wasip1", false)]
+    [InlineData("wasm32-wasip1-threads", true)]
+    [InlineData("wasm32-unknown-wasip1-threads", true)]
+    [InlineData("x86_64-unknown-linux-gnu", true)]
+    public void WasiHasThreadsWhereItsTripleSaysSo(string triple, bool threads) {
+        var target = NativeTarget.Of(triple);
+        Assert.Equal(threads, target.HasThreads);
+        var wasiThreads = threads && target.Platform == NativePlatform.Wasi;
+        Assert.Equal(wasiThreads, target.ClangFlags.Contains("-pthread"));
+        var link = NativeBuild.CrossLinkFlags(target, NativeOptions.Of(true, false) with { Target = target });
+        Assert.Equal(wasiThreads, link.Contains("-Wl,--import-memory"));
+        Assert.Equal(wasiThreads, link.Contains("-Wl,--max-memory=4294967296"));
+        if (target.Platform == NativePlatform.Wasi && CanBuild && target.Describe() is { FunctionAttributes: { } attributes }) {
+            Assert.Equal(threads, attributes.Contains("+atomics", StringComparison.Ordinal));
+        }
     }
 
     // ---- The IR ------------------------------------------------------------
@@ -114,6 +140,7 @@ public sealed class TargetTests {
     [InlineData("x86_64-apple-darwin")]
     [InlineData("x86_64-pc-windows-msvc")]
     [InlineData("wasm32-wasi")]
+    [InlineData("wasm32-wasip1-threads")]
     [InlineData("arm64-apple-ios-simulator")]
     [InlineData("aarch64-apple-ios")]
     [InlineData("aarch64-linux-android")]
@@ -252,6 +279,85 @@ public sealed class TargetTests {
         var given = NativeOptions.Of(true, false) with { Target = wasi, Sysroot = "/somewhere" };
         Assert.Equal(["--sysroot=/somewhere"], NativeBuild.SysrootFlags(given));
         Assert.Contains("|/somewhere|", given.Key, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    ///     A build for Windows from another machine (#397, docs/05 §5.2.15):
+    ///     its sysroot is Microsoft's C runtime and Windows SDK as xwin's
+    ///     winsysroot style lays them out, which clang takes as
+    ///     <c>/winsysroot</c>; the link is lld-link's, against the sysroot's
+    ///     libraries, with the target's compiler-rt builtins. Checked on
+    ///     clang's command line (<c>-###</c>) against a sysroot of empty
+    ///     directories: nothing is downloaded, compiled or linked.
+    /// </summary>
+    [Fact]
+    public void AWindowsSysrootIsLinkedThroughLldLink() {
+        var target = NativeTarget.Of("x86_64-pc-windows-msvc");
+        var root = Directory.CreateTempSubdirectory("sable-winsysroot-");
+        try {
+            var msvc = Path.Combine(root.FullName, "VC", "Tools", "MSVC", "14.44.35207");
+            var kits = Path.Combine(root.FullName, "Windows Kits", "10");
+            foreach (var directory in (string[])[
+                Path.Combine(msvc, "include"), Path.Combine(msvc, "lib", "x64"),
+                Path.Combine(kits, "Include", "10.0.26100.0", "ucrt"), Path.Combine(kits, "Include", "10.0.26100.0", "um"), Path.Combine(kits, "Include", "10.0.26100.0", "shared"),
+                Path.Combine(kits, "Lib", "10.0.26100.0", "ucrt", "x64"), Path.Combine(kits, "Lib", "10.0.26100.0", "um", "x64"),
+                Path.Combine(root.FullName, "clang_rt"),
+            ]) {
+                Directory.CreateDirectory(directory);
+            }
+
+            var builtins = Path.Combine(root.FullName, "clang_rt", "clang_rt.builtins-x86_64.lib");
+            File.WriteAllText(builtins, "");
+            var options = NativeOptions.Of(true, false) with { Target = target, Sysroot = root.FullName };
+            Assert.Equal(["-Xmicrosoft-windows-sys-root", root.FullName], NativeBuild.SysrootFlags(options));
+            Assert.Contains("|" + root.FullName + "|", options.Key, StringComparison.Ordinal);
+            Assert.True(NativeBuild.LinksBitcodeFor(target));
+            Assert.Equal(builtins, NativeBuild.WindowsBuiltins(target, root.FullName));
+            var cross = NativeBuild.CrossLinkFlags(target, options);
+            if (NativeTarget.Host.Platform != NativePlatform.Windows) {
+                // This machine's builtins are not Windows's: the target's alone.
+                Assert.Equal([builtins], cross);
+                Assert.DoesNotContain(NativeBuild.LinkFlags(options, target.Platform), static f => f.Contains("clang_rt", StringComparison.Ordinal));
+            }
+
+            Assert.Contains("lld-link", NativeBuild.NoLinker(target), StringComparison.Ordinal);
+            Assert.Contains("winsysroot", NativeBuild.NoSysroot(target, root.FullName), StringComparison.Ordinal);
+            if (!CanBuild) {
+                return;
+            }
+
+            var program = Path.Combine(root.FullName, "program.obj");
+            File.WriteAllText(program, "");
+            // -### says the commands on its standard error, and nothing else.
+            var start = new ProcessStartInfo(NativeBuild.CompilerPath) { RedirectStandardError = true };
+            foreach (var argument in (string[])[
+                "-###", ..target.ClangFlags, ..NativeBuild.SysrootFlags(options), program, "-o", Path.Combine(root.FullName, "program.exe"),
+                ..NativeBuild.LinkFlags(options, target.Platform), ..cross,
+            ]) {
+                start.ArgumentList.Add(argument);
+            }
+
+            using var clang = Process.Start(start)!;
+            var said = clang.StandardError.ReadToEnd();
+            clang.WaitForExit();
+            // The flag is newer than some runners' clang (Ubuntu 24.04's 18): there is nothing to check.
+            if (said.Contains("unknown argument: '-Xmicrosoft-windows-sys-root'", StringComparison.Ordinal)) {
+                return;
+            }
+
+            Assert.True(clang.ExitCode == 0, said);
+
+            // -### quotes each argument, its backslashes doubled.
+            var link = said.Split('\n').Single(static l => l.Contains("-out:", StringComparison.Ordinal)).Replace(@"\\", @"\", StringComparison.Ordinal);
+            Assert.Contains("lld-link", link, StringComparison.Ordinal);
+            Assert.Contains("-libpath:" + Path.Combine(msvc, "lib", "x64"), link, StringComparison.Ordinal);
+            Assert.Contains("-libpath:" + Path.Combine(kits, "Lib", "10.0.26100.0", "ucrt", "x64"), link, StringComparison.Ordinal);
+            Assert.Contains("-libpath:" + Path.Combine(kits, "Lib", "10.0.26100.0", "um", "x64"), link, StringComparison.Ordinal);
+            Assert.Contains("/STACK:8388608", link, StringComparison.Ordinal);
+            Assert.Contains(NativeTarget.Host.Platform == NativePlatform.Windows ? "clang_rt.builtins" : builtins, link, StringComparison.Ordinal);
+        } finally {
+            root.Delete(true);
+        }
     }
 
     /// <summary>

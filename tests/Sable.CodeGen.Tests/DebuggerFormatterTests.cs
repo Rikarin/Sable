@@ -654,6 +654,48 @@ public sealed partial class DebuggerFormatterTests {
         }
     }
 
+    /// <summary>
+    ///     Debug information clang cannot use — here one subprogram two
+    ///     functions share — fails the unit's compilation: clang only warns,
+    ///     and writes an object with none at all.
+    /// </summary>
+    [Fact]
+    public void DebugInformationClangDropsFailsTheBuild() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        const string Ir = """
+                          define void @f() !dbg !4 {
+                            ret void, !dbg !5
+                          }
+                          define void @g() !dbg !4 {
+                            ret void, !dbg !6
+                          }
+                          !llvm.dbg.cu = !{!0}
+                          !llvm.module.flags = !{!2}
+                          !0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, producer: "sable", isOptimized: false, emissionKind: FullDebug)
+                          !1 = !DIFile(filename: "shared.sb", directory: ".")
+                          !2 = !{i32 2, !"Debug Info Version", i32 3}
+                          !3 = !DISubroutineType(types: !{null})
+                          !4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, line: 1, type: !3, spFlags: DISPFlagDefinition, unit: !0)
+                          !5 = !DILocation(line: 1, scope: !4)
+                          !6 = !DILocation(line: 2, scope: !4)
+
+                          """;
+        var directory = Directory.CreateTempSubdirectory("sable-invalid-debug-");
+        try {
+            var objectPath = Path.Combine(directory.FullName, "shared.o");
+            var compiled = NativeObjects.CompileIr(Ir, objectPath, NativeOptions.Of(optimise: false, debug: true));
+            Assert.False(compiled.Succeeded, compiled.Output);
+            Assert.Contains("clang dropped all of it", compiled.Output, StringComparison.Ordinal);
+            Assert.Contains("DISubprogram attached to more than one function", compiled.Output, StringComparison.Ordinal);
+            Assert.False(File.Exists(objectPath), "an object without its debug information was written");
+        } finally {
+            directory.Delete(true);
+        }
+    }
+
     /// <summary>An optimised build's compile unit says it is, so that a debugger is warier of what it reads.</summary>
     [Fact]
     public void AnOptimisedBuildSaysSo() {

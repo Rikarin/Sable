@@ -111,6 +111,17 @@ public sealed class FunctionSymbol : Symbol {
     public static FunctionSymbol Synthesized(string name, Symbol container) =>
         new(name, container, null, Accessibility.Private, FunctionKind.Ordinary) { IsStatic = true };
 
+    /// <summary>
+    ///     A closure that lowering makes, not the program: one parameter, the
+    ///     result <paramref name="returnType" />. What a call through a
+    ///     yielding <c>modify</c> gives it to do with the value.
+    /// </summary>
+    public static FunctionSymbol SynthesizedClosure(Symbol container, string parameter, TypeSymbol parameterType, ParameterModifier modifier, TypeSymbol returnType) {
+        var function = new FunctionSymbol(string.Empty, container, null, Accessibility.Private, FunctionKind.Ordinary) { ReturnTypeResolver = () => returnType };
+        function.Parameters = [ParameterSymbol.Synthetic(parameter, function, parameterType, modifier)];
+        return function;
+    }
+
     public override SymbolKind Kind => SymbolKind.Function;
     public override string Name { get; }
     public override Symbol? ContainingSymbol { get; }

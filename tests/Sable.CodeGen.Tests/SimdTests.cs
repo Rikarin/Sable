@@ -318,7 +318,7 @@ public sealed class SimdTests {
 
             var run = ChildProcess.Run(start, ChildProcess.ProgramLimit, "");
             Assert.True(run.ExitCode == 0, run.Stderr);
-            return (result.LlvmIr!, File.ReadAllText(output));
+            return (result.LlvmIr!, File.ReadAllText(output).ReplaceLineEndings("\n"));
         } finally {
             directory.Delete(true);
         }

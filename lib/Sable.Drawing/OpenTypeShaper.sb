@@ -201,6 +201,10 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 return none
             }
 
+            if font.variationsAt != 0 && isVariationSelector(code) {
+                return none
+            }
+
             let g = layoutGlyph(c, offset, result.isEmpty ? -1 : result[result.count - 1].cluster, gdef, font)
             offset += code < 0x80 ? 1 : (code < 0x800 ? 2 : (code < 0x10000 ? 3 : 4))
             var glyph = ShapedGlyph(glyph: GlyphID(U16(g.glyph)), cluster: g.cluster, xAdvance: font.advance(of: GlyphID(U16(g.glyph))))
@@ -387,6 +391,17 @@ public struct OpenTypeShaper: Shaper, Sendable {
             return [first]
         }
 
+        if joinsAsUniversal(scriptTag) {
+            // The Universal Shaping Engine's groups: its forms are one
+            // stage, so an `init` lookup sees the letter after it as it was
+            // before `fina`. `rphf` is left out: its mask is the first
+            // glyphs of each of the engine's syllables.
+            return [
+                first, ["ccmp", "locl", "nukt", "!akhn"], ["!pref"], ["!rkrf", "!abvf", "!blwf", "!half", "!pstf", "!vatu", "!cjct"],
+                ["isol", "init", "medi", "fina"], ["!abvs", "!blws", "!haln", "!pres", "!psts", "rlig", "calt", "clig", "liga", "rclt", "*"],
+            ]
+        }
+
         first.append("stch")
         var stages: String[>..][>..] = [first, ["!ccmp", "!locl"], ["!isol"], ["!fina"], ["!fin2"], ["!fin3"], ["!medi"], ["!med2"], ["!init"]]
         var current: String[>..] = ["!rlig"]
@@ -416,7 +431,11 @@ public struct OpenTypeShaper: Shaper, Sendable {
         // The run is shaped as its script is written, from its end where
         // that is right to left.
         var backward = rightToLeft
-        if native != 0 && (native == 2) != rightToLeft {
+        if native == 2 && !rightToLeft && numbersAlone(glyphs) {
+            // Digits of a script written right to left, and no letter, are
+            // shaped left to right as they are drawn, as HarfBuzz does.
+            backward = false
+        } else if native != 0 && (native == 2) != rightToLeft {
             reverseClusters(&glyphs)
             backward = native == 2
         }
@@ -460,12 +479,30 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
                     var lookups: Int[>..] = []
                     var masks: U16[>..] = []
+                    // What `stch` makes is recorded after the first stage,
+                    // where the font has it; Arabic's forms fall back on
+                    // the presentation forms after `rlig`, where it has
+                    // none of their features.
+                    var stretching = shaper == arabicShaper && !joinsAsUniversal(scriptTag) && l.gsub.hasFeature(0x73746368, in: system) && (features[Feature("stch")] ?? true)
+                    let fallback = shaper == arabicShaper && scriptTag == 0x61726162 && !hasJoiningForms(l.gsub, system) ? arabicFallback(l, scriptTag, languageTag, font) : none
                     for stage in stages {
                         stageLookups(l.gsub, system, stage, defaults, &lookups, &masks)
                         engine.applyLookups(lookups, masks: masks)
+                        if stretching {
+                            engine.recordStretch()
+                            stretching = false
+                        }
+
+                        if let f = fallback, stage[0] == "!rlig" {
+                            applyFallback(&engine, f)
+                        }
                     }
                 } else {
                     engine.applyLookups(l.gsub.lookups(system, wanted(["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "ltra", "ltrm"]), includingRequired: false))
+                }
+            } else if shaper == arabicShaper && scriptTag == 0x61726162 {
+                if let f = arabicFallback(l, scriptTag, languageTag, font) {
+                    applyFallback(&engine, f)
                 }
             }
 
@@ -491,6 +528,12 @@ public struct OpenTypeShaper: Shaper, Sendable {
             }
         } else {
             _ = prepare(&engine.glyphs, shaper, false, needs, backward, gdef, font)
+            if shaper == arabicShaper && scriptTag == 0x61726162 {
+                if let f = arabicFallbackTable(font) {
+                    applyFallback(&engine, f)
+                }
+            }
+
             engine.positions = advances(engine.glyphs, font)
         }
 
@@ -500,7 +543,10 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
         for i in 0..<engine.glyphs.count {
             if engine.glyphs[i].glyphClass == 3 {
-                if !positioning {
+                // Without GPOS a mark shaped forward is moved back over its
+                // base; one of a combining class is then placed by its
+                // extents.
+                if !positioning && !backward {
                     engine.positions[i].xOffset -= engine.positions[i].xAdvance
                     engine.positions[i].yOffset -= engine.positions[i].yAdvance
                 }
@@ -515,11 +561,19 @@ public struct OpenTypeShaper: Shaper, Sendable {
         }
 
         engine.finishOffsets()
+        if !positioning {
+            engine.placeMarks(font, backward: backward, rightToLeft: rightToLeft)
+        }
+
         let space = font.glyph(for: ' ')
         if backward {
             // Drawn from the run's end.
             engine.glyphs.reverse()
             engine.positions.reverse()
+        }
+
+        if shaper == arabicShaper {
+            engine.stretch(font, rightToLeft: backward)
         }
 
         for i in 0..<engine.glyphs.count {
@@ -535,11 +589,55 @@ public struct OpenTypeShaper: Shaper, Sendable {
         }
     }
 
-    /// The run's scalars made ready for the lookups: normalized where the
-    /// text has marks or scalars the font lacks (`needs`, as `runNeeds`
-    /// says), given the masks of their Arabic joining forms, and of the
-    /// automatic fractions; whether it has such a fraction.
+    /// The presentation forms' GSUB (`arabicFallbackTable`) for an Arabic
+    /// run whose font's GPOS has none of the joining features either (its
+    /// GSUB checked first); none for one that has any.
+    fn arabicFallback(_ layout: OpenTypeLayout, _ scriptTag: U32, _ languageTag: U32?, _ font: Font) -> LayoutTable? {
+        let gpos = layout.gpos
+        if hasJoiningForms(gpos, gpos.languageSystem(gpos.script(scriptTag), languageTag)) {
+            return none
+        }
+
+        return arabicFallbackTable(font)
+    }
+
+    /// The fallback's lookups applied, as HarfBuzz applies them after
+    /// `rlig`: the forms to the glyphs joining gave them, those turned off
+    /// left out, then the ligatures where `rlig` is on.
+    fn applyFallback(_ engine: inout LayoutEngine, _ table: LayoutTable) {
+        let kept = engine.table
+        engine.table = table
+        engine.data = table.data
+        var lookups: Int[>..] = []
+        var masks: U16[>..] = []
+        let forms: (String, U16)[>..] = [("init", featureInitial), ("medi", featureMedial), ("fina", featureFinal), ("isol", featureIsolated)]
+        for (k, form) in forms.enumerated() {
+            if features[Feature(form.0)] ?? true {
+                lookups.append(k)
+                masks.append(form.1)
+            }
+        }
+
+        if features[Feature("rlig")] ?? true {
+            lookups.append(contentsOf: [4, 5, 6])
+            masks.append(contentsOf: [0, 0, 0])
+        }
+
+        engine.applyLookups(lookups, masks: masks)
+        engine.table = kept
+        engine.data = kept.data
+    }
+
+    /// The run's scalars made ready for the lookups: their variation
+    /// sequences looked up, normalized where the text has marks or scalars
+    /// the font lacks (`needs`, as `runNeeds` says), given the masks of
+    /// their Arabic joining forms, and of the automatic fractions; whether
+    /// it has such a fraction.
     fn prepare(_ glyphs: inout LayoutGlyph[>..], _ shaper: Int, _ gposMarks: Bool, _ needs: Int, _ backward: Bool, _ gdef: GlyphDefinitions, _ font: Font) -> Bool {
+        if (needs & 8) != 0 && font.variationsAt != 0 {
+            variationSequences(&glyphs, gdef, font)
+        }
+
         if (needs & 3) != 0 {
             normalize(&glyphs, shaper, gposMarks, gdef, font)
         }
@@ -549,6 +647,40 @@ public struct OpenTypeShaper: Shaper, Sendable {
         }
 
         return (needs & 4) != 0 && markFractions(&glyphs, backward)
+    }
+
+    /// Each scalar followed by a variation selector drawn by the glyph the
+    /// font has for the sequence, the selector (a mark, in its cluster)
+    /// then dropped, as HarfBuzz looks the sequence up before normalizing. A
+    /// sequence the font has no glyph for is left to GSUB, and a selector
+    /// after the first is never looked up.
+    fn variationSequences(_ glyphs: inout LayoutGlyph[>..], _ gdef: GlyphDefinitions, _ font: Font) {
+        var kept = 0
+        var paired = false
+        for k in 0..<glyphs.count {
+            let g = glyphs[k]
+            let selector = isVariationSelector(Int(g.code))
+            if selector && kept > 0 && !paired && !isVariationSelector(Int(glyphs[kept - 1].code)) {
+                let base = Char.fromCodePoint(value: Int(glyphs[kept - 1].code))!
+                if let v = font.glyph(for: base, variation: Char.fromCodePoint(value: Int(g.code))!) {
+                    glyphs[kept - 1].glyph = Int(v.value)
+                    glyphs[kept - 1].space = 0
+                    if gdef.hasClasses {
+                        glyphs[kept - 1].glyphClass = gdef.glyphClass(Int(v.value))
+                        glyphs[kept - 1].markClass = gdef.markClass(Int(v.value))
+                    }
+
+                    paired = true
+                    continue
+                }
+            }
+
+            paired = paired && selector
+            glyphs[kept] = g
+            kept += 1
+        }
+
+        glyphs.removeLast(glyphs.count - kept)
     }
 
     /// The digits either side of each fraction slash (U+2044) given the
@@ -791,11 +923,16 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
 /// What a glyph of a scalar from U+00C0 makes its text need: 1 for a
 /// mark, which normalization orders and composes, 2 for a scalar the font
-/// has no glyph for, which it decomposes, 4 for a fraction slash.
+/// has no glyph for, which it decomposes, 4 for a fraction slash, 8 for a
+/// variation selector, which ends a variation sequence.
 fn runNeeds(_ g: LayoutGlyph) -> Int {
     var needs = (g.glyph == 0 || g.space != 0) ? 2 : 0
     if g.code == 0x2044 {
         needs |= 4
+    }
+
+    if isVariationSelector(Int(g.code)) {
+        needs |= 8
     }
 
     if g.code >= 0x300 && isMarkScalar(Int(g.code)) {
@@ -803,6 +940,33 @@ fn runNeeds(_ g: LayoutGlyph) -> Int {
     }
 
     return needs
+}
+
+/// Whether the table's language system has a feature of Arabic's joining
+/// forms: isol, fina, medi or init.
+fn hasJoiningForms(_ table: LayoutTable, _ system: Int) -> Bool {
+    return table.hasFeature(0x69736F6C, in: system) || table.hasFeature(0x66696E61, in: system) || table.hasFeature(0x6D656469, in: system) || table.hasFeature(0x696E6974, in: system)
+}
+
+/// Whether the glyphs have a decimal digit or a regional indicator and no
+/// letter before one: a run HarfBuzz shapes left to right though its
+/// script is written right to left.
+fn numbersAlone(_ glyphs: LayoutGlyph[:]) -> Bool {
+    var found = false
+    for g in glyphs {
+        let code = Int(g.code)
+        guard let c = Char.fromCodePoint(value: code) else { continue }
+        let category = c.generalCategory
+        if category.isLetter {
+            return false
+        }
+
+        if category == GeneralCategory.DecimalNumber || (code >= 0x1F1E6 && code <= 0x1F1FF) {
+            found = true
+        }
+    }
+
+    return found
 }
 
 /// The direction of the text's first strong character (UAX #9's P2, its

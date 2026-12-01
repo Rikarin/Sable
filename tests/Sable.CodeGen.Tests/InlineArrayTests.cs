@@ -524,6 +524,42 @@ public sealed class InlineArrayTests {
         Assert.Contains("fatal error: array index out of range", execution.Stderr);
     }
 
+    /// <summary>
+    ///     An array literal in an arm of '?:' or of a 'match' is the fixed-size
+    ///     array the context wants, as it is alone (#434).
+    /// </summary>
+    [Fact]
+    public void ArrayLiteralsInArmsAreTheFixedArrayWanted() =>
+        Prints(
+            "3\n2\n1\n0.0\n1.0\n4\n",
+            """
+            fn widths(_ count: Int) -> Int[4] {
+                var made: Int[4] = [0, 0, 0, 0]
+                made = count == 4 ? [3, 1, 1, 1] : count == 2 ? [2, 1, 0, 0] : [1, 1, 0, 0]
+                return made
+            }
+
+            fn pick(_ n: U64) -> F64[4] {
+                return match n {
+                    case 0 => [1, 0, 0, 0]
+                    case _ => [0, 0, 0, 1]
+                }
+            }
+            """,
+            """
+                print(widths(4)[0])
+                print(widths(2)[0])
+                print(widths(1)[0])
+                print(pick(1)[0])
+                print(pick(1)[3])
+                let xs: String[2] = pick(0)[0] > 0 ? ["a", "b"] : ["c", "d"]
+                let ys: Int[4] = match xs[0] {
+                    case "a" => [4, 3, 2, 1]
+                    case _ => [0, 0, 0, 0]
+                }
+                print(ys[0])
+            """);
+
     [Fact]
     public void ALiteralOfAnotherCountIsRefused() =>
         Assert.Contains(

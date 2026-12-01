@@ -1416,7 +1416,10 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     JsonLogFormatter), LoggerFactory and LogFilters (by
                     category; Sable.Configuration's from `Logging:LogLevel`),
                     LogMessage (a template read once, nothing made below
-                    its level),
+                    its level; a literal one checked as the program is
+                    compiled, and `@logMessage` functions, whose
+                    placeholders are their parameters, `@sensitive` ones
+                    redacted),
                     Backtrace, Panic, Debugger; tracing: Tracer (withSpan,
                     startSpan), Span, SpanContext (W3C traceparent),
                     TraceContextPropagator, Tracing (listeners, the current
@@ -3583,8 +3586,8 @@ recover at the task boundary.
   chunks are handed out. `degree` is how many threads at most, `grain` the
   least a chunk has. A thread whose last loops were each over in some
   microseconds wakes no worker for the next until that has gone on for ten.
-  With no pool (`SABLE_WORKERS=0`, WASI, the interpreter) a loop is run in
-  order by its thread.
+  With no pool (`SABLE_WORKERS=0`, WASI without threads, the interpreter) a
+  loop is run in order by its thread.
 - **`parallel`** on an array or a range of `Int` gives `map`, `filter`,
   `compactMap`, `flatMap`, `forEach`, `reduce`, `sum`, `min`, `max`,
   `count(where:)`, `first`, `contains`, `allSatisfy`, `sorted`: each an

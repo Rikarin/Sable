@@ -164,7 +164,7 @@ class Index:
             for path in sorted((ROOT / f"tests/Sable.{project}.Tests").glob("*.cs")):
                 text = path.read_text(encoding="utf-8", errors="replace")
                 names = [m.group(3) for m in TEST_CLASS.finditer(text) if m.group(3).endswith("Tests")]
-                rel = str(path.relative_to(ROOT))
+                rel = path.relative_to(ROOT).as_posix()  # as git names it, with / on Windows too
                 self.file_class[rel] = (project, names[0] if names else None)
                 for name in names:
                     found[name] = found.get(name, "") + text

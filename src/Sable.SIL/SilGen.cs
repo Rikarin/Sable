@@ -900,7 +900,7 @@ public sealed partial class SilGen {
         // LowerBody makes nothing of a declaration without a body.
         if (!symbol.HasBody && !(_compilation.IsFromInterface(source.Model.SyntaxTree)
                 ? _compilation.GetDerivation(symbol) is not null || _compilation.InheritedInitializers.ContainsKey(symbol)
-                : _compilation.GetDerivedBody(symbol) is not null || _compilation.GetLazyBody(symbol) is not null
+                : _compilation.GetDerivedBody(symbol) is not null || _compilation.GetWrittenBody(symbol) is not null
                     || _compilation.GetInheritedInitializerBody(symbol) is not null)) {
             return;
         }
@@ -1286,7 +1286,7 @@ public sealed partial class SilGen {
             return;
         }
 
-        if ((_compilation.GetDerivedBody(symbol) ?? _compilation.GetLazyBody(symbol) ?? _compilation.GetInheritedInitializerBody(symbol)
+        if ((_compilation.GetDerivedBody(symbol) ?? _compilation.GetWrittenBody(symbol) ?? _compilation.GetInheritedInitializerBody(symbol)
                 ?? BodyModel(model, syntax).GetBoundNode(syntax)) is not BoundBlock body) {
             return;
         }
@@ -1445,7 +1445,8 @@ public sealed partial class SilGen {
     /// <summary>A subscript's <c>modify</c>, which changing part of what it gives goes through; null when it has none.</summary>
     readonly Dictionary<FunctionSymbol, FunctionSymbol> _subscriptModifies = [];
 
-    internal FunctionSymbol? SubscriptModify(FunctionSymbol subscript) => _subscriptModifies.GetValueOrDefault(subscript);
+    internal FunctionSymbol? SubscriptModify(FunctionSymbol subscript) =>
+        _subscriptModifies.GetValueOrDefault(subscript) is { } modify && !SemanticModel.IsYieldingModify(modify) ? modify : null;
 
     /// <summary>The type a member belongs to, whether declared in it or in an extension of it.</summary>
     internal static NamedTypeSymbol? OwnerOf(FunctionSymbol symbol) => Owner(symbol);
@@ -1884,9 +1885,12 @@ public sealed partial class SilGen {
     /// <summary>
     ///     True for a method a call must find through the vtable: one a
     ///     subclass may override — a property's getter and setter among them.
+    ///     Not a method generic over its own type parameters (#446): no
+    ///     override can have its signature (S3043), and the vtable holds no
+    ///     slot for it, whose instances are as many as its calls.
     /// </summary>
     internal bool IsDynamic(FunctionSymbol method) =>
-        IsVirtual(method) && IsInherited(Owner(method)!);
+        IsVirtual(method) && method.TypeParameters.IsEmpty && IsInherited(Owner(method)!);
 
     /// <summary>True for a member of a class that takes a slot in its vtable.</summary>
     static bool IsVirtual(FunctionSymbol method) =>
@@ -5576,6 +5580,10 @@ public sealed partial class SilGen {
                 return once.Type.IsTrivial ? once : Hold(Emit(new CopyValueInst(once)));
             }
 
+            if (StandIn(expression) is { } standIn) {
+                return Borrow(standIn);
+            }
+
             if (UsesLent(expression)) {
                 return null;
             }
@@ -7638,6 +7646,14 @@ public sealed partial class SilGen {
                 return once.Type.IsTrivial ? once : Emit(new CopyValueInst(once));
             }
 
+            if (StandIn(expression) is { } standIn) {
+                return Expression(standIn);
+            }
+
+            if (expression is BoundYieldBody yieldBody) {
+                return YieldBody(yieldBody);
+            }
+
             if (UsesLent(expression)) {
                 return null;
             }
@@ -8426,6 +8442,10 @@ public sealed partial class SilGen {
 
             bool Visit(BoundExpression? place) {
                 switch (place) {
+                    // What a yielding 'modify' gave: there already.
+                    case not null when StandIn(place) is not null:
+                        return true;
+
                     case BoundIndexAccess index:
                         return Visit(index.Receiver) && index.Indices.All(i => IsRead(i) && !(i is not BoundLiteral && RightSideChanges()) || Once(i));
 
@@ -8497,13 +8517,27 @@ public sealed partial class SilGen {
         ///     sometimes (<c>??=</c>), which reads and stores as an assignment does.
         /// </summary>
         (List<BoundExpression> Operands, BoundExpression Place)? ModifiedInPlace(BoundAssignment assignment) {
-            if (assignment.Syntax is not AssignmentExpressionSyntax { OperatorToken.Kind: not SyntaxKind.EqualsToken }
-                || !ThroughModify(assignment.Target)) {
+            if (!ThroughModify(assignment.Target) || CompoundOperands(assignment) is not { } operands) {
+                return null;
+            }
+
+            return (operands, assignment.Target);
+        }
+
+        /// <summary>
+        ///     What a compound assignment combines with its target, evaluated
+        ///     whatever the target is: the right side, and the operands of the
+        ///     operators and conversions between it and the target. Null for
+        ///     a plain assignment, or one whose right side is evaluated only
+        ///     sometimes (<c>??=</c>).
+        /// </summary>
+        List<BoundExpression>? CompoundOperands(BoundAssignment assignment) {
+            if (assignment.Syntax is not AssignmentExpressionSyntax { OperatorToken.Kind: not SyntaxKind.EqualsToken }) {
                 return null;
             }
 
             var operands = new List<BoundExpression>();
-            return Spine(assignment.Value) ? (operands, assignment.Target) : null;
+            return Spine(assignment.Value) ? operands : null;
 
             // True when the node is the target, or combines it — once — with
             // operands that are evaluated whatever it is.
@@ -8612,9 +8646,15 @@ public sealed partial class SilGen {
                 return CompoundInPlace(assignment, operands, place);
             }
 
+            // 'd[k]! += 1', 'd[k] = (d[k] ?? 0) + 1' through a 'modify' that
+            // yields: one call, given what is done with the value (SilGen.YieldingModify.cs).
+            if (ThroughYield(assignment) is { } yielding) {
+                return AssignThroughYield(assignment, yielding);
+            }
+
             // 'grid[x, y] = v': a call to the subscript's setter, which takes
             // the receiver where it is, as any mutating method does.
-            if (assignment.Target is BoundIndexAccess { Subscript: { } subscript } subscripted) {
+            if (assignment.Target is BoundIndexAccess { Subscript: { } subscript } subscripted && StandIn(subscripted) is null) {
                 subscript = SubscriptWitness(subscript, subscripted.Receiver);
                 if (generator.SubscriptSetter(subscript) is not { } setter) {
                     return Missing(assignment, $"storing through the subscript of '{subscripted.Receiver.Type.ToDisplayString()}'");
@@ -9048,6 +9088,10 @@ public sealed partial class SilGen {
                 return placedAt;
             }
 
+            if (StandIn(target) is { } standIn) {
+                return Address(standIn, borrows);
+            }
+
             switch (target) {
                 case BoundLocalAccess local:
                     return LocalAddress(local.Local, local.Syntax, borrows);
@@ -9319,6 +9363,7 @@ public sealed partial class SilGen {
         /// <summary>Whether a place is part of what a subscript with a 'modify' gives.</summary>
         bool ThroughModify(BoundExpression place) =>
             place switch {
+                _ when StandIn(place) is not null => false,
                 BoundIndexAccess { Subscript: { } subscript } subscripted when AsArrayIndexing(subscripted) is null
                     && generator.SubscriptModify(SubscriptWitness(subscript, subscripted.Receiver)) is not null => true,
                 BoundFieldAccess { Receiver: { } receiver } => ThroughModify(receiver),
@@ -11147,13 +11192,8 @@ public sealed partial class SilGen {
 
             // 'a === b': the one object, whatever class each is seen as.
             if (binary.OperatorKind is BinaryOperatorKind.ReferenceEqual or BinaryOperatorKind.ReferenceNotEqual
-                && left.Type is ClassType leftClass && right.Type is ClassType rightClass) {
-                // Seen as the same class: the subclass's side as its base.
-                // Two classes neither derives from never share an object.
-                SilValue same = leftClass == rightClass ? Emit(new BuiltinInst("ref_identical", SilType.Bool, left, right))
-                    : rightClass.IsSubclassOf(leftClass) ? Emit(new BuiltinInst("ref_identical", SilType.Bool, left, Emit(new UpcastInst(right, leftClass))))
-                    : leftClass.IsSubclassOf(rightClass) ? Emit(new BuiltinInst("ref_identical", SilType.Bool, Emit(new UpcastInst(left, rightClass)), right))
-                    : Emit(new IntegerLiteralInst(SilType.Bool, 0));
+                && IsIdentityOperand(left.Type) && IsIdentityOperand(right.Type)) {
+                var same = Identical(left, right);
                 End(right);
                 End(left);
                 return binary.OperatorKind == BinaryOperatorKind.ReferenceEqual
@@ -11384,6 +11424,69 @@ public sealed partial class SilGen {
             _current = after;
             return result;
         }
+
+        /// <summary>What <c>===</c> compares: a class reference, or an optional one.</summary>
+        static bool IsIdentityOperand(SilType type) =>
+            type is ClassType || OptionalClass(type) is not null;
+
+        static EnumType? OptionalClass(SilType type) =>
+            type is EnumType { Cases: [("Some", ClassType), ("None", null)] } optional ? optional : null;
+
+        /// <summary>
+        ///     Whether two class references, either optional, are the one
+        ///     object: none is only none, as Swift's <c>===</c> on
+        ///     <c>AnyObject?</c> has it (#447).
+        /// </summary>
+        SilValue Identical(SilValue left, SilValue right) {
+            if (OptionalClass(left.Type) is not { } optional) {
+                if (OptionalClass(right.Type) is not { } other) {
+                    return IdenticalObjects((ClassType)left.Type, left, (ClassType)right.Type, right);
+                }
+
+                // An object is never none: only the other's object can be it.
+                (left, right, optional) = (right, left, other);
+            }
+
+            var some = optional.CaseIndex("Some");
+            var leftSome = function.AddBlock();
+            var leftObject = Payload(leftSome, optional.Cases[some].Payload!);
+            var leftNone = function.AddBlock();
+            var after = function.AddBlock();
+            var result = after.AddArgument(SilType.Bool);
+            Jump(new SwitchEnumInst(left, [(some, leftSome)], leftNone));
+
+            _current = leftSome;
+            Branch(after, Identical(leftObject, right));
+
+            // None: identical only to another none.
+            _current = leftNone;
+            if (OptionalClass(right.Type) is { } rightOptional) {
+                var rightSomeCase = rightOptional.CaseIndex("Some");
+                var rightSome = function.AddBlock();
+                Payload(rightSome, rightOptional.Cases[rightSomeCase].Payload!);
+                var bothNone = function.AddBlock();
+                Jump(new SwitchEnumInst(right, [(rightSomeCase, rightSome)], bothNone));
+                _current = rightSome;
+                Branch(after, Emit(new IntegerLiteralInst(SilType.Bool, 0)));
+                _current = bothNone;
+                Branch(after, Emit(new IntegerLiteralInst(SilType.Bool, 1)));
+            } else {
+                Branch(after, Emit(new IntegerLiteralInst(SilType.Bool, 0)));
+            }
+
+            _current = after;
+            return result;
+        }
+
+        /// <summary>
+        ///     Two objects seen as the same class, the subclass's side as its
+        ///     base. Two classes neither derives from never share an object.
+        /// </summary>
+        SilValue IdenticalObjects(ClassType leftClass, SilValue left, ClassType rightClass, SilValue right) =>
+            leftClass == rightClass ? Emit(new BuiltinInst("ref_identical", SilType.Bool, left, right))
+            : rightClass.IsSubclassOf(leftClass) ? Emit(new BuiltinInst("ref_identical", SilType.Bool, left, Emit(new UpcastInst(right, leftClass))))
+            : leftClass.IsSubclassOf(rightClass) ? Emit(new BuiltinInst("ref_identical", SilType.Bool, Emit(new UpcastInst(left, rightClass)), right))
+            : Emit(new IntegerLiteralInst(SilType.Bool, 0));
 
         SilValue? OptionalEquals(EnumType optional, SilType payloadType, SilValue left, SilValue right, BoundNode at, StructuralComparison? byPayload = null) {
             var compare = $"cmp_eq_{payloadType}";
@@ -13061,7 +13164,10 @@ public sealed partial class SilGen {
         ///     Code and a context: a closure's, or a local function's that
         ///     captures — the two differ only in how they are reached.
         /// </summary>
-        SilValue? ClosureOf(BoundNode closureExpression, FunctionSymbol codeSymbol, BoundBlock body, ThickFunctionType thick, List<Capture> captures, string name) {
+        SilValue? ClosureOf(
+            BoundNode closureExpression, FunctionSymbol codeSymbol, BoundBlock body, ThickFunctionType thick, List<Capture> captures, string name,
+            Dictionary<BoundExpression, BoundExpression>? standIns = null
+        ) {
             ClassType? contextType = null;
             if (captures.Count > 0) {
                 contextType = ContextType(closureExpression, captures, name);
@@ -13080,7 +13186,7 @@ public sealed partial class SilGen {
             };
             code.ParameterNames.AddRange(codeSymbol.Parameters.Select(static p => p.Name));
             var info = new ClosureInfo(contextType, captures.ToDictionary(static c => c.Key, static c => c));
-            new FunctionLowering(generator, codeSymbol, code, source, substitution, info).Lower(body);
+            new FunctionLowering(generator, codeSymbol, code, source, substitution, info) { StandIns = standIns }.Lower(body);
             code.RemoveUnreachableBlocks();
             generator._module.Add(code);
 

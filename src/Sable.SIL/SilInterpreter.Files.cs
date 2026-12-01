@@ -8,13 +8,67 @@ namespace Sable.SIL;
 ///     IoError's kinds (platform.h's FILE_ERROR_), <c>file_error_code</c> by
 ///     the exception's HRESULT. Standard output and error go to
 ///     <see cref="Output" /> and <see cref="ErrorOutput" />, as everything the
-///     program prints does here; standard input is at its end.
+///     program prints does here; standard input, handle 0, reads
+///     <see cref="Input" /> as UTF-8, the same stream <c>io_read_line</c> reads.
 /// </summary>
 public sealed partial class SilInterpreter {
     readonly Dictionary<long, FileStream> _files = [];
     long _nextFile = 3;
     long _fileError;
     long _fileErrorCode;
+
+    // Standard input's bytes read from Input but not yet given to the program,
+    // and the encoder that keeps a surrogate pair split across two reads whole.
+    readonly List<byte> _inputBytes = [];
+    readonly System.Text.Encoder _inputEncoder = new System.Text.UTF8Encoding(false).GetEncoder();
+    bool _inputEnded;
+
+    /// <summary>Up to <paramref name="most" /> bytes of standard input, none at its end.</summary>
+    byte[] ReadInput(int most) {
+        if (_inputBytes.Count == 0 && !_inputEnded && most > 0) {
+            var chars = new char[Math.Clamp(most, 1, 4096)];
+            var got = Input.Read(chars, 0, chars.Length);
+            _inputEnded = got == 0;
+            var bytes = new byte[_inputEncoder.GetByteCount(chars, 0, got, flush: _inputEnded)];
+            _inputEncoder.GetBytes(chars, 0, got, bytes, 0, flush: _inputEnded);
+            _inputBytes.AddRange(bytes);
+        }
+
+        var taken = Math.Min(most, _inputBytes.Count);
+        var result = _inputBytes.GetRange(0, taken).ToArray();
+        _inputBytes.RemoveRange(0, taken);
+        return result;
+    }
+
+    /// <summary>
+    ///     A line of standard input without its end, as <see cref="TextReader.ReadLine" />
+    ///     gives it, first from the bytes a <c>file_read</c> left; nothing at its end.
+    /// </summary>
+    string? ReadInputLine() {
+        if (_inputBytes.Count == 0) {
+            return Input.ReadLine();
+        }
+
+        var end = _inputBytes.IndexOf((byte)'\n');
+        if (end >= 0) {
+            var line = _inputBytes.GetRange(0, end > 0 && _inputBytes[end - 1] == '\r' ? end - 1 : end).ToArray();
+            _inputBytes.RemoveRange(0, end + 1);
+            return DecodeUtf8(line);
+        }
+
+        var start = DecodeUtf8([.. _inputBytes]);
+        _inputBytes.Clear();
+        if (start.EndsWith('\r')) {
+            // "\r\n" split across reads: the "\n" is still in Input.
+            if (Input.Peek() == '\n') {
+                _ = Input.Read();
+            }
+
+            return start[..^1];
+        }
+
+        return start + Input.ReadLine();
+    }
 
     // platform.h's FILE_ flags.
     const long FileRead = 1, FileWrite = 2, FileAppend = 4, FileCreate = 8, FileCreateNew = 16, FileTruncate = 32;
@@ -100,7 +154,12 @@ public sealed partial class SilInterpreter {
                 var handle = (long)operands[0]!;
                 var most = (int)Math.Clamp((long)operands[1]!, 0, 1 << 24);
                 var offset = (long)operands[2]!;
-                if (handle is 0 or 1 or 2) {
+                if (handle is 0) {
+                    var input = ReadInput(most);
+                    return input.Length == 0 ? null : Allocate(new HeapArray(new ArrayType(SilType.U8), [.. input.Select(static b => (object?)(long)b)]));
+                }
+
+                if (handle is 1 or 2) {
                     return null;
                 }
 

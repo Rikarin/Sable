@@ -405,4 +405,25 @@ public sealed class EffectTests {
             fn probe() throws(AppError) { throw IoError.Denied }
             """
         );
+
+    /// <summary>
+    ///     A warning in another file's body — a library's, bound with the
+    ///     program — is placed in that file (#460): its span is an offset into
+    ///     the library's file, and read against the program's it pointed past
+    ///     the program's end.
+    /// </summary>
+    [Fact]
+    public void AWarningInALibrarysBodyIsInTheLibrarysFile() {
+        var program = SyntaxTree.Parse(new SourceText("module M\nfn main() { }\n", "main.sb"));
+        var library = SyntaxTree.Parse(new SourceText(
+            "module Sable.Fixture\n\nfn quiet() -> Int { return 1 }\n\nfn helper() -> Int {\n    let padding = 0\n    return try quiet() + padding\n}\n",
+            "lib/Sable.Fixture/Fixture.sb"));
+        var compilation = Compilation.Create([program, library]);
+
+        var warning = Assert.Single(compilation.GetAllDiagnostics(), static d => d.Code == ErrorCode.WRN_NothingThrowsHere);
+        Assert.NotNull(warning.Anchor);
+        Assert.Same(library, compilation.FileOf(warning));
+        Assert.Equal("try", library.Text.Text.Substring(warning.Span.Start, warning.Span.Length));
+        Assert.Contains(compilation.GetAllDiagnosticsByFile(), d => d.Diagnostic.Code == ErrorCode.WRN_NothingThrowsHere && d.Tree == library);
+    }
 }

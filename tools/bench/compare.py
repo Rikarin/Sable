@@ -53,7 +53,6 @@ import math
 import os
 import pathlib
 import platform
-import resource
 import shutil
 import statistics
 import subprocess
@@ -69,6 +68,37 @@ SETS = {"library": "Standard library", "programs": "Programs"}
 WHOLE_RUNS = 7
 # Under this, an allocated size is mostly the line a benchmark returns.
 LEAST_BYTES = 1024
+
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
+    _kernel32.GetProcessTimes.restype = wintypes.BOOL
+
+    def run_timed(command, cwd):
+        """The child's exit code and processor milliseconds, user and kernel: Windows has no
+        getrusage, so its times are asked of its handle, which Popen keeps open after the wait."""
+        child = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        child.communicate()
+        created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not _kernel32.GetProcessTimes(int(child._handle), *(ctypes.byref(t) for t in (created, exited, kernel, user))):
+            raise ctypes.WinError(ctypes.get_last_error())
+        # In units of 100 ns, though counted by the scheduler's tick (15.6 ms by default).
+        ticks = sum((t.dwHighDateTime << 32) | t.dwLowDateTime for t in (kernel, user))
+        return child.returncode, ticks / 10_000
+
+else:
+    import resource
+
+    def run_timed(command, cwd):
+        """The child's exit code and processor milliseconds, user and system, as getrusage counts the children waited for."""
+        before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        done = subprocess.run(command, cwd=cwd, capture_output=True)
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return done.returncode, (after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime) * 1000
 
 
 def build_dotnet(project, directory, name):
@@ -185,7 +215,9 @@ class Runner:
                     shutil.copyfile(file, copy)
             command = [self.tools["go"], "build", "-o", path, *files]
         else:
-            command = [self.tools["c"], "-O2", "-pthread", *(["-DBENCH_COUNT"] if counting else []), benchmark.ports["c"], "-o", path, "-lm"]
+            # Maths and threads are the C library's own on Windows, which has no m.lib to link.
+            posix = sys.platform != "win32"
+            command = [self.tools["c"], "-O2", *(["-pthread"] if posix else []), *(["-DBENCH_COUNT"] if counting else []), benchmark.ports["c"], "-o", path, *(["-lm"] if posix else [])]
         if path not in self.built:
             run_command(command)
             self.built[path] = [path]
@@ -259,13 +291,11 @@ class Runner:
                 print(f"{benchmark.key}, {language}: {' '.join(map(str, error.cmd))}\n{error.stdout or ''}{error.stderr or ''}", file=sys.stderr)
         for _ in range(WHOLE_RUNS):
             for language, command in commands.items():
-                before = resource.getrusage(resource.RUSAGE_CHILDREN)
-                done = subprocess.run([str(part) for part in command], cwd=self.scratch, capture_output=True)
-                after = resource.getrusage(resource.RUSAGE_CHILDREN)
-                if done.returncode != 0:
-                    benchmark.errors.setdefault(language, f"failed ({done.returncode})")
+                code, milliseconds = run_timed([str(part) for part in command], self.scratch)
+                if code != 0:
+                    benchmark.errors.setdefault(language, f"failed ({code})")
                     continue
-                times.setdefault(language, []).append((after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime) * 1000)
+                times.setdefault(language, []).append(milliseconds)
         benchmark.whole = {language: statistics.median(each) for language, each in times.items()}
 
 

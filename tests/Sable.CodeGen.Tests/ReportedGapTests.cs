@@ -1044,4 +1044,163 @@ public sealed class ReportedGapTests {
                 print(tally("xy"))
             }
             """).Stdout);
+
+    /// <summary>
+    ///     A word that never begins an expression is a name where one is
+    ///     wanted: an unqualified <c>set(0)</c> calls the method, and a
+    ///     parameter may be named <c>open</c> (#439).
+    /// </summary>
+    [Fact]
+    public void AnUnqualifiedCallToAMethodNamedSet() =>
+        Assert.Equal(
+            "0 9\n",
+            Programs.AssertAgree("""
+            module SetCall
+
+            final class Store {
+                var value: Int = 0
+
+                fn set(_ value: Int) {
+                    self.value = value
+                }
+
+                fn get(_ open: Int) -> Int {
+                    return open + value
+                }
+
+                fn any(_ xs: Int[>..]) -> Bool {
+                    return xs.count > 0
+                }
+
+                fn reset() {
+                    set(0)
+                }
+
+                fn bump(_ by: Int) -> Int {
+                    set(any([by]) ? by : 0)
+                    return get(4)
+                }
+            }
+
+            @main
+            fn main() {
+                let store = Store()
+                store.set(3)
+                store.reset()
+                print("\(store.value) \(store.bump(5))")
+            }
+            """).Stdout);
+
+    /// <summary>A '.' after a link of an optional chain continues it, as in Swift (#438).</summary>
+    [Fact]
+    public void AnOptionalChainContinuesThroughANonOptionalMember() =>
+        Assert.Equal(
+            "4 0 0 none 4 2\n",
+            Programs.AssertAgree("""
+            module Chain
+
+            struct Item {
+                var number: Int
+            }
+
+            final class Box {
+                let items: Item[>..]
+
+                init(_ items: Item[>..]) {
+                    self.items = items
+                }
+
+                fn top() -> Item {
+                    return items[0]
+                }
+            }
+
+            fn find(_ yes: Bool) -> Box? {
+                return yes ? Box([Item(number: 4), Item(number: 2)]) : none
+            }
+
+            @main
+            fn main() {
+                let found = find(true)?.items.first?.number ?? 0
+                let missing = find(false)?.items.first?.number ?? 0
+                let empty: Box? = Box([])
+                let count = empty?.items.count ?? -1
+                let top = find(false)?.top().number
+                let called = find(true)?.top().number ?? 0
+                let counted = find(true)?.items.count ?? 0
+                print("\(found) \(missing) \(count) \(top == none ? "none" : "some") \(called) \(counted)")
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     A temporary object passed as an optional argument of a generic
+    ///     initialiser, and reached through '?.' there, lives until the
+    ///     initialiser lets go of its parameter: the '?.' does not hold it
+    ///     unretained past the parameter's release (#463).
+    /// </summary>
+    [Fact]
+    public void ATemporaryObjectPassedAsAnOptionalArgumentOfAGenericInitialiser() =>
+        Assert.Equal(
+            """
+            drop app
+            made
+            app.Temporary.Orders
+            drop app.Temporary.Orders
+            made
+            Temporary.Orders
+            drop Temporary.Orders
+            drop root.Temporary.Orders
+            drop root
+
+            """,
+            Programs.AssertAgree("""
+            module Temporary
+
+            final class Box {
+                let name: String
+
+                init(_ name: String) {
+                    self.name = name
+                }
+
+                deinit {
+                    print("drop \(name)")
+                }
+
+                fn with(name: String) -> Box {
+                    return Box(self.name + "." + name)
+                }
+            }
+
+            struct Holder<T> {
+                let box: Box
+
+                init(_ parent: Box? = none) {
+                    let name = "\(T.self)"
+                    box = parent?.with(name: name) ?? Box(name)
+                }
+            }
+
+            struct Orders {}
+
+            fn show(_ name: String) {
+                let kept = Holder<Orders>(Box(name))
+                print("made")
+                print(kept.box.name)
+            }
+
+            fn alone() {
+                let kept = Holder<Orders>()
+                print("made")
+                print(kept.box.name)
+            }
+
+            @main
+            fn main() {
+                show("app")
+                alone()
+                let root = Box("root")
+                _ = Holder<Orders>(root)
+            }
+            """).Stdout);
 }

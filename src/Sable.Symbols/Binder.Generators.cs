@@ -54,7 +54,8 @@ public sealed partial class Binder {
     internal static bool Yields(FunctionSymbol function) =>
         function.DeclaringSyntax.FirstOrDefault() switch {
             FunctionDeclarationSyntax { Body: { } body } => Yields(body),
-            AccessorSyntax { Body: { } body } => Yields(body),
+            // A subscript's 'modify' yields the value in place, once: no generator.
+            AccessorSyntax { Body: { } body } accessor => !SyntaxFacts.IsModifyAccessor(accessor.Keyword) && Yields(body),
             _ => false,
         };
 
@@ -64,7 +65,7 @@ public sealed partial class Binder {
     ///     yield to say.
     /// </summary>
     (GeneratorSymbols? Generator, string? NotGenerator) StartGenerator(FunctionSymbol function, TypeSymbol result, SyntaxNode body) {
-        if (!Yields(body)) {
+        if (!Yields(body) || SemanticModel.IsYieldingModify(function)) {
             return (null, null);
         }
 
@@ -131,6 +132,10 @@ public sealed partial class Binder {
     }
 
     BoundStatement BindYield(YieldStatementSyntax statement) {
+        if (_generator is null && _containingSymbol is FunctionSymbol modify && SemanticModel.IsYieldingModify(modify)) {
+            return BindYieldInPlace(statement, modify);
+        }
+
         if (_generator is not { } generator) {
             _diagnostics.Error(
                 ErrorCode.ERR_YieldOutsideGenerator,
@@ -151,5 +156,42 @@ public sealed partial class Binder {
 
         var value = Convert(BindExpression(statement.Expression, generator.BodyElement), generator.BodyElement, statement.Expression);
         return Record(statement, new BoundYield(statement, value));
+    }
+
+    /// <summary>
+    ///     <c>yield &amp;value</c> in a subscript's <c>modify</c>: the caller
+    ///     changes the value where it is, then the body goes on. It is a call
+    ///     of what the caller does, the modify's hidden last parameter
+    ///     (<see cref="SemanticModel.YieldParameterName" />), given the place.
+    ///     Once, as a statement of the body itself (S3669, checked as the
+    ///     subscript is declared).
+    /// </summary>
+    BoundStatement BindYieldInPlace(YieldStatementSyntax statement, FunctionSymbol modify) {
+        var yielded = modify.Parameters[^1];
+        var valueType = ((FunctionTypeSymbol)yielded.Type).ParameterTypes[0];
+        if (Unparenthesised(statement.Expression) is not PrefixUnaryExpressionSyntax { OperatorToken.Kind: SyntaxKind.AmpersandToken } inout) {
+            _diagnostics.Error(
+                ErrorCode.ERR_InvalidModifyAccessor,
+                statement.Expression.Span,
+                "a 'modify' yields where the value is, for the caller to change: 'yield &value'"
+            );
+            return Record(statement, new BoundYield(statement, BindExpression(statement.Expression)));
+        }
+
+        List<SyntaxNode> spine = [..Spine(inout.Operand)];
+        _inoutSpine.UnionWith(spine);
+        var place = BindExpression(inout.Operand, valueType);
+        _inoutSpine.ExceptWith(spine);
+        CheckWritableArgument(place, "inout");
+        if (!place.HasError && !place.Type.Equals(valueType)) {
+            _diagnostics.Error(
+                ErrorCode.ERR_InvalidModifyAccessor,
+                inout.Operand.Span,
+                $"a 'modify' yields a '{valueType.ToDisplayString()}' where it is, to change, not '{place.Type.ToDisplayString()}'"
+            );
+        }
+
+        var call = new BoundIndirectCall(statement, Core.Void, new BoundParameterAccess(statement, yielded), [place]);
+        return Record(statement, new BoundExpressionStatement(statement, call));
     }
 }

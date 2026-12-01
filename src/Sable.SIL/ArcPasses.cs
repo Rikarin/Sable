@@ -1396,15 +1396,22 @@ public sealed class ForwardCopies : ISilPass {
     }
 
     /// <summary>True for a parameter, or something borrowed from one through fields and casts.</summary>
-    internal static bool IsParameterBorrow(SilValue value) =>
+    /// <remarks>
+    ///     With <paramref name="lent" />, the parameter must be one the caller
+    ///     lends: alive for the whole call. An owned one is the function's to
+    ///     destroy, and may be destroyed before it returns — where a copy of
+    ///     it was forwarded, as soon as the copy's last use (#463).
+    /// </remarks>
+    internal static bool IsParameterBorrow(SilValue value, bool lent = false) =>
         value switch {
-            SilArgument { IsGuaranteed: true } payload when SwitchedFrom(payload) is { } switched => IsParameterBorrow(switched),
-            SilArgument argument => argument.Block == argument.Block.Function.Entry,
-            BuiltinInst { Name: "array_get_borrowed" or "slice_of_borrowed" or "array_slice_borrowed" } element => IsParameterBorrow(element.Operands[0]),
-            StructExtractInst extract => IsParameterBorrow(extract.Value),
-            TupleExtractInst extract => IsParameterBorrow(extract.Value),
-            UpcastInst upcast => IsParameterBorrow(upcast.Value),
-            UncheckedRefCastInst cast => IsParameterBorrow(cast.Value),
+            SilArgument { IsGuaranteed: true } payload when SwitchedFrom(payload) is { } switched => IsParameterBorrow(switched, lent),
+            SilArgument argument => argument.Block == argument.Block.Function.Entry
+                && (!lent || SilVerifier.OwnershipOf(argument) == Ownership.Guaranteed),
+            BuiltinInst { Name: "array_get_borrowed" or "slice_of_borrowed" or "array_slice_borrowed" } element => IsParameterBorrow(element.Operands[0], lent),
+            StructExtractInst extract => IsParameterBorrow(extract.Value, lent),
+            TupleExtractInst extract => IsParameterBorrow(extract.Value, lent),
+            UpcastInst upcast => IsParameterBorrow(upcast.Value, lent),
+            UncheckedRefCastInst cast => IsParameterBorrow(cast.Value, lent),
             _ => false,
         };
 }

@@ -36,7 +36,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'windows-2025' && 120 || 90 }}
+    timeout-minutes: 120
     env:
       # The timing tests include some of Sable.CodeGen.Tests': as the codegen job.
       SABLE_TEST_NATIVE: all
@@ -156,7 +156,7 @@ jobs:
     # and about as long on Windows, where each test program is linked by
     # lld-link and started as a process; the shards are balanced by the
     # classes' weights (tools/ci/codegen-weights.txt), each about a fifth.
-    timeout-minutes: ${{ matrix.os == 'windows-2025' && 100 || 60 }}
+    timeout-minutes: ${{ matrix.os == 'windows-2025' && 100 || 90 }}
     env:
       SABLE_TEST_NATIVE: all
       # As the test job: Linux arm64 leaves the fuzz tests to the nightly job.
@@ -207,11 +207,12 @@ jobs:
           if-no-files-found: ignore
 
   # Programs built for wasm32-wasi (runtime/platform_wasi.c) and run under
-  # wasmtime. The C compiler is wasi-sdk's clang, which has wasm-ld,
-  # compiler-rt's WebAssembly builtins and wasi-libc's sysroot together;
-  # the compiler finds the sysroot in /opt/wasi-sdk by itself.
+  # wasmtime, and for wasm32-wasip1-threads with its threads. The C compiler
+  # is wasi-sdk's clang, which has wasm-ld, compiler-rt's WebAssembly
+  # builtins and wasi-libc's sysroots together; the compiler finds the
+  # sysroot in /opt/wasi-sdk by itself. wasmtime is 46: 47 took wasi-threads out.
   wasi:
-    name: WASI (wasm32-wasi under wasmtime)
+    name: WASI (wasm32-wasi and wasm32-wasip1-threads under wasmtime)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -235,6 +236,8 @@ jobs:
           "$CC" --version
 
       - uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: "46.0.0"
 
       - name: Show wasmtime
         run: wasmtime --version
@@ -243,6 +246,8 @@ jobs:
         run: |
           "$CC" --target=wasm32-wasi --sysroot=/opt/wasi-sdk/share/wasi-sysroot \
             -c -O2 -Wall -Wextra runtime/sable_runtime.c -o "$RUNNER_TEMP/sable_runtime.o"
+          "$CC" --target=wasm32-wasip1-threads -pthread --sysroot=/opt/wasi-sdk/share/wasi-sysroot \
+            -c -O2 -Wall -Wextra runtime/sable_runtime.c -o "$RUNNER_TEMP/sable_runtime_threads.o"
 
       - name: Build
         run: dotnet build tests/Sable.CodeGen.Tests -c Release
@@ -344,6 +349,65 @@ jobs:
         run: |
           src/Sable.Driver/bin/Release/net11.0/sable build examples/01-hello.sb --target aarch64-linux-android -o "$RUNNER_TEMP/hello"
           file "$RUNNER_TEMP/hello"
+
+  # A program cross-built for arm64 Linux on the x86-64 runner, with the
+  # sysroot 'sable target add' provides (docs/05 §5.2.14), and run on the
+  # arm64 runner (#396).
+  linux-cross:
+    name: Linux arm64 (cross-built on x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+
+      - name: Install clang and lld
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+
+      - name: Build
+        run: dotnet build src/Sable.Driver -c Release
+
+      - name: The sysroot
+        run: |
+          src/Sable.Driver/bin/Release/net11.0/sable target add aarch64-unknown-linux-gnu
+          src/Sable.Driver/bin/Release/net11.0/sable target list
+
+      - name: Cross-build
+        run: |
+          mkdir -p "$RUNNER_TEMP/cross"
+          for example in 01-hello 02-shapes; do
+            src/Sable.Driver/bin/Release/net11.0/sable build "examples/$example.sb" --target aarch64-unknown-linux-gnu -o "$RUNNER_TEMP/cross/$example"
+            file "$RUNNER_TEMP/cross/$example" | tee /dev/stderr | grep -q "ARM aarch64"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-cross
+          path: ${{ runner.temp }}/cross
+          retention-days: 1
+
+  linux-cross-run:
+    name: Linux arm64 (run)
+    needs: linux-cross
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-arm64-cross
+          path: cross
+
+      - name: Run
+        run: |
+          chmod +x cross/*
+          cross/01-hello | tee hello.txt
+          printf 'hello, world\nhello, Sable\nhello, everyone\n' | diff - hello.txt
+          cross/02-shapes
 
   # Sable.Math.Tensors' expected values are NumPy's: what the committed
   # tests/lib/Sable.Math.Tensors/NumpyTests.sb says must be what

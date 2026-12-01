@@ -85,6 +85,7 @@ public static class SourceGenerators {
         "inline", "inlinable", "vectorised", "reassociate", "inline_layout", "noncopy", "reflectable", "immutable", "immortal", "flags", "escaping", "polymorphic",
         "deprecated", "available", "extern", "export", "packed", "align", "test", "suite", "bench", "fuzz", "main", "discardable",
         "MainActor", "frozen", "derive", "generator", "builtin", "comptime", "allow", "warn", "deny", "indirect",
+        "logMessage", "sensitive",
     };
 
     const char FieldSeparator = '\u001f';

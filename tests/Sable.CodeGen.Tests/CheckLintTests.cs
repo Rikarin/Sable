@@ -1,4 +1,6 @@
+using Sable.Driver.Commands;
 using Sable.Driver.Packages;
+using Sable.Symbols;
 
 namespace Sable.CodeGen.Tests;
 
@@ -187,5 +189,42 @@ public sealed class CheckLintTests {
         Assert.Single(said.Split("warning[S3300]").Skip(1));
         Assert.Contains("src/lib.sb", said, StringComparison.Ordinal);
         Assert.DoesNotContain("tests/ShapesTests.sb", said, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    ///     A warning in a library's body (#460) is the library's own check's
+    ///     to report — <c>sable check lib/&lt;Module&gt;</c>, in the library's
+    ///     file — and not a program's that is compiled with it.
+    /// </summary>
+    [Fact]
+    public void ALibrarysWarningIsReportedByItsOwnCheckAndNotByAProgram() {
+        const string fixture = "module Sable.Fixture\n\nfn quiet() -> Int { return 1 }\n\nfn helper() -> Int {\n    let padding = 0\n    return try quiet() + padding\n}\n";
+        var directory = Directory.CreateTempSubdirectory("sable-check-");
+        try {
+            var module = Directory.CreateDirectory(Path.Combine(directory.FullName, "lib", "Sable.Fixture"));
+            File.WriteAllText(Path.Combine(module.FullName, "Fixture.sb"), fixture);
+
+            var (errors, warnings) = CheckCommand.CheckDirectory(module.FullName);
+            Assert.Empty(errors);
+            var warning = Assert.Single(warnings);
+            Assert.StartsWith("warning[S3036]", warning, StringComparison.Ordinal);
+            Assert.Contains("Fixture.sb:7:12", warning, StringComparison.Ordinal);
+        } finally {
+            directory.Delete(recursive: true);
+        }
+
+        var program = SyntaxTree.Parse(new SourceText("module M\n@main\nfn main() { }\n", "main.sb"));
+        var library = SyntaxTree.Parse(new SourceText(fixture, "lib/Sable.Fixture/Fixture.sb"));
+        Assert.Empty(Pipeline.Warnings(Compilation.Create([program, library]), [program]));
+    }
+
+    /// <summary>
+    ///     The standard library checks clean: no error and no warning in any
+    ///     of its files (#460), read from disk as <c>sable check lib</c> reads them.
+    /// </summary>
+    [Fact]
+    public void TheStandardLibraryHasNoWarnings() {
+        var (errors, warnings) = CheckCommand.CheckDirectory(Path.Combine(DocExampleTests.RepositoryRoot, "lib"));
+        Assert.True(errors.Count == 0 && warnings.Count == 0, string.Join("\n", errors.Concat(warnings)));
     }
 }

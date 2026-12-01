@@ -30,7 +30,9 @@ namespace Sable.SIL;
 ///         Common subexpressions go: of two instructions computing the same
 ///         trivial value from the same operands — a literal, a field, a pure
 ///         or only-trapping builtin — the one dominated by the other uses the
-///         other's result. (If the first would trap, it traps first.) A block
+///         other's result. (If the first would trap, it traps first.) One of
+///         a block's argument, where every branch to the block has computed
+///         the same of what it passes, is passed those results. A block
 ///         argument every branch passes the same value is that value, and a
 ///         trivial one nothing uses is dropped, from the block and from each
 ///         branch to it.
@@ -57,6 +59,7 @@ public sealed class Simplify : ISilPass {
             changed |= RemoveDead(function);
             changed |= SimplifyArguments(function);
             changed |= EliminateCommonSubexpressions(function);
+            changed |= ReuseThroughArguments(function);
             changed |= DirectCalls(function);
             changed |= DirectWitnesses(function);
             changed |= FoldBoxProjections(function);
@@ -787,16 +790,172 @@ public sealed class Simplify : ISilPass {
     }
 
     /// <summary>
+    ///     A builtin of a block's argument, where each branch to the block
+    ///     has the same builtin of what it passes computed already, is
+    ///     passed that result instead: <c>from + (c ? y : x)</c> after
+    ///     <c>from + y</c> and <c>from + x</c> is a block argument, not a
+    ///     third addition (#443). A checked one cannot trap: the same
+    ///     computation on the way did not.
+    /// </summary>
+    /// <remarks>
+    ///     LLVM does not see it through the overflow check, and makes the
+    ///     selected index a branch: a merge loop's, taken one way or the
+    ///     other at random, mispredicted half the time.
+    /// </remarks>
+    static bool ReuseThroughArguments(SilFunction function) {
+        var dominators = SilVerifier.Dominators(function);
+        var incoming = new Dictionary<SilBlock, List<SilInstruction>>();
+        var computed = new Dictionary<string, List<SilInstruction>>(StringComparer.Ordinal);
+        var users = new Dictionary<SilBlock, List<BuiltinInst>>(); // the builtins of each block's arguments
+        var ids = new Dictionary<SilValue, int>(ReferenceEqualityComparer.Instance);
+        string Id(SilValue value) {
+            if (!ids.TryGetValue(value, out var id)) {
+                ids[value] = id = ids.Count;
+            }
+
+            return id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        foreach (var block in function.Blocks) {
+            if (!dominators.ContainsKey(block)) {
+                continue;
+            }
+
+            foreach (var successor in block.Successors.Distinct()) {
+                if (!incoming.TryGetValue(successor, out var list)) {
+                    incoming[successor] = list = [];
+                }
+
+                list.Add(block.Terminator!);
+            }
+
+            foreach (var instruction in block.Instructions) {
+                if (instruction is BuiltinInst builtin && Key(builtin, Id) is { } key) {
+                    if (!computed.TryGetValue(key, out var list)) {
+                        computed[key] = list = [];
+                    }
+
+                    list.Add(builtin);
+                    foreach (var at in builtin.Operands.OfType<SilArgument>().Select(static a => a.Block).Where(b => b != function.Entry).Distinct()) {
+                        if (!users.TryGetValue(at, out var of)) {
+                            users[at] = of = [];
+                        }
+
+                        of.Add(builtin);
+                    }
+                }
+            }
+        }
+
+        var replace = new Dictionary<SilValue, SilValue>(ReferenceEqualityComparer.Instance);
+        foreach (var (block, candidates) in users) {
+            if (!dominators.TryGetValue(block, out var above) || !incoming.TryGetValue(block, out var branches)
+                || branches.Any(static t => t is not (BranchInst or CondBranchInst) || t is CondBranchInst { WhenTrue: var a, WhenFalse: var b } && a == b)) {
+                continue;
+            }
+
+            // Each operand is the block's argument or computed above the block, where the branches to it are.
+            bool Available(SilValue value) =>
+                value is SilArgument argument && argument.Block == block
+                || DefinedIn(value) is { } defined && defined != block && above.Contains(defined);
+
+            foreach (var builtin in candidates) {
+                if (!builtin.Operands.All(Available)) {
+                    continue;
+                }
+
+                // What each branch has computed of the same: the builtin of what it passes.
+                var reused = new List<SilInstruction>();
+                foreach (var branch in branches) {
+                    var from = branch.Block;
+                    var operands = builtin.Operands.Select(o => o is SilArgument argument && argument.Block == block ? Passed(branch, block, block.Arguments.IndexOf(argument)).Single() : o).ToList();
+                    if (KeyWith(builtin, operands, Id) is not { } key || !computed.TryGetValue(key, out var same)
+                        || same.FirstOrDefault(c => c != builtin && !replace.ContainsKey(c) && dominators[from].Contains(c.Block)) is not { } earlier) {
+                        break;
+                    }
+
+                    reused.Add(earlier);
+                }
+
+                if (reused.Count != branches.Count) {
+                    continue;
+                }
+
+                var result = block.AddArgument(builtin.Type);
+                for (var k = 0; k < branches.Count; k++) {
+                    branches[k] = AddPassed(branches[k], block, reused[k]);
+                }
+
+                replace[builtin] = result;
+            }
+
+            // A branch replaced here may also lead to another block, whose
+            // list of branches still holds the old one: start again.
+            if (replace.Count > 0) {
+                break;
+            }
+        }
+
+        if (replace.Count == 0) {
+            return false;
+        }
+
+        foreach (var block in function.Blocks) {
+            block.Instructions.RemoveAll(i => replace.ContainsKey(i));
+            foreach (var instruction in block.Instructions) {
+                for (var i = 0; i < instruction.Operands.Count; i++) {
+                    if (replace.TryGetValue(instruction.Operands[i], out var argument)) {
+                        instruction.SetOperand(i, argument);
+                    }
+                }
+            }
+        }
+
+        return true;
+
+        static SilBlock? DefinedIn(SilValue value) =>
+            value switch {
+                SilArgument argument => argument.Block,
+                SilInstruction instruction => instruction.Block,
+                _ => null,
+            };
+    }
+
+    /// <summary>A branch that also passes a block a value, for the argument just added to it.</summary>
+    static SilInstruction AddPassed(SilInstruction terminator, SilBlock block, SilValue value) {
+        SilInstruction replacement = terminator switch {
+            BranchInst branch => new BranchInst(block, [..branch.Operands, value]),
+            CondBranchInst conditional => new CondBranchInst(
+                conditional.Condition,
+                conditional.WhenTrue,
+                [..conditional.TrueArguments, ..conditional.WhenTrue == block ? [value] : Array.Empty<SilValue>()],
+                conditional.WhenFalse,
+                [..conditional.FalseArguments, ..conditional.WhenFalse == block ? [value] : Array.Empty<SilValue>()]
+            ),
+            _ => throw new InvalidOperationException("only a br or cond_br passes a block a value"),
+        };
+
+        var from = terminator.Block;
+        replacement.Location = terminator.Location;
+        replacement.Block = from;
+        from.Instructions[^1] = replacement;
+        return replacement;
+    }
+
+    /// <summary>
     ///     What an instruction computes, as text equal for two that compute
     ///     the same: only for a trivial value that depends on nothing but its
     ///     operands; null for anything else.
     /// </summary>
-    static string? Key(SilInstruction instruction, Func<SilValue, string> id) {
-        if (!instruction.HasResult || !instruction.Type.IsTrivial || instruction.Operands.Any(static o => o.Type is AddressType)) {
+    static string? Key(SilInstruction instruction, Func<SilValue, string> id) => KeyWith(instruction, instruction.Operands, id);
+
+    /// <summary>What an instruction would compute of these operands in place of its own.</summary>
+    static string? KeyWith(SilInstruction instruction, IReadOnlyList<SilValue> of, Func<SilValue, string> id) {
+        if (!instruction.HasResult || !instruction.Type.IsTrivial || of.Any(static o => o.Type is AddressType)) {
             return null;
         }
 
-        var operands = string.Join(",", instruction.Operands.Select(id));
+        var operands = string.Join(",", of.Select(id));
         return instruction switch {
             IntegerLiteralInst literal => $"int {literal.Type} {literal.WideValue}",
             FloatLiteralInst literal => $"float {literal.Type} {BitConverter.DoubleToInt64Bits(literal.Value)}",

@@ -36,6 +36,38 @@ public sealed class MoveTests {
                           }
                           """;
 
+    // #448: 'move(child, to: i)' inside a type with 'move(_:to:)' calls the
+    // method; it was the operator on a labelled tuple, and did nothing.
+    [Fact]
+    public void ABareCallToAMethodNamedMoveCallsIt() =>
+        Assert.Equal(
+            "3 at 0\n",
+            AssertAgree(
+                Program(
+                    """
+                    final class Row {
+                        var held: Int = -1
+                        var at: Int = -1
+
+                        fn move(_ child: Int, to index: Int) {
+                            held = child
+                            at = index
+                        }
+
+                        fn promote(_ child: Int) {
+                            move(child, to: 0)
+                        }
+                    }
+                    """,
+                    """
+                        let row = Row()
+                        row.promote(3)
+                        print("\(row.held) at \(row.at)")
+                    """
+                )
+            ).Stdout
+        );
+
     [Fact]
     public void AResourceIsMovedAndClosedExactlyOnce() =>
         Assert.Equal(

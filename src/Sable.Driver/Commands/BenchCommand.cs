@@ -290,7 +290,7 @@ public sealed class BenchCommand : HarnessCommand {
             return null;
         }
 
-        TarFile.ExtractToDirectory(archive, directory, overwriteFiles: true);
+        ExtractTree(archive, directory);
         File.Delete(archive);
         var here = Path.Combine(directory, prefix ?? "");
         if (!Directory.Exists(here)) {
@@ -299,6 +299,74 @@ public sealed class BenchCommand : HarnessCommand {
         }
 
         return here;
+    }
+
+    /// <summary>
+    ///     A tar's files and directories written under a directory, with each
+    ///     symbolic link as a copy of what it names: Windows lets few users
+    ///     make links, and a build reads through them alike. A link to
+    ///     outside the tree, or to nothing in it, is left out.
+    /// </summary>
+    internal static void ExtractTree(string archive, string directory) {
+        var root = Path.GetFullPath(directory);
+        var links = new List<(string Path, string Target)>();
+        using (var reader = new TarReader(File.OpenRead(archive))) {
+            while (reader.GetNextEntry() is { } entry) {
+                var path = Path.GetFullPath(Path.Combine(root, entry.Name));
+                if (!Inside(root, path)) {
+                    continue;
+                }
+
+                switch (entry.EntryType) {
+                    case TarEntryType.Directory:
+                        Directory.CreateDirectory(path);
+                        break;
+                    case TarEntryType.RegularFile or TarEntryType.V7RegularFile:
+                        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                        entry.ExtractToFile(path, overwrite: true);
+                        break;
+                    case TarEntryType.SymbolicLink:
+                        links.Add((path, Path.GetFullPath(Path.Combine(Path.GetDirectoryName(path)!, entry.LinkName))));
+                        break;
+                    case TarEntryType.HardLink:
+                        links.Add((path, Path.GetFullPath(Path.Combine(root, entry.LinkName))));
+                        break;
+                }
+            }
+        }
+
+        // A link may name another: copied over again while one more is made.
+        for (var made = true; made && links.Count > 0;) {
+            made = false;
+            foreach (var link in links.ToList()) {
+                if (!Inside(root, link.Target) || !(File.Exists(link.Target) || Directory.Exists(link.Target))) {
+                    continue;
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(link.Path)!);
+                if (File.Exists(link.Target)) {
+                    File.Copy(link.Target, link.Path, overwrite: true);
+                } else {
+                    CopyDirectory(link.Target, link.Path);
+                }
+
+                links.Remove(link);
+                made = true;
+            }
+        }
+
+        static bool Inside(string root, string path) => path.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+
+        static void CopyDirectory(string from, string to) {
+            Directory.CreateDirectory(to);
+            foreach (var file in Directory.EnumerateFiles(from)) {
+                File.Copy(file, Path.Combine(to, Path.GetFileName(file)), overwrite: true);
+            }
+
+            foreach (var inner in Directory.EnumerateDirectories(from)) {
+                CopyDirectory(inner, Path.Combine(to, Path.GetFileName(inner)));
+            }
+        }
     }
 
     static string? Git(string directory, params string[] arguments) {

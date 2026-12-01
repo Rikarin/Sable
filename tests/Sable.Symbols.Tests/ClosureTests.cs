@@ -378,6 +378,31 @@ public sealed class ClosureTests {
     public void AnArgumentInParenthesesPassesOverADefaultedLabelledParameter(string body, string expected) =>
         Assert.Equal(expected, TypeOfLast(body, Cast));
 
+    // #419: an argument without a label passes over labelled parameters with
+    // defaults to reach a parameter that asks for none.
+    const string Children = """
+                            enum Kind { Leaf, Branch }
+                            final class E {
+                                init(_ name: String, namespace: String = "", tags: String[>..] = [], _ children: Int[>..] = []) { }
+                                init(_ name: String, namespace: String = "", tags: String[>..] = [], text: String) { }
+                            }
+                            fn make(_ name: String, namespace: String = "", tags: String[>..] = [], _ children: Kind[>..] = []) -> Int { return children.count }
+                            fn make(_ name: String, namespace: String = "", tags: String[>..] = [], text: String) -> Bool { return text.isEmpty }
+                            fn pair(_ a: Int, label: Int = 0, _ b: Int = 0) -> Int { return a + label + b }
+                            """;
+
+    [Theory]
+    [InlineData("let v = E(\"a\", [1, 2])", "E")]
+    [InlineData("let v = E(\"a\", tags: [], [1, 2])", "E")]
+    [InlineData("let v = E(\"a\", text: \"t\")", "E")]
+    [InlineData("let v = make(\"a\", [.Leaf, .Branch])", "Int")]
+    [InlineData("let v = make(\"a\", namespace: \"n\", [.Leaf])", "Int")]
+    [InlineData("let v = make(\"a\", text: \"t\")", "Bool")]
+    [InlineData("let v = pair(1, 2)", "Int")]
+    [InlineData("let v = pair(1, 2, 3)", "Int")]
+    public void AnArgumentWithoutALabelReachesTheParameterThatAsksForNone(string body, string expected) =>
+        Assert.Equal(expected, TypeOfLast(body, Children));
+
     [Fact]
     public void APassedOverParameterKeepsItsDefault() {
         var (compilation, tree) = Compile("let v = cast(3, { hit in hit > 2 })", Cast);

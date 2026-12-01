@@ -113,9 +113,10 @@ public sealed class BorrowLets : ISilPass {
                     break;
 
                 // A parameter the caller lends, or part of one: alive, and the
-                // same, for the whole call.
+                // same, for the whole call. Not one the function owns, which
+                // it may destroy while the slot holds it (#463).
                 case CopyValueInst { Value: var parameter } copy
-                    when SilVerifier.OwnershipOf(parameter) == Ownership.Guaranteed && ForwardCopies.IsParameterBorrow(parameter):
+                    when SilVerifier.OwnershipOf(parameter) == Ownership.Guaranteed && ForwardCopies.IsParameterBorrow(parameter, lent: true):
                     Unmanage(slot, uses);
                     store.SetOperand(0, parameter);
                     copy.Block.Instructions.Remove(copy);
@@ -284,12 +285,12 @@ public sealed class BorrowLets : ISilPass {
         var array = read.Operands[0];
         return array switch {
             LoadBorrowInst lent => lent.Block == store.Block && Steady(lent.Address, lent, store, slot, emptied, function),
-            _ => SilVerifier.OwnershipOf(array) == Ownership.Guaranteed && ForwardCopies.IsParameterBorrow(array),
+            _ => SilVerifier.OwnershipOf(array) == Ownership.Guaranteed && ForwardCopies.IsParameterBorrow(array, lent: true),
         };
     }
 
     /// <summary>A field's address only read through, a field of it at a time: <c>p.a</c>, <c>p.b.c</c>.</summary>
-    static bool OnlyRead(SilInstruction field, Uses uses) =>
+    internal static bool OnlyRead(SilInstruction field, Uses uses) =>
         uses.Of(field).All(user => user switch {
             LoadInst { Kind: LoadKind.Trivial or LoadKind.Copy } or LoadBorrowInst => true,
             StructElementAddrInst or TupleElementAddrInst => OnlyRead(user, uses),
@@ -297,7 +298,7 @@ public sealed class BorrowLets : ISilPass {
         });
 
     /// <summary>A field of an object a parameter lends, reached through fields and casts.</summary>
-    static bool OfParameter(SilValue address, SilFunction function) =>
+    internal static bool OfParameter(SilValue address, SilFunction function) =>
         address switch {
             RefElementAddrInst field => Lent(field.Reference, function),
             StructElementAddrInst element => OfParameter(element.Address, function),

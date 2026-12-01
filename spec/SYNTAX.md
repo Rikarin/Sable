@@ -1170,6 +1170,39 @@ read out by `get` and stored back by `set` instead. `modify` is a word only
 in a subscript's accessors; a property, a protocol's subscript and a static
 one have none (S3669).
 
+A `modify` may yield instead of returning: `yield &value` hands the caller
+the place to change, and the code after it runs once the caller is done.
+That suits a subscript whose value is not kept as it is given, as
+`Dictionary`'s `Value?` is a key's value or its absence: the body finds the
+key once, yields its value (or `none`), and then stores what the caller
+left, adds the key, or removes it.
+
+```sable
+subscript(key: Key) -> Value? {
+    get { value(at: place(key)) }
+    set { store(newValue, for: key) }
+    modify {
+        let found = place(key)
+        var value: Value? = found >= 0 ? entries[found].value : none
+        yield &value
+        store(value, for: key)
+    }
+}
+```
+
+It yields once, as a statement of its body — not in a branch or a loop —
+and does not `return` (S3669). A compound assignment goes through it
+(`d[k]! += 1`, `d[k]!.count -= 1`), its right side evaluated before the
+access begins, and so does an assignment whose right side reads the same
+subscript with the same indices, each read again giving what it gave — a
+literal, a local or a parameter: `d[k] = (d[k] ?? 0) + 1` is one access, the
+reads of `d[k]` being the value yielded. What else that right side reads is
+read first: only literals, locals and parameters, and its calls only where
+the receiver is a local or an `inout` parameter, which they cannot reach.
+Anything else, and a mutating member or an `inout` argument, reads with `get`
+and stores with `set`. A call through it is a call given a closure; inlined,
+as `Dictionary`'s is, nothing of the closure is left.
+
 ### Operators
 
 ```sable
@@ -1362,7 +1395,7 @@ is written, runs when none is equal. A case ends where the next begins:
  16  a = b   a += b   (and all compound assignments)   — right associative
 ```
 
-`&&`, `||` and `??` short-circuit. `===` is reference identity (Tier 2 only).
+`&&`, `||` and `??` short-circuit. `===` is reference identity (Tier 2 only); either side may be an optional reference, and `none` is identical only to `none`.
 
 `&+`, `&-` and `&*` are the wrapping operators: a fixed-width integer's sum,
 difference and product with the low bits kept, never trapping (where `+`,
@@ -2277,6 +2310,8 @@ an optimised one; never both. A package's profile may choose with
 | `@main` | fn | Program entry point: a module-level fn taking nothing and returning nothing or an `Int` exit status, one per module (S3514) |
 | `@generator("name", members: [...], always: true)` | fn in `generators/` | A source generator, run for declarations marked `@name`; `members` are the attributes it reads on fields, cases and parameters; `always` runs a package generator for every package (docs/08) |
 | `@discardable` | fn | Result may be ignored without `_ =` |
+| `@logMessage(.Info, "Order {id} shipped")` | fn without a body | Its body logs the template through Sable.Diagnostics' `LogMessage`: the first parameter is the logger (`Logger` or `Logger.Of<T>`), and each placeholder names one of the others, or a property of one (`{order.email}`); a placeholder that names none, a parameter in none, more than four, or a template that is not one is S3670 |
+| `@sensitive` | property, param of a `@logMessage` fn | Its value is redacted where a `@logMessage` function logs it, in the text and in the field, as the logger's `Redactor` makes it |
 | `@MainActor` | any | Main-executor isolation |
 | `@frozen` | union | Never gains a case: another module may match it without `default` |
 

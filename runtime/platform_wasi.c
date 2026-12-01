@@ -3,14 +3,20 @@
 //
 // A WASI module has one thread (PLATFORM_THREADS is 0): the executor runs
 // every task on the main thread, as SABLE_WORKERS=0 does elsewhere, and
-// work for the blocking pool runs where it is asked for. There is no
-// reactor: WASI preview 1 opens no socket of its own, so Sable.IO's TCP
-// fails to listen or connect, and a sleeping task's wait is a sleep.
+// work for the blocking pool runs where it is asked for. Built for
+// wasm32-wasip1-threads (SABLE_WASI_THREADS) it has wasi-libc's pthreads:
+// each thread an instance of the module the engine starts on its shared
+// memory, the executor's pool and Thread as elsewhere — but a thread's
+// stack is from the heap, with nothing below it to stop an overflow. There
+// is no reactor: WASI preview 1 opens no socket of its own, so Sable.IO's
+// TCP fails to listen or connect, and a sleeping task's wait is a sleep
+// (with threads, the pool's timekeeper's).
 // Nor are there processes, signals or a stack to watch: a trap names no
 // frames, and the link puts the stack first in memory, so that running
 // off its end is an out-of-bounds access, which the engine stops.
 
 #include <dirent.h>
+#include <sched.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -121,6 +127,96 @@ void sable_time_sleep(int64_t nanoseconds) {
 
 // ---- Threads ---------------------------------------------------------------
 
+#if SABLE_WASI_THREADS
+// wasi-libc's pthreads, as POSIX's: a timed wait counts on the monotonic clock.
+static void mutex_init(PlatformMutex *mutex) {
+    pthread_mutex_init(mutex, NULL);
+}
+
+static void mutex_lock(PlatformMutex *mutex) {
+    pthread_mutex_lock(mutex);
+}
+
+static void mutex_unlock(PlatformMutex *mutex) {
+    pthread_mutex_unlock(mutex);
+}
+
+static bool mutex_try_lock(PlatformMutex *mutex) {
+    return pthread_mutex_trylock(mutex) == 0;
+}
+
+static bool mutex_looks_free(PlatformMutex *mutex) {
+    (void)mutex;
+    return true;
+}
+
+static void condition_init(PlatformCondition *condition) {
+    pthread_condattr_t attributes;
+    pthread_condattr_init(&attributes);
+    pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
+    pthread_cond_init(condition, &attributes);
+    pthread_condattr_destroy(&attributes);
+}
+
+static void condition_wait(PlatformCondition *condition, PlatformMutex *mutex, int64_t until) {
+    if (until < 0) {
+        pthread_cond_wait(condition, mutex);
+        return;
+    }
+
+    struct timespec deadline = { (time_t)(until / 1000000000), (long)(until % 1000000000) };
+    pthread_cond_timedwait(condition, mutex, &deadline);
+}
+
+static void condition_signal(PlatformCondition *condition) {
+    pthread_cond_signal(condition);
+}
+
+static void condition_broadcast(PlatformCondition *condition) {
+    pthread_cond_broadcast(condition);
+}
+
+typedef struct ThreadStart {
+    void (*run)(void *argument);
+    void *argument;
+} ThreadStart;
+
+static void *thread_main(void *pointer) {
+    ThreadStart start = *(ThreadStart *)pointer;
+    free(pointer);
+    start.run(start.argument);
+    return NULL;
+}
+
+// The stack is the heap's, in linear memory shared by every thread: as
+// large as asked, which is as large as the main thread's for a task's calls.
+static bool thread_start_sized(void (*run)(void *argument), void *argument, size_t stack) {
+    ThreadStart *start = malloc(sizeof *start);
+    if (start == NULL) {
+        return false;
+    }
+
+    start->run = run;
+    start->argument = argument;
+    enum { LEAST = 256 * 1024 };
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, stack < LEAST ? LEAST : stack);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_t thread;
+    bool started = pthread_create(&thread, &attributes, thread_main, start) == 0;
+    pthread_attr_destroy(&attributes);
+    if (!started) {
+        free(start);
+    }
+
+    return started;
+}
+
+static bool thread_start(void (*run)(void *argument), void *argument) {
+    return thread_start_sized(run, argument, THREAD_STACK);
+}
+#else
 // One thread: a mutex is never held by another, and a condition never
 // signalled by one. A wait with a time is a sleep until then; one without
 // would never end, since no other thread is there to signal it.
@@ -184,12 +280,13 @@ static bool thread_start_sized(void (*run)(void *argument), void *argument, size
     (void)stack;
     return thread_start(run, argument);
 }
+#endif
 
 static void thread_set_name(const char *name) {
     (void)name;
 }
 
-// Unsupported: one thread, which the engine runs as it will.
+// Unsupported: the engine runs its threads as it will.
 static bool thread_set_priority(int priority) {
     (void)priority;
     return false;
@@ -215,6 +312,33 @@ static bool topology_read(Topology *topology) {
     return false;
 }
 
+#if SABLE_WASI_THREADS
+// What wasi-libc says, which no WASI call tells it: at least one.
+static int processor_count(void) {
+    long count = sysconf(_SC_NPROCESSORS_ONLN);
+    return count < 1 ? 1 : (int)count;
+}
+
+static void thread_yield(void) {
+    sched_yield();
+}
+
+static void foreign_thread_end(void *pointer); // foreign.c
+
+static pthread_key_t foreign_key;
+
+static void foreign_key_make(void) {
+    if (pthread_key_create(&foreign_key, foreign_thread_end) != 0) {
+        sable_trap("no thread key is left");
+    }
+}
+
+static void platform_at_thread_exit(void *value) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, foreign_key_make);
+    pthread_setspecific(foreign_key, value);
+}
+#else
 static int processor_count(void) {
     return 1;
 }
@@ -226,6 +350,7 @@ static void thread_yield(void) {
 static void platform_at_thread_exit(void *value) {
     (void)value;
 }
+#endif
 
 // ---- Libraries ---------------------------------------------------------------
 

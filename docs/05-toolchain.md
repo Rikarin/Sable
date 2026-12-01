@@ -38,6 +38,7 @@ sable repl                         interactive, backed by the const evaluator
 sable lsp                          language server (stdio)
 sable explain <S1234>              print the full documentation for a diagnostic
 sable toolchain <install|list|pin>  manage toolchain versions
+sable target <add|list|remove>     provide another machine's C library (§5.2.14)
 sable completions <bash|zsh|fish>  print a shell completion script
 sable help <command>               a command's arguments, as <command> --help
 ```
@@ -307,7 +308,12 @@ the struct — a function pointer a `CFunction`, `...` is `CVarArg...`, and a
 function given a pointer is `unsafe` (docs/06, "Calling C", has an example). An
 array in a struct is an inline array (`CFloat[4]`), a union its storage with a
 property for each member, and bit-fields the units C packs them in, each by
-value; what cannot cross (`va_list`) is listed in a comment. `sable bindgen --cpp` binds C++ headers
+value. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
+`static const` values of a `…Flags` typedef), a typedef of a pointer to a
+struct C never defines a handle type of its own (and a typedef of one an
+alias), structs chained by `sType`/`pNext` or by WebGPU's `nextInChain`
+`Chainable`, and each `…Get<Handle>ProcAddr` loads a table of that handle's
+functions; what cannot cross (`va_list`) is listed in a comment. `sable bindgen --cpp` binds C++ headers
 the same way, through a C++ shim it writes beside the module (docs/06,
 "Calling C++"). `sable toolchain` installs
 toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded
@@ -883,6 +889,122 @@ image (`avdmanager create avd`, `emulator -avd <name> -no-window -no-audio
 -gpu swiftshader_indirect`, `adb wait-for-device`), then
 `SABLE_MOBILE_TESTS=android`; or an `x86_64-linux-android` target, which
 the compiler does not build for yet, run on KVM.
+
+### 5.2.14 Sysroots: another machine's C library
+
+A build for another machine compiles the runtime with that machine's C
+headers and links the program with its C library: a *sysroot*, given with
+`--sysroot <dir>` or found at `$SABLE_HOME/sysroots/<triple>` (the triple as
+`--target` writes it; `NativeTarget.SysrootHome`). Nothing else changes for
+the build: the sysroot is part of its key (`NativeOptions.Key`), and a
+missing one is said with where it is looked for and how to get one
+(`NativeBuild.NoSysroot`).
+
+`sable target add <triple>` provides one (#396), as `rustup target add`
+does: `sable target list` names the targets it provides and those there are,
+`sable target remove <triple>` takes one away. Linux's are
+`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, made from
+Ubuntu 22.04's (`jammy`) packages — `libc6`, `libc6-dev`, `linux-libc-dev`,
+`libgcc-11-dev` and `libgcc-s1`: glibc 2.35, so a program built with them
+runs on that glibc and every later one (Ubuntu 22.04, Debian 12, RHEL 9 and
+on). The packages are the release pocket's, which is never changed, from
+`archive.ubuntu.com` (x86-64) and `ports.ubuntu.com` (arm64), or from
+`$SABLE_SYSROOT_MIRROR` (a URL or a directory laid out as the archive is,
+`pool/main/…`). Linking needs lld (`-fuse-ld=lld`), which LLVM's releases
+carry; on Windows the runtime's archive is made by LLVM's `llvm-ar`.
+
+How a sysroot is made (`Sable.Driver.Sysroots`), which every provided target
+follows:
+
+- **A pin.** `Sysroots.Pinned` lists, for each triple, the release it is
+  from, the archive and each package's path and SHA-256 — those of the
+  release's `Packages` index, whose own checksum the release's signed
+  `Release` file holds. Moving to a newer release is a change of the pins,
+  reviewed as code. The download is checked whatever it came from: a package
+  that does not match is refused, and nothing is installed.
+- **Every package is checked before any is opened.** They are downloaded to
+  a temporary directory and the sysroot made beside its place
+  (`<triple>.tmp-<id>`), then moved there whole: a failed `add` leaves
+  nothing behind.
+- **Only what a build needs** is taken out: `lib`, `lib64`, `usr/lib`,
+  `usr/lib64` and `usr/include`, not documentation or programs. A `.deb` is
+  an `ar` archive whose `data.tar` is zstd's (Ubuntu's since 21.10) or
+  gzip's; xz (Debian's) is not read, since .NET has no reader for it. An
+  entry that leaves the root (`..`) refuses the package.
+- **Links become copies** of what they name — a symbolic link to another
+  package's file, to a link, a hard link, a linked directory — so that the
+  sysroot is the same on every machine, Windows without the privilege of
+  making links among them. A link that names nothing in the sysroot, or a
+  place outside it, is left out. The libraries' linker scripts (`libc.so`)
+  name absolute paths, which lld looks for under the sysroot.
+- **A stamp.** `sable-sysroot` in it says which pin made it (the triple, the
+  release, each package and its checksum). `add` of a sysroot already there
+  with the same stamp does nothing; one made otherwise — by hand, or by an
+  older pin — is not replaced until it is removed.
+
+A target with no pin keeps `--sysroot`, or a sysroot put at its place by
+hand. Windows's is one of these: Microsoft's licence lets nobody
+redistribute its C runtime and SDK, so the user makes it with xwin (§5.2.15).
+Another target provided next is a pin of its own in `Sysroots.Pinned`, with a
+reader for its packages' format beside the `.deb`'s and the directories its
+build needs, made, checked and stamped as above.
+
+Tests make packages as dpkg-deb does and serve them from a directory, never
+the network (`SysrootTests`): a sysroot made and found by a build for its
+target, a package that does not match its checksum, one with a file outside
+its root. The pins themselves were checked by hand: the x86-64 sysroot,
+made on Windows, built a program that ran on Ubuntu 22.04 (WSL), and the
+arm64 one linked one. Not done yet: CI cross-building a program for arm64
+Linux on the x86-64 runner and running it on the arm64 runner.
+
+### 5.2.15 Cross-building for Windows
+
+`sable build --target x86_64-pc-windows-msvc` (or `aarch64-pc-windows-msvc`)
+from macOS or Linux builds for MSVC's ABI, linked by LLVM's `lld-link`
+against Microsoft's C runtime and the Windows SDK (#397). MinGW
+(`x86_64-w64-mingw32`) is not a target: the runtime's Win32 layer, the
+C runtime it links (`-fms-runtime-lib=dll`, the system's Universal C
+Runtime), a trap's backtrace from the PDB and the link's flags
+(`/STACK`, `/DEBUG`, `/OPT:REF`) are MSVC's, so a program cross-built is
+the one a build on Windows makes, and there is one Windows target to test.
+
+*The sysroot* is Microsoft's CRT and SDK laid out as clang's `/winsysroot`
+takes them — `VC/Tools/MSVC/<version>/{include,lib/<arch>}` and
+`Windows Kits/10/{Include,Lib}/<version>/{ucrt,um,shared}` — and is given
+to clang as `-Xmicrosoft-windows-sys-root <dir>`, from which it takes the
+headers and the libraries; clang picks the newest version of each.
+[xwin](https://github.com/Jake-Shadle/xwin) makes one from Microsoft's own
+package manifest, each file checked against the manifest's SHA-256:
+
+```sh
+xwin --accept-license --arch x86_64 splat --use-winsysroot-style \
+    --output ~/.sable/sysroots/x86_64-pc-windows-msvc
+```
+
+It is found where every target's is (§5.2.14, #396):
+`--sysroot <dir>`, else `$SABLE_HOME/sysroots/<triple>`. Sable does not
+fetch it as it fetches a Linux sysroot: Microsoft's licence lets each user
+download the packages, having accepted it, and nobody redistribute them,
+so there is no pinned archive to check — the user runs xwin, whose
+`--accept-license` is theirs to give. On Windows, clang finds Visual
+Studio's by itself, and `--sysroot` is needed only to use another.
+
+*The link* is `-fuse-ld=lld`, which for an MSVC triple is `lld-link`; with
+link-time optimisation too, as lld reads bitcode. LLVM calls compiler-rt's
+builtins for what the machine has no instruction for (F16, 128-bit
+division), which neither Microsoft's CRT nor its linker has: from another
+machine the link takes the target's, the sysroot's
+`clang_rt/clang_rt.builtins-<arch>.lib` (copied from LLVM's release for
+Windows, `lib/clang/<version>/lib/windows/`), or the one clang has for the
+triple; this machine's, which are not COFF, never. A static library is
+archived with the compiler's own `llvm-lib`. What is missing says so: no
+`lld-link`, or a sysroot without the CRT (`msvcrt.lib`, `ucrt.lib`) or the
+headers, is a setup error naming the layout and the xwin command.
+
+*Not done yet.* CI does not cross-build: a job would download the SDK (a
+few hundred MB from Microsoft) on each run. `TargetTests` checks clang's
+link command against a sysroot of empty directories instead. Running a
+cross-built program on the Windows runner is #397's last item.
 
 ### Deliberate departures from Cargo
 

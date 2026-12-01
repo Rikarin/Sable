@@ -1,0 +1,550 @@
+module Sable.Drawing
+
+// What OpenTypeShaper does, as HarfBuzz does, for a font that lacks the
+// tables a script's shaping wants: Arabic's joining forms and ligatures made
+// from the presentation forms the cmap has (HarfBuzz's
+// hb-ot-shaper-arabic-fallback.hh), and marks placed over and under their
+// bases by the glyphs' extents where there is no GPOS (hb-ot-shape-fallback.cc).
+
+// ---- Arabic fallback shaping ----------------------------------------------
+
+/// The number the `digits` digits from `at` in record `record` of a table
+/// of ArabicFallbackTables.sb write: base 32, '0' to 'O', a dozen records
+/// to a line.
+fn arabicTableNumber(_ table: Utf8View, _ width: Int, _ record: Int, _ at: Int, _ digits: Int) -> Int {
+    let start = record * width + record / 12 + at
+    var value = 0
+    for k in 0..<digits {
+        value = value * 32 + Int(table[start + k]) - 0x30
+    }
+
+    return value
+}
+
+/// The bytes appended, big-endian, 16 bits.
+fn appendU16(_ bytes: inout U8[>..], _ value: Int) {
+    bytes.append(U8((value >> 8) & 0xFF))
+    bytes.append(U8(value & 0xFF))
+}
+
+/// The glyphs sorted by the first of each pair, those of the same first
+/// kept in the order they came.
+fn sortedPairs(_ pairs: inout (Int, Int)[>..]) {
+    if pairs.count < 2 {
+        return
+    }
+
+    for k in 1..<pairs.count {
+        let p = pairs[k]
+        var j = k
+        while j > 0 && pairs[j - 1].0 > p.0 {
+            pairs[j] = pairs[j - 1]
+            j -= 1
+        }
+
+        pairs[j] = p
+    }
+}
+
+/// A coverage table (format 1) of the glyphs, sorted.
+fn appendCoverage(_ bytes: inout U8[>..], _ glyphs: Int[:]) {
+    appendU16(&bytes, 1)
+    appendU16(&bytes, glyphs.count)
+    for g in glyphs {
+        appendU16(&bytes, g)
+    }
+}
+
+/// A lookup of single substitutions (format 2) of the pairs' first glyphs
+/// by their second, passing over marks; one of no subtable where there is
+/// no pair.
+fn singleLookup(_ pairs: (Int, Int)[:]) -> U8[>..] {
+    var bytes: U8[>..] = []
+    appendU16(&bytes, 1)
+    appendU16(&bytes, 8)
+    if pairs.isEmpty {
+        appendU16(&bytes, 0)
+        return bytes
+    }
+
+    appendU16(&bytes, 1)
+    appendU16(&bytes, 8)
+    appendU16(&bytes, 2)
+    appendU16(&bytes, 6 + 2 * pairs.count)
+    appendU16(&bytes, pairs.count)
+    for p in pairs {
+        appendU16(&bytes, p.1)
+    }
+
+    appendCoverage(&bytes, pairs.map { $0.0 })
+    return bytes
+}
+
+/// A lookup of ligature substitutions (format 1) with the flag: of each
+/// first glyph, sorted, its ligatures, a ligature glyph and the glyphs of
+/// the components after the first each.
+fn ligatureLookup(_ firsts: Int[:], _ sets: Int[>..][>..][:], flag: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    appendU16(&bytes, 4)
+    appendU16(&bytes, flag)
+    if firsts.isEmpty {
+        appendU16(&bytes, 0)
+        return bytes
+    }
+
+    appendU16(&bytes, 1)
+    appendU16(&bytes, 8)
+    // The subtable: its header, the sets, each ligature, then the coverage.
+    var sub: U8[>..] = []
+    var body: U8[>..] = []
+    let header = 6 + 2 * firsts.count
+    var setOffsets: Int[>..] = []
+    for ligatures in sets {
+        setOffsets.append(header + body.count)
+        appendU16(&body, ligatures.count)
+        var at = 2 + 2 * ligatures.count
+        for l in ligatures {
+            appendU16(&body, at)
+            at += 2 + 2 * l.count
+        }
+
+        for l in ligatures {
+            appendU16(&body, l[0])
+            appendU16(&body, l.count)
+            for k in 1..<l.count {
+                appendU16(&body, l[k])
+            }
+        }
+    }
+
+    appendU16(&sub, 1)
+    appendU16(&sub, header + body.count)
+    appendU16(&sub, firsts.count)
+    for o in setOffsets {
+        appendU16(&sub, o)
+    }
+
+    sub.append(contentsOf: body)
+    appendCoverage(&sub, firsts)
+    bytes.append(contentsOf: sub)
+    return bytes
+}
+
+/// The ligatures of the table of one kind (0 three letters, 1 two, 2 two
+/// marks) whose glyphs the font has, by their first component's glyph,
+/// sorted: a ligature is its glyph then its components' after the first.
+fn fallbackLigatures(_ font: Font, _ kind: Int) -> (Int[>..], Int[>..][>..][>..]) {
+    let table = arabicLigatureTable.utf8
+    var firsts: Int[>..] = []
+    var sets: Int[>..][>..][>..] = []
+    var lead = -1
+    for r in 0..<arabicLigatureTableCount {
+        if arabicTableNumber(table, 17, r, 0, 1) != kind {
+            continue
+        }
+
+        let first = arabicTableNumber(table, 17, r, 1, 4)
+        guard let f = font.glyph(for: Char.fromCodePoint(value: first)!) else { continue }
+        guard let l = font.glyph(for: Char.fromCodePoint(value: arabicTableNumber(table, 17, r, 13, 4))!) else { continue }
+        var ligature: Int[>..] = [Int(l.value)]
+        for k in 0..<2 {
+            let c = arabicTableNumber(table, 17, r, 5 + 4 * k, 4)
+            if c == 0 {
+                continue
+            }
+
+            guard let g = font.glyph(for: Char.fromCodePoint(value: c)!) else {
+                ligature = []
+                break
+            }
+
+            ligature.append(Int(g.value))
+        }
+
+        if ligature.isEmpty {
+            continue
+        }
+
+        if first != lead || firsts.isEmpty || firsts[firsts.count - 1] != Int(f.value) {
+            lead = first
+            // In order of the first glyph, a first met again joining its set.
+            var at = firsts.count
+            var found = -1
+            for k in 0..<firsts.count {
+                if firsts[k] == Int(f.value) {
+                    found = k
+                }
+            }
+
+            if found >= 0 {
+                sets[found].append(ligature)
+                continue
+            }
+
+            while at > 0 && firsts[at - 1] > Int(f.value) {
+                at -= 1
+            }
+
+            firsts.append(0)
+            sets.append([])
+            var k = firsts.count - 1
+            while k > at {
+                firsts[k] = firsts[k - 1]
+                sets[k] = sets[k - 1]
+                k -= 1
+            }
+
+            firsts[at] = Int(f.value)
+            sets[at] = [ligature]
+            continue
+        }
+
+        sets[firsts.count - 1].append(ligature)
+    }
+
+    return (firsts, sets)
+}
+
+/// The GSUB HarfBuzz makes for an Arabic run whose font has none of its
+/// joining forms: lookups 0 to 3 put each letter's presentation form,
+/// initial, medial, final and isolated, for its glyph, passing over marks;
+/// 4 and 5 make the ligatures of three and of two forms, passing over
+/// marks, and 6 those of two marks (shadda and a vowel). Each is made of
+/// the glyphs the font's cmap has, and is empty where it has none of them;
+/// none where every lookup is empty.
+fn arabicFallbackTable(_ font: Font) -> LayoutTable? {
+    let forms = arabicFormsTable.utf8
+    var lookups: U8[>..][>..] = []
+    var made = false
+    for form in 0..<4 {
+        var pairs: (Int, Int)[>..] = []
+        for r in 0..<arabicFormsTableCount {
+            let s = arabicTableNumber(forms, 16, r, 4 * form, 4)
+            if s == 0 {
+                continue
+            }
+
+            guard let u = font.glyph(for: Char.fromCodePoint(value: arabicFormsFirst + r)!) else { continue }
+            guard let g = font.glyph(for: Char.fromCodePoint(value: s)!) else { continue }
+            if u != g {
+                pairs.append((Int(u.value), Int(g.value)))
+            }
+        }
+
+        sortedPairs(&pairs)
+        made = made || !pairs.isEmpty
+        lookups.append(singleLookup(pairs))
+    }
+
+    for kind in 0..<3 {
+        let (firsts, sets) = fallbackLigatures(font, kind)
+        made = made || !firsts.isEmpty
+        lookups.append(ligatureLookup(firsts, sets, flag: kind == 2 ? 0 : 8))
+    }
+
+    if !made {
+        return none
+    }
+
+    // The header, an empty script and feature list, then the lookups.
+    var bytes: U8[>..] = []
+    appendU16(&bytes, 1)
+    appendU16(&bytes, 0)
+    appendU16(&bytes, 10)
+    appendU16(&bytes, 12)
+    appendU16(&bytes, 14)
+    appendU16(&bytes, 0)
+    appendU16(&bytes, 0)
+    appendU16(&bytes, lookups.count)
+    var at = 2 + 2 * lookups.count
+    for l in lookups {
+        appendU16(&bytes, at)
+        at += l.count
+    }
+
+    for l in lookups {
+        bytes.append(contentsOf: l)
+    }
+
+    return LayoutTable(LayoutBytes(bytes, FontTable(tag: 0, offset: 0, length: bytes.count)), extensionType: 7)
+}
+
+// ---- Fallback mark positioning --------------------------------------------
+
+// The combining classes marks are placed by.
+let classAttachedBelowLeft = 200
+let classAttachedBelow = 202
+let classAttachedAbove = 214
+let classAttachedAboveRight = 216
+let classBelowLeft = 218
+let classBelow = 220
+let classBelowRight = 222
+let classAboveLeft = 228
+let classAbove = 230
+let classAboveRight = 232
+let classDoubleBelow = 233
+let classDoubleAbove = 234
+
+/// The class a mark is placed by: its combining class as HarfBuzz orders
+/// marks by it, those of Hebrew's, Arabic's, Syriac's, Thai's, Lao's and
+/// Tibetan's points made the place they are drawn at (above, below...); 0
+/// for a scalar that is not placed.
+fn placementClass(_ code: Int) -> Int {
+    guard let c = Char.fromCodePoint(value: code) else { return 0 }
+    if code < 0x300 || c.generalCategory != GeneralCategory.NonspacingMark {
+        return modifiedCombiningClass(code)
+    }
+
+    let ccc = c.canonicalCombiningClass
+    if (code & ~0xFF) == 0xE00 {
+        if ccc == 0 {
+            return match code {
+                case 0xE31, 0xE34, 0xE35, 0xE36, 0xE37, 0xE47, 0xE4C, 0xE4D, 0xE4E => classAboveRight
+                case 0xEB1, 0xEB4, 0xEB5, 0xEB6, 0xEB7, 0xEBB, 0xECC, 0xECD        => classAbove
+                case 0xEBC                                                         => classBelow
+                case _                                                             => 0
+            }
+        }
+
+        if code == 0xE3A {
+            return classBelowRight
+        }
+    }
+
+    let modified = modifiedCombiningClass(code)
+    if modified >= 200 {
+        return modified
+    }
+
+    return match ccc {
+        // Hebrew: sheva to qamats, qubuts, meteg; rafe; shin dot; sin dot,
+        // holam; point varika.
+        case 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22 => classBelow
+        case 23                                         => classAttachedAbove
+        case 24                                         => classAboveRight
+        case 25, 19                                     => classAboveLeft
+        case 26                                         => classAbove
+        // Arabic and Syriac: fathatan to superscript alaph, but kasratan and
+        // kasra.
+        case 27, 28, 30, 31, 33, 34, 35, 36 => classAbove
+        case 29, 32                         => classBelow
+        // Thai, Lao and Tibetan.
+        case 103 => classBelowRight
+        case 107 => classAboveRight
+        case 118 => classBelow
+        case 122 => classAbove
+        case 129 => classBelow
+        case 130 => classAbove
+        case 132 => classBelow
+        case _   => modified
+    }
+}
+
+/// A glyph's extents as HarfBuzz reads them: its ink's left edge (the
+/// glyph's left side bearing), top, width and height (negative, down).
+struct GlyphExtents {
+    var x: Int
+    var y: Int
+    var width: Int
+    var height: Int
+}
+
+extension Font {
+    /// The glyph's extents in font units: from its glyf header, or the
+    /// bounds of its CFF outline; zero for a glyph with no outline, none for
+    /// one past `glyphCount` or whose outline cannot be read.
+    fn extents(of glyph: Int) -> GlyphExtents? {
+        if glyph >= glyphCount {
+            return none
+        }
+
+        if cff != none {
+            guard let path = try? outline(of: GlyphID(U16(glyph))) else { return none }
+            if path.isEmpty {
+                return GlyphExtents(x: 0, y: 0, width: 0, height: 0)
+            }
+
+            let b = path.bounds
+            let x = Int((b.x).rounded())
+            let y = Int((b.y + b.height).rounded())
+            return GlyphExtents(x: x, y: y, width: Int((b.x + b.width).rounded()) - x, height: Int(b.y.rounded()) - y)
+        }
+
+        let start = longLoca ? fontU32(bytes, locaOffset + 4 * glyph) : 2 * fontU16(bytes, locaOffset + 2 * glyph)
+        let end = longLoca ? fontU32(bytes, locaOffset + 4 * glyph + 4) : 2 * fontU16(bytes, locaOffset + 2 * glyph + 2)
+        if end - start < 10 || fontI16(bytes, glyfOffset + start) == 0 {
+            return GlyphExtents(x: 0, y: 0, width: 0, height: 0)
+        }
+
+        let at = glyfOffset + start
+        let xMin = fontI16(bytes, at + 2)
+        let yMin = fontI16(bytes, at + 4)
+        let xMax = fontI16(bytes, at + 6)
+        let yMax = fontI16(bytes, at + 8)
+        let low = yMin < yMax ? yMin : yMax
+        let high = yMin < yMax ? yMax : yMin
+        let width = xMax > xMin ? xMax - xMin : xMin - xMax
+        return GlyphExtents(x: leftSideBearing(of: GlyphID(U16(glyph))), y: high, width: width, height: low - high)
+    }
+}
+
+extension LayoutEngine {
+    /// Each mark of a combining class placed over, under or beside the
+    /// base before it by their extents, as HarfBuzz places marks for a font
+    /// without GPOS: centred on the base's advance (or the component of a
+    /// ligature it is on) and stacked away from it, a sixteenth of the em
+    /// apart. `backward` is whether the run is shaped from its end,
+    /// `rightToLeft` the direction the text is drawn in.
+    mutating fn placeMarks(_ font: Font, backward: Bool, rightToLeft: Bool) {
+        var start = 0
+        for i in 1..<(glyphs.count + 1) {
+            if i == glyphs.count || !isMarkScalar(Int(glyphs[i].code)) {
+                placeCluster(font, start, i, backward, rightToLeft)
+                start = i
+            }
+        }
+    }
+
+    mutating fn placeCluster(_ font: Font, _ start: Int, _ end: Int, _ backward: Bool, _ rightToLeft: Bool) {
+        if end - start < 2 {
+            return
+        }
+
+        var i = start
+        while i < end {
+            if isMarkScalar(Int(glyphs[i].code)) {
+                i += 1
+                continue
+            }
+
+            var j = i + 1
+            while j < end && isMarkScalar(Int(glyphs[j].code)) {
+                j += 1
+            }
+
+            placeAroundBase(font, i, j, backward, rightToLeft)
+            i = j
+        }
+    }
+
+    mutating fn placeAroundBase(_ font: Font, _ base: Int, _ end: Int, _ backward: Bool, _ rightToLeft: Bool) {
+        guard var baseExtents = font.extents(of: glyphs[base].glyph) else { return }
+        baseExtents.y += positions[base].yOffset
+        // The advance, not the ink, places marks across.
+        baseExtents.x = 0
+        baseExtents.width = font.advance(of: GlyphID(U16(glyphs[base].glyph)))
+        let ligature = glyphs[base].ligature
+        let components = glyphs[base].glyphClass == 2 && ligature != 0 && glyphs[base].components > 1 ? glyphs[base].components : 1
+        var xOffset = 0
+        var yOffset = 0
+        if !backward {
+            xOffset -= positions[base].xAdvance
+            yOffset -= positions[base].yAdvance
+        }
+
+        var componentExtents = baseExtents
+        var clusterExtents = baseExtents
+        var lastComponent = -1
+        var lastClass = 255
+        for i in (base + 1)..<end {
+            let cls = placementClass(Int(glyphs[i].code))
+            if cls == 0 {
+                if !backward {
+                    xOffset -= positions[i].xAdvance
+                    yOffset -= positions[i].yAdvance
+                } else {
+                    xOffset += positions[i].xAdvance
+                    yOffset += positions[i].yAdvance
+                }
+
+                continue
+            }
+
+            if components > 1 {
+                var component = glyphs[i].component - 1
+                if ligature == 0 || glyphs[i].ligature != ligature || component >= components || component < 0 {
+                    component = components - 1
+                }
+
+                if component != lastComponent {
+                    lastComponent = component
+                    lastClass = 255
+                    componentExtents = baseExtents
+                    let place = rightToLeft ? components - 1 - component : component
+                    componentExtents.x += place * componentExtents.width / components
+                    componentExtents.width /= components
+                }
+            }
+
+            if cls != lastClass {
+                lastClass = cls
+                clusterExtents = componentExtents
+            }
+
+            placeMark(font, &clusterExtents, i, cls, rightToLeft)
+            positions[i].xAdvance = 0
+            positions[i].yAdvance = 0
+            positions[i].xOffset += xOffset
+            positions[i].yOffset += yOffset
+        }
+    }
+
+    /// The mark at `i` placed against `base` (the extents of the base and
+    /// the marks of its class placed so far), which then takes it in.
+    mutating fn placeMark(_ font: Font, _ base: inout GlyphExtents, _ i: Int, _ cls: Int, _ rightToLeft: Bool) {
+        guard let mark = font.extents(of: glyphs[i].glyph) else { return }
+        let gap = font.metrics.unitsPerEm / 16
+        var x = 0
+        var y = 0
+        // Across: double marks over the base's end, then centred, left or
+        // right aligned. Left and right marks are not moved.
+        if (cls == classDoubleBelow || cls == classDoubleAbove) && !rightToLeft {
+            x = base.x + base.width - mark.width / 2 - mark.x
+        } else if cls == classDoubleBelow || cls == classDoubleAbove {
+            x = base.x - mark.width / 2 - mark.x
+        } else if cls == classAttachedBelowLeft || cls == classBelowLeft || cls == classAboveLeft {
+            x = base.x - mark.x
+        } else if cls == classAttachedAboveRight || cls == classBelowRight || cls == classAboveRight {
+            x = base.x + base.width - mark.width - mark.x
+        } else {
+            x = base.x + (base.width - mark.width) / 2 - mark.x
+        }
+
+        // Up or down: below the base, or above it, a gap away for those
+        // not attached.
+        if cls == classDoubleBelow || cls == classBelowLeft || cls == classBelow || cls == classBelowRight || cls == classAttachedBelowLeft || cls == classAttachedBelow {
+            if cls != classAttachedBelowLeft && cls != classAttachedBelow {
+                base.height -= gap
+            }
+
+            y = base.y + base.height - mark.y
+            // A mark below is never moved up.
+            if (gap > 0) == (y > 0) {
+                base.height -= y
+                y = 0
+            }
+
+            base.height += mark.height
+        } else if cls == classDoubleAbove || cls == classAboveLeft || cls == classAbove || cls == classAboveRight || cls == classAttachedAbove || cls == classAttachedAboveRight {
+            if cls != classAttachedAbove && cls != classAttachedAboveRight {
+                base.y += gap
+                base.height -= gap
+            }
+
+            y = base.y - (mark.y + mark.height)
+            // Nor one above moved down far.
+            if (gap > 0) != (y > 0) {
+                let correction = -y / 2
+                base.y += correction
+                base.height -= correction
+                y += correction
+            }
+
+            base.y -= mark.height
+            base.height += mark.height
+        }
+
+        positions[i].xOffset = x
+        positions[i].yOffset = y
+    }
+}

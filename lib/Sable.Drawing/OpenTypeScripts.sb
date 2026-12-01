@@ -400,3 +400,146 @@ fn isDecimalDigit(_ code: Int) -> Bool {
     guard let c = Char.fromCodePoint(value: code) else { return false }
     return c.generalCategory == .DecimalNumber
 }
+
+// ---- stch -----------------------------------------------------------------
+
+/// Whether the scalar is of a general category HarfBuzz takes as part of
+/// the word an `stch` sign is stretched over: a letter other than a cased
+/// one, a mark, a number, a symbol, or one unassigned or for private use.
+fn isStretchedOver(_ code: Int) -> Bool {
+    guard let c = Char.fromCodePoint(value: code) else { return false }
+    return match c.generalCategory {
+        case .Unassigned, .PrivateUse, .ModifierLetter, .OtherLetter, .SpacingMark, .EnclosingMark, .NonspacingMark   => true
+        case .DecimalNumber, .LetterNumber, .OtherNumber, .CurrencySymbol, .ModifierSymbol, .MathSymbol, .OtherSymbol => true
+        case _                                                                                                        => false
+    }
+}
+
+extension LayoutEngine {
+    /// The glyphs `stch` just made of one (a multiple substitution's) told
+    /// which they are, as HarfBuzz records them: the first and every other
+    /// one fixed, those between them repeated.
+    mutating fn recordStretch() {
+        for i in 0..<glyphs.count {
+            if glyphs[i].multiplied {
+                glyphs[i].stretch = glyphs[i].component % 2 == 1 ? 2 : 1
+            }
+        }
+    }
+
+    /// Each run of `stch`'s glyphs stretched over the word after it in the
+    /// text: its repeated glyphs drawn as many times as fill the word's
+    /// advances, overlapping a little to fit, its fixed ones once, all of
+    /// them taking no advance. The glyphs are in the order they are drawn,
+    /// and `rightToLeft` the direction the run was shaped in.
+    mutating fn stretch(_ font: Font, rightToLeft: Bool) {
+        var found = false
+        for g in glyphs {
+            if g.stretch != 0 {
+                found = true
+                break
+            }
+        }
+
+        if !found {
+            return
+        }
+
+        if !rightToLeft {
+            glyphs.reverse()
+            positions.reverse()
+        }
+
+        // Written from the end, as HarfBuzz writes them, then turned round.
+        var outGlyphs: LayoutGlyph[>..] = []
+        var outPositions: LayoutPosition[>..] = []
+        var i = glyphs.count
+        while i > 0 {
+            if glyphs[i - 1].stretch == 0 {
+                outGlyphs.append(glyphs[i - 1])
+                outPositions.append(positions[i - 1])
+                i -= 1
+                continue
+            }
+
+            var fixed = 0
+            var repeating = 0
+            var repeated = 0
+            let end = i
+            while i > 0 && glyphs[i - 1].stretch != 0 {
+                i -= 1
+                let width = font.advance(of: GlyphID(U16(glyphs[i].glyph)))
+                if glyphs[i].stretch == 1 {
+                    fixed += width
+                } else {
+                    repeating += width
+                    repeated += 1
+                }
+            }
+
+            let start = i
+            var total = 0
+            var context = i
+            while context > 0 && glyphs[context - 1].stretch == 0 && (glyphs[context - 1].ignorable || isStretchedOver(Int(glyphs[context - 1].code))) {
+                context -= 1
+                total += positions[context].xAdvance
+            }
+
+            // How many more times each repeated glyph is drawn; one more,
+            // squeezed together, where that fits better.
+            var copies = 0
+            var remaining = total - fixed
+            if remaining > repeating && repeating > 0 {
+                copies = remaining / repeating - 1
+            }
+
+            var overlap = 0
+            let shortfall = remaining - repeating * (copies + 1)
+            if shortfall > 0 && repeated > 0 {
+                copies += 1
+                let excess = (copies + 1) * repeating - remaining
+                if excess > 0 {
+                    overlap = excess / (copies * repeated)
+                    remaining = 0
+                }
+            }
+
+            var x = remaining / 2
+            var k = end
+            while k > start {
+                let width = font.advance(of: GlyphID(U16(glyphs[k - 1].glyph)))
+                let times = glyphs[k - 1].stretch == 2 ? 1 + copies : 1
+                positions[k - 1].xAdvance = 0
+                for n in 0..<times {
+                    if rightToLeft {
+                        x -= width
+                        if n > 0 {
+                            x += overlap
+                        }
+                    }
+
+                    positions[k - 1].xOffset = x
+                    outGlyphs.append(glyphs[k - 1])
+                    outPositions.append(positions[k - 1])
+                    if !rightToLeft {
+                        x += width
+                        if n > 0 {
+                            x -= overlap
+                        }
+                    }
+                }
+
+                k -= 1
+            }
+        }
+
+        outGlyphs.reverse()
+        outPositions.reverse()
+        glyphs = outGlyphs
+        positions = outPositions
+        if !rightToLeft {
+            glyphs.reverse()
+            positions.reverse()
+        }
+    }
+}

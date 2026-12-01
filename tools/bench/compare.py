@@ -192,7 +192,10 @@ class Runner:
         return self.built[path]
 
     def port(self, benchmark, language):
-        output = run_command([*self.executable(benchmark, language), "--measure", *self.options], cwd=self.scratch).stdout
+        # A case is named to a port that is not .NET's, whose executable is
+        # every case's: '--case ("random")', as the harness names it.
+        case = ["--case", benchmark.case] if benchmark.case and language != "dotnet" else []
+        output = run_command([*self.executable(benchmark, language), "--measure", *self.options, *case], cwd=self.scratch).stdout
         samples, walls, allocated, check = [], [], None, None
         for line in output.splitlines():
             kind, *fields = line.split("\t")
@@ -207,7 +210,7 @@ class Runner:
         if not samples or check is None:
             raise Failure("measured nothing")
         if language in ("rust", "c", "go"):
-            output = run_command([*self.executable(benchmark, language, counting=True), "--allocations"], cwd=self.scratch).stdout
+            output = run_command([*self.executable(benchmark, language, counting=True), "--allocations", *case], cwd=self.scratch).stdout
             allocated = next((tuple(map(float, line.split("\t")[1:])) for line in output.splitlines() if line.startswith("allocated\t")), None)
             if allocated is None:
                 raise Failure("counted no allocations")

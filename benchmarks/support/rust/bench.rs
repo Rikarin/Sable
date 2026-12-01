@@ -182,3 +182,14 @@ pub fn run<F: FnMut() -> String>(mut work: F) {
     println!("check\t{}", check.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t"));
     println!("{}", lines.join("\n"));
 }
+
+/// The shape a case of a @bench(arguments:) benchmark gives, for a port that
+/// has them all: the case as the harness names it, '("random")', which
+/// compare.py passes after --case, without its parentheses and quotes; empty
+/// when there is no case.
+pub fn case() -> String {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .position(|a| a == "--case")
+        .map_or(String::new(), |at| args[at + 1].trim_matches(|c| c == '(' || c == ')' || c == '"').to_string())
+}

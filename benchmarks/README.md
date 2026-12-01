@@ -122,7 +122,10 @@ write, they write in the directory they are run in, and remove.
   `[Benchmark("library/map-int")]`, or one such for each case with its
   arguments, and `public static string Run()` — or `Setup(...)`, which makes
   the input and returns the `Func<string>` to measure, and perhaps `Cleanup()`.
-- Rust: `bench::run(|| ...)` in `main`, after what makes the input.
+- Rust: `bench::run(|| ...)` in `main`, after what makes the input. A port of
+  every case of one with arguments reads the case it is run for from
+  `bench::case()`: `compare.py` passes it as `--case ("random")`, and it is
+  given without its parentheses and quotes.
 - C: `BENCH_MAIN(run)`, or `BENCH_MAIN_WITH(run, setup)`; the line is said
   with `bench_printf`.
 - Go: `package main`, built with `support/go/bench.go` beside it (Go

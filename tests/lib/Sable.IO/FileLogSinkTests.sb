@@ -1,0 +1,89 @@
+module FileLogSinkTests
+
+// Sable.IO's FileLogSink: records appended to a file, rolled over past a
+// size (#83). Into an InMemoryFileSystem but for one test of the disk's.
+// Run with
+//     tools/stdlib-coverage.sh Sable.IO
+
+import Sable.Diagnostics
+import Sable.Testing
+import Sable.IO
+import Sable.Serialize
+
+@test
+fn recordsAreAppendedToAFileInItsDirectory() {
+    let files = InMemoryFileSystem()
+    let sink = FileLogSink("var/log/app.log", formatter: JsonLogFormatter(), files: files)
+    let log = Logger("app", sinks: [sink])
+    log.info("one")
+    log.warning("two", [field("n", 2)])
+    expect(files.directoryExists("var/log"))
+    expect(try! files.read("var/log/app.log") == "{\"LogLevel\":\"Information\",\"Category\":\"app\",\"Message\":\"one\",\"State\":{}}\n{\"LogLevel\":\"Warning\",\"Category\":\"app\",\"Message\":\"two\",\"State\":{\"n\":\"2\"}}\n")
+    expect(sink.failures == 0 && sink.path == "var/log/app.log" && sink.keep == 4 && sink.maxBytes == 10_485_760)
+}
+
+@test
+fn aFileThereIsAppendedToAndRolledOverByItsSize() {
+    let files = InMemoryFileSystem(["app.log": "0123456789012345678\n"])
+    let log = Logger("a", sinks: [FileLogSink("app.log", files: files, maxBytes: 30, keep: 3)])
+    log.info("x")
+    log.info("y")
+    expect(try! files.read("app.log") == "INFO a: y\n")
+    expect(try! files.read("app.log.1") == "0123456789012345678\nINFO a: x\n")
+}
+
+@test
+fn onlyTheNumberKeptAreKept() {
+    let files = InMemoryFileSystem()
+    let log = Logger("a", sinks: [FileLogSink("app.log", files: files, maxBytes: 1, keep: 2)])
+    for i in 0..<5 {
+        log.info("\(i)")
+    }
+
+    expect(try! files.read("app.log") == "INFO a: 4\n")
+    expect(try! files.read("app.log.1") == "INFO a: 3\n")
+    expect(try! files.read("app.log.2") == "INFO a: 2\n")
+    expect(!files.exists("app.log.3"))
+}
+
+@test(arguments: [(0, "INFO a: 2\n"), (-3, "INFO a: 2\n")])
+fn keepingNoneRemovesTheFileAsItRollsOver(_ keep: Int, _ last: String) {
+    let files = InMemoryFileSystem()
+    let log = Logger("a", sinks: [FileLogSink("app.log", files: files, maxBytes: 1, keep: keep)])
+    log.info("1")
+    log.info("2")
+    expect(try! files.read("app.log") == last && files.paths == ["/app.log"])
+}
+
+@test
+fn aFileThatCannotBeWrittenIsCountedAndTheProgramGoesOn() {
+    let files = InMemoryFileSystem(["taken/file": ""])
+    let sink = FileLogSink("taken/file/app.log", files: files)
+    let log = Logger("a", sinks: [sink])
+    log.info("lost")
+    log.error("lost too")
+    expect(sink.failures == 2)
+    let directory = InMemoryFileSystem()
+    try! directory.createDirectory("app.log")
+    let onDirectory = FileLogSink("app.log", files: directory, maxBytes: none)
+    onDirectory.write(LogRecord(level: .Info, name: "a", message: "m", fields: []))
+    expect(onDirectory.failures == 1)
+}
+
+@test
+fn aRollThatFailsIsCounted() {
+    let files = InMemoryFileSystem(["app.log": "full\n"])
+    try! files.createDirectory("app.log.1/inside", recursive: true)
+    let sink = FileLogSink("app.log", files: files, maxBytes: 3, keep: 1)
+    sink.write(LogRecord(level: .Info, name: "a", message: "m", fields: []))
+    expect(sink.failures == 1)
+}
+
+@test
+fn itWritesToTheDisk() {
+    let temp = try! Temp.directory()
+    let path = temp.path.appending("logs").appending("app.log").string!
+    let sink = FileLogSink(path)
+    Logger("disk", sinks: [sink]).warning("written")
+    expect(try! File.read(path) == "WARN disk: written\n")
+}

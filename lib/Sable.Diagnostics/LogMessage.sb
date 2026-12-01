@@ -1,0 +1,200 @@
+module Sable.Diagnostics
+
+/// A message of its own, at a level, from a template whose placeholders
+/// name its values: "Order {id} shipped in {elapsed:.1}ms". The template
+/// is read once, where the message is made, and a call checks its logger's
+/// level before anything else: where the level is not enabled, nothing is
+/// formatted, and nothing allocated. Where it is, the message is the
+/// template with each value in its place, as an interpolation writes it
+/// under the spec after the ':', and each value is a field of the
+/// placeholder's name. .NET's `LoggerMessage.Define`, which its
+/// `[LoggerMessage]` methods are made of.
+///
+/// A placeholder is a name in braces, with a format spec after a ':'
+/// where one is wanted; "{{" and "}}" are braces themselves. A template
+/// that is not one traps where it is read, and a call with as many values
+/// as it has placeholders is checked where it is made, in a debug build.
+///
+/// ```sable
+/// let shipped = LogMessage(.Info, "Order {id} shipped in {elapsed:.1}ms")
+/// assert(shipped.names == ["id", "elapsed"])
+///
+/// let log = Logger("orders")
+/// log.keepLines()
+/// shipped.log(log, 42, 3.14)
+/// assert(log.lines() == ["INFO orders: Order 42 shipped in 3.1ms id=42 elapsed=3.1"])
+///
+/// log.threshold = .Warning
+/// shipped.log(log, 43, 1.0)
+/// assert(log.lines().count == 1)
+/// ```
+public struct LogMessage {
+    /// The level it is logged at.
+    public let level: Level
+
+    /// The template, as it was given.
+    public let template: String
+
+    /// The placeholders' names, in order: the fields' keys.
+    public let names: String[>..]
+
+    // The text around the placeholders, one more than they are, and each
+    // placeholder's spec.
+    let pieces: String[>..]
+    let specs: FormatSpec[>..]
+
+    /// The message of the template, at the level.
+    public init(_ level: Level, _ template: String) {
+        self.level = level
+        self.template = template
+        var names: String[>..] = []
+        var pieces: String[>..] = []
+        var specs: FormatSpec[>..] = []
+        var piece = ""
+        var i = 0
+        let count = template.count
+        while i < count {
+            let c = template.at(i)
+            if c == '{' && i + 1 < count && template.at(i + 1) == '{' {
+                piece = piece + "{"
+                i += 2
+                continue
+            }
+
+            if c == '}' {
+                precondition(i + 1 < count && template.at(i + 1) == '}', "a '}' alone in the log template \"\(template)\"; write \"}}\" for one")
+                piece = piece + "}"
+                i += 2
+                continue
+            }
+
+            if c != '{' {
+                piece = piece + String.fromChar(c)
+                i += 1
+                continue
+            }
+
+            // A placeholder: its name, and its spec after a ':'.
+            var name = ""
+            var spec = ""
+            var inSpec = false
+            i += 1
+            while i < count && template.at(i) != '}' {
+                let d = template.at(i)
+                if d == ':' && !inSpec {
+                    inSpec = true
+                } else if inSpec {
+                    spec = spec + String.fromChar(d)
+                } else {
+                    name = name + String.fromChar(d)
+                }
+
+                i += 1
+            }
+
+            precondition(i < count, "a placeholder not closed in the log template \"\(template)\"")
+            name = name.trimmed()
+            precondition(!name.isEmpty && !name.contains("{"), "a placeholder with no name in the log template \"\(template)\"")
+            guard let parsed = try? FormatSpec.parse(spec) else {
+                preconditionFailure("the spec \"\(spec)\" of {\(name)} in the log template \"\(template)\" is not one")
+            }
+
+            names.append(name)
+            specs.append(parsed)
+            pieces.append(piece)
+            piece = ""
+            i += 1
+        }
+
+        pieces.append(piece)
+        self.names = names
+        self.pieces = pieces
+        self.specs = specs
+    }
+
+    /// Logs the message, of no placeholders.
+    @inline(always)
+    public fn log(_ logger: Logger) {
+        if logger.isEnabled(level) {
+            emit(logger, [])
+        }
+    }
+
+    /// Logs the message with the value in its placeholder.
+    @inline(always)
+    public fn log<A: Formattable>(_ logger: Logger, _ a: A) {
+        if logger.isEnabled(level) {
+            assert(names.count == 1, wrongCount(1))
+            emit(logger, [a.format(specs[0])])
+        }
+    }
+
+    /// Logs the message with the values in its placeholders, in order.
+    @inline(always)
+    public fn log<A: Formattable, B: Formattable>(_ logger: Logger, _ a: A, _ b: B) {
+        if logger.isEnabled(level) {
+            assert(names.count == 2, wrongCount(2))
+            emit(logger, [a.format(specs[0]), b.format(specs[1])])
+        }
+    }
+
+    /// Logs the message with the values in its placeholders, in order.
+    @inline(always)
+    public fn log<A: Formattable, B: Formattable, C: Formattable>(_ logger: Logger, _ a: A, _ b: B, _ c: C) {
+        if logger.isEnabled(level) {
+            assert(names.count == 3, wrongCount(3))
+            emit(logger, [a.format(specs[0]), b.format(specs[1]), c.format(specs[2])])
+        }
+    }
+
+    /// Logs the message with the values in its placeholders, in order.
+    @inline(always)
+    public fn log<A: Formattable, B: Formattable, C: Formattable, D: Formattable>(_ logger: Logger, _ a: A, _ b: B, _ c: C, _ d: D) {
+        if logger.isEnabled(level) {
+            assert(names.count == 4, wrongCount(4))
+            emit(logger, [a.format(specs[0]), b.format(specs[1]), c.format(specs[2]), d.format(specs[3])])
+        }
+    }
+
+    /// Logs the message, of no placeholders, through a typed logger.
+    public fn log<Category>(_ logger: Logger.Of<Category>) { log(logger.logger) }
+
+    /// Logs the message with the value, through a typed logger.
+    public fn log<Category, A: Formattable>(_ logger: Logger.Of<Category>, _ a: A) { log(logger.logger, a) }
+
+    /// Logs the message with the values, through a typed logger.
+    public fn log<Category, A: Formattable, B: Formattable>(_ logger: Logger.Of<Category>, _ a: A, _ b: B) { log(logger.logger, a, b) }
+
+    /// Logs the message with the values, through a typed logger.
+    public fn log<Category, A: Formattable, B: Formattable, C: Formattable>(_ logger: Logger.Of<Category>, _ a: A, _ b: B, _ c: C) { log(logger.logger, a, b, c) }
+
+    /// Logs the message with the values, through a typed logger.
+    public fn log<Category, A: Formattable, B: Formattable, C: Formattable, D: Formattable>(_ logger: Logger.Of<Category>, _ a: A, _ b: B, _ c: C, _ d: D) { log(logger.logger, a, b, c, d) }
+
+    /// The message of the values, each in its placeholder.
+    public fn format(_ values: String[>..]) -> String {
+        var text = pieces[0]
+        var i = 0
+        while i < values.count && i + 1 < pieces.count {
+            text = text + values[i] + pieces[i + 1]
+            i += 1
+        }
+
+        return text
+    }
+
+    fn wrongCount(_ given: Int) -> String {
+        return "the log template \"\(template)\" has \(names.count) placeholders, not \(given)"
+    }
+
+    fn emit(_ logger: Logger, _ values: String[>..]) {
+        var fields: Field[>..] = []
+        var i = 0
+        while i < values.count && i < names.count {
+            fields.append(field(names[i], values[i]))
+            i += 1
+        }
+
+        logger.log(level, format(values), fields)
+    }
+}

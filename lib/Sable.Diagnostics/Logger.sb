@@ -1,17 +1,29 @@
 module Sable.Diagnostics
 
+import Sable.Concurrency
 import Sable.Time
 
-// Structured logging (docs/06 §6.4): a line per event on standard error,
-// "LEVEL name: message key=value ...", with values quoted when they hold a
-// space, a quote or an '='. Written in Sable over the runtime's calls.
+// Structured logging (docs/06 §6.4): records of a level and up, with the
+// logger's fields, its scopes' and the call's, given to its sinks; by
+// default a line each on standard error, "LEVEL name: message key=value
+// ...", with values quoted when they hold a space, a quote or an '='.
+// Written in Sable over the runtime's calls.
 
 /// Lines of a level and up, under a name, the category, each with the
-/// logger's own fields and the call's.
+/// logger's own fields, its scopes' and the call's: .NET's `ILogger`,
+/// swift-log's `Logger`.
 ///
-/// `log` and `with` are open, for a logger that puts its lines elsewhere:
-/// Sable.Testing's `FakeLogger` keeps them instead. `Logger.Of<Category>`
-/// is one whose category is a type's name, which a container injects.
+/// Its records go to its sinks (`LogSink`): standard error, as lines, unless
+/// it is given others. A `LoggerFactory` gives each logger it makes its
+/// sinks, and its level from its category's filter. A sensitive field
+/// (`sensitive(_:_:)`) is written as its `redactor` makes it, and a
+/// `sampler` may keep only some of the records. A `LogMessage` is a message
+/// of its own, its template read once, and nothing of it made where its
+/// level is not enabled.
+///
+/// `log` and `with` are open, for a logger that does more with its records.
+/// `Logger.Of<Category>` is one whose category is a type's name, which a
+/// container injects.
 ///
 /// ```sable
 /// let log = Logger("orders")
@@ -28,20 +40,45 @@ public open class Logger {
     public var name: String
     public var threshold: Level
 
-    /// Stamp each line with the UTC time, to the second.
+    /// Stamp each record with the UTC time, to the second.
     public var timestamps: Bool
 
     /// The fields every line from this logger carries, before the call's.
     public var context: Field[>..] = []
 
+    /// Where its records go: standard error, as lines, unless told
+    /// otherwise; nowhere for none.
+    public var sinks: (any LogSink)[>..]
+
+    /// What a sensitive field is written as: nothing, unless told otherwise.
+    public var redactor: any Redactor = ErasingRedactor()
+
+    /// What chooses which of the records past the threshold are written;
+    /// all of them for none.
+    public var sampler: (any LogSampler)? = none
+
+    /// The levels of categories, which a logger made `with` another name
+    /// takes its threshold from: a `LoggerFactory`'s.
+    public var filters: LogFilters? = none
+
+    /// The time a record is stamped with: the system's, unless told
+    /// otherwise (a test's `TestClock`, say).
+    public var now: () -> UtcDateTime = { UtcDateTime.now() }
+
+    // Whether its category's filter logs nothing.
+    var silenced: Bool = false
+
     /// Every line written, when kept, as well as written: for tests.
     var kept: String[>..] = []
     var keeping: Bool = false
 
-    public init(_ name: String) {
+    /// A logger of the category, from Info up, writing to standard error,
+    /// or to the sinks given.
+    public init(_ name: String, sinks: (any LogSink)[>..] = [ConsoleSink()]) {
         self.name = name
         self.threshold = Level.Info
         self.timestamps = false
+        self.sinks = sinks
     }
 
     /// The level, from SABLE_LOG when it names one ("debug", "warn", ...).
@@ -54,14 +91,47 @@ public open class Logger {
     }
 
     /// A logger that adds these fields to every line, of another category
-    /// where it is given one, sharing the rest.
+    /// where it is given one, sharing the rest. Of another category, its
+    /// level is that category's where this one has `filters`.
     public open fn with(_ fields: Field[>..] = [], name: String? = none) -> Logger {
-        let child = Logger(name ?? self.name)
-        child.threshold = threshold
-        child.timestamps = timestamps
-        child.context = context
-        child.context.append(contentsOf: fields)
+        let child = Logger(name ?? self.name, sinks: sinks)
+        child.share(self, fields)
+        if name != none {
+            if let filters = self.filters {
+                child.filter(by: filters)
+            }
+        }
+
         return child
+    }
+
+    /// Takes on the other's settings, its fields and then these: what a
+    /// logger made `with` another does, and one of a type of its own that
+    /// overrides `with`.
+    public fn share(_ other: Logger, _ fields: Field[>..] = []) {
+        threshold = other.threshold
+        timestamps = other.timestamps
+        sinks = other.sinks
+        redactor = other.redactor
+        sampler = other.sampler
+        filters = other.filters
+        now = other.now
+        silenced = other.silenced
+        context = other.context
+        context.append(contentsOf: fields)
+    }
+
+    /// Takes the level of its category from the filters, logging nothing
+    /// where they give none, and keeps them for the loggers made `with` it
+    /// of another category.
+    public fn filter(by filters: LogFilters) {
+        self.filters = filters
+        if let level = filters.level(for: name) {
+            threshold = level
+            silenced = false
+        } else {
+            silenced = true
+        }
     }
 
     /// Keep the lines as well as writing them, for `lines()` to give back.
@@ -73,62 +143,129 @@ public open class Logger {
         return kept
     }
 
+    /// Whether a record of the level would be written: what a call checks
+    /// before it makes anything.
+    @inline(always)
     public fn isEnabled(_ level: Level) -> Bool {
-        return rank(level) >= rank(threshold)
+        return !silenced && rank(level) >= rank(threshold)
     }
 
-    /// The fields a line of the call carries: the logger's, the call's, and
-    /// the trace and span it is logged in, to find it by in a trace.
+    /// The fields a line of the call carries: the logger's, its scopes',
+    /// the call's, and the trace and span it is logged in, to find it by in
+    /// a trace; a sensitive one as the redactor makes it.
     public fn fields(of call: Field[>..]) -> Field[>..] {
         var all = context
+        let scope = LogScopes.current.value
+        if !scope.isEmpty {
+            all.append(contentsOf: scope)
+        }
+
         all.append(contentsOf: call)
         if let span = Tracing.currentContext {
             all.append(field("trace_id", span.traceId.hex))
             all.append(field("span_id", span.spanId.hex))
         }
 
+        var i = 0
+        while i < all.count {
+            if all[i].isSensitive {
+                all[i].value = redactor.redact(all[i].value, key: all[i].key)
+            }
+
+            i += 1
+        }
+
         return all
     }
 
-    /// Writes the line, if the level is not below the threshold.
+    /// Writes the record, if the level is not below the threshold and the
+    /// sampler, where there is one, keeps it.
     public open fn log(_ level: Level, _ message: String, _ fields: Field[>..]) {
         if !isEnabled(level) {
             return
         }
 
-        var line = ""
-        if timestamps {
-            line = UtcDateTime.now().iso8601() + " "
+        if let sampler = self.sampler {
+            if !sampler.shouldSample(level, category: name) {
+                return
+            }
         }
 
-        line = line + levelName(level) + " " + name + ": " + message
-        for f in self.fields(of: fields) {
-            line = line + " " + f.key + "=" + quoted(f.value)
-        }
-
-        if keeping {
-            kept.append(line)
-        }
-
-        Runtime.writeError(line + "\n")
+        write(LogRecord(level: level, name: name, message: message, fields: self.fields(of: fields), time: timestamps ? now() : none))
     }
+
+    /// Gives the record to every sink, and keeps its line where lines are
+    /// kept: what `log` does once it has made it.
+    public fn write(_ record: LogRecord) {
+        if keeping {
+            kept.append(SimpleLogFormatter().format(record))
+        }
+
+        for sink in sinks {
+            sink.write(record)
+        }
+    }
+
+    /// Writes what its sinks hold back.
+    public fn flush() {
+        for sink in sinks {
+            sink.flush()
+        }
+    }
+
+    /// Runs the body with the fields in scope: every record logged in it,
+    /// by any logger, carries them after its logger's own, across every
+    /// `await` and in the tasks it spawns (`TaskLocal`). .NET's
+    /// `BeginScope`.
+    ///
+    /// ```sable
+    /// let log = Logger("api")
+    /// log.keepLines()
+    /// Logger.withScope([field("request", "r-9")]) {
+    ///     Logger.withScope([field("user", 4)]) {
+    ///         log.info("authorised")
+    ///     }
+    ///     log.info("done")
+    /// }
+    /// log.info("after")
+    /// assert(log.lines() == ["INFO api: authorised request=r-9 user=4", "INFO api: done request=r-9", "INFO api: after"])
+    /// ```
+    public static fn withScope<R, E: Error>(_ fields: Field[>..], _ body: () throws(E) -> R) throws(E) -> R {
+        var all = LogScopes.current.value
+        all.append(contentsOf: fields)
+        return try LogScopes.current.withValue(all, body)
+    }
+
+    /// Runs the async body with the fields in scope.
+    public static fn withScope<R, E: Error>(_ fields: Field[>..], _ body: async () throws(E) -> R) async throws(E) -> R {
+        var all = LogScopes.current.value
+        all.append(contentsOf: fields)
+        return try await LogScopes.current.withValue(all, body)
+    }
+
+    /// The fields in scope where this is called, outermost first.
+    public static var scope: Field[>..] => LogScopes.current.value
 
     public fn trace(_ message: String) { log(Level.Trace, message, []) }
     public fn debug(_ message: String) { log(Level.Debug, message, []) }
     public fn info(_ message: String) { log(Level.Info, message, []) }
     public fn warning(_ message: String) { log(Level.Warning, message, []) }
     public fn error(_ message: String) { log(Level.Error, message, []) }
+    public fn critical(_ message: String) { log(Level.Critical, message, []) }
 
+    public fn debug(_ message: String, _ fields: Field[>..]) { log(Level.Debug, message, fields) }
     public fn info(_ message: String, _ fields: Field[>..]) { log(Level.Info, message, fields) }
     public fn warning(_ message: String, _ fields: Field[>..]) { log(Level.Warning, message, fields) }
     public fn error(_ message: String, _ fields: Field[>..]) { log(Level.Error, message, fields) }
+    public fn critical(_ message: String, _ fields: Field[>..]) { log(Level.Critical, message, fields) }
 
     /// A logger whose category is the type's name, .NET's `ILogger<T>`: what
     /// a type that logs is given, `log: Logger.Of<Checkout>`. It writes
     /// through a logger of the category made `with` a parent, so takes its
-    /// threshold, fields and where its lines go; or else through a new one.
-    /// Sable.DependencyInjection makes it `Injectable`, made with the
-    /// container's `Logger`. A Logger is not Sendable, so neither is this.
+    /// threshold, fields and where its lines go; or else through a new one,
+    /// or a factory's. Sable.DependencyInjection makes it `Injectable`, made
+    /// with the container's `Logger`. A Logger is not Sendable, so neither
+    /// is this.
     ///
     /// ```sable
     /// struct Checkout {}
@@ -150,6 +287,11 @@ public open class Logger {
             logger = parent?.with(name: name) ?? Logger(name)
         }
 
+        /// One writing through the factory's logger of the category.
+        public init(_ factory: LoggerFactory) {
+            logger = factory.logger("\(Category.self)")
+        }
+
         public fn isEnabled(_ level: Level) -> Bool { return logger.isEnabled(level) }
         public fn log(_ level: Level, _ message: String, _ fields: Field[>..]) { logger.log(level, message, fields) }
         public fn with(_ fields: Field[>..] = [], name: String? = none) -> Logger { return logger.with(fields, name: name) }
@@ -159,11 +301,19 @@ public open class Logger {
         public fn info(_ message: String) { logger.log(Level.Info, message, []) }
         public fn warning(_ message: String) { logger.log(Level.Warning, message, []) }
         public fn error(_ message: String) { logger.log(Level.Error, message, []) }
+        public fn critical(_ message: String) { logger.log(Level.Critical, message, []) }
 
+        public fn debug(_ message: String, _ fields: Field[>..]) { logger.log(Level.Debug, message, fields) }
         public fn info(_ message: String, _ fields: Field[>..]) { logger.log(Level.Info, message, fields) }
         public fn warning(_ message: String, _ fields: Field[>..]) { logger.log(Level.Warning, message, fields) }
         public fn error(_ message: String, _ fields: Field[>..]) { logger.log(Level.Error, message, fields) }
+        public fn critical(_ message: String, _ fields: Field[>..]) { logger.log(Level.Critical, message, fields) }
     }
+}
+
+// The scopes in force: a task-local of the fields of each, outermost first.
+struct LogScopes {
+    static let current: TaskLocal<Field[>..]> = TaskLocal([])
 }
 
 /// The value as written, or in quotes with '"' and '\' escaped where it would be misread.

@@ -1,0 +1,138 @@
+module Sable.IO
+
+import Sable.Concurrency
+import Sable.Diagnostics
+
+/// The sink that appends each record, a line, to a file, and rolls it over
+/// once it would grow past a size: the file renamed with ".1" after it, an
+/// older ".1" to ".2", and so on, the oldest past the number kept removed.
+/// Into the disk's file system, or another's (`InMemoryFileSystem`, for a
+/// test). What it cannot write it counts, and the program goes on. Here,
+/// not in Sable.Diagnostics, so that what logs need not take in files.
+///
+/// ```sable
+/// let files = InMemoryFileSystem()
+/// let sink = FileLogSink("logs/app.log", files: files, maxBytes: 40, keep: 2)
+/// let log = Logger("app", sinks: [sink])
+/// for i in 0..<4 {
+///     log.info("event number \(i)")
+/// }
+/// assert(try! files.read("logs/app.log") == "INFO app: event number 3\n")
+/// assert(try! files.read("logs/app.log.1") == "INFO app: event number 2\n")
+/// assert(try! files.read("logs/app.log.2") == "INFO app: event number 1\n")
+/// assert(!files.exists("logs/app.log.3") && sink.failures == 0)
+/// ```
+@immutable
+public final class FileLogSink: LogSink {
+    /// The file written.
+    public let path: String
+    public let formatter: any LogFormatter
+
+    /// The size past which it is rolled over; none for never.
+    public let maxBytes: Int?
+
+    /// How many files rolled over are kept.
+    public let keep: Int
+
+    let files: any FileSystem
+
+    // The file's size, once known, and how many writes have failed.
+    let state: Mutex<FileLogState> = Mutex(FileLogState())
+
+    /// A sink appending to the file, its directory made where it is not,
+    /// in the simple form, unless told otherwise, rolled over past 10 MB.
+    public init(
+        _ path: String,
+        formatter: any LogFormatter = SimpleLogFormatter(),
+        files: any FileSystem = DiskFileSystem(),
+        maxBytes: Int? = 10_485_760,
+        keep: Int = 4
+    ) {
+        self.path = path
+        self.formatter = formatter
+        self.files = files
+        self.maxBytes = maxBytes
+        self.keep = keep < 0 ? 0 : keep
+    }
+
+    /// How many records could not be written.
+    public var failures: Int => state.withLock { $0.failures }
+
+    public fn write(_ record: LogRecord) {
+        let line = formatter.format(record) + "\n"
+        state.withLock { state in
+            if !self.append(line, &state) {
+                state.failures += 1
+            }
+        }
+    }
+
+    fn append(_ line: String, _ state: inout FileLogState) -> Bool {
+        do {
+            if state.size < 0 {
+                state.size = try self.openedSize()
+            }
+
+            if let limit = maxBytes {
+                if state.size > 0 && state.size + line.utf8Count > limit {
+                    try roll()
+                    state.size = 0
+                }
+            }
+
+            try files.append(path, line)
+            state.size += line.utf8Count
+            return true
+        } catch {
+            // Its size is found again before the next write.
+            state.size = -1
+            return false
+        }
+    }
+
+    // The file's size, or 0 with its directory made where it is not.
+    fn openedSize() throws(IoError) -> Int {
+        if files.exists(path) {
+            return try files.metadata(path).size
+        }
+
+        if let directory = FilePath(path).parent {
+            if !directory.isEmpty && !files.directoryExists(directory) {
+                try files.createDirectory(directory, recursive: true)
+            }
+        }
+
+        return 0
+    }
+
+    // Renames the file and those rolled over before it one further on,
+    // the oldest kept removed.
+    fn roll() throws(IoError) {
+        if keep == 0 {
+            try files.removeFile(path)
+            return
+        }
+
+        let oldest = path + ".\(keep)"
+        if files.exists(oldest) {
+            try files.removeFile(oldest)
+        }
+
+        var n = keep - 1
+        while n >= 1 {
+            let from = path + ".\(n)"
+            if files.exists(from) {
+                try files.rename(from: from, to: path + ".\(n + 1)")
+            }
+
+            n -= 1
+        }
+
+        try files.rename(from: path, to: path + ".1")
+    }
+}
+
+struct FileLogState {
+    var size: Int = -1
+    var failures: Int = 0
+}

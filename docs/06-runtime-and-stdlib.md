@@ -1404,7 +1404,15 @@ Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name
                     (the system's), CertificateBuilder, CertificateRequest
 Sable.Diagnostics   Logger (structured, with the current span's ids;
                     Logger.Of<T>, of T's name, which a container injects
-                    through Sable.DependencyInjection),
+                    through Sable.DependencyInjection; scopes in a
+                    task-local; sensitive fields and a Redactor; a
+                    LogSampler), LogSink (ConsoleSink with Simple- or
+                    SystemdLogFormatter, InMemoryLogSink, BufferingSink;
+                    Sable.IO's FileLogSink, rolled by size; Sable.Serialize's
+                    JsonLogFormatter), LoggerFactory and LogFilters (by
+                    category; Sable.Configuration's from `Logging:LogLevel`),
+                    LogMessage (a template read once, nothing made below
+                    its level),
                     Backtrace, Panic, Debugger; tracing: Tracer (withSpan,
                     startSpan), Span, SpanContext (W3C traceparent),
                     TraceContextPropagator, Tracing (listeners, the current
@@ -1558,8 +1566,8 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
 - Fakes, for what the code under test is given: `TestClock` (Sable.Concurrency);
   `InMemoryFileSystem` (Sable.IO), a `FileSystem` in memory where code takes
   one in place of `DiskFileSystem`, with the disk's errors; `FakeLogger`, a
-  `Logger` (whose `log` and `with` are open) that keeps what it is asked to
-  log as `LogRecord`s (level, name, message, fields) and writes nothing, and
+  `Logger` that keeps what it is asked to log, in an `InMemoryLogSink`, as
+  `LogRecord`s (level, name, message, fields) and writes nothing, and
   keeps what the loggers made `with` it log, and a `Logger.Of<T>` made with
   it, under T's name; `FakeRandom`, a
   `RandomNumberGenerator` of the run's seed (`--seed` makes it again), another,
@@ -2707,7 +2715,9 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   `appsettings.<environment>.toml` if they are there, the environment's
   variables, and the arguments the builder is given. `logging` is the
   settings (`HostLogging`) each task makes its own `Logger` from, as a
-  Logger is mutable and not Sendable; providers are #83's. All the host
+  Logger is mutable and not Sendable: its filters and sinks, its filters set
+  from configuration's `Logging` section as the host is built, and the
+  `LoggerFactory` it registers. All the host
   knows of time is a `HostClock`, which holds any `Clock` of `UtcDateTime`
   (#61) — a test's `TestClock` — and is the system's otherwise, with a
   sleep that a clock set back does not lengthen.

@@ -1,0 +1,430 @@
+module LoggingTests
+
+// Sable.Diagnostics' logging over Logger (#83): sinks and formatters, the
+// factory and its filters, scopes, sensitive fields, samplers, buffering and
+// messages of their own. Run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Testing
+import Sable.Time
+
+struct Checkout { }
+
+struct Failed: Error { }
+
+// A sink that keeps each line of a formatter.
+fn lineSink(_ formatter: any LogFormatter) -> (ConsoleSink, Mutex<String[>..]>) {
+    let lines: Mutex<String[>..]> = Mutex([])
+    let sink = ConsoleSink(formatter: formatter) { line in
+        lines.withLock { $0.append(line) }
+    }
+
+    return (sink, lines)
+}
+
+// ---- Levels ----------------------------------------------------------------
+
+@test(arguments: [
+    ("trace", "TRACE"),
+    ("Debug", "DEBUG"),
+    ("info", "INFO"),
+    ("Information", "INFO"),
+    ("warn", "WARN"),
+    ("WARNING", "WARN"),
+    (" error ", "ERROR"),
+    ("Critical", "CRIT"),
+    ("crit", "CRIT"),
+    ("fatal", "CRIT"),
+])
+fn aLevelIsReadByAnyOfItsNames(_ text: String, _ name: String) {
+    let level = parseLevel(text)
+    require(level != none)
+    expect(levelName(level!) == name)
+}
+
+@test
+fn levelsRankLeastFirst() {
+    let all: Level[>..] = [.Trace, .Debug, .Info, .Warning, .Error, .Critical]
+    expect(all.map({ rank($0) }).toArray() == [0, 1, 2, 3, 4, 5])
+    expect(parseLevel("loud") == none && parseLevel("") == none)
+}
+
+// ---- Sinks and formatters ---------------------------------------------------
+
+@test
+fn aLoggerGivesEveryRecordToEverySink() {
+    let first = InMemoryLogSink()
+    let second = InMemoryLogSink()
+    let log = Logger("orders", sinks: [first, second])
+    log.context = [field("host", "a")]
+    log.critical("down", [field("code", 7)])
+    log.critical("again")
+    log.debug("not written", [field("n", 1)])
+    expect(first.records.count == 2 && second.records.count == 2)
+    let record = first.records[0]
+    expect(record.level == .Critical && record.name == "orders" && record.message == "down")
+    expect(record.fields.map({ $0.key }).toArray() == ["host", "code"])
+    expect(record.field("code") == "7" && record.time == none)
+}
+
+@test
+fn aLoggerOfNoSinksWritesNothing() {
+    let log = Logger("quiet", sinks: [])
+    log.keepLines()
+    log.error("kept as a line, written nowhere")
+    expect(log.lines() == ["ERROR quiet: kept as a line, written nowhere"])
+}
+
+@test
+fn aRecordIsStampedWithTheLoggersClock() async {
+    let clock = TestClock(at: UtcDateTime.of(year: 2026, month: 12, day: 1, hour: 9, minute: 30, second: 0)!)
+    let kept = InMemoryLogSink()
+    let log = Logger("t", sinks: [kept])
+    log.timestamps = true
+    log.now = { clock.now() }
+    log.keepLines()
+    log.info("first")
+    await clock.advance(by: Duration.seconds(5))
+    log.with([field("k", "v")]).info("second")
+    expect(kept.records[0].time == UtcDateTime.of(year: 2026, month: 12, day: 1, hour: 9, minute: 30, second: 0))
+    expect(log.lines() == ["2026-12-01T09:30:00Z INFO t: first"])
+    expect(SimpleLogFormatter().format(kept.records[1]) == "2026-12-01T09:30:05Z INFO t: second k=v")
+}
+
+@test(arguments: [("trace", 7), ("debug", 7), ("info", 6), ("warn", 4), ("error", 3), ("critical", 2)])
+fn systemdReadsTheLevelFromThePriority(_ name: String, _ priority: Int) {
+    let level = parseLevel(name)!
+    let record = LogRecord(level: level, name: "svc", message: "m", fields: [])
+    expect(SystemdLogFormatter.priority(level) == priority)
+    expect(SystemdLogFormatter().format(record) == "<\(priority)>svc: m")
+}
+
+@test
+fn systemdWritesARecordOnOneLine() {
+    let (sink, lines) = lineSink(SystemdLogFormatter())
+    let log = Logger("db", sinks: [sink])
+    log.warning("lost\r\nthe\nconnection", [field("host", "a b")])
+    expect(lines.withLock { $0 } == ["<4>db: lost the connection host=\"a b\""])
+    sink.flush()
+}
+
+@test
+fn theSimpleFormIsWhatTheLoggerAlwaysWrote() {
+    let record = LogRecord(level: .Info, name: "q", message: "m", fields: [field("a", ""), field("b", "x=y")])
+    expect(SimpleLogFormatter().format(record) == "INFO q: m a=\"\" b=\"x=y\"")
+}
+
+@test
+fn anInMemorySinkSaysWhatWasLoggedAtALevel() {
+    let kept = InMemoryLogSink()
+    let log = Logger("m", sinks: [kept])
+    log.threshold = .Trace
+    log.trace("t")
+    log.debug("d", [field("n", 1)])
+    log.warning("w")
+    expect(kept.messages(at: .Debug) == ["d"] && kept.messages(at: .Error).isEmpty)
+    kept.clear()
+    expect(kept.records.isEmpty)
+}
+
+// ---- Filters and the factory ------------------------------------------------
+
+@test
+fn theLongestRuleOfACategoryWins() {
+    var filters = LogFilters(minimumLevel: .Info)
+    filters.set("A", .Error)
+    filters.set("A.B", .Debug)
+    filters.set("A.B", .Trace)
+    expect(filters.rules.count == 2)
+    expect(filters.level(for: "A.B.C") == Level.Trace)
+    expect(filters.level(for: "A.Bx") == Level.Error)
+    expect(filters.level(for: "AB") == Level.Info)
+    expect(filters.level(for: "A") == Level.Error)
+}
+
+@test(arguments: [
+    ("Default", "Warning", true),
+    ("Default", "none", true),
+    ("Sable.Net", "Debug", true),
+    ("Sable.Net", "NONE", true),
+    ("Sable.Net", "loud", false),
+])
+fn aRuleIsSetFromConfigurationsWords(_ category: String, _ text: String, _ named: Bool) {
+    var filters = LogFilters()
+    expect(filters.set(category, parsing: text) == named)
+    let level = parseLevel(text)
+    if category == "Default" {
+        expect(filters.minimumLevel == level && filters.rules.isEmpty)
+    } else if named {
+        expect(filters.level(for: "Sable.Net.Http") == level)
+    } else {
+        expect(filters.rules.isEmpty && filters.level(for: "Sable.Net") == Level.Info)
+    }
+}
+
+@test
+fn aFactoryGivesEachCategoryItsLevel() {
+    let kept = InMemoryLogSink()
+    var filters = LogFilters(minimumLevel: .Warning)
+    filters.set("orders", .Debug)
+    filters.set("orders.audit", none)
+    let factory = LoggerFactory(sinks: [kept], filters: filters)
+    let orders = factory.logger("orders")
+    expect(orders.isEnabled(.Debug) && !orders.isEnabled(.Trace))
+    let audit = factory.logger("orders.audit")
+    expect(!audit.isEnabled(.Critical))
+    audit.critical("never written")
+    let search = factory.logger("search")
+    expect(!search.isEnabled(.Info) && search.isEnabled(.Warning))
+    // A child of another category is filtered as that category.
+    expect(!orders.with(name: "orders.audit").isEnabled(.Critical))
+    expect(orders.with(name: "search").isEnabled(.Warning) && !orders.with(name: "search").isEnabled(.Info))
+    expect(orders.with([field("k", 1)]).isEnabled(.Debug))
+    expect(kept.records.isEmpty)
+}
+
+@test
+fn aTypedLoggerOfAFactoryIsOfItsTypesCategory() {
+    let kept = InMemoryLogSink()
+    var filters = LogFilters(minimumLevel: .Error)
+    filters.set("\(Checkout.self)", .Trace)
+    let factory = LoggerFactory(sinks: [kept], filters: filters)
+    let log = Logger.Of<Checkout>(factory)
+    log.trace("t")
+    log.debug("d", [field("n", 1)])
+    log.critical("c")
+    log.critical("c", [field("n", 2)])
+    expect(kept.records.count == 4 && kept.records[0].name == "\(Checkout.self)")
+    factory.flush()
+}
+
+@test
+fn aFactoryStampsItsRecordsWithItsClock() {
+    let kept = InMemoryLogSink()
+    let moment = UtcDateTime.of(year: 2026, month: 1, day: 2, hour: 3, minute: 4, second: 5)!
+    let factory = LoggerFactory(sinks: [kept], timestamps: true, now: { moment })
+    factory.logger("a").info("i")
+    expect(kept.records[0].time == moment)
+}
+
+// ---- Scopes ----------------------------------------------------------------
+
+@test
+fn aScopesFieldsComeBetweenTheLoggersAndTheCalls() {
+    let kept = InMemoryLogSink()
+    let log = Logger("api", sinks: [kept])
+    log.context = [field("host", "a")]
+    Logger.withScope([field("request", "r-1")]) {
+        expect(Logger.scope.map({ $0.key }).toArray() == ["request"])
+        log.info("in", [field("n", 1)])
+    }
+
+    expect(Logger.scope.isEmpty)
+    expect(kept.records[0].fields.map({ $0.key }).toArray() == ["host", "request", "n"])
+}
+
+@test
+fn aScopeFlowsAcrossAwaitAndIntoChildTasks() async {
+    let kept = InMemoryLogSink()
+    let factory = LoggerFactory(sinks: [kept])
+    await Logger.withScope([field("request", "r-2")]) {
+        await Task.yield()
+        factory.logger("api").info("after await")
+        await Task.spawn { factory.logger("api").info("in a child") }.value
+    }
+
+    factory.logger("api").info("outside")
+    expect(kept.records.map({ $0.field("request") }).toArray() == ["r-2", "r-2", none])
+}
+
+@test
+fn aScopeEndsWhenItsBodyThrows() {
+    _ = expectThrows(Failed.self) {
+        try Logger.withScope([field("s", 1)]) {
+            throw Failed()
+        }
+    }
+
+    expect(Logger.scope.isEmpty)
+}
+
+// ---- Sensitive fields -------------------------------------------------------
+
+@test
+fn aSensitiveFieldIsErasedUnlessARedactorSaysOtherwise() {
+    let kept = InMemoryLogSink()
+    let log = Logger("accounts", sinks: [kept])
+    log.info("in", [sensitive("email", "a@b.example"), field("plain", "p")])
+    log.redactor = ReplacingRedactor()
+    Logger.withScope([sensitive("token", "secret")]) {
+        log.info("scoped")
+    }
+
+    let first = kept.records[0]
+    expect(first.field("email") == "" && first.field("plain") == "p")
+    expect(first.fields[0].isSensitive && !first.fields[1].isSensitive)
+    expect(kept.records[1].field("token") == "***")
+    expect(ReplacingRedactor("[x]").redact("v", key: "k") == "[x]")
+    expect(ErasingRedactor().redact("v", key: "k") == "")
+}
+
+@test
+fn aChildAndAFactorysLoggersRedactAsTheirParentDoes() {
+    let kept = InMemoryLogSink()
+    let factory = LoggerFactory(sinks: [kept], redactor: ReplacingRedactor("#"))
+    factory.logger("a").with([sensitive("ssn", "1")]).warning("w")
+    expect(kept.records[0].field("ssn") == "#")
+}
+
+// ---- Sampling ---------------------------------------------------------------
+
+@test
+fn aProbabilisticSamplerKeepsItsShareTheSameEachRun() {
+    let draws: (U64) -> Int = { seed in
+        let sampler = ProbabilisticSampler(probability: 0.5, upTo: .Debug, seed: seed)
+        var kept = 0
+        for _ in 0..<1000 {
+            if sampler.shouldSample(.Debug, category: "c") {
+                kept += 1
+            }
+        }
+
+        return kept
+    }
+
+    let once = draws(11)
+    expect(once == draws(11))
+    expect(once > 400 && once < 600)
+}
+
+@test(arguments: [(-1.0, 0.0), (0.0, 0.0), (1.0, 1.0), (2.5, 1.0)])
+fn aProbabilityIsKeptBetweenNoneAndAll(_ given: F64, _ kept: F64) {
+    let sampler = ProbabilisticSampler(probability: given, seed: 1)
+    expect(sampler.probability == kept)
+    var all = true
+    var nothing = true
+    for _ in 0..<50 {
+        let sampled = sampler.shouldSample(.Info, category: "c")
+        all = all && sampled
+        nothing = nothing && !sampled
+    }
+
+    expect(kept == 1.0 ? all : nothing)
+    expect(sampler.shouldSample(.Warning, category: "c"))
+    _ = ProbabilisticSampler(probability: 0.5)
+}
+
+@test
+fn aSampledLoggerAsksBeforeItMakesARecord() {
+    let kept = InMemoryLogSink()
+    let log = Logger("hot", sinks: [kept])
+    log.sampler = ProbabilisticSampler(probability: 0.0, upTo: .Info, seed: 3)
+    log.info("dropped")
+    log.error("kept")
+    expect(kept.records.map({ $0.message }).toArray() == ["kept"])
+}
+
+@test
+fn aTraceBasedSamplerFollowsTheTrace() {
+    let sampler = TraceBasedSampler()
+    let sampled = SpanContext.parse(traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")!
+    let unsampled = SpanContext.parse(traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00")!
+    expect(sampler.shouldSample(.Info, category: "c"))
+    Tracing.withContext(sampled) { expect(sampler.shouldSample(.Info, category: "c")) }
+    Tracing.withContext(unsampled) { expect(!sampler.shouldSample(.Error, category: "c")) }
+}
+
+// ---- Buffering --------------------------------------------------------------
+
+@test
+fn aBufferHoldsTheLastRecordsUntilAnErrorComes() {
+    let kept = InMemoryLogSink()
+    let buffered = BufferingSink(kept, capacity: 3, upTo: .Info)
+    let log = Logger("jobs", sinks: [buffered])
+    log.threshold = .Trace
+    for i in 0..<5 {
+        log.debug("step \(i)")
+    }
+
+    log.warning("through")
+    expect(kept.records.map({ $0.message }).toArray() == ["through"] && buffered.count == 3)
+    log.critical("failed")
+    expect(kept.records.map({ $0.message }).toArray() == ["through", "step 2", "step 3", "step 4", "failed"])
+    expect(buffered.count == 0)
+}
+
+@test
+fn aBufferIsWrittenWhenFlushedAndForgottenWhenDiscarded() {
+    let kept = InMemoryLogSink()
+    let buffered = BufferingSink(kept, capacity: 0, upTo: .Warning, flushOn: none)
+    expect(buffered.capacity == 1)
+    let log = Logger("jobs", sinks: [buffered])
+    log.warning("a")
+    log.error("b")
+    log.warning("c")
+    expect(kept.records.map({ $0.message }).toArray() == ["b"])
+    log.flush()
+    expect(kept.records.map({ $0.message }).toArray() == ["b", "c"])
+    log.info("d")
+    buffered.discard()
+    buffered.flush()
+    expect(kept.records.count == 2)
+}
+
+// ---- Messages of their own --------------------------------------------------
+
+@test
+fn aMessageIsReadOnceIntoItsPiecesAndNames() {
+    let message = LogMessage(.Warning, "{{literal}} {a} and {b:>4} }} {c}")
+    expect(message.names == ["a", "b", "c"])
+    expect(message.format(["1", "  22", "3"]) == "{literal} 1 and   22 } 3")
+    expect(LogMessage(.Info, "no placeholders").names.isEmpty)
+}
+
+@test
+fn aMessagePutsEachValueInItsPlaceAndAField() {
+    let kept = InMemoryLogSink()
+    let log = Logger("m", sinks: [kept])
+    LogMessage(.Info, "none").log(log)
+    LogMessage(.Info, "{a}").log(log, "x")
+    LogMessage(.Info, "{a}{b}").log(log, 1, true)
+    LogMessage(.Info, "{a}-{b}-{c}").log(log, 1, 2, 3)
+    LogMessage(.Info, "{a}{b}{c}{d:.1}").log(log, "w", 'x', 7, 0.26)
+    expect(kept.records.map({ $0.message }).toArray() == ["none", "x", "1true", "1-2-3", "wx70.3"])
+    expect(kept.records[4].fields.map({ $0.key }).toArray() == ["a", "b", "c", "d"])
+    expect(kept.records[4].field("d") == "0.3")
+}
+
+@test
+fn aMessageThroughATypedLoggerIsOfItsCategory() {
+    let kept = InMemoryLogSink()
+    let parent = Logger("app", sinks: [kept])
+    let log = Logger.Of<Checkout>(parent)
+    LogMessage(.Error, "e").log(log)
+    LogMessage(.Error, "{a}").log(log, 1)
+    LogMessage(.Error, "{a}{b}").log(log, 1, 2)
+    LogMessage(.Error, "{a}{b}{c}").log(log, 1, 2, 3)
+    LogMessage(.Error, "{a}{b}{c}{d}").log(log, 1, 2, 3, 4)
+    expect(kept.messages(at: .Error) == ["e", "1", "12", "123", "1234"])
+    expect(kept.records[0].name == "\(Checkout.self)")
+}
+
+@test
+fn aMessageBelowTheThresholdIsNotMade() {
+    let kept = InMemoryLogSink()
+    let log = Logger("m", sinks: [kept])
+    let message = LogMessage(.Debug, "{a}{b}{c}{d}")
+    message.log(log)
+    message.log(log, 1)
+    message.log(log, 1, 2)
+    message.log(log, 1, 2, 3)
+    message.log(log, 1, 2, 3, 4)
+    expect(kept.records.isEmpty)
+}
+
+@test(arguments: ["open {a", "a } alone", "{}", "{ :x}", "{a:not a spec}"])
+fn aTemplateThatIsNotOneTraps(_ template: String) {
+    expect(expectPanic("log template") { _ = LogMessage(.Info, template) } != none)
+}

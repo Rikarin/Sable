@@ -1,0 +1,102 @@
+module Sable.Diagnostics
+
+/// Where a logger's records go: the console (`ConsoleSink`), memory for a
+/// test (`InMemoryLogSink`), a file (Sable.IO's `FileLogSink`), or another
+/// sink, held back (`BufferingSink`). .NET's `ILoggerProvider`,
+/// swift-log's `LogHandler`. Given records from any task, each already
+/// past its logger's level, sampler and redactor.
+///
+/// ```sable
+/// @immutable
+/// final class Counting: LogSink {
+///     let count: Atomic<Int> = Atomic<Int>(0)
+///     fn write(_ record: LogRecord) { _ = count.add(1) }
+/// }
+///
+/// let counting = Counting()
+/// let log = Logger("app", sinks: [counting])
+/// log.info("one")
+/// log.debug("below the threshold")
+/// assert(counting.count.load() == 1)
+/// ```
+public protocol LogSink: Sendable {
+    /// The record written, or kept to be.
+    fn write(_ record: LogRecord)
+
+    /// What is held back written now.
+    fn flush()
+}
+
+extension LogSink {
+    public fn flush() { }
+}
+
+/// How a record is written as a line of text, without its break: the
+/// simple form (`SimpleLogFormatter`), systemd's (`SystemdLogFormatter`),
+/// or JSON (Sable.Serialize's `JsonLogFormatter`). .NET's
+/// `ConsoleFormatter`.
+public protocol LogFormatter: Sendable {
+    fn format(_ record: LogRecord) -> String
+}
+
+/// "LEVEL name: message key=value ...", after the time where the record
+/// has one, with a value quoted where it holds a space, a quote or an
+/// '=': what a `Logger` writes unless told otherwise.
+///
+/// ```sable
+/// let record = LogRecord(level: .Warning, name: "orders", message: "slow", fields: [field("path", "/a b")])
+/// assert(SimpleLogFormatter().format(record) == "WARN orders: slow path=\"/a b\"")
+/// ```
+public struct SimpleLogFormatter: LogFormatter {
+    public init() { }
+
+    public fn format(_ record: LogRecord) -> String {
+        var line = ""
+        if let time = record.time {
+            line = time.iso8601() + " "
+        }
+
+        line = line + levelName(record.level) + " " + record.name + ": " + record.message
+        for f in record.fields {
+            line = line + " " + f.key + "=" + quoted(f.value)
+        }
+
+        return line
+    }
+}
+
+/// The simple form for systemd's journal, which reads the level from a
+/// "<N>" in front of each line of standard error (sd-daemon(3)), and the
+/// time from when it reads it: "<4>orders: slow path=\"/a b\"", a message's
+/// line breaks as spaces. .NET's `SystemdConsoleFormatter`.
+///
+/// ```sable
+/// let record = LogRecord(level: .Error, name: "db", message: "lost\nconnection", fields: [field("try", 2)])
+/// assert(SystemdLogFormatter().format(record) == "<3>db: lost connection try=2")
+/// ```
+public struct SystemdLogFormatter: LogFormatter {
+    public init() { }
+
+    public fn format(_ record: LogRecord) -> String {
+        var line = "<\(SystemdLogFormatter.priority(record.level))>" + record.name + ": "
+        line = line + record.message.replacing("\r\n", with: " ").replacing("\n", with: " ")
+        for f in record.fields {
+            line = line + " " + f.key + "=" + quoted(f.value)
+        }
+
+        return line
+    }
+
+    /// The syslog priority of the level: 7, debug, for Trace and Debug; 6,
+    /// informational; 4, warning; 3, error; 2, critical.
+    public static fn priority(_ level: Level) -> Int {
+        return match level {
+            case .Trace    => 7
+            case .Debug    => 7
+            case .Info     => 6
+            case .Warning  => 4
+            case .Error    => 3
+            case .Critical => 2
+        }
+    }
+}

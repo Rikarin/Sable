@@ -1,0 +1,126 @@
+module BitWriterTests
+
+// BitWriter: bits low first into bytes, the same bytes everywhere, read
+// back by BitReader.
+
+import Sable.Serialize
+import Sable.Testing
+
+@test
+fn bitsGoLowFirstIntoEachByte() {
+    var writer = BitWriter()
+    writer.write(true)
+    writer.write(bits: 0b10, count: 2)
+    writer.write(bits: 0xABC, count: 12)
+    expect(writer.bitCount == 15)
+    expect(writer.byteCount == 2)
+    expect(writer.takeBytes() == [0xE5, 0x55])
+}
+
+@test
+fn bitsAboveTheCountAreIgnored() {
+    var writer = BitWriter()
+    writer.write(bits: 0xFF, count: 3)
+    writer.write(bits: U64.max, count: 0)
+    expect(writer.takeBytes() == [0x07])
+}
+
+@test(arguments: [57, 60, 63, 64])
+fn moreThanFiftySixBitsAtOnceComeBack(count: Int) throws {
+    let value: U64 = 0xF0E1_D2C3_B4A5_9687
+    var writer = BitWriter()
+    writer.write(true)
+    writer.write(bits: value, count: count)
+    var reader = BitReader(writer.takeBytes())
+    expect(try reader.readBool())
+    let mask = count == 64 ? U64.max : (U64(1) << U64(count)) - 1
+    expect(try reader.read(bits: count) == (value & mask))
+}
+
+@test
+fn variableLengthIntegersAreByteBuffersWhenAligned() {
+    var writer = BitWriter()
+    var buffer = ByteBuffer()
+    let unsigned: U64[>..] = [0, 1, 127, 128, 300, 1 << 35, U64.max]
+    let signed: I64[>..] = [0, -1, 1, -64, 64, I64.min, I64.max]
+    for value in unsigned {
+        writer.writeVarUInt(value)
+        buffer.writeVarUInt(value)
+    }
+
+    for value in signed {
+        writer.writeVarInt(value)
+        buffer.writeVarInt(value)
+    }
+
+    expect(writer.takeBytes() == buffer.bytes)
+}
+
+@test
+fn variableLengthIntegersComeBackUnaligned() throws {
+    forAll { (values: I64[>..], unsigned: U64) in
+        var writer = BitWriter()
+        writer.write(true)
+        for value in values {
+            writer.writeVarInt(value)
+        }
+
+        writer.writeVarUInt(unsigned)
+        var reader = BitReader(writer.takeBytes())
+        expect(try reader.readBool())
+        for value in values {
+            expect(try reader.readVarInt() == value)
+        }
+
+        expect(try reader.readVarUInt() == unsigned)
+        try reader.expectEnd()
+    }
+}
+
+@test
+fn aligningFillsTheByteWithZeros() throws {
+    var writer = BitWriter()
+    writer.alignToByte()
+    expect(writer.bitCount == 0)
+    writer.write(bits: 0b101, count: 3)
+    writer.alignToByte()
+    expect(writer.bitCount == 8)
+    writer.write(bits: 0x5A, count: 8)
+    let bytes = writer.takeBytes()
+    expect(bytes == [0x05, 0x5A])
+    var reader = BitReader(bytes)
+    expect(try reader.read(bits: 3) == 0b101)
+    reader.alignToByte()
+    expect(reader.position == 8)
+    expect(try reader.read(bits: 8) == 0x5A)
+    reader.alignToByte()
+    expect(reader.position == 16)
+}
+
+@test
+fn takingTheBytesLeavesTheWriterEmpty() {
+    var writer = BitWriter()
+    writer.write(bits: 3, count: 2)
+    expect(writer.takeBytes() == [3])
+    expect(writer.bitCount == 0)
+    expect(writer.takeBytes().isEmpty)
+}
+
+@test
+fn aReusedBufferIsEmptiedAndKeepsItsCapacity() {
+    var old: U8[>..] = [1, 2, 3]
+    old.reserveCapacity(64)
+    var writer = BitWriter(reusing: move old)
+    expect(writer.bitCount == 0)
+    writer.write(bits: 9, count: 4)
+    let bytes = writer.takeBytes()
+    expect(bytes == [9])
+}
+
+@test
+fn aCountPastSixtyFourTraps() {
+    expectPanic("0 to 64 bits") {
+        var writer = BitWriter()
+        writer.write(bits: 0, count: 65)
+    }
+}

@@ -74,6 +74,7 @@ public sealed partial class Compilation {
         ["frozen"] = (AttributeTargets.Union, "a union"),
         ["derive"] = (AttributeTargets.Type, "a type"),
         ["serialize"] = (AttributeTargets.Type | AttributeTargets.Field | AttributeTargets.UnionCase | AttributeTargets.EnumCase, "a type, a property or a case"),
+        ["bits"] = (AttributeTargets.Field, "a property of a struct that derives BitPackable"),
         ["indirect"] = (AttributeTargets.Union | AttributeTargets.UnionCase, "a union or a union case"),
         ["generator"] = (AttributeTargets.Function, "a function in a package's generators/ directory (docs/08)"),
 
@@ -782,6 +783,14 @@ public sealed partial class Compilation {
             e is LiteralExpressionSyntax { Token.Kind: SyntaxKind.StringLiteralToken or SyntaxKind.RawStringLiteralToken };
 
         switch (name) {
+            case "bits" when arguments.Count == 0:
+                Malformed("'@bits' takes the precision the property is packed in: '@bits(.Ranged(0...100))'");
+                return;
+
+            case "bits" when !IsOnBitPackableField(attribute):
+                ReportDeclaration(ErrorCode.ERR_AttributeDoesNotApply, attribute.Span, "'@bits' applies to a property of a struct that derives BitPackable: '@derive(BitPackable)' on the struct");
+                return;
+
             case "deprecated" when arguments.Count > 1 || arguments is [var only] && (!IsString(only.Expression) || !only.NameToken.IsNone):
                 Malformed("'@deprecated' takes at most a message, as a string: '@deprecated(\"use X\")'");
                 return;

@@ -1,0 +1,324 @@
+module ProtoMessageTests
+
+import ProtoSupport
+import Sable.Serialize.Protobuf
+import Sable.Testing
+
+let registry: ProtoRegistry = testRegistry()
+
+fn type() -> ProtoMessageDescriptor {
+    return registry.message(all)!
+}
+
+fn parse(_ input: String) throws(ProtoError) -> ProtoMessage {
+    return try ProtoMessage.parse(bytes(input), as: type(), registry: registry)
+}
+
+// The bytes, read and written again.
+fn again(_ input: String) throws(ProtoError) -> String {
+    return hex(try parse(input).serialize())
+}
+
+fn refusal(_ input: String) -> String {
+    do {
+        _ = try parse(input)
+        return ""
+    } catch {
+        return error.description()
+    }
+}
+
+// ---- Scalars -------------------------------------------------------------------
+
+@test(arguments: [
+    ("optional_int32", "08ffffffffffffffffff01", "-1"),
+    ("optional_int32", "08ffffffff0f", "-1"),
+    ("optional_int32", "0880808080808080808001", "0"),
+    ("optional_int64", "10ffffffffffffffffff01", "-1"),
+    ("optional_uint32", "18ffffffffffffffffff01", "4294967295"),
+    ("optional_uint64", "20ffffffffffffffffff01", "18446744073709551615"),
+    ("optional_sint32", "28ffffffff0f", "-2147483648"),
+    ("optional_sint32", "28feffffff0f", "2147483647"),
+    ("optional_sint64", "30ffffffffffffffffff01", "-9223372036854775808"),
+    ("optional_fixed32", "3dffffffff", "4294967295"),
+    ("optional_fixed64", "41ffffffffffffffff", "18446744073709551615"),
+    ("optional_sfixed32", "4dffffffff", "-1"),
+    ("optional_sfixed64", "51ffffffffffffffff", "-1"),
+    ("optional_bool", "6802", "true"),
+    ("optional_nested_enum", "a801ffffffffffffffffff01", "-1"),
+])
+fn integersAreReadAsProtobufReadsThem(_ field: String, _ input: String, _ value: String) throws {
+    let message = try parse(input)
+    let got = match message.value(field) {
+        case .Bool(let truth)      => "\(truth)"
+        case .Unsigned(let number) => "\(number)"
+        case let other             => "\(other.int)"
+    }
+
+    expect(got == value)
+}
+
+@test
+fn floatsKeepTheirBits() throws {
+    let message = try parse("5d0000c07f" + "61000000000000f0ff")
+    expect(message.value("optional_float").float.isNaN)
+    expect(message.value("optional_double").float == -F64.infinity)
+    expect(hex(message.serialize()) == "5d0000c07f61000000000000f0ff")
+}
+
+@test
+fn aScalarReadAgainIsTheLastOne() throws {
+    let message = try parse("0801" + "0802" + "720161" + "720162")
+    expect(message.value("optional_int32").int == 2 && message.value("optional_string").text == "b")
+}
+
+@test
+fn defaultsAreNotWrittenButPresenceIs() throws {
+    let message = ProtoMessage(type(), registry: registry)
+    message.set("optional_int32", .Signed(value: 0))
+    message.set("optional_string", .Text(value: ""))
+    message.set("optional_double", .Float(value: -0.0))
+    message.set("optional_proto3_int32", .Signed(value: 0))
+    message.set("optional_nested_message", .Message(value: ProtoMessage(registry.message(nested)!, registry: registry)))
+    message.set("oneof_uint32", .Unsigned(value: 0))
+    expect(hex(message.serialize()) == "610000000000000080" + "920100" + "f80600" + "901a00")
+    expect(!message.has("optional_int32") && message.has("optional_proto3_int32") && message.has("oneof_uint32"))
+    expect(message.has("optional_double"))
+}
+
+// ---- Repeated fields -------------------------------------------------------------
+
+@test
+fn numbersArePackedAndReadEitherWay() throws {
+    let packed = try parse("fa01030102" + "03")
+    let unpacked = try parse("f80101f80102f80103")
+    expect(packed.value("repeated_int32").items.map({ $0.int }) == [1, 2, 3])
+    expect(unpacked.value("repeated_int32").items.map({ $0.int }) == [1, 2, 3])
+    expect(hex(unpacked.serialize()) == "fa0103010203")
+    let mixed = try parse("f80101fa01020203")
+    expect(mixed.value("repeated_int32").items.map({ $0.int }) == [1, 2, 3])
+}
+
+@test
+fn anUnpackedFieldIsWrittenAValueATime() throws {
+    let message = try parse("ca050401020304")
+    expect(message.value("unpacked_int32").items.map({ $0.int }) == [1, 2, 3, 4])
+    expect(hex(message.serialize()) == "c80501c80502c80503c80504")
+    expect(try again("d105000000000000f03f") == "d105000000000000f03f")
+}
+
+@test(arguments: [
+    ("repeated_sint32", "9a020301027f", "-1 1 -64"),
+    ("repeated_fixed32", "aa020801000000ffffffff", "1 4294967295"),
+    ("repeated_float", "ca02040000803f", "1.0"),
+    ("repeated_double", "d202080000000000000040", "2.0"),
+    ("repeated_bool", "da0203010001", "true false true"),
+    ("repeated_int64", "8202020101", "1 1"),
+])
+fn everyPackableTypeIsPacked(_ field: String, _ input: String, _ values: String) throws {
+    let message = try parse(input)
+    let got = message.value(field).items.map({ (item: ProtoValue) -> String in
+        return match item {
+            case .Bool(let truth)      => "\(truth)"
+            case .Float(let number)    => "\(number)"
+            case .Unsigned(let number) => "\(number)"
+            case let other             => "\(other.int)"
+        }
+    })
+
+    expect(got.joined(separator: " ") == values)
+    expect(hex(message.serialize()) == input)
+}
+
+@test
+fn repeatedStringsAndMessagesAreAValueEach() throws {
+    let input = "e202016" + "1e2020162" + "8203020801" + "8203020802"
+    let message = try parse(input)
+    expect(message.value("repeated_string").items.map({ $0.text }) == ["a", "b"])
+    expect(message.value("repeated_nested_message").items.map({ $0.message!.value("a").int }) == [1, 2])
+    expect(try again(input) == input)
+}
+
+// ---- Messages ------------------------------------------------------------------
+
+@test
+fn aMessageReadAgainIsMergedIntoTheFirst() throws {
+    // optional_nested_message {a: 1}, then {corecursive {optional_int32: 2}}.
+    let message = try parse("9201020801" + "92010412020802")
+    let inner = message.value("optional_nested_message").message!
+    expect(inner.value("a").int == 1)
+    expect(inner.value("corecursive").message!.value("optional_int32").int == 2)
+}
+
+@test
+fn messagesRecurse() throws {
+    let input = "da0106da0103a80101"
+    let message = try parse(input)
+    let deepest = message.value("recursive_message").message!.value("recursive_message").message!
+    expect(deepest.value("optional_nested_enum").int == 1)
+    expect(try again(input) == input)
+}
+
+@test
+fn aOneofHoldsTheLastOfItsFieldsRead() throws {
+    let message = try parse("f80601" + "8a070161")
+    expect(message.whichOneof("oneof_field") == "oneof_string")
+    expect(message.get("oneof_uint32") == none)
+    expect(hex(message.serialize()) == "8a070161")
+    message.set("oneof_uint32", .Unsigned(value: 5))
+    expect(message.whichOneof("oneof_field") == "oneof_uint32" && message.get("oneof_string") == none)
+    message.clear("oneof_uint32")
+    expect(message.whichOneof("oneof_field") == none)
+}
+
+// ---- Maps ----------------------------------------------------------------------
+
+@test
+fn aMapsKeyReadAgainReplacesTheFirst() throws {
+    let message = try parse("c2030408011002" + "c2030408011003" + "c20304080210" + "04")
+    let entries = message.value("map_int32_int32").entries
+    expect(entries.map({ "\($0.key.int)=\($0.value.int)" }) == ["1=3", "2=4"])
+    expect(hex(message.serialize()) == "c2030408011003c2030408021004")
+}
+
+@test
+fn aMapEntryMissingAPartHasItsDefault() throws {
+    let message = try parse("c2030208" + "01" + "c2030210" + "05" + "c20300")
+    let entries = message.value("map_int32_int32").entries
+    expect(entries.map({ "\($0.key.int)=\($0.value.int)" }) == ["1=0", "0=0"])
+}
+
+@test
+fn mapsOfEveryKindRoundTrip() throws {
+    let input = "a204040801100" + "1" + "aa04060a01611201" + "62" + "ba04070a016b12020801" + "ca04050a01781001"
+    let message = try parse(input)
+    expect(message.value("map_bool_bool").entries[0].value.bool)
+    expect(message.value("map_string_string").entries[0].value.text == "b")
+    expect(message.value("map_string_nested_message").entries[0].value.message!.value("a").int == 1)
+    expect(message.value("map_string_nested_enum").entries[0].value.int == 1)
+    expect(try again(input) == input)
+}
+
+// ---- What it does not know -------------------------------------------------------
+
+@test
+fn unknownFieldsAreKeptAndWrittenLast() throws {
+    let input = "a8e80701" + "0801" + "b5e8070100000" + "0"
+    let message = try parse(input)
+    expect(hex(message.unknownFields) == "a8e80701b5e80701000000")
+    expect(try again(input) == "0801a8e80701b5e80701000000")
+}
+
+@test
+fn aKnownFieldOfAnotherWireTypeIsKeptUnknown() throws {
+    let message = try parse("0d01000000")
+    expect(!message.has("optional_int32"))
+    expect(hex(message.unknownFields) == "0d01000000")
+}
+
+@test
+fn groupsAreReadAndWritten() throws {
+    let group = registry.message("demo.WithGroup")!
+    let input = "0807" + "13180914"
+    let message = try ProtoMessage.parse(bytes(input), as: group, registry: registry)
+    expect(message.value("group").message!.value("a").int == 9)
+    expect(hex(message.serialize()) == input)
+    let unknown = try ProtoMessage.parse(bytes("0807" + "1b180a1c"), as: group, registry: registry)
+    expect(hex(unknown.unknownFields) == "1b180a1c")
+}
+
+@test(arguments: [
+    ("0807" + "1318091c", "byte 5: the group 2 ends as 3"),
+    ("0807" + "1318", "byte 4: the message ends inside a value"),
+])
+fn aGroupMustEndAsItBegan(_ input: String, _ reason: String) {
+    var got = ""
+    do {
+        _ = try ProtoMessage.parse(bytes(input), as: registry.message("demo.WithGroup")!, registry: registry)
+    } catch {
+        got = error.description()
+    }
+
+    expect(got == reason)
+}
+
+@test(arguments: [
+    ("0a", "byte 1: the message ends inside a value"),
+    ("7202c328", "byte 2: a string is not UTF-8"),
+    ("920105", "byte 2: the message ends inside a value"),
+    ("fa0105ffffffffff", "byte 3: the message ends inside a value"),
+])
+fn malformedMessagesAreErrors(_ input: String, _ reason: String) {
+    expect(refusal(input) == reason)
+}
+
+@test
+fn deepMessagesStopAtTheLimit() {
+    var input = ""
+    var inner = "a80101"
+    for _ in 0..<5 {
+        let length = inner.count / 2
+        inner = "da01" + hex([U8(length)]) + inner
+    }
+
+    input = inner
+    var reason = ""
+    do {
+        _ = try ProtoMessage.parse(bytes(input), as: type(), registry: registry, maximumDepth: 3)
+    } catch {
+        reason = error.description()
+    }
+
+    expect(reason.contains("messages nest deeper than 3"))
+    expect((try? ProtoMessage.parse(bytes(input), as: type(), registry: registry)) != none)
+}
+
+@test
+fn aTypeTheRegistryHasNotIsAnError() {
+    let lonely = ProtoMessageDescriptor("demo.Lonely", fields: [ProtoField(number: 1, name: "other", type: .Message, typeName: "demo.Missing")])
+    var reason = ""
+    do {
+        _ = try ProtoMessage.parse(bytes("0a00"), as: lonely)
+    } catch {
+        reason = error.description()
+    }
+
+    expect(reason == "byte 0: the type 'demo.Missing' of demo.Lonely.other is not in the registry")
+}
+
+// ---- Values and descriptors ------------------------------------------------------
+
+@test
+fn unsetFieldsHaveTheirDefaults() {
+    let message = ProtoMessage(type(), registry: registry)
+    expect(message.value("optional_int32").int == 0 && message.value("optional_uint64").uint == 0)
+    expect(message.value("optional_string").text == "" && message.value("optional_bytes").bytes.isEmpty)
+    expect(message.value("optional_bool").bool == false && message.value("optional_double").float == 0)
+    expect(message.value("optional_nested_message").message!.descriptor.fullName == nested)
+    expect(message.value("repeated_int32").items.isEmpty && message.value("map_int32_int32").entries.isEmpty)
+    expect(message.value("optional_nested_enum").int == 0)
+    expect(message.get("optional_int32") == none && !message.has("optional_nested_message"))
+}
+
+@test
+fn valuesOfTheWrongKindReadAsZero() {
+    let text = ProtoValue.Text(value: "a")
+    expect(text.bool == false && text.int == 0 && text.uint == 0 && text.float == 0 && text.bytes.isEmpty)
+    expect(text.message == none && text.items.isEmpty && text.entries.isEmpty)
+    expect(ProtoValue.Signed(value: 1).text == "" && ProtoValue.Signed(value: -1).uint == 18446744073709551615)
+    expect(ProtoValue.Unsigned(value: 18446744073709551615).int == -1)
+}
+
+@test
+fn descriptorsFindFieldsByNumberAndName() {
+    let big = ProtoMessageDescriptor("demo.Big", fields: [
+        ProtoField(number: 1000, name: "far", type: .Int32),
+        ProtoField(number: 2, name: "near_one", type: .Int32, json: "nearly"),
+    ])
+    expect(big.index(ofNumber: 1000) == 0 && big.index(ofNumber: 2) == 1 && big.index(ofNumber: 3) == none && big.index(ofNumber: 5000) == none)
+    expect(big.index(ofName: "nearly") == 1 && big.index(ofName: "near_one") == 1 && big.field(named: "x") == none)
+    expect(big.name == "Big" && ProtoMessageDescriptor("Plain", fields: []).name == "Plain")
+    expect(ProtoFieldType.Group.wire == .StartGroup && !ProtoFieldType.Message.isPackable)
+    expect(registry.message("." + all) != none && registry.enumeration("." + nestedEnum)!.number(of: "BAZ") == 2)
+    expect(registry.enumeration(nestedEnum)!.name(of: 7) == none && registry.enumeration(nestedEnum)!.number(of: "X") == none)
+}

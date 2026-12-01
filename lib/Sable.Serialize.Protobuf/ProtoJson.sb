@@ -1,0 +1,874 @@
+module Sable.Serialize.Protobuf
+
+import Sable.Serialize
+import Sable.Text
+
+/// What ProtoJson writes besides the JSON mapping's defaults, and what it
+/// lets through when it reads.
+public struct ProtoJsonOptions {
+    /// Whether a field the message does not have is skipped when read,
+    /// rather than an error; an enum's name it does not have too.
+    public var ignoreUnknownFields: Bool = false
+
+    /// Whether fields are written by their names in the `.proto`, rather
+    /// than their JSON names.
+    public var preserveNames: Bool = false
+
+    /// Whether a field without presence is written when it is its default,
+    /// and a repeated or map field when it is empty.
+    public var emitDefaults: Bool = false
+}
+
+/// Protobuf's JSON mapping (protobuf.dev, "ProtoJSON Format"), for a
+/// ProtoMessage of any type: fields by their JSON names, 64-bit integers
+/// as strings, bytes as base64, an enum by its value's name, and the
+/// well-known types as their own forms — a Timestamp as RFC 3339, a
+/// Duration as "1.5s", a FieldMask as "a.b,c", Struct, Value and ListValue
+/// as the JSON they hold, a wrapper as the value it wraps, an Any as its
+/// message with "@type".
+///
+/// ```sable
+/// let registry = ProtoRegistry()
+/// let event = ProtoMessageDescriptor("demo.Event", fields: [
+///     ProtoField(number: 1, name: "event_id", type: .Int64),
+///     ProtoField(number: 2, name: "at", type: .Message, typeName: "google.protobuf.Timestamp"),
+/// ])
+/// registry.add(event)
+/// let json = "{\"eventId\":\"9007199254740993\",\"at\":\"2026-12-01T08:30:00.250Z\"}"
+/// let message = try! ProtoJson.read(json, as: event, registry: registry)
+/// assert(message.value("event_id").int == 9007199254740993)
+/// assert(try! ProtoJson.write(message) == json)
+/// ```
+public struct ProtoJson {
+    /// The message as JSON on one line.
+    public static fn write(_ message: ProtoMessage, options: ProtoJsonOptions = ProtoJsonOptions()) throws(ProtoError) -> String {
+        var printer = ProtoJsonPrinter(options: options)
+        try printer.message(message, "$")
+        return printer.writer.toString()
+    }
+
+    /// The message of the type the JSON is.
+    public static fn read(_ text: String, as descriptor: ProtoMessageDescriptor, registry: ProtoRegistry = ProtoRegistry(), options: ProtoJsonOptions = ProtoJsonOptions()) throws(ProtoError) -> ProtoMessage {
+        let node = try protoJsonTree(text)
+        let message = ProtoMessage(descriptor, registry: registry)
+        let reading = ProtoJsonParser(options: options, registry: registry)
+        try reading.merge(message, node, "$")
+        return message
+    }
+}
+
+// ---- Writing ---------------------------------------------------------------------
+
+struct ProtoJsonPrinter {
+    var writer: JsonWriter = JsonWriter()
+    let options: ProtoJsonOptions
+
+    init(options: ProtoJsonOptions) {
+        self.options = options
+    }
+
+    fn fault(_ path: String, _ reason: String) -> ProtoError {
+        return ProtoError.Json(path: path, reason: reason)
+    }
+
+    mutating fn message(_ message: ProtoMessage, _ path: String) throws(ProtoError) {
+        let name = message.descriptor.fullName
+        if protoIsWrapper(name) {
+            try value(message.descriptor.fields[0], message.value("value"), message.registry, path + ".value")
+            return
+        }
+
+        match name {
+            case "google.protobuf.Timestamp" => {
+                guard let text = protoTimestampText(message.value("seconds").int, message.value("nanos").int) else {
+                    throw fault(path, "the Timestamp is not in the years 1 to 9999")
+                }
+
+                writer.writeString(text)
+            }
+            case "google.protobuf.Duration" => {
+                guard let text = protoDurationText(message.value("seconds").int, message.value("nanos").int) else {
+                    throw fault(path, "the Duration is out of range, or its parts' signs differ")
+                }
+
+                writer.writeString(text)
+            }
+            case "google.protobuf.FieldMask" => {
+                var paths: String[>..] = []
+                for item in message.value("paths").items {
+                    guard let camel = protoMaskPathToJson(item.text) else {
+                        throw fault(path, "the path '\(item.text)' has no JSON name")
+                    }
+
+                    paths.append(camel)
+                }
+
+                writer.writeString(paths.joined(separator: ","))
+            }
+            case "google.protobuf.Struct" => try structure(message, path)
+            case "google.protobuf.ListValue" => {
+                writer.writeBeginArray()
+                var i = 0
+                for item in message.value("values").items {
+                    try self.message(item.message!, path + "[\(i)]")
+                    i += 1
+                }
+
+                writer.writeEndArray()
+            }
+            case "google.protobuf.Value" => try jsonValue(message, path)
+            case "google.protobuf.Any"   => try anyMessage(message, path)
+            case _ => {
+                writer.writeBeginObject()
+                try fields(message, path)
+                writer.writeEndObject()
+            }
+        }
+    }
+
+    // The message's fields, as members of the object open.
+    mutating fn fields(_ message: ProtoMessage, _ path: String) throws(ProtoError) {
+        let descriptor = message.descriptor
+        for index in 0..<descriptor.fields.count {
+            let field = descriptor.fields[index]
+            var found = message.slots[index]
+            if found == none {
+                if !options.emitDefaults || field.hasPresence {
+                    continue
+                }
+
+                found = message.defaultValue(index)
+            }
+
+            let held = found!
+            if !options.emitDefaults && !field.hasPresence && protoIsDefault(held, field) {
+                continue
+            }
+
+            let key = options.preserveNames ? field.name : field.jsonName
+            writer.writeKey(key)
+            try value(field, held, message.registry, path + protoJsonPathKey(key))
+        }
+    }
+
+    mutating fn value(_ field: ProtoField, _ held: ProtoValue, _ registry: ProtoRegistry, _ path: String) throws(ProtoError) {
+        if case .List(let items) = held {
+            writer.writeBeginArray()
+            for i in 0..<items.count {
+                try scalar(field, items[i], registry, path + "[\(i)]")
+            }
+
+            writer.writeEndArray()
+            return
+        }
+
+        if case .Map(let entries) = held {
+            let entryType = registry.message(field.typeName)!
+            writer.writeBeginObject()
+            for entry in entries {
+                let key = entry.key.keyText
+                writer.writeKey(key)
+                try scalar(entryType.fields[1], entry.value, registry, path + protoJsonPathKey(key))
+            }
+
+            writer.writeEndObject()
+            return
+        }
+
+        try scalar(field, held, registry, path)
+    }
+
+    mutating fn scalar(_ field: ProtoField, _ held: ProtoValue, _ registry: ProtoRegistry, _ path: String) throws(ProtoError) {
+        match field.type {
+            case .Bool    => writer.writeBool(held.bool)
+            case .String  => writer.writeString(held.text)
+            case .Bytes   => writer.writeString(Base64.encode(held.bytes))
+            case .Double  => try floating(held.float, false, path)
+            case .Float   => try floating(held.float, true, path)
+            case .Message => try message(held.message!, path)
+            case .Group   => try message(held.message!, path)
+            case .Enum => {
+                if protoBareName(field.typeName) == "google.protobuf.NullValue" {
+                    writer.writeNull()
+                } else if let name = registry.enumeration(field.typeName)?.name(of: held.int) {
+                    writer.writeString(name)
+                } else {
+                    writer.writeInt(held.int)
+                }
+            }
+            case _ => {
+                if field.type.isWide {
+                    writer.writeString(field.type.isUnsigned ? "\(held.uint)" : "\(held.int)")
+                } else if field.type.isUnsigned {
+                    writer.writeUInt(held.uint)
+                } else {
+                    writer.writeInt(held.int)
+                }
+            }
+        }
+    }
+
+    mutating fn floating(_ number: F64, _ single: Bool, _ path: String) throws(ProtoError) {
+        if number.isNaN {
+            writer.writeString("NaN")
+        } else if number.isInfinite {
+            writer.writeString(number > 0 ? "Infinity" : "-Infinity")
+        } else if single {
+            writer.writeRaw("\(F32(number))")
+        } else {
+            try? writer.writeFloat(number)
+        }
+    }
+
+    mutating fn structure(_ message: ProtoMessage, _ path: String) throws(ProtoError) {
+        writer.writeBeginObject()
+        for entry in message.value("fields").entries {
+            let key = entry.key.text
+            writer.writeKey(key)
+            try self.message(entry.value.message!, path + protoJsonPathKey(key))
+        }
+
+        writer.writeEndObject()
+    }
+
+    mutating fn jsonValue(_ message: ProtoMessage, _ path: String) throws(ProtoError) {
+        guard let kind = message.whichOneof("kind") else {
+            throw fault(path, "the Value has no kind set")
+        }
+
+        match kind {
+            case "null_value"   => writer.writeNull()
+            case "bool_value"   => writer.writeBool(message.value("bool_value").bool)
+            case "string_value" => writer.writeString(message.value("string_value").text)
+            case "number_value" => {
+                let number = message.value("number_value").float
+                if !number.isFinite {
+                    throw fault(path, "a Value's number must be finite")
+                }
+
+                try? writer.writeFloat(number)
+            }
+            case _ => try self.message(message.value(kind).message!, path)
+        }
+    }
+
+    mutating fn anyMessage(_ message: ProtoMessage, _ path: String) throws(ProtoError) {
+        let url = message.value("type_url").text
+        if url.isEmpty && message.value("value").bytes.isEmpty {
+            writer.writeBeginObject()
+            writer.writeEndObject()
+            return
+        }
+
+        guard let type = message.registry.message(protoAnyTypeName(url)) else {
+            throw fault(path, "the Any's type '\(url)' is not in the registry")
+        }
+
+        let inner = try ProtoMessage.parse(message.value("value").bytes, as: type, registry: message.registry)
+        writer.writeBeginObject()
+        writer.writeKey("@type")
+        writer.writeString(url)
+        if protoHasSpecialJson(type.fullName) {
+            writer.writeKey("value")
+            try self.message(inner, path + ".value")
+        } else {
+            try fields(inner, path)
+        }
+
+        writer.writeEndObject()
+    }
+}
+
+// The type an Any's URL names: what follows its last '/'.
+fn protoAnyTypeName(_ url: String) -> String {
+    if let slash = url.lastIndex(of: '/') {
+        return url[url.index(after: slash)...].toString()
+    }
+
+    return url
+}
+
+fn protoJsonPathKey(_ key: String) -> String {
+    return "." + key
+}
+
+// ---- Reading ---------------------------------------------------------------------
+
+// JSON as a tree whose numbers keep their text, so that a 64-bit integer
+// loses nothing.
+union ProtoJsonNode {
+    Null
+    Bool(value: Bool)
+    Number(text: String)
+    Text(value: String)
+    Array(items: ProtoJsonNode[>..])
+    Object(members: ProtoJsonMember[>..])
+}
+
+struct ProtoJsonMember {
+    var key: String
+    var value: ProtoJsonNode
+}
+
+fn protoJsonTree(_ text: String) throws(ProtoError) -> ProtoJsonNode {
+    var reader = JsonReader(text, options: ParseOptions(maxDepth: 128))
+    do {
+        guard let first = try reader.next() else {
+            throw JsonError.UnexpectedEnd(at: Position(offset: 0, line: 1, column: 1), expected: "a value")
+        }
+
+        let node = try protoJsonNode(&reader, first)
+        _ = try reader.next()
+        return node
+    } catch {
+        throw ProtoError.Json(path: "$", reason: error.description())
+    }
+}
+
+fn protoJsonNode(_ reader: inout JsonReader, _ token: JsonToken) throws(JsonError) -> ProtoJsonNode {
+    if token == .Null {
+        return .Null
+    }
+
+    if token == .True || token == .False {
+        return .Bool(value: token == .True)
+    }
+
+    if token == .String {
+        return .Text(value: try reader.string())
+    }
+
+    if token == .Number {
+        unsafe {
+            return .Number(text: String.fromUtf8Unchecked(reader.rawValue))
+        }
+    }
+
+    if token == .BeginArray {
+        var items: ProtoJsonNode[>..] = []
+        while let next = try reader.next() {
+            if next == .EndArray {
+                break
+            }
+
+            items.append(try protoJsonNode(&reader, next))
+        }
+
+        return .Array(items: items)
+    }
+
+    var members: ProtoJsonMember[>..] = []
+    while let next = try reader.next() {
+        if next == .EndObject {
+            break
+        }
+
+        let key = try reader.string()
+        guard let valueToken = try reader.next() else {
+            break
+        }
+
+        members.append(ProtoJsonMember(key: key, value: try protoJsonNode(&reader, valueToken)))
+    }
+
+    return .Object(members: members)
+}
+
+final class ProtoJsonParser {
+    let options: ProtoJsonOptions
+    let registry: ProtoRegistry
+
+    init(options: ProtoJsonOptions, registry: ProtoRegistry) {
+        self.options = options
+        self.registry = registry
+    }
+
+    fn fault(_ path: String, _ reason: String) -> ProtoError {
+        return ProtoError.Json(path: path, reason: reason)
+    }
+
+    // Reads the node into the message, as its type's JSON.
+    fn merge(_ message: ProtoMessage, _ node: ProtoJsonNode, _ path: String) throws(ProtoError) {
+        let name = message.descriptor.fullName
+        if protoIsWrapper(name) {
+            message.store(0, try scalar(message.descriptor.fields[0], node, path))
+            return
+        }
+
+        match name {
+            case "google.protobuf.Timestamp" => {
+                guard let parsed = protoParseTimestamp(try text(node, path)) else {
+                    throw fault(path, "not an RFC 3339 time in the years 1 to 9999")
+                }
+
+                message.store(0, .Signed(value: parsed.0))
+                message.store(1, .Signed(value: parsed.1))
+            }
+            case "google.protobuf.Duration" => {
+                guard let parsed = protoParseDuration(try text(node, path)) else {
+                    throw fault(path, "not a duration of seconds, as \"1.5s\" is")
+                }
+
+                message.store(0, .Signed(value: parsed.0))
+                message.store(1, .Signed(value: parsed.1))
+            }
+            case "google.protobuf.FieldMask" => {
+                var paths: ProtoValue[>..] = []
+                let joined = try text(node, path)
+                if !joined.isEmpty {
+                    for part in joined.split(separator: ',') {
+                        guard let snake = protoMaskPathFromJson(part) else {
+                            throw fault(path, "the path '\(part)' is not lowerCamelCase")
+                        }
+
+                        paths.append(.Text(value: snake))
+                    }
+                }
+
+                message.store(0, .List(items: paths))
+            }
+            case "google.protobuf.Struct" => try structure(message, node, path)
+            case "google.protobuf.ListValue" => {
+                guard case .Array(let items) = node else {
+                    throw fault(path, "expected an array")
+                }
+
+                var values: ProtoValue[>..] = []
+                for i in 0..<items.count {
+                    values.append(.Message(value: try jsonValue(items[i], path + "[\(i)]")))
+                }
+
+                message.store(0, .List(items: values))
+            }
+            case "google.protobuf.Value" => try fillValue(message, node, path)
+            case "google.protobuf.Any"   => try anyMessage(message, node, path)
+            case _                       => try fields(message, node, path)
+        }
+    }
+
+    // An object's members as the message's fields.
+    fn fields(_ message: ProtoMessage, _ node: ProtoJsonNode, _ path: String) throws(ProtoError) {
+        guard case .Object(let members) = node else {
+            throw fault(path, "expected an object for \(message.descriptor.fullName)")
+        }
+
+        try fields(message, members, path, [])
+    }
+
+    fn fields(_ message: ProtoMessage, _ members: ProtoJsonMember[>..], _ path: String, _ skipped: String[>..]) throws(ProtoError) {
+        let descriptor = message.descriptor
+        var seen = Bool[>..](repeating: false, count: descriptor.fields.count)
+        var oneofs: String[>..] = []
+        for member in members {
+            if skipped.contains(member.key) {
+                continue
+            }
+
+            let at = path + protoJsonPathKey(member.key)
+            guard let index = descriptor.index(ofName: member.key) else {
+                if options.ignoreUnknownFields {
+                    continue
+                }
+
+                throw fault(at, "\(descriptor.fullName) has no field '\(member.key)'")
+            }
+
+            if seen[index] {
+                throw fault(at, "the field is given twice")
+            }
+
+            seen[index] = true
+            let field = descriptor.fields[index]
+            if case .Null = member.value {
+                let keepsNull = field.type == .Message && protoBareName(field.typeName) == "google.protobuf.Value" && !field.isRepeated
+                let isNullEnum = field.type == .Enum && protoBareName(field.typeName) == "google.protobuf.NullValue" && !field.isRepeated
+                if !keepsNull && !isNullEnum {
+                    continue
+                }
+            }
+
+            if let oneof = field.oneof {
+                if oneofs.contains(oneof) {
+                    throw fault(at, "another field of the oneof '\(oneof)' is given")
+                }
+
+                oneofs.append(oneof)
+            }
+
+            if field.isRepeated {
+                if message.isMap(field) {
+                    message.store(index, try map(field, member.value, at))
+                } else {
+                    guard case .Array(let items) = member.value else {
+                        throw fault(at, "expected an array")
+                    }
+
+                    var values: ProtoValue[>..] = []
+                    for i in 0..<items.count {
+                        if case .Null = items[i] {
+                            throw fault(at + "[\(i)]", "a repeated field's value cannot be null")
+                        }
+
+                        guard let read = try element(field, items[i], at + "[\(i)]") else {
+                            continue
+                        }
+
+                        values.append(read)
+                    }
+
+                    message.store(index, .List(items: values))
+                }
+
+                continue
+            }
+
+            if let read = try element(field, member.value, at) {
+                message.store(index, read)
+            }
+        }
+    }
+
+    // A value of the field's type; none for an enum's name it has not,
+    // where unknown names are ignored.
+    fn element(_ field: ProtoField, _ node: ProtoJsonNode, _ path: String) throws(ProtoError) -> ProtoValue? {
+        if field.type == .Enum && options.ignoreUnknownFields {
+            if case .Text(let name) = node {
+                if protoBareName(field.typeName) != "google.protobuf.NullValue" && registry.enumeration(field.typeName)?.number(of: name) == none {
+                    return none
+                }
+            }
+        }
+
+        return try scalar(field, node, path)
+    }
+
+    fn map(_ field: ProtoField, _ node: ProtoJsonNode, _ path: String) throws(ProtoError) -> ProtoValue {
+        guard case .Object(let members) = node else {
+            throw fault(path, "expected an object for a map")
+        }
+
+        let entryType = registry.message(field.typeName)!
+        var entries: ProtoMapEntry[>..] = []
+        var keys: String[>..] = []
+        for member in members {
+            let at = path + protoJsonPathKey(member.key)
+            if keys.contains(member.key) {
+                throw fault(at, "the key is given twice")
+            }
+
+            keys.append(member.key)
+            if case .Null = member.value {
+                throw fault(at, "a map's value cannot be null")
+            }
+
+            let key = try mapKey(entryType.fields[0].type, member.key, at)
+            guard let value = try element(entryType.fields[1], member.value, at) else {
+                continue
+            }
+
+            entries.append(ProtoMapEntry(key: key, value: value))
+        }
+
+        return .Map(entries: entries)
+    }
+
+    fn mapKey(_ type: ProtoFieldType, _ key: String, _ path: String) throws(ProtoError) -> ProtoValue {
+        if type == .String {
+            return .Text(value: key)
+        }
+
+        if type == .Bool {
+            if key == "true" || key == "false" {
+                return .Bool(value: key == "true")
+            }
+
+            throw fault(path, "a map's key must be true or false")
+        }
+
+        return try integer(type, key, path)
+    }
+
+    // A scalar, or a message, of the field's type.
+    fn scalar(_ field: ProtoField, _ node: ProtoJsonNode, _ path: String) throws(ProtoError) -> ProtoValue {
+        match field.type {
+            case .Message => {
+                let message = ProtoMessage(try messageType(field, path), registry: registry)
+                try merge(message, node, path)
+                return .Message(value: message)
+            }
+            case .Group => {
+                let message = ProtoMessage(try messageType(field, path), registry: registry)
+                try merge(message, node, path)
+                return .Message(value: message)
+            }
+            case .Bool => {
+                guard case .Bool(let value) = node else {
+                    throw fault(path, "expected true or false")
+                }
+
+                return .Bool(value: value)
+            }
+            case .String => return .Text(value: try text(node, path))
+            case .Bytes => {
+                let encoded = try text(node, path)
+                if let bytes = try? Base64.decode(encoded) {
+                    return .Bytes(value: bytes)
+                }
+
+                if let bytes = try? Base64.decode(encoded, alphabet: .UrlSafe) {
+                    return .Bytes(value: bytes)
+                }
+
+                throw fault(path, "the bytes are not base64")
+            }
+            case .Double => return .Float(value: try floating(node, false, path))
+            case .Float  => return .Float(value: try floating(node, true, path))
+            case .Enum   => return try enumeration(field, node, path)
+            case _ => {
+                return match node {
+                    case .Number(let text) => try integer(field.type, text, path)
+                    case .Text(let text)   => try integer(field.type, text, path)
+                    case _                 => throw fault(path, "expected an integer")
+                }
+            }
+        }
+    }
+
+    fn messageType(_ field: ProtoField, _ path: String) throws(ProtoError) -> ProtoMessageDescriptor {
+        guard let found = registry.message(field.typeName) else {
+            throw fault(path, "the type '\(field.typeName)' is not in the registry")
+        }
+
+        return found
+    }
+
+    fn text(_ node: ProtoJsonNode, _ path: String) throws(ProtoError) -> String {
+        guard case .Text(let value) = node else {
+            throw fault(path, "expected a string")
+        }
+
+        return value
+    }
+
+    // An integer of the type from a number's text or a string: written
+    // with an exponent or a fraction, it must still be whole.
+    fn integer(_ type: ProtoFieldType, _ text: String, _ path: String) throws(ProtoError) -> ProtoValue {
+        if text.isEmpty || text.hasPrefix(" ") || text.hasSuffix(" ") {
+            throw fault(path, "expected an integer")
+        }
+
+        var low = -9223372036854775808
+        var high = 9223372036854775807
+        if type == .Int32 || type == .SInt32 || type == .SFixed32 {
+            low = -2147483648
+            high = 2147483647
+        }
+
+        if type.isUnsigned {
+            var largest: U64 = 18446744073709551615
+            if type == .UInt32 || type == .Fixed32 {
+                largest = 4294967295
+            }
+
+            if let value = try? U64.parse(text) {
+                if value > largest {
+                    throw fault(path, "\(text) is out of range")
+                }
+
+                return .Unsigned(value: value)
+            }
+
+            let whole = try wholeNumber(text, path)
+            if whole < 0 || whole > F64(largest) || whole >= 18446744073709551616.0 {
+                throw fault(path, "\(text) is out of range")
+            }
+
+            return .Unsigned(value: U64(whole))
+        }
+
+        if let value = try? Int.parse(text) {
+            if value < low || value > high {
+                throw fault(path, "\(text) is out of range")
+            }
+
+            return .Signed(value: value)
+        }
+
+        let whole = try wholeNumber(text, path)
+        if whole < F64(low) || whole > F64(high) || whole >= 9223372036854775808.0 {
+            throw fault(path, "\(text) is out of range")
+        }
+
+        return .Signed(value: Int(whole))
+    }
+
+    fn wholeNumber(_ text: String, _ path: String) throws(ProtoError) -> F64 {
+        guard let number = try? F64.parse(text) else {
+            throw fault(path, "expected an integer, not \(text)")
+        }
+
+        if !number.isInteger {
+            throw fault(path, "\(text) is not an integer")
+        }
+
+        return number
+    }
+
+    fn floating(_ node: ProtoJsonNode, _ single: Bool, _ path: String) throws(ProtoError) -> F64 {
+        var number: F64 = 0
+        match node {
+            case .Number(let text) => {
+                guard let parsed = try? F64.parse(text) else {
+                    throw fault(path, "expected a number")
+                }
+
+                number = parsed
+            }
+            case .Text(let text) => {
+                if text == "NaN" {
+                    return F64.nan
+                }
+
+                if text == "Infinity" {
+                    return F64.infinity
+                }
+
+                if text == "-Infinity" {
+                    return -F64.infinity
+                }
+
+                if text.isEmpty || text.hasPrefix(" ") || text.hasSuffix(" ") {
+                    throw fault(path, "expected a number")
+                }
+
+                guard let parsed = try? F64.parse(text), parsed.isFinite else {
+                    throw fault(path, "expected a number")
+                }
+
+                number = parsed
+            }
+            case _ => throw fault(path, "expected a number")
+        }
+
+        if !number.isFinite {
+            throw fault(path, "the number is out of range")
+        }
+
+        if single {
+            let narrowed = F32(number)
+            if !narrowed.isFinite {
+                throw fault(path, "the number is out of a float's range")
+            }
+
+            return F64(narrowed)
+        }
+
+        return number
+    }
+
+    fn enumeration(_ field: ProtoField, _ node: ProtoJsonNode, _ path: String) throws(ProtoError) -> ProtoValue {
+        if protoBareName(field.typeName) == "google.protobuf.NullValue" {
+            if case .Null = node {
+                return .Signed(value: 0)
+            }
+        }
+
+        match node {
+            case .Text(let name) => {
+                guard let number = registry.enumeration(field.typeName)?.number(of: name) else {
+                    throw fault(path, "the enum \(field.typeName) has no value '\(name)'")
+                }
+
+                return .Signed(value: number)
+            }
+            case .Number(let text) => return try integer(.Int32, text, path)
+            case _                 => throw fault(path, "expected an enum's name or number")
+        }
+    }
+
+    fn structure(_ message: ProtoMessage, _ node: ProtoJsonNode, _ path: String) throws(ProtoError) {
+        guard case .Object(let members) = node else {
+            throw fault(path, "expected an object")
+        }
+
+        var entries: ProtoMapEntry[>..] = []
+        for member in members {
+            entries.append(ProtoMapEntry(key: .Text(value: member.key), value: .Message(value: try jsonValue(member.value, path + protoJsonPathKey(member.key)))))
+        }
+
+        message.store(0, .Map(entries: entries))
+    }
+
+    fn jsonValue(_ node: ProtoJsonNode, _ path: String) throws(ProtoError) -> ProtoMessage {
+        let message = ProtoMessage(registry.message("google.protobuf.Value")!, registry: registry)
+        try fillValue(message, node, path)
+        return message
+    }
+
+    fn fillValue(_ message: ProtoMessage, _ node: ProtoJsonNode, _ path: String) throws(ProtoError) {
+        match node {
+            case .Null             => message.set("null_value", .Signed(value: 0))
+            case .Bool(let value)  => message.set("bool_value", .Bool(value: value))
+            case .Text(let value)  => message.set("string_value", .Text(value: value))
+            case .Number(let text) => message.set("number_value", .Float(value: try floating(node, false, path)))
+            case .Array(_) => {
+                let list = ProtoMessage(registry.message("google.protobuf.ListValue")!, registry: registry)
+                try merge(list, node, path)
+                message.set("list_value", .Message(value: list))
+            }
+            case .Object(_) => {
+                let structure = ProtoMessage(registry.message("google.protobuf.Struct")!, registry: registry)
+                try merge(structure, node, path)
+                message.set("struct_value", .Message(value: structure))
+            }
+        }
+    }
+
+    fn anyMessage(_ message: ProtoMessage, _ node: ProtoJsonNode, _ path: String) throws(ProtoError) {
+        guard case .Object(let members) = node else {
+            throw fault(path, "expected an object for an Any")
+        }
+
+        if members.isEmpty {
+            return
+        }
+
+        var url: String? = none
+        for member in members {
+            if member.key == "@type" {
+                url = try text(member.value, path + ".@type")
+            }
+        }
+
+        guard let typeUrl = url else {
+            throw fault(path, "an Any has no \"@type\"")
+        }
+
+        guard let type = registry.message(protoAnyTypeName(typeUrl)) else {
+            throw fault(path, "the Any's type '\(typeUrl)' is not in the registry")
+        }
+
+        let inner = ProtoMessage(type, registry: registry)
+        if protoHasSpecialJson(type.fullName) {
+            var found: ProtoJsonNode? = none
+            for member in members {
+                if member.key == "value" {
+                    found = member.value
+                } else if member.key != "@type" && !options.ignoreUnknownFields {
+                    throw fault(path + protoJsonPathKey(member.key), "an Any of \(type.fullName) has only \"value\"")
+                }
+            }
+
+            guard let value = found else {
+                throw fault(path, "an Any of \(type.fullName) has no \"value\"")
+            }
+
+            try merge(inner, value, path + ".value")
+        } else {
+            try fields(inner, members, path, ["@type"])
+        }
+
+        message.store(0, .Text(value: typeUrl))
+        message.store(1, .Bytes(value: inner.serialize()))
+    }
+}

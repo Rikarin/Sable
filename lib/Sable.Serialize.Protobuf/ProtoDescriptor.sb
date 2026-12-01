@@ -1,0 +1,292 @@
+module Sable.Serialize.Protobuf
+
+/// A field's type, as `.proto` names it (descriptor.proto's
+/// FieldDescriptorProto.Type).
+@derive(Equatable, Hashable, Debug)
+public enum ProtoFieldType {
+    Double
+    Float
+    Int64
+    UInt64
+    Int32
+    Fixed64
+    Fixed32
+    Bool
+    String
+    Group
+    Message
+    Bytes
+    UInt32
+    Enum
+    SFixed32
+    SFixed64
+    SInt32
+    SInt64
+
+    /// How a value of the type is laid out on the wire.
+    public var wire: ProtoWireType {
+        get {
+            return match self {
+                case .Double   => .Fixed64
+                case .Fixed64  => .Fixed64
+                case .SFixed64 => .Fixed64
+                case .Float    => .Fixed32
+                case .Fixed32  => .Fixed32
+                case .SFixed32 => .Fixed32
+                case .String   => .LengthDelimited
+                case .Bytes    => .LengthDelimited
+                case .Message  => .LengthDelimited
+                case .Group    => .StartGroup
+                case _         => .Varint
+            }
+        }
+    }
+
+    /// Whether a repeated field of the type can be packed: a number, a
+    /// bool or an enum.
+    public var isPackable: Bool => wire == .Varint || wire == .Fixed32 || wire == .Fixed64
+
+    /// Whether the type is an integer of 64 bits, which JSON writes as a
+    /// string.
+    public var isWide: Bool => self == .Int64 || self == .UInt64 || self == .Fixed64 || self == .SFixed64 || self == .SInt64
+
+    /// Whether the type's values are unsigned.
+    public var isUnsigned: Bool => self == .UInt64 || self == .UInt32 || self == .Fixed64 || self == .Fixed32
+}
+
+/// A field of a message, as a `.proto` declares it: its number, name and
+/// type; for a message or an enum, the type's full name; whether it is
+/// repeated, packed, `optional` (with presence), or in a oneof.
+///
+/// ```sable
+/// let field = ProtoField(number: 3, name: "display_name", type: .String)
+/// assert(field.jsonName == "displayName" && !field.hasPresence)
+/// ```
+public struct ProtoField {
+    public var number: Int
+    public var name: String
+    public var type: ProtoFieldType
+
+    /// The full name of the message or the enum the field holds: `pkg.Type`.
+    public var typeName: String = ""
+
+    /// Whether the field holds any number of values.
+    public var isRepeated: Bool = false
+
+    /// Whether a repeated number is written packed: proto3's default.
+    public var isPacked: Bool = true
+
+    /// Whether the field is proto3's `optional`: it has presence, and a
+    /// value equal to the default is still there.
+    public var isOptional: Bool = false
+
+    /// The oneof the field is in.
+    public var oneof: String? = none
+
+    /// The name JSON gives it; lowerCamelCase of the name when empty.
+    public var json: String = ""
+
+    /// The name JSON gives the field: protoc's lowerCamelCase of its name
+    /// unless the `.proto` gave one.
+    public var jsonName: String => json.isEmpty ? protoJsonName(name) : json
+
+    /// Whether the field tells a value that is not there from a default one:
+    /// a message, `optional`, or in a oneof.
+    public var hasPresence: Bool => !isRepeated && (isOptional || oneof != none || type == .Message || type == .Group)
+}
+
+/// protoc's JSON name for a field: an underscore dropped and the letter
+/// after it made upper case.
+///
+/// ```sable
+/// assert(protoJsonName("field_name_1") == "fieldName1" && protoJsonName("Field__x") == "FieldX")
+/// ```
+public fn protoJsonName(_ name: String) -> String {
+    var made = ""
+    var upper = false
+    for c in name {
+        if c == '_' {
+            upper = true
+        } else if upper {
+            made += String.fromChar(c >= 'a' && c <= 'z' ? Char.fromCodePoint(c.codePoint - 32)! : c)
+            upper = false
+        } else {
+            made += String.fromChar(c)
+        }
+    }
+
+    return made
+}
+
+/// A message type: its full name and fields. A map field is a repeated
+/// field of an entry type of its own, whose key is field 1 and value field
+/// 2, as protoc makes them.
+///
+/// ```sable
+/// let point = ProtoMessageDescriptor("geo.Point", fields: [
+///     ProtoField(number: 1, name: "x", type: .SInt32),
+///     ProtoField(number: 2, name: "y", type: .SInt32),
+/// ])
+/// assert(point.name == "Point" && point.field(named: "y")!.number == 2)
+/// ```
+public final class ProtoMessageDescriptor {
+    public let fullName: String
+    public let fields: ProtoField[>..]
+    public let isMapEntry: Bool
+
+    // Each field's index in 'fields', by its number, for the numbers below
+    // 'dense'; the others are looked for.
+    var byNumber: Int[>..] = []
+
+    public init(_ fullName: String, fields: ProtoField[>..], isMapEntry: Bool = false) {
+        self.fullName = fullName
+        self.fields = fields
+        self.isMapEntry = isMapEntry
+        var largest = 0
+        for field in fields {
+            if field.number < 256 && field.number > largest {
+                largest = field.number
+            }
+        }
+
+        byNumber = Int[>..](repeating: -1, count: largest + 1)
+        for i in 0..<fields.count {
+            if fields[i].number <= largest {
+                byNumber[fields[i].number] = i
+            }
+        }
+    }
+
+    /// The name after the last dot.
+    public var name: String {
+        get {
+            if let dot = fullName.lastIndex(of: '.') {
+                return fullName[fullName.index(after: dot)...].toString()
+            }
+
+            return fullName
+        }
+    }
+
+    /// Where the field of the number is in `fields`.
+    public fn index(ofNumber number: Int) -> Int? {
+        if number >= 0 && number < byNumber.count {
+            let found = byNumber[number]
+            return found < 0 ? none : found
+        }
+
+        for i in 0..<fields.count {
+            if fields[i].number == number {
+                return i
+            }
+        }
+
+        return none
+    }
+
+    /// Where the field of the name, or the JSON name, is in `fields`.
+    public fn index(ofName name: String) -> Int? {
+        for i in 0..<fields.count {
+            if fields[i].name == name || fields[i].jsonName == name {
+                return i
+            }
+        }
+
+        return none
+    }
+
+    /// The field of the name, or the JSON name.
+    public fn field(named name: String) -> ProtoField? {
+        guard let index = index(ofName: name) else {
+            return none
+        }
+
+        return fields[index]
+    }
+}
+
+/// An enum's value: its name and number.
+public struct ProtoEnumValue {
+    public var name: String
+    public var number: Int
+}
+
+/// An enum type: its full name and values. Proto3's enums are open: a
+/// number none of them has is kept as it is.
+public final class ProtoEnumDescriptor {
+    public let fullName: String
+    public let values: ProtoEnumValue[>..]
+
+    public init(_ fullName: String, values: ProtoEnumValue[>..]) {
+        self.fullName = fullName
+        self.values = values
+    }
+
+    /// The first value's name of the number.
+    public fn name(of number: Int) -> String? {
+        for value in values {
+            if value.number == number {
+                return value.name
+            }
+        }
+
+        return none
+    }
+
+    /// The number of the value of the name.
+    public fn number(of name: String) -> Int? {
+        for value in values {
+            if value.name == name {
+                return value.number
+            }
+        }
+
+        return none
+    }
+}
+
+/// The message and enum types a program knows, by full name: what a
+/// message's fields of message and enum types are looked up in, and what
+/// an `Any` names. Every registry has the well-known types.
+///
+/// ```sable
+/// let registry = ProtoRegistry()
+/// assert(registry.message("google.protobuf.Timestamp")!.fields.count == 2)
+/// registry.add(ProtoEnumDescriptor("demo.Colour", values: [ProtoEnumValue(name: "RED", number: 0)]))
+/// assert(registry.enumeration("demo.Colour")!.name(of: 0) == "RED")
+/// ```
+public final class ProtoRegistry {
+    var messages: [String: ProtoMessageDescriptor] = [:]
+    var enums: [String: ProtoEnumDescriptor] = [:]
+
+    /// A registry of the well-known types alone.
+    public init() {
+        for message in protoWellKnownMessages() {
+            add(message)
+        }
+
+        add(ProtoEnumDescriptor("google.protobuf.NullValue", values: [ProtoEnumValue(name: "NULL_VALUE", number: 0)]))
+    }
+
+    public fn add(_ message: ProtoMessageDescriptor) {
+        messages[message.fullName] = message
+    }
+
+    public fn add(_ enumeration: ProtoEnumDescriptor) {
+        enums[enumeration.fullName] = enumeration
+    }
+
+    /// The message type of the full name; a leading dot, as descriptors
+    /// write it, is let go.
+    public fn message(_ fullName: String) -> ProtoMessageDescriptor? {
+        return messages[protoBareName(fullName)]
+    }
+
+    public fn enumeration(_ fullName: String) -> ProtoEnumDescriptor? {
+        return enums[protoBareName(fullName)]
+    }
+}
+
+fn protoBareName(_ name: String) -> String {
+    return name.hasPrefix(".") ? name.slice(from: 1, to: name.count) : name
+}

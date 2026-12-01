@@ -12,6 +12,7 @@ python3 -I tools/conformance/publickey/run.py data/wycheproof
 python3 -I tools/conformance/x509/run.py data/limbo.json
 python3 -I tools/conformance/toml/run.py data/toml-test
 python3 -I tools/conformance/csv/run.py data/csv-spectrum
+python3 -I tools/conformance/protobuf/run.py data/protobuf
 python3 -I tools/conformance/yaml/run.py data/yaml-test-suite
 python3 -I tools/conformance/xml/run.py data/xmlconf
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
@@ -335,6 +336,18 @@ https://github.com/max-mapper/csv-spectrum at
 whole, read again from 1 to 7 bytes at a time by a streaming reader, and
 written and read back. `location_coordinates` is skipped: its `.json` is not
 what its `.csv` holds (another phone number, and an object, not an array).
+
+## protobuf: protobuf's golden messages
+
+`objectivec/Tests/golden_message` and `golden_packed_fields_message` of
+https://github.com/protocolbuffers/protobuf at `v29.3`
+(`b407e8416e3893036aee5af9a12bd9b6a0e2b2e6`), BSD-3-Clause: a
+`protobuf_unittest.TestAllTypes` with every field set, whose descriptor
+`answer.sb` builds as unittest.proto declares it. Each must be read and
+written back byte for byte, by the descriptor and as unknown fields, and
+through JSON. protobuf's own conformance suite is not run: its cases are in
+its C++ runner, which would have to be built and run, and downloaded code is
+not.
 
 ## toml: toml-test
 

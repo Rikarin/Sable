@@ -1228,6 +1228,15 @@ Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     Json.encode/decode. TOML 1.0: Toml, TomlValue,
                     TomlEncoder and TomlDecoder, and TomlDocument, which
                     edits a text and keeps its comments and layout.
+                    CSV (RFC 4180, and CsvDialect's delimiter, quote,
+                    escape, header, trimming, comments, flexible records):
+                    CsvReader a record at a time over text, bytes, or bytes
+                    as they come (a Reader, an AsyncReader), its delimiters
+                    and line breaks found 64 bytes a step, fields made
+                    Strings only when asked; CsvWriter; CsvEncoder and
+                    CsvDecoder for records of structs under a header, of
+                    maps and of sequences; Csv.parse/write/encode/decode
+                    (csv-spectrum passes whole).
                     MessagePack: extensions and timestamps. CBOR (RFC 8949):
                     tags, indefinite lengths, CborConformance (strict, the
                     deterministic encoding, length-first), and CborReader a
@@ -1261,6 +1270,17 @@ Sable.Serialize.Xml XML 1.0 and Namespaces 1.0: XmlReader (a node at a
                     XmlDocument and XmlElement, XmlEncoder and XmlDecoder
                     (fields as elements, `@name` attributes, `#text`),
                     Xml.encode/decode. Not yet: XPath, XSD, XSLT (#120)
+Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
+                    the binary wire format a field at a time (varints,
+                    ZigZag, fixed widths, lengths, packed fields, groups,
+                    depth bounded); ProtoMessage, a message of any type by
+                    its ProtoMessageDescriptor and a ProtoRegistry, read as
+                    protobuf's runtimes read (last value wins, messages
+                    merged, packed or not, unknown fields kept) and written
+                    canonically; ProtoJson, the JSON mapping with the
+                    well-known types (Any, Timestamp, Duration, FieldMask,
+                    Struct, Value, ListValue, the wrappers, Empty). Not yet:
+                    code from `.proto` (#113)
 Sable.Serialize.Asn1 ASN.1 (X.690): AsnReader and AsnWriter by BER, CER
                     and DER, as .NET's, for every universal type (REAL, the
                     ISO 8601 times, RELATIVE-OID and the IRIs too), tagged

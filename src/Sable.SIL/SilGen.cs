@@ -1885,9 +1885,12 @@ public sealed partial class SilGen {
     /// <summary>
     ///     True for a method a call must find through the vtable: one a
     ///     subclass may override — a property's getter and setter among them.
+    ///     Not a method generic over its own type parameters (#446): no
+    ///     override can have its signature (S3043), and the vtable holds no
+    ///     slot for it, whose instances are as many as its calls.
     /// </summary>
     internal bool IsDynamic(FunctionSymbol method) =>
-        IsVirtual(method) && IsInherited(Owner(method)!);
+        IsVirtual(method) && method.TypeParameters.IsEmpty && IsInherited(Owner(method)!);
 
     /// <summary>True for a member of a class that takes a slot in its vtable.</summary>
     static bool IsVirtual(FunctionSymbol method) =>

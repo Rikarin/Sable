@@ -274,4 +274,57 @@ public sealed class InheritanceTests {
                 print(g2.name())
             """
         );
+
+    /// <summary>
+    ///     A method generic over its own type parameters, of a class that has
+    ///     a subclass, is called directly, not through the vtable, which has
+    ///     no slot for it: through the base type and the subclass, final or
+    ///     not, and one of a generic class (#446). Specialised and not.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AGenericMethodOfAClassWithASubclassIsCalled(GenericsMode mode) {
+        using var generics = SilGen.UseGenerics(mode);
+        Prints(
+            "3\nx\n4\n2\nderived\n7\n8\n",
+            """
+            final class Holder<T> {
+                let value: T
+                init(_ value: T) { self.value = value }
+            }
+
+            open class Base {
+                init() { }
+                fn echo<T>(_ value: T) -> T => value
+                final fn pair<T>(_ value: T) -> (T, Int) => (value, 2)
+                fn take<T>(_ box: Holder<T>) -> T => box.value
+                open fn name() -> String => "base"
+            }
+
+            final class Derived: Base {
+                override fn name() -> String => "derived"
+            }
+
+            open class Keyed<K> {
+                init() { }
+                fn first<T>(_ key: K, _ value: T) -> T => value
+            }
+
+            final class IntKeyed: Keyed<Int> { }
+            """,
+            """
+                let derived: Base = Derived()
+                print(derived.echo(3))
+                let d = Derived()
+                print(d.echo("x"))
+                print(d.take(Holder(4)))
+                print(derived.pair(1).1)
+                print(derived.name())
+                let keyed: Keyed<Int> = IntKeyed()
+                print(keyed.first(1, 7))
+                print(IntKeyed().first(2, 8))
+            """
+        );
+    }
 }

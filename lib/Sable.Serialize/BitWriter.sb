@@ -22,15 +22,19 @@ module Sable.Serialize
 /// assert(try! reader.readVarUInt() == 300)
 /// ```
 public struct BitWriter {
+    // The bytes written, the first 'written' of them; the rest is room,
+    // zeros, a word written into it at a time.
     var storage: U8[>..]
+    var written: Int
 
-    // The bits written and not yet a whole byte: fewer than 8, low first.
+    // The bits not yet written, low first: fewer than 64.
     var pending: U64
     var pendingCount: Int
 
     /// An empty stream.
     public init() {
         storage = []
+        written = 0
         pending = 0
         pendingCount = 0
     }
@@ -41,35 +45,43 @@ public struct BitWriter {
     public init(reusing bytes: consuming U8[>..]) {
         storage = move bytes
         storage.removeAll(keepingCapacity: true)
+        written = 0
         pending = 0
         pendingCount = 0
     }
 
     /// How many bits have been written.
-    public var bitCount: Int => storage.count * 8 + pendingCount
+    public var bitCount: Int => written * 8 + pendingCount
 
     /// How many bytes the stream takes: its bits, rounded up to a byte.
-    public var byteCount: Int => storage.count + (pendingCount > 0 ? 1 : 0)
+    public var byteCount: Int => written + (pendingCount + 7) >> 3
 
     /// Writes the low `count` bits of the value, from 0 to 64 of them; the
     /// bits above them are ignored.
     public mutating fn write(bits value: U64, count: Int) {
         precondition(count >= 0 && count <= 64, "a BitWriter writes from 0 to 64 bits at a time")
-        if count > 56 {
-            // What is pending and what is written must fit 64 bits.
-            self.write(bits: value, count: 32)
-            self.write(bits: value >> 32, count: count - 32)
+        let kept = count == 64 ? value : value & ((U64(1) << U64(count)) &- 1)
+        if pendingCount + count < 64 {
+            pending = pending | kept << U64(pendingCount)
+            pendingCount = pendingCount + count
             return
         }
 
-        let kept = count == 64 ? value : value & ((U64(1) << U64(count)) &- 1)
-        pending = pending | kept << U64(pendingCount)
-        pendingCount = pendingCount + count
-        while pendingCount >= 8 {
-            storage.append(pending unchecked as U8)
-            pending = pending >> 8
-            pendingCount = pendingCount - 8
+        // A whole word: written, and what is over it kept.
+        let used = 64 - pendingCount
+        self.flush(pendingCount == 0 ? kept : pending | kept << U64(pendingCount))
+        pending = used == 64 ? 0 : kept >> U64(used)
+        pendingCount = count - used
+    }
+
+    // Writes 64 bits after those written, making room as it needs it.
+    mutating fn flush(_ word: U64) {
+        if written + 8 > storage.count {
+            storage.append(repeating: 0, count: storage.count.max(other: 56) + 8)
         }
+
+        storage.writeU64(word, at: written, endian: .Little)
+        written = written + 8
     }
 
     /// Writes one bit: 1 for true.
@@ -101,8 +113,8 @@ public struct BitWriter {
     /// Fills the byte begun with zeros, so that what is written next
     /// starts a byte.
     public mutating fn alignToByte() {
-        if pendingCount > 0 {
-            self.write(bits: 0, count: 8 - pendingCount)
+        if (pendingCount & 7) != 0 {
+            self.write(bits: 0, count: 8 - (pendingCount & 7))
         }
     }
 
@@ -110,8 +122,16 @@ public struct BitWriter {
     /// empty.
     public mutating fn takeBytes() -> U8[>..] {
         self.alignToByte()
+        storage.removeLast(storage.count - written)
+        while pendingCount > 0 {
+            storage.append(pending unchecked as U8)
+            pending = pending >> 8
+            pendingCount = pendingCount - 8
+        }
+
         let taken = storage
         storage = []
+        written = 0
         return taken
     }
 }

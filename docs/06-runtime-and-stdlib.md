@@ -1234,7 +1234,18 @@ Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     token at a time. Each bounds depth and checks
                     a declared length before making anything of it. A type
                     asks `encoder as? CborEncoder` for what one format alone
-                    has. Not yet: the zero-copy @inline_layout path
+                    has. Bit streams, for a game's state: BitWriter and
+                    BitReader (bits low first into bytes, the same on every
+                    platform; LEB128 integers as ByteBuffer's; a length held
+                    to a maximum and to what is left), and BitPackable, a
+                    value in the bits its precision needs — integers Full,
+                    VarInt or Ranged, floats Full, Half or Quantized (in
+                    F64, half a step at most off), vectors' directions
+                    (Unit: the diamond, the octahedron, the smallest three)
+                    and rotations' (SmallestThree), each also against a
+                    baseline, a bit for what did not change; with
+                    @derive(BitPackable) and a field's @bits (§6.5).
+                    Not yet: the zero-copy @inline_layout path
 Sable.Serialize.Yaml YAML 1.2: YamlParser (events, linear in the text,
                     errors by line and column) and YamlEmitter, YamlNode
                     (the core schema; aliases within an expansion budget;
@@ -3292,6 +3303,28 @@ The arguments are bound where they are written, so an error in one is
 reported there, and a program's own rule, an extension's method, is an
 attribute as the library's are. A name that is no rule of a field of that
 type is S3092.
+
+`BitPackable` (Sable.Serialize) is a struct's fields in the order declared,
+each as its type packs itself, or as its `@bits(…)` says: the arguments are
+a precision of the field's type, bound where they are written, as the first
+of its own `pack` and `unpack`.
+
+```sable
+@derive(BitPackable)
+struct Player {
+    @bits(.Ranged(0...100))
+    var health: Int                     // health.pack(.Ranged(0...100), into: &writer)
+    @bits(.Quantized(-512...512, bits: 16))
+    var x: F32
+    @bits(.SmallestThree(bits: 10))
+    var turn: Quaternion
+    var name: String                    // name.pack(into: &writer)
+}
+```
+
+It makes `pack(into:)`, `static unpack(from:)`, and the two against a
+baseline, `pack(into:against:)` and `static unpack(from:against:)`, which
+send each field against the baseline's: a bit for one that packs alike.
 
 Conformances defined outside the standard library are written by source
 generators (docs/08). A package declares a `@generator("name")` function, and

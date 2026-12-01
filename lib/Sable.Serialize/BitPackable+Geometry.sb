@@ -70,18 +70,6 @@ struct VectorCodes {
     }
 }
 
-/// The index of the component of greatest magnitude, the first of equals.
-fn largestOf(_ v: F64[4], _ count: Int) -> Int {
-    var largest = 0
-    for i in 1..<count {
-        if v[i].abs() > v[largest].abs() {
-            largest = i
-        }
-    }
-
-    return largest
-}
-
 /// The vector made of length 1, in F64; the last axis if it has no length.
 fn unitOf(_ v: F64[4], _ count: Int) -> F64[4] {
     var sum: F64 = 0
@@ -96,8 +84,9 @@ fn unitOf(_ v: F64[4], _ count: Int) -> F64[4] {
         return unit
     }
 
+    let inverse = 1 / length
     for i in 0..<count {
-        unit[i] = v[i] / length
+        unit[i] = v[i] * inverse
     }
 
     return unit
@@ -107,46 +96,84 @@ fn unitOf(_ v: F64[4], _ count: Int) -> F64[4] {
 /// `bits` over -1/√2...1/√2, after the greatest's index (and, `signed`, its
 /// sign above it).
 fn smallestThreeCodes(_ v: F64[4], bits: Int, signed: Bool) -> VectorCodes {
-    let unit = unitOf(v, 4)
-    let largest = largestOf(unit, 4)
-    let negative = unit[largest] < 0
-    var made = VectorCodes()
-    made.codes[0] = U64(largest) | (signed && negative ? 4 : 0)
-    made.widths[0] = signed ? 3 : 2
-    let sign: F64 = negative && !signed ? -1 : 1
-    var at = 1
-    for i in 0..<4 {
-        if i != largest {
-            made.codes[at] = quantize(unit[i] * sign, smallestRange, steps: centredSteps(bits))
-            made.widths[at] = bits
-            at = at + 1
-        }
+    var x = v[0]
+    var y = v[1]
+    var z = v[2]
+    var w = v[3]
+    let length = (x * x + y * y + z * z + w * w).squareRoot()
+    if !(length > 0) || !length.isFinite {
+        x = 0
+        y = 0
+        z = 0
+        w = 1
+    } else {
+        let inverse = 1 / length
+        x = x * inverse
+        y = y * inverse
+        z = z * inverse
+        w = w * inverse
     }
 
+    // The first of the greatest magnitude.
+    var largest = 0
+    var greatest = x
+    if y.abs() > greatest.abs() {
+        largest = 1
+        greatest = y
+    }
+
+    if z.abs() > greatest.abs() {
+        largest = 2
+        greatest = z
+    }
+
+    if w.abs() > greatest.abs() {
+        largest = 3
+        greatest = w
+    }
+
+    let (a, b, c) = largest == 0 ? (y, z, w) : largest == 1 ? (x, z, w) : largest == 2 ? (x, y, w) : (x, y, z)
+    let negative = greatest < 0
+    let sign: F64 = negative && !signed ? -1 : 1
+    let steps = centredSteps(bits)
+    let scale = F64(steps) / (smallestRange.upperBound - smallestRange.lowerBound)
+    var made = VectorCodes()
+    made.codes = [
+        U64(largest) | (signed && negative ? 4 : 0),
+        quantize(a * sign, smallestRange, scale: scale, steps: steps),
+        quantize(b * sign, smallestRange, scale: scale, steps: steps),
+        quantize(c * sign, smallestRange, scale: scale, steps: steps),
+    ]
+    made.widths = [signed ? 3 : 2, bits, bits, bits]
     return made
 }
 
 fn smallestThreeValue(_ made: VectorCodes, bits: Int, signed: Bool) -> F64[4] {
-    let largest = Int(made.codes[0] & 3)
-    var unit: F64[4] = [0, 0, 0, 0]
-    var sum: F64 = 0
-    var at = 1
-    for i in 0..<4 {
-        if i != largest {
-            let part = dequantize(made.codes[at], smallestRange, steps: centredSteps(bits))
-            unit[i] = part
-            sum = sum + part * part
-            at = at + 1
-        }
-    }
-
-    let rest = 1 - sum
-    unit[largest] = (rest > 0 ? rest : 0).squareRoot()
+    let steps = centredSteps(bits)
+    let step = (smallestRange.upperBound - smallestRange.lowerBound) / F64(steps)
+    let a = dequantize(made.codes[1], smallestRange, step: step, steps: steps)
+    let b = dequantize(made.codes[2], smallestRange, step: step, steps: steps)
+    let c = dequantize(made.codes[3], smallestRange, step: step, steps: steps)
+    let rest = 1 - (a * a + b * b + c * c)
+    var greatest = (rest > 0 ? rest : 0).squareRoot()
     if signed && (made.codes[0] & 4) != 0 {
-        unit[largest] = -unit[largest]
+        greatest = -greatest
     }
 
-    return unit
+    let largest = made.codes[0] & 3
+    if largest == 0 {
+        return [greatest, a, b, c]
+    }
+
+    if largest == 1 {
+        return [a, greatest, b, c]
+    }
+
+    if largest == 2 {
+        return [a, b, greatest, c]
+    }
+
+    return [a, b, c, greatest]
 }
 
 /// The codes of a vector of `count` components, as the precision says.
@@ -211,7 +238,37 @@ fn vectorCodes(_ v: F64[4], _ count: Int, _ precision: VectorPrecision) -> Vecto
 
 /// The widths vectorCodes gives, to read codes into.
 fn vectorWidths(_ count: Int, _ precision: VectorPrecision) -> VectorCodes {
-    return vectorCodes([0, 0, 0, 0], count, precision)
+    var made = VectorCodes()
+    match precision {
+        case .Full => {
+            for i in 0..<count {
+                made.widths[i] = 32
+            }
+        }
+        case .Half => {
+            for i in 0..<count {
+                made.widths[i] = 16
+            }
+        }
+        case .Quantized(let range, let bits) => {
+            checkQuantized(range, bits)
+            for i in 0..<count {
+                made.widths[i] = bits
+            }
+        }
+        case .Unit(let bits) => {
+            checkUnit(bits)
+            if count == 4 {
+                made.widths = [3, bits, bits, bits]
+            } else if count == 2 {
+                made.widths = [1, bits, 0, 0]
+            } else {
+                made.widths = [bits, bits, 0, 0]
+            }
+        }
+    }
+
+    return made
 }
 
 fn vectorValue(_ made: VectorCodes, _ count: Int, _ precision: VectorPrecision) -> F64[4] {
@@ -313,6 +370,7 @@ fn rotationValue(_ made: VectorCodes, _ precision: RotationPrecision) -> Quatern
         case .Half                    => vectorValue(made, 4, .Half)
         case .SmallestThree(let bits) => smallestThreeValue(made, bits: bits, signed: false)
     }
+
     return Quaternion(F32(v[0]), F32(v[1]), F32(v[2]), F32(v[3]))
 }
 
@@ -321,7 +379,20 @@ fn rotationWidths(_ precision: RotationPrecision) -> VectorCodes {
         checkUnit(bits)
     }
 
-    return rotationCodes(Quaternion(0, 0, 0, 1), precision)
+    var made = VectorCodes()
+    match precision {
+        case .Full => {
+            made.widths = [32, 32, 32, 32]
+        }
+        case .Half => {
+            made.widths = [16, 16, 16, 16]
+        }
+        case .SmallestThree(let bits) => {
+            made.widths = [2, bits, bits, bits]
+        }
+    }
+
+    return made
 }
 
 fn vectorOf(_ v: Vector2) -> F64[4] => [F64(v.x), F64(v.y), 0, 0]
@@ -394,6 +465,12 @@ extension Vector3: BitPackable {
     }
 
     /// In as many bits as the precision says.
+    ///
+    /// ```sable
+    /// var writer = BitWriter()
+    /// Vector3(0, 0.6, 0.8).pack(.Unit(bits: 12), into: &writer)
+    /// assert(writer.bitCount == 24)
+    /// ```
     public fn pack(_ precision: VectorPrecision, into writer: inout BitWriter) {
         packVector(vectorOf(self), 3, precision, into: &writer)
     }
@@ -482,6 +559,16 @@ extension Quaternion: BitPackable {
     }
 
     /// In as many bits as the precision says.
+    ///
+    /// ```sable
+    /// var writer = BitWriter()
+    /// let q = Quaternion(axis: Vector3(0, 1, 0), angle: 0.5)
+    /// q.pack(.SmallestThree(bits: 12), into: &writer)
+    /// assert(writer.bitCount == 2 + 3 * 12)
+    /// var reader = BitReader(writer.takeBytes())
+    /// let back = try! Quaternion.unpack(.SmallestThree(bits: 12), from: &reader)
+    /// assert(back.sameRotation(as: q, tolerance: 0.001))
+    /// ```
     public fn pack(_ precision: RotationPrecision, into writer: inout BitWriter) {
         if case .SmallestThree(let bits) = precision {
             checkUnit(bits)

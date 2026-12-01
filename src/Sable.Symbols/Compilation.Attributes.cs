@@ -77,6 +77,8 @@ public sealed partial class Compilation {
         ["bits"] = (AttributeTargets.Field, "a property of a struct that derives BitPackable"),
         ["indirect"] = (AttributeTargets.Union | AttributeTargets.UnionCase, "a union or a union case"),
         ["generator"] = (AttributeTargets.Function, "a function in a package's generators/ directory (docs/08)"),
+        ["logMessage"] = (AttributeTargets.Function, "a function written without a body"),
+        ["sensitive"] = (AttributeTargets.Field | AttributeTargets.Parameter, "a property or a parameter"),
 
         // The compiler's own: lint levels, and Sable.Core's ties to the
         // runtime, which are checked where they are read.
@@ -239,6 +241,14 @@ public sealed partial class Compilation {
             }
         }
     }
+
+    /// <summary>The parameter an attribute is written on, or on the type of.</summary>
+    static ParameterSyntax? ParameterOf(AttributeSyntax attribute) =>
+        attribute.Parent switch {
+            ParameterSyntax parameter => parameter,
+            AttributedTypeSyntax { Parent: ParameterSyntax parameter } => parameter,
+            _ => null,
+        };
 
     /// <summary>The attributes written beside one, on the same declaration (or type), itself among them.</summary>
     static IEnumerable<AttributeSyntax> SiblingAttributes(AttributeSyntax attribute) =>
@@ -800,6 +810,20 @@ public sealed partial class Compilation {
                 Malformed("'@" + error);
                 return;
 
+            // A parameter's value is logged only by a '@logMessage' function's body.
+            case "sensitive" when ParameterOf(attribute) is { Parent.Parent: var function }
+                                  && !(function is FunctionDeclarationSyntax logs && AttributesOf(logs).Any(static a => AttributeName(a) == LogMessageAttribute)):
+                ReportDeclaration(
+                    ErrorCode.ERR_AttributeDoesNotApply,
+                    attribute.Span,
+                    "'@sensitive' on a parameter says how a '@logMessage' function logs it, and this function is not one"
+                );
+                return;
+
+            case "logMessage" when arguments is not [{ NameToken.IsNone: true }, { NameToken.IsNone: true } template] || !IsString(template.Expression):
+                Malformed("'@logMessage' takes a level and a template, as a string: '@logMessage(.Info, \"Order {id} shipped\")'");
+                return;
+
             case "inline" when arguments is not [{ Expression: IdentifierNameSyntax { Identifier.Text: "always" or "never" } }]:
                 Malformed("'@inline' takes 'always' or 'never': '@inline(always)'");
                 return;
@@ -823,7 +847,7 @@ public sealed partial class Compilation {
                 return;
 
             case "packed" or "discardable" or "frozen" or "immutable" or "immortal" or "polymorphic" or "noncopy" or "escaping" or "Sendable" or "flags" or "MainActor"
-                or "inline_layout" or "indirect" or "main" or "inlinable" or "vectorised" or "reassociate"
+                or "inline_layout" or "indirect" or "main" or "inlinable" or "vectorised" or "reassociate" or "sensitive"
                 when attribute.ArgumentList is not null:
                 Malformed($"'@{name}' takes no arguments");
                 return;

@@ -1416,7 +1416,10 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     JsonLogFormatter), LoggerFactory and LogFilters (by
                     category; Sable.Configuration's from `Logging:LogLevel`),
                     LogMessage (a template read once, nothing made below
-                    its level),
+                    its level; a literal one checked as the program is
+                    compiled, and `@logMessage` functions, whose
+                    placeholders are their parameters, `@sensitive` ones
+                    redacted),
                     Backtrace, Panic, Debugger; tracing: Tracer (withSpan,
                     startSpan), Span, SpanContext (W3C traceparent),
                     TraceContextPropagator, Tracing (listeners, the current

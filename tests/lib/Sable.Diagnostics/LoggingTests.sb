@@ -415,7 +415,10 @@ fn aMessageThroughATypedLoggerIsOfItsCategory() {
 fn aMessageBelowTheThresholdIsNotMade() {
     let kept = InMemoryLogSink()
     let log = Logger("m", sinks: [kept])
-    let message = LogMessage(.Debug, "{a}{b}{c}{d}")
+    // Not a literal: one of a literal is given as many values as it has
+    // placeholders, or the program is not compiled (S3670).
+    let template = "{a}{b}{c}{d}"
+    let message = LogMessage(.Debug, template)
     message.log(log)
     message.log(log, 1)
     message.log(log, 1, 2)
@@ -427,4 +430,75 @@ fn aMessageBelowTheThresholdIsNotMade() {
 @test(arguments: ["open {a", "a } alone", "{}", "{ :x}", "{a:not a spec}"])
 fn aTemplateThatIsNotOneTraps(_ template: String) {
     expect(expectPanic("log template") { _ = LogMessage(.Info, template) } != none)
+}
+
+@test
+fn aTemplateGivenTooFewValuesTrapsInADebugBuild() {
+    let template = "{a}{b}"
+    let log = Logger("m", sinks: [InMemoryLogSink()])
+    expect(expectPanic("has 2 placeholders, not 1") { LogMessage(.Info, template).log(log, 1) } != none)
+}
+
+// What '@logMessage' writes (#431): the template's placeholders are the
+// parameters after the logger, or properties of them, and what is
+// '@sensitive' is redacted.
+
+struct Customer {
+    let id: Int
+    let name: String
+
+    @sensitive
+    let email: String
+}
+
+@logMessage(.Info, "Order {id} for {customer.name} <{customer.email}> took {elapsed:.1}ms")
+fn orderShipped(_ log: Logger, id: Int, customer: Customer, elapsed: F64)
+
+@logMessage(.Warning, "{user} signed in with {token}, then {token}")
+fn signedIn<Category>(_ log: Logger.Of<Category>, user: Int, @sensitive token: String)
+
+@logMessage(.Debug, "nothing to say")
+fn nothingToSay(_ log: Logger)
+
+@test
+fn aLogMessageFunctionLogsItsTemplateWithItsParameters() {
+    let kept = InMemoryLogSink()
+    let log = Logger("orders", sinks: [kept])
+    orderShipped(log, id: 42, customer: Customer(id: 7, name: "Ada", email: "a@b.example"), elapsed: 3.14)
+    nothingToSay(log)
+    expect(kept.records.count == 1)
+    expect(kept.records[0].message == "Order 42 for Ada <> took 3.1ms")
+    expect(kept.records[0].fields.map({ $0.key }).toArray() == ["id", "customer.name", "customer.email", "elapsed"])
+    expect(kept.records[0].field("customer.name") == "Ada")
+    expect(kept.records[0].field("customer.email") == "")
+}
+
+@test
+fn aSensitiveValueIsRedactedInTheTextAndItsField() {
+    let kept = InMemoryLogSink()
+    let parent = Logger("app", sinks: [kept])
+    parent.redactor = ReplacingRedactor("***")
+    signedIn(Logger.Of<Checkout>(parent), user: 3, token: "s3cret")
+    expect(kept.messages(at: .Warning) == ["3 signed in with ***, then ***"])
+    expect(kept.records[0].field("token") == "***")
+}
+
+@test
+fn aLogMessageFunctionBelowTheThresholdMakesNothing() {
+    let kept = InMemoryLogSink()
+    let log = Logger("orders", sinks: [kept])
+    log.threshold = .Error
+    orderShipped(log, id: 1, customer: Customer(id: 1, name: "n", email: "e"), elapsed: 0.0)
+    expect(kept.records.isEmpty)
+}
+
+@test
+fn redactingMarksEachPlaceholderOfTheName() {
+    let kept = InMemoryLogSink()
+    let log = Logger("m", sinks: [kept])
+    let message = LogMessage(.Info, "{a} {b} {a}").redacting("a")
+    message.log(log, "x", "y", "z")
+    expect(kept.records[0].message == " y ")
+    expect(kept.records[0].fields.map({ $0.isSensitive }).toArray() == [true, false, true])
+    expect(expectPanic("has no placeholder {c}") { _ = message.redacting("c") } != none)
 }

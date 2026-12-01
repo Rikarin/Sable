@@ -1072,7 +1072,7 @@ public sealed partial class SilGen {
         var all = TypeParametersOf(symbol).ToList();
         if (all.Count == 0 || !_declarations.TryGetValue(symbol, out var declaration)
             // A requirement or a builtin, which has no body to compile either way.
-            || !symbol.HasBody && !IsAbstractMethod(symbol) && _compilation.GetDerivedBody(symbol) is null && _compilation.GetLazyBody(symbol) is null && _compilation.GetInheritedInitializerBody(symbol) is null
+            || !symbol.HasBody && !IsAbstractMethod(symbol) && _compilation.GetDerivedBody(symbol) is null && _compilation.GetWrittenBody(symbol) is null && _compilation.GetInheritedInitializerBody(symbol) is null
             // A task's is never called: the compiler makes one, queued.
             || symbol.FunctionKind == FunctionKind.Initializer && ReferenceEquals(symbol.ContainingSymbol, Core.Task)) {
             return null;
@@ -1331,7 +1331,7 @@ public sealed partial class SilGen {
 
     /// <summary>A function's body, bound: as it is written, or the one <c>@derive</c> made.</summary>
     BoundBlock? BodyOf(FunctionSymbol symbol, SyntaxNode syntax, SemanticModel model) =>
-        _compilation.GetDerivedBody(symbol) ?? _compilation.GetLazyBody(symbol) ?? _compilation.GetInheritedInitializerBody(symbol) ?? BodyModel(model, syntax).GetBoundNode(syntax) as BoundBlock;
+        _compilation.GetDerivedBody(symbol) ?? _compilation.GetWrittenBody(symbol) ?? _compilation.GetInheritedInitializerBody(symbol) ?? BodyModel(model, syntax).GetBoundNode(syntax) as BoundBlock;
 
     bool BodyAllows(FunctionSymbol symbol, GenericShape shape) {
         var (syntax, model) = _declarations[symbol];

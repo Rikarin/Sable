@@ -932,6 +932,11 @@ public sealed partial class Compilation {
             function.IsAbstract = false;
         }
 
+        // '@logMessage' writes the body (Binder.LogMessage.cs).
+        if (declaration.Attributes.Any(static a => AttributeName(a) == LogMessageAttribute)) {
+            function.IsAbstract = false;
+        }
+
         if (declaration.Body is null && declaration.ExpressionBody is null) {
             RequireBody(declaration, declaration.Identifier.Span, declaration.Attributes, declaration.Modifiers, container, $"'{name}'");
         }
@@ -1410,14 +1415,14 @@ public sealed partial class Compilation {
 
         if (container is NamedTypeSymbol { TypeKind: TypeKind.Protocol }
             || modifiers.Any(SyntaxKind.AbstractKeyword)
-            || attributes.Any(static a => a.Name.ToString().Trim() is "builtin" or "extern")) {
+            || attributes.Any(static a => a.Name.ToString().Trim() is "builtin" or "extern" or "logMessage")) {
             return;
         }
 
         ReportDeclaration(
             ErrorCode.ERR_MissingBody,
             at,
-            $"{what} needs a body: only a protocol's requirements, 'abstract' methods and '@builtin' or '@extern' declarations go without"
+            $"{what} needs a body: only a protocol's requirements, 'abstract' methods and '@builtin', '@extern' or '@logMessage' declarations go without"
         );
     }
 
@@ -1549,11 +1554,22 @@ public sealed partial class Compilation {
     /// <summary>Every property with <c>willSet</c> or <c>didSet</c>, with the getter and setter written for it.</summary>
     public IReadOnlyDictionary<FieldSymbol, LazyAccessors> ObservedProperties => _observed;
 
-    /// <summary>The body the compiler wrote for a lazy or observed property's accessor, or null for any other function.</summary>
-    public BoundBlock? GetLazyBody(FunctionSymbol function) =>
-        function.ContainingSymbol is FieldSymbol field && (_lazy.TryGetValue(field, out var accessors) || _observed.TryGetValue(field, out accessors))
-            ? GetSemanticModel(accessors.Tree).GetLazyBody(function)
+    /// <summary>
+    ///     The body the compiler wrote, in the file, for a lazy or observed
+    ///     property's accessor or a <c>@logMessage</c> function; null for any
+    ///     other function.
+    /// </summary>
+    public BoundBlock? GetWrittenBody(FunctionSymbol function) {
+        if (function.ContainingSymbol is FieldSymbol field && (_lazy.TryGetValue(field, out var accessors) || _observed.TryGetValue(field, out accessors))) {
+            return GetSemanticModel(accessors.Tree).GetWrittenBody(function);
+        }
+
+        return function.DeclaringSyntax is [FunctionDeclarationSyntax { Body: null, ExpressionBody: null } declaration]
+               && AttributesOf(declaration).Any(static a => AttributeName(a) == LogMessageAttribute)
+               && TreeOf(declaration) is { } tree
+            ? GetSemanticModel(tree).GetWrittenBody(function)
             : null;
+    }
 
     /// <summary>What a property's backing field is called: a name no source can write.</summary>
     public static string BackingFieldName(string property) => property + "$field";

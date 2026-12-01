@@ -1609,6 +1609,12 @@ public sealed partial class Binder {
             body = BindFunctionBody(function, block);
         } else if (declaration.ExpressionBody is { } expression) {
             body = BindExpressionBody(function, expression);
+        } else if (LogMessageOf(declaration) is { } logMessage) {
+            body = BindLogMessage(function, declaration, logMessage);
+        }
+
+        if ((declaration.Body is not null || declaration.ExpressionBody is not null) && LogMessageOf(declaration) is { } written) {
+            ReportLogMessageWithBody(written);
         }
 
         ExitNestedBody(outerNarrowing);
@@ -5845,7 +5851,9 @@ public sealed partial class Binder {
             : InitializerOwnerTypeParameters(group, outer);
 
         try {
-            return BindResolvedCall(syntax, group, arguments, labels, syntaxes, expectedType, outer);
+            var call = BindResolvedCall(syntax, group, arguments, labels, syntaxes, expectedType, outer);
+            CheckLogTemplate(call);
+            return call;
         } finally {
             _ownerTypeParameters = savedOwner;
         }

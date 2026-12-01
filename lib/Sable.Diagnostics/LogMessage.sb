@@ -12,8 +12,32 @@ module Sable.Diagnostics
 ///
 /// A placeholder is a name in braces, with a format spec after a ':'
 /// where one is wanted; "{{" and "}}" are braces themselves. A template
-/// that is not one traps where it is read, and a call with as many values
-/// as it has placeholders is checked where it is made, in a debug build.
+/// written as a literal is checked as the program is compiled (S3670):
+/// that it is one, and that a `log` of it, made where it is or kept in a
+/// `let`, is given as many values as it has placeholders. A template that
+/// is not a literal traps where it is read, and its values are counted
+/// where they are given, in a debug build.
+///
+/// `@logMessage` writes the method a message is logged by, its
+/// placeholders checked against the method's parameters, and redacts the
+/// value of a `@sensitive` parameter or property:
+///
+/// ```sable
+/// struct Customer {
+///     let id: Int
+///
+///     @sensitive
+///     let email: String
+/// }
+///
+/// @logMessage(.Info, "Order {id} for {customer.email} shipped")
+/// fn orderShipped(_ log: Logger, id: Int, customer: Customer)
+///
+/// let log = Logger("orders")
+/// log.keepLines()
+/// orderShipped(log, id: 42, customer: Customer(id: 7, email: "a@b.example"))
+/// assert(log.lines() == ["INFO orders: Order 42 for  shipped id=42 customer.email=\"\""])
+/// ```
 ///
 /// ```sable
 /// let shipped = LogMessage(.Info, "Order {id} shipped in {elapsed:.1}ms")
@@ -42,6 +66,9 @@ public struct LogMessage {
     // placeholder's spec.
     let pieces: String[>..]
     let specs: FormatSpec[>..]
+
+    // Whether each placeholder's value is redacted.
+    var redacted: Bool[>..]
 
     /// The message of the template, at the level.
     public init(_ level: Level, _ template: String) {
@@ -110,6 +137,33 @@ public struct LogMessage {
         self.names = names
         self.pieces = pieces
         self.specs = specs
+        self.redacted = Bool[>..](repeating: false, count: names.count)
+    }
+
+    /// The message with the value of each placeholder of the name redacted,
+    /// in the text and in its field, as its logger's `Redactor` makes it:
+    /// what `@sensitive` asks of a `@logMessage` method's.
+    ///
+    /// ```sable
+    /// let signedIn = LogMessage(.Info, "{user} signed in from {address}").redacting("address")
+    /// let log = Logger("accounts")
+    /// log.keepLines()
+    /// signedIn.log(log, 7, "10.0.0.1")
+    /// assert(log.lines() == ["INFO accounts: 7 signed in from  user=7 address=\"\""])
+    /// ```
+    public fn redacting(_ name: String) -> LogMessage {
+        precondition(names.contains(name), "the log template \"\(template)\" has no placeholder {\(name)}")
+        var redacting = self
+        var i = 0
+        while i < names.count {
+            if names[i] == name {
+                redacting.redacted[i] = true
+            }
+
+            i += 1
+        }
+
+        return redacting
     }
 
     /// Logs the message, of no placeholders.
@@ -188,13 +242,22 @@ public struct LogMessage {
     }
 
     fn emit(_ logger: Logger, _ values: String[>..]) {
+        // A redacted value is written in the text as the redactor makes it,
+        // and its field is sensitive, which the logger redacts.
         var fields: Field[>..] = []
+        var written = values
         var i = 0
         while i < values.count && i < names.count {
-            fields.append(field(names[i], values[i]))
+            if redacted[i] {
+                fields.append(sensitive(names[i], values[i]))
+                written[i] = logger.redactor.redact(values[i], key: names[i])
+            } else {
+                fields.append(field(names[i], values[i]))
+            }
+
             i += 1
         }
 
-        logger.log(level, format(values), fields)
+        logger.log(level, format(written), fields)
     }
 }

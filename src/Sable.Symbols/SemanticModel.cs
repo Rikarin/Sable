@@ -472,6 +472,15 @@ public sealed partial class SemanticModel {
             _diagnostics.AddRange(_compilation.CheckForeignSignature(function, written));
         }
 
+        if (declaration is FunctionDeclarationSyntax logged && Binder.LogMessageOf(logged) is { } logMessage) {
+            if (body is null && expressionBody is null) {
+                BindLogMessage(function, logged, logMessage, scope);
+                return;
+            }
+
+            _diagnostics.Add(Binder.LogMessageWithBody(logMessage));
+        }
+
         if (body is null && expressionBody is null) {
             return;
         }
@@ -664,10 +673,20 @@ public sealed partial class SemanticModel {
         _lazyBodies[setter] = new BoundBlock(at, [..locals], [..statements]);
     }
 
+    /// <summary>A <c>@logMessage</c> function's body, which logs its template (<see cref="Binder.BindLogMessage" />).</summary>
+    void BindLogMessage(FunctionSymbol function, FunctionDeclarationSyntax declaration, AttributeSyntax attribute, FileScope scope) {
+        var binder = NewBinder(scope, function);
+        if (binder.BindLogMessage(function, declaration, attribute) is { } body) {
+            _lazyBodies[function] = body;
+        }
+
+        Collect(binder);
+    }
+
     readonly Dictionary<FunctionSymbol, BoundBlock> _lazyBodies = [];
 
-    /// <summary>The body the compiler wrote for a lazy or observed property's getter or setter.</summary>
-    public BoundBlock? GetLazyBody(FunctionSymbol accessor) {
+    /// <summary>The body the compiler wrote for a lazy or observed property's getter or setter, or a <c>@logMessage</c> function.</summary>
+    public BoundBlock? GetWrittenBody(FunctionSymbol accessor) {
         EnsureBound();
         return _lazyBodies.GetValueOrDefault(accessor);
     }

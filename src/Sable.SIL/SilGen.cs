@@ -900,7 +900,7 @@ public sealed partial class SilGen {
         // LowerBody makes nothing of a declaration without a body.
         if (!symbol.HasBody && !(_compilation.IsFromInterface(source.Model.SyntaxTree)
                 ? _compilation.GetDerivation(symbol) is not null || _compilation.InheritedInitializers.ContainsKey(symbol)
-                : _compilation.GetDerivedBody(symbol) is not null || _compilation.GetLazyBody(symbol) is not null
+                : _compilation.GetDerivedBody(symbol) is not null || _compilation.GetWrittenBody(symbol) is not null
                     || _compilation.GetInheritedInitializerBody(symbol) is not null)) {
             return;
         }
@@ -1286,7 +1286,7 @@ public sealed partial class SilGen {
             return;
         }
 
-        if ((_compilation.GetDerivedBody(symbol) ?? _compilation.GetLazyBody(symbol) ?? _compilation.GetInheritedInitializerBody(symbol)
+        if ((_compilation.GetDerivedBody(symbol) ?? _compilation.GetWrittenBody(symbol) ?? _compilation.GetInheritedInitializerBody(symbol)
                 ?? BodyModel(model, syntax).GetBoundNode(syntax)) is not BoundBlock body) {
             return;
         }

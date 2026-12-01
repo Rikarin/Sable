@@ -201,6 +201,10 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 return none
             }
 
+            if font.variationsAt != 0 && isVariationSelector(code) {
+                return none
+            }
+
             let g = layoutGlyph(c, offset, result.isEmpty ? -1 : result[result.count - 1].cluster, gdef, font)
             offset += code < 0x80 ? 1 : (code < 0x800 ? 2 : (code < 0x10000 ? 3 : 4))
             var glyph = ShapedGlyph(glyph: GlyphID(U16(g.glyph)), cluster: g.cluster, xAdvance: font.advance(of: GlyphID(U16(g.glyph))))
@@ -535,11 +539,16 @@ public struct OpenTypeShaper: Shaper, Sendable {
         }
     }
 
-    /// The run's scalars made ready for the lookups: normalized where the
-    /// text has marks or scalars the font lacks (`needs`, as `runNeeds`
-    /// says), given the masks of their Arabic joining forms, and of the
-    /// automatic fractions; whether it has such a fraction.
+    /// The run's scalars made ready for the lookups: their variation
+    /// sequences looked up, normalized where the text has marks or scalars
+    /// the font lacks (`needs`, as `runNeeds` says), given the masks of
+    /// their Arabic joining forms, and of the automatic fractions; whether
+    /// it has such a fraction.
     fn prepare(_ glyphs: inout LayoutGlyph[>..], _ shaper: Int, _ gposMarks: Bool, _ needs: Int, _ backward: Bool, _ gdef: GlyphDefinitions, _ font: Font) -> Bool {
+        if (needs & 8) != 0 && font.variationsAt != 0 {
+            variationSequences(&glyphs, gdef, font)
+        }
+
         if (needs & 3) != 0 {
             normalize(&glyphs, shaper, gposMarks, gdef, font)
         }
@@ -549,6 +558,40 @@ public struct OpenTypeShaper: Shaper, Sendable {
         }
 
         return (needs & 4) != 0 && markFractions(&glyphs, backward)
+    }
+
+    /// Each scalar followed by a variation selector drawn by the glyph the
+    /// font has for the sequence, the selector (a mark, in its cluster)
+    /// then dropped, as HarfBuzz looks the sequence up before normalizing. A
+    /// sequence the font has no glyph for is left to GSUB, and a selector
+    /// after the first is never looked up.
+    fn variationSequences(_ glyphs: inout LayoutGlyph[>..], _ gdef: GlyphDefinitions, _ font: Font) {
+        var kept = 0
+        var paired = false
+        for k in 0..<glyphs.count {
+            let g = glyphs[k]
+            let selector = isVariationSelector(Int(g.code))
+            if selector && kept > 0 && !paired && !isVariationSelector(Int(glyphs[kept - 1].code)) {
+                let base = Char.fromCodePoint(value: Int(glyphs[kept - 1].code))!
+                if let v = font.glyph(for: base, variation: Char.fromCodePoint(value: Int(g.code))!) {
+                    glyphs[kept - 1].glyph = Int(v.value)
+                    glyphs[kept - 1].space = 0
+                    if gdef.hasClasses {
+                        glyphs[kept - 1].glyphClass = gdef.glyphClass(Int(v.value))
+                        glyphs[kept - 1].markClass = gdef.markClass(Int(v.value))
+                    }
+
+                    paired = true
+                    continue
+                }
+            }
+
+            paired = paired && selector
+            glyphs[kept] = g
+            kept += 1
+        }
+
+        glyphs.removeLast(glyphs.count - kept)
     }
 
     /// The digits either side of each fraction slash (U+2044) given the
@@ -791,11 +834,16 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
 /// What a glyph of a scalar from U+00C0 makes its text need: 1 for a
 /// mark, which normalization orders and composes, 2 for a scalar the font
-/// has no glyph for, which it decomposes, 4 for a fraction slash.
+/// has no glyph for, which it decomposes, 4 for a fraction slash, 8 for a
+/// variation selector, which ends a variation sequence.
 fn runNeeds(_ g: LayoutGlyph) -> Int {
     var needs = (g.glyph == 0 || g.space != 0) ? 2 : 0
     if g.code == 0x2044 {
         needs |= 4
+    }
+
+    if isVariationSelector(Int(g.code)) {
+        needs |= 8
     }
 
     if g.code >= 0x300 && isMarkScalar(Int(g.code)) {

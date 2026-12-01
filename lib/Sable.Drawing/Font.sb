@@ -136,6 +136,9 @@ public struct Font: Sendable {
     var cmapEnd: Int
     var macEncoding: Int
 
+    // The variation sequences' subtable (format 14), 0 for none.
+    var variationsAt: Int
+
     // The kern pairs, sorted: left << 16 | right, and the value; and of
     // each subtable of classes (format 2) where it starts, where it ends
     // and how long its header is.
@@ -266,6 +269,7 @@ public struct Font: Sendable {
         cmapFormat = chosen.1
         macEncoding = chosen.2
         cmapEnd = cmap.offset + cmap.length
+        variationsAt = findVariationSequences(bytes, cmap.offset, cmap.length)
 
         let kern = try readKern(bytes, directory.find("kern"))
         kernKeys = kern.0
@@ -323,6 +327,99 @@ public struct Font: Sendable {
         }
 
         return GlyphID(U16(g))
+    }
+
+    /// The glyph the font draws a variation sequence with: the character
+    /// followed by a variation selector (U+FE00 to U+FE0F, U+E0100 to
+    /// U+E01EF, or a Mongolian one), as the cmap's variation sequences
+    /// (format 14) name it. A sequence the font draws as the character
+    /// alone (a default one) is its glyph (`glyph(for:)`); none where the
+    /// font has no glyph for the sequence, or `selector` is no variation
+    /// selector.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/shaping/TestCMAP14.otf")
+    /// assert(font.glyph(for: '\u{82A6}', variation: '\u{E0101}') == GlyphID(2))
+    /// assert(font.glyph(for: '\u{82A6}', variation: '\u{E0100}') == font.glyph(for: '\u{82A6}'))
+    /// assert(font.glyph(for: '\u{82A6}', variation: '\u{E0102}') == none)
+    /// ```
+    public fn glyph(for character: Char, variation selector: Char) -> GlyphID? {
+        let at = variationsAt
+        let vs = selector.codePoint
+        if at == 0 || !isVariationSelector(vs) {
+            return none
+        }
+
+        // The selector's record: 11 bytes each, sorted by the selector.
+        let records = fontU32(bytes, at + 6)
+        var low = 0
+        var high = records
+        while low < high {
+            let mid = (low + high) / 2
+            if fontU24(bytes, at + 10 + 11 * mid) < vs {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        if low == records || fontU24(bytes, at + 10 + 11 * low) != vs {
+            return none
+        }
+
+        let record = at + 10 + 11 * low
+        let c = character.codePoint
+        let end = at + fontU32(bytes, at + 2)
+        // The sequences of other glyphs: 5 bytes each, a character and its
+        // glyph.
+        let nonDefault = fontU32(bytes, record + 7)
+        if nonDefault != 0 && nonDefault <= end - at - 4 {
+            let table = at + nonDefault
+            let count = fontU32(bytes, table)
+            if count <= (end - table - 4) / 5 {
+                let found = searchVariations(table + 4, count, 5, c)
+                if found >= 0 && fontU24(bytes, table + 4 + 5 * found) == c {
+                    return GlyphID(U16(fontU16(bytes, table + 7 + 5 * found)))
+                }
+            }
+        }
+
+        // The default sequences: ranges of 4 bytes, a first character and
+        // how many follow it.
+        let defaults = fontU32(bytes, record + 3)
+        if defaults != 0 && defaults <= end - at - 4 {
+            let table = at + defaults
+            let count = fontU32(bytes, table)
+            if count <= (end - table - 4) / 4 {
+                let found = searchVariations(table + 4, count, 4, c)
+                if found >= 0 {
+                    let range = table + 4 + 4 * found
+                    if c - fontU24(bytes, range) <= Int(bytes[range + 3]) {
+                        return glyph(for: character)
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Of `count` entries of `width` bytes from `at`, each starting with a
+    /// character (24 bits) and sorted by it, the last that starts at `c`
+    /// or before; -1 for none.
+    fn searchVariations(_ at: Int, _ count: Int, _ width: Int, _ c: Int) -> Int {
+        var low = 0
+        var high = count
+        while low < high {
+            let mid = (low + high) / 2
+            if fontU24(bytes, at + width * mid) <= c {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        return low - 1
     }
 
     /// Format 4's glyph of a code point of the BMP: the first segment that
@@ -620,6 +717,41 @@ fn chooseCmap(_ bytes: U8[:], _ offset: Int, _ length: Int) throws(FontError) ->
     throw .Unsupported("a cmap of no Unicode encoding")
 }
 
+/// The cmap's subtable of variation sequences (Unicode's platform,
+/// encoding 5, format 14): its offset, 0 where there is none or its
+/// selectors' records are past the cmap's end. The tables the records
+/// point to are checked as they are read.
+fn findVariationSequences(_ bytes: U8[:], _ offset: Int, _ length: Int) -> Int {
+    let count = fontU16(bytes, offset + 2)
+    for k in 0..<count {
+        let record = offset + 4 + 8 * k
+        if fontU16(bytes, record) != 0 || fontU16(bytes, record + 2) != 5 {
+            continue
+        }
+
+        let sub = fontU32(bytes, record + 4)
+        if sub > length - 10 {
+            return 0
+        }
+
+        let at = offset + sub
+        let size = fontU32(bytes, at + 2)
+        if fontU16(bytes, at) != 14 || size < 10 || size > length - sub || fontU32(bytes, at + 6) > (size - 10) / 11 {
+            return 0
+        }
+
+        return at
+    }
+
+    return 0
+}
+
+/// Whether the scalar is a variation selector: U+FE00 to U+FE0F, U+E0100
+/// to U+E01EF, or a Mongolian free variation selector.
+fn isVariationSelector(_ c: Int) -> Bool {
+    return (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0xE0100 && c <= 0xE01EF) || (c >= 0x180B && c <= 0x180D) || c == 0x180F
+}
+
 /// The byte of the Mac's encoding (`Font.macEncoding`, not 0) that a code
 /// point of 128 or more is, or 0 where the encoding has none.
 fn macCode(_ c: Int, _ encoding: Int) -> Int {
@@ -821,6 +953,9 @@ fn nameText(_ bytes: U8[:], _ place: (Int, Int, Bool)) -> String {
 
 @inline(always)
 fn fontU16(_ bytes: U8[:], _ at: Int) -> Int => Int(bytes.readU16(at: at, endian: .Big))
+
+@inline(always)
+fn fontU24(_ bytes: U8[:], _ at: Int) -> Int => fontU16(bytes, at) << 8 | Int(bytes[at + 2])
 
 @inline(always)
 fn fontI16(_ bytes: U8[:], _ at: Int) -> Int => Int(bytes.readI16(at: at, endian: .Big))

@@ -1,0 +1,564 @@
+module Sable.Serialize
+
+/// CSV a record at a time, read where its bytes lie: of a text, of bytes, or
+/// of bytes given as they come (`streaming`, or `next(from:)` over a
+/// Reader). A record's fields are found by looking at 64 bytes at once for
+/// the delimiter and the line breaks, as Sep does; a field is made a String
+/// only when it is asked for, and a number read straight from its bytes.
+///
+/// The header, when the dialect has one, is read with the first record and
+/// kept apart (`header`, `field(named:)`). Blank lines and comments are
+/// skipped. A record's bytes must be UTF-8; a quote in a field that is not
+/// quoted is taken as it is, and anything but a delimiter or a line break
+/// after a closing quote is an error.
+///
+/// ```sable
+/// var reader = CsvReader("name,qty\nwidget,3\n\"bolt, large\",12\n")
+/// var total = 0
+/// var names: String[>..] = []
+/// while try! reader.next() {
+///     names.append(reader.field(0))
+///     total += try! reader.int(1)
+/// }
+/// assert(names == ["widget", "bolt, large"] && total == 15)
+/// assert(reader.header! == ["name", "qty"])
+/// ```
+public struct CsvReader {
+    // The bytes there are, read or not; and, of a streaming reader, the
+    // array they are in, which they are a view of.
+    var bytes: U8[:]
+    var buffer: U8[>..] = []
+    let dialect: CsvDialect
+
+    // The dialect's bytes, -1 for none.
+    let delimiter: U8
+    let quote: Int
+    let escape: Int
+    let comment: Int
+
+    // Whether no more bytes will come.
+    var isFinal: Bool
+
+    // Where the next record is looked for, and where the one last read began.
+    var at: Int = 0
+    var recordStart: Int = 0
+
+    // The record last read: where each field's bytes begin and end, between
+    // its quotes for a quoted one, and whether they hold escapes or quotes
+    // written twice, which are taken out when it is made a String.
+    var starts: Int[>..] = []
+    var ends: Int[>..] = []
+    var escaped: Bool[>..] = []
+
+    // The delimiters and line breaks of the 64 bytes from 'maskAt', a bit
+    // each: the scan's last block, kept for the fields in it after the first.
+    var maskAt: Int = -1
+    var mask: U64 = 0
+
+    // The number of fields each record must have, once the first is read.
+    var expected: Int = -1
+
+    // Of the bytes let go, the Position of the first one kept.
+    var droppedTo: Position = Position(offset: 0, line: 1, column: 1)
+
+    /// The header's fields, once the first record of a dialect that has one
+    /// has been read; none before, or without one.
+    public var header: String[>..]? = none
+
+    init(_ bytes: U8[:], _ dialect: CsvDialect, isFinal: Bool) {
+        self.bytes = bytes
+        self.dialect = dialect
+        self.delimiter = dialect.delimiter
+        self.quote = dialect.quoteByte
+        self.escape = dialect.escapeByte == dialect.quoteByte ? -1 : dialect.escapeByte
+        self.comment = dialect.commentByte
+        self.isFinal = isFinal
+    }
+
+    /// A reader of the text's records.
+    public init(_ text: String, dialect: CsvDialect = CsvDialect()) {
+        var bytes: U8[>..] = []
+        bytes.append(utf8: text)
+        self.init(bytes, dialect, isFinal: true)
+    }
+
+    /// A reader of the records the bytes are, as UTF-8.
+    public init(bytes: U8[:], dialect: CsvDialect = CsvDialect()) {
+        self.init(bytes, dialect, isFinal: true)
+    }
+
+    /// A reader with no bytes yet: `append` gives it some, and `finish`
+    /// says they were the last. Until then, `next()` is false where a
+    /// record is not all there yet.
+    ///
+    /// ```sable
+    /// var reader = CsvReader.streaming(dialect: CsvDialect(hasHeader: false))
+    /// reader.append([0x61, 0x2C, 0x62])
+    /// assert(try! !reader.next())
+    /// reader.append([0x63, 0x0A])
+    /// assert(try! reader.next() && reader.record == ["a", "bc"])
+    /// reader.finish()
+    /// assert(try! !reader.next() && reader.isAtEnd)
+    /// ```
+    public static fn streaming(dialect: CsvDialect = CsvDialect()) -> CsvReader {
+        return CsvReader([], dialect, isFinal: false)
+    }
+
+    // ---- Bytes as they come --------------------------------------------------
+
+    /// Gives a streaming reader the bytes that come next. The record last
+    /// read is let go.
+    public mutating fn append(_ chunk: U8[:]) {
+        precondition(!isFinal, "a CsvReader that has all its bytes is given more")
+        if at > 0 {
+            droppedTo = position(at)
+        }
+
+        // The view let go, so that the array is this reader's own to change.
+        bytes = []
+        if at == buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+        } else if at > 0 {
+            var rest: U8[>..] = []
+            rest.append(contentsOf: buffer[at..<buffer.count])
+            buffer = rest
+        }
+
+        at = 0
+        recordStart = 0
+        starts.removeAll(keepingCapacity: true)
+        ends.removeAll(keepingCapacity: true)
+        escaped.removeAll(keepingCapacity: true)
+        maskAt = -1
+        buffer.append(contentsOf: chunk)
+        bytes = buffer
+    }
+
+    /// Tells a streaming reader it has been given every byte.
+    public mutating fn finish() {
+        isFinal = true
+    }
+
+    /// Whether every record has been read.
+    public var isAtEnd: Bool => isFinal && at == bytes.count
+
+    /// Where the record last read begins: its line and column, counted when
+    /// asked for.
+    public var position: Position => position(recordStart)
+
+    // Where a byte is, as an error says it: scalars and lines counted, as a
+    // String's indices are.
+    fn position(_ end: Int) -> Position {
+        var offset = droppedTo.offset
+        var line = droppedTo.line
+        var column = droppedTo.column
+        for i in 0..<end {
+            let byte = bytes[i]
+            if (byte & 0xC0) == 0x80 {
+                continue
+            }
+
+            offset += 1
+            column += 1
+            if byte == 0x0A || byte == 0x0D && (i + 1 == bytes.count || bytes[i + 1] != 0x0A) {
+                line += 1
+                column = 1
+            }
+        }
+
+        return Position(offset: offset, line: line, column: column)
+    }
+
+    fn syntax(_ at: Int, _ reason: String) -> CsvError {
+        return CsvError.Syntax(at: position(at), reason: reason)
+    }
+
+    // ---- Records ---------------------------------------------------------------
+
+    /// Reads the next record: false at the end of the text, or, of a
+    /// streaming reader not yet finished, where it is not all there yet.
+    /// The header, the first time, is read too, and kept apart.
+    public mutating fn next() throws(CsvError) -> Bool {
+        while true {
+            guard let read = try record() else {
+                return false
+            }
+
+            if !read {
+                return false
+            }
+
+            if expected < 0 {
+                expected = starts.count
+            } else if !dialect.flexible && starts.count != expected {
+                throw CsvError.FieldCount(at: position(recordStart), expected: expected, found: starts.count)
+            }
+
+            if dialect.hasHeader && header == none {
+                header = record
+                continue
+            }
+
+            return true
+        }
+    }
+
+    /// How many fields the record last read has.
+    public var count: Int => starts.count
+
+    /// The record last read's field at the position, as text.
+    public fn field(_ index: Int) -> String {
+        precondition(index >= 0 && index < starts.count, "the record has no field \(index)")
+        let start = starts[index]
+        let end = ends[index]
+        if escaped[index] {
+            let unescaped = csvUnescape(bytes, start, end, quote, escape)
+            unsafe {
+                return String.fromUtf8Unchecked(unescaped)
+            }
+        }
+
+        // The record's bytes were checked to be UTF-8, and a field begins
+        // and ends at ASCII.
+        unsafe {
+            return String.fromUtf8Unchecked(bytes[start..<end])
+        }
+    }
+
+    /// The field the header names so, or none when it names none (or there
+    /// is no header) or the record is too short to have it.
+    public fn field(named name: String) -> String? {
+        guard let index = index(of: name) else {
+            return none
+        }
+
+        return index < starts.count ? field(index) : none
+    }
+
+    /// Where the header has a field of that name.
+    public fn index(of name: String) -> Int? {
+        if let header = header {
+            for i in 0..<header.count {
+                if header[i] == name {
+                    return i
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Every field of the record last read, as text.
+    public var record: String[>..] {
+        get {
+            var all: String[>..] = []
+            all.reserveCapacity(starts.count)
+            for i in 0..<starts.count {
+                all.append(self.field(i))
+            }
+
+            return all
+        }
+    }
+
+    /// Whether the field at the position is empty.
+    public fn isEmpty(_ index: Int) -> Bool {
+        return starts[index] == ends[index]
+    }
+
+    /// The field at the position as a decimal integer, read where its bytes
+    /// are; an error, at the field, when it is not one or does not fit.
+    public fn int(_ index: Int) throws(CsvError) -> Int {
+        precondition(index >= 0 && index < starts.count, "the record has no field \(index)")
+        if !escaped[index] {
+            if let value = try? Int.parse(utf8: bytes[starts[index]..<ends[index]], radix: 10) {
+                return value
+            }
+        }
+
+        throw syntax(starts[index], "the field is not an integer")
+    }
+
+    /// The field at the position as a number.
+    public fn float(_ index: Int) throws(CsvError) -> F64 {
+        guard let value = try? F64.parse(field(index)) else {
+            throw syntax(starts[index], "the field is not a number")
+        }
+
+        return value
+    }
+
+    // Reads a record from 'at' into 'starts' and 'ends': true when it did,
+    // false at the end, none when it is not all there yet.
+    mutating fn record() throws(CsvError) -> Bool? {
+        starts.removeAll(keepingCapacity: true)
+        ends.removeAll(keepingCapacity: true)
+        escaped.removeAll(keepingCapacity: true)
+        let count = bytes.count
+        var p = at
+
+        // Blank lines and comments.
+        while true {
+            if p >= count {
+                if isFinal {
+                    at = p
+                    return false
+                }
+
+                return none
+            }
+
+            let byte = bytes[p]
+            if byte == 0x0A || byte == 0x0D {
+                p += 1
+                continue
+            }
+
+            if Int(byte) == comment {
+                var end = p
+                while end < count && bytes[end] != 0x0A && bytes[end] != 0x0D {
+                    end += 1
+                }
+
+                if end == count && !isFinal {
+                    return none
+                }
+
+                p = end
+                continue
+            }
+
+            break
+        }
+
+        let start = p
+        while true {
+            if dialect.trim {
+                while p < count && (bytes[p] == 0x20 || bytes[p] == 0x09) {
+                    p += 1
+                }
+            }
+
+            var stop = 0
+            if p < count && Int(bytes[p]) == quote {
+                guard let close = try quoted(p) else {
+                    return none
+                }
+
+                p = close + 1
+                if dialect.trim {
+                    while p < count && (bytes[p] == 0x20 || bytes[p] == 0x09) {
+                        p += 1
+                    }
+                }
+
+                stop = p
+                if stop < count && bytes[stop] != delimiter && bytes[stop] != 0x0A && bytes[stop] != 0x0D {
+                    throw syntax(stop, "a quoted field is followed by something other than a delimiter or a line break")
+                }
+            } else {
+                stop = self.stop(p)
+                var end = stop
+                if dialect.trim {
+                    while end > p && (bytes[end - 1] == 0x20 || bytes[end - 1] == 0x09) {
+                        end -= 1
+                    }
+                }
+
+                starts.append(p)
+                ends.append(end)
+                escaped.append(false)
+            }
+
+            if stop >= count {
+                if !isFinal {
+                    return none
+                }
+
+                p = count
+                break
+            }
+
+            let byte = bytes[stop]
+            p = stop + 1
+            if byte == delimiter {
+                continue
+            }
+
+            if byte == 0x0D {
+                if p >= count && !isFinal {
+                    return none
+                }
+
+                if p < count && bytes[p] == 0x0A {
+                    p += 1
+                }
+            }
+
+            break
+        }
+
+        let invalid = Runtime.validateUtf8(bytes: bytes[start..<p])
+        if invalid >= 0 {
+            throw syntax(start + invalid, "the record is not UTF-8")
+        }
+
+        recordStart = start
+        at = p
+        return true
+    }
+
+    // A quoted field from its opening quote: where its closing quote is,
+    // with its bounds put in 'starts' and 'ends'; none when the field goes
+    // on past the bytes there are yet.
+    mutating fn quoted(_ opening: Int) throws(CsvError) -> Int? {
+        let count = bytes.count
+        var q = opening + 1
+        var hasEscapes = false
+        while true {
+            q = csvQuoteStop(bytes, q, U8.truncating(quote), escape)
+            if q >= count {
+                if isFinal {
+                    throw syntax(opening, "a quoted field is not closed")
+                }
+
+                return none
+            }
+
+            if Int(bytes[q]) == escape {
+                if q + 1 >= count {
+                    if isFinal {
+                        throw syntax(q, "an escape ends the text")
+                    }
+
+                    return none
+                }
+
+                hasEscapes = true
+                q += 2
+                continue
+            }
+
+            if escape < 0 {
+                if q + 1 >= count && !isFinal {
+                    return none
+                }
+
+                if q + 1 < count && Int(bytes[q + 1]) == quote {
+                    hasEscapes = true
+                    q += 2
+                    continue
+                }
+            }
+
+            break
+        }
+
+        starts.append(opening + 1)
+        ends.append(q)
+        escaped.append(hasEscapes)
+        return q
+    }
+
+    // The first delimiter or line break from 'from' on, or the count: from
+    // the block scanned last while it is in it.
+    mutating fn stop(_ from: Int) -> Int {
+        let count = bytes.count
+        var base = maskAt
+        var bits: U64 = 0
+        if base >= 0 && from >= base && from < base + 64 {
+            let skipped = U64(from - base)
+            bits = (mask >> skipped) << skipped
+        } else {
+            base = from
+            bits = csvStops(bytes, base, delimiter)
+        }
+
+        while bits == 0 {
+            base += 64
+            if base >= count {
+                maskAt = -1
+                return count
+            }
+
+            bits = csvStops(bytes, base, delimiter)
+        }
+
+        maskAt = base
+        mask = bits
+        return base + bits.trailingZeroCount
+    }
+}
+
+// The delimiters and line breaks of the 64 bytes from 'base', a bit each;
+// none past the end.
+@inline(always)
+fn csvStops(_ bytes: U8[:], _ base: Int, _ delimiter: U8) -> U64 {
+    if base + 64 <= bytes.count {
+        let v = SIMD<U8, 64>.load(from: bytes, at: base)
+        let found = v.lanesEqual(SIMD<U8, 64>(repeating: delimiter)) | v.lanesEqual(SIMD<U8, 64>(repeating: 0x0A)) | v.lanesEqual(SIMD<U8, 64>(repeating: 0x0D))
+        return found.bits
+    }
+
+    var bits: U64 = 0
+    var i = base
+    while i < bytes.count {
+        let byte = bytes[i]
+        if byte == delimiter || byte == 0x0A || byte == 0x0D {
+            bits |= U64(1) << U64(i - base)
+        }
+
+        i += 1
+    }
+
+    return bits
+}
+
+// The first quote, or escape (when there is one: -1 when not), from
+// 'start' on, sixteen bytes a step; the count when there is none.
+fn csvQuoteStop(_ bytes: U8[:], _ start: Int, _ quote: U8, _ escape: Int) -> Int {
+    let count = bytes.count
+    let other = escape < 0 ? quote : U8.truncating(escape)
+    var i = start
+    while i + 16 <= count {
+        let v = SIMD<U8, 16>.load(from: bytes, at: i)
+        let stop = v.lanesEqual(SIMD<U8, 16>(repeating: quote)) | v.lanesEqual(SIMD<U8, 16>(repeating: other))
+        if stop.anyTrue {
+            return i + stop.firstTrue
+        }
+
+        i += 16
+    }
+
+    while i < count {
+        let byte = bytes[i]
+        if byte == quote || byte == other {
+            return i
+        }
+
+        i += 1
+    }
+
+    return count
+}
+
+// A quoted field's bytes with its escapes, or the quotes written twice in
+// it, taken out.
+fn csvUnescape(_ bytes: U8[:], _ start: Int, _ end: Int, _ quote: Int, _ escape: Int) -> U8[>..] {
+    var made: U8[>..] = []
+    made.reserveCapacity(end - start)
+    var i = start
+    while i < end {
+        let byte = bytes[i]
+        if Int(byte) == escape && i + 1 < end || escape < 0 && Int(byte) == quote && i + 1 < end {
+            made.append(bytes[i + 1])
+            i += 2
+            continue
+        }
+
+        made.append(byte)
+        i += 1
+    }
+
+    return made
+}

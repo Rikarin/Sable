@@ -1,0 +1,781 @@
+module CsvTests
+
+import Sable.IO
+import Sable.Serialize
+import Sable.Testing
+
+@derive(Serializable, Equatable, Debug)
+enum Size {
+    Small
+    Large
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Part {
+    var sku: String
+    var qty: Int
+    var price: F64
+    var size: Size
+    var fragile: Bool
+    var note: String?
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Audit {
+    var by: String
+    var count: U64
+}
+
+// Bytes, which an Encoder writes as bytes rather than a sequence.
+@derive(Equatable, Debug)
+struct Blob: Serializable {
+    var bytes: U8[>..]
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.encodeBytes(bytes)
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Blob {
+        return Blob(bytes: try decoder.decodeBytes())
+    }
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Line {
+    var id: Int
+
+    @serialize(flatten)
+    var audit: Audit
+
+    var data: Blob
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Nested {
+    var id: Int
+    var audit: Audit
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Listed {
+    var id: Int
+    var tags: String[>..]
+}
+
+@derive(Serializable, Equatable, Debug)
+union Shape {
+    Circle(radius: F64)
+    Empty
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Drawn {
+    var shape: Shape
+}
+
+let noHeader = CsvDialect(hasHeader: false)
+
+// Every record of the text, the header first; or the error, as text.
+fn read(_ text: String, _ dialect: CsvDialect = noHeader) -> String {
+    do {
+        return "\(try Csv.parse(text, dialect: dialect))"
+    } catch {
+        return error.description()
+    }
+}
+
+// The records the bytes are when a streaming reader is given them that
+// many at a time.
+fn readInPieces(_ text: String, _ size: Int, _ dialect: CsvDialect = noHeader) throws(CsvError) -> String[>..][>..] {
+    var bytes: U8[>..] = []
+    bytes.append(utf8: text)
+    var reader = CsvReader.streaming(dialect: dialect)
+    var all: String[>..][>..] = []
+    var at = 0
+    while true {
+        if try reader.next() {
+            all.append(reader.record)
+            continue
+        }
+
+        if at >= bytes.count {
+            if reader.isAtEnd {
+                break
+            }
+
+            reader.finish()
+            continue
+        }
+
+        let end = (at + size).min(bytes.count)
+        reader.append(bytes[at..<end])
+        at = end
+    }
+
+    return all
+}
+
+fn encoded<T: Serializable>(_ value: T, _ dialect: CsvDialect = CsvDialect()) -> String {
+    do {
+        return try Csv.encode(value, dialect: dialect)
+    } catch {
+        return error.description()
+    }
+}
+
+fn decodeError<T: Serializable>(_ type: T.Type, _ text: String, _ dialect: CsvDialect = CsvDialect()) -> String {
+    do {
+        _ = try Csv.decode(type, from: text, dialect: dialect)
+        return ""
+    } catch {
+        return error.description()
+    }
+}
+
+// ---- Reading -----------------------------------------------------------------
+
+@test(arguments: [
+    ("a,b,c", "[[\"a\", \"b\", \"c\"]]"),
+    ("a,b\r\nc,d\r\n", "[[\"a\", \"b\"], [\"c\", \"d\"]]"),
+    ("a,b\rc,d\r", "[[\"a\", \"b\"], [\"c\", \"d\"]]"),
+    ("a,,\n", "[[\"a\", \"\", \"\"]]"),
+    (",\n", "[[\"\", \"\"]]"),
+    ("\"\"\n", "[[\"\"]]"),
+    ("\"a,b\",\"c\"\"d\"\n", "[[\"a,b\", \"c\\\"d\"]]"),
+    ("\"line\nbreak\",x", "[[\"line\\nbreak\", \"x\"]]"),
+    ("a \"b\" c,d", "[[\"a \\\"b\\\" c\", \"d\"]]"),
+    ("\n\n\r\na\n\n\nb\n", "[[\"a\"], [\"b\"]]"),
+    ("", "[]"),
+    ("x,", "[[\"x\", \"\"]]"),
+    ("café,ʤ\n", "[[\"café\", \"ʤ\"]]"),
+])
+fn recordsAreReadAsRfc4180HasThem(_ text: String, _ records: String) {
+    expect(read(text) == records)
+}
+
+@test
+fn aQuotedFieldKeepsItsLineBreaksAsTheyAre() throws {
+    expect(try Csv.parse("\"cr\r\nlf\",\"cr\ronly\"\r\n", dialect: noHeader) == [["cr\r\nlf", "cr\ronly"]])
+}
+
+@test
+fn fieldsLongerThanABlockAreFound() throws {
+    var long = ""
+    for i in 0..<200 {
+        long += "x\(i % 10)"
+    }
+
+    let text = long + "," + long + ",\"" + long + "\"\n" + long + "\n"
+    let records = try Csv.parse(text, dialect: CsvDialect(hasHeader: false, flexible: true))
+    expect(records == [[long, long, long], [long]])
+    for size in [1, 5, 63, 64, 65, 1000] {
+        expect(try readInPieces(text, size, CsvDialect(hasHeader: false, flexible: true)) == records)
+    }
+}
+
+@test(arguments: [
+    ("\"open", "line 1, column 1: a quoted field is not closed"),
+    ("a,\"b\"c", "line 1, column 6: a quoted field is followed by something other than a delimiter or a line break"),
+    ("a,b\nc\n", "line 2, column 1: a record of 1 fields, where the first has 2"),
+    ("a\n\"x\ny\",b\n", "line 2, column 1: a record of 2 fields, where the first has 1"),
+])
+fn malformedTextIsAnErrorWhereItIs(_ text: String, _ reason: String) {
+    expect(read(text) == reason)
+}
+
+@test
+fn aRecordMustBeUtf8() throws {
+    var reader = CsvReader(bytes: [0x61, 0x0A, 0x62, 0xFF, 0x0A], dialect: noHeader)
+    expect(try reader.next())
+    expect(reader.record == ["a"])
+    var reason = ""
+    do {
+        _ = try reader.next()
+    } catch {
+        reason = error.description()
+    }
+
+    expect(reason == "line 2, column 2: the record is not UTF-8")
+}
+
+@test
+fn aFlexibleDialectTakesRecordsOfAnyLength() {
+    expect(read("a,b\nc\nd,e,f\n", CsvDialect(hasHeader: false, flexible: true)) == "[[\"a\", \"b\"], [\"c\"], [\"d\", \"e\", \"f\"]]")
+}
+
+@test
+fn theHeaderIsReadApart() throws {
+    var reader = CsvReader("id,name,size\n1,bolt\n", dialect: CsvDialect(flexible: true))
+    expect(reader.header == none)
+    require(try reader.next())
+    expect(reader.header! == ["id", "name", "size"])
+    expect(reader.count == 2)
+    expect(reader.field(named: "name") == "bolt")
+    expect(reader.field(named: "size") == none)
+    expect(reader.field(named: "colour") == none)
+    expect(reader.index(of: "name") == 1)
+    expect(reader.index(of: "colour") == none)
+    expect(try !reader.next())
+    expect(reader.isAtEnd)
+}
+
+@test
+fn withoutAHeaderNoFieldHasAName() throws {
+    var reader = CsvReader("1,2\n", dialect: noHeader)
+    require(try reader.next())
+    expect(reader.header == none && reader.field(named: "1") == none)
+}
+
+@test
+fn numbersAreReadFromTheirBytes() throws {
+    var reader = CsvReader("n,x,empty,quoted\n-42,2.5,,\"7\"\n", dialect: CsvDialect())
+    require(try reader.next())
+    expect(try reader.int(0) == -42)
+    expect(try reader.float(1) == 2.5)
+    expect(reader.isEmpty(2) && !reader.isEmpty(0))
+    expect(try reader.int(3) == 7)
+    var reasons: String[>..] = []
+    do {
+        _ = try reader.int(1)
+    } catch {
+        reasons.append(error.description())
+    }
+
+    do {
+        _ = try reader.float(2)
+    } catch {
+        reasons.append(error.description())
+    }
+
+    expect(reasons == ["line 2, column 5: the field is not an integer", "line 2, column 9: the field is not a number"])
+}
+
+@test
+fn anIntegerWithEscapesInItIsNotOne() throws {
+    var reader = CsvReader("\"1\"\"2\"\n", dialect: noHeader)
+    require(try reader.next())
+    expect(reader.field(0) == "1\"2")
+    expect((try? reader.int(0)) == none)
+}
+
+@test
+fn thePositionIsWhereTheRecordBegins() throws {
+    var reader = CsvReader("a\n\"b\nc\"\r\nd\re\n", dialect: noHeader)
+    var lines: Int[>..] = []
+    while try reader.next() {
+        lines.append(reader.position.line)
+    }
+
+    expect(lines == [1, 2, 4, 5])
+}
+
+// ---- Dialects ----------------------------------------------------------------
+
+@test
+fn anEscapeMakesTheNextByteLiteral() {
+    let backslash = CsvDialect(escape: 0x5C, hasHeader: false)
+    expect(read("\"a\\\"b\",\"c\\\\d\",\"e\"\n", backslash) == "[[\"a\\\"b\", \"c\\\\d\", \"e\"]]")
+    expect(read("\"a\\", backslash) == "line 1, column 3: an escape ends the text")
+}
+
+@test
+fn anEscapeThatIsTheQuoteIsAQuoteWrittenTwice() {
+    expect(read("\"a\"\"b\"\n", CsvDialect(escape: 0x22, hasHeader: false)) == "[[\"a\\\"b\"]]")
+}
+
+@test
+fn trimmingLeavesOutSpacesAroundFields() {
+    let trimmed = CsvDialect(hasHeader: false, trim: true)
+    expect(read(" a ,\t\"b\" , c\t\n", trimmed) == "[[\"a\", \"b\", \"c\"]]")
+    expect(read(" a , b ") == "[[\" a \", \" b \"]]")
+}
+
+@test
+fn commentLinesAreSkipped() {
+    let hashed = CsvDialect(hasHeader: false, comment: 0x23)
+    expect(read("# one\na,b\n#two\r\nc,d\n# end", hashed) == "[[\"a\", \"b\"], [\"c\", \"d\"]]")
+    expect(read("a,#b\n", hashed) == "[[\"a\", \"#b\"]]")
+}
+
+@test
+fn tabSeparatedValuesQuoteNothing() {
+    let tsv = CsvDialect.tsv()
+    expect(read("a\t\"b\"\tc,d\n", CsvDialect(delimiter: 0x09, quote: none, hasHeader: false)) == "[[\"a\", \"\\\"b\\\"\", \"c,d\"]]")
+    expect(Csv.write([["a", "b,\"c\""]], dialect: tsv) == "a\tb,\"c\"\n")
+    expect(CsvDialect.rfc4180().delimiter == 0x2C)
+}
+
+// ---- Streaming ---------------------------------------------------------------
+
+let pieces = "id,note\r\n1,\"a, \"\"quoted\"\"\r\nnote\"\r\n2,plain\r3,\"\"\n\n4,last"
+
+@test(arguments: [1, 2, 3, 4, 5, 7, 11, 64])
+fn aStreamingReaderReadsTheSameInPieces(_ size: Int) throws {
+    let whole = try Csv.parse(pieces, dialect: noHeader)
+    expect(try readInPieces(pieces, size) == whole)
+}
+
+@test
+fn aStreamingReaderWaitsForWhatEndsARecord() throws {
+    var reader = CsvReader.streaming(dialect: noHeader)
+    reader.append([0x61, 0x0D])
+    expect(try !reader.next())
+    reader.append([0x0A, 0x22, 0x62, 0x22])
+    require(try reader.next())
+    expect(reader.record == ["a"])
+    expect(try !reader.next())
+    reader.append([0x22, 0x63, 0x22])
+    expect(try !reader.next())
+    reader.finish()
+    require(try reader.next())
+    expect(reader.record == ["b\"c"])
+    expect(try !reader.next() && reader.isAtEnd)
+}
+
+@test
+fn aCommentIsWaitedForToItsEnd() throws {
+    var reader = CsvReader.streaming(dialect: CsvDialect(hasHeader: false, comment: 0x23))
+    reader.append([0x23, 0x61])
+    expect(try !reader.next())
+    reader.append([0x0A, 0x62])
+    expect(try !reader.next())
+    reader.finish()
+    require(try reader.next())
+    expect(reader.record == ["b"])
+}
+
+@test
+fn errorsInPiecesAreWhereTheyAreInTheWhole() {
+    var reasons: String[>..] = []
+    for size in [1, 3, 100] {
+        do {
+            _ = try readInPieces("a,b\nc,d\n\"e", size)
+        } catch {
+            reasons.append(error.description())
+        }
+    }
+
+    expect(reasons == ["line 3, column 1: a quoted field is not closed", "line 3, column 1: a quoted field is not closed", "line 3, column 1: a quoted field is not closed"])
+}
+
+@test
+fn aReaderReadsFromAStream() throws {
+    var bytes: U8[>..] = []
+    bytes.append(utf8: pieces)
+    var source = MemoryStream(bytes)
+    var reader = CsvReader.streaming(dialect: CsvDialect(flexible: true))
+    var ids: Int[>..] = []
+    while try reader.next(from: &source, upTo: 3) {
+        ids.append(try reader.int(0))
+    }
+
+    expect(ids == [1, 2, 3, 4])
+    expect(reader.header! == ["id", "note"])
+}
+
+// A Reader whose every read fails.
+struct Broken: Reader {
+    mutating fn read(upTo count: Int) throws(IoError) -> U8[>..] {
+        throw IoError.InvalidData(what: "broken")
+    }
+}
+
+@test
+fn aStreamThatCannotBeReadIsAnError() {
+    var source = Broken()
+    var reader = CsvReader.streaming()
+    var failed = false
+    do {
+        _ = try reader.next(from: &source)
+    } catch {
+        failed = error.description().contains("broken")
+    }
+
+    expect(failed)
+}
+
+// ---- Writing -----------------------------------------------------------------
+
+@test(arguments: [
+    ("plain", "plain"), ("", ""), ("a,b", "\"a,b\""), ("say \"hi\"", "\"say \"\"hi\"\"\""), ("two\nlines", "\"two\nlines\""),
+    ("cr\r", "\"cr\r\""), ("a long field of more than sixteen bytes, with a comma", "\"a long field of more than sixteen bytes, with a comma\""),
+    ("a long field of more than sixteen bytes and no specials", "a long field of more than sixteen bytes and no specials"),
+])
+fn aFieldIsQuotedOnlyWhenItMustBe(_ field: String, _ written: String) {
+    var writer = CsvWriter()
+    writer.writeField("x")
+    writer.writeField(field)
+    writer.endRecord()
+    expect(writer.toString() == "x," + written + "\r\n")
+}
+
+@test
+fn anEmptyRecordOfOneFieldIsQuoted() {
+    expect(Csv.write([[""], ["a"], []]) == "\"\"\r\na\r\n\r\n")
+    expect(Csv.write([[""]], dialect: CsvDialect(quoting: .Never)) == "\r\n")
+}
+
+@test
+fn quotingAlwaysQuotesEveryField() {
+    let always = CsvDialect(quoting: .Always, terminator: "\n")
+    expect(Csv.write([["a", "", "b\"c"]], dialect: always) == "\"a\",\"\",\"b\"\"c\"\n")
+}
+
+@test
+fn quotingNeverWritesFieldsAsTheyAre() {
+    expect(Csv.write([["a,b", "c\"d"]], dialect: CsvDialect(quoting: .Never)) == "a,b,c\"d\r\n")
+}
+
+@test
+fn anEscapeIsWrittenBeforeQuotesAndItself() {
+    let backslash = CsvDialect(escape: 0x5C)
+    let written = Csv.write([["a\"b", "c\\d", "e"]], dialect: backslash)
+    expect(written == "\"a\\\"b\",\"c\\\\d\",e\r\n")
+    expect(try! Csv.parse(written, dialect: backslash) == [["a\"b", "c\\d", "e"]])
+}
+
+@test
+fn whatACommentOrTrimmingWouldChangeIsQuoted() {
+    expect(Csv.write([["#a", "#b"]], dialect: CsvDialect(comment: 0x23)) == "\"#a\",#b\r\n")
+    expect(Csv.write([[" a", "b\t", "c"]], dialect: CsvDialect(trim: true)) == "\" a\",\"b\t\",c\r\n")
+}
+
+@test
+fn aWriterFlushesToAStream() throws {
+    var writer = CsvWriter(dialect: CsvDialect(terminator: "\n"))
+    var sink = MemoryStream()
+    writer.writeRecord(["a", "b"])
+    try writer.flush(to: &sink)
+    expect(writer.bytes.isEmpty)
+    writer.writeField("c")
+    writer.endRecord()
+    try writer.flush(to: &sink)
+    expect(sink.bytes == [0x61, 0x2C, 0x62, 0x0A, 0x63, 0x0A])
+}
+
+// Records of fields made of what CSV must quote, and what it need not.
+let anyRecords: Gen<String[>..][>..]> = Gen<String[>..][>..]>((choices) => {
+    let pieces = ["a", "b", ",", "\"", "\n", "\r", "\r\n", " ", "é", "#", "\\", "\t"]
+    var records: String[>..][>..] = []
+    let width = 1 + choices.below(4)
+    for _ in 0..<choices.below(6) {
+        var record: String[>..] = []
+        for _ in 0..<width {
+            var field = ""
+            for _ in 0..<choices.below(5) {
+                field += pieces[choices.below(pieces.count)]
+            }
+
+            record.append(field)
+        }
+
+        records.append(record)
+    }
+
+    return records
+})
+
+@test
+fn whatIsWrittenReadsBackAsItWas() {
+    let dialects = [CsvDialect(hasHeader: false), CsvDialect(escape: 0x5C, hasHeader: false), CsvDialect(hasHeader: false, trim: true, comment: 0x23)]
+    forAll(anyRecords) { records in
+        for dialect in dialects {
+            let written = Csv.write(records, dialect: dialect)
+            expect(try Csv.parse(written, dialect: dialect) == records)
+            expect(try readInPieces(written, 3, dialect) == records)
+        }
+    }
+}
+
+// ---- Typed records -------------------------------------------------------------
+
+let parts: Part[>..] = [
+    Part(sku: "A-1", qty: 3, price: 2.5, size: .Small, fragile: false, note: none),
+    Part(sku: "B, 2", qty: -12, price: 1000, size: .Large, fragile: true, note: "keep \"up\""),
+]
+
+@test
+fn structsAreRecordsUnderAHeader() throws {
+    let text = try Csv.encode(parts)
+    expect(text == "sku,qty,price,size,fragile,note\r\nA-1,3,2.5,Small,false,\r\n\"B, 2\",-12,1000.0,Large,true,\"keep \"\"up\"\"\"\r\n")
+    expect(try Csv.decode(Part[>..].self, from: text) == parts)
+}
+
+@test
+fn aDialectWithoutAHeaderWritesNone() {
+    expect(encoded(parts, CsvDialect(hasHeader: false, terminator: "\n")) == "A-1,3,2.5,Small,false,\n\"B, 2\",-12,1000.0,Large,true,\"keep \"\"up\"\"\"\n")
+}
+
+@test
+fn fieldsAreReadByNameInAnyOrder() throws {
+    let text = "note,fragile,size,price,qty,sku,extra\n,false,Small,2.5,3,A-1,x\n"
+    expect(try Csv.decode(Part[>..].self, from: text) == [parts[0]])
+}
+
+@test
+fn flattenedStructsAndBytesAreFields() throws {
+    let lines: Line[>..] = [Line(id: 1, audit: Audit(by: "kim", count: 2), data: Blob(bytes: [1, 2, 3]))]
+    let text = try Csv.encode(lines)
+    expect(text == "id,by,count,data\r\n1,kim,2,AQID\r\n")
+    expect(try Csv.decode(Line[>..].self, from: text) == lines)
+}
+
+@test
+fn mapsAreRecordsInTheFirstOnesOrder() throws {
+    let rows: [String: Int][>..] = [["a": 1], ["a": 2]]
+    expect(try Csv.encode(rows) == "a\r\n1\r\n2\r\n")
+    let decoded = try Csv.decode([String: Int][>..].self, from: "a,b\n1,2\n")
+    expect(decoded.count == 1 && decoded[0]["a"] == 1 && decoded[0]["b"] == 2 && decoded[0].count == 2)
+}
+
+@test
+fn aMapRecordIsPutInTheHeadersOrder() throws {
+    let encoder = CsvEncoder(dialect: CsvDialect(terminator: "\n"))
+    try encoder.beginSequence(count: none)
+    for keys in [["a", "b"], ["b", "a"], ["a"]] {
+        try encoder.beginMap(count: none)
+        for key in keys {
+            try encoder.encodeKey(key)
+            try encoder.encodeString(key + "!")
+        }
+
+        try encoder.endMap()
+    }
+
+    try encoder.endSequence()
+    expect(try encoder.text() == "a,b\na!,b!\na!,b!\na!,\n")
+}
+
+@test
+fn aFieldTheFirstRecordHasNotIsAnError() throws {
+    let encoder = CsvEncoder()
+    try encoder.beginSequence(count: none)
+    try encoder.beginMap(count: none)
+    try encoder.encodeKey("a")
+    try encoder.encodeInt(1)
+    try encoder.endMap()
+    try encoder.beginMap(count: none)
+    try encoder.encodeKey("b")
+    try encoder.encodeInt(1)
+    var reason = ""
+    do {
+        try encoder.endMap()
+    } catch {
+        reason = error.description()
+    }
+
+    expect(reason == "$: a record has the field 'b', which the first has not")
+}
+
+@test
+fn sequencesAreRecordsWithoutNames() throws {
+    let rows: Int[>..][>..] = [[1, 2], [3, 4]]
+    let text = try Csv.encode(rows, dialect: noHeader)
+    expect(text == "1,2\r\n3,4\r\n")
+    expect(try Csv.decode(Int[>..][>..].self, from: text, dialect: noHeader) == rows)
+    expect(try Csv.decode(String[>..][>..].self, from: "a,b\n1,2\n") == [["1", "2"]])
+}
+
+@test
+fn valuesAloneAreRecordsOfOneField() throws {
+    let values: String[>..] = ["a", "b,c"]
+    expect(try Csv.encode(values) == "a\r\n\"b,c\"\r\n")
+    expect(try Csv.encode(7) == "7\r\n")
+    expect(try Csv.encode(parts[0], dialect: CsvDialect(terminator: "\n")) == "sku,qty,price,size,fragile,note\nA-1,3,2.5,Small,false,\n")
+    expect(try Csv.decode(String[>..][>..].self, from: "a\nb\n", dialect: noHeader) == [["a"], ["b"]])
+}
+
+@test
+fn unsignedIntegersAreFields() throws {
+    let counts: U64[>..][>..] = [[18446744073709551615]]
+    let text = try Csv.encode(counts, dialect: noHeader)
+    expect(text == "18446744073709551615\r\n")
+    expect(try Csv.decode(U64[>..][>..].self, from: text, dialect: noHeader) == counts)
+}
+
+@test(arguments: [
+    ("a struct in a record", "$: the field 'audit' holds a struct or a map: only a flattened one can be in a record"),
+    ("a sequence in a record", "$: a record's field holds a sequence"),
+    ("a case with a payload", "$: the case 'Circle' of Shape carries a payload, which a CSV field cannot hold"),
+])
+fn whatAFieldCannotHoldIsAnError(_ what: String, _ reason: String) {
+    let nested: Nested[>..] = [Nested(id: 1, audit: Audit(by: "a", count: 1))]
+    let listed: Listed[>..] = [Listed(id: 1, tags: ["a"])]
+    let circles: Drawn[>..] = [Drawn(shape: .Circle(radius: 1))]
+    let written = match what {
+        case "a struct in a record"   => encoded(nested)
+        case "a sequence in a record" => encoded(listed)
+        case _                        => encoded(circles)
+    }
+
+    expect(written == reason)
+}
+
+@test
+fn aCaseThatCarriesNothingIsItsName() throws {
+    let drawn: Drawn[>..] = [Drawn(shape: .Empty)]
+    let text = try Csv.encode(drawn)
+    expect(text == "shape\r\nEmpty\r\n")
+    expect(try Csv.decode(Drawn[>..].self, from: text) == drawn)
+    expect(decodeError(Drawn[>..].self, "shape\nSquare\n") == "$[0].shape: no case 'Square'")
+}
+
+@test
+fn anEncoderLeftOpenOrFlatteningAScalarIsAnError() throws {
+    let unfinished = CsvEncoder()
+    try unfinished.beginSequence(count: none)
+    expect((try? unfinished.text()) == none)
+    let flat = CsvEncoder()
+    try flat.beginStruct("Row", count: none)
+    try flat.flattenNext()
+    expect((try? flat.encodeInt(1)) == none)
+    let top = CsvEncoder()
+    try top.flattenNext()
+    expect((try? top.beginStruct("Row", count: none)) == none)
+    let sequence = CsvEncoder()
+    try sequence.flattenNext()
+    expect((try? sequence.beginSequence(count: none)) == none)
+}
+
+@test(arguments: [
+    ("sku,qty,price,size,fragile,note\nA,x,1,Small,true,\n", "$[0].qty: expected an integer, found the field \"x\""),
+    ("sku,qty,price,size,fragile,note\nA,1,x,Small,true,\n", "$[0].price: expected a number, found the field \"x\""),
+    ("sku,qty,price,size,fragile,note\nA,1,1,Small,yes,\n", "$[0].fragile: expected a Bool, found the field \"yes\""),
+    ("sku,qty,price,size,note\nA,1,1,Small,\n", "$[0].fragile: missing"),
+    ("sku,qty\n\"A\n", "line 2, column 1: a quoted field is not closed"),
+])
+fn whatATypeDoesNotTakeIsAnErrorAtItsPath(_ text: String, _ reason: String) {
+    expect(decodeError(Part[>..].self, text) == reason)
+}
+
+@test
+fn aStructNeedsAHeader() {
+    expect(decodeError(Part[>..].self, "A,1\n", noHeader) == "$[0]: expected a record with a header (Part), found a record")
+    expect(decodeError([String: Int][>..].self, "1\n", noHeader) == "$[0]: expected a record with a header, found a record")
+}
+
+@test
+fn aDecoderSaysWhatItHolds() throws {
+    let root = try CsvDecoder.parse("a,b\n1,\n")
+    let row = root.element(0)
+    expect(root.kind == .Sequence && root.path == "$")
+    expect(row.kind == .Map && row.path == "$[0]")
+    expect(row.field("a").kind == .String && row.field("a").path == "$[0].a")
+    expect(row.field("b").kind == .Null && row.field("b").isNull)
+    expect(row.field("c").kind == .Missing && row.field("c").isMissing && !row.hasField("c") && row.hasField("a"))
+    expect(row.element(1).path == "$[0][1]")
+    expect(row.element(5).isMissing && root.element(3).isMissing && root.element(-1).isMissing)
+    expect(row.element(0).element(0).isMissing)
+    expect(root.casePayload().isMissing)
+    let plain = try CsvDecoder.parse("1,2\n", dialect: noHeader)
+    expect(plain.element(0).kind == .Sequence)
+    expect(plain.element(0).field("a").isMissing)
+}
+
+@test
+fn aDecoderOfTheWrongKindSaysWhatItFound() throws {
+    let root = try CsvDecoder.parse("a,b\n1,x\n")
+    let row = root.element(0)
+    var reasons: String[>..] = []
+    for attempt in 0..<9 {
+        do {
+            _ = match attempt {
+                case 0 => "\(try root.decodeString())"
+                case 1 => "\(try row.decodeInt())"
+                case 2 => "\(try row.field("b").decodeUInt())"
+                case 3 => "\(try row.field("b").decodeBytes())"
+                case 4 => "\(try row.field("a").decodeSequence().count)"
+                case 5 => "\(try row.field("z").decodeBool())"
+                case 6 => "\(try row.field("a").decodeMap().count)"
+                case 7 => try row.caseName()
+                case _ => "\(try root.element(4).decodeSequence().count)"
+            }
+        } catch {
+            reasons.append(error.description())
+        }
+    }
+
+    expect(reasons == [
+        "$: expected a string, found the records",
+        "$[0]: expected an integer, found a record",
+        "$[0].b: expected an unsigned integer, found the field \"x\"",
+        "$[0].b: expected bytes as base64, found the field \"x\"",
+        "$[0].a: expected a sequence, found the field \"1\"",
+        "$[0].z: missing",
+        "$[0].a: expected a record with a header, found the field \"1\"",
+        "$[0]: expected a case's name, found a record",
+        "$[4]: missing",
+    ])
+    expect(row.invalid("no").description() == "$[0]: no")
+    expect(row.unknownCase("X").description() == "$[0]: no case 'X'")
+}
+
+@test
+fn aDecoderLeavesOutWhatIsExcluded() throws {
+    let row = try CsvDecoder.parse("a,b,c\n1,2,3\n").element(0)
+    let rest = row.excluding(["a"]).excluding(["c"])
+    let keys = try rest.decodeMap().map({ $0.key })
+    expect(keys == ["b"])
+    expect(rest.field("a").isMissing && !rest.field("b").isMissing)
+}
+
+@test
+fn aShortRecordHasNoFieldPastItsEnd() throws {
+    let row = try CsvDecoder.parse("a,b\n1\n", dialect: CsvDialect(flexible: true)).element(0)
+    expect(row.field("b").isMissing)
+    expect(try row.decodeMap().count == 1)
+}
+
+// Bytes given to a task a chunk at a time; an empty chunk fails the read.
+final class AsyncChunks: AsyncReader {
+    var left: U8[>..][>..]
+
+    init(_ chunks: String[>..]) {
+        left = []
+        for chunk in chunks {
+            var bytes: U8[>..] = []
+            bytes.append(utf8: chunk)
+            left.append(bytes)
+        }
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if left.isEmpty {
+            return []
+        }
+
+        let first = left[0]
+        var rest: U8[>..][>..] = []
+        for chunk in left[1..<left.count] {
+            rest.append(chunk)
+        }
+
+        left = rest
+        if first.isEmpty {
+            throw IoError.Interrupted
+        }
+
+        return first
+    }
+}
+
+@test
+fn aReaderReadsFromATask() async throws {
+    let source = AsyncChunks(["id,na", "me\n1,\"a\nb", "\"\n2,c"])
+    var reader = CsvReader.streaming()
+    var names: String[>..] = []
+    while try await reader.next(from: source) {
+        names.append(reader.field(named: "name")!)
+    }
+
+    expect(names == ["a\nb", "c"])
+}
+
+@test
+fn aTaskThatCannotReadIsAnError() async {
+    var reader = CsvReader.streaming()
+    let failing = AsyncChunks(["a,b\n1", ""])
+    await expectThrows(saying: IoError.Interrupted.description()) {
+        while try await reader.next(from: failing) { }
+    }
+}

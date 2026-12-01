@@ -1,0 +1,165 @@
+module Sable.Serialize
+
+import Sable.IO
+
+/// CSV written a field at a time into bytes it holds until they are taken
+/// (`toString`, `bytes`) or flushed to a Writer. A field is quoted as the
+/// dialect's `quoting` says — by default only when it must be to read back
+/// as itself — and a quote in it written twice, or escaped where the
+/// dialect has an escape.
+///
+/// ```sable
+/// var writer = CsvWriter()
+/// writer.writeRecord(["name", "note"])
+/// writer.writeField("bolt")
+/// writer.writeField("say \"hi\", twice")
+/// writer.endRecord()
+/// assert(writer.toString() == "name,note\r\nbolt,\"say \"\"hi\"\", twice\"\r\n")
+/// ```
+public struct CsvWriter {
+    var written: U8[>..] = []
+    let dialect: CsvDialect
+    let quote: Int
+    let escape: Int
+    let comment: Int
+    var terminator: U8[>..] = []
+
+    // How many fields the open record has, and where it begins.
+    var fields: Int = 0
+    var recordStart: Int = 0
+
+    /// A writer that has written nothing.
+    public init(dialect: CsvDialect = CsvDialect()) {
+        self.dialect = dialect
+        self.quote = dialect.quoteByte
+        self.escape = dialect.escapeByte == dialect.quoteByte ? -1 : dialect.escapeByte
+        self.comment = dialect.commentByte
+        terminator.append(utf8: dialect.terminator)
+    }
+
+    /// The bytes written and not yet flushed.
+    public var bytes: U8[>..] => written
+
+    /// The text written and not yet flushed.
+    public fn toString() -> String {
+        // Fields are Strings, and what is put around them ASCII.
+        unsafe {
+            return String.fromUtf8Unchecked(written)
+        }
+    }
+
+    /// Writes what it holds to the writer, and lets it go; a record still
+    /// open goes on in what is written next.
+    public mutating fn flush<W: Writer>(to writer: inout W) throws(IoError) {
+        try writer.write(written)
+        written.removeAll(keepingCapacity: true)
+        recordStart = 0
+    }
+
+    /// The next field of the record.
+    public mutating fn writeField(_ text: String) {
+        if fields > 0 {
+            written.append(dialect.delimiter)
+        } else {
+            recordStart = written.count
+        }
+
+        fields += 1
+        let start = written.count
+        written.append(utf8: text)
+        if quote < 0 || dialect.quoting == .Never {
+            return
+        }
+
+        if dialect.quoting == .Always || needsQuotes(written[start..<written.count]) {
+            // Written again, between quotes: what is rare is slow.
+            let field = written[start..<written.count].toArray()
+            written.removeLast(written.count - start)
+            writeQuoted(field)
+        }
+    }
+
+    /// The fields as a record of their own.
+    public mutating fn writeRecord(_ record: String[:]) {
+        for field in record {
+            writeField(field)
+        }
+
+        endRecord()
+    }
+
+    /// Ends the record: the next field begins another. A record of one
+    /// empty field is written `""`, which a blank line would not be.
+    public mutating fn endRecord() {
+        if fields == 1 && written.count == recordStart && quote >= 0 && dialect.quoting != .Never {
+            written.append(U8.truncating(quote))
+            written.append(U8.truncating(quote))
+        }
+
+        written.append(contentsOf: terminator)
+        fields = 0
+    }
+
+    // Whether the field would not read back as itself unquoted.
+    fn needsQuotes(_ bytes: U8[:]) -> Bool {
+        let count = bytes.count
+        if count == 0 {
+            return false
+        }
+
+        if fields == 1 && Int(bytes[0]) == comment {
+            return true
+        }
+
+        if dialect.trim && (bytes[0] == 0x20 || bytes[0] == 0x09 || bytes[count - 1] == 0x20 || bytes[count - 1] == 0x09) {
+            return true
+        }
+
+        let delimiter = dialect.delimiter
+        let quoted = U8.truncating(quote)
+        let escaped = escape < 0 ? quoted : U8.truncating(escape)
+        var i = 0
+        while i + 16 <= count {
+            let v = SIMD<U8, 16>.load(from: bytes, at: i)
+            let found = v.lanesEqual(SIMD<U8, 16>(repeating: delimiter)) | v.lanesEqual(SIMD<U8, 16>(repeating: quoted))
+            let more = v.lanesEqual(SIMD<U8, 16>(repeating: escaped)) | v.lanesEqual(SIMD<U8, 16>(repeating: 0x0A)) | v.lanesEqual(SIMD<U8, 16>(repeating: 0x0D))
+            if (found | more).anyTrue {
+                return true
+            }
+
+            i += 16
+        }
+
+        while i < count {
+            let byte = bytes[i]
+            if byte == delimiter || byte == quoted || byte == escaped || byte == 0x0A || byte == 0x0D {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    // The field between quotes, each quote in it written twice or escaped,
+    // and each escape escaped.
+    mutating fn writeQuoted(_ bytes: U8[:]) {
+        let quoted = U8.truncating(quote)
+        written.append(quoted)
+        var run = 0
+        while true {
+            let stop = csvQuoteStop(bytes, run, quoted, escape)
+            written.append(contentsOf: bytes[run..<stop])
+            if stop == bytes.count {
+                break
+            }
+
+            written.append(escape < 0 ? quoted : U8.truncating(escape))
+            written.append(bytes[stop])
+            run = stop + 1
+        }
+
+        written.append(quoted)
+    }
+}

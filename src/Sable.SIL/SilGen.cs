@@ -484,7 +484,7 @@ public sealed partial class SilGen {
                         _subscriptSetters[subscript] = accessor;
                     }
                 } else {
-                    (accessor.IsMutating ? _subscriptSetters : _subscriptGetters)[subscript] = accessor;
+                    (SemanticModel.IsModify(accessor) ? _subscriptModifies : accessor.IsMutating ? _subscriptSetters : _subscriptGetters)[subscript] = accessor;
                     functions.Add(new(accessor, null, model));
                 }
             }
@@ -589,13 +589,14 @@ public sealed partial class SilGen {
                         continue;
                     }
 
-                    if (accessor.Keyword.Kind is not (SyntaxKind.GetKeyword or SyntaxKind.SetKeyword)
+                    var isModify = SyntaxFacts.IsModifyAccessor(accessor.Keyword);
+                    if (accessor.Keyword.Kind is not (SyntaxKind.GetKeyword or SyntaxKind.SetKeyword) && !isModify
                         || (Unchecked(tree) ? model.GetAccessorDeclaration(accessor) : model.GetAccessorSymbol(accessor))
                             is not { } function) {
                         continue;
                     }
 
-                    (accessor.Keyword.Kind == SyntaxKind.GetKeyword ? _subscriptGetters : _subscriptSetters)[subscript] = function;
+                    (isModify ? _subscriptModifies : accessor.Keyword.Kind == SyntaxKind.GetKeyword ? _subscriptGetters : _subscriptSetters)[subscript] = function;
                     functions.Add(new(function, accessor, model));
                 }
             }
@@ -1440,6 +1441,11 @@ public sealed partial class SilGen {
     internal FunctionSymbol? SubscriptGetter(FunctionSymbol subscript) => _subscriptGetters.GetValueOrDefault(subscript);
 
     internal FunctionSymbol? SubscriptSetter(FunctionSymbol subscript) => _subscriptSetters.GetValueOrDefault(subscript);
+
+    /// <summary>A subscript's <c>modify</c>, which changing part of what it gives goes through; null when it has none.</summary>
+    readonly Dictionary<FunctionSymbol, FunctionSymbol> _subscriptModifies = [];
+
+    internal FunctionSymbol? SubscriptModify(FunctionSymbol subscript) => _subscriptModifies.GetValueOrDefault(subscript);
 
     /// <summary>The type a member belongs to, whether declared in it or in an extension of it.</summary>
     internal static NamedTypeSymbol? OwnerOf(FunctionSymbol symbol) => Owner(symbol);
@@ -8483,6 +8489,96 @@ public sealed partial class SilGen {
             return EndEvaluated(evaluated, EvaluateTargetOnce(assignment, evaluated) ? AssignmentHere(assignment) : null);
         }
 
+        /// <summary>
+        ///     A compound assignment to part of what a subscript with a 'modify'
+        ///     gives, <c>counts[word, default: 0] += 1</c>: what the operator
+        ///     combines with the target — the right side — and the place. Null
+        ///     for any other, or one whose right side is evaluated only
+        ///     sometimes (<c>??=</c>), which reads and stores as an assignment does.
+        /// </summary>
+        (List<BoundExpression> Operands, BoundExpression Place)? ModifiedInPlace(BoundAssignment assignment) {
+            if (assignment.Syntax is not AssignmentExpressionSyntax { OperatorToken.Kind: not SyntaxKind.EqualsToken }
+                || !ThroughModify(assignment.Target)) {
+                return null;
+            }
+
+            var operands = new List<BoundExpression>();
+            return Spine(assignment.Value) ? (operands, assignment.Target) : null;
+
+            // True when the node is the target, or combines it — once — with
+            // operands that are evaluated whatever it is.
+            bool Spine(BoundNode node) {
+                if (ReferenceEquals(node, assignment.Target)) {
+                    return true;
+                }
+
+                if (node is not (BoundConversion or BoundCall { Receiver: null } or BoundBinaryOperator {
+                        OperatorKind: not (BinaryOperatorKind.LogicalAnd or BinaryOperatorKind.LogicalOr or BinaryOperatorKind.Coalesce)
+                    })) {
+                    return false;
+                }
+
+                var found = false;
+                foreach (var child in node.Children) {
+                    if (!found && Contains(child, assignment.Target)) {
+                        if (!Spine(child)) {
+                            return false;
+                        }
+
+                        found = true;
+                    } else if (child is BoundExpression operand && LowerType(Sub(operand.Type)) is not null) {
+                        operands.Add(operand);
+                    } else {
+                        return false;
+                    }
+                }
+
+                return found;
+            }
+
+            static bool Contains(BoundNode node, BoundExpression target) =>
+                ReferenceEquals(node, target) || node.Children.Any(child => child is not null && Contains(child, target));
+        }
+
+        /// <summary>
+        ///     The right side first — as an inout argument's access begins once
+        ///     the call's other arguments are evaluated — then the place, whose
+        ///     value is read, combined and stored back where it is.
+        /// </summary>
+        SilValue? CompoundInPlace(BoundAssignment assignment, List<BoundExpression> operands, BoundExpression target) {
+            var evaluated = new List<BoundExpression>();
+            foreach (var operand in operands) {
+                if (_evaluated.ContainsKey(operand)) {
+                    continue;
+                }
+
+                if (Expression(operand) is not { } value) {
+                    return EndEvaluated(evaluated, null);
+                }
+
+                _evaluated[operand] = Hold(Owned(value));
+                evaluated.Add(operand);
+            }
+
+            var borrows = new List<SilValue>();
+            if (PlaceOf(target, borrows, []) is not { Type: AddressType { Pointee: var pointee } } address) {
+                EndAll(borrows);
+                return EndEvaluated(evaluated, null);
+            }
+
+            BeginDeferred(borrows);
+            var current = Emit(new LoadInst(address, pointee.IsTrivial ? LoadKind.Trivial : LoadKind.Copy));
+            _evaluated[target] = Hold(current);
+            evaluated.Add(target);
+            var combined = Expression(assignment.Value);
+            if (combined is not null) {
+                Emit(new StoreInst(AsFunction(Owned(combined), pointee), address, StoreKind.Assign));
+            }
+
+            EndAll(borrows);
+            return EndEvaluated(evaluated, combined is null ? null : UnitValue.Instance);
+        }
+
         SilValue? AssignmentHere(BoundAssignment assignment) {
             if (assignment.Target is BoundFieldAccess { Receiver: { } chainedFrom } chainedTarget
                 && IsChainedThrough(chainedFrom, chainedTarget.Field)) {
@@ -8508,6 +8604,12 @@ public sealed partial class SilGen {
             // 'c[i] = v' for C: MutableCollection, C an array: the array's own element.
             if (assignment.Target is BoundIndexAccess indexTarget && AsArrayIndexing(indexTarget) is { } arrayTarget) {
                 return Assignment(new BoundAssignment(assignment.Syntax, arrayTarget, assignment.Value));
+            }
+
+            // 'counts[word, default: 0] += 1' through the subscript's 'modify':
+            // the value is changed where it is kept, one access.
+            if (ModifiedInPlace(assignment) is var (operands, place)) {
+                return CompoundInPlace(assignment, operands, place);
             }
 
             // 'grid[x, y] = v': a call to the subscript's setter, which takes
@@ -8572,7 +8674,7 @@ public sealed partial class SilGen {
             }
 
             var borrows = new List<SilValue>();
-            if (Address(assignment.Target, borrows) is not { } address) {
+            if (PlaceOf(assignment.Target, borrows, []) is not { } address) {
                 return null;
             }
 
@@ -8942,6 +9044,10 @@ public sealed partial class SilGen {
                 return Emit(new GlobalAddrInst(globalName, globalType));
             }
 
+            if (_placed.Count > 0 && _placed.TryGetValue(target, out var placedAt)) {
+                return placedAt;
+            }
+
             switch (target) {
                 case BoundLocalAccess local:
                     return LocalAddress(local.Local, local.Syntax, borrows);
@@ -9031,7 +9137,13 @@ public sealed partial class SilGen {
                     return Emit(new BuiltinInst("array_element_addr", SilType.Address(elementType), array, index));
                 }
 
-                // Part of what a subscript gives: 'groups[key, default: []].append(v)'.
+                // Part of what a subscript gives, where its 'modify' keeps it:
+                // 'groups[key, default: []].append(v)', one access.
+                case BoundIndexAccess { Subscript: { } subscript } subscripted when AsArrayIndexing(subscripted) is null && _modifying > 0
+                    && generator.SubscriptModify(SubscriptWitness(subscript, subscripted.Receiver)) is { } modify:
+                    return ModifiedPlace(subscripted, modify, borrows);
+
+                // Part of what a subscript gives, read out and set back.
                 case BoundIndexAccess { Subscript: { } subscript } subscripted when AsArrayIndexing(subscripted) is null
                     && generator.SubscriptSetter(SubscriptWitness(subscript, subscripted.Receiver)) is { } subscriptSetter:
                     return SubscriptForWriteBack(subscripted, subscriptSetter, borrows);
@@ -9043,6 +9155,171 @@ public sealed partial class SilGen {
                     return Missing(target, $"storing to '{Describe(target.Syntax)}'");
             }
         }
+
+        /// <summary>
+        ///     Above zero while a place is worked out whose use runs nothing
+        ///     that could reach it (<see cref="PlaceOf" />): part of what a
+        ///     subscript with a 'modify' gives is then referred to where it is.
+        ///     Anywhere else it is read out by the getter and set back.
+        /// </summary>
+        int _modifying;
+
+        /// <summary>A receiver whose place is worked out already, for the call that takes it there (<see cref="ModifiedPlace" />).</summary>
+        readonly Dictionary<BoundExpression, SilValue> _placed = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>
+        ///     Where a place is, for a use that evaluates <paramref name="others" />
+        ///     while it is held: through a subscript's 'modify' when nothing
+        ///     evaluated after the reference is made — those, and the indices
+        ///     along the place — can reach what it refers into.
+        /// </summary>
+        SilValue? PlaceOf(BoundExpression place, List<SilValue> borrows, IEnumerable<BoundExpression> others) {
+            var modifying = Modifies(place, others);
+            _modifying += modifying ? 1 : 0;
+            try {
+                return Address(place, borrows);
+            } finally {
+                _modifying -= modifying ? 1 : 0;
+            }
+        }
+
+        /// <summary>
+        ///     Whether a place is reached through a subscript's 'modify', and
+        ///     nothing evaluated while the reference it gives is held — the
+        ///     <paramref name="others" />, and the indices along the place
+        ///     outside the first 'modify' — can reach what it refers into.
+        /// </summary>
+        bool Modifies(BoundExpression place, IEnumerable<BoundExpression> others) {
+            if (!ThroughModify(place)) {
+                return false;
+            }
+
+            // The indices of the place's parts, outermost first, up to the
+            // innermost 'modify', whose own are evaluated before it gives anything.
+            var after = new List<BoundExpression>();
+            var outer = new List<BoundExpression>();
+            for (var at = place; ;) {
+                switch (at) {
+                    case BoundIndexAccess index:
+                        if (index.Subscript is { } subscript && AsArrayIndexing(index) is null
+                            && generator.SubscriptModify(SubscriptWitness(subscript, index.Receiver)) is not null) {
+                            after.AddRange(outer);
+                        }
+
+                        outer.AddRange(index.Indices);
+                        at = index.Receiver;
+                        continue;
+                    case BoundFieldAccess { Receiver: { } receiver }:
+                        at = receiver;
+                        continue;
+                    case BoundTupleElementAccess element:
+                        at = element.Receiver;
+                        continue;
+                    case BoundConversion conversion:
+                        at = conversion.Operand;
+                        continue;
+                }
+
+                break;
+            }
+
+            return LeavesAlone(place, [..others, ..after]);
+        }
+
+        /// <summary>
+        ///     Where a subscript's <c>modify</c> keeps the value: the call, given
+        ///     the receiver where it is, gives a reference into it, which the
+        ///     caller changes in place. The receiver's own access — an object's
+        ///     field, a box — is held in <paramref name="borrows" /> until the
+        ///     caller is done with the place, as an array element's is.
+        /// </summary>
+        SilValue? ModifiedPlace(BoundIndexAccess subscripted, FunctionSymbol modify, List<SilValue> borrows) {
+            var receiver = subscripted.Receiver;
+            var placed = receiver is not BoundSelfAccess && Sub(receiver.Type).TypeKind is not (TypeKind.Class or TypeKind.Actor);
+            if (placed) {
+                if (Address(receiver, borrows) is not { } address) {
+                    return null;
+                }
+
+                _placed[receiver] = address;
+            }
+
+            var call = new BoundCall(subscripted.Syntax, receiver, modify, subscripted.Indices, new ReferenceTypeSymbol(subscripted.Type)) {
+                Substitution = subscripted.Substitution
+            };
+
+            // The indices are evaluated as any arguments are: a place in them is not this one's.
+            var modifying = _modifying;
+            _modifying = 0;
+            try {
+                return Expression(call);
+            } finally {
+                _modifying = modifying;
+                if (placed) {
+                    _placed.Remove(receiver);
+                }
+            }
+        }
+
+        /// <summary>
+        ///     Whether evaluating <paramref name="others" />, after a place in
+        ///     <paramref name="place" />'s root is referred to and before it is
+        ///     used, cannot reach the root. A local no closure captured, or an
+        ///     inout parameter, is reached only by its name, so anything that
+        ///     does not name it leaves it alone; anything else — self, an
+        ///     object's field, a global — any code may reach, so only literals
+        ///     and plain reads of locals and parameters do.
+        /// </summary>
+        bool LeavesAlone(BoundExpression place, IEnumerable<BoundExpression> others) {
+            var root = RootOf(place);
+            if (root is LocalSymbol local && (_boxed.Contains(local) || closure?.Captures.ContainsKey(local) == true)) {
+                root = null;
+            }
+
+            return root is null
+                ? others.All(IsPlainRead)
+                : others.All(e => !Names(e, root));
+
+            static bool IsPlainRead(BoundExpression expression) =>
+                expression switch {
+                    BoundLiteral or BoundLocalAccess or BoundParameterAccess => true,
+                    BoundConversion { ConversionKind: ConversionKind.Identity or ConversionKind.LiteralTyping or ConversionKind.OptionalWrap } conversion => IsPlainRead(conversion.Operand),
+                    _ => false,
+                };
+
+            static bool Names(BoundNode node, Symbol root) =>
+                node switch {
+                    BoundLocalAccess access => ReferenceEquals(access.Local, root),
+                    BoundParameterAccess access => ReferenceEquals(access.Parameter, root),
+                    _ => node.Children.Any(child => child is not null && Names(child, root)),
+                };
+
+            // The local or parameter a place is part of; null for self's, an object's or a global's.
+            static Symbol? RootOf(BoundExpression expression) =>
+                expression switch {
+                    BoundLocalAccess access => access.Local,
+                    BoundParameterAccess access => access.Parameter.Modifier == ParameterModifier.InOut ? access.Parameter : null,
+                    BoundFieldAccess { Receiver: { } receiver } when !receiver.Type.IsReferenceType => RootOf(receiver),
+                    BoundIndexAccess index when !index.Receiver.Type.IsReferenceType => RootOf(index.Receiver),
+                    BoundTupleElementAccess element => RootOf(element.Receiver),
+                    BoundConversion { ConversionKind: ConversionKind.Identity } conversion => RootOf(conversion.Operand),
+                    BoundConversion { IsForceUnwrap: true } unwrap => RootOf(unwrap.Operand),
+                    _ => null,
+                };
+        }
+
+        /// <summary>Whether a place is part of what a subscript with a 'modify' gives.</summary>
+        bool ThroughModify(BoundExpression place) =>
+            place switch {
+                BoundIndexAccess { Subscript: { } subscript } subscripted when AsArrayIndexing(subscripted) is null
+                    && generator.SubscriptModify(SubscriptWitness(subscript, subscripted.Receiver)) is not null => true,
+                BoundFieldAccess { Receiver: { } receiver } => ThroughModify(receiver),
+                BoundIndexAccess index => ThroughModify(index.Receiver),
+                BoundTupleElementAccess element => ThroughModify(element.Receiver),
+                BoundConversion { ConversionKind: ConversionKind.Identity } conversion => ThroughModify(conversion.Operand),
+                BoundConversion { IsForceUnwrap: true } unwrap => ThroughModify(unwrap.Operand),
+                _ => false,
+            };
 
         /// <summary>
         ///     What a subscript gives has no address to change part of it at,
@@ -11901,7 +12178,14 @@ public sealed partial class SilGen {
             if (HasSelf(callee) || superInit) {
                 SilValue? self;
                 if (type.Parameters[0] is AddressType) {
-                    self = call.Receiver is null or BoundSelfAccess ? _selfAddress : Address(call.Receiver, borrows);
+                    if (call.Receiver is null or BoundSelfAccess) {
+                        self = _selfAddress;
+                    } else {
+                        // Part of what a subscript's 'modify' gives, changed
+                        // where it is when the arguments cannot reach it.
+                        self = PlaceOf(call.Receiver, borrows, call.Arguments);
+                    }
+
                     if (self is not null) {
                         self = AsMutableSliceReceiver(call, self, type.Parameters[0], borrows);
                     }
@@ -12062,7 +12346,8 @@ public sealed partial class SilGen {
 
                 // An inout or out argument passes where it is; the rest are borrowed.
                 if (i < callee.Parameters.Length && callee.Parameters[i].Modifier is ParameterModifier.InOut or ParameterModifier.Out) {
-                    if (InoutArgument(call.Arguments[i], borrows) is not { } address) {
+                    var at = i;
+                    if (InoutArgument(call.Arguments[i], borrows, call.Receiver is null or BoundSelfAccess ? call.Arguments.Where((_, j) => j != at) : null) is not { } address) {
                         return null;
                     }
 

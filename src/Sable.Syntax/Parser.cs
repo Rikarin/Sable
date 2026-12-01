@@ -2261,6 +2261,10 @@ internal sealed class Parser {
     ///     inside the brace. None of these keywords is a valid expression, so the
     ///     test is safe to apply everywhere.
     /// </remarks>
+    /// <summary>A subscript's <c>modify</c>: the identifier, in its accessor list.</summary>
+    internal static bool IsModifyAccessor(GreenToken token) =>
+        token.Kind == SyntaxKind.IdentifierToken && token.Text == SyntaxFacts.ModifyAccessorName;
+
     bool IsAccessorBlockAhead() =>
         Peek(1).Kind is SyntaxKind.GetKeyword
             or SyntaxKind.SetKeyword
@@ -4562,10 +4566,13 @@ internal sealed class Parser {
         var attributes = ParseAttributes();
         var modifiers = ParseModifiers();
 
+        // 'modify' is a word only here, where it names an accessor: elsewhere
+        // it is an identifier, as Dictionary's 'modify(_:default:_:)' is.
         var keyword = Current.Kind is SyntaxKind.GetKeyword
             or SyntaxKind.SetKeyword
             or SyntaxKind.WillSetKeyword
             or SyntaxKind.DidSetKeyword
+            || IsModifyAccessor(Current)
             ? EatToken()
             : EatToken(SyntaxKind.GetKeyword);
 

@@ -1305,6 +1305,15 @@ public sealed partial class Compilation {
         // Each accessor has a body, unless the property is a requirement or
         // something supplies one: a builtin, the compiler, or 'field'.
         foreach (var accessor in declaration.Accessors?.Accessors ?? []) {
+            if (SyntaxFacts.IsModifyAccessor(accessor.Keyword)) {
+                ReportDeclaration(
+                    ErrorCode.ERR_InvalidModifyAccessor,
+                    accessor.Keyword.Span,
+                    $"'modify' is a subscript's: '{name}' is changed in place through its storage, or by its 'get' and 'set'"
+                );
+                continue;
+            }
+
             if (accessor is { Body: null, ExpressionBody: null }
                 && !(field.BackingField is not null && accessor.Keyword.Kind is SyntaxKind.GetKeyword or SyntaxKind.SetKeyword)) {
                 RequireBody(declaration, accessor.Keyword.Span, declaration.Attributes, declaration.Modifiers, container, $"the '{accessor.Keyword.Text}' of '{name}'");
@@ -1320,6 +1329,43 @@ public sealed partial class Compilation {
     ///     'abstract' method, or one whose body the compiler or a foreign
     ///     library supplies.
     /// </summary>
+    /// <summary>
+    ///     A subscript's <c>modify</c> gives a reference to the value its
+    ///     <c>get</c> reads and its <c>set</c> writes, so it is written with
+    ///     both, once, in a type's own subscript, and does not wait.
+    /// </summary>
+    void CheckModify(SubscriptDeclarationSyntax declaration, Symbol container) {
+        if (declaration.Accessors is not { } list) {
+            return;
+        }
+
+        var modifies = list.Accessors.Where(static a => SyntaxFacts.IsModifyAccessor(a.Keyword)).ToList();
+        if (modifies.Count == 0) {
+            return;
+        }
+
+        var modify = modifies[0];
+        string? wrong = null;
+        if (modifies.Count > 1) {
+            wrong = "a subscript has one 'modify'";
+        } else if (container is NamedTypeSymbol { TypeKind: TypeKind.Protocol }) {
+            wrong = "a protocol's subscript is changed through its 'get' and 'set': 'modify' is how a type keeps its value, which a protocol does not say";
+        } else if (declaration.Modifiers.Any(SyntaxKind.StaticKeyword)) {
+            wrong = "a static subscript has no value to give a reference into";
+        } else if (!list.Accessors.Any(static a => a.Keyword.Kind == SyntaxKind.GetKeyword)
+                   || !list.Accessors.Any(static a => a.Keyword.Kind == SyntaxKind.SetKeyword)) {
+            wrong = "a subscript with a 'modify' has a 'get' and a 'set' too: reading calls the one, storing the other, and changing part of the value 'modify'";
+        } else if (modify.Modifiers.Any(SyntaxKind.AsyncKeyword) || modify.Modifiers.Any(SyntaxKind.MutatingKeyword) || modify.Modifiers.Any(SyntaxKind.NonmutatingKeyword)) {
+            wrong = "'modify' is written alone: it is mutating, and does not wait";
+        } else if (!modify.OpenParenToken.IsNone) {
+            wrong = "'modify' takes no value: it gives a reference to the value where it is kept";
+        }
+
+        if (wrong is not null) {
+            ReportDeclaration(ErrorCode.ERR_InvalidModifyAccessor, modify.Keyword.Span, wrong);
+        }
+    }
+
     void RequireBody(SyntaxNode declaration, TextSpan at, SyntaxList<AttributeSyntax> attributes, SyntaxTokenList modifiers, Symbol container, string what) {
         // A declaration the parser could not make sense of may have lost
         // the body it was written with; that error has been given.
@@ -1718,6 +1764,8 @@ public sealed partial class Compilation {
                 RequireBody(declaration, accessor.Keyword.Span, declaration.Attributes, declaration.Modifiers, container, $"the '{accessor.Keyword.Text}' of this subscript");
             }
         }
+
+        CheckModify(declaration, container);
 
         // A protocol's 'subscript(i: Index) -> Element { get }' is a
         // requirement, which a conformer has to meet, as a method's is.

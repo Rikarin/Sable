@@ -1,0 +1,368 @@
+module Sable.Serialize.Protobuf
+
+// The well-known types of google/protobuf/*.proto, as protoc describes them:
+// every ProtoRegistry has them, and ProtoJson writes and reads each in the
+// form the JSON mapping gives it.
+
+fn protoWellKnownMessages() -> ProtoMessageDescriptor[>..] {
+    let wkt = "google.protobuf."
+    var all: ProtoMessageDescriptor[>..] = [
+        ProtoMessageDescriptor(wkt + "Any", fields: [
+            ProtoField(number: 1, name: "type_url", type: .String),
+            ProtoField(number: 2, name: "value", type: .Bytes),
+        ]),
+        ProtoMessageDescriptor(wkt + "Timestamp", fields: [
+            ProtoField(number: 1, name: "seconds", type: .Int64),
+            ProtoField(number: 2, name: "nanos", type: .Int32),
+        ]),
+        ProtoMessageDescriptor(wkt + "Duration", fields: [
+            ProtoField(number: 1, name: "seconds", type: .Int64),
+            ProtoField(number: 2, name: "nanos", type: .Int32),
+        ]),
+        ProtoMessageDescriptor(wkt + "FieldMask", fields: [ProtoField(number: 1, name: "paths", type: .String, isRepeated: true)]),
+        ProtoMessageDescriptor(wkt + "Empty", fields: []),
+        ProtoMessageDescriptor(wkt + "Struct", fields: [ProtoField(number: 1, name: "fields", type: .Message, typeName: wkt + "Struct.FieldsEntry", isRepeated: true)]),
+        ProtoMessageDescriptor(wkt + "Struct.FieldsEntry", fields: [
+            ProtoField(number: 1, name: "key", type: .String),
+            ProtoField(number: 2, name: "value", type: .Message, typeName: wkt + "Value"),
+        ], isMapEntry: true),
+        ProtoMessageDescriptor(wkt + "Value", fields: [
+            ProtoField(number: 1, name: "null_value", type: .Enum, typeName: wkt + "NullValue", oneof: "kind"),
+            ProtoField(number: 2, name: "number_value", type: .Double, oneof: "kind"),
+            ProtoField(number: 3, name: "string_value", type: .String, oneof: "kind"),
+            ProtoField(number: 4, name: "bool_value", type: .Bool, oneof: "kind"),
+            ProtoField(number: 5, name: "struct_value", type: .Message, typeName: wkt + "Struct", oneof: "kind"),
+            ProtoField(number: 6, name: "list_value", type: .Message, typeName: wkt + "ListValue", oneof: "kind"),
+        ]),
+        ProtoMessageDescriptor(wkt + "ListValue", fields: [ProtoField(number: 1, name: "values", type: .Message, typeName: wkt + "Value", isRepeated: true)]),
+    ]
+    let wrappers: (String, ProtoFieldType)[>..] = [
+        ("DoubleValue", .Double), ("FloatValue", .Float), ("Int64Value", .Int64), ("UInt64Value", .UInt64), ("Int32Value", .Int32),
+        ("UInt32Value", .UInt32), ("BoolValue", .Bool), ("StringValue", .String), ("BytesValue", .Bytes),
+    ]
+    for (name, type) in wrappers {
+        all.append(ProtoMessageDescriptor(wkt + name, fields: [ProtoField(number: 1, name: "value", type: type)]))
+    }
+
+    return all
+}
+
+// Whether the type is one of the wrappers, which JSON writes as the value
+// it wraps.
+fn protoIsWrapper(_ fullName: String) -> Bool {
+    return match fullName {
+        case "google.protobuf.DoubleValue" => true
+        case "google.protobuf.FloatValue"  => true
+        case "google.protobuf.Int64Value"  => true
+        case "google.protobuf.UInt64Value" => true
+        case "google.protobuf.Int32Value"  => true
+        case "google.protobuf.UInt32Value" => true
+        case "google.protobuf.BoolValue"   => true
+        case "google.protobuf.StringValue" => true
+        case "google.protobuf.BytesValue"  => true
+        case _                             => false
+    }
+}
+
+// Whether JSON writes the type other than as an object of its fields: in
+// an Any, it is the member "value".
+fn protoHasSpecialJson(_ fullName: String) -> Bool {
+    return protoIsWrapper(fullName) || fullName == "google.protobuf.Timestamp" || fullName == "google.protobuf.Duration"
+        || fullName == "google.protobuf.FieldMask" || fullName == "google.protobuf.Struct" || fullName == "google.protobuf.Value"
+        || fullName == "google.protobuf.ListValue" || fullName == "google.protobuf.Any"
+}
+
+// ---- Dates, as Timestamp's JSON has them -------------------------------------
+
+// The seconds of 0001-01-01T00:00:00Z and of 9999-12-31T23:59:59Z: what a
+// Timestamp may hold.
+let protoFirstSecond: Int = -62135596800
+let protoLastSecond: Int = 253402300799
+
+// The days since 1970-01-01 of a date of the proleptic Gregorian calendar
+// (Howard Hinnant's days_from_civil).
+fn protoDays(_ year: Int, _ month: Int, _ day: Int) -> Int {
+    let y = month <= 2 ? year - 1 : year
+    let era = (y >= 0 ? y : y - 399) / 400
+    let yoe = y - era * 400
+    let doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+// The date of the days since 1970-01-01: year, month, day.
+fn protoDate(_ days: Int) -> (Int, Int, Int) {
+    let z = days + 719468
+    let era = (z >= 0 ? z : z - 146096) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = mp < 10 ? mp + 3 : mp - 9
+    return (month <= 2 ? yoe + era * 400 + 1 : yoe + era * 400, month, day)
+}
+
+// The number in that many digits, zeros first.
+fn protoDigits(_ value: Int, _ count: Int) -> String {
+    var text = "\(value)"
+    while text.count < count {
+        text = "0" + text
+    }
+
+    return text
+}
+
+// Nanoseconds as a fraction of 0, 3, 6 or 9 digits, as protobuf writes
+// them: "" for none, ".5" never, ".500".
+fn protoFraction(_ nanos: Int) -> String {
+    if nanos == 0 {
+        return ""
+    }
+
+    if nanos % 1000000 == 0 {
+        return "." + protoDigits(nanos / 1000000, 3)
+    }
+
+    if nanos % 1000 == 0 {
+        return "." + protoDigits(nanos / 1000, 6)
+    }
+
+    return "." + protoDigits(nanos, 9)
+}
+
+// A Timestamp as RFC 3339 in UTC: "1972-01-01T10:00:20.021Z".
+fn protoTimestampText(_ seconds: Int, _ nanos: Int) -> String? {
+    if seconds < protoFirstSecond || seconds > protoLastSecond || nanos < 0 || nanos > 999999999 {
+        return none
+    }
+
+    let days = seconds >= 0 ? seconds / 86400 : (seconds - 86399) / 86400
+    let rest = seconds - days * 86400
+    let (year, month, day) = protoDate(days)
+    return protoDigits(year, 4) + "-" + protoDigits(month, 2) + "-" + protoDigits(day, 2) + "T" + protoDigits(rest / 3600, 2) + ":"
+        + protoDigits(rest / 60 % 60, 2) + ":" + protoDigits(rest % 60, 2) + protoFraction(nanos) + "Z"
+}
+
+// The seconds and nanoseconds of RFC 3339 text: "Z" or an offset.
+fn protoParseTimestamp(_ text: String) -> (Int, Int)? {
+    var bytes: U8[>..] = []
+    bytes.append(utf8: text)
+    if bytes.count < 20 || bytes[4] != 0x2D || bytes[7] != 0x2D || bytes[10] != 0x54 || bytes[13] != 0x3A || bytes[16] != 0x3A {
+        return none
+    }
+
+    guard let year = protoNumber(bytes, 0, 4), let month = protoNumber(bytes, 5, 2), let day = protoNumber(bytes, 8, 2) else {
+        return none
+    }
+
+    guard let hour = protoNumber(bytes, 11, 2), let minute = protoNumber(bytes, 14, 2), let second = protoNumber(bytes, 17, 2) else {
+        return none
+    }
+
+    if month < 1 || month > 12 || day < 1 || day > protoDaysIn(year, month) || hour > 23 || minute > 59 || second > 59 {
+        return none
+    }
+
+    var at = 19
+    var nanos = 0
+    if bytes[at] == 0x2E {
+        at += 1
+        var digits = 0
+        while at < bytes.count && bytes[at] >= 0x30 && bytes[at] <= 0x39 {
+            if digits == 9 {
+                return none
+            }
+
+            nanos = nanos * 10 + Int(bytes[at] - 0x30)
+            digits += 1
+            at += 1
+        }
+
+        if digits == 0 {
+            return none
+        }
+
+        while digits < 9 {
+            nanos *= 10
+            digits += 1
+        }
+    }
+
+    var offset = 0
+    if at + 1 == bytes.count && bytes[at] == 0x5A {
+        offset = 0
+    } else if at + 6 == bytes.count && (bytes[at] == 0x2B || bytes[at] == 0x2D) && bytes[at + 3] == 0x3A {
+        guard let hours = protoNumber(bytes, at + 1, 2), let minutes = protoNumber(bytes, at + 4, 2) else {
+            return none
+        }
+
+        if hours > 23 || minutes > 59 {
+            return none
+        }
+
+        offset = (hours * 60 + minutes) * 60
+        if bytes[at] == 0x2D {
+            offset = -offset
+        }
+    } else {
+        return none
+    }
+
+    let seconds = protoDays(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset
+    if seconds < protoFirstSecond || seconds > protoLastSecond {
+        return none
+    }
+
+    return (seconds, nanos)
+}
+
+fn protoDaysIn(_ year: Int, _ month: Int) -> Int {
+    if month == 2 {
+        return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) ? 29 : 28
+    }
+
+    return month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31
+}
+
+// The decimal number of that many ASCII digits from 'at'.
+fn protoNumber(_ bytes: U8[>..], _ at: Int, _ count: Int) -> Int? {
+    var value = 0
+    for i in at..<at + count {
+        if i >= bytes.count || bytes[i] < 0x30 || bytes[i] > 0x39 {
+            return none
+        }
+
+        value = value * 10 + Int(bytes[i] - 0x30)
+    }
+
+    return value
+}
+
+// ---- Durations -------------------------------------------------------------------
+
+// The most seconds a Duration may hold, either way: ten thousand years.
+let protoLongestDuration: Int = 315576000000
+
+// A Duration as JSON writes it: "-1.5s" is "-1.500s".
+fn protoDurationText(_ seconds: Int, _ nanos: Int) -> String? {
+    if seconds < -protoLongestDuration || seconds > protoLongestDuration || nanos < -999999999 || nanos > 999999999 {
+        return none
+    }
+
+    if seconds > 0 && nanos < 0 || seconds < 0 && nanos > 0 {
+        return none
+    }
+
+    let negative = seconds < 0 || nanos < 0
+    let whole = seconds < 0 ? -seconds : seconds
+    let part = nanos < 0 ? -nanos : nanos
+    return (negative ? "-" : "") + "\(whole)" + protoFraction(part) + "s"
+}
+
+// The seconds and nanoseconds of a Duration's JSON.
+fn protoParseDuration(_ text: String) -> (Int, Int)? {
+    var bytes: U8[>..] = []
+    bytes.append(utf8: text)
+    if bytes.count < 2 || bytes[bytes.count - 1] != 0x73 {
+        return none
+    }
+
+    var at = 0
+    let negative = bytes[0] == 0x2D
+    if negative {
+        at = 1
+    }
+
+    var seconds = 0
+    var digits = 0
+    while at < bytes.count - 1 && bytes[at] >= 0x30 && bytes[at] <= 0x39 {
+        if digits == 12 {
+            return none
+        }
+
+        seconds = seconds * 10 + Int(bytes[at] - 0x30)
+        digits += 1
+        at += 1
+    }
+
+    if digits == 0 {
+        return none
+    }
+
+    var nanos = 0
+    if bytes[at] == 0x2E {
+        at += 1
+        var places = 0
+        while at < bytes.count - 1 && bytes[at] >= 0x30 && bytes[at] <= 0x39 {
+            if places == 9 {
+                return none
+            }
+
+            nanos = nanos * 10 + Int(bytes[at] - 0x30)
+            places += 1
+            at += 1
+        }
+
+        if places == 0 {
+            return none
+        }
+
+        while places < 9 {
+            nanos *= 10
+            places += 1
+        }
+    }
+
+    if at != bytes.count - 1 || seconds > protoLongestDuration {
+        return none
+    }
+
+    return negative ? (-seconds, -nanos) : (seconds, nanos)
+}
+
+// ---- Field masks -----------------------------------------------------------------
+
+// A path as JSON writes it, lowerCamelCase: none for one that would not
+// read back as itself (an upper-case letter, or "_" not before a letter).
+fn protoMaskPathToJson(_ path: String) -> String? {
+    var made = ""
+    var upper = false
+    for c in path {
+        if c >= 'A' && c <= 'Z' {
+            return none
+        }
+
+        if upper && !(c >= 'a' && c <= 'z') {
+            return none
+        }
+
+        if c == '_' {
+            upper = true
+            continue
+        }
+
+        made += String.fromChar(upper ? Char.fromCodePoint(c.codePoint - 32)! : c)
+        upper = false
+    }
+
+    return upper ? none : made
+}
+
+// A path from its JSON, snake_case: none for one with an underscore.
+fn protoMaskPathFromJson(_ path: String) -> String? {
+    var made = ""
+    for c in path {
+        if c == '_' {
+            return none
+        }
+
+        if c >= 'A' && c <= 'Z' {
+            made += "_" + String.fromChar(Char.fromCodePoint(c.codePoint + 32)!)
+        } else {
+            made += String.fromChar(c)
+        }
+    }
+
+    return made
+}

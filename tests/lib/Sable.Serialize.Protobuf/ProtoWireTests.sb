@@ -1,0 +1,240 @@
+module ProtoWireTests
+
+import ProtoSupport
+import Sable.Serialize.Protobuf
+import Sable.Testing
+
+// The error reading the bytes gives, as text; "" when there is none.
+fn refusal(_ body: (inout ProtoReader) throws(ProtoError) -> Void, _ input: String) -> String {
+    var reader = ProtoReader(bytes(input))
+    do {
+        try body(&reader)
+        return ""
+    } catch {
+        return error.description()
+    }
+}
+
+@test(arguments: [
+    (0, "00"), (1, "01"), (127, "7f"), (128, "8001"), (150, "9601"), (16383, "ff7f"), (16384, "808001"),
+    (18446744073709551615, "ffffffffffffffffff01"),
+])
+fn varintsAreSevenBitsAByte(_ value: U64, _ written: String) throws {
+    var writer = ProtoWriter()
+    writer.writeRawVarint(value)
+    expect(hex(writer.bytes) == written)
+    expect(ProtoWriter.varintSize(value) == written.count / 2)
+    var reader = ProtoReader(writer.bytes)
+    expect(try reader.readVarint() == value)
+    expect(reader.isAtEnd && reader.offset == written.count / 2)
+}
+
+@test(arguments: [(0, 0), (-1, 1), (1, 2), (-2, 3), (2147483647, 4294967294), (-2147483648, 4294967295), (9223372036854775807, 18446744073709551614), (-9223372036854775808, 18446744073709551615)])
+fn zigZagInterleavesTheSigns(_ value: Int, _ zigZagged: U64) {
+    expect(protoZigZag(value) == zigZagged)
+    expect(protoUnZigZag(zigZagged) == value)
+}
+
+fn skipped(_ reader: inout ProtoReader) throws(ProtoError) -> String {
+    try reader.skip()
+    return "group"
+}
+
+@test
+fn everyTypeIsWrittenAsTheEncodingGuideHasIt() throws {
+    var writer = ProtoWriter()
+    writer.writeInt32(1, -1)
+    writer.writeInt64(2, -2)
+    writer.writeUInt32(3, 4294967295)
+    writer.writeUInt64(4, 18446744073709551615)
+    writer.writeSInt32(5, -2147483648)
+    writer.writeSInt64(6, -1)
+    writer.writeBool(7, true)
+    writer.writeEnum(8, 2)
+    writer.writeFixed32(9, 1)
+    writer.writeFixed64(10, 2)
+    writer.writeSFixed32(11, -1)
+    writer.writeSFixed64(12, -2)
+    writer.writeFloat(13, 1.5)
+    writer.writeDouble(14, -0.25)
+    writer.writeString(15, "é")
+    writer.writeBytes(16, [0, 255])
+    writer.beginGroup(17)
+    writer.writeInt32(18, 1)
+    writer.endGroup(17)
+    expect(hex(writer.bytes) == "08ffffffffffffffffff0110feffffffffffffffff0118ffffffff0f20ffffffffffffffffff0128ffffffff0f300138014002"
+        + "4d010000005102000000000000005dffffffff61feffffffffffffff6d0000c03f71000000000000d0bf7a02c3a98201" + "0200ff8b019001018c01")
+    var reader = ProtoReader(writer.bytes)
+    var seen: String[>..] = []
+    while let tag = try reader.next() {
+        let value = match tag.field {
+            case 1  => "\(try reader.readInt32())"
+            case 2  => "\(try reader.readInt64())"
+            case 3  => "\(try reader.readUInt32())"
+            case 4  => "\(try reader.readUInt64())"
+            case 5  => "\(try reader.readSInt32())"
+            case 6  => "\(try reader.readSInt64())"
+            case 7  => "\(try reader.readBool())"
+            case 8  => "\(try reader.readEnum())"
+            case 9  => "\(try reader.readFixed32())"
+            case 10 => "\(try reader.readFixed64())"
+            case 11 => "\(try reader.readSFixed32())"
+            case 12 => "\(try reader.readSFixed64())"
+            case 13 => "\(try reader.readFloat())"
+            case 14 => "\(try reader.readDouble())"
+            case 15 => try reader.readString()
+            case 16 => "\(try reader.readBytes())"
+            case _  => try skipped(&reader)
+        }
+
+        seen.append("\(tag.field):\(value)")
+    }
+
+    expect(seen == [
+        "1:-1", "2:-2", "3:4294967295", "4:18446744073709551615", "5:-2147483648", "6:-1", "7:true", "8:2", "9:1", "10:2", "11:-1", "12:-2",
+        "13:1.5", "14:-0.25", "15:é", "16:[0, 255]", "17:group",
+    ])
+}
+
+@test(arguments: [1, 127, 128, 16383, 16384, 2097152])
+fn aLengthIsPutBeforeWhatItCounts(_ length: Int) throws {
+    var writer = ProtoWriter()
+    writer.beginLengthDelimited(1)
+    var body: U8[>..] = []
+    for i in 0..<length {
+        body.append(U8.truncating(i))
+    }
+
+    writer.writeRaw(body)
+    writer.endLengthDelimited()
+    writer.writeBool(2, true)
+    expect(writer.count == 1 + ProtoWriter.varintSize(U64(length)) + length + 2)
+    var reader = ProtoReader(writer.bytes)
+    require(try reader.next() == ProtoTag(field: 1, wire: .LengthDelimited))
+    expect(try reader.readBytes() == body)
+    require(try reader.next() == ProtoTag(field: 2, wire: .Varint))
+    expect(try reader.readBool())
+}
+
+@test
+fn messagesNestWithinTheirLengths() throws {
+    var writer = ProtoWriter()
+    writer.beginLengthDelimited(1)
+    writer.beginLengthDelimited(2)
+    writer.writeString(3, "deep")
+    writer.endLengthDelimited()
+    writer.endLengthDelimited()
+    writer.writeInt32(4, 7)
+    expect(hex(writer.bytes) == "0a0812061a046465657020" + "07")
+    var reader = ProtoReader(writer.bytes)
+    _ = try reader.next()
+    var outer = try reader.readMessage()
+    _ = try outer.next()
+    var inner = try outer.readMessage()
+    require(try inner.next() == ProtoTag(field: 3, wire: .LengthDelimited))
+    expect(try inner.readString() == "deep" && inner.isAtEnd && outer.isAtEnd)
+    require(try reader.next() != none)
+    expect(reader.lastTag.field == 4 && try reader.readInt32() == 7)
+}
+
+@test(arguments: [
+    ("08", "byte 1: the message ends inside a value"),
+    ("0880", "byte 1: the message ends inside a value"),
+    ("08ffffffffffffffffff02", "byte 1: a varint is longer than 64 bits"),
+    ("0a05", "byte 1: the message ends inside a value"),
+    ("0d0000", "byte 1: the message ends inside a value"),
+    ("09000000", "byte 1: the message ends inside a value"),
+    ("13", "byte 1: the message ends inside a value"),
+    ("1314", ""),
+    ("131c", "byte 2: the group 2 ends as 3"),
+    ("1c", "byte 1: a group ends that was not begun"),
+])
+fn whatIsCutShortOrMalformedIsAnError(_ input: String, _ reason: String) {
+    let got = refusal({ (reader) throws(ProtoError) in
+        while try reader.next() != none {
+            try reader.skip()
+        }
+    }, input)
+
+    expect(got == reason)
+}
+
+@test(arguments: [
+    ("00", "byte 0: the field number 0 is not 1 to 2^29 - 1"),
+    ("0e", "byte 0: the wire type 6 is not one"),
+    ("0f", "byte 0: the wire type 7 is not one"),
+    ("8080808010", "byte 0: the field number 536870912 is not 1 to 2^29 - 1"),
+])
+fn aTagMustBeOne(_ input: String, _ reason: String) {
+    expect(refusal({ (reader) throws(ProtoError) in _ = try reader.next() }, input) == reason)
+}
+
+@test
+fn aStringMustBeUtf8() {
+    expect(refusal({ (reader) throws(ProtoError) in
+        _ = try reader.next()
+        _ = try reader.readString()
+    }, "0a02c328") == "byte 2: a string is not UTF-8")
+}
+
+@test
+fn messagesNestNoDeeperThanTheLimit() throws {
+    var reader = ProtoReader(bytes("0a040a020a00"), maximumDepth: 2)
+    _ = try reader.next()
+    var first = try reader.readMessage()
+    _ = try first.next()
+    var second = try first.readMessage()
+    _ = try second.next()
+    var reason = ""
+    do {
+        _ = try second.readMessage()
+    } catch {
+        reason = error.description()
+    }
+
+    expect(reason == "byte 5: messages nest deeper than 2")
+    var grouped = ProtoReader(bytes("0b0b0c0c"), maximumDepth: 1)
+    _ = try grouped.next()
+    var deep = ""
+    do {
+        try grouped.skip()
+    } catch {
+        deep = error.description()
+    }
+
+    expect(deep == "byte 2: messages nest deeper than 1")
+}
+
+@test
+fn whatIsSkippedCanBeKeptAsItWas() throws {
+    var reader = ProtoReader(bytes("0896011b20011c0a0161"))
+    var kept: String[>..] = []
+    while true {
+        let start = reader.offset
+        guard try reader.next() != none else {
+            break
+        }
+
+        try reader.skip()
+        kept.append(hex(reader.raw(from: start)))
+    }
+
+    expect(kept == ["089601", "1b20011c", "0a0161"])
+}
+
+@test
+fn wireTypesHaveTheirNumbers() {
+    let all: ProtoWireType[>..] = [.Varint, .Fixed64, .LengthDelimited, .StartGroup, .EndGroup, .Fixed32]
+    for i in 0..<all.count {
+        expect(all[i].code == i && ProtoWireType.of(i) == all[i])
+    }
+
+    expect(ProtoWireType.of(6) == none && ProtoWireType.of(-1) == none)
+}
+
+@test
+fn errorsSayWhere() {
+    expect(ProtoError.TooDeep(offset: 3, limit: 100).description() == "byte 3: messages nest deeper than 100")
+    expect(ProtoError.Json(path: "$.a", reason: "no").description() == "$.a: no")
+    expect(ProtoError.Truncated(offset: 1) == ProtoError.Truncated(offset: 1))
+}

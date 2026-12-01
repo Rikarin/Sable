@@ -1,0 +1,245 @@
+module Sable.Serialize.Protobuf
+
+/// Protobuf's binary wire format written a field at a time, as
+/// Google.Protobuf's CodedOutputStream and prost's encoding do: each field
+/// its tag and its value, by the type the schema gives it. An embedded
+/// message or a packed repeated field is begun, its contents written, and
+/// ended, which puts its length before it.
+///
+/// ```sable
+/// var writer = ProtoWriter()
+/// writer.writeInt32(1, 150)
+/// writer.writeString(2, "hi")
+/// writer.beginLengthDelimited(3)
+/// writer.writeSInt64(1, -1)
+/// writer.endLengthDelimited()
+/// assert(writer.bytes == [0x08, 0x96, 0x01, 0x12, 0x02, 0x68, 0x69, 0x1A, 0x02, 0x08, 0x01])
+/// ```
+public struct ProtoWriter {
+    var written: U8[>..] = []
+
+    // Where each length-delimited value open begins, after its length's
+    // one byte kept for it.
+    var openings: Int[>..] = []
+
+    /// A writer that has written nothing.
+    public init() { }
+
+    /// The bytes written: every length-delimited value must have been ended.
+    public var bytes: U8[>..] {
+        get {
+            precondition(openings.isEmpty, "a length-delimited value was begun and not ended")
+            return written
+        }
+    }
+
+    /// How many bytes have been written.
+    public var count: Int => written.count
+
+    // ---- The wire --------------------------------------------------------------
+
+    /// A field's tag.
+    public mutating fn writeTag(_ field: Int, _ wire: ProtoWireType) {
+        precondition(field >= 1 && field <= protoMaximumFieldNumber, "a field's number must be 1 to 2^29 - 1, not \(field)")
+        writeRawVarint(U64(field << 3 | wire.code))
+    }
+
+    /// A varint of the value: seven bits a byte, the least first.
+    public mutating fn writeRawVarint(_ value: U64) {
+        var rest = value
+        while rest >= 0x80 {
+            written.append(U8.truncating(rest) | 0x80)
+            rest >>= 7
+        }
+
+        written.append(U8.truncating(rest))
+    }
+
+    /// Four bytes, little-endian.
+    public mutating fn writeRawFixed32(_ value: U32) {
+        let at = written.count
+        written.append(repeating: 0, count: 4)
+        written.writeU32(value, at: at, endian: .Little)
+    }
+
+    /// Eight bytes, little-endian.
+    public mutating fn writeRawFixed64(_ value: U64) {
+        let at = written.count
+        written.append(repeating: 0, count: 8)
+        written.writeU64(value, at: at, endian: .Little)
+    }
+
+    /// Bytes as they are: a field written elsewhere, or kept unknown.
+    public mutating fn writeRaw(_ bytes: U8[:]) {
+        written.append(contentsOf: bytes)
+    }
+
+    /// How many bytes the varint of the value takes.
+    ///
+    /// ```sable
+    /// assert(ProtoWriter.varintSize(127) == 1 && ProtoWriter.varintSize(128) == 2)
+    /// ```
+    public static fn varintSize(_ value: U64) -> Int {
+        var size = 1
+        var rest = value >> 7
+        while rest != 0 {
+            size += 1
+            rest >>= 7
+        }
+
+        return size
+    }
+
+    // ---- Fields by their type ----------------------------------------------------
+
+    /// An int32 field: a negative value takes ten bytes, as the int64 it
+    /// is widened to.
+    public mutating fn writeInt32(_ field: Int, _ value: I32) {
+        writeTag(field, .Varint)
+        writeRawVarint(U64.truncating(Int(value)))
+    }
+
+    public mutating fn writeInt64(_ field: Int, _ value: Int) {
+        writeTag(field, .Varint)
+        writeRawVarint(U64.truncating(value))
+    }
+
+    public mutating fn writeUInt32(_ field: Int, _ value: U32) {
+        writeTag(field, .Varint)
+        writeRawVarint(U64(value))
+    }
+
+    public mutating fn writeUInt64(_ field: Int, _ value: U64) {
+        writeTag(field, .Varint)
+        writeRawVarint(value)
+    }
+
+    /// A sint32 field, ZigZag encoded: small negative values are short.
+    public mutating fn writeSInt32(_ field: Int, _ value: I32) {
+        writeTag(field, .Varint)
+        writeRawVarint(protoZigZag(Int(value)))
+    }
+
+    /// A sint64 field, ZigZag encoded.
+    public mutating fn writeSInt64(_ field: Int, _ value: Int) {
+        writeTag(field, .Varint)
+        writeRawVarint(protoZigZag(value))
+    }
+
+    public mutating fn writeBool(_ field: Int, _ value: Bool) {
+        writeTag(field, .Varint)
+        written.append(value ? 1 : 0)
+    }
+
+    /// An enum field, by its value's number.
+    public mutating fn writeEnum(_ field: Int, _ value: I32) {
+        writeInt32(field, value)
+    }
+
+    public mutating fn writeFixed32(_ field: Int, _ value: U32) {
+        writeTag(field, .Fixed32)
+        writeRawFixed32(value)
+    }
+
+    public mutating fn writeFixed64(_ field: Int, _ value: U64) {
+        writeTag(field, .Fixed64)
+        writeRawFixed64(value)
+    }
+
+    public mutating fn writeSFixed32(_ field: Int, _ value: I32) {
+        writeTag(field, .Fixed32)
+        writeRawFixed32(value unchecked as U32)
+    }
+
+    public mutating fn writeSFixed64(_ field: Int, _ value: Int) {
+        writeTag(field, .Fixed64)
+        writeRawFixed64(value unchecked as U64)
+    }
+
+    public mutating fn writeFloat(_ field: Int, _ value: F32) {
+        writeTag(field, .Fixed32)
+        writeRawFixed32(value.bits)
+    }
+
+    public mutating fn writeDouble(_ field: Int, _ value: F64) {
+        writeTag(field, .Fixed64)
+        writeRawFixed64(value.bits)
+    }
+
+    /// A string field, as its UTF-8.
+    public mutating fn writeString(_ field: Int, _ value: String) {
+        writeTag(field, .LengthDelimited)
+        writeRawVarint(U64(value.utf8Count))
+        written.append(utf8: value)
+    }
+
+    public mutating fn writeBytes(_ field: Int, _ value: U8[:]) {
+        writeTag(field, .LengthDelimited)
+        writeRawVarint(U64(value.count))
+        written.append(contentsOf: value)
+    }
+
+    // ---- What has a length -------------------------------------------------------
+
+    /// Begins a length-delimited field: an embedded message, or a packed
+    /// repeated field, written next and then ended with
+    /// `endLengthDelimited()`, which puts its length before it.
+    public mutating fn beginLengthDelimited(_ field: Int) {
+        writeTag(field, .LengthDelimited)
+        written.append(0)
+        openings.append(written.count)
+    }
+
+    /// Ends the length-delimited field begun last.
+    public mutating fn endLengthDelimited() {
+        precondition(!openings.isEmpty, "no length-delimited value is open")
+        let start = openings.removeLast()
+        let length = written.count - start
+        let size = ProtoWriter.varintSize(U64(length))
+        if size > 1 {
+            // The value moved along for the bytes the length needs beyond
+            // the one kept for it.
+            written.append(repeating: 0, count: size - 1)
+            var i = written.count - 1
+            while i >= start + size - 1 {
+                written[i] = written[i - size + 1]
+                i -= 1
+            }
+        }
+
+        var rest = U64(length)
+        var at = start - 1
+        while rest >= 0x80 {
+            written[at] = U8.truncating(rest) | 0x80
+            rest >>= 7
+            at += 1
+        }
+
+        written[at] = U8.truncating(rest)
+    }
+
+    /// Begins a group (proto2), its fields written next and then ended
+    /// with `endGroup` of the same number.
+    public mutating fn beginGroup(_ field: Int) {
+        writeTag(field, .StartGroup)
+    }
+
+    public mutating fn endGroup(_ field: Int) {
+        writeTag(field, .EndGroup)
+    }
+}
+
+/// ZigZag: 0, -1, 1, -2… as 0, 1, 2, 3…, so that small negative numbers
+/// have short varints.
+///
+/// ```sable
+/// assert(protoZigZag(-1) == 1 && protoZigZag(1) == 2 && protoUnZigZag(3) == -2)
+/// ```
+public fn protoZigZag(_ value: Int) -> U64 {
+    return U64.truncating(value << 1) ^ U64.truncating(value >> 63)
+}
+
+/// What ZigZag made the value of.
+public fn protoUnZigZag(_ value: U64) -> Int {
+    return Int.truncating(value >> 1) ^ -Int.truncating(value & 1)
+}

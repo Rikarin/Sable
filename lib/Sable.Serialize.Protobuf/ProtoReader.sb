@@ -1,0 +1,290 @@
+module Sable.Serialize.Protobuf
+
+/// Protobuf's binary wire format read a field at a time, where its bytes
+/// lie, as Google.Protobuf's CodedInputStream does: `next()` gives a
+/// field's tag, and its value is then read by the type the schema gives it,
+/// or skipped. An embedded message, or a packed repeated field, is read
+/// with a reader of its own over its bytes, which nests no deeper than the
+/// limit (100, as protobuf's own).
+///
+/// ```sable
+/// var reader = ProtoReader([0x08, 0x96, 0x01, 0x12, 0x02, 0x68, 0x69, 0x1A, 0x02, 0x08, 0x01])
+/// var seen: String[>..] = []
+/// while let tag = try! reader.next() {
+///     match tag.field {
+///         case 1 => seen.append("\(try! reader.readInt32())")
+///         case 2 => seen.append(try! reader.readString())
+///         case _ => {
+///             var inner = try! reader.readMessage()
+///             _ = try! inner.next()
+///             seen.append("\(try! inner.readSInt64())")
+///         }
+///     }
+/// }
+/// assert(seen == ["150", "hi", "-1"])
+/// ```
+public struct ProtoReader {
+    let bytes: U8[>..]
+    var at: Int
+    let end: Int
+    let depth: Int
+    let limit: Int
+
+    // The tag last read.
+    var tag: ProtoTag = ProtoTag(field: 0, wire: .Varint)
+
+    /// A reader of the message the bytes are.
+    public init(_ bytes: U8[>..], maximumDepth: Int = 100) {
+        self.init(bytes, 0, bytes.count, 0, maximumDepth)
+    }
+
+    init(_ bytes: U8[>..], _ start: Int, _ end: Int, _ depth: Int, _ limit: Int) {
+        self.bytes = bytes
+        self.at = start
+        self.end = end
+        self.depth = depth
+        self.limit = limit
+    }
+
+    /// Where the next byte read is, from the first of the bytes given.
+    public var offset: Int => at
+
+    /// Whether every byte of the message has been read.
+    public var isAtEnd: Bool => at >= end
+
+    /// The tag `next()` read last.
+    public var lastTag: ProtoTag => tag
+
+    // ---- The wire --------------------------------------------------------------
+
+    /// The next field's tag, or none at the end of the message. A tag of
+    /// field 0, or of a wire type there is not, is an error.
+    public mutating fn next() throws(ProtoError) -> ProtoTag? {
+        if at >= end {
+            return none
+        }
+
+        let start = at
+        let key = try readRawVarint()
+        let field = key >> 3
+        guard let wire = ProtoWireType.of(Int(key & 7)) else {
+            throw ProtoError.Malformed(offset: start, reason: "the wire type \(key & 7) is not one")
+        }
+
+        if field == 0 || field > U64(protoMaximumFieldNumber) {
+            throw ProtoError.Malformed(offset: start, reason: "the field number \(field) is not 1 to 2^29 - 1")
+        }
+
+        tag = ProtoTag(field: Int(field), wire: wire)
+        return tag
+    }
+
+    /// A varint: ten bytes at most, the tenth no more than 1.
+    public mutating fn readRawVarint() throws(ProtoError) -> U64 {
+        var value: U64 = 0
+        var shift: U64 = 0
+        let start = at
+        while true {
+            if at >= end {
+                throw ProtoError.Truncated(offset: start)
+            }
+
+            let byte = bytes[at]
+            at += 1
+            if shift == 63 && byte > 1 {
+                throw ProtoError.Malformed(offset: start, reason: "a varint is longer than 64 bits")
+            }
+
+            value |= U64(byte & 0x7F) << shift
+            if byte < 0x80 {
+                return value
+            }
+
+            shift += 7
+        }
+    }
+
+    /// Four bytes, little-endian.
+    public mutating fn readRawFixed32() throws(ProtoError) -> U32 {
+        if end - at < 4 {
+            throw ProtoError.Truncated(offset: at)
+        }
+
+        let value = bytes.readU32(at: at, endian: .Little)
+        at += 4
+        return value
+    }
+
+    /// Eight bytes, little-endian.
+    public mutating fn readRawFixed64() throws(ProtoError) -> U64 {
+        if end - at < 8 {
+            throw ProtoError.Truncated(offset: at)
+        }
+
+        let value = bytes.readU64(at: at, endian: .Little)
+        at += 8
+        return value
+    }
+
+    // Where a length-delimited value's bytes begin and end.
+    mutating fn lengthDelimited() throws(ProtoError) -> (Int, Int) {
+        let start = at
+        let length = try readRawVarint()
+        if length > U64(end - at) {
+            throw ProtoError.Truncated(offset: start)
+        }
+
+        let begin = at
+        at += Int(length)
+        return (begin, at)
+    }
+
+    // ---- Values by their type ----------------------------------------------------
+
+    /// A varint, the value of an int32, int64, uint32, uint64, bool or enum.
+    public mutating fn readVarint() throws(ProtoError) -> U64 {
+        return try readRawVarint()
+    }
+
+    /// An int32: its varint's low 32 bits, as protobuf takes one too long.
+    public mutating fn readInt32() throws(ProtoError) -> I32 {
+        return I32.truncating(try readRawVarint())
+    }
+
+    public mutating fn readInt64() throws(ProtoError) -> Int {
+        return Int.truncating(try readRawVarint())
+    }
+
+    public mutating fn readUInt32() throws(ProtoError) -> U32 {
+        return U32.truncating(try readRawVarint())
+    }
+
+    public mutating fn readUInt64() throws(ProtoError) -> U64 {
+        return try readRawVarint()
+    }
+
+    public mutating fn readSInt32() throws(ProtoError) -> I32 {
+        return I32.truncating(protoUnZigZag(U64.truncating(U32.truncating(try readRawVarint()))))
+    }
+
+    public mutating fn readSInt64() throws(ProtoError) -> Int {
+        return protoUnZigZag(try readRawVarint())
+    }
+
+    /// A bool: any varint but zero is true.
+    public mutating fn readBool() throws(ProtoError) -> Bool {
+        return try readRawVarint() != 0
+    }
+
+    /// An enum's number.
+    public mutating fn readEnum() throws(ProtoError) -> I32 {
+        return try readInt32()
+    }
+
+    public mutating fn readFixed32() throws(ProtoError) -> U32 {
+        return try readRawFixed32()
+    }
+
+    public mutating fn readFixed64() throws(ProtoError) -> U64 {
+        return try readRawFixed64()
+    }
+
+    public mutating fn readSFixed32() throws(ProtoError) -> I32 {
+        return try readRawFixed32() unchecked as I32
+    }
+
+    public mutating fn readSFixed64() throws(ProtoError) -> Int {
+        return try readRawFixed64() unchecked as Int
+    }
+
+    public mutating fn readFloat() throws(ProtoError) -> F32 {
+        return F32.fromBits(try readRawFixed32())
+    }
+
+    public mutating fn readDouble() throws(ProtoError) -> F64 {
+        return F64.fromBits(try readRawFixed64())
+    }
+
+    /// A string: its bytes must be UTF-8.
+    public mutating fn readString() throws(ProtoError) -> String {
+        let (begin, finish) = try lengthDelimited()
+        guard let text = Runtime.decodeUtf8(bytes: bytes[begin..<finish]) else {
+            throw ProtoError.Malformed(offset: begin, reason: "a string is not UTF-8")
+        }
+
+        return text
+    }
+
+    public mutating fn readBytes() throws(ProtoError) -> U8[>..] {
+        let (begin, finish) = try lengthDelimited()
+        return bytes[begin..<finish].toArray()
+    }
+
+    /// A reader of an embedded message, or of a packed field's values: the
+    /// bytes it holds are read where they are, and this reader goes on
+    /// after them.
+    ///
+    /// ```sable
+    /// var reader = ProtoReader([0x22, 0x03, 0x01, 0x96, 0x01])
+    /// _ = try! reader.next()
+    /// var packed = try! reader.readMessage()
+    /// var values: U64[>..] = []
+    /// while !packed.isAtEnd {
+    ///     values.append(try! packed.readVarint())
+    /// }
+    /// assert(values == [1, 150] && reader.isAtEnd)
+    /// ```
+    public mutating fn readMessage() throws(ProtoError) -> ProtoReader {
+        let start = at
+        if depth + 1 > limit {
+            throw ProtoError.TooDeep(offset: start, limit: limit)
+        }
+
+        let (begin, finish) = try lengthDelimited()
+        return ProtoReader(bytes, begin, finish, depth + 1, limit)
+    }
+
+    /// Goes past the value of the tag read last, a group's fields with it.
+    public mutating fn skip() throws(ProtoError) {
+        try skip(tag, depth)
+    }
+
+    mutating fn skip(_ skipped: ProtoTag, _ level: Int) throws(ProtoError) {
+        match skipped.wire {
+            case .Varint          => _ = try readRawVarint()
+            case .Fixed64         => _ = try readRawFixed64()
+            case .Fixed32         => _ = try readRawFixed32()
+            case .LengthDelimited => _ = try lengthDelimited()
+            case .EndGroup        => throw ProtoError.Malformed(offset: at, reason: "a group ends that was not begun")
+            case .StartGroup => {
+                if level + 1 > limit {
+                    throw ProtoError.TooDeep(offset: at, limit: limit)
+                }
+
+                while true {
+                    guard let inner = try next() else {
+                        throw ProtoError.Truncated(offset: at)
+                    }
+
+                    if inner.wire == .EndGroup {
+                        if inner.field != skipped.field {
+                            throw ProtoError.Malformed(offset: at, reason: "the group \(skipped.field) ends as \(inner.field)")
+                        }
+
+                        break
+                    }
+
+                    try skip(inner, level + 1)
+                }
+
+                tag = skipped
+            }
+        }
+    }
+
+    /// The bytes from the offset to where the reader is: a field just read
+    /// or skipped, to keep as it was.
+    public fn raw(from start: Int) -> U8[>..] {
+        return bytes[start..<at].toArray()
+    }
+}

@@ -1,0 +1,462 @@
+module Sable.Serialize.Protobuf
+
+/// A message of a type known only when the program runs, by its
+/// descriptor, as Google.Protobuf's DynamicMessage and prost-reflect's: its
+/// fields' values by name, read from protobuf's binary format and written
+/// to it, and to and from its JSON (`ProtoJson`). Fields it does not know
+/// are kept as they were read, and written back after its own.
+///
+/// What it reads is what protobuf's own runtimes read: a field's last
+/// value wins, and a message's are merged; a repeated number packed or not;
+/// a map's key that comes again replaces the first. What it writes is
+/// protobuf's canonical form: fields in the order of their numbers, numbers
+/// packed, and a field without presence left out when it is its default.
+///
+/// ```sable
+/// let point = ProtoMessageDescriptor("geo.Point", fields: [
+///     ProtoField(number: 1, name: "x", type: .SInt32),
+///     ProtoField(number: 2, name: "tags", type: .String, isRepeated: true),
+/// ])
+/// let message = ProtoMessage(point)
+/// message.set("x", .Signed(value: -2))
+/// message.set("tags", .List(items: [.Text(value: "a")]))
+/// let bytes = message.serialize()
+/// assert(bytes == [0x08, 0x03, 0x12, 0x01, 0x61])
+/// let read = try! ProtoMessage.parse(bytes, as: point)
+/// assert(read.value("x").int == -2 && read.value("tags").items[0].text == "a")
+/// ```
+public final class ProtoMessage {
+    public let descriptor: ProtoMessageDescriptor
+    public let registry: ProtoRegistry
+
+    // Each field's value, by its index in the descriptor's fields.
+    var slots: ProtoValue?[>..] = []
+
+    /// The fields read that the descriptor has not, as they were.
+    public var unknownFields: U8[>..] = []
+
+    /// A message with no field set, its types looked up in the registry.
+    public init(_ descriptor: ProtoMessageDescriptor, registry: ProtoRegistry = ProtoRegistry()) {
+        self.descriptor = descriptor
+        self.registry = registry
+        slots = ProtoValue?[>..](repeating: none, count: descriptor.fields.count)
+    }
+
+    /// The message of the type the bytes hold.
+    public static fn parse(_ bytes: U8[>..], as descriptor: ProtoMessageDescriptor, registry: ProtoRegistry = ProtoRegistry(), maximumDepth: Int = 100) throws(ProtoError) -> ProtoMessage {
+        let message = ProtoMessage(descriptor, registry: registry)
+        var reader = ProtoReader(bytes, maximumDepth: maximumDepth)
+        try message.merge(from: &reader)
+        return message
+    }
+
+    // ---- Fields --------------------------------------------------------------
+
+    fn slot(_ name: String) -> Int {
+        guard let index = descriptor.index(ofName: name) else {
+            preconditionFailure("\(descriptor.fullName) has no field '\(name)'")
+        }
+
+        return index
+    }
+
+    /// The field's value if it is set; none if not, or for a repeated or map
+    /// field with no values.
+    public fn get(_ name: String) -> ProtoValue? {
+        return slots[slot(name)]
+    }
+
+    /// The field's value, or its default when it is not set: zero, false,
+    /// empty, the enum's first value, an empty message, no values.
+    public fn value(_ name: String) -> ProtoValue {
+        let index = slot(name)
+        return slots[index] ?? defaultValue(index)
+    }
+
+    /// Whether the field is set: for one without presence, whether it is
+    /// not its default.
+    public fn has(_ name: String) -> Bool {
+        let index = slot(name)
+        guard let value = slots[index] else {
+            return false
+        }
+
+        let field = descriptor.fields[index]
+        return field.hasPresence || !protoIsDefault(value, field)
+    }
+
+    /// Sets the field, and clears the others of its oneof.
+    public fn set(_ name: String, _ value: ProtoValue) {
+        store(slot(name), value)
+    }
+
+    fn store(_ index: Int, _ value: ProtoValue) {
+        if let oneof = descriptor.fields[index].oneof {
+            for i in 0..<descriptor.fields.count {
+                if i != index && descriptor.fields[i].oneof == oneof {
+                    slots[i] = none
+                }
+            }
+        }
+
+        slots[index] = value
+    }
+
+    /// Clears the field.
+    public fn clear(_ name: String) {
+        slots[slot(name)] = none
+    }
+
+    /// The field of the oneof that is set, by name.
+    public fn whichOneof(_ oneof: String) -> String? {
+        for i in 0..<descriptor.fields.count {
+            if descriptor.fields[i].oneof == oneof && slots[i] != none {
+                return descriptor.fields[i].name
+            }
+        }
+
+        return none
+    }
+
+    fn defaultValue(_ index: Int) -> ProtoValue {
+        let field = descriptor.fields[index]
+        if field.isRepeated {
+            return isMap(field) ? .Map(entries: []) : .List(items: [])
+        }
+
+        return protoDefault(field, registry)
+    }
+
+    // Whether the field is a map's: of an entry type.
+    fn isMap(_ field: ProtoField) -> Bool {
+        if field.type != .Message || !field.isRepeated {
+            return false
+        }
+
+        return registry.message(field.typeName)?.isMapEntry ?? false
+    }
+
+    fn messageType(_ field: ProtoField) throws(ProtoError) -> ProtoMessageDescriptor {
+        guard let found = registry.message(field.typeName) else {
+            throw ProtoError.Malformed(offset: 0, reason: "the type '\(field.typeName)' of \(descriptor.fullName).\(field.name) is not in the registry")
+        }
+
+        return found
+    }
+
+    // ---- Reading -------------------------------------------------------------
+
+    /// Reads the fields the reader has into this message: a field read
+    /// again replaces a scalar's value, adds to a repeated one's, and is
+    /// merged into a message.
+    public fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+        while true {
+            let start = reader.offset
+            guard let tag = try reader.next() else {
+                return
+            }
+
+            try mergeField(tag, start, &reader, 0)
+        }
+    }
+
+    // Reads a group's fields, to its end.
+    fn mergeGroup(_ number: Int, _ reader: inout ProtoReader, _ level: Int) throws(ProtoError) {
+        if level > reader.limit {
+            throw ProtoError.TooDeep(offset: reader.offset, limit: reader.limit)
+        }
+
+        while true {
+            let start = reader.offset
+            guard let tag = try reader.next() else {
+                throw ProtoError.Truncated(offset: reader.offset)
+            }
+
+            if tag.wire == .EndGroup {
+                if tag.field != number {
+                    throw ProtoError.Malformed(offset: start, reason: "the group \(number) ends as \(tag.field)")
+                }
+
+                return
+            }
+
+            try mergeField(tag, start, &reader, level)
+        }
+    }
+
+    fn mergeField(_ tag: ProtoTag, _ start: Int, _ reader: inout ProtoReader, _ level: Int) throws(ProtoError) {
+        guard let index = descriptor.index(ofNumber: tag.field) else {
+            try keepUnknown(start, &reader)
+            return
+        }
+
+        let field = descriptor.fields[index]
+        if field.isRepeated {
+            if field.type.isPackable && tag.wire == .LengthDelimited {
+                var packed = try reader.readMessage()
+                var items = slots[index]?.items ?? []
+                while !packed.isAtEnd {
+                    items.append(try readScalar(field.type, &packed))
+                }
+
+                slots[index] = .List(items: items)
+                return
+            }
+
+            if tag.wire != field.type.wire {
+                try keepUnknown(start, &reader)
+                return
+            }
+
+            if isMap(field) {
+                try mergeEntry(index, field, &reader)
+                return
+            }
+
+            var items = slots[index]?.items ?? []
+            items.append(try readValue(field, &reader, level, none))
+            slots[index] = .List(items: items)
+            return
+        }
+
+        if tag.wire != field.type.wire {
+            try keepUnknown(start, &reader)
+            return
+        }
+
+        store(index, try readValue(field, &reader, level, slots[index]?.message))
+    }
+
+    fn keepUnknown(_ start: Int, _ reader: inout ProtoReader) throws(ProtoError) {
+        try reader.skip()
+        unknownFields.append(contentsOf: reader.raw(from: start))
+    }
+
+    // A value of the field's type; a message merged into the one there is.
+    fn readValue(_ field: ProtoField, _ reader: inout ProtoReader, _ level: Int, _ existing: ProtoMessage?) throws(ProtoError) -> ProtoValue {
+        if field.type == .Message {
+            let message = existing ?? ProtoMessage(try messageType(field), registry: registry)
+            var inner = try reader.readMessage()
+            try message.merge(from: &inner)
+            return .Message(value: message)
+        }
+
+        if field.type == .Group {
+            let message = existing ?? ProtoMessage(try messageType(field), registry: registry)
+            try message.mergeGroup(field.number, &reader, level + 1)
+            return .Message(value: message)
+        }
+
+        return try readScalar(field.type, &reader)
+    }
+
+    fn mergeEntry(_ index: Int, _ field: ProtoField, _ reader: inout ProtoReader) throws(ProtoError) {
+        let entryType = try messageType(field)
+        let entry = ProtoMessage(entryType, registry: registry)
+        var inner = try reader.readMessage()
+        try entry.merge(from: &inner)
+        let key = entry.value(entryType.fields[0].name)
+        let value = entry.value(entryType.fields[1].name)
+        var entries = slots[index]?.entries ?? []
+        let text = key.keyText
+        var replaced = false
+        for i in 0..<entries.count {
+            if entries[i].key.keyText == text {
+                entries[i].value = value
+                replaced = true
+            }
+        }
+
+        if !replaced {
+            entries.append(ProtoMapEntry(key: key, value: value))
+        }
+
+        slots[index] = .Map(entries: entries)
+    }
+
+    // ---- Writing -------------------------------------------------------------
+
+    /// The message in protobuf's binary format.
+    public fn serialize() -> U8[>..] {
+        var writer = ProtoWriter()
+        write(to: &writer)
+        return writer.bytes
+    }
+
+    /// Writes the message's fields, in the order of their numbers, and then
+    /// the unknown ones.
+    public fn write(to writer: inout ProtoWriter) {
+        for index in protoNumberOrder(descriptor) {
+            guard let value = slots[index] else {
+                continue
+            }
+
+            let field = descriptor.fields[index]
+            if field.isRepeated {
+                writeRepeated(field, value, &writer)
+            } else if field.hasPresence || !protoIsDefault(value, field) {
+                writeValue(field.number, field.type, value, &writer)
+            }
+        }
+
+        writer.writeRaw(unknownFields)
+    }
+
+    fn writeRepeated(_ field: ProtoField, _ value: ProtoValue, _ writer: inout ProtoWriter) {
+        if case .Map(let entries) = value {
+            let entryType = registry.message(field.typeName)!
+            for entry in entries {
+                writer.beginLengthDelimited(field.number)
+                writeValue(1, entryType.fields[0].type, entry.key, &writer)
+                writeValue(2, entryType.fields[1].type, entry.value, &writer)
+                writer.endLengthDelimited()
+            }
+
+            return
+        }
+
+        let items = value.items
+        if field.isPacked && field.type.isPackable {
+            if !items.isEmpty {
+                writer.beginLengthDelimited(field.number)
+                for item in items {
+                    protoWriteRaw(field.type, item, &writer)
+                }
+
+                writer.endLengthDelimited()
+            }
+
+            return
+        }
+
+        for item in items {
+            writeValue(field.number, field.type, item, &writer)
+        }
+    }
+
+    fn writeValue(_ number: Int, _ type: ProtoFieldType, _ value: ProtoValue, _ writer: inout ProtoWriter) {
+        if type == .Message {
+            writer.beginLengthDelimited(number)
+            value.message?.write(to: &writer)
+            writer.endLengthDelimited()
+            return
+        }
+
+        if type == .Group {
+            writer.beginGroup(number)
+            value.message?.write(to: &writer)
+            writer.endGroup(number)
+            return
+        }
+
+        writer.writeTag(number, type.wire)
+        protoWriteRaw(type, value, &writer)
+    }
+}
+
+// The fields' indices in the order of their numbers.
+fn protoNumberOrder(_ descriptor: ProtoMessageDescriptor) -> Int[>..] {
+    var order: Int[>..] = []
+    for i in 0..<descriptor.fields.count {
+        order.append(i)
+    }
+
+    order.sort(by: { descriptor.fields[$0].number < descriptor.fields[$1].number })
+    return order
+}
+
+// A scalar's value of the type, its tag read already.
+fn readScalar(_ type: ProtoFieldType, _ reader: inout ProtoReader) throws(ProtoError) -> ProtoValue {
+    return match type {
+        case .Double   => .Float(value: try reader.readDouble())
+        case .Float    => .Float(value: F64(try reader.readFloat()))
+        case .Int64    => .Signed(value: try reader.readInt64())
+        case .UInt64   => .Unsigned(value: try reader.readUInt64())
+        case .Int32    => .Signed(value: Int(try reader.readInt32()))
+        case .Fixed64  => .Unsigned(value: try reader.readFixed64())
+        case .Fixed32  => .Unsigned(value: U64(try reader.readFixed32()))
+        case .Bool     => .Bool(value: try reader.readBool())
+        case .String   => .Text(value: try reader.readString())
+        case .Bytes    => .Bytes(value: try reader.readBytes())
+        case .UInt32   => .Unsigned(value: U64(try reader.readUInt32()))
+        case .Enum     => .Signed(value: Int(try reader.readEnum()))
+        case .SFixed32 => .Signed(value: Int(try reader.readSFixed32()))
+        case .SFixed64 => .Signed(value: try reader.readSFixed64())
+        case .SInt32   => .Signed(value: Int(try reader.readSInt32()))
+        case .SInt64   => .Signed(value: try reader.readSInt64())
+        case _         => .Bool(value: false)
+    }
+}
+
+// A scalar's value of the type, without its tag.
+fn protoWriteRaw(_ type: ProtoFieldType, _ value: ProtoValue, _ writer: inout ProtoWriter) {
+    match type {
+        case .Double   => writer.writeRawFixed64(value.float.bits)
+        case .Float    => writer.writeRawFixed32(F32(value.float).bits)
+        case .Fixed64  => writer.writeRawFixed64(value.uint)
+        case .SFixed64 => writer.writeRawFixed64(value.uint)
+        case .Fixed32  => writer.writeRawFixed32(U32.truncating(value.uint))
+        case .SFixed32 => writer.writeRawFixed32(U32.truncating(value.uint))
+        case .Bool     => writer.writeRawVarint(value.bool ? 1 : 0)
+        case .SInt32   => writer.writeRawVarint(protoZigZag(Int(I32.truncating(value.int))))
+        case .SInt64   => writer.writeRawVarint(protoZigZag(value.int))
+        case .Int32    => writer.writeRawVarint(U64.truncating(Int(I32.truncating(value.int))))
+        case .Enum     => writer.writeRawVarint(U64.truncating(Int(I32.truncating(value.int))))
+        case .UInt32   => writer.writeRawVarint(U64(U32.truncating(value.uint)))
+        case .String => {
+            let text = value.text
+            writer.writeRawVarint(U64(text.utf8Count))
+            var bytes: U8[>..] = []
+            bytes.append(utf8: text)
+            writer.writeRaw(bytes)
+        }
+        case .Bytes => {
+            let bytes = value.bytes
+            writer.writeRawVarint(U64(bytes.count))
+            writer.writeRaw(bytes)
+        }
+        case _ => writer.writeRawVarint(value.uint)
+    }
+}
+
+// The value a field has when it is not set.
+fn protoDefault(_ field: ProtoField, _ registry: ProtoRegistry) -> ProtoValue {
+    return match field.type {
+        case .Double  => .Float(value: 0)
+        case .Float   => .Float(value: 0)
+        case .Bool    => .Bool(value: false)
+        case .String  => .Text(value: "")
+        case .Bytes   => .Bytes(value: [])
+        case .Message => .Message(value: ProtoMessage(registry.message(field.typeName) ?? ProtoMessageDescriptor(field.typeName, fields: []), registry: registry))
+        case .Group   => .Message(value: ProtoMessage(registry.message(field.typeName) ?? ProtoMessageDescriptor(field.typeName, fields: []), registry: registry))
+        case .Enum    => .Signed(value: protoFirstNumber(registry.enumeration(field.typeName)))
+        case _        => field.type.isUnsigned ? .Unsigned(value: 0) : .Signed(value: 0)
+    }
+}
+
+// Whether a scalar is its type's default, which a field without presence
+// does not write: -0.0 is not, as protobuf's runtimes compare bits.
+fn protoIsDefault(_ value: ProtoValue, _ field: ProtoField) -> Bool {
+    return match value {
+        case .Bool(let truth)      => !truth
+        case .Signed(let number)   => number == 0
+        case .Unsigned(let number) => number == 0
+        case .Float(let number)    => number.bits == 0
+        case .Text(let text)       => text.isEmpty
+        case .Bytes(let bytes)     => bytes.isEmpty
+        case .Message(_)           => false
+        case .List(let items)      => items.isEmpty
+        case .Map(let entries)     => entries.isEmpty
+    }
+}
+
+// An enum's first value's number, its default; 0 for an enum not known.
+fn protoFirstNumber(_ enumeration: ProtoEnumDescriptor?) -> Int {
+    if let found = enumeration {
+        if !found.values.isEmpty {
+            return found.values[0].number
+        }
+    }
+
+    return 0
+}

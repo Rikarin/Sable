@@ -884,6 +884,55 @@ image (`avdmanager create avd`, `emulator -avd <name> -no-window -no-audio
 `SABLE_MOBILE_TESTS=android`; or an `x86_64-linux-android` target, which
 the compiler does not build for yet, run on KVM.
 
+### 5.2.14 Cross-building for Windows
+
+`sable build --target x86_64-pc-windows-msvc` (or `aarch64-pc-windows-msvc`)
+from macOS or Linux builds for MSVC's ABI, linked by LLVM's `lld-link`
+against Microsoft's C runtime and the Windows SDK (#397). MinGW
+(`x86_64-w64-mingw32`) is not a target: the runtime's Win32 layer, the
+C runtime it links (`-fms-runtime-lib=dll`, the system's Universal C
+Runtime), a trap's backtrace from the PDB and the link's flags
+(`/STACK`, `/DEBUG`, `/OPT:REF`) are MSVC's, so a program cross-built is
+the one a build on Windows makes, and there is one Windows target to test.
+
+*The sysroot* is Microsoft's CRT and SDK laid out as clang's `/winsysroot`
+takes them — `VC/Tools/MSVC/<version>/{include,lib/<arch>}` and
+`Windows Kits/10/{Include,Lib}/<version>/{ucrt,um,shared}` — and is given
+to clang as `-Xmicrosoft-windows-sys-root <dir>`, from which it takes the
+headers and the libraries; clang picks the newest version of each.
+[xwin](https://github.com/Jake-Shadle/xwin) makes one from Microsoft's own
+package manifest, each file checked against the manifest's SHA-256:
+
+```sh
+xwin --accept-license --arch x86_64 splat --use-winsysroot-style \
+    --output ~/.sable/sysroots/x86_64-pc-windows-msvc
+```
+
+It is found where every target's is (§5.2.12, #396):
+`--sysroot <dir>`, else `$SABLE_HOME/sysroots/<triple>`. Sable does not
+fetch it as it fetches a Linux sysroot: Microsoft's licence lets each user
+download the packages, having accepted it, and nobody redistribute them,
+so there is no pinned archive to check — the user runs xwin, whose
+`--accept-license` is theirs to give. On Windows, clang finds Visual
+Studio's by itself, and `--sysroot` is needed only to use another.
+
+*The link* is `-fuse-ld=lld`, which for an MSVC triple is `lld-link`; with
+link-time optimisation too, as lld reads bitcode. LLVM calls compiler-rt's
+builtins for what the machine has no instruction for (F16, 128-bit
+division), which neither Microsoft's CRT nor its linker has: from another
+machine the link takes the target's, the sysroot's
+`clang_rt/clang_rt.builtins-<arch>.lib` (copied from LLVM's release for
+Windows, `lib/clang/<version>/lib/windows/`), or the one clang has for the
+triple; this machine's, which are not COFF, never. A static library is
+archived with the compiler's own `llvm-lib`. What is missing says so: no
+`lld-link`, or a sysroot without the CRT (`msvcrt.lib`, `ucrt.lib`) or the
+headers, is a setup error naming the layout and the xwin command.
+
+*Not done yet.* CI does not cross-build: a job would download the SDK (a
+few hundred MB from Microsoft) on each run. `TargetTests` checks clang's
+link command against a sysroot of empty directories instead. Running a
+cross-built program on the Windows runner is #397's last item.
+
 ### Deliberate departures from Cargo
 
 - **No `reflect:`.** What a program reflects on is said in its code:

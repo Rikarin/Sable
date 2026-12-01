@@ -515,7 +515,7 @@ public static class NativeBuild {
         }
 
         var builtins = NativeTarget.Host.Platform == NativePlatform.Windows && CompilerRtBuiltins.Value is { } found ? [found] : Array.Empty<string>();
-        return ("llvm-lib", ["/out:" + output, ..objects, ..builtins]);
+        return (LlvmLib.Value ?? "llvm-lib", ["/out:" + output, ..objects, ..builtins]);
     }
 
     /// <summary>
@@ -525,14 +525,24 @@ public static class NativeBuild {
     ///     <c>ar</c> reads only its own LLVM's — on macOS, a Homebrew clang's
     ///     bitcode is newer than Apple's ar can read. Asked once.
     /// </summary>
-    static readonly Lazy<string?> LlvmArchiver = new(static () => {
+    static readonly Lazy<string?> LlvmArchiver = new(static () => ProgramOfCompiler("llvm-ar"));
+
+    /// <summary>
+    ///     The <c>llvm-lib</c> of the C compiler's own installation, which
+    ///     writes Windows's archives: from macOS or Linux, LLVM's <c>bin/</c>
+    ///     is not always on the path (Homebrew's is not). Asked once.
+    /// </summary>
+    static readonly Lazy<string?> LlvmLib = new(static () => ProgramOfCompiler("llvm-lib"));
+
+    /// <summary>A program of the C compiler's installation, as <c>clang -print-prog-name</c> finds it; null when it has none there.</summary>
+    static string? ProgramOfCompiler(string name) {
         try {
-            var (exitCode, output) = Run(CompilerPath, ["-print-prog-name=llvm-ar"]);
+            var (exitCode, output) = Run(CompilerPath, ["-print-prog-name=" + name]);
             return exitCode == 0 ? ArchiverIn(output) : null;
         } catch (System.ComponentModel.Win32Exception) {
             return null;
         }
-    });
+    }
 
     /// <summary>
     ///     The archiver <c>clang -print-prog-name=llvm-ar</c> answered with,
@@ -615,6 +625,10 @@ public static class NativeBuild {
     ///     Apple's clang takes headers from as well as libraries; Android's
     ///     brings the NDK's clang resource directory, whose builtins and
     ///     libunwind the link takes, and whose headers agree with them.
+    ///     Windows's is Microsoft's C runtime and Windows SDK laid out as
+    ///     clang's <c>/winsysroot</c> takes them (<c>VC/Tools/MSVC/&lt;version&gt;</c>,
+    ///     <c>Windows Kits/10</c>), as <c>xwin splat --use-winsysroot-style</c>
+    ///     makes one: clang takes its headers and its libraries from there.
     /// </summary>
     public static IReadOnlyList<string> SysrootFlags(NativeOptions options) {
         if (SysrootFor(options) is not { } sysroot) {
@@ -624,6 +638,7 @@ public static class NativeBuild {
         return options.TargetOrHost.Platform switch {
             NativePlatform.IOS => ["-isysroot", sysroot],
             NativePlatform.Android when NativeTarget.AndroidToolchain(sysroot) is { ResourceDirectory: { } resources } => ["--sysroot=" + sysroot, "-resource-dir=" + resources],
+            NativePlatform.Windows => ["-Xmicrosoft-windows-sys-root", sysroot],
             _ => ["--sysroot=" + sysroot],
         };
     }
@@ -636,7 +651,7 @@ public static class NativeBuild {
     // a header, a library or the start-up object — and when it has no
     // linker for the target.
     static readonly System.Text.RegularExpressions.Regex MissingLibrary = new(
-        @"fatal error: '[^']+' file not found|unable to find library -l|cannot find -l|library not found for -l|cannot (open|find) [^\s:]*crt[^\s:]*\.o|could not open '[^']*crt");
+        @"fatal error: '[^']+' file not found|unable to find library -l|cannot find -l|library not found for -l|cannot (open|find) [^\s:]*crt[^\s:]*\.o|could not open '[^']*crt|could not open '(msvcrt|ucrt|vcruntime|kernel32|oldnames)\.lib'");
 
     static readonly System.Text.RegularExpressions.Regex MissingLinker = new(
         @"invalid linker name in argument|Executable ""[^""]*(lld|wasm-ld|lld-link)[^""]*"" doesn't exist|unable to execute command: [^\n]*(lld|wasm-ld)");
@@ -668,7 +683,7 @@ public static class NativeBuild {
             NativePlatform.MacOS => " For macOS it is an SDK, such as Xcode's MacOSX.sdk.",
             NativePlatform.IOS => " For iOS it is Xcode's iPhoneSimulator.sdk (iPhoneOS.sdk for a device), found through xcrun.",
             NativePlatform.Android => " For Android it is the NDK's toolchains/llvm/prebuilt/<host>/sysroot, found through ANDROID_NDK_HOME, ANDROID_NDK_ROOT or the SDK's ndk/ (ANDROID_HOME).",
-            NativePlatform.Windows => " For Windows, clang finds the Windows SDK and Microsoft's C runtime by itself only on Windows.",
+            NativePlatform.Windows => " For Windows it is Microsoft's C runtime and the Windows SDK laid out as clang's /winsysroot takes them (VC/Tools/MSVC/<version>, Windows Kits/10), as 'xwin --accept-license splat --use-winsysroot-style --output <dir>' makes one; on Windows, clang finds Visual Studio's by itself.",
             _ => "",
         };
         return $"the C library for {target.Triple} is not {where}: the runtime is compiled with its headers, and the program linked with it. "
@@ -691,15 +706,45 @@ public static class NativeBuild {
     ///     system's own linker links only for the system (Apple's takes no
     ///     ELF, GNU ld one architecture).
     /// </summary>
-    /// <remarks>Android's is the NDK's lld, which this machine's clang is pointed at (<c>--ld-path</c>).</remarks>
+    /// <remarks>
+    ///     Android's is the NDK's lld, which this machine's clang is pointed
+    ///     at (<c>--ld-path</c>). Windows's is lld-link, which
+    ///     <see cref="PlatformLinkFlags" /> asks for already; from another
+    ///     machine the link takes the target's compiler-rt builtins
+    ///     (<see cref="WindowsBuiltins" />), not this machine's.
+    /// </remarks>
     public static IReadOnlyList<string> CrossLinkFlags(NativeTarget target, NativeOptions options) =>
         target.Platform == NativePlatform.Android && SysrootFor(options) is { } sysroot && NativeTarget.AndroidToolchain(sysroot) is { } ndk
             ? ["-fuse-ld=lld", "--ld-path=" + ndk.Linker]
-            : !target.IsHost && target.Family == NativePlatform.Linux ? ["-fuse-ld=lld"] : [];
+            : !target.IsHost && target.Family == NativePlatform.Linux ? ["-fuse-ld=lld"]
+            : target.Platform == NativePlatform.Windows && Host != NativePlatform.Windows && WindowsBuiltins(target, SysrootFor(options)) is { } builtins ? [builtins]
+            : [];
+
+    /// <summary>
+    ///     compiler-rt's builtins for Windows on <paramref name="target" />'s
+    ///     architecture, for a link from another machine: the sysroot's
+    ///     <c>clang_rt/clang_rt.builtins-&lt;arch&gt;.lib</c> (from LLVM's
+    ///     release for Windows, its <c>lib/clang/&lt;version&gt;/lib/windows/</c>),
+    ///     or the one clang has for the target. Null when neither is there:
+    ///     the link then fails only where the program calls one.
+    /// </summary>
+    public static string? WindowsBuiltins(NativeTarget target, string? sysroot) {
+        var name = $"clang_rt.builtins-{(target.Arch == "arm64" ? "aarch64" : target.Arch)}.lib";
+        if (sysroot is not null && Path.Combine(sysroot, "clang_rt", name) is var inSysroot && File.Exists(inSysroot)) {
+            return inSysroot;
+        }
+
+        try {
+            var (exitCode, output) = Run(CompilerPath, [..target.ClangFlags, "--rtlib=compiler-rt", "-print-libgcc-file-name"]);
+            return exitCode == 0 && output.Trim() is { Length: > 0 } path && File.Exists(path) ? path : null;
+        } catch (System.ComponentModel.Win32Exception) {
+            return null;
+        }
+    }
 
     /// <summary>Whether the link for <paramref name="target" /> takes LLVM bitcode: this machine's answer, or lld's for another's Linux.</summary>
     public static bool LinksBitcodeFor(NativeTarget target) =>
-        target.IsHost ? LinksBitcode : target.Family is NativePlatform.MacOS or NativePlatform.Linux or NativePlatform.Wasi;
+        target.IsHost ? LinksBitcode : target.Family is NativePlatform.MacOS or NativePlatform.Linux or NativePlatform.Wasi or NativePlatform.Windows;
 
     // =======================================================================
     // The runtime, compiled once
@@ -949,7 +994,9 @@ public static class NativeBuild {
         // which would fold identical read-only data — two witness tables, or
         // two types' metadata, whose address is the type's identity — and
         // identical functions, which a backtrace would name as one.
-        NativePlatform.Windows => ["-fuse-ld=lld", "-Wl,/STACK:8388608", "-Wl,/DEBUG", "-Wl,/OPT:REF", ..CompilerRtBuiltins.Value is { } builtins ? [builtins] : Array.Empty<string>()],
+        // (This machine's builtins only where it is Windows: from another,
+        // CrossLinkFlags gives the target's.)
+        NativePlatform.Windows => ["-fuse-ld=lld", "-Wl,/STACK:8388608", "-Wl,/DEBUG", "-Wl,/OPT:REF", ..Host == NativePlatform.Windows && CompilerRtBuiltins.Value is { } builtins ? [builtins] : Array.Empty<string>()],
 
         // wasm-ld gives the stack 64 KiB unless asked: 8 MiB, as POSIX's
         // main thread has. And the stack first in linear memory, below the

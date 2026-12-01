@@ -255,6 +255,85 @@ public sealed class TargetTests {
     }
 
     /// <summary>
+    ///     A build for Windows from another machine (#397, docs/05 §5.2.15):
+    ///     its sysroot is Microsoft's C runtime and Windows SDK as xwin's
+    ///     winsysroot style lays them out, which clang takes as
+    ///     <c>/winsysroot</c>; the link is lld-link's, against the sysroot's
+    ///     libraries, with the target's compiler-rt builtins. Checked on
+    ///     clang's command line (<c>-###</c>) against a sysroot of empty
+    ///     directories: nothing is downloaded, compiled or linked.
+    /// </summary>
+    [Fact]
+    public void AWindowsSysrootIsLinkedThroughLldLink() {
+        var target = NativeTarget.Of("x86_64-pc-windows-msvc");
+        var root = Directory.CreateTempSubdirectory("sable-winsysroot-");
+        try {
+            var msvc = Path.Combine(root.FullName, "VC", "Tools", "MSVC", "14.44.35207");
+            var kits = Path.Combine(root.FullName, "Windows Kits", "10");
+            foreach (var directory in (string[])[
+                Path.Combine(msvc, "include"), Path.Combine(msvc, "lib", "x64"),
+                Path.Combine(kits, "Include", "10.0.26100.0", "ucrt"), Path.Combine(kits, "Include", "10.0.26100.0", "um"), Path.Combine(kits, "Include", "10.0.26100.0", "shared"),
+                Path.Combine(kits, "Lib", "10.0.26100.0", "ucrt", "x64"), Path.Combine(kits, "Lib", "10.0.26100.0", "um", "x64"),
+                Path.Combine(root.FullName, "clang_rt"),
+            ]) {
+                Directory.CreateDirectory(directory);
+            }
+
+            var builtins = Path.Combine(root.FullName, "clang_rt", "clang_rt.builtins-x86_64.lib");
+            File.WriteAllText(builtins, "");
+            var options = NativeOptions.Of(true, false) with { Target = target, Sysroot = root.FullName };
+            Assert.Equal(["-Xmicrosoft-windows-sys-root", root.FullName], NativeBuild.SysrootFlags(options));
+            Assert.Contains("|" + root.FullName + "|", options.Key, StringComparison.Ordinal);
+            Assert.True(NativeBuild.LinksBitcodeFor(target));
+            Assert.Equal(builtins, NativeBuild.WindowsBuiltins(target, root.FullName));
+            var cross = NativeBuild.CrossLinkFlags(target, options);
+            if (NativeTarget.Host.Platform != NativePlatform.Windows) {
+                // This machine's builtins are not Windows's: the target's alone.
+                Assert.Equal([builtins], cross);
+                Assert.DoesNotContain(NativeBuild.LinkFlags(options, target.Platform), static f => f.Contains("clang_rt", StringComparison.Ordinal));
+            }
+
+            Assert.Contains("lld-link", NativeBuild.NoLinker(target), StringComparison.Ordinal);
+            Assert.Contains("winsysroot", NativeBuild.NoSysroot(target, root.FullName), StringComparison.Ordinal);
+            if (!CanBuild) {
+                return;
+            }
+
+            var program = Path.Combine(root.FullName, "program.obj");
+            File.WriteAllText(program, "");
+            // -### says the commands on its standard error, and nothing else.
+            var start = new ProcessStartInfo(NativeBuild.CompilerPath) { RedirectStandardError = true };
+            foreach (var argument in (string[])[
+                "-###", ..target.ClangFlags, ..NativeBuild.SysrootFlags(options), program, "-o", Path.Combine(root.FullName, "program.exe"),
+                ..NativeBuild.LinkFlags(options, target.Platform), ..cross,
+            ]) {
+                start.ArgumentList.Add(argument);
+            }
+
+            using var clang = Process.Start(start)!;
+            var said = clang.StandardError.ReadToEnd();
+            clang.WaitForExit();
+            // The flag is newer than some runners' clang (Ubuntu 24.04's 18): there is nothing to check.
+            if (said.Contains("unknown argument: '-Xmicrosoft-windows-sys-root'", StringComparison.Ordinal)) {
+                return;
+            }
+
+            Assert.True(clang.ExitCode == 0, said);
+
+            // -### quotes each argument, its backslashes doubled.
+            var link = said.Split('\n').Single(static l => l.Contains("-out:", StringComparison.Ordinal)).Replace(@"\\", @"\", StringComparison.Ordinal);
+            Assert.Contains("lld-link", link, StringComparison.Ordinal);
+            Assert.Contains("-libpath:" + Path.Combine(msvc, "lib", "x64"), link, StringComparison.Ordinal);
+            Assert.Contains("-libpath:" + Path.Combine(kits, "Lib", "10.0.26100.0", "ucrt", "x64"), link, StringComparison.Ordinal);
+            Assert.Contains("-libpath:" + Path.Combine(kits, "Lib", "10.0.26100.0", "um", "x64"), link, StringComparison.Ordinal);
+            Assert.Contains("/STACK:8388608", link, StringComparison.Ordinal);
+            Assert.Contains(NativeTarget.Host.Platform == NativePlatform.Windows ? "clang_rt.builtins" : builtins, link, StringComparison.Ordinal);
+        } finally {
+            root.Delete(true);
+        }
+    }
+
+    /// <summary>
     ///     On an Apple Silicon Mac, a whole x86-64 macOS program: compiled,
     ///     linked with the runtime built for it, and run under Rosetta, where
     ///     it says it is x86-64.

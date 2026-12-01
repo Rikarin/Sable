@@ -23,7 +23,7 @@ public sealed class WasiTests {
 
     static bool CanRun {
         get {
-            var can = NativeBuild.IsAvailable() && NativeTarget.Of("wasm32-wasi").FindSysroot() is not null && Wasmtime() is not null;
+            var can = NativeBuild.IsAvailable() && NativeTarget.Of("wasm32-wasi").FindSysroot() is not null && DeviceRun.Wasmtime() is not null;
             // CI's WASI job sets it: there, not running is a failure.
             Assert.True(can || Environment.GetEnvironmentVariable("SABLE_WASI_TESTS") != "required", "SABLE_WASI_TESTS=required, but there is no clang, WASI sysroot or wasmtime");
             return can;
@@ -145,6 +145,23 @@ public sealed class WasiTests {
         Assert.Equal("1240 true true\n", stdout);
     }
 
+    /// <summary>
+    ///     What 'sable run' and 'sable test' tell wasmtime (DeviceRun): this
+    ///     directory, the network, the variables, and threads only for the
+    ///     target that has them. Checked without wasmtime.
+    /// </summary>
+    [Fact]
+    public void WasmtimeIsGivenTheDirectoryTheNetworkAndThreadsWhereThereAreThem() {
+        var plain = NativeTarget.Of("wasm32-wasi");
+        Assert.True(plain.RunsOnDevice);
+        Assert.Equal(
+            ["run", "--dir=.", "-S", "inherit-network=y,allow-ip-name-lookup=y", "--env", "SABLE_WORKERS=2"],
+            DeviceRun.WasmtimeArguments(plain, new Dictionary<string, string> { ["SABLE_WORKERS"] = "2" }));
+        Assert.Equal(
+            ["run", "--dir=.", "-S", "inherit-network=y,allow-ip-name-lookup=y", "-W", "threads=y,shared-memory=y", "-S", "threads=y"],
+            DeviceRun.WasmtimeArguments(NativeTarget.Of(Threads), null));
+    }
+
     static (string Stdout, string Stderr, int ExitCode) BuildAndRun(string triple, string source, params string[] environment) {
         var target = NativeTarget.Of(triple);
         var directory = Directory.CreateTempSubdirectory("sable-wasi-");
@@ -158,8 +175,8 @@ public sealed class WasiTests {
             Assert.True(build.Succeeded, build.Output);
 
             // Threads are the engine's to start, on a shared memory, which wasmtime makes only when asked.
-            string[] threads = target.HasThreads ? ["-W", "threads=y,shared-memory=y", "-S", "threads=y"] : [];
-            var start = new ProcessStartInfo(Wasmtime()!, ["run", ..threads, ..environment.SelectMany(static e => new[] { "--env", e }), module]) {
+            var variables = environment.Select(static e => e.Split('=', 2)).ToDictionary(static e => e[0], static e => e[1]);
+            var start = new ProcessStartInfo(DeviceRun.Wasmtime()!, [..DeviceRun.WasmtimeArguments(target, variables), module]) {
                 RedirectStandardOutput = true, RedirectStandardError = true,
             }.Utf8();
             using var process = Process.Start(start)!;
@@ -170,18 +187,5 @@ public sealed class WasiTests {
         } finally {
             directory.Delete(true);
         }
-    }
-
-    /// <summary>wasmtime, as <c>$WASMTIME</c> names it or found on the path; null when there is none.</summary>
-    static string? Wasmtime() {
-        if (Environment.GetEnvironmentVariable("WASMTIME") is { Length: > 0 } named) {
-            return named;
-        }
-
-        var name = OperatingSystem.IsWindows() ? "wasmtime.exe" : "wasmtime";
-        return (Environment.GetEnvironmentVariable("PATH") ?? "")
-            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-            .Select(directory => Path.Combine(directory, name))
-            .FirstOrDefault(File.Exists);
     }
 }

@@ -90,7 +90,8 @@ public abstract class HarnessCommand : Command {
         /// <summary>
         ///     '--target': the machine the harness is built for, when it is not
         ///     this one: a phone's, whose harness is run on a simulator or a
-        ///     device (<see cref="DeviceRun" />). Null for this machine.
+        ///     device, or WASI's, run by wasmtime (<see cref="DeviceRun" />).
+        ///     Null for this machine.
         /// </summary>
         public NativeTarget? Target { get; init; }
 
@@ -242,12 +243,14 @@ public abstract class HarnessCommand : Command {
     /// <summary>
     ///     Runs the harness on the simulator or device found for
     ///     <paramref name="target" /> (<see cref="DeviceRun" />), its output
-    ///     this command's. An iOS app starts no other program, so its tests run
-    ///     in its one process (<c>--in-process</c>), the first failure ending
-    ///     the run; Android's harness starts itself again for each, as here.
+    ///     this command's. An iOS app and a WebAssembly module start no other
+    ///     program, so their tests run in the one process (<c>--in-process</c>),
+    ///     the first failure ending the run; Android's harness starts itself
+    ///     again for each, as here.
     /// </summary>
     static int ExecuteOnDevice(NativeTarget target, string executable, IReadOnlyList<string> arguments) {
-        IReadOnlyList<string> passed = target.Platform == NativePlatform.IOS && !arguments.Contains("--in-process") ? [..arguments, "--in-process"] : arguments;
+        var oneProcess = target.Platform is NativePlatform.IOS or NativePlatform.Wasi;
+        IReadOnlyList<string> passed = oneProcess && !arguments.Contains("--in-process") ? [..arguments, "--in-process"] : arguments;
         if (DeviceRun.Run(target, executable, passed, null, capture: false, out var error) is not { } outcome) {
             Console.Error.WriteLine($"sable: {error}");
             return 1;

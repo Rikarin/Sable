@@ -863,6 +863,11 @@ directories named) run the program where it runs (`DeviceRun`):
   shell`, whose status is the program's, on `ANDROID_SERIAL` or the first
   device adb lists — an emulator booted with `emulator -avd <name>
   -no-window`.
+- WASI (not a phone, but run as one is): the module is run by wasmtime
+  (`WASMTIME`, or on the path) with this directory (`--dir=.`), the network
+  and name lookups (`-S inherit-network=y,allow-ip-name-lookup=y`), and
+  threads on a shared memory for `wasm32-wasip1-threads`; a module starts no
+  other program, so a harness runs its tests in its one process.
 
 The app's entry is `main`, which runs and returns: enough for a program
 and its tests. Not done yet: `UIApplication`'s lifecycle on iOS

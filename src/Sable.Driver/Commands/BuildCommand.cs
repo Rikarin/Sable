@@ -447,7 +447,8 @@ public sealed class RunCommand : BuildCommand {
           what follows '--' is passed to the program
           --target <triple>  build for a phone and run it there: arm64-apple-ios-simulator on a booted
                              simulator (SABLE_IOS_SIMULATOR names one), aarch64-linux-android on the
-                             device or emulator adb lists (ANDROID_SERIAL names one)
+                             device or emulator adb lists (ANDROID_SERIAL names one); or for WASI
+                             (wasm32-wasi, wasm32-wasip1-threads), run by wasmtime
         """;
 
     protected override bool TakesProgramArguments => true;

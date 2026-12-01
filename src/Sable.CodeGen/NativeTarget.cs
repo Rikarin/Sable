@@ -147,12 +147,12 @@ public sealed record NativeTarget {
     };
 
     /// <summary>
-    ///     Whether a program for it runs on a device or a simulator, not on
-    ///     this machine: iOS's (installed in a booted simulator with
-    ///     <c>simctl</c>) and Android's (pushed to a device or an emulator
-    ///     with <c>adb</c>).
+    ///     Whether a program for it is run by something else than this
+    ///     machine's system (<see cref="DeviceRun" />): iOS's (installed in a
+    ///     booted simulator with <c>simctl</c>), Android's (pushed to a device
+    ///     or an emulator with <c>adb</c>) and WASI's (a module wasmtime runs).
     /// </summary>
-    public bool RunsOnDevice => Platform is NativePlatform.IOS or NativePlatform.Android;
+    public bool RunsOnDevice => Platform is NativePlatform.IOS or NativePlatform.Android or NativePlatform.Wasi;
 
     /// <summary>The architecture, as <c>#if arch(...)</c> names it: <c>arm64</c>, <c>x86_64</c> or <c>wasm32</c>.</summary>
     public string Arch { get; }

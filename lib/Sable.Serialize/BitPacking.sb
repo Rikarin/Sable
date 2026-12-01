@@ -1,0 +1,266 @@
+module Sable.Serialize
+
+// What the conformances of BitPackable share: integers and floats
+// written as a precision says, and against a baseline.
+
+/// The bits the offsets of a range take.
+fn rangedWidth(_ range: ClosedRange<I64>) -> Int {
+    let span = (range.upperBound &- range.lowerBound) unchecked as U64
+    return 64 - span.leadingZeroCount
+}
+
+fn signExtended(_ raw: U64, width: Int) -> I64 {
+    if width < 64 && ((raw >> U64(width - 1)) & 1) == 1 {
+        return (raw | ~((U64(1) << U64(width)) &- 1)) unchecked as I64
+    }
+
+    return raw unchecked as I64
+}
+
+/// A signed integer of `width` bits, as the precision says.
+fn packSigned(_ value: I64, width: Int, _ precision: IntegerPrecision, into writer: inout BitWriter) {
+    match precision {
+        case .Full   => writer.write(bits: value unchecked as U64, count: width)
+        case .VarInt => writer.writeVarInt(value)
+        case .Ranged(let range) => {
+            precondition(range.contains(value), "\(value) is outside the range \(range) it is packed in")
+            writer.write(bits: (value &- range.lowerBound) unchecked as U64, count: rangedWidth(range))
+        }
+    }
+}
+
+fn unpackSigned(width: Int, _ precision: IntegerPrecision, from reader: inout BitReader) throws(BitReadError) -> I64 {
+    let start = reader.position
+    match precision {
+        case .Full => return signExtended(try reader.read(bits: width), width: width)
+        case .VarInt => {
+            let value = try reader.readVarInt()
+            return try checkWidth(value, width: width, at: start, &reader)
+        }
+        case .Ranged(let range) => {
+            let offset = try reader.read(bits: rangedWidth(range))
+            if offset > (range.upperBound &- range.lowerBound) unchecked as U64 {
+                reader.cursor = start
+                throw BitReadError.Invalid(at: start, reason: "\(offset) past the range \(range)")
+            }
+
+            return range.lowerBound &+ (offset unchecked as I64)
+        }
+    }
+}
+
+fn checkWidth(_ value: I64, width: Int, at start: Int, _ reader: inout BitReader) throws(BitReadError) -> I64 {
+    if width < 64 && signExtended(value unchecked as U64, width: width) != value {
+        reader.cursor = start
+        throw BitReadError.Invalid(at: start, reason: "\(value) is wider than \(width) bits")
+    }
+
+    return value
+}
+
+/// A signed integer against its baseline: a bit for whether it changed,
+/// and then the difference, or for a range the value.
+fn packSigned(_ value: I64, against baseline: I64, width: Int, _ precision: IntegerPrecision, into writer: inout BitWriter) {
+    writer.write(value != baseline)
+    if value == baseline {
+        return
+    }
+
+    match precision {
+        case .Ranged(_) => packSigned(value, width: width, precision, into: &writer)
+        case _          => writer.writeVarInt(value &- baseline)
+    }
+}
+
+fn unpackSigned(against baseline: I64, width: Int, _ precision: IntegerPrecision, from reader: inout BitReader) throws(BitReadError) -> I64 {
+    let start = reader.position
+    if !(try reader.readBool()) {
+        return baseline
+    }
+
+    match precision {
+        case .Ranged(_) => return try unpackSigned(width: width, precision, from: &reader)
+        case _ => {
+            let value = baseline &+ (try reader.readVarInt())
+            return try checkWidth(value, width: width, at: start, &reader)
+        }
+    }
+}
+
+/// An unsigned integer of `width` bits, as the precision says: VarInt is
+/// not ZigZag-encoded, and a range is of the value read as an I64.
+fn packUnsigned(_ value: U64, width: Int, _ precision: IntegerPrecision, into writer: inout BitWriter) {
+    match precision {
+        case .Full   => writer.write(bits: value, count: width)
+        case .VarInt => writer.writeVarUInt(value)
+        case .Ranged(_) => {
+            precondition(value <= U64(I64.max), "\(value) is outside the range it is packed in")
+            packSigned(I64(value), width: 64, precision, into: &writer)
+        }
+    }
+}
+
+fn unpackUnsigned(width: Int, _ precision: IntegerPrecision, from reader: inout BitReader) throws(BitReadError) -> U64 {
+    let start = reader.position
+    var value: U64 = 0
+    match precision {
+        case .Full => {
+            value = try reader.read(bits: width)
+        }
+        case .VarInt => {
+            value = try reader.readVarUInt()
+        }
+        case .Ranged(_) => {
+            let signed = try unpackSigned(width: 64, precision, from: &reader)
+            if signed < 0 {
+                reader.cursor = start
+                throw BitReadError.Invalid(at: start, reason: "\(signed) is not an unsigned value")
+            }
+
+            value = signed unchecked as U64
+        }
+    }
+
+    if width < 64 && value >> U64(width) != 0 {
+        reader.cursor = start
+        throw BitReadError.Invalid(at: start, reason: "\(value) is wider than \(width) bits")
+    }
+
+    return value
+}
+
+fn packUnsigned(_ value: U64, against baseline: U64, width: Int, _ precision: IntegerPrecision, into writer: inout BitWriter) {
+    writer.write(value != baseline)
+    if value == baseline {
+        return
+    }
+
+    match precision {
+        case .Ranged(_) => packUnsigned(value, width: width, precision, into: &writer)
+        case _          => writer.writeVarInt((value &- baseline) unchecked as I64)
+    }
+}
+
+fn unpackUnsigned(against baseline: U64, width: Int, _ precision: IntegerPrecision, from reader: inout BitReader) throws(BitReadError) -> U64 {
+    let start = reader.position
+    if !(try reader.readBool()) {
+        return baseline
+    }
+
+    match precision {
+        case .Ranged(_) => return try unpackUnsigned(width: width, precision, from: &reader)
+        case _ => {
+            let value = baseline &+ ((try reader.readVarInt()) unchecked as U64)
+            if width < 64 && value >> U64(width) != 0 {
+                reader.cursor = start
+                throw BitReadError.Invalid(at: start, reason: "\(value) is wider than \(width) bits")
+            }
+
+            return value
+        }
+    }
+}
+
+// ---- Floats ----------------------------------------------------------------
+
+fn checkQuantized(_ range: ClosedRange<F64>, _ bits: Int) {
+    precondition(bits >= 1 && bits <= 32, "a quantized value takes from 1 to 32 bits, not \(bits)")
+    precondition(range.lowerBound.isFinite && range.upperBound.isFinite && range.lowerBound < range.upperBound,
+        "a quantized value's range is finite and not empty, not \(range)")
+}
+
+/// The greatest code of `bits`: the steps of a range whose ends are both
+/// kept.
+fn stepsOf(bits: Int) -> U64 {
+    return (U64(1) << U64(bits)) &- 1
+}
+
+/// The step of `steps` over the range nearest the value: 0 for one below
+/// it or NaN, the last for one above.
+fn quantize(_ value: F64, _ range: ClosedRange<F64>, steps: U64) -> U64 {
+    return quantize(value, range, scale: F64(steps) / (range.upperBound - range.lowerBound), steps: steps)
+}
+
+/// The same, with the steps a unit of the range is, `steps / (upper -
+/// lower)`, given.
+fn quantize(_ value: F64, _ range: ClosedRange<F64>, scale: F64, steps: U64) -> U64 {
+    if !(value > range.lowerBound) {
+        return 0
+    }
+
+    if value >= range.upperBound {
+        return steps
+    }
+
+    return U64(((value - range.lowerBound) * scale).rounded(.ToNearestOrEven))
+}
+
+/// The value of a step: the bounds exactly at the ends.
+fn dequantize(_ code: U64, _ range: ClosedRange<F64>, steps: U64) -> F64 {
+    return dequantize(code, range, step: (range.upperBound - range.lowerBound) / F64(steps), steps: steps)
+}
+
+/// The same, with the length of a step, `(upper - lower) / steps`, given.
+fn dequantize(_ code: U64, _ range: ClosedRange<F64>, step: F64, steps: U64) -> F64 {
+    if code >= steps {
+        return range.upperBound
+    }
+
+    return range.lowerBound + F64(code) * step
+}
+
+/// The bits a float is written in, as the precision says, of an F32
+/// (`wide` false) or an F64; and how many.
+fn floatCode(_ value: F64, wide: Bool, _ precision: FloatPrecision) -> (U64, Int) {
+    if case .Quantized(let range, let bits) = precision {
+        checkQuantized(range, bits)
+        return (quantize(value, range, steps: stepsOf(bits: bits)), bits)
+    }
+
+    return precision == .Half ? (U64(F16(value).bits), 16) : wide ? (value.bits, 64) : (U64(F32(value).bits), 32)
+}
+
+fn floatValue(_ code: U64, wide: Bool, _ precision: FloatPrecision) -> F64 {
+    return match precision {
+        case .Full                           => wide ? F64.fromBits(code) : F64(F32.fromBits(code unchecked as U32))
+        case .Half                           => F64(F16.fromBits(code unchecked as U16))
+        case .Quantized(let range, let bits) => dequantize(code, range, steps: stepsOf(bits: bits))
+    }
+}
+
+fn floatWidth(wide: Bool, _ precision: FloatPrecision) -> Int {
+    if case .Quantized(let range, let bits) = precision {
+        checkQuantized(range, bits)
+        return bits
+    }
+
+    return precision == .Half ? 16 : wide ? 64 : 32
+}
+
+fn packFloat(_ value: F64, wide: Bool, _ precision: FloatPrecision, into writer: inout BitWriter) {
+    let (code, width) = floatCode(value, wide: wide, precision)
+    writer.write(bits: code, count: width)
+}
+
+fn unpackFloat(wide: Bool, _ precision: FloatPrecision, from reader: inout BitReader) throws(BitReadError) -> F64 {
+    return floatValue(try reader.read(bits: floatWidth(wide: wide, precision)), wide: wide, precision)
+}
+
+/// A float against its baseline: one bit when it is written in the same
+/// bits, so what changes below the precision is not sent.
+fn packFloat(_ value: F64, against baseline: F64, wide: Bool, _ precision: FloatPrecision, into writer: inout BitWriter) {
+    let (code, width) = floatCode(value, wide: wide, precision)
+    let (before, _) = floatCode(baseline, wide: wide, precision)
+    writer.write(code != before)
+    if code != before {
+        writer.write(bits: code, count: width)
+    }
+}
+
+fn unpackFloat(against baseline: F64, wide: Bool, _ precision: FloatPrecision, from reader: inout BitReader) throws(BitReadError) -> F64? {
+    if !(try reader.readBool()) {
+        return none
+    }
+
+    return try unpackFloat(wide: wide, precision, from: &reader)
+}

@@ -1,0 +1,108 @@
+module BitStreamBench
+
+import Sable.Math.Geometry
+import Sable.Serialize
+import Sable.Testing
+
+// Bit streams: a thousand entities of a game's state, each a ranged id,
+// a position of three quantized floats, a rotation in its smallest three, a
+// ranged health and a bit, sent eight frames running — whole, and against
+// the frame before, a quarter of them moved — and read back each time.
+
+@derive(BitPackable)
+struct Entity {
+    @bits(.Ranged(0...1023))
+    var id: Int
+
+    @bits(.Quantized(-1024...1024, bits: 20))
+    var x: F32
+
+    @bits(.Quantized(-1024...1024, bits: 20))
+    var y: F32
+
+    @bits(.Quantized(-1024...1024, bits: 20))
+    var z: F32
+
+    @bits(.SmallestThree(bits: 10))
+    var rotation: Quaternion
+
+    @bits(.Ranged(0...100))
+    var health: Int
+
+    var alive: Bool
+}
+
+fn frame(_ count: Int, _ step: Int) -> Entity[>..] {
+    var entities: Entity[>..] = []
+    entities.reserveCapacity(count)
+    for i in 0..<count {
+        // A quarter of them move each frame.
+        let moved = i % 4 == step % 4 ? step : 0
+        let angle = F32((i * 7 + moved) % 628) / 100
+        entities.append(Entity(
+            id: i,
+            x: F32(i % 97) * 10.5 - 500 + F32(moved),
+            y: F32(i % 13) * 3.25,
+            z: F32(i % 89) * -7.75 + 300,
+            rotation: Quaternion(axis: Vector3(0, 1, 0), angle: angle),
+            health: (i * 31 + moved) % 101,
+            alive: i % 5 != 0
+        ))
+    }
+
+    return entities
+}
+
+/// The health of every entity the bytes hold, whole and then, past the
+/// first frame, against the frame before.
+fn read(_ bytes: U8[:], _ entities: Entity[>..], _ before: Entity[>..]?) -> Int {
+    var health = 0
+    var reader = BitReader(bytes)
+    for _ in 0..<entities.count {
+        health += try! Entity.unpack(from: &reader).health
+    }
+
+    if let before = before {
+        for i in 0..<entities.count {
+            health += try! Entity.unpack(from: &reader, against: before[i]).health
+        }
+    }
+
+    return health
+}
+
+fn run(_ frames: Entity[>..][>..]) -> String {
+    var bits = 0
+    var health = 0
+    var writer = BitWriter()
+    for f in 0..<frames.count {
+        let entities = frames[f]
+        for entity in entities {
+            entity.pack(into: &writer)
+        }
+
+        if f > 0 {
+            let before = frames[f - 1]
+            for i in 0..<entities.count {
+                entities[i].pack(into: &writer, against: before[i])
+            }
+        }
+
+        bits += writer.bitCount
+        let bytes = writer.takeBytes()
+        health += read(bytes, entities, f > 0 ? frames[f - 1] : none)
+        writer = BitWriter(reusing: move bytes)
+    }
+
+    return "\(bits) \(health)"
+}
+
+@bench
+fn measure(_ b: Bencher) {
+    var frames: Entity[>..][>..] = []
+    for step in 0..<8 {
+        frames.append(frame(1000, step))
+    }
+
+    b.check(b.iterate { run(frames) })
+}

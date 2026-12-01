@@ -568,6 +568,25 @@ public sealed class BindingTests {
         );
 
     [Fact]
+    public void ADictionaryOfLeadingDotsTakesItsTypesFromTheParameter() =>
+        AssertClean(
+            "let a = fill([\"count\": .Integer(1), \"name\": .Text(\"x\")])\nlet b = fill(\"k\", [\"count\": .Integer(1)]) == \"k\"\nlet c = keyed([.North: 1])\nlet d = keyed(Box(n: 1))",
+            """
+            union Value {
+                Integer(Int)
+                Text(String)
+            }
+            @derive(Equatable, Hashable)
+            enum Direction { North, South }
+            struct Box { var n: Int }
+            fn fill(_ values: [String: Value]) -> Int { return values.count }
+            fn fill(_ key: String, _ values: [String: Value] = [:]) -> String? { return key }
+            fn keyed(_ values: [Direction: Int]) -> Int { return values.count }
+            fn keyed(_ box: Box) -> Int { return box.n }
+            """
+        );
+
+    [Fact]
     public void AssignmentChecksTheType() =>
         Assert.Contains(
             ErrorsIn("var x = 1\nx = \"s\""),

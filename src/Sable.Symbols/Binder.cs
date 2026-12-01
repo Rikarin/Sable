@@ -4351,8 +4351,9 @@ public sealed partial class Binder {
     /// <summary>
     ///     True for an argument that waits for its parameter's type and could
     ///     not be bound to it whatever is in it: an array literal where a
-    ///     struct, a class or a union is wanted, a leading dot where an array
-    ///     is, or where the type has no member of its name.
+    ///     struct, a class or a union is wanted, a dictionary literal where a
+    ///     value that is no dictionary is, a leading dot where an array is, or
+    ///     where the type has no member of its name.
     ///     <c>on([.Interrupt, .Quit])</c> means the <c>on</c> that takes
     ///     an array, and <c>on(.Interrupt)</c> the other; <c>.decimal</c> is
     ///     of the one whose type has a <c>decimal</c>.
@@ -4376,6 +4377,8 @@ public sealed partial class Binder {
 
         return argument switch {
             ArrayExpressionSyntax => type is NamedTypeSymbol { IsFlags: false, TypeKind: TypeKind.Struct or TypeKind.Class or TypeKind.Union or TypeKind.Enum },
+            DictionaryExpressionSyntax => type is ArrayTypeSymbol or FunctionTypeSymbol or TupleTypeSymbol
+                || type is NamedTypeSymbol { TypeKind: TypeKind.Struct or TypeKind.Class or TypeKind.Union or TypeKind.Enum or TypeKind.Builtin } named && !Core.IsDictionary(named),
             ImplicitMemberAccessExpressionSyntax member => LacksMember(member),
             InvocationExpressionSyntax { Expression: ImplicitMemberAccessExpressionSyntax member } => LacksMember(member),
             ClosureExpressionSyntax closure => type is FunctionTypeSymbol function && TakesOtherwise(closure.Signature.Parameters.Count, function),
@@ -5680,6 +5683,10 @@ public sealed partial class Binder {
             // says what its elements' leading dots name. A 'none' among
             // elements of a type is an optional of it: '[a, none]' a 'G?[]'.
             ArrayExpressionSyntax array => array.Elements.Any(static e => IsClosure(e) && !IsNoneSyntax(e)) || array.Elements.All(IsNoneSyntax),
+
+            // Nor is '["count": .Integer(1)]' until the parameter says what
+            // its keys' or its values' leading dots name.
+            DictionaryExpressionSyntax dictionary => dictionary.Entries.Any(static e => IsClosure(e.Key) && !IsNoneSyntax(e.Key) || IsClosure(e.Value) && !IsNoneSyntax(e.Value)),
 
             ParenthesizedExpressionSyntax parenthesized => IsClosure(parenthesized.Expression),
 

@@ -485,7 +485,7 @@ public struct BidiParagraph {
         var count = 1
         var k = first + 1
         while k + 8 <= last {
-            count += bidiLevelSteps(levels, k).popCount
+            count += bidiBytes(bidiLevelSteps(levels, k))
             k += 8
         }
 
@@ -708,11 +708,19 @@ fn bidiScalars(_ text: String, _ from: Int, _ to: Int) -> Int {
     var at = from
     while at < to {
         let word = textWindow(text, at, to)
-        count -= (word & ~(word << 1) & 0x8080_8080_8080_8080).popCount
+        count -= bidiBytes(word & ~(word << 1) & 0x8080_8080_8080_8080)
         at += 8
     }
 
     return count
+}
+
+/// How many bytes of the word have their top bit set, when no other bit is:
+/// a multiplication, where a target without a population count
+/// instruction counts each bit in a dozen.
+@inline(always)
+fn bidiBytes(_ tops: U64) -> Int {
+    return Int(((tops >> 7) &* 0x0101_0101_0101_0101) >> 56)
 }
 
 /// Where the scalar 'count' scalars on from the one at byte 'from' starts,
@@ -723,7 +731,7 @@ fn bidiAdvance(_ text: String, _ from: Int, _ count: Int, _ end: Int) -> Int {
     while at < end {
         let word = textWindow(text, at, end)
         var starts = ~(word & ~(word << 1)) & 0x8080_8080_8080_8080
-        let many = starts.popCount
+        let many = bidiBytes(starts)
         if many > left {
             for _ in 0..<left {
                 starts &= starts - 1
@@ -1555,9 +1563,42 @@ struct BidiResolver {
 /// separators and terminators left are neutral; and W7: European numbers
 /// after L, or at the start of L, are L.
 fn bidiWeakTypes(_ types: inout U8[>..], _ length: Int, _ sos: U8) {
+    let ones: U64 = 0x0101_0101_0101_0101
     var previous = sos
     var strong = sos
-    for k in 0..<length {
+    // Eight types at a time while none is NSM, EN or AN: W1–W4 then only
+    // make AL R. Where one is, those up to it one at a time.
+    var plain = 0
+    var k = 0
+    while k < length {
+        if plain == 0 && k + 8 <= length {
+            let word = types.readU64(at: k, endian: .Little)
+            let slow = bidiZeroBytes(word ^ ones &* U64(bidiNSM)) | bidiZeroBytes(word ^ ones &* U64(bidiEN))
+                | bidiZeroBytes(word ^ ones &* U64(bidiAN))
+            if slow == 0 {
+                previous = U8(word >> 56)
+                // The last strong type: L, R or AL.
+                let strongs = bidiBelowBytes(word, bidiAL + 1)
+                if strongs != 0 {
+                    strong = U8((word >> U64(56 - strongs.leadingZeroCount)) & 0xFF)
+                }
+
+                let arabic = bidiZeroBytes(word ^ ones &* U64(bidiAL))
+                if arabic != 0 {
+                    types.writeU64(word &- (arabic >> 7), at: k, endian: .Little)
+                }
+
+                k += 8
+                continue
+            }
+
+            plain = slow.trailingZeroCount / 8 + 1
+        }
+
+        if plain > 0 {
+            plain -= 1
+        }
+
         var type = types[k]
         if !bidiIn(bidiWeakMask, type) {
             // L, R, a separator, a terminator or a neutral: W1–W3 leave it,
@@ -1567,6 +1608,7 @@ fn bidiWeakTypes(_ types: inout U8[>..], _ length: Int, _ sos: U8) {
                 strong = type
             }
 
+            k += 1
             continue
         }
 
@@ -1595,12 +1637,39 @@ fn bidiWeakTypes(_ types: inout U8[>..], _ length: Int, _ sos: U8) {
                 }
             }
         }
+
+        k += 1
     }
 
+    // Eight types at a time while none is EN, ES, ET or CS: W5–W7 leave
+    // them.
     strong = sos
     var before = sos
-    var k = 0
+    plain = 0
+    k = 0
     while k < length {
+        if plain == 0 && k + 8 <= length {
+            let word = types.readU64(at: k, endian: .Little)
+            let slow = bidiBelowBytes(word, bidiET + 1) & ~bidiBelowBytes(word, bidiEN) | bidiZeroBytes(word ^ ones &* U64(bidiCS))
+            if slow == 0 {
+                before = U8(word >> 56)
+                // The last strong type: L or R.
+                let strongs = bidiBelowBytes(word, bidiR + 1)
+                if strongs != 0 {
+                    strong = U8((word >> U64(56 - strongs.leadingZeroCount)) & 0xFF)
+                }
+
+                k += 8
+                continue
+            }
+
+            plain = slow.trailingZeroCount / 8 + 1
+        }
+
+        if plain > 0 {
+            plain -= 1
+        }
+
         var type = types[k]
         if !bidiIn(bidiNumberMask, type) {
             // L, R, an Arabic number or a neutral: W5–W7 leave it.
@@ -1627,6 +1696,7 @@ fn bidiWeakTypes(_ types: inout U8[>..], _ length: Int, _ sos: U8) {
                 k += 1
             }
 
+            plain = 0
             continue
         }
 
@@ -1644,6 +1714,19 @@ fn bidiWeakTypes(_ types: inout U8[>..], _ length: Int, _ sos: U8) {
         types[k] = type
         k += 1
     }
+}
+
+/// The top bit of each byte of the word that is 0, of bytes below 0x80.
+@inline(always)
+fn bidiZeroBytes(_ word: U64) -> U64 {
+    let low: U64 = 0x7F7F_7F7F_7F7F_7F7F
+    return ~(((word & low) &+ low) | word) & 0x8080_8080_8080_8080
+}
+
+/// The top bit of each byte of the word below 'bound', of bytes below 0x80.
+@inline(always)
+fn bidiBelowBytes(_ word: U64, _ bound: U8) -> U64 {
+    return ~(word &+ 0x0101_0101_0101_0101 &* U64(0x80 - bound)) & 0x8080_8080_8080_8080
 }
 
 /// N1–N2 for the 'length' types from 'types', of a sequence at the level
@@ -1695,7 +1778,7 @@ fn bidiImplicitLevel(_ level: U8, _ type: U8) -> U8 {
 /// Whether the class is one of the mask's (1 << class).
 @inline(always)
 fn bidiIn(_ mask: U32, _ kind: U8) -> Bool {
-    return ((mask >> U32(kind)) & 1) == 1
+    return ((mask >> U32(kind & 31)) & 1) == 1
 }
 
 /// The direction a resolved type gives N0 and N1: L, R for R and the

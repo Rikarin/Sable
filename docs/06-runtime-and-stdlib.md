@@ -2683,9 +2683,12 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   `NumberFormatter`. A message found by falling back is formatted by the
   locale it was found in, as Fluent's bundles do.
 - **Fallback.** `sk-SK` is looked for, then `sk`, then the default locale
-  and its language; a script stays until the language alone
-  (`zh-Hant-TW`, `zh-Hant`, `zh`). A message no locale has is its name, and
-  `LocalizedString.resourceNotFound` says so, as in .NET.
+  and those it falls back to, by the CLDR's parent locales
+  (`Locale.parent`, ICU's fallback): `es-MX`, `es-419`, `es`; `en-AU`,
+  `en-001`, `en`; a script not the language's own falls back to the
+  default, not to the language (`zh-Hant-TW`, `zh-Hant`). A message no
+  locale has is its name, and `LocalizedString.resourceNotFound` says so,
+  as in .NET.
 - **Typed accessors.** `@localizable(defaultLocale: "en")` on an empty
   struct or enum, with the resource directory in the package's
   `[generators] inputs`, has the module's generator write a static function
@@ -2699,9 +2702,7 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   scanner of its own, as a generator imports no other module (docs/08 §8.5).
 - **What is not here**: the HTTP middleware (there is no HTTP server yet;
   `RequestLocalization` decides from the values a request has), Fluent's
-  isolation marks around placeables, `DATETIME`, and the CLDR's parent
-  locales other than by truncation (`es-MX` falls back to `es`, not
-  `es-419`).
+  isolation marks around placeables, and `DATETIME`.
 
 ### Hosting
 

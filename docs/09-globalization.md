@@ -56,6 +56,11 @@ It fetches nothing and no build runs it. `LOCALES` in it is the list of
 locales, 62 now; `--all` takes every one ICU has. macOS's `libicucore` is not
 used, as Apple changes its data and its licence is not Unicode's.
 
+`tools/parent-locales.py` writes `ParentLocaleTables.sb`, the CLDR's parent
+locales (`Locale.parent`: "es-MX" falls back to "es-419"), from the CLDR's own
+`supplementalData.xml` of the same release, which it downloads (or reads from
+a directory given) as data and never runs.
+
 The data is under the Unicode License V3, which allows copying it as long as
 its notice goes with it. Both generated files begin with the notice, and they
 are part of the compiler and its packages as source.

@@ -6,12 +6,13 @@ import Sable.Globalization
 /// Core's RequestLocalizationMiddleware decides, by the same providers in
 /// the same order. A query's `culture` comes first, then a cookie, then the
 /// `Accept-Language` header, each matched to the supported locales by RFC
-/// 4647's lookup ("sk-SK" is answered in "sk" when there is no "sk-SK"),
-/// and the default locale when none matches.
+/// 4647's lookup through the CLDR's parent locales ("sk-SK" is answered in
+/// "sk" when there is no "sk-SK", "es-MX" in "es-419" before "es"), and the
+/// default locale when none matches.
 ///
-/// It takes the values, not a request: the library has no HTTP server yet,
-/// and a server's middleware reads the query, the cookie and the header and
-/// asks this.
+/// It takes the values, not a request: the library has no HTTP server yet
+/// (#88). A server's middleware reads the query, the cookie and the header,
+/// asks this, and answers with the locale's tag in `Content-Language`.
 ///
 /// ```sable
 /// let localization = RequestLocalization(supported: ["en", "sk", "pl"].map { Locale.of($0)! }, defaultLocale: Locale.of("en")!)
@@ -66,40 +67,49 @@ public struct RequestLocalization {
         return defaultLocale
     }
 
-    /// The supported locale a tag comes to by RFC 4647's lookup: the tag,
-    /// then without its last part, until one is supported; none when none
-    /// is, or when the tag is no tag.
+    /// The supported locale a tag comes to by RFC 4647's lookup, through the
+    /// CLDR's parent locales (`Locale.parent`): the tag, then the locales it
+    /// falls back to ("es-MX", "es-419", "es"), until one is supported; none
+    /// when none is, or when the tag is no tag. A tag that cannot be read
+    /// whole is cut from the right until it can be.
     ///
     /// ```sable
-    /// let localization = RequestLocalization(supported: [Locale.of("zh-Hant")!], defaultLocale: Locale.of("en")!)
+    /// let localization = RequestLocalization(supported: ["zh-Hant", "es-419", "es"].map { Locale.of($0)! }, defaultLocale: Locale.of("en")!)
     /// assert(localization.match("zh-hant-TW")!.tag == "zh-Hant")
+    /// assert(localization.match("es-MX")!.tag == "es-419" && localization.match("es-ES")!.tag == "es")
     /// assert(localization.match("zh") == none && localization.match("*") == none)
     /// ```
     public fn match(_ tag: String) -> Locale? {
-        var parts: String[>..] = []
-        for part in tag.split('-') {
-            parts.append(part.toString())
-        }
+        var at = readable(tag)
+        while let locale = at {
+            if locale == Locale.invariant {
+                return none
+            }
 
-        while !parts.isEmpty {
-            if let locale = Locale.of(parts.joined(separator: "-")) {
-                for candidate in supported {
-                    if candidate.tag == locale.tag {
-                        return candidate
-                    }
+            for candidate in supported {
+                if candidate == locale {
+                    return candidate
                 }
             }
 
-            _ = parts.removeLast()
-            // A singleton ('u', 'x') is never the last part left.
-            if let last = parts.last {
-                if last.count == 1 {
-                    _ = parts.removeLast()
-                }
-            }
+            at = locale.parent
         }
 
         return none
+    }
+
+    /// The cookie that makes a request be answered in the locale: ASP.NET's
+    /// `c=…|uic=…`, which `resolve(cookie:)` reads. A server sets it, under
+    /// the name it reads it by, when a user chooses a language.
+    ///
+    /// ```sable
+    /// let slovak = Locale.of("sk-SK")!
+    /// assert(RequestLocalization.cookieValue(slovak) == "c=sk-SK|uic=sk-SK")
+    /// let localization = RequestLocalization(supported: [Locale.of("sk")!], defaultLocale: Locale.of("en")!)
+    /// assert(localization.resolve(cookie: RequestLocalization.cookieValue(slovak)).tag == "sk")
+    /// ```
+    public static fn cookieValue(_ locale: Locale) -> String {
+        return "c=\(locale.tag)|uic=\(locale.tag)"
     }
 
     /// An `Accept-Language` header's language ranges (RFC 9110 §12.5.4),
@@ -173,4 +183,23 @@ fn cookieLocale(_ value: String) -> String {
     }
 
     return culture.isEmpty ? value.trimmed() : culture
+}
+
+// The locale a tag names, or the longest start of it that names one; none
+// when not even its first part does.
+fn readable(_ tag: String) -> Locale? {
+    var parts: String[>..] = []
+    for part in tag.trimmed().split('-') {
+        parts.append(part.toString())
+    }
+
+    while !parts.isEmpty {
+        if let locale = Locale.of(parts.joined(separator: "-")) {
+            return locale
+        }
+
+        _ = parts.removeLast()
+    }
+
+    return none
 }

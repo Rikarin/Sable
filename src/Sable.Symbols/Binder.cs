@@ -4351,9 +4351,10 @@ public sealed partial class Binder {
     /// <summary>
     ///     True for an argument that waits for its parameter's type and could
     ///     not be bound to it whatever is in it: an array literal where a
-    ///     struct, a class or a union is wanted, a dictionary literal where a
-    ///     value that is no dictionary is, a leading dot where an array is, or
-    ///     where the type has no member of its name.
+    ///     struct, a class, a union or a builtin type as String is wanted, a
+    ///     dictionary literal where a value that is no dictionary is, a
+    ///     leading dot where an array is, or where the type has no member of
+    ///     its name.
     ///     <c>on([.Interrupt, .Quit])</c> means the <c>on</c> that takes
     ///     an array, and <c>on(.Interrupt)</c> the other; <c>.decimal</c> is
     ///     of the one whose type has a <c>decimal</c>.
@@ -4376,7 +4377,7 @@ public sealed partial class Binder {
         }
 
         return argument switch {
-            ArrayExpressionSyntax => type is NamedTypeSymbol { IsFlags: false, TypeKind: TypeKind.Struct or TypeKind.Class or TypeKind.Union or TypeKind.Enum },
+            ArrayExpressionSyntax => type is NamedTypeSymbol { IsFlags: false, TypeKind: TypeKind.Struct or TypeKind.Class or TypeKind.Union or TypeKind.Enum or TypeKind.Builtin },
             DictionaryExpressionSyntax => type is ArrayTypeSymbol or FunctionTypeSymbol or TupleTypeSymbol
                 || type is NamedTypeSymbol { TypeKind: TypeKind.Struct or TypeKind.Class or TypeKind.Union or TypeKind.Enum or TypeKind.Builtin } named && !Core.IsDictionary(named),
             ImplicitMemberAccessExpressionSyntax member => LacksMember(member),
@@ -6699,9 +6700,18 @@ public sealed partial class Binder {
             ? extension.Unmet(substitution, _conversions.Equivalence)
             : null;
 
-    /// <summary>How many of a call's arguments leave out a label their parameter has.</summary>
-    static int LabelsLeftOut(FunctionSymbol function, ImmutableArray<string?> labels) =>
-        function.Parameters.Zip(labels).Count(static p => p.Second is null && p.First.Label != "_");
+    /// <summary>How many of a call's arguments leave out a label the parameter each is passed to (<see cref="Align" />) has.</summary>
+    static int LabelsLeftOut(FunctionSymbol function, ImmutableArray<string?> labels) {
+        var slots = Align(function, labels, labels.Length);
+        var leftOut = 0;
+        for (var i = 0; i < slots.Length; i++) {
+            if (labels[i] is null && slots[i] < function.Parameters.Length && function.Parameters[slots[i]].Label != "_") {
+                leftOut++;
+            }
+        }
+
+        return leftOut;
+    }
 
     /// <summary>
     ///     What a type says where <paramref name="inferrable" /> are to be
@@ -7605,7 +7615,23 @@ public sealed partial class Binder {
                 // parameters after it that need one, as a trailing closure
                 // would: 'cast(ray, { … })' of 'cast(_ ray: Ray, within:
                 // F32 = .infinity, _ visit: (Hit) -> Bool)' leaves 'within'
+                // its default. It passes over such parameters, too, to reach
+                // a parameter that asks for no label, when the arguments left
+                // are no more than the parameters from there on that ask for
+                // none: 'E("a", [1, 2])' of 'init(_ name: String, tags:
+                // String[>..] = [], _ children: Int[>..] = [])' leaves 'tags'
                 // its default.
+                var reach = next;
+                while (reach < parameters.Length - 1
+                       && parameters[reach] is { HasDefaultValue: true, IsDeclared: true, IsVariadic: false, Label: not "_" }) {
+                    reach++;
+                }
+
+                if (reach > next && parameters[reach].Label == "_" && Unlabelled(parameters, reach) is var unlabelled
+                    && (unlabelled < 0 || count - i <= unlabelled)) {
+                    next = reach;
+                }
+
                 while (next < parameters.Length - 1
                        && parameters[next] is { HasDefaultValue: true, IsDeclared: true, IsVariadic: false, Label: not "_" }
                        && count - i <= Needed(parameters, next + 1)) {
@@ -7637,6 +7663,23 @@ public sealed partial class Binder {
             }
 
             return needed;
+        }
+
+        // The parameters from 'from' on that ask for no label; with a
+        // variadic one among them, which takes what is left, -1.
+        static int Unlabelled(ImmutableArray<ParameterSymbol> parameters, int from) {
+            var unlabelled = 0;
+            for (var p = from; p < parameters.Length; p++) {
+                if (parameters[p].Label == "_") {
+                    if (parameters[p].IsVariadic) {
+                        return -1;
+                    }
+
+                    unlabelled++;
+                }
+            }
+
+            return unlabelled;
         }
 
         static bool ResemblesFunction(TypeSymbol type) =>

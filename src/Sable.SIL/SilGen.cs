@@ -9130,7 +9130,7 @@ public sealed partial class SilGen {
                     when Sub(element.Receiver.Type) is ArrayTypeSymbol && !IsInlineArray(element.Receiver): {
                     if (Address(element.Receiver, borrows) is not { Type: AddressType { Pointee: var arrayType } } array
                         || ArrayType.ElementOf(arrayType) is not { } elementType
-                        || Expression(indexExpression) is not { } index) {
+                        || Unmodifying(() => Expression(indexExpression)) is not { } index) {
                         return null;
                     }
 
@@ -9163,6 +9163,17 @@ public sealed partial class SilGen {
         ///     Anywhere else it is read out by the getter and set back.
         /// </summary>
         int _modifying;
+
+        /// <summary>A value evaluated as any is, inside a place but not part of where it is: no subscript in it is referred into.</summary>
+        T Unmodifying<T>(Func<T> evaluate) {
+            var modifying = _modifying;
+            _modifying = 0;
+            try {
+                return evaluate();
+            } finally {
+                _modifying = modifying;
+            }
+        }
 
         /// <summary>A receiver whose place is worked out already, for the call that takes it there (<see cref="ModifiedPlace" />).</summary>
         readonly Dictionary<BoundExpression, SilValue> _placed = new(ReferenceEqualityComparer.Instance);
@@ -9249,12 +9260,9 @@ public sealed partial class SilGen {
             };
 
             // The indices are evaluated as any arguments are: a place in them is not this one's.
-            var modifying = _modifying;
-            _modifying = 0;
             try {
-                return Expression(call);
+                return Unmodifying(() => Expression(call));
             } finally {
-                _modifying = modifying;
                 if (placed) {
                     _placed.Remove(receiver);
                 }

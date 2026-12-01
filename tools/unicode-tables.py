@@ -590,6 +590,19 @@ def write_line_port(values):
     print(f"wrote {LINE_PORT}'s table")
 
 
+# The code points lineBreakLow has, a byte each.
+LINE_LOW = 0x900
+
+
+def line_low_table(values):
+    """lineBreak's values of the first code points, one load each: all
+    below 64, with no flag (a digit of '0' to 'o', ASCII)."""
+    low = values[:LINE_LOW]
+    assert max(low) < 64, max(low)
+    return ("// lineBreak's values below U+0900 (Latin to Arabic), a byte each, + 48.\n"
+            f"const lineBreakLow = {lines_literal([''.join(chr(48 + v) for v in low)])}\n")
+
+
 def text_tables(ucd):
     rows = unicode_data(ucd)
     category = general_categories(ucd)
@@ -654,6 +667,7 @@ def text_tables(ucd):
                      "Line_Break (LineBreak.txt) as LB1 resolves it, QU split by general category, "
                      "+ 64 for East_Asian_Width F, W or H, + 128 for an unassigned Extended_Pictographic."),
         named("lineBreak", LINE_BREAK),
+        line_low_table(line_values),
         *bidi_tables(bidi_classes, bidi_mirrors),
         *normalization_tables(combining, full_canonical, full_compatible, compositions),
     ]

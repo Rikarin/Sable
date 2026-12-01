@@ -875,4 +875,47 @@ public sealed class LanguageTests {
                 print("\(Style.Bold as Int) \(Style.Italic as Int) \(Style.Underline as Int)")
                 print("\(Color.Red == Color.Green) \(Color.Red < Color.Blue) \(Color.Blue.debugDescription()) \(Color.Green.hashValue == Color.Green.hashValue)")
             """);
+
+    /// <summary>
+    ///     Inside a '@flags' enum, 'contains' on implicit self is
+    ///     'self.contains' (#410): in a computed property, a method, a
+    ///     mutating method and a closure.
+    /// </summary>
+    [Fact]
+    public void AFlagsEnumCallsContainsOnImplicitSelf() =>
+        Prints(
+            "true false false true\ntrue true true\n",
+            """
+            @flags
+            @derive(Equatable, Hashable, Debug)
+            enum Containment: U8, Sendable {
+                None = 0
+                Size = 1
+                Layout = 4
+
+                var isLayout: Bool => contains(.Layout)
+
+                var isSize: Bool => contains(.Size)
+
+                fn both() -> Bool {
+                    return contains([.Size, .Layout])
+                }
+
+                mutating fn addSizeIfLayout() {
+                    if contains(.Layout) {
+                        self = self | .Size
+                    }
+                }
+
+                fn later() -> () -> Bool {
+                    return { contains(.Layout) }
+                }
+            }
+            """,
+            """
+                var a: Containment = .Layout
+                print("\(a.isLayout) \(a.isSize) \(a.both()) \(a.later()())")
+                a.addSizeIfLayout()
+                print("\(a.isLayout) \(a.isSize) \(a.both())")
+            """);
 }

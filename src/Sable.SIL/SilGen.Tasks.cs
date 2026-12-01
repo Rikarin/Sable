@@ -615,7 +615,10 @@ public sealed partial class SilGen {
 
         /// <summary>'flags.contains(other)': '(flags & other) == other', on the integers they are.</summary>
         SilValue? FlagsContains(BoundCall call, NamedTypeSymbol flagsType) {
-            if (call is not { Receiver: { } receiver, Arguments: [var argument] } || LowerType(flagsType) is not { } raw
+            // 'contains(.Write)' inside the enum: the receiver is self, as
+            // 'self.contains(.Write)' says it.
+            var receiver = call.Receiver ?? new BoundSelfAccess(call.Syntax, flagsType);
+            if (call is not { Arguments: [var argument] } || LowerType(flagsType) is not { } raw
                 || SilBuiltins.Find($"and_{raw}") is null || SilBuiltins.Find($"cmp_eq_{raw}") is null) {
                 return Missing(call, $"'contains' on '{flagsType.Name}'");
             }

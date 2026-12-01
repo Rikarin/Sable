@@ -1044,4 +1044,50 @@ public sealed class ReportedGapTests {
                 print(tally("xy"))
             }
             """).Stdout);
+
+    /// <summary>
+    ///     A word that never begins an expression is a name where one is
+    ///     wanted: an unqualified <c>set(0)</c> calls the method, and a
+    ///     parameter may be named <c>open</c> (#439).
+    /// </summary>
+    [Fact]
+    public void AnUnqualifiedCallToAMethodNamedSet() =>
+        Assert.Equal(
+            "0 9\n",
+            Programs.AssertAgree("""
+            module SetCall
+
+            final class Store {
+                var value: Int = 0
+
+                fn set(_ value: Int) {
+                    self.value = value
+                }
+
+                fn get(_ open: Int) -> Int {
+                    return open + value
+                }
+
+                fn any(_ xs: Int[>..]) -> Bool {
+                    return xs.count > 0
+                }
+
+                fn reset() {
+                    set(0)
+                }
+
+                fn bump(_ by: Int) -> Int {
+                    set(any([by]) ? by : 0)
+                    return get(4)
+                }
+            }
+
+            @main
+            fn main() {
+                let store = Store()
+                store.set(3)
+                store.reset()
+                print("\(store.value) \(store.bump(5))")
+            }
+            """).Stdout);
 }

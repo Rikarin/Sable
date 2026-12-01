@@ -11,6 +11,20 @@ public sealed class DeclarationParserTests {
     static T ParseMember<T>(string source) where T : SyntaxNode =>
         Assert.IsType<T>(Assert.Single(Parse(source).Members));
 
+    // #439: a parameter may be named by a word that never begins an
+    // expression, and a property's 'set(value) { }' is still its setter.
+    [Fact]
+    public void AParameterMayBeNamedOpen() {
+        var function = ParseMember<FunctionDeclarationSyntax>("fn quoted(_ open: Int, any: Int) -> Int { open + any }");
+        Assert.Equal(["open", "any"], function.Parameters.Parameters.Select(static p => p.Identifier.Text));
+    }
+
+    [Fact]
+    public void ASetterThatNamesItsParameterIsStillOne() {
+        var unit = Parse("struct S {\n    var x: Int {\n        get { 0 }\n        set(value) { }\n    }\n}");
+        Assert.Empty(unit.DescendantNodes().OfType<InvocationExpressionSyntax>());
+    }
+
     // ---- Module and imports -----------------------------------------------
 
     [Fact]

@@ -1301,6 +1301,12 @@ internal sealed class Parser {
             case SyntaxKind.IdentifierToken:
                 return ParseIdentifierOrRecord();
 
+            // 'set(0)' calls a method named 'set', and 'open' may be a
+            // parameter's name: none of these words begins an expression, so
+            // where one is wanted the word is a name.
+            case var kind when IsSoftKeyword(kind):
+                return new IdentifierNameGreen(EatToken());
+
             default:
                 _diagnostics.Error(
                     ErrorCode.ERR_ExpectedExpression,
@@ -1640,7 +1646,7 @@ internal sealed class Parser {
             SyntaxKind.AwaitKeyword or SyntaxKind.MoveKeyword or SyntaxKind.TryKeyword => true,
             SyntaxKind.MatchKeyword or SyntaxKind.IfKeyword or SyntaxKind.CapitalSelfKeyword => true,
             SyntaxKind.OpenBraceToken or SyntaxKind.DollarToken or SyntaxKind.BackslashToken => true,
-            _ => false,
+            _ => IsSoftKeyword(kind),
         };
 
     // =======================================================================
@@ -2297,7 +2303,32 @@ internal sealed class Parser {
         Peek(1).Kind is SyntaxKind.GetKeyword
             or SyntaxKind.SetKeyword
             or SyntaxKind.WillSetKeyword
-            or SyntaxKind.DidSetKeyword;
+            or SyntaxKind.DidSetKeyword
+        && !IsCallOfAccessorKeyword(1);
+
+    /// <summary>
+    ///     True when the accessor keyword at <paramref name="offset" /> is a
+    ///     call, <c>{ set(0) }</c>, rather than an accessor that names its
+    ///     parameter, <c>{ set(value) { ... } }</c>.
+    /// </summary>
+    bool IsCallOfAccessorKeyword(int offset) =>
+        Peek(offset + 1).Kind == SyntaxKind.OpenParenToken
+        && !(Peek(offset + 2).Kind == SyntaxKind.IdentifierToken
+            && Peek(offset + 3).Kind == SyntaxKind.CloseParenToken
+            && Peek(offset + 4).Kind is SyntaxKind.OpenBraceToken or SyntaxKind.FatArrowToken);
+
+    /// <summary>
+    ///     Keywords that never begin an expression, so that where one is
+    ///     wanted the word is a name: an accessor's (<c>set(0)</c> calls a
+    ///     method), <c>open</c> and <c>any</c>.
+    /// </summary>
+    static bool IsSoftKeyword(SyntaxKind kind) =>
+        kind is SyntaxKind.GetKeyword
+            or SyntaxKind.SetKeyword
+            or SyntaxKind.WillSetKeyword
+            or SyntaxKind.DidSetKeyword
+            or SyntaxKind.OpenKeyword
+            or SyntaxKind.AnyKeyword;
 
     /// <summary>
     ///     True for a closure capture list: <c>[weak self] { ... }</c>.
@@ -3989,14 +4020,17 @@ internal sealed class Parser {
 
         // 'from source: T' has an external label; 'source: T' does not. The
         // label may be a keyword — 'fn first(where p: ...)' reads naturally.
+        // The name may be a word that never begins an expression, so that
+        // the body can use it: '_ open: Int'.
         GreenToken? label = null;
         if ((Current.Kind is SyntaxKind.IdentifierToken or SyntaxKind.UnderscoreToken
                 || Current.IsKeywordToken())
-            && Peek(1).Kind == SyntaxKind.IdentifierToken) {
+            && (Peek(1).Kind == SyntaxKind.IdentifierToken
+                || IsSoftKeyword(Peek(1).Kind) && Peek(2).Kind == SyntaxKind.ColonToken)) {
             label = EatToken();
         }
 
-        var identifier = At(SyntaxKind.UnderscoreToken) ? EatToken() : EatIdentifier();
+        var identifier = At(SyntaxKind.UnderscoreToken) || IsSoftKeyword(Current.Kind) ? EatToken() : EatIdentifier();
         var colon = EatToken(SyntaxKind.ColonToken);
 
         // 'into buf: inout U8[]' puts the modifier after the colon, which is

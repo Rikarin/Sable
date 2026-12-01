@@ -17,6 +17,17 @@ public sealed class StatementParserTests {
 
     // ---- Declarations and simple statements -------------------------------
 
+    // #439: a word that never begins an expression is a name where one is
+    // wanted: 'set(0)' calls a method named 'set'.
+    [Theory]
+    [InlineData("set(0)", "(ExpressionStatement (Invocation (IdentifierName set) (ArgumentList (Argument (Literal 0)))))")]
+    [InlineData("get(key)", "(ExpressionStatement (Invocation (IdentifierName get) (ArgumentList (Argument (IdentifierName key)))))")]
+    [InlineData("any(x)", "(ExpressionStatement (Invocation (IdentifierName any) (ArgumentList (Argument (IdentifierName x)))))")]
+    [InlineData("let q = open + 1", "(LocalDeclarationStatement let (VariableDeclarator (BindingPattern q) (EqualsValueClause = (Binary (IdentifierName open) + (Literal 1)))))")]
+    [InlineData("items.forEach { set($0) }", "(ExpressionStatement (Invocation (MemberAccess (IdentifierName items) . (IdentifierName forEach)) (BraceClosure (ExpressionStatement (Invocation (IdentifierName set) (ArgumentList (Argument (ImplicitParameter $ 0))))))))")]
+    public void AWordThatBeginsNoExpressionIsAName(string source, string expected) =>
+        Assert.Equal(expected, Parse(source));
+
     [Fact]
     public void ParsesLocalBinding() =>
         Assert.Equal(

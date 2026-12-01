@@ -1,0 +1,120 @@
+module XmlElementTests
+
+// XmlElement's tree (Sable.Serialize.Xml): building one in an expression,
+// moving and taking away elements, walking up and across, and the
+// namespaces in scope. Run with
+//     tools/stdlib-coverage.sh Sable.Serialize.Xml
+
+import Sable.Serialize.Xml
+import Sable.Testing
+
+@test
+fn aTreeIsBuiltInOneExpression() {
+    let feed = XmlElement("feed", namespace: "urn:a", attributes: [XmlAttribute("version", "1")], children: [
+        .Comment("made"),
+        .Element(XmlElement("entry", namespace: "urn:a", text: "one")),
+        .Element(XmlElement("p:entry", namespace: "urn:p", attributes: [XmlAttribute("p:id", "2", namespace: "urn:p")], text: "two")),
+    ])
+    let text = try! Xml.print(feed)
+    expect(text == "<feed xmlns=\"urn:a\" version=\"1\"><!--made--><entry>one</entry><p:entry xmlns:p=\"urn:p\" p:id=\"2\">two</p:entry></feed>", text)
+    for element in feed.elements {
+        expect(element.parent! === feed)
+    }
+
+    expect(feed.parent == none && feed.index == none && feed.document == none)
+}
+
+@test
+fn anElementKnowsWhereItIs() {
+    let document = try! Xml.parse("<!--c--><a><b><c/></b>text<d/><e/></a>")
+    let a = document.root
+    let c = a.descendants("c")[0]
+    expect(c.document! === document && a.index == 1 && c.index == 0)
+    expect(c.ancestors.map({ $0.name }) == ["b", "a"])
+    let d = a.element("d")!
+    expect(d.index == 2 && d.previousElement!.name == "b" && d.nextElement!.name == "e")
+    expect(a.element("e")!.nextElement == none && a.element("b")!.previousElement == none)
+    expect(a.nextElement == none && a.previousElement == none)
+    expect(a.descendants.map({ $0.name }) == ["b", "c", "d", "e"])
+}
+
+@test
+fn anElementAddedElsewhereIsMoved() {
+    let document = try! Xml.parse("<a><b/><c><d/></c></a>")
+    let a = document.root
+    let b = a.element("b")!
+    let c = a.element("c")!
+    c.append(b)
+    expect(try! Xml.print(document) == "<a><c><d/><b/></c></a>")
+    expect(b.parent! === c)
+    c.insert(.Element(b), at: 0)
+    expect(try! Xml.print(document) == "<a><c><b/><d/></c></a>")
+    c.insert(.Element(b), at: 2)
+    expect(try! Xml.print(document) == "<a><c><d/><b/></c></a>")
+    a.insert(.Text("t"), at: 0)
+    expect(try! Xml.print(document) == "<a>t<c><d/><b/></c></a>")
+}
+
+@test
+fn childrenAreTakenAway() {
+    let a = try! Xml.parse("<a><b/>t<c/></a>").root
+    let b = a.element("b")!
+    let removed = a.remove(at: 0)
+    expect(removed.element! === b && b.parent == none && a.children.count == 2)
+    expect(a.remove(at: 0).element == none)
+    let c = a.element("c")!
+    expect(c.removeFromParent() && !c.removeFromParent() && a.children.isEmpty)
+    a.append(c)
+    a.append(text: "x")
+    a.removeAll()
+    expect(a.children.isEmpty && c.parent == none)
+}
+
+@test
+fn settingTextReplacesTheChildren() {
+    let a = try! Xml.parse("<a><b/>x</a>").root
+    let b = a.element("b")!
+    a.text = "y < z"
+    expect(try! Xml.print(a) == "<a>y &lt; z</a>" && b.parent == none)
+}
+
+@test
+fn aDocumentsRootIsReplaced() {
+    let document = try! Xml.parse("<?xml version='1.0'?><!DOCTYPE a><!--c--><a/><!--d-->")
+    let b = XmlElement("b")
+    document.root = b
+    expect(try! Xml.print(document) == "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE a><!--c--><b/><!--d-->")
+    expect(b.document! === document && b.index == 1)
+    document.root = b
+    expect(document.children.count == 3)
+    let old = XmlElement("x", children: [.Element(b)])
+    expect(b.parent! === old && b.document == none && document.children.count == 2)
+    document.root = b
+    expect(old.children.isEmpty && b.document! === document)
+    expect(b.removeFromParent() && document.children.count == 2)
+    document.append(.Element(b))
+    document.insert(.Comment("first"), at: 0)
+    let printed = try! Xml.print(document)
+    expect(printed == "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE a><!--first--><!--c--><!--d--><b/>", printed)
+    _ = document.remove(at: 0)
+    expect(try! Xml.print(document).hasPrefix("<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE a><!--c-->"))
+    let fresh = XmlDocument(root: XmlElement("r"))
+    expect(fresh.root.document! === fresh)
+}
+
+@test
+fn namespacesInScopeAreFound() {
+    let root = try! Xml.parse("<a xmlns='urn:d' xmlns:p='urn:p'><p:b xmlns:p='urn:q'><c/></p:b></a>").root
+    let c = root.descendants[1]
+    expect(c.namespace(forPrefix: "p") == "urn:q" && c.namespace(forPrefix: "") == "urn:d")
+    expect(root.namespace(forPrefix: "p") == "urn:p" && root.namespace(forPrefix: "z") == none)
+    expect(c.namespace(forPrefix: "xml") == "http://www.w3.org/XML/1998/namespace")
+    expect(c.namespace(forPrefix: "xmlns") == "http://www.w3.org/2000/xmlns/")
+    expect(c.prefix(forNamespace: "urn:q") == "p" && c.prefix(forNamespace: "urn:p") == none)
+    expect(c.prefix(forNamespace: "urn:d") == "" && root.prefix(forNamespace: "http://www.w3.org/XML/1998/namespace") == "xml")
+    let made = XmlElement("x:e", namespace: "urn:x", attributes: [XmlAttribute("y:k", "v", namespace: "urn:y")])
+    let inner = XmlElement("f")
+    made.append(inner)
+    expect(inner.namespace(forPrefix: "x") == "urn:x" && inner.namespace(forPrefix: "y") == "urn:y")
+    expect(inner.namespace(forPrefix: "") == "" && inner.prefix(forNamespace: "urn:y") == "y")
+}

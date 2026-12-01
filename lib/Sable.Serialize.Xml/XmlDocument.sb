@@ -30,17 +30,23 @@ public final class XmlDocument {
     var documentTypeAt: Int = 0
 
     /// The root element, and the comments and processing instructions
-    /// before and after it.
-    public var children: XmlNode[>..] = []
+    /// before and after it: changed by `append`, `insert` and `remove`.
+    public private(set) var children: XmlNode[>..] = []
 
-    /// A document of the one element.
+    /// A document of the one element, taken out of where it was.
     public init(root: XmlElement) {
-        children = [.Element(root)]
+        insert(.Element(root), at: 0)
     }
 
     init() { }
 
-    /// The root element.
+    /// The root element. Set, it takes the place of the one there was.
+    ///
+    /// ```sable
+    /// let document = try! Xml.parse("<!--c--><a/>")
+    /// document.root = XmlElement("b")
+    /// assert(try! Xml.print(document) == "<!--c--><b/>")
+    /// ```
     public var root: XmlElement {
         get {
             for child in children {
@@ -50,6 +56,80 @@ public final class XmlDocument {
             }
 
             fatalError("a document with no root element")
+        }
+        set {
+            var at = children.count
+            for i in 0..<children.count {
+                if let element = children[i].element {
+                    if element === newValue {
+                        return
+                    }
+
+                    _ = remove(at: i)
+                    at = i
+                    break
+                }
+            }
+
+            insert(.Element(newValue), at: at)
+        }
+    }
+
+    /// Adds the node after the children there are: a comment or processing
+    /// instruction, or the root element if there is none.
+    public fn append(_ node: XmlNode) {
+        insert(node, at: children.count)
+    }
+
+    /// Puts the node among the children at that index. An element that is
+    /// in a tree is moved; a document has one element, and text only of
+    /// white space, so another is a mistake.
+    public fn insert(_ node: XmlNode, at index: Int) {
+        match node {
+            case .Element(let element) => {
+                for child in children {
+                    if child.element != none {
+                        fatalError("a document with two root elements")
+                    }
+                }
+
+                _ = element.removeFromParent()
+                element.owner = self
+            }
+            case .Text(let text) => {
+                if !xmlTrimmed(text).isEmpty {
+                    fatalError("text outside the root element")
+                }
+            }
+            case .CData(_), .EntityReference(_) => fatalError("text outside the root element")
+            default                             => { }
+        }
+
+        if index < documentTypeAt {
+            documentTypeAt += 1
+        }
+
+        xmlInsert(&children, node, at: index)
+    }
+
+    /// Takes the child at that index away, and gives it back.
+    public fn remove(at index: Int) -> XmlNode {
+        let node = xmlRemove(&children, at: index)
+        if let element = node.element {
+            element.owner = none
+        }
+
+        if index < documentTypeAt {
+            documentTypeAt -= 1
+        }
+
+        return node
+    }
+
+    // Takes the element, a child, away.
+    fn detach(_ element: XmlElement) {
+        if let at = xmlIndex(of: element, in: children) {
+            _ = remove(at: at)
         }
     }
 
@@ -82,9 +162,10 @@ public final class XmlDocument {
                     let element = XmlElement(reader.name, namespace: reader.namespace)
                     element.attributes = reader.attributes
                     if openNames.isEmpty {
+                        element.owner = document
                         document.children.append(.Element(element))
                     } else {
-                        openNames[openNames.count - 1].children.append(.Element(element))
+                        openNames[openNames.count - 1].adopt(.Element(element))
                     }
 
                     openNames.append(element)
@@ -101,7 +182,7 @@ public final class XmlDocument {
                 if openNames.isEmpty {
                     document.children.append(node)
                 } else {
-                    openNames[openNames.count - 1].children.append(node)
+                    openNames[openNames.count - 1].adopt(node)
                 }
             }
         }

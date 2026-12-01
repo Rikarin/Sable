@@ -1,13 +1,16 @@
 module Sable.Drawing
 
-/// A glyph being shaped: which, the cluster it is from, its GDEF class
-/// (1 base, 2 ligature, 3 mark, 4 component; `removedGlyph` for one a
+/// A glyph being shaped: which, the cluster it is from, the scalar it was
+/// mapped from (a substitution's or ligature's keeps its first's), its GDEF
+/// class (1 base, 2 ligature, 3 mark, 4 component; `removedGlyph` for one a
 /// ligature took) and mark attachment class, and the ligature it is of:
 /// the ligature's id, and which of its components (from 1) a mark is on,
 /// or how many components a ligature has. `space` is how a space the font
 /// has no glyph for is drawn by its space glyph: as `spaceWidth` reads it,
-/// 0 for none. All but the glyph and the cluster are packed in `props`,
-/// so that a run of glyphs is 24 bytes a glyph.
+/// 0 for none. `mask` is which of the features applied to some glyphs
+/// only apply to it (`featureIsolated` to `featureMirrored`). All but the
+/// glyph, the cluster, the scalar and the mask are packed in `props` and
+/// `flags`, so that a run of glyphs is 32 bytes a glyph.
 struct LayoutGlyph {
     var glyph: Int
     var cluster: Int
@@ -16,14 +19,19 @@ struct LayoutGlyph {
     // component (32 to 47) and components (48 to 63).
     var props: U64
 
-    // Multiplied (bit 0), ignorable (bit 1) and the space's kind (2 to 7).
-    var flags: U8
+    // Multiplied (bit 0), ignorable (bit 1), the space's kind (2 to 7),
+    // hidden (8), a zero width non-joiner (9) and a zero width joiner (10).
+    var flags: U16
+    var mask: U16
+    var code: I32
 
-    init(glyph: Int, cluster: Int, glyphClass: Int, markClass: Int, ligature: Int, component: Int, components: Int, multiplied: Bool, ignorable: Bool, space: Int) {
+    init(glyph: Int, cluster: Int, glyphClass: Int, markClass: Int, ligature: Int, component: Int, components: Int, multiplied: Bool, ignorable: Bool, space: Int, code: Int = 0) {
         self.glyph = glyph
         self.cluster = cluster
         props = 0
         flags = 0
+        mask = 0
+        self.code = code unchecked as I32
         self.glyphClass = glyphClass
         self.markClass = markClass
         self.ligature = ligature
@@ -32,6 +40,18 @@ struct LayoutGlyph {
         self.multiplied = multiplied
         self.ignorable = ignorable
         self.space = space
+        if ignorable {
+            // HarfBuzz hides the Mongolian variation selectors, the tags
+            // and the combining grapheme joiner: default ignorables that a
+            // substitution does not pass over.
+            if (code >= 0x180B && code <= 0x180D) || code == 0x180F || (code >= 0xE0020 && code <= 0xE007F) || code == 0x34F {
+                flags |= 0x100
+            } else if code == 0x200C {
+                flags |= 0x200
+            } else if code == 0x200D {
+                flags |= 0x400
+            }
+        }
     }
 
     /// A class GDEF gives that is none of the four is no class.
@@ -65,16 +85,47 @@ struct LayoutGlyph {
         set { flags = newValue ? flags | 1 : flags & ~1 }
     }
 
+    /// A default ignorable: passed over where it is not what a lookup
+    /// names (as `passes` says), and drawn as nothing.
     var ignorable: Bool {
         get => (flags & 2) != 0
-        set { flags = newValue ? flags | 2 : flags & ~2 }
+        set { flags = newValue ? flags | 2 : flags & ~0x702 }
     }
 
     var space: Int {
-        get => Int(flags >> 2)
-        set { flags = (flags & 3) | U8(newValue & 0x3F) << 2 }
+        get => Int(flags >> 2 & 0x3F)
+        set { flags = (flags & ~0xFC) | U16(newValue & 0x3F) << 2 }
     }
+
+    /// An ignorable a substitution does not pass over.
+    var hidden: Bool {
+        get => (flags & 0x100) != 0
+        set { flags = newValue ? flags | 0x100 : flags & ~0x100 }
+    }
+
+    var nonJoiner: Bool => (flags & 0x200) != 0
+
+    var joiner: Bool => (flags & 0x400) != 0
 }
+
+// The features that apply to some glyphs only, as LayoutGlyph.mask's bits:
+// the forms of Arabic joining, `rtlm` for the glyphs of a right-to-left run
+// whose scalars were not mirrored, and the automatic fractions' `frac`,
+// `numr` and `dnom`. A lookup's mask has `featureManualJoiners` too where
+// its feature passes over no joiner of its own accord (HarfBuzz's manual
+// ZWJ).
+let featureIsolated: U16 = 1
+let featureFinal: U16 = 2
+let featureFinal2: U16 = 4
+let featureFinal3: U16 = 8
+let featureMedial: U16 = 16
+let featureMedial2: U16 = 32
+let featureInitial: U16 = 64
+let featureMirrored: U16 = 128
+let featureFraction: U16 = 256
+let featureNumerator: U16 = 512
+let featureDenominator: U16 = 1024
+let featureManualJoiners: U16 = 0x8000
 
 /// A glyph's position as it is made: its advance and offset, and the
 /// glyph it is attached to (`chain` from it, 0 none; `attachment` 1 a
@@ -199,6 +250,14 @@ struct LayoutEngine {
     var removed: Bool
     var matched: Int[>..]
 
+    /// The mask of the lookup being applied, 0 for one that applies to
+    /// every glyph; whether its feature passes over no joiner of its own
+    /// accord (HarfBuzz's manual ZWJ); and whether the run is right to
+    /// left, which cursive attachment and marks' offsets follow.
+    var lookupMask: U16
+    var manualJoiners: Bool
+    var rightToLeft: Bool
+
     init(_ glyphs: LayoutGlyph[>..], gdef: GlyphDefinitions, table: LayoutTable) {
         self.glyphs = glyphs
         positions = []
@@ -211,6 +270,9 @@ struct LayoutEngine {
         limit = 32 * glyphs.count + 1024
         removed = false
         matched = []
+        lookupMask = 0
+        manualJoiners = false
+        rightToLeft = false
     }
 
     /// The table's lookups applied from here on: GPOS's after GSUB's.
@@ -280,6 +342,26 @@ struct LayoutEngine {
         return -1
     }
 
+    /// Whether a default ignorable that is not the glyph wanted is passed
+    /// over, as HarfBuzz's skipping iterator passes it: in a substitution
+    /// a hidden one never is, a non-joiner only in the context around the
+    /// input, and a joiner not in the input of a feature that takes its
+    /// joiners as they are; in a positioning each is.
+    fn passes(_ g: LayoutGlyph, context: Bool) -> Bool {
+        if !g.ignorable {
+            return false
+        }
+
+        if substituting && (g.hidden || (g.nonJoiner && !context)) {
+            return false
+        }
+
+        return context || !manualJoiners || !g.joiner
+    }
+
+    /// Whether the glyph has the mask of the lookup being applied.
+    fn masked(_ i: Int) -> Bool => lookupMask == 0 || (glyphs[i].mask & lookupMask) != 0
+
     /// Whether the glyph is the sequence's `k`th.
     fn matches(_ m: SequenceMatcher, _ k: Int, _ glyph: Int) -> Bool {
         let value = data.u16(m.array + 2 * k)
@@ -318,12 +400,12 @@ struct LayoutEngine {
                     continue
                 }
 
-                if matches(m, k, glyphs[j].glyph) {
+                if masked(j) && matches(m, k, glyphs[j].glyph) {
                     found = true
                     break
                 }
 
-                if glyphs[j].ignorable {
+                if passes(glyphs[j], context: false) {
                     j += 1
                     continue
                 }
@@ -359,7 +441,7 @@ struct LayoutEngine {
                     break
                 }
 
-                if glyphs[j].ignorable {
+                if passes(glyphs[j], context: true) {
                     j -= 1
                     continue
                 }
@@ -392,7 +474,7 @@ struct LayoutEngine {
                     break
                 }
 
-                if glyphs[j].ignorable {
+                if passes(glyphs[j], context: true) {
                     j += 1
                     continue
                 }
@@ -456,9 +538,14 @@ struct LayoutEngine {
         return digest
     }
 
-    /// Applies every lookup of the indices in turn to the whole run.
-    mutating fn applyLookups(_ lookups: Int[:]) {
-        for index in lookups {
+    /// Applies every lookup of the indices in turn to the whole run: each
+    /// to the glyphs that have its mask in `masks` (where it is given and
+    /// not 0), passing over joiners as `featureManualJoiners` there says.
+    mutating fn applyLookups(_ lookups: Int[:], masks: U16[:] = []) {
+        for (n, index) in lookups.enumerated() {
+            let given = n < masks.count ? masks[n] : 0
+            lookupMask = given & ~featureManualJoiners
+            manualJoiners = (given & featureManualJoiners) != 0
             let lookup = table.lookup(index)
             if lookup.subtables.isEmpty {
                 continue
@@ -467,7 +554,7 @@ struct LayoutEngine {
             if substituting && lookup.type == 8 {
                 var i = glyphs.count - 1
                 while i >= 0 {
-                    if !skips(i, lookup.flag, lookup.markSet) {
+                    if masked(i) && !skips(i, lookup.flag, lookup.markSet) {
                         for s in lookup.subtables {
                             if reverseSubstitute(s, i, lookup.flag, lookup.markSet) {
                                 break
@@ -484,7 +571,7 @@ struct LayoutEngine {
             let digest = digestOf(lookup)
             var i = 0
             while i < glyphs.count && budget > 0 {
-                if !digest.mayHave(glyphs[i].glyph) || skips(i, lookup.flag, lookup.markSet) {
+                if !digest.mayHave(glyphs[i].glyph) || !masked(i) || skips(i, lookup.flag, lookup.markSet) {
                     i += 1
                     continue
                 }
@@ -500,6 +587,9 @@ struct LayoutEngine {
 
             compact()
         }
+
+        lookupMask = 0
+        manualJoiners = false
     }
 
     /// Applies the lookup's first subtable that applies at the glyph; the

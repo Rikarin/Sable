@@ -1,0 +1,613 @@
+module Sable.Serialize.Xml
+
+// Reading an XPath 1.0 expression (XPath 1.0 §2, §3) into a tree the
+// evaluator (XPathEvaluator.sb) walks: tokens as §3.7 has them, with its
+// rules for when `*` multiplies and a name is an operator, a function, a
+// node type or an axis.
+
+// The axes (§2.2), in the order of their names.
+const xpathAncestor = 0
+const xpathAncestorOrSelf = 1
+const xpathAttribute = 2
+const xpathChild = 3
+const xpathDescendant = 4
+const xpathDescendantOrSelf = 5
+const xpathFollowing = 6
+const xpathFollowingSibling = 7
+const xpathNamespace = 8
+const xpathParent = 9
+const xpathPreceding = 10
+const xpathPrecedingSibling = 11
+const xpathSelf = 12
+
+let xpathAxes: String[>..] = [
+    "ancestor", "ancestor-or-self", "attribute", "child", "descendant", "descendant-or-self", "following",
+    "following-sibling", "namespace", "parent", "preceding", "preceding-sibling", "self",
+]
+
+// The operators of a comparison or of arithmetic.
+const xpathEqual = 0
+const xpathNotEqual = 1
+const xpathLess = 2
+const xpathLessOrEqual = 3
+const xpathGreater = 4
+const xpathGreaterOrEqual = 5
+const xpathAdd = 6
+const xpathSubtract = 7
+const xpathMultiply = 8
+const xpathDivide = 9
+const xpathModulo = 10
+
+// The core functions (§4), each with the fewest and the most arguments it
+// takes (-1: any more).
+let xpathFunctions: String[>..] = [
+    "last", "position", "count", "id", "local-name", "namespace-uri", "name", "string", "concat", "starts-with",
+    "contains", "substring-before", "substring-after", "substring", "string-length", "normalize-space", "translate",
+    "boolean", "not", "true", "false", "lang", "number", "sum", "floor", "ceiling", "round",
+]
+
+let xpathLeast: Int[>..] = [0, 0, 1, 1, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 0, 0, 3, 1, 1, 0, 0, 1, 0, 1, 1, 1, 1]
+let xpathMost: Int[>..] = [0, 0, 1, 1, 1, 1, 1, 1, -1, 2, 2, 2, 2, 3, 1, 1, 3, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1]
+
+/// What a step's nodes must be (§2.3).
+union XPathTest {
+    /// A name: its namespace (none for any, with `*`) and its local name
+    /// (none for any).
+    Name(namespace: String?, local: String?)
+    Node
+    Text
+    Comment
+    ProcessingInstruction(target: String?)
+}
+
+/// A step of a location path: an axis, a test and predicates.
+struct XPathStep {
+    let axis: Int
+    let test: XPathTest
+    let predicates: XPathExpression[>..]
+}
+
+/// An expression, as a tree.
+union XPathExpression {
+    Literal(String)
+    Number(F64)
+    Variable(name: String, offset: Int)
+    Function(index: Int, arguments: XPathExpression[>..], offset: Int)
+    Or(XPathExpression, XPathExpression)
+    And(XPathExpression, XPathExpression)
+    Compare(op: Int, XPathExpression, XPathExpression)
+    Arithmetic(op: Int, XPathExpression, XPathExpression)
+    Negate(XPathExpression)
+    Union(XPathExpression, XPathExpression, offset: Int)
+
+    /// A location path: from the root, from the context node, or from what
+    /// a filter expression gives (`start`).
+    Path(start: XPathExpression?, absolute: Bool, steps: XPathStep[>..], offset: Int)
+
+    /// A primary expression and the predicates that filter its nodes.
+    Filter(XPathExpression, predicates: XPathExpression[>..], offset: Int)
+}
+
+// The kinds of token.
+const xpathEnd = 0
+const xpathSymbol = 1
+const xpathName = 2
+const xpathString = 3
+const xpathNumberToken = 4
+const xpathVariableToken = 5
+const xpathStar = 6
+
+struct XPathToken {
+    let kind: Int
+    let text: String
+    let offset: Int
+}
+
+/// Reads an expression into a tree.
+final class XPathParser {
+    let bytes: U8[>..]
+    let namespaces: [String: String]
+    var tokens: XPathToken[>..] = []
+    var at: Int = 0
+    var depth: Int = 0
+
+    init(_ text: String, _ namespaces: [String: String]) {
+        var bytes: U8[>..] = []
+        bytes.append(utf8: text)
+        self.bytes = bytes
+        self.namespaces = namespaces
+    }
+
+    fn fail(_ reason: String, _ offset: Int) -> XPathError {
+        return XPathError(offset: offset, reason: reason)
+    }
+
+    // ---- Tokens ----------------------------------------------------------
+
+    fn tokenize() throws(XPathError) {
+        var i = 0
+        while true {
+            while i < bytes.count && xmlIsSpace(bytes[i]) {
+                i += 1
+            }
+
+            if i >= bytes.count {
+                tokens.append(XPathToken(kind: xpathEnd, text: "", offset: i))
+                return
+            }
+
+            let start = i
+            let b = bytes[i]
+            if b == 0x22 || b == 0x27 {
+                i += 1
+                while i < bytes.count && bytes[i] != b {
+                    i += 1
+                }
+
+                if i >= bytes.count {
+                    throw fail("a literal with no closing quote", start)
+                }
+
+                tokens.append(XPathToken(kind: xpathString, text: xmlString(bytes[start + 1..<i]), offset: start))
+                i += 1
+            } else if xpathIsDigit(b) || b == 0x2E && i + 1 < bytes.count && xpathIsDigit(bytes[i + 1]) {
+                while i < bytes.count && xpathIsDigit(bytes[i]) {
+                    i += 1
+                }
+
+                if i < bytes.count && bytes[i] == 0x2E {
+                    i += 1
+                    while i < bytes.count && xpathIsDigit(bytes[i]) {
+                        i += 1
+                    }
+                }
+
+                tokens.append(XPathToken(kind: xpathNumberToken, text: xmlString(bytes[start..<i]), offset: start))
+            } else if b == 0x24 {
+                i += 1
+                let end = scanQName(i)
+                if end == i {
+                    throw fail("a variable with no name", start)
+                }
+
+                tokens.append(XPathToken(kind: xpathVariableToken, text: xmlString(bytes[i..<end]), offset: start))
+                i = end
+            } else if b == 0x2A {
+                tokens.append(XPathToken(kind: xpathStar, text: "*", offset: start))
+                i += 1
+            } else if b < 0x80 && (b == 0x3A || !xmlIsAsciiNameStart(b)) {
+                let two = i + 1 < bytes.count ? xmlString(bytes[i..<i + 2]) : ""
+                if two == "//" || two == ".." || two == "::" || two == "!=" || two == "<=" || two == ">=" {
+                    tokens.append(XPathToken(kind: xpathSymbol, text: two, offset: start))
+                    i += 2
+                } else if "/()[].@,|+-=<>".utf8.contains(b) {
+                    tokens.append(XPathToken(kind: xpathSymbol, text: xmlString(bytes[i..<i + 1]), offset: start))
+                    i += 1
+                } else {
+                    throw fail("\(xmlString(bytes[i..<i + 1])) where an expression is wanted", start)
+                }
+            } else {
+                // An NCName, an NCName:*, or a QName.
+                let end = scanNCName(i)
+                if end == i {
+                    throw fail("a character that cannot start a name", start)
+                }
+
+                i = end
+                if i + 1 < bytes.count && bytes[i] == 0x3A && bytes[i + 1] == 0x2A {
+                    i += 2
+                } else if i + 1 < bytes.count && bytes[i] == 0x3A && bytes[i + 1] != 0x3A {
+                    let local = scanNCName(i + 1)
+                    if local > i + 1 {
+                        i = local
+                    }
+                }
+
+                tokens.append(XPathToken(kind: xpathName, text: xmlString(bytes[start..<i]), offset: start))
+            }
+        }
+    }
+
+    fn scanNCName(_ from: Int) -> Int {
+        var i = from
+        while i < bytes.count {
+            let c = xmlCode(bytes, i)
+            if c == 0x3A || (i == from ? !xmlIsNameStart(c) : !xmlIsNameChar(c)) {
+                break
+            }
+
+            i += xmlWidth(bytes[i])
+        }
+
+        return i
+    }
+
+    fn scanQName(_ from: Int) -> Int {
+        let end = scanNCName(from)
+        if end > from && end + 1 < bytes.count && bytes[end] == 0x3A {
+            let local = scanNCName(end + 1)
+            if local > end + 1 {
+                return local
+            }
+        }
+
+        return end
+    }
+
+    // ---- Expressions -----------------------------------------------------
+
+    var token: XPathToken => tokens[at]
+
+    fn isSymbol(_ text: String) -> Bool {
+        return token.kind == xpathSymbol && token.text == text
+    }
+
+    // Whether the token is the operator name: a name where an operator is
+    // wanted, which is where the parser asks.
+    fn isOperatorName(_ text: String) -> Bool {
+        return token.kind == xpathName && token.text == text
+    }
+
+    fn expect(_ text: String) throws(XPathError) {
+        if !isSymbol(text) {
+            throw fail(token.kind == xpathEnd ? "the end where \(text) is wanted" : "\(token.text) where \(text) is wanted", token.offset)
+        }
+
+        at += 1
+    }
+
+    fn parse() throws(XPathError) -> XPathExpression {
+        try tokenize()
+        let expression = try parseOr()
+        if token.kind != xpathEnd {
+            throw fail("\(token.text) after the end of the expression", token.offset)
+        }
+
+        return expression
+    }
+
+    fn parseOr() throws(XPathError) -> XPathExpression {
+        depth += 1
+        if depth > 200 {
+            throw fail("an expression nested too deep", token.offset)
+        }
+
+        var left = try parseAnd()
+        while isOperatorName("or") {
+            at += 1
+            left = .Or(left, try parseAnd())
+        }
+
+        depth -= 1
+        return left
+    }
+
+    fn parseAnd() throws(XPathError) -> XPathExpression {
+        var left = try parseEquality()
+        while isOperatorName("and") {
+            at += 1
+            left = .And(left, try parseEquality())
+        }
+
+        return left
+    }
+
+    fn parseEquality() throws(XPathError) -> XPathExpression {
+        var left = try parseRelational()
+        while isSymbol("=") || isSymbol("!=") {
+            let op = token.text == "=" ? xpathEqual : xpathNotEqual
+            at += 1
+            left = .Compare(op: op, left, try parseRelational())
+        }
+
+        return left
+    }
+
+    fn parseRelational() throws(XPathError) -> XPathExpression {
+        var left = try parseAdditive()
+        while isSymbol("<") || isSymbol("<=") || isSymbol(">") || isSymbol(">=") {
+            let op = match token.text {
+                case "<"  => xpathLess
+                case "<=" => xpathLessOrEqual
+                case ">"  => xpathGreater
+                default   => xpathGreaterOrEqual
+            }
+
+            at += 1
+            left = .Compare(op: op, left, try parseAdditive())
+        }
+
+        return left
+    }
+
+    fn parseAdditive() throws(XPathError) -> XPathExpression {
+        var left = try parseMultiplicative()
+        while isSymbol("+") || isSymbol("-") {
+            let op = token.text == "+" ? xpathAdd : xpathSubtract
+            at += 1
+            left = .Arithmetic(op: op, left, try parseMultiplicative())
+        }
+
+        return left
+    }
+
+    fn parseMultiplicative() throws(XPathError) -> XPathExpression {
+        var left = try parseUnary()
+        while token.kind == xpathStar || isOperatorName("div") || isOperatorName("mod") {
+            let op = token.kind == xpathStar ? xpathMultiply : token.text == "div" ? xpathDivide : xpathModulo
+            at += 1
+            left = .Arithmetic(op: op, left, try parseUnary())
+        }
+
+        return left
+    }
+
+    fn parseUnary() throws(XPathError) -> XPathExpression {
+        if isSymbol("-") {
+            at += 1
+            return .Negate(try parseUnary())
+        }
+
+        return try parseUnion()
+    }
+
+    fn parseUnion() throws(XPathError) -> XPathExpression {
+        var left = try parsePath()
+        while isSymbol("|") {
+            let offset = token.offset
+            at += 1
+            left = .Union(left, try parsePath(), offset: offset)
+        }
+
+        return left
+    }
+
+    // Whether the name token at i is followed by `(`.
+    fn isCall(_ i: Int) -> Bool {
+        return tokens[i + 1].kind == xpathSymbol && tokens[i + 1].text == "("
+    }
+
+    fn parsePath() throws(XPathError) -> XPathExpression {
+        let offset = token.offset
+        let kind = token.kind
+        let isPrimary = kind == xpathVariableToken || kind == xpathString || kind == xpathNumberToken || isSymbol("(")
+            || kind == xpathName && isCall(at) && !xpathIsNodeType(token.text)
+        if !isPrimary {
+            return try parseLocationPath()
+        }
+
+        var primary = try parsePrimary()
+        var predicates: XPathExpression[>..] = []
+        while isSymbol("[") {
+            predicates.append(try parsePredicate())
+        }
+
+        if !predicates.isEmpty {
+            primary = .Filter(primary, predicates: predicates, offset: offset)
+        }
+
+        if isSymbol("/") || isSymbol("//") {
+            var steps: XPathStep[>..] = []
+            try parseRelative(&steps)
+            return .Path(start: primary, absolute: false, steps: xpathSimplified(steps), offset: offset)
+        }
+
+        return primary
+    }
+
+    fn parsePrimary() throws(XPathError) -> XPathExpression {
+        let t = token
+        at += 1
+        if t.kind == xpathVariableToken {
+            return .Variable(name: t.text, offset: t.offset)
+        }
+
+        if t.kind == xpathString {
+            return .Literal(t.text)
+        }
+
+        if t.kind == xpathNumberToken {
+            return .Number(xpathNumber(t.text))
+        }
+
+        if t.kind == xpathSymbol {
+            let inner = try parseOr()
+            try expect(")")
+            return inner
+        }
+
+        guard let index = xpathFunctions.firstIndex(of: t.text) else {
+            throw fail(xmlColon(t.text) > 0 ? "no function \(t.text): there are none in a namespace" : "no function \(t.text)", t.offset)
+        }
+
+        try expect("(")
+        var arguments: XPathExpression[>..] = []
+        if !isSymbol(")") {
+            arguments.append(try parseOr())
+            while isSymbol(",") {
+                at += 1
+                arguments.append(try parseOr())
+            }
+        }
+
+        try expect(")")
+        if arguments.count < xpathLeast[index] || xpathMost[index] >= 0 && arguments.count > xpathMost[index] {
+            throw fail("\(t.text)() given \(arguments.count) argument\(arguments.count == 1 ? "" : "s")", t.offset)
+        }
+
+        return .Function(index: index, arguments: arguments, offset: t.offset)
+    }
+
+    fn parsePredicate() throws(XPathError) -> XPathExpression {
+        try expect("[")
+        let inner = try parseOr()
+        try expect("]")
+        return inner
+    }
+
+    fn parseLocationPath() throws(XPathError) -> XPathExpression {
+        let offset = token.offset
+        var steps: XPathStep[>..] = []
+        if isSymbol("/") {
+            at += 1
+            if startsStep() {
+                try parseStep(&steps)
+                try parseRelative(&steps)
+            }
+
+            return .Path(start: none, absolute: true, steps: xpathSimplified(steps), offset: offset)
+        }
+
+        if isSymbol("//") {
+            try parseRelative(&steps)
+            return .Path(start: none, absolute: true, steps: xpathSimplified(steps), offset: offset)
+        }
+
+        if !startsStep() {
+            throw fail(token.kind == xpathEnd ? "the end where an expression is wanted" : "\(token.text) where an expression is wanted", token.offset)
+        }
+
+        try parseStep(&steps)
+        try parseRelative(&steps)
+        return .Path(start: none, absolute: false, steps: xpathSimplified(steps), offset: offset)
+    }
+
+    fn startsStep() -> Bool {
+        return token.kind == xpathName || token.kind == xpathStar || isSymbol(".") || isSymbol("..") || isSymbol("@")
+    }
+
+    // `/` Step or `//` Step, as many as there are.
+    fn parseRelative(_ steps: inout XPathStep[>..]) throws(XPathError) {
+        while isSymbol("/") || isSymbol("//") {
+            if token.text == "//" {
+                steps.append(XPathStep(axis: xpathDescendantOrSelf, test: .Node, predicates: []))
+            }
+
+            at += 1
+            try parseStep(&steps)
+        }
+    }
+
+    fn parseStep(_ steps: inout XPathStep[>..]) throws(XPathError) {
+        if isSymbol(".") {
+            at += 1
+            steps.append(XPathStep(axis: xpathSelf, test: .Node, predicates: []))
+            return
+        }
+
+        if isSymbol("..") {
+            at += 1
+            steps.append(XPathStep(axis: xpathParent, test: .Node, predicates: []))
+            return
+        }
+
+        var axis = xpathChild
+        if isSymbol("@") {
+            axis = xpathAttribute
+            at += 1
+        } else if token.kind == xpathName && tokens[at + 1].kind == xpathSymbol && tokens[at + 1].text == "::" {
+            guard let index = xpathAxes.firstIndex(of: token.text) else {
+                throw fail("no axis \(token.text)", token.offset)
+            }
+
+            axis = index
+            at += 2
+        }
+
+        let test = try parseTest()
+        var predicates: XPathExpression[>..] = []
+        while isSymbol("[") {
+            predicates.append(try parsePredicate())
+        }
+
+        steps.append(XPathStep(axis: axis, test: test, predicates: predicates))
+    }
+
+    fn parseTest() throws(XPathError) -> XPathTest {
+        let t = token
+        if t.kind == xpathStar {
+            at += 1
+            return .Name(namespace: none, local: none)
+        }
+
+        if t.kind != xpathName {
+            throw fail(t.kind == xpathEnd ? "the end where a step is wanted" : "\(t.text) where a step is wanted", t.offset)
+        }
+
+        at += 1
+        if xpathIsNodeType(t.text) && isSymbol("(") {
+            at += 1
+            var target: String? = none
+            if t.text == "processing-instruction" && token.kind == xpathString {
+                target = token.text
+                at += 1
+            }
+
+            try expect(")")
+            return match t.text {
+                case "node"    => .Node
+                case "text"    => .Text
+                case "comment" => .Comment
+                default        => .ProcessingInstruction(target: target)
+            }
+        }
+
+        if t.text.hasSuffix(":*") {
+            let p = xmlPrefix(t.text)
+            return .Name(namespace: try resolve(p, t.offset), local: none)
+        }
+
+        let p = xmlPrefix(t.text)
+        return .Name(namespace: p.isEmpty ? "" : try resolve(p, t.offset), local: xmlLocalName(t.text))
+    }
+
+    fn resolve(_ p: String, _ offset: Int) throws(XPathError) -> String {
+        if p == "xml" {
+            return xmlNamespaceXml
+        }
+
+        guard let bound = namespaces[p] else {
+            throw fail("the prefix \(p) is bound to no namespace", offset)
+        }
+
+        return bound
+    }
+}
+
+fn xpathIsDigit(_ b: U8) -> Bool {
+    return b >= 0x30 && b <= 0x39
+}
+
+fn xpathIsNodeType(_ name: String) -> Bool {
+    return name == "node" || name == "text" || name == "comment" || name == "processing-instruction"
+}
+
+// The steps, each `descendant-or-self::node()/child::x` with no
+// predicates on the second made `descendant::x`, which selects the same
+// nodes without every node of the tree between.
+fn xpathSimplified(_ steps: XPathStep[>..]) -> XPathStep[>..] {
+    var made: XPathStep[>..] = []
+    var i = 0
+    while i < steps.count {
+        let step = steps[i]
+        if step.axis == xpathDescendantOrSelf && step.predicates.isEmpty && i + 1 < steps.count {
+            let next = steps[i + 1]
+            var isNode = false
+            match step.test {
+                case .Node => { isNode = true }
+                default    => { }
+            }
+
+            if isNode && next.axis == xpathChild && next.predicates.isEmpty {
+                made.append(XPathStep(axis: xpathDescendant, test: next.test, predicates: []))
+                i += 2
+                continue
+            }
+        }
+
+        made.append(step)
+        i += 1
+    }
+
+    return made
+}

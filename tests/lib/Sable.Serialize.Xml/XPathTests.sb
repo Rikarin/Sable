@@ -1,0 +1,219 @@
+module XPathTests
+
+// XPath, XPathNode and XPathValue (Sable.Serialize.Xml): what the
+// conformance cases do not ask — errors, variables, trees with no
+// document, nodes and values asked directly. Run with
+//     tools/stdlib-coverage.sh Sable.Serialize.Xml
+
+import Sable.Serialize.Xml
+import Sable.Testing
+
+let shop = "<shop xmlns:p='urn:p'><item p:price='3' id='a'>tea</item><!--c--><item p:price='5'>cake<?pi data?></item></shop>"
+
+@test(arguments: [
+    ("", XPathError(offset: 0, reason: "the end where an expression is wanted")),
+    ("/a[", XPathError(offset: 3, reason: "the end where an expression is wanted")),
+    ("/a[1", XPathError(offset: 4, reason: "the end where ] is wanted")),
+    ("'abc", XPathError(offset: 0, reason: "a literal with no closing quote")),
+    ("$", XPathError(offset: 0, reason: "a variable with no name")),
+    ("a ! b", XPathError(offset: 2, reason: "! where an expression is wanted")),
+    ("frob(1)", XPathError(offset: 0, reason: "no function frob")),
+    ("p:frob(1)", XPathError(offset: 0, reason: "no function p:frob: there are none in a namespace")),
+    ("count()", XPathError(offset: 0, reason: "count() given 0 arguments")),
+    ("true(1)", XPathError(offset: 0, reason: "true() given 1 argument")),
+    ("sideways::a", XPathError(offset: 0, reason: "no axis sideways")),
+    ("q:a", XPathError(offset: 0, reason: "the prefix q is bound to no namespace")),
+    ("a b", XPathError(offset: 2, reason: "b after the end of the expression")),
+    ("(1", XPathError(offset: 2, reason: "the end where ) is wanted")),
+    ("child::)", XPathError(offset: 7, reason: ") where a step is wanted")),
+    ("a/", XPathError(offset: 2, reason: "the end where a step is wanted")),
+    ("1 + ]", XPathError(offset: 4, reason: "] where an expression is wanted")),
+])
+fn whatIsNotAnExpressionIsAnErrorAtItsPlace(_ text: String, _ error: XPathError) {
+    expectThrows(error) { _ = try XPath(text) }
+}
+
+@test
+fn anErrorSaysWhereAndWhat() {
+    do {
+        _ = try XPath("//a[@b = ]")
+        expect(false, "read")
+    } catch {
+        expect(error.description() == "at 9: ] where an expression is wanted", error.description())
+    }
+}
+
+@test
+fn anExpressionNestedTooDeepIsAnError() {
+    var text = ""
+    for _ in 0..<300 {
+        text += "("
+    }
+
+    expectThrows(XPathError(offset: 200, reason: "an expression nested too deep")) { _ = try XPath(text + "1") }
+}
+
+@test(arguments: [
+    ("$missing", XPathError(offset: 0, reason: "no variable $missing")),
+    ("count(1)", XPathError(offset: 0, reason: "count() wants nodes")),
+    ("1 | //a", XPathError(offset: 2, reason: "| wants nodes")),
+    ("'a'[1]", XPathError(offset: 0, reason: "a predicate wants nodes")),
+    ("$n/a", XPathError(offset: 0, reason: "/ wants nodes")),
+    ("name(1)", XPathError(offset: 0, reason: "name() wants nodes")),
+])
+fn whatCannotBeEvaluatedIsAnError(_ text: String, _ error: XPathError) {
+    let document = try! Xml.parse("<a/>")
+    expectThrows(error) { _ = try document.evaluate(text, variables: ["n": XPathValue.Number(1)]) }
+}
+
+@test
+fn aPathThatGivesNoNodesCannotBeSelected() {
+    let document = try! Xml.parse("<a/>")
+    expectThrows(XPathError(offset: 0, reason: "1 + 1 gives no nodes")) { _ = try document.select("1 + 1") }
+    expect(try! XPath("/a").text == "/a")
+}
+
+@test
+fn variablesAreGivenByName() {
+    let document = try! Xml.parse(shop)
+    let items = try! document.select("//item")
+    let variables: [String: XPathValue] = ["items": .Nodes(items), "least": .Number(4), "name": .Text("tea"), "yes": .Boolean(true)]
+    let p = ["p": "urn:p"]
+    expect(try! document.evaluate("count($items)", variables: variables).number == 2)
+    expect(try! document.evaluate("$items[@p:price > $least]", namespaces: p, variables: variables).string == "cake")
+    expect(try! document.evaluate("$items[. = $name]/@id", variables: variables).string == "a")
+    expect(try! document.evaluate("$items[$yes][2]", variables: variables).string == "cake")
+    expect(try! document.evaluate("$items/..", variables: variables).nodes!.count == 1)
+}
+
+@test
+fn anElementWithNoDocumentIsTheTopOfItsTree() {
+    let list = XmlElement("list", children: [.Element(XmlElement("item", text: "1")), .Element(XmlElement("item", text: "2"))])
+    let second = list.elements[1]
+    expect(try! second.evaluate("count(/list/item)").number == 2)
+    expect(try! second.evaluate("string(/)").string == "12")
+    expect(try! second.evaluate("name(/*)").string == "list")
+    expect(try! second.evaluate("count(preceding::*)").number == 1)
+    expect(try! list.selectElements("item[2]")[0] === second)
+    let top = try! second.select("/")
+    expect(top[0].kind == .Root && top[0].rootDocument == none)
+    let root = XPathNode(list).parent!
+    expect(root.kind == .Root && root.parent == none && root.children.count == 1 && root.value == "12")
+}
+
+@test
+fn anElementInADocumentSeesTheWholeDocument() {
+    let document = try! Xml.parse(shop)
+    let cake = try! document.selectElements("//item")[1]
+    expect(try! cake.evaluate("count(//item)").number == 2)
+    expect(try! cake.evaluate("count(preceding-sibling::node())").number == 2)
+    expect(try! cake.select("/")[0].rootDocument! === document)
+    expect(try! cake.evaluate(".").string == "cake")
+}
+
+@test
+fn nodesSayWhatTheyAre() {
+    let document = try! Xml.parse(shop)
+    let root = XPathNode(document)
+    expect(root.kind == .Root && root.name == "" && root.value == "teacake" && root.parent == none)
+    expect(root.element == none && root.rootDocument! === document && root.attributes.isEmpty)
+    let all = try! document.select("//node() | //@*")
+    var kinds: String[>..] = []
+    for node in all {
+        kinds.append("\(node.kind):\(node.name):\(node.localName):\(node.namespace):\(node.value)")
+    }
+
+    expect(kinds == [
+        "Element:shop:shop::teacake",
+        "Element:item:item::tea",
+        "Attribute:p:price:price:urn:p:3",
+        "Attribute:id:id::a",
+        "Text::::tea",
+        "Comment::::c",
+        "Element:item:item::cake",
+        "Attribute:p:price:price:urn:p:5",
+        "Text::::cake",
+        "ProcessingInstruction:pi:pi::data",
+    ], kinds.joined(separator: "\n"))
+    let price = all[2]
+    expect(price.parent!.element!.name == "item" && price.children.isEmpty && price.element == none)
+    expect(all[4].parent!.isSame(as: all[1]) && !all[4].isSame(as: all[1]))
+    expect(all[9].parent!.isSame(as: all[6]))
+    let namespace = try! document.select("/shop/namespace::p")[0]
+    expect(namespace.kind == .Namespace && namespace.name == "p" && namespace.localName == "p" && namespace.value == "urn:p")
+    expect(namespace.namespace == "" && namespace.parent!.element!.name == "shop")
+}
+
+@test
+fn nodesOfTwoTreesKeepToTheirTrees() {
+    let a = try! Xml.parse("<a><x/></a>")
+    let b = try! Xml.parse("<b><x/></b>")
+    var both = try! b.select("//x")
+    both.append(contentsOf: try! a.select("//x"))
+    let value = try! a.evaluate("$both | $both/..", variables: ["both": XPathValue.Nodes(both)])
+    var names: String[>..] = []
+    for node in value.nodes! {
+        names.append(node.name)
+    }
+
+    expect(names.count == 4 && names.contains("a") && names.contains("b"))
+    let lone = XmlElement("x")
+    let mixed = try! a.evaluate("$lone | //x | $lone", variables: ["lone": XPathValue.Nodes([XPathNode(lone)])])
+    expect(mixed.nodes!.count == 2)
+}
+
+@test
+fn valuesConvert() {
+    let empty: XPathValue = .Nodes([])
+    expect(empty.string == "" && empty.number.isNaN && !empty.boolean)
+    let yes: XPathValue = .Boolean(true)
+    expect(yes.string == "true" && yes.number == 1 && yes.nodes == none)
+    let no: XPathValue = .Boolean(false)
+    expect(no.string == "false" && no.number == 0 && !no.boolean)
+    let text: XPathValue = .Text(" 2.5 ")
+    expect(text.number == 2.5 && text.boolean && text.string == " 2.5 ")
+    let number: XPathValue = .Number(1e21)
+    expect(number.string == "1000000000000000000000" && number.boolean)
+    expect(XPathValue.Number(1.5e-7).string == "0.00000015")
+    expect(XPathValue.Number(-123.25).string == "-123.25")
+    expect(!XPathValue.Number(F64.nan).boolean)
+}
+
+@test
+fn textAndCDataNextToEachOtherAreOneNode() {
+    let a = XmlElement("a")
+    a.append(text: "x")
+    a.append(.CData("y"))
+    a.append(text: "")
+    a.append(.EntityReference("e"))
+    a.append(text: "z")
+    a.append(.Element(XmlElement("b")))
+    a.append(text: "")
+    let texts = try! a.select("text()")
+    expect(texts.count == 1 && texts[0].value == "xyz")
+    expect(try! a.evaluate("count(node())").number == 2)
+}
+
+@test
+fn idFindsElementsByXmlId() {
+    let document = try! Xml.parse("<a><b xml:id='one'/><c xml:id=' two '>t</c><d>one two</d></a>")
+    expect(try! document.evaluate("count(id('one two'))").number == 2)
+    expect(try! document.evaluate("name(id(//d))").string == "b")
+    expect(try! document.evaluate("count(id(//d)[2])").number == 1)
+    expect(try! document.evaluate("count(id('three'))").number == 0)
+}
+
+@test
+fn longAxesStayInDocumentOrder() {
+    var text = "<r>"
+    for i in 0..<50 {
+        text += "<s n='\(i)'><t>\(i)</t></s>"
+    }
+
+    let document = try! Xml.parse(text + "</r>")
+    let all = try! document.selectElements("//t/ancestor::s | //s[last()]/preceding-sibling::s")
+    expect(all.count == 50 && all[0].attribute("n") == "0" && all[49].attribute("n") == "49")
+    expect(try! document.evaluate("sum(//t)").number == 1225)
+    expect(try! document.evaluate("//s[t = 7]/following::t[1]").string == "8")
+    expect(try! document.evaluate("//s[t = 7]/preceding::t[1]").string == "6")
+}

@@ -1,0 +1,458 @@
+module Sable.Serialize.Xml
+
+// Where a node is among its element's: namespaces come before attributes,
+// and both before the children, whose indices are 0 and up.
+let xpathNamespaceSlot: Int = -(1 << 40)
+let xpathAttributeSlot: Int = -(1 << 30)
+
+/// A node of a tree as XPath sees it (XPath 1.0 §5): the document, an
+/// element, an attribute, a namespace, a run of text, a comment or a
+/// processing instruction. Nodes of the same tree are in document order,
+/// the order their tags start in.
+///
+/// ```sable
+/// let document = try! Xml.parse("<a id='1'>x<![CDATA[y]]><!--c--></a>")
+/// let nodes = try! document.select("/a/@id | /a/text() | /a/comment()")
+/// assert(nodes.map({ $0.kind }) == [.Attribute, .Text, .Comment])
+/// assert(nodes[1].value == "xy" && nodes[0].name == "id")
+/// assert(nodes[0].parent!.element!.name == "a")
+/// ```
+public struct XPathNode {
+    public let kind: XPathNodeKind
+
+    // An element's self; an attribute's or a namespace's element; a text's,
+    // comment's or processing instruction's parent, none in the document.
+    let holder: XmlElement?
+
+    // The tree: its document, or, with none, its top element.
+    let document: XmlDocument?
+    let top: XmlElement?
+
+    // The indices from the tree's top to the node: children's, then
+    // xpathNamespaceSlot or xpathAttributeSlot plus the index.
+    let path: Int[>..]
+
+    // A namespace's prefix and namespace.
+    let prefixName: String
+    let uri: String
+
+    init(_ kind: XPathNodeKind, _ holder: XmlElement?, _ document: XmlDocument?, _ top: XmlElement?, _ path: Int[>..], _ prefixName: String = "", _ uri: String = "") {
+        self.kind = kind
+        self.holder = holder
+        self.document = document
+        self.top = top
+        self.path = path
+        self.prefixName = prefixName
+        self.uri = uri
+    }
+
+    /// The document as a node.
+    public init(_ document: XmlDocument) {
+        self.init(.Root, none, document, none, [])
+    }
+
+    /// The element as a node, in its tree: its document's, or the tree its
+    /// topmost ancestor is the top of.
+    public init(_ element: XmlElement) {
+        var path: Int[>..] = []
+        var at = element
+        while let parent = at.parent {
+            path.append(at.index!)
+            at = parent
+        }
+
+        if let document = at.owner {
+            path.append(at.index!)
+            path.reverse()
+            self.init(.Element, element, document, none, path)
+        } else {
+            path.append(0)
+            path.reverse()
+            self.init(.Element, element, none, at, path)
+        }
+    }
+
+    // The node of the tree's at that path.
+    fn at(_ kind: XPathNodeKind, _ holder: XmlElement?, _ path: Int[>..], _ prefixName: String = "", _ uri: String = "") -> XPathNode {
+        return XPathNode(kind, holder, document, top, path, prefixName, uri)
+    }
+
+    /// The element, if the node is one.
+    public var element: XmlElement? => kind == .Element ? holder : none
+
+    /// The document, if the node is one.
+    public var rootDocument: XmlDocument? => kind == .Root ? document : none
+
+    // The attribute, if the node is one.
+    var attribute: XmlAttribute? => kind == .Attribute ? holder!.attributes[path[path.count - 1] - xpathAttributeSlot] : none
+
+    // The child of its holder (or document) the node is, if it is one.
+    var childNode: XmlNode? {
+        get {
+            if kind != .Text && kind != .Comment && kind != .ProcessingInstruction {
+                return none
+            }
+
+            return siblings()[path[path.count - 1]]
+        }
+    }
+
+    // The children of the node's parent, if it is a child.
+    fn siblings() -> XmlNode[>..] {
+        if let holder = holder {
+            if kind == .Element {
+                if let parent = holder.parent {
+                    return parent.children
+                }
+
+                return document == none ? [.Element(holder)] : document!.children
+            }
+
+            return holder.children
+        }
+
+        return document!.children
+    }
+
+    // ---- Names and values ------------------------------------------------
+
+    /// The name as written: an element's or an attribute's, a namespace's
+    /// prefix, a processing instruction's target; "" for the others.
+    public var name: String {
+        get {
+            return match kind {
+                case .Element   => holder!.name
+                case .Attribute => attribute!.name
+                case .Namespace => prefixName
+                case .ProcessingInstruction => match childNode! {
+                    case .ProcessingInstruction(let target, _) => target
+                    default                                    => ""
+                }
+                default => ""
+            }
+        }
+    }
+
+    /// The name's part after its colon.
+    public var localName: String => kind == .Element || kind == .Attribute ? xmlLocalName(name) : name
+
+    /// The namespace of an element's or an attribute's name; "" for none.
+    public var namespace: String {
+        get {
+            return match kind {
+                case .Element   => holder!.namespace
+                case .Attribute => attribute!.namespace
+                default         => ""
+            }
+        }
+    }
+
+    /// The string value: the text in an element or the document, an
+    /// attribute's value, a namespace's name, a text's, comment's or
+    /// processing instruction's own.
+    public var value: String {
+        get {
+            match kind {
+                case .Root => {
+                    if let document = document {
+                        for child in document.children {
+                            if let element = child.element {
+                                return element.text
+                            }
+                        }
+
+                        return ""
+                    }
+
+                    return top!.text
+                }
+                case .Element   => return holder!.text
+                case .Attribute => return attribute!.value
+                case .Namespace => return uri
+                case .Text => {
+                    var made: U8[>..] = []
+                    let all = siblings()
+                    var i = path[path.count - 1]
+                    while i < all.count {
+                        match all[i] {
+                            case .Text(let text)     => made.append(utf8: text)
+                            case .CData(let text)    => made.append(utf8: text)
+                            case .EntityReference(_) => { }
+                            default                  => break
+                        }
+
+                        i += 1
+                    }
+
+                    return xmlString(made)
+                }
+                default => {
+                    return match childNode! {
+                        case .Comment(let text)                  => text
+                        case .ProcessingInstruction(_, let data) => data
+                        default                                  => ""
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Moving ----------------------------------------------------------
+
+    /// The node this one is in: an element's or a child's parent, or the
+    /// element of an attribute or a namespace; none for the root.
+    public var parent: XPathNode? {
+        get {
+            if kind == .Root {
+                return none
+            }
+
+            var up = path
+            _ = up.removeLast()
+            if kind == .Element {
+                if let parent = holder!.parent {
+                    return at(.Element, parent, up)
+                }
+
+                return at(.Root, document == none ? top : none, up)
+            }
+
+            if let holder = holder {
+                return at(.Element, holder, up)
+            }
+
+            return at(.Root, none, up)
+        }
+    }
+
+    /// The node's children, in order: elements, text, comments and
+    /// processing instructions.
+    public var children: XPathNode[>..] {
+        get {
+            var all: XPathNode[>..] = []
+            appendChildren(&all)
+            return all
+        }
+    }
+
+    fn appendChildren(_ all: inout XPathNode[>..]) {
+        if kind == .Root && document == none {
+            var path = self.path
+            path.append(0)
+            all.append(at(.Element, top, path))
+            return
+        }
+
+        if kind != .Root && kind != .Element {
+            return
+        }
+
+        let nodes = kind == .Root ? document!.children : holder!.children
+        let parent = kind == .Root ? none : holder
+        var inText = false
+        var i = 0
+        for node in nodes {
+            var path = self.path
+            path.append(i)
+            match node {
+                case .Element(let element) => {
+                    all.append(at(.Element, element, path))
+                    inText = false
+                }
+                case .Text(let text) => {
+                    if !inText && kind == .Element && !xpathRunIsEmpty(nodes, i) {
+                        all.append(at(.Text, parent, path))
+                        inText = true
+                    }
+                }
+                case .CData(_) => {
+                    if !inText && kind == .Element && !xpathRunIsEmpty(nodes, i) {
+                        all.append(at(.Text, parent, path))
+                        inText = true
+                    }
+                }
+                case .EntityReference(_) => { }
+                case .Comment(_) => {
+                    all.append(at(.Comment, parent, path))
+                    inText = false
+                }
+                case .ProcessingInstruction(_, _) => {
+                    all.append(at(.ProcessingInstruction, parent, path))
+                    inText = false
+                }
+            }
+
+            i += 1
+        }
+    }
+
+    /// The node's attributes, namespace declarations not among them.
+    public var attributes: XPathNode[>..] {
+        get {
+            var all: XPathNode[>..] = []
+            if kind == .Element {
+                var i = 0
+                for attribute in holder!.attributes {
+                    if !attribute.isNamespaceDeclaration {
+                        var path = self.path
+                        path.append(xpathAttributeSlot + i)
+                        all.append(at(.Attribute, holder, path))
+                    }
+
+                    i += 1
+                }
+            }
+
+            return all
+        }
+    }
+
+    // The namespaces in scope where an element is, `xml` among them, a
+    // default namespace of "" left out.
+    fn namespaces() -> XPathNode[>..] {
+        var all: XPathNode[>..] = []
+        if kind != .Element {
+            return all
+        }
+
+        var seen: String[>..] = ["xmlns"]
+        var names: String[>..] = []
+        var bound: String[>..] = []
+        var each: XmlElement? = holder
+        while let element = each {
+            for (name, namespace) in element.bindings() {
+                if !seen.contains(name) {
+                    seen.append(name)
+                    if !(name.isEmpty && namespace.isEmpty) {
+                        names.append(name)
+                        bound.append(namespace)
+                    }
+                }
+            }
+
+            each = element.parent
+        }
+
+        if !seen.contains("xml") {
+            names.append("xml")
+            bound.append(xmlNamespaceXml)
+        }
+
+        for i in 0..<names.count {
+            var path = self.path
+            path.append(xpathNamespaceSlot + i)
+            all.append(at(.Namespace, holder, path, names[i], bound[i]))
+        }
+
+        return all
+    }
+
+    // ---- Order -----------------------------------------------------------
+
+    // Whether the two are of the same tree.
+    fn sameTree(_ other: XPathNode) -> Bool {
+        if let document = document {
+            if let theirs = other.document {
+                return document === theirs
+            }
+
+            return false
+        }
+
+        if let top = top {
+            if let theirs = other.top {
+                return top === theirs
+            }
+        }
+
+        return false
+    }
+
+    /// Whether the two are the same node.
+    public fn isSame(as other: XPathNode) -> Bool {
+        return kind == other.kind && path == other.path && sameTree(other)
+    }
+
+    // Whether this one comes before the other in their tree: its path is
+    // less, or a prefix of the other's.
+    fn precedes(_ other: XPathNode) -> Bool {
+        let count = path.count < other.path.count ? path.count : other.path.count
+        for i in 0..<count {
+            if path[i] != other.path[i] {
+                return path[i] < other.path[i]
+            }
+        }
+
+        return path.count < other.path.count
+    }
+}
+
+// Whether the run of text from there holds no character.
+fn xpathRunIsEmpty(_ nodes: XmlNode[>..], _ from: Int) -> Bool {
+    var i = from
+    while i < nodes.count {
+        match nodes[i] {
+            case .Text(let text) => {
+                if !text.isEmpty {
+                    return false
+                }
+            }
+            case .CData(let text) => {
+                if !text.isEmpty {
+                    return false
+                }
+            }
+            case .EntityReference(_) => { }
+            default                  => return true
+        }
+
+        i += 1
+    }
+
+    return true
+}
+
+// The nodes in document order, each once; those of other trees after, by
+// tree, in the order their first node came.
+fn xpathSorted(_ nodes: XPathNode[>..]) -> XPathNode[>..] {
+    if nodes.count < 2 {
+        return nodes
+    }
+
+    var trees: XPathNode[>..] = []
+    var tree: Int[>..] = []
+    for node in nodes {
+        var found = -1
+        for i in 0..<trees.count {
+            if trees[i].sameTree(node) {
+                found = i
+                break
+            }
+        }
+
+        if found < 0 {
+            found = trees.count
+            trees.append(node)
+        }
+
+        tree.append(found)
+    }
+
+    var order: Int[>..] = []
+    for i in 0..<nodes.count {
+        order.append(i)
+    }
+
+    order.sort { a, b in tree[a] != tree[b] ? tree[a] < tree[b] : nodes[a].precedes(nodes[b]) }
+    var sorted: XPathNode[>..] = []
+    var last = -1
+    for i in order {
+        if last < 0 || tree[i] != tree[last] || nodes[i].path != nodes[last].path || nodes[i].kind != nodes[last].kind {
+            sorted.append(nodes[i])
+        }
+
+        last = i
+    }
+
+    return sorted
+}

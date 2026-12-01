@@ -1267,9 +1267,13 @@ Sable.Serialize.Xml XML 1.0 and Namespaces 1.0: XmlReader (a node at a
                     US-ASCII, ISO-8859-1; the internal subset's entities
                     within depth and size bounds, external ones never
                     fetched), XmlWriter (escaping, namespaces, indents),
-                    XmlDocument and XmlElement, XmlEncoder and XmlDecoder
+                    XmlDocument and XmlElement (built in one expression,
+                    changed, walked up and across, namespaces in scope),
+                    XPath 1.0 (XPath, XPathNode, XPathValue: every axis
+                    and core function), XmlEncoder and XmlDecoder
                     (fields as elements, `@name` attributes, `#text`),
-                    Xml.encode/decode. Not yet: XPath, XSD, XSLT (#120)
+                    Xml.encode/decode. Not yet: XSD, XSLT (#120); XML
+                    signatures are #283
 Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     the binary wire format a field at a time (varints,
                     ZigZag, fixed widths, lengths, packed fields, groups,

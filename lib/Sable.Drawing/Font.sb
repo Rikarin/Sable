@@ -128,13 +128,22 @@ public struct Font: Sendable {
     // of loca and glyf.
     var cff: CffOutlines?
 
-    // The cmap subtable read: its offset, its format, where the cmap
-    // ends, and of the Mac's: none (0), Roman (1), Turkish (2), or a
-    // language of another encoding, of which ASCII alone is read (3).
+    // The cmap subtable read: its offset, its format (-1 for a symbol
+    // one that looks a character up again, whose format is then
+    // `symbolFormat`), where the cmap ends, and of the Mac's: none (0),
+    // Roman (1), Turkish (2), or a language of another encoding, of which
+    // ASCII alone is read (3).
     var cmapAt: Int
     var cmapFormat: Int
     var cmapEnd: Int
     var macEncoding: Int
+
+    // Of a symbol cmap (platform 3, encoding 0), where a character it has
+    // no glyph for is looked up again: none (0), U+F000 plus a code point
+    // below 256 (1), or the PUA code of the Simplified (2) or Traditional
+    // (3) Arabic encoding (ArabicPuaTables.sb), by OS/2's code page.
+    var symbolRemap: Int
+    var symbolFormat: Int
 
     // The variation sequences' subtable (format 14), 0 for none.
     var variationsAt: Int
@@ -232,10 +241,17 @@ public struct Font: Sendable {
         var xHeight: Int? = none
         var capHeight: Int? = none
         weight = 400
+        // The Windows 3.1 code page of OS/2 version 0, in fsSelection's
+        // high byte, as HarfBuzz reads it.
+        var page = 0
         if let os2 = directory.find("OS/2") {
             if os2.length >= 78 {
                 let o = os2.offset
                 weight = fontU16(bytes, o + 4)
+                if fontU16(bytes, o) == 0 {
+                    page = fontU16(bytes, o + 62) & 0xFF00
+                }
+
                 if (fontU16(bytes, o + 62) & 0x80) != 0 {
                     ascender = fontI16(bytes, o + 68)
                     descender = fontI16(bytes, o + 70)
@@ -268,6 +284,16 @@ public struct Font: Sendable {
         cmapAt = chosen.0
         cmapFormat = chosen.1
         macEncoding = chosen.2
+        symbolRemap = 0
+        symbolFormat = 0
+        if chosen.3 {
+            symbolRemap = page == 0 ? 1 : (page == 0xB200 ? 2 : (page == 0xB300 ? 3 : 0))
+            if symbolRemap != 0 {
+                symbolFormat = cmapFormat
+                cmapFormat = -1
+            }
+        }
+
         cmapEnd = cmap.offset + cmap.length
         variationsAt = findVariationSequences(bytes, cmap.offset, cmap.length)
 
@@ -285,7 +311,12 @@ public struct Font: Sendable {
     /// has none. A glyph past `glyphCount` that the cmap names is kept, as
     /// HarfBuzz keeps it (FreeType drops it): it has no advance and no
     /// outline. A cmap of the Mac's is read in its Roman or Turkish
-    /// encoding, as its language says, or ASCII alone for another.
+    /// encoding, as its language says, or ASCII alone for another. A
+    /// symbol cmap (Windows' encoding 0), read before any other as
+    /// HarfBuzz reads it, finds a character it has no glyph for at U+F000
+    /// plus its code point below 256, or, where OS/2 names the legacy
+    /// Simplified or Traditional Arabic code page, at its private-use code
+    /// in that encoding.
     ///
     /// ```sable
     /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
@@ -300,27 +331,9 @@ public struct Font: Sendable {
             }
         }
 
-        var g = 0
-        let at = cmapAt
-        if cmapFormat == 4 {
-            if c > 0xFFFF {
-                return none
-            }
-
-            g = cmap4(c)
-        } else if cmapFormat == 12 {
-            g = cmap12(c)
-        } else if cmapFormat == 0 {
-            if c < 256 {
-                g = Int(bytes[at + 6 + c])
-            }
-        } else {
-            let first = fontU16(bytes, at + 6)
-            let count = fontU16(bytes, at + 8)
-            if c >= first && c - first < count {
-                g = fontU16(bytes, at + 10 + 2 * (c - first))
-            }
-        }
+        // A symbol cmap that looks a character up again is apart, out of
+        // the way of the others.
+        let g = cmapFormat >= 0 ? cmapGlyph(bytes, cmapAt, cmapFormat, cmapEnd, c) : symbolGlyph(bytes, cmapAt, symbolFormat, cmapEnd, symbolRemap, c)
 
         if g == 0 || g > 0xFFFF {
             return none
@@ -420,77 +433,6 @@ public struct Font: Sendable {
         }
 
         return low - 1
-    }
-
-    /// Format 4's glyph of a code point of the BMP: the first segment that
-    /// ends at it or after, if it starts at it or before.
-    fn cmap4(_ c: Int) -> Int {
-        // The sums are of a table's offsets, far from overflow: they wrap.
-        let at = cmapAt
-        let segments = fontU16(bytes, at &+ 6) >> 1
-        let ends = at &+ 14
-        var low = 0
-        var high = segments
-        while low < high {
-            let mid = (low &+ high) >> 1
-            if fontU16(bytes, ends &+ 2 &* mid) < c {
-                low = mid &+ 1
-            } else {
-                high = mid
-            }
-        }
-
-        if low == segments {
-            return 0
-        }
-
-        let start = fontU16(bytes, ends &+ 2 &* segments &+ 2 &+ 2 &* low)
-        if c < start {
-            return 0
-        }
-
-        let delta = fontU16(bytes, ends &+ 4 &* segments &+ 2 &+ 2 &* low)
-        let rangeAt = ends &+ 6 &* segments &+ 2 &+ 2 &* low
-        let rangeOffset = fontU16(bytes, rangeAt)
-        if rangeOffset == 0 {
-            return (c &+ delta) & 0xFFFF
-        }
-
-        let place = rangeAt &+ rangeOffset &+ 2 &* (c &- start)
-        if place &+ 2 > cmapEnd {
-            return 0
-        }
-
-        let g = fontU16(bytes, place)
-        return g == 0 ? 0 : (g &+ delta) & 0xFFFF
-    }
-
-    /// Format 12's glyph of a code point: of the group it is in.
-    fn cmap12(_ c: Int) -> Int {
-        let at = cmapAt
-        let groups = fontU32(bytes, at + 12)
-        var low = 0
-        var high = groups
-        while low < high {
-            let mid = (low + high) / 2
-            if fontU32(bytes, at + 16 + 12 * mid + 4) < c {
-                low = mid + 1
-            } else {
-                high = mid
-            }
-        }
-
-        if low == groups {
-            return 0
-        }
-
-        let group = at + 16 + 12 * low
-        let start = fontU32(bytes, group)
-        if c < start {
-            return 0
-        }
-
-        return fontU32(bytes, group + 8) + (c - start)
     }
 
     /// How far the pen moves after the glyph, in font units: 0 for a
@@ -646,11 +588,13 @@ struct FontDirectory {
     }
 }
 
-/// The cmap subtable to read, by its platform and encoding: Unicode's full
-/// repertoire first, then the BMP's, then the Mac's Roman. Its offset,
-/// format, and its Mac encoding (`Font.macEncoding`) by the subtable's
-/// language; thrown unless its structure is in the table.
-fn chooseCmap(_ bytes: U8[:], _ offset: Int, _ length: Int) throws(FontError) -> (Int, Int, Int) {
+/// The cmap subtable to read, by its platform and encoding, as HarfBuzz
+/// chooses it: Windows' symbol encoding first, then Unicode's full
+/// repertoire, then the BMP's, then the Mac's Roman. Its offset, format,
+/// its Mac encoding (`Font.macEncoding`) by the subtable's language, and
+/// whether it is the symbol one; thrown unless its structure is in the
+/// table.
+fn chooseCmap(_ bytes: U8[:], _ offset: Int, _ length: Int) throws(FontError) -> (Int, Int, Int, Bool) {
     if length < 4 {
         throw .Corrupt("a cmap table too short")
     }
@@ -660,7 +604,7 @@ fn chooseCmap(_ bytes: U8[:], _ offset: Int, _ length: Int) throws(FontError) ->
         throw .Corrupt("cmap's encodings past its end")
     }
 
-    let order: (Int, Int)[>..] = [(3, 10), (0, 6), (0, 4), (3, 1), (0, 3), (0, 2), (0, 1), (0, 0), (1, 0)]
+    let order: (Int, Int)[>..] = [(3, 0), (3, 10), (0, 6), (0, 4), (3, 1), (0, 3), (0, 2), (0, 1), (0, 0), (1, 0)]
     for (platform, encoding) in order {
         for k in 0..<count {
             let record = offset + 4 + 8 * k
@@ -710,7 +654,7 @@ fn chooseCmap(_ bytes: U8[:], _ offset: Int, _ length: Int) throws(FontError) ->
                 mac = language == 0 || language == 1 ? 1 : (language == 18 ? 2 : 3)
             }
 
-            return (at, format, mac)
+            return (at, format, mac, platform == 3 && encoding == 0)
         }
     }
 
@@ -750,6 +694,143 @@ fn findVariationSequences(_ bytes: U8[:], _ offset: Int, _ length: Int) -> Int {
 /// to U+E01EF, or a Mongolian free variation selector.
 fn isVariationSelector(_ c: Int) -> Bool {
     return (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0xE0100 && c <= 0xE01EF) || (c >= 0x180B && c <= 0x180D) || c == 0x180F
+}
+
+/// The glyph the cmap subtable at `at` of the format (0, 4, 6 or 12) has
+/// for the code point, in a cmap ending at `end`; 0 for none.
+@inline(always)
+fn cmapGlyph(_ bytes: U8[:], _ at: Int, _ format: Int, _ end: Int, _ c: Int) -> Int {
+    if format == 4 {
+        return c > 0xFFFF ? 0 : cmap4(bytes, at, end, c)
+    } else if format == 12 {
+        return cmap12(bytes, at, c)
+    } else if format == 0 {
+        return c < 256 ? Int(bytes[at + 6 + c]) : 0
+    }
+
+    let first = fontU16(bytes, at + 6)
+    let count = fontU16(bytes, at + 8)
+    if c >= first && c - first < count {
+        return fontU16(bytes, at + 10 + 2 * (c - first))
+    }
+
+    return 0
+}
+
+/// The glyph a symbol cmap subtable (`Font.symbolRemap`, not 0) has for
+/// the code point, or, where it has none, at the code it puts the code
+/// point at (`symbolCode`); 0 for none.
+@inline(never)
+fn symbolGlyph(_ bytes: U8[:], _ at: Int, _ format: Int, _ end: Int, _ remap: Int, _ c: Int) -> Int {
+    let g = cmapGlyph(bytes, at, format, end, c)
+    if g != 0 {
+        return g
+    }
+
+    let p = symbolCode(c, remap)
+    return p == 0 ? 0 : cmapGlyph(bytes, at, format, end, p)
+}
+
+/// Format 4's glyph of a code point of the BMP, of the subtable at `at`
+/// in a cmap ending at `end`: the first segment that ends at it or after,
+/// if it starts at it or before.
+fn cmap4(_ bytes: U8[:], _ at: Int, _ end: Int, _ c: Int) -> Int {
+    // The sums are of a table's offsets, far from overflow: they wrap.
+    let segments = fontU16(bytes, at &+ 6) >> 1
+    let ends = at &+ 14
+    var low = 0
+    var high = segments
+    while low < high {
+        let mid = (low &+ high) >> 1
+        if fontU16(bytes, ends &+ 2 &* mid) < c {
+            low = mid &+ 1
+        } else {
+            high = mid
+        }
+    }
+
+    if low == segments {
+        return 0
+    }
+
+    let start = fontU16(bytes, ends &+ 2 &* segments &+ 2 &+ 2 &* low)
+    if c < start {
+        return 0
+    }
+
+    let delta = fontU16(bytes, ends &+ 4 &* segments &+ 2 &+ 2 &* low)
+    let rangeAt = ends &+ 6 &* segments &+ 2 &+ 2 &* low
+    let rangeOffset = fontU16(bytes, rangeAt)
+    if rangeOffset == 0 {
+        return (c &+ delta) & 0xFFFF
+    }
+
+    let place = rangeAt &+ rangeOffset &+ 2 &* (c &- start)
+    if place &+ 2 > end {
+        return 0
+    }
+
+    let g = fontU16(bytes, place)
+    return g == 0 ? 0 : (g &+ delta) & 0xFFFF
+}
+
+/// Format 12's glyph of a code point: of the group it is in.
+fn cmap12(_ bytes: U8[:], _ at: Int, _ c: Int) -> Int {
+    let groups = fontU32(bytes, at + 12)
+    var low = 0
+    var high = groups
+    while low < high {
+        let mid = (low + high) / 2
+        if fontU32(bytes, at + 16 + 12 * mid + 4) < c {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+
+    if low == groups {
+        return 0
+    }
+
+    let group = at + 16 + 12 * low
+    let start = fontU32(bytes, group)
+    if c < start {
+        return 0
+    }
+
+    return fontU32(bytes, group + 8) + (c - start)
+}
+
+/// The code a symbol cmap (`Font.symbolRemap`, not 0) has the code point
+/// at, where it has no glyph for the code point itself: U+F000 plus one
+/// below 256, or its private-use code in the legacy Simplified or
+/// Traditional Arabic encoding. 0 for none.
+fn symbolCode(_ c: Int, _ remap: Int) -> Int {
+    if remap == 1 {
+        return c < 256 ? 0xF000 + c : 0
+    }
+
+    if c > 0xFFFF {
+        return 0
+    }
+
+    let simplified = remap == 2
+    var low = 0
+    var high = simplified ? arabicPuaSimplified.count : arabicPuaTraditional.count
+    while low < high {
+        let mid = (low + high) / 2
+        let record = simplified ? arabicPuaSimplified[mid] : arabicPuaTraditional[mid]
+        let key = Int(record >> 16)
+        if key == c {
+            return Int(record & 0xFFFF)
+        } else if key < c {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+
+    return 0
 }
 
 /// The byte of the Mac's encoding (`Font.macEncoding`, not 0) that a code

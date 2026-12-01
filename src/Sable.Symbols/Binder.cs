@@ -9966,6 +9966,11 @@ public sealed partial class Binder {
             );
         }
 
+        // 'wide ? [3, 1, 1, 1] : [2, 1, 1, 1]' where an 'Int[4]' is wanted:
+        // each array literal is one, as it would be alone.
+        whenTrue = AsWantedArray(whenTrue, expectedType);
+        whenFalse = AsWantedArray(whenFalse, expectedType);
+
         var type = whenTrue.Type;
         if (!whenFalse.Type.Equals(type)) {
             if (_conversions.HasImplicitConversion(whenFalse.Type, type, IsLiteral(whenFalse))) {
@@ -9986,6 +9991,17 @@ public sealed partial class Binder {
 
         return new BoundConditional(syntax, type, condition, whenTrue, whenFalse);
     }
+
+    /// <summary>
+    ///     An array literal in an arm, converted to the array type the context
+    ///     wants: it has no length or storage kind of its own, so
+    ///     <c>[1, 0]</c> is the <c>F64[2]</c> asked for, not an <c>F64[]</c>.
+    /// </summary>
+    BoundExpression AsWantedArray(BoundExpression arm, TypeSymbol? expectedType) =>
+        arm is BoundArray && expectedType is ArrayTypeSymbol wanted && !arm.Type.Equals(wanted) && !arm.Type.IsError
+        && _conversions.HasImplicitConversion(arm.Type, wanted, true)
+            ? Convert(arm, wanted, arm.Syntax)
+            : arm;
 
     static bool IsImplicitMember(ExpressionSyntax expression) =>
         Unparenthesised(expression) is ImplicitMemberAccessExpressionSyntax or InvocationExpressionSyntax { Expression: ImplicitMemberAccessExpressionSyntax };
@@ -11873,7 +11889,8 @@ public sealed partial class Binder {
                         sawValue = true;
 
                         if (!value.Type.Equals(resultType)) {
-                            if (_conversions.HasImplicitConversion(value.Type, resultType, value is BoundLiteral)) {
+                            // An array literal bends as a number does: '[1, 0]' is the 'F64[2]' wanted.
+                            if (_conversions.HasImplicitConversion(value.Type, resultType, IsLiteral(value))) {
                                 value = Convert(value, resultType, expression);
                             } else {
                                 _diagnostics.Error(

@@ -425,6 +425,39 @@ public sealed class BindingTests {
         }
     }
 
+    /// <summary>
+    ///     An array literal in an arm of '?:' or of a 'match' is typed by the
+    ///     fixed-size array wanted, as one alone is (#434); one of another
+    ///     count is still refused.
+    /// </summary>
+    [Fact]
+    public void AnArrayLiteralInAnArmIsTheFixedArrayWanted() {
+        const string extra = """
+            fn widths(_ wide: Bool) -> Int[4] {
+                var made: Int[4] = [0, 0, 0, 0]
+                made = wide ? [3, 1, 1, 1] : [2, 1, 1, 1]
+                return wide ? made : [0, 0, 0, 0]
+            }
+
+            fn pick(_ n: U64) -> F64[4] {
+                return match n {
+                    case 0 => [1, 0, 0, 0]
+                    case _ => [0, 0, 0, 1]
+                }
+            }
+            """;
+        AssertClean("let w = widths(true)\nlet p = pick(0)", extra);
+        AssertClean("let x = \"a\".count\nlet w: Int[2] = x > 1 ? [1, 2] : x > 0 ? [3, 4] : [5, 6]");
+        Assert.Contains(
+            ErrorsIn("let x = \"a\".count\nlet w: Int[2] = x > 1 ? [1, 2] : [3]"),
+            static e => e.Message.Contains("holds exactly 2 elements", StringComparison.Ordinal)
+        );
+        Assert.Contains(
+            ErrorsIn("let x = \"a\".count\nlet w: Int[2] = match x {\n    case 0 => [1, 2]\n    case _ => [3, 4, 5]\n}"),
+            static e => e.Message.Contains("holds exactly 2 elements", StringComparison.Ordinal)
+        );
+    }
+
     /// <summary>A label may pass over parameters with defaults, never over one without.</summary>
     [Fact]
     public void ALabelMayPassOverDefaultedParametersOnly() {

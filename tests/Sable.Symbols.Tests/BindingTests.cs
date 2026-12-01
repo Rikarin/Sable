@@ -587,6 +587,22 @@ public sealed class BindingTests {
         );
 
     [Fact]
+    public void ADictionaryArgumentsNestedLeadingDotsTakeTheirTypesFromTheParameter() =>
+        AssertClean(
+            "let a = use([\"a\": .Number(1)])\nlet b = nested([\"o\": [\"a\": .Number(1), \"b\": .Text(\"x\")]])\nlet c = listed([\"o\": [.Number(1), .Text(\"x\")]])\nlet d = optional([\"o\": .Number(1), \"p\": none])",
+            """
+            union Value {
+                Number(F64)
+                Text(String)
+            }
+            fn use(_ values: [String: Value]) -> Int { return values.count }
+            fn nested(_ values: [String: [String: Value]]) -> Int { return values.count }
+            fn listed(_ values: [String: Value[]]) -> Int { return values.count }
+            fn optional(_ values: [String: Value?]) -> Int { return values.count }
+            """
+        );
+
+    [Fact]
     public void AssignmentChecksTheType() =>
         Assert.Contains(
             ErrorsIn("var x = 1\nx = \"s\""),

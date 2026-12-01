@@ -79,8 +79,8 @@ const lineUnitNone = -1
 public struct LineBreakIterator: Iterator {
     let text: String
 
-    // Where the next scalar to read starts.
-    var index: String.Index
+    // Where the next scalar to read starts, in bytes.
+    var at: Int = 0
 
     // A scalar read but not yet in a unit: its code (-1 for none),
     // lineBreakOf's value and where it starts.
@@ -109,7 +109,6 @@ public struct LineBreakIterator: Iterator {
 
     init(_ text: String) {
         self.text = text
-        self.index = text.startIndex
     }
 
     public mutating fn next() -> LineBreak? {
@@ -177,14 +176,13 @@ public struct LineBreakIterator: Iterator {
         var value = pendingValue
         var offset = pendingOffset
         if code < 0 {
-            if index.utf8Offset >= text.utf8Count {
+            if at >= text.utf8Count {
                 return lineUnitNone
             }
 
-            offset = index.utf8Offset
-            code = text[index].codePoint
+            offset = at
+            code = readScalar()
             value = lineBreakOf(code)
-            index = text.index(after: index)
         }
 
         pendingCode = -1
@@ -204,15 +202,15 @@ public struct LineBreakIterator: Iterator {
 
         let takesMarks = base != lineBreakBK && base != lineBreakCR && base != lineBreakLF && base != lineBreakNL
             && base != lineBreakSP && base != lineBreakZW
-        while index.utf8Offset < text.utf8Count {
-            let next = text[index].codePoint
+        while at < text.utf8Count {
+            let nextOffset = at
+            let next = readScalar()
             let nextValue = lineBreakOf(next)
             kind = nextValue & 63
             if !takesMarks || kind != lineBreakCM && kind != lineBreakZWJ {
                 pendingCode = next
                 pendingValue = nextValue
-                pendingOffset = index.utf8Offset
-                index = text.index(after: index)
+                pendingOffset = nextOffset
                 break
             }
 
@@ -225,11 +223,36 @@ public struct LineBreakIterator: Iterator {
             if kind == lineBreakZWJ {
                 unit += lineUnitJoined
             }
-
-            index = text.index(after: index)
         }
 
         return unit + (offset << lineUnitShift)
+    }
+
+    /// The scalar at 'at', which it moves past: the text is valid UTF-8.
+    mutating fn readScalar() -> Int {
+        let bytes = text.utf8
+        let lead = Int(bytes[at])
+        if lead < 0x80 {
+            at += 1
+            return lead
+        }
+
+        if lead < 0xE0 {
+            let code = ((lead & 0x1F) << 6) | (Int(bytes[at + 1]) & 0x3F)
+            at += 2
+            return code
+        }
+
+        if lead < 0xF0 {
+            let code = ((lead & 0x0F) << 12) | ((Int(bytes[at + 1]) & 0x3F) << 6) | (Int(bytes[at + 2]) & 0x3F)
+            at += 3
+            return code
+        }
+
+        let code = ((lead & 0x07) << 18) | ((Int(bytes[at + 1]) & 0x3F) << 12) | ((Int(bytes[at + 2]) & 0x3F) << 6)
+            | (Int(bytes[at + 3]) & 0x3F)
+        at += 4
+        return code
     }
 
     /// Between unit i - 1 and unit i: -1 for a mandatory break, 1 for a
@@ -237,6 +260,12 @@ public struct LineBreakIterator: Iterator {
     fn decide() -> Int {
         let a = lineUnitKind(last)
         let b = lineUnitKind(current)
+        if (a == lineBreakAL || a == lineBreakHL) && (b == lineBreakAL || b == lineBreakHL) {
+            // Within a word: no rule before LB28 breaks there, and LB28
+            // does not.
+            return 0
+        }
+
         if a == lineBreakBK {
             return -1 // LB4
         }

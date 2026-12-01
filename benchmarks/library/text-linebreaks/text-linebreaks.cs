@@ -218,6 +218,8 @@ static class LibraryTextLinebreaks {
             readonly int Decide() {
                 var a = Kind(last);
                 var b = Kind(current);
+                // Within a word: no rule before LB28 breaks there, and LB28 does not.
+                if ((a == AL || a == HL) && (b == AL || b == HL)) return 0;
                 if (a == BK) return -1; // LB4
                 if (a == CR && b == LF) return 0; // LB5
                 if (a == CR || a == LF || a == NL) return -1; // LB5

@@ -30,9 +30,19 @@ public sealed partial class SemanticModel {
     public SyntaxTree SyntaxTree { get; }
     public Compilation Compilation => _compilation;
 
-    /// <summary>Diagnostics from binding this file's bodies.</summary>
+    /// <summary>
+    ///     Diagnostics from binding this file's bodies, each anchored in this
+    ///     file unless it knows its own: a span is an offset into one file,
+    ///     and a list of every file's — <see cref="Compilation.GetAllDiagnostics" />
+    ///     — would otherwise leave a library body's in whichever file its
+    ///     reader guesses.
+    /// </summary>
     public IReadOnlyList<Diagnostic> GetDiagnostics() {
         EnsureBound();
+        for (var i = 0; i < _diagnostics.Count; i++) {
+            _diagnostics[i] = _diagnostics[i].AnchoredAt(SyntaxTree.Root);
+        }
+
         return _diagnostics;
     }
 

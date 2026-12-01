@@ -1023,10 +1023,14 @@ archived with the compiler's own `llvm-lib`. What is missing says so: no
 `lld-link`, or a sysroot without the CRT (`msvcrt.lib`, `ucrt.lib`) or the
 headers, is a setup error naming the layout and the xwin command.
 
-*Not done yet.* CI does not cross-build: a job would download the SDK (a
-few hundred MB from Microsoft) on each run. `TargetTests` checks clang's
-link command against a sysroot of empty directories instead. Running a
-cross-built program on the Windows runner is #397's last item.
+*In CI*, `windows-cross` makes the sysroot on the x86-64 Linux runner with
+xwin (a pinned release, checked against its SHA-256), adds compiler-rt's
+builtins from LLVM's release for Windows (pinned the same way), and keeps
+both in the Actions cache, so Microsoft's few hundred MB are downloaded
+only when the cache key changes; it cross-builds examples 01 and 02, and
+`windows-cross-run` runs them on the Windows runner. `TargetTests` checks
+clang's link command against a sysroot of empty directories, which needs
+no download.
 
 ### Deliberate departures from Cargo
 

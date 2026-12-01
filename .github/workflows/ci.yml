@@ -1,6 +1,7 @@
 # Builds and tests the compiler on Linux (x64 and arm64), macOS and Windows,
-# runs programs built for WebAssembly under WASI, checks the library is
-# formatted, and checks the VS Code extension — on every push to the main
+# runs programs built for WebAssembly under WASI and programs cross-built for
+# arm64 Linux and for Windows on the machines they are for, checks the
+# library is formatted, and checks the VS Code extension — on every push to the main
 # branches and every pull request.
 name: CI
 
@@ -543,6 +544,99 @@ jobs:
           cross/01-hello | tee hello.txt
           printf 'hello, world\nhello, Sable\nhello, everyone\n' | diff - hello.txt
           cross/02-shapes
+
+  # A program cross-built for Windows on the x86-64 Linux runner, linked by
+  # lld-link against the winsysroot xwin makes (docs/05 §5.2.15), and run on
+  # the Windows runner (#397). The sysroot is Microsoft's CRT and SDK, each
+  # file checked by xwin against Microsoft's manifest, with compiler-rt's
+  # builtins for Windows (the runtime's 128-bit arithmetic calls them) taken
+  # from LLVM's release for Windows; the two together are a few hundred MB,
+  # so they are cached and made again only when the key changes. Bump its
+  # last part to take Microsoft's newer SDK.
+  windows-cross:
+    name: Windows x64 (cross-built on Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      XWIN_VERSION: "0.10.0"
+      XWIN_SHA256: d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88
+      LLVM_WINDOWS_VERSION: "22.1.8"
+      LLVM_WINDOWS_SHA256: 16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+
+      # lld for lld-link; llvm for llvm-lib, which archives the runtime.
+      - name: Install clang, lld and llvm
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm p7zip-full
+
+      - name: Build
+        run: dotnet build src/Sable.Driver -c Release
+
+      # Where a build for the triple finds it without --sysroot.
+      - uses: actions/cache@v4
+        id: winsysroot
+        with:
+          path: ~/.sable/sysroots/x86_64-pc-windows-msvc
+          key: winsysroot-x86_64-xwin-${{ env.XWIN_VERSION }}-llvm-${{ env.LLVM_WINDOWS_VERSION }}-1
+
+      - name: The sysroot (xwin)
+        if: steps.winsysroot.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o xwin.tar.gz "https://github.com/Jake-Shadle/xwin/releases/download/$XWIN_VERSION/xwin-$XWIN_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$XWIN_SHA256  xwin.tar.gz" | sha256sum -c -
+          tar -xzf xwin.tar.gz
+          "xwin-$XWIN_VERSION-x86_64-unknown-linux-musl/xwin" --accept-license --arch x86_64 --cache-dir "$RUNNER_TEMP/xwin-cache" \
+            splat --use-winsysroot-style --output ~/.sable/sysroots/x86_64-pc-windows-msvc
+          rm -rf "$RUNNER_TEMP/xwin-cache"
+
+      - name: compiler-rt's builtins for Windows
+        if: steps.winsysroot.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o llvm.exe "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_WINDOWS_VERSION/LLVM-$LLVM_WINDOWS_VERSION-win64.exe"
+          echo "$LLVM_WINDOWS_SHA256  llvm.exe" | sha256sum -c -
+          mkdir -p ~/.sable/sysroots/x86_64-pc-windows-msvc/clang_rt
+          7z e -y -r llvm.exe -o"$HOME/.sable/sysroots/x86_64-pc-windows-msvc/clang_rt" clang_rt.builtins-x86_64.lib
+          test -f ~/.sable/sysroots/x86_64-pc-windows-msvc/clang_rt/clang_rt.builtins-x86_64.lib
+          rm llvm.exe
+
+      - name: Cross-build
+        run: |
+          mkdir -p "$RUNNER_TEMP/cross"
+          for example in 01-hello 02-shapes; do
+            src/Sable.Driver/bin/Release/net11.0/sable build "examples/$example.sb" --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/cross/$example.exe"
+            file "$RUNNER_TEMP/cross/$example.exe" | tee /dev/stderr | grep -q "PE32+ executable.*x86-64"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-cross
+          path: ${{ runner.temp }}/cross
+          retention-days: 1
+
+  windows-cross-run:
+    name: Windows x64 (run)
+    needs: windows-cross
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-cross
+          path: cross
+
+      - name: Run
+        run: |
+          cross/01-hello.exe | tee hello.txt
+          printf 'hello, world\nhello, Sable\nhello, everyone\n' | diff --strip-trailing-cr - hello.txt
+          cross/02-shapes.exe
 
   # Sable.Math.Tensors' expected values are NumPy's: what the committed
   # tests/lib/Sable.Math.Tensors/NumpyTests.sb says must be what

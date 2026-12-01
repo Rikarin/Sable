@@ -11,6 +11,7 @@ python3 -I tools/conformance/ciphers/run.py data/
 python3 -I tools/conformance/publickey/run.py data/wycheproof
 python3 -I tools/conformance/x509/run.py data/limbo.json
 python3 -I tools/conformance/toml/run.py data/toml-test
+python3 -I tools/conformance/csv/run.py data/csv-spectrum
 python3 -I tools/conformance/yaml/run.py data/yaml-test-suite
 python3 -I tools/conformance/xml/run.py data/xmlconf
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
@@ -320,6 +321,14 @@ CRCs' portable code.
 `tools/conformance/hashing/constants.py` works out `runtime/checksums.c`'s
 folding constants and checks the folding, for each polynomial, against a CRC
 computed a bit at a time; it needs no data.
+
+## csv: csv-spectrum
+
+https://github.com/max-mapper/csv-spectrum at
+`d30e80f8b99d2eecb3778f1d7b9ed1cb425502ec`, BSD-2-Clause. Each file is read
+whole, read again from 1 to 7 bytes at a time by a streaming reader, and
+written and read back. `location_coordinates` is skipped: its `.json` is not
+what its `.csv` holds (another phone number, and an object, not an array).
 
 ## toml: toml-test
 

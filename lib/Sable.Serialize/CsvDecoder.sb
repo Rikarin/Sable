@@ -1,0 +1,336 @@
+module Sable.Serialize
+
+import Sable.Text
+
+// The records a CsvDecoder reads, read once.
+final class CsvTable {
+    let header: String[>..]?
+    let rows: String[>..][>..]
+
+    init(header: String[>..]?, rows: String[>..][>..]) {
+        self.header = header
+        self.rows = rows
+    }
+
+    // Where the header has the name.
+    fn column(_ name: String) -> Int? {
+        if let header = header {
+            for i in 0..<header.count {
+                if header[i] == name {
+                    return i
+                }
+            }
+        }
+
+        return none
+    }
+}
+
+/// The Decoder that reads CSV, as CsvEncoder writes it: the text a sequence
+/// of records; a record, where the dialect has a header, a struct (or a
+/// map) of the fields it names, and a sequence of its fields either way; a
+/// field a scalar, read from its text — an integer, a float, `true` or
+/// `false`, a case's name, bytes as base64 — and null when it is empty,
+/// which an optional reads as none. Each at a path (`$[3].name`) that every
+/// error names. What `Csv.decode` uses.
+///
+/// ```sable
+/// let root = try! CsvDecoder.parse("id,name\n7,bolt\n8,\n")
+/// let rows = try! root.decodeSequence()
+/// assert(try! rows[0].field("id").decodeInt() == 7)
+/// assert(rows[1].field("name").isNull && rows[1].field("size").isMissing)
+/// assert(try! rows[1].element(0).decodeString() == "8")
+/// ```
+public final class CsvDecoder: Decoder {
+    let table: CsvTable
+
+    // The record, or -1 for the whole text; the field, or -1 for the whole
+    // record, or -2 for one that is not there.
+    let row: Int
+    let column: Int
+    let key: String?
+    let excluded: String[>..]?
+
+    init(_ table: CsvTable, row: Int, column: Int, key: String?, excluded: String[>..]? = none) {
+        self.table = table
+        self.row = row
+        self.column = column
+        self.key = key
+        self.excluded = excluded
+    }
+
+    /// A decoder of the text's records; SerializeError.Syntax, saying
+    /// where, when it is not CSV of the dialect.
+    public static fn parse(_ text: String, dialect: CsvDialect = CsvDialect()) throws(SerializeError) -> CsvDecoder {
+        var reader = CsvReader(text, dialect: dialect)
+        var rows: String[>..][>..] = []
+        do {
+            while try reader.next() {
+                rows.append(reader.record)
+            }
+        } catch {
+            throw SerializeError.Syntax(reason: error.description())
+        }
+
+        return CsvDecoder(CsvTable(header: reader.header, rows: rows), row: -1, column: -1, key: none)
+    }
+
+    /// Where the value is, from the text's root: `$[3].name`, or `$[3][0]`.
+    public var path: String {
+        get {
+            if row < 0 {
+                return "$"
+            }
+
+            if let key = key {
+                return "$[\(row)]" + jsonPathKey(key)
+            }
+
+            return column < 0 ? "$[\(row)]" : "$[\(row)][\(column)]"
+        }
+    }
+
+    // ---- What it holds -------------------------------------------------------
+
+    public var isMissing: Bool => column == -2 || row >= table.rows.count
+
+    // The field's text: only of a field.
+    var text: String => table.rows[row][column]
+
+    var isField: Bool => row >= 0 && column >= 0 && !isMissing
+
+    /// Whether the value is an empty field.
+    public var isNull: Bool => isField && text.isEmpty
+
+    /// A field is a String (Null when empty); a record a Map where there is
+    /// a header, a Sequence where not; the text a Sequence.
+    public var kind: DecodedKind {
+        get {
+            if isMissing {
+                return .Missing
+            }
+
+            if row < 0 {
+                return .Sequence
+            }
+
+            if column < 0 {
+                return table.header == none ? .Sequence : .Map
+            }
+
+            return text.isEmpty ? .Null : .String
+        }
+    }
+
+    // What the value is, as an error says it.
+    var kindName: String {
+        get {
+            if isMissing {
+                return "nothing"
+            }
+
+            if row < 0 {
+                return "the records"
+            }
+
+            if column < 0 {
+                return "a record"
+            }
+
+            return "the field \"\(text)\""
+        }
+    }
+
+    public fn mismatch(_ expected: String) -> SerializeError {
+        if isMissing {
+            return SerializeError.MissingField(path: path)
+        }
+
+        return SerializeError.TypeMismatch(path: path, expected: expected, found: kindName)
+    }
+
+    public fn invalid(_ reason: String) -> SerializeError {
+        return SerializeError.InvalidValue(path: path, reason: reason)
+    }
+
+    public fn unknownCase(_ name: String) -> SerializeError {
+        return SerializeError.UnknownCase(path: path, name: name)
+    }
+
+    // The field's text, or the error for a value that is not a field.
+    fn fieldText(_ expected: String) throws(SerializeError) -> String {
+        if !isField {
+            throw mismatch(expected)
+        }
+
+        return text
+    }
+
+    // ---- Values --------------------------------------------------------------
+
+    /// `true` or `false`.
+    public fn decodeBool() throws(SerializeError) -> Bool {
+        let text = try fieldText("a Bool")
+        if text == "true" {
+            return true
+        }
+
+        if text == "false" {
+            return false
+        }
+
+        throw mismatch("a Bool")
+    }
+
+    public fn decodeInt() throws(SerializeError) -> Int {
+        guard let value = try? Int.parse(try fieldText("an integer")) else {
+            throw mismatch("an integer")
+        }
+
+        return value
+    }
+
+    public fn decodeUInt() throws(SerializeError) -> U64 {
+        guard let value = try? U64.parse(try fieldText("an unsigned integer")) else {
+            throw mismatch("an unsigned integer")
+        }
+
+        return value
+    }
+
+    public fn decodeFloat() throws(SerializeError) -> F64 {
+        guard let value = try? F64.parse(try fieldText("a number")) else {
+            throw mismatch("a number")
+        }
+
+        return value
+    }
+
+    public fn decodeString() throws(SerializeError) -> String {
+        return try fieldText("a string")
+    }
+
+    /// Bytes, from their base64.
+    public fn decodeBytes() throws(SerializeError) -> U8[>..] {
+        guard let bytes = try? Base64.decode(try fieldText("bytes as base64")) else {
+            throw mismatch("bytes as base64")
+        }
+
+        return bytes
+    }
+
+    // ---- Sequences -----------------------------------------------------------
+
+    /// The records of the text, or the fields of a record.
+    public fn decodeSequence() throws(SerializeError) -> CsvDecoder[>..] {
+        var all: CsvDecoder[>..] = []
+        if isMissing || row >= 0 && column >= 0 {
+            throw mismatch("a sequence")
+        }
+
+        if row < 0 {
+            for i in 0..<table.rows.count {
+                all.append(CsvDecoder(table, row: i, column: -1, key: none))
+            }
+        } else {
+            for i in 0..<table.rows[row].count {
+                all.append(CsvDecoder(table, row: row, column: i, key: none))
+            }
+        }
+
+        return all
+    }
+
+    public fn element(_ index: Int) -> CsvDecoder {
+        if !isMissing && row < 0 && index >= 0 && index < table.rows.count {
+            return CsvDecoder(table, row: index, column: -1, key: none)
+        }
+
+        if !isMissing && row >= 0 && column == -1 && index >= 0 && index < table.rows[row].count {
+            return CsvDecoder(table, row: row, column: index, key: none)
+        }
+
+        if row < 0 {
+            return CsvDecoder(table, row: index.max(table.rows.count), column: -1, key: none)
+        }
+
+        return CsvDecoder(table, row: row, column: -2, key: none)
+    }
+
+    // ---- Records by name -----------------------------------------------------
+
+    // Whether this is a record of a text with a header.
+    var isNamed: Bool => !isMissing && row >= 0 && column == -1 && table.header != none
+
+    /// The fields the header names, in its order: those the record has.
+    public fn decodeMap() throws(SerializeError) -> DecodedMember<CsvDecoder>[>..] {
+        if !isNamed {
+            throw mismatch("a record with a header")
+        }
+
+        var all: DecodedMember<CsvDecoder>[>..] = []
+        let header = table.header!
+        let count = header.count.min(table.rows[row].count)
+        for i in 0..<count {
+            if !excludes(header[i]) {
+                all.append(DecodedMember { key: header[i], value: CsvDecoder(table, row: row, column: i, key: header[i]) })
+            }
+        }
+
+        return all
+    }
+
+    /// Throws unless the value is a record of a text with a header.
+    public fn beginStruct(_ name: String) throws(SerializeError) {
+        if !isNamed {
+            throw mismatch("a record with a header (\(name))")
+        }
+    }
+
+    /// The field the header names so, or a missing decoder when it names
+    /// none, or the record is too short to have it.
+    public fn field(_ key: String) -> CsvDecoder {
+        if isNamed && !excludes(key) {
+            if let index = table.column(key) {
+                if index < table.rows[row].count {
+                    return CsvDecoder(table, row: row, column: index, key: key)
+                }
+            }
+        }
+
+        return CsvDecoder(table, row: row.max(0), column: -2, key: key)
+    }
+
+    public fn hasField(_ key: String) -> Bool {
+        return !field(key).isMissing
+    }
+
+    fn excludes(_ key: String) -> Bool {
+        if let excluded = excluded {
+            return excluded.contains(key)
+        }
+
+        return false
+    }
+
+    public fn excluding(_ keys: String[>..]) -> CsvDecoder {
+        var all = excluded ?? []
+        for key in keys {
+            all.append(key)
+        }
+
+        return CsvDecoder(table, row: row, column: column, key: key, excluded: all)
+    }
+
+    // ---- Unions --------------------------------------------------------------
+
+    /// A field's text, the name of a case that carries nothing.
+    public fn caseName() throws(SerializeError) -> String {
+        return try fieldText("a case's name")
+    }
+
+    /// Always missing: a field holds no payload.
+    public fn casePayload() -> CsvDecoder {
+        return CsvDecoder(table, row: row.max(0), column: -2, key: none)
+    }
+}

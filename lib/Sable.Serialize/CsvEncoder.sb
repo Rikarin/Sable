@@ -1,0 +1,251 @@
+module Sable.Serialize
+
+import Sable.Text
+
+/// The Encoder that writes CSV, as serde's `csv` does: a sequence of
+/// records, each a struct or a map — its fields' names the header, from the
+/// first record, and its values in the header's order — or a sequence of
+/// values, which has no header. A record's values are scalars: a number or a
+/// Bool as its text, an optional's none an empty field, a case that carries
+/// nothing its name, bytes their base64; a struct in it can be flattened
+/// into it, and anything else nested is an error. A value that is not a
+/// sequence is one record. What `Csv.encode` uses.
+///
+/// ```sable
+/// let encoder = CsvEncoder()
+/// try! encoder.beginSequence(count: 1)
+/// try! encoder.beginStruct("Row", count: 2)
+/// try! encoder.encodeField("id")
+/// try! encoder.encodeInt(7)
+/// try! encoder.encodeField("note")
+/// try! encoder.encodeNull()
+/// try! encoder.endStruct()
+/// try! encoder.endSequence()
+/// assert(try! encoder.text() == "id,note\r\n7,\r\n")
+/// ```
+public final class CsvEncoder: Encoder {
+    var writer: CsvWriter
+    let dialect: CsvDialect
+
+    // The names of the first record's values, which are the header.
+    var header: String[>..]? = none
+
+    // Whether the sequence of records is open, and a record; whether that
+    // is a struct or a map, and how many structs flattened into it are open.
+    var inRecords: Bool = false
+    var inRecord: Bool = false
+    var named: Bool = false
+    var nesting: Int = 0
+    var flattening: Bool = false
+
+    // The open record's values as text, and their names.
+    var keys: String[>..] = []
+    var values: String[>..] = []
+    var key: String = ""
+
+    /// An encoder that has written nothing.
+    public init(dialect: CsvDialect = CsvDialect()) {
+        self.dialect = dialect
+        self.writer = CsvWriter(dialect: dialect)
+    }
+
+    /// The CSV written: a record still open is an error.
+    public fn text() throws(SerializeError) -> String {
+        if inRecord || inRecords {
+            throw fault("a record or the sequence of them was begun and not ended")
+        }
+
+        return writer.toString()
+    }
+
+    fn fault(_ reason: String) -> SerializeError {
+        return SerializeError.InvalidValue(path: "$", reason: reason)
+    }
+
+    // A record's value, as text.
+    fn value(_ text: String) throws(SerializeError) {
+        if flattening {
+            throw fault("only a struct or a map can be flattened")
+        }
+
+        if !inRecord {
+            // A value alone is a record of one field.
+            values = [text]
+            keys = []
+            named = false
+            try endRecord()
+            return
+        }
+
+        if named {
+            keys.append(key)
+        }
+
+        values.append(text)
+    }
+
+    public fn encodeNull() throws(SerializeError) {
+        try value("")
+    }
+
+    public fn encodeBool(_ value: Bool) throws(SerializeError) {
+        try self.value(value ? "true" : "false")
+    }
+
+    public fn encodeInt(_ value: Int) throws(SerializeError) {
+        try self.value("\(value)")
+    }
+
+    public fn encodeUInt(_ value: U64) throws(SerializeError) {
+        try self.value("\(value)")
+    }
+
+    public fn encodeFloat(_ value: F64) throws(SerializeError) {
+        try self.value("\(value)")
+    }
+
+    public fn encodeString(_ value: String) throws(SerializeError) {
+        try self.value(value)
+    }
+
+    /// Bytes, as their base64 (RFC 4648, padded).
+    public fn encodeBytes(_ value: U8[>..]) throws(SerializeError) {
+        try self.value(Base64.encode(value))
+    }
+
+    public fn beginSequence(count: Int?) throws(SerializeError) {
+        if flattening || inRecord {
+            throw fault("a record's field holds a sequence")
+        }
+
+        if !inRecords {
+            inRecords = true
+            return
+        }
+
+        inRecord = true
+        named = false
+        keys.removeAll(keepingCapacity: true)
+        values.removeAll(keepingCapacity: true)
+    }
+
+    public fn endSequence() throws(SerializeError) {
+        if inRecord && !named {
+            try endRecord()
+        } else {
+            inRecords = false
+        }
+    }
+
+    fn beginNamed() throws(SerializeError) {
+        if inRecord {
+            if !flattening {
+                throw fault("the field '\(key)' holds a struct or a map: only a flattened one can be in a record")
+            }
+
+            flattening = false
+            nesting += 1
+            return
+        }
+
+        if flattening {
+            throw fault("only a struct or a map in a record can be flattened")
+        }
+
+        inRecord = true
+        named = true
+        keys.removeAll(keepingCapacity: true)
+        values.removeAll(keepingCapacity: true)
+    }
+
+    fn endNamed() throws(SerializeError) {
+        if nesting > 0 {
+            nesting -= 1
+        } else {
+            try endRecord()
+        }
+    }
+
+    public fn beginMap(count: Int?) throws(SerializeError) {
+        try beginNamed()
+    }
+
+    public fn encodeKey(_ key: String) throws(SerializeError) {
+        self.key = key
+    }
+
+    public fn endMap() throws(SerializeError) {
+        try endNamed()
+    }
+
+    public fn beginStruct(_ name: String, count: Int?) throws(SerializeError) {
+        try beginNamed()
+    }
+
+    public fn encodeField(_ key: String) throws(SerializeError) {
+        self.key = key
+    }
+
+    public fn endStruct() throws(SerializeError) {
+        try endNamed()
+    }
+
+    public fn flattenNext() throws(SerializeError) {
+        flattening = true
+    }
+
+    /// A case that carries nothing, as its name.
+    public fn encodeUnitCase(_ name: String, of type: String) throws(SerializeError) {
+        try value(name)
+    }
+
+    public fn beginCase(_ name: String, of type: String) throws(SerializeError) {
+        throw fault("the case '\(name)' of \(type) carries a payload, which a CSV field cannot hold")
+    }
+
+    public fn endCase() throws(SerializeError) { }
+
+    // Writes the record: a named one's values in the header's order, the
+    // header first, from the first record's names.
+    fn endRecord() throws(SerializeError) {
+        inRecord = false
+        if !named {
+            writer.writeRecord(values)
+            return
+        }
+
+        guard let header = header else {
+            self.header = keys
+            if dialect.hasHeader {
+                writer.writeRecord(keys)
+            }
+
+            writer.writeRecord(values)
+            return
+        }
+
+        if keys == header {
+            writer.writeRecord(values)
+            return
+        }
+
+        for key in keys {
+            if !header.contains(key) {
+                throw fault("a record has the field '\(key)', which the first has not")
+            }
+        }
+
+        for name in header {
+            var text = ""
+            for i in 0..<keys.count {
+                if keys[i] == name {
+                    text = values[i]
+                }
+            }
+
+            writer.writeField(text)
+        }
+
+        writer.endRecord()
+    }
+}

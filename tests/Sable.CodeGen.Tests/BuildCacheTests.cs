@@ -480,6 +480,9 @@ public sealed class BuildCacheTests {
             Assert.Null(NativeBuild.ArchiverIn("llvm-ar\n"));
             Assert.Null(NativeBuild.ArchiverIn(Path.Combine(directory.FullName, "llvm-ar")));
             Assert.Equal(objects[0], NativeBuild.ArchiverIn(objects[0] + "\n"));
+            // Windows's clang leaves the .exe off: C:\Program Files\LLVM\bin\llvm-ar.
+            File.WriteAllBytes(Path.Combine(directory.FullName, "llvm-ar.exe"), []);
+            Assert.Equal(OperatingSystem.IsWindows() ? Path.Combine(directory.FullName, "llvm-ar.exe") : null, NativeBuild.ArchiverIn(Path.Combine(directory.FullName, "llvm-ar")));
         } finally {
             directory.Delete(true);
         }

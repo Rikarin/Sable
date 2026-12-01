@@ -131,8 +131,12 @@ public static class Toolchains {
         }
     }
 
-    /// <summary>Copies <paramref name="path" /> under <paramref name="releases" />, a URL or a directory, to <paramref name="destination" />.</summary>
-    static void Fetch(string releases, string path, string destination, string missing) {
+    /// <summary>
+    ///     Copies <paramref name="path" /> under <paramref name="releases" />, a URL
+    ///     or a directory, to <paramref name="destination" />; <paramref name="missing" />
+    ///     is the error when it is not there. Sysroots are fetched the same way.
+    /// </summary>
+    internal static void Fetch(string releases, string path, string destination, string missing) {
         if (!releases.Contains("://", StringComparison.Ordinal)) {
             var source = Path.Combine(releases, path);
             if (!File.Exists(source)) {

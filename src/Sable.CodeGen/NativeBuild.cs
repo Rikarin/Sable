@@ -548,9 +548,14 @@ public static class NativeBuild {
     ///     The archiver <c>clang -print-prog-name=llvm-ar</c> answered with,
     ///     <paramref name="answer" />: a path to one that is there, or none
     ///     (clang names the program alone when its installation has none).
+    ///     On Windows clang names it without its <c>.exe</c>.
     /// </summary>
     public static string? ArchiverIn(string answer) =>
-        answer.Trim() is var path && Path.IsPathRooted(path) && File.Exists(path) ? path : null;
+        answer.Trim() is var path && Path.IsPathRooted(path)
+            ? File.Exists(path) ? path
+            : OperatingSystem.IsWindows() && File.Exists(path + ".exe") ? path + ".exe"
+            : null
+            : null;
 
     /// <summary>Whether the archive at <paramref name="archive" /> is smaller than <paramref name="objects" /> together: one is not in it.</summary>
     public static bool IsShort(string archive, IReadOnlyList<string> objects) =>
@@ -679,7 +684,7 @@ public static class NativeBuild {
         var where = sysroot is null ? "on this machine" : $"in the sysroot {sysroot}";
         var kind = target.Platform switch {
             NativePlatform.Wasi => " For WASI it is wasi-libc's sysroot, such as wasi-sdk's share/wasi-sysroot, which is also found through WASI_SYSROOT or WASI_SDK_PATH.",
-            NativePlatform.Linux => " For Linux it is a root of the target system with its /usr/include and /usr/lib, such as one debootstrap makes, or a cross toolchain's.",
+            NativePlatform.Linux => " For Linux it is a root of the target system with its /usr/include and /usr/lib, such as one debootstrap makes, or a cross toolchain's; 'sable target add <triple>' provides one for x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu.",
             NativePlatform.MacOS => " For macOS it is an SDK, such as Xcode's MacOSX.sdk.",
             NativePlatform.IOS => " For iOS it is Xcode's iPhoneSimulator.sdk (iPhoneOS.sdk for a device), found through xcrun.",
             NativePlatform.Android => " For Android it is the NDK's toolchains/llvm/prebuilt/<host>/sysroot, found through ANDROID_NDK_HOME, ANDROID_NDK_ROOT or the SDK's ndk/ (ANDROID_HOME).",

@@ -113,9 +113,10 @@ public sealed class BorrowLets : ISilPass {
                     break;
 
                 // A parameter the caller lends, or part of one: alive, and the
-                // same, for the whole call.
+                // same, for the whole call. Not one the function owns, which
+                // it may destroy while the slot holds it (#463).
                 case CopyValueInst { Value: var parameter } copy
-                    when SilVerifier.OwnershipOf(parameter) == Ownership.Guaranteed && ForwardCopies.IsParameterBorrow(parameter):
+                    when SilVerifier.OwnershipOf(parameter) == Ownership.Guaranteed && ForwardCopies.IsParameterBorrow(parameter, lent: true):
                     Unmanage(slot, uses);
                     store.SetOperand(0, parameter);
                     copy.Block.Instructions.Remove(copy);
@@ -284,7 +285,7 @@ public sealed class BorrowLets : ISilPass {
         var array = read.Operands[0];
         return array switch {
             LoadBorrowInst lent => lent.Block == store.Block && Steady(lent.Address, lent, store, slot, emptied, function),
-            _ => SilVerifier.OwnershipOf(array) == Ownership.Guaranteed && ForwardCopies.IsParameterBorrow(array),
+            _ => SilVerifier.OwnershipOf(array) == Ownership.Guaranteed && ForwardCopies.IsParameterBorrow(array, lent: true),
         };
     }
 

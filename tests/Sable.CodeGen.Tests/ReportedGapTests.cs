@@ -1131,4 +1131,76 @@ public sealed class ReportedGapTests {
                 print("\(found) \(missing) \(count) \(top == none ? "none" : "some") \(called) \(counted)")
             }
             """).Stdout);
+
+    /// <summary>
+    ///     A temporary object passed as an optional argument of a generic
+    ///     initialiser, and reached through '?.' there, lives until the
+    ///     initialiser lets go of its parameter: the '?.' does not hold it
+    ///     unretained past the parameter's release (#463).
+    /// </summary>
+    [Fact]
+    public void ATemporaryObjectPassedAsAnOptionalArgumentOfAGenericInitialiser() =>
+        Assert.Equal(
+            """
+            drop app
+            made
+            app.Temporary.Orders
+            drop app.Temporary.Orders
+            made
+            Temporary.Orders
+            drop Temporary.Orders
+            drop root.Temporary.Orders
+            drop root
+
+            """,
+            Programs.AssertAgree("""
+            module Temporary
+
+            final class Box {
+                let name: String
+
+                init(_ name: String) {
+                    self.name = name
+                }
+
+                deinit {
+                    print("drop \(name)")
+                }
+
+                fn with(name: String) -> Box {
+                    return Box(self.name + "." + name)
+                }
+            }
+
+            struct Holder<T> {
+                let box: Box
+
+                init(_ parent: Box? = none) {
+                    let name = "\(T.self)"
+                    box = parent?.with(name: name) ?? Box(name)
+                }
+            }
+
+            struct Orders {}
+
+            fn show(_ name: String) {
+                let kept = Holder<Orders>(Box(name))
+                print("made")
+                print(kept.box.name)
+            }
+
+            fn alone() {
+                let kept = Holder<Orders>()
+                print("made")
+                print(kept.box.name)
+            }
+
+            @main
+            fn main() {
+                show("app")
+                alone()
+                let root = Box("root")
+                _ = Holder<Orders>(root)
+            }
+            """).Stdout);
 }

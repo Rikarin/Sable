@@ -12,21 +12,24 @@ is read as data: the options are split as a shell would, never run, and the
 fonts are only read.
 
 shapeanswer.sb (built here, or the `--program` given) is asked to shape each
-case the first tier covers, and its glyphs written as hb-shape writes them:
-names from the font's `post` table (or gidN), clusters as code point
-indices, offsets and advances scaled to the font size. A case is skipped,
-with the reason, when it needs what tier 1 has not: a script of tier 2 or 3
-(Arabic, Hebrew, Indic, the USE, Hangul jamo...), another direction,
-variations, AAT tables, a cluster level other than 0, context before or
-after the text, a font collection, or CFF glyph names. A CFF font's case
+case the first two tiers cover, in the direction hb-shape is given or would
+guess (that of the first character of a script, Arabic's and Hebrew's right
+to left), and its glyphs written as hb-shape writes them: names from the
+font's `post` table (or gidN), clusters as code point indices, offsets and
+advances scaled to the font size. A case is skipped, with the reason, when
+it needs what the tiers have not: a script of tier 3 (Indic, the USE,
+Hangul jamo, Thai...), a vertical direction, variations, AAT tables, a
+cluster level other than 0, context before or after the text, a font
+collection, or CFF glyph names. A CFF font's case
 that needs no glyph names is shaped from a copy of the font made TrueType
 in flavour (its outlines left out and an empty glyf and loca added, in
 `--fonts` if given), since Font
 reads only TrueType outlines; shaping reads none.
 
-`--pick` writes the named cases (file:line) that pass and were written with
---ned or --no-positions, as tests/lib/Sable.Drawing/shaping/cases.txt has
-them for ShapingTests to read (a CFF font's by its TrueType copy's name).
+`--pick` writes the named cases (file:line) that pass, as
+tests/lib/Sable.Drawing/shaping/cases.txt has them for ShapingTests to read
+(a CFF font's by its TrueType copy's name), with where each glyph is drawn
+from the start of the line.
 """
 
 import pathlib
@@ -60,8 +63,18 @@ threesuperior onehalf onequarter threequarters franc Gbreve gbreve Idotaccent Sc
 ccaron dcroat""".split()
 assert len(MAC_NAMES) == 258
 
-# hb-shape's --script (ISO 15924) as the tier's OpenType tags.
-SCRIPTS = {"latn": "latn", "grek": "grek", "cyrl": "cyrl", "hani": "hani", "hira": "kana", "kana": "kana", "zyyy": "DFLT", "zinh": "DFLT"}
+# hb-shape's --script (ISO 15924) as the tiers' OpenType tags.
+SCRIPTS = {"latn": "latn", "grek": "grek", "cyrl": "cyrl", "hani": "hani", "hira": "kana", "kana": "kana", "zyyy": "DFLT", "zinh": "DFLT",
+           "arab": "arab", "hebr": "hebr", "syrc": "syrc", "nkoo": "nko ", "mong": "mong", "phag": "phag", "mand": "mand",
+           "mani": "mani", "phlp": "phlp", "rohg": "rohg", "sogd": "sogd", "ougr": "ougr", "chrs": "chrs", "adlm": "adlm",
+           "thaa": "thaa", "samr": "samr"}
+
+# The second tier's blocks: Hebrew, Arabic, Syriac, Thaana, N'Ko, Samaritan,
+# Mandaic, Mongolian, Phags-pa, and those of the other scripts the Arabic
+# shaper joins, first and last.
+TIER_TWO = [(0x591, 0x8FF), (0x1800, 0x18AF), (0xA840, 0xA87F), (0xFB1D, 0xFDFF), (0xFE70, 0xFEFF), (0x10AC0, 0x10AFF),
+            (0x10B80, 0x10BAF), (0x10D00, 0x10D3F), (0x10E60, 0x10E7F), (0x10EC0, 0x10EFF), (0x10F30, 0x10FDF),
+            (0x11660, 0x1167F), (0x1E900, 0x1E95F), (0x1EE00, 0x1EEFF)]
 
 
 class Skip(Exception):
@@ -145,8 +158,29 @@ class Sfnt:
         return bytes(out + body)
 
 
+def right_to_left(code):
+    """Whether the character is of a script written right to left."""
+    return any(low <= code <= high for low, high in [(0x591, 0x8FF), (0xFB1D, 0xFDFF), (0xFE70, 0xFEFF),
+                                                      (0x10800, 0x10FFF), (0x1E800, 0x1EEFF)])
+
+
+def guessed_direction(codes):
+    """hb-shape's direction for text it is given none for: that of the
+    script of the first character that has one (a letter, or a digit or
+    mark of a script written right to left), left to right where none has."""
+    for c in codes:
+        category = unicodedata.category(chr(c))
+        if right_to_left(c) and category[0] in "LNM":
+            return "rtl"
+        if category[0] == "L":
+            return "ltr"
+    return "ltr"
+
+
 def tier_one(code):
-    """Whether the character is of a script tier 1 shapes, or of none."""
+    """Whether the character is of a script tier 1 or 2 shapes, or of none."""
+    if any(low <= code <= high for low, high in TIER_TWO):
+        return True
     if code < 0x370:
         return True
     if 0x370 <= code <= 0x52F or 0x1C80 <= code <= 0x1C8F or 0x1D00 <= code <= 0x1DFF or 0x1E00 <= code <= 0x1FFF:
@@ -190,7 +224,7 @@ def features_of(text):
 def read_case(font_path, options, codes):
     """What to ask and how to write the answer, or Skip."""
     want = {"names": True, "positions": True, "clusters": True, "advances": True, "size": None, "utf8": False}
-    features, script, language = "", "-", "-"
+    features, script, language, direction = "", "-", "-", guessed_direction(codes)
     for option in shlex.split(options):
         key, _, value = option.partition("=")
         value = value.strip('"')
@@ -217,8 +251,12 @@ def read_case(font_path, options, codes):
         elif key == "--features":
             features = features_of(value)
         elif key == "--direction":
-            if value.lower() not in ("ltr", "l"):
-                raise Skip("a direction other than left to right")
+            if value.lower() in ("ltr", "l"):
+                direction = "ltr"
+            elif value.lower() in ("rtl", "r"):
+                direction = "rtl"
+            else:
+                raise Skip("a vertical direction")
         elif key == "--script":
             if value.lower() not in SCRIPTS:
                 raise Skip("a script of a later tier")
@@ -238,7 +276,7 @@ def read_case(font_path, options, codes):
             raise Skip("a script of a later tier")
         if 0x1100 <= c <= 0x11FF or 0x3130 <= c <= 0x318F or 0xA960 <= c <= 0xA97F or 0xD7B0 <= c <= 0xD7FF:
             raise Skip("Hangul jamo (the Hangul shaper)")
-    return want, features, script, language
+    return want, features, script, language, direction
 
 
 def written(font, answer, codes, want):
@@ -281,25 +319,32 @@ def written(font, answer, codes, want):
     return "[" + "|".join(parts) + "]"
 
 
-def case_line(path, number, font, codes, features, expected, want):
-    """A case as ShapingTests reads it, from HarfBuzz's expected glyphs,
-    written with --ned or --no-positions: where it is from, the font's file
-    name, the code points, the features, then each glyph as its id and, for
-    --ned, where it is drawn (the pen's x plus its offset, and its y
-    offset) between spaces, a bar between glyphs."""
+def case_line(path, number, font, codes, features, direction, expected, want):
+    """A case as ShapingTests reads it, from HarfBuzz's expected glyphs:
+    where it is from, the font's file name, the code points, the features,
+    then each glyph as its id and, where positions are written, where it is
+    drawn (the pen's x plus its offset, and its y offset) between spaces, a
+    bar between glyphs; and last, for a case right to left, "rtl"."""
     ids = {font.name(g): g for g in range(font.glyph_count)}
     glyphs = []
+    pen = 0
     for item in expected.strip("[]").split("|"):
+        item, _, advance = item.partition("+")
         name, _, at = item.partition("@")
         name = name.split("=")[0]
         glyph = ids[name] if want["names"] else int(name)
         if want["positions"]:
-            x, y = at.split(",") if at else ("0", "0")
+            x, y = (int(v) for v in at.split(",")) if at else (0, 0)
+            if want["advances"]:
+                # Offsets from the pen, which the advances move.
+                x += pen
+                pen += int(advance.split(",")[0]) if advance else 0
             glyphs.append(f"{glyph} {x} {y}")
         else:
             glyphs.append(f"{glyph}")
     hexes = ",".join(f"{c:X}" for c in codes)
-    return f"{path.parent.parent.name}/{path.name}:{number};{font.file};{hexes};{features};{'|'.join(glyphs)}\n"
+    tail = ";rtl" if direction == "rtl" else ""
+    return f"{path.parent.parent.name}/{path.name}:{number};{font.file};{hexes};{features};{'|'.join(glyphs)}{tail}\n"
 
 
 def cases(data, only):
@@ -345,6 +390,7 @@ def main(args):
     requests = []
     pending = []
     request_features = {}
+    request_directions = {}
     for suite, path, number, (font_name, options, unicodes, expected) in cases(data, only):
         part = f"{suite}/{path.stem}"
         if expected.strip() == "*":
@@ -370,7 +416,7 @@ def main(args):
                 raise Skip("AAT tables")
             if "fvar" in font.tables and "--variations" in options:
                 raise Skip("variations")
-            want, features, script, language = read_case(font_path, options, codes)
+            want, features, script, language, direction = read_case(font_path, options, codes)
             if font.cff and want["names"]:
                 raise Skip("CFF glyph names")
             load = font_path
@@ -381,9 +427,10 @@ def main(args):
         except Skip as why:
             tally.skip(part, str(why))
             continue
-        requests.append("\t".join(["shape", str(load), features, script, language, ",".join(f"{c:X}" for c in codes)]))
+        requests.append("\t".join(["shape", str(load), features, script, language, direction, ",".join(f"{c:X}" for c in codes)]))
         pending.append((part, path, number, font, codes, want, expected))
         request_features[f"{path.name}:{number}"] = features
+        request_directions[f"{path.name}:{number}"] = direction
     answers = ask(program, requests) if requests else []
     for (part, path, number, font, codes, want, expected), answer in zip(pending, answers):
         name = f"{path.name}:{number}"
@@ -398,16 +445,13 @@ def main(args):
         if show and got == expected:
             print(f"PASS {name}")
         if pick and name in pick[1] and got == expected:
-            if want["positions"] and want["advances"]:
-                print(f"not picked, written with advances: {name}")
-            else:
-                picked.append((path, number, font, codes, request_features[name], expected, want))
+            picked.append((path, number, font, codes, request_features[name], request_directions[name], expected, want))
     if pick:
         out, _ = pick
         lines = []
-        for path, number, font, codes, features, expected, want in picked:
-            lines.append(case_line(path, number, font, codes, features, expected, want))
-        out.write_text("".join(lines))
+        for path, number, font, codes, features, direction, expected, want in picked:
+            lines.append(case_line(path, number, font, codes, features, direction, expected, want))
+        out.write_text("".join(lines), encoding="utf-8", newline=chr(10))
         print(f"wrote {len(lines)} cases to {out}")
     tally.finish()
 

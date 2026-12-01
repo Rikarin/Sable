@@ -1,0 +1,387 @@
+module Sable.Drawing
+
+// What OpenTypeShaper does for a script beyond applying the font's lookups,
+// as HarfBuzz does it: which way the script is written, the forms Arabic
+// joining gives its letters (and the other scripts the Arabic shaper
+// joins), and how normalization orders and composes marks.
+
+import Sable.Text
+
+/// The shaper a script's run is shaped by: the default one, the Arabic one
+/// (joining, its features in stages) or the Hebrew one (its compositions,
+/// its marks' order).
+let defaultShaper = 0
+let arabicShaper = 1
+let hebrewShaper = 2
+
+/// The shaper of the script of the OpenType tag.
+fn shaperOf(_ script: U32) -> Int {
+    return match script {
+        case 0x61726162, 0x73797263, 0x6E6B6F20, 0x6D616E64, 0x6D6F6E67, 0x70686167, 0x6D616E69, 0x70686C70, 0x726F6867,
+            0x736F6764, 0x6F756772, 0x63687273, 0x61646C6D => arabicShaper
+        case 0x68656272 => hebrewShaper
+        case _          => defaultShaper
+    }
+}
+
+/// Whether the script of the OpenType tag is written right to left (2),
+/// left to right (1), or either way (0, for `DFLT` and none).
+fn nativeDirection(_ script: U32) -> Int {
+    return match script {
+        case 0, 0x44464C54 => 0
+        case 0x61726162, 0x68656272, 0x73797263, 0x74686161, 0x6E6B6F20, 0x73616D72, 0x6D616E64, 0x6D616E69, 0x70686C70,
+            0x726F6867, 0x736F6764, 0x6F756772, 0x63687273, 0x61646C6D => 2
+        case _ => 1
+    }
+}
+
+/// The glyphs' graphemes (the glyphs of one cluster) put in the opposite
+/// order, each grapheme's glyphs kept in theirs: how HarfBuzz shapes a run
+/// in its script's own direction when it is asked for the other.
+fn reverseClusters(_ glyphs: inout LayoutGlyph[>..]) {
+    glyphs.reverse()
+    var start = 0
+    while start < glyphs.count {
+        var end = start + 1
+        while end < glyphs.count && glyphs[end].cluster == glyphs[start].cluster {
+            end += 1
+        }
+
+        var low = start
+        var high = end - 1
+        while low < high {
+            let kept = glyphs[low]
+            glyphs[low] = glyphs[high]
+            glyphs[high] = kept
+            low += 1
+            high -= 1
+        }
+
+        start = end
+    }
+}
+
+// ---- Arabic joining ----------------------------------------------------
+
+/// The scalar's class for joining: 0 non-joining, 1 left-joining, 2
+/// right-joining, 3 dual-joining (and join-causing), 4 Syriac alaph, 5
+/// Syriac dalath or rish (Joining_Group), 6 transparent.
+fn joiningClass(_ code: Int) -> Int {
+    if code == 0x710 {
+        return 4
+    }
+
+    if code == 0x715 || code == 0x716 || code == 0x72A || code == 0x72F {
+        return 5
+    }
+
+    guard let c = Char.fromCodePoint(value: code) else { return 0 }
+    return match c.joiningType {
+        case .NonJoining                => 0
+        case .LeftJoining               => 1
+        case .RightJoining              => 2
+        case .DualJoining, .JoinCausing => 3
+        case .Transparent               => 6
+    }
+}
+
+/// HarfBuzz's joining state machine: for each state (seven) and class of
+/// scalar (the six of `joiningClass` that are not transparent), the form
+/// the scalar before takes, the form the scalar takes (0 isolated, 1 final,
+/// 2 final 2, 3 final 3, 4 medial, 5 medial 2, 6 initial, 7 none) and the
+/// next state, as three digits.
+let joiningStates: Int[>..] = [
+    770, 702, 701, 702, 701, 706,
+    770, 702, 701, 702, 725, 706,
+    770, 702, 611, 613, 614, 616,
+    770, 702, 411, 413, 414, 416,
+    770, 702, 501, 502, 525, 506,
+    770, 702, 1, 2, 25, 6,
+    770, 702, 701, 702, 735, 706,
+]
+
+/// The glyphs' masks given the joining forms of their scalars (the
+/// features `isol`, `fina`, `fin2`, `fin3`, `medi`, `med2` and `init`
+/// apply to the glyphs of the forms they make), transparent scalars passed
+/// over; a Mongolian free variation selector takes its letter's.
+fn joinGlyphs(_ glyphs: inout LayoutGlyph[>..]) {
+    var forms: Int[>..] = []
+    forms.reserveCapacity(glyphs.count)
+    var previous = -1
+    var state = 0
+    for i in 0..<glyphs.count {
+        let kind = joiningClass(Int(glyphs[i].code))
+        if kind == 6 {
+            forms.append(7)
+            continue
+        }
+
+        let entry = joiningStates[6 * state + kind]
+        let before = entry / 100
+        if before != 7 && previous >= 0 {
+            forms[previous] = before
+        }
+
+        forms.append(entry / 10 % 10)
+        previous = i
+        state = entry % 10
+    }
+
+    for i in 0..<glyphs.count {
+        let code = Int(glyphs[i].code)
+        if i > 0 && ((code >= 0x180B && code <= 0x180D) || code == 0x180F) {
+            forms[i] = forms[i - 1]
+        }
+
+        if forms[i] != 7 {
+            glyphs[i].mask |= U16(1 << forms[i])
+        }
+    }
+}
+
+/// The mask of the glyphs a feature applies to (`featureIsolated` to
+/// `featureDenominator`), 0 for a feature that applies to every glyph.
+fn featureMask(_ tag: U32) -> U16 {
+    return match tag {
+        case 0x69736F6C => featureIsolated
+        case 0x66696E61 => featureFinal
+        case 0x66696E32 => featureFinal2
+        case 0x66696E33 => featureFinal3
+        case 0x6D656469 => featureMedial
+        case 0x6D656432 => featureMedial2
+        case 0x696E6974 => featureInitial
+        case 0x72746C6D => featureMirrored
+        case 0x66726163 => featureFraction
+        case 0x6E756D72 => featureNumerator
+        case 0x646E6F6D => featureDenominator
+        case _          => 0
+    }
+}
+
+// ---- Normalization -----------------------------------------------------
+
+/// The combining classes HarfBuzz orders marks by, for classes 10 to 36:
+/// Hebrew's points in the order of the SBL Hebrew manual, Arabic's shadda
+/// before the other harakat.
+let modifiedClasses: Int[>..] = [
+    22, 15, 16, 17, 23, 18, 19, 20, 21, 14, 24, 12, 25, 13, 10, 11, 26, 28, 29, 30, 31, 32, 33, 27, 34, 35, 36,
+]
+
+/// The scalar's combining class as HarfBuzz orders marks by it (0 for a
+/// scalar that is not a mark).
+fn modifiedCombiningClass(_ code: Int) -> Int {
+    if code < 0x300 {
+        return 0
+    }
+
+    if code == 0x1A60 || code == 0xFC6 {
+        return 254
+    }
+
+    if code == 0xF39 {
+        return 127
+    }
+
+    guard let c = Char.fromCodePoint(value: code) else { return 0 }
+    let ccc = c.canonicalCombiningClass
+    if ccc == 0 || !c.generalCategory.isMark {
+        return 0
+    }
+
+    if ccc >= 10 && ccc <= 36 {
+        return modifiedClasses[ccc - 10]
+    }
+
+    return match ccc {
+        case 84  => 4
+        case 91  => 5
+        case 103 => 3
+        case 130 => 132
+        case 132 => 131
+        case _   => ccc
+    }
+}
+
+/// Whether the scalar is a mark (Mn, Mc or Me).
+fn isMarkScalar(_ code: Int) -> Bool {
+    if code < 0x300 {
+        return false
+    }
+
+    guard let c = Char.fromCodePoint(value: code) else { return false }
+    return c.generalCategory.isMark
+}
+
+/// Arabic's modifier combining marks (UTR #53): hamza above and below and
+/// the like, which go before the other marks of their class.
+fn isModifierCombiningMark(_ code: Int) -> Bool {
+    return match code {
+        case 0x654, 0x655, 0x658, 0x6DC, 0x6E3, 0x6E7, 0x6E8, 0x8CA, 0x8CB, 0x8CD, 0x8CE, 0x8CF, 0x8D3, 0x8F3 => true
+        case _                                                                                                => false
+    }
+}
+
+/// The glyphs from `start` up to `end` given the smallest cluster of
+/// them, and of the glyphs either side sharing a cluster with them.
+fn mergeGlyphClusters(_ glyphs: inout LayoutGlyph[>..], _ start: Int, _ end: Int) {
+    if end - start < 2 {
+        return
+    }
+
+    var cluster = glyphs[start].cluster
+    for j in start..<end {
+        if glyphs[j].cluster < cluster {
+            cluster = glyphs[j].cluster
+        }
+    }
+
+    var first = start
+    while first > 0 && glyphs[first - 1].cluster == glyphs[first].cluster {
+        first -= 1
+    }
+
+    var last = end
+    while last < glyphs.count && glyphs[last].cluster == glyphs[last - 1].cluster {
+        last += 1
+    }
+
+    for j in first..<last {
+        glyphs[j].cluster = cluster
+    }
+}
+
+/// The glyph at `from` moved to `to` (before it), those between moved up
+/// one, with their classes.
+fn moveGlyph(_ glyphs: inout LayoutGlyph[>..], _ classes: inout Int[>..], from: Int, to: Int) {
+    let glyph = glyphs[from]
+    let cls = classes[from]
+    var k = from
+    while k > to {
+        glyphs[k] = glyphs[k - 1]
+        classes[k] = classes[k - 1]
+        k -= 1
+    }
+
+    glyphs[to] = glyph
+    classes[to] = cls
+}
+
+/// The marks of a sequence of them, `start` to `end`, after they are
+/// sorted, as the Arabic shaper orders them: the modifier combining marks
+/// of class 220, then of class 230, moved to the start, and given classes
+/// that keep the sequence sorted.
+fn reorderArabicMarks(_ glyphs: inout LayoutGlyph[>..], _ classes: inout Int[>..], _ start: Int, _ end: Int) {
+    var first = start
+    var i = start
+    for cc in [220, 230] {
+        while i < end && classes[i] < cc {
+            i += 1
+        }
+
+        if i == end {
+            break
+        }
+
+        if classes[i] > cc {
+            continue
+        }
+
+        var j = i
+        while j < end && classes[j] == cc && isModifierCombiningMark(Int(glyphs[j].code)) {
+            j += 1
+        }
+
+        if i == j {
+            continue
+        }
+
+        mergeGlyphClusters(&glyphs, first, j)
+        for k in 0..<(j - i) {
+            moveGlyph(&glyphs, &classes, from: i + k, to: first + k)
+        }
+
+        let moved = first + j - i
+        while first < moved {
+            classes[first] = cc == 220 ? 25 : 26
+            first += 1
+        }
+
+        i = j
+    }
+}
+
+/// The marks of a sequence, as the Hebrew shaper orders them after they
+/// are sorted: a sheva or hiriq after a patah or qamats goes after a meteg
+/// or a mark below that follows it.
+fn reorderHebrewMarks(_ glyphs: inout LayoutGlyph[>..], _ classes: inout Int[>..], _ start: Int, _ end: Int) {
+    var i = start + 2
+    while i < end {
+        let c0 = classes[i - 2]
+        let c1 = classes[i - 1]
+        let c2 = classes[i]
+        if (c0 == 20 || c0 == 21) && (c1 == 22 || c1 == 23) && (c2 == 25 || c2 == 220) {
+            mergeGlyphClusters(&glyphs, i - 1, i + 1)
+            let kept = glyphs[i - 1]
+            glyphs[i - 1] = glyphs[i]
+            glyphs[i] = kept
+            let keptClass = classes[i - 1]
+            classes[i - 1] = classes[i]
+            classes[i] = keptClass
+            break
+        }
+
+        i += 1
+    }
+}
+
+/// The Hebrew letters U+05D0 to U+05EA with dagesh, as presentation forms
+/// (0 for a letter that has none).
+let hebrewDageshForms: Int[>..] = [
+    0xFB30, 0xFB31, 0xFB32, 0xFB33, 0xFB34, 0xFB35, 0xFB36, 0, 0xFB38, 0xFB39, 0xFB3A, 0xFB3B, 0xFB3C, 0, 0xFB3E, 0,
+    0xFB40, 0xFB41, 0, 0xFB43, 0xFB44, 0, 0xFB46, 0xFB47, 0xFB48, 0xFB49, 0xFB4A,
+]
+
+/// The Hebrew presentation form of a letter and a point that NFC does not
+/// compose, as HarfBuzz composes them for a font without GPOS marks; -1
+/// for none.
+fn hebrewComposition(_ a: Int, _ b: Int) -> Int {
+    return match b {
+        case 0x5B4 => a == 0x5D9 ? 0xFB1D : -1
+        case 0x5B7 => a == 0x5F2 ? 0xFB1F : (a == 0x5D0 ? 0xFB2E : -1)
+        case 0x5B8 => a == 0x5D0 ? 0xFB2F : -1
+        case 0x5B9 => a == 0x5D5 ? 0xFB4B : -1
+        case 0x5BC => {
+            if a >= 0x5D0 && a <= 0x5EA {
+                let form = hebrewDageshForms[a - 0x5D0]
+                return form == 0 ? -1 : form
+            }
+
+            return a == 0xFB2A ? 0xFB2C : (a == 0xFB2B ? 0xFB2D : -1)
+        }
+        case 0x5BF => a == 0x5D1 ? 0xFB4C : (a == 0x5DB ? 0xFB4D : (a == 0x5E4 ? 0xFB4E : -1))
+        case 0x5C1 => a == 0x5E9 ? 0xFB2A : (a == 0xFB49 ? 0xFB2C : -1)
+        case 0x5C2 => a == 0x5E9 ? 0xFB2B : (a == 0xFB49 ? 0xFB2D : -1)
+        case _     => -1
+    }
+}
+
+/// The composite of the two scalars as the shaper composes them, or -1.
+fn composeForShaping(_ a: Int, _ b: Int, _ shaper: Int, _ gposMarks: Bool) -> Int {
+    if let first = Char.fromCodePoint(value: a), let second = Char.fromCodePoint(value: b) {
+        if let c = first.composed(with: second) {
+            return c.codePoint
+        }
+    }
+
+    return shaper == hebrewShaper && !gposMarks ? hebrewComposition(a, b) : -1
+}
+
+/// Whether the scalar is a decimal digit (Nd) of any script.
+fn isDecimalDigit(_ code: Int) -> Bool {
+    if code < 0x80 {
+        return code >= 0x30 && code <= 0x39
+    }
+
+    guard let c = Char.fromCodePoint(value: code) else { return false }
+    return c.generalCategory == .DecimalNumber
+}

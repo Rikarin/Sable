@@ -1,5 +1,7 @@
 module Sable.Drawing
 
+import Sable.Text
+
 /// A glyph of shaped text, as HarfBuzz gives one: which glyph, where in the
 /// text it is from, and, in font units, how far it moves the pen and how
 /// far it is drawn from the pen.
@@ -36,39 +38,64 @@ public struct ShapedGlyph: Sendable {
 }
 
 /// What turns text into the glyphs a font draws it with, and where each
-/// goes: a run of one font, one script and one direction in, its glyphs in
-/// the order they are drawn out, positioned in font units. `SimpleShaper`
-/// maps characters one to one and kerns them; `OpenTypeShaper` applies
-/// GSUB and GPOS (#250's first tier of scripts).
+/// goes: a run of one font, one script and one direction in (a run of the
+/// bidirectional algorithm, `BidiParagraph.runs`), its glyphs out in the
+/// order they are drawn from the left, positioned in font units.
+/// `SimpleShaper` maps characters one to one and kerns them;
+/// `OpenTypeShaper` applies GSUB and GPOS (#250's first and second tiers of
+/// scripts). A shaper is asked for a direction, or none for that of the
+/// text's first strong character.
 ///
 /// ```sable
 /// struct Monospace: Shaper {
-///     fn shape(_ text: String, font: Font) -> ShapedGlyph[>..] {
+///     fn shape(_ text: String, font: Font, direction: TextDirection?) -> ShapedGlyph[>..] {
 ///         var result: ShapedGlyph[>..] = []
 ///         for c in text.scalars {
 ///             result.append(ShapedGlyph(glyph: font.glyph(for: c) ?? .notdef, cluster: result.count, xAdvance: 1000))
+///         }
+///         if direction == .RightToLeft {
+///             result.reverse()
 ///         }
 ///         return result
 ///     }
 /// }
 /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
 /// assert(Monospace().shape("abc", font: font).map { $0.xAdvance } == [1000, 1000, 1000])
+/// assert(Monospace().shape("abc", font: font, direction: .RightToLeft).map { $0.cluster } == [2, 1, 0])
 /// ```
 public protocol Shaper {
-    /// The text's glyphs and their positions in the font.
-    fn shape(_ text: String, font: Font) -> ShapedGlyph[>..]
+    /// The text's glyphs and their positions in the font, shaped in the
+    /// direction (none for the first strong character's).
+    fn shape(_ text: String, font: Font, direction: TextDirection?) -> ShapedGlyph[>..]
 }
 
-/// The simplest shaper, left to right: each character's glyph from the
-/// cmap (`.notdef` where it has none), moved by its advance, and each pair
-/// moved closer or apart by the `kern` table. No GSUB or GPOS is applied:
-/// no ligatures, no marks put on their bases, no script's own forms.
+extension Shaper {
+    /// The text's glyphs shaped in the direction of its first strong
+    /// character: right to left for a Hebrew or Arabic letter, else left
+    /// to right.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// assert(SimpleShaper().shape("ab", font: font).map { $0.cluster } == [0, 1])
+    /// ```
+    public fn shape(_ text: String, font: Font) -> ShapedGlyph[>..] => shape(text, font: font, direction: none)
+}
+
+/// The simplest shaper: each character's glyph from the cmap (`.notdef`
+/// where it has none), moved by its advance, and each pair moved closer or
+/// apart by the `kern` table. Right to left, the glyphs are put in the
+/// order they are drawn and each character is drawn as its mirror image
+/// where it has one the font has (`Char.bidiMirror`). No GSUB or GPOS is
+/// applied: no ligatures, no marks put on their bases, no script's own
+/// forms.
 ///
 /// ```sable
 /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
 /// let glyphs = SimpleShaper().shape("AV", font: font)
 /// assert(glyphs.count == 2 && glyphs[1].cluster == 1)
 /// assert(glyphs[0].xAdvance == font.advance(of: glyphs[0].glyph) + font.kerning(glyphs[0].glyph, glyphs[1].glyph))
+/// let rtl = SimpleShaper().shape("a(", font: font, direction: .RightToLeft)
+/// assert(rtl.map { $0.cluster } == [1, 0] && rtl[0].glyph == font.glyph(for: ')'))
 /// ```
 @derive(Equatable, Debug)
 public struct SimpleShaper: Shaper, Sendable {
@@ -80,19 +107,32 @@ public struct SimpleShaper: Shaper, Sendable {
         self.kerning = kerning
     }
 
-    public fn shape(_ text: String, font: Font) -> ShapedGlyph[>..] {
+    public fn shape(_ text: String, font: Font, direction: TextDirection?) -> ShapedGlyph[>..] {
+        let rightToLeft = (direction ?? textDirection(text)) == .RightToLeft
         var result: ShapedGlyph[>..] = []
         result.reserveCapacity(text.utf8Count)
         var offset = 0
         for c in text.scalars {
-            let glyph = font.glyph(for: c) ?? GlyphID.notdef
-            if kerning && !result.isEmpty {
-                result[result.count - 1].xAdvance += font.kerning(result[result.count - 1].glyph, glyph)
+            var glyph = font.glyph(for: c) ?? GlyphID.notdef
+            if rightToLeft {
+                if let m = c.bidiMirror {
+                    glyph = font.glyph(for: m) ?? glyph
+                }
             }
 
             result.append(ShapedGlyph(glyph: glyph, cluster: offset, xAdvance: font.advance(of: glyph)))
             let code = c.codePoint
             offset += code < 0x80 ? 1 : (code < 0x800 ? 2 : (code < 0x10000 ? 3 : 4))
+        }
+
+        if rightToLeft {
+            result.reverse()
+        }
+
+        if kerning && result.count > 1 {
+            for k in 1..<result.count {
+                result[k - 1].xAdvance += font.kerning(result[k - 1].glyph, result[k].glyph)
+            }
         }
 
         return result

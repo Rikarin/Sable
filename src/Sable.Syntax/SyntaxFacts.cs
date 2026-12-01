@@ -119,6 +119,17 @@ public static class SyntaxFacts {
 
     public static bool IsFutureReserved(string text) => FutureReserved.Contains(text);
 
+    /// <summary>
+    ///     What a subscript's in-place accessor is called: <c>modify</c>, which
+    ///     gives a reference to the value where it is kept. An identifier, not a
+    ///     keyword: it is a word only in a subscript's accessor list.
+    /// </summary>
+    public const string ModifyAccessorName = "modify";
+
+    /// <summary>Whether an accessor is a subscript's <c>modify</c>.</summary>
+    public static bool IsModifyAccessor(SyntaxToken keyword) =>
+        keyword.Kind == SyntaxKind.IdentifierToken && keyword.Text == ModifyAccessorName;
+
     public static bool IsKeyword(SyntaxKind kind) => IsReservedKeyword(kind) || IsContextualKeyword(kind);
 
     public static bool IsReservedKeyword(SyntaxKind kind) =>

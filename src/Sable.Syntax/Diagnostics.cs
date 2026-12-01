@@ -300,6 +300,7 @@ public enum ErrorCode {
     ERR_FormatSpecNeedsFormattable = 3663,
     ERR_ClosureRethrows = 3664,
     ERR_AvailableFromLaterVersion = 3668,
+    ERR_InvalidModifyAccessor = 3669,
 
     // ---- Patterns and flow (S6000-S6999) ---------------------------------
     ERR_PatternTypeMismatch = 6000,

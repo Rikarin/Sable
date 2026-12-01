@@ -822,6 +822,11 @@ public sealed partial class SemanticModel {
         }
 
         foreach (var accessor in accessors.Accessors) {
+            // A property's 'modify' is refused as it is declared (S3669): it has no function.
+            if (SyntaxFacts.IsModifyAccessor(accessor.Keyword) && owner is not FunctionSymbol { FunctionKind: FunctionKind.Subscript }) {
+                continue;
+            }
+
             if (accessor.Body is null && accessor.ExpressionBody is null) {
                 // A property kept in 'field': 'get' and 'set' written alone
                 // are the plain ones, reading and writing it.
@@ -879,7 +884,7 @@ public sealed partial class SemanticModel {
         }
 
         var isGetter = accessor.Keyword.Kind == SyntaxKind.GetKeyword;
-        var parameterName = isGetter ? null
+        var parameterName = isGetter || SyntaxFacts.IsModifyAccessor(accessor.Keyword) ? null
             : accessor.ParameterName.IsNone ? DefaultParameterName(accessor.Keyword.Kind)
             : accessor.ParameterName.Text;
         // 'var area: F64 => width * height' is a getter whose keyword is not written: it is named 'get' all the same.
@@ -901,8 +906,9 @@ public sealed partial class SemanticModel {
             owner.DeclaredAccessibility,
             FunctionKind.Accessor
         ) {
-            // A setter writes the value it belongs to; a getter does not.
-            IsMutating = valueName is not null,
+            // A setter writes the value it belongs to, and a subscript's
+            // 'modify' gives a reference into it; a getter does neither.
+            IsMutating = valueName is not null || IsModify(name, owner),
             // 'async get' may await, as its readers do.
             IsAsync = isAsync,
 
@@ -922,9 +928,25 @@ public sealed partial class SemanticModel {
         }
 
         function.Parameters = parameters;
-        function.ReturnTypeResolver = valueName is null ? valueType : () => compilation.Core.Void;
+        function.ReturnTypeResolver = IsModify(name, owner) ? () => new ReferenceTypeSymbol(valueType())
+            : valueName is null ? valueType
+            : () => compilation.Core.Void;
         return function;
     }
+
+    /// <summary>
+    ///     A subscript's <c>modify</c>: a mutating accessor that takes the
+    ///     indices and gives a <c>Value&amp;</c> into its receiver, the value
+    ///     where it is kept. Changing part of what the subscript gives —
+    ///     <c>counts[word, default: 0] += 1</c>, <c>groups[k, default: []].append(v)</c>
+    ///     — goes through it: one access, not the getter and then the setter.
+    /// </summary>
+    internal static bool IsModify(string name, Symbol owner) =>
+        name == SyntaxFacts.ModifyAccessorName && owner is FunctionSymbol { FunctionKind: FunctionKind.Subscript };
+
+    /// <summary>Whether an accessor function is a subscript's <c>modify</c>.</summary>
+    public static bool IsModify(FunctionSymbol accessor) =>
+        accessor is { FunctionKind: FunctionKind.Accessor, ContainingSymbol: { } owner } && IsModify(accessor.Name, owner);
 
     /// <summary>What a setter-like accessor calls its incoming value.</summary>
     static string DefaultParameterName(SyntaxKind keyword) =>

@@ -3419,7 +3419,7 @@ public sealed class AccessorListSyntax : SyntaxNode
     public override void Accept(SyntaxVisitor visitor) => visitor.VisitAccessorList(this);
 }
 
-/// <summary>`get`, `get =&gt; e`, `set { ... }`, `set(v) { ... }`, `willSet`, `didSet`.</summary>
+/// <summary>`get`, `get =&gt; e`, `set { ... }`, `set(v) { ... }`, `willSet`, `didSet`, and a subscript's `modify { ... }`, whose keyword is the identifier `modify`.</summary>
 public sealed class AccessorSyntax : SyntaxNode
 {
     private BlockSyntax? _body;

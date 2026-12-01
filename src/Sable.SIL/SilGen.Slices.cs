@@ -158,7 +158,13 @@ public sealed partial class SilGen {
         ///     its own place, or, for an array where a slice of it is wanted,
         ///     the array viewed whole.
         /// </summary>
-        SilValue? InoutArgument(BoundExpression argument, List<SilValue> borrows) {
+        /// <param name="others">
+        ///     The call's other arguments, evaluated while the access is held:
+        ///     part of what a subscript's 'modify' gives is referred to where
+        ///     it is only when they cannot reach it (<see cref="LeavesAlone" />);
+        ///     null, it is read out and set back.
+        /// </param>
+        SilValue? InoutArgument(BoundExpression argument, List<SilValue> borrows, IEnumerable<BoundExpression>? others = null) {
             if (argument is BoundConversion view && IsArrayView(argument) && !IsInlineArray(view.Operand)) {
                 return WholeArrayInout(view, borrows);
             }
@@ -166,7 +172,7 @@ public sealed partial class SilGen {
             // A range of an array, lent once every argument is evaluated, as
             // the access begins then: 'f(&xs[0..<2], xs.count)'.
             _lendAsCallBegins = argument is BoundIndexAccess sliced && SlicingRange(sliced) is not null;
-            var address = Address(argument, borrows);
+            var address = others is null ? Address(argument, borrows) : PlaceOf(argument, borrows, others);
             _lendAsCallBegins = false;
             if (address is null) {
                 return null;

@@ -66,9 +66,10 @@ public sealed partial class SilGen {
         /// <summary>
         ///     <c>&amp;xs[i]</c>, and <c>&amp;p.items[i].v</c>, of a place that
         ///     may be written: an element of an array where it is, through
-        ///     stored fields and other elements alone — not a property with
-        ///     accessors or a subscript, whose value is read out and written
-        ///     back, nor a view, which is given back as the statement ends.
+        ///     stored fields and other elements alone, or what a subscript's
+        ///     'modify' refers into — not a property with accessors or another
+        ///     subscript, whose value is read out and written back, nor a view,
+        ///     which is given back as the statement ends.
         /// </summary>
         bool IsElementPlace(BoundExpression target) {
             var inElement = false;
@@ -87,6 +88,10 @@ public sealed partial class SilGen {
                     case BoundTupleElementAccess element:
                         at = element.Receiver;
                         break;
+                    // What a subscript's 'modify' gives a reference into.
+                    case BoundIndexAccess { Subscript: { } subscript } subscripted when AsArrayIndexing(subscripted) is null
+                        && generator.SubscriptModify(SubscriptWitness(subscript, subscripted.Receiver)) is not null:
+                        return Modifies(target, []);
                     case BoundLocalAccess or BoundParameterAccess or BoundSelfAccess or BoundConversion { ConversionKind: ConversionKind.Dereference }:
                         return inElement;
                     case BoundFieldAccess { Receiver: { } objectField, Field: { IsComputed: false, IsStatic: false } }:
@@ -105,7 +110,7 @@ public sealed partial class SilGen {
         /// </summary>
         SilValue? ElementReference(BoundExpression target) {
             var borrows = new List<SilValue>();
-            if (Address(target, borrows) is not { } address) {
+            if (PlaceOf(target, borrows, []) is not { } address) {
                 EndAll(borrows);
                 return null;
             }

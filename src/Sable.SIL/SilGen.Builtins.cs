@@ -435,7 +435,7 @@ public sealed partial class SilGen {
         /// </summary>
         SilValue? ApplyMutatingBuiltin(string name, List<BoundExpression> operands, SilType? declared, BoundNode at) {
             var borrows = new List<SilValue>();
-            if (Address(operands[0], borrows) is not { } address) {
+            if (PlaceOf(operands[0], borrows, operands.Skip(1)) is not { } address) {
                 EndAll(borrows);
                 return null;
             }

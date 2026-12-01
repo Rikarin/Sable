@@ -229,7 +229,7 @@ public sealed class LibrarySymbols {
             output.Write(function.IsAsync);
             output.Write(function.HasBody);
             output.Write(function.IsNonisolated);
-            output.Write(function.IsMutating ? function.Parameters[^1].Name : "");
+            output.Write(function.IsMutating && !SemanticModel.IsModify(function) ? function.Parameters[^1].Name : "");
             output.Write7BitEncodedInt(function.Attributes.Length);
             foreach (var attribute in function.Attributes) {
                 output.Write(attribute.Name);

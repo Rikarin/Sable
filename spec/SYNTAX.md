@@ -1133,6 +1133,43 @@ struct Grid<T> {
 }
 ```
 
+A subscript with a `get` and a `set` may have a `modify` too: a mutating
+accessor that takes the indices and gives a `T&` into its receiver, the
+value where it is kept. Changing part of what the subscript gives goes
+through it, one access, rather than the getter and then the setter: a
+compound assignment (`counts[word, default: 0] += 1`), a mutating member
+(`groups[key, default: []].append(v)`), an `inout` argument
+(`bump(&counts[word, default: 0])`), a store to a part of it, and `&` of
+it. Reading still calls `get`, and storing the whole value `set`.
+
+```sable
+subscript(key: Key, default fallback: Value) -> Value {
+    get { return self[key] ?? fallback }
+    set { assign(newValue, key) }
+    modify {
+        var index = place(key)
+        if index < 0 {
+            index = add(key, fallback)
+        }
+
+        return &entries[index].value
+    }
+}
+```
+
+What `modify` returns is a reference that writes, rooted in `self`
+(docs/02 §2.4): a local's is refused (S3061). The reference holds an access
+to the receiver until its last use, as a mutating member's does, so what is
+evaluated while it is held must not reach the receiver. A compound
+assignment evaluates its right side before the access begins
+(`counts[w, default: 0] += counts.count` is fine); a call's other arguments,
+and the indices of the place outside the `modify`, are evaluated after, so
+where they could reach the receiver — they name it, or it is `self`, an
+object's or a global's and they do more than read a local — the value is
+read out by `get` and stored back by `set` instead. `modify` is a word only
+in a subscript's accessors; a property, a protocol's subscript and a static
+one have none (S3669).
+
 ### Operators
 
 ```sable

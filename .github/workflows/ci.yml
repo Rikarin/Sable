@@ -174,13 +174,64 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lldb
 
-      # For VulkanTriangleTests (examples/vulkan-triangle): the loader,
-      # lavapipe (Mesa's Vulkan on the CPU, so no GPU is needed), glslc for
-      # its shaders and the Khronos validation layer. Elsewhere it is
-      # skipped, with why, where they are not installed.
+      # VulkanTriangleTests (examples/vulkan-triangle) needs a Vulkan loader
+      # with a driver, glslc for its shaders and the Khronos validation
+      # layer; only the shard that has the class installs them, and says
+      # SABLE_VULKAN_TESTS=required, so that the test fails rather than
+      # skips where one went missing. No runner has a GPU:
+      # - Linux: lavapipe (Mesa's Vulkan on the CPU) from the distribution.
+      # - macOS: MoltenVK (Vulkan on Metal) and the loader from Homebrew,
+      #   MoltenVK named to the loader by its manifest.
+      # - Windows: the LunarG SDK (the loader, glslc and the layer) and
+      #   lavapipe from mesa-dist-win's MSVC build, named by its manifest.
+      - name: Does this shard run VulkanTriangleTests?
+        id: vulkan
+        run: |
+          if tools/ci/codegen-shard.sh --classes ${{ matrix.shard }} | grep -qx VulkanTriangleTests; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "SABLE_VULKAN_TESTS=required" >> "$GITHUB_ENV"
+          fi
+
       - name: Install Vulkan (loader, lavapipe, glslc, validation layer)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.vulkan.outputs.needed == 'true'
         run: sudo apt-get install -y -qq libvulkan1 mesa-vulkan-drivers glslc vulkan-validationlayers
+
+      - name: Install Vulkan (loader, MoltenVK, glslc, validation layer)
+        if: runner.os == 'macOS' && steps.vulkan.outputs.needed == 'true'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install vulkan-loader molten-vk shaderc vulkan-validationlayers
+          icd=$(find "$(brew --prefix molten-vk)/" -name MoltenVK_icd.json | head -n 1)
+          test -n "$icd" || { echo "no MoltenVK_icd.json in $(brew --prefix molten-vk)" >&2; exit 1; }
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+          glslc --version
+
+      - name: Install Vulkan (LunarG SDK, lavapipe)
+        if: runner.os == 'Windows' && steps.vulkan.outputs.needed == 'true'
+        env:
+          VULKAN_SDK_VERSION: "1.4.309.0"
+          MESA_VERSION: "24.3.4"
+        run: |
+          sdk="C:/VulkanSDK/$VULKAN_SDK_VERSION"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/vulkan_sdk.exe"             "https://sdk.lunarg.com/sdk/download/$VULKAN_SDK_VERSION/windows/vulkan_sdk.exe"
+          "$RUNNER_TEMP/vulkan_sdk.exe" --root "$sdk" --accept-licenses --default-answer --confirm-command install
+          echo "VULKAN_SDK=$sdk" >> "$GITHUB_ENV"
+          echo "$sdk/Bin" >> "$GITHUB_PATH"
+          # The SDK puts the loader in System32; where it has not, its own copy.
+          if [[ ! -f "$WINDIR/System32/vulkan-1.dll" && ! -f "$sdk/Bin/vulkan-1.dll" ]]; then
+            echo "no vulkan-1.dll in System32 or $sdk/Bin" >&2
+            exit 1
+          fi
+
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/mesa.7z"             "https://github.com/pal1000/mesa-dist-win/releases/download/$MESA_VERSION/mesa3d-$MESA_VERSION-release-msvc.7z"
+          7z e "$RUNNER_TEMP/mesa.7z" -o"$RUNNER_TEMP/lavapipe" x64/vulkan_lvp.dll x64/lvp_icd.x86_64.json
+          icd=$(cygpath -w "$RUNNER_TEMP/lavapipe/lvp_icd.x86_64.json")
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+          "$sdk/Bin/glslc.exe" --version
 
       - name: Show the C compiler
         run: clang --version

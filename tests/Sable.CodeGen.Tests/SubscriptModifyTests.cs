@@ -256,6 +256,23 @@ public sealed class SubscriptModifyTests {
     }
 
     [Fact]
+    public void ASlabPoolsValueIsChangedWhereItIs() {
+        var source = Program("", """
+                                     var pool = SlabPool<Int[>..]>()
+                                     let a = pool.insert([1])
+                                     let copy = pool
+                                     pool[a].append(2)
+                                     pool[a][0] += 10
+                                     print("\(pool[a]) \(copy[a])")
+                                     _ = pool.remove(a)
+                                     pool[a][0] += 1
+                                 """);
+        var run = AssertAgree(source);
+        Assert.Equal("[11, 2] [1]\n", run.Stdout);
+        Assert.Contains("a stale handle: the value of slot 0, generation 1, was removed; the slot is in generation 2", run.Stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void AReferenceThroughAModifyHoldsItsRoot() {
         var result = Pipeline.Compile(new SourceText(Program("", """
                                                                      var counts: [String: Int] = [:]

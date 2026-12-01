@@ -12,6 +12,20 @@ module Sable.Serialize.Xml
 /// feed.append(XmlElement("entry"))
 /// assert(feed.elements("entry").count == 3)
 /// ```
+///
+/// A tree is built in one expression, an element's attributes and children
+/// given as it is made; each element knows its parent, so it can be walked
+/// up as well as down.
+///
+/// ```sable
+/// let list = XmlElement("list", children: [
+///     .Element(XmlElement("item", attributes: [XmlAttribute("id", "1")], text: "one")),
+///     .Element(XmlElement("item", attributes: [XmlAttribute("id", "2")], text: "two")),
+/// ])
+/// let two = list.elements[1]
+/// assert(two.parent! === list && two.index == 1 && two.previousElement!.text == "one")
+/// assert(try! Xml.print(list) == "<list><item id=\"1\">one</item><item id=\"2\">two</item></list>")
+/// ```
 public final class XmlElement {
     /// The name as written, `p:item`; its parts; and its namespace, "" for none.
     public var name: String
@@ -21,14 +35,47 @@ public final class XmlElement {
 
     /// The attributes in order, namespace declarations among them.
     public var attributes: XmlAttribute[>..] = []
-    public var children: XmlNode[>..] = []
 
-    /// An element of that name, in that namespace.
-    public init(_ name: String, namespace: String = "") {
+    /// The children in order: changed by `append`, `insert`, `remove` and
+    /// the `text` setter, which keep each element's parent.
+    public private(set) var children: XmlNode[>..] = []
+
+    /// The element this one is a child of; none for one that is not in
+    /// another (the root of a document, or one not yet added). A tree is
+    /// kept by its top, its document or root element, not by its children:
+    /// an element taken from a tree that is let go of has no parent.
+    public private(set) weak var parent: XmlElement? = none
+
+    // The document this one is the root of, or a child of.
+    weak var owner: XmlDocument? = none
+
+    /// An element of that name, in that namespace, with those attributes
+    /// and children.
+    public init(_ name: String, namespace: String = "", attributes: XmlAttribute[>..] = [], children: XmlNode[>..] = []) {
         self.name = name
         self.localName = xmlLocalName(name)
         self.prefix = xmlPrefix(name)
         self.namespace = namespace
+        self.attributes = attributes
+        for child in children {
+            append(child)
+        }
+    }
+
+    /// An element of that name, in that namespace, with those attributes,
+    /// that holds the text.
+    ///
+    /// ```sable
+    /// let title = XmlElement("title", text: "a & b")
+    /// assert(try! Xml.print(title) == "<title>a &amp; b</title>")
+    /// ```
+    public init(_ name: String, namespace: String = "", attributes: XmlAttribute[>..] = [], text: String) {
+        self.name = name
+        self.localName = xmlLocalName(name)
+        self.prefix = xmlPrefix(name)
+        self.namespace = namespace
+        self.attributes = attributes
+        children = [.Text(text)]
     }
 
     // ---- Attributes ------------------------------------------------------
@@ -78,19 +125,197 @@ public final class XmlElement {
 
     // ---- Children --------------------------------------------------------
 
-    /// Adds the node after the children there are.
+    /// Adds the node after the children there are. An element that is
+    /// already in a tree is moved: taken out of where it was.
     public fn append(_ node: XmlNode) {
-        children.append(node)
+        insert(node, at: children.count)
     }
 
-    /// Adds the element after the children there are.
+    /// Adds the element after the children there are, moving it if it is
+    /// in a tree.
     public fn append(_ element: XmlElement) {
-        children.append(.Element(element))
+        insert(.Element(element), at: children.count)
     }
 
     /// Adds text after the children there are.
     public fn append(text: String) {
         children.append(.Text(text))
+    }
+
+    /// Puts the node among the children at that index, those from there on
+    /// after it. An element that is already in a tree is moved; one that
+    /// holds this element cannot be put in it.
+    ///
+    /// ```sable
+    /// let a = XmlElement("a", children: [.Element(XmlElement("c"))])
+    /// a.insert(.Element(XmlElement("b")), at: 0)
+    /// assert(a.elements.map({ $0.name }) == ["b", "c"])
+    /// ```
+    public fn insert(_ node: XmlNode, at index: Int) {
+        guard let element = node.element else {
+            xmlInsert(&children, node, at: index)
+            return
+        }
+
+        var above: XmlElement? = self
+        while let each = above {
+            if each === element {
+                fatalError("an element cannot be put inside itself")
+            }
+
+            above = each.parent
+        }
+
+        var at = index
+        if let old = element.parent {
+            let was = element.index!
+            _ = xmlRemove(&old.children, at: was)
+            if old === self && was < at {
+                at -= 1
+            }
+        } else if let document = element.owner {
+            document.detach(element)
+        }
+
+        element.parent = self
+        xmlInsert(&children, node, at: at)
+    }
+
+    // Adds a node that is in no tree, and not this element's ancestor.
+    fn adopt(_ node: XmlNode) {
+        if let element = node.element {
+            element.parent = self
+        }
+
+        children.append(node)
+    }
+
+    /// Takes the child at that index away, and gives it back.
+    public fn remove(at index: Int) -> XmlNode {
+        let node = xmlRemove(&children, at: index)
+        if let element = node.element {
+            element.parent = none
+        }
+
+        return node
+    }
+
+    /// Takes every child away.
+    public fn removeAll() {
+        for child in children {
+            if let element = child.element {
+                element.parent = none
+            }
+        }
+
+        children = []
+    }
+
+    /// Takes the element out of its parent, or out of its document; whether
+    /// it was in one.
+    ///
+    /// ```sable
+    /// let document = try! Xml.parse("<a><b/><c/></a>")
+    /// assert(document.root.element("b")!.removeFromParent())
+    /// assert(try! Xml.print(document) == "<a><c/></a>")
+    /// ```
+    public fn removeFromParent() -> Bool {
+        if let parent = parent {
+            _ = parent.remove(at: index!)
+            return true
+        }
+
+        if let document = owner {
+            document.detach(self)
+            return true
+        }
+
+        return false
+    }
+
+    // ---- Walking the tree ------------------------------------------------
+
+    /// Where the element is among its parent's children, or its document's;
+    /// none if it is in neither.
+    public var index: Int? {
+        get {
+            if let parent = parent {
+                return xmlIndex(of: self, in: parent.children)
+            }
+
+            if let document = owner {
+                return xmlIndex(of: self, in: document.children)
+            }
+
+            return none
+        }
+    }
+
+    /// The document the element is in, if its topmost ancestor is the root
+    /// of one.
+    public var document: XmlDocument? {
+        get {
+            var top = self
+            while let above = top.parent {
+                top = above
+            }
+
+            return top.owner
+        }
+    }
+
+    /// The elements this one is in, its parent first.
+    public var ancestors: XmlElement[>..] {
+        get {
+            var all: XmlElement[>..] = []
+            var above = parent
+            while let each = above {
+                all.append(each)
+                above = each.parent
+            }
+
+            return all
+        }
+    }
+
+    /// The element's parent's child element after it, if there is one.
+    public var nextElement: XmlElement? {
+        get {
+            guard let parent = parent else {
+                return none
+            }
+
+            var i = index! + 1
+            while i < parent.children.count {
+                if let element = parent.children[i].element {
+                    return element
+                }
+
+                i += 1
+            }
+
+            return none
+        }
+    }
+
+    /// The element's parent's child element before it, if there is one.
+    public var previousElement: XmlElement? {
+        get {
+            guard let parent = parent else {
+                return none
+            }
+
+            var i = index! - 1
+            while i >= 0 {
+                if let element = parent.children[i].element {
+                    return element
+                }
+
+                i -= 1
+            }
+
+            return none
+        }
     }
 
     /// The child elements, in order.
@@ -144,12 +369,65 @@ public final class XmlElement {
         return all
     }
 
-    /// The text of the element and every element in it, CDATA's too, in order.
+    /// Every element in this one, at any depth, in the order they start.
+    public var descendants: XmlElement[>..] {
+        get {
+            var all: XmlElement[>..] = []
+            appendDescendants(&all, none, none)
+            return all
+        }
+    }
+
+    /// The elements in this one, at any depth, of that name as written or
+    /// of that local name in that namespace, in the order they start.
+    ///
+    /// ```sable
+    /// let root = try! Xml.parse("<a><item/><b><item n='2'/></b></a>").root
+    /// assert(root.descendants.count == 3)
+    /// assert(root.descendants("item")[1].attribute("n") == "2")
+    /// ```
+    public fn descendants(_ name: String, namespace: String? = none) -> XmlElement[>..] {
+        var all: XmlElement[>..] = []
+        appendDescendants(&all, name, namespace)
+        return all
+    }
+
+    fn appendDescendants(_ all: inout XmlElement[>..], _ name: String?, _ namespace: String?) {
+        for child in children {
+            if let element = child.element {
+                if let name = name {
+                    if element.matches(name, namespace) {
+                        all.append(element)
+                    }
+                } else {
+                    all.append(element)
+                }
+
+                element.appendDescendants(&all, name, namespace)
+            }
+        }
+    }
+
+    // ---- Text ------------------------------------------------------------
+
+    /// The text of the element and every element in it, CDATA's too, in
+    /// order. Set, it is the element's one child.
+    ///
+    /// ```sable
+    /// let a = try! Xml.parse("<a>x<b>y</b></a>").root
+    /// assert(a.text == "xy")
+    /// a.text = "z"
+    /// assert(try! Xml.print(a) == "<a>z</a>")
+    /// ```
     public var text: String {
         get {
             var made: U8[>..] = []
             appendText(&made)
             return xmlString(made)
+        }
+        set {
+            removeAll()
+            children = [.Text(newValue)]
         }
     }
 
@@ -176,4 +454,133 @@ public final class XmlElement {
             return false
         }
     }
+
+    // ---- Namespaces ------------------------------------------------------
+
+    /// The namespace the prefix ("" for the default) is bound to where the
+    /// element is: by a declaration on it or on an element it is in, or by
+    /// a name given a namespace when it was made. `xml` is always bound;
+    /// none if the prefix is not.
+    ///
+    /// ```sable
+    /// let root = try! Xml.parse("<a xmlns:p='urn:p'><b/></a>").root
+    /// assert(root.elements[0].namespace(forPrefix: "p") == "urn:p")
+    /// assert(root.elements[0].prefix(forNamespace: "urn:p") == "p")
+    /// assert(root.namespace(forPrefix: "q") == none)
+    /// ```
+    public fn namespace(forPrefix name: String) -> String? {
+        if name == "xml" {
+            return xmlNamespaceXml
+        }
+
+        if name == "xmlns" {
+            return xmlNamespaceXmlns
+        }
+
+        var at: XmlElement? = self
+        while let element = at {
+            if let bound = element.declared(name) {
+                return bound
+            }
+
+            at = element.parent
+        }
+
+        return name.isEmpty ? "" : none
+    }
+
+    /// A prefix bound to the namespace where the element is, the nearest
+    /// declaration's; none if no prefix is.
+    public fn prefix(forNamespace namespace: String) -> String? {
+        if namespace == xmlNamespaceXml {
+            return "xml"
+        }
+
+        var at: XmlElement? = self
+        while let element = at {
+            for (name, bound) in element.bindings() {
+                if bound == namespace && self.namespace(forPrefix: name) == namespace {
+                    return name
+                }
+            }
+
+            at = element.parent
+        }
+
+        return none
+    }
+
+    // The namespace this element alone binds the prefix to, if it does.
+    fn declared(_ name: String) -> String? {
+        for attribute in attributes {
+            if attribute.isNamespaceDeclaration && (name.isEmpty ? attribute.name == "xmlns" : attribute.prefix == "xmlns" && attribute.localName == name) {
+                return attribute.value
+            }
+        }
+
+        if self.prefix == name && (!namespace.isEmpty || name.isEmpty) {
+            return namespace
+        }
+
+        for attribute in attributes {
+            if !attribute.isNamespaceDeclaration && !attribute.prefix.isEmpty && attribute.prefix == name && !attribute.namespace.isEmpty {
+                return attribute.namespace
+            }
+        }
+
+        return none
+    }
+
+    // The prefixes this element binds, and their namespaces, declarations
+    // first.
+    fn bindings() -> (String, String)[>..] {
+        var all: (String, String)[>..] = []
+        for attribute in attributes {
+            if attribute.isNamespaceDeclaration {
+                all.append((attribute.name == "xmlns" ? "" : attribute.localName, attribute.value))
+            }
+        }
+
+        if declared(self.prefix) == namespace {
+            all.append((self.prefix, namespace))
+        }
+
+        for attribute in attributes {
+            if !attribute.isNamespaceDeclaration && !attribute.prefix.isEmpty && declared(attribute.prefix) == attribute.namespace {
+                all.append((attribute.prefix, attribute.namespace))
+            }
+        }
+
+        return all
+    }
+}
+
+// Where the element is among the nodes, by identity.
+fn xmlIndex(of element: XmlElement, in nodes: XmlNode[>..]) -> Int? {
+    var i = 0
+    for node in nodes {
+        if let each = node.element {
+            if each === element {
+                return i
+            }
+        }
+
+        i += 1
+    }
+
+    return none
+}
+
+// Puts the node among the nodes at that index.
+fn xmlInsert(_ nodes: inout XmlNode[>..], _ node: XmlNode, at index: Int) {
+    let added: XmlNode[>..] = [node]
+    nodes.replaceSubrange(index..<index, with: added)
+}
+
+// Takes the node at that index out of the nodes.
+fn xmlRemove(_ nodes: inout XmlNode[>..], at index: Int) -> XmlNode {
+    let node = nodes[index]
+    let nothing: XmlNode[>..] = []
+    nodes.replaceSubrange(index..<index + 1, with: nothing)
+    return node
 }

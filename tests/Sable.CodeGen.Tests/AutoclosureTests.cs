@@ -198,4 +198,55 @@ public sealed class AutoclosureTests {
                 release
             )
         );
+
+    /// <summary>
+    ///     A precondition that holds costs its comparison and no more (#441):
+    ///     called from many places, it is inlined all the same, for the
+    ///     message it calls only when it traps, so the message's closure is
+    ///     made only there — no context allocated, no closure made or
+    ///     destroyed on the way that goes on.
+    /// </summary>
+    [Fact]
+    public void APreconditionThatHoldsMakesNoClosureForItsMessage() {
+        const string source = """
+            module Test
+
+            struct Span {
+                var low: Int
+                var high: Int
+                var name: String
+            }
+
+            fn first(_ s: Span, _ i: Int) -> Int {
+                precondition(i >= s.low && i < s.high, "\(i) is not in \(s.low)..<\(s.high) of \(s.name)")
+                return i - s.low
+            }
+
+            fn second(_ s: Span, _ i: Int) -> Int {
+                precondition(i > s.low, "\(i) is not above \(s.low) in \(s.name)")
+                return i * 2
+            }
+
+            fn third(_ s: Span, _ i: Int) -> Int {
+                precondition(i < s.high, "\(i) is not below \(s.high) in \(s.name)")
+                return i + s.high
+            }
+
+            @main
+            fn main() {
+                let s = Span(low: 1, high: 9, name: "s")
+                print(first(s, 3) + second(s, 4) + third(s, 5))
+            }
+            """;
+        Assert.Equal("24\n", Run(source, release: true));
+
+        var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).Sil!);
+        foreach (var name in new[] { "first", "second", "third" }) {
+            var body = sil.Split($"sil @Test.{name} ")[1].Split("\n}")[0];
+            Assert.DoesNotContain("alloc_ref", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("partial_apply", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("[uncounted]", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("Sable.Core.precondition", body, StringComparison.Ordinal);
+        }
+    }
 }

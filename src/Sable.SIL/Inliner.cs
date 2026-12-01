@@ -34,7 +34,10 @@ namespace Sable.SIL;
 ///         named nowhere else, up to <see cref="SingleCallerThreshold" />,
 ///         since its body is then moved rather than copied; and each literal
 ///         argument the callee branches on adds <see cref="ConstantBonus" />,
-///         since the branch it decides folds away with what it skips. A
+///         since the branch it decides folds away with what it skips. Given
+///         a closure it calls only on a path that never comes back, as
+///         <c>precondition</c> its message, the callee's blocks on that path
+///         cost nothing: inlined, the closure is made only there. A
 ///         callee with a loop is not inlined — but an iterator adaptor's
 ///         <c>next()</c>, a lazy filter's, whose loop is its caller's loop's
 ///         way through the iterator it holds — nor one that never returns,
@@ -168,7 +171,78 @@ public sealed class Inliner : ISilPass {
 
         var budget = references is not null && references.GetValueOrDefault(callee.Name) == 1 ? SingleCallerThreshold : Threshold;
         budget += ConstantBonus * DecidingConstants(callee, call);
-        return Cost(callee, budget) <= budget && (!Loops(callee) || Adaptor(callee));
+        return Cost(callee, budget, CalledOnlyCold(callee, call)) <= budget && (!Loops(callee) || Adaptor(callee));
+    }
+
+    /// <summary>
+    ///     The callee's blocks that never come back — from which no
+    ///     <c>return</c> or <c>throw</c> is reached, as a failed
+    ///     <c>precondition</c>'s, which traps — when the call gives it a
+    ///     closure made for the call that it calls only there; null
+    ///     otherwise. Such a call, kept a call, makes the closure's context
+    ///     and destroys it every time, the condition holding or not; inlined,
+    ///     the closure is made only where it is called (<see cref="InlineClosures" />),
+    ///     on the cold path. So those blocks do not count in what the callee
+    ///     costs: the call is what makes the hot path dear, not them.
+    /// </summary>
+    static HashSet<SilBlock>? CalledOnlyCold(SilFunction callee, SilInstruction call) {
+        HashSet<SilBlock>? cold = null;
+        var parameters = callee.Entry.Arguments;
+        for (var i = 0; i < parameters.Count && i + 1 < call.Operands.Count; i++) {
+            if (call.Operands[i + 1] is not PartialApplyInst) {
+                continue;
+            }
+
+            cold ??= ColdBlocks(callee);
+            var parameter = parameters[i];
+            var called = false;
+            var onlyCold = true;
+            foreach (var instruction in callee.Blocks.SelectMany(static b => b.Instructions)) {
+                if (!instruction.Operands.Any(o => ReferenceEquals(o, parameter))) {
+                    continue;
+                }
+
+                if (instruction is ApplyInst apply && ReferenceEquals(apply.Callee, parameter) && cold.Contains(instruction.Block)
+                    && !apply.Arguments.Any(a => ReferenceEquals(a, parameter))) {
+                    called = true;
+                } else {
+                    onlyCold = false;
+                    break;
+                }
+            }
+
+            if (called && onlyCold) {
+                return cold;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>The function's blocks from which no <c>return</c> or <c>throw</c> is reached.</summary>
+    static HashSet<SilBlock> ColdBlocks(SilFunction function) {
+        var predecessors = new Dictionary<SilBlock, List<SilBlock>>();
+        foreach (var block in function.Blocks) {
+            foreach (var next in block.Successors) {
+                if (!predecessors.TryGetValue(next, out var list)) {
+                    predecessors[next] = list = [];
+                }
+
+                list.Add(block);
+            }
+        }
+
+        var warm = new HashSet<SilBlock>();
+        var pending = new Stack<SilBlock>(function.Blocks.Where(static b => b.Terminator is ReturnInst or ThrowInst));
+        while (pending.TryPop(out var block)) {
+            if (warm.Add(block)) {
+                foreach (var previous in predecessors.GetValueOrDefault(block) ?? []) {
+                    pending.Push(previous);
+                }
+            }
+        }
+
+        return function.Blocks.Where(b => !warm.Contains(b)).ToHashSet();
     }
 
     /// <summary>
@@ -275,10 +349,18 @@ public sealed class Inliner : ISilPass {
             _ => false,
         };
 
-    /// <summary>What inlining the function costs, counted until it passes <paramref name="limit" />.</summary>
-    public static int Cost(SilFunction function, int limit = int.MaxValue) {
+    /// <summary>
+    ///     What inlining the function costs, counted until it passes
+    ///     <paramref name="limit" />; the blocks <paramref name="skipped" />
+    ///     are not counted.
+    /// </summary>
+    public static int Cost(SilFunction function, int limit = int.MaxValue, HashSet<SilBlock>? skipped = null) {
         var cost = 0;
         foreach (var block in function.Blocks) {
+            if (skipped is not null && skipped.Contains(block)) {
+                continue;
+            }
+
             foreach (var instruction in block.Instructions) {
                 cost += instruction switch {
                     IntegerLiteralInst or FloatLiteralInst or FunctionRefInst => 0,

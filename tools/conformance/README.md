@@ -376,6 +376,20 @@ the fifth, the optional `error` cases and cases that need an external
 entity or subset read are skipped, by their reason. At this writing 1727
 pass, none fail and 858 are skipped.
 
+## xpath: System.Xml.XPath
+
+No data to download: `xpath/reference.cs` evaluates 281 XPath 1.0
+expressions at four documents with .NET's `XPathDocument` and writes what
+each gives as the table `tests/lib/Sable.Serialize.Xml/XPathReference.sb`,
+which `XPathConformanceTests.sb` compares `XPath` with (every axis, node
+test and core function, the operators and their conversions, numbers
+written as `string()` writes them). Its head says how to make it again.
+What XPath 1.0 leaves to the implementation is asked only as both must
+agree on it: the namespace axis by count or by name, not by order, and
+`id()`, which with no DTD finds nothing in .NET, not at all (Sable's
+finds elements by `xml:id`). There is no official XPath 1.0 test suite
+apart from XSLT's.
+
 ## json: JSONTestSuite
 
 https://github.com/nst/JSONTestSuite at

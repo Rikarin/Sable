@@ -189,6 +189,62 @@ public sealed class ArrayAccessTests {
         Assert.Equal("7\n", AssertAgree(Program(Small, "    print(made(5))")).Stdout);
     }
 
+    const string Merge = """
+                         @inline(never)
+                         fn merge(_ dest: inout Int[>..], _ base: Int, _ source: Int[>..], _ from: Int, _ middle: Int, _ high: Int) {
+                             var k = 0
+                             var x = 0
+                             var y = middle
+                             while x < middle && y < high {
+                                 let takeRight = source[from + y] < source[from + x]
+                                 dest[base + k] = source[from + (takeRight ? y : x)]
+                                 let step = takeRight ? 1 : 0
+                                 y = y + step
+                                 x = x + 1 - step
+                                 k = k + 1
+                             }
+                         }
+                         """;
+
+    /// <summary>
+    ///     A merge's index through an offset, <c>from + (takeRight ? y : x)</c>,
+    ///     is one of the two sums it has checked already, passed on: not a
+    ///     third checked addition of the selected index, which LLVM made a
+    ///     branch, mispredicted half the time (#443).
+    /// </summary>
+    [Fact]
+    public void AnOffsetIndexOfASelectIsASumAlreadyChecked() {
+        if (!CanBuild) {
+            return;
+        }
+
+        // Offsets LLVM can tell nothing of from the calls: the additions keep their checks.
+        var merge = Optimised(Program(Merge, """
+                                                 var a: Int[>..] = [9, 1, 3, 2, 4]
+                                                 var d: Int[>..] = [0, 0, 0, 0, 0]
+                                                 merge(&d, 0, a, 1, 2, 4)
+                                                 merge(&d, Int.max, a, Int.min, 1, 3)
+                                                 merge(&d, Int.min, a, Int.max, 3, 5)
+                                             """), "merge");
+        var selects = Regex.Matches(merge, @"(%\S+) = select i1 %\S+, i64 %\S+, i64 %\S+").Select(static m => m.Groups[1].Value).ToList();
+        Assert.NotEmpty(selects);
+        Assert.All(selects, s => Assert.DoesNotMatch($@"@llvm\.sadd\.with\.overflow\.i64\([^)]*{Regex.Escape(s)}\b", merge));
+    }
+
+    [Fact]
+    public void AnOffsetMergeAgreesAndTraps() {
+        Assert.Equal(
+            "0 1 2 3 0\n",
+            AssertAgree(Program(Merge, """
+                                           var a: Int[>..] = [9, 1, 3, 2, 4]
+                                           var d: Int[>..] = [0, 0, 0, 0, 0]
+                                           merge(&d, 1, a, 1, 2, 4)
+                                           print("\(d[0]) \(d[1]) \(d[2]) \(d[3]) \(d[4])")
+                                       """)).Stdout
+        );
+        Assert.Contains("integer overflow", AssertAgree(Program(Merge, "    var a: Int[>..] = [1, 2]\n    var d: Int[>..] = [0, 0]\n    merge(&d, 0, a, Int.max, 1, 2)")).Stderr, StringComparison.Ordinal);
+    }
+
     /// <summary>Dictionary's probes read their table with no check: a masked index into a power-of-two table is in range.</summary>
     [Fact]
     public void ADictionarysProbeReadsItsTableInBounds() {

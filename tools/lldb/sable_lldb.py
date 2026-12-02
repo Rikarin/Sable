@@ -886,9 +886,18 @@ OBJECT_DEPTH_LIMIT = 16
 
 
 def _value_depth(valobj):
+    # A value's parents end in an invalid one, or, in some lldbs, come round
+    # again (a synthetic value's parent is the value it stands for, whose
+    # parent is the synthetic one): a parent seen before ends the walk, or
+    # every object would be taken for one too deep to show.
     depth = 0
+    seen = set([valobj.GetID()])
     parent = valobj.GetParent()
     while parent is not None and parent.IsValid() and depth <= OBJECT_DEPTH_LIMIT * 4:
+        identity = parent.GetID()
+        if identity in seen:
+            break
+        seen.add(identity)
         depth += 1
         parent = parent.GetParent()
     return depth

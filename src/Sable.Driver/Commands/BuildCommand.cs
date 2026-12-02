@@ -17,9 +17,9 @@ public class BuildCommand : Command {
 
     public override string Usage => """
         usage: sable build [--release] [--features <a,b>] [-p <package>] [--bin <name>]
-               sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj|staticlib|dylib|plugin] [-O0|-O1|-O2|-O3|-Os|-Oz] [-g] [--exclusivity=checked|unchecked]
+               sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj|staticlib|dylib|plugin|patch] [-O0|-O1|-O2|-O3|-Os|-Oz] [-g] [--exclusivity=checked|unchecked]
                                      [--target <triple>] [--min-os <version>] [--sysroot <dir>] [--runtime minimal|standard|full]
-                                     [--deny-reflection] [--deny-unsafe] [--vectorize-report] [--shared <file>] [--plugin-host]
+                                     [--deny-reflection] [--deny-unsafe] [--vectorize-report] [--shared <file>] [--plugin-host] [--hot]
                                      [--profile-generate[=<file>] | --profile-use <file>]
 
         Without a file, builds the package in this directory or the nearest above it (sable.toml).
@@ -40,6 +40,8 @@ public class BuildCommand : Command {
           --shared <file>    a file of a module a plugin and its program share, compiled in, its
                              interface checked as the plugin is loaded; given to both (repeatable)
           --plugin-host      a program that loads plugins: its runtime's symbols kept, for them
+          --hot              a program whose functions a patch replaces as it runs (HotReload)
+          --emit patch       a patch of such a program: its file built again, only bodies changed
           --vectorize-report say, for each loop by its place in the source, whether LLVM's loop
                              vectoriser vectorised it in an optimised build, and if not, why not
           -O0 ... -O3        the optimisation level, clang's and the SIL passes' (default -O2);
@@ -99,6 +101,9 @@ public class BuildCommand : Command {
         /// <summary><c>--plugin-host</c>: a program that loads plugins.</summary>
         public bool PluginHost { get; init; }
 
+        /// <summary><c>--hot</c>: a program whose functions a patch (<c>--emit patch</c>) may replace as it runs (#324).</summary>
+        public bool Hot { get; init; }
+
         /// <summary>What clang is asked for.</summary>
         public NativeOptions Native => new() { OptLevel = OptLevel, DebugInfo = Debug, Target = Target, Sysroot = Sysroot, Runtime = Runtime };
     }
@@ -122,6 +127,7 @@ public class BuildCommand : Command {
         string? profileUse = null;
         var shared = new List<string>();
         var pluginHost = false;
+        var hot = false;
         var arguments = new List<string>();
 
         for (var i = 0; i < args.Count; i++) {
@@ -140,6 +146,7 @@ public class BuildCommand : Command {
                 case "--deny-reflection": denyReflection = true; break;
                 case "--shared" when i + 1 < args.Count: shared.Add(args[++i]); break;
                 case "--plugin-host": pluginHost = true; break;
+                case "--hot": hot = true; break;
                 case "--deny-unsafe": denyUnsafe = true; break;
                 case "-O0" or "-O1" or "-O2" or "-O3" or "-Os" or "-Oz": level = args[i][2..]; break;
                 case "-g": debug = true; break;
@@ -161,7 +168,7 @@ public class BuildCommand : Command {
             }
         }
 
-        if (input is null || emit is not (null or "sil" or "llvm-ir" or "obj" or "vectorize-report" or "staticlib" or "dylib" or "plugin") || profileGenerate is not null && profileUse is not null) {
+        if (input is null || emit is not (null or "sil" or "llvm-ir" or "obj" or "vectorize-report" or "staticlib" or "dylib" or "plugin" or "patch") || profileGenerate is not null && profileUse is not null) {
             return null;
         }
 
@@ -192,7 +199,7 @@ public class BuildCommand : Command {
         level ??= debug && emit != "vectorize-report" ? "0" : "2";
         return new(input, output, emit, level, debug, exclusivity, arguments) {
             Target = target, Sysroot = sysroot, DenyReflection = denyReflection, DenyUnsafe = denyUnsafe, ProfileGenerate = profileGenerate, ProfileUse = profileUse,
-            Runtime = profile, Shared = shared, PluginHost = pluginHost,
+            Runtime = profile, Shared = shared, PluginHost = pluginHost, Hot = hot,
         };
     }
 
@@ -226,7 +233,7 @@ public class BuildCommand : Command {
     /// <summary>The library <c>--emit</c> asks for, if it asks for one.</summary>
     static LibraryKind? LibraryKindOf(string? emit) => emit switch {
         "staticlib" => LibraryKind.Static,
-        "dylib" or "plugin" => LibraryKind.Dynamic,
+        "dylib" or "plugin" or "patch" => LibraryKind.Dynamic,
         _ => null,
     };
 
@@ -250,13 +257,16 @@ public class BuildCommand : Command {
         // the modules they share, which the other is checked against.
         var sharedTrees = options.Shared.Select(file => SyntaxTree.Parse(new SourceText(File.ReadAllText(file), Path.GetFileName(file)), Pipeline.ParseOptionsFor(options.Optimise, target))).ToList();
         string? manifest = null;
-        if (options.PluginHost || options.Emit == "plugin") {
+        if (options.PluginHost || options.Hot || options.Emit is "plugin" or "patch") {
             if (!target.HasRuntime || target.Platform == NativePlatform.Wasi) {
                 Console.Error.WriteLine($"sable: a program for {target.Triple} loads no plugins");
                 return 1;
             }
 
-            manifest = PluginManifest.Of(sharedTrees, target);
+            // A patch and its program: the program's own files, whose bodies alone a patch may change.
+            manifest = options.Hot || options.Emit == "patch"
+                ? PluginManifest.Of([SyntaxTree.Parse(source, Pipeline.ParseOptionsFor(options.Optimise, target)), ..sharedTrees], target)
+                : PluginManifest.Of(sharedTrees, target);
         }
         // Dynamic exclusivity checks: on in a debug build, off in a release one,
         // unless asked for (docs/02 §2.3).
@@ -288,7 +298,7 @@ public class BuildCommand : Command {
         // standard library's archive in the build cache, compiled by the
         // first build that needed it; optimised, the program is compiled
         // whole, the library with it, so that the SIL passes see all of it.
-        if (options.Emit == "plugin" || !options.Optimise && !report && options.Emit is null or "staticlib" or "dylib" && target.HasRuntime) {
+        if (options.Hot || options.Emit is "plugin" or "patch" || !options.Optimise && !report && options.Emit is null or "staticlib" or "dylib" && target.HasRuntime) {
             return BuildSeparately(options, executable, target, manifest);
         }
 
@@ -400,10 +410,12 @@ public class BuildCommand : Command {
 
         var input = Path.GetFullPath(options.Input);
         var settings = new BuildSettings("file", false, options.Debug ? Path.GetDirectoryName(input) : null, options.Exclusivity ?? true) {
-            Native = options.Native with { PluginHostManifest = options.PluginHost ? manifest : null },
+            Native = options.Native with { PluginHostManifest = options.PluginHost || options.Hot ? manifest : null },
             DenyReflection = options.DenyReflection,
             Library = LibraryKindOf(options.Emit),
-            PluginManifest = options.Emit == "plugin" ? manifest : null,
+            PluginManifest = options.Emit is "plugin" or "patch" ? manifest : null,
+            HotManifest = options.Hot ? manifest : null,
+            HotPatch = options.Emit == "patch",
         };
         if (settings.Library is not null) {
             settings = settings with { Native = settings.Native with { PositionIndependent = true } };
@@ -481,11 +493,13 @@ public sealed class RunCommand : BuildCommand {
 
     public override string Usage => """
         usage: sable run [--release] [--features <a,b>] [-p <package>] [--bin <name>] [-- <arguments>]
-               sable run <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [-g] [--exclusivity=checked|unchecked] [--target <triple>] [-- <arguments>]
+               sable run <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [-g] [--exclusivity=checked|unchecked] [--target <triple>] [--hot] [-- <arguments>]
 
         Without a file, builds and runs the package's binary (see 'sable build --help').
 
           what follows '--' is passed to the program
+          --hot              run it built for hot reload, and build a patch of the file each time it is
+                             saved, which the program applies where it calls HotReload.applyPending()
           --target <triple>  build for a phone and run it there: arm64-apple-ios-simulator on a booted
                              simulator (SABLE_IOS_SIMULATOR names one), aarch64-linux-android on the
                              device or emulator adb lists (ANDROID_SERIAL names one); or for WASI
@@ -510,6 +524,10 @@ public sealed class RunCommand : BuildCommand {
                 return Math.Max(failure, 0);
             }
 
+            if (options.Hot && !target.RunsOnDevice) {
+                return RunHot(options, executable);
+            }
+
             if (!target.RunsOnDevice) {
                 return Execute(executable, options.ProgramArguments);
             }
@@ -522,6 +540,53 @@ public sealed class RunCommand : BuildCommand {
             return outcome.ExitCode;
         } finally {
             File.Delete(executable);
+        }
+    }
+
+    /// <summary>
+    ///     <c>sable run --hot</c> (#324): the program, built for hot reload, run
+    ///     with <c>SABLE_HOT_PATCHES</c> naming a directory; and, each time its
+    ///     file is saved, a patch of it built there (<c>1.patch</c>, <c>2.patch</c>,
+    ///     …) for the program to apply where it calls <c>HotReload.applyPending()</c>.
+    ///     The compiler stays in this process, so a patch costs its unit's
+    ///     compile and link alone. Ends with the program, with its exit code.
+    /// </summary>
+    static int RunHot(Options options, string executable) {
+        var patches = Directory.CreateTempSubdirectory("sable-hot-");
+        try {
+            var start = new ProcessStartInfo(executable);
+            foreach (var argument in options.ProgramArguments) {
+                start.ArgumentList.Add(argument);
+            }
+
+            start.Environment["SABLE_HOT_PATCHES"] = patches.FullName;
+            using var program = Process.Start(start) ?? throw new InvalidOperationException();
+            var source = Path.GetFullPath(options.Input);
+            var seen = File.GetLastWriteTimeUtc(source);
+            var count = 0;
+            Console.Error.WriteLine($"sable: watching {options.Input}: each save builds a patch the program applies at HotReload.applyPending()");
+            while (!program.WaitForExit(50)) {
+                var written = File.GetLastWriteTimeUtc(source);
+                if (written == seen) {
+                    continue;
+                }
+
+                seen = written;
+                var clock = Stopwatch.StartNew();
+                var next = Path.Combine(patches.FullName, $"{count + 1}.patch");
+                var building = next + ".building";
+                if (Build(options with { Emit = "patch", Hot = false }, building) is null && File.Exists(building)) {
+                    File.Move(building, next);
+                    count++;
+                    Console.Error.WriteLine($"sable: patch {count} built in {clock.ElapsedMilliseconds} ms");
+                } else {
+                    Console.Error.WriteLine("sable: the change did not build; the program runs on as it was");
+                }
+            }
+
+            return program.ExitCode;
+        } finally {
+            patches.Delete(true);
         }
     }
 }

@@ -1954,6 +1954,20 @@ public sealed class SilModule {
     public string? PluginUnit { get; set; }
 
     /// <summary>
+    ///     A unit of a program built for hot reload (#324), with the manifest
+    ///     a patch of it is checked against: its functions are called through
+    ///     slots a patch may fill with others. Null for any other module.
+    /// </summary>
+    public string? HotManifest { get; set; }
+
+    /// <summary>
+    ///     A patch (#324): the unit compiled again to replace its functions'
+    ///     bodies in the running program, bound to that program's globals and
+    ///     other functions. It is a plugin unit too (<see cref="PluginUnit" />).
+    /// </summary>
+    public bool HotPatch { get; set; }
+
+    /// <summary>
     ///     Built with <c>--deny-reflection</c> (docs/06 §6.1): the types'
     ///     field descriptors carry no names, and <c>Mirror</c> and
     ///     <c>TypeInfo</c> were refused (S3450).
@@ -2367,6 +2381,7 @@ public static class SilBuiltins {
         ["plugin_unload"] = "i:i",
         ["plugin_error"] = "p:",
         ["callable_image"] = "i:i",
+        ["hot_apply"] = "i:p",
         // Sable.Core: an array over memory C owns, and its end.
         ["array_foreign"] = "v:iiiiiii",
         ["array_foreign_end"] = "v:i",

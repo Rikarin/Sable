@@ -243,7 +243,8 @@ public sealed partial class LlvmEmitter {
             constructors.Add(classes);
         }
 
-        if (CallableRegistration(module) is { } callables) {
+        // A patch's types are the program's, which registered them already.
+        if (!module.HotPatch && CallableRegistration(module) is { } callables) {
             constructors.Add(callables);
         }
 
@@ -258,6 +259,12 @@ public sealed partial class LlvmEmitter {
         if (module.IsLibrary) {
             functions.Append(LibraryLifetime(module));
             constructors.Add("@\"sable.library.start\"");
+        }
+
+        // A hot program's unit gives the runtime its table (LlvmEmitter.Hot.cs).
+        if (module.HotManifest is not null) {
+            functions.Append(HotRegistration);
+            constructors.Add("@\"sable.hot.register\"");
         }
 
         // A plugin's unit is started by the plugin's start, not as it is loaded.
@@ -338,7 +345,19 @@ public sealed partial class LlvmEmitter {
         // Every symbol shortened as the last step, so that what is written above
         // names each by its SIL name, and only the object file sees the symbol.
         var ir = output.ToString();
-        return SymbolNames.MangleIr(module.PluginUnit is null ? ir : PluginImports(ir));
+        if (module.HotManifest is not null) {
+            ir = HotStubs(ir, module);
+        }
+
+        if (module.PluginUnit is not null) {
+            ir = PluginImports(ir, module.HotPatch ? module : null);
+        }
+
+        if (module.HotPatch) {
+            ir += HotExports(module);
+        }
+
+        return SymbolNames.MangleIr(ir);
     }
 
     /// <summary>

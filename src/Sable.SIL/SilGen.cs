@@ -236,6 +236,13 @@ public sealed partial class SilGen {
 
     bool _library;
 
+    /// <summary>
+    ///     A hot-reload patch's unit (#324): the program's globals are live,
+    ///     so it neither sets them up nor destroys them, and lowers no
+    ///     initialiser of theirs.
+    /// </summary>
+    bool _patch;
+
     bool _denyReflection;
 
     /// <summary>
@@ -280,9 +287,10 @@ public sealed partial class SilGen {
         SilProgram? program = null,
         FunctionSymbol? entryPoint = null,
         bool denyReflection = false,
-        bool library = false
+        bool library = false,
+        bool patch = false
     ) {
-        var generator = new SilGen(compilation) { _entryOverride = entryPoint, _unit = unit, _program = program, _denyReflection = denyReflection, _library = library };
+        var generator = new SilGen(compilation) { _entryOverride = entryPoint, _unit = unit, _program = program, _denyReflection = denyReflection, _library = library, _patch = patch };
         generator._module.Unit = new();
         generator._module.IsLibrary = library;
         generator._module.DenyReflection = denyReflection;
@@ -1195,7 +1203,7 @@ public sealed partial class SilGen {
             return;
         }
 
-        if (initSymbol is null) {
+        if (initSymbol is null || _patch) {
             if (_checking) {
                 _ = OrderGlobals();
             }
@@ -5084,7 +5092,7 @@ public sealed partial class SilGen {
             }
 
             // The entry point first gives every global its initial value.
-            if (ReferenceEquals(symbol, generator._entrySymbol) && generator._globalFields.Count > 0 && !IsGlobalInit(function.Name) && !generator._lazyGlobals) {
+            if (ReferenceEquals(symbol, generator._entrySymbol) && generator._globalFields.Count > 0 && !IsGlobalInit(function.Name) && !generator._lazyGlobals && !generator._patch) {
                 var unit = new FunctionType([], SilType.Unit);
                 Emit(new ApplyInst(Emit(new FunctionRefInst(GlobalsInit, unit)), SilType.Unit));
             }
@@ -5148,7 +5156,7 @@ public sealed partial class SilGen {
                     Emit(new BuiltinInst("task_drain", SilType.Unit));
                 }
 
-                if (ReferenceEquals(symbol, generator._entrySymbol) && generator._globalFields.Count > 0 && !IsGlobalInit(function.Name) && !generator._lazyGlobals) {
+                if (ReferenceEquals(symbol, generator._entrySymbol) && generator._globalFields.Count > 0 && !IsGlobalInit(function.Name) && !generator._lazyGlobals && !generator._patch) {
                     var unit = new FunctionType([], SilType.Unit);
                     Emit(new ApplyInst(Emit(new FunctionRefInst(GlobalsDeinit, unit)), SilType.Unit));
                 }

@@ -77,13 +77,29 @@ public sealed partial class LlvmEmitter {
     private static partial Regex ExternalVariable();
 
     /// <summary>A runtime function's declaration: its result and its parameters, as written; null for any other line.</summary>
-    static (string Result, string Name, string Parameters)? RuntimeDeclaration(string line) {
-        var at = line.StartsWith("declare ", StringComparison.Ordinal) ? line.IndexOf("@sable_", StringComparison.Ordinal) : -1;
-        if (at < 0) {
+    /// <param name="sable">Also a function of another unit (<c>@"sable.…"</c>): a patch's, which the program has (#324).</param>
+    static (string Result, string Name, string Parameters)? RuntimeDeclaration(string line, bool sable = false) {
+        if (!line.StartsWith("declare ", StringComparison.Ordinal)) {
             return null;
         }
 
-        var open = line.IndexOf('(', at);
+        var at = line.IndexOf("@sable_", StringComparison.Ordinal);
+        string name;
+        int open;
+        if (at >= 0) {
+            open = line.IndexOf('(', at);
+            name = open < 0 ? "" : line[(at + 1)..open];
+        } else if (sable && (at = line.IndexOf("@\"sable.", StringComparison.Ordinal)) >= 0) {
+            var close = line.IndexOf('"', at + 2);
+            open = close + 1;
+            name = line[(at + 2)..close];
+            if (open >= line.Length || line[open] != '(') {
+                return null;
+            }
+        } else {
+            return null;
+        }
+
         if (open < 0) {
             return null;
         }
@@ -92,12 +108,15 @@ public sealed partial class LlvmEmitter {
         for (var i = open; i < line.Length; i++) {
             depth += line[i] switch { '(' => 1, ')' => -1, _ => 0 };
             if (depth == 0) {
-                return (line["declare ".Length..at].Trim(), line[(at + 1)..open], line[(open + 1)..i]);
+                return (line["declare ".Length..at].Trim(), name, line[(open + 1)..i]);
             }
         }
 
         return null;
     }
+
+    [GeneratedRegex("@\"(sable\\.global\\.[^\"]+)\"")]
+    private static partial Regex GlobalName();
 
     [GeneratedRegex(@"@(sable_[A-Za-z0-9_]+)\b")]
     private static partial Regex RuntimeName();
@@ -107,10 +126,27 @@ public sealed partial class LlvmEmitter {
     ///     its functions through thunks, its variables through slots and
     ///     copies (above).
     /// </summary>
-    string PluginImports(string ir) {
+    /// <param name="patch">
+    ///     A patch's unit (#324): the functions of other units it calls, and
+    ///     every global, are the program's too, found by their names; its
+    ///     start fills the globals' slots before anything else.
+    /// </param>
+    string PluginImports(string ir, SilModule? patch = null) {
         var lines = ir.Split('\n');
         var variables = new HashSet<string>(StringComparer.Ordinal);
         var threadLocal = new HashSet<string>(StringComparer.Ordinal);
+        var globals = new HashSet<string>(StringComparer.Ordinal);
+        if (patch is not null) {
+            // Its globals are the program's: their definitions go, and code reads them through slots.
+            foreach (var line in lines) {
+                if (line.StartsWith("@\"sable.global.", StringComparison.Ordinal) && GlobalName().Match(line) is { Success: true } global && line.Contains(" = ", StringComparison.Ordinal)) {
+                    globals.Add(global.Groups[1].Value);
+                }
+            }
+
+            lines = [..lines.Where(static l => !(l.StartsWith("@\"sable.global.", StringComparison.Ordinal) || l.StartsWith("$\"sable.global.", StringComparison.Ordinal)))];
+        }
+
         foreach (var line in lines) {
             if (ExternalVariable().Match(line) is { Success: true } match) {
                 var name = match.Groups[1].Value;
@@ -127,12 +163,13 @@ public sealed partial class LlvmEmitter {
         var fresh = 0;
         var defined = new HashSet<string>(StringComparer.Ordinal);
         var thunks = new StringBuilder();
-        foreach (var line in lines) {
+        foreach (var raw in lines) {
+            var line = raw;
             if (ExternalVariable().IsMatch(line)) {
                 continue;
             }
 
-            if (RuntimeDeclaration(line) is var (result, function, parameters)) {
+            if (RuntimeDeclaration(line, patch is not null) is var (result, function, parameters)) {
                 if (defined.Add(function)) {
                     thunks.Append(Thunk(result, function, parameters));
                 }
@@ -146,9 +183,29 @@ public sealed partial class LlvmEmitter {
                 inFunction = false;
             }
 
-            if (!RuntimeName().IsMatch(line)) {
+            var readsGlobal = globals.Count > 0 && GlobalName().IsMatch(line);
+            if (!RuntimeName().IsMatch(line) && !readsGlobal) {
                 output.Append(line).Append('\n');
                 continue;
+            }
+
+            if (readsGlobal) {
+                if (!inFunction) {
+                    throw new InvalidOperationException($"a patch's constant points at a global: {line}");
+                }
+
+                // The program's global, where its slot says it is.
+                var at = new StringBuilder();
+                line = GlobalName().Replace(line, m => {
+                    var value = $"%\"plugin.{fresh++}\"";
+                    at.Append($"  {value} = load ptr, ptr {PluginSlot(m.Groups[1].Value)}, align 8\n");
+                    return value;
+                });
+                output.Append(at);
+                if (!RuntimeName().IsMatch(line)) {
+                    output.Append(line).Append('\n');
+                    continue;
+                }
             }
 
             if (!inFunction) {
@@ -199,13 +256,34 @@ public sealed partial class LlvmEmitter {
             Shared(PluginCopy(name), $"{PluginCopy(name)} = linkonce_odr hidden global {type} zeroinitializer, align 8");
         }
 
-        foreach (var name in defined.Concat(threadLocal).Append("sable_plugin_thread_local").Distinct(StringComparer.Ordinal)) {
+        foreach (var name in defined.Concat(threadLocal).Concat(globals).Append("sable_plugin_thread_local").Distinct(StringComparer.Ordinal)) {
             var bytes = Encoding.UTF8.GetByteCount(name) + 1;
             Shared(PluginName(name), $"{PluginName(name)} = linkonce_odr hidden constant [{bytes} x i8] c\"{name}\\00\", align 1");
         }
 
         if (threadLocal.Count > 0 && !defined.Contains("sable_plugin_thread_local")) {
             thunks.Append(Thunk("ptr", "sable_plugin_thread_local", "ptr"));
+        }
+
+        // A patch's globals' slots, filled as its start begins: where the program keeps each.
+        if (patch is not null) {
+            var bind = new StringBuilder("define internal void @\"sable.hot.bind\"() {\nentry:\n");
+            bind.Append($"  %lookup = load ptr, ptr {PluginLookup}, align 8\n");
+            var index = 0;
+            foreach (var name in globals) {
+                Shared(PluginSlot(name), $"{PluginSlot(name)} = linkonce_odr hidden global ptr null, align 8");
+                bind.Append($"  %g{index} = call ptr %lookup(ptr {PluginName(name)})\n  store ptr %g{index}, ptr {PluginSlot(name)}, align 8\n");
+                index++;
+            }
+
+            thunks.Append(bind.Append("  ret void\n}\n"));
+            var start = $"define hidden void {PluginStartName(patch.PluginUnit!)}() {{\nentry:\n";
+            var text = output.ToString();
+            if (!text.Contains(start, StringComparison.Ordinal)) {
+                throw new InvalidOperationException("a patch's unit has no start");
+            }
+
+            output.Clear().Append(text.Replace(start, start + "  call void @\"sable.hot.bind\"()\n", StringComparison.Ordinal));
         }
 
         return output.Append(shared).Append(thunks).ToString();
@@ -225,6 +303,7 @@ public sealed partial class LlvmEmitter {
 
         var parts = SplitParameters(parameters);
         var named = parts.Select(static (p, i) => $"{p} %a{i.ToString(CultureInfo.InvariantCulture)}").ToList();
+        result = string.Join(' ', result.Split(' ', StringSplitOptions.RemoveEmptyEntries).SkipWhile(LinkageWords.Contains));
         var words = result.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         var type = string.Join(' ', words.SkipWhile(ReturnAttributes.Contains));
         var slot = PluginSlot(name);

@@ -342,3 +342,122 @@ void *sable_plugin_thread_local(const char *name) {
     snprintf(message, sizeof message, "a plugin asked for the thread-local '%s', which this program's runtime does not give", name);
     sable_trap(message);
 }
+
+// ---- Hot reload (#324) ---------------------------------------------------------
+
+// A program built for hot reload ('sable build --hot', LlvmEmitter.Hot.cs)
+// calls each function of its own units through a slot, and each such unit
+// registers, as it starts, a table of its slots, of the globals, and of the
+// functions of other units it calls, by name, with its manifest. A patch is
+// the unit compiled again, as a plugin is but bound to the program: what it
+// asks for by name is the program's, from these tables and the runtime's;
+// its own functions it exports by name (sable_hot_functions), and applying
+// it puts each in the program's slot of the name. Code running in an old
+// body runs on in it; every call after goes to the new one. A patch is
+// never unloaded: a frame may be in its code.
+
+typedef struct {
+    const char *name;
+    void *address; // the slot's, or the global's or function's own
+    int64_t slot;
+} SableHotEntry;
+
+enum { HOT_TABLES = 64 };
+
+static struct {
+    const SableHotEntry *entries;
+    int64_t count;
+} hot_tables[HOT_TABLES];
+static int hot_table_count;
+static const char *hot_manifest;
+
+void sable_hot_register(const SableHotEntry *entries, int64_t count, const char *manifest) {
+    if (hot_table_count < HOT_TABLES) {
+        hot_tables[hot_table_count].entries = entries;
+        hot_tables[hot_table_count].count = count;
+        hot_table_count++;
+    }
+
+    hot_manifest = manifest;
+}
+
+static const SableHotEntry *hot_entry(const char *name) {
+    for (int t = 0; t < hot_table_count; t++) {
+        for (int64_t i = 0; i < hot_tables[t].count; i++) {
+            if (strcmp(hot_tables[t].entries[i].name, name) == 0) {
+                return &hot_tables[t].entries[i];
+            }
+        }
+    }
+
+    return NULL;
+}
+
+// What a patch asks for: a Sable function or global of the program's, or of
+// its runtime's.
+void *sable_hot_lookup(const char *name) {
+    if (strncmp(name, "sable.", 6) != 0) {
+        return sable_plugin_lookup(name);
+    }
+
+    const SableHotEntry *entry = hot_entry(name);
+    if (entry == NULL) {
+        static char message[512];
+        snprintf(message, sizeof message, "a patch asked for '%s', which the running program does not have: restart it to see the change", name);
+        sable_trap(message);
+    }
+
+    return entry->slot != 0 ? __atomic_load_n((void **)entry->address, __ATOMIC_ACQUIRE) : entry->address;
+}
+
+// Applies the patch at a path: how many of the program's functions it gave
+// new bodies, or one of the PLUGIN_ failures below 0, with why in
+// sable_plugin_error. Called at a point the program chooses, where nothing
+// it replaces is being given up halfway.
+int64_t sable_hot_apply(const char *path) {
+    if (hot_table_count == 0 || host_symbols == NULL) {
+        plugin_failed("this program was not built for hot reload: 'sable build --hot' builds it so%s%s%s", "", "", "");
+        return PLUGIN_NOT_A_HOST;
+    }
+
+    char *message = NULL;
+    void *library = library_open(path, 0, &message);
+    if (library == NULL) {
+        plugin_failed("'%s' could not be loaded: %s%s", path, message != NULL ? message : "", "");
+        free(message);
+        return PLUGIN_NOT_LOADED;
+    }
+
+    void *manifest = NULL, *start = NULL, *functions = NULL, *count = NULL;
+    if (!library_symbol(library, "sable_plugin_manifest", &manifest, &message) || manifest == NULL
+        || !library_symbol(library, "sable_plugin_start", &start, &message) || start == NULL
+        || !library_symbol(library, "sable_hot_functions", &functions, &message) || functions == NULL
+        || !library_symbol(library, "sable_hot_function_count", &count, &message) || count == NULL) {
+        free(message);
+        library_close(library);
+        plugin_failed("'%s' is not a patch of this program%s%s", path, "", "");
+        return PLUGIN_NOT_A_PLUGIN;
+    }
+
+    if (strcmp(manifest, hot_manifest) != 0) {
+        library_close(library);
+        plugin_failed("'%s' changes more than bodies — a declaration, a type's layout, a signature — or was built by another compiler: restart the program to see it%s%s", path, "", "");
+        return PLUGIN_INCOMPATIBLE;
+    }
+
+    ((void (*)(void *(*)(const char *)))start)(sable_hot_lookup);
+    const struct {
+        const char *name;
+        void *address;
+    } *given = functions;
+    int64_t replaced = 0;
+    for (int64_t i = 0; i < *(const int64_t *)count; i++) {
+        const SableHotEntry *entry = hot_entry(given[i].name);
+        if (entry != NULL && entry->slot != 0) {
+            __atomic_store_n((void **)entry->address, given[i].address, __ATOMIC_RELEASE);
+            replaced++;
+        }
+    }
+
+    return replaced;
+}

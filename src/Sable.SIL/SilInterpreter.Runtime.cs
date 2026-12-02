@@ -91,6 +91,10 @@ public sealed partial class SilInterpreter {
             case "callable_image":
                 return 0L;
 
+            case "hot_apply":
+                _pluginError = RawCText("the interpreter applies no patches: build the program with --hot");
+                return -5L;
+
             // macOS's product version and Windows's, as the runtime reads
             // them (runtime/platform.c); no other system has versions to ask.
             case "os_version_at_least": {

@@ -1976,6 +1976,53 @@ The key computation (`unit graph`) takes 33 ms against 28 ms before.
 `IncrementalTests.AnInterfaceChangeRecompilesOnlyTheUnitsThatUseWhatChanged`
 holds the counts.
 
+### Hot reload (#324)
+
+`sable run --hot file.sb` runs the program built for hot reload and, each
+time the file is saved, builds a patch of it, which the program applies
+where it calls `HotReload.applyPending()` (`Sable.Interop`): a game between
+frames, a server between requests. A function's new body runs from the next
+call on; one running finishes in its old body.
+
+- *Through slots, not patched code.* A program built with `--hot` calls each
+  function its own units own through a stub of its name, which jumps to what
+  a slot holds — the body, at first — so every call, closure, vtable and
+  witness table reaches it through the slot (src/Sable.CodeGen/LlvmEmitter.Hot.cs).
+  A reload writes another body's address there: data, which every platform
+  lets a program write, where code patched in place is refused on macOS.
+- *A patch is the unit compiled again* (`--emit patch`), as a plugin is
+  (docs/06 §6.3, "Plugins") but bound to the running program: the runtime,
+  the functions of other units and every global are the program's, found by
+  name in the table each hot unit registers as it starts
+  (`sable_hot_register`); its own functions are exported by name and put in
+  the program's slots (`sable_hot_apply`, runtime/plugins.c). Its types'
+  records are its own, known by name as any image's are. A patch is never
+  unloaded, as a frame may be in it.
+- *Bodies only.* A patch carries the manifest of the program's files —
+  their interfaces, the declarations' shapes — and one that differs (a
+  signature, a type's fields, a new global) is refused, `PluginError.Incompatible`:
+  the program has to restart to see it. Migrating state across a layout
+  change, which the issue names next, is not built. Nor is a generic
+  function's instance replaced, nor a closure made before the patch: each
+  keeps the body it was made of. A change that calls a function of the
+  library the program never linked traps when it is called.
+- *Measured* (Windows x64, a shared machine under load, a 40-line program
+  importing Sable.Concurrency, Sable.Interop, Sable.IO and Sable.Time, from
+  the save to the program printing what the new body returns): 514–576 ms
+  with `sable run --hot -g`, of which the patch's build is about 500 ms,
+  and 575–649 ms with lldb attached to the program;
+  946–970 ms without `-g`, where clang optimises the unit. `sable run --hot`
+  keeps the compiler in its process, so a patch costs the unit's lowering,
+  compile and link alone: the libraries are the program's, compiled once,
+  and a patch lowers no global's initialiser (`SilGen`'s `patch`), which
+  halved it. A cold `sable build --emit patch` costs more: the process's
+  start and its first lowering.
+- *With a debugger.* A `-g` program run under lldb, with a breakpoint on a
+  function, stops in the patch's body once it is applied — lldb adds the
+  patch's location to the breakpoint as it loads, and shows the new line —
+  and the slot's stub is a tail call, so it is no frame of its own
+  (Windows, CodeView; macOS and Linux, DWARF, not tried).
+
 ### The query engine: what is left
 
 The cache above is a query engine with its memo tables on disk and its

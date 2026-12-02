@@ -139,6 +139,20 @@ public sealed record BuildSettings(string Profile, bool Optimise, string? DebugD
 
     public bool Plugin => PluginManifest is not null;
 
+    /// <summary>
+    ///     A program built for hot reload (#324), with its manifest: its own
+    ///     units call their functions through slots a patch may fill
+    ///     (<see cref="LlvmEmitter" />, LlvmEmitter.Hot.cs). Null for any other.
+    /// </summary>
+    public string? HotManifest { get; init; }
+
+    /// <summary>
+    ///     A patch of a program built for hot reload (#324): its own units,
+    ///     compiled as a plugin's but bound to the program, which has the
+    ///     rest; <see cref="PluginManifest" /> is the manifest it is checked by.
+    /// </summary>
+    public bool HotPatch { get; init; }
+
     /// <summary>Built without reflection (docs/06 §6.1): <c>Mirror</c> and <c>TypeInfo</c> are refused, and field descriptors have no names.</summary>
     public bool DenyReflection { get; init; }
 
@@ -176,12 +190,15 @@ public sealed record BuildSettings(string Profile, bool Optimise, string? DebugD
     ///     are built with stays as the profile says: exclusivity, overflow,
     ///     ARC, and <c>DEBUG</c>, and with it <c>assert</c>.
     /// </summary>
-    public BuildSettings ForLibrary => Optimise ? this : this with {
+    public BuildSettings ForLibrary => (Optimise ? this : this with {
         Optimise = true,
         OptimisedProgram = false,
         DebugAssertions = DebugAssertions,
         Native = Native with { OptLevel = LibraryOptLevel, Lto = LtoMode.Off },
-    };
+    }) is var library && library.HotPatch
+        // A patch links no library: the program's are what it calls, compiled as the program's were.
+        ? library with { PluginManifest = null, HotPatch = false }
+        : library;
 
     /// <summary>Whether the program is optimised, whatever a library's own unit is (<see cref="Sable.SIL.SilGen.UseOptimised" />): its units agree on it.</summary>
     public bool OptimisedProgram {
@@ -289,7 +306,7 @@ public static class IncrementalBuild {
             _ = Toolchain;
         }
 
-        var settingsKey = $"{CacheVersion}|{Toolchain}|{settings.Profile}|opt={settings.Optimise}|debug={settings.DebugDirectory}|exclusivity={settings.Exclusivity}|overflow={settings.OverflowChecks}|whole={settings.Whole}|deny-reflection={settings.DenyReflection}|arc={settings.ArcChecks}|sil={settings.SilLevel}|debug-assertions={settings.DebugAssertions}|native={settings.Native.Key}|library={settings.Library}|generics={SilGen.Generics}";
+        var settingsKey = $"{CacheVersion}|{Toolchain}|{settings.Profile}|opt={settings.Optimise}|debug={settings.DebugDirectory}|exclusivity={settings.Exclusivity}|overflow={settings.OverflowChecks}|whole={settings.Whole}|deny-reflection={settings.DenyReflection}|arc={settings.ArcChecks}|sil={settings.SilLevel}|debug-assertions={settings.DebugAssertions}|native={settings.Native.Key}|library={settings.Library}|generics={SilGen.Generics}|plugin={settings.Plugin}|hot={settings.HotManifest is not null}|patch={settings.HotPatch}";
 
         // ---- Read and hash every file --------------------------------------
         string[][] texts;
@@ -725,8 +742,9 @@ public static class IncrementalBuild {
             foreach (var unit in stale) {
                 var leads = settings.Library is not null && ReferenceEquals(unit, own[0]);
                 IReadOnlyList<LibraryInterface> before = [..compiled.Where(c => !ReferenceEquals(c.Key, unit)).Select(static c => c.Value)];
-                var lowered = Lower(compilation, index, unit.Trees, unit.IsLibrary, leads, unit.IsLibrary ? settings.ForLibrary : settings, embedded, timings, before,
-                    pluginUnit: settings.Plugin ? unit.Name : null);
+                // A patch sets up no global: the program's are live.
+                var lowered = Lower(compilation, index, unit.Trees, unit.IsLibrary, leads && !settings.HotPatch, unit.IsLibrary ? settings.ForLibrary : settings, embedded, timings, before,
+                    pluginUnit: settings.Plugin && !(settings.HotPatch && unit.IsLibrary) ? unit.Name : null, hot: unit.IsLibrary ? null : settings.HotManifest, patch: settings.HotPatch && !unit.IsLibrary);
 
                 if (lowered.Alone) {
                     // A unit sees less than the whole program: what it reports,
@@ -800,11 +818,14 @@ public static class IncrementalBuild {
             // that loads plugins: its runtime's symbols, for them.
             List<string> host = [];
             if (settings.PluginManifest is { } manifest) {
-                var glue = LlvmEmitter.PluginGlue(manifest, [standard.Name, ..own.Skip(1).Reverse().Select(static u => u.Name), own[0].Name], target);
+                // A patch has its own units alone: the program has the rest.
+                var glue = LlvmEmitter.PluginGlue(manifest, settings.HotPatch
+                    ? [..own.Skip(1).Reverse().Select(static u => u.Name), own[0].Name]
+                    : [standard.Name, ..own.Skip(1).Reverse().Select(static u => u.Name), own[0].Name], target);
                 var gluePath = Path.Combine(objects, "plugin-" + Hash(glue)[..16] + (target.Platform == NativePlatform.Windows ? ".obj" : ".o"));
                 var compiledGlue = File.Exists(gluePath) ? new NativeBuildResult(true, "") : NativeObjects.CompileIr(glue, gluePath, settings.Native);
                 link = compiledGlue.Succeeded
-                    ? NativeObjects.LinkLibrary([gluePath, ..units.Select(static u => u.Linked)], executable, LibraryKind.Dynamic, settings.Native, Path.Combine(cacheDirectory, "thinlto"))
+                    ? NativeObjects.LinkLibrary([gluePath, ..units.Where(u => !settings.HotPatch || !u.IsLibrary).Select(static u => u.Linked)], executable, LibraryKind.Dynamic, settings.Native, Path.Combine(cacheDirectory, "thinlto"))
                     : compiledGlue;
                 return link.Succeeded
                     ? new(true, [], "incremental", stale.Count, units.Count - stale.Count) { Warnings = warnings }
@@ -1020,7 +1041,8 @@ public static class IncrementalBuild {
     /// <param name="libraries">The library units lowered or kept before this one, whose generic code compiled once it calls in their archives.</param>
     static LoweredUnit Lower(
         Compilation compilation, SilProgram index, IReadOnlyList<SyntaxTree> trees, bool library, bool leads, BuildSettings settings,
-        IReadOnlyDictionary<string, string> embedded, BuildTimings? timings, IReadOnlyList<LibraryInterface>? libraries = null, string? pluginUnit = null
+        IReadOnlyDictionary<string, string> embedded, BuildTimings? timings, IReadOnlyList<LibraryInterface>? libraries = null, string? pluginUnit = null,
+        string? hot = null, bool patch = false
     ) {
         var owned = trees.ToHashSet();
         SilModule module;
@@ -1032,8 +1054,10 @@ public static class IncrementalBuild {
                 Libraries = [..(libraries ?? []).Select(static l => l.CompiledGenerics())],
             };
             using var optimised = SilGen.UseOptimised(settings.OptimisedProgram);
-            (module, lowering) = SilGen.LowerUnit(compilation, unit, index, denyReflection: settings.DenyReflection, library: leads);
+            (module, lowering) = SilGen.LowerUnit(compilation, unit, index, denyReflection: settings.DenyReflection, library: leads, patch: patch);
             module.PluginUnit = pluginUnit;
+            module.HotManifest = hot;
+            module.HotPatch = patch;
             // A library's interface keeps the SIL other units may copy.
             sil = library && lowering.Count == 0 ? LibraryInterface.InlinableSil(module, module.Unit!) : null;
 

@@ -667,6 +667,7 @@ public sealed partial class LlvmEmitter {
                                 declare ptr @sable_file_metadata(i64, ptr)
                                 declare zeroext i1 @sable_file_close(i64)
                                 declare i64 @sable_file_standard(i64)
+                                declare void @sable_file_flush_standard(i64)
                                 declare zeroext i1 @sable_file_copy(ptr, ptr, i1 zeroext)
                                 declare ptr @sable_fs_metadata(ptr, i1 zeroext, ptr)
                                 declare zeroext i1 @sable_fs_set_permissions(ptr, i64)
@@ -6791,6 +6792,10 @@ public sealed partial class LlvmEmitter {
 
                 case "file_metadata":
                     Line($"{Result()} = call ptr @sable_file_metadata(i64 {operands[0]}, ptr {module.ArrayMetadata(new ArrayType(SilType.Int))})");
+                    return;
+
+                case "file_flush_standard":
+                    Line($"call void @sable_file_flush_standard(i64 {operands[0]})");
                     return;
 
                 case "file_standard":

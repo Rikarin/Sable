@@ -407,14 +407,14 @@ SableArray *sable_file_read(int64_t file, int64_t most, int64_t offset, const Sa
 // offset: how many, or -1.
 int64_t sable_file_write(int64_t file, const SableArray *buffer, int64_t start, int64_t count, int64_t offset) {
     FileError *error = file_error_cleared();
-    if (count == 0) {
-        return 0;
-    }
-
     if (is_standard(file, 1)) {
         fflush(stdout);
     } else if (is_standard(file, 2)) {
         fflush(stderr);
+    }
+
+    if (count == 0) {
+        return 0;
     }
 
     return file_write(file, slice_bytes(buffer, start), count, offset, error);

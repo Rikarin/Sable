@@ -3540,6 +3540,7 @@ public static class SilBuiltins {
         Add("file_metadata", new ArrayType(SilType.Int), SilType.Int);
         Add("file_close", SilType.Bool, SilType.Int);
         Add("file_standard", SilType.Int, SilType.Int);
+        Add("file_flush_standard", SilType.Unit, SilType.Int);
         Add("file_copy", SilType.Bool, SilType.String, SilType.String, SilType.Bool);
         Add("file_canonical", SilType.String, SilType.String);
         Add("file_map", new ArrayType(SilType.U8), SilType.Int, SilType.Int, SilType.Int);

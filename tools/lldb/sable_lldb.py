@@ -886,21 +886,15 @@ OBJECT_DEPTH_LIMIT = 16
 
 
 def _value_depth(valobj):
-    # A value's parents end in an invalid one, or, in some lldbs, come round
-    # again (a synthetic value's parent is the value it stands for, whose
-    # parent is the synthetic one): a parent seen before ends the walk, or
-    # every object would be taken for one too deep to show.
-    depth = 0
-    seen = set([valobj.GetID()])
-    parent = valobj.GetParent()
-    while parent is not None and parent.IsValid() and depth <= OBJECT_DEPTH_LIMIT * 4:
-        identity = parent.GetID()
-        if identity in seen:
-            break
-        seen.add(identity)
-        depth += 1
-        parent = parent.GetParent()
-    return depth
+    # Counted in the value's expression path ('n.$object->next...'), one for
+    # each member or pointee taken, as lldb itself builds it. A walk of the
+    # value's parents through SBValue is not: lldb 18 hands back a parent
+    # wrapped as a dynamic or synthetic value again, and every object was
+    # taken for one too deep to show.
+    stream = lldb.SBStream()
+    valobj.GetExpressionPath(stream)
+    path = stream.GetData() or ""
+    return path.count(".") + path.count("->") + path.count("[")
 
 
 class ObjectProvider(object):

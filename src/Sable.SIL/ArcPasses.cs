@@ -542,7 +542,11 @@ public sealed class BorrowLoads : ISilPass {
             // A closure's release runs what releasing its context runs: nothing, for a context of no deinit or none.
             DestroyValueInst { Value: PartialApplyInst closure } => module is null || closure.Context is { } context && module.MayRunDeinit(context.Type),
             DestroyValueInst destroy => module is null || module.MayRunDeinit(destroy.Value.Type),
-            DeallocStackInst or AllocStackInst or PartialApplyInst => false,
+            DeallocStackInst or AllocStackInst or PartialApplyInst or AllocRefInst => false,
+            // The first value of a field of an object made since the value was read, as a closure's context
+            // is filled: no storage that was there to read, and nothing released (#481).
+            StoreInst { Kind: StoreKind.Init, Address: RefElementAddrInst { Reference: AllocRefInst made } }
+                when borrowed is SilInstruction read && made.Block == read.Block && made.Block.Instructions.IndexOf(made) > made.Block.Instructions.IndexOf(read) => false,
             LoadInst { Kind: not LoadKind.Take } or LoadBorrowInst or EndBorrowInst => false,
             IntegerLiteralInst or FloatLiteralInst or StringLiteralInst or FunctionRefInst or MetadataInst => false,
             StructInst or TupleInst or EnumInst or StructExtractInst or TupleExtractInst => false,
@@ -553,8 +557,8 @@ public sealed class BorrowLoads : ISilPass {
                 && (SilBuiltins.RunsWork(builtin.Name) || builtin.Operands.Any(static o => o.Type is AddressType)),
             // A call of a function that writes no field and runs no deinit, nor calls one that may: a class's
             // array lent to it, as 'same(pool, ...)', stays in its field while it runs (BorrowFields.Summarise).
-            ApplyInst { Callee: FunctionRefInst { Function: var callee } } => WritesOf(module, callee) && WritesBorrowed(module, instruction, callee, borrowed, uses),
-            TryApplyInst { Callee: FunctionRefInst { Function: var thrower } } => WritesOf(module, thrower) && WritesBorrowed(module, instruction, thrower, borrowed, uses),
+            ApplyInst { Callee: FunctionRefInst { Function: var callee } } => WritesOf(module, instruction, callee) && WritesBorrowed(module, instruction, callee, borrowed, uses),
+            TryApplyInst { Callee: FunctionRefInst { Function: var thrower } } => WritesOf(module, instruction, thrower) && WritesBorrowed(module, instruction, thrower, borrowed, uses),
             _ => true,
         };
     }
@@ -635,8 +639,10 @@ public sealed class BorrowLoads : ISilPass {
     // The same of what each may write on a way that returns (BorrowFields.SummariseReturning).
     [ThreadStatic] static Dictionary<string, bool>? _returning;
 
-    static bool WritesOf(SilModule? module, string callee) =>
-        module is null || !ReferenceEquals(module, _summarised) || _writes!.GetValueOrDefault(callee, true);
+    // A call of a function that writes only through the closures it is given writes nothing if they write nothing (#481).
+    static bool WritesOf(SilModule? module, SilInstruction call, string callee) =>
+        module is null || !ReferenceEquals(module, _summarised)
+        || _writes!.GetValueOrDefault(callee, true) && !BorrowFields.OnlyThroughQuietClosures(call, callee, _writes!);
 }
 
 /// <summary>

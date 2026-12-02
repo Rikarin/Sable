@@ -161,9 +161,40 @@ public sealed class BorrowFields : ISilPass {
             _ => false,
         };
 
-    /// <summary>For every function, whether it may write an object's field.</summary>
+    /// <summary>
+    ///     For every function, whether it may write an object's field; and
+    ///     of those that may, the ones that write only by calling closures
+    ///     they are lent (<see cref="FieldWrites.ThroughClosures" />).
+    /// </summary>
+    /// <remarks>
+    ///     Those are found from a first summary, which counts every call of
+    ///     a closure as a write, and the summary is then made again with
+    ///     them known: a call of <c>binarySearch(by:)</c> given a closure
+    ///     whose code writes nothing writes nothing (#481). The first
+    ///     summary counts at least the writes of the second, so what writes
+    ///     nothing but its closures' calls under it does under the second.
+    /// </remarks>
     internal static Dictionary<string, bool> Summarise(SilModule module) {
-        var writes = module.Functions.ToDictionary(static f => f.Name, static _ => false);
+        var first = Summarise(module, new FieldWrites());
+        var through = new Dictionary<string, int[]>();
+        foreach (var function in module.Functions) {
+            if (first[function.Name] && function.Blocks.Count > 0 && CalledClosures(function) is { Length: > 0 } called) {
+                var calls = function.Blocks.SelectMany(static b => b.Instructions)
+                    .Where(i => i is not (ApplyInst or TryApplyInst) || !called.Any(k => ReferenceEquals(i.Operands[0], function.Entry.Arguments[k])));
+                if (!MayWrite(module, calls, first, ignoring: null)) {
+                    through[function.Name] = called;
+                }
+            }
+        }
+
+        return through.Count == 0 ? first : Summarise(module, new FieldWrites(through));
+    }
+
+    static FieldWrites Summarise(SilModule module, FieldWrites writes) {
+        foreach (var function in module.Functions) {
+            writes[function.Name] = false;
+        }
+
         for (var changed = true; changed;) {
             changed = false;
             foreach (var function in module.Functions) {
@@ -176,6 +207,46 @@ public sealed class BorrowFields : ISilPass {
 
         return writes;
     }
+
+    /// <summary>
+    ///     The parameters of a function that are closures it is lent and
+    ///     only calls — never stores, hands on, or calls with themselves —
+    ///     where it calls one; none, if any closure it is lent is used so.
+    /// </summary>
+    static int[] CalledClosures(SilFunction function) {
+        var called = new List<int>();
+        var uses = new Uses(function);
+        var parameters = function.Entry.Arguments;
+        for (var k = 0; k < parameters.Count; k++) {
+            if (parameters[k].Type is not ThickFunctionType) {
+                continue;
+            }
+
+            var users = uses.Of(parameters[k]);
+            if (function.Type.IsOwned(k)
+                || users.Any(u => u is not (ApplyInst or TryApplyInst) || !ReferenceEquals(u.Operands[0], parameters[k]) || u.Operands.Skip(1).Contains(parameters[k]))) {
+                return [];
+            }
+
+            if (users.Count > 0) {
+                called.Add(k);
+            }
+        }
+
+        return [..called];
+    }
+
+    /// <summary>
+    ///     Whether a call of a function that may write writes only through
+    ///     closures it is given whose code writes nothing: each a closure
+    ///     made where it is called, of a function known not to write. Its
+    ///     context, lent to that code, is all of the caller's it reaches.
+    /// </summary>
+    internal static bool OnlyThroughQuietClosures(SilInstruction call, string callee, Dictionary<string, bool> writes) =>
+        writes is FieldWrites { ThroughClosures: var through } && through.TryGetValue(callee, out var parameters)
+        && parameters.All(k => k + 1 < call.Operands.Count
+            && call.Operands[k + 1] is PartialApplyInst { Function: FunctionRefInst code }
+            && !writes.GetValueOrDefault(code.Function, true));
 
     /// <summary>
     ///     For every function, whether it may write an object's field or run a
@@ -301,7 +372,8 @@ public sealed class BorrowFields : ISilPass {
 
                 case ApplyInst { Callee: var callee }:
                 case TryApplyInst { Callee: var tryCallee } when (callee = tryCallee) is not null:
-                    if (callee is not FunctionRefInst reference || writes.GetValueOrDefault(reference.Function, true)) {
+                    if (callee is not FunctionRefInst reference
+                        || writes.GetValueOrDefault(reference.Function, true) && !OnlyThroughQuietClosures(instruction, reference.Function, writes)) {
                         return true;
                     }
 
@@ -311,4 +383,13 @@ public sealed class BorrowFields : ISilPass {
 
         return false;
     }
+}
+
+/// <summary>
+///     What each function may write (<see cref="BorrowFields.Summarise" />),
+///     with the functions that write only by calling closures they are lent,
+///     and which of their parameters those are.
+/// </summary>
+sealed class FieldWrites(Dictionary<string, int[]>? throughClosures = null) : Dictionary<string, bool> {
+    public IReadOnlyDictionary<string, int[]> ThroughClosures { get; } = throughClosures ?? [];
 }

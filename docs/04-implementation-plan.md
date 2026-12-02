@@ -908,7 +908,10 @@ literal in its frame, so the arrays' change leaves these as they are.
       (shapes: 903K to 2.6K); a field read across a call that writes only
       on its way to stopping the program — a precondition, inlined or not —
       borrowed rather than copied (`BorrowLoads`, #407: a CSS selector
-      matcher generic over its class store, 143K retains a pass to 1);
+      matcher generic over its class store, 143K retains a pass to 1), and
+      across a call that writes only through the closures it is lent, given
+      closures whose code writes nothing (#481: `binarySearch(by:)` of a
+      field, 1,024 retains a pass to 0);
       `return result` a move; and an optional class
       reference one nullable word rather than a tag and a payload. The C
       ports in `benchmarks/programs` — same allocations, checks and output — are

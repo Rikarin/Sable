@@ -1281,4 +1281,64 @@ public sealed class ArcTests {
             Assert.Contains("retains 2,", stats, StringComparison.Ordinal);
         }
     }
+
+    [Fact]
+    // #481: binarySearch(by:) given a closure that captures a key, of an
+    // array in a field of self: the call writes only through the closure,
+    // whose code writes nothing, so the array is borrowed for it, not
+    // retained; the context is in the frame, with no header to destroy.
+    public void AClosureThatWritesNothingLeavesTheFieldItSearchesBorrowed() {
+        var source = Program(
+            """
+            var probes = 0
+
+            final class Table {
+                var names: Int[>..] = []
+
+                init() {
+                    var at = 0
+                    while at < 32 {
+                        names.append(at * 3)
+                        at += 1
+                    }
+                }
+
+                fn byClosure(_ key: Int) -> Int? => names.binarySearch(by: (held: Int) => held.compare(key)).ok
+
+                fn byCounting(_ key: Int) -> Int? =>
+                    names.binarySearch(by: (held: Int) => {
+                        probes += 1
+                        return held.compare(key)
+                    }).ok
+            }
+            """,
+            """
+                let table = Table()
+                var hits = 0
+                var key = 0
+                while key < 1000 {
+                    if table.byClosure(key % 96) != none {
+                        hits += 1
+                    }
+                    key += 1
+                }
+                print(hits)
+                print((table.byCounting(9) ?? -1) * 100 + (table.byCounting(10) ?? -1) + probes * 1000)
+            """
+        );
+        Assert.Equal("334\n12299\n", AssertAgree(source).Stdout);
+
+        foreach (var level in new[] { "1", "2", "z" }) {
+            var ir = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "test.sb"))], optimised: true, optLevel: level).LlvmIr!;
+            var body = Regex.Match(ir, @"define [^\n]*@""sable\.Test\.Table\.byClosure""[^\n]*\{\n(.*?)\n\}", RegexOptions.Singleline);
+            Assert.True(body.Success, $"-O{level}: no byClosure in\n{ir}");
+            Assert.DoesNotMatch(@"sable\.retain|sable\.release|sable_destroy", body.Groups[1].Value);
+        }
+
+        if (CanBuild) {
+            // Only 'byCounting', whose closure writes a global, retains the array, once a call.
+            var stats = BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" }).Stderr;
+            Assert.Contains("retains 2,", stats, StringComparison.Ordinal);
+        }
+    }
 }

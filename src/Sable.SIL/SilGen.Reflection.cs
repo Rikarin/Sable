@@ -32,8 +32,12 @@ public sealed partial class SilGen {
     /// <summary>How many levels deep a description follows a value before writing '...': objects may form cycles.</summary>
     const int ReflectionDepth = 8;
 
-    /// <summary>The functions synthesised so far, by question and type.</summary>
-    readonly Dictionary<(string Question, TypeSymbol Type), string> _reflectors = [];
+    /// <summary>
+    ///     The functions synthesised so far, by question and type, and by the
+    ///     layout the value has where it is not the type's own (null): a field
+    ///     of a generic class stored as its unspecialised definition lays it out.
+    /// </summary>
+    readonly Dictionary<(string Question, TypeSymbol Type, SilType? Layout), string> _reflectors = [];
 
     /// <summary>
     ///     True for a member <c>Sable.Core</c> or <c>Sable.Interop</c> declares
@@ -383,13 +387,20 @@ public sealed partial class SilGen {
     ///     time it is asked. Boxing the parts lowers a conversion of each to
     ///     <c>any Any</c>, which wants the call's place in the source: <paramref name="site" />.
     /// </summary>
-    string? Reflector(string question, TypeSymbol type, (SyntaxNode At, SourceText Text)? site = null) {
-        if (_reflectors.TryGetValue((question, type), out var known)) {
-            return known;
-        }
+    string? Reflector(string question, TypeSymbol type, (SyntaxNode At, SourceText Text)? site = null) =>
+        Lower(type) is { } lowered ? Reflector(question, type, lowered, site) : null;
 
-        if (Lower(type) is not { } lowered) {
-            return null;
+    /// <summary>
+    ///     <see cref="Reflector(string, TypeSymbol, ValueTuple{SyntaxNode, SourceText}?)" />
+    ///     for a value of the type laid out as <paramref name="lowered" />,
+    ///     which may not be the type's own lowering: a class field of type
+    ///     <c>((T) -&gt; T)?</c> keeps <c>T</c> hidden in <c>Box&lt;Int&gt;</c>
+    ///     when generics are not specialised.
+    /// </summary>
+    string Reflector(string question, TypeSymbol type, SilType lowered, (SyntaxNode At, SourceText Text)? site = null) {
+        var layout = lowered.Equals(Lower(type)) ? null : lowered;
+        if (_reflectors.TryGetValue((question, type, layout), out var known)) {
+            return known;
         }
 
         var name = $"$reflect.{question}${Sanitise(type.ToDisplayString())}";
@@ -398,7 +409,7 @@ public sealed partial class SilGen {
         }
 
         var function = new SilFunction(name, ReflectorType(question, lowered, BoxesType()));
-        _reflectors[(question, type)] = name;
+        _reflectors[(question, type, layout)] = name;
         _module.Add(function);
 
         var s = new Synthesis(function);
@@ -450,7 +461,7 @@ public sealed partial class SilGen {
     ///     own would be. It borrows the value and gives the box.
     /// </summary>
     string? Boxer(TypeSymbol type, ExistentialTypeSymbol anyAny, (SyntaxNode At, SourceText Text) site) {
-        if (_reflectors.TryGetValue(("box", type), out var known)) {
+        if (_reflectors.TryGetValue(("box", type, null), out var known)) {
             return known;
         }
 
@@ -465,7 +476,7 @@ public sealed partial class SilGen {
         }
 
         var function = new SilFunction(name, signature);
-        _reflectors[("box", type)] = name;
+        _reflectors[("box", type, null)] = name;
         var at = site.At;
         var boxed = new BoundConversion(at, anyAny, new BoundParameterAccess(at, symbol.Parameters[0]), ConversionKind.Existential);
         new FunctionLowering(this, symbol, function, site.Text, TypeSubstitution.Empty).Lower(new BoundBlock(at, [], [new BoundReturn(at, boxed)]));
@@ -509,7 +520,9 @@ public sealed partial class SilGen {
             return s.Emit(new ApplyInst(describer, SilType.String, value, depth));
         }
 
-        if (ShapeOf(type, lowered) == Shape.Opaque || Reflector("describe", type) is not { } describe) {
+        // The value as it is laid out, which a field of a generic class not
+        // specialised need not be as its type alone would be.
+        if (ShapeOf(type, lowered) == Shape.Opaque || Reflector("describe", type, lowered) is not { } describe) {
             return s.Text($"<{type.ToDisplayString()}>");
         }
 
@@ -733,7 +746,7 @@ public sealed partial class SilGen {
     ///     methods, cases, conformances and attributes, all constants.
     /// </summary>
     string? TypeInfoBuilder(NamedTypeSymbol type, StructType info) {
-        if (_reflectors.TryGetValue(("info", type), out var known)) {
+        if (_reflectors.TryGetValue(("info", type, null), out var known)) {
             return known;
         }
 
@@ -823,7 +836,7 @@ public sealed partial class SilGen {
         }
 
         s.Emit(new ReturnInst(s.Emit(new StructInst(info, made))));
-        _reflectors[("info", type)] = name;
+        _reflectors[("info", type, null)] = name;
         _module.Add(function);
         return name;
     }

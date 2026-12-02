@@ -2312,4 +2312,34 @@ public sealed partial class UnspecialisedGenericTests {
                 print(Holder<U8>.optional())
                 print(Uses<U16>.width())
             """);
+
+    /// <summary>
+    ///     A generic class's optional closure field is stored as the class's
+    ///     own definition has it, its <c>T</c> hidden: describing an array of
+    ///     <c>Box&lt;Int&gt;</c> writes the field as laid out (#492).
+    /// </summary>
+    [Fact]
+    public void DescribingAGenericClassWithAnOptionalClosureFieldReadsItAsStored() =>
+        Prints(
+            "[Box<Int>(coercion: none, each: none), Box<Int>(coercion: <(Int) -> Int>, each: none)]\n2\n",
+            """
+            final class Box<T: Equatable> {
+                let coercion: ((T) -> T)?
+                let each: ((Int, T, T) -> Void)?
+
+                init(coerce: ((T) -> T)? = none) {
+                    coercion = coerce
+                    each = none
+                }
+
+                fn apply(_ value: T) -> T => coercion?(value) ?? value
+            }
+            """,
+            """
+                var all: Box<Int>[>..] = []
+                all.append(Box<Int>())
+                all.append(Box<Int>(coerce: { x in x + 1 }))
+                print(Reflect.describe(all))
+                print(all[1].apply(1))
+            """);
 }

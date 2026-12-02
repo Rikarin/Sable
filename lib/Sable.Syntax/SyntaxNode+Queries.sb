@@ -1,0 +1,260 @@
+module Sable.Syntax
+
+// What is under a node, gone through lazily: no array of the whole tree is
+// made, only the path from the node down to where the walk is.
+
+extension SyntaxNode {
+    /// The nodes under it, in the order of the text, each before what is in
+    /// it. With a span, only those whose full span meets it (touching it
+    /// counts); with `descendInto`, only into the nodes it says, itself
+    /// among them.
+    ///
+    /// ```sable
+    /// let sum = GreenNode.node(21, [GreenNode.node(22, [GreenNode.token(1, "a")]), GreenNode.token(2, "+"), GreenNode.node(22, [GreenNode.token(1, "b")])])
+    /// let root = SyntaxNode(GreenNode.node(20, [sum, GreenNode.token(3, ";")]))
+    /// assert(root.descendantNodes().map({ $0.kind }) == [21, 22, 22])
+    /// assert(root.descendantNodes(within: TextSpan(start: 2, length: 1)).map({ $0.kind }) == [21, 22])
+    /// assert(root.descendantNodes(descendInto: { $0.kind != 21 }).map({ $0.kind }) == [21])
+    /// ```
+    public fn descendantNodes(within span: TextSpan? = none, descendInto: ((SyntaxNode) -> Bool)? = none) -> SyntaxNodeSequence {
+        return SyntaxNodeSequence(root: self, span: span, descendInto: descendInto, includingSelf: false)
+    }
+
+    /// It and the nodes under it, as `descendantNodes` gives them.
+    ///
+    /// ```sable
+    /// let root = SyntaxNode(GreenNode.node(20, [GreenNode.node(21, [GreenNode.token(1, "a")])]))
+    /// assert(root.descendantNodesAndSelf().map({ $0.kind }) == [20, 21])
+    /// ```
+    public fn descendantNodesAndSelf(within span: TextSpan? = none, descendInto: ((SyntaxNode) -> Bool)? = none) -> SyntaxNodeSequence {
+        return SyntaxNodeSequence(root: self, span: span, descendInto: descendInto, includingSelf: true)
+    }
+
+    /// The nodes and tokens under it, in the order of the text, each node
+    /// before what is in it.
+    ///
+    /// ```sable
+    /// let root = SyntaxNode(GreenNode.node(20, [GreenNode.node(21, [GreenNode.token(1, "a")]), GreenNode.token(2, ";")]))
+    /// assert(root.descendants().map({ $0.kind }) == [21, 1, 2])
+    /// ```
+    public fn descendants(within span: TextSpan? = none, descendInto: ((SyntaxNode) -> Bool)? = none) -> SyntaxElementSequence {
+        return SyntaxElementSequence(root: self, span: span, descendInto: descendInto)
+    }
+
+    /// The tokens under it, in order, the missing ones among them.
+    ///
+    /// ```sable
+    /// let x = GreenNode.token(1, "x", trailing: [GreenNode.trivia(9, " ")])
+    /// let root = SyntaxNode(GreenNode.node(20, [GreenNode.node(21, [x]), GreenNode.token(2, "+"), GreenNode.token(1, "y")]))
+    /// assert(root.descendantTokens().map({ $0.text }) == ["x", "+", "y"])
+    /// assert(root.descendantTokens(within: TextSpan(start: 3, length: 1)).map({ $0.text }) == ["+", "y"])
+    /// assert(root.descendantTokens(descendInto: { $0.kind != 21 }).map({ $0.text }) == ["+", "y"])
+    /// ```
+    public fn descendantTokens(within span: TextSpan? = none, descendInto: ((SyntaxNode) -> Bool)? = none) -> SyntaxTokenSequence {
+        return SyntaxTokenSequence(root: self, span: span, descendInto: descendInto)
+    }
+
+    /// The trivia of the tokens under it, in order: each token's leading
+    /// trivia, then its trailing.
+    ///
+    /// ```sable
+    /// let x = GreenNode.token(1, "x", leading: [GreenNode.trivia(8, "#c\n")], trailing: [GreenNode.trivia(9, " ")])
+    /// let root = SyntaxNode(GreenNode.node(20, [x, GreenNode.token(2, "+", trailing: [GreenNode.trivia(9, "  ")])]))
+    /// assert(root.descendantTrivia().map({ $0.text }) == ["#c\n", " ", "  "])
+    /// assert(root.descendantTrivia(within: TextSpan(start: 6, length: 1)).map({ $0.span.start }) == [6])
+    /// ```
+    public fn descendantTrivia(within span: TextSpan? = none, descendInto: ((SyntaxNode) -> Bool)? = none) -> SyntaxTriviaSequence {
+        return SyntaxTriviaSequence(root: self, span: span, descendInto: descendInto)
+    }
+
+    /// The piece of trivia that has the offset, or none where a token's
+    /// text or nothing of it is.
+    ///
+    /// ```sable
+    /// let x = GreenNode.token(1, "x", leading: [GreenNode.trivia(9, "  ")], trailing: [GreenNode.trivia(8, "#c")])
+    /// let root = SyntaxNode(GreenNode.node(20, [x]))
+    /// assert(root.trivia(at: 1)!.kind == 9)
+    /// assert(root.trivia(at: 4)!.text == "#c")
+    /// assert(root.trivia(at: 2) == none)
+    /// ```
+    public fn trivia(at offset: Int) -> SyntaxTrivia? {
+        guard let token = token(at: offset) else {
+            return none
+        }
+
+        var at = token.position
+        for piece in token.green.leadingTrivia {
+            if offset >= at && offset < at + piece.width {
+                return SyntaxTrivia(green: piece, position: at)
+            }
+
+            at += piece.width
+        }
+
+        at = token.span.end
+        for piece in token.green.trailingTrivia {
+            if offset >= at && offset < at + piece.width {
+                return SyntaxTrivia(green: piece, position: at)
+            }
+
+            at += piece.width
+        }
+
+        return none
+    }
+
+    /// The nearest node it is in, or it itself if `includingSelf`, that is
+    /// of the view: Roslyn's `FirstAncestorOrSelf<T>`.
+    ///
+    /// ```sable
+    /// struct Sum: SyntaxView {
+    ///     let node: SyntaxNode
+    ///     static fn cast(_ node: SyntaxNode) -> Sum? => node.kind == 21 ? Sum { node: node } : none
+    /// }
+    /// let root = SyntaxNode(GreenNode.node(20, [GreenNode.node(21, [GreenNode.node(22, [GreenNode.token(1, "a")])])]))
+    /// let inner = root.node(covering: TextSpan(start: 0, length: 1))!
+    /// assert(inner.firstAncestor(Sum.self)!.node.kind == 21)
+    /// assert(inner.firstAncestor(Sum.self, includingSelf: true)!.node.kind == 21)
+    /// assert(root.firstAncestor(Sum.self) == none)
+    /// ```
+    public fn firstAncestor<V: SyntaxView>(_ view: V.Type, includingSelf: Bool = false) -> V? {
+        var node: SyntaxNode? = includingSelf ? self : parent
+        while let at = node {
+            if let found = V.cast(at) {
+                return found
+            }
+
+            node = at.parent
+        }
+
+        return none
+    }
+
+    /// The nearest node it is in, or it itself if `includingSelf`, that the
+    /// test holds for.
+    ///
+    /// ```sable
+    /// let root = SyntaxNode(GreenNode.node(20, [GreenNode.node(21, [GreenNode.node(22, [GreenNode.token(1, "a")])])]))
+    /// let inner = root.node(covering: TextSpan(start: 0, length: 1))!
+    /// assert(inner.firstAncestor(where: { $0.kind == 20 })! == root)
+    /// assert(inner.firstAncestor(includingSelf: true, where: { $0.kind > 21 })! == inner)
+    /// ```
+    public fn firstAncestor(includingSelf: Bool = false, where test: (SyntaxNode) -> Bool) -> SyntaxNode? {
+        var node: SyntaxNode? = includingSelf ? self : parent
+        while let at = node {
+            if test(at) {
+                return at
+            }
+
+            node = at.parent
+        }
+
+        return none
+    }
+}
+
+extension SyntaxToken {
+    /// The nearest node it is in that is of the view.
+    ///
+    /// ```sable
+    /// struct Word: SyntaxView {
+    ///     let node: SyntaxNode
+    ///     static fn cast(_ node: SyntaxNode) -> Word? => node.kind == 21 ? Word { node: node } : none
+    /// }
+    /// let root = SyntaxNode(GreenNode.node(20, [GreenNode.node(21, [GreenNode.token(1, "a")])]))
+    /// assert(root.token(at: 0)!.firstAncestor(Word.self)!.node.kind == 21)
+    /// ```
+    public fn firstAncestor<V: SyntaxView>(_ view: V.Type) -> V? {
+        guard let up = parent else {
+            return none
+        }
+
+        return up.firstAncestor(view, includingSelf: true)
+    }
+}
+
+// Where a walk is in one node: the next of its slots, and where that starts.
+struct SyntaxWalkFrame {
+    let node: SyntaxNode
+    var slot: Int
+    var at: Int
+}
+
+// A walk through what is under a node, in the order of the text, each node
+// before what is in it: only the path down to where it is is kept.
+struct SyntaxWalk {
+    var stack: SyntaxWalkFrame[>..] = []
+    let span: TextSpan?
+    let descendInto: ((SyntaxNode) -> Bool)?
+    let nodesOnly: Bool
+
+    init(_ root: SyntaxNode, span: TextSpan?, descendInto: ((SyntaxNode) -> Bool)?, nodesOnly: Bool) {
+        self.span = span
+        self.descendInto = descendInto
+        self.nodesOnly = nodesOnly
+        if enters(root) {
+            stack.append(SyntaxWalkFrame { node: root, slot: 0, at: root.position })
+        }
+    }
+
+    fn enters(_ node: SyntaxNode) -> Bool {
+        if node.green.slotCount == 0 {
+            return false
+        }
+
+        if let into = descendInto {
+            return into(node)
+        }
+
+        return true
+    }
+
+    // The next node or token, or none once the walk is done.
+    mutating fn next() -> SyntaxElement? {
+        while stack.count > 0 {
+            let top = stack.count - 1
+            let node = stack[top].node
+            let i = stack[top].slot
+            if i >= node.green.slotCount {
+                stack.removeLast()
+                continue
+            }
+
+            stack[top].slot = i + 1
+            guard let child = node.green.slot(i) else {
+                continue
+            }
+
+            let at = stack[top].at
+            stack[top].at = at + child.width
+            if let within = span {
+                if at > within.end {
+                    // What is after this child is past the span too.
+                    stack[top].slot = node.green.slotCount
+                    continue
+                }
+
+                if at + child.width < within.start {
+                    continue
+                }
+            }
+
+            if child.isToken {
+                if nodesOnly {
+                    continue
+                }
+
+                return .Token(SyntaxToken(child, position: at, parent: node, index: i))
+            }
+
+            let down = SyntaxNode(child, position: at, parent: node, index: i)
+            if enters(down) {
+                stack.append(SyntaxWalkFrame { node: down, slot: 0, at: at })
+            }
+
+            return .Node(down)
+        }
+
+        return none
+    }
+}

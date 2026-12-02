@@ -1,0 +1,237 @@
+module QueryTests
+
+// Going through a tree lazily (descendantNodes, descendantTokens,
+// descendantTrivia, descendants), finding by position and span, and what a
+// long list costs to index: over Calc's trees, each checked against a walk
+// that builds every child.
+
+import CalcSupport
+import CalcSyntax
+import Sable.Syntax
+import Sable.Testing
+
+// Every node under a node, each before its children, as childNodes give them.
+fn allNodes(_ node: SyntaxNode, into all: inout SyntaxNode[>..]) {
+    for child in node.childNodes {
+        all.append(child)
+        allNodes(child, into: &all)
+    }
+}
+
+fn allTokens(_ node: SyntaxNode, into all: inout SyntaxToken[>..]) {
+    for child in node.children {
+        if let token = child.token {
+            all.append(token)
+        } else {
+            allTokens(child.node!, into: &all)
+        }
+    }
+}
+
+let program = "x = 1 + 2 * f(3, y); # done\nprint (x);\n  z = g();"
+
+@test
+fn theDescendantsAreEveryNodeInOrder() {
+    forAll(CalcText.statements()) { (statements: String[>..]) in
+        let tree = CalcParser.parse(statements.joined(separator: ""))
+        var expected: SyntaxNode[>..] = []
+        allNodes(tree.root, into: &expected)
+        assertEqual(tree.root.descendantNodes().toArray(), expected)
+        var withRoot: SyntaxNode[>..] = [tree.root]
+        withRoot.append(contentsOf: expected)
+        assertEqual(tree.root.descendantNodesAndSelf().toArray(), withRoot)
+    }
+}
+
+@test
+fn theTokensAndTheirTriviaAreTheText() {
+    forAll(CalcText.pieces()) { (pieces: String[>..]) in
+        let text = pieces.joined(separator: "")
+        let root = CalcParser.parse(text).root
+        var expected: SyntaxToken[>..] = []
+        allTokens(root, into: &expected)
+        assertEqual(root.descendantTokens().toArray(), expected)
+        // Each token's leading trivia, its text and its trailing trivia, in
+        // order, are the text.
+        var rebuilt = ""
+        var trivia = root.descendantTrivia().makeIterator()
+        var pending = trivia.next()
+        for token in root.descendantTokens() {
+            while let piece = pending {
+                if piece.span.start >= token.span.start {
+                    break
+                }
+
+                rebuilt += piece.text
+                pending = trivia.next()
+            }
+
+            rebuilt += token.text
+        }
+
+        while let piece = pending {
+            rebuilt += piece.text
+            pending = trivia.next()
+        }
+
+        assertEqual(rebuilt, text)
+    }
+}
+
+@test
+fn theDescendantsMixNodesAndTokens() {
+    let root = CalcParser.parse("x = f(1);").root
+    let kinds = root.descendants().map({ $0.kind })
+    let list = GreenNode.listKind
+    let expected: CalcKind?[>..] = [none, .Assignment, .Name, .Equals, .Call, .Name, .OpenParen, none, .Literal, .Number, .CloseParen, .Semicolon, .EndOfFile]
+    assertEqual(kinds, expected.map({ $0 == none ? list : $0!.raw }))
+    let nodes = root.descendants().filter({ $0.node != none }).count
+    assertEqual(nodes, root.descendantNodes().toArray().count)
+    let tokens = root.descendants().filter({ $0.token != none }).count
+    assertEqual(tokens, root.descendantTokens().toArray().count)
+}
+
+@test(arguments: [
+    (0, 0),
+    (0, 5),
+    (5, 3),
+    (14, 1),
+    (20, 10),
+    (40, 0),
+    (51, 0),
+])
+fn withinASpanAreThoseThatMeetIt(_ start: Int, _ length: Int) {
+    let root = CalcParser.parse(program).root
+    let span = TextSpan(start: start, length: length)
+    let all = root.descendantNodes().toArray()
+    assertEqual(root.descendantNodes(within: span).toArray(), all.filter({ $0.fullSpan.touches(span) }))
+    let tokens = root.descendantTokens().toArray()
+    assertEqual(root.descendantTokens(within: span).toArray(), tokens.filter({ $0.fullSpan.touches(span) }))
+    let trivia = root.descendantTrivia().toArray()
+    assertEqual(root.descendantTrivia(within: span).map({ $0.span }), trivia.filter({ $0.span.touches(span) }).map({ $0.span }))
+}
+
+@test
+fn descendInto() {
+    let root = CalcParser.parse(program).root
+    let outside = root.descendantNodes(descendInto: { $0.kind != CalcKind.Call.raw }).toArray()
+    expect(outside.contains(where: { $0.kind == CalcKind.Call.raw }), "a call is given, not gone into")
+    for node in outside {
+        expect(node.firstAncestor(CallSyntax.self) == none, "nothing in a call")
+    }
+
+    let tokens = root.descendantTokens(descendInto: { $0.kind != CalcKind.Call.raw }).map({ $0.text })
+    expect(!tokens.contains("f") && !tokens.contains("3") && tokens.contains("print"))
+    assertEqual(root.descendantNodes(descendInto: { _ in false }).toArray().count, 0)
+    assertEqual(root.descendantNodesAndSelf(descendInto: { _ in false }).toArray(), [root])
+}
+
+@test
+fn everyOffsetHasItsTokenAndTrivia() {
+    forAll(CalcText.pieces()) { (pieces: String[>..]) in
+        let text = pieces.joined(separator: "")
+        let root = CalcParser.parse(text).root
+        for offset in 0..<text.utf8Count {
+            let token = require(root.token(at: offset))
+            expect(token.fullSpan.contains(offset))
+            if let trivia = root.trivia(at: offset) {
+                expect(trivia.span.contains(offset) && !token.span.contains(offset))
+            } else {
+                expect(token.span.contains(offset), "an offset in no trivia is in the token's text")
+            }
+        }
+
+        expect(root.trivia(at: text.utf8Count) == none && root.trivia(at: -1) == none)
+    }
+}
+
+// The node(covering:) of before: the first child node that holds the span,
+// from every level's childNodes.
+fn coveringByChildren(_ root: SyntaxNode, _ span: TextSpan) -> SyntaxNode? {
+    if !root.fullSpan.contains(span) {
+        return none
+    }
+
+    var node = root
+    while true {
+        var found: SyntaxNode? = none
+        for child in node.childNodes {
+            if child.fullSpan.contains(span) && (span.length > 0 || span.start < child.fullSpan.end) {
+                found = child
+                break
+            }
+        }
+
+        guard let down = found else {
+            return node
+        }
+
+        node = down
+    }
+}
+
+@test
+fn theCoveringNodeIsFoundByWidth() {
+    let root = CalcParser.parse(program).root
+    let length = program.utf8Count
+    for start in 0...length {
+        for width in 0...(length - start).min(other: 6) {
+            let span = TextSpan(start: start, length: width)
+            let found = require(root.node(covering: span))
+            assertEqual(found, require(coveringByChildren(root, span)))
+            let outer = require(root.node(covering: span, innermost: false))
+            expect(outer.fullSpan == found.fullSpan && outer.fullSpan.contains(span))
+            if let up = outer.parent {
+                expect(up.fullSpan != outer.fullSpan || outer == root)
+            }
+        }
+    }
+
+    expect(root.node(covering: TextSpan(start: length, length: 1)) == none)
+}
+
+@test
+fn aLongListIsIndexedByItsKeptOffsets() {
+    var items: GreenNode[>..] = []
+    var widths: Int[>..] = []
+    for i in 0..<1000 {
+        let text = "v\(i)"
+        let trailing: GreenNode[>..] = i % 3 == 0 ? [GreenNode.trivia(CalcKind.Space.raw, " ")] : []
+        items.append(ReferenceSyntax.make(name: GreenNode.token(CalcKind.Name.raw, text, trailing: trailing)))
+        widths.append(text.utf8Count + trailing.count)
+    }
+
+    let list = GreenNode.list(items)
+    var at = 0
+    for i in 0..<1000 {
+        assertEqual(list.offset(ofSlot: i), at)
+        at += widths[i]
+    }
+
+    let root = SyntaxNode(GreenNode.node(CalcKind.Call.raw, [GreenNode.token(CalcKind.Name.raw, "f"), list]))
+    let references = SyntaxList<ReferenceSyntax>(root.childNode(1))
+    at = 1
+    for i in 0..<1000 {
+        assertEqual(references[i].node.position, at)
+        at += widths[i]
+    }
+
+    // A small node sums its slots, as it always did.
+    let small = GreenNode.list([items[0], items[1]])
+    assertEqual(small.offset(ofSlot: 1), widths[0])
+    assertEqual(list.adding(diagnostics: []).offset(ofSlot: 999), list.offset(ofSlot: 999))
+}
+
+@test
+fn theFirstAncestorOfAView() {
+    let root = CalcParser.parse(program).root
+    let three = require(root.token(at: 14))
+    assertEqual(three.text, "3")
+    assertEqual(require(three.firstAncestor(CallSyntax.self)).callee.text, "f")
+    assertEqual(require(three.firstAncestor(AssignmentSyntax.self)).name.text, "x")
+    expect(three.firstAncestor(PrintSyntax.self) == none)
+    let literal = require(three.parent)
+    expect(literal.firstAncestor(LiteralSyntax.self) == none)
+    expect(literal.firstAncestor(LiteralSyntax.self, includingSelf: true) != none)
+    assertEqual(require(literal.firstAncestor(where: { $0.kind == CalcKind.Binary.raw })).text, "2 * f(3, y)")
+}

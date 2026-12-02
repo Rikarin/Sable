@@ -45,11 +45,15 @@ public final class GreenNode: Sendable {
     let leading: GreenNode[>..]
     let trailing: GreenNode[>..]
 
+    // Each slot's offset, for a node of `indexedSlots` slots or more, so that
+    // finding one is not a sum of those before it; empty for a smaller one.
+    let offsets: Int[>..]
+
     /// The errors found here, relative to its start, its trivia counted:
     /// its own, not its children's.
     public let ownDiagnostics: SyntaxDiagnostic[>..]
 
-    init(kind: U16, width: Int, text: String, shape: GreenShape, marks: GreenMarks, children: GreenNode?[>..], leading: GreenNode[>..], trailing: GreenNode[>..], diagnostics: SyntaxDiagnostic[>..]) {
+    init(kind: U16, width: Int, text: String, shape: GreenShape, marks: GreenMarks, children: GreenNode?[>..], leading: GreenNode[>..], trailing: GreenNode[>..], diagnostics: SyntaxDiagnostic[>..], offsets: Int[>..] = []) {
         self.kind = kind
         self.width = width
         self.text = text
@@ -59,7 +63,12 @@ public final class GreenNode: Sendable {
         self.leading = leading
         self.trailing = trailing
         self.ownDiagnostics = diagnostics
+        self.offsets = offsets
     }
+
+    /// How many slots a node has before it keeps their offsets: a list
+    /// longer than that is indexed in constant time.
+    public static let indexedSlots: Int = 8
 
     // ---- Making them ------------------------------------------------------
 
@@ -110,7 +119,17 @@ public final class GreenNode: Sendable {
             marks = .Diagnostics
         }
 
+        let indexed = children.count >= GreenNode.indexedSlots
+        var offsets: Int[>..] = []
+        if indexed {
+            offsets.reserveCapacity(children.count)
+        }
+
         for child in children {
+            if indexed {
+                offsets.append(width)
+            }
+
             if let child = child {
                 precondition(!child.isTrivia, "a node's child is a node or a token, not trivia")
                 width += child.width
@@ -118,7 +137,7 @@ public final class GreenNode: Sendable {
             }
         }
 
-        return GreenNode(kind: kind, width: width, text: "", shape: .Node, marks: marks, children: children, leading: [], trailing: [], diagnostics: diagnostics)
+        return GreenNode(kind: kind, width: width, text: "", shape: .Node, marks: marks, children: children, leading: [], trailing: [], diagnostics: diagnostics, offsets: offsets)
     }
 
     /// A node of those children, every slot filled.
@@ -143,7 +162,7 @@ public final class GreenNode: Sendable {
         var all = ownDiagnostics
         all.append(contentsOf: more)
         let marks = more.isEmpty ? self.marks : self.marks | .Diagnostics
-        return GreenNode(kind: kind, width: width, text: text, shape: shape, marks: marks, children: children, leading: leading, trailing: trailing, diagnostics: all)
+        return GreenNode(kind: kind, width: width, text: text, shape: shape, marks: marks, children: children, leading: leading, trailing: trailing, diagnostics: all, offsets: offsets)
     }
 
     /// The same node with another child in one slot: none takes it away.
@@ -219,8 +238,13 @@ public final class GreenNode: Sendable {
     /// A token's trivia after its text.
     public var trailingTrivia: GreenNode[>..] => trailing
 
-    /// The offset of a slot from the node's start.
+    /// The offset of a slot from the node's start: kept for a node of many
+    /// slots, summed for one of few.
     public fn offset(ofSlot index: Int) -> Int {
+        if !offsets.isEmpty {
+            return offsets[index]
+        }
+
         var offset = 0
         for i in 0..<index {
             if let child = children[i] {
@@ -229,6 +253,34 @@ public final class GreenNode: Sendable {
         }
 
         return offset
+    }
+
+    // The first slot that may hold an offset from the node's start, for a
+    // search that goes on from it: by the kept offsets, the first of the
+    // slots that start where the last one starting at or before it does;
+    // 0 for a node of few slots.
+    fn firstSlot(near offset: Int) -> Int {
+        if offsets.isEmpty || offset <= 0 {
+            return 0
+        }
+
+        var low = 0
+        var high = offsets.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if offsets[middle] <= offset {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        var first = low > 0 ? low - 1 : 0
+        while first > 0 && offsets[first - 1] == offsets[first] {
+            first -= 1
+        }
+
+        return first
     }
 
     /// Its first token that takes a byte or is missing, or none for a node

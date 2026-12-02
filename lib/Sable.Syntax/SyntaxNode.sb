@@ -15,7 +15,7 @@ import Sable.Text
 /// assert(plus.text == "+" && plus.span == TextSpan(start: 2, length: 1))
 /// assert(plus.parent!.kind == 20 && plus.parent!.parent! == root)
 /// assert(root.childNode(0)!.span == TextSpan(start: 0, length: 5))
-/// assert(root.tokens.map({ $0.text }) == ["x", "+", "y", ";"])
+/// assert(root.descendantTokens().map({ $0.text }) == ["x", "+", "y", ";"])
 /// ```
 @immutable
 public final class SyntaxNode: Sendable, Equatable, Hashable, Debug {
@@ -213,30 +213,6 @@ public final class SyntaxNode: Sendable, Equatable, Hashable, Debug {
 
     // ---- Its tokens -------------------------------------------------------
 
-    /// Every token in it, in order, the missing ones among them.
-    public var tokens: SyntaxToken[>..] {
-        get {
-            var all: SyntaxToken[>..] = []
-            collectTokens(into: &all)
-            return all
-        }
-    }
-
-    fn collectTokens(into all: inout SyntaxToken[>..]) {
-        var at = position
-        for i in 0..<green.slotCount {
-            if let child = green.slot(i) {
-                if child.isToken {
-                    all.append(SyntaxToken(child, position: at, parent: self, index: i))
-                } else {
-                    SyntaxNode(child, position: at, parent: self, index: i).collectTokens(into: &all)
-                }
-
-                at += child.width
-            }
-        }
-    }
-
     /// Its first token, or none for a node of none.
     public var firstToken: SyntaxToken? {
         get {
@@ -298,9 +274,10 @@ public final class SyntaxNode: Sendable, Equatable, Hashable, Debug {
 
         var node = self
         while true {
-            var at = node.position
+            let first = node.green.firstSlot(near: offset - node.position)
+            var at = node.position + node.green.offset(ofSlot: first)
             var next: SyntaxNode? = none
-            for i in 0..<node.green.slotCount {
+            for i in first..<node.green.slotCount {
                 if let child = node.green.slot(i) {
                     if offset < at + child.width {
                         if child.isToken {
@@ -323,28 +300,67 @@ public final class SyntaxNode: Sendable, Equatable, Hashable, Debug {
         }
     }
 
-    /// The smallest node whose span holds the whole span.
-    public fn node(covering span: TextSpan) -> SyntaxNode? {
+    /// The smallest node whose full span holds the whole span, found by
+    /// width as `token(at:)` is: an empty span at a boundary is in the node
+    /// that starts there. Where a node and its parent have the same full span
+    /// the innermost is given, or, if not `innermost`, the outermost up to
+    /// this one. None for a span outside it.
+    ///
+    /// ```sable
+    /// let a = GreenNode.node(21, [GreenNode.node(22, [GreenNode.token(1, "a")])])
+    /// let root = SyntaxNode(GreenNode.node(20, [a, GreenNode.token(2, "+"), GreenNode.token(1, "b")]))
+    /// assert(root.node(covering: TextSpan(start: 0, length: 1))!.kind == 22)
+    /// assert(root.node(covering: TextSpan(start: 0, length: 1), innermost: false)!.kind == 21)
+    /// assert(root.node(covering: TextSpan(start: 0, length: 2))!.kind == 20)
+    /// ```
+    public fn node(covering span: TextSpan, innermost: Bool = true) -> SyntaxNode? {
         if !fullSpan.contains(span) {
             return none
         }
 
         var node = self
         while true {
-            var found: SyntaxNode? = none
-            for child in node.childNodes {
-                if child.fullSpan.contains(span) && (span.length > 0 || span.start < child.fullSpan.end) {
-                    found = child
-                    break
+            let first = node.green.firstSlot(near: span.start - node.position)
+            var at = node.position + node.green.offset(ofSlot: first)
+            var next: SyntaxNode? = none
+            for i in first..<node.green.slotCount {
+                if let child = node.green.slot(i) {
+                    let end = at + child.width
+                    if at > span.start {
+                        break
+                    }
+
+                    if child.isNode && span.end <= end && (span.length > 0 || span.start < end) {
+                        next = SyntaxNode(child, position: at, parent: node, index: i)
+                        break
+                    }
+
+                    at = end
                 }
             }
 
-            guard let down = found else {
-                return node
+            guard let down = next else {
+                break
             }
 
             node = down
         }
+
+        if !innermost {
+            while !(node === self) {
+                guard let up = node.parent else {
+                    break
+                }
+
+                if up.green.width != node.green.width {
+                    break
+                }
+
+                node = up
+            }
+        }
+
+        return node
     }
 
     // ---- Diagnostics and changes ------------------------------------------

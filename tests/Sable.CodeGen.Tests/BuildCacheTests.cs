@@ -417,6 +417,60 @@ public sealed class BuildCacheTests {
     }
 
     /// <summary>
+    ///     A dependency kept in the cache gives a program its declarations
+    ///     from the symbols its entry has, as the standard library does
+    ///     (#471): the declarations its own source generator wrote among them.
+    ///     A second project using it declares none of its files, and parses
+    ///     only those a body it compiles needs: none, for this program; its
+    ///     generator's run over the same files is kept, and not run again.
+    /// </summary>
+    [Fact]
+    public void AWarmBuildParsesNoFileOfAKeptDependency() {
+        if (!CanBuild) {
+            return;
+        }
+
+        using var fixture = new PackageFixture();
+        fixture.Package("published/shapes-1.0.0", "shapes", "1.0.0", "",
+            ("src/lib.sb", "module Shapes\n\n@describe\npublic struct Point {\n    public var x: Int\n    public var y: Int\n}\n\npublic fn origin() -> Point { return Point(x: 0, y: 0) }\n\npublic fn label(_ point: Point) -> String { return point.describe() }\n"),
+            ("generators/describe.sb", SourceGeneratorTests.Describer));
+        fixture.Publish("published/shapes-1.0.0");
+        foreach (var name in (string[])["first", "second"]) {
+            fixture.Package(name, name, "0.1.0", "[dependencies]\nshapes = \"1\"\n",
+                ("src/main.sb", $"module App\n\nimport Shapes\n\n@main\nfn main() {{\n    print(\"{name}: \\(label(origin()))\")\n}}\n"));
+        }
+
+        Built("first");
+        var shapes = Assert.Single(fixture.Environment.BuildCache.Entries(), static e => e is { Package: "shapes", Kind: "library", Current: true });
+        Assert.True(File.Exists(Path.Combine(shapes.Directory, "shapes.symbols")));
+
+        // In processes of their own, as a process parses each file once. Nor
+        // is it parsed for its generator, whose run over the same files is kept.
+        var second = Built("second");
+        Assert.Equal(0, Count(second, "kept dependencies' files parsed"));
+        Assert.True(Count(second, "packages' generated files kept") > 0, second);
+
+        // Told to declare the libraries from their source, it parses them.
+        Directory.Delete(Path.Combine(fixture.Root, "second", "target"), true);
+        var source = Built("second", new() { ["SABLE_LIBRARY_SYMBOLS"] = "source" });
+        Assert.True(Count(source, "kept dependencies' files parsed") > 0, source);
+
+        string Built(string directory, Dictionary<string, string?>? environment = null) {
+            var built = SableProcess.Run(Path.Combine(fixture.Root, directory), fixture.Home, environment, "build", "--timings");
+            Assert.True(built.ExitCode == 0, built.Errors);
+            var output = PackageFixture.Execute(Path.Combine(fixture.Root, directory, "target", "dev", directory + NativeTarget.Host.ExecutableSuffix)).Output;
+            Assert.Equal($"{directory}: Point {{ x: 0, y: 0 }}\n", output);
+            return built.Output + built.Errors;
+        }
+
+        static int Count(string timings, string name) {
+            var found = Regex.Match(timings, Regex.Escape(name) + @"\s+(\d+)");
+            Assert.True(found.Success, timings);
+            return int.Parse(found.Groups[1].Value);
+        }
+    }
+
+    /// <summary>
     ///     <c>sable build --target</c> for another machine fills the cache for
     ///     it on first use, beside the host's, and reuses it afterwards (#182).
     ///     On macOS, whose SDK links for both of its architectures; elsewhere

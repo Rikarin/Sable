@@ -317,7 +317,12 @@ dependency's generator cannot touch the machine it runs on.
 
 What the standard library's own generators gave is kept in `$SABLE_HOME/cache`
 besides, with the compiler's other records of its library, so a build with
-nothing new to generate does not compile them.
+nothing new to generate does not compile them. So is what a package's
+generators wrote over all its files, when they reported nothing: keyed by
+the generators, the package's files and inputs, and the same of the packages
+it depends on, so a build given the same — another project using the
+dependency, or the same one again — neither runs them nor parses the package's
+files for them (docs/05 §5.4, #471).
 
 A loose file (`sable run file.sb`) has no package, so it has no generators but
 the standard library's.

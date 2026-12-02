@@ -203,6 +203,12 @@ public static class PackageBuilder {
     static IEnumerable<SyntaxTree> ParseWithGenerated(PackageGraph graph, ResolvedPackage package, string file, bool optimise, GeneratedSources? generated, NativeTarget? target = null) =>
         WithGenerated(graph, package, file, generated).Select(source => Parse(source, optimise, target));
 
+    /// <summary>A file parsed as <see cref="Parse(PackageGraph, ResolvedPackage, string, bool)" /> parses it, when something first asks for its nodes.</summary>
+    internal static SyntaxTree Deferred(PackageGraph graph, ResolvedPackage package, string file, bool optimise) {
+        var source = SourceOf(graph, package, file);
+        return SyntaxTree.Deferred(new SourceText(File.ReadAllText(source.Path), source.Name), Pipeline.ParseOptionsFor(optimise, source.Options));
+    }
+
     /// <summary>A file of a package, then each file the generators wrote for it, as the package's.</summary>
     static IEnumerable<SourceFile> WithGenerated(PackageGraph graph, ResolvedPackage package, string file, GeneratedSources? generated) {
         var source = SourceOf(graph, package, file);

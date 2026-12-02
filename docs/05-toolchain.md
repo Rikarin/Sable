@@ -1328,9 +1328,31 @@ another order); a first build, which compiles the library; an optimised
 build of a single file and a fallback to compiling whole; `sable check`,
 `sable test`'s harness, the documentation, and the language server, whose
 hovers and navigation read the library's files all the time. A library with
-something the symbols do not hold — a generator, a lazy or observed property,
-a `comptime` block, a hidden `some`, an attribute of its own — has none;
-`LibrarySymbolsTests` fails when the standard library gains one.
+something the symbols do not hold — a generator function (one that
+`yield`s), a lazy or observed property, a `comptime` block, a hidden `some`,
+an attribute of its own — has none; `LibrarySymbolsTests` fails when the
+standard library gains one. What a source generator wrote is not among
+these: it is source like any other, and its declarations are in the symbols
+of the library it was written for.
+
+**A dependency's declarations from its interface** (#471). A registry, git
+or path dependency's entry has its symbols too, `<package>.symbols` beside its
+`.sbi`: of its own files, and what its generators wrote for them, written
+from the compilation it was compiled in, naming the declarations of the
+libraries it was compiled against — the standard library's, its own
+dependencies' — by module and path, and the facts that name one of theirs (a
+protocol a member is derived for, an initialiser a class inherits) the same
+way. A program given them reads the standard library's first, then each
+dependency's after those it depends on, against those read before it
+(`Compilation.Create(trees, libraries: [...])`), each over the dependency's
+files deferred as the standard library's are. As far as each is kept and has
+them: a dependency compiled now, or with none, is declared from its source,
+and so is every one after it, which may name it; without the standard
+library's, none is used. `--timings` says how many of the kept dependencies'
+files a build parsed (`kept dependencies' files parsed`). The generators'
+run over a kept dependency's files is kept as well (docs/08 §8.6), so a
+second project using it parses none of them
+(`BuildCacheTests.AWarmBuildParsesNoFileOfAKeptDependency`).
 `SABLE_LIBRARY_SYMBOLS=source` turns them off, and `=interface` gives them to
 every compilation, made in the process: what the tests hold the two to each
 other with. `LibrarySymbolsTests` compares the diagnostics, SIL, layouts and

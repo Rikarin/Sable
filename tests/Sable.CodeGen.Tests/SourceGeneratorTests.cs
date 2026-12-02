@@ -9,7 +9,7 @@ namespace Sable.CodeGen.Tests;
 /// </summary>
 public sealed class SourceGeneratorTests {
     /// <summary>A generator that gives each field of a struct a describing method.</summary>
-    const string Describer = """
+    internal const string Describer = """
         module Describe
 
         import Sable.Generators

@@ -244,6 +244,34 @@ public sealed class LibrarySymbolsTests {
         Assert.False(Compilation.Create([program, dependency, ..Library.For(program)], libraries: [symbols]).IsAgainstInterface);
     }
 
+    /// <summary>
+    ///     A library whose own source generator writes declarations for it
+    ///     (#471): what the generator wrote is among its files, and in its
+    ///     symbols as a hand-written file's declarations are — a program
+    ///     calling a generated method compiles as against its source.
+    /// </summary>
+    [Fact]
+    public void ALibrarysGeneratedDeclarationsAreInItsSymbols() {
+        var set = Sable.Driver.Generators.GeneratorSet.FromSources("shapes", [("generators/describe.sb", SourceGeneratorTests.Describer)]);
+        var options = ParseOptions.Default with { GeneratorAttributes = [..set.Attributes.Types], GeneratorMemberAttributes = [..set.Attributes.Members] };
+        var dependency = SyntaxTree.Parse(new SourceText("module Shapes\n\n@describe\npublic struct Point {\n    public var x: Int\n    public var y: Int\n}\n", "shapes-1.0.0/src/lib.sb"), options);
+        var run = Sable.Driver.Generators.SourceGenerators.Run("shapes", [set], [dependency]);
+        Assert.False(run.HasErrors);
+        var generated = SyntaxTree.Parse(new SourceText(Assert.Single(run.Files).Text.Replace("    fn describe()", "    public fn describe()", StringComparison.Ordinal), "target/generated/shapes/describe/Point.describe.sb"), options);
+        var program = SyntaxTree.Parse(new SourceText("module App\n\nimport Shapes\n\nfn main() {\n    print(Point(x: 1, y: 2).describe())\n}\n", "main.sb"));
+
+        var made = LibrarySymbols.Of([dependency, generated], Library.For(dependency), program.Options, out var why);
+        Assert.True(made is not null, $"the library has no symbols: it has {why}");
+        var symbols = LibrarySymbols.Read(made.Write(), made.Trees);
+        Assert.NotNull(symbols);
+        Assert.Contains(made.Modules, static m => m == "Shapes");
+
+        var against = Compilation.Create([program, dependency, generated, ..Library.For(program)], libraries: [SymbolsFor(program), symbols]);
+        Assert.True(against.IsFromInterface(generated));
+        Assert.Contains(against.InterfaceDeclarations(generated), static s => s.Name == "describe");
+        Assert.Equal(Compiled(Compilation.Create([program, dependency, generated, ..Library.For(program)]), program), Compiled(against, program));
+    }
+
     /// <summary>A library sharing a module with another it depends on has no symbols of its own.</summary>
     [Fact]
     public void ADependencyDeclaringInAnotherLibrarysModuleHasNone() {

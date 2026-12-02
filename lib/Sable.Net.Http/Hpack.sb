@@ -1,0 +1,466 @@
+module Sable.Net.Http
+
+import Sable.Text
+
+// HPACK (RFC 7541): HTTP/2's header fields compressed. An encoder and a
+// decoder each keep a dynamic table of fields seen, which the other end's
+// SETTINGS_HEADER_TABLE_SIZE bounds; strings are literal or Huffman-coded.
+
+/// Why a header block cannot be decoded: a COMPRESSION_ERROR.
+fn hpackError(_ why: String) -> HttpError {
+    return HttpError.Protocol(.compressionError, why)
+}
+
+/// HPACK's integer of the bits bits (§5.1) appended, the first byte's
+/// high bits those of 'first'.
+fn hpackAppendInteger(_ sink: inout U8[>..], _ value: Int, bits: Int, first: U8) {
+    let limit = (1 << bits) - 1
+    if value < limit {
+        sink.append(first | U8(value))
+        return
+    }
+
+    sink.append(first | U8(limit))
+    var rest = value - limit
+    while rest >= 128 {
+        sink.append(U8(rest & 127 | 128))
+        rest >>= 7
+    }
+
+    sink.append(U8(rest))
+}
+
+/// HPACK's dynamic table: the fields most recently added first, their
+/// sizes counted as §4.1 does.
+struct HpackTable {
+    var entries: HttpField[>..] = []
+
+    /// Where the newest entry is, the table being a ring.
+    var size: Int = 0
+    var maxSize: Int
+
+    init(maxSize: Int) {
+        self.maxSize = maxSize
+    }
+
+    static fn entrySize(_ field: HttpField) -> Int {
+        return field.name.utf8Bytes().count + field.value.utf8Bytes().count + 32
+    }
+
+    /// The field at the index, 1 the static table's first, 62 the newest
+    /// dynamic one.
+    fn field(_ index: Int) -> HttpField? {
+        if index >= 1 && index <= 61 {
+            return HttpField(hpackStaticNames[index - 1], hpackStaticValues[index - 1])
+        }
+
+        let at = index - 62
+        if at >= 0 && at < entries.count {
+            return entries[entries.count - 1 - at]
+        }
+
+        return none
+    }
+
+    mutating fn add(_ field: HttpField) {
+        size += HpackTable.entrySize(field)
+        entries.append(field)
+        evict()
+    }
+
+    mutating fn resize(_ maxSize: Int) {
+        self.maxSize = maxSize
+        evict()
+    }
+
+    mutating fn evict() {
+        var drop = 0
+        while size > maxSize && drop < entries.count {
+            size -= HpackTable.entrySize(entries[drop])
+            drop += 1
+        }
+
+        if drop > 0 {
+            entries = entries[drop...].toArray()
+        }
+    }
+}
+
+/// The Huffman code's decoding tree: node n's children at 2n and 2n + 1, a
+/// leaf -(symbol + 1).
+fn hpackHuffmanTree() -> Int[>..] {
+    var tree: Int[>..] = [0, 0]
+    var nodes = 1
+    for symbol in 0..<257 {
+        let code = Int(hpackHuffmanCodes[symbol])
+        let length = Int(hpackHuffmanLengths[symbol])
+        var node = 0
+        var bit = length - 1
+        while bit >= 0 {
+            let side = code >> bit & 1
+            if bit == 0 {
+                tree[node * 2 + side] = -(symbol + 1)
+            } else {
+                if tree[node * 2 + side] == 0 {
+                    tree[node * 2 + side] = nodes
+                    nodes += 1
+                    tree.append(0)
+                    tree.append(0)
+                }
+
+                node = tree[node * 2 + side]
+            }
+
+            bit -= 1
+        }
+    }
+
+    return tree
+}
+
+/// The bytes Huffman-coded (§5.2), padded with the EOS code's first bits.
+///
+/// ```sable
+/// let coded = Hpack.huffmanEncode("www.example.com".utf8Bytes())
+/// assert(coded == [0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff])
+/// assert(try! Hpack.huffmanDecode(coded) == "www.example.com".utf8Bytes())
+/// ```
+public struct Hpack {
+    /// How many bytes the bytes take Huffman-coded.
+    public static fn huffmanLength(_ bytes: U8[:]) -> Int {
+        var bits = 0
+        for b in bytes {
+            bits += Int(hpackHuffmanLengths[Int(b)])
+        }
+
+        return (bits + 7) / 8
+    }
+
+    public static fn huffmanEncode(_ bytes: U8[:]) -> U8[>..] {
+        var sink: U8[>..] = []
+        sink.reserveCapacity(Hpack.huffmanLength(bytes))
+        var buffer: U64 = 0
+        var count = 0
+        for b in bytes {
+            let length = Int(hpackHuffmanLengths[Int(b)])
+            buffer = buffer << U64(length) | U64(hpackHuffmanCodes[Int(b)])
+            count += length
+            while count >= 8 {
+                count -= 8
+                sink.append(U8(buffer >> U64(count) & 0xFF))
+            }
+
+            buffer &= (1 << U64(count)) - 1
+        }
+
+        if count > 0 {
+            let pad = 8 - count
+            sink.append(U8((buffer << U64(pad) | (1 << U64(pad)) - 1) & 0xFF))
+        }
+
+        return sink
+    }
+
+    /// The bytes the Huffman code decodes to: COMPRESSION_ERROR for EOS, or
+    /// padding longer than 7 bits or not of ones.
+    public static fn huffmanDecode(_ bytes: U8[:]) throws(HttpError) -> U8[>..] {
+        return try huffmanDecode(bytes, hpackHuffmanTree())
+    }
+
+    static fn huffmanDecode(_ bytes: U8[:], _ tree: Int[:]) throws(HttpError) -> U8[>..] {
+        var sink: U8[>..] = []
+        sink.reserveCapacity(bytes.count * 8 / 5)
+        var node = 0
+        var pending = 0
+        var allOnes = true
+        for b in bytes {
+            var bit = 7
+            while bit >= 0 {
+                let side = Int(b) >> bit & 1
+                let next = tree[node * 2 + side]
+                pending += 1
+                allOnes = allOnes && side == 1
+                if next < 0 {
+                    let symbol = -next - 1
+                    if symbol == 256 {
+                        throw hpackError("a Huffman string has EOS in it")
+                    }
+
+                    sink.append(U8(symbol))
+                    node = 0
+                    pending = 0
+                    allOnes = true
+                } else {
+                    node = next
+                }
+
+                bit -= 1
+            }
+        }
+
+        if pending > 7 || !allOnes {
+            throw hpackError("a Huffman string's padding is not EOS's first bits")
+        }
+
+        return sink
+    }
+}
+
+/// Header fields made a header block, for HTTP/2's HEADERS frames: a field
+/// of the static table by its index, any other literal, its name by index
+/// where the table has it; added to the dynamic table, unless it is one
+/// never to be (`authorization`, `cookie`, `set-cookie`) or the table is
+/// too small for it. Strings are Huffman-coded where that is shorter.
+///
+/// ```sable
+/// var encoder = HpackEncoder()
+/// var decoder = HpackDecoder()
+/// var fields = HttpHeaders()
+/// fields.add(":method", "GET")
+/// fields.add("user-agent", "sable")
+/// let first = encoder.encode(fields)
+/// let second = encoder.encode(fields)
+/// assert(second.count < first.count)
+/// assert(try! decoder.decode(first) == fields && try! decoder.decode(second) == fields)
+/// ```
+public struct HpackEncoder {
+    var table: HpackTable
+
+    /// A table size the other end asked for, to be said at the next block's
+    /// start.
+    var pendingSize: Int? = none
+
+    /// An encoder of a dynamic table of so many bytes at most: what the
+    /// decoder's SETTINGS_HEADER_TABLE_SIZE says, 4096 by default.
+    public init(maxTableSize: Int = 4096) {
+        table = HpackTable(maxSize: maxTableSize)
+    }
+
+    /// The table made no larger than the size the other end now allows.
+    public mutating fn setMaxTableSize(_ size: Int) {
+        let next = size < 4096 ? size : 4096
+        if next != table.maxSize {
+            table.resize(next)
+            pendingSize = next
+        }
+    }
+
+    /// The fields as a header block. Names are sent as they are: HTTP/2's
+    /// must be in lower case.
+    public mutating fn encode(_ fields: HttpHeaders) -> U8[>..] {
+        var sink: U8[>..] = []
+        if let size = pendingSize {
+            hpackAppendInteger(&sink, size, bits: 5, first: 0x20)
+            pendingSize = none
+        }
+
+        for field in fields {
+            encodeField(&sink, field)
+        }
+
+        return sink
+    }
+
+    mutating fn encodeField(_ sink: inout U8[>..], _ field: HttpField) {
+        var nameIndex = 0
+        for i in 0..<61 {
+            if hpackStaticNames[i] == field.name {
+                if hpackStaticValues[i] == field.value {
+                    hpackAppendInteger(&sink, i + 1, bits: 7, first: 0x80)
+                    return
+                }
+
+                if nameIndex == 0 {
+                    nameIndex = i + 1
+                }
+            }
+        }
+
+        for i in 0..<table.entries.count {
+            let entry = table.entries[table.entries.count - 1 - i]
+            if entry.name == field.name {
+                if entry.value == field.value {
+                    hpackAppendInteger(&sink, 62 + i, bits: 7, first: 0x80)
+                    return
+                }
+
+                if nameIndex == 0 {
+                    nameIndex = 62 + i
+                }
+            }
+        }
+
+        let sensitive = field.name == "authorization" || field.name == "cookie" || field.name == "set-cookie" || field.name == "proxy-authorization"
+        let indexed = !sensitive && HpackTable.entrySize(field) <= table.maxSize / 2
+        if sensitive {
+            hpackAppendInteger(&sink, nameIndex, bits: 4, first: 0x10)
+        } else if indexed {
+            hpackAppendInteger(&sink, nameIndex, bits: 6, first: 0x40)
+        } else {
+            hpackAppendInteger(&sink, nameIndex, bits: 4, first: 0x00)
+        }
+
+        if nameIndex == 0 {
+            appendString(&sink, field.name.utf8Bytes())
+        }
+
+        appendString(&sink, field.value.utf8Bytes())
+        if indexed {
+            table.add(field)
+        }
+    }
+
+    fn appendString(_ sink: inout U8[>..], _ bytes: U8[:]) {
+        let coded = Hpack.huffmanLength(bytes)
+        if coded < bytes.count {
+            hpackAppendInteger(&sink, coded, bits: 7, first: 0x80)
+            sink.append(contentsOf: Hpack.huffmanEncode(bytes))
+        } else {
+            hpackAppendInteger(&sink, bytes.count, bits: 7, first: 0x00)
+            sink.append(contentsOf: bytes)
+        }
+    }
+}
+
+/// Header blocks made header fields again, the dynamic table kept as the
+/// encoder keeps its own. A block that breaks HPACK throws a
+/// COMPRESSION_ERROR, which ends the connection.
+///
+/// ```sable
+/// // RFC 7541 C.4.1: a request's fields, Huffman-coded.
+/// var decoder = HpackDecoder()
+/// let block: U8[>..] = [0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]
+/// let fields = try! decoder.decode(block)
+/// assert(fields[":authority"] == "www.example.com" && fields[":path"] == "/")
+/// assert(decoder.tableSize == 57)
+/// ```
+public struct HpackDecoder {
+    var table: HpackTable
+    let tree: Int[>..]
+
+    /// The most the encoder may make its table: what this end's
+    /// SETTINGS_HEADER_TABLE_SIZE says.
+    public let maxTableSize: Int
+
+    /// The most bytes a block's fields may come to, as §4.1 counts them.
+    public var maxHeaderListSize: Int
+
+    public init(maxTableSize: Int = 4096, maxHeaderListSize: Int = 262144) {
+        table = HpackTable(maxSize: maxTableSize)
+        tree = hpackHuffmanTree()
+        self.maxTableSize = maxTableSize
+        self.maxHeaderListSize = maxHeaderListSize
+    }
+
+    /// How many bytes the dynamic table holds, as §4.1 counts them.
+    public var tableSize: Int => table.size
+
+    /// The fields of the block, in order.
+    public mutating fn decode(_ block: U8[:]) throws(HttpError) -> HttpHeaders {
+        var fields = HttpHeaders()
+        var at = 0
+        var listSize = 0
+        var sawField = false
+        while at < block.count {
+            let b = block[at]
+            if (b & 0x80) != 0 {
+                let index = try integer(block, &at, 7)
+                guard let field = table.field(index) else {
+                    throw hpackError("index \(index) is not in the table")
+                }
+
+                fields.add(field.name, field.value)
+                listSize += HpackTable.entrySize(field)
+                sawField = true
+            } else if (b & 0xE0) == 0x20 {
+                if sawField {
+                    throw hpackError("a table size update comes after a field")
+                }
+
+                let size = try integer(block, &at, 5)
+                if size > maxTableSize {
+                    throw hpackError("a table size of \(size) is more than \(maxTableSize)")
+                }
+
+                table.resize(size)
+            } else {
+                let indexing = (b & 0xC0) == 0x40
+                let index = try integer(block, &at, indexing ? 6 : 4)
+                var name = ""
+                if index == 0 {
+                    name = try string(block, &at)
+                } else {
+                    guard let field = table.field(index) else {
+                        throw hpackError("index \(index) is not in the table")
+                    }
+
+                    name = field.name
+                }
+
+                let value = try string(block, &at)
+                let field = HttpField(name, value)
+                if indexing {
+                    table.add(field)
+                }
+
+                fields.add(name, value)
+                listSize += HpackTable.entrySize(field)
+                sawField = true
+            }
+
+            if listSize > maxHeaderListSize {
+                throw HttpError.Protocol(.protocolError, "the header fields are longer than \(maxHeaderListSize) bytes")
+            }
+        }
+
+        return fields
+    }
+
+    fn integer(_ block: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) -> Int {
+        let limit = (1 << bits) - 1
+        var value = Int(block[at]) & limit
+        at += 1
+        if value < limit {
+            return value
+        }
+
+        var shift = 0
+        while true {
+            if at >= block.count {
+                throw hpackError("an integer is cut short")
+            }
+
+            let b = Int(block[at])
+            at += 1
+            if shift > 56 {
+                throw hpackError("an integer is too large")
+            }
+
+            value += (b & 127) << shift
+            shift += 7
+            if (b & 128) == 0 {
+                return value
+            }
+        }
+    }
+
+    fn string(_ block: U8[:], _ at: inout Int) throws(HttpError) -> String {
+        if at >= block.count {
+            throw hpackError("a string is cut short")
+        }
+
+        let huffman = (block[at] & 0x80) != 0
+        let length = try integer(block, &at, 7)
+        if length > block.count - at {
+            throw hpackError("a string is cut short")
+        }
+
+        let raw = block[at..<at + length]
+        at += length
+        if huffman {
+            return String.fromUtf8Lossy(try Hpack.huffmanDecode(raw, tree))
+        }
+
+        return String.fromUtf8Lossy(raw)
+    }
+}

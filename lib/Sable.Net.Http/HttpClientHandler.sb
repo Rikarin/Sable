@@ -250,7 +250,9 @@ public final class HttpClientHandler: HttpHandler {
 
         if wantsHttp2 || request.isSecure && options.allowHttp2 {
             if let shared = pool.http2(key) {
-                return try await shared.send(request)
+                if let response = try await sendShared(shared, request, last: false) {
+                    return response
+                }
             }
         }
 
@@ -269,11 +271,38 @@ public final class HttpClientHandler: HttpHandler {
             }
         }
 
-        let opened = try await open(request, key, proxy)
+        // A connection that may be HTTP/2 is made one at a time, and shared.
+        let mayBeHttp2 = options.allowHttp2 && (request.isSecure && !pool.knowsNoHttp2(key) || request.version >= .Http2 && request.versionPolicy != .OrLower)
+        var lock: AsyncMutex? = none
+        if mayBeHttp2 {
+            let opening = pool.openingLock(key)
+            await opening.lock()
+            lock = opening
+            if let shared = pool.http2(key) {
+                opening.unlock()
+                if let response = try await sendShared(shared, request, last: false) {
+                    return response
+                }
+
+                return try await sendOnce(request)
+            }
+        }
+
+        var opened = OpenedConnection(http1: none, http2: none)
+        do {
+            opened = try await open(request, key, proxy)
+        } catch {
+            lock?.unlock()
+            throw error
+        }
+
         if let http2 = opened.http2 {
             let shared = pool.adoptHttp2(key, http2)
-            return try await shared.send(request)
+            lock?.unlock()
+            return (try await sendShared(shared, request, last: true))!
         }
+
+        lock?.unlock()
 
         if request.version >= .Http2 && request.versionPolicy != .OrLower {
             opened.http1!.close()
@@ -285,6 +314,36 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         return response
+    }
+
+    /// The response to the request over the shared HTTP/2 connection; none
+    /// if the connection refused the stream before the request was sent,
+    /// the server will not answer it, or the connection failed before an
+    /// idempotent request's response came, so that it can be sent again on
+    /// another — unless this was the last chance.
+    fn sendShared(_ shared: Http2ClientConnection, _ request: HttpRequest, last: Bool) async throws(HttpError) -> HttpResponse? {
+        do {
+            return try await shared.send(request)
+        } catch {
+            let replayable = request.body == none || request.body!.isReplayable
+            if !last && replayable {
+                if case .Protocol(let code, _) = error {
+                    if code == .refusedStream {
+                        return none
+                    }
+                }
+
+                // The connection failed before a response came: a request
+                // that may be sent twice is sent again.
+                if case .Io(_) = error {
+                    if request.method.isIdempotent {
+                        return none
+                    }
+                }
+            }
+
+            throw error
+        }
     }
 
     /// A new connection for the request: HTTP/2 if ALPN chose it, or the
@@ -310,9 +369,10 @@ public final class HttpClientHandler: HttpHandler {
         return OpenedConnection(http1: Http1ClientConnection(transport), http2: none)
     }
 
-    /// A transport to the URL's host, through the proxy if one is given, and
-    /// under TLS, offering the protocols, for https and wss.
-    fn connect(_ url: Url, _ proxy: HttpProxy?, _ protocols: String[:]) async throws(HttpError) -> Transport {
+    /// A transport to the URL's host, through the proxy if one is given — a
+    /// tunnel for https and wss, or where asked for — and under TLS,
+    /// offering the protocols, for https and wss.
+    fn connect(_ url: Url, _ proxy: HttpProxy?, _ protocols: String[:], tunnel: Bool = false) async throws(HttpError) -> Transport {
         let secure = url.scheme == "https" || url.scheme == "wss"
         let host = HttpClientHandler.bare(url.hostname)
 
@@ -331,11 +391,13 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         let stream = tcp!
-        if secure {
-            if let through = proxy {
+        if let through = proxy {
+            if secure || tunnel {
                 try await HttpClientHandler.tunnel(stream, through, url.hostname + ":" + "\(port)")
             }
+        }
 
+        if secure {
             var tls = options.tls
             tls.applicationProtocols = protocols.toArray()
             do {

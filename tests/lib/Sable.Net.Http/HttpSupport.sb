@@ -32,6 +32,12 @@ public struct Reply: Sendable {
     /// closes it.
     public var hang: Bool = false
 
+    /// The trailer fields sent after the body, over HTTP/2.
+    public var trailers: HttpHeaders = HttpHeaders()
+
+    /// Over HTTP/2, the stream reset with this code in the place of a reply.
+    public var reset: Http2ErrorCode? = none
+
     public init(_ status: HttpStatus = .ok, text: String = "", headers: HttpHeaders = HttpHeaders()) {
         self.status = status
         self.body = text.utf8Bytes()
@@ -76,7 +82,7 @@ public final class Log {
 /// A server on loopback port 0 that accepts so many connections and answers
 /// each request on them by the closure, until the client closes them; how
 /// many requests it answered.
-public fn serve(_ listener: TcpListener, connections: Int = 1, log: Log = Log(), tls: TlsServerOptions? = none, _ answer: @escaping @Sendable (Received) -> Reply) async -> Int {
+public fn serve(_ listener: TcpListener, connections: Int = 1, log: Log = Log(), tls: TlsServerOptions? = none, http2: Bool = false, batch: Int = 1, _ answer: @escaping @Sendable (Received) -> Reply) async -> Int {
     return await withTaskGroup(of: Int.self) { group in
         for number in 0..<connections {
             guard let tcp = try? await listener.accept() else {
@@ -91,8 +97,16 @@ public fn serve(_ listener: TcpListener, connections: Int = 1, log: Log = Log(),
                     }
 
                     unsafe {
+                        if secured.applicationProtocol == "h2" {
+                            return await serveHttp2(secured, secured, number, log, batch, answer, { tcp.close() })
+                        }
+
                         return await serveConnection(secured, secured, number, log, answer, { tcp.close() })
                     }
+                }
+
+                if http2 {
+                    return await serveHttp2(tcp, tcp, number, log, batch, answer, { tcp.close() })
                 }
 
                 return await serveConnection(tcp, tcp, number, log, answer, { tcp.close() })
@@ -221,4 +235,180 @@ public struct TestPki: Sendable {
         options.time = UtcDateTime.of(year: 2026, month: 12, day: 15, hour: 0, minute: 0, second: 0)!
         return options
     }
+}
+
+// A server of HTTP/2, of Sable.Net.Http's frames and HPACK: it answers each
+// request once its stream has ended, a batch at a time, the last first, so
+// that a batch shows requests sent side by side.
+
+/// A request being read: its fields and body so far.
+struct Incoming {
+    var fields: HttpHeaders = HttpHeaders()
+    var body: U8[>..] = []
+}
+
+/// The requests of an HTTP/2 connection answered until it ends: how many.
+public fn serveHttp2(_ input: any AsyncReader, _ output: any AsyncWriter, _ number: Int, _ log: Log, _ batch: Int, _ answer: (Received) -> Reply, _ close: () -> ()) async -> Int {
+    let frames = Http2FrameReader(input)
+    var decoder = HpackDecoder()
+    var encoder = HpackEncoder()
+    var streams = Dictionary<Int, Incoming>()
+    var ready: Int[>..] = []
+    var served = 0
+    var blockStream = 0
+    var block: U8[>..] = []
+    var blockEnds = false
+    var going = true
+    do {
+        if !(try await frames.readPreface()) {
+            close()
+            return 0
+        }
+
+        try await output.write(Http2Settings().frame().encoded())
+        while going {
+            guard let frame = try await frames.next() else {
+                break
+            }
+
+            var complete = 0
+            match frame.type.code {
+                case 0 => {
+                    var stream = streams[frame.streamId] ?? Incoming()
+                    stream.body.append(contentsOf: try frame.unpadded())
+                    streams[frame.streamId] = stream
+                    if !frame.payload.isEmpty {
+                        var credit = Http2Frame.windowUpdate(0, frame.payload.count).encoded()
+                        credit.append(contentsOf: Http2Frame.windowUpdate(frame.streamId, frame.payload.count).encoded())
+                        try await output.write(credit)
+                    }
+
+                    if frame.has(Http2Frame.endStream) {
+                        complete = frame.streamId
+                    }
+                }
+                case 1 => {
+                    block = try frame.headerBlock()
+                    blockEnds = frame.has(Http2Frame.endStream)
+                    if frame.has(Http2Frame.endHeaders) {
+                        var stream = streams[frame.streamId] ?? Incoming()
+                        stream.fields = try decoder.decode(block)
+                        streams[frame.streamId] = stream
+                        if blockEnds {
+                            complete = frame.streamId
+                        }
+                    } else {
+                        blockStream = frame.streamId
+                    }
+                }
+                case 9 => {
+                    block.append(contentsOf: frame.payload)
+                    if frame.has(Http2Frame.endHeaders) {
+                        var stream = streams[blockStream] ?? Incoming()
+                        stream.fields = try decoder.decode(block)
+                        streams[blockStream] = stream
+                        if blockEnds {
+                            complete = blockStream
+                        }
+
+                        blockStream = 0
+                    }
+                }
+                case 3 => {
+                    streams[frame.streamId] = none
+                }
+                case 4 => {
+                    if !frame.has(Http2Frame.ack) {
+                        try await output.write(Http2Frame(.settings, flags: Http2Frame.ack).encoded())
+                    }
+                }
+                case 6 => {
+                    if !frame.has(Http2Frame.ack) {
+                        try await output.write(Http2Frame(.ping, flags: Http2Frame.ack, payload: frame.payload).encoded())
+                    }
+                }
+                case 7 => {
+                    going = false
+                }
+                default => { }
+            }
+
+            if complete != 0 {
+                ready.append(complete)
+            }
+
+            if ready.count >= batch {
+                var i = ready.count - 1
+                while i >= 0 {
+                    let id = ready[i]
+                    let stream = streams[id] ?? Incoming()
+                    streams[id] = none
+                    var headers = HttpHeaders()
+                    for field in stream.fields {
+                        if !field.name.hasPrefix(":") {
+                            headers.add(field.name, field.value)
+                        }
+                    }
+
+                    let head = Http1RequestHead(HttpMethod(stream.fields[":method"] ?? ""), stream.fields[":path"] ?? "", version: .Http2, headers: headers)
+                    let received = Received(head: head, body: stream.body, connection: number)
+                    log.add(received)
+                    let reply = answer(received)
+                    served += 1
+                    try await output.write(respond(id, reply, head.method, &encoder))
+                    if reply.close {
+                        // Read on until the client closes, so that nothing it
+                        // sent is left unread when the connection ends.
+                        try await output.write(Http2Frame.goaway(lastStreamId: id, .noError).encoded())
+                    }
+
+                    i -= 1
+                }
+
+                ready = []
+            }
+        }
+    } catch { }
+
+    close()
+    return served
+}
+
+/// The frames of the reply on the stream.
+fn respond(_ id: Int, _ reply: Reply, _ method: HttpMethod, _ encoder: inout HpackEncoder) -> U8[>..] {
+    if let code = reply.reset {
+        return Http2Frame.rstStream(id, code).encoded()
+    }
+
+    var fields = HttpHeaders()
+    fields.add(":status", "\(reply.status.code)")
+    for field in reply.headers {
+        fields.add(field.name.asciiLowercased(), field.value)
+    }
+
+    let hasBody = !reply.body.isEmpty && method != .head
+    let hasTrailers = !reply.trailers.isEmpty
+    var bytes: U8[>..] = []
+    let ends = !hasBody && !hasTrailers ? Http2Frame.endStream : 0
+    bytes.append(contentsOf: Http2Frame(.headers, flags: Http2Frame.endHeaders | ends, streamId: id, payload: encoder.encode(fields)).encoded())
+    if hasBody {
+        var at = 0
+        while at < reply.body.count {
+            let end = at + 16384 < reply.body.count ? at + 16384 : reply.body.count
+            let last = end == reply.body.count && !hasTrailers
+            bytes.append(contentsOf: Http2Frame(.data, flags: last ? Http2Frame.endStream : 0, streamId: id, payload: reply.body[at..<end].toArray()).encoded())
+            at = end
+        }
+    }
+
+    if hasTrailers {
+        var trailers = HttpHeaders()
+        for field in reply.trailers {
+            trailers.add(field.name.asciiLowercased(), field.value)
+        }
+
+        bytes.append(contentsOf: Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: id, payload: encoder.encode(trailers)).encoded())
+    }
+
+    return bytes
 }

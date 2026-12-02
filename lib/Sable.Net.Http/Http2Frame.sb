@@ -1,0 +1,381 @@
+module Sable.Net.Http
+
+import Sable.IO
+
+/// A frame's type (RFC 9113 §6).
+///
+/// ```sable
+/// assert(Http2FrameType.headers.code == 1)
+/// assert("\(Http2FrameType.windowUpdate)" == "WINDOW_UPDATE")
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct Http2FrameType: Formattable, Sendable {
+    public let code: Int
+
+    public init(code: Int) {
+        self.code = code
+    }
+
+    public static var data: Http2FrameType => Http2FrameType(code: 0)
+    public static var headers: Http2FrameType => Http2FrameType(code: 1)
+    public static var priority: Http2FrameType => Http2FrameType(code: 2)
+    public static var rstStream: Http2FrameType => Http2FrameType(code: 3)
+    public static var settings: Http2FrameType => Http2FrameType(code: 4)
+    public static var pushPromise: Http2FrameType => Http2FrameType(code: 5)
+    public static var ping: Http2FrameType => Http2FrameType(code: 6)
+    public static var goaway: Http2FrameType => Http2FrameType(code: 7)
+    public static var windowUpdate: Http2FrameType => Http2FrameType(code: 8)
+    public static var continuation: Http2FrameType => Http2FrameType(code: 9)
+
+    public fn format(_ spec: FormatSpec) -> String {
+        return match code {
+            case 0  => "DATA"
+            case 1  => "HEADERS"
+            case 2  => "PRIORITY"
+            case 3  => "RST_STREAM"
+            case 4  => "SETTINGS"
+            case 5  => "PUSH_PROMISE"
+            case 6  => "PING"
+            case 7  => "GOAWAY"
+            case 8  => "WINDOW_UPDATE"
+            case 9  => "CONTINUATION"
+            default => "frame type \(code)"
+        }
+    }
+}
+
+/// A frame of HTTP/2 (RFC 9113 §4): its type, flags and stream, and its
+/// payload.
+///
+/// ```sable
+/// let ping = Http2Frame(.ping, flags: Http2Frame.ack, payload: [1, 2, 3, 4, 5, 6, 7, 8])
+/// let bytes = ping.encoded()
+/// assert(bytes.count == 17 && bytes[3] == 6 && bytes[4] == 1)
+/// ```
+@derive(Equatable, Debug)
+public struct Http2Frame: Sendable {
+    public var type: Http2FrameType
+    public var flags: Int
+    public var streamId: Int
+    public var payload: U8[>..]
+
+    /// DATA's and HEADERS': the stream's last frame from this end.
+    public static var endStream: Int => 0x1
+
+    /// SETTINGS' and PING's: an acknowledgement.
+    public static var ack: Int => 0x1
+
+    /// HEADERS', PUSH_PROMISE's and CONTINUATION's: the header block's last.
+    public static var endHeaders: Int => 0x4
+
+    /// DATA's and HEADERS': the payload is padded.
+    public static var padded: Int => 0x8
+
+    /// HEADERS': a priority comes first.
+    public static var priority: Int => 0x20
+
+    public init(_ type: Http2FrameType, flags: Int = 0, streamId: Int = 0, payload: U8[>..] = []) {
+        self.type = type
+        self.flags = flags
+        self.streamId = streamId
+        self.payload = payload
+    }
+
+    /// Whether the flag is set.
+    public fn has(_ flag: Int) -> Bool {
+        return (flags & flag) != 0
+    }
+
+    /// The frame as it is sent: its 9 bytes of head, then its payload.
+    public fn encoded() -> U8[>..] {
+        var sink: U8[>..] = []
+        sink.reserveCapacity(9 + payload.count)
+        Http2Frame.appendHead(&sink, type, flags, streamId, payload.count)
+        sink.append(contentsOf: payload)
+        return sink
+    }
+
+    /// A frame's head appended: its length, type, flags and stream.
+    static fn appendHead(_ sink: inout U8[>..], _ type: Http2FrameType, _ flags: Int, _ streamId: Int, _ length: Int) {
+        sink.append(U8(length >> 16 & 0xFF))
+        sink.append(U8(length >> 8 & 0xFF))
+        sink.append(U8(length & 0xFF))
+        sink.append(U8(type.code))
+        sink.append(U8(flags & 0xFF))
+        Http2Frame.appendUInt32(&sink, streamId & 0x7FFFFFFF)
+    }
+
+    static fn appendUInt32(_ sink: inout U8[>..], _ value: Int) {
+        sink.append(U8(value >> 24 & 0xFF))
+        sink.append(U8(value >> 16 & 0xFF))
+        sink.append(U8(value >> 8 & 0xFF))
+        sink.append(U8(value & 0xFF))
+    }
+
+    static fn uint32(_ bytes: U8[:], _ at: Int) -> Int {
+        return Int(bytes[at]) << 24 | Int(bytes[at + 1]) << 16 | Int(bytes[at + 2]) << 8 | Int(bytes[at + 3])
+    }
+
+    /// What every client sends first: the preface (§3.4).
+    public static var clientPreface: U8[>..] => "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8Bytes()
+
+    /// A WINDOW_UPDATE of the stream (0 for the connection) by so many bytes.
+    public static fn windowUpdate(_ streamId: Int, _ increment: Int) -> Http2Frame {
+        var payload: U8[>..] = []
+        Http2Frame.appendUInt32(&payload, increment & 0x7FFFFFFF)
+        return Http2Frame(.windowUpdate, streamId: streamId, payload: payload)
+    }
+
+    /// An RST_STREAM of the stream, of the code.
+    public static fn rstStream(_ streamId: Int, _ code: Http2ErrorCode) -> Http2Frame {
+        var payload: U8[>..] = []
+        Http2Frame.appendUInt32(&payload, code.code)
+        return Http2Frame(.rstStream, streamId: streamId, payload: payload)
+    }
+
+    /// A GOAWAY: the last stream the sender saw, the code, and why.
+    public static fn goaway(lastStreamId: Int, _ code: Http2ErrorCode, debug: String = "") -> Http2Frame {
+        var payload: U8[>..] = []
+        Http2Frame.appendUInt32(&payload, lastStreamId & 0x7FFFFFFF)
+        Http2Frame.appendUInt32(&payload, code.code)
+        payload.append(contentsOf: debug.utf8Bytes())
+        return Http2Frame(.goaway, payload: payload)
+    }
+
+    /// The payload of a DATA or HEADERS frame without its padding: a
+    /// PROTOCOL_ERROR if the padding is longer than the frame.
+    public fn unpadded() throws(HttpError) -> U8[>..] {
+        if !has(Http2Frame.padded) {
+            return payload
+        }
+
+        if payload.isEmpty || Int(payload[0]) >= payload.count {
+            throw HttpError.Protocol(.protocolError, "the padding of a \(type) frame is longer than it")
+        }
+
+        return payload[1..<payload.count - Int(payload[0])].toArray()
+    }
+
+    /// The header block fragment of a HEADERS frame: without its padding
+    /// and its priority.
+    public fn headerBlock() throws(HttpError) -> U8[>..] {
+        let block = try unpadded()
+        if type == .headers && has(Http2Frame.priority) {
+            if block.count < 5 {
+                throw HttpError.Protocol(.frameSizeError, "a HEADERS frame's priority is cut short")
+            }
+
+            return block[5...].toArray()
+        }
+
+        return block
+    }
+
+    /// An error code of an RST_STREAM or a GOAWAY.
+    public var errorCode: Http2ErrorCode {
+        get {
+            let at = type == .goaway ? 4 : 0
+            if payload.count < at + 4 {
+                return .frameSizeError
+            }
+
+            return Http2ErrorCode(code: Http2Frame.uint32(payload, at))
+        }
+    }
+}
+
+/// An HTTP/2 connection's settings (RFC 9113 §6.5.2), as a SETTINGS frame
+/// carries them.
+///
+/// ```sable
+/// var settings = Http2Settings()
+/// settings.enablePush = false
+/// settings.initialWindowSize = 1 << 20
+/// var parsed = Http2Settings()
+/// try! parsed.apply(settings.frame().payload)
+/// assert(parsed == settings)
+/// ```
+@derive(Equatable, Debug)
+public struct Http2Settings: Sendable {
+    public var headerTableSize: Int = 4096
+    public var enablePush: Bool = true
+    public var maxConcurrentStreams: Int? = none
+    public var initialWindowSize: Int = 65535
+    public var maxFrameSize: Int = 16384
+    public var maxHeaderListSize: Int? = none
+
+    public init() { }
+
+    /// A SETTINGS frame of every setting that is not its default.
+    public fn frame() -> Http2Frame {
+        var payload: U8[>..] = []
+        let defaults = Http2Settings()
+        if headerTableSize != defaults.headerTableSize {
+            Http2Settings.append(&payload, 1, headerTableSize)
+        }
+
+        if !enablePush {
+            Http2Settings.append(&payload, 2, 0)
+        }
+
+        if let most = maxConcurrentStreams {
+            Http2Settings.append(&payload, 3, most)
+        }
+
+        if initialWindowSize != defaults.initialWindowSize {
+            Http2Settings.append(&payload, 4, initialWindowSize)
+        }
+
+        if maxFrameSize != defaults.maxFrameSize {
+            Http2Settings.append(&payload, 5, maxFrameSize)
+        }
+
+        if let most = maxHeaderListSize {
+            Http2Settings.append(&payload, 6, most)
+        }
+
+        return Http2Frame(.settings, payload: payload)
+    }
+
+    static fn append(_ payload: inout U8[>..], _ id: Int, _ value: Int) {
+        payload.append(U8(id >> 8))
+        payload.append(U8(id & 0xFF))
+        Http2Frame.appendUInt32(&payload, value)
+    }
+
+    /// The settings a SETTINGS frame's payload gives taken: a
+    /// FRAME_SIZE_ERROR or PROTOCOL_ERROR if it breaks §6.5; unknown ones
+    /// passed over.
+    public mutating fn apply(_ payload: U8[:]) throws(HttpError) {
+        if payload.count % 6 != 0 {
+            throw HttpError.Protocol(.frameSizeError, "a SETTINGS frame's length is not a multiple of 6")
+        }
+
+        var at = 0
+        while at < payload.count {
+            let id = Int(payload[at]) << 8 | Int(payload[at + 1])
+            let value = Http2Frame.uint32(payload, at + 2)
+            at += 6
+            match id {
+                case 1 => {
+                    headerTableSize = value
+                }
+                case 2 => {
+                    if value > 1 {
+                        throw HttpError.Protocol(.protocolError, "SETTINGS_ENABLE_PUSH is \(value)")
+                    }
+
+                    enablePush = value == 1
+                }
+                case 3 => {
+                    maxConcurrentStreams = value
+                }
+                case 4 => {
+                    if value > 0x7FFFFFFF {
+                        throw HttpError.Protocol(.flowControlError, "SETTINGS_INITIAL_WINDOW_SIZE is \(value)")
+                    }
+
+                    initialWindowSize = value
+                }
+                case 5 => {
+                    if value < 16384 || value > 16777215 {
+                        throw HttpError.Protocol(.protocolError, "SETTINGS_MAX_FRAME_SIZE is \(value)")
+                    }
+
+                    maxFrameSize = value
+                }
+                case 6 => {
+                    maxHeaderListSize = value
+                }
+                default => { }
+            }
+        }
+    }
+}
+
+/// HTTP/2's frames read off a stream, one at a time.
+///
+/// ```sable
+/// let pipe = Pipe()
+/// try! await pipe.writer.write(Http2Frame.windowUpdate(3, 100).encoded())
+/// await pipe.writer.complete()
+/// let reader = Http2FrameReader(pipe.reader)
+/// let frame = try! await reader.next()!
+/// assert(frame.type == .windowUpdate && frame.streamId == 3)
+/// assert(try! await reader.next() == none)
+/// ```
+public final class Http2FrameReader {
+    let source: any AsyncReader
+    var buffer: U8[>..] = []
+    var start: Int = 0
+
+    /// The largest payload taken: this end's SETTINGS_MAX_FRAME_SIZE.
+    public var maxFrameSize: Int = 16384
+
+    public init(_ source: any AsyncReader) {
+        self.source = source
+    }
+
+    /// So many bytes, at least, in the buffer: false if the stream ended
+    /// before any of them came.
+    fn fill(_ count: Int) async throws(HttpError) -> Bool {
+        while buffer.count - start < count {
+            if start > 0 {
+                buffer = buffer[start...].toArray()
+                start = 0
+            }
+
+            var more: U8[>..] = []
+            do {
+                more = try await source.read(upTo: 65536)
+            } catch {
+                throw HttpError.of(error)
+            }
+
+            if more.isEmpty {
+                if buffer.count == start {
+                    return false
+                }
+
+                throw HttpError.Protocol(.protocolError, "the connection ended within a frame")
+            }
+
+            buffer.append(contentsOf: more)
+        }
+
+        return true
+    }
+
+    /// Whether the client's preface comes next, read past: what a server
+    /// reads first.
+    public fn readPreface() async throws(HttpError) -> Bool {
+        let preface = Http2Frame.clientPreface
+        if !(try await fill(preface.count)) {
+            return false
+        }
+
+        let given = buffer[start..<start + preface.count].toArray()
+        start += preface.count
+        return given == preface
+    }
+
+    /// The next frame; none if the stream ended between frames.
+    public fn next() async throws(HttpError) -> Http2Frame? {
+        if !(try await fill(9)) {
+            return none
+        }
+
+        let length = Int(buffer[start]) << 16 | Int(buffer[start + 1]) << 8 | Int(buffer[start + 2])
+        if length > maxFrameSize {
+            throw HttpError.Protocol(.frameSizeError, "a frame of \(length) bytes is longer than \(maxFrameSize)")
+        }
+
+        let type = Http2FrameType(code: Int(buffer[start + 3]))
+        let flags = Int(buffer[start + 4])
+        let streamId = Http2Frame.uint32(buffer, start + 5) & 0x7FFFFFFF
+        _ = try await fill(9 + length)
+        let payload = buffer[start + 9..<start + 9 + length].toArray()
+        start += 9 + length
+        return Http2Frame(type, flags: flags, streamId: streamId, payload: payload)
+    }
+}

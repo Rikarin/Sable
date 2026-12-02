@@ -442,6 +442,21 @@ public static class IncrementalBuild {
             return Trees[unit];
         }
 
+        /// <summary>
+        ///     A unit's trees over its source, each parsed only when something
+        ///     first asks for its nodes (<see cref="SyntaxTree.Deferred" />): a
+        ///     kept library's, whose declarations come from its symbols.
+        /// </summary>
+        public IReadOnlyList<SyntaxTree> Deferred(int unit) {
+            var files = plans[unit].Files;
+            for (var j = 0; j < files.Count; j++) {
+                Trees[unit][j] = SyntaxTree.Deferred(new SourceText(texts[unit][j], files[j].Name), options(files[j]));
+            }
+
+            _fromInterface[unit] = false;
+            return Trees[unit];
+        }
+
         /// <summary>The whole program from its sources.</summary>
         public List<SyntaxTree> Whole() {
             for (var i = 0; i < plans.Count; i++) {
@@ -681,6 +696,10 @@ public static class IncrementalBuild {
             });
         }
 
+        // The libraries' declarations from their symbols, where each is kept:
+        // the standard library's, then each dependency's after those it was
+        // compiled against — as far as each is kept and has them.
+        var symbols = LibrariesOf(standard, own, sources);
         var program = sources.Program;
 
         // The runtime, as an archive of its own: bitcode where the link
@@ -697,7 +716,7 @@ public static class IncrementalBuild {
             List<string> errors;
             using (BuildTimings.Of(timings, "bind")) {
                 using (BuildTimings.Of(timings, "bind: declare")) {
-                    compilation = Compilation.Create([..program, ..library], library: SymbolsOf(standard));
+                    compilation = Compilation.Create([..program, ..library], libraries: symbols);
                 }
 
                 using (BuildTimings.Of(timings, "bind: signatures")) {
@@ -762,7 +781,8 @@ public static class IncrementalBuild {
                     compiled[unit] = built;
                 }
 
-                var face = InterfaceFiles(unit.Library, built, ReferenceEquals(unit, standard) ? library : null, program[0].Options);
+                var face = InterfaceFiles(unit.Library, built, ReferenceEquals(unit, standard) ? library : null, program[0].Options,
+                    unit.Library is not null && !ReferenceEquals(unit, standard) ? (compilation, unit.Trees) : null);
                 compiling.Add((unit, Task.Run(async () => {
                     await throttle.WaitAsync();
                     try {
@@ -853,6 +873,7 @@ public static class IncrementalBuild {
         }
 
         timings?.Count("library files parsed", standard.Trees.Count(static t => t.IsParsed));
+        timings?.Count("kept dependencies' files parsed", own.Where(static u => u.IsLibrary && u.Cached).Sum(static u => u.Trees.Count(static t => t.IsParsed)));
         using (BuildTimings.Of(timings, "cache upkeep")) {
             Collect(objects, units);
             CollectInterfaces(interfaces, interfaceFiles);
@@ -996,18 +1017,62 @@ public static class IncrementalBuild {
             : null;
 
     /// <summary>
+    ///     The libraries whose declarations a compilation of the program takes
+    ///     from their symbols (<see cref="Compilation.Create(IEnumerable{SyntaxTree}, ParseOptions, IReadOnlyList{LibrarySymbols})" />):
+    ///     the standard library's, then each kept dependency's after those it
+    ///     depends on (which come after it in <paramref name="own" />), its
+    ///     trees then over its source, parsed only where something asks. As
+    ///     far as each is kept and has symbols: one that is not is declared
+    ///     from source, and so is every one after it, which may name it.
+    /// </summary>
+    static IReadOnlyList<LibrarySymbols>? LibrariesOf(Unit standard, List<Unit> own, ProgramSources sources) {
+        if (SymbolsOf(standard) is not { } symbols) {
+            return null;
+        }
+
+        List<LibrarySymbols> libraries = [symbols];
+        for (var i = own.Count - 1; i >= 0; i--) {
+            var unit = own[i];
+            if (!unit.IsLibrary) {
+                continue;
+            }
+
+            if (!unit.Cached || unit.Library is not { Symbols: var path } || !File.Exists(path)) {
+                break;
+            }
+
+            var bytes = File.ReadAllBytes(path);
+            unit.Trees = sources.Deferred(i);
+            if (LibrarySymbols.Read(bytes, unit.Trees) is not { } read) {
+                break;
+            }
+
+            libraries.Add(read);
+        }
+
+        return libraries;
+    }
+
+    /// <summary>
     ///     What writes a library unit's interface in its entry, given the path
-    ///     of its <c>.sbi</c> there; with the standard library's, its symbols.
-    ///     Worked out here, before the unit's object is compiled on another thread.
+    ///     of its <c>.sbi</c> there, and its symbols: the standard library's,
+    ///     declared alone, or a dependency's, of the compilation it is compiled
+    ///     in. Worked out here, before the unit's object is compiled on another thread.
     /// </summary>
     /// <param name="library">For the standard library's unit, the modules that come with the core.</param>
-    static Action<string>? InterfaceFiles(LibraryUnit? unit, LibraryInterface? built, IReadOnlyList<SyntaxTree>? library, ParseOptions options) {
+    /// <param name="dependency">For a dependency's unit, the compilation and the unit's files.</param>
+    static Action<string>? InterfaceFiles(
+        LibraryUnit? unit, LibraryInterface? built, IReadOnlyList<SyntaxTree>? library, ParseOptions options,
+        (Compilation Compilation, IReadOnlyList<SyntaxTree> Trees)? dependency
+    ) {
         if (unit is null || built is null) {
             return null;
         }
 
         var face = built.Write();
-        var symbols = library is null ? null : LibrarySymbols.Of(library, options)?.Write();
+        var symbols = library is not null ? LibrarySymbols.Of(library, options)?.Write()
+            : dependency is ({ } compilation, { } trees) ? LibrarySymbols.Of(compilation, trees, out _)?.Write()
+            : null;
         return path => {
             File.WriteAllBytes(path, face);
             if (symbols is not null) {
@@ -1184,7 +1249,7 @@ public static class IncrementalBuild {
             return BuildOutcome.Failed(lowered.Errors);
         }
 
-        var face = InterfaceFiles(unit, InterfaceOf(compilation, "std", trees, lowered, settings, program.Options), library, program.Options);
+        var face = InterfaceFiles(unit, InterfaceOf(compilation, "std", trees, lowered, settings, program.Options), library, program.Options, null);
         var written = unit.Write(lowered.Abi, temporary => NativeObjects.CompileIr(lowered.Ir!, temporary, settings.ForLibrary.Native), target, face);
         if (!written.Succeeded) {
             return BuildOutcome.Failed([$"internal error: compiling the standard library failed:\n{written.Output}"]);

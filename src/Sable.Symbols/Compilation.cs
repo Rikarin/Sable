@@ -51,7 +51,7 @@ public sealed partial class Compilation {
     readonly Dictionary<SyntaxTree, SemanticModel> _semanticModels = [];
     readonly DiagnosticBag _declarationDiagnostics = new();
 
-    Compilation(ImmutableArray<SyntaxTree> syntaxTrees, ParseOptions options, LibrarySymbols? library = null) {
+    Compilation(ImmutableArray<SyntaxTree> syntaxTrees, ParseOptions options, IReadOnlyList<LibrarySymbols>? libraries = null) {
         // Sable.Core's source comes with every compilation, after the files
         // given, so that those keep their places (CoreLibrary). A
         // compilation made from another passes the core's trees back in;
@@ -64,7 +64,10 @@ public sealed partial class Compilation {
         var brought = CoreLibrary.Brought(own, m => m == CoreLibrary.ModuleName ? CoreLibrary.TreesFor(target) : []);
         SyntaxTrees = [..own, ..CoreLibrary.TreesFor(target).Where(t => !CoreLibrary.IsBrought(t, brought))];
         Options = options;
-        _interface = library is not null && library.Covers(this) ? new(this, library) : null;
+        // The standard library's first, then each library after those it was
+        // compiled against: as far as the compilation has each one's files.
+        List<LibrarySymbols> covered = [..(libraries ?? []).TakeWhile(l => l.Covers(this))];
+        _interface = covered is [var standard, ..] && standard.Modules.Contains(CoreLibrary.ModuleName) ? new(this, covered) : null;
         SyntaxTree.ParseAll(SyntaxTrees.Where(t => !IsFromInterface(t)));
 
         var coreModule = _interface?.Modules.First(static m => m.Name == CoreLibrary.ModuleName) ?? new ModuleSymbol(CoreLibrary.ModuleName);
@@ -81,27 +84,32 @@ public sealed partial class Compilation {
         DeclareAll();
     }
 
-    /// <param name="library">
-    ///     The standard library's declarations as an interface has them
-    ///     (docs/05 §5.4): the compilation takes them from it, and leaves the
-    ///     library's files alone until something asks for what only they say
-    ///     — unless the program brings a file of the library, or extends one of
-    ///     its types, when they are declared from the source as ever.
+    /// <param name="libraries">
+    ///     The libraries' declarations as their interfaces have them (docs/05
+    ///     §5.4): the standard library's, then each library's after those it
+    ///     was compiled against. The compilation takes them from these, and
+    ///     leaves the libraries' files alone until something asks for what only
+    ///     they say — as far as it has each library's files; unless the program
+    ///     brings a file of one, or extends one of their types, when they are
+    ///     declared from the source as ever.
     /// </param>
     public static Compilation Create(
         IEnumerable<SyntaxTree> syntaxTrees,
         ParseOptions? options = null,
-        LibrarySymbols? library = null
+        IReadOnlyList<LibrarySymbols>? libraries = null
     ) {
         ImmutableArray<SyntaxTree> trees = [..syntaxTrees];
         options ??= ParseOptions.Default;
-        return Create(trees, options, library, BindOptions.Default);
+        return Create(trees, options, libraries, BindOptions.Default);
     }
 
-    static Compilation Create(ImmutableArray<SyntaxTree> trees, ParseOptions options, LibrarySymbols? library, BindOptions bindOptions) {
-        library ??= LibrarySymbols.Forced(trees, options);
-        if (library is not null) {
-            var compilation = new Compilation(trees, options, library) { BindOptions = bindOptions };
+    static Compilation Create(ImmutableArray<SyntaxTree> trees, ParseOptions options, IReadOnlyList<LibrarySymbols>? libraries, BindOptions bindOptions) {
+        if (libraries is not { Count: > 0 } && LibrarySymbols.Forced(trees, options) is { } forced) {
+            libraries = [forced];
+        }
+
+        if (libraries is { Count: > 0 }) {
+            var compilation = new Compilation(trees, options, libraries) { BindOptions = bindOptions };
             if (compilation is { IsAgainstInterface: true, _extendsInterface: false }) {
                 return compilation;
             }

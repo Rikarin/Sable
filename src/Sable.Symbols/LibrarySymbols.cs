@@ -31,10 +31,17 @@ namespace Sable.Symbols;
 ///         — has none (<see cref="Of" /> gives null), and is always declared from
 ///         source. The standard library has none of those.
 ///     </para>
+///     <para>
+///         A library compiled against others — a registry or git dependency,
+///         over the standard library and its own dependencies — has symbols of
+///         its own files alone, which name the others' declarations by module
+///         and path; a compilation reads them after the others'
+///         (<see cref="Compilation.Create(IEnumerable{SyntaxTree}, ParseOptions, IReadOnlyList{LibrarySymbols})" />).
+///     </para>
 /// </remarks>
 public sealed class LibrarySymbols {
     /// <summary>The format's version: bump when what is written, or what it means, changes.</summary>
-    const int Version = 1;
+    const int Version = 2;
 
     readonly byte[] _symbols;
     readonly byte[] _facts;
@@ -77,17 +84,58 @@ public sealed class LibrarySymbols {
     public static LibrarySymbols? Of(IEnumerable<SyntaxTree> library, ParseOptions options) => Of(library, options, out _);
 
     /// <param name="why">Why it has none: what it has that they do not hold.</param>
-    public static LibrarySymbols? Of(IEnumerable<SyntaxTree> library, ParseOptions options, out string? why) {
-        var compilation = Compilation.FromSource([..library], options);
-        why = compilation.GetDiagnostics().FirstOrDefault(static d => d.Severity == DiagnosticSeverity.Error) is { } error ? $"an error: {error.Message}" : NotHeld(compilation);
+    public static LibrarySymbols? Of(IEnumerable<SyntaxTree> library, ParseOptions options, out string? why) => Make(library, null, options, out why);
+
+    /// <summary>
+    ///     The symbols of a library compiled against others: of
+    ///     <paramref name="library" />'s files alone, declared from source with
+    ///     <paramref name="over" /> — the files of the libraries it depends on,
+    ///     the standard library's among them — and naming those libraries'
+    ///     declarations, which a compilation reads first. The core's files come
+    ///     with every compilation, and are the standard library's.
+    /// </summary>
+    /// <param name="why">Why it has none: what it has that they do not hold.</param>
+    public static LibrarySymbols? Of(IEnumerable<SyntaxTree> library, IEnumerable<SyntaxTree> over, ParseOptions options, out string? why) =>
+        Make(library, over, options, out why);
+
+    /// <param name="over">Null for the standard library, whose symbols are of every file the compilation has.</param>
+    static LibrarySymbols? Make(IEnumerable<SyntaxTree> library, IEnumerable<SyntaxTree>? over, ParseOptions options, out string? why) {
+        List<SyntaxTree> own = [..library];
+        var compilation = Compilation.FromSource([..own, ..over ?? []], options);
+        return Of(compilation, over is null ? compilation.SyntaxTrees : own, over is null, out why);
+    }
+
+    /// <summary>
+    ///     The symbols of a library that is some of <paramref name="compilation" />'s
+    ///     files: the others are the libraries it was compiled against, and may
+    ///     be a program compiled with it, whose declarations it never names.
+    ///     What a build writes for a dependency it compiles, from the
+    ///     compilation it compiles the program with.
+    /// </summary>
+    /// <param name="why">Why it has none: what it has that they do not hold.</param>
+    public static LibrarySymbols? Of(Compilation compilation, IReadOnlyList<SyntaxTree> library, out string? why) => Of(compilation, library, false, out why);
+
+    static LibrarySymbols? Of(Compilation compilation, IReadOnlyList<SyntaxTree> trees, bool standard, out string? why) {
+        var files = new HashSet<SyntaxTree>(trees, ReferenceEqualityComparer.Instance);
+        why = compilation.GetDiagnostics().FirstOrDefault(static d => d.Severity == DiagnosticSeverity.Error) is { } error ? $"an error: {error.Message}" : NotHeld(compilation, files);
         if (why is not null) {
             return null;
         }
 
-        var modules = compilation.Modules.ToList();
-        var symbols = SymbolInterface.Write(modules, modules, compilation.ExtensionRoots(), out var table);
+        var names = trees.Select(static t => t.Header.Module).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        if (compilation.SyntaxTrees.FirstOrDefault(t => !files.Contains(t) && t.Header.Module is { } module && names.Contains(module)) is { } shared) {
+            why = $"the module '{shared.Header.Module}', which '{shared.Text.FileName}' declares too";
+            return null;
+        }
+
+        var modules = compilation.Modules.Where(m => names.Contains(m.Name)).ToList();
+        var mine = new HashSet<ModuleSymbol>(modules, ReferenceEqualityComparer.Instance);
+        IEnumerable<Symbol> roots = standard
+            ? compilation.ExtensionRoots()
+            : compilation.ExtensionRoots().Where(r => (r is ExtensionSymbol e ? e.DeclaringModule : r.ContainingModule) is { } module && mine.Contains(module));
+        var symbols = SymbolInterface.Write(modules, compilation.Modules.ToList(), roots, out var table);
         try {
-            return new(compilation.SyntaxTrees, symbols, WriteFacts(compilation, table));
+            return new(trees, symbols, WriteFacts(compilation, trees, table));
         } catch (NotHeldException not) {
             why = not.Message;
             return null;
@@ -97,14 +145,18 @@ public sealed class LibrarySymbols {
     /// <summary>The library has something its symbols do not hold.</summary>
     sealed class NotHeldException(string what) : Exception(what);
 
-    static string? NotHeld(Compilation compilation) =>
-        compilation.LazyProperties.Keys.Concat(compilation.ObservedProperties.Keys).FirstOrDefault() is { } property ? $"the lazy or observed property '{property}'"
-        : compilation.HasUserAttributes ? "an attribute of its own"
-        : compilation.HasInlineLayouts ? "an inline layout"
-        : compilation.SyntaxTrees.FirstOrDefault(static t => t.Header.Module is null) is { } tree ? $"'{tree.Text.FileName}', which declares no module"
-        : compilation.SyntaxTrees.FirstOrDefault(static t => t.Text.Text.Contains("comptime", StringComparison.Ordinal)
-            && t.Root.DescendantTokens().Any(static token => token.Kind == SyntaxKind.ComptimeKeyword)) is { } comptime ? $"a 'comptime' block, in '{comptime.Text.FileName}'"
-        : null;
+    /// <summary>What of the library's files its symbols do not hold, if anything.</summary>
+    static string? NotHeld(Compilation compilation, HashSet<SyntaxTree> files) {
+        bool Mine(SyntaxNode? node) => node is not null && compilation.TreeOf(node) is { } tree && files.Contains(tree);
+        return compilation.LazyProperties.Keys.Concat(compilation.ObservedProperties.Keys).FirstOrDefault(p => p.DeclaringSyntax is [var d, ..] && Mine(d)) is { } property
+            ? $"the lazy or observed property '{property}'"
+            : compilation.UserAttributeSyntax.Any(a => Mine(a)) ? "an attribute of its own"
+            : compilation.InlineLayoutSyntax.Any(a => Mine(a)) ? "an inline layout"
+            : files.FirstOrDefault(static t => t.Header.Module is null) is { } tree ? $"'{tree.Text.FileName}', which declares no module"
+            : files.FirstOrDefault(static t => t.Text.Text.Contains("comptime", StringComparison.Ordinal)
+                && t.Root.DescendantTokens().Any(static token => token.Kind == SyntaxKind.ComptimeKeyword)) is { } comptime ? $"a 'comptime' block, in '{comptime.Text.FileName}'"
+            : null;
+    }
 
     /// <summary>What an accessor is: code of its own, or a protocol's requirement.</summary>
     enum AccessorKind : byte {
@@ -112,10 +164,11 @@ public sealed class LibrarySymbols {
         Requirement = 2,
     }
 
-    static byte[] WriteFacts(Compilation compilation, IReadOnlyList<Symbol> table) {
+    /// <param name="files">The library's files, of the compilation's: what is declared in one of the others is not the library's.</param>
+    static byte[] WriteFacts(Compilation compilation, IReadOnlyList<SyntaxTree> files, IReadOnlyList<Symbol> table) {
         using var stream = new MemoryStream();
         using var output = new BinaryWriter(stream, Encoding.UTF8);
-        var trees = compilation.SyntaxTrees.Select(static (tree, i) => (tree, i)).ToDictionary(static p => p.tree, static p => p.i);
+        var trees = files.Select(static (tree, i) => (tree, i)).ToDictionary(static p => p.tree, static p => p.i);
         var ids = new Dictionary<Symbol, int>(ReferenceEqualityComparer.Instance);
         for (var i = 0; i < table.Count; i++) {
             ids[table[i]] = i;
@@ -125,7 +178,11 @@ public sealed class LibrarySymbols {
         foreach (var symbol in table) {
             if (symbol.DeclaringSyntax is [var declaration, ..]) {
                 var tree = compilation.TreeOf(declaration)!;
-                output.Write7BitEncodedInt(trees[tree] + 1);
+                if (!trees.TryGetValue(tree, out var file)) {
+                    throw new NotHeldException($"'{symbol}', of the library's modules but declared in '{tree.Text.FileName}'");
+                }
+
+                output.Write7BitEncodedInt(file + 1);
                 WritePlace(output, declaration);
                 output.Write(ReferenceEquals(compilation.GetDeclaredSymbol(declaration), symbol));
             } else {
@@ -164,24 +221,28 @@ public sealed class LibrarySymbols {
             }
         }
 
-        output.Write7BitEncodedInt(compilation.ArrayCarriers.Count);
-        foreach (var carrier in compilation.ArrayCarriers) {
+        // The library's own: another library's are that library's to write.
+        var carriers = compilation.ArrayCarriers.Where(ids.ContainsKey).ToList();
+        output.Write7BitEncodedInt(carriers.Count);
+        foreach (var carrier in carriers) {
             output.Write7BitEncodedInt(ids[carrier]);
         }
 
-        output.Write7BitEncodedInt(compilation.Derivations.Count);
-        foreach (var derivation in compilation.Derivations) {
+        var derivations = compilation.Derivations.Where(d => trees.ContainsKey(d.Tree)).ToList();
+        output.Write7BitEncodedInt(derivations.Count);
+        foreach (var derivation in derivations) {
             output.Write7BitEncodedInt(ids[derivation.Function]);
             output.Write7BitEncodedInt(ids[derivation.Type]);
-            output.Write7BitEncodedInt(ids[derivation.Protocol]);
+            WriteReference(output, ids, derivation.Protocol);
             output.Write((byte)derivation.Member);
             output.Write7BitEncodedInt(trees[derivation.Tree]);
         }
 
-        output.Write7BitEncodedInt(compilation.InheritedInitializers.Count);
-        foreach (var (init, inherited) in compilation.InheritedInitializers) {
+        var inheritedInitializers = compilation.InheritedInitializers.Where(i => trees.ContainsKey(i.Value.Tree)).ToList();
+        output.Write7BitEncodedInt(inheritedInitializers.Count);
+        foreach (var (init, inherited) in inheritedInitializers) {
             output.Write7BitEncodedInt(ids[init]);
-            output.Write7BitEncodedInt(ids[inherited.Inherited]);
+            WriteReference(output, ids, inherited.Inherited);
             output.Write7BitEncodedInt(trees[inherited.Tree]);
         }
 
@@ -193,6 +254,85 @@ public sealed class LibrarySymbols {
 
         output.Flush();
         return stream.ToArray();
+    }
+
+    /// <summary>What a reference to a declaration is: of the library's table, or another library's type or a member of one.</summary>
+    enum Reference : byte {
+        Table = 0,
+        Type = 1,
+        Member = 2,
+    }
+
+    /// <summary>
+    ///     A declaration the facts name: by its index in the table, or — one of
+    ///     a library this one was compiled against, such as a protocol it derives
+    ///     or a class's initialiser it inherits — by its module and path, as
+    ///     <see cref="ReadReference" /> finds it among that library's symbols.
+    /// </summary>
+    static void WriteReference(BinaryWriter output, Dictionary<Symbol, int> ids, Symbol symbol) {
+        if (ids.TryGetValue(symbol, out var id)) {
+            output.Write((byte)Reference.Table);
+            output.Write7BitEncodedInt(id);
+            return;
+        }
+
+        switch (symbol) {
+            case NamedTypeSymbol type:
+                output.Write((byte)Reference.Type);
+                WritePath(type);
+                break;
+            case FunctionSymbol { ContainingSymbol: NamedTypeSymbol owner } member when owner.OriginalDefinition.Members.ToList().IndexOf(member) is >= 0 and var index:
+                output.Write((byte)Reference.Member);
+                WritePath(owner.OriginalDefinition);
+                output.Write7BitEncodedInt(index);
+                break;
+            default:
+                throw new NotHeldException($"'{symbol}', another library's, which the library's facts name");
+        }
+
+        void WritePath(NamedTypeSymbol type) {
+            var names = new List<string>();
+            Symbol at = type.OriginalDefinition;
+            for (; at is NamedTypeSymbol named; at = named.ContainingSymbol!) {
+                names.Add(named.Name);
+            }
+
+            if (at is not ModuleSymbol module) {
+                throw new NotHeldException($"'{type}', another library's type in no module, which the library's facts name");
+            }
+
+            output.Write(module.Name);
+            output.Write7BitEncodedInt(names.Count);
+            foreach (var name in Enumerable.Reverse(names)) {
+                output.Write(name);
+            }
+        }
+    }
+
+    static Symbol ReadReference(BinaryReader input, Compilation compilation, IReadOnlyList<Symbol> table) {
+        switch ((Reference)input.ReadByte()) {
+            case Reference.Table:
+                return table[input.Read7BitEncodedInt()];
+            case Reference.Type:
+                return ReadPath();
+            case Reference.Member:
+                return ReadPath().Members[input.Read7BitEncodedInt()];
+            default:
+                throw new InvalidDataException("not a reference");
+        }
+
+        NamedTypeSymbol ReadPath() {
+            var module = input.ReadString();
+            IReadOnlyList<Symbol> members = compilation.GetModule(module)?.Members ?? throw new InvalidDataException($"no module '{module}' to find a declaration in");
+            NamedTypeSymbol? type = null;
+            for (var count = input.Read7BitEncodedInt(); count > 0; count--) {
+                var name = input.ReadString();
+                type = members.OfType<NamedTypeSymbol>().FirstOrDefault(t => t.Name == name) ?? throw new InvalidDataException($"no type '{name}' in '{module}'");
+                members = type.Members;
+            }
+
+            return type ?? throw new InvalidDataException("a reference to a module, not a type");
+        }
     }
 
     static void WritePlace(BinaryWriter output, SyntaxNode node) {
@@ -300,20 +440,12 @@ public sealed class LibrarySymbols {
     // A compilation's
     // =======================================================================
 
-    /// <summary>Whether a compilation's library files are these, and the rest of its files declare nothing in their modules.</summary>
+    /// <summary>Whether a compilation has these files of the library, and its other files declare nothing in their modules.</summary>
     internal bool Covers(Compilation compilation) {
-        var own = compilation.SyntaxTrees.Length - Trees.Count;
-        if (own < 0) {
-            return false;
-        }
-
-        for (var i = 0; i < Trees.Count; i++) {
-            if (!ReferenceEquals(compilation.SyntaxTrees[own + i], Trees[i])) {
-                return false;
-            }
-        }
-
-        return !compilation.SyntaxTrees.Take(own).Any(t => t.Header.Module is { } module && Modules.Contains(module));
+        var trees = new HashSet<SyntaxTree>(compilation.SyntaxTrees, ReferenceEqualityComparer.Instance);
+        var mine = new HashSet<SyntaxTree>(Trees, ReferenceEqualityComparer.Instance);
+        return Trees.All(trees.Contains)
+            && !compilation.SyntaxTrees.Any(t => !mine.Contains(t) && t.Header.Module is { } module && Modules.Contains(module));
     }
 
     static readonly ConcurrentDictionary<string, Lazy<LibrarySymbols?>> Made = new(StringComparer.Ordinal);
@@ -338,7 +470,8 @@ public sealed class LibrarySymbols {
     }
 
     /// <summary>The modules read, fresh symbols each time, with every declaration in the order it was written.</summary>
-    internal IReadOnlyList<ModuleSymbol> ReadModules(out IReadOnlyList<Symbol> table) => SymbolInterface.Read(_symbols, null, out table);
+    /// <param name="dependencies">The modules of the libraries this one was compiled against, read first.</param>
+    internal IReadOnlyList<ModuleSymbol> ReadModules(IEnumerable<ModuleSymbol> dependencies, out IReadOnlyList<Symbol> table) => SymbolInterface.Read(_symbols, dependencies, out table);
 
     /// <summary>Reads the facts into <paramref name="compilation" />'s symbols: where each is declared, accessors, and the rest.</summary>
     internal void ReadFacts(Compilation compilation, IReadOnlyList<Symbol> table, InterfaceLibrary into) {
@@ -386,7 +519,7 @@ public sealed class LibrarySymbols {
             into.Derivations.Add(new(
                 (FunctionSymbol)table[input.Read7BitEncodedInt()],
                 (NamedTypeSymbol)table[input.Read7BitEncodedInt()],
-                (NamedTypeSymbol)table[input.Read7BitEncodedInt()],
+                (NamedTypeSymbol)ReadReference(input, compilation, table),
                 (DerivedMember)input.ReadByte(),
                 Trees[input.Read7BitEncodedInt()]
             ));
@@ -397,7 +530,7 @@ public sealed class LibrarySymbols {
             var init = (FunctionSymbol)table[input.Read7BitEncodedInt()];
             var type = (NamedTypeSymbol)init.ContainingSymbol!;
             into.InheritedInitializers[init] = new(
-                (FunctionSymbol)table[input.Read7BitEncodedInt()],
+                (FunctionSymbol)ReadReference(input, compilation, table),
                 type.BaseTypes.OfType<NamedTypeSymbol>().First(static b => b.TypeKind == TypeKind.Class),
                 type,
                 Trees[input.Read7BitEncodedInt()]

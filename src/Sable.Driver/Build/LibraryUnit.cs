@@ -59,9 +59,10 @@ public sealed class LibraryUnit {
     public string Interface { get; }
 
     /// <summary>
-    ///     Where the standard library's declarations go, beside its interface:
-    ///     what a program built against the entry takes in place of declaring
-    ///     the library's source (<see cref="Sable.Symbols.LibrarySymbols" />).
+    ///     Where the library's declarations go, beside its interface — the
+    ///     standard library's, or a dependency's: what a program built against
+    ///     the entry takes in place of declaring the library's source
+    ///     (<see cref="Sable.Symbols.LibrarySymbols" />).
     /// </summary>
     public string Symbols { get; }
 

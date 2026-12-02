@@ -26,7 +26,7 @@ public sealed class LibrarySymbolsTests {
         })).Value;
     }
 
-    static Compilation Against(SyntaxTree program) => Compilation.Create([program, ..Library.For(program)], library: SymbolsFor(program));
+    static Compilation Against(SyntaxTree program) => Compilation.Create([program, ..Library.For(program)], libraries: [SymbolsFor(program)]);
 
     static Compilation FromSource(SyntaxTree program) => Compilation.Create([program, ..Library.For(program)]);
 
@@ -132,9 +132,9 @@ public sealed class LibrarySymbolsTests {
     [Fact]
     public void AProgramBringingAFileOfTheLibraryIsCompiledFromSource() {
         var program = SyntaxTree.Parse(new SourceText("module Sable.Core\n\npublic enum Bit { zero; one }\n", "lib/Sable.Core/Ordering.sb"));
-        Assert.False(Compilation.Create([program], library: SymbolsFor(Parse(""))).IsAgainstInterface);
+        Assert.False(Compilation.Create([program], libraries: [SymbolsFor(Parse(""))]).IsAgainstInterface);
         var beside = Parse("module Sable.Core\n\npublic enum Bit { zero; one }\n");
-        Assert.False(Compilation.Create([beside], library: SymbolsFor(Parse(""))).IsAgainstInterface);
+        Assert.False(Compilation.Create([beside], libraries: [SymbolsFor(Parse(""))]).IsAgainstInterface);
     }
 
     [Fact]
@@ -171,6 +171,86 @@ public sealed class LibrarySymbolsTests {
 
             Assert.Equal(source.GetFileScope(tree).Imports.Select(static m => m.Name), compilation.GetFileScope(tree).Imports.Select(static m => m.Name));
         }
+    }
+
+    /// <summary>
+    ///     A dependency's declarations taken from its own symbols, read after
+    ///     the standard library's, which they name: a program using them says
+    ///     what it does with the dependency declared from source (#471) — its
+    ///     types, protocols, generic functions, a derived member, an extension
+    ///     of the library's type, a class's inherited initialiser.
+    /// </summary>
+    [Fact]
+    public void ADependencysDeclarationsComeFromItsSymbols() {
+        var dependency = SyntaxTree.Parse(new SourceText("""
+            module Dep
+
+            public protocol Shape {
+                fn area() -> Int
+            }
+
+            @derive(Equatable, Debug)
+            public struct Square: Shape {
+                public var side: Int
+                public init(side: Int) { self.side = side }
+                public fn area() -> Int => self.side * self.side
+            }
+
+            public class Base {
+                public let name: String
+                public init(name: String) { self.name = name }
+            }
+
+            public class Named: Base {}
+
+            public fn total<S: Shape>(_ shapes: S[]) -> Int {
+                var sum = 0
+                for shape in shapes { sum += shape.area() }
+                return sum
+            }
+
+            public let unit: Int = 1
+
+            extension Int {
+                public fn squared() -> Int => self * self
+            }
+
+            """, "deps/dep/src/dep.sb"));
+        var program = SyntaxTree.Parse(new SourceText("""
+            module App
+
+            import Dep
+
+            fn main() {
+                let squares = [Square(side: 2), Square(side: 3)]
+                print(total(squares), squares[0] == Square(side: 2), 3.squared() + unit, Named(name: "n").name)
+                print(Square(side: 1))
+            }
+
+            """, "main.sb"));
+        var std = SymbolsFor(program);
+        var made = LibrarySymbols.Of([dependency], Library.For(dependency), program.Options, out var why);
+        Assert.True(made is not null, $"the dependency has no symbols: it has {why}");
+        var symbols = LibrarySymbols.Read(made.Write(), made.Trees);
+        Assert.NotNull(symbols);
+
+        var against = Compilation.Create([program, dependency, ..Library.For(program)], libraries: [std, symbols]);
+        Assert.True(against.IsAgainstInterface);
+        Assert.True(against.IsFromInterface(dependency));
+        Assert.NotEmpty(against.InterfaceDeclarations(dependency));
+        Assert.Equal(Compiled(Compilation.Create([program, dependency, ..Library.For(program)]), program), Compiled(against, program));
+
+        // Without the standard library's, the dependency's are not used: they name its declarations.
+        Assert.False(Compilation.Create([program, dependency, ..Library.For(program)], libraries: [symbols]).IsAgainstInterface);
+    }
+
+    /// <summary>A library sharing a module with another it depends on has no symbols of its own.</summary>
+    [Fact]
+    public void ADependencyDeclaringInAnotherLibrarysModuleHasNone() {
+        var first = SyntaxTree.Parse(new SourceText("module Shared\n\npublic struct One {}\n", "deps/first/src/one.sb"));
+        var second = SyntaxTree.Parse(new SourceText("module Shared\n\npublic struct Two {}\n", "deps/second/src/two.sb"));
+        Assert.Null(LibrarySymbols.Of([second], [first], ParseOptions.Default, out var why));
+        Assert.NotNull(why);
     }
 
     [Fact]

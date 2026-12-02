@@ -321,11 +321,23 @@ public sealed partial class LlvmEmitter {
     /// <summary>
     ///     The C functions the module calls: each declared by its C name,
     ///     with a thunk of Sable's signature that calls it as C would.
+    ///     Only those its code refers to: a binding declares every function
+    ///     of its header (vulkan.h's 600 and more), most of which a program
+    ///     never calls, and a symbol named in the object must be found by
+    ///     the link — which Windows' import libraries (vulkan-1.lib exports
+    ///     the loader's core functions alone) and lld-link, which looks for
+    ///     a symbol before it drops what nothing reaches, do not forgive.
     /// </summary>
     string ForeignFunctions(SilModule module) {
         var text = new StringBuilder();
         var declared = new HashSet<string>(StringComparer.Ordinal);
+        var called = module.Functions.SelectMany(static f => f.Blocks).SelectMany(static b => b.Instructions)
+            .OfType<FunctionRefInst>().Select(static r => r.Function).ToHashSet(StringComparer.Ordinal);
         foreach (var (name, (symbol, type)) in module.Foreign) {
+            if (!called.Contains(name)) {
+                continue;
+            }
+
             var result = CResult(type.Result);
 
             // One called through its address, the thunk's first parameter.

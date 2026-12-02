@@ -1001,7 +1001,7 @@ package manifest, each file checked against the manifest's SHA-256:
 
 ```sh
 xwin --accept-license --arch x86_64 splat --use-winsysroot-style \
-    --output ~/.sable/sysroots/x86_64-pc-windows-msvc
+    --preserve-ms-arch-notation --output ~/.sable/sysroots/x86_64-pc-windows-msvc
 ```
 
 It is found where every target's is (§5.2.14, #396):

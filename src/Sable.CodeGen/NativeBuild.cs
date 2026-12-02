@@ -650,7 +650,7 @@ public static partial class NativeBuild {
     ///     libunwind the link takes, and whose headers agree with them.
     ///     Windows's is Microsoft's C runtime and Windows SDK laid out as
     ///     clang's <c>/winsysroot</c> takes them (<c>VC/Tools/MSVC/&lt;version&gt;</c>,
-    ///     <c>Windows Kits/10</c>), as <c>xwin splat --use-winsysroot-style</c>
+    ///     <c>Windows Kits/10</c>), as <c>xwin splat --use-winsysroot-style --preserve-ms-arch-notation</c>
     ///     makes one: clang takes its headers and its libraries from there.
     /// </summary>
     public static IReadOnlyList<string> SysrootFlags(NativeOptions options) {
@@ -706,7 +706,7 @@ public static partial class NativeBuild {
             NativePlatform.MacOS => " For macOS it is an SDK, such as Xcode's MacOSX.sdk.",
             NativePlatform.IOS => " For iOS it is Xcode's iPhoneSimulator.sdk (iPhoneOS.sdk for a device), found through xcrun.",
             NativePlatform.Android => " For Android it is the NDK's toolchains/llvm/prebuilt/<host>/sysroot, found through ANDROID_NDK_HOME, ANDROID_NDK_ROOT or the SDK's ndk/ (ANDROID_HOME).",
-            NativePlatform.Windows => " For Windows it is Microsoft's C runtime and the Windows SDK laid out as clang's /winsysroot takes them (VC/Tools/MSVC/<version>, Windows Kits/10), as 'xwin --accept-license splat --use-winsysroot-style --output <dir>' makes one; on Windows, clang finds Visual Studio's by itself.",
+            NativePlatform.Windows => " For Windows it is Microsoft's C runtime and the Windows SDK laid out as clang's /winsysroot takes them (VC/Tools/MSVC/<version>, Windows Kits/10), as 'xwin --accept-license splat --use-winsysroot-style --preserve-ms-arch-notation --output <dir>' makes one; on Windows, clang finds Visual Studio's by itself.",
             _ => "",
         };
         return $"the C library for {target.Triple} is not {where}: the runtime is compiled with its headers, and the program linked with it. "

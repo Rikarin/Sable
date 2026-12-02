@@ -4,23 +4,49 @@ using Sable.Syntax;
 namespace Sable.SIL;
 
 public sealed partial class SilGen {
+    /// <summary>
+    ///     Whether a cast gives an optional of what it asks for: <c>as?</c>
+    ///     does; <c>as!</c> gives what it asks for, which may be an optional
+    ///     itself (<c>x as! Int?</c>, #475), as may any other conversion's
+    ///     type. <paramref name="type" /> is the conversion's type, as the
+    ///     code being lowered has it.
+    /// </summary>
+    internal static bool GivesOptional(BoundConversion conversion, TypeSymbol type) =>
+        type is OptionalTypeSymbol && conversion.Syntax is not CastExpressionSyntax { QuestionOrBangToken.Kind: SyntaxKind.BangToken };
+
+    /// <summary>What a cast asks for: of <c>x as? T</c>, a <c>T?</c>, the <c>T</c>; of <c>x as! T?</c>, the <c>T?</c>.</summary>
+    internal static TypeSymbol Asked(BoundConversion conversion, TypeSymbol type) =>
+        GivesOptional(conversion, type) ? ((OptionalTypeSymbol)type).UnderlyingType : type;
+
     sealed partial class FunctionLowering {
         /// <summary>
         ///     <c>e is IoError</c>, <c>e as? IoError</c> and <c>e as! IoError</c>
         ///     of an optional: asked of the value it holds, and of none, no. One
-        ///     to another optional is of the optional itself.
+        ///     to another optional is of the optional itself; but 'as!' to an
+        ///     optional of another type (<c>v as! Int?</c> of an
+        ///     <c>(any Any)?</c>, #475) is none of none, and of what it holds,
+        ///     what that is cast to.
         /// </summary>
         internal static bool IsOptionalCast(BoundConversion conversion) =>
             conversion is { ConversionKind: ConversionKind.Explicit, Operand.Type: OptionalTypeSymbol from, Syntax: CastExpressionSyntax { QuestionOrBangToken: { IsNone: false } mark } }
             && (mark.Kind == SyntaxKind.QuestionToken
                 ? conversion.Type is OptionalTypeSymbol { UnderlyingType: not OptionalTypeSymbol }
-                : conversion.Type is not OptionalTypeSymbol && !from.UnderlyingType.Equals(conversion.Type));
+                : !from.UnderlyingType.Equals(conversion.Type) && !from.Equals(conversion.Type));
+
+        static bool IsForced(BoundConversion conversion) => conversion.Syntax is CastExpressionSyntax { QuestionOrBangToken.Kind: SyntaxKind.BangToken };
 
         SilValue? OptionalCast(BoundConversion conversion) {
             var held = ((OptionalTypeSymbol)conversion.Operand.Type).UnderlyingType;
             var at = conversion.Syntax;
             var local = LocalSymbol.Synthesised("$held", Core.Module, held);
             BoundExpression read = new BoundLocalAccess(at, local);
+            if (conversion.Type is OptionalTypeSymbol forced && IsForced(conversion)) {
+                // 'as!' to an optional: none of none, and what it holds cast with 'as!' to it.
+                return Expression(HeldMatch(at, conversion.Operand, local, forced,
+                    new BoundConversion(at, forced, read, ConversionKind.Explicit),
+                    new BoundLiteral(at, forced, null)));
+            }
+
             if (conversion.Type is not OptionalTypeSymbol result) {
                 // 'as!': a trap of none too, as of '!'.
                 var none = new BoundLiteral(at, new OptionalTypeSymbol(conversion.Type), null);

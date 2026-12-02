@@ -1828,7 +1828,7 @@ public sealed partial class SilGen {
             }
 
             var target = erasure is { ConversionKind: ConversionKind.Explicit, Syntax: CastExpressionSyntax { QuestionOrBangToken.IsNone: false } }
-                ? erasure.Type is OptionalTypeSymbol { UnderlyingType: var wrapped } ? wrapped : erasure.Type
+                ? Asked(erasure, erasure.Type)
                 : erasure.ConversionKind == ConversionKind.Existential ? erasure.Type : null;
             // 'x as? Dog': asked of the box it is put in.
             if (erasure.ConversionKind == ConversionKind.Explicit && target is NamedTypeSymbol { TypeKind: not TypeKind.Protocol } && IsTestable(target)) {
@@ -1848,7 +1848,7 @@ public sealed partial class SilGen {
         bool IsOpenedCast(BoundConversion cast) =>
             cast is { Syntax: CastExpressionSyntax { QuestionOrBangToken.IsNone: false }, Operand.Type: ExistentialTypeSymbol { Constraint: var constraint } }
             && !Mentions(constraint)
-            && (cast.Type is OptionalTypeSymbol { UnderlyingType: var wrapped } ? wrapped : cast.Type) is var target and not (ExistentialTypeSymbol or OptionalTypeSymbol or MetatypeTypeSymbol)
+            && Asked(cast, cast.Type) is var target and not (ExistentialTypeSymbol or OptionalTypeSymbol or MetatypeTypeSymbol)
             && IsHeld(V(target), _own);
 
         /// <summary>
@@ -1863,7 +1863,7 @@ public sealed partial class SilGen {
             && Mentions(target) && IsHeld(V(target), _own);
 
         /// <summary>The type a cast asks for: 'as? T' gives a T?.</summary>
-        static TypeSymbol CastTarget(BoundConversion cast) => cast.Type is OptionalTypeSymbol { UnderlyingType: var wrapped } ? wrapped : cast.Type;
+        static TypeSymbol CastTarget(BoundConversion cast) => Asked(cast, cast.Type);
 
         /// <summary>An 'as!' from one of the function's opaque types to another (<see cref="FunctionLowering.OpaqueForcedCast" />).</summary>
         bool IsOpaqueCast(BoundConversion cast) =>
@@ -4153,7 +4153,7 @@ public sealed partial class SilGen {
             Emit(new StoreInst(Owned(value), slot, StoreKind.Init));
             var same = Emit(new BuiltinInst("metadata_equal", SilType.Bool, from, to));
             var seen = Emit(new BuiltinInst("opaque_cast", SilType.Address(wanted), slot));
-            if (Sub(conversion.Type) is not OptionalTypeSymbol || LowerType(conversion.Type) is not EnumType optional) {
+            if (!GivesOptional(conversion, Sub(conversion.Type)) || LowerType(conversion.Type) is not EnumType optional) {
                 Emit(new CondFailInst(Emit(new BuiltinInst("not_Bool", SilType.Bool, same)), $"cast to '{target.ToDisplayString()}' failed"));
                 return Emit(new LoadInst(seen, wanted.IsTrivial ? LoadKind.Trivial : LoadKind.Take));
             }
@@ -4190,7 +4190,7 @@ public sealed partial class SilGen {
                 && LowerType(conversion.Type) is { } wanted) {
                 var after = function.AddBlock();
                 var joined = after.AddArgument(wanted);
-                var optional = Sub(conversion.Type) is OptionalTypeSymbol ? (EnumType)wanted : null;
+                var optional = GivesOptional(conversion, Sub(conversion.Type)) ? (EnumType)wanted : null;
 
                 var known = function.AddBlock();
                 var other = function.AddBlock();
@@ -4256,7 +4256,7 @@ public sealed partial class SilGen {
 
             var result = Emit(new ApplyInst(Emit(new FunctionRefInst(name, cast)), optional, [box]));
             Destroy(box);
-            if (Sub(conversion.Type) is OptionalTypeSymbol) {
+            if (GivesOptional(conversion, Sub(conversion.Type))) {
                 return result;
             }
 
@@ -4288,7 +4288,7 @@ public sealed partial class SilGen {
             var slot = NewSlot(wanted);
             var isOne = Emit(new BuiltinInst("existential_cast", SilType.Bool, existential.Type is ClassType ? existential : Emit(new StructExtractInst(existential, 0)), metadata, slot));
             End(existential);
-            if (Sub(conversion.Type) is not OptionalTypeSymbol) {
+            if (!GivesOptional(conversion, Sub(conversion.Type))) {
                 Emit(new CondFailInst(Emit(new BuiltinInst("not_Bool", SilType.Bool, isOne)), $"cast to '{target.ToDisplayString()}' failed"));
                 return Emit(new LoadInst(slot, LoadKind.Take));
             }

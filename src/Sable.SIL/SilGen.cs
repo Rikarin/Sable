@@ -7904,7 +7904,7 @@ public sealed partial class SilGen {
 
                 // 'error as? IoError', of any error: the one it boxes.
                 case BoundConversion { ConversionKind: ConversionKind.Explicit, Syntax: CastExpressionSyntax { QuestionOrBangToken.IsNone: false } } ofError
-                    when IsAnyError(ofError.Operand.Type) && CastTarget(ofError.Type is OptionalTypeSymbol named ? named.UnderlyingType : ofError.Type) is not ExistentialTypeSymbol:
+                    when IsAnyError(ofError.Operand.Type) && CastTarget(Asked(ofError, ofError.Type)) is not ExistentialTypeSymbol:
                     return ErrorCast(ofError);
 
                 // 'x as? Dog' and 'x as! Dog': a downcast, checked as the program runs.
@@ -9981,8 +9981,8 @@ public sealed partial class SilGen {
 
         /// <summary>'shape as? Square', and 'as!', which traps where 'as?' gives none.</summary>
         SilValue? ExistentialDowncast(BoundConversion conversion) {
-            var optional = Sub(conversion.Type) is OptionalTypeSymbol;
-            var target = CastTarget(optional ? ((OptionalTypeSymbol)Sub(conversion.Type)).UnderlyingType : Sub(conversion.Type));
+            var optional = GivesOptional(conversion, Sub(conversion.Type));
+            var target = CastTarget(Asked(conversion, Sub(conversion.Type)));
             if (CastBox(conversion.Operand, target, conversion) is not { Type: EnumType result } cast) {
                 return null;
             }
@@ -10098,7 +10098,7 @@ public sealed partial class SilGen {
         }
 
         /// <summary>The type a cast asks for: the wrapped one, of 'as?'.</summary>
-        TypeSymbol CastTo(BoundConversion conversion) => CastTarget(Sub(conversion.Type) is OptionalTypeSymbol optional ? optional.UnderlyingType : Sub(conversion.Type));
+        TypeSymbol CastTo(BoundConversion conversion) => CastTarget(Asked(conversion, Sub(conversion.Type)));
 
         /// <summary>'error as? IoError': a cast of an 'any Error' to a type of error.</summary>
         bool IsErrorCast(BoundConversion conversion) =>
@@ -10115,7 +10115,7 @@ public sealed partial class SilGen {
             var box = generator.ErrorBox(wanted);
             var isOne = Emit(new BuiltinInst($"class_is:{box.Name}", SilType.Bool, error));
             SilValue Boxed() => Emit(new LoadInst(Emit(new RefElementAddrInst(Emit(new UncheckedRefCastInst(error, box)), 0))));
-            if (Sub(conversion.Type) is not OptionalTypeSymbol) {
+            if (!GivesOptional(conversion, Sub(conversion.Type))) {
                 Emit(new CondFailInst(Emit(new BuiltinInst("not_Bool", SilType.Bool, isOne)), $"cast to '{target.ToDisplayString()}' failed"));
                 var forced = Boxed();
                 End(error);
@@ -10146,7 +10146,7 @@ public sealed partial class SilGen {
             }
 
             var conforms = Emit(new BuiltinInst("metadata_is_subtype", SilType.Bool, type, Emit(new MetadataInst(existential))));
-            if (Sub(conversion.Type) is not OptionalTypeSymbol) {
+            if (!GivesOptional(conversion, Sub(conversion.Type))) {
                 Emit(new CondFailInst(Emit(new BuiltinInst("not_Bool", SilType.Bool, conforms)), $"cast to 'any {protocol.ToDisplayString()}.Type' failed"));
                 return type;
             }
@@ -10170,18 +10170,18 @@ public sealed partial class SilGen {
             Sub(conversion.Operand.Type).TypeKind is TypeKind.Class or TypeKind.Actor
             && CastTo(conversion) is var target and not (ExistentialTypeSymbol or OptionalTypeSymbol or TypeParameterSymbol or DependentMemberTypeSymbol)
             && target.TypeKind is not (TypeKind.Class or TypeKind.Actor or TypeKind.Protocol) && StructuralUnionTypeSymbol.Of(target) is null
-            && conversion.Type is OptionalTypeSymbol { UnderlyingType: TypeParameterSymbol } or TypeParameterSymbol;
+            && Asked(conversion, conversion.Type) is TypeParameterSymbol;
 
         /// <summary>'animal as? any Named': an object cast to an existential of protocols.</summary>
         bool IsObjectToProtocol(BoundConversion conversion) {
-            var target = Sub(conversion.Type) is OptionalTypeSymbol optional ? optional.UnderlyingType : Sub(conversion.Type);
+            var target = Asked(conversion, Sub(conversion.Type));
             return Sub(conversion.Operand.Type).TypeKind is TypeKind.Class or TypeKind.Actor
                 && CastTarget(target) is ExistentialTypeSymbol { Constraint: var constraint } && !constraint.Equals(Core.Error)
                 && ExistentialProtocols(constraint) is not null;
         }
 
         bool IsDowncast(BoundConversion conversion) {
-            var target = Sub(conversion.Type) is OptionalTypeSymbol optional ? optional.UnderlyingType : Sub(conversion.Type);
+            var target = Asked(conversion, Sub(conversion.Type));
             return Sub(conversion.Operand.Type).TypeKind == TypeKind.Class && target.TypeKind == TypeKind.Class;
         }
 
@@ -10190,8 +10190,8 @@ public sealed partial class SilGen {
         ///     '.Some' of it for 'as?', a trap otherwise for 'as!'.
         /// </summary>
         SilValue? Downcast(BoundConversion conversion) {
-            var optional = Sub(conversion.Type) is OptionalTypeSymbol;
-            var targetSymbol = optional ? ((OptionalTypeSymbol)Sub(conversion.Type)).UnderlyingType : Sub(conversion.Type);
+            var optional = GivesOptional(conversion, Sub(conversion.Type));
+            var targetSymbol = Asked(conversion, Sub(conversion.Type));
             if (LowerType(targetSymbol) is not ClassType target || Expression(conversion.Operand) is not { Type: ClassType } value) {
                 return Missing(conversion, $"the cast to '{targetSymbol.ToDisplayString()}'");
             }
@@ -10242,7 +10242,7 @@ public sealed partial class SilGen {
                 return Missing(conversion, $"the cast to '{targetSymbol.ToDisplayString()}'");
             }
 
-            var optional = Sub(conversion.Type) is OptionalTypeSymbol ? result as EnumType : null;
+            var optional = GivesOptional(conversion, Sub(conversion.Type)) ? result as EnumType : null;
             if (up is not null) {
                 var cast = Emit(new CopyValueInst(Emit(new UpcastInst(value, up))));
                 Destroy(value);
@@ -10288,8 +10288,8 @@ public sealed partial class SilGen {
         ///     a trap — when it is not.
         /// </summary>
         SilValue? KnownCast(BoundConversion conversion) {
-            var optional = Sub(conversion.Type) is OptionalTypeSymbol;
-            var targetSymbol = optional ? ((OptionalTypeSymbol)Sub(conversion.Type)).UnderlyingType : Sub(conversion.Type);
+            var optional = GivesOptional(conversion, Sub(conversion.Type));
+            var targetSymbol = Asked(conversion, Sub(conversion.Type));
             if (LowerType(conversion.Type) is not { } resultType) {
                 return null;
             }
@@ -10334,7 +10334,7 @@ public sealed partial class SilGen {
         ///     and, for 'as!', unwrapped.
         /// </summary>
         SilValue? ErrorCast(BoundConversion conversion) {
-            var optional = Sub(conversion.Type) as OptionalTypeSymbol ?? new OptionalTypeSymbol(Sub(conversion.Type));
+            var optional = GivesOptional(conversion, Sub(conversion.Type)) ? (OptionalTypeSymbol)Sub(conversion.Type) : new OptionalTypeSymbol(Sub(conversion.Type));
             var at = conversion.Syntax;
             var local = LocalSymbol.Synthesised("$error", Core.Module, optional.UnderlyingType);
             var matched = new BoundMatch(at, optional, conversion.Operand, [
@@ -10342,7 +10342,7 @@ public sealed partial class SilGen {
                     new BoundConversion(at, optional, new BoundLocalAccess(at, local), ConversionKind.OptionalWrap)),
                 new BoundMatchArm(at, [], null, new BoundLiteral(at, optional, null)),
             ]);
-            return conversion.Type is OptionalTypeSymbol
+            return GivesOptional(conversion, conversion.Type)
                 ? Expression(matched)
                 : Expression(new BoundConversion(at, optional.UnderlyingType, matched, ConversionKind.Explicit));
         }

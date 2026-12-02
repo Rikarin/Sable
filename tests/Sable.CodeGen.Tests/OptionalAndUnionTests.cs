@@ -1,3 +1,4 @@
+using Sable.SIL;
 using static Sable.CodeGen.Tests.Programs;
 
 namespace Sable.CodeGen.Tests;
@@ -652,4 +653,43 @@ public sealed class OptionalAndUnionTests {
                 pass(Sink<Broken>(), .Down)
             """
         );
+
+    /// <summary>
+    ///     'as!' to an optional (#475) asks for the optional itself: of an
+    ///     existential holding one, it; of an optional existential, none of
+    ///     none and what it holds cast; and of one holding something else, a
+    ///     trap. 'as?' to an optional is its optional, as it was.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AForcedCastToAnOptionalAsksForTheOptional(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        var run = AssertAgree(Program("""
+            class Animal { }
+            class Dog: Animal { }
+            """, """
+                let four: Int? = 4
+                let empty: Int? = none
+                let a: any Any = four
+                let n: any Any = empty
+                print((a as! Int?)!)
+                print((n as! Int?) == none)
+                print((a as! Int?) ?? 0)
+                let v: (any Any)? = a
+                let w: (any Any)? = none
+                print((v as! Int?)!)
+                print((w as! Int?) == none)
+                print(a as? Int ?? -1)
+                if let held = a as? Int? { print(held!) }
+                let pet: Animal? = Dog()
+                let boxed: any Any = pet
+                print((boxed as! Animal?) != none)
+                let other: any Any = 3
+                _ = other as! String?
+            """));
+        Assert.NotEqual(0, run.ExitCode);
+        Assert.Equal("4\ntrue\n4\n4\ntrue\n-1\n4\ntrue\n", run.Stdout);
+        Assert.Contains("cast to 'String?' failed", run.Stderr, StringComparison.Ordinal);
+    }
 }

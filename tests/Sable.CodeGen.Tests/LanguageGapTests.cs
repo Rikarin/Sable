@@ -1013,6 +1013,42 @@ public sealed class LanguageGapTests {
             }
             """).Stdout);
 
+    /// <summary>A leading dot in a tuple of an array literal takes its type from another element's tuple, at any depth (#504).</summary>
+    [Fact]
+    public void ALeadingDotInATupleOfAnArrayTakesTheOthersType() =>
+        Assert.Equal(
+            """
+            0a 1b
+            1b 0a
+            7 1x 2 0y
+            0 1
+
+            """,
+            Programs.AssertAgree("""
+            module TupleDots
+
+            enum Level {
+                Low
+                High
+            }
+
+            fn code(_ level: Level) -> Int {
+                return level == .Low ? 0 : 1
+            }
+
+            @main
+            fn main() {
+                let cases = [(Level.Low, "a"), (.High, "b")]
+                print("\(code(cases[0].0))\(cases[0].1) \(code(cases[1].0))\(cases[1].1)")
+                let first = [(.High, "b"), (Level.Low, "a")]
+                print("\(code(first[0].0))\(first[0].1) \(code(first[1].0))\(first[1].1)")
+                let nested = [(7, (Level.High, "x")), (2, (.Low, "y"))]
+                print("\(nested[0].0) \(code(nested[0].1.0))\(nested[0].1.1) \(nested[1].0) \(code(nested[1].1.0))\(nested[1].1.1)")
+                let named = [(level: Level.Low, n: 1), (level: .High, n: 2)]
+                print("\(code(named[0].level)) \(code(named[1].level))")
+            }
+            """).Stdout);
+
     /// <summary>Of two members of extensions of one type, the one whose extension says what a type parameter is wins over the one that says what it conforms to.</summary>
     [Fact]
     public void AnExtensionForOneTypeArgumentIsMoreSpecific() =>

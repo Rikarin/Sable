@@ -383,7 +383,9 @@ public sealed partial class DebuggerFormatterTests {
         Expect(output, "kept = Cycles.Ring {");
         Assert.True(Regex.Matches(output, @"next = Cycles\.Ring").Count is > 1 and < 20, output);
         Expect(output, "[0] = (name = \"Cycles.Ring\", count = 1)");
-        Expect(output, "[0] = (typeName = \"Cycles.Ring\", field = \"next\")");
+        // A step is one line or several, as the lldb has it (18 puts each field on its own).
+        Expect(output, "typeName = \"Cycles.Ring\"");
+        Expect(output, "field = \"next\"");
         Expect(output, "suggestedIndex = 0");
     }
 

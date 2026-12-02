@@ -120,6 +120,56 @@ public sealed class GlobalOrderTests {
         Assert.Equal(ErrorCode.ERR_GlobalInitializationCycle, diagnostic.Code);
     }
 
+    const string StoresAClosure = """
+        final class Key {
+            let changed: (Int) -> Int
+            init(changed: @escaping (Int) -> Int) { self.changed = changed }
+        }
+        final class Owner {
+            static let key: Key = Key(changed: (value: Int) => Owner.twice(value))
+            static fn twice(_ value: Int) -> Int { return Owner.key === Owner.key ? value * 2 : 0 }
+        }
+        """;
+
+    /// <summary>
+    ///     A closure literal a static only stores runs later, if at all: what
+    ///     its body reads is not read by the initial value (#470).
+    /// </summary>
+    [Fact]
+    public void AClosureAStaticOnlyStoresDoesNotNeedIt() =>
+        Assert.Equal("42\n", Run(StoresAClosure + "\nfn main() { print(Owner.key.changed(21)) }"));
+
+    /// <summary>A check, with no entry point to set the globals up, says what a build does (#470).</summary>
+    [Fact]
+    public void ACheckReportsWhatABuildDoesWithoutAnEntryPoint() {
+        Assert.DoesNotContain(SilGen.Check(Program(StoresAClosure)), static d => d.Diagnostic.Code == ErrorCode.ERR_GlobalInitializationCycle);
+        var reported = Assert.Single(SilGen.Check(Program("struct S { static let n: Int = again() }\nfn again() -> Int { return S.n }")),
+            static d => d.Diagnostic.Code == ErrorCode.ERR_GlobalInitializationCycle);
+        Assert.Equal("the initial value of 'S.n' needs itself: 'S.n' reads 'S.n' through 'again()'", reported.Diagnostic.Message);
+    }
+
+    /// <summary>A closure literal called where it is made runs with the initial value.</summary>
+    [Fact]
+    public void AClosureCalledInPlaceStillNeedsWhatItReads() {
+        var diagnostic = Assert.Single(Lowering("struct S { static let n: Int = (() => S.n + 1)() }\nfn main() { print(S.n) }"));
+        Assert.Equal(ErrorCode.ERR_GlobalInitializationCycle, diagnostic.Code);
+    }
+
+    /// <summary>What a closure handed to a call may read still comes first where it can.</summary>
+    [Fact]
+    public void WhatAClosureMayReadIsSetBeforeTheGlobalThatMakesIt() =>
+        Assert.Equal(
+            "42\n",
+            Run(
+                """
+                fn apply(_ body: () -> Int) -> Int { return body() }
+                let total: Int = apply(() => base * 2)
+                let base: Int = 21
+                fn main() { print(total) }
+                """
+            )
+        );
+
     /// <summary>
     ///     What a call through a protocol may read is no reason to set a global
     ///     before one it surely reads.

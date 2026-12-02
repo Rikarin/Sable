@@ -15,7 +15,10 @@ namespace Sable.SIL;
 ///         call through a protocol, or of a method a subclass overrides, goes
 ///         where only running it says: it may be any type's own, so a global one
 ///         of them reads comes first too, where what is surely read leaves an
-///         order — and is no reason for an error where it does not. The
+///         order — and is no reason for an error where it does not. So does
+///         the body of a closure literal made and not called in place: it runs
+///         only when what it is handed to calls it, maybe long after, as a
+///         callback a static stores (#470). The
 ///         standard library's globals come before the program's.
 ///         Globals that need nothing of each other keep the order they were
 ///         declared in, file by file, so the program is set up as it reads
@@ -122,9 +125,11 @@ public sealed partial class SilGen {
         var seenGlobals = new HashSet<FieldSymbol>();
         var seenFunctions = new HashSet<FunctionSymbol>();
         var pending = new Queue<(References References, IReadOnlyList<FunctionSymbol> Through)>();
+        var seenClosures = new HashSet<BoundClosure>();
         var maybe = new List<(FunctionSymbol Function, IReadOnlyList<FunctionSymbol> Through)>();
+        var later = new List<(BoundClosure Closure, IReadOnlyList<FunctionSymbol> Through)>();
         pending.Enqueue((ReferencesOf([initial]), []));
-        for (var certain = true; pending.Count > 0 || maybe.Count > 0; certain = false) {
+        for (var certain = true; pending.Count > 0 || maybe.Count > 0 || later.Count > 0; certain = false) {
             // What may be called, once all that is has been followed.
             foreach (var (function, through) in maybe) {
                 if (seenFunctions.Add(function)) {
@@ -132,10 +137,18 @@ public sealed partial class SilGen {
                 }
             }
 
+            foreach (var (closure, through) in later) {
+                if (seenClosures.Add(closure)) {
+                    pending.Enqueue((ReferencesOf([closure.Body]), through));
+                }
+            }
+
             maybe.Clear();
+            later.Clear();
             while (pending.Count > 0) {
-                var ((globals, functions, mayRun), through) = pending.Dequeue();
+                var ((globals, functions, mayRun, closures), through) = pending.Dequeue();
                 maybe.AddRange(mayRun.Select(m => (m, through)));
+                later.AddRange(closures.Select(c => (c, through)));
                 foreach (var global in globals) {
                     if (seenGlobals.Add(global)) {
                         needed.Add((global, through, !certain));
@@ -199,7 +212,11 @@ public sealed partial class SilGen {
 
     /// <summary>The globals some code names, and the functions it calls or names, in the order written.</summary>
     /// <param name="Maybe">The members that may meet the protocol's properties read.</param>
-    readonly record struct References(List<FieldSymbol> Globals, List<FunctionSymbol> Functions, List<FunctionSymbol> Maybe);
+    /// <param name="Closures">
+    ///     The closure literals it makes but does not call: their bodies run
+    ///     only if what they are handed to calls them, maybe later.
+    /// </param>
+    readonly record struct References(List<FieldSymbol> Globals, List<FunctionSymbol> Functions, List<FunctionSymbol> Maybe, List<BoundClosure> Closures);
 
     /// <summary>What each function reads and calls, worked out once for every global that reaches it.</summary>
     readonly Dictionary<FunctionSymbol, References> _referencesForOrder = [];
@@ -243,6 +260,7 @@ public sealed partial class SilGen {
         var globals = new List<FieldSymbol>();
         var functions = new List<FunctionSymbol>();
         var maybe = new List<FunctionSymbol>();
+        var closures = new List<BoundClosure>();
 
         void Function(FunctionSymbol? function) {
             if (function is not null) {
@@ -250,7 +268,36 @@ public sealed partial class SilGen {
             }
         }
 
-        foreach (var node in roots.SelectMany(Descendants)) {
+        // Called in place, a closure literal's body runs with the code around
+        // it; so does an autoclosure's, as surely as the code reads it.
+        var calledInPlace = new HashSet<BoundClosure>();
+        var walk = new Stack<BoundNode>(roots.Reverse());
+        while (walk.TryPop(out var node)) {
+            if (node is BoundClosure { IsAutoclosure: false } made && !calledInPlace.Contains(made)) {
+                closures.Add(made);
+                foreach (var capture in made.Captures) {
+                    if (capture.Initializer is { } captured) {
+                        walk.Push(captured);
+                    }
+                }
+
+                continue;
+            }
+
+            if (node is BoundIndirectCall { Callee: var callee }) {
+                while (callee is BoundConversion { Operand: var operand }) {
+                    callee = operand;
+                }
+
+                if (callee is BoundClosure inPlace) {
+                    calledInPlace.Add(inPlace);
+                }
+            }
+
+            foreach (var child in node.Children.Reverse()) {
+                walk.Push(child);
+            }
+
             switch (node) {
                 case BoundFieldAccess { Field: var field } when _globalsByField.ContainsKey(field):
                     globals.Add(field);
@@ -287,7 +334,7 @@ public sealed partial class SilGen {
             }
         }
 
-        return new(globals, functions, maybe);
+        return new(globals, functions, maybe, closures);
     }
 
     /// <summary>

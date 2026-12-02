@@ -189,7 +189,7 @@ public sealed partial class SilGen {
     /// </remarks>
     /// <param name="onDemand">The files whose functions are lowered only where reached (<see cref="LowerByFile(Compilation, bool, Func{SyntaxTree, bool}?)" />): a library known to check cleanly.</param>
     public static IReadOnlyList<(Diagnostic Diagnostic, SyntaxTree? Tree)> Check(Compilation compilation, Func<SyntaxTree, bool>? onDemand = null) {
-        var generator = new SilGen(compilation) { _onDemand = onDemand };
+        var generator = new SilGen(compilation) { _onDemand = onDemand, _checking = true };
         generator.LowerAll();
         return [..generator.PlacedDiagnostics.Where(static d => d.Diagnostic.Code != ErrorCode.ERR_NotLoweredYet)];
     }
@@ -210,6 +210,14 @@ public sealed partial class SilGen {
     }
 
     FunctionSymbol? _entryOverride;
+
+    /// <summary>
+    ///     Lowering only for what it reports (<see cref="Check" />): the
+    ///     globals are ordered even with no entry point to set them up, so
+    ///     that a check says what a build of the same files with one would
+    ///     (S3411).
+    /// </summary>
+    bool _checking;
 
     /// <summary>
     ///     Lowers a library (docs/05 §5.2): a program with no entry point,
@@ -1183,7 +1191,15 @@ public sealed partial class SilGen {
         var initSymbol = _entrySymbol ?? (_library && _globalFields.Count > 0
             ? FunctionSymbol.Synthesized(GlobalsInit, _globalFields[0].Field.ContainingSymbol!)
             : null);
-        if (_globalFields.Count == 0 || initSymbol is null) {
+        if (_globalFields.Count == 0) {
+            return;
+        }
+
+        if (initSymbol is null) {
+            if (_checking) {
+                _ = OrderGlobals();
+            }
+
             return;
         }
 

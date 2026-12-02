@@ -43,4 +43,55 @@ public sealed class BindgenTests {
                                """;
         Assert.Equal("1 2 0\n", CliTests.RunWithC(fixture, program, bound, "pixels"));
     }
+
+    [Fact]
+    public void AStructOfAnInlineArrayOfStructsHasItsElements() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        // SDL_messagebox.h's colour scheme: five colours of three bytes, counted by an enum's last constant.
+        using var fixture = new PackageFixture();
+        var bound = Bind(fixture, "messagebox", """
+                                                #include <stdint.h>
+                                                #include <stddef.h>
+                                                typedef uint8_t Uint8;
+                                                typedef struct SDL_MessageBoxColor { Uint8 r, g, b; } SDL_MessageBoxColor;
+                                                typedef enum SDL_MessageBoxColorType { SDL_MESSAGEBOX_COLOR_BACKGROUND, SDL_MESSAGEBOX_COLOR_TEXT, SDL_MESSAGEBOX_COLOR_COUNT = 5 } SDL_MessageBoxColorType;
+                                                typedef struct SDL_MessageBoxColorScheme { SDL_MessageBoxColor colors[SDL_MESSAGEBOX_COLOR_COUNT]; } SDL_MessageBoxColorScheme;
+                                                typedef struct Grid { SDL_MessageBoxColor cells[2][3]; SDL_MessageBoxColorScheme schemes[2]; } Grid;
+                                                size_t scheme_size(void);
+                                                int green_sum(const SDL_MessageBoxColorScheme *scheme, Grid grid);
+                                                """);
+        Assert.Contains("public struct SDL_MessageBoxColorScheme {\n    public var colors: SDL_MessageBoxColor[5] = [SDL_MessageBoxColor(), ", bound, StringComparison.Ordinal);
+        Assert.Contains("public var cells: SDL_MessageBoxColor[6] = ", bound, StringComparison.Ordinal);
+        Assert.Contains("public var schemes: SDL_MessageBoxColorScheme[2] = [SDL_MessageBoxColorScheme(), SDL_MessageBoxColorScheme()]", bound, StringComparison.Ordinal);
+        Assert.DoesNotContain("Not bound", bound, StringComparison.Ordinal);
+
+        fixture.Write("messagebox.c", """
+                                      #include "messagebox.h"
+                                      size_t scheme_size(void) { return sizeof(SDL_MessageBoxColorScheme) * 100 + sizeof(Grid); }
+                                      int green_sum(const SDL_MessageBoxColorScheme *scheme, Grid grid) { return scheme->colors[4].g + grid.cells[1][2].g * 10 + grid.schemes[1].colors[3].b * 100; }
+                                      """);
+        const string program = """
+                               module Main
+
+                               import Sable.Interop
+                               import Messagebox
+
+                               fn main() {
+                                   print("\(scheme_size()) \(MemoryLayout<SDL_MessageBoxColorScheme>.size) \(MemoryLayout<Grid>.size)")
+                                   var scheme = SDL_MessageBoxColorScheme()
+                                   scheme.colors[4].g = 7
+                                   var grid = Grid()
+                                   grid.cells[5].g = 3
+                                   grid.schemes[1].colors[3].b = 2
+                                   let sum = Memory.withPointer(to: &scheme) { (p: RawPtr<SDL_MessageBoxColorScheme>) -> CInt in
+                                       unsafe { return green_sum(p, grid) }
+                                   }
+                                   print(sum)
+                               }
+                               """;
+        Assert.Equal("1548 15 48\n237\n", CliTests.RunWithC(fixture, program, bound, "messagebox"));
+    }
 }

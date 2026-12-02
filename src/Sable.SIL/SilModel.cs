@@ -1107,6 +1107,14 @@ public sealed class BuiltinInst(string name, SilType type, params SilValue[] ope
 /// <summary><c>struct $Point (%0, %1)</c>: a struct from its fields, in order.</summary>
 public sealed class StructInst(StructType type, params SilValue[] fields) : SilInstruction(fields) {
     public StructType StructType { get; } = type;
+
+    /// <summary>
+    ///     <c>struct [borrowed]</c>: made of fields it borrows, and itself
+    ///     borrowed, as long as they are — consuming none, never destroyed:
+    ///     what an unmanaged slot holds of a view of borrowed storage,
+    ///     <c>let bytes = text.utf8</c> (<see cref="BorrowLets" />, #477).
+    /// </summary>
+    public bool Borrowed { get; set; }
     public override SilType Type => StructType;
     public override string Opcode => "struct";
 }

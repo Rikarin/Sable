@@ -1107,11 +1107,17 @@ public sealed class SilParser {
             }
 
             case "struct": {
+                var borrowed = Accept("[");
+                if (borrowed) {
+                    Expect("borrowed");
+                    Expect("]");
+                }
+
                 if (ParseType() is not StructType structType) {
                     throw new SilParseException("struct needs a struct type", line);
                 }
 
-                instruction = new StructInst(structType, [..OperandList(0)]);
+                instruction = new StructInst(structType, [..OperandList(0)]) { Borrowed = borrowed };
                 break;
             }
 

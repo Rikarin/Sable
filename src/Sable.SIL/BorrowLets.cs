@@ -109,29 +109,105 @@ public sealed class BorrowLets : ISilPass {
 
                     break;
 
+                // A struct of one copied reference and trivial fields beside
+                // it — a view, 'let bytes = text.utf8' (#477) — holds what the
+                // copy is of as a bare copy would.
+                case StructInst made when Wrapped(made, uses) is var (copy, field) && copy.Block == store.Block:
+                    made.Borrowed = Borrow(copy, made, field, store, slot, emptied, function, uses);
+                    break;
+
                 case not null when !onePointer:
                     break;
 
-                // A parameter the caller lends, or part of one: alive, and the
-                // same, for the whole call. Not one the function owns, which
-                // it may destroy while the slot holds it (#463).
-                case CopyValueInst { Value: var parameter } copy
-                    when SilVerifier.OwnershipOf(parameter) == Ownership.Guaranteed && ForwardCopies.IsParameterBorrow(parameter, lent: true):
-                    Unmanage(slot, uses);
-                    store.SetOperand(0, parameter);
-                    copy.Block.Instructions.Remove(copy);
-                    break;
-
-                case LoadInst { Kind: LoadKind.Copy } load when Steady(load.Address, load, store, slot, emptied, function):
-                    Unmanage(slot, uses);
-                    var borrow = new LoadBorrowInst(load.Address) { Block = load.Block, Location = load.Location };
-                    var instructions = load.Block.Instructions;
-                    instructions[instructions.IndexOf(load)] = borrow;
-                    store.SetOperand(0, borrow);
-                    instructions.Insert(instructions.IndexOf(store) + 1, new EndBorrowInst(borrow) { Block = load.Block, Location = store.Location });
+                case CopyValueInst or LoadInst:
+                    _ = Borrow(copied, store, 0, store, slot, emptied, function, uses);
                     break;
             }
         }
+    }
+
+    /// <summary>
+    ///     Holds a copy unretained where what it copies stays put while the
+    ///     slot holds it: operand <paramref name="operand" /> of
+    ///     <paramref name="user" /> — the store, or the struct it stores — is
+    ///     then what the copy is of, borrowed. False when it is not.
+    /// </summary>
+    static bool Borrow(SilInstruction copied, SilInstruction user, int operand, StoreInst store, AllocStackInst slot, List<StoreInst> emptied, SilFunction function, Uses uses) {
+        switch (copied) {
+            // A parameter the caller lends, or part of one: alive, and the
+            // same, for the whole call. Not one the function owns, which
+            // it may destroy while the slot holds it (#463).
+            case CopyValueInst { Value: var parameter } copy
+                when SilVerifier.OwnershipOf(parameter) == Ownership.Guaranteed && ForwardCopies.IsParameterBorrow(parameter, lent: true):
+                Unmanage(slot, uses);
+                user.SetOperand(operand, parameter);
+                copy.Block.Instructions.Remove(copy);
+                return true;
+
+            // A copy of what is borrowed from storage that stays as it is, or
+            // of a field of it — 'peek()' inlined borrows all of 'self' — the
+            // borrow, lasting to the store at least (#477).
+            case CopyValueInst { Value: var source } copy
+                when BorrowOf(source) is { } lent && lent.Block == store.Block && Steady(lent.Address, lent, store, slot, emptied, function): {
+                Unmanage(slot, uses);
+                user.SetOperand(operand, source);
+                var body = store.Block.Instructions;
+                body.Remove(copy);
+                for (var k = body.IndexOf(lent) + 1; k < body.IndexOf(store); k++) {
+                    if (body[k] is EndBorrowInst { Borrowed: var ended } end && ReferenceEquals(ended, lent)) {
+                        body.RemoveAt(k);
+                        body.Insert(body.IndexOf(store) + 1, end);
+                        break;
+                    }
+                }
+
+                return true;
+            }
+
+            case LoadInst { Kind: LoadKind.Copy } load when Steady(load.Address, load, store, slot, emptied, function):
+                Unmanage(slot, uses);
+                var borrow = new LoadBorrowInst(load.Address) { Block = load.Block, Location = load.Location };
+                var instructions = load.Block.Instructions;
+                instructions[instructions.IndexOf(load)] = borrow;
+                user.SetOperand(operand, borrow);
+                instructions.Insert(instructions.IndexOf(store) + 1, new EndBorrowInst(borrow) { Block = load.Block, Location = store.Location });
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>The borrow of storage a value is, or is a field of.</summary>
+    static LoadBorrowInst? BorrowOf(SilValue value) =>
+        value switch {
+            LoadBorrowInst lent => lent,
+            StructExtractInst extract => BorrowOf(extract.Value),
+            TupleExtractInst extract => BorrowOf(extract.Value),
+            _ => null,
+        };
+
+    /// <summary>
+    ///     The one field of a struct that holds a reference, when it is a copy
+    ///     made for the struct alone, of one reference, and every other field
+    ///     is trivial.
+    /// </summary>
+    static (SilInstruction Copy, int Field)? Wrapped(StructInst made, Uses uses) {
+        (SilInstruction, int)? found = null;
+        for (var i = 0; i < made.Operands.Count; i++) {
+            var field = made.Operands[i];
+            if (field.Type.IsTrivial) {
+                continue;
+            }
+
+            if (found is not null || field is not (CopyValueInst or LoadInst { Kind: LoadKind.Copy }) || !OnePointer(field.Type) || uses.Of(field).Count != 1) {
+                return null;
+            }
+
+            found = ((SilInstruction) field, i);
+        }
+
+        return found;
     }
 
     /// <summary>
@@ -214,13 +290,15 @@ public sealed class BorrowLets : ISilPass {
             return true;
         }
 
-        // A branch changes nothing; a call that can throw is a call.
+        // A branch changes nothing; a call that can throw is a call. In a
+        // slot or an inout parameter, what is given another field alone —
+        // 'at += 1' beside 'self.text' — cannot change this one (#477).
         bool Changes(SilInstruction instruction) =>
             instruction switch {
                 DestroyAddrInst { Address: var destroyed } when ReferenceEquals(destroyed, slot) => false,
                 TryApplyInst => true,
                 { IsTerminator: true } => false,
-                _ => BorrowLoads.MayWrite(instruction, exclusive, null),
+                _ => BorrowLoads.MayWrite(instruction, exclusive, null) && (exclusive is null || !Apart(instruction, address, exclusive)),
             };
 
         var block = store.Block;
@@ -287,6 +365,64 @@ public sealed class BorrowLets : ISilPass {
             LoadBorrowInst lent => lent.Block == store.Block && Steady(lent.Address, lent, store, slot, emptied, function),
             _ => SilVerifier.OwnershipOf(array) == Ownership.Guaranteed && ForwardCopies.IsParameterBorrow(array, lent: true),
         };
+    }
+
+    /// <summary>
+    ///     True when every address of the exclusive storage the instruction is
+    ///     given is of a field apart from <paramref name="address" />'s: the
+    ///     two part at some struct or tuple, each in a field of its own.
+    /// </summary>
+    static bool Apart(SilInstruction instruction, SilValue address, SilValue exclusive) {
+        var held = PathOf(address);
+        foreach (var operand in instruction.Operands) {
+            if (operand.Type is not AddressType || !BorrowLoads.SameStorage(BorrowLoads.ExclusiveOf(operand), exclusive)) {
+                continue;
+            }
+
+            var given = PathOf(operand);
+            var parted = false;
+            for (var i = 0; i < Math.Min(held.Count, given.Count) && !parted; i++) {
+                if (held[i] != given[i]) {
+                    // A field and a field, or an element and an element, of
+                    // the same struct or tuple: they are apart. Not an enum's
+                    // payload, which shares its storage with the other cases'.
+                    parted = held[i].Kind == given[i].Kind && held[i].Kind != 'e';
+                    if (!parted) {
+                        return false;
+                    }
+                }
+            }
+
+            if (!parted) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>The fields an address goes through from its storage, outermost first: 's' a struct's, 't' a tuple's, 'e' an enum's payload.</summary>
+    static List<(char Kind, int Index)> PathOf(SilValue address) {
+        var path = new List<(char, int)>();
+        while (true) {
+            switch (address) {
+                case StructElementAddrInst element:
+                    path.Add(('s', element.Field));
+                    address = element.Address;
+                    continue;
+                case TupleElementAddrInst element:
+                    path.Add(('t', element.Element));
+                    address = element.Address;
+                    continue;
+                case EnumPayloadAddrInst element:
+                    path.Add(('e', element.Case));
+                    address = element.Address;
+                    continue;
+            }
+
+            path.Reverse();
+            return path;
+        }
     }
 
     /// <summary>A field's address only read through, a field of it at a time: <c>p.a</c>, <c>p.b.c</c>.</summary>

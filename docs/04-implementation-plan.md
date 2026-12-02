@@ -1599,7 +1599,15 @@ loop versioning, simplification again (#179, #228).
   through its fields — where the array was: no copy and no destroy, as
   `for p in items` holds one, when the array is lent or its storage stays
   as it is (#408; what a closure captured is a `let` field of its context,
-  so the store a closure reads through stays too); an element switched on
+  so the store a closure reads through stays too). A view bound by
+  `let bytes = text.utf8` — a struct of one copied reference and trivial
+  fields — is held the same way, made `struct [borrowed]` of what it
+  copied, which consumes nothing; in a slot or an `inout` parameter, a
+  write to another field (`at += 1` beside `self.text`) leaves the field
+  read as it is (#477); where nothing inlines (-O1, -Oz), a call of a
+  function that only views what it is lent, the getter `utf8`, is made
+  where it is called (`ExpandViews`), so the copy is the caller's to
+  borrow. An element switched on
   is read in place when the array's borrow outlives the switch, a load switched on is borrowed
   when the case it does not destroy in only traps (`!`), and a copy loaded
   out of a slot destroyed after it is put away whole — into an enum, an

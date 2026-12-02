@@ -95,10 +95,10 @@ public static class SilPassManager {
     public static IReadOnlyList<ISilPass> ForLevel(string optLevel) =>
         optLevel switch {
             "0" => Default,
-            "1" => [new Devirtualise(), new Simplify(), ..Default],
+            "1" => [new Devirtualise(), new Simplify(), new ExpandViews(), ..Default],
             "2" or "3" => Optimising,
             "s" => [new Specialise(forSize: true), new Devirtualise(), new BorrowLoads(), new Inliner(), new InlineClosures(), new Simplify(), ..Default, new ProveNoOverflow(), new Simplify()],
-            "z" => [new Devirtualise(), new Simplify(), ..Default, new Simplify()],
+            "z" => [new Devirtualise(), new Simplify(), new ExpandViews(), ..Default, new Simplify()],
             _ => throw new ArgumentOutOfRangeException(nameof(optLevel), optLevel, "an opt-level is 0, 1, 2, 3, s or z"),
         };
 

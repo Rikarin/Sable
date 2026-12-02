@@ -502,7 +502,7 @@ public sealed class BorrowLoads : ISilPass {
 
     /// <summary>True when an instruction might change what the storage holds, or free it.</summary>
     // The same slot, or the same global, wherever its address was taken.
-    static bool SameStorage(SilValue? a, SilValue b) =>
+    internal static bool SameStorage(SilValue? a, SilValue b) =>
         ReferenceEquals(a, b) || a is GlobalAddrInst x && b is GlobalAddrInst y && x.Global == y.Global;
 
     /// <remarks>

@@ -1213,4 +1213,72 @@ public sealed class ArcTests {
             }
         }
     }
+
+    /// <summary>
+    ///     A view of a stored property of 'self' bound to a local, 'let bytes
+    ///     = text.utf8', borrows the string: in a mutating method that writes
+    ///     another field and in one that is not mutating, no retain and no
+    ///     release for each call (#477). One that writes the property while
+    ///     the view lives keeps its copy.
+    /// </summary>
+    [Fact]
+    public void AViewOfAStoredPropertyOfSelfBorrowsIt() {
+        var source = Program(
+            """
+            struct Reader {
+                let text: String
+                var note: String
+                var at: Int = 0
+
+                mutating fn next() -> Int {
+                    let bytes = text.utf8
+                    let lead = Int(bytes[at])
+                    at += 1
+                    return lead
+                }
+
+                fn peek() -> Int {
+                    let bytes = text.utf8
+                    return Int(bytes[at])
+                }
+
+                mutating fn renote(_ other: String) -> Int {
+                    let bytes = note.utf8
+                    note = other
+                    return Int(bytes[0])
+                }
+            }
+            """,
+            """
+                var reader = Reader(text: "abc".repeated(100), note: "x".repeated(2))
+                var sum = 0
+                while reader.at < 300 {
+                    sum += reader.peek() + reader.next()
+                }
+                print(sum)
+                print(reader.renote("yz".repeated(2)) + reader.renote("w"))
+            """
+        );
+        Assert.Equal("58800\n241\n", AssertAgree(source).Stdout);
+
+        var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).Sil!);
+        Assert.Contains("struct [borrowed] $Sable.Core.Utf8View", sil, StringComparison.Ordinal);
+
+        // With no inliner, the getter 'utf8' is made at the call (ExpandViews):
+        // the methods retain, release and destroy nothing.
+        foreach (var level in new[] { "1", "z" }) {
+            var ir = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "test.sb"))], optimised: true, optLevel: level).LlvmIr!;
+            foreach (var method in new[] { "next", "peek" }) {
+                var body = Regex.Match(ir, $@"define [^\n]*@""sable\.Test\.Reader\.{method}""[^\n]*\{{\n(.*?)\n\}}", RegexOptions.Singleline);
+                Assert.True(body.Success, $"-O{level}: no {method} in\n{ir}");
+                Assert.DoesNotMatch(@"sable\.retain|sable\.release|~S", body.Groups[1].Value);
+            }
+        }
+
+        if (CanBuild) {
+            // Only 'renote' retains, the note it views as it writes it.
+            var stats = BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" }).Stderr;
+            Assert.Contains("retains 2,", stats, StringComparison.Ordinal);
+        }
+    }
 }

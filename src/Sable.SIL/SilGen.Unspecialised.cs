@@ -1254,9 +1254,16 @@ public sealed partial class SilGen {
             || node is BoundLocalDeclaration { Local.Type: var local } && Mentions(local, owner.TypeParameters)
             || node.Children.Any(child => NamesOwnerParameters(child, owner)));
 
-    /// <summary>Whether a body names one of its type's type parameters itself as a type — <c>T.kind()</c>, <c>T.self</c> — which only its metadata can answer.</summary>
+    /// <summary>
+    ///     Whether a body names one of its type's type parameters itself as a
+    ///     type — <c>T.kind()</c>, <c>T.self</c> — or in the type a static
+    ///     property is read on — <c>MemoryLayout&lt;T&gt;.stride</c> (#472) — which
+    ///     only its metadata can answer. A property of its own type read bare,
+    ///     its parameters standing for themselves, is not one.
+    /// </summary>
     static bool NamesOwnerParameterAsType(BoundNode node, NamedTypeSymbol owner) =>
         node is BoundTypeExpression { ReferencedType: TypeParameterSymbol parameter } && owner.TypeParameters.Contains(parameter)
+        || node is BoundFieldAccess { Receiver: null, Substitution: var read } && read.Parameters.Any(p => read.Apply(p) is var given && !ReferenceEquals(given, p) && Mentions(given, owner.TypeParameters))
         || node is BoundCall { Receiver: null, Substitution: var substitution } && substitution.Parameters.Any(p => substitution.Apply(p) is TypeParameterSymbol bound && owner.TypeParameters.Contains(bound))
         || node.Children.Any(child => NamesOwnerParameterAsType(child, owner));
 

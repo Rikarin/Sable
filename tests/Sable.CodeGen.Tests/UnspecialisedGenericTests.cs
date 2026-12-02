@@ -2262,4 +2262,54 @@ public sealed partial class UnspecialisedGenericTests {
             Assert.Equal(expected, BuildSeparatelyAndRun(Program(DefaultedProperties, body)).Stdout);
         }
     }
+
+
+    /// <summary>
+    ///     <c>MemoryLayout&lt;T&gt;</c>'s <c>stride</c>, <c>size</c> and
+    ///     <c>alignment</c>, read in a static member of a generic type, are
+    ///     read from the type's metadata, which the member is given: it names
+    ///     its type's parameter in the type it reads the property on (#472).
+    /// </summary>
+    [Fact]
+    public void MemoryLayoutOfATypeParameterIsReadInAStaticMember() =>
+        Prints(
+            "8\n101\n4\n4002\n19\n2\n42\n",
+            """
+            final class Box<Element> {
+                static fn size() -> Int {
+                    return MemoryLayout<Element>.stride
+                }
+
+                fn all() -> Int => MemoryLayout<Element>.size + MemoryLayout<Element>.alignment * 100
+            }
+
+            struct Pair<A> {
+                var a: A
+                fn s() -> Int => MemoryLayout<A>.stride
+            }
+
+            struct Holder<T> {
+                static fn bytes(_ n: Int) -> Int => n * MemoryLayout<T>.stride + MemoryLayout<T>.size + MemoryLayout<T>.alignment - 1
+                static fn optional() -> Int => MemoryLayout<T?>.stride
+            }
+
+            struct Other<U> {
+                static fn width() -> Int => MemoryLayout<U>.size
+            }
+
+            struct Uses<V> {
+                static fn width() -> Int => Other<V>.width() + Other<V?>.width() * 10
+            }
+
+            fn free<T>(_ x: T) -> Int => MemoryLayout<T>.stride + MemoryLayout<T?>.stride * 1000
+            """,
+            """
+                print(Box<Int>.size())
+                print(Box<U8>().all())
+                print(Pair(a: 1 as I32).s())
+                print(free(1 as U16))
+                print(Holder<I32>.bytes(3))
+                print(Holder<U8>.optional())
+                print(Uses<U16>.width())
+            """);
 }

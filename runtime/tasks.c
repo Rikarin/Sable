@@ -152,6 +152,7 @@ typedef struct SableTask {
     void *held;                      // the actor's executor it holds, or NULL
     void *pending_on;                // what it waits for
     int32_t pending;                 // PENDING_*
+    int32_t suspended;               // what it is suspended for, PENDING_* (PENDING_NONE while it runs or is queued): for 'sable diag tasks'
     int32_t io_direction;            // PENDING_IO: 0 to read, 1 to write
     bool io_background;              // and what it waits for is a background event
     void *io_source;                 // the socket it waits on, or NULL; under the source's lock
@@ -2413,6 +2414,7 @@ static void escalate(SableTask *task, int64_t priority) {
 // list it parks in under the actor misses nothing.
 static void after_suspend(SableTask *task) {
     int32_t pending = task->pending;
+    __atomic_store_n(&task->suspended, pending, __ATOMIC_RELEASE);
     void *on = task->pending_on;
     void *release = task->held;
     task->pending = PENDING_NONE;
@@ -2594,6 +2596,7 @@ static void step(SableTask *task) {
         accesses_swap(&task->accesses);
     }
 
+    __atomic_store_n(&task->suspended, PENDING_NONE, __ATOMIC_RELEASE);
     bool finished = task->resume(task->frame) & 1;
     if (apart || sable_access_state.count > 0) {
         accesses_swap(&task->accesses);
@@ -3528,6 +3531,7 @@ static void main_loop(SableTask *until, const int32_t *done) {
 void sable_task_run_until_main(void) {
     after_suspend(&main_task);
     main_loop(&main_task, NULL);
+    __atomic_store_n(&main_task.suspended, PENDING_NONE, __ATOMIC_RELEASE);
 }
 
 // A task that can no longer go on: its frames destroyed, from the root, as
@@ -3730,6 +3734,83 @@ static void print_task_backtrace(void) {
 
         index = print_async_calls(frames, count, index, depth == 0);
         task = task->parent;
+    }
+}
+
+// One task as 'sable diag tasks' shows it (diagnostics.c's "tasks"), a
+// line of tab-separated fields: "task", its number (how many were spawned
+// before it; the main task's is -1), its parent's (-2 for none), what it is
+// doing — running, queued, done, or what it is suspended for — the number of the
+// task it waits for (-2 for none), and 1 if it was cancelled; then a line
+// for each of its async calls, the innermost first: "call", its number, the
+// function, and the await it is suspended at (0 where it runs, or where
+// that is not known). Its calls are read only while it waits: a running
+// task's frames change under the reader.
+static void task_write(Buffer *out, SableTask *task) {
+    static const char *const doing[] = {
+        [PENDING_NONE] = "running",
+        [PENDING_WAIT] = "waiting for a task",
+        [PENDING_GROUP] = "waiting for a group's child",
+        [PENDING_YIELD] = "yielding",
+        [PENDING_SLEEP] = "sleeping",
+        [PENDING_HOP] = "waiting for its actor",
+        [PENDING_PARK] = "waiting to be woken",
+        [PENDING_IO] = "waiting for input or output",
+        [PENDING_BLOCKING] = "waiting for blocking work",
+    };
+    int32_t pending = __atomic_load_n(&task->suspended, __ATOMIC_ACQUIRE);
+    bool done = __atomic_load_n(&task->done, __ATOMIC_ACQUIRE);
+    bool queued = __atomic_load_n(&task->runnable, __ATOMIC_ACQUIRE) != 0;
+    const char *state = done ? "done"
+        : queued ? "queued"
+        : pending >= 0 && pending < (int32_t)(sizeof doing / sizeof doing[0]) && doing[pending] != NULL ? doing[pending]
+        : "waiting";
+    SableTask *waited = pending == PENDING_WAIT ? __atomic_load_n(&task->waiting_on, __ATOMIC_ACQUIRE) : NULL;
+    char line[256];
+    snprintf(line, sizeof line, "task\t%lld\t%lld\t%s\t%lld\t%d\n", (long long)(task == &main_task ? -1 : task->serial),
+        (long long)(task->parent == NULL ? -2 : task->parent == &main_task ? -1 : task->parent->serial), state,
+        (long long)(waited == NULL ? -2 : waited == &main_task ? -1 : waited->serial), task->cancelled ? 1 : 0);
+    buffer_text(out, line);
+    if (done || pending == PENDING_NONE) {
+        return;
+    }
+
+    void *frames[ASYNC_DEPTH];
+    int count = slab_frames(&task->frames, task->first_frames, frames, ASYNC_DEPTH);
+    for (int i = count - 1; i >= 0; i--) {
+        char text[600];
+        name_async_frame(frames[i], text, sizeof text);
+        int64_t at = *(int64_t *)((char *)frames[i] + sizeof(SableObject) + 2 * sizeof(void *));
+        if (strstr(text, "$task.run") != NULL) {
+            snprintf(text, sizeof text, "(the task's body)");
+        }
+
+        char *tab;
+        while ((tab = strchr(text, '\t')) != NULL) {
+            *tab = ' ';
+        }
+
+        snprintf(line, sizeof line, "call\t%lld\t", (long long)(task == &main_task ? -1 : task->serial));
+        buffer_text(out, line);
+        // A compiled function's symbol, without the prefix every one has.
+        buffer_text(out, strncmp(text, "sable.", 6) == 0 ? text + 6 : text);
+        snprintf(line, sizeof line, "\t%lld\n", (long long)(at > 0 ? at : 0));
+        buffer_text(out, line);
+    }
+}
+
+// Every task alive, the main one first (task_write).
+static void tasks_write(Buffer *out) {
+    task_write(out, &main_task);
+    for (int i = 0; i < ALIVE_LISTS; i++) {
+        spin_lock(&alive_lists[i].lock);
+        for (SableTask *task = alive_lists[i].head; task != NULL; task = task->next_alive) {
+            if (task != &main_task) {
+                task_write(out, task);
+            }
+        }
+
+        spin_unlock(&alive_lists[i].lock);
     }
 }
 

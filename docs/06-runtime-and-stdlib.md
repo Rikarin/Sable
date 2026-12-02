@@ -2612,7 +2612,12 @@ a reference-counted runtime (#244):
   events with samples of the counters into a file Perfetto and speedscope
   open, `sable diag heap <pid>` the objects alive by type and their bytes —
   kept only under `SABLE_CHECK_LEAKS`, the leak check's set — and with
-  `--retained` the objects that keep the most alive (`Heap.snapshot`).
+  `--retained` the objects that keep the most alive (`Heap.snapshot`), and
+  `sable diag tasks <pid>` every task alive as a tree, what each is doing or
+  suspended for (`SableTask.suspended`, kept as it suspends), the task it
+  waits for, and for one that waits, its async calls with the await each is
+  at — read only while it waits, as a running task's frames change under the
+  reader.
 - **Retained sizes.** A snapshot takes each object's bytes (its class's
   size; a string's and an array's by what they hold), its strong
   references, and a root for the objects nothing holds and for the first
@@ -2643,8 +2648,8 @@ a reference-counted runtime (#244):
   a Windows program's metadata too, whose records hold addresses where
   macOS's and Linux's hold distances.
 
-Not yet: sampled CPU stacks in a trace, `sable diag dump` and `tasks`, and `@event` functions generated at
-compile time (#473).
+Not yet: sampled CPU stacks in a trace, `sable diag dump`, and `@event`
+functions generated at compile time (#473).
 
 ### Pipes, local streams, shared memory and serial ports
 

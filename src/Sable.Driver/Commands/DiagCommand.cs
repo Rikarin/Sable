@@ -17,6 +17,7 @@ public sealed class DiagCommand : Command {
         usage: sable diag counters <pid> [--refresh <seconds>]
                sable diag trace <pid> [--duration <seconds>] [--interval <seconds>] [-o <file>]
                sable diag heap <pid> [--retained]
+               sable diag tasks <pid>
 
           counters   the program's counters: memory (allocations, objects alive, bytes, retains
                      and releases, the memory it holds) and tasks (spawned, alive, queued,
@@ -29,6 +30,9 @@ public sealed class DiagCommand : Command {
                      --retained, the objects that keep the most alive (their dominator trees)
                      and the way to each from a root. The program must run with
                      SABLE_CHECK_LEAKS set too, which keeps them
+          tasks      every task alive as a tree, by who spawned it: what each is doing, the task
+                     it waits for, and, for one that waits, its async calls and the await each
+                     is at, like tokio-console's
 
         The program must run with SABLE_DIAGNOSTICS=1: it then listens on a local socket (a
         named pipe on Windows) named for its pid, which only its user can reach. Counting
@@ -61,6 +65,8 @@ public sealed class DiagCommand : Command {
                     return Trace(pid, Seconds("--duration", 10), Seconds("--interval", 1), options.GetValueOrDefault("-o") ?? $"sable-trace-{pid}.json");
                 case "heap" when options.Count == 0:
                     return Heap(pid, retained);
+                case "tasks" when options.Count == 0 && !retained:
+                    return Tasks(pid);
                 default:
                     return BadUsage();
             }
@@ -109,6 +115,52 @@ public sealed class DiagCommand : Command {
         var events = DiagnosticsClient.Ask(pid, "trace-stop");
         File.WriteAllText(output, DiagnosticsClient.TraceFile(pid, events, samples));
         Console.Error.WriteLine($"sable diag: {events.Count(static c => c == '\n')} event(s) and {samples.Count} sample(s) of the counters written to {output}");
+        return 0;
+    }
+
+    /// <summary>A task as the program says it: its number, its parent's, what it does, the task it waits for, whether cancelled, and its calls.</summary>
+    public sealed record TaskLine(long Number, long Parent, string State, long WaitsFor, bool Cancelled, List<(string Function, long Await)> Calls);
+
+    /// <summary>The endpoint's "tasks" answer (runtime/tasks.c's task_write), read.</summary>
+    public static List<TaskLine> ParseTasks(string answer) {
+        var tasks = new List<TaskLine>();
+        foreach (var line in answer.Split('\n', StringSplitOptions.RemoveEmptyEntries)) {
+            switch (line.Split('\t')) {
+                case ["task", var number, var parent, var state, var waits, var cancelled]:
+                    tasks.Add(new(long.Parse(number, CultureInfo.InvariantCulture), long.Parse(parent, CultureInfo.InvariantCulture), state,
+                        long.Parse(waits, CultureInfo.InvariantCulture), cancelled == "1", []));
+                    break;
+                case ["call", var number, var function, var at] when tasks.Count > 0 && tasks[^1].Number == long.Parse(number, CultureInfo.InvariantCulture):
+                    tasks[^1].Calls.Add((function, long.Parse(at, CultureInfo.InvariantCulture)));
+                    break;
+            }
+        }
+
+        return tasks;
+    }
+
+    static int Tasks(long pid) {
+        var tasks = ParseTasks(DiagnosticsClient.Ask(pid, "tasks"));
+        string Name(long number) => number == -1 ? "main" : $"task {number}";
+        void Write(TaskLine task, int depth) {
+            var indent = new string(' ', 2 * depth);
+            var waits = task.WaitsFor == -2 ? "" : $" on {Name(task.WaitsFor)}";
+            Console.WriteLine($"{indent}{Name(task.Number)}: {task.State}{waits}{(task.Cancelled ? ", cancelled" : "")}");
+            foreach (var (function, at) in task.Calls) {
+                Console.WriteLine($"{indent}    {function}{(at > 0 ? $", at await {at}" : "")}");
+            }
+
+            foreach (var child in tasks.Where(t => t.Parent == task.Number && t.Number != task.Number)) {
+                Write(child, depth + 1);
+            }
+        }
+
+        var numbers = tasks.Select(static t => t.Number).ToHashSet();
+        foreach (var root in tasks.Where(t => t.Parent == -2 || !numbers.Contains(t.Parent))) {
+            Write(root, 0);
+        }
+
+        Console.WriteLine($"{tasks.Count} task(s) alive");
         return 0;
     }
 

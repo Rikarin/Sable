@@ -204,6 +204,8 @@ static void counters_write(Buffer *out) {
 //                   line each, and their bytes, or "unavailable" without
 //                   SABLE_CHECK_LEAKS (leaks.c's heap_snapshot)
 //     heap-retained the same, and the objects that keep the most alive
+//     tasks         every task alive: its parent, what it is doing, what it
+//                   waits for, and its async calls (tasks.c's tasks_write)
 //
 // Anything else is answered "unknown command". On WASI there is no endpoint,
 // and the program says so as it starts.
@@ -246,6 +248,8 @@ static void diagnostics_answer(intptr_t connection) {
         buffer_text(&out, "ok\n");
     } else if (strcmp(command, "trace-stop") == 0) {
         out = events_take();
+    } else if (strcmp(command, "tasks") == 0) {
+        tasks_write(&out);
     } else if (strcmp(command, "heap") == 0 || strcmp(command, "heap-retained") == 0) {
         heap_snapshot(&out, strcmp(command, "heap-retained") == 0);
     } else {

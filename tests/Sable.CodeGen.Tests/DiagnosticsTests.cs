@@ -214,6 +214,85 @@ public sealed class DiagnosticsTests {
         }
     }
 
+    /// <summary>
+    ///     The tasks of a running program, as a tree: a task waiting on a
+    ///     gate, with the call it waits in, under the main task, and one it
+    ///     spawned that waits for a sleeper. The test asks again a bounded
+    ///     number of times until the tasks have reached their awaits, which
+    ///     the pool's threads do in their own time.
+    /// </summary>
+    [Fact]
+    public async Task TheEndpointListsTheTasksAndWhatEachAwaits() {
+        if (!CanBuild) {
+            return;
+        }
+
+        const string Program = """
+            module Tasks
+
+            import Sable.Concurrency
+
+            fn waitFor(_ gate: Oneshot<Int>) async -> Int {
+                return (await gate.receive()) ?? 0
+            }
+
+            @main
+            fn main() async {
+                let gate = Oneshot<Int>()
+                let waiting = Task.spawn {
+                    let inner = Task.spawn { await waitFor(gate) }
+                    return await inner.value
+                }
+
+                print("ready")
+                _ = Runtime.readLine()
+                _ = gate.send(7)
+                print(await waiting.value)
+            }
+            """;
+        var result = Pipeline.Compile(new SourceText(Program, "test.sb"));
+        Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+        var executable = Platform.Executable(Path.Combine(Path.GetTempPath(), $"sable-test-{Guid.NewGuid():N}"));
+        try {
+            Assert.True(NativeBuild.Build(result.LlvmIr!, executable, optimise: false) is { Succeeded: true });
+            var start = new ProcessStartInfo(executable) { RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true }.Utf8();
+            start.Environment["SABLE_DIAGNOSTICS"] = "1";
+            using var process = Process.Start(start)!;
+            var errors = process.StandardError.ReadToEndAsync();
+            try {
+                Assert.Equal("ready", process.StandardOutput.ReadLine());
+                List<DiagCommand.TaskLine> tasks = [];
+                for (var attempt = 0; attempt < 200; attempt++) {
+                    tasks = DiagCommand.ParseTasks(DiagnosticsClient.Ask(process.Id, "tasks"));
+                    if (tasks.Count(static t => t.State.StartsWith("waiting", StringComparison.Ordinal)) == 2) {
+                        break;
+                    }
+
+                    await Task.Delay(50);
+                }
+
+                var main = Assert.Single(tasks, static t => t.Number == -1);
+                Assert.Equal(-2, main.Parent);
+                var outer = Assert.Single(tasks, static t => t.Parent == -1);
+                Assert.Equal("waiting for a task", outer.State);
+                var inner = Assert.Single(tasks, t => t.Parent == outer.Number);
+                Assert.Equal(inner.Number, outer.WaitsFor);
+                Assert.Equal("waiting to be woken", inner.State);
+                Assert.Contains(inner.Calls, static c => c.Function.StartsWith("Tasks.waitFor", StringComparison.Ordinal) && c.Await > 0);
+                Assert.Equal(0, new DiagCommand().Run(["tasks", process.Id.ToString()]));
+            } finally {
+                process.StandardInput.WriteLine();
+                process.StandardInput.Close();
+                Assert.True(process.WaitForExit(ChildProcess.ProgramLimit), "the program did not end");
+            }
+
+            Assert.Equal("7", (await process.StandardOutput.ReadToEndAsync()).Trim());
+            Assert.Equal("", await errors);
+        } finally {
+            Platform.DeleteExecutable(executable);
+        }
+    }
+
     // A line served: written to the program, and its answer read.
     static void Serve(Process process, string line) {
         process.StandardInput.WriteLine(line);

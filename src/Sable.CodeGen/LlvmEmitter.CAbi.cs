@@ -184,13 +184,19 @@ public sealed partial class LlvmEmitter {
             return SingleScalar(structure) is { } scalar ? new(CPassing.Direct, Type(scalar), "") : null;
         }
 
+        // AAPCS64 returns a homogeneous floating-point aggregate in v0-v3
+        // whatever its size, as it passes one: three or four doubles, 24 or
+        // 32 bytes, come back in registers, not through memory.
+        if (IsArm64 && FloatAggregate(structure) is var (element, count)) {
+            return new(CPassing.Direct, $"[{count} x {element}]", "");
+        }
+
         if (size > 16 || !IsArm64 && HasUnalignedFields(structure)) {
             return null;
         }
 
         if (IsArm64) {
-            return FloatAggregate(structure) is var (element, count) ? new(CPassing.Direct, $"[{count} x {element}]", "")
-                : new(CPassing.Direct, size <= 8 ? "i64" : Align(structure) == 16 ? "i128" : "[2 x i64]", "");
+            return new(CPassing.Direct, size <= 8 ? "i64" : Align(structure) == 16 ? "i128" : "[2 x i64]", "");
         }
 
         return new(CPassing.Direct, EightBytes(structure), "");

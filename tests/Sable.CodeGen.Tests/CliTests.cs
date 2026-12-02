@@ -902,7 +902,8 @@ public sealed class CliTests {
         }
 
         fixture.Write("objects.c", ObjCImplementation);
-        Assert.Equal("13\n10\n2.5 10.0 10.0\ntrue 6.25 6.25\n0\n", RunWithC(fixture, program, bound, "objects", "-lobjc"));
+        // 1 + 2 and the count it started with, 3; Box, three doubles, comes back in d0-d2 on arm64.
+        Assert.Equal("6\n10\n2.5 10.0 10.0\ntrue 6.25 6.25\n0\n", RunWithC(fixture, program, bound, "objects", "-lobjc"));
     }
 
     [Fact]

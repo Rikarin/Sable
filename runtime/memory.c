@@ -541,8 +541,10 @@ __attribute__((always_inline)) static inline void *alloc_object(const SableMetad
     SableObject *object = small_object(type, class);
     if (zero) {
         // A block's size is a multiple of sixteen. Most objects are a few
-        // words, cleared here rather than by a call.
-        if (size <= 64) {
+        // words, cleared here rather than by a call — where the header is
+        // whole words: wasm32's is twelve bytes, and a word from the eighth
+        // would clear its flags, its size class with them.
+        if (size <= 64 && sizeof(SableObject) % 8 == 0) {
             uint64_t *words = (uint64_t *)(void *)object;
             for (int64_t i = (int64_t)sizeof(SableObject) / 8; i < (size + 7) / 8; i++) {
                 words[i] = 0;

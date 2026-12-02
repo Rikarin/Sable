@@ -383,6 +383,44 @@ public sealed class HeapTests {
             ],
             suggestions
         );
+        Assert.DoesNotContain(" made at", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    ///     With SABLE_CHECK_LEAKS=backtraces, each object of a leaked cycle
+    ///     says where it was made (#473): the runtime's own frames left out.
+    /// </summary>
+    [Fact]
+    public void ALeakCanSayWhereItsObjectsWereMade() {
+        if (!CanBuild) {
+            return;
+        }
+
+        var run = BuildAndRun(
+            """
+            module Test
+
+            class Pet {
+                var toy: Toy? = none
+            }
+
+            class Toy {
+                var pet: Pet? = none
+            }
+
+            @main
+            fn main() {
+                let pet = Pet()
+                let toy = Toy()
+                pet.toy = toy
+                toy.pet = pet
+            }
+            """,
+            environment: new Dictionary<string, string> { ["SABLE_CHECK_LEAKS"] = "backtraces" }
+        );
+        Assert.Contains("  a reference cycle: Test.Pet.toy -> Test.Toy.pet -> Test.Pet\n    to break it, make Test.Toy.pet weak or unowned\n    a Test.Pet made at\n        ", run.Stderr, StringComparison.Ordinal);
+        Assert.Contains("\n    a Test.Toy made at\n        ", run.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("track", run.Stderr, StringComparison.Ordinal);
     }
 
     /// <summary>Small blocks freed together give their slabs back: up to 128 kept as spares for the next round, the rest to the system.</summary>

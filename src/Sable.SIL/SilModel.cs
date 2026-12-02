@@ -2444,7 +2444,7 @@ public static class SilBuiltins {
         // of the heap opened or closed, and whether a tool is tracing the
         // program's events.
         ["task_statistic"] = "i:i",
-        ["heap_watch"] = "v:b",
+        ["heap_watch"] = "v:i",
         ["diagnostics_tracing"] = "b:",
     };
 

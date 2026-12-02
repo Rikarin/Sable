@@ -24,20 +24,29 @@
 // thread makes and frees objects, so the sets are taken under a lock.
 typedef struct ObjectSet {
     SableObject **slots;
-    uint64_t *serials; // the number each was made with
+    uint64_t *serials; // the number each was made with; in birth_set, the address of its frames
     size_t capacity, used;
 } ObjectSet;
 
 static SpinLock tracked_lock;
-static ObjectSet leak_set, watch_set;
+static ObjectSet leak_set, watch_set, birth_set;
 static uint64_t births;
 #define TRACKED_GONE ((SableObject *)1)
 
 // The watches open, innermost last: the number of the last object made
-// before each opened.
+// before each opened; and how many of them want to know where each object
+// was made.
 enum { WATCHES_MOST = 16 };
 static uint64_t watch_starts[WATCHES_MOST];
-static int64_t watch_depth;
+static bool watch_wants_births[WATCHES_MOST];
+static int64_t watch_depth, watch_births;
+
+// Where each object was made, when asked (SABLE_CHECK_LEAKS=backtraces, or
+// a watch's 'backtraces'): the return addresses of the calls that made it,
+// in birth_set, a malloc'd count and then the frames. It costs a backtrace
+// for every object, and is for finding where a leak's objects come from.
+enum { BIRTH_FRAMES = 24 };
+static bool births_checked;
 
 static size_t set_slot(const ObjectSet *set, const SableObject *object) {
     uint64_t h = (uintptr_t)object;
@@ -89,17 +98,35 @@ static void set_insert(ObjectSet *set, SableObject *object, uint64_t serial) {
     set->serials[i] = serial;
 }
 
-static void set_remove(ObjectSet *set, const SableObject *object) {
+// Out of the set: what was kept with it, or 0 when it was not there.
+static uint64_t set_remove(ObjectSet *set, const SableObject *object) {
     if (set->capacity == 0) {
-        return;
+        return 0;
     }
 
     for (size_t i = set_slot(set, object); set->slots[i] != NULL; i = (i + 1) & (set->capacity - 1)) {
         if (set->slots[i] == object) {
             set->slots[i] = TRACKED_GONE;
-            return;
+            return set->serials[i];
         }
     }
+
+    return 0;
+}
+
+// What is kept with the object, or 0.
+static uint64_t set_find(const ObjectSet *set, const SableObject *object) {
+    if (set->capacity == 0) {
+        return 0;
+    }
+
+    for (size_t i = set_slot(set, object); set->slots[i] != NULL; i = (i + 1) & (set->capacity - 1)) {
+        if (set->slots[i] == object) {
+            return set->serials[i];
+        }
+    }
+
+    return 0;
 }
 
 static bool set_contains(const ObjectSet *set, const SableObject *object) {
@@ -123,7 +150,9 @@ static void set_clear(ObjectSet *set) {
 }
 
 static void leaks_start(void) {
-    tracking_all = getenv("SABLE_CHECK_LEAKS") != NULL;
+    const char *leaks = getenv("SABLE_CHECK_LEAKS");
+    tracking_all = leaks != NULL;
+    births_checked = leaks != NULL && strcmp(leaks, "backtraces") == 0;
     tracking = tracking_all;
     checking_shared = getenv("SABLE_CHECK_SHARED") != NULL;
 }
@@ -144,8 +173,23 @@ static bool plugins_tracked(void) {
 // those whose metadata is in a plugin's image, which hold its code
 // (plugins.c).
 __attribute__((noinline)) static void track(SableObject *object, bool born) {
+    void **frames = NULL;
+    if (born && (births_checked || __atomic_load_n(&watch_births, __ATOMIC_RELAXED) > 0)) {
+        frames = malloc((BIRTH_FRAMES + 1) * sizeof(void *));
+        if (frames != NULL) {
+            frames[0] = (void *)(intptr_t)capture_frames(frames + 1, BIRTH_FRAMES);
+        }
+    }
+
     spin_lock(&tracked_lock);
+    void *gone = NULL;
     if (born) {
+        if (frames != NULL) {
+            // An address used before, by an object that went untracked.
+            gone = (void *)(uintptr_t)set_remove(&birth_set, object);
+            set_insert(&birth_set, object, (uint64_t)(uintptr_t)frames);
+        }
+
         uint64_t serial = ++births;
         if (tracking_all || plugin_owns(object->type)) {
             set_insert(&leak_set, object, serial);
@@ -157,24 +201,44 @@ __attribute__((noinline)) static void track(SableObject *object, bool born) {
     } else {
         set_remove(&leak_set, object);
         set_remove(&watch_set, object);
+        gone = (void *)(uintptr_t)set_remove(&birth_set, object);
     }
 
     spin_unlock(&tracked_lock);
+    free(gone);
 }
 
 // A watch opened, or the innermost closed: when the last closes, its set
 // goes, and objects are tracked only as SABLE_CHECK_LEAKS asks.
-void sable_heap_watch(bool open) {
+// 'how': 0 closes the innermost, 1 opens one, 2 opens one that wants to
+// know where each object was made.
+void sable_heap_watch(int64_t how) {
     spin_lock(&tracked_lock);
-    if (open) {
+    if (how != 0) {
         if (watch_depth == WATCHES_MOST) {
             spin_unlock(&tracked_lock);
             sable_trap("more than 16 heap watches open at once");
         }
 
+        watch_wants_births[watch_depth] = how == 2;
+        watch_births += how == 2;
         watch_starts[watch_depth++] = births;
-    } else if (watch_depth > 0 && --watch_depth == 0) {
-        set_clear(&watch_set);
+    } else if (watch_depth > 0) {
+        watch_births -= watch_wants_births[--watch_depth];
+        if (watch_depth == 0) {
+            set_clear(&watch_set);
+            // Objects are no longer followed to their end: where they were
+            // made goes too, unless the leak check keeps it.
+            if (!births_checked) {
+                for (size_t i = 0; i < birth_set.capacity; i++) {
+                    if (birth_set.slots[i] != NULL && birth_set.slots[i] != TRACKED_GONE) {
+                        free((void *)(uintptr_t)birth_set.serials[i]);
+                    }
+                }
+
+                set_clear(&birth_set);
+            }
+        }
     }
 
     tracking = tracking_all || watch_depth > 0 || plugins_tracked();
@@ -541,6 +605,38 @@ static int compare_cycles(const void *a, const void *b) {
 
 enum { CYCLES_SHOWN = 5, CYCLE_LENGTH_SHOWN = 8 };
 
+// Where the object was made, a frame each, written to 'out' as 'prefix',
+// the frame and 'suffix': at most 'most' frames, the runtime's that made it
+// left out — those up to its entry point the compiled code called (a
+// "sable_" function), or the two of the tracking where no name says. None
+// when it was not asked for.
+static void write_birth(Buffer *out, const SableObject *object, const char *prefix, const char *suffix, int most) {
+    void *frames[BIRTH_FRAMES];
+    int count = 0;
+    spin_lock(&tracked_lock);
+    void **kept = (void **)(uintptr_t)set_find(&birth_set, object);
+    if (kept != NULL) {
+        count = (int)(intptr_t)kept[0];
+        memcpy(frames, kept + 1, (size_t)count * sizeof(void *));
+    }
+
+    spin_unlock(&tracked_lock);
+    char names[BIRTH_FRAMES][320];
+    int first = count > 2 ? 2 : count;
+    for (int i = 0; i < count; i++) {
+        name_frame(frames[i], names[i], sizeof names[i]);
+        if (i < 8 && strncmp(names[i], "sable_", 6) == 0) {
+            first = i + 1;
+        }
+    }
+
+    for (int i = first, written = 0; i < count && written < most; i++, written++) {
+        buffer_text(out, prefix);
+        buffer_text(out, names[i]);
+        buffer_text(out, suffix);
+    }
+}
+
 // One cycle written: for a person, the types along it, each step naming the
 // field that holds the next object where the metadata's field descriptors
 // say which (Test.Pet.toy -> Test.Toy.pet -> Test.Pet), then the reference
@@ -568,6 +664,12 @@ static void write_cycle(Buffer *out, const int64_t *path, int64_t length, bool h
         }
 
         buffer_text(out, "\n");
+        for (int64_t i = 0; i < length; i++) {
+            char prefix[48];
+            snprintf(prefix, sizeof prefix, "made\t%lld\t", (long long)i);
+            write_birth(out, leaked[path[i]], prefix, "\n", 16);
+        }
+
         return;
     }
 
@@ -601,6 +703,19 @@ static void write_cycle(Buffer *out, const int64_t *path, int64_t length, bool h
         buffer_text(out, ".");
         buffer_text(out, step_field(leaked[path[suggested]], leaked[path[(suggested + 1) % length]]));
         buffer_text(out, " weak or unowned\n");
+    }
+
+    for (int64_t i = 0; i < length && i < CYCLE_LENGTH_SHOWN; i++) {
+        Buffer made = { 0 };
+        write_birth(&made, leaked[path[i]], "        ", "\n", 4);
+        if (made.length > 0) {
+            buffer_text(out, "    a ");
+            buffer_text(out, type_name(leaked[path[i]]));
+            buffer_text(out, " made at\n");
+            buffer_add(out, made.bytes, made.length);
+        }
+
+        free(made.bytes);
     }
 }
 

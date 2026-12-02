@@ -102,7 +102,7 @@ public sealed partial class SilInterpreter {
                 return 0L;
 
             case "heap_watch":
-                HeapWatch((bool)operands[0]!);
+                HeapWatch((long)operands[0]! != 0);
                 return null;
 
             case "diagnostics_tracing":

@@ -2620,8 +2620,12 @@ a reference-counted runtime (#244):
   to be `weak` or `unowned`. The runtime numbers every object as it is made
   while a watch is open (watches nest), as it already keeps the set of live
   objects for `SABLE_CHECK_LEAKS`, whose report at exit is the same analysis
-  and suggests the same reference. `Sable.Testing`'s `expect(noLeaks:)` fails
-  a test with the report. The interpreter keeps the same numbers and finds
+  and suggests the same reference. `Heap.watch(backtraces: true)` and
+  `SABLE_CHECK_LEAKS=backtraces` also say where each object of a cycle was
+  made: a backtrace taken as each object is (`capture_frames`), the
+  runtime's own frames left out, named as a trap's are — by line in a build
+  with `-g`. `Sable.Testing`'s `expect(noLeaks:)` fails a test with the
+  report. The interpreter keeps the same numbers and finds
   the same cycles, so both agree.
 - **Debuggers.** `Debugger.isAttached` and `Debugger.break()`; lldb's
   formatters are `tools/lldb/sable_lldb.py` (docs/04), which the VS Code
@@ -2630,8 +2634,7 @@ a reference-counted runtime (#244):
   a Windows program's metadata too, whose records hold addresses where
   macOS's and Linux's hold distances.
 
-Not yet: an allocation's backtrace in the cycle report, sampled CPU stacks in
-a trace, `sable diag dump` and `tasks`, and `@event` functions generated at
+Not yet: sampled CPU stacks in a trace, `sable diag dump` and `tasks`, and `@event` functions generated at
 compile time (#473).
 
 ### Pipes, local streams, shared memory and serial ports

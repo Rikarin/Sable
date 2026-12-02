@@ -2601,6 +2601,11 @@ a reference-counted runtime (#244):
   for a test) and, while a tool traces it, into a buffer the runtime keeps
   (`runtime/diagnostics.c`) as lines of the Chrome trace format. With neither,
   a write costs two loads. Unlike a log or a span, an event is for tools.
+  `@events("Shop.Checkout")` on a protocol of methods has Sable.Diagnostics'
+  generator write `<Name>Source`, which writes each call as an event — the
+  method's name, or its `@event("Name")`, and each parameter (Int, F64,
+  String, Bool) an attribute by its label — making the attributes only when
+  something listens: .NET's `[Event]` methods and `LoggerMessage`.
 - **The endpoint.** A program run with `SABLE_DIAGNOSTICS=1` listens, from its
   start, on a Unix domain socket in the temporary directory
   (`sable-diagnostics-<pid>.sock`, mode 0700, removed at exit) or a named pipe
@@ -2657,8 +2662,6 @@ a reference-counted runtime (#244):
   depth (`p` prints an expression's result to any), and the formatters read
   a Windows program's metadata too, whose records hold addresses where
   macOS's and Linux's hold distances.
-
-Not yet: `@event` functions generated at compile time (#473).
 
 ### Pipes, local streams, shared memory and serial ports
 

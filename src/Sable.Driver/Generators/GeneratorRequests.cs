@@ -246,6 +246,11 @@ sealed class GeneratorRequests {
                 Line("M", kind, function.Name, "1", Flag(function.IsStatic), Flag(function.IsAsync), Flag(thrown is not null),
                     Id(returned is null || returned.Name == "Void" ? -1 : types.Add(returned)), Place(function, at),
                     Flag(function.IsMutating), Id(thrownId), "0", declaredIn);
+                // Its attributes, and its parameters', as a type's methods have theirs.
+                if (function.DeclaringSyntax.FirstOrDefault() is FunctionDeclarationSyntax declared) {
+                    Attributes(declared.Attributes, "m");
+                }
+
                 foreach (var parameter in function.TypeParameters) {
                     Line("MT", parameter.Name);
                 }
@@ -263,6 +268,9 @@ sealed class GeneratorRequests {
                         Place(parameter, at), Id(types.Add(Guarded(() => parameter.Type))),
                         written?.DefaultValue?.Value.ToString().Trim() ?? "",
                         modifier, Flag(parameter.IsVariadic), Flag(parameter.IsAutoclosure), Flag(parameter.IsEscaping));
+                    if (written is not null) {
+                        Attributes(written.Attributes, "q");
+                    }
                 }
 
                 Line("ME");

@@ -7648,10 +7648,11 @@ public sealed partial class Binder {
                 // F32 = .infinity, _ visit: (Hit) -> Bool)' leaves 'within'
                 // its default. It passes over such parameters, too, to reach
                 // a parameter that asks for no label, when the arguments left
-                // are no more than the parameters from there on that ask for
-                // none: 'E("a", [1, 2])' of 'init(_ name: String, tags:
-                // String[>..] = [], _ children: Int[>..] = [])' leaves 'tags'
-                // its default.
+                // without a label are no more than the parameters from there
+                // on that ask for none: 'E("a", [1, 2])' of 'init(_ name:
+                // String, tags: String[>..] = [], _ children: Int[>..] = [])'
+                // leaves 'tags' its default, and 'f(1, h: 2)' of 'f(to: Int? =
+                // none, _ s: Int, h: Int = 0)' leaves 'to' its (#476).
                 var reach = next;
                 while (reach < parameters.Length - 1
                        && parameters[reach] is { HasDefaultValue: true, IsDeclared: true, IsVariadic: false, Label: not "_" }) {
@@ -7659,7 +7660,7 @@ public sealed partial class Binder {
                 }
 
                 if (reach > next && parameters[reach].Label == "_" && Unlabelled(parameters, reach) is var unlabelled
-                    && (unlabelled < 0 || count - i <= unlabelled)) {
+                    && (unlabelled < 0 || UnlabelledLeft(labels, i, count) <= unlabelled)) {
                     next = reach;
                 }
 
@@ -7677,6 +7678,19 @@ public sealed partial class Binder {
 
         static bool Names(ParameterSymbol parameter, string label) =>
             string.Equals(parameter.Label ?? parameter.Name, label, StringComparison.Ordinal);
+
+        // The arguments from 'from' on written without a label, a trailing
+        // closure among them: the ones a parameter that asks for none can take.
+        static int UnlabelledLeft(ImmutableArray<string?> labels, int from, int count) {
+            var left = 0;
+            for (var j = from; j < count; j++) {
+                if (j >= labels.Length || labels[j] is null || labels[j] == TrailingClosureLabel) {
+                    left++;
+                }
+            }
+
+            return left;
+        }
 
         // The parameters from 'from' on that an argument must be passed for;
         // with a variadic one among them, which takes what is left, -1, so

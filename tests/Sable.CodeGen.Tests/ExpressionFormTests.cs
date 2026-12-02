@@ -438,4 +438,32 @@ public sealed class ExpressionFormTests {
                 print(tree.cast(3, within: 1, { hit in hit > 2 }))
             """
         );
+
+    [Fact]
+    public void AnUnlabelledArgumentPassesOverDefaultedLabelledParametersBeforeLabelledOnes() =>
+        // #476: the positional argument goes to the parameter that asks for
+        // no label, and the labelled ones after it to theirs, as Swift's do;
+        // so with an overload that differs in a later label.
+        Prints(
+            "1\n3\n4\n13\n20\n9\n",
+            """
+            fn f(to a: Int? = none, url: String? = none, _ s: Int, h: Int = 0, b: Int = 0) -> Int {
+                return s + h + b
+            }
+            fn f(to a: Int? = none, url: String? = none, _ s: Int, h: Int = 0, text: String) -> Int {
+                return 100
+            }
+            fn g(to a: Int = 0, _ s: Int, h: Int = 0) -> Int {
+                return a * 10 + s + h
+            }
+            """,
+            """
+                print(f(1))
+                print(f(1, h: 2))
+                print(f(1, b: 3))
+                print(f(to: 2, 1, h: 4, b: 8))
+                print(g(to: 2, 0))
+                print(g(4, h: 5))
+            """
+        );
 }

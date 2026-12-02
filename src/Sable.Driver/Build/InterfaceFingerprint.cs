@@ -74,6 +74,37 @@ public static partial class InterfaceFingerprint {
     ///     non-generic struct, class, union, enum or actor, and as nothing else.
     /// </summary>
     public static IReadOnlySet<string> ConcreteTypeNames(IEnumerable<SyntaxTree> trees) {
+        var (concrete, other) = TypeNames(trees);
+        concrete.ExceptWith(other);
+        return concrete;
+    }
+
+    /// <summary>The simple names of every type the files declare, of whatever kind, aliases and associated types included.</summary>
+    public static IReadOnlySet<string> DeclaredTypeNames(IEnumerable<SyntaxTree> trees) {
+        var (concrete, other) = TypeNames(trees);
+        concrete.UnionWith(other);
+        return concrete;
+    }
+
+    /// <summary>
+    ///     Whether <paramref name="name" /> is in the text as a whole word: not
+    ///     part of a longer identifier, as <c>Point</c> is of <c>CodePoint</c>.
+    /// </summary>
+    public static bool MentionsWord(string text, string name) {
+        for (var at = text.IndexOf(name, StringComparison.Ordinal); at >= 0; at = text.IndexOf(name, at + 1, StringComparison.Ordinal)) {
+            var end = at + name.Length;
+            if ((at == 0 || !IsIdentifierPart(text[at - 1])) && (end == text.Length || !IsIdentifierPart(text[end]))) {
+                return true;
+            }
+        }
+
+        return false;
+
+        static bool IsIdentifierPart(char c) => char.IsLetterOrDigit(c) || c == '_';
+    }
+
+    /// <summary>The non-generic struct, class, union, actor and enum names; and every other type's.</summary>
+    static (HashSet<string> Concrete, HashSet<string> Other) TypeNames(IEnumerable<SyntaxTree> trees) {
         var concrete = new HashSet<string>(StringComparer.Ordinal);
         var other = new HashSet<string>(StringComparer.Ordinal);
         // Types are declared at the top of a file or inside other types: their
@@ -108,8 +139,7 @@ public static partial class InterfaceFingerprint {
             }
         }
 
-        concrete.ExceptWith(other);
-        return concrete;
+        return (concrete, other);
     }
 
     static IEnumerable<SyntaxNode> MembersOf(SyntaxNode node) =>

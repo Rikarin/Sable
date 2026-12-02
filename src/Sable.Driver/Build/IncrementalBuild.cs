@@ -578,12 +578,18 @@ public static class IncrementalBuild {
         var interfaces = Path.Combine(cacheDirectory, "interfaces");
         var interfaceFiles = new string[own.Count];
         using (BuildTimings.Of(timings, "interface")) {
-            // Only the names the program's extensions extend are asked about: a
-            // file of the standard library that has none of them is not read.
-            var extendedNames = own.SelectMany(static u => u.Trees).SelectMany(InterfaceFingerprint.ExtendedNames).ToHashSet(StringComparer.Ordinal);
-            var naming = standard.Trees.Where(t => extendedNames.Any(name => t.Text.Text.Contains(name, StringComparison.Ordinal))).ToList();
+            // Only the names the program's extensions extend are asked about,
+            // and of those only the ones no unit declares a type of — its own
+            // type, which the standard library cannot declare (#479): a file
+            // of the standard library that has none of them as a word is not read.
+            var ownTrees = own.SelectMany(static u => u.Trees).ToList();
+            var declared = InterfaceFingerprint.DeclaredTypeNames(ownTrees);
+            var extendedNames = ownTrees.SelectMany(InterfaceFingerprint.ExtendedNames).Where(name => !declared.Contains(name)).ToHashSet(StringComparer.Ordinal);
+            var naming = extendedNames.Count == 0
+                ? []
+                : standard.Trees.Where(t => extendedNames.Any(name => InterfaceFingerprint.MentionsWord(t.Text.Text, name))).ToList();
             SyntaxTree.ParseAll(naming);
-            var concrete = InterfaceFingerprint.ConcreteTypeNames([..own.SelectMany(static u => u.Trees), ..naming]);
+            var concrete = InterfaceFingerprint.ConcreteTypeNames([..ownTrees, ..naming]);
             var read = 0;
             Parallel.For(0, own.Count, GlobalOptions.Current.ParallelOptions, i => {
                 var unit = own[i];

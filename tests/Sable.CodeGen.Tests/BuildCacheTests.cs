@@ -448,6 +448,9 @@ public sealed class BuildCacheTests {
         // is it parsed for its generator, whose run over the same files is kept.
         var second = Built("second");
         Assert.Equal(0, Count(second, "kept dependencies' files parsed"));
+        // Nor a file of the standard library's for the dependency's
+        // `extension Point`, its own type, which that cannot declare (#479).
+        Assert.Equal(0, Count(second, "library files parsed"));
         Assert.True(Count(second, "packages' generated files kept") > 0, second);
 
         // Told to declare the libraries from their source, it parses them.

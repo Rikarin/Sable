@@ -1319,7 +1319,11 @@ at come out as they do when the file was declared. Lowering lists the library's
 functions, accessors, globals and `@builtin`s from the symbols
 (`Compilation.InterfaceDeclarations`) rather than from the outline of its
 files. `--timings` says how many of the library's files a build parsed
-(`library files parsed`): for the program below, none.
+(`library files parsed`): for the program below, none. Nor does an
+extension the program writes of its own type cost one: the incremental
+build looks for an extended name in the library's text only when no unit
+declares a type of it, and only as a whole word, so `extension Point` of the
+program's `Point` reads neither `CodePoint` nor `FloatingPoint` (#479).
 
 The library is declared from its source, as before, whenever that could differ
 or is not worth it: a program that brings a file of the library or declares

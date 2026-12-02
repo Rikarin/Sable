@@ -121,6 +121,7 @@ static void coverage_write(void) {}
 #include "ipc.c"
 #include "locks.c"
 #include "foreign.c"
+#include "plugins.c"
 #include "parallel.c"
 #endif
 

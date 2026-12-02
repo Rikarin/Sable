@@ -78,12 +78,19 @@ static void track_remove(SableObject *object) {
 }
 
 static void leaks_start(void) {
-    tracking = getenv("SABLE_CHECK_LEAKS") != NULL;
+    tracking_all = getenv("SABLE_CHECK_LEAKS") != NULL;
+    tracking = tracking_all;
     checking_shared = getenv("SABLE_CHECK_SHARED") != NULL;
 }
 
 // Into the set, or out of it: apart, as hardly any program runs with it.
+// With no leak check, only a plugin's objects are kept: those whose
+// metadata is in a plugin's image, which hold its code (plugins.c).
 __attribute__((noinline)) static void track(SableObject *object, bool born) {
+    if (!tracking_all && !plugin_owns(object->type)) {
+        return;
+    }
+
     spin_lock(&tracked_lock);
     if (born) {
         track_insert(object);

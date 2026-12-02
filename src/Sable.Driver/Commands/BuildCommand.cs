@@ -17,9 +17,9 @@ public class BuildCommand : Command {
 
     public override string Usage => """
         usage: sable build [--release] [--features <a,b>] [-p <package>] [--bin <name>]
-               sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj|staticlib|dylib] [-O0|-O1|-O2|-O3|-Os|-Oz] [-g] [--exclusivity=checked|unchecked]
+               sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj|staticlib|dylib|plugin] [-O0|-O1|-O2|-O3|-Os|-Oz] [-g] [--exclusivity=checked|unchecked]
                                      [--target <triple>] [--min-os <version>] [--sysroot <dir>] [--runtime minimal|standard|full]
-                                     [--deny-reflection] [--deny-unsafe] [--vectorize-report]
+                                     [--deny-reflection] [--deny-unsafe] [--vectorize-report] [--shared <file>] [--plugin-host]
                                      [--profile-generate[=<file>] | --profile-use <file>]
 
         Without a file, builds the package in this directory or the nearest above it (sable.toml).
@@ -35,6 +35,11 @@ public class BuildCommand : Command {
           --emit staticlib   build a static library C links (libname.a, name.lib on Windows): no entry
                              point; C calls the @export functions, and the globals are set up as it loads
           --emit dylib       the same as a shared library (libname.dylib, libname.so, name.dll)
+          --emit plugin      a plugin: a shared library a program built with --plugin-host loads as it
+                             runs (PluginContext), on that program's runtime
+          --shared <file>    a file of a module a plugin and its program share, compiled in, its
+                             interface checked as the plugin is loaded; given to both (repeatable)
+          --plugin-host      a program that loads plugins: its runtime's symbols kept, for them
           --vectorize-report say, for each loop by its place in the source, whether LLVM's loop
                              vectoriser vectorised it in an optimised build, and if not, why not
           -O0 ... -O3        the optimisation level, clang's and the SIL passes' (default -O2);
@@ -88,6 +93,12 @@ public class BuildCommand : Command {
         /// <summary><c>--profile-use</c>: the profile to guess calls' callees from.</summary>
         public string? ProfileUse { get; init; }
 
+        /// <summary><c>--shared</c>: files of the modules a plugin shares with the program that loads it (#243).</summary>
+        public IReadOnlyList<string> Shared { get; init; } = [];
+
+        /// <summary><c>--plugin-host</c>: a program that loads plugins.</summary>
+        public bool PluginHost { get; init; }
+
         /// <summary>What clang is asked for.</summary>
         public NativeOptions Native => new() { OptLevel = OptLevel, DebugInfo = Debug, Target = Target, Sysroot = Sysroot, Runtime = Runtime };
     }
@@ -109,6 +120,8 @@ public class BuildCommand : Command {
         string? runtime = null;
         string? profileGenerate = null;
         string? profileUse = null;
+        var shared = new List<string>();
+        var pluginHost = false;
         var arguments = new List<string>();
 
         for (var i = 0; i < args.Count; i++) {
@@ -125,6 +138,8 @@ public class BuildCommand : Command {
                 case "--sysroot" when i + 1 < args.Count: sysroot = args[++i]; break;
                 case "--runtime" when i + 1 < args.Count: runtime = args[++i]; break;
                 case "--deny-reflection": denyReflection = true; break;
+                case "--shared" when i + 1 < args.Count: shared.Add(args[++i]); break;
+                case "--plugin-host": pluginHost = true; break;
                 case "--deny-unsafe": denyUnsafe = true; break;
                 case "-O0" or "-O1" or "-O2" or "-O3" or "-Os" or "-Oz": level = args[i][2..]; break;
                 case "-g": debug = true; break;
@@ -146,7 +161,7 @@ public class BuildCommand : Command {
             }
         }
 
-        if (input is null || emit is not (null or "sil" or "llvm-ir" or "obj" or "vectorize-report" or "staticlib" or "dylib") || profileGenerate is not null && profileUse is not null) {
+        if (input is null || emit is not (null or "sil" or "llvm-ir" or "obj" or "vectorize-report" or "staticlib" or "dylib" or "plugin") || profileGenerate is not null && profileUse is not null) {
             return null;
         }
 
@@ -177,7 +192,7 @@ public class BuildCommand : Command {
         level ??= debug && emit != "vectorize-report" ? "0" : "2";
         return new(input, output, emit, level, debug, exclusivity, arguments) {
             Target = target, Sysroot = sysroot, DenyReflection = denyReflection, DenyUnsafe = denyUnsafe, ProfileGenerate = profileGenerate, ProfileUse = profileUse,
-            Runtime = profile,
+            Runtime = profile, Shared = shared, PluginHost = pluginHost,
         };
     }
 
@@ -211,7 +226,7 @@ public class BuildCommand : Command {
     /// <summary>The library <c>--emit</c> asks for, if it asks for one.</summary>
     static LibraryKind? LibraryKindOf(string? emit) => emit switch {
         "staticlib" => LibraryKind.Static,
-        "dylib" => LibraryKind.Dynamic,
+        "dylib" or "plugin" => LibraryKind.Dynamic,
         _ => null,
     };
 
@@ -224,6 +239,25 @@ public class BuildCommand : Command {
 
         var source = new SourceText(File.ReadAllText(options.Input), Path.GetFileName(options.Input));
         var target = options.Target ?? NativeTarget.Host;
+        foreach (var file in options.Shared) {
+            if (!File.Exists(file)) {
+                Console.Error.WriteLine($"sable: no such file '{file}'");
+                return 1;
+            }
+        }
+
+        // A plugin, or a program that loads plugins (#243): what each says of
+        // the modules they share, which the other is checked against.
+        var sharedTrees = options.Shared.Select(file => SyntaxTree.Parse(new SourceText(File.ReadAllText(file), Path.GetFileName(file)), Pipeline.ParseOptionsFor(options.Optimise, target))).ToList();
+        string? manifest = null;
+        if (options.PluginHost || options.Emit == "plugin") {
+            if (!target.HasRuntime || target.Platform == NativePlatform.Wasi) {
+                Console.Error.WriteLine($"sable: a program for {target.Triple} loads no plugins");
+                return 1;
+            }
+
+            manifest = PluginManifest.Of(sharedTrees, target);
+        }
         // Dynamic exclusivity checks: on in a debug build, off in a release one,
         // unless asked for (docs/02 §2.3).
         // A vectorisation report is of the optimised build, with the debug
@@ -254,8 +288,8 @@ public class BuildCommand : Command {
         // standard library's archive in the build cache, compiled by the
         // first build that needed it; optimised, the program is compiled
         // whole, the library with it, so that the SIL passes see all of it.
-        if (!options.Optimise && !report && options.Emit is null or "staticlib" or "dylib" && target.HasRuntime) {
-            return BuildSeparately(options, executable, target);
+        if (options.Emit == "plugin" || !options.Optimise && !report && options.Emit is null or "staticlib" or "dylib" && target.HasRuntime) {
+            return BuildSeparately(options, executable, target, manifest);
         }
 
         // Counting the calls, or guessing from what was counted (SIL's CallProfile.cs).
@@ -276,7 +310,7 @@ public class BuildCommand : Command {
         }
 
         var result = Pipeline.Compile(
-            [tree],
+            [tree, ..sharedTrees],
             options.Debug || report ? Path.GetDirectoryName(Path.GetFullPath(options.Input)) : null,
             options.Exclusivity ?? ((options.Debug && !report) || !options.Optimise),
             target: target,
@@ -343,7 +377,7 @@ public class BuildCommand : Command {
 
         var build = LibraryKindOf(options.Emit) is { } library
             ? NativeBuild.BuildLibrary(result.LlvmIr!, executable, library, options.Native)
-            : NativeBuild.Build(result.LlvmIr!, executable, options.Native);
+            : NativeBuild.Build(result.LlvmIr!, executable, options.Native with { PluginHostManifest = options.PluginHost ? manifest : null });
         if (!build.Succeeded) {
             Console.Error.WriteLine((build.Setup ? "sable: " : "") + build.Report.TrimEnd());
             return 1;
@@ -358,7 +392,7 @@ public class BuildCommand : Command {
     ///     standard library and the runtime are archives from the build cache.
     ///     Nothing of the file's is kept between builds.
     /// </summary>
-    static int? BuildSeparately(Options options, string executable, NativeTarget target) {
+    static int? BuildSeparately(Options options, string executable, NativeTarget target, string? manifest) {
         if (!NativeObjects.CompilerAvailable) {
             Console.Error.WriteLine($"sable: {NativeBuild.MissingCompilerMessage}");
             return 1;
@@ -366,9 +400,10 @@ public class BuildCommand : Command {
 
         var input = Path.GetFullPath(options.Input);
         var settings = new BuildSettings("file", false, options.Debug ? Path.GetDirectoryName(input) : null, options.Exclusivity ?? true) {
-            Native = options.Native,
+            Native = options.Native with { PluginHostManifest = options.PluginHost ? manifest : null },
             DenyReflection = options.DenyReflection,
             Library = LibraryKindOf(options.Emit),
+            PluginManifest = options.Emit == "plugin" ? manifest : null,
         };
         if (settings.Library is not null) {
             settings = settings with { Native = settings.Native with { PositionIndependent = true } };
@@ -393,7 +428,13 @@ public class BuildCommand : Command {
                 sources.Add(new(path, LibraryGenerators.NameOf(file), []));
             }
 
-            var outcome = IncrementalBuild.Build([new UnitPlan("main", sources)], settings, Path.GetFullPath(executable), cache.FullName, log: Console.Error);
+            // The shared modules' files, a unit of their own.
+            List<UnitPlan> plans = [new UnitPlan("main", sources)];
+            if (options.Shared.Count > 0) {
+                plans.Add(new UnitPlan("shared", [..options.Shared.Select(static f => new SourceFile(Path.GetFullPath(f), Path.GetFileName(f), []))]));
+            }
+
+            var outcome = IncrementalBuild.Build(plans, settings, Path.GetFullPath(executable), cache.FullName, log: Console.Error);
             Report(outcome.Warnings);
             if (!outcome.Succeeded) {
                 Report(outcome.Errors);

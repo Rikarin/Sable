@@ -390,6 +390,11 @@ static void library_close(void *library) {
     (void)library;
 }
 
+static bool library_bounds(void *library, const void *inside, uintptr_t *low, uintptr_t *high) {
+    (void)library, (void)inside, (void)low, (void)high;
+    return false;
+}
+
 // ---- The I/O reactor -------------------------------------------------------
 
 // WASI preview 2 (wasm32-wasip2, SABLE_WASI_SOCKETS) has sockets,

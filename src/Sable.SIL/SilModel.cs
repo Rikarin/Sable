@@ -1945,6 +1945,15 @@ public sealed class SilModule {
     public bool IsLibrary { get; set; }
 
     /// <summary>
+    ///     The unit of a plugin (#243) this module is, by its name: what the
+    ///     runtime is called through, and what its start function is named
+    ///     for (<c>sable.plugin.start.&lt;name&gt;</c>), which the plugin's
+    ///     start calls rather than the loader running constructors. Null for
+    ///     any other module.
+    /// </summary>
+    public string? PluginUnit { get; set; }
+
+    /// <summary>
     ///     Built with <c>--deny-reflection</c> (docs/06 §6.1): the types'
     ///     field descriptors carry no names, and <c>Mirror</c> and
     ///     <c>TypeInfo</c> were refused (S3450).
@@ -2353,6 +2362,11 @@ public static class SilBuiltins {
         ["library_symbol"] = "b:ppp",
         ["library_close"] = "v:p",
         ["library_error"] = "p:",
+        // Sable.Interop: plugins (#243), and the image a callable type is of.
+        ["plugin_load"] = "i:p",
+        ["plugin_unload"] = "i:i",
+        ["plugin_error"] = "p:",
+        ["callable_image"] = "i:i",
         // Sable.Core: an array over memory C owns, and its end.
         ["array_foreign"] = "v:iiiiiii",
         ["array_foreign_end"] = "v:i",

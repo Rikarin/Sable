@@ -85,7 +85,15 @@ public sealed record NativeOptions {
     public RuntimeProfile Runtime { get; init; } = RuntimeProfile.Full;
 
     /// <summary>The settings as text, every one of them: what a cache of builds made with them is keyed by.</summary>
-    public string Key => $"{OptLevel}|{DebugInfo}|{Lto}|{Strip}|{Rpath}|{Target?.Triple}|{NativeBuild.SysrootFor(this)}|{string.Join(' ', LinkArguments)}|{LinkInputs}|{PositionIndependent}{(Runtime == RuntimeProfile.Full ? "" : "|runtime=" + Runtime.Name())}";
+    public string Key => $"{OptLevel}|{DebugInfo}|{Lto}|{Strip}|{Rpath}|{Target?.Triple}|{NativeBuild.SysrootFor(this)}|{string.Join(' ', LinkArguments)}|{LinkInputs}|{PositionIndependent}{(Runtime == RuntimeProfile.Full ? "" : "|runtime=" + Runtime.Name())}{(PluginHostManifest is null ? "" : "|plugin-host=" + CacheKey.Checksum(PluginHostManifest))}";
+
+    /// <summary>
+    ///     A program that loads plugins (#243, <c>--plugin-host</c>): its
+    ///     manifest, which a plugin's is checked against, and with it a table
+    ///     of the runtime's symbols linked in (<see cref="NativeBuild.PluginHostObject" />).
+    ///     Null for any other program, which carries neither.
+    /// </summary>
+    public string? PluginHostManifest { get; init; }
 
     /// <summary>
     ///     Compile the program and the runtime as position-independent code,
@@ -138,7 +146,7 @@ public sealed record NativeBuildResult(bool Succeeded, string Output, bool Setup
 ///     IR is written for clarity, every slot an <c>alloca</c>, and LLVM's own
 ///     passes make it fast.
 /// </remarks>
-public static class NativeBuild {
+public static partial class NativeBuild {
     /// <summary>
     ///     The runtime's C source, carried inside this assembly: each file of
     ///     <c>runtime/</c> by its name. <c>sable_runtime.c</c> is the one
@@ -311,7 +319,17 @@ public static class NativeBuild {
                 arguments.Add("-Wl,-object_path_lto," + kept);
             }
 
-            arguments.AddRange([..target.IrFlags, irPath, runtime.Archive, "-o", outputPath, ..LinkFlags(options, target.Family), ..CrossLinkFlags(target, options)]);
+            List<string> host = [];
+            if (options.PluginHostManifest is { } manifest) {
+                var made = PluginHostObject(options, manifest, cache ?? BuildCache.Default, directory.FullName);
+                if (!made.Result.Succeeded) {
+                    return Explained(made.Result, options);
+                }
+
+                host.Add(made.Object);
+            }
+
+            arguments.AddRange([..target.IrFlags, irPath, ..host, runtime.Archive, "-o", outputPath, ..LinkFlags(options, target.Family), ..CrossLinkFlags(target, options)]);
 
             var (exitCode, output) = Run(CompilerPath, arguments);
             if (exitCode == 0 && options.DebugInfo) {

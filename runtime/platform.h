@@ -251,6 +251,11 @@ static void *library_open(const char *path, int flags, char **message);
 static bool library_symbol(void *library, const char *name, void **address, char **message);
 static void library_close(void *library);
 
+// Where a library opened by library_open lies in memory: the first address
+// of its image and the one past its last, found from an address inside it
+// (a symbol of its own). False where that cannot be said (#243).
+static bool library_bounds(void *library, const void *inside, uintptr_t *low, uintptr_t *high);
+
 // ---- The I/O reactor -------------------------------------------------------
 
 // Where the executor's parked thread waits (tasks.c): for a socket to be

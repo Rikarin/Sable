@@ -1008,7 +1008,71 @@ part was boxed as itself.
   registry of each type registered (`sable_metadata_is_subtype`), so the
   types a program lists are those that asked to be kept: no linker flag or
   scan of every type, and a generic type, which is no one type, is not
-  among them.
+  among them. Its witness tables for the protocols it conforms to are made
+  with it, as a unit registers what it makes, so that a cast of one the
+  program meets only at run time finds them (a plugin's, below).
+
+### Plugins
+
+A **plugin** (#243, .NET's `AssemblyLoadContext`) is a Sable library a
+program loads as it runs, found and made by reflection as above
+(`Sable.Interop`'s `PluginContext`):
+
+```sable
+// sable build upper.sb --emit plugin --shared api.sb -o upper.dll
+// sable build host.sb --shared api.sb --plugin-host
+let plugin = try PluginContext.load("upper.dll")
+for type in plugin.subtypes(of: (any Filter).self) {    // its @reflectable(callable) types
+    let filter = try type.callable("init")!.call() as! any Filter
+    print(filter.apply("text"))
+}
+try plugin.unload()     // PluginError.InUse while any of its objects is alive
+```
+
+- *One runtime, the program's.* A plugin is its units — its own, the
+  modules it shares with the program (`--shared`), and the standard
+  library's — linked as a shared library with no runtime. Each runtime
+  function it calls is a thunk that jumps through a slot it fills, the
+  first time, by asking the program for the function by name
+  (`sable_plugin_lookup`); each runtime variable it reads is read where the
+  program's is, and the few a constant record points at (a string literal's
+  metadata, the trivial types' value witnesses) are copied as it starts
+  (src/Sable.CodeGen/LlvmEmitter.Plugins.cs). So one allocator, one
+  executor and one set of registries serve both, and a value made on either
+  side is freed on the other. Its types are its own: the program knows them
+  by name, as it knows any image's (§6.2), and a plugin's globals — those of
+  the library's code it carries too — are its own, as an
+  `AssemblyLoadContext`'s statics are.
+- *Opt-in, both ways.* Only a program built with `--plugin-host` loads one:
+  it is linked with a table of its runtime's symbols and its manifest
+  (`NativeBuild.PluginHostObject`), which any other program goes without;
+  loading a plugin into it fails (`PluginError.NotAHost`). Under WASI, and in
+  the interpreter, none loads (`Unsupported`).
+- *Checked before it runs.* The plugin's units' constructors — what they
+  register, their globals — run from its start, which the loader calls only
+  after reading its **manifest**: the compiler, the target, how generic code
+  is compiled, and each module it shares with the program by a hash of that
+  module's interface, its declarations' shapes and not their bodies
+  (`PluginManifest`). One that differs is `PluginError.Incompatible`, naming
+  the module. Version ranges of shared modules (#240) are not part of it:
+  the interface must be the same.
+- *Unloaded when nothing holds it.* What a plugin registers is tagged with
+  its image, and from the first one loaded the runtime tracks the objects
+  whose metadata lies in a plugin's image — which hold its code — as the leak
+  check tracks every object. `unload()` stops it — its globals are
+  destroyed (their deinit is its exit hook), and its context lists no types —
+  and, if none of its objects is alive, lets it go: what it registered is
+  forgotten, what the runtime made of its types (metadata, tables) is never
+  found again, and its code is unloaded. If any is alive, it throws `InUse`,
+  naming their types, and the plugin stays loaded, stopped, with what it
+  registered, which its objects may need to be copied or destroyed, until an
+  unload finds none. A rebuilt plugin is loaded again by its path,
+  and its types are new ones.
+- *Measured* (Windows x64, `-O2` program, tests/Sable.CodeGen.Tests/PluginTests.cs):
+  a plugin of one class (216,064 bytes) or one struct (134,144) is mostly
+  its copy of the standard library's code it uses. The program that loads
+  them is 92,160 bytes built plainly and 507,904 with `--plugin-host`: the
+  table keeps every symbol of the runtime, which a plugin may call.
 
 ### The reachability model
 

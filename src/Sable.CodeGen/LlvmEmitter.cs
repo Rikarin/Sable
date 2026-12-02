@@ -260,7 +260,10 @@ public sealed partial class LlvmEmitter {
             constructors.Add("@\"sable.library.start\"");
         }
 
-        if (constructors.Count > 0) {
+        // A plugin's unit is started by the plugin's start, not as it is loaded.
+        if (module.PluginUnit is { } pluginUnit) {
+            functions.Append(PluginStart(pluginUnit, constructors));
+        } else if (constructors.Count > 0) {
             functions.Append($"@llvm.global_ctors = appending global [{constructors.Count} x {{ i32, ptr, ptr }}] [")
                 .Append(string.Join(", ", constructors.Select(static c => $"{{ i32, ptr, ptr }} {{ i32 65535, ptr {c}, ptr null }}")))
                 .Append("]\n\n");
@@ -334,7 +337,8 @@ public sealed partial class LlvmEmitter {
 
         // Every symbol shortened as the last step, so that what is written above
         // names each by its SIL name, and only the object file sees the symbol.
-        return SymbolNames.MangleIr(output.ToString());
+        var ir = output.ToString();
+        return SymbolNames.MangleIr(module.PluginUnit is null ? ir : PluginImports(ir));
     }
 
     /// <summary>
@@ -1113,9 +1117,15 @@ public sealed partial class LlvmEmitter {
         var takesArguments = _target.Family == NativePlatform.MacOS
             || _target.Family == NativePlatform.Linux && !_target.Triple.Contains("musl", StringComparison.Ordinal);
         var text = new StringBuilder();
-        text.Append("declare void @sable_runtime_start()\ndeclare void @sable_runtime_at_exit(ptr)\n\n")
-            .Append("define internal void @\"sable.library.start\"(i32 %argc, ptr %argv) {\nentry:\n  call void @sable_runtime_start()\n  call void @sable_threads_begin()\n")
-            .Append(takesArguments ? "  call void @sable_set_arguments(i32 %argc, ptr %argv)\n" : "  call void @sable_set_arguments(i32 0, ptr null)\n");
+        if (module.PluginUnit is not null) {
+            // A plugin's (#243): the program's runtime is started, its
+            // threads are its own, and so are its arguments.
+            text.Append("declare void @sable_runtime_at_exit(ptr)\n\ndefine internal void @\"sable.library.start\"() {\nentry:\n");
+        } else {
+            text.Append("declare void @sable_runtime_start()\ndeclare void @sable_runtime_at_exit(ptr)\n\n")
+                .Append("define internal void @\"sable.library.start\"(i32 %argc, ptr %argv) {\nentry:\n  call void @sable_runtime_start()\n  call void @sable_threads_begin()\n")
+                .Append(takesArguments ? "  call void @sable_set_arguments(i32 %argc, ptr %argv)\n" : "  call void @sable_set_arguments(i32 0, ptr null)\n");
+        }
         if (module.Find(init) is not null && (_reachable?.Contains(init) ?? true)) {
             text.Append($"  call void @{Global(init)}()\n");
         }

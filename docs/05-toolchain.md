@@ -487,6 +487,12 @@ let manifest = Package {
   is compiled for the DLL C runtime, as `/MD` is, and a static library also
   holds compiler-rt's builtins, which Microsoft's toolchain lacks. A single file
   is built so by `sable build file.sb --emit staticlib` (or `dylib`). A
+  plugin (docs/06 §6.3, "Plugins") is a shared library too, built by
+  `sable build plugin.sb --emit plugin --shared api.sb`: its units and the
+  standard library's, compiled to run on the runtime of the program that
+  loads it, with none of its own; `--shared` names the files of the modules
+  it shares with that program, which is built with the same `--shared` and
+  `--plugin-host`. A
   package's library is built as a binary is (§5.4, "As built"): each package
   a unit, cached, the package's own unit setting up every global as the
   library loads. A shared library is the units' objects linked `-shared`; a

@@ -772,6 +772,20 @@ static void library_close(void *library) {
     }
 }
 
+// A module's handle is its base, and its PE header says how big its image is.
+static bool library_bounds(void *library, const void *inside, uintptr_t *low, uintptr_t *high) {
+    (void)inside;
+    if (library == NULL || library == &program_library) {
+        return false;
+    }
+
+    const IMAGE_DOS_HEADER *dos = library;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const char *)library + dos->e_lfanew);
+    *low = (uintptr_t)library;
+    *high = *low + nt->OptionalHeader.SizeOfImage;
+    return true;
+}
+
 // ---- The I/O reactor -------------------------------------------------------
 
 // An I/O completion port. A socket's readiness comes to it as a completion

@@ -1,0 +1,344 @@
+// The Sable runtime: plugins — Sable libraries loaded as the program runs (#243).
+// Part of sable_runtime.c, which includes every part in order (see there).
+
+// ---- Plugins -------------------------------------------------------------------
+
+// A plugin is a shared library of Sable units ('sable build --emit plugin',
+// docs/06 §6.3): its own code and its own copies of the library's, with no
+// runtime of its own. Each runtime function it calls is a thunk that jumps
+// through a slot, filled as it is first called by asking the program for the
+// function by name (sable_plugin_lookup, which its start is given), and what
+// it reads of the runtime's data it reads where the program's is. So one
+// runtime, the program's, serves both: one allocator, one executor, one set
+// of registries, and a value made on either side is freed on the other.
+//
+// The program has a table of its runtime's symbols only when it is built to
+// load plugins ('--plugin-host'): an object the driver links in, which gives
+// the table, and the program's manifest, to sable_plugin_host as it starts.
+// Any other program pays nothing, and loading a plugin into it fails.
+//
+// A plugin's manifest says what it was built against: the toolchain, the
+// target, how generic code was compiled, and each module it shares with its
+// host by a hash of that module's interface. One the program does not match
+// is refused before any of the plugin's code runs: its start, which runs the
+// constructors of its units — what they register, its globals — is called
+// only after.
+//
+// What it registers is tagged with its image (objects.c), and forgotten as it
+// is unloaded; its globals' deinit, which it registers as an exit hook, runs
+// then. Its objects — those whose metadata is in its image, which hold its
+// code — are tracked from the moment one is loaded (leaks.c), so that an
+// unload while any is alive is refused, and the plugin stays loaded, stopped,
+// until an unload finds none.
+
+typedef struct {
+    const char *name;
+    void *address;
+} SablePluginSymbol;
+
+static const SablePluginSymbol *host_symbols;
+static int64_t host_symbol_count;
+static const char *host_manifest;
+
+// The program's runtime, by name, and its manifest: given by the object a
+// host is linked with, as it starts. The names are sorted.
+void sable_plugin_host(const SablePluginSymbol *symbols, int64_t count, const char *manifest) {
+    host_symbols = symbols;
+    host_symbol_count = count;
+    host_manifest = manifest;
+}
+
+// A runtime function or variable, for a plugin's slot.
+void *sable_plugin_lookup(const char *name) {
+    int64_t low = 0, high = host_symbol_count - 1;
+    while (low <= high) {
+        int64_t middle = low + (high - low) / 2;
+        int order = strcmp(host_symbols[middle].name, name);
+        if (order == 0) {
+            return host_symbols[middle].address;
+        }
+
+        if (order < 0) {
+            low = middle + 1;
+        } else {
+            high = middle - 1;
+        }
+    }
+
+    static char message[256];
+    snprintf(message, sizeof message, "a plugin asked for '%s', which this program's runtime does not have", name);
+    sable_trap(message);
+}
+
+typedef struct {
+    int64_t image; // 0: the slot is free
+    void *library;
+    bool stopped;
+} SablePlugin;
+
+static SablePlugin plugins[PLUGIN_IMAGES];
+static int64_t next_image = 1;
+static char *plugin_message;
+
+static void plugin_failed(const char *format, const char *a, const char *b, const char *c) {
+    char text[1024];
+    snprintf(text, sizeof text, format, a, b, c);
+    free(plugin_message);
+    plugin_message = strdup(text);
+}
+
+// Why the last load or unload failed.
+const char *sable_plugin_error(void) {
+    return plugin_message != NULL ? plugin_message : "";
+}
+
+enum {
+    PLUGIN_NOT_A_HOST = -1,
+    PLUGIN_NOT_LOADED = -2,
+    PLUGIN_NOT_A_PLUGIN = -3,
+    PLUGIN_INCOMPATIBLE = -4,
+    PLUGIN_UNSUPPORTED = -5,
+    PLUGIN_TOO_MANY = -6,
+};
+
+// The value of a manifest's line that starts with the key and a space, its
+// length in 'length'; null where there is none.
+static const char *manifest_value(const char *manifest, const char *key, size_t *length) {
+    size_t key_length = strlen(key);
+    for (const char *line = manifest; *line != 0;) {
+        const char *end = strchr(line, '\n');
+        size_t line_length = end == NULL ? strlen(line) : (size_t)(end - line);
+        if (line_length > key_length && strncmp(line, key, key_length) == 0 && line[key_length] == ' ') {
+            *length = line_length - key_length - 1;
+            return line + key_length + 1;
+        }
+
+        if (end == NULL) {
+            break;
+        }
+
+        line = end + 1;
+    }
+
+    return NULL;
+}
+
+static bool same_value(const char *a, size_t a_length, const char *b, size_t b_length) {
+    return a != NULL && b != NULL && a_length == b_length && memcmp(a, b, a_length) == 0;
+}
+
+// Whether a plugin built as its manifest says runs in this program; why not in plugin_message.
+static bool plugin_compatible(const char *path, const char *manifest) {
+    static const char *const header[] = { "sable-plugin", "toolchain", "target", "generics" };
+    for (size_t i = 0; i < sizeof header / sizeof header[0]; i++) {
+        size_t mine_length = 0, its_length = 0;
+        const char *mine = manifest_value(host_manifest, header[i], &mine_length);
+        const char *its = manifest_value(manifest, header[i], &its_length);
+        if (!same_value(mine, mine_length, its, its_length)) {
+            plugin_failed("'%s' was built with another %s than this program", path, header[i], "");
+            return false;
+        }
+    }
+
+    // Each module it shares, with the program's interface of it.
+    for (const char *line = manifest; *line != 0;) {
+        const char *end = strchr(line, '\n');
+        size_t line_length = end == NULL ? strlen(line) : (size_t)(end - line);
+        if (line_length > 7 && strncmp(line, "module ", 7) == 0) {
+            const char *name = line + 7;
+            const char *space = memchr(name, ' ', line_length - 7);
+            if (space != NULL) {
+                char key[300];
+                size_t name_length = (size_t)(space - name);
+                if (name_length + 8 < sizeof key) {
+                    snprintf(key, sizeof key, "module %.*s", (int)name_length, name);
+                    size_t mine_length = 0;
+                    const char *mine = manifest_value(host_manifest, key, &mine_length);
+                    const char *its = space + 1;
+                    size_t its_length = line_length - (size_t)(its - line);
+                    char module[256];
+                    snprintf(module, sizeof module, "%.*s", (int)name_length, name);
+                    if (mine == NULL) {
+                        plugin_failed("'%s' was built against the module '%s', which this program does not share", path, module, "");
+                        return false;
+                    }
+
+                    if (!same_value(mine, mine_length, its, its_length)) {
+                        plugin_failed("'%s' was built against another interface of the module '%s' than this program's", path, module, "");
+                        return false;
+                    }
+                }
+            }
+        }
+
+        if (end == NULL) {
+            break;
+        }
+
+        line = end + 1;
+    }
+
+    return true;
+}
+
+static SablePlugin *plugin_of(int64_t image) {
+    for (int i = 0; i < PLUGIN_IMAGES; i++) {
+        if (plugins[i].image == image && image != 0) {
+            return &plugins[i];
+        }
+    }
+
+    return NULL;
+}
+
+// Loads and starts the plugin at a path: its image, above 0, or one of the
+// PLUGIN_ failures below 0, with why in sable_plugin_error.
+int64_t sable_plugin_load(const char *path) {
+    if (host_symbols == NULL) {
+        plugin_failed("this program was not built to load plugins: 'sable build --plugin-host' builds it so%s%s%s", "", "", "");
+        return PLUGIN_NOT_A_HOST;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < PLUGIN_IMAGES && slot < 0; i++) {
+        slot = plugins[i].image == 0 ? i : slot;
+    }
+
+    if (slot < 0) {
+        plugin_failed("'%s' is one plugin too many: %s are loaded%s", path, "64", "");
+        return PLUGIN_TOO_MANY;
+    }
+
+    char *message = NULL;
+    void *library = library_open(path, 0, &message);
+    if (library == NULL) {
+        plugin_failed("'%s' could not be loaded: %s%s", path, message != NULL ? message : "", "");
+        free(message);
+        return PLUGIN_NOT_LOADED;
+    }
+
+    void *manifest = NULL, *start = NULL;
+    if (!library_symbol(library, "sable_plugin_manifest", &manifest, &message) || manifest == NULL
+        || !library_symbol(library, "sable_plugin_start", &start, &message) || start == NULL) {
+        free(message);
+        library_close(library);
+        plugin_failed("'%s' is not a Sable plugin: it has no manifest%s%s", path, "", "");
+        return PLUGIN_NOT_A_PLUGIN;
+    }
+
+    if (!plugin_compatible(path, manifest)) {
+        library_close(library);
+        return PLUGIN_INCOMPATIBLE;
+    }
+
+    uintptr_t low = 0, high = 0;
+    if (!library_bounds(library, manifest, &low, &high)) {
+        library_close(library);
+        plugin_failed("'%s' was loaded, and where it lies in memory cannot be told%s%s", path, "", "");
+        return PLUGIN_NOT_LOADED;
+    }
+
+    int64_t image = next_image++;
+    plugins[slot].library = library;
+    plugins[slot].stopped = false;
+    plugins[slot].image = image;
+    plugin_ranges[slot].low = low;
+    plugin_ranges[slot].high = high;
+    __atomic_store_n(&plugin_ranges[slot].image, image, __ATOMIC_RELEASE);
+
+    // Its objects tracked from before the first is made.
+    tracking = true;
+    observing = true;
+
+    registering_image = image;
+    ((void (*)(void *(*)(const char *)))start)(sable_plugin_lookup);
+    registering_image = 0;
+    share_image_globals(image);
+    return image;
+}
+
+// How many of the image's objects are alive, each type's counted in 'list'.
+static int64_t image_objects(int64_t image, char *list, size_t size) {
+    int64_t count = 0;
+    size_t used = 0;
+    list[0] = 0;
+    spin_lock(&tracked_lock);
+    for (size_t i = 0; i < tracked_capacity; i++) {
+        SableObject *object = tracked[i];
+        if (object == NULL || object == TRACKED_GONE || !image_owns(image, object->type)) {
+            continue;
+        }
+
+        count++;
+        const char *name = object->type->name != NULL ? object->type->name : "?";
+        // A value an existential holds, by its own type rather than its box's.
+        if (strncmp(name, "any$box$of$", 11) == 0) {
+            name += 11;
+        }
+
+        if (used + strlen(name) + 3 < size && strstr(list, name) == NULL) {
+            used += (size_t)snprintf(list + used, size - used, "%s%s", used == 0 ? "" : ", ", name);
+        }
+    }
+
+    spin_unlock(&tracked_lock);
+    return count;
+}
+
+// Stops the plugin and, once none of its objects is alive, unloads it: 0
+// when it is gone; how many of its objects are alive, which keep it loaded
+// (stopped), with their types in sable_plugin_error; -1 for no such plugin.
+int64_t sable_plugin_unload(int64_t image) {
+    SablePlugin *plugin = plugin_of(image);
+    if (plugin == NULL) {
+        plugin_failed("no plugin is loaded as image %s%s%s", "", "", "");
+        return -1;
+    }
+
+    // Stopped: its globals destroyed. What it registered stays while any of
+    // its objects is alive, which may need it to be copied or destroyed —
+    // a box's, a generic class's deinit — and goes with it.
+    if (!plugin->stopped) {
+        plugin->stopped = true;
+        run_image_exit_hooks(image);
+        forget_image_globals(image);
+    }
+
+    char types[512];
+    int64_t alive = image_objects(image, types, sizeof types);
+    if (alive > 0) {
+        plugin_failed("%s%s%s", types, "", "");
+        return alive;
+    }
+
+    forget_image_metadata(image);
+    forget_image_tables(image);
+    int slot = (int)(plugin - plugins);
+    __atomic_store_n(&plugin_ranges[slot].image, 0, __ATOMIC_RELEASE);
+    library_close(plugin->library);
+    plugin->library = NULL;
+    plugin->image = 0;
+
+    bool any = false;
+    for (int i = 0; i < PLUGIN_IMAGES; i++) {
+        any = any || plugins[i].image != 0;
+    }
+
+    if (!any && !tracking_all) {
+        tracking = false;
+    }
+
+    return 0;
+}
+
+// A runtime variable each thread has its own of, for the plugin code on this
+// thread that reads it (LlvmEmitter.Plugins.cs): where this thread's is.
+void *sable_plugin_thread_local(const char *name) {
+    if (strcmp(name, "sable_trap_site") == 0) {
+        return (void *)&sable_trap_site;
+    }
+
+    static char message[256];
+    snprintf(message, sizeof message, "a plugin asked for the thread-local '%s', which this program's runtime does not give", name);
+    sable_trap(message);
+}

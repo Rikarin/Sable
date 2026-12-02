@@ -378,6 +378,7 @@ bool sable_threaded;
 
 typedef struct SableGlobals {
     void (*share)(void);
+    int64_t image;
     struct SableGlobals *next;
 } SableGlobals;
 
@@ -391,9 +392,40 @@ void sable_register_globals(void (*share)(void)) {
     }
 
     globals->share = share;
+    globals->image = registering_image;
     spin_lock(&globals_lock);
     globals->next = all_globals;
     all_globals = globals;
+    spin_unlock(&globals_lock);
+}
+
+// A plugin's (#243), started after the program's threads were: what its
+// globals hold shared now, as the program's were when they began.
+static void share_image_globals(int64_t image) {
+    if (!__atomic_load_n(&sable_threaded, __ATOMIC_RELAXED)) {
+        return;
+    }
+
+    for (SableGlobals *globals = all_globals; globals != NULL; globals = globals->next) {
+        if (globals->image == image) {
+            globals->share();
+        }
+    }
+}
+
+// A plugin's, forgotten as it is unloaded.
+static void forget_image_globals(int64_t image) {
+    spin_lock(&globals_lock);
+    for (SableGlobals **at = &all_globals; *at != NULL;) {
+        if ((*at)->image == image) {
+            SableGlobals *gone = *at;
+            *at = gone->next;
+            free(gone);
+        } else {
+            at = &(*at)->next;
+        }
+    }
+
     spin_unlock(&globals_lock);
 }
 

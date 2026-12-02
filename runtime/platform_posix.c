@@ -1619,6 +1619,85 @@ static void library_close(void *library) {
     dlclose(library);
 }
 
+#if defined(__APPLE__)
+// The image holding the address: its Mach-O header, from dladdr, and its
+// segments' extent, slid as the image was loaded.
+static bool library_bounds(void *library, const void *inside, uintptr_t *low, uintptr_t *high) {
+    (void)library;
+    Dl_info info;
+    if (dladdr(inside, &info) == 0 || info.dli_fbase == NULL) {
+        return false;
+    }
+
+    const struct mach_header_64 *header = info.dli_fbase;
+    const struct load_command *command = (const struct load_command *)(header + 1);
+    uintptr_t text = 0, end = 0;
+    bool found = false;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (command->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+            if (strcmp(segment->segname, "__TEXT") == 0) {
+                text = (uintptr_t)segment->vmaddr;
+                found = true;
+            }
+
+            if (strcmp(segment->segname, "__PAGEZERO") != 0 && segment->vmaddr + segment->vmsize > end) {
+                end = (uintptr_t)(segment->vmaddr + segment->vmsize);
+            }
+        }
+
+        command = (const struct load_command *)((const char *)command + command->cmdsize);
+    }
+
+    if (!found) {
+        return false;
+    }
+
+    uintptr_t slide = (uintptr_t)header - text;
+    *low = (uintptr_t)header;
+    *high = end + slide;
+    return true;
+}
+#else
+typedef struct {
+    uintptr_t address, low, high;
+    bool found;
+} LibraryBounds;
+
+// The loaded object whose segments hold the address: from its first loaded segment to past its last.
+static int library_bounds_of(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    LibraryBounds *bounds = data;
+    uintptr_t low = UINTPTR_MAX, high = 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        if (info->dlpi_phdr[i].p_type == PT_LOAD) {
+            uintptr_t start = (uintptr_t)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+            uintptr_t end = start + (uintptr_t)info->dlpi_phdr[i].p_memsz;
+            low = start < low ? start : low;
+            high = end > high ? end : high;
+        }
+    }
+
+    if (bounds->address >= low && bounds->address < high) {
+        bounds->low = low;
+        bounds->high = high;
+        bounds->found = true;
+        return 1;
+    }
+
+    return 0;
+}
+
+static bool library_bounds(void *library, const void *inside, uintptr_t *low, uintptr_t *high) {
+    (void)library;
+    LibraryBounds bounds = { (uintptr_t)inside, 0, 0, false };
+    dl_iterate_phdr(library_bounds_of, &bounds);
+    *low = bounds.low;
+    *high = bounds.high;
+    return bounds.found;
+}
+#endif
+
 // ---- The I/O reactor -------------------------------------------------------
 
 // kqueue where there is one (macOS, the BSDs), epoll on Linux. Sockets are

@@ -237,6 +237,39 @@ static void samples_write(Buffer *out, Buffer taken) {
     buffer_add(out, taken.bytes != NULL ? taken.bytes : "", taken.length);
 }
 
+// ---- Threads ---------------------------------------------------------------
+
+// Every thread's frames but the endpoint's, named: "thread" and its number
+// among them, then a "frame" line for each, the innermost first.
+static Buffer *threads_out;
+static int threads_told;
+
+static void thread_told(void **frames, int count) {
+    char line[48];
+    snprintf(line, sizeof line, "thread\t%d\n", threads_told++);
+    buffer_text(threads_out, line);
+    for (int i = 0; i < count; i++) {
+        char name[600];
+        name_frame(frames[i], name, sizeof name);
+        for (char *c = name; *c != '\0'; c++) {
+            if (*c == '\t' || *c == '\n') {
+                *c = ' ';
+            }
+        }
+
+        buffer_text(threads_out, "frame\t");
+        buffer_text(threads_out, name);
+        buffer_text(threads_out, "\n");
+    }
+}
+
+static void threads_write(Buffer *out) {
+    threads_out = out;
+    threads_told = 0;
+    each_thread_frames(thread_told);
+    threads_out = NULL;
+}
+
 // The events kept, taken: tracing stops.
 static Buffer events_take(void) {
     __atomic_store_n(&events_on, false, __ATOMIC_RELEASE);
@@ -311,6 +344,8 @@ static void counters_write(Buffer *out) {
 //     heap-retained the same, and the objects that keep the most alive
 //     tasks         every task alive: its parent, what it is doing, what it
 //                   waits for, and its async calls (tasks.c's tasks_write)
+//     threads       every thread's frames but the endpoint's, named
+//                   (threads_write)
 //
 // Anything else is answered "unknown command". On WASI there is no endpoint,
 // and the program says so as it starts.
@@ -375,6 +410,8 @@ static void diagnostics_answer(intptr_t connection) {
         spin_unlock(&events_lock);
         samples_write(&out, taken);
         free(taken.bytes);
+    } else if (strcmp(command, "threads") == 0) {
+        threads_write(&out);
     } else if (strcmp(command, "tasks") == 0) {
         tasks_write(&out);
     } else if (strcmp(command, "heap") == 0 || strcmp(command, "heap-retained") == 0) {

@@ -2622,7 +2622,12 @@ a reference-counted runtime (#244):
   suspended for (`SableTask.suspended`, kept as it suspends), the task it
   waits for, and for one that waits, its async calls with the await each is
   at — read only while it waits, as a running task's frames change under the
-  reader.
+  reader. `sable diag dump <pid>` keeps all of that at once in a file — the
+  counters, every thread's stack (`threads`), the task tree and the heap with
+  its retainers, each the endpoint's answer under a `== name` line after a
+  `sable-dump 1` header — and `sable diag analyze <file>` reads it back. It is
+  the program as Sable sees it, not the system's core dump: a debugger is for
+  that.
 - **Retained sizes.** A snapshot takes each object's bytes (its class's
   size; a string's and an array's by what they hold), its strong
   references, and a root for the objects nothing holds and for the first
@@ -2653,8 +2658,7 @@ a reference-counted runtime (#244):
   a Windows program's metadata too, whose records hold addresses where
   macOS's and Linux's hold distances.
 
-Not yet: `sable diag dump`, and `@event` functions generated at compile time
-(#473).
+Not yet: `@event` functions generated at compile time (#473).
 
 ### Pipes, local streams, shared memory and serial ports
 

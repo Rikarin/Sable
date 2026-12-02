@@ -280,6 +280,23 @@ public sealed class DiagnosticsTests {
                 Assert.Equal("waiting to be woken", inner.State);
                 Assert.Contains(inner.Calls, static c => c.Function.StartsWith("Tasks.waitFor", StringComparison.Ordinal) && c.Await > 0);
                 Assert.Equal(0, new DiagCommand().Run(["tasks", process.Id.ToString()]));
+
+                // A dump holds it all, and is read again.
+                var dump = Path.Combine(Path.GetTempPath(), $"sable-{Guid.NewGuid():N}.sabledump");
+                try {
+                    Assert.Equal(0, new DiagCommand().Run(["dump", process.Id.ToString(), "-o", dump]));
+                    var sections = DiagCommand.ParseDump(File.ReadAllText(dump));
+                    Assert.Equal(process.Id.ToString(), sections[".pid"]);
+                    Assert.Contains("memory.allocations ", sections["counters"], StringComparison.Ordinal);
+                    Assert.Contains("thread\t0\nframe\t", sections["threads"], StringComparison.Ordinal);
+                    Assert.Equal(3, DiagCommand.ParseTasks(sections["tasks"]).Count);
+                    Assert.StartsWith("unavailable", sections["heap-retained"], StringComparison.Ordinal);
+                    Assert.Equal(0, new DiagCommand().Run(["analyze", dump]));
+                } finally {
+                    File.Delete(dump);
+                }
+
+                Assert.Equal(1, new DiagCommand().Run(["analyze", dump]));
             } finally {
                 process.StandardInput.WriteLine();
                 process.StandardInput.Close();

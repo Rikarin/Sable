@@ -1,9 +1,103 @@
 module SourceTextTests
 
-// SourceText: lines and columns of a text, and the edits that made it.
+// SourceText: lines and columns of a text, how each line ends, the edits
+// that made it, its encoding and its checksum.
 
+import Sable.Crypto
+import Sable.IO
 import Sable.Syntax
 import Sable.Testing
+
+@test(arguments: [
+    ("a\nb", LineEnding.Lf),
+    ("a\r\nb", LineEnding.CrLf),
+    ("a\rb", LineEnding.Cr),
+    ("a\u{85}b", LineEnding.Nel),
+    ("a\u{2028}b", LineEnding.Ls),
+    ("a\u{2029}b", LineEnding.Ps),
+])
+fn eachLineEndingEndsALineAndIsKnown(_ content: String, _ ending: LineEnding) {
+    let text = SourceText(content)
+    expect(text.lineCount == 2)
+    expect(text.lineEnding(0) == ending && text.lineEnding(1) == .None)
+    expect(text.lineText(0) == "a" && text.lineText(1) == "b")
+    expect(text.lineStart(1) == 1 + ending.length)
+    expect(ending.text.utf8Count == ending.length)
+    expect(text.linePosition(of: text.length) == LinePosition(line: 1, character: 1))
+    expect(text.offset(of: LinePosition(line: 0, character: 9)) == 1, "a line's end is before its ending")
+}
+
+@test
+fn otherCharactersOfTheSameLeadingBytesDoNotEndALine() {
+    // U+00A5 starts as U+0085 does, U+2027 and U+202A as U+2028 does; a
+    // form feed and a vertical tab are not line endings here.
+    let text = SourceText("¥\u{2027}\u{202A}\u{0C}\u{0B}")
+    expect(text.lineCount == 1)
+    expect(text.lineEnding(0) == .None)
+    expect(SourceText("a\u{2028}\u{2029}\u{85}").lineCount == 4)
+    let mixed = SourceText("\r\n\n\r")
+    expect([0, 1, 2, 3].map({ mixed.lineEnding($0) }) == [.CrLf, .Lf, .Cr, .None])
+    expectPanic("a line of the text") {
+        _ = text.lineEnding(1)
+    }
+}
+
+@test
+fn aTextKeepsItsEncoding() {
+    expect(SourceText("x").encoding == .Utf8)
+    expect(SourceText("x", encoding: .Utf16BigEndian).encoding == .Utf16BigEndian)
+    let edited = SourceText("hé", encoding: .Latin1).withChanges([TextChange(TextSpan(start: 0, length: 1), "c")])
+    expect(edited.encoding == .Latin1)
+    expect(edited.encoded() == [0x63, 0xE9])
+}
+
+@test(arguments: [
+    ([0xEF, 0xBB, 0xBF, 0x61, 0x0A] as U8[>..], TextEncoding.Utf8, "a\n"),
+    ([0xFF, 0xFE, 0x61, 0x00] as U8[>..], TextEncoding.Utf16LittleEndian, "a"),
+    ([0xFE, 0xFF, 0x00, 0x61, 0xD8, 0x3D, 0xDE, 0x00] as U8[>..], TextEncoding.Utf16BigEndian, "a😀"),
+    ([0x61, 0xC3, 0xA9] as U8[>..], TextEncoding.Utf8, "aé"),
+])
+fn aFilesBytesAreReadInTheEncodingItsMarkNames(_ bytes: U8[>..], _ encoding: TextEncoding, _ expected: String) {
+    let text = SourceText(decoding: bytes)
+    expect(text.text == expected)
+    expect(text.encoding == encoding)
+    expect(text.encoded() == bytes, "the bytes it was read from, the mark too")
+    expect(text.checksum() == Sha256.hash(bytes))
+    // An edit keeps the mark.
+    let edited = text.withChanges([TextChange(TextSpan(start: 0, length: 0), "")])
+    expect(edited.encoded() == bytes)
+}
+
+@test
+fn aMarkIsTakenOverTheEncodingGiven() {
+    let text = SourceText(decoding: [0xFF, 0xFE, 0x61, 0x00], encoding: .Latin1)
+    expect(text.encoding == .Utf16LittleEndian && text.text == "a")
+}
+
+@test
+fn bytesWithNoMarkAreReadInTheEncodingGiven() {
+    let latin = SourceText(decoding: [0x63, 0x61, 0x66, 0xE9], encoding: .Latin1)
+    expect(latin.text == "café" && latin.encoding == .Latin1)
+    let utf16 = SourceText(decoding: [0x00, 0x61], encoding: .Utf16BigEndian)
+    expect(utf16.text == "a" && utf16.encoded() == [0x00, 0x61])
+    // Ill-formed UTF-8 is U+FFFD, which its bytes then are.
+    let broken = SourceText(decoding: [0x61, 0xFF])
+    expect(broken.text == "a\u{FFFD}")
+    expect(broken.encoded() == [0x61, 0xEF, 0xBF, 0xBD])
+    expect(SourceText(decoding: []).text.isEmpty)
+}
+
+@test
+fn theChecksumIsOfTheBytesInTheTextsEncoding() {
+    let utf8 = SourceText("hé")
+    expect(utf8.checksum() == Sha256.hash(utf8: "hé"))
+    expect(utf8.checksum(.Sha1) == HashAlgorithm.Sha1.digest(of: "hé".utf8Bytes()))
+    let utf16 = SourceText("hé", encoding: .Utf16LittleEndian)
+    expect(utf16.encoded() == [0x68, 0x00, 0xE9, 0x00])
+    expect(utf16.checksum() == Sha256.hash([0x68, 0x00, 0xE9, 0x00]))
+    expect(utf16.checksum() != utf8.checksum(), "the same text in another encoding")
+    expect(SourceText("").checksum() == Sha256.hash([]))
+}
 
 @test
 fn everyKindOfLineBreakEndsALine() {
@@ -51,7 +145,7 @@ fn anOffsetIsFoundFromItsLineAndColumn() {
 
 @test
 fn anOffsetOnALineGoesToItsPositionAndBack() {
-    for content in ["", "abc", "a\nb\r\nc\rd", "é😀\n\n x", "\r\n\r\n"] {
+    for content in ["", "abc", "a\nb\r\nc\rd", "é😀\n\n x", "\r\n\r\n", "a\u{85}é\u{2028}\u{2029}b"] {
         let text = SourceText(content)
         for line in 0..<text.lineCount {
             let start = text.lineStart(line)

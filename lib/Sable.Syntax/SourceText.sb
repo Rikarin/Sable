@@ -1,10 +1,15 @@
 module Sable.Syntax
 
+import Sable.Crypto
+import Sable.IO
+
 /// A text to parse, with the index of its lines, so that an offset maps to a
 /// line and a column (LinePosition) and back; and, when it was made by
 /// editing another, the edits, so that a reparse can ask what changed
 /// (`changes(since:)`, which SyntaxReuse takes). Offsets are UTF-8 bytes, as
-/// a tree's are; a line ends at `\r\n`, `\n` or `\r`.
+/// a tree's are; a line ends at any LineEnding (`\r\n`, `\n`, `\r`, U+0085,
+/// U+2028, U+2029), as Roslyn's lines do. It keeps the encoding it was read
+/// in, for its checksum.
 ///
 /// ```sable
 /// let text = SourceText("ab\ncde\nf")
@@ -20,6 +25,13 @@ module Sable.Syntax
 public final class SourceText: Sendable {
     /// The text.
     public let text: String
+
+    /// The encoding it was read in, or is to be written in: UTF-8 unless
+    /// told otherwise.
+    public let encoding: TextEncoding
+
+    // Whether it was read with a byte order mark, which its bytes keep.
+    let byteOrderMark: Bool
     let lineStarts: Int[>..]
 
     // What this text is, for the one edited from it to name: not the text
@@ -30,17 +42,55 @@ public final class SourceText: Sendable {
     let predecessor: SourceTextIdentity?
     let edits: TextChange[>..]
 
-    /// A text with no history.
-    public init(_ text: String) {
+    /// A text with no history, in an encoding.
+    public init(_ text: String, encoding: TextEncoding = .Utf8) {
         self.text = text
+        self.encoding = encoding
+        self.byteOrderMark = false
         self.lineStarts = SourceText.lines(of: text)
         self.identity = SourceTextIdentity()
         self.predecessor = none
         self.edits = []
     }
 
-    init(_ text: String, predecessor: SourceTextIdentity, edits: TextChange[>..]) {
+    /// The text of a file's bytes, with no history: in the encoding its byte
+    /// order mark names, or else the one given, or else UTF-8. The mark is
+    /// not in the text; ill-formed bytes are read as U+FFFD.
+    ///
+    /// ```sable
+    /// let text = SourceText(decoding: [0xFF, 0xFE, 0x68, 0x00, 0x0A, 0x00])
+    /// assert(text.text == "h\n" && text.encoding == .Utf16LittleEndian)
+    /// assert(SourceText(decoding: [0xE9], encoding: .Latin1).text == "é")
+    /// ```
+    public init(decoding bytes: U8[:], encoding: TextEncoding? = none) {
+        var read = encoding ?? .Utf8
+        var markLength = 0
+        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            read = .Utf8
+            markLength = 3
+        } else if bytes.count >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+            read = .Utf16LittleEndian
+            markLength = 2
+        } else if bytes.count >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+            read = .Utf16BigEndian
+            markLength = 2
+        }
+
+        var reader = TextReader(MemoryStream(bytes[markLength...].toArray()), encoding: read)
+        let text = try! reader.readToEnd()
         self.text = text
+        self.encoding = read
+        self.byteOrderMark = markLength > 0
+        self.lineStarts = SourceText.lines(of: text)
+        self.identity = SourceTextIdentity()
+        self.predecessor = none
+        self.edits = []
+    }
+
+    init(_ text: String, encoding: TextEncoding, byteOrderMark: Bool, predecessor: SourceTextIdentity, edits: TextChange[>..]) {
+        self.text = text
+        self.encoding = encoding
+        self.byteOrderMark = byteOrderMark
         self.lineStarts = SourceText.lines(of: text)
         self.identity = SourceTextIdentity()
         self.predecessor = predecessor
@@ -64,7 +114,7 @@ public final class SourceText: Sendable {
             return self
         }
 
-        return SourceText(TextChange.apply(changes, to: text), predecessor: identity, edits: changes.toArray())
+        return SourceText(TextChange.apply(changes, to: text), encoding: encoding, byteOrderMark: byteOrderMark, predecessor: identity, edits: changes.toArray())
     }
 
     /// Where this text differs from an older one, in the older one's
@@ -111,6 +161,41 @@ public final class SourceText: Sendable {
 
         let inserted = TextSpan(from: head, to: b.count - tail).of(text)
         return [TextChange(TextSpan(from: head, to: a.count - tail), inserted)]
+    }
+
+    // ---- Its bytes --------------------------------------------------------
+
+    /// The text's bytes in its encoding, after the byte order mark it was
+    /// read with: a file's bytes, when they were well formed.
+    ///
+    /// ```sable
+    /// assert(SourceText("hé", encoding: .Latin1).encoded() == [0x68, 0xE9])
+    /// assert(SourceText(decoding: [0xEF, 0xBB, 0xBF, 0x61]).encoded() == [0xEF, 0xBB, 0xBF, 0x61])
+    /// ```
+    public fn encoded() -> U8[>..] {
+        var writer = EncodingWriter(MemoryStream(), encoding: encoding)
+        if byteOrderMark {
+            try! writer.write("\u{FEFF}")
+        }
+
+        try! writer.write(text)
+        return writer.inner.bytes
+    }
+
+    /// The digest of its bytes (`encoded()`), for debug information and
+    /// build caches: by SHA-256 unless told otherwise, as Roslyn's are.
+    ///
+    /// ```sable
+    /// let text = SourceText("abc")
+    /// assert("\(text.checksum())" == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    /// assert(text.checksum(.Sha1).count == 20)
+    /// ```
+    public fn checksum(_ algorithm: HashAlgorithm = .Sha256) -> Digest {
+        if encoding == .Utf8 && !byteOrderMark {
+            return algorithm.digest(of: text.utf8Bytes())
+        }
+
+        return algorithm.digest(of: encoded())
     }
 
     // ---- Lines ------------------------------------------------------------
@@ -173,13 +258,32 @@ public final class SourceText: Sendable {
     /// The text of a line, from 0, without its line break.
     public fn lineText(_ line: Int) -> String {
         let start = lineStart(line)
-        var end = line + 1 < lineStarts.count ? lineStarts[line + 1] : length
-        let bytes = text.utf8
-        while end > start && (bytes[end - 1] == 0x0A || bytes[end - 1] == 0x0D) {
-            end -= 1
+        let end = line + 1 < lineStarts.count ? lineStarts[line + 1] : length
+        return TextSpan(from: start, to: end - lineEnding(line).length).of(text)
+    }
+
+    /// What ends a line, from 0: `.None` for the last; a line that is not
+    /// there traps.
+    ///
+    /// ```sable
+    /// let text = SourceText("a\r\nb\u{2028}c")
+    /// assert(text.lineEnding(0) == .CrLf && text.lineEnding(1) == .Ls && text.lineEnding(2) == .None)
+    /// ```
+    public fn lineEnding(_ line: Int) -> LineEnding {
+        precondition(line >= 0 && line < lineStarts.count, "a line of the text")
+        if line + 1 == lineStarts.count {
+            return .None
         }
 
-        return TextSpan(from: start, to: end).of(text)
+        let end = lineStarts[line + 1]
+        let bytes = text.utf8
+        return match bytes[end - 1] {
+            case 0x0A => end >= 2 && bytes[end - 2] == 0x0D ? .CrLf : .Lf
+            case 0x0D => .Cr
+            case 0x85 => .Nel
+            case 0xA8 => .Ls
+            case _    => .Ps
+        }
     }
 
     // The last line that starts at the offset or before it.
@@ -213,12 +317,69 @@ public final class SourceText: Sendable {
                 starts.append(i + 1)
             } else if byte == 0x0A {
                 starts.append(i + 1)
+            } else if byte == 0xC2 && i + 1 < count && bytes[i + 1] == 0x85 {
+                i += 1
+                starts.append(i + 1)
+            } else if byte == 0xE2 && i + 2 < count && bytes[i + 1] == 0x80 && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+                i += 2
+                starts.append(i + 1)
             }
 
             i += 1
         }
 
         return starts
+    }
+}
+
+/// What ends a line of a SourceText, as Roslyn reads them: each of Unicode's
+/// line breaks but the form feed and the vertical tab, and `None` for the
+/// last line.
+///
+/// ```sable
+/// assert(LineEnding.CrLf.text == "\r\n" && LineEnding.CrLf.length == 2)
+/// assert(LineEnding.Ps.length == 3 && LineEnding.None.text.isEmpty)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum LineEnding: Sendable {
+    /// The last line's: none.
+    None
+
+    /// Line feed, U+000A.
+    Lf
+
+    /// Carriage return and line feed.
+    CrLf
+
+    /// Carriage return, U+000D.
+    Cr
+
+    /// Next line, U+0085.
+    Nel
+
+    /// Line separator, U+2028.
+    Ls
+
+    /// Paragraph separator, U+2029.
+    Ps
+
+    /// Its characters.
+    public var text: String => match self {
+        case .None => ""
+        case .Lf   => "\n"
+        case .CrLf => "\r\n"
+        case .Cr   => "\r"
+        case .Nel  => "\u{85}"
+        case .Ls   => "\u{2028}"
+        case .Ps   => "\u{2029}"
+    }
+
+    /// How many UTF-8 bytes it takes.
+    public var length: Int => match self {
+        case .None       => 0
+        case .Lf, .Cr    => 1
+        case .CrLf, .Nel => 2
+        case .Ls, .Ps    => 3
     }
 }
 

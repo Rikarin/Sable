@@ -202,6 +202,44 @@ public sealed class WasiTests {
     }
 
     /// <summary>
+    ///     A datagram over loopback on wasm32-wasip2 (wasi:sockets' UDP),
+    ///     received by a task that waited for it in the reactor, and cut to
+    ///     what it asked for, which it is told. Preview 1 says Unsupported.
+    /// </summary>
+    [Theory]
+    [InlineData(Sockets, "2 true true")]
+    [InlineData("wasm32-wasi", "'127.0.0.1:0' is not supported here")]
+    public void ADatagramOverLoopback(string triple, string expected) {
+        if (!CanRun) {
+            return;
+        }
+
+        var (stdout, stderr, exitCode) = BuildAndRun(triple, """
+            module Main
+
+            import Sable.IO
+            import Sable.Net
+
+            @main
+            fn main() async {
+                do {
+                    let a = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+                    let b = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+                    let waiting = Task.spawn { try? await b.receive(upTo: 2) }
+                    await Task.yield()
+                    try await a.send([1, 2, 3], to: b.localAddress)
+                    let got = (await waiting.value)!
+                    print("\(got.bytes.count) \(got.isTruncated) \(got.source == a.localAddress)")
+                } catch {
+                    print(error.description())
+                }
+            }
+            """);
+        Assert.True(exitCode == 0, stderr);
+        Assert.Equal(expected + "\n", stdout);
+    }
+
+    /// <summary>
     ///     What 'sable run' and 'sable test' tell wasmtime (DeviceRun): this
     ///     directory, the network, the variables, and threads only for the
     ///     target that has them. Checked without wasmtime.

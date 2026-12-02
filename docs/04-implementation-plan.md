@@ -399,8 +399,7 @@ Order matters; each of these is a self-contained lowering:
   wasi-threads), with threads and without; `sable run` and `sable test
   --target` a WASI triple run the module there (`DeviceRun`), the tests in one
   process. CI runs Sable.Concurrency's tests on wasm32-wasip1-threads and
-  Sable.Net's TCP tests on wasm32-wasip2. Not yet on WASI: datagrams
-  (wasi:sockets' UDP, #474).
+  Sable.Net's TCP and UDP tests on wasm32-wasip2.
 
 ### 2.4 Minimal runtime (C)
 

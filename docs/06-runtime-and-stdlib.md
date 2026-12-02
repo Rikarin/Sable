@@ -2996,14 +2996,16 @@ other libraries, differ:
   32 at once; one whose task was cancelled or ran out of time is left to end
   by itself, and the program's end does not wait for it.
 - *SIGPIPE* is never raised and every descriptor is closed on exec.
-- *WASI.* `wasm32-wasip2`, a component, has wasi:sockets' TCP, through
+- *WASI.* `wasm32-wasip2`, a component, has wasi:sockets' TCP and UDP, through
   wasi-libc's POSIX calls, if the engine gives it the network
   (`wasmtime run -S inherit-network=y,allow-ip-name-lookup=y`, as `sable run`
   and `sable test` do); its reactor is poll() over wasi:io's pollables, made
   edge-triggered by reporting a direction once until a call finds it would
   block. An IPv6 socket there takes IPv6 alone, and every listener takes its
-  port again past TIME_WAIT. Datagrams, Unix sockets, multicast, linger and
-  `sharePort` are Unsupported there; preview 1 (`wasm32-wasi`,
+  port again past TIME_WAIT. wasi-libc has no `recvmsg`, so a datagram is
+  received whole into the runtime's own 64 KiB and cut to what was asked,
+  which says whether it was. Unix sockets, multicast, broadcast, linger,
+  `sharePort` and `shareAddress` are Unsupported there; preview 1 (`wasm32-wasi`,
   `wasm32-wasip1-threads`) opens no socket at all.
 
 `IoError` says why, in cases the systems' codes are sorted into.

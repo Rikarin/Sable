@@ -533,9 +533,9 @@ static void reactor_wake(void) {
 
 // ---- Sockets -----------------------------------------------------------------
 
-// TCP over IPv4 and IPv6. Not yet datagrams (wasi:sockets' UDP, #474), and
-// never Unix domain sockets, multicast, linger or a port shared, which WASI
-// has not: those fail as unsupported.
+// TCP and UDP over IPv4 and IPv6; never Unix domain sockets, multicast,
+// broadcast, linger or a port shared, which WASI has not: those fail as
+// unsupported.
 
 // What the system said of the last call that failed, as the library tells
 // failures apart. wasi-libc has WASI's codes, which are fewer than POSIX's.
@@ -642,32 +642,47 @@ static int socket_give_up(int fd) {
     return socket_fail();
 }
 
-// A nonblocking stream socket for the address's family; or -1.
-static int socket_open(const PlatformAddress *address) {
-    return socket(address->family == NET_IPV4 ? AF_INET : AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+// A nonblocking socket of the kind (SOCK_STREAM, SOCK_DGRAM) for the
+// address's family; or -1.
+static int socket_open(const PlatformAddress *address, int kind) {
+    return socket(address->family == NET_IPV4 ? AF_INET : AF_INET6, kind | SOCK_NONBLOCK, 0);
 }
 
-static PlatformSocket socket_listen(const PlatformAddress *address, int backlog, int flags) {
+// A socket of the kind bound to the address; or IO_FAILED. A port is taken
+// again while connections of the last on it close, as wasi:sockets has
+// every bind do: SO_REUSEADDR is not asked for, and no two sockets share a
+// port. An IPv6 socket takes IPv6 alone, which is WASI's default; asked to
+// take IPv4 too, it says whether it can.
+static int socket_bound(const PlatformAddress *address, int kind, int flags) {
     struct sockaddr_storage at;
     socklen_t length = socket_address(address, &at);
-    if (length == 0 || (flags & NET_REUSE_PORT)) {
+    if (length == 0 || (flags & (NET_REUSE_ADDRESS | NET_REUSE_PORT))) {
         return socket_unsupported();
     }
 
-    int fd = socket_open(address);
+    int fd = socket_open(address, kind);
     if (fd < 0) {
         return socket_fail();
     }
 
-    // A port is taken again while connections of the last on it close, as
-    // wasi:sockets has every bind do: SO_REUSEADDR is not asked for. An
-    // IPv6 socket takes IPv6 alone, which is WASI's default; asked to take
-    // IPv4 too, it says whether it can.
     if (address->family == NET_IPV6 && !socket_set(fd, IPPROTO_IPV6, IPV6_V6ONLY, !(flags & NET_DUAL_STACK)) && (flags & NET_DUAL_STACK)) {
         return socket_give_up(fd);
     }
 
-    if (bind(fd, (struct sockaddr *)&at, length) != 0 || listen(fd, backlog) != 0) {
+    if (bind(fd, (struct sockaddr *)&at, length) != 0) {
+        return socket_give_up(fd);
+    }
+
+    return fd;
+}
+
+static PlatformSocket socket_listen(const PlatformAddress *address, int backlog, int flags) {
+    int fd = socket_bound(address, SOCK_STREAM, flags);
+    if (fd < 0) {
+        return fd;
+    }
+
+    if (listen(fd, backlog) != 0) {
         return socket_give_up(fd);
     }
 
@@ -702,7 +717,7 @@ static PlatformSocket socket_connect(const PlatformAddress *address) {
         return address->family == NET_UNIX ? socket_unsupported() : socket_fail_as(NET_ERROR_INVALID);
     }
 
-    int fd = socket_open(address);
+    int fd = socket_open(address, SOCK_STREAM);
     if (fd < 0) {
         return socket_fail();
     }
@@ -755,16 +770,19 @@ static int socket_connected(PlatformSocket socket) {
     return socket_fail();
 }
 
+// Unix's are not WASI's, nor several sockets on one port (for multicast).
 static PlatformSocket socket_datagram(const PlatformAddress *address, int flags) {
-    (void)address;
-    (void)flags;
-    return socket_unsupported();
+    return socket_bound(address, SOCK_DGRAM, flags);
 }
 
 static int socket_connect_datagram(PlatformSocket socket, const PlatformAddress *address) {
-    (void)socket;
-    (void)address;
-    return socket_unsupported();
+    struct sockaddr_storage to;
+    socklen_t length = socket_address(address, &to);
+    if (length == 0) {
+        return socket_unsupported();
+    }
+
+    return connect((int)socket, (struct sockaddr *)&to, length) == 0 ? 0 : socket_fail();
 }
 
 static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size) {
@@ -794,20 +812,50 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
 }
 
 static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address) {
-    (void)socket;
-    (void)bytes;
-    (void)size;
-    (void)address;
-    return socket_unsupported();
+    struct sockaddr_storage to;
+    socklen_t length = 0;
+    if (address->family != NET_NONE) {
+        length = socket_address(address, &to);
+        if (length == 0) {
+            return socket_unsupported();
+        }
+    }
+
+    for (;;) {
+        ssize_t sent = sendto((int)socket, bytes, (size_t)size, 0, length == 0 ? NULL : (struct sockaddr *)&to, length);
+        if (sent >= 0) {
+            return sent;
+        }
+
+        if (errno != EINTR) {
+            return socket_blocked(socket, REACTOR_WRITABLE);
+        }
+    }
 }
 
+// wasi-libc has no recvmsg, and so no MSG_TRUNC: a datagram is taken whole,
+// into room for the longest there is, and cut to 'size' here, which says
+// whether it was. One thread, so the room is the runtime's own.
+static char datagram_room[65536];
+
 static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated) {
-    (void)socket;
-    (void)bytes;
-    (void)size;
-    (void)from;
-    (void)truncated;
-    return socket_unsupported();
+    for (;;) {
+        struct sockaddr_storage address;
+        socklen_t length = sizeof address;
+        memset(&address, 0, sizeof address);
+        ssize_t got = recvfrom((int)socket, datagram_room, sizeof datagram_room, 0, (struct sockaddr *)&address, &length);
+        if (got >= 0) {
+            socket_address_from(&address, length, from);
+            *truncated = got > size;
+            int64_t kept = got > size ? size : got;
+            memcpy(bytes, datagram_room, (size_t)kept);
+            return kept;
+        }
+
+        if (errno != EINTR) {
+            return socket_blocked(socket, REACTOR_READABLE);
+        }
+    }
 }
 
 static bool socket_name(PlatformSocket socket, bool peer, PlatformAddress *address) {

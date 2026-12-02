@@ -388,3 +388,115 @@ fn http2CanBeTurnedOff() async throws {
     let client = HttpClient(connections)
     await expectThrows(saying: "the server does not speak HTTP/2") { _ = try await client.send(priorKnowledge(.get, "http://127.0.0.1:1/")) }
 }
+
+fn frames(_ list: Http2Frame[:]) -> U8[>..] {
+    var bytes: U8[>..] = []
+    for frame in list {
+        bytes.append(contentsOf: frame.encoded())
+    }
+
+    return bytes
+}
+
+@test
+fn whatAServerMaySendIsTaken() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await scripted(listener) { _ in
+            var settings = Http2Settings()
+            settings.maxConcurrentStreams = 10
+            settings.initialWindowSize = 1000
+            settings.headerTableSize = 256
+            let head = block([":status", "103", "link", "</a>"])
+            let last = block([":status", "200", "content-type", "text/plain", "x-long", "0123456789abcdef"])
+            let half = last.count / 2
+            var first: U8[>..] = [2]
+            first.append(contentsOf: last[0..<half])
+            first.append(contentsOf: [0, 0])
+            return frames([
+                settings.frame(),
+                Http2Frame(.ping, payload: [1, 2, 3, 4, 5, 6, 7, 8]),
+                Http2Frame(.ping, flags: Http2Frame.ack, payload: [0, 0, 0, 0, 0, 0, 0, 0]),
+                Http2Frame.windowUpdate(0, 1000),
+                Http2Frame.windowUpdate(9, 1000),
+                Http2Frame(.priority, streamId: 1, payload: [0, 0, 0, 0, 16]),
+                Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: head),
+                Http2Frame(.headers, flags: Http2Frame.padded, streamId: 1, payload: first),
+                Http2Frame(.continuation, flags: Http2Frame.endHeaders, streamId: 1, payload: last[half...].toArray()),
+                Http2Frame(.data, flags: Http2Frame.padded, streamId: 1, payload: [3, 104, 105, 0, 0, 0]),
+                Http2Frame(.data, streamId: 7, payload: [1, 2]),
+                Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: [33]),
+                Http2Frame(Http2FrameType(code: 200), streamId: 1, payload: [9]),
+            ])
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.send(priorKnowledge(.get, base(listener) + "/"))
+    expect(response.status == .ok && response.headers["x-long"] == "0123456789abcdef")
+    expect(try await response.body.text() == "hi!")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test(arguments: [
+    "push",
+    "window update of 0",
+    "continuation alone",
+    "broken block",
+    "data first",
+    "no status",
+    "bad settings",
+    "short window update",
+    "broken hpack",
+])
+fn whatBreaksHttp2EndsTheRequest(_ broken: String) async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await scripted(listener) { _ in
+            let ok = block([":status", "200"])
+            return match broken {
+                case "push"                => frames([Http2Frame(.pushPromise, flags: Http2Frame.endHeaders, streamId: 1, payload: [0, 0, 0, 2])])
+                case "window update of 0"  => frames([Http2Frame.windowUpdate(0, 0)])
+                case "continuation alone"  => frames([Http2Frame(.continuation, flags: Http2Frame.endHeaders, streamId: 1, payload: ok)])
+                case "broken block"        => frames([Http2Frame(.headers, streamId: 1, payload: ok), Http2Frame(.ping, payload: [0, 0, 0, 0, 0, 0, 0, 0])])
+                case "data first"          => frames([Http2Frame(.data, streamId: 1, payload: [1])])
+                case "no status"           => frames([Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block(["x", "y"]))])
+                case "bad settings"        => frames([Http2Frame(.settings, payload: [0, 5, 0, 0, 0, 1])])
+                case "short window update" => frames([Http2Frame(.windowUpdate, payload: [0, 1])])
+                default                    => frames([Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: [0xFF])])
+            }
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    await expectThrows { _ = try await client.send(priorKnowledge(.get, base(listener) + "/")) }
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn aRequestTheServerWillNotAnswerIsSentOnANewConnection() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await scripted(listener, connections: 2) { number in
+            if number == 0 {
+                return frames([Http2Frame.goaway(lastStreamId: 0, .noError, debug: "restarting")])
+            }
+
+            return frames([Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: 1, payload: block([":status", "204"]))])
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.send(priorKnowledge(.get, base(listener) + "/"))
+    expect(response.status == .noContent)
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 2)
+}

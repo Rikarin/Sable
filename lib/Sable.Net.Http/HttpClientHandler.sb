@@ -238,9 +238,10 @@ public final class HttpClientHandler: HttpHandler {
         return proxy
     }
 
-    /// The response to the request, sent once: over the origin's HTTP/2
-    /// connection, an idle HTTP/1.1 one, or a new one.
-    fn sendOnce(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+    /// The response to the request: over the origin's HTTP/2
+    /// connection, an idle HTTP/1.1 one, or a new one; sent again, up to
+    /// three attempts, where a connection refused it unanswered.
+    fn sendOnce(_ request: HttpRequest, attempt: Int = 1) async throws(HttpError) -> HttpResponse {
         let proxy = proxyFor(request.url)
         let key = HttpClientHandler.originKey(request.url, proxy)
         let wantsHttp2 = request.version >= .Http2 && options.allowHttp2
@@ -250,9 +251,11 @@ public final class HttpClientHandler: HttpHandler {
 
         if wantsHttp2 || request.isSecure && options.allowHttp2 {
             if let shared = pool.http2(key) {
-                if let response = try await sendShared(shared, request, last: false) {
+                if let response = try await sendShared(shared, request, last: attempt >= 3) {
                     return response
                 }
+
+                return try await sendOnce(request, attempt: attempt + 1)
             }
         }
 
@@ -280,11 +283,11 @@ public final class HttpClientHandler: HttpHandler {
             lock = opening
             if let shared = pool.http2(key) {
                 opening.unlock()
-                if let response = try await sendShared(shared, request, last: false) {
+                if let response = try await sendShared(shared, request, last: attempt >= 3) {
                     return response
                 }
 
-                return try await sendOnce(request)
+                return try await sendOnce(request, attempt: attempt + 1)
             }
         }
 
@@ -299,7 +302,11 @@ public final class HttpClientHandler: HttpHandler {
         if let http2 = opened.http2 {
             let shared = pool.adoptHttp2(key, http2)
             lock?.unlock()
-            return (try await sendShared(shared, request, last: true))!
+            if let response = try await sendShared(shared, request, last: attempt >= 3) {
+                return response
+            }
+
+            return try await sendOnce(request, attempt: attempt + 1)
         }
 
         lock?.unlock()

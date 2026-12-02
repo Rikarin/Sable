@@ -412,3 +412,50 @@ fn respond(_ id: Int, _ reply: Reply, _ method: HttpMethod, _ encoder: inout Hpa
 
     return bytes
 }
+
+/// A server of HTTP/2 that speaks from a script: on each connection, once
+/// the client's first HEADERS frame has come, it writes what the script
+/// gives for the connection (0 the first), then reads until the client
+/// closes. How many connections it saw.
+public fn scripted(_ listener: TcpListener, connections: Int = 1, _ script: @escaping @Sendable (Int) -> U8[>..]) async -> Int {
+    var seen = 0
+    for number in 0..<connections {
+        guard let tcp = try? await listener.accept() else {
+            break
+        }
+
+        seen += 1
+        let frames = Http2FrameReader(tcp)
+        do {
+            if !(try await frames.readPreface()) {
+                tcp.close()
+                continue
+            }
+
+            var wrote = false
+            while let frame = try await frames.next() {
+                if frame.type == .headers && !wrote {
+                    try await tcp.write(script(number))
+                    wrote = true
+                }
+            }
+        } catch { }
+
+        tcp.close()
+    }
+
+    return seen
+}
+
+/// A header block of the fields, by a fresh encoder.
+public fn block(_ pairs: String[:]) -> U8[>..] {
+    var fields = HttpHeaders()
+    var i = 0
+    while i + 1 < pairs.count {
+        fields.add(pairs[i], pairs[i + 1])
+        i += 2
+    }
+
+    var encoder = HpackEncoder()
+    return encoder.encode(fields)
+}

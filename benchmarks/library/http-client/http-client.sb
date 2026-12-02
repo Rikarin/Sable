@@ -1,0 +1,73 @@
+module HttpClientBench
+
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+
+// HttpClient over loopback HTTP/1.1, a client and a server in one process:
+// "requests" sends so many GETs one after another on the connection the
+// client keeps, each answered with 64 bytes; "download" GETs one body of so
+// many bytes, sent after its Content-Length. The server reads each request's
+// head and answers it with bytes made once. What it comes to is the bytes
+// the client read.
+
+fn serve(_ listener: TcpListener, _ requests: Int, _ bodySize: Int) async {
+    guard let tcp = try? await listener.accept() else {
+        return
+    }
+
+    var response = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: \(bodySize)\r\n\r\n".utf8Bytes()
+    response.reserveCapacity(response.count + bodySize)
+    for _ in 0..<bodySize {
+        response.append(120)
+    }
+
+    let reader = Http1Reader(tcp)
+    for _ in 0..<requests {
+        guard let head = try? await reader.readRequestHead() else {
+            break
+        }
+
+        if head == none {
+            break
+        }
+
+        try? await tcp.write(response)
+    }
+
+    // Until the client closes.
+    _ = try? await reader.readRequestHead()
+    tcp.close()
+}
+
+fn run(_ requests: Int, _ bodySize: Int) async -> String {
+    let listener = try! TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let url = "http://127.0.0.1:\(listener.port)/data"
+    let serving = Task.spawn { await serve(listener, requests, bodySize) }
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.automaticDecompression = false
+    let connections = HttpClientHandler(options: options)
+    let client = HttpClient(connections)
+    var total = 0
+    for _ in 0..<requests {
+        total += (try? await client.getBytes(url))?.count ?? -1
+    }
+
+    connections.closeConnections()
+    await serving.value
+    listener.close()
+    return "\(total)"
+}
+
+@bench(arguments: [("requests", 200), ("download", 4_194_304)])
+fn measure(_ b: Bencher, _ mode: String, _ count: Int) async {
+    let requests = mode == "requests" ? count : 1
+    let bodySize = mode == "requests" ? 64 : count
+    if mode == "download" {
+        b.bytesPerIteration = count
+    }
+
+    b.check(await b.iterateAsync { await run(requests, bodySize) })
+}

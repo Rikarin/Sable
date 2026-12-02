@@ -546,6 +546,40 @@ public final class Http1Reader: AsyncReader {
         return taken
     }
 
+    /// Up to as many bytes as the slice has, read into it: those kept
+    /// first, then the stream's, straight into it when it is large.
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+
+        if start == buffer.count {
+            if sourceEnded {
+                return 0
+            }
+
+            buffer = []
+            start = 0
+            if bytes.count >= 16384 {
+                let direct = try await source.read(into: &bytes)
+                if direct == 0 {
+                    sourceEnded = true
+                }
+
+                return direct
+            }
+
+            if !(try await fill()) {
+                return 0
+            }
+        }
+
+        let n = bytes.count < buffer.count - start ? bytes.count : buffer.count - start
+        bytes[0..<n] = buffer[start..<start + n]
+        start += n
+        return n
+    }
+
     /// A line up to its LF, without its line end: none if the stream ended
     /// first.
     fn readLine(limit: Int) async throws(IoError) -> String? {
@@ -642,6 +676,42 @@ final class Http1BodyStream: AsyncReader {
             }
             default => {
                 return []
+            }
+        }
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if finished || bytes.isEmpty {
+            return 0
+        }
+
+        match framing {
+            case .Length(_) => {
+                let most = bytes.count < remaining ? bytes.count : remaining
+                let got = try await reader.read(into: &bytes[0..<most])
+                if got == 0 {
+                    throw IoError.UnexpectedEof
+                }
+
+                remaining -= got
+                if remaining == 0 {
+                    finished = true
+                }
+
+                return got
+            }
+            case .UntilClose => {
+                let got = try await reader.read(into: &bytes)
+                if got == 0 {
+                    finished = true
+                }
+
+                return got
+            }
+            default => {
+                let got = try await read(upTo: bytes.count)
+                bytes[0..<got.count] = got
+                return got.count
             }
         }
     }

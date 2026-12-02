@@ -1291,7 +1291,27 @@ Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
                     Ipv4Header Ipv6Header InternetChecksum, NetworkChange
                     (NetworkChangeEvent), NetworkStatistics (TcpConnection
                     TcpState TcpStatistics UdpStatistics); below.
-                    Not yet: Tls Http1 Http2
+                    TLS is Sable.Net.Tls's; HTTP and WebSockets are
+                    Sable.Net.Http's
+Sable.Net.Http      HttpClient (a base address, default fields, a timeout
+                    on a Clock; getBytes/getText/getJson, postJson) over
+                    an HttpHandler: HttpClientHandler, which keeps each
+                    origin's connections (keep-alive, a kept one found
+                    closed replaced), speaks HTTP/1.1 and HTTP/2 (ALPN over
+                    TLS, prior knowledge over cleartext; streams side by
+                    side, flow control), follows redirects, decompresses
+                    gzip, deflate, Brotli and zstd, keeps cookies
+                    (CookieJar) and goes through proxies (HttpProxy, the
+                    environment's https_proxy and no_proxy, CONNECT
+                    tunnels); RetryHandler; FakeHttpHandler for tests
+                    (below). HttpMethod HttpStatus HttpHeaders HttpBody
+                    HttpRequest HttpResponse HttpError; the codecs, for a
+                    server too: Http1 and Http1Reader (heads, chunked
+                    bodies with trailers), Http2Frame Http2FrameReader
+                    Http2Settings, HpackEncoder HpackDecoder (RFC 7541).
+                    WebSocket (RFC 6455), client and server, with
+                    permessage-deflate (RFC 7692). Not yet: HTTP/3, which
+                    waits for QUIC (#225, #478)
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
                     dictionaries, Duration, UtcDateTime and JsonValue;
@@ -1664,8 +1684,11 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   keeps what the loggers made `with` it log, and a `Logger.Of<T>` made with
   it, under T's name; `FakeRandom`, a
   `RandomNumberGenerator` of the run's seed (`--seed` makes it again), another,
-  or a script, that keeps what it drew. There is no fake HTTP handler: the
-  library has no HttpClient yet.
+  or a script, that keeps what it drew; `FakeHttpHandler` (Sable.Net.Http), an
+  `HttpHandler` an `HttpClient` is given that sends nothing anywhere: it
+  answers as it was set up — a status, fields and a body, an error thrown, or
+  a closure's response, once or always, for the requests a method and URL
+  fit — and keeps the requests it was sent, their bodies read.
 - `expectPanic("text") { … }` and `expectExit(status) { … }` run their body in
   a process of its own, the test run again as far as there, and give how it
   ended. Where none can be started — `--in-process`, the interpreter, WASI —

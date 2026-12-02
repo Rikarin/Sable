@@ -2625,7 +2625,10 @@ a reference-counted runtime (#244):
   the same cycles, so both agree.
 - **Debuggers.** `Debugger.isAttached` and `Debugger.break()`; lldb's
   formatters are `tools/lldb/sable_lldb.py` (docs/04), which the VS Code
-  extension's debug configuration loads.
+  extension's debug configuration loads. Objects in a cycle are shown to a
+  depth (`p` prints an expression's result to any), and the formatters read
+  a Windows program's metadata too, whose records hold addresses where
+  macOS's and Linux's hold distances.
 
 Not yet: an allocation's backtrace in the cycle report, sampled CPU stacks in
 a trace, `sable diag dump` and `tasks`, and `@event` functions generated at

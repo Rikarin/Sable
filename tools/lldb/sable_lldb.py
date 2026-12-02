@@ -221,9 +221,17 @@ CLASS, STRUCT, ENUM, UNION, OPTIONAL, TUPLE, FUNCTION, ARRAY, SLICE, EXISTENTIAL
 FIELD_TYPES, NULLABLE, BOOL_NICHE, CHAR_NICHE = 16, 32, 64, 128
 
 
+# Whether the program being read keeps its records' pointers as addresses
+# (Windows: COFF relocates a distance only within a section) rather than as
+# distances (macOS and Linux): set from the target each time a record is read.
+_absolute_refs = False
+
+
 def _ref(field_address, bits):
-    """A record's pointer to data (SableRef, runtime/objects.c), read: the distance from its field, as macOS and Linux keep it; 0 for none."""
-    return (field_address + bits) & 0xFFFFFFFFFFFFFFFF if bits else 0
+    """A record's pointer to data (SableRef, runtime/objects.c), read: the distance from its field, as macOS and Linux keep it, or the address, as Windows does; 0 for none."""
+    if not bits:
+        return 0
+    return bits if _absolute_refs else (field_address + bits) & 0xFFFFFFFFFFFFFFFF
 
 
 class TypeInfo(object):
@@ -341,6 +349,8 @@ def _type_info(process, address):
 
     Metadata never changes and is never freed, so what was read once is kept.
     """
+    global _absolute_refs
+    _absolute_refs = "windows" in (process.GetTarget().GetTriple() or "")
     key = (process.GetUniqueID(), address)
     known = _info_cache.get(key)
     if known is not None:
@@ -866,6 +876,24 @@ def optional_summary(valobj, internal_dict):
 # Class references
 # ---------------------------------------------------------------------------
 
+# How many values a value may be inside, at most, for an object's fields to
+# be shown (each object level is two or three): so that objects that hold one another in a
+# cycle — which ARC leaks, and a debugger is asked to look at — are shown to
+# a depth, not without end, as 'p' would (an expression's result is printed
+# to any depth, and a reference shown as its object is no pointer, whose
+# depth lldb would limit).
+OBJECT_DEPTH_LIMIT = 16
+
+
+def _value_depth(valobj):
+    depth = 0
+    parent = valobj.GetParent()
+    while parent is not None and parent.IsValid() and depth <= OBJECT_DEPTH_LIMIT * 4:
+        depth += 1
+        parent = parent.GetParent()
+    return depth
+
+
 class ObjectProvider(object):
     """An object's fields, as its dynamic class has them, then [strong], its reference count."""
 
@@ -879,7 +907,7 @@ class ObjectProvider(object):
     def update(self):
         self.children = []
         address = _object_address(self.valobj)
-        if address == 0:
+        if address == 0 or _value_depth(self.valobj) >= OBJECT_DEPTH_LIMIT:
             return False
         process = self.valobj.GetProcess()
         dynamic = _metadata_name(process, address)
@@ -910,11 +938,11 @@ class ObjectProvider(object):
                 self.children.append(strong.Clone("[strong]"))
         return False
 
+    def has_children(self):
+        return _object_address(self.valobj) != 0 and _value_depth(self.valobj) < OBJECT_DEPTH_LIMIT
+
     def num_children(self, max_children=None):
         return len(self.children)
-
-    def has_children(self):
-        return _object_address(self.valobj) != 0
 
     def get_child_index(self, name):
         for i, child in enumerate(self.children):

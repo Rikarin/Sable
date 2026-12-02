@@ -348,6 +348,45 @@ public sealed partial class DebuggerFormatterTests {
             "(Sable.Core.Dictionary<String, Int>) map = count = 2 {\n  [\"one\"] = 1\n  [\"two\"] = 2\n}"
         );
 
+    /// <summary>
+    ///     Objects in a reference cycle — what ARC leaks, and what one debugs
+    ///     (#244) — and a heap report of it: 'p' prints an expression's result
+    ///     to any depth, so the cycle is shown to a depth, not without end.
+    /// </summary>
+    [PosixFact(NeedsLldb)]
+    public async Task ACycleIsShownToADepthAndAHeapReportReadably() {
+        if (Lldb.Value is not { } lldb) {
+            return;
+        }
+
+        const string source = """
+                              module Cycles
+                              import Sable.Diagnostics
+
+                              class Ring {
+                                  var next: Ring? = none
+                              }
+
+                              @main
+                              fn main() {
+                                  var kept: Ring? = none
+                                  let report = Heap.watch {
+                                      let ring = Ring()
+                                      ring.next = ring
+                                      kept = ring
+                                  }
+                                  print(report.objectCount)
+                                  kept!.next = none
+                              }
+                              """;
+        var output = await Run(lldb, source, "cycles.sb", ["b cycles.sb:17", "run", "p kept", "frame variable report", "kill"]);
+        Expect(output, "kept = Cycles.Ring {");
+        Assert.True(Regex.Matches(output, @"next = Cycles\.Ring").Count is > 1 and < 20, output);
+        Expect(output, "[0] = (name = \"Cycles.Ring\", count = 1)");
+        Expect(output, "[0] = (typeName = \"Cycles.Ring\", field = \"next\")");
+        Expect(output, "suggestedIndex = 0");
+    }
+
     [PosixFact(NeedsLldb)]
     public async Task NextStepsLineByLineAndFinishReturns() {
         if (Lldb.Value is not { } lldb) {

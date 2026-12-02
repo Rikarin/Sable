@@ -1,0 +1,270 @@
+module Sable.Net.Http
+
+import Sable.IO
+import Sable.Net
+import Sable.Serialize
+import Sable.Text
+
+/// Where a body's bytes come from.
+union BodySource {
+    /// Bytes at hand, read from the position on.
+    Bytes(U8[>..])
+
+    /// A reader the bytes come from as they are read.
+    Stream(any AsyncReader)
+}
+
+/// The trailer fields of a body, put there by what reads it as they come.
+final class TrailerBox {
+    var headers: HttpHeaders = HttpHeaders()
+
+    init() { }
+}
+
+/// The body of a request or of a response: bytes at hand, or bytes that
+/// come as they are read — a response's from its connection. It is read
+/// once, as a reader, or whole by `bytes()`, `text()` or `json(_:)`.
+///
+/// A body made of bytes knows its length and can be sent again, on a
+/// redirect or a retry; one of a stream knows its length only if it was
+/// told it, and is sent once.
+///
+/// ```sable
+/// let body = HttpBody(text: "héllo")
+/// assert(body.length == 6 && body.contentType == "text/plain; charset=utf-8")
+/// assert(try! await body.text() == "héllo")
+///
+/// let empty = HttpBody.empty
+/// assert(empty.length == 0 && try! await empty.bytes() == [])
+/// ```
+public final class HttpBody: AsyncReader {
+    var source: BodySource
+    var position: Int = 0
+
+    /// How many bytes it has, if that is known before they are read.
+    public let length: Int?
+
+    /// The media type of the bytes, which a request sends as its
+    /// `Content-Type` unless its headers have one.
+    public let contentType: String?
+
+    /// Where the trailer fields are put as they come.
+    let trailerBox: TrailerBox
+
+    /// The trailer fields that came after a response's body, once it has
+    /// been read to its end.
+    public var trailers: HttpHeaders => trailerBox.headers
+
+    /// What is called once, as the body is read to its end or is closed.
+    var onEnd: (() -> ())? = none
+
+    init(source: BodySource, length: Int?, contentType: String?, trailerBox: TrailerBox = TrailerBox()) {
+        self.source = source
+        self.length = length
+        self.contentType = contentType
+        self.trailerBox = trailerBox
+    }
+
+    /// A body of no bytes.
+    public static var empty: HttpBody => HttpBody(bytes: [])
+
+    /// A body of the bytes.
+    public convenience init(bytes: U8[:], contentType: String? = none) {
+        self.init(source: .Bytes(bytes.toArray()), length: bytes.count, contentType: contentType)
+    }
+
+    /// A body of the text, as UTF-8, its type text/plain unless another is
+    /// given.
+    public convenience init(text: String, contentType: String = "text/plain; charset=utf-8") {
+        let bytes = text.utf8Bytes()
+        self.init(source: .Bytes(bytes), length: bytes.count, contentType: contentType)
+    }
+
+    /// A body of what the reader reads, of so many bytes if the length is
+    /// given: a request sends one of no length in chunks.
+    ///
+    /// ```sable
+    /// let pipe = Pipe()
+    /// try! await pipe.writer.write([1, 2, 3])
+    /// await pipe.writer.complete()
+    /// let body = HttpBody(stream: pipe.reader, length: 3)
+    /// assert(try! await body.bytes() == [1, 2, 3])
+    /// ```
+    public convenience init(stream: any AsyncReader, length: Int? = none, contentType: String? = none) {
+        self.init(source: .Stream(stream), length: length, contentType: contentType)
+    }
+
+    /// A body of the value as JSON, its type application/json.
+    ///
+    /// ```sable
+    /// let numbers: Int[>..] = [1, 2, 3]
+    /// let body = try! HttpBody.json(numbers)
+    /// assert(body.contentType == "application/json" && try! await body.text() == "[1,2,3]")
+    /// ```
+    public static fn json<T: Serializable>(_ value: T) throws(HttpError) -> HttpBody {
+        do {
+            return HttpBody(bytes: try Json.encodeBytes(value), contentType: "application/json")
+        } catch {
+            throw HttpError.InvalidRequest("the body cannot be written as JSON: \(error.description())")
+        }
+    }
+
+    /// A body of the items as application/x-www-form-urlencoded text.
+    ///
+    /// ```sable
+    /// let body = HttpBody.form([QueryItem("q", "a b"), QueryItem("n", "1")])
+    /// assert(try! await body.text() == "q=a+b&n=1")
+    /// ```
+    public static fn form(_ items: QueryItem[:]) -> HttpBody {
+        return HttpBody(text: QueryItem.serialize(items), contentType: "application/x-www-form-urlencoded")
+    }
+
+    /// Whether it can be sent again from its start: a body of bytes can.
+    public var isReplayable: Bool => match source {
+        case .Bytes(_) => true
+        default        => false
+    }
+
+    /// A body of the same bytes from their start, to send again; none for a
+    /// body of a stream.
+    public fn replayed() -> HttpBody? {
+        return match source {
+            case .Bytes(let bytes) => HttpBody(source: .Bytes(bytes), length: length, contentType: contentType)
+            default                => none
+        }
+    }
+
+    /// The bytes at hand whole, if it is a body of bytes not yet read.
+    var bytesAtHand: U8[>..]? => match source {
+        case .Bytes(let bytes) => position == 0 ? bytes : none
+        default                => none
+    }
+
+    public fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if count <= 0 {
+            return []
+        }
+
+        var got: U8[>..] = []
+        match source {
+            case .Bytes(let bytes) => {
+                let end = position + count < bytes.count ? position + count : bytes.count
+                got = bytes[position..<end].toArray()
+                position = end
+            }
+            case .Stream(let reader) => {
+                got = try await reader.read(upTo: count)
+                position += got.count
+            }
+        }
+
+        if got.isEmpty {
+            ended()
+        }
+
+        return got
+    }
+
+    /// The body read no further: what it reads from is let go. A response's
+    /// connection closed before its body ended is not kept for another
+    /// request.
+    public fn close() {
+        source = .Bytes([])
+        position = 0
+        ended()
+    }
+
+    fn ended() {
+        if let action = onEnd {
+            onEnd = none
+            action()
+        }
+    }
+
+    /// Every byte to the end: `ContentTooLarge` past the limit.
+    public fn bytes(limit: Int = Int.max) async throws(HttpError) -> U8[>..] {
+        if let whole = bytesAtHand {
+            if whole.count > limit {
+                throw HttpError.ContentTooLarge(limit)
+            }
+
+            if case .Bytes(let bytes) = source {
+                position = bytes.count
+            }
+
+            ended()
+            return whole
+        }
+
+        var all: U8[>..] = []
+        if let known = length {
+            if known > limit {
+                throw HttpError.ContentTooLarge(limit)
+            }
+
+            all.reserveCapacity(known)
+        }
+
+        while true {
+            var step: U8[>..] = []
+            do {
+                step = try await read(upTo: 65536)
+            } catch {
+                throw HttpError.of(error)
+            }
+
+            if step.isEmpty {
+                return all
+            }
+
+            if all.count + step.count > limit {
+                close()
+                throw HttpError.ContentTooLarge(limit)
+            }
+
+            all.append(contentsOf: step)
+        }
+    }
+
+    /// The bytes as UTF-8 text: `Decode` if they are not UTF-8.
+    public fn text(limit: Int = Int.max) async throws(HttpError) -> String {
+        let all = try await bytes(limit: limit)
+        guard let text = try? String.fromUtf8(all) else {
+            throw HttpError.Decode("the body is not UTF-8")
+        }
+
+        return text
+    }
+
+    /// The bytes as JSON of the type: `Decode` if they are not.
+    ///
+    /// ```sable
+    /// let body = HttpBody(text: "[1, 2]")
+    /// assert(try! await body.json(Int[>..].self) == [1, 2])
+    /// ```
+    public fn json<T: Serializable>(_ type: T.Type, limit: Int = Int.max) async throws(HttpError) -> T {
+        let all = try await bytes(limit: limit)
+        do {
+            return try Json.decode(type, fromBytes: all)
+        } catch {
+            throw HttpError.Decode(error.description())
+        }
+    }
+
+    /// Every byte read and dropped, so that a response's connection can be
+    /// kept for another request.
+    public fn discard() async throws(HttpError) {
+        while true {
+            var step: U8[>..] = []
+            do {
+                step = try await read(upTo: 65536)
+            } catch {
+                throw HttpError.of(error)
+            }
+
+            if step.isEmpty {
+                return
+            }
+        }
+    }
+}

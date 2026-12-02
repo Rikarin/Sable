@@ -1,0 +1,555 @@
+module Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Text
+import Sable.Time
+
+/// The handler that sends requests over connections of its own: .NET's
+/// `SocketsHttpHandler`. It keeps the connections of each origin for the
+/// requests after (a connection pool, with keep-alive), speaks HTTP/1.1,
+/// and HTTP/2 where TLS's ALPN chooses it or the request asks for it
+/// exactly; follows redirects, decompresses bodies, keeps cookies and goes
+/// through a proxy as its options say. It is shared by the tasks that use
+/// it, and its connections with them.
+///
+/// The idle timeout is measured on the clock given, so a test passes it a
+/// `TestClock`.
+///
+/// ```sable
+/// let connections = HttpClientHandler()
+/// let client = HttpClient(connections)
+/// assert(connections.idleConnectionCount == 0)
+/// ```
+@immutable
+public final class HttpClientHandler: HttpHandler {
+    /// How it connects, and what it does with responses.
+    public let options: HttpConnectionOptions
+
+    let pool: ConnectionPool
+
+    /// A handler of the options, its idle connections timed on the clock.
+    public init<C: Clock>(options: HttpConnectionOptions = HttpConnectionOptions(), clock: C) {
+        self.options = options
+        let start = clock.now()
+        pool = ConnectionPool(idleTimeout: options.pooledConnectionIdleTimeout, now: { clock.now().durationSince(start) })
+    }
+
+    /// A handler of the options, on the monotonic clock.
+    public convenience init(options: HttpConnectionOptions = HttpConnectionOptions()) {
+        self.init(options: options, clock: MonotonicClock())
+    }
+
+    deinit {
+        pool.closeAll()
+    }
+
+    /// How many HTTP/1.1 connections are open and idle, kept for a request.
+    public var idleConnectionCount: Int => pool.idleCount
+
+    /// Every connection kept closed; requests after make new ones.
+    public fn closeConnections() {
+        pool.closeAll()
+    }
+
+    public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        var current = request
+        var redirects = 0
+        while true {
+            try HttpClientHandler.validate(current.url)
+            var outgoing = current
+            if options.automaticDecompression && !outgoing.headers.contains("Accept-Encoding") {
+                outgoing.headers.add("Accept-Encoding", "gzip, deflate, br, zstd")
+            }
+
+            if let jar = options.cookies {
+                if !outgoing.headers.contains("Cookie") {
+                    if let cookie = jar.header(for: current.url) {
+                        outgoing.headers.add("Cookie", cookie)
+                    }
+                }
+            }
+
+            var response = try await sendOnce(outgoing)
+            if let jar = options.cookies {
+                for line in response.headers.values(for: "Set-Cookie") {
+                    jar.store(line, from: current.url)
+                }
+            }
+
+            if options.allowRedirects {
+                if let next = HttpClientHandler.redirect(current, response) {
+                    redirects += 1
+                    if redirects > options.maxRedirects {
+                        response.body.close()
+                        throw HttpError.TooManyRedirects(options.maxRedirects)
+                    }
+
+                    // A short body is read, so that its connection is kept.
+                    if let length = response.body.length {
+                        if length <= 65536 {
+                            try? await response.body.discard()
+                        }
+                    }
+
+                    response.body.close()
+                    current = next
+                    continue
+                }
+            }
+
+            response.url = current.url
+            if options.automaticDecompression {
+                response = HttpClientHandler.decompressed(response)
+            }
+
+            return response
+        }
+    }
+
+    /// Why the URL cannot be requested, thrown; nothing if it can.
+    static fn validate(_ url: Url) throws(HttpError) {
+        let scheme = url.scheme
+        if scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss" {
+            throw HttpError.InvalidUrl("'\(url.href)' is not http or https")
+        }
+
+        if url.hostname.isEmpty {
+            throw HttpError.InvalidUrl("'\(url.href)' has no host")
+        }
+    }
+
+    /// The request a redirect response leads to; none if it is not one, or
+    /// is not followed: to a scheme other than http and https, from https
+    /// to http, or of a body that cannot be sent again.
+    static fn redirect(_ request: HttpRequest, _ response: HttpResponse) -> HttpRequest? {
+        let code = response.status.code
+        if code != 301 && code != 302 && code != 303 && code != 307 && code != 308 {
+            return none
+        }
+
+        guard let location = response.headers["Location"] else {
+            return none
+        }
+
+        guard var target = try? request.url.resolve(location) else {
+            return none
+        }
+
+        if target.scheme != "http" && target.scheme != "https" {
+            return none
+        }
+
+        if request.url.scheme == "https" && target.scheme == "http" {
+            return none
+        }
+
+        // A fragment the new URL has not is kept (RFC 9110 §10.2.2).
+        if target.fragment == none {
+            if let fragment = request.url.fragment {
+                target.setFragment(fragment)
+            }
+        }
+
+        var next = request
+        next.url = target
+        let toGet = code == 303 && request.method != .head || (code == 301 || code == 302) && request.method == .post
+        if toGet {
+            next.method = .get
+            next.body = none
+            _ = next.headers.remove("Content-Type")
+            _ = next.headers.remove("Content-Length")
+            _ = next.headers.remove("Transfer-Encoding")
+        } else if let body = request.body {
+            guard let replay = body.replayed() else {
+                return none
+            }
+
+            next.body = replay
+        }
+
+        if target.origin != request.url.origin {
+            _ = next.headers.remove("Authorization")
+            _ = next.headers.remove("Cookie")
+            _ = next.headers.remove("Proxy-Authorization")
+        }
+
+        _ = next.headers.remove("Host")
+        return next
+    }
+
+    /// The response with its body decompressed as it is read, as its
+    /// `Content-Encoding` says, and that field and its length removed.
+    static fn decompressed(_ response: HttpResponse) -> HttpResponse {
+        guard let coding = response.headers["Content-Encoding"] else {
+            return response
+        }
+
+        let original = response.body
+        var reader: (any AsyncReader)? = none
+        match coding.trimmed().asciiLowercased() {
+            case "gzip"    => { reader = AsyncGzipReader(original) }
+            case "x-gzip"  => { reader = AsyncGzipReader(original) }
+            case "deflate" => { reader = AsyncZlibReader(original) }
+            case "br"      => { reader = AsyncBrotliReader(original) }
+            case "zstd"    => { reader = AsyncZstdReader(original) }
+            default        => { }
+        }
+
+        guard let decoding = reader else {
+            return response
+        }
+
+        var result = response
+        _ = result.headers.remove("Content-Encoding")
+        _ = result.headers.remove("Content-Length")
+        let body = HttpBody(stream: DecodedStream(decoding, original), length: none, contentType: original.contentType)
+        body.onEnd = { original.close() }
+        result.body = body
+        return result
+    }
+
+    /// The origin's key in the pool, with the proxy it goes through.
+    static fn originKey(_ url: Url, _ proxy: HttpProxy?) -> String {
+        var key = url.scheme + "://" + url.hostname + ":" + "\(url.effectivePort ?? 0)"
+        if let through = proxy {
+            key += " via " + through.url.href
+        }
+
+        return key
+    }
+
+    /// The proxy a request to the URL goes through, if any.
+    fn proxyFor(_ url: Url) -> HttpProxy? {
+        var proxy = options.proxy
+        if proxy == none && options.useEnvironmentProxy {
+            proxy = HttpProxy.fromEnvironment(scheme: url.scheme)
+        }
+
+        if let through = proxy {
+            if through.bypasses(url) {
+                return none
+            }
+        }
+
+        return proxy
+    }
+
+    /// The response to the request, sent once: over the origin's HTTP/2
+    /// connection, an idle HTTP/1.1 one, or a new one.
+    fn sendOnce(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        let proxy = proxyFor(request.url)
+        let key = HttpClientHandler.originKey(request.url, proxy)
+        let wantsHttp2 = request.version >= .Http2 && options.allowHttp2
+        if request.version >= .Http2 && request.versionPolicy != .OrLower && !options.allowHttp2 {
+            throw HttpError.VersionUnavailable(.Http2)
+        }
+
+        if wantsHttp2 || request.isSecure && options.allowHttp2 {
+            if let shared = pool.http2(key) {
+                return try await shared.send(request)
+            }
+        }
+
+        if !(request.version >= .Http2 && request.versionPolicy != .OrLower) {
+            while let idle = pool.takeIdle(key) {
+                if let response = try await sendHttp1(idle, request, key, proxy, reused: true) {
+                    return response
+                }
+
+                idle.close()
+                if let body = request.body {
+                    if !body.isReplayable {
+                        throw HttpError.Io(IoError.UnexpectedEof)
+                    }
+                }
+            }
+        }
+
+        let opened = try await open(request, key, proxy)
+        if let http2 = opened.http2 {
+            let shared = pool.adoptHttp2(key, http2)
+            return try await shared.send(request)
+        }
+
+        if request.version >= .Http2 && request.versionPolicy != .OrLower {
+            opened.http1!.close()
+            throw HttpError.VersionUnavailable(.Http2)
+        }
+
+        guard let response = try await sendHttp1(opened.http1!, request, key, proxy, reused: false) else {
+            throw HttpError.InvalidResponse("the connection was closed before a response came")
+        }
+
+        return response
+    }
+
+    /// A new connection for the request: HTTP/2 if ALPN chose it, or the
+    /// request asked for it exactly over cleartext; else HTTP/1.1.
+    fn open(_ request: HttpRequest, _ key: String, _ proxy: HttpProxy?) async throws(HttpError) -> OpenedConnection {
+        let exact = request.version >= .Http2 && request.versionPolicy != .OrLower
+        var protocols: String[>..] = ["http/1.1"]
+        if options.allowHttp2 && (request.version >= .Http2 || !pool.knowsNoHttp2(key)) {
+            protocols = exact ? ["h2"] : ["h2", "http/1.1"]
+        }
+
+        let transport = try await connect(request.url, proxy, protocols)
+        let secure = request.isSecure
+        if secure && transport.applicationProtocol == "h2" || !secure && exact && options.allowHttp2 && proxy == none {
+            let connection = try await Http2ClientConnection.start(transport)
+            return OpenedConnection(http1: none, http2: connection)
+        }
+
+        if secure && options.allowHttp2 {
+            pool.markNoHttp2(key)
+        }
+
+        return OpenedConnection(http1: Http1ClientConnection(transport), http2: none)
+    }
+
+    /// A transport to the URL's host, through the proxy if one is given, and
+    /// under TLS, offering the protocols, for https and wss.
+    fn connect(_ url: Url, _ proxy: HttpProxy?, _ protocols: String[:]) async throws(HttpError) -> Transport {
+        let secure = url.scheme == "https" || url.scheme == "wss"
+        let host = HttpClientHandler.bare(url.hostname)
+
+        let port = url.effectivePort ?? (secure ? 443 : 80)
+        var tcp: TcpStream? = none
+        do {
+            if let through = proxy {
+                let proxyHost = HttpClientHandler.bare(through.url.hostname)
+
+                tcp = try await TcpStream.connect(host: proxyHost, port: through.url.effectivePort ?? 80, timeout: options.connectTimeout)
+            } else {
+                tcp = try await TcpStream.connect(host: host, port: port, timeout: options.connectTimeout)
+            }
+        } catch {
+            throw HttpError.of(error)
+        }
+
+        let stream = tcp!
+        if secure {
+            if let through = proxy {
+                try await HttpClientHandler.tunnel(stream, through, url.hostname + ":" + "\(port)")
+            }
+
+            var tls = options.tls
+            tls.applicationProtocols = protocols.toArray()
+            do {
+                let secured = try await TlsStream.connect(stream, host: host, options: tls)
+                return Transport(stream, secured)
+            } catch {
+                stream.close()
+                throw HttpError.Tls(error)
+            }
+        }
+
+        return Transport(stream, none)
+    }
+
+    /// The host as a connection is made to it: an IPv6 address without its
+    /// brackets.
+    static fn bare(_ host: String) -> String {
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            let bytes = host.utf8Bytes()
+            return String.fromUtf8Lossy(bytes[1..<bytes.count - 1])
+        }
+
+        return host
+    }
+
+    /// A tunnel to the authority opened through the proxy: CONNECT, and a
+    /// 2xx back.
+    static fn tunnel(_ tcp: TcpStream, _ proxy: HttpProxy, _ authority: String) async throws(HttpError) {
+        var headers = HttpHeaders()
+        headers.add("Host", authority)
+        if let credentials = proxy.authorization {
+            headers.add("Proxy-Authorization", credentials)
+        }
+
+        do {
+            try await tcp.write(Http1.requestHead(Http1RequestHead(.connect, authority, headers: headers)))
+        } catch {
+            tcp.close()
+            throw HttpError.of(error)
+        }
+
+        let reader = Http1Reader(tcp)
+        let head = try await reader.readResponseHead()
+        if !head.status.isSuccess {
+            tcp.close()
+            throw HttpError.InvalidResponse("the proxy answered CONNECT with \(head.status)")
+        }
+    }
+
+    /// The response to the request over the HTTP/1.1 connection; none if
+    /// the connection, one used before, turned out to have been closed
+    /// before any of the response came, so that the request may be sent
+    /// again on another.
+    fn sendHttp1(_ connection: Http1ClientConnection, _ request: HttpRequest, _ key: String, _ proxy: HttpProxy?, reused: Bool) async throws(HttpError) -> HttpResponse? {
+        var headers = request.headers
+        if !headers.contains("Host") {
+            var fields: HttpField[>..] = [HttpField("Host", request.authority)]
+            fields.append(contentsOf: headers.fields)
+            headers.fields = fields
+        }
+
+        var toSend: HttpBody? = none
+        var chunked = false
+        if let body = request.body {
+            if let type = body.contentType {
+                if !headers.contains("Content-Type") {
+                    headers.add("Content-Type", type)
+                }
+            }
+
+            if let length = body.length {
+                headers.set("Content-Length", "\(length)")
+                if length > 0 {
+                    toSend = body
+                }
+            } else {
+                _ = headers.remove("Content-Length")
+                headers.set("Transfer-Encoding", "chunked")
+                chunked = true
+                toSend = body
+            }
+        } else if request.method == .post || request.method == .put || request.method == .patch {
+            headers.set("Content-Length", "0")
+        }
+
+        // Through a proxy, an http request goes to it whole, its URL absolute.
+        var target = request.target
+        if let through = proxy {
+            if !request.isSecure {
+                target = request.url.scheme + "://" + request.authority + request.target
+                if let credentials = through.authorization {
+                    headers.add("Proxy-Authorization", credentials)
+                }
+            }
+        }
+
+        var bytes = Http1.requestHead(Http1RequestHead(request.method, target, headers: headers))
+        do {
+            if let body = toSend {
+                var sent = false
+                if !chunked {
+                    if let whole = body.bytesAtHand {
+                        if whole.count <= 65536 {
+                            bytes.append(contentsOf: whole)
+                            try await connection.transport.send(bytes)
+                            sent = true
+                        }
+                    }
+                }
+
+                if !sent {
+                    try await connection.transport.send(bytes)
+                    try await Http1.writeBody(body, chunked: chunked, to: connection.transport)
+                }
+            } else {
+                try await connection.transport.send(bytes)
+            }
+        } catch {
+            if reused {
+                if case .Io(_) = error {
+                    return none
+                }
+            }
+
+            connection.close()
+            throw error
+        }
+
+        var head: Http1ResponseHead? = none
+        while head == none {
+            var got: Http1ResponseHead? = none
+            do {
+                got = try await connection.reader.readResponseHeadIfAny(limit: options.maxResponseHeadersLength)
+            } catch {
+                connection.close()
+                if reused {
+                    if case .Io(_) = error {
+                        return none
+                    }
+                }
+
+                throw error
+            }
+
+            guard let received = got else {
+                connection.close()
+                if reused {
+                    return none
+                }
+
+                throw HttpError.InvalidResponse("the connection was closed before a response came")
+            }
+
+            if !received.status.isInformational || received.status.code == 101 {
+                head = received
+            }
+        }
+
+        let response = head!
+        var framing = Http1Framing.None
+        do {
+            framing = try Http1.responseFraming(response, method: request.method)
+        } catch {
+            connection.close()
+            throw error
+        }
+
+        let keep = Http1.keepsAlive(response.version, response.headers) && framing != .UntilClose && response.status.code != 101
+        let pool = self.pool
+        let body = connection.reader.body(framing, contentType: response.headers["Content-Type"], onEnd: { finished in
+            if finished && keep {
+                pool.giveBack(key, connection)
+            } else {
+                connection.close()
+            }
+        })
+
+        if framing == .None {
+            body.close()
+        }
+
+        var result = HttpResponse(response.status, headers: response.headers, body: body)
+        result.version = response.version
+        return result
+    }
+}
+
+/// A connection just made, of one version or the other.
+struct OpenedConnection {
+    let http1: Http1ClientConnection?
+    let http2: Http2ClientConnection?
+}
+
+/// What a decompressing reader reads, and the body under it read to its end
+/// once that has ended, so that its connection can be kept.
+final class DecodedStream: AsyncReader {
+    let decoding: any AsyncReader
+    let original: HttpBody
+
+    init(_ decoding: any AsyncReader, _ original: HttpBody) {
+        self.decoding = decoding
+        self.original = original
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        let got = try await decoding.read(upTo: count)
+        if got.isEmpty && count > 0 {
+            do {
+                try await original.discard()
+            } catch {
+                throw error.asIoError
+            }
+        }
+
+        return got
+    }
+}

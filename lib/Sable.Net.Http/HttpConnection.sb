@@ -1,0 +1,208 @@
+module Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Time
+
+/// A connection to a server: TCP, and TLS over it for https.
+final class Transport: AsyncReader, AsyncWriter {
+    let tcp: TcpStream
+    let tls: TlsStream<TcpStream>?
+
+    init(_ tcp: TcpStream, _ tls: TlsStream<TcpStream>?) {
+        self.tcp = tcp
+        self.tls = tls
+    }
+
+    /// The protocol TLS's ALPN chose; none over cleartext.
+    var applicationProtocol: String? => if let secure = tls { secure.applicationProtocol } else { none }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if let secure = tls {
+            return try await secure.read(upTo: count)
+        }
+
+        return try await tcp.read(upTo: count)
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        if let secure = tls {
+            try await secure.write(bytes)
+        } else {
+            try await tcp.write(bytes)
+        }
+    }
+
+    /// The bytes written, an error of I/O thrown as HTTP's.
+    fn send(_ bytes: U8[:]) async throws(HttpError) {
+        do {
+            try await write(bytes)
+        } catch {
+            throw HttpError.of(error)
+        }
+    }
+
+    fn close() {
+        tcp.close()
+    }
+}
+
+/// An HTTP/1.1 connection of a client: a request at a time.
+final class Http1ClientConnection {
+    let transport: Transport
+    let reader: Http1Reader
+
+    /// When it was last given back, on the handler's clock.
+    var idleSince: Duration = Duration.zero
+
+    init(_ transport: Transport) {
+        self.transport = transport
+        reader = Http1Reader(transport)
+    }
+
+    fn close() {
+        transport.close()
+    }
+}
+
+/// The connections of an origin kept for another request.
+struct OriginConnections {
+    var idle: Http1ClientConnection[>..] = []
+    var http2: Http2ClientConnection? = none
+
+    /// Whether the origin answered in HTTP/1.1 when HTTP/2 was offered, so
+    /// that the next connection is not raced for HTTP/2.
+    var noHttp2: Bool = false
+}
+
+/// The connections a handler keeps, by origin: HTTP/1.1 ones idle between
+/// requests, and an HTTP/2 one shared by them all.
+@immutable
+final class ConnectionPool {
+    let origins: Mutex<Dictionary<String, OriginConnections>> = Mutex(Dictionary<String, OriginConnections>())
+    let idleTimeout: Duration
+    let now: () -> Duration
+
+    init(idleTimeout: Duration, now: @escaping @Sendable () -> Duration) {
+        self.idleTimeout = idleTimeout
+        self.now = now
+    }
+
+    /// An idle HTTP/1.1 connection to the origin, the most recently used;
+    /// those idle too long are closed.
+    fn takeIdle(_ key: String) -> Http1ClientConnection? {
+        let at = now()
+        return origins.withLock { all in
+            guard var entry = all[key] else {
+                return none
+            }
+
+            var found: Http1ClientConnection? = none
+            while !entry.idle.isEmpty {
+                let candidate = entry.idle.removeLast()
+                if at - candidate.idleSince >= idleTimeout {
+                    candidate.close()
+                    continue
+                }
+
+                found = candidate
+                break
+            }
+
+            all[key] = entry
+            return found
+        }
+    }
+
+    /// The connection kept for another request to the origin.
+    fn giveBack(_ key: String, _ connection: Http1ClientConnection) {
+        connection.idleSince = now()
+        origins.withLock { all in
+            var entry = all[key] ?? OriginConnections()
+            entry.idle.append(connection)
+            all[key] = entry
+        }
+    }
+
+    /// How many HTTP/1.1 connections are idle, of every origin.
+    var idleCount: Int => origins.withLock { all in
+        var count = 0
+        for (_, entry) in all {
+            count += entry.idle.count
+        }
+
+        return count
+    }
+
+    /// The HTTP/2 connection to the origin, if one is open and takes more
+    /// streams.
+    fn http2(_ key: String) -> Http2ClientConnection? {
+        return origins.withLock { all in
+            guard let entry = all[key] else {
+                return none
+            }
+
+            if let connection = entry.http2 {
+                if connection.isUsable {
+                    return connection
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// The origin's HTTP/2 connection: the one given, unless another came
+    /// first, which is kept and the one given closed.
+    fn adoptHttp2(_ key: String, _ connection: Http2ClientConnection) -> Http2ClientConnection {
+        let kept = origins.withLock { all in
+            var entry = all[key] ?? OriginConnections()
+            if let other = entry.http2 {
+                if other.isUsable {
+                    return other
+                }
+            }
+
+            entry.http2 = connection
+            all[key] = entry
+            return connection
+        }
+
+        if kept !== connection {
+            connection.close()
+        }
+
+        return kept
+    }
+
+    fn markNoHttp2(_ key: String) {
+        origins.withLock { all in
+            var entry = all[key] ?? OriginConnections()
+            entry.noHttp2 = true
+            all[key] = entry
+        }
+    }
+
+    fn knowsNoHttp2(_ key: String) -> Bool {
+        return origins.withLock { all in all[key]?.noHttp2 ?? false }
+    }
+
+    /// Every connection closed.
+    fn closeAll() {
+        origins.withLock { all in
+            for (_, entry) in all {
+                for connection in entry.idle {
+                    connection.close()
+                }
+
+                if let shared = entry.http2 {
+                    shared.close()
+                }
+            }
+
+            all = Dictionary<String, OriginConnections>()
+        }
+    }
+}

@@ -1,0 +1,671 @@
+module HttpClientTests
+
+// HttpClient and HttpClientHandler (Sable.Net.Http) over HTTP/1.1, against
+// a server on loopback, tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import HttpSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Serialize
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+fn base(_ listener: TcpListener) -> String {
+    return "http://127.0.0.1:\(listener.port)"
+}
+
+@test
+fn aGetGivesTheStatusHeadersAndBody() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in
+            var reply = Reply(.ok, text: "hello \(request.head.target)")
+            reply.headers.add("X-Seen", request.head.headers["Host"] ?? "")
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.get(base(listener) + "/a?b=c")
+    expect(response.status == .ok)
+    expect(response.version == .Http11)
+    expect(response.headers["x-seen"] == "127.0.0.1:\(listener.port)")
+    expect(response.contentLength == 12)
+    expect(try await response.body.text() == "hello /a?b=c")
+    expect(response.url?.path == "/a")
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 1)
+    let head = log.requests[0].head
+    expect(head.method == .get)
+    expect(head.headers["Accept-Encoding"] == "gzip, deflate, br, zstd")
+}
+
+@test
+fn aConnectionIsKeptForTheNextRequest() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in Reply(.ok, text: "n") }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    for _ in 0..<3 {
+        expect(try await client.getText(base(listener) + "/") == "n")
+        expect(connections.idleConnectionCount == 1)
+    }
+
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 3)
+    expect(log.requests[2].connection == 0)
+}
+
+@test
+fn aConnectionTheServerClosesIsNotKept() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, connections: 2, log: log) { request in
+            var reply = Reply(.ok, text: "bye")
+            reply.close = true
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    expect(try await client.getText(base(listener) + "/") == "bye")
+    expect(connections.idleConnectionCount == 0)
+    expect(try await client.getText(base(listener) + "/") == "bye")
+    listener.close()
+    expect(await server.value == 2)
+    expect(log.requests[1].connection == 1)
+}
+
+@test
+fn aKeptConnectionFoundClosedIsReplacedAndTheRequestSentAgain() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        // Each connection answers once and is closed without saying so.
+        await serve(listener, connections: 2) { request in
+            var reply = Reply.raw("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            reply.close = true
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    expect(try await client.getText(base(listener) + "/") == "ok")
+    expect(connections.idleConnectionCount == 1)
+    expect(try await client.getText(base(listener) + "/") == "ok")
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 2)
+}
+
+@test
+fn aChunkedResponseIsReadWithItsTrailers() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            Reply.raw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n1\r\n \r\n5\r\nworld\r\n0\r\nChecksum: abc\r\n\r\n")
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.get(base(listener) + "/")
+    expect(response.body.length == none)
+    expect(try await response.body.text() == "hello world")
+    expect(response.body.trailers["checksum"] == "abc")
+    expect(connections.idleConnectionCount == 1)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn aBodyToTheConnectionsEndIsRead() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            var reply = Reply.raw("HTTP/1.0 200 OK\r\n\r\nall of it")
+            reply.close = true
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.get(base(listener) + "/")
+    expect(response.version == .Http10)
+    expect(try await response.body.text() == "all of it")
+    expect(connections.idleConnectionCount == 0)
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn largeBodiesGoBothWays() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            var reply = Reply(.ok, bytes: request.body)
+            reply.chunked = request.head.target == "/chunked"
+            return reply
+        }
+    }
+
+    var bytes: U8[>..] = []
+    for i in 0..<3_000_000 {
+        bytes.append(U8(i * 7 % 251))
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let echoed = try await client.post(base(listener) + "/", body: HttpBody(bytes: bytes))
+    expect(echoed.contentLength == 3_000_000)
+    expect(try await echoed.body.bytes() == bytes)
+    let chunked = try await client.post(base(listener) + "/chunked", body: HttpBody(bytes: bytes))
+    expect(try await chunked.body.bytes() == bytes)
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 2)
+}
+
+@test
+fn aBodyOfUnknownLengthIsSentInChunks() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in Reply(.ok, text: "\(request.body.count)") }
+    }
+
+    let pipe = Pipe()
+    let writing = Task.spawn {
+        for _ in 0..<10 {
+            try! await pipe.writer.write(U8[>..](repeating: 65, count: 10000))
+        }
+
+        await pipe.writer.complete()
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.post(base(listener) + "/", body: HttpBody(stream: pipe.reader, contentType: "text/plain"))
+    expect(try await response.body.text() == "100000")
+    await writing.value
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    let head = log.requests[0].head
+    expect(head.headers["Transfer-Encoding"] == "chunked")
+    expect(head.headers["Content-Type"] == "text/plain")
+    expect(!head.headers.contains("Content-Length"))
+}
+
+@test
+fn headAndNoContentHaveNoBody() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            if request.head.method == .head {
+                return Reply.raw("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+            }
+
+            return Reply.raw("HTTP/1.1 204 No Content\r\n\r\n")
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let head = try await client.send(HttpRequest(.head, try client.url(base(listener) + "/")))
+    expect(head.contentLength == 1000)
+    expect(try await head.body.bytes() == [])
+    expect(connections.idleConnectionCount == 1)
+    let deleted = try await client.delete(base(listener) + "/")
+    expect(deleted.status == .noContent)
+    expect(connections.idleConnectionCount == 1)
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 2)
+}
+
+@test
+fn informationalResponsesArePassedOver() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            Reply.raw("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    expect(try await client.getText(base(listener) + "/") == "done")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn redirectsAreFollowed() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in
+            var headers = HttpHeaders()
+            match request.head.target {
+                case "/301" => {
+                    headers.add("Location", "/302")
+                    return Reply(.movedPermanently, headers: headers)
+                }
+                case "/302" => {
+                    headers.add("Location", "303")
+                    return Reply(.found, headers: headers)
+                }
+                case "/303" => {
+                    headers.add("Location", "/307")
+                    return Reply(.seeOther, headers: headers)
+                }
+                case "/307" => {
+                    headers.add("Location", "/final")
+                    return Reply(.temporaryRedirect, headers: headers)
+                }
+                default => {
+                    return Reply(.ok, text: "\(request.head.method) \(request.head.target) \(request.body.count)")
+                }
+            }
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.post(base(listener) + "/301", body: HttpBody(text: "data"))
+    expect(try await response.body.text() == "GET /final 0")
+    expect(response.url?.path == "/final")
+    let kept = try await client.put(base(listener) + "/307", body: HttpBody(text: "data"))
+    expect(try await kept.body.text() == "PUT /final 4")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.count == 7)
+}
+
+@test
+fn redirectsStopAtTheMost() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener, connections: 2) { request in
+            var headers = HttpHeaders()
+            headers.add("Location", "/again")
+            return Reply(.found, headers: headers)
+        }
+    }
+
+    let connections = directHandler { $0.maxRedirects = 2 }
+    let client = HttpClient(connections)
+    await expectThrows(saying: "more than 2 redirects") { _ = try await client.get(base(listener) + "/") }
+    let manual = directHandler { $0.allowRedirects = false }
+    let response = try await HttpClient(manual).get(base(listener) + "/")
+    expect(response.status == .found && response.headers["Location"] == "/again")
+    connections.closeConnections()
+    manual.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn aRedirectToAnotherOriginLeavesCredentialsBehind() async throws {
+    let target = listen()
+    let log = Log()
+    let targetServer = Task.spawn {
+        await serve(target, log: log) { request in Reply(.ok, text: "there") }
+    }
+
+    let origin = listen()
+    let port = target.port
+    let originServer = Task.spawn {
+        await serve(origin) { request in
+            var headers = HttpHeaders()
+            headers.add("Location", "http://localhost:\(port)/x")
+            return Reply(.found, headers: headers)
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    var headers = HttpHeaders()
+    headers.add("Authorization", "Bearer secret")
+    headers.add("X-Other", "1")
+    let response = try await client.get(base(origin) + "/", headers: headers)
+    expect(try await response.body.text() == "there")
+    connections.closeConnections()
+    origin.close()
+    target.close()
+    _ = await originServer.value
+    _ = await targetServer.value
+    let head = log.requests[0].head
+    expect(!head.headers.contains("Authorization"))
+    expect(head.headers["X-Other"] == "1")
+    expect(head.headers["Host"] == "localhost:\(port)")
+}
+
+@test(arguments: ["gzip", "deflate", "br", "zstd"])
+fn compressedBodiesAreDecompressed(_ coding: String) async throws {
+    var text = ""
+    for i in 0..<2000 {
+        text += "line \(i) of the body\n"
+    }
+
+    let plain = text.utf8Bytes()
+    var packed: U8[>..] = []
+    match coding {
+        case "gzip"    => { packed = Gzip.compress(plain) }
+        case "deflate" => { packed = Zlib.compress(plain) }
+        case "br"      => { packed = Brotli.compress(plain) }
+        default        => { packed = Zstd.compress(plain) }
+    }
+
+    let listener = listen()
+    let body = packed
+    let server = Task.spawn {
+        await serve(listener) { request in
+            var headers = HttpHeaders()
+            headers.add("Content-Encoding", coding)
+            var reply = Reply(.ok, bytes: body, headers: headers)
+            reply.chunked = true
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.get(base(listener) + "/")
+    expect(!response.headers.contains("Content-Encoding"))
+    expect(try await response.body.text() == text)
+    expect(connections.idleConnectionCount == 1)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn cookiesAreKeptAndSentBack() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in
+            var headers = HttpHeaders()
+            if request.head.target == "/login" {
+                headers.add("Set-Cookie", "session=abc; Path=/; HttpOnly")
+                headers.add("Set-Cookie", "pref=1; Path=/app")
+            }
+
+            return Reply(.ok, headers: headers)
+        }
+    }
+
+    let jar = CookieJar()
+    let connections = directHandler { $0.cookies = jar }
+    let client = HttpClient(connections)
+    _ = try await client.getBytes(base(listener) + "/login")
+    _ = try await client.getBytes(base(listener) + "/app/page")
+    _ = try await client.getBytes(base(listener) + "/other")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    let requests = log.requests
+    expect(!requests[0].head.headers.contains("Cookie"))
+    expect(requests[1].head.headers["Cookie"] == "pref=1; session=abc")
+    expect(requests[2].head.headers["Cookie"] == "session=abc")
+    expect(jar.cookies.count == 2)
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Item {
+    var name: String
+    var count: Int
+}
+
+@test
+fn jsonGoesOutAndComesBack() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in
+            var headers = HttpHeaders()
+            headers.add("Content-Type", "application/json")
+            if request.head.method == .post {
+                return Reply(.created, bytes: request.body, headers: headers)
+            }
+
+            return Reply(.ok, text: "{\"name\": \"pen\", \"count\": 3}", headers: headers)
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections, baseAddress: try Url.parse(base(listener) + "/api/"))
+    let item = try await client.getJson("items/1", as: Item.self)
+    expect(item == Item(name: "pen", count: 3))
+    let created = try await client.postJson("items", Item(name: "ink", count: 1))
+    expect(created.status == .created)
+    expect(try await created.body.json(Item.self) == Item(name: "ink", count: 1))
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    let requests = log.requests
+    expect(requests[0].head.target == "/api/items/1")
+    expect(requests[0].head.headers["Accept"] == "application/json")
+    expect(requests[1].head.headers["Content-Type"] == "application/json")
+}
+
+@test
+fn aStatusThatIsNotASuccessThrowsWhereOneIsRequired() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in Reply(.notFound, text: "no") }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    await expectThrows(saying: "the response was 404 Not Found") { _ = try await client.getText(base(listener) + "/") }
+    let response = try await client.get(base(listener) + "/")
+    expect(response.status == .notFound && try await response.body.text() == "no")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn aBodyPastTheLimitThrows() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in Reply(.ok, bytes: U8[>..](repeating: 1, count: 5000)) }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections, maxResponseContentBufferSize: 4096)
+    await expectThrows(saying: "the body is longer than 4096 bytes") { _ = try await client.getBytes(base(listener) + "/") }
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn aRequestWithNoResponseInTimeThrowsTimeout() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            var reply = Reply()
+            reply.hang = true
+            return reply
+        }
+    }
+
+    let clock = TestClock()
+    let connections = directHandler()
+    let client = HttpClient(connections, timeout: Duration.seconds(5), clock: clock)
+    let url = base(listener) + "/"
+    let asking = Task.spawn { await thrown { _ = try await client.get(url) } }
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: Duration.seconds(5))
+    expect(await asking.value == "no response within 5s")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn aResponseThatIsNotHttpThrows() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            var reply = Reply.raw("SMTP ready\r\n\r\n")
+            reply.close = true
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    await expectThrows(saying: "the response is not valid HTTP: 'SMTP' is not a version of HTTP/1") { _ = try await client.get(base(listener) + "/") }
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn connectingWhereNothingListensThrows() async throws {
+    let listener = listen()
+    let port = listener.port
+    listener.close()
+    let client = HttpClient(directHandler())
+    await expectThrows(saying: "'127.0.0.1:\(port)' refused the connection") { _ = try await client.get("http://127.0.0.1:\(port)/") }
+}
+
+@test
+fn aUrlThatCannotBeRequestedThrows() async throws {
+    let client = HttpClient(directHandler())
+    await expectThrows(saying: "the URL cannot be requested: 'ftp://example.com/' is not http or https") { _ = try await client.get("ftp://example.com/") }
+    await expectThrows(saying: "the URL cannot be requested: 'not a url' is not a URL: a relative URL with no base") { _ = try await client.get("not a url") }
+}
+
+@test
+fn anHttpRequestGoesToTheProxyWhole() async throws {
+    let proxy = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(proxy, log: log) { request in Reply(.ok, text: "proxied") }
+    }
+
+    let connections = directHandler { $0.proxy = HttpProxy(try! Url.parse("http://user:pa%20ss@127.0.0.1:\(proxy.port)")) }
+    let client = HttpClient(connections)
+    expect(try await client.getText("http://example.invalid:8080/path?q=1") == "proxied")
+    connections.closeConnections()
+    proxy.close()
+    _ = await server.value
+    let head = log.requests[0].head
+    expect(head.target == "http://example.invalid:8080/path?q=1")
+    expect(head.headers["Host"] == "example.invalid:8080")
+    expect(head.headers["Proxy-Authorization"] == "Basic dXNlcjpwYSBzcw==")
+}
+
+@test
+fn anHttpsRequestGoesThroughTheProxysTunnel() async throws {
+    let pki = TestPki(host: "secure.test")
+    let proxy = listen()
+    let log = Log()
+    let options = pki.serverOptions(["http/1.1"])
+    let server = Task.spawn {
+        // The proxy answers CONNECT, then is the server at the tunnel's end.
+        guard let tcp = try? await proxy.accept() else {
+            return 0
+        }
+
+        let reader = Http1Reader(tcp)
+        guard let connect = try? await reader.readRequestHead() else {
+            return 0
+        }
+
+        log.add(Received(head: connect!, body: [], connection: 0))
+        try? await tcp.write("HTTP/1.1 200 Connection Established\r\n\r\n".utf8Bytes())
+        guard let secured = try? await TlsStream.accept(tcp, options: options) else {
+            return 0
+        }
+
+        unsafe {
+            return await serveConnection(secured, secured, 0, log, { request in Reply(.ok, text: "secret") }, { tcp.close() })
+        }
+    }
+
+    let connections = directHandler {
+        $0.proxy = HttpProxy(try! Url.parse("http://127.0.0.1:\(proxy.port)"))
+        $0.tls = pki.clientOptions()
+    }
+
+    let client = HttpClient(connections)
+    expect(try await client.getText("https://secure.test:4443/x") == "secret")
+    connections.closeConnections()
+    proxy.close()
+    expect(await server.value == 1)
+    let requests = log.requests
+    expect(requests[0].head.method == .connect && requests[0].head.target == "secure.test:4443")
+    expect(requests[1].head.target == "/x")
+}
+
+@test
+fn anHttpsServerIsReachedOverTls() async throws {
+    let pki = TestPki()
+    let listener = listen()
+    let options = pki.serverOptions(["http/1.1"])
+    let server = Task.spawn {
+        await serve(listener, tls: options) { request in Reply(.ok, text: "over tls") }
+    }
+
+    let connections = directHandler { $0.tls = pki.clientOptions() }
+    let client = HttpClient(connections)
+    let response = try await client.get("https://localhost:\(listener.port)/")
+    expect(response.version == .Http11)
+    expect(try await response.body.text() == "over tls")
+    expect(try await client.getText("https://localhost:\(listener.port)/") == "over tls")
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 2)
+}
+
+@test
+fn anUntrustedServerIsRefused() async throws {
+    let pki = TestPki()
+    let listener = listen()
+    let options = pki.serverOptions()
+    let server = Task.spawn {
+        await serve(listener, tls: options) { request in Reply() }
+    }
+
+    let other = TestPki()
+    let connections = directHandler { $0.tls = other.clientOptions() }
+    await expectThrows(saying: "the other end's certificate is not trusted: the signature of the certificate of CN=localhost is not its issuer's") { _ = try await HttpClient(connections).get("https://localhost:\(listener.port)/") }
+    listener.close()
+    _ = await server.value
+}
+
+/// What the body throws, as it says it; "" for nothing.
+fn thrown(_ body: async () throws(HttpError) -> ()) async -> String {
+    do {
+        try await body()
+        return ""
+    } catch {
+        return error.description()
+    }
+}

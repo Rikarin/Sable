@@ -1,0 +1,150 @@
+module Sable.Net.Http
+
+import Sable.IO
+import Sable.Net
+import Sable.Text
+
+/// A proxy requests go through: an http URL, its user and password, if it
+/// has them, sent as Basic credentials. A request to an https or wss URL
+/// goes through a tunnel the proxy opens (CONNECT), one to an http URL is
+/// sent to the proxy whole. Hosts the bypass list names, and loopback
+/// ones, are reached directly.
+///
+/// ```sable
+/// let proxy = try! HttpProxy(Url.parse("http://proxy.local:3128"), bypass: [".internal", "example.org"])
+/// assert(proxy.bypasses(try! Url.parse("https://a.internal/")))
+/// assert(proxy.bypasses(try! Url.parse("http://example.org/")))
+/// assert(proxy.bypasses(try! Url.parse("http://127.0.0.1:8080/")))
+/// assert(!proxy.bypasses(try! Url.parse("https://example.com/")))
+/// ```
+@derive(Equatable, Debug)
+public struct HttpProxy: Sendable {
+    /// Where the proxy is.
+    public var url: Url
+
+    /// The hosts reached directly: a name and the names under it (a
+    /// leading '.' is the same), or "*" for every host.
+    public var bypass: String[>..]
+
+    public init(_ url: Url, bypass: String[:] = []) {
+        self.url = url
+        self.bypass = bypass.toArray()
+    }
+
+    /// The proxy the environment names for a URL of the scheme, as curl
+    /// reads it: `https_proxy` or `HTTPS_PROXY` for https and wss,
+    /// `http_proxy` (and `HTTP_PROXY`) for http and ws, `all_proxy` (and
+    /// `ALL_PROXY`) for either, with `no_proxy` (`NO_PROXY`) as the bypass
+    /// list; none if it names none.
+    public static fn fromEnvironment(scheme: String) -> HttpProxy? {
+        let secure = scheme == "https" || scheme == "wss"
+        let names = secure ? ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] : ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]
+        for name in names {
+            if let text = Environment.variable(name) {
+                if text.isEmpty {
+                    continue
+                }
+
+                let written = text.contains("://") ? text : "http://" + text
+                guard let url = try? Url.parse(written) else {
+                    continue
+                }
+
+                var bypass: String[>..] = []
+                let list = Environment.variable("no_proxy") ?? Environment.variable("NO_PROXY") ?? ""
+                for part in list.split(',') {
+                    let entry = part.trimmed().toString()
+                    if !entry.isEmpty {
+                        bypass.append(entry)
+                    }
+                }
+
+                return HttpProxy(url, bypass: bypass)
+            }
+        }
+
+        return none
+    }
+
+    /// Whether a request to the URL is sent directly: its host is loopback,
+    /// or the bypass list names it.
+    public fn bypasses(_ target: Url) -> Bool {
+        guard let host = target.host else {
+            return true
+        }
+
+        if isLoopback(host) {
+            return true
+        }
+
+        let name = target.hostname.asciiLowercased()
+        for entry in bypass {
+            var rule = entry.asciiLowercased()
+            if rule == "*" {
+                return true
+            }
+
+            // A port given with an entry is not told apart.
+            if let colon = rule.lastIndex(of: ':') {
+                if !rule.hasPrefix("[") {
+                    rule = rule[..<colon].toString()
+                }
+            }
+
+            if rule.hasPrefix("*.") {
+                rule = rule[rule.index(after: rule.startIndex)...].toString()
+            }
+
+            if rule.hasPrefix(".") {
+                if name.hasSuffix(rule) || name == rule[rule.index(after: rule.startIndex)...].toString() {
+                    return true
+                }
+            } else if name == rule || name.hasSuffix("." + rule) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fn isLoopback(_ host: Host) -> Bool {
+        match host {
+            case .Domain(let name) => {
+                return name == "localhost" || name.hasSuffix(".localhost")
+            }
+            case .Ipv4(let address) => {
+                return address >> 24 == 127
+            }
+            case .Ipv6(let pieces) => {
+                if pieces.count != 8 || pieces[7] != 1 {
+                    return false
+                }
+
+                for i in 0..<7 {
+                    if pieces[i] != 0 {
+                        return false
+                    }
+                }
+
+                return true
+            }
+            default => {
+                return false
+            }
+        }
+    }
+
+    /// The `Proxy-Authorization` value of the URL's user and password,
+    /// Basic; none without a user.
+    var authorization: String? {
+        get {
+            if url.username.isEmpty {
+                return none
+            }
+
+            let user = PercentEncoding.decodeText(url.username)
+            let password = PercentEncoding.decodeText(url.password)
+            return "Basic " + Base64.encode((user + ":" + password).utf8Bytes())
+        }
+    }
+}

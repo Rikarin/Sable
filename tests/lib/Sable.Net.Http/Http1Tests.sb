@@ -1,0 +1,195 @@
+module Http1Tests
+
+// HTTP/1.1's messages (Sable.Net.Http), tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Text
+
+@test
+fn aResponseHeadIsParsed() throws {
+    let head = try Http1.parseResponseHead("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: 1\r\nx-a: 2\r\n\r\n".utf8Bytes())
+    expect(head.status == .ok)
+    expect(head.version == .Http11)
+    expect(head.reason == "OK")
+    expect(head.headers.values(for: "X-A") == ["1", "2"])
+    expect(try Http1.responseFraming(head, method: .get) == .Length(5))
+    expect(try Http1.responseFraming(head, method: .head) == .None)
+}
+
+@test
+fn aStatusLineMayHaveNoReasonAndBareLineFeeds() throws {
+    let head = try Http1.parseResponseHead("HTTP/1.0 204\nA:b\n\n".utf8Bytes())
+    expect(head.status == .noContent && head.reason == "" && head.version == .Http10)
+    expect(head.headers["a"] == "b")
+    expect(try Http1.responseFraming(head, method: .get) == .None)
+}
+
+@test(arguments: [
+    "HTTP/2 200 OK\r\n\r\n",
+    "HTTP/1.1 20 OK\r\n\r\n",
+    "HTTP/1.1 abc OK\r\n\r\n",
+    "HTTP/1.1\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nNo colon\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nBad name: x\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nA: 1\r\n folded\r\n\r\n",
+])
+fn aBrokenResponseHeadThrows(_ text: String) {
+    expect((try? Http1.parseResponseHead(text.utf8Bytes())) == none)
+}
+
+@test
+fn aRequestHeadIsParsedAndWritten() throws {
+    var headers = HttpHeaders()
+    headers.add("Host", "example.com")
+    headers.add("Content-Length", "3")
+    let written = Http1.requestHead(Http1RequestHead(.put, "/a?b", headers: headers))
+    let head = try Http1.parseRequestHead(written)
+    expect(head == Http1RequestHead(.put, "/a?b", headers: headers))
+    expect(try Http1.requestFraming(head) == .Length(3))
+    expect((try? Http1.parseRequestHead("GET /\r\n\r\n".utf8Bytes())) == none)
+    expect((try? Http1.parseRequestHead("G(T / HTTP/1.1\r\n\r\n".utf8Bytes())) == none)
+    expect((try? Http1.parseRequestHead("GET / HTTP/3\r\n\r\n".utf8Bytes())) == none)
+    expect((try? Http1.parseRequestHead("\r\n".utf8Bytes())) == none)
+}
+
+@test
+fn aResponseHeadIsWritten() {
+    var headers = HttpHeaders()
+    headers.add("Content-Length", "0")
+    let text = String.fromUtf8Lossy(Http1.responseHead(Http1ResponseHead(.notFound, headers: headers)))
+    expect(text == "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+}
+
+fn framing(_ fields: String) throws(HttpError) -> Http1Framing {
+    let head = try Http1.parseResponseHead("HTTP/1.1 200 OK\r\n\(fields)\r\n".utf8Bytes())
+    return try Http1.responseFraming(head, method: .get)
+}
+
+@test
+fn theFramingFollowsTheFields() throws {
+    expect(try framing("") == .UntilClose)
+    expect(try framing("Transfer-Encoding: gzip, chunked\r\n") == .Chunked)
+    expect(try framing("Transfer-Encoding: gzip\r\n") == .UntilClose)
+    expect(try framing("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n") == .Chunked)
+    expect(try framing("Content-Length: 7, 7\r\n") == .Length(7))
+    expect(try framing("Content-Length: 0\r\n") == .None)
+    expect((try? framing("Content-Length: 7, 8\r\n")) == none)
+    expect((try? framing("Content-Length: -1\r\n")) == none)
+    expect((try? framing("Content-Length: +1\r\n")) == none)
+    let request = try Http1.parseRequestHead("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n".utf8Bytes())
+    expect((try? Http1.requestFraming(request)) == none)
+    let connect = try Http1.parseResponseHead("HTTP/1.1 200 OK\r\n\r\n".utf8Bytes())
+    expect(try Http1.responseFraming(connect, method: .connect) == .None)
+}
+
+@test
+fn connectionsAreKeptAsTheVersionAndFieldsSay() {
+    var headers = HttpHeaders()
+    expect(Http1.keepsAlive(.Http11, headers))
+    expect(!Http1.keepsAlive(.Http10, headers))
+    headers.add("Connection", "Keep-Alive")
+    expect(Http1.keepsAlive(.Http10, headers))
+    headers.set("Connection", "close")
+    expect(!Http1.keepsAlive(.Http11, headers))
+}
+
+/// A reader of the text, through a pipe.
+fn readerOf(_ text: String) async -> Http1Reader {
+    let pipe = Pipe()
+    try! await pipe.writer.write(text.utf8Bytes())
+    await pipe.writer.complete()
+    return Http1Reader(pipe.reader)
+}
+
+@test
+fn messagesOneAfterAnotherAreRead() async throws {
+    let reader = await readerOf("\r\nPOST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nabcGET /b HTTP/1.1\r\n\r\n")
+    let first = try await reader.readRequestHead()!
+    expect(first.target == "/a")
+    expect(try await reader.body(try Http1.requestFraming(first)).text() == "abc")
+    let second = try await reader.readRequestHead()!
+    expect(second.target == "/b")
+    expect(try await reader.readRequestHead() == none)
+}
+
+@test
+fn aHeadPastTheLimitThrows() async {
+    var long = ""
+    for _ in 0..<200 {
+        long += "x"
+    }
+
+    let reader = await readerOf("GET / HTTP/1.1\r\nA: \(long)\r\n\r\n")
+    await expectThrows(saying: "the request cannot be sent: the head is longer than 100 bytes") { _ = try await reader.readRequestHead(limit: 100) }
+}
+
+@test
+fn aStreamEndingWithinAHeadThrows() async {
+    let reader = await readerOf("HTTP/1.1 200 OK\r\nA: 1")
+    await expectThrows(saying: "the response is not valid HTTP: the stream ended within a head") { _ = try await reader.readResponseHead() }
+    let empty = await readerOf("")
+    await expectThrows(saying: "the response is not valid HTTP: the connection was closed before a response came") { _ = try await empty.readResponseHead() }
+}
+
+@test(arguments: [
+    "zz\r\nab\r\n0\r\n\r\n",
+    "2\r\nabc\r\n0\r\n\r\n",
+    "5\r\nab",
+    "2\r\nab\r\n",
+    "-2\r\nab\r\n0\r\n\r\n",
+])
+fn aBrokenChunkedBodyThrows(_ chunks: String) async {
+    let reader = await readerOf(chunks)
+    let body = reader.body(.Chunked)
+    expect((try? await body.bytes()) == none)
+}
+
+@test
+fn aBodyShorterThanItsLengthThrows() async {
+    let reader = await readerOf("abc")
+    await expectThrows(saying: "the stream ended before what was needed") { _ = try await reader.body(.Length(5)).bytes() }
+}
+
+@test
+fn theEndOfABodyIsToldOnce() async throws {
+    let reader = await readerOf("abcdef")
+    let ends = Mutex<Bool[>..]>([])
+    let body = reader.body(.Length(3), onEnd: { finished in
+        ends.withLock { $0.append(finished) }
+    })
+
+    expect(try await body.text() == "abc")
+    body.close()
+    let closed = reader.body(.Length(3), onEnd: { finished in
+        ends.withLock { $0.append(finished) }
+    })
+
+    expect(try await closed.read(upTo: 1) == [100])
+    closed.close()
+    expect(ends.withLock { $0 } == [true, false])
+}
+
+@test
+fn aBodyIsWrittenInChunks() async throws {
+    let pipe = Pipe()
+    try await Http1.writeBody(HttpBody(text: "hello"), chunked: true, to: pipe.writer)
+    try await Http1.writeBody(HttpBody(text: "!"), chunked: false, to: pipe.writer)
+    await pipe.writer.complete()
+    let reader = Http1Reader(pipe.reader)
+    expect(try await reader.body(.Chunked).text() == "hello")
+    expect(try await reader.body(.UntilClose).text() == "!")
+    expect(String.fromUtf8Lossy(Http1.chunk("hello".utf8Bytes())) == "5\r\nhello\r\n")
+}
+
+@test
+fn tokensAreTold() {
+    expect(Http1.isToken("Content-Type"))
+    expect(Http1.isToken("x!#$%&'*+-.^_`|~9"))
+    expect(!Http1.isToken(""))
+    expect(!Http1.isToken("a b"))
+    expect(!Http1.isToken("a:b"))
+}

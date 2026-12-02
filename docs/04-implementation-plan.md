@@ -2210,8 +2210,9 @@ the await it is at.
 by other work as these ran, with `tools/bench/concurrency.sh` and
 `benchmarks/concurrency/compare/` (.NET 11's tasks, `dotnet run -c
 Release`; Swift 6.4's, `swiftc -O`; Go is not installed here: its
-port, `compare/bench.go`, and the Go column of the library's
-`task-spawn` and `channel-bounded`, are the Benchmarks workflow's). A million tasks each sleeping a second (`sleepers.sb`) take
+port, `compare/bench.go`, is run by the Benchmarks workflow's
+`concurrency` job, which runs `tools/bench/concurrency.sh` whole, the
+ports after Sable's, on Linux). A million tasks each sleeping a second (`sleepers.sb`) take
 1.46 s with no pool and 1.93 s on ten workers — the time is spawning
 them — and 1.07 GB at the peak, 1.04 KB a task: the task, its slab's first
 576-byte chunk inside it (896 bytes together), its `Task` object and its
@@ -2255,6 +2256,66 @@ them sooner — with no pool nothing runs during the burst at all — and
 accepting them eagerly in the reactor was written and left out: it took
 descriptors the program had not asked for, to gain no more than a task
 already accepting does. Go's listeners read the same limit.)
+
+**Against .NET and Go, by processor time** — the library's `task-spawn`
+(a hundred batches of two thousand tasks, spawned and awaited from the
+program's own task) and `channel-bounded` (four tasks sending a hundred
+thousand numbers through a channel of room for 64 to a fifth), on the
+Benchmarks workflow's four-core runner: 229 ms against .NET's 68 and
+Go's 184; 43.4 ms against .NET's 105 and Go's 7.92. A sample's time
+there is processor time, of every thread, and what costs it is the pool,
+not the tasks. Measured on 2026-12-03 on an i7-13700K (8+8 cores, 24
+threads, Windows 11), loaded by other work, with `sable bench --counters`
+(cycles, of the process) and the jobs `SABLE_WORKERS=0`, `1`, `4` and
+`24`:
+
+| `task-spawn`, 200,000 tasks | no pool | 1 worker | 4 workers | 24 workers |
+|---|---|---|---|---|
+| from the program's own task | 119 M cycles, 36 ms | 301 M, 50 ms | 702 M, 64 ms | 912 M, 71 ms |
+| from a task on the pool | 119 M, 38 ms | 120 M, 38 ms | 500 M, 50 ms | 616 M, 54 ms |
+| `channel-bounded` | 12.3 M, 3.8 ms | 12.3 M, 3.5 ms | 38.4 M, 5.6 ms | 38.1 M, 5.5 ms |
+
+The tasks themselves cost about 600 cycles each — 180 ns by the clock
+with no pool, half what .NET's take of processor time — and the rest is
+in two parts:
+
+- **The main thread's hand-off.** A task spawned on the program's own
+  thread, which is no worker, goes to the injection queue, under its
+  lock, for a worker to take; and the main thread, awaiting each, spins
+  until the worker has run it (`SABLE_STATS`, a thousand batches on one
+  worker: 14 wakes of the main thread from a park, 1281 of the
+  reactor), two threads' cycles for one's work. From a task on the one
+  worker the same costs nothing more than with no pool; from the main
+  thread, 2.5 times as much.
+- **Workers stealing tasks shorter than a wake.** With more workers
+  than one, the idle ones are woken, spin and steal, a task at a time,
+  tasks of 600 cycles: on four workers, 95 thousand wakes of workers for
+  two million tasks, each a few microseconds of spinning and a
+  condition's wait — more than the tasks they take. Nor are more workers
+  faster by the clock, here: the work is one task's loop, spawning, and
+  the rest only take from it. `channel-bounded` is the same: three times
+  the cycles on four workers as on one.
+
+Go's runtime spends less on both: a goroutine that a channel readies runs
+next on the same processor (`runnext`), no more than half the processors
+spin looking for work, and a thief takes half a queue at a time; the
+main goroutine is one like any other.
+
+To be done, each to be measured where the load is steady (Linux, `sable
+bench --counters`, instructions rather than cycles), since no benchmark
+may get slower:
+
+1. A thief takes half its victim's queue, not one task. Tried here: on
+   four workers it took `task-spawn` from the main thread from 702 to
+   509 M cycles, and `channel-bounded` from 38 to 56 M (the machine's
+   load was not the same between the runs: one worker's 301 and 12.3 M
+   were 315 and 14.1 M), so it was left out.
+2. Tasks spawned on the main thread go to a queue of its own that the
+   workers steal from, as a worker's, not to the injection queue.
+3. Wake another worker for a backlog only when it is long in time, not
+   in count: a burst of tasks each shorter than a wake runs fastest, and
+   cheapest, on the worker that has it ('quick' says so of a burst of a
+   few, today).
 
 Task-local values are `Sable.Concurrency.TaskLocal` (#57): bound by
 `withValue` on the task's own list, which its children take a reference

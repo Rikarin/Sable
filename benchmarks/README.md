@@ -18,7 +18,10 @@ A folder for each benchmark, with the Sable program and its ports side by side:
   [rules of their own](programs/README.md).
 - `concurrency/` — tasks, as jobs of no worker, one and one a core
   (`tools/bench/concurrency.sh`); `sleepers`, whose point is what a process
-  holds, is a program. `compare/` is the same in .NET, Swift and Go.
+  holds, is a program. `compare/` is the same in .NET, Swift and Go, which
+  the script runs after, each where its compiler is on the PATH; the
+  *Benchmarks* workflow's `concurrency` job runs it all, its output the
+  run's summary and its artifact `concurrency.txt`.
 - `support/` — the .NET ports' project and runner, and the Rust, C and Go
   ports' shared sources.
 - `history.tsv` — the programs' times and ARC counts by commit, of the whole

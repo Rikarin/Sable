@@ -61,6 +61,16 @@ public sealed partial class SilGen {
             function.RemoveUnreachableBlocks();
             _module.Add(function);
             _module.Callables[described.ToString()] = (described, name);
+
+            // Found by what it conforms to and cast to it where nothing else
+            // knows it — a plugin's type, in the program that loaded it
+            // (#243) — the type's tables are made with it, and a unit
+            // registers what it makes: the registry finds them by its records.
+            foreach (var protocol in derivation.Type.Supertypes.OfType<NamedTypeSymbol>()
+                         .Where(static p => p.TypeKind == TypeKind.Protocol && p.OriginalDefinition.TypeParameters.IsEmpty)
+                         .Distinct()) {
+                _ = WitnessTable(derivation.Type, described, protocol, at);
+            }
         }
     }
 

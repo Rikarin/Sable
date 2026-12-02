@@ -1,6 +1,7 @@
 # Builds and tests the compiler on Linux (x64 and arm64), macOS and Windows,
-# runs programs built for WebAssembly under WASI, checks the library is
-# formatted, and checks the VS Code extension — on every push to the main
+# runs programs built for WebAssembly under WASI and programs cross-built for
+# arm64 Linux and for Windows on the machines they are for, checks the
+# library is formatted, and checks the VS Code extension — on every push to the main
 # branches and every pull request.
 name: CI
 
@@ -138,6 +139,38 @@ jobs:
             exit 1
           fi
 
+  # Programs under ThreadSanitizer (tools/tsan/run.sh): the runtime and the
+  # program instrumented, run with SABLE_CHECK_LEAKS set; a race, a leak or
+  # a failure fails the job. ConcurrentQueue's lock-free segments and the
+  # runtime's epochs (#302) are what it watches. Once, on Linux x64.
+  tsan:
+    name: ThreadSanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+
+      - name: Install clang
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+
+      - name: Build
+        run: dotnet build src/Sable.Driver -c Release
+
+      # Ubuntu 24.04's kernel randomises mmap with more bits than TSan's
+      # shadow memory allows: fewer, or it stops at once.
+      - name: The queue under ThreadSanitizer
+        env:
+          SABLE: src/Sable.Driver/bin/Release/net11.0/sable
+        run: |
+          sudo sysctl vm.mmap_rnd_bits=28
+          tools/tsan/run.sh tools/tsan/queue.sb
+
   # Sable.CodeGen.Tests — native code, the runtime, packages and the CLI —
   # split by test class into shards that run side by side
   # (tools/ci/codegen-shard.sh, whose count the matrix's 'shard' must list:
@@ -174,13 +207,69 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lldb
 
-      # For VulkanTriangleTests (examples/vulkan-triangle): the loader,
-      # lavapipe (Mesa's Vulkan on the CPU, so no GPU is needed), glslc for
-      # its shaders and the Khronos validation layer. Elsewhere it is
-      # skipped, with why, where they are not installed.
+      # VulkanTriangleTests (examples/vulkan-triangle) needs a Vulkan loader
+      # with a driver, glslc for its shaders and the Khronos validation
+      # layer; only the shard that has the class installs them, and says
+      # SABLE_VULKAN_TESTS=required, so that the test fails rather than
+      # skips where one went missing. No runner has a GPU:
+      # - Linux: lavapipe (Mesa's Vulkan on the CPU) from the distribution.
+      # - macOS: MoltenVK (Vulkan on Metal) and the loader from Homebrew,
+      #   MoltenVK named to the loader by its manifest.
+      # - Windows: the LunarG SDK (the loader, glslc and the layer) and
+      #   lavapipe from mesa-dist-win's MSVC build, named by its manifest.
+      - name: Does this shard run VulkanTriangleTests?
+        id: vulkan
+        run: |
+          if tools/ci/codegen-shard.sh --classes ${{ matrix.shard }} | grep -qx VulkanTriangleTests; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "SABLE_VULKAN_TESTS=required" >> "$GITHUB_ENV"
+          fi
+
       - name: Install Vulkan (loader, lavapipe, glslc, validation layer)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.vulkan.outputs.needed == 'true'
         run: sudo apt-get install -y -qq libvulkan1 mesa-vulkan-drivers glslc vulkan-validationlayers
+
+      - name: Install Vulkan (loader, MoltenVK, glslc, validation layer)
+        if: runner.os == 'macOS' && steps.vulkan.outputs.needed == 'true'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install vulkan-loader molten-vk shaderc vulkan-validationlayers
+          icd=$(find "$(brew --prefix molten-vk)/" -name MoltenVK_icd.json | head -n 1)
+          test -n "$icd" || { echo "no MoltenVK_icd.json in $(brew --prefix molten-vk)" >&2; exit 1; }
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+          glslc --version
+
+      - name: Install Vulkan (LunarG SDK, lavapipe)
+        if: runner.os == 'Windows' && steps.vulkan.outputs.needed == 'true'
+        env:
+          VULKAN_SDK_VERSION: "1.4.309.0"
+          MESA_VERSION: "24.3.4"
+        run: |
+          sdk="C:/VulkanSDK/$VULKAN_SDK_VERSION"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/vulkan_sdk.exe"             "https://sdk.lunarg.com/sdk/download/$VULKAN_SDK_VERSION/windows/vulkan_sdk.exe"
+          "$RUNNER_TEMP/vulkan_sdk.exe" --root "$sdk" --accept-licenses --default-answer --confirm-command install
+          echo "VULKAN_SDK=$sdk" >> "$GITHUB_ENV"
+          echo "$sdk/Bin" >> "$GITHUB_PATH"
+          # The SDK puts the loader in System32; where it has not, its own copy.
+          if [[ ! -f "$WINDIR/System32/vulkan-1.dll" && ! -f "$sdk/Bin/vulkan-1.dll" ]]; then
+            echo "no vulkan-1.dll in System32 or $sdk/Bin" >&2
+            exit 1
+          fi
+
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/mesa.7z"             "https://github.com/pal1000/mesa-dist-win/releases/download/$MESA_VERSION/mesa3d-$MESA_VERSION-release-msvc.7z"
+          7z e "$RUNNER_TEMP/mesa.7z" -o"$RUNNER_TEMP/lavapipe" x64/vulkan_lvp.dll x64/lvp_icd.x86_64.json
+          icd=$(cygpath -w "$RUNNER_TEMP/lavapipe/lvp_icd.x86_64.json")
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+          # The runner's processes are elevated, and an elevated process's
+          # loader ignores those two variables: it reads its drivers from
+          # the registry, where lavapipe's manifest is named too.
+          powershell -NoProfile -Command "New-Item -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -Force | Out-Null; New-ItemProperty -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -Name '$icd' -PropertyType DWord -Value 0 -Force | Out-Null"
+          reg query 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers'
+          "$sdk/Bin/glslc.exe" --version
 
       - name: Show the C compiler
         run: clang --version
@@ -207,12 +296,13 @@ jobs:
           if-no-files-found: ignore
 
   # Programs built for wasm32-wasi (runtime/platform_wasi.c) and run under
-  # wasmtime, and for wasm32-wasip1-threads with its threads. The C compiler
+  # wasmtime, for wasm32-wasip1-threads with its threads, and for
+  # wasm32-wasip2, a component with wasi:sockets' TCP. The C compiler
   # is wasi-sdk's clang, which has wasm-ld, compiler-rt's WebAssembly
   # builtins and wasi-libc's sysroots together; the compiler finds the
   # sysroot in /opt/wasi-sdk by itself. wasmtime is 46: 47 took wasi-threads out.
   wasi:
-    name: WASI (wasm32-wasi and wasm32-wasip1-threads under wasmtime)
+    name: WASI (wasm32-wasi, wasm32-wasip1-threads and wasm32-wasip2 under wasmtime)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -248,6 +338,8 @@ jobs:
             -c -O2 -Wall -Wextra runtime/sable_runtime.c -o "$RUNNER_TEMP/sable_runtime.o"
           "$CC" --target=wasm32-wasip1-threads -pthread --sysroot=/opt/wasi-sdk/share/wasi-sysroot \
             -c -O2 -Wall -Wextra runtime/sable_runtime.c -o "$RUNNER_TEMP/sable_runtime_threads.o"
+          "$CC" --target=wasm32-wasip2 --sysroot=/opt/wasi-sdk/share/wasi-sysroot \
+            -c -O2 -Wall -Wextra runtime/sable_runtime.c -o "$RUNNER_TEMP/sable_runtime_sockets.o"
 
       - name: Build
         run: dotnet build tests/Sable.CodeGen.Tests -c Release
@@ -262,6 +354,38 @@ jobs:
         run: |
           src/Sable.Driver/bin/Release/net11.0/sable build examples/01-hello.sb --target wasm32-wasi -o "$RUNNER_TEMP/hello.wasm"
           wasmtime run "$RUNNER_TEMP/hello.wasm"
+
+      # Fixed32 and Fixed64 give the same bits on every target (#322): their
+      # tests, which hold exact bit patterns, run on wasm32 too, in the one
+      # process a module is.
+      - name: Sable.Math's fixed-point tests under wasmtime
+        run: >-
+          src/Sable.Driver/bin/Release/net11.0/sable test --target wasm32-wasi
+          tests/lib/Sable.Math/Fixed32Tests.sb tests/lib/Sable.Math/Fixed64Tests.sb
+
+      # Sable.Concurrency's tests on WASI's threads, the pool's workers
+      # among them; what WASI has not (a thread's priority) is skipped.
+      - name: Sable.Concurrency's tests on wasm32-wasip1-threads under wasmtime
+        run: >-
+          src/Sable.Driver/bin/Release/net11.0/sable test --target wasm32-wasip1-threads
+          tests/lib/Sable.Concurrency/*.sb
+
+      # TCP and UDP over loopback through wasi:sockets, each wait the
+      # reactor's on poll(); what WASI's sockets have not (linger, a shared
+      # port, dual stack, multicast, broadcast) is skipped.
+      - name: Sable.Net's TCP and UDP tests on wasm32-wasip2 under wasmtime
+        run: >-
+          src/Sable.Driver/bin/Release/net11.0/sable test --target wasm32-wasip2
+          tests/lib/Sable.Net/TcpListenerTests.sb tests/lib/Sable.Net/TcpStreamTests.sb
+          tests/lib/Sable.Net/UdpSocketTests.sb tests/lib/Sable.Net/NetSupport.sb
+
+      # The exact predicates and the Delaunay meshes on them are exact on
+      # every target (#320): checked against BigInt here too.
+      - name: Sable.Math.Geometry's predicate and Delaunay tests under wasmtime
+        run: >-
+          src/Sable.Driver/bin/Release/net11.0/sable test --target wasm32-wasi
+          tests/lib/Sable.Math.Geometry/ExactPredicatesTests.sb tests/lib/Sable.Math.Geometry/ExactArithmetic.sb
+          tests/lib/Sable.Math.Geometry/DelaunayTriangulationTests.sb tests/lib/Sable.Math.Geometry/DelaunayTetrahedralizationTests.sb
 
   # Programs built for arm64-apple-ios-simulator (docs/05 §5.2.13), run on a
   # simulator the job boots: installed as an app with simctl and started
@@ -310,6 +434,13 @@ jobs:
       - name: Sable.Core's tests on the simulator
         run: src/Sable.Driver/bin/Release/net11.0/sable test tests/lib/Sable.Core --target arm64-apple-ios-simulator
 
+      # The exact predicates and the Delaunay meshes on them (#320).
+      - name: Sable.Math.Geometry's predicate and Delaunay tests on the simulator
+        run: >-
+          src/Sable.Driver/bin/Release/net11.0/sable test --target arm64-apple-ios-simulator
+          tests/lib/Sable.Math.Geometry/ExactPredicatesTests.sb tests/lib/Sable.Math.Geometry/ExactArithmetic.sb
+          tests/lib/Sable.Math.Geometry/DelaunayTriangulationTests.sb tests/lib/Sable.Math.Geometry/DelaunayTetrahedralizationTests.sb
+
   # Programs built for aarch64-linux-android with the NDK the image has
   # (ANDROID_NDK_LATEST_HOME). Not run: an arm64 emulator needs an arm64
   # host with hardware virtualisation, which neither the x86-64 runners
@@ -349,6 +480,14 @@ jobs:
         run: |
           src/Sable.Driver/bin/Release/net11.0/sable build examples/01-hello.sb --target aarch64-linux-android -o "$RUNNER_TEMP/hello"
           file "$RUNNER_TEMP/hello"
+
+      # Built, not run, as above: the predicate and Delaunay tests (#320).
+      - name: Sable.Math.Geometry's predicate and Delaunay tests build for Android
+        run: |
+          src/Sable.Driver/bin/Release/net11.0/sable test --target aarch64-linux-android --harness-out "$RUNNER_TEMP/geometry-tests" \
+            tests/lib/Sable.Math.Geometry/ExactPredicatesTests.sb tests/lib/Sable.Math.Geometry/ExactArithmetic.sb \
+            tests/lib/Sable.Math.Geometry/DelaunayTriangulationTests.sb tests/lib/Sable.Math.Geometry/DelaunayTetrahedralizationTests.sb
+          file "$RUNNER_TEMP/geometry-tests"
 
   # A program cross-built for arm64 Linux on the x86-64 runner, with the
   # sysroot 'sable target add' provides (docs/05 §5.2.14), and run on the
@@ -408,6 +547,103 @@ jobs:
           cross/01-hello | tee hello.txt
           printf 'hello, world\nhello, Sable\nhello, everyone\n' | diff - hello.txt
           cross/02-shapes
+
+  # A program cross-built for Windows on the x86-64 Linux runner, linked by
+  # lld-link against the winsysroot xwin makes (docs/05 §5.2.15), and run on
+  # the Windows runner (#397). The sysroot is Microsoft's CRT and SDK, each
+  # file checked by xwin against Microsoft's manifest, with compiler-rt's
+  # builtins for Windows (the runtime's 128-bit arithmetic calls them) taken
+  # from LLVM's release for Windows; the two together are a few hundred MB,
+  # so they are cached and made again only when the key changes. Bump its
+  # last part to take Microsoft's newer SDK.
+  windows-cross:
+    name: Windows x64 (cross-built on Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      XWIN_VERSION: "0.10.0"
+      XWIN_SHA256: d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88
+      LLVM_WINDOWS_VERSION: "22.1.8"
+      LLVM_WINDOWS_SHA256: 16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+
+      # lld for lld-link; llvm for llvm-lib, which archives the runtime.
+      # clang 19 is the first to take -Xmicrosoft-windows-sys-root, and the
+      # runner's clang is 18: clang 20 from Ubuntu's archive, first on PATH
+      # with its lld-link and llvm-lib.
+      - name: Install clang, lld and llvm
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-20 lld-20 llvm-20 p7zip-full
+          echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
+
+      - name: Build
+        run: dotnet build src/Sable.Driver -c Release
+
+      # Where a build for the triple finds it without --sysroot.
+      - uses: actions/cache@v4
+        id: winsysroot
+        with:
+          path: ~/.sable/sysroots/x86_64-pc-windows-msvc
+          key: winsysroot-x86_64-xwin-${{ env.XWIN_VERSION }}-llvm-${{ env.LLVM_WINDOWS_VERSION }}-1
+
+      - name: The sysroot (xwin)
+        if: steps.winsysroot.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o xwin.tar.gz "https://github.com/Jake-Shadle/xwin/releases/download/$XWIN_VERSION/xwin-$XWIN_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$XWIN_SHA256  xwin.tar.gz" | sha256sum -c -
+          tar -xzf xwin.tar.gz
+          "xwin-$XWIN_VERSION-x86_64-unknown-linux-musl/xwin" --accept-license --arch x86_64 --cache-dir "$RUNNER_TEMP/xwin-cache" \
+            splat --use-winsysroot-style --preserve-ms-arch-notation --output ~/.sable/sysroots/x86_64-pc-windows-msvc
+          rm -rf "$RUNNER_TEMP/xwin-cache"
+
+      - name: compiler-rt's builtins for Windows
+        if: steps.winsysroot.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o llvm.exe "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_WINDOWS_VERSION/LLVM-$LLVM_WINDOWS_VERSION-win64.exe"
+          echo "$LLVM_WINDOWS_SHA256  llvm.exe" | sha256sum -c -
+          mkdir -p ~/.sable/sysroots/x86_64-pc-windows-msvc/clang_rt
+          7z e -y -r llvm.exe -o"$HOME/.sable/sysroots/x86_64-pc-windows-msvc/clang_rt" clang_rt.builtins-x86_64.lib
+          test -f ~/.sable/sysroots/x86_64-pc-windows-msvc/clang_rt/clang_rt.builtins-x86_64.lib
+          rm llvm.exe
+
+      - name: Cross-build
+        run: |
+          mkdir -p "$RUNNER_TEMP/cross"
+          for example in 01-hello 02-shapes; do
+            src/Sable.Driver/bin/Release/net11.0/sable build "examples/$example.sb" --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/cross/$example.exe"
+            file "$RUNNER_TEMP/cross/$example.exe" | tee /dev/stderr | grep -q "PE32+ executable.*x86-64"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-cross
+          path: ${{ runner.temp }}/cross
+          retention-days: 1
+
+  windows-cross-run:
+    name: Windows x64 (run)
+    needs: windows-cross
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-cross
+          path: cross
+
+      - name: Run
+        run: |
+          cross/01-hello.exe | tee hello.txt
+          printf 'hello, world\nhello, Sable\nhello, everyone\n' | diff --strip-trailing-cr - hello.txt
+          cross/02-shapes.exe
 
   # Sable.Math.Tensors' expected values are NumPy's: what the committed
   # tests/lib/Sable.Math.Tensors/NumpyTests.sb says must be what

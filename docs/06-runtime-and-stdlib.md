@@ -930,8 +930,10 @@ thunks — is emitted only for `@reflectable` types.
 // Always available, on any type. Read-only, cheap.
 let m = Mirror(of: value)
 for field in m.fields {
-    print("\(field.name): \(field.typeName) = \(field.value)")
+    print("\(field.name): \(field.typeName) = \(field.description)")
 }
+let x = m.field(named: "x")?.value as? Int   // each part also as itself, in an 'any Any'
+
 
 // Requires @reflectable
 let t = TypeInfo.of(Document.self)
@@ -942,6 +944,8 @@ for method in t.methods where method.isPublic {
 // Requires @reflectable(callable): its public members, called with boxed arguments
 let doc = try Document.callable("init")!.call("Untitled")
 let result = try type(of: doc).callable("render")!.call(on: doc)
+var boxed: any Any = doc
+_ = try Document.callable("title", kind: .Setter)!.call(mutating: &boxed, "Draft")  // a public property
 
 // The types that ask for it and conform to a protocol — the plugin story
 let plugins: Type = (any Plugin).self
@@ -951,6 +955,7 @@ for type in plugins.callableSubtypes() {
 
 // Attribute reading
 for route in t.attributes(of: Route.self) { }  // Route: a struct conforming to Attribute
+let route = t.attribute(of: Route.self)?.path   // the first, its arguments as its fields
 ```
 
 ### Calling by reflection
@@ -965,6 +970,23 @@ main actor's, which hop as written code does. An argument is taken out of
 its box as the parameter's type, the receiver as the type's; one that is not
 it is a `CallError` thrown, and what the member throws is thrown on. A
 mutating method called on an `any Any` in a variable changes it.
+
+A public instance property is two members of the same name: its getter
+(`CallableKind.Getter`, `var x: Int { get }`, called on a value) and,
+where its setter is public too, its setter (`.Setter`, `var x: Int { set }`,
+given `newValue`), mutating for a value, not for an object;
+`callable("x")` finds the getter and `callable("x", kind: .Setter)` the
+setter. An actor's `var` is read on the actor, so its getter waits, and is
+not written from outside (refused); a property isolated to the main actor
+is refused both ways. Static properties are not among them.
+
+*What it costs* (#75; Windows x64, `sable build`, a struct of two public
+`var`s, an initialiser and a method): 25,600 bytes as a plain type, as
+`@reflectable` and as `@reflectable(callable)` that nothing calls, which
+is nothing at all; 67,584 once one member is called by reflection (61,952
+before properties were members: their four descriptors and thunks are the
+difference). A `Mirror(of:)` of it is 46,592 bytes, 41,984 before each
+part was boxed as itself.
 
 - *Opt-in, and only public members.* A type is asked for by its author, and
   what is called by name could be called by any code, so access control
@@ -986,7 +1008,71 @@ mutating method called on an `any Any` in a variable changes it.
   registry of each type registered (`sable_metadata_is_subtype`), so the
   types a program lists are those that asked to be kept: no linker flag or
   scan of every type, and a generic type, which is no one type, is not
-  among them.
+  among them. Its witness tables for the protocols it conforms to are made
+  with it, as a unit registers what it makes, so that a cast of one the
+  program meets only at run time finds them (a plugin's, below).
+
+### Plugins
+
+A **plugin** (#243, .NET's `AssemblyLoadContext`) is a Sable library a
+program loads as it runs, found and made by reflection as above
+(`Sable.Interop`'s `PluginContext`):
+
+```sable
+// sable build upper.sb --emit plugin --shared api.sb -o upper.dll
+// sable build host.sb --shared api.sb --plugin-host
+let plugin = try PluginContext.load("upper.dll")
+for type in plugin.subtypes(of: (any Filter).self) {    // its @reflectable(callable) types
+    let filter = try type.callable("init")!.call() as! any Filter
+    print(filter.apply("text"))
+}
+try plugin.unload()     // PluginError.InUse while any of its objects is alive
+```
+
+- *One runtime, the program's.* A plugin is its units — its own, the
+  modules it shares with the program (`--shared`), and the standard
+  library's — linked as a shared library with no runtime. Each runtime
+  function it calls is a thunk that jumps through a slot it fills, the
+  first time, by asking the program for the function by name
+  (`sable_plugin_lookup`); each runtime variable it reads is read where the
+  program's is, and the few a constant record points at (a string literal's
+  metadata, the trivial types' value witnesses) are copied as it starts
+  (src/Sable.CodeGen/LlvmEmitter.Plugins.cs). So one allocator, one
+  executor and one set of registries serve both, and a value made on either
+  side is freed on the other. Its types are its own: the program knows them
+  by name, as it knows any image's (§6.2), and a plugin's globals — those of
+  the library's code it carries too — are its own, as an
+  `AssemblyLoadContext`'s statics are.
+- *Opt-in, both ways.* Only a program built with `--plugin-host` loads one:
+  it is linked with a table of its runtime's symbols and its manifest
+  (`NativeBuild.PluginHostObject`), which any other program goes without;
+  loading a plugin into it fails (`PluginError.NotAHost`). Under WASI, and in
+  the interpreter, none loads (`Unsupported`).
+- *Checked before it runs.* The plugin's units' constructors — what they
+  register, their globals — run from its start, which the loader calls only
+  after reading its **manifest**: the compiler, the target, how generic code
+  is compiled, and each module it shares with the program by a hash of that
+  module's interface, its declarations' shapes and not their bodies
+  (`PluginManifest`). One that differs is `PluginError.Incompatible`, naming
+  the module. Version ranges of shared modules (#240) are not part of it:
+  the interface must be the same.
+- *Unloaded when nothing holds it.* What a plugin registers is tagged with
+  its image, and from the first one loaded the runtime tracks the objects
+  whose metadata lies in a plugin's image — which hold its code — as the leak
+  check tracks every object. `unload()` stops it — its globals are
+  destroyed (their deinit is its exit hook), and its context lists no types —
+  and, if none of its objects is alive, lets it go: what it registered is
+  forgotten, what the runtime made of its types (metadata, tables) is never
+  found again, and its code is unloaded. If any is alive, it throws `InUse`,
+  naming their types, and the plugin stays loaded, stopped, with what it
+  registered, which its objects may need to be copied or destroyed, until an
+  unload finds none. A rebuilt plugin is loaded again by its path,
+  and its types are new ones.
+- *Measured* (Windows x64, `-O2` program, tests/Sable.CodeGen.Tests/PluginTests.cs):
+  a plugin of one class (216,064 bytes) or one struct (134,144) is mostly
+  its copy of the standard library's code it uses. The program that loads
+  them is 92,160 bytes built plainly and 507,904 with `--plugin-host`: the
+  table keeps every symbol of the runtime, which a plugin may call.
 
 ### The reachability model
 
@@ -1205,7 +1291,27 @@ Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
                     Ipv4Header Ipv6Header InternetChecksum, NetworkChange
                     (NetworkChangeEvent), NetworkStatistics (TcpConnection
                     TcpState TcpStatistics UdpStatistics); below.
-                    Not yet: Tls Http1 Http2
+                    TLS is Sable.Net.Tls's; HTTP and WebSockets are
+                    Sable.Net.Http's
+Sable.Net.Http      HttpClient (a base address, default fields, a timeout
+                    on a Clock; getBytes/getText/getJson, postJson) over
+                    an HttpHandler: HttpClientHandler, which keeps each
+                    origin's connections (keep-alive, a kept one found
+                    closed replaced), speaks HTTP/1.1 and HTTP/2 (ALPN over
+                    TLS, prior knowledge over cleartext; streams side by
+                    side, flow control), follows redirects, decompresses
+                    gzip, deflate, Brotli and zstd, keeps cookies
+                    (CookieJar) and goes through proxies (HttpProxy, the
+                    environment's https_proxy and no_proxy, CONNECT
+                    tunnels); RetryHandler; FakeHttpHandler for tests
+                    (below). HttpMethod HttpStatus HttpHeaders HttpBody
+                    HttpRequest HttpResponse HttpError; the codecs, for a
+                    server too: Http1 and Http1Reader (heads, chunked
+                    bodies with trailers), Http2Frame Http2FrameReader
+                    Http2Settings, HpackEncoder HpackDecoder (RFC 7541).
+                    WebSocket (RFC 6455), client and server, with
+                    permessage-deflate (RFC 7692). Not yet: HTTP/3, which
+                    waits for QUIC (#225, #478)
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
                     dictionaries, Duration, UtcDateTime and JsonValue;
@@ -1339,7 +1445,7 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     parallelForEach, an array's and a range's parallel,
                     parallelModify parallelSort (§6.7),
                     ConcurrentDictionary (sharded)
-                    ConcurrentQueue (two-lock) ConcurrentStack,
+                    ConcurrentQueue (lock-free) ConcurrentStack,
                     CancellationTokenSource/CancellationToken (handlers,
                     linked, cancel(after:), withCancellation), Promise,
                     Continuation (checked; a leak traps in debug),
@@ -1578,8 +1684,11 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   keeps what the loggers made `with` it log, and a `Logger.Of<T>` made with
   it, under T's name; `FakeRandom`, a
   `RandomNumberGenerator` of the run's seed (`--seed` makes it again), another,
-  or a script, that keeps what it drew. There is no fake HTTP handler: the
-  library has no HttpClient yet.
+  or a script, that keeps what it drew; `FakeHttpHandler` (Sable.Net.Http), an
+  `HttpHandler` an `HttpClient` is given that sends nothing anywhere: it
+  answers as it was set up — a status, fields and a body, an error thrown, or
+  a closure's response, once or always, for the requests a method and URL
+  fit — and keeps the requests it was sent, their bodies read.
 - `expectPanic("text") { … }` and `expectExit(status) { … }` run their body in
   a process of its own, the test run again as far as there, and give how it
   ended. Where none can be started — `--in-process`, the interpreter, WASI —
@@ -2448,8 +2557,8 @@ console's and the kitty protocol's.
 
 `Sable.Diagnostics` has OpenTelemetry's API, in the library: what libraries and
 programs say of their work, and an exporter protocol for where it goes (the
-console exporter here; OTLP, Prometheus and the SDK are #249's, runtime
-counters #244's).
+console exporter here; OTLP, Prometheus and the SDK are #249's; the runtime's
+own counters are `RuntimeMetrics`, below).
 
 - **Nothing listening costs one load.** `Tracing.isListening` and
   `Metrics.isCollecting` read a cell of their own, by its address, with a
@@ -2473,6 +2582,89 @@ counters #244's).
   they are collected, to `maxSize` buckets and `maxScale`.
 - **Collection** is cumulative, from the first reader on; a reader exports
   when asked or every so often.
+### Runtime diagnostics
+
+What .NET's `EventSource`, `dotnet-counters`, `dotnet-trace` and
+`dotnet-gcdump` do, and what Xcode's memory graph does for Swift's cycles, for
+a reference-counted runtime (#244):
+
+- **Counters.** `MemoryStatistics` (Sable.Core) has the memory manager's
+  counts — allocations and frees, objects alive, bytes, retains and releases
+  (counted only while counting is on: `SABLE_STATS`, a benchmark's memory
+  pass, or a tool reading them), and the memory the process holds now and at
+  most, as the system says (`/proc/self/statm` and `VmHWM`, `task_info`, the
+  working set). `TaskStatistics` (Sable.Concurrency) has the executor's: tasks
+  spawned, alive, queued and asleep, workers, tasks stolen, and the
+  reactor's: its wakes, the sockets, pipes and events it watches, and the
+  tasks waiting for one. `RuntimeMetrics.observe(on:)` makes both a meter's
+  observable instruments.
+- **Events.** An `EventSource` writes named events with attributes to the
+  listeners in the program (`Events.addListener`; `InMemoryEventListener`
+  for a test) and, while a tool traces it, into a buffer the runtime keeps
+  (`runtime/diagnostics.c`) as lines of the Chrome trace format. With neither,
+  a write costs two loads. Unlike a log or a span, an event is for tools.
+  `@events("Shop.Checkout")` on a protocol of methods has Sable.Diagnostics'
+  generator write `<Name>Source`, which writes each call as an event — the
+  method's name, or its `@event("Name")`, and each parameter (Int, F64,
+  String, Bool) an attribute by its label — making the attributes only when
+  something listens: .NET's `[Event]` methods and `LoggerMessage`.
+- **The endpoint.** A program run with `SABLE_DIAGNOSTICS=1` listens, from its
+  start, on a Unix domain socket in the temporary directory
+  (`sable-diagnostics-<pid>.sock`, mode 0700, removed at exit) or a named pipe
+  (`\\.\pipe\sable-diagnostics-<pid>`, local clients only), answered by a
+  thread of its own, one command a connection: `counters`, `trace-start`,
+  `trace-stop`, `heap`. It is the standard runtime's (not the minimal one's),
+  and WASI has none: the program says so. `sable diag counters <pid>`
+  prints the counters (and `--refresh`), `sable diag trace <pid>` records the
+  events with samples of the counters into a file Perfetto and speedscope
+  open, and every thread's stack every few milliseconds into a speedscope
+  file: a thread of the program's own takes them while the trace runs
+  (`each_thread_frames`, the watchdog's: a signal to each thread on macOS
+  and Linux, a suspension on Windows), keeps their addresses, and names each
+  once as the trace stops; the samples of threads blocked in a wait are
+  left out of the flame graph unless `--all-threads`, `sable diag heap <pid>` the objects alive by type and their bytes —
+  kept only under `SABLE_CHECK_LEAKS`, the leak check's set — and with
+  `--retained` the objects that keep the most alive (`Heap.snapshot`), and
+  `sable diag tasks <pid>` every task alive as a tree, what each is doing or
+  suspended for (`SableTask.suspended`, kept as it suspends), the task it
+  waits for, and for one that waits, its async calls with the await each is
+  at — read only while it waits, as a running task's frames change under the
+  reader. `sable diag dump <pid>` keeps all of that at once in a file — the
+  counters, every thread's stack (`threads`), the task tree and the heap with
+  its retainers, each the endpoint's answer under a `== name` line after a
+  `sable-dump 1` header — and `sable diag analyze <file>` reads it back. It is
+  the program as Sable sees it, not the system's core dump: a debugger is for
+  that.
+- **Retained sizes.** A snapshot takes each object's bytes (its class's
+  size; a string's and an array's by what they hold), its strong
+  references, and a root for the objects nothing holds and for the first
+  made of each cycle nothing outside holds; dominators by Cooper, Harvey and
+  Kennedy's iteration give each object the bytes only it keeps alive, and
+  the depth-first walk from the root the way to it, field by field. It is
+  read with every allocation and free held at the set's lock, but other
+  threads' stores go on: right for a program at rest, rough for a busy one.
+- **Cycles.** `Heap.watch { … }` reports what its body made that outlives it:
+  by type, and each reference cycle among those objects, by Tarjan's
+  algorithm over the strong references the compiler's visitors give, written
+  from the object made first with the field of each step, and the reference
+  back to that first object — most often a child's to its parent — suggested
+  to be `weak` or `unowned`. The runtime numbers every object as it is made
+  while a watch is open (watches nest), as it already keeps the set of live
+  objects for `SABLE_CHECK_LEAKS`, whose report at exit is the same analysis
+  and suggests the same reference. `Heap.watch(backtraces: true)` and
+  `SABLE_CHECK_LEAKS=backtraces` also say where each object of a cycle was
+  made: a backtrace taken as each object is (`capture_frames`), the
+  runtime's own frames left out, named as a trap's are — by line in a build
+  with `-g`. `Sable.Testing`'s `expect(noLeaks:)` fails a test with the
+  report. The interpreter keeps the same numbers and finds
+  the same cycles, so both agree.
+- **Debuggers.** `Debugger.isAttached` and `Debugger.break()`; lldb's
+  formatters are `tools/lldb/sable_lldb.py` (docs/04), which the VS Code
+  extension's debug configuration loads. Objects in a cycle are shown to a
+  depth (`p` prints an expression's result to any), and the formatters read
+  a Windows program's metadata too, whose records hold addresses where
+  macOS's and Linux's hold distances.
+
 ### Pipes, local streams, shared memory and serial ports
 
 The operating system's own channels between processes (#239), over
@@ -2683,9 +2875,12 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   `NumberFormatter`. A message found by falling back is formatted by the
   locale it was found in, as Fluent's bundles do.
 - **Fallback.** `sk-SK` is looked for, then `sk`, then the default locale
-  and its language; a script stays until the language alone
-  (`zh-Hant-TW`, `zh-Hant`, `zh`). A message no locale has is its name, and
-  `LocalizedString.resourceNotFound` says so, as in .NET.
+  and those it falls back to, by the CLDR's parent locales
+  (`Locale.parent`, ICU's fallback): `es-MX`, `es-419`, `es`; `en-AU`,
+  `en-001`, `en`; a script not the language's own falls back to the
+  default, not to the language (`zh-Hant-TW`, `zh-Hant`). A message no
+  locale has is its name, and `LocalizedString.resourceNotFound` says so,
+  as in .NET.
 - **Typed accessors.** `@localizable(defaultLocale: "en")` on an empty
   struct or enum, with the resource directory in the package's
   `[generators] inputs`, has the module's generator write a static function
@@ -2699,9 +2894,7 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   scanner of its own, as a generator imports no other module (docs/08 §8.5).
 - **What is not here**: the HTTP middleware (there is no HTTP server yet;
   `RequestLocalization` decides from the values a request has), Fluent's
-  isolation marks around placeables, `DATETIME`, and the CLDR's parent
-  locales other than by truncation (`es-MX` falls back to `es`, not
-  `es-419`).
+  isolation marks around placeables, and `DATETIME`.
 
 ### Hosting
 
@@ -2995,6 +3188,17 @@ other libraries, differ:
   32 at once; one whose task was cancelled or ran out of time is left to end
   by itself, and the program's end does not wait for it.
 - *SIGPIPE* is never raised and every descriptor is closed on exec.
+- *WASI.* `wasm32-wasip2`, a component, has wasi:sockets' TCP and UDP, through
+  wasi-libc's POSIX calls, if the engine gives it the network
+  (`wasmtime run -S inherit-network=y,allow-ip-name-lookup=y`, as `sable run`
+  and `sable test` do); its reactor is poll() over wasi:io's pollables, made
+  edge-triggered by reporting a direction once until a call finds it would
+  block. An IPv6 socket there takes IPv6 alone, and every listener takes its
+  port again past TIME_WAIT. wasi-libc has no `recvmsg`, so a datagram is
+  received whole into the runtime's own 64 KiB and cut to what was asked,
+  which says whether it was. Unix sockets, multicast, broadcast, linger,
+  `sharePort` and `shareAddress` are Unsupported there; preview 1 (`wasm32-wasi`,
+  `wasm32-wasip1-threads`) opens no socket at all.
 
 `IoError` says why, in cases the systems' codes are sorted into.
 
@@ -3444,7 +3648,8 @@ recover at the task boundary.
   whichever worker looks for work serves. `SABLE_WORKERS` sets the size;
   0 runs every task on the main thread, in a deterministic order. (See
   docs/04, "Async, as implemented".)
-- An I/O reactor — kqueue, epoll, or an I/O completion port — which the
+- An I/O reactor — kqueue, epoll, an I/O completion port, or poll() for
+  WASI preview 2's sockets — which the
   parked worker waits in until the earliest timer: a task waiting for a
   socket, a child's pipe, its end or a signal suspends, and no worker blocks. Work that must block runs on a
   blocking pool (`Task.blocking`). (See docs/04, "Async, as implemented".)
@@ -3488,6 +3693,20 @@ recover at the task boundary.
   A task waiting for a lower-priority one escalates it, what it waits for
   and its children, so it does not invert; one waiting for an actor
   escalates the task holding it.
+
+- **Epochs** (runtime/epochs.c) free what a lock-free collection unlinked
+  once no thread can be reading it, as Rust's crossbeam-epoch does: an
+  operation pins its thread (`Runtime.epochPin`, a store and a fence on the
+  thread's own state) before it loads the collection's shared pointers, and
+  unpins with no suspension between; a block of raw memory unlinked is
+  retired with the global epoch of then; the epoch moves on only once every
+  pinned thread has pinned in it, and a block is freed two epochs on. Every
+  so many pins a thread frees what has waited long enough.
+  `MemoryStatistics`' `blocksRetired` and `blocksReclaimed`, and
+  `SABLE_STATS`, count them. `ConcurrentQueue` is a list of ring segments
+  (.NET's design, Vyukov's ring), each slot claimed by one compare-and-swap,
+  a lock taken only to append a segment, the segments left behind retired
+  so. The interpreter, one thread, frees what was retired as it unpins.
 
 ### Threads, locals and parallel loops
 

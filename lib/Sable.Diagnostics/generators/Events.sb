@@ -1,0 +1,131 @@
+module DiagnosticsGenerators
+
+import Sable.Generators
+import Sable.Text
+
+// '@events("Source.Name")' on a protocol of methods: '<Name>Source', a
+// final class that conforms to it and writes each call as an event of an
+// EventSource of that name — the method's name the event's (or its
+// '@event("Name")'), each parameter an attribute by its label (or its name
+// where it has none) — the attributes made only when something listens.
+// .NET's [EventSource] with its [Event] methods, and its LoggerMessage
+// generator, which writes the bodies.
+@generator("events", members: ["event"])
+fn events(_ declaration: Declaration, into output: inout Output) {
+    let name = declaration.qualifiedName
+    if declaration.keyword != "protocol" {
+        output.error("'@events' writes the events of a protocol's methods; '\(name)' is a \(declaration.keyword)", at: declaration.location)
+        return
+    }
+
+    guard let attribute = declaration.attribute(named: "events"), let sourceName = attribute.string(named: "") else {
+        output.error("'@events' is given the source's name as a string: '@events(\"Shop.Checkout\")'", at: declaration.location)
+        return
+    }
+
+    if !declaration.typeParameters.isEmpty {
+        output.error("'@events' writes the events of a protocol with no generic parameters; '\(name)' has them", at: declaration.location)
+        return
+    }
+
+    var wrong = false
+    for property in declaration.properties {
+        output.error("'\(name)' cannot be an event source: '\(property.name)' is a \(property.keyword == "associatedtype" ? "associated type" : "property"), and each requirement is to be an event's method", at: property.location)
+        wrong = true
+    }
+
+    for method in declaration.methods {
+        if let why = problem(of: method) {
+            output.error("'\(name)' cannot be an event source: \(why)", at: method.location)
+            wrong = true
+        }
+    }
+
+    if wrong {
+        return
+    }
+
+    let source = declaration.name + "Source"
+    let access = declaration.isPublic ? "public " : ""
+    let body = TextBuilder()
+    body.appendLine("import Sable.Diagnostics")
+    body.appendLine()
+    body.appendLine("/// The events of '\(name)', which '@events' wrote: each call written to")
+    body.appendLine("/// the EventSource \"\(escaped(sourceName))\", for its listeners and a tool tracing the")
+    body.appendLine("/// program.")
+    body.appendLine("@immutable")
+    body.appendLine("\(access)final class \(source): \(name) {")
+    body.appendLine("    /// Where the events are written.")
+    body.appendLine("    \(access)let source: EventSource")
+    body.appendLine()
+    body.appendLine("    \(access)init() {")
+    body.appendLine("        source = EventSource(\"\(escaped(sourceName))\")")
+    body.appendLine("    }")
+    body.appendLine()
+    body.appendLine("    /// Whether an event written now would go anywhere.")
+    body.appendLine("    \(access)var isEnabled: Bool => source.isEnabled")
+    for method in declaration.methods {
+        let event = method.attribute(named: "event")?.string(named: "") ?? method.name
+        var parameters: String[>..] = []
+        var attributes: String[>..] = []
+        for parameter in method.parameters {
+            let label = parameter.label.isEmpty ? "_ " : parameter.label == parameter.name ? "" : "\(parameter.label) "
+            parameters.append("\(label)\(parameter.name): \(parameter.type)")
+            let key = parameter.label.isEmpty ? parameter.name : parameter.label
+            attributes.append("KeyValue(\"\(escaped(key))\", \(parameter.name))")
+        }
+
+        body.appendLine()
+        body.appendLine("    \(access)fn \(method.name)(\(parameters.joined(separator: ", "))) {")
+        body.appendLine("        if source.isEnabled {")
+        body.appendLine("            source.write(\"\(escaped(event))\", [\(attributes.joined(separator: ", "))])")
+        body.appendLine("        }")
+        body.appendLine("    }")
+    }
+
+    body.appendLine("}")
+    let file = declaration.moduleName.replacing(".", with: "_") + "_" + name.replacing(".", with: "_")
+    output.add(file: "\(file).events.sb", body.build())
+}
+
+// What keeps a requirement from being an event's method, if anything.
+fn problem(of method: Member) -> String? {
+    if method.keyword != "fn" {
+        return "it requires \(method.keyword == "init" ? "an initialiser" : method.keyword == "operator" ? "the operator '\(method.name)'" : "a subscript")"
+    }
+
+    if method.isStatic {
+        return "'\(method.name)' is static"
+    }
+
+    if method.isAsync || method.isThrowing || method.isMutating {
+        return "'\(method.name)' is \(method.isAsync ? "async" : method.isThrowing ? "throwing" : "mutating"): an event is written, and nothing waits, throws or changes"
+    }
+
+    if method.returned != none {
+        return "'\(method.name)' returns a value: an event's method returns nothing"
+    }
+
+    if !method.typeParameters.isEmpty {
+        return "'\(method.name)' is generic"
+    }
+
+    for parameter in method.parameters {
+        if !parameter.modifier.isEmpty && parameter.modifier != "borrowing" {
+            return "the parameter '\(parameter.name)' of '\(method.name)' is '\(parameter.modifier)'"
+        }
+
+        let type = parameter.resolved
+        let attribute = type.moduleName == "Sable.Core" && (type.name == "Int" || type.name == "F64" || type.name == "String" || type.name == "Bool")
+        if parameter.isVariadic || !attribute {
+            return "the parameter '\(parameter.name)' of '\(method.name)' is \(parameter.isVariadic ? "variadic" : "a \(parameter.type)"): an event's attributes are Int, F64, String and Bool"
+        }
+    }
+
+    return none
+}
+
+// Text as a string literal holds it.
+fn escaped(_ text: String) -> String {
+    return text.replacing("\\", with: "\\\\").replacing("\"", with: "\\\"")
+}

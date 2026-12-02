@@ -3,7 +3,8 @@
 # -fsanitize=thread, and the program's own functions instrumented too (its
 # IR's definitions marked sanitize_thread), linked and run with
 # SABLE_CHECK_LEAKS set. Prints each program's reports' summaries; nothing
-# but the program's own output means no race was seen.
+# but the program's own output means no race was seen. Fails when a program
+# does, or reports a race or a leak (CI's tsan job).
 #
 #   tools/tsan/run.sh benchmarks/concurrency/*/*.sb examples/04-async-service.sb
 set -euo pipefail
@@ -25,14 +26,16 @@ for program in "$@"; do
     name="$(basename "$program" .sb)"
     "$sable" build "$program" --emit llvm-ir > "$out/$name.ll"
     sed -E 's/^(define .*\)[^{]*) \{$/\1 sanitize_thread {/' "$out/$name.ll" > "$out/$name.tsan.ll"
-    "$cc" -O1 -fsanitize=thread -Wno-override-module "$out/$name.tsan.ll" "$out/runtime.o" -o "$out/$name"
+    "$cc" -O1 -fsanitize=thread -Wno-override-module "$out/$name.tsan.ll" "$out/runtime.o" -lm -ldl -pthread -o "$out/$name"
     echo "== $program"
     if ! SABLE_CHECK_LEAKS=1 "$out/$name" > "$out/$name.out" 2> "$out/$name.err"; then
+        echo "$program failed:"
+        tail -n 20 "$out/$name.err"
         status=1
     fi
 
     grep -E "SUMMARY|leaked" "$out/$name.err" | sort | uniq -c || true
-    if grep -q "SUMMARY" "$out/$name.err"; then
+    if grep -qE "SUMMARY|leaked" "$out/$name.err"; then
         status=1
     fi
 done

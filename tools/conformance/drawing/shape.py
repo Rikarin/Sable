@@ -158,8 +158,15 @@ class Sfnt:
         return bytes(out + body)
 
 
+# The characters of Arabic's blocks of every script (Common in Scripts.txt),
+# as OpenTypeShaper.sb's arabicCommon has them.
+ARABIC_COMMON = {0x605, 0x60C, 0x61B, 0x61F, 0x640, 0x6DD, 0x8E2, 0xFD3E, 0xFD3F, 0xFEFF}
+
+
 def right_to_left(code):
     """Whether the character is of a script written right to left."""
+    if code in ARABIC_COMMON:
+        return False
     return any(low <= code <= high for low, high in [(0x591, 0x8FF), (0xFB1D, 0xFDFF), (0xFE70, 0xFEFF),
                                                       (0x10800, 0x10FFF), (0x1E800, 0x1EEFF)])
 

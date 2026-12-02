@@ -1149,3 +1149,94 @@ static bool protocol_counters(int protocol, int64_t counters[8]) {
     return true;
 }
 #endif
+
+// ---- The diagnostics endpoint ----------------------------------------------
+
+// A Unix domain socket in the temporary directory, named for the process,
+// that only its user may connect to: 'sable diag' finds it by the pid.
+static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size) {
+    char *directory = temporary_directory();
+    if (directory == NULL) {
+        return -1;
+    }
+
+    int written = snprintf(path, size, "%s/sable-diagnostics-%lld.sock", directory, (long long)pid);
+    free(directory);
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    if (written < 0 || (size_t)written >= size || (size_t)written >= sizeof address.sun_path) {
+        return -1;
+    }
+
+    memcpy(address.sun_path, path, (size_t)written + 1);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener < 0) {
+        return -1;
+    }
+
+    fcntl(listener, F_SETFD, FD_CLOEXEC);
+    unlink(path);
+    mode_t mask = umask(077);
+    bool bound = bind(listener, (struct sockaddr *)&address, sizeof address) == 0;
+    umask(mask);
+    if (!bound || listen(listener, 4) != 0) {
+        close(listener);
+        return -1;
+    }
+
+    return listener;
+}
+
+static intptr_t diagnostics_accept(intptr_t listener) {
+    int connection;
+    do {
+        connection = accept((int)listener, NULL, NULL);
+    } while (connection < 0 && errno == EINTR);
+    if (connection >= 0) {
+        fcntl(connection, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+        int on = 1;
+        setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+    }
+
+    return connection;
+}
+
+static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size) {
+    ssize_t got;
+    do {
+        got = recv((int)connection, bytes, size, 0);
+    } while (got < 0 && errno == EINTR);
+    return got;
+}
+
+static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size) {
+#ifdef MSG_NOSIGNAL
+    int flags = MSG_NOSIGNAL;
+#else
+    int flags = 0;
+#endif
+    while (size > 0) {
+        ssize_t sent = send((int)connection, bytes, size, flags);
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+
+        if (sent <= 0) {
+            return false;
+        }
+
+        bytes += sent;
+        size -= (size_t)sent;
+    }
+
+    return true;
+}
+
+static void diagnostics_hang_up(intptr_t connection) {
+    close((int)connection);
+}
+
+static void diagnostics_unlisten(const char *path) {
+    unlink(path);
+}

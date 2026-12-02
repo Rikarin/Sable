@@ -1,0 +1,275 @@
+module Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.Net
+import Sable.Time
+
+/// A cookie a server set (RFC 6265 §4.1): its name and value, and where
+/// and until when it is sent back.
+@derive(Equatable, Debug)
+public struct Cookie: Sendable {
+    public var name: String
+    public var value: String
+
+    /// The host it is sent to, and, unless `hostOnly`, the hosts under it.
+    public var domain: String
+
+    /// Whether it goes to its domain alone, not to the hosts under it: a
+    /// cookie set without a Domain attribute.
+    public var hostOnly: Bool
+
+    /// The path it is sent under.
+    public var path: String
+
+    /// When it expires; none for one of the session, kept until the jar is.
+    public var expires: UtcDateTime?
+
+    /// Whether it is sent over TLS alone.
+    public var secure: Bool
+
+    /// Whether it was set HttpOnly: a client of HTTP sends it as any other.
+    public var httpOnly: Bool
+
+    public init(name: String, value: String, domain: String, path: String = "/", hostOnly: Bool = true, expires: UtcDateTime? = none, secure: Bool = false, httpOnly: Bool = false) {
+        self.name = name
+        self.value = value
+        self.domain = domain
+        self.path = path
+        self.hostOnly = hostOnly
+        self.expires = expires
+        self.secure = secure
+        self.httpOnly = httpOnly
+    }
+}
+
+/// The cookies servers set, kept and sent back as a browser does
+/// (RFC 6265): an `HttpClientHandler` given one stores what each
+/// response's `Set-Cookie` fields say and sends each request the
+/// cookies of its URL. It is shared by the tasks that use it.
+///
+/// ```sable
+/// let jar = CookieJar(time: { UtcDateTime.fromUnix(0) })
+/// let site = try! Url.parse("https://example.com/shop/cart")
+/// jar.store("id=42; Path=/shop; Secure; HttpOnly", from: site)
+/// jar.store("theme=dark; Domain=example.com; Path=/", from: site)
+/// assert(jar.header(for: try! Url.parse("https://www.example.com/")) == "theme=dark")
+/// assert(jar.header(for: site) == "id=42; theme=dark")
+/// assert(jar.header(for: try! Url.parse("http://example.com/shop")) == "theme=dark")
+/// jar.store("id=; Max-Age=0; Path=/shop", from: site)
+/// assert(jar.cookies.count == 1)
+/// ```
+@immutable
+public final class CookieJar {
+    let kept: Mutex<Cookie[>..]> = Mutex([])
+    let time: () -> UtcDateTime
+
+    /// A jar that tells expiry by the time the closure gives: the system's
+    /// by default.
+    public init(time: @escaping @Sendable () -> UtcDateTime = { UtcDateTime.now() }) {
+        self.time = time
+    }
+
+    /// Every cookie not yet expired.
+    public var cookies: Cookie[>..] {
+        get {
+            let now = time()
+            return kept.withLock { all in
+                var live: Cookie[>..] = []
+                for cookie in all {
+                    if let expires = cookie.expires {
+                        if expires <= now {
+                            continue
+                        }
+                    }
+
+                    live.append(cookie)
+                }
+
+                return live
+            }
+        }
+    }
+
+    /// Every cookie thrown away.
+    public fn clear() {
+        kept.withLock { $0 = [] }
+    }
+
+    /// The cookie kept, in the place of one of its name, domain and path.
+    public fn add(_ cookie: Cookie) {
+        kept.withLock { all in
+            var next: Cookie[>..] = []
+            for other in all {
+                if !(other.name == cookie.name && other.domain == cookie.domain && other.path == cookie.path) {
+                    next.append(other)
+                }
+            }
+
+            next.append(cookie)
+            all = next
+        }
+    }
+
+    /// What a `Set-Cookie` field of a response from the URL says, kept: a
+    /// cookie whose domain is not the URL's host or above it is not, nor
+    /// a Secure one set over cleartext; an expired one removes the one it
+    /// names.
+    public fn store(_ setCookie: String, from url: Url) {
+        let parts = setCookie.split(';')
+        if parts.isEmpty {
+            return
+        }
+
+        let pair = parts[0]
+        guard let equals = pair.firstIndex(of: '=') else {
+            return
+        }
+
+        let name = pair[..<equals].trimmed().toString()
+        let value = pair[pair.index(after: equals)...].trimmed().toString()
+        if name.isEmpty {
+            return
+        }
+
+        let host = url.hostname.asciiLowercased()
+        var cookie = Cookie(name: name, value: value, domain: host, path: CookieJar.defaultPath(url))
+        let now = time()
+        var i = 1
+        while i < parts.count {
+            let attribute = parts[i]
+            i += 1
+            var key = attribute.trimmed().toString()
+            var argument = ""
+            if let at = attribute.firstIndex(of: '=') {
+                key = attribute[..<at].trimmed().toString()
+                argument = attribute[attribute.index(after: at)...].trimmed().toString()
+            }
+
+            match key.asciiLowercased() {
+                case "domain" => {
+                    var domain = argument.asciiLowercased()
+                    if domain.hasPrefix(".") {
+                        domain = domain[domain.index(after: domain.startIndex)...].toString()
+                    }
+
+                    if domain.isEmpty {
+                        continue
+                    }
+
+                    if host != domain && !host.hasSuffix("." + domain) {
+                        return
+                    }
+
+                    cookie.domain = domain
+                    cookie.hostOnly = false
+                }
+                case "path" => {
+                    if argument.hasPrefix("/") {
+                        cookie.path = argument
+                    }
+                }
+                case "max-age" => {
+                    if let seconds = try? Int.parse(argument) {
+                        cookie.expires = seconds <= 0 ? UtcDateTime.fromUnix(0) : now.adding(Duration.seconds(seconds))
+                    }
+                }
+                case "expires" => {
+                    if cookie.expires == none {
+                        if let date = try? OffsetDateTime.parseRfc2822(argument.replacing("-", with: " ")) {
+                            cookie.expires = date.instant
+                        }
+                    }
+                }
+                case "secure" => {
+                    cookie.secure = true
+                }
+                case "httponly" => {
+                    cookie.httpOnly = true
+                }
+                default => { }
+            }
+        }
+
+        if cookie.secure && url.scheme != "https" && url.scheme != "wss" {
+            return
+        }
+
+        if let expires = cookie.expires {
+            if expires <= now {
+                kept.withLock { all in
+                    var next: Cookie[>..] = []
+                    for other in all {
+                        if !(other.name == cookie.name && other.domain == cookie.domain && other.path == cookie.path) {
+                            next.append(other)
+                        }
+                    }
+
+                    all = next
+                }
+
+                return
+            }
+        }
+
+        add(cookie)
+    }
+
+    /// The path a cookie set without one is sent under: the URL's, to its
+    /// last '/' (RFC 6265 §5.1.4).
+    static fn defaultPath(_ url: Url) -> String {
+        let path = url.path
+        if !path.hasPrefix("/") {
+            return "/"
+        }
+
+        guard let slash = path.lastIndex(of: '/') else {
+            return "/"
+        }
+
+        if slash == path.startIndex {
+            return "/"
+        }
+
+        return path[..<slash].toString()
+    }
+
+    /// The cookies sent with a request to the URL: of its host or a domain
+    /// above it, under its path, secure ones over TLS alone, those of the
+    /// longest paths first.
+    public fn cookies(for url: Url) -> Cookie[>..] {
+        let host = url.hostname.asciiLowercased()
+        let path = url.path.isEmpty ? "/" : url.path
+        let secure = url.scheme == "https" || url.scheme == "wss"
+        var matched: Cookie[>..] = []
+        for cookie in cookies {
+            let domainMatches = cookie.hostOnly ? host == cookie.domain : (host == cookie.domain || host.hasSuffix("." + cookie.domain))
+            if !domainMatches || (cookie.secure && !secure) {
+                continue
+            }
+
+            let pathMatches = path == cookie.path || (path.hasPrefix(cookie.path) && (cookie.path.hasSuffix("/") || path.utf8Bytes()[cookie.path.utf8Bytes().count] == 0x2F))
+            if pathMatches {
+                matched.append(cookie)
+            }
+        }
+
+        matched.sort { $0.path.utf8Bytes().count > $1.path.utf8Bytes().count }
+        return matched
+    }
+
+    /// The `Cookie` field's value for a request to the URL; none if no
+    /// cookie goes with it.
+    public fn header(for url: Url) -> String? {
+        let matched = cookies(for: url)
+        if matched.isEmpty {
+            return none
+        }
+
+        var pairs: String[>..] = []
+        for cookie in matched {
+            pairs.append(cookie.name + "=" + cookie.value)
+        }
+
+        return pairs.joined(separator: "; ")
+    }
+}

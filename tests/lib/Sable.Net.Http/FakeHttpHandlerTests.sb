@@ -1,0 +1,126 @@
+module FakeHttpHandlerTests
+
+// FakeHttpHandler and RetryHandler (Sable.Net.Http), tested with '@test':
+// run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+
+@test
+fn answersAreGivenInOrderAndRequestsKept() async throws {
+    let fake = FakeHttpHandler()
+    var headers = HttpHeaders()
+    headers.add("ETag", "\"1\"")
+    let bytes: U8[>..] = [1, 2]
+    fake.respond(.ok, headers: headers, bytes: bytes)
+    fake.respond(.created, text: "made", to: .post, url: "https://example.com/items")
+    expect(fake.pendingCount == 2)
+    let client = HttpClient(fake)
+    let first = try await client.get("https://example.com/a")
+    expect(first.headers["etag"] == "\"1\"" && try await first.body.bytes() == [1, 2])
+    expect(first.url?.path == "/a")
+    let made = try await client.post("https://example.com/items", body: HttpBody(text: "pen"))
+    expect(made.status == .created && made.contentType == "text/plain; charset=utf-8")
+    expect(fake.pendingCount == 0)
+    let requests = fake.requests
+    expect(requests.count == 2)
+    expect(try await requests[1].body!.text() == "pen")
+    expect(try await fake.requests[1].body!.text() == "pen")
+}
+
+@test
+fn aRequestNoAnswerFitsThrows() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, to: .get, url: "/only")
+    let client = HttpClient(fake)
+    await expectThrows(saying: "the request cannot be sent: the fake handler has no answer for GET https://example.com/other") {
+        _ = try await client.get("https://example.com/other")
+    }
+    await expectThrows { _ = try await client.delete("https://example.com/only") }
+    expect(fake.pendingCount == 1)
+}
+
+@test
+fn errorsAreThrownAsSetUp() async {
+    let fake = FakeHttpHandler()
+    fake.fail(with: .Io(.ConnectionRefused(address: "x")), always: true)
+    let client = HttpClient(fake)
+    await expectThrows(saying: "'x' refused the connection") { _ = try await client.get("https://example.com/") }
+    await expectThrows(saying: "'x' refused the connection") { _ = try await client.get("https://example.com/") }
+}
+
+@test
+fn aComputedAnswerSeesTheRequest() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(always: true) { request in
+        var response = HttpResponse(.ok, body: HttpBody(text: request.headers["X-Id"] ?? "none"))
+        response.url = try! Url.parse("https://elsewhere.test/")
+        return response
+    }
+
+    var headers = HttpHeaders()
+    headers.add("X-Id", "7")
+    let client = HttpClient(fake, defaultHeaders: headers)
+    let response = try await client.get("https://example.com/")
+    expect(try await response.body.text() == "7")
+    expect(response.url?.hostname == "elsewhere.test")
+    var own = HttpHeaders()
+    own.add("X-Id", "8")
+    expect(try await (try await client.get("https://example.com/", headers: own)).body.text() == "8")
+}
+
+@test
+fn aRequestIsRetriedAsThePolicySays() async throws {
+    let fake = FakeHttpHandler()
+    fake.fail(with: .Io(.TimedOut))
+    fake.respond(.tooManyRequests)
+    fake.respond(.ok, text: "done")
+    let clock = TestClock()
+    let retrying = RetryHandler(fake, clock: clock)
+    let client = HttpClient(retrying, timeout: none)
+    let asking = Task.spawn { try? await client.getText("https://example.com/") }
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: Duration.seconds(1))
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: Duration.seconds(2))
+    expect(await asking.value == "done")
+    expect(fake.requests.count == 3)
+}
+
+@test
+fn theStandardPolicyStopsWhereItShould() {
+    expect(RetryHandler.standard(1, .Ok(.ok)) == .Stop)
+    expect(RetryHandler.standard(1, .Ok(.serviceUnavailable)) == .RetryAfter(Duration.seconds(1)))
+    expect(RetryHandler.standard(3, .Ok(.badGateway)) == .RetryAfter(Duration.seconds(4)))
+    expect(RetryHandler.standard(4, .Ok(.badGateway)) == .Stop)
+    expect(RetryHandler.standard(1, .Err(.Io(.TimedOut))) == .RetryAfter(Duration.seconds(1)))
+    expect(RetryHandler.standard(1, .Err(.Decode("x"))) == .Stop)
+}
+
+@test
+fn aBodyOfAStreamIsNotRetried() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.serviceUnavailable)
+    fake.respond(.ok)
+    let client = HttpClient(RetryHandler(fake, policy: { _, _ in .RetryAfter(Duration.zero) }))
+    let pipe = Pipe()
+    try await pipe.writer.write([1])
+    await pipe.writer.complete()
+    let response = try await client.post("https://example.com/", body: HttpBody(stream: pipe.reader))
+    expect(response.status == .serviceUnavailable)
+    expect(fake.requests.count == 1)
+}
+
+@test
+fn aRetriedErrorThatStaysIsThrown() async {
+    let fake = FakeHttpHandler()
+    fake.fail(with: .Io(.TimedOut), always: true)
+    let client = HttpClient(RetryHandler(fake, policy: { attempt, _ in attempt < 2 ? .RetryAfter(Duration.zero) : .Stop }))
+    await expectThrows(saying: "it took too long") { _ = try await client.get("https://example.com/") }
+    expect(fake.requests.count == 2)
+}

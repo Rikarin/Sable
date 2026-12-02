@@ -442,34 +442,37 @@ public sealed class TestRunnerTests {
         }
     }
 
-    [Fact]
-    public void TheLibrarysOwnTestsPass() {
+    // Each module's tests are one program, as tools/stdlib-coverage.sh
+    // builds them: tests/lib/<Module>/<Type>Tests.sb, every file of it. A
+    // directory with no Sable files in it, such as the target/ a local
+    // 'sable test --coverage' leaves, is not a module. A case per module:
+    // all of them in one test took most of the 30 minutes CI lets a test
+    // run before it is taken for hung.
+    public static TheoryData<string> LibraryModules() {
+        var directory = Path.Combine(Root, "tests/lib");
+        Assert.Empty(Directory.GetFiles(directory, "*.sb"));
+        var modules = Directory.GetDirectories(directory)
+            .Where(static d => Directory.EnumerateFiles(d, "*.sb", SearchOption.AllDirectories).Any())
+            .Select(static d => Path.GetFileName(d))
+            .Order(StringComparer.Ordinal)
+            .ToList();
+        Assert.NotEmpty(modules);
+        return [..modules];
+    }
+
+    [Theory]
+    [MemberData(nameof(LibraryModules))]
+    public void TheLibrarysOwnTestsPass(string module) {
         if (!CanBuild) {
             return;
         }
 
-        // Each module's tests are one program, as tools/stdlib-coverage.sh
-        // builds them: tests/lib/<Module>/<Type>Tests.sb, every file of it.
-        // A directory with no Sable files in it, such as the target/ a local
-        // 'sable test --coverage' leaves, is not a module.
-        var modules = Directory.GetDirectories(Path.Combine(Root, "tests/lib"))
-            .Where(static d => Directory.EnumerateFiles(d, "*.sb", SearchOption.AllDirectories).Any())
-            .Order(StringComparer.Ordinal)
-            .ToList();
-        Assert.NotEmpty(modules);
-        Assert.Empty(Directory.GetFiles(Path.Combine(Root, "tests/lib"), "*.sb"));
-        // Every module is run, and what failed said of all of them together.
-        var failed = new List<string>();
-        foreach (var module in modules) {
-            var files = Directory.GetFiles(module, "*.sb", SearchOption.AllDirectories).Order(StringComparer.Ordinal).ToList();
-            // Each test in a process of its own, as 'sable test' runs them:
-            // one that hangs fails by its name rather than holding this one.
-            var run = NativeEach([..files.Select(f => new SourceText(File.ReadAllText(f), Path.GetRelativePath(Root, f).Replace('\\', '/')))], TimeSpan.FromSeconds(60));
-            if (run.ExitCode != 0 || run.Stderr != "" || !Regex.IsMatch(run.Stdout, @"test result: ok\. \d+ passed; 0 failed; (\d+ skipped; )?0 filtered out")) {
-                failed.Add(module + "\n" + run.Stdout + run.Stderr);
-            }
-        }
-
-        Assert.True(failed.Count == 0, string.Join("\n", failed));
+        var files = Directory.GetFiles(Path.Combine(Root, "tests/lib", module), "*.sb", SearchOption.AllDirectories).Order(StringComparer.Ordinal).ToList();
+        // Each test in a process of its own, as 'sable test' runs them: one
+        // that hangs fails by its name rather than holding this one.
+        var run = NativeEach([..files.Select(f => new SourceText(File.ReadAllText(f), Path.GetRelativePath(Root, f).Replace('\\', '/')))], TimeSpan.FromSeconds(60));
+        Assert.True(
+            run.ExitCode == 0 && run.Stderr == "" && Regex.IsMatch(run.Stdout, @"test result: ok\. \d+ passed; 0 failed; (\d+ skipped; )?0 filtered out"),
+            module + "\n" + run.Stdout + run.Stderr);
     }
 }

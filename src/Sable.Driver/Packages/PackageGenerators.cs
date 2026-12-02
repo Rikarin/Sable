@@ -57,7 +57,7 @@ public static class PackageGenerators {
             }
 
             var library = package.Package.LibrarySources().ToHashSet(StringComparer.Ordinal);
-            return [..files.Distinct(StringComparer.Ordinal).Select(f => new PackageFile(PackageBuilder.Parse(graph, package, f, optimise), f, library.Contains(f)))];
+            return [..files.Distinct(StringComparer.Ordinal).Select(f => new PackageFile(PackageBuilder.Deferred(graph, package, f, optimise), f, library.Contains(f)))];
         }, package => {
             IEnumerable<string> files = package.Package.LibrarySources();
             if (package.Name == member) {
@@ -65,7 +65,7 @@ public static class PackageGenerators {
             }
 
             return files.Any(static f => File.Exists(f) && LibraryGenerators.MayImport(File.ReadAllText(f)));
-        });
+        }) { Keeps = $"optimise={optimise}" };
         if (!engine.HasGenerators) {
             return GeneratedSources.None;
         }
@@ -98,6 +98,7 @@ public static class PackageGenerators {
             RemoveStale(GeneratedDirectory(graph.Workspace, package.Name), written);
         }
 
+        timings?.Count("packages' generated files kept", engine.Kept);
         return new(byOrigin, [..errors.Distinct()], [..warnings.Distinct()]);
     }
 
@@ -175,7 +176,8 @@ public static class PackageGenerators {
         IReadOnlyList<SyntaxTree> Trees,
         IReadOnlyList<SyntaxTree> Library,
         IReadOnlyDictionary<SyntaxTree, string> Paths,
-        IReadOnlyList<string> Problems);
+        IReadOnlyList<string> Problems,
+        string Key);
 
     /// <summary>
     ///     Runs each package's generators after its dependencies', so that its
@@ -201,6 +203,18 @@ public static class PackageGenerators {
 
         /// <summary>Whether any package the member compiles with has generators: if none does, there is nothing to run.</summary>
         public bool HasGenerators { get; }
+
+        /// <summary>
+        ///     For a build, what else its runs depend on (how its files are
+        ///     parsed): a package's run is then kept, by the key of all it is
+        ///     given, and one given the same is not run — none of its files
+        ///     parsed (<see cref="GeneratorRuns" />). Null for the editor's,
+        ///     whose files change as they are typed.
+        /// </summary>
+        public string? Keeps { get; init; }
+
+        /// <summary>How many packages' runs were taken from what was kept.</summary>
+        public int Kept { get; private set; }
 
         GeneratorSet? SetOf(string name) {
             if (!_sets.TryGetValue(name, out var set)) {
@@ -233,13 +247,35 @@ public static class PackageGenerators {
             var visible = names.Distinct(StringComparer.Ordinal).Select(SetOf).OfType<GeneratorSet>()
                 .Concat(LibraryGenerators.VisibleTo(files.Select(static f => f.Tree))).ToList();
             var problems = new List<string>();
+            var inputs = Inputs(package, problems);
+            var key = IncrementalBuild.Hash(string.Join("\n", [
+                "package-generators-1", Keeps ?? "", name,
+                ..visible.Select(static s => s.Key),
+                ..files.Select(static f => $"{f.Tree.Text.FileName}\n{f.IsLibrary}\n{IncrementalBuild.Hash(f.Tree.Text.Text)}"),
+                ..inputs.Select(static i => $"{i.Path}\n{IncrementalBuild.Hash(i.Text)}"),
+                .._graph.Closure(name, own && _dev).Where(p => p.Name != name).Select(p => _done[p.Name].Key),
+            ]));
             var result = GenerationResult.Empty;
             if (visible.Count > 0) {
-                result = SourceGenerators.Run(new GenerationInput(name, visible, [..files.Select(static f => f.Tree)]) {
-                    References = references,
-                    Dependencies = dependencies,
-                    Inputs = Inputs(package, problems),
-                });
+                var kept = Keeps is not null && problems.Count == 0 ? GeneratorRuns.ReadPackage(key) : null;
+                if (kept is not null && kept.Files.All(f => f.Origin >= 0 && f.Origin < files.Count)) {
+                    result = new([..kept.Files.Select(f => new GeneratedFile(files[f.Origin].Tree, f.Generator, f.Name, f.Text))], []);
+                    Kept++;
+                } else {
+                    result = SourceGenerators.Run(new GenerationInput(name, visible, [..files.Select(static f => f.Tree)]) {
+                        References = references,
+                        Dependencies = dependencies,
+                        Inputs = inputs,
+                    });
+
+                    // Only a run that reported nothing: what it said is said again by running it.
+                    if (Keeps is not null && problems.Count == 0 && result.Diagnostics.Count == 0) {
+                        var index = files.Select(static (f, i) => (f.Tree, i)).ToDictionary(static p => p.Tree, static p => p.i);
+                        if (result.Files.All(f => index.ContainsKey(f.Origin))) {
+                            GeneratorRuns.WritePackage(key, new([..result.Files.Select(f => new GeneratorRuns.PackageFile(index[f.Origin], f.Generator, f.FileName, f.Text))]));
+                        }
+                    }
+                }
             }
 
             var written = new List<(GeneratedFile, string)>();
@@ -250,14 +286,14 @@ public static class PackageGenerators {
                 var path = Path.Combine(GeneratedDirectory(_graph.Workspace, name), file.Generator, file.FileName);
                 Write(path, file.Text);
                 written.Add((file, path));
-                var tree = SyntaxTree.Parse(new SourceText(file.Text, path), file.Origin.Options);
+                var tree = SyntaxTree.Deferred(new SourceText(file.Text, path), file.Origin.Options);
                 trees.Add(tree);
                 if (libraryTrees.Contains(file.Origin)) {
                     library.Add(tree);
                 }
             }
 
-            return _done[name] = new(visible.Count, result, written, trees, library, paths, problems);
+            return _done[name] = new(visible.Count, result, written, trees, library, paths, problems, key);
         }
 
         /// <summary>The files the package's manifest lists for its generators; a listed path that is not there is a problem.</summary>

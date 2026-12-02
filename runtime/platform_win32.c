@@ -334,6 +334,16 @@ static int64_t peak_memory(void) {
     return (int64_t)counters.PeakWorkingSetSize;
 }
 
+// The memory the process holds now: its working set.
+static int64_t resident_memory(void) {
+    PROCESS_MEMORY_COUNTERS counters;
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters)) {
+        return 0;
+    }
+
+    return (int64_t)counters.WorkingSetSize;
+}
+
 // Windows keeps no sum of the processes waited for.
 static int64_t processor_time(bool children) {
     FILETIME created, exited, kernel, user;
@@ -770,6 +780,20 @@ static void library_close(void *library) {
     if (library != &program_library) {
         FreeLibrary(library);
     }
+}
+
+// A module's handle is its base, and its PE header says how big its image is.
+static bool library_bounds(void *library, const void *inside, uintptr_t *low, uintptr_t *high) {
+    (void)inside;
+    if (library == NULL || library == &program_library) {
+        return false;
+    }
+
+    const IMAGE_DOS_HEADER *dos = library;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const char *)library + dos->e_lfanew);
+    *low = (uintptr_t)library;
+    *high = *low + nt->OptionalHeader.SizeOfImage;
+    return true;
 }
 
 // ---- The I/O reactor -------------------------------------------------------

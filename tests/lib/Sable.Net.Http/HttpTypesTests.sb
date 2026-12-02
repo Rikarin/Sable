@@ -1,0 +1,237 @@
+module HttpTypesTests
+
+// The shared types of Sable.Net.Http — methods, statuses, headers, bodies,
+// proxies, cookies — tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+@test
+fn methodsKnowWhetherTheyAreSafeAndIdempotent() {
+    for method in [HttpMethod.get, .head, .options, .trace] {
+        expect(method.isSafe && method.isIdempotent)
+    }
+
+    for method in [HttpMethod.put, .delete] {
+        expect(!method.isSafe && method.isIdempotent)
+    }
+
+    for method in [HttpMethod.post, .patch, .connect, HttpMethod("PURGE")] {
+        expect(!method.isIdempotent)
+    }
+}
+
+@test
+fn statusesKnowTheirClassAndPhrase() {
+    expect(HttpStatus(code: 101).isInformational)
+    expect(HttpStatus.noContent.isSuccess)
+    expect(HttpStatus.notModified.isRedirection)
+    expect(HttpStatus.tooManyRequests.isClientError)
+    expect(HttpStatus.gatewayTimeout.isServerError)
+    expect(HttpStatus(code: 599).reasonPhrase == "")
+    expect("\(HttpStatus(code: 599))" == "599")
+    for code in [100, 101, 200, 201, 202, 203, 204, 205, 206, 300, 301, 302, 303, 304, 307, 308, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 421, 422, 426, 428, 429, 431, 500, 501, 502, 503, 504, 505] {
+        expect(!HttpStatus(code: code).reasonPhrase.isEmpty)
+    }
+}
+
+@test
+fn errorCodesAndErrorsSayWhatTheyAre() {
+    for code in 0..<14 {
+        expect(!Http2ErrorCode(code: code).name.hasPrefix("error"))
+    }
+
+    expect(HttpError.Protocol(.refusedStream, "busy").description() == "REFUSED_STREAM: busy")
+    expect(HttpError.Timeout(Duration.seconds(3)).description() == "no response within 3s")
+    expect(HttpError.InvalidRequest("x").description() == "the request cannot be sent: x")
+    expect(HttpError.Cancelled.description() == "the request was cancelled")
+    expect(HttpError.Decode("x").debugDescription() == "the body cannot be read: x")
+    expect(HttpError.VersionUnavailable(.Http2).description() == "the server does not speak HTTP/2")
+    expect(HttpError.ContentTooLarge(5).description() == "the body is longer than 5 bytes")
+    expect(HttpError.Io(.TimedOut).asIoError.description() == IoError.TimedOut.description())
+    expect(HttpError.Cancelled.asIoError.description() == IoError.Cancelled.description())
+    expect(HttpError.Decode("x").asIoError.description() == IoError.InvalidData(what: "the body cannot be read: x").description())
+}
+
+@test
+fn headersAreMatchedWhateverTheirCase() {
+    var headers = HttpHeaders([HttpField("A", "1"), HttpField("b", "2")])
+    headers.add("a", "3")
+    expect(headers.count == 3 && !headers.isEmpty)
+    expect(headers["a"] == "1" && headers.values(for: "A") == ["1", "3"])
+    headers["A"] = "4"
+    expect(headers.fields == [HttpField("A", "4"), HttpField("b", "2")])
+    headers["B"] = none
+    expect(headers.count == 1 && headers["b"] == none && headers.combined(for: "b") == none)
+    expect(!headers.remove("missing"))
+    headers.set("New", "x")
+    var more = HttpHeaders()
+    more.add("C", "5")
+    headers.append(contentsOf: more)
+    var names: String[>..] = []
+    for field in headers {
+        names.append(field.name)
+    }
+
+    expect(names == ["A", "New", "C"])
+    expect(!HttpHeaders.sameName("ab", "abc"))
+}
+
+@test
+fn aBodyOfBytesIsSentAgainAndAStreamsIsNot() async throws {
+    let body = HttpBody(bytes: [1, 2, 3], contentType: "application/octet-stream")
+    expect(body.isReplayable)
+    expect(try await body.read(upTo: 2) == [1, 2])
+    let again = body.replayed()!
+    expect(try await again.bytes() == [1, 2, 3])
+    expect(try await body.bytes() == [3])
+    let pipe = Pipe()
+    await pipe.writer.complete()
+    let stream = HttpBody(stream: pipe.reader)
+    expect(!stream.isReplayable && stream.replayed() == none && stream.length == none)
+    expect(try await stream.read(upTo: 0) == [])
+    expect(try await stream.bytes() == [])
+}
+
+@test
+fn readingABodyWholeKeepsToItsLimit() async {
+    await expectThrows(saying: "the body is longer than 2 bytes") { _ = try await HttpBody(bytes: [1, 2, 3]).bytes(limit: 2) }
+    let pipe = Pipe()
+    try! await pipe.writer.write([1, 2, 3])
+    await pipe.writer.complete()
+    await expectThrows(saying: "the body is longer than 2 bytes") { _ = try await HttpBody(stream: pipe.reader).bytes(limit: 2) }
+    await expectThrows(saying: "the body is longer than 2 bytes") { _ = try await HttpBody(stream: Pipe().reader, length: 3).bytes(limit: 2) }
+    await expectThrows(saying: "the body cannot be read: the body is not UTF-8") { _ = try await HttpBody(bytes: [0xFF]).text() }
+    await expectThrows { _ = try await HttpBody(text: "[1,").json(Int[>..].self) }
+}
+
+@test
+fn aBodyIsReadToItsEndAndDropped() async throws {
+    let body = HttpBody(text: "abc")
+    try await body.discard()
+    expect(try await body.read(upTo: 5) == [])
+    let form = HttpBody.form([QueryItem("a", "1")])
+    expect(form.contentType == "application/x-www-form-urlencoded")
+}
+
+@test
+fn aRequestKnowsItsTargetAndAuthority() throws {
+    let request = HttpRequest(.get, try Url.parse("https://example.com:8443"))
+    expect(request.target == "/" && request.authority == "example.com:8443" && request.isSecure)
+    let plain = HttpRequest(.get, try Url.parse("http://[::1]:80/a/b?c=d#e"))
+    expect(plain.target == "/a/b?c=d" && plain.authority == "[::1]" && !plain.isSecure)
+}
+
+@test
+fn aResponseThatIsNotASuccessThrowsWhereOneIsRequired() throws {
+    var response = HttpResponse(.ok)
+    response.headers.add("Content-Type", "text/plain")
+    response.headers.add("Content-Length", "x")
+    expect(response.contentType == "text/plain" && response.contentLength == none)
+    _ = try response.ensureSuccess()
+    expectThrows(saying: "the response was 500 Internal Server Error") { _ = try HttpResponse(.internalServerError).ensureSuccess() }
+}
+
+@test
+fn aProxyIsBypassedForTheHostsItsListNames() throws {
+    let proxy = HttpProxy(try Url.parse("http://proxy:3128"), bypass: ["*.corp", "example.org:443", ".local", "[fd00::1]"])
+    expect(proxy.bypasses(try Url.parse("http://a.corp/")))
+    expect(proxy.bypasses(try Url.parse("http://corp/")))
+    expect(proxy.bypasses(try Url.parse("http://www.example.org/")))
+    expect(proxy.bypasses(try Url.parse("http://local/")))
+    expect(proxy.bypasses(try Url.parse("http://localhost:1/")))
+    expect(proxy.bypasses(try Url.parse("http://x.localhost/")))
+    expect(proxy.bypasses(try Url.parse("http://[::1]/")))
+    expect(proxy.bypasses(try Url.parse("http://127.8.0.1/")))
+    expect(proxy.bypasses(try Url.parse("http://[fd00::1]/")))
+    expect(!proxy.bypasses(try Url.parse("http://[fd00::2]/")))
+    expect(!proxy.bypasses(try Url.parse("http://example.com/")))
+    expect(!proxy.bypasses(try Url.parse("http://10.0.0.1/")))
+    expect(HttpProxy(try Url.parse("http://p"), bypass: ["*"]).bypasses(try Url.parse("http://anything/")))
+}
+
+@test
+fn theEnvironmentsProxyIsReadWhereItIsSet() throws {
+    unsafe {
+        Environment.set("https_proxy", "user:pw@secure-proxy.test:3128")
+        Environment.set("http_proxy", "")
+        Environment.set("HTTP_PROXY", "::not a url")
+        Environment.set("all_proxy", "http://every.test:8080")
+        Environment.set("no_proxy", "internal.test, .corp.test ,")
+    }
+
+    let secure = HttpProxy.fromEnvironment(scheme: "wss")!
+    expect(secure.url.hostname == "secure-proxy.test" && secure.url.port == 3128)
+    expect(secure.bypass == ["internal.test", ".corp.test"])
+    expect(secure.bypasses(try Url.parse("https://a.corp.test/")))
+    let plain = HttpProxy.fromEnvironment(scheme: "http")!
+    expect(plain.url.hostname == "every.test")
+    unsafe {
+        Environment.remove("https_proxy")
+        Environment.remove("all_proxy")
+        Environment.remove("ALL_PROXY")
+        Environment.remove("HTTP_PROXY")
+    }
+
+    expect(HttpProxy.fromEnvironment(scheme: "https") == none)
+    expect(HttpProxy(try Url.parse("http://p")).bypasses(try Url.parse("data:,x")))
+}
+
+@test
+fn everyStatusAndErrorCodeHasItsNumber() {
+    let statuses = [
+        HttpStatus.switchingProtocols, .ok, .created, .accepted, .noContent, .partialContent, .movedPermanently, .found, .seeOther,
+        .notModified, .temporaryRedirect, .permanentRedirect, .badRequest, .unauthorized, .forbidden, .notFound, .methodNotAllowed,
+        .requestTimeout, .conflict, .gone, .contentTooLarge, .unsupportedMediaType, .tooManyRequests, .internalServerError,
+        .notImplemented, .badGateway, .serviceUnavailable, .gatewayTimeout,
+    ]
+    var codes: Int[>..] = []
+    for status in statuses {
+        codes.append(status.code)
+    }
+
+    expect(codes == [101, 200, 201, 202, 204, 206, 301, 302, 303, 304, 307, 308, 400, 401, 403, 404, 405, 408, 409, 410, 413, 415, 429, 500, 501, 502, 503, 504])
+    let errors = [
+        Http2ErrorCode.noError, .protocolError, .internalError, .flowControlError, .settingsTimeout, .streamClosed, .frameSizeError,
+        .refusedStream, .cancel, .compressionError, .connectError, .enhanceYourCalm, .inadequateSecurity, .http11Required,
+    ]
+    for i in 0..<errors.count {
+        expect(errors[i].code == i)
+    }
+
+    expect("\(HttpVersion.Http10)" == "HTTP/1.0" && "\(HttpVersion.Http2)" == "HTTP/2")
+}
+
+@test
+fn cookiesExpireAndKeepToTheirDomainAndPath() throws {
+    let now = UtcDateTime.of(year: 2026, month: 12, day: 1, hour: 0, minute: 0, second: 0)!
+    let clock = Mutex(now)
+    let jar = CookieJar(time: { clock.withLock { $0 } })
+    let site = try Url.parse("https://shop.example.com/a/b")
+    jar.store("short=1; Max-Age=60", from: site)
+    jar.store("dated=2; Expires=Wed, 02 Dec 2026 00:00:00 GMT", from: site)
+    jar.store("other=3; Domain=elsewhere.com", from: site)
+    jar.store("insecure=4; Secure", from: try Url.parse("http://shop.example.com/"))
+    jar.store("noValue", from: site)
+    jar.store("=5", from: site)
+    jar.store("top=6; Domain=.example.com; Path=/", from: site)
+    expect(jar.cookies.count == 3)
+    expect(jar.cookies(for: site).count == 3)
+    expect(jar.header(for: try Url.parse("https://example.com/")) == "top=6")
+    expect(jar.header(for: try Url.parse("https://shop.example.com/ab")) == "top=6")
+    clock.withLock { $0 = now.adding(Duration.seconds(61)) }
+    expect(jar.cookies.count == 2)
+    clock.withLock { $0 = now.adding(Duration.hours(48)) }
+    expect(jar.cookies.count == 1)
+    jar.clear()
+    expect(jar.header(for: site) == none)
+    jar.add(Cookie(name: "a", value: "1", domain: "example.com"))
+    jar.add(Cookie(name: "a", value: "2", domain: "example.com"))
+    expect(jar.header(for: try Url.parse("http://example.com/")) == "a=2")
+}

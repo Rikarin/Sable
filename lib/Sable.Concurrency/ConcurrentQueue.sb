@@ -1,52 +1,67 @@
 module Sable.Concurrency
 
-// A first-in, first-out queue for many producers and many consumers at
-// once: Michael and Scott's two-lock queue ("Simple, Fast, and Practical
-// Non-Blocking and Blocking Concurrent Queue Algorithms", 1996), its list a
-// list of segments of many values rather than of nodes of one. Producers
-// append under one lock, consumers take under another, so a producer and a
-// consumer never wait for each other. The one place they meet is
-// 'written', how many values were ever added, which a producer raises with
-// a release once the value, and any segment it made for it, are there, and
-// a consumer reads with an acquire, so what it counts is seen whole.
-// 'taken', how many were ever taken, only goes up too, and is never more
-// than 'written', so a thread that reads 'taken' and then finds 'written' no
-// more knows, without a lock, that the queue was empty then: as one waiting
-// for values finds again and again.
+// A first-in, first-out queue for many producers and many consumers at once,
+// lock-free as .NET's is: a list of segments, each a ring of slots
+// (Vyukov's bounded queue for many producers and consumers). A slot has a
+// sequence number besides its value: a producer claims the slot at the
+// segment's tail with one compare-and-swap on the tail, writes the value and
+// raises the slot's number with a release; a consumer claims the slot at
+// the head the same way once the number says the value is there, moves it
+// out and raises the number again, for the producer a lap later.
 //
-// A consumer reads 'written', which the producers are changing, only when it
-// has taken all it last saw there ('seen'). What each end keeps is in the
-// room on its lock's cache line (Runtime.lockRoom); a segment, its values'
-// address and where in the queue they start, is raw memory.
+// A segment that is full is frozen — its tail pushed past any slot, so that
+// no producer claims one again — and a new one, twice as big, appended
+// after it, under the queue's lock: the only time it is taken. Consumers
+// move to the next segment once a frozen one is empty, and the segment
+// left behind is retired through the runtime's epochs (Runtime.epochPin):
+// every operation pins its thread while it reads the segments, so a
+// segment another thread loaded a moment before is freed only once that
+// thread has let go of it.
+//
+// 'peek' copies the value at the head rather than moving it, so a consumer
+// must not take that value away meanwhile: a peeker counts itself in
+// before it reads the head, and a consumer that has claimed a slot waits
+// for the peekers to be done before it moves the value out. The two are
+// sequentially consistent, so either the consumer sees the peeker, or the
+// peeker sees the head moved on.
+//
+// The queue's own words are in the room on its lock's cache line
+// (Runtime.lockRoom); a segment, its words and then its slots, is one block
+// of raw memory.
 
 // The orderings the atomic builtins take by number (MemoryOrdering's codes).
 const relaxed = 0
 const acquiring = 1
 const releasing = 2
+const sequential = 4
 
-// What the producers' end keeps: the last segment, and 'written'.
-const tailSegment = 0
-const tailWritten = 1
-
-// The consumers': the first segment, 'taken' and 'seen'.
+// The queue's words: its first and last segments, and how many are peeking.
 const headSegment = 0
-const headTaken = 1
-const headSeen = 2
+const tailSegment = 1
+const peekers = 2
 
-// A segment's words: its values, how many it has room for, how many the
-// queue had before its first, and the segment after it, once there is one.
-const segmentValues = 0
-const segmentRoom = 1
-const segmentStart = 2
-const segmentNext = 3
+// A segment's words. The head and the tail, each written by its own end, on
+// cache lines of their own (128 bytes apart, as Apple's cores' lines are);
+// then what is read by both: whether it is frozen, the segment after it,
+// its room less one (a power of two), and where its values are; then each
+// slot's sequence number.
+const segmentHead = 0
+const segmentTail = 16
+const segmentFrozen = 32
+const segmentNext = 33
+const segmentMask = 34
+const segmentValues = 35
+const segmentNumbers = 48
 
-const firstRoom = 16
-const mostRoom = 1024
+const segmentAlignment = 128
+const firstRoom = 32
+const mostRoom = 1048576
 
 /// A first-in, first-out queue that many threads add to and take from at
-/// once: .NET's `ConcurrentQueue`. Each operation is atomic, and values
-/// come out in the order they went in. Its values cross from thread to
-/// thread, so they are Sendable.
+/// once: .NET's `ConcurrentQueue`. It is lock-free: no operation waits for
+/// another thread to let go of a lock (one that grows the queue aside).
+/// Each operation is atomic, and values come out in the order they went in.
+/// Its values cross from thread to thread, so they are Sendable.
 ///
 /// ```sable
 /// let jobs = ConcurrentQueue<String>()
@@ -58,190 +73,302 @@ const mostRoom = 1024
 /// ```
 @immutable
 public final class ConcurrentQueue<Element: Sendable> {
-    let headLock: Int
-    let tailLock: Int
+    let lock: Int
 
     /// An empty queue.
     public init() {
-        headLock = Runtime.lockNew()
-        tailLock = Runtime.lockNew()
+        lock = Runtime.lockNew()
         unsafe {
-            let first = ConcurrentQueue.segment(room: firstRoom, start: 0)
-            let head = RawPtr<Int>(address: headLock - Runtime.lockRoom)
-            head.initialize(to: first, at: headSegment)
-            head.initialize(to: 0, at: headTaken)
-            head.initialize(to: 0, at: headSeen)
-            let tail = RawPtr<Int>(address: tailLock - Runtime.lockRoom)
-            tail.initialize(to: first, at: tailSegment)
-            tail.initialize(to: 0, at: tailWritten)
+            let first = ConcurrentQueue.segment(room: firstRoom)
+            let words = RawPtr<Int>(address: lock - Runtime.lockRoom)
+            words.initialize(to: first, at: headSegment)
+            words.initialize(to: first, at: tailSegment)
+            words.initialize(to: 0, at: peekers)
         }
     }
 
     deinit {
-        while dequeue() != none { }
+        // No other thread has the queue now: what is in it is all written.
         unsafe {
-            ConcurrentQueue.free(head().load(at: headSegment))
+            var segment = words().load(at: headSegment)
+            while segment != 0 {
+                let words = RawPtr<Int>(address: segment)
+                let values = RawPtr<Element>(address: words.load(at: segmentValues))
+                let mask = words.load(at: segmentMask)
+                var at = words.load(at: segmentHead)
+                let end = ConcurrentQueue.tail(segment)
+                while at < end {
+                    values.advanced(by: at & mask).deinitialize()
+                    at += 1
+                }
+
+                let next = words.load(at: segmentNext)
+                NativeMemory.deallocate(words)
+                segment = next
+            }
         }
 
-        Runtime.lockFree(headLock)
-        Runtime.lockFree(tailLock)
+        Runtime.lockFree(lock)
     }
 
-    fn head() -> RawPtr<Int> {
-        return RawPtr<Int>(address: headLock - Runtime.lockRoom)
+    fn words() -> RawPtr<Int> {
+        return RawPtr<Int>(address: lock - Runtime.lockRoom)
     }
 
-    fn tail() -> RawPtr<Int> {
-        return RawPtr<Int>(address: tailLock - Runtime.lockRoom)
+    // The address of the queue's word.
+    fn word(_ index: Int) -> Int {
+        return lock - Runtime.lockRoom + index * 8
     }
 
-    // An empty segment, whose values the queue has 'start' before.
-    static fn segment(room: Int, start: Int) -> Int {
+    // An empty segment with room for so many values, a power of two.
+    static fn segment(room: Int) -> Int {
+        let stride = MemoryLayout<Element>.stride
+        let alignment = MemoryLayout<Element>.alignment
+        let numbers = (segmentNumbers + room) * 8
+        let values = (numbers + alignment - 1) / alignment * alignment
         unsafe {
-            let words = RawPtr<Int>.allocate(count: 4)
-            words.initialize(to: RawPtr<Element>.allocate(count: room).address, at: segmentValues)
-            words.initialize(to: room, at: segmentRoom)
-            words.initialize(to: start, at: segmentStart)
+            let segment = NativeMemory.allocate(byteCount: values + room * stride, alignment: alignment > segmentAlignment ? alignment : segmentAlignment).address
+            let words = RawPtr<Int>(address: segment)
+            words.initialize(to: 0, at: segmentHead)
+            words.initialize(to: 0, at: segmentTail)
+            words.initialize(to: 0, at: segmentFrozen)
             words.initialize(to: 0, at: segmentNext)
-            return words.address
+            words.initialize(to: room - 1, at: segmentMask)
+            words.initialize(to: segment + values, at: segmentValues)
+            var slot = 0
+            while slot < room {
+                words.initialize(to: slot, at: segmentNumbers + slot)
+                slot += 1
+            }
+
+            return segment
         }
     }
 
-    static fn free(_ segment: Int) {
+    // The segment's tail, less what froze it: one past the last slot claimed.
+    static fn tail(_ segment: Int) -> Int {
         unsafe {
             let words = RawPtr<Int>(address: segment)
-            RawPtr<Element>(address: words.load(at: segmentValues)).deallocate()
-            words.deallocate()
+            let frozen = Int.atomicLoad(segment + segmentFrozen * 8, acquiring) != 0
+            let tail = Int.atomicLoad(segment + segmentTail * 8, acquiring)
+            return frozen ? tail - 2 * (words.load(at: segmentMask) + 1) : tail
         }
+    }
+
+    // The value put in the segment's slot at its tail: whether there was one
+    // free. Pinned.
+    static fn add(_ value: Element, to segment: Int) -> Bool {
+        unsafe {
+            let words = RawPtr<Int>(address: segment)
+            let mask = words.load(at: segmentMask)
+            while true {
+                let tail = Int.atomicLoad(segment + segmentTail * 8, relaxed)
+                let number = segment + (segmentNumbers + (tail & mask)) * 8
+                let difference = Int.atomicLoad(number, acquiring) - tail
+                if difference == 0 {
+                    if Int.atomicCompareExchange(segment + segmentTail * 8, tail, tail + 1, relaxed).1 {
+                        RawPtr<Element>(address: words.load(at: segmentValues)).initialize(to: value, at: tail & mask)
+                        Int.atomicStore(number, tail + 1, releasing)
+                        return true
+                    }
+                } else if difference < 0 {
+                    // The slot is a lap behind, still to be taken, or the
+                    // segment is frozen: full either way.
+                    return false
+                }
+            }
+        }
+    }
+
+    // The value taken from the segment's slot at its head, or none when it
+    // has none: for good once it is frozen. Pinned.
+    fn take(from segment: Int) -> Element? {
+        unsafe {
+            let words = RawPtr<Int>(address: segment)
+            let mask = words.load(at: segmentMask)
+            var spins = 0
+            while true {
+                let head = Int.atomicLoad(segment + segmentHead * 8, relaxed)
+                let number = segment + (segmentNumbers + (head & mask)) * 8
+                let difference = Int.atomicLoad(number, acquiring) - (head + 1)
+                if difference == 0 {
+                    if Int.atomicCompareExchange(segment + segmentHead * 8, head, head + 1, sequential).1 {
+                        while Int.atomicLoad(word(peekers), sequential) != 0 {
+                            Runtime.threadYield()
+                        }
+
+                        let value = RawPtr<Element>(address: words.load(at: segmentValues)).move(at: head & mask)
+                        Int.atomicStore(number, head + mask + 1, releasing)
+                        return value
+                    }
+                } else if difference < 0 {
+                    if ConcurrentQueue.tail(segment) - head <= 0 {
+                        return none
+                    }
+
+                    // A producer has claimed the slot and is writing it.
+                    spins = ConcurrentQueue.wait(spins)
+                }
+            }
+        }
+    }
+
+    // A spin while another thread finishes what it claimed: after a few,
+    // the processor is let go to it, since it may have been preempted.
+    static fn wait(_ spins: Int) -> Int {
+        if spins < 64 {
+            return spins + 1
+        }
+
+        Runtime.threadYield()
+        return 0
     }
 
     /// Adds the value at the back.
     public fn enqueue(_ value: Element) {
         Runtime.share(value)
-        Runtime.lockAcquire(tailLock)
-        unsafe {
-            let tail = tail()
-            let written = tail.load(at: tailWritten)
-            var segment = RawPtr<Int>(address: tail.load(at: tailSegment))
-            var at = written - segment.load(at: segmentStart)
-            let room = segment.load(at: segmentRoom)
-            if at == room {
-                let next = ConcurrentQueue.segment(room: room < mostRoom ? room * 2 : room, start: written)
-                segment.store(next, at: segmentNext)
-                tail.store(next, at: tailSegment)
-                segment = RawPtr<Int>(address: next)
-                at = 0
+        Runtime.epochPin()
+        while true {
+            let segment = Int.atomicLoad(word(tailSegment), acquiring)
+            if ConcurrentQueue.add(value, to: segment) {
+                break
             }
 
-            RawPtr<Element>(address: segment.load(at: segmentValues)).initialize(to: value, at: at)
-            Int.atomicStore(tail.advanced(by: tailWritten).address, written + 1, releasing)
+            grow(segment)
         }
 
-        Runtime.lockRelease(tailLock)
+        Runtime.epochUnpin()
     }
 
-    // How many values were ever added.
-    fn written() -> Int {
-        return Int.atomicLoad(tail().advanced(by: tailWritten).address, acquiring)
-    }
+    // A segment after the last one, which is full, unless another thread
+    // has put one there already. Pinned.
+    fn grow(_ full: Int) {
+        Runtime.lockAcquire(lock)
+        if Int.atomicLoad(word(tailSegment), relaxed) == full {
+            unsafe {
+                let words = RawPtr<Int>(address: full)
+                let room = words.load(at: segmentMask) + 1
+                // The tail pushed a lap and more past any slot, so that no
+                // producer claims one again; then the flag that says so. A
+                // consumer reads the flag before the tail: one that sees the
+                // flag sees the tail so far, and one that sees the tail so
+                // far and not yet the flag waits for it.
+                _ = Int.atomicAdd(full + segmentTail * 8, 2 * room, sequential)
+                Int.atomicStore(full + segmentFrozen * 8, 1, releasing)
+                let next = ConcurrentQueue.segment(room: room < mostRoom ? room * 2 : room)
+                Int.atomicStore(full + segmentNext * 8, next, releasing)
+                Int.atomicStore(word(tailSegment), next, releasing)
+            }
+        }
 
-    // How many were ever taken.
-    fn taken() -> Int {
-        return Int.atomicLoad(head().advanced(by: headTaken).address, acquiring)
+        Runtime.lockRelease(lock)
     }
 
     /// Takes the value at the front; none when the queue is empty.
     public fn dequeue() -> Element? {
-        let taken = taken()
-        if taken >= Int.atomicLoad(head().advanced(by: headSeen).address, relaxed) && taken == written() {
-            return none
-        }
+        Runtime.epochPin()
+        while true {
+            let segment = Int.atomicLoad(word(headSegment), acquiring)
+            if let value = take(from: segment) {
+                Runtime.epochUnpin()
+                return value
+            }
 
-        Runtime.lockAcquire(headLock)
-        unsafe {
-            let head = head()
-            var at = first()
-            if at < 0 {
-                Runtime.lockRelease(headLock)
+            let next = Int.atomicLoad(segment + segmentNext * 8, acquiring)
+            if next == 0 {
+                Runtime.epochUnpin()
                 return none
             }
 
-            var segment = RawPtr<Int>(address: head.load(at: headSegment))
-            var spent = 0
-            if at == segment.load(at: segmentRoom) {
-                // Its values are all taken, and no producer reaches it.
-                spent = segment.address
-                segment = RawPtr<Int>(address: segment.load(at: segmentNext))
-                head.store(segment.address, at: headSegment)
-                at = 0
+            // It is frozen: what it holds now is all it ever will.
+            if let value = take(from: segment) {
+                Runtime.epochUnpin()
+                return value
             }
 
-            let value = RawPtr<Element>(address: segment.load(at: segmentValues)).move(at: at)
-            Int.atomicStore(head.advanced(by: headTaken).address, head.load(at: headTaken) + 1, releasing)
-            Runtime.lockRelease(headLock)
-            if spent != 0 {
-                ConcurrentQueue.free(spent)
+            Runtime.lockAcquire(lock)
+            let spent = Int.atomicLoad(word(headSegment), relaxed) == segment
+            if spent {
+                Int.atomicStore(word(headSegment), next, releasing)
             }
 
-            return value
-        }
-    }
-
-    // Where the value at the front is in the first segment, at its end for
-    // the next one's first; less than none when the queue is empty. Under
-    // the consumers' lock.
-    fn first() -> Int {
-        unsafe {
-            let head = head()
-            let taken = head.load(at: headTaken)
-            if taken == head.load(at: headSeen) {
-                let written = written()
-                if taken == written {
-                    return -1
-                }
-
-                Int.atomicStore(head.advanced(by: headSeen).address, written, relaxed)
+            Runtime.lockRelease(lock)
+            if spent {
+                Runtime.epochRetire(segment)
             }
-
-            return taken - RawPtr<Int>(address: head.load(at: headSegment)).load(at: segmentStart)
         }
     }
 
     /// The value at the front, left there; none when the queue is empty.
     public fn peek() -> Element? {
-        Runtime.lockAcquire(headLock)
+        Runtime.epochPin()
+        _ = Int.atomicAdd(word(peekers), 1, sequential)
+        var value: Element? = none
+        var segment = Int.atomicLoad(word(headSegment), acquiring)
+        var spins = 0
         unsafe {
-            var value: Element? = none
-            var at = first()
-            if at >= 0 {
-                var segment = RawPtr<Int>(address: head().load(at: headSegment))
-                if at == segment.load(at: segmentRoom) {
-                    segment = RawPtr<Int>(address: segment.load(at: segmentNext))
-                    at = 0
+            while segment != 0 {
+                let words = RawPtr<Int>(address: segment)
+                let mask = words.load(at: segmentMask)
+                let head = Int.atomicLoad(segment + segmentHead * 8, sequential)
+                let difference = Int.atomicLoad(segment + (segmentNumbers + (head & mask)) * 8, acquiring) - (head + 1)
+                if difference == 0 {
+                    // No consumer takes it while this is counted in.
+                    value = RawPtr<Element>(address: words.load(at: segmentValues)).load(at: head & mask)
+                    break
+                } else if difference < 0 {
+                    if ConcurrentQueue.tail(segment) - head <= 0 {
+                        segment = Int.atomicLoad(segment + segmentNext * 8, acquiring)
+                    } else {
+                        spins = ConcurrentQueue.wait(spins)
+                    }
                 }
-
-                value = RawPtr<Element>(address: segment.load(at: segmentValues)).load(at: at)
             }
-
-            Runtime.lockRelease(headLock)
-            return value
         }
+
+        _ = Int.atomicSub(word(peekers), 1, releasing)
+        Runtime.epochUnpin()
+        return value
     }
 
     /// How many values are in the queue: exact when no other thread is
     /// adding or taking, and otherwise one the queue had a moment ago.
     public var count: Int {
         get {
-            let taken = taken()
-            return written() - taken
+            Runtime.epochPin()
+            var count = 0
+            var segment = Int.atomicLoad(word(headSegment), acquiring)
+            while segment != 0 {
+                let head = Int.atomicLoad(segment + segmentHead * 8, acquiring)
+                var room = 0
+                unsafe {
+                    room = RawPtr<Int>(address: segment).load(at: segmentMask) + 1
+                }
+
+                let held = ConcurrentQueue.tail(segment) - head
+                count += held < 0 ? 0 : held > room ? room : held
+                segment = Int.atomicLoad(segment + segmentNext * 8, acquiring)
+            }
+
+            Runtime.epochUnpin()
+            return count
         }
     }
 
     /// Whether the queue has no value now.
     public var isEmpty: Bool {
         get {
-            let taken = taken()
-            return taken == written()
+            Runtime.epochPin()
+            var empty = true
+            var segment = Int.atomicLoad(word(headSegment), acquiring)
+            while segment != 0 && empty {
+                let head = Int.atomicLoad(segment + segmentHead * 8, acquiring)
+                empty = ConcurrentQueue.tail(segment) - head <= 0
+                segment = Int.atomicLoad(segment + segmentNext * 8, acquiring)
+            }
+
+            Runtime.epochUnpin()
+            return empty
         }
     }
 }

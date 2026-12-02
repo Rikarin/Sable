@@ -188,6 +188,12 @@ public sealed class InteropTests {
                                        d: I8
                                    }
 
+                                   struct Triple {
+                                       x: F64
+                                       y: F64
+                                       z: F64
+                                   }
+
                                    """;
 
     const string RegisterC = """
@@ -212,6 +218,10 @@ public sealed class InteropTests {
                                  return r;
                              }
                              int64_t c_calls_five(void) { Pair p = { 6, 7 }; return sable_five(1, 2, 3, 4, 5, p, 8); }
+                             typedef struct { double x, y, z; } Triple;
+                             Triple sable_triple(double x);
+                             Triple c_triple(Triple t) { Triple r = { t.z, t.x + 1, t.y * 2 }; return r; }
+                             double c_calls_triple(void) { Triple t = sable_triple(2); return t.x + t.y * 10 + t.z * 100; }
                              """;
 
     const string RegisterProgram = $$"""
@@ -233,6 +243,18 @@ public sealed class InteropTests {
                                      @extern("c")
                                      fn c_calls_five() -> Int
 
+                                     // Three doubles: in memory on x86-64, in d0-d2 on arm64 (a homogeneous aggregate).
+                                     @extern("c")
+                                     fn c_triple(_ t: Triple) -> Triple
+
+                                     @extern("c")
+                                     fn c_calls_triple() -> F64
+
+                                     @export("sable_triple")
+                                     fn triple(_ x: F64) -> Triple {
+                                         return Triple(x: x, y: x * 3.0, z: x * 5.0)
+                                     }
+
                                      @export("sable_five")
                                      fn five(_ a: Int, _ b: Int, _ c: Int, _ d: Int, _ e: Int, _ p: Pair, _ f: Int) -> Int {
                                          return a + b + c + d + e + p.a * 100 + p.b * 1000 + f * 10000
@@ -246,10 +268,13 @@ public sealed class InteropTests {
                                          let s = c_sret(1, 2, 3, 4, Pair(a: 5, b: 6))
                                          print("\(s.a) \(s.b) \(s.c) \(s.d)")
                                          print(c_calls_five())
+                                         let t = c_triple(Triple(x: 1.5, y: 2.5, z: 3.5))
+                                         print("\(t.x) \(t.y) \(t.z)")
+                                         print(c_calls_triple())
                                      }
                                      """;
 
-    const string RegisterOutput = "87615\n109828.0\n16.5 14\n10 5 6 9\n87615\n";
+    const string RegisterOutput = "87615\n109828.0\n16.5 14\n10 5 6 9\n87615\n3.5 2.5 5.0\n1062.0\n";
 
     /// <summary>
     ///     A struct whose parts no longer all fit in the registers left goes
@@ -366,6 +391,10 @@ public sealed class InteropTests {
     [InlineData("wasm32-wasi", "declare i64 @\"c_five\"(i64, i64, i64, i64, i64, ptr byval({ i64, i64 }) align 8, i64)")]
     [InlineData("wasm32-wasi", "declare i32 @\"c_one\"(i32, ptr byval({ float, float, float }) align 4)")]
     [InlineData("wasm32-wasi", "declare void @\"c_f3\"(ptr sret({ float, float, float }) align 4, ptr byval({ float, float, float }) align 4)")]
+    // Three doubles, 24 bytes: a homogeneous aggregate AAPCS64 returns in d0-d2, as it passes one; x86-64 through memory.
+    [InlineData("aarch64-apple-darwin", "declare [3 x double] @\"c_d3\"([3 x double])")]
+    [InlineData("aarch64-unknown-linux-gnu", "declare [3 x double] @\"c_d3\"([3 x double])")]
+    [InlineData("x86_64-unknown-linux-gnu", "declare void @\"c_d3\"(ptr sret({ double, double, double }) align 8, ptr byval({ double, double, double }) align 8)")]
     public void EachTargetPassesStructsAsItsC(string triple, string declaration) {
         const string extra = """
                              struct One {
@@ -384,9 +413,18 @@ public sealed class InteropTests {
                              @extern("c")
                              fn c_f3(_ f: F3) -> F3
 
+                             struct D3 {
+                                 a: F64
+                                 b: F64
+                                 c: F64
+                             }
+
+                             @extern("c")
+                             fn c_d3(_ d: D3) -> D3
+
                              """;
         var target = NativeTarget.Of(triple);
-        var source = RegisterProgram.Replace("fn main() {", extra + "fn main() {\n    print(c_one(One(v: 1), F3(a: 1.0, b: 2.0, c: 3.0)).v)\n    print(c_f3(F3(a: 1.0, b: 2.0, c: 3.0)).a)", StringComparison.Ordinal);
+        var source = RegisterProgram.Replace("fn main() {", extra + "fn main() {\n    print(c_one(One(v: 1), F3(a: 1.0, b: 2.0, c: 3.0)).v)\n    print(c_f3(F3(a: 1.0, b: 2.0, c: 3.0)).a)\n    print(c_d3(D3(a: 1.0, b: 2.0, c: 3.0)).c)", StringComparison.Ordinal);
         var tree = SyntaxTree.Parse(new SourceText(source, "test.sb"), Pipeline.ParseOptionsFor(true, target));
         var result = Pipeline.Compile([tree], target: target);
         Assert.True(result.Succeeded, string.Join("\n", result.Errors));

@@ -1,0 +1,148 @@
+module Sable.Diagnostics
+
+import Sable.Concurrency
+
+/// Where a library or a program writes its events: named, typed records of
+/// what happened — a request served, a cache emptied, a connection lost —
+/// for listeners in the program (`Events.addListener`) and for a tool
+/// tracing it from outside (`sable diag trace <pid>`, with the program run
+/// with SABLE_DIAGNOSTICS set). .NET's `EventSource`. With neither
+/// listening, writing one costs two loads; `isEnabled` says so first, for
+/// attributes that cost something to make.
+///
+/// Events are not logs (`Logger`, for people) nor spans (`Tracer`, for a
+/// request's way through services): they are for tools, cheap enough to
+/// leave in, and recorded only while something listens.
+///
+/// `@events("Shop.Checkout")` on a protocol of methods writes a class,
+/// `<Name>Source`, whose every call is an event of a source of that name:
+/// the method's name the event's, or its `@event("Name")`, each parameter
+/// (Int, F64, String or Bool) an attribute by its label.
+///
+/// ```sable
+/// let source = EventSource("Shop.Checkout")
+/// let listener = InMemoryEventListener()
+/// let listening = Events.addListener(listener)
+/// source.write("OrderPlaced", [KeyValue("items", 3), KeyValue("currency", "EUR")])
+/// listening.cancel()
+/// source.write("OrderPlaced")
+/// let events = listener.events
+/// assert(events.count == 1)
+/// assert(events[0].source == "Shop.Checkout" && events[0].name == "OrderPlaced")
+/// assert(events[0].attributes[0] == KeyValue("items", 3))
+/// ```
+@immutable
+public final class EventSource: Sendable {
+    /// The source's name, by convention the module's or the component's,
+    /// dotted: "Sable.Net.Http".
+    public let name: String
+
+    public init(_ name: String) {
+        self.name = name
+    }
+
+    /// Whether an event written now would go anywhere: to a listener, or to
+    /// a tool tracing the program.
+    public var isEnabled: Bool => Events.isListening || Events.tracing()
+
+    /// Writes the event: to each listener that wants this source's, on this
+    /// thread, as it is written, and to the trace a tool is recording.
+    public fn write(_ event: String, _ attributes: KeyValue[>..] = []) {
+        if Events.isListening {
+            let record = EventRecord(source: name, name: event, attributes: attributes)
+            for listener in Events.current() {
+                if listener.wants(self) {
+                    listener.written(record)
+                }
+            }
+        }
+
+        if Events.tracing() {
+            Events.send(name, event, attributes)
+        }
+    }
+}
+
+/// What hears of events (`Events.addListener`): whether it wants a
+/// source's, and each it wanted as it is written, on the thread that wrote
+/// it, so each returns soon. .NET's `EventListener`.
+public protocol EventListener: Sendable {
+    /// Whether the source's events are wanted: by default, all are.
+    fn wants(_ source: EventSource) -> Bool
+
+    /// An event written.
+    fn written(_ event: EventRecord)
+}
+
+extension EventListener {
+    public fn wants(_ source: EventSource) -> Bool {
+        return true
+    }
+}
+
+/// An event as a listener is told of it: its source's name, its own, and
+/// what it says.
+@derive(Equatable, Debug)
+public struct EventRecord {
+    public let source: String
+    public let name: String
+    public let attributes: KeyValue[>..]
+
+    /// "source/name key=value …", as the console would show it.
+    ///
+    /// ```sable
+    /// let event = EventRecord(source: "Shop", name: "OrderPlaced", attributes: [KeyValue("items", 3)])
+    /// assert(event.description() == "Shop/OrderPlaced items=3")
+    /// ```
+    public fn description() -> String {
+        var text = "\(source)/\(name)"
+        for attribute in attributes {
+            text = text + " " + attribute.description()
+        }
+
+        return text
+    }
+}
+
+/// A listener that keeps the events it is told of, for a test to look at.
+///
+/// ```sable
+/// let listener = InMemoryEventListener(sources: ["Wanted"])
+/// let listening = Events.addListener(listener)
+/// EventSource("Wanted").write("Kept")
+/// EventSource("Other").write("Left out")
+/// listening.cancel()
+/// assert(listener.events.map { $0.name } == ["Kept"])
+/// listener.clear()
+/// assert(listener.events.isEmpty)
+/// ```
+@immutable
+public final class InMemoryEventListener: EventListener {
+    let kept: Mutex<EventRecord[>..]> = Mutex([])
+    let sources: String[>..]?
+
+    /// Keeps the events of the sources named, or of every source.
+    public init(sources: String[>..]? = none) {
+        self.sources = sources
+    }
+
+    public fn wants(_ source: EventSource) -> Bool {
+        if let names = sources {
+            return names.contains(source.name)
+        }
+
+        return true
+    }
+
+    public fn written(_ event: EventRecord) {
+        kept.withLock { $0.append(event) }
+    }
+
+    /// The events told of so far, in the order they were written.
+    public var events: EventRecord[>..] => kept.withLock { $0 }
+
+    /// Every event let go of.
+    public fn clear() {
+        kept.withLock { $0.removeAll() }
+    }
+}

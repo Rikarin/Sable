@@ -86,7 +86,7 @@ RUNTIME_MODULES = {
     "terminal": ["Sable.IO"],
     "process": ["Sable.Process"],
     "tasks": ["Sable.Concurrency"], "frames": ["Sable.Concurrency"],
-    "threads": ["Sable.Concurrency"], "locks": ["Sable.Concurrency"],
+    "threads": ["Sable.Concurrency"], "locks": ["Sable.Concurrency"], "epochs": ["Sable.Concurrency"],
     "parallel": ["Sable.Concurrency"], "watchdog": ["Sable.Concurrency"],
     "foreign": ["Sable.Concurrency", "Sable.Interop"],
     "topology": ["Sable.Concurrency"],

@@ -78,8 +78,7 @@ public sealed partial class VulkanTriangleTests {
     ///     <c>DYLD_</c> paths is told the layer is not present.
     /// </summary>
     static string? ValidationLayerDirectory(string scratch) {
-        foreach (var prefix in LayerPrefixes()) {
-            var manifest = Path.Combine(prefix, "share", "vulkan", "explicit_layer.d", "VkLayer_khronos_validation.json");
+        foreach (var (prefix, manifest) in LayerManifests()) {
             if (!File.Exists(manifest)) {
                 continue;
             }
@@ -95,7 +94,7 @@ public sealed partial class VulkanTriangleTests {
                 return Path.GetDirectoryName(manifest);
             }
 
-            var full = Path.Combine(prefix, "lib", library);
+            var full = Path.Combine(prefix, OperatingSystem.IsWindows() ? "Bin" : "lib", library);
             if (!File.Exists(full)) {
                 continue;
             }
@@ -110,18 +109,38 @@ public sealed partial class VulkanTriangleTests {
         return null;
     }
 
-    static IEnumerable<string> LayerPrefixes() =>
-        OperatingSystem.IsMacOS() ? ["/opt/homebrew", "/usr/local"]
-        : OperatingSystem.IsLinux() ? ["/usr", "/usr/local"]
-        : Environment.GetEnvironmentVariable("VULKAN_SDK") is { Length: > 0 } sdk ? [sdk] : [];
+    /// <summary>
+    ///     Where the layer's manifest may be, with the prefix its library is
+    ///     under: share/vulkan/explicit_layer.d of Homebrew or the system, or
+    ///     the Bin of the LunarG SDK on Windows (<c>VULKAN_SDK</c>).
+    /// </summary>
+    static IEnumerable<(string Prefix, string Manifest)> LayerManifests() {
+        string[] prefixes = OperatingSystem.IsMacOS() ? ["/opt/homebrew", "/usr/local"]
+            : OperatingSystem.IsLinux() ? ["/usr", "/usr/local"]
+            : Environment.GetEnvironmentVariable("VULKAN_SDK") is { Length: > 0 } sdk ? [sdk] : [];
+        foreach (var prefix in prefixes) {
+            yield return OperatingSystem.IsWindows()
+                ? (prefix, Path.Combine(prefix, "Bin", "VkLayer_khronos_validation.json"))
+                : (prefix, Path.Combine(prefix, "share", "vulkan", "explicit_layer.d", "VkLayer_khronos_validation.json"));
+        }
+    }
 
     [GeneratedRegex("\"library_path\"\\s*:\\s*\"([^\"]+)\"")]
     private static partial Regex LibraryPath();
 }
 
-/// <summary>A fact skipped, with why, where there is no Vulkan loader, no <c>glslc</c> or no C compiler.</summary>
+/// <summary>
+///     A fact skipped, with why, where there is no Vulkan loader, no <c>glslc</c>
+///     or no C compiler; but run, and so failed, where CI has installed them
+///     and says so with <c>SABLE_VULKAN_TESTS=required</c>, so that a runner
+///     that lost one cannot pass by skipping.
+/// </summary>
 internal sealed class VulkanFactAttribute : FactAttribute {
     public VulkanFactAttribute() {
+        if (Environment.GetEnvironmentVariable("SABLE_VULKAN_TESTS") == "required") {
+            return;
+        }
+
         if (!NativeBuild.IsAvailable()) {
             Skip = "No C compiler here to build the program";
         } else if (!HasLoader()) {

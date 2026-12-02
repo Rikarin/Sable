@@ -27,6 +27,11 @@ namespace Sable.CodeGen;
 ///         and run by <c>adb shell</c>, whose status is the program's. An APK
 ///         with a JNI entry is later work (docs/05 §5.2.13 has the plan).
 ///     </para>
+///     <para>
+///         A WebAssembly module is run by wasmtime (<see cref="Wasmtime" />),
+///         given this directory and the network, and with threads where
+///         the target has them (<see cref="WasmtimeArguments" />).
+///     </para>
 /// </remarks>
 public static class DeviceRun {
     /// <summary>What a run gave back: its status, and what it wrote when that was asked for.</summary>
@@ -75,6 +80,15 @@ public static class DeviceRun {
                 }
 
                 return RunOnAndroid(adb, serial, executable, arguments, environment, capture, out error);
+            }
+            case NativePlatform.Wasi: {
+                if (Wasmtime() is not { } wasmtime) {
+                    error = "running a WebAssembly module needs wasmtime: on the path, or named with WASMTIME";
+                    return null;
+                }
+
+                var (exitCode, output, said) = Exec(wasmtime, [..WasmtimeArguments(target, environment), executable, ..arguments], null, capture);
+                return new(exitCode, output, said);
             }
             default:
                 error = $"{target.Triple} runs on this machine, not on a device";
@@ -304,6 +318,38 @@ public static class DeviceRun {
         var text = pid.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return exitCode != 0 || output.Split('\n').Any(line => line.Split('\t')[0] == text);
     }
+
+    // =======================================================================
+    // WASI
+    // =======================================================================
+
+    /// <summary>wasmtime, as <c>$WASMTIME</c> names it or found on the path; null when there is none.</summary>
+    public static string? Wasmtime() {
+        if (Environment.GetEnvironmentVariable("WASMTIME") is { Length: > 0 } named) {
+            return named;
+        }
+
+        var name = OperatingSystem.IsWindows() ? "wasmtime.exe" : "wasmtime";
+        return (Environment.GetEnvironmentVariable("PATH") ?? "")
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(directory => Path.Combine(directory, name))
+            .FirstOrDefault(File.Exists);
+    }
+
+    /// <summary>
+    ///     What <c>wasmtime run</c> is told before the module: this directory,
+    ///     where a test finds its data by relative paths; the network, which a
+    ///     module has none of unless given (wasi:sockets, for
+    ///     <c>wasm32-wasip2</c>), and names to look up; threads on a shared
+    ///     memory where the target has them, which wasmtime makes only when
+    ///     asked; and the variables <paramref name="environment" />.
+    /// </summary>
+    public static IReadOnlyList<string> WasmtimeArguments(NativeTarget target, IReadOnlyDictionary<string, string>? environment) => [
+        "run", "--dir=.",
+        "-S", "inherit-network=y,allow-ip-name-lookup=y",
+        ..target.HasThreads ? new[] { "-W", "threads=y,shared-memory=y", "-S", "threads=y" } : [],
+        ..(environment ?? new Dictionary<string, string>()).SelectMany(static p => new[] { "--env", $"{p.Key}={p.Value}" }),
+    ];
 
     // =======================================================================
     // Android

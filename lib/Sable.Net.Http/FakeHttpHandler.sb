@@ -1,0 +1,205 @@
+module Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.Net
+import Sable.Time
+
+/// What a fake handler gives for a request: a response, or an error.
+union FakeAnswer {
+    Respond(HttpStatus, HttpHeaders, U8[>..])
+    Fail(HttpError)
+    Compute((HttpRequest) -> HttpResponse)
+}
+
+/// An answer set up, the requests it is for, and whether it is used once.
+struct FakeRoute {
+    let method: HttpMethod?
+    let url: String?
+    let answer: FakeAnswer
+    let once: Bool
+
+    fn matches(_ request: HttpRequest) -> Bool {
+        if let wanted = method {
+            if wanted != request.method {
+                return false
+            }
+        }
+
+        if let wanted = url {
+            let href = request.url.href
+            if href != wanted && request.url.path != wanted && request.target != wanted {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+/// A handler for tests that sends nothing anywhere: it gives the answers it
+/// was set up with — a status, header fields and a body, or an error
+/// thrown — and keeps the requests it was sent, their bodies read, to be
+/// checked after. As in .NET, where a test gives `HttpClient` a handler of
+/// its own, the code under test is given an `HttpClient` of this handler.
+///
+/// An answer set up by `respond` or `fail` is used once, by the first
+/// request it fits, in the order they were set up; one set up `always`
+/// answers every request it fits, after the ones used once. A request no
+/// answer fits throws `InvalidRequest`.
+///
+/// ```sable
+/// let fake = FakeHttpHandler()
+/// fake.respond(.ok, text: "first")
+/// fake.respond(.ok, text: "up", to: .get, url: "/health", always: true)
+/// fake.fail(with: .Timeout(Duration.seconds(1)), to: .delete)
+/// let client = HttpClient(fake)
+/// assert(try! await client.getText("https://example.com/") == "first")
+/// assert(try! await client.getText("https://example.com/health") == "up")
+/// assert(try! await client.getText("https://example.com/health") == "up")
+/// assert((try? await client.delete("https://example.com/")) == none)
+/// assert(fake.requests.count == 4 && fake.requests[1].url.path == "/health")
+/// ```
+@immutable
+public final class FakeHttpHandler: HttpHandler {
+    let routes: Mutex<FakeRoute[>..]> = Mutex([])
+    let sent: Mutex<HttpRequest[>..]> = Mutex([])
+
+    public init() { }
+
+    /// The requests sent, in order, each with its body read into bytes.
+    public var requests: HttpRequest[>..] => sent.withLock { all in
+        var copies: HttpRequest[>..] = []
+        for request in all {
+            copies.append(FakeHttpHandler.replayed(request))
+        }
+
+        return copies
+    }
+
+    /// The response of the status, fields and bytes for the next request
+    /// the method and URL fit — the URL whole, its path, or its path and
+    /// query; none fits any. `always` answers every such request.
+    public fn respond(_ status: HttpStatus, headers: HttpHeaders = HttpHeaders(), bytes: U8[>..] = [], to method: HttpMethod? = none, url: String? = none, always: Bool = false) {
+        let route = FakeRoute(method: method, url: url, answer: .Respond(status, headers, bytes), once: !always)
+        routes.withLock { $0.append(route) }
+    }
+
+    /// As `respond(_:headers:bytes:to:url:always:)`, of UTF-8 text, its type
+    /// text/plain unless the fields say another.
+    public fn respond(_ status: HttpStatus, headers: HttpHeaders = HttpHeaders(), text: String, to method: HttpMethod? = none, url: String? = none, always: Bool = false) {
+        var fields = headers
+        if !fields.contains("Content-Type") {
+            fields.add("Content-Type", "text/plain; charset=utf-8")
+        }
+
+        respond(status, headers: fields, bytes: text.utf8Bytes(), to: method, url: url, always: always)
+    }
+
+    /// The error thrown for the next request the method and URL fit.
+    public fn fail(with error: HttpError, to method: HttpMethod? = none, url: String? = none, always: Bool = false) {
+        let route = FakeRoute(method: method, url: url, answer: .Fail(error), once: !always)
+        routes.withLock { $0.append(route) }
+    }
+
+    /// The response the closure makes of each request the method and URL
+    /// fit, its body read.
+    ///
+    /// ```sable
+    /// let fake = FakeHttpHandler()
+    /// fake.respond(to: .post, url: "/echo", always: true) { request in
+    ///     HttpResponse(.ok, body: HttpBody(text: "\(request.method) \(request.url.path)"))
+    /// }
+    /// let client = HttpClient(fake)
+    /// let response = try! await client.post("https://example.com/echo", body: HttpBody(text: "x"))
+    /// assert(try! await response.body.text() == "POST /echo")
+    /// ```
+    public fn respond(to method: HttpMethod? = none, url: String? = none, always: Bool = false, _ make: @escaping @Sendable (HttpRequest) -> HttpResponse) {
+        let route = FakeRoute(method: method, url: url, answer: .Compute(make), once: !always)
+        routes.withLock { $0.append(route) }
+    }
+
+    /// How many answers set up to be used once are not yet used.
+    public var pendingCount: Int => routes.withLock { all in
+        var count = 0
+        for route in all {
+            if route.once {
+                count += 1
+            }
+        }
+
+        return count
+    }
+
+    public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        var kept = request
+        if let body = request.body {
+            kept.body = HttpBody(bytes: try await body.bytes(), contentType: body.contentType)
+        }
+
+        sent.withLock { $0.append(kept) }
+        let chosen: FakeAnswer? = routes.withLock { all in
+            // Those used once first, in order; then those always used.
+            var at = -1
+            for i in 0..<all.count {
+                if all[i].once && all[i].matches(kept) {
+                    at = i
+                    break
+                }
+            }
+
+            if at < 0 {
+                for i in 0..<all.count {
+                    if !all[i].once && all[i].matches(kept) {
+                        return all[i].answer
+                    }
+                }
+
+                return none
+            }
+
+            let answer = all[at].answer
+            var rest: FakeRoute[>..] = []
+            for i in 0..<all.count {
+                if i != at {
+                    rest.append(all[i])
+                }
+            }
+
+            all = rest
+            return answer
+        }
+
+        guard let answer = chosen else {
+            throw HttpError.InvalidRequest("the fake handler has no answer for \(request.method) \(request.url.href)")
+        }
+
+        match answer {
+            case .Respond(let status, let headers, let bytes) => {
+                var response = HttpResponse(status, headers: headers, body: HttpBody(bytes: bytes, contentType: headers["Content-Type"]))
+                response.url = request.url
+                return response
+            }
+            case .Fail(let error) => {
+                throw error
+            }
+            case .Compute(let make) => {
+                var response = make(FakeHttpHandler.replayed(kept))
+                if response.url == none {
+                    response.url = request.url
+                }
+
+                return response
+            }
+        }
+    }
+
+    /// The request with its body readable again.
+    static fn replayed(_ request: HttpRequest) -> HttpRequest {
+        var copy = request
+        if let body = request.body {
+            copy.body = body.replayed()
+        }
+
+        return copy
+    }
+}

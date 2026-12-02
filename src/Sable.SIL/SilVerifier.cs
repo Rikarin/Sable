@@ -589,7 +589,7 @@ public static partial class SilVerifier {
             SilArgument argument when argument.Block == argument.Block.Function.Entry =>
                 argument.Block.Function.Type.IsOwned(argument.Block.Arguments.IndexOf(argument)) ? Ownership.Owned : Ownership.Guaranteed,
             SilArgument { IsGuaranteed: true } => Ownership.Guaranteed,
-            StructExtractInst or TupleExtractInst or UncheckedRefCastInst or UpcastInst or LoadBorrowInst => Ownership.Guaranteed,
+            StructExtractInst or TupleExtractInst or UncheckedRefCastInst or UpcastInst or LoadBorrowInst or StructInst { Borrowed: true } => Ownership.Guaranteed,
             BuiltinInst { Name: "array_get_borrowed" or "slice_of_borrowed" or "array_slice_borrowed" or "fixed_lend" or "fixed_lend_slice" or "no_context" or "closure_context_borrowed" or "opaque_borrow_as" or "box_project" or "union_case_payload" } => Ownership.Guaranteed,
             _ => Ownership.Owned,
         };
@@ -604,6 +604,10 @@ public static partial class SilVerifier {
 
             case StoreInst:
                 return [0];
+
+            // Made of borrowed fields, it borrows them.
+            case StructInst { Borrowed: true }:
+                return [];
 
             case StructInst or TupleInst or EnumInst or ReturnInst or ThrowInst or DestroyValueInst:
                 return Enumerable.Range(0, instruction.Operands.Count);

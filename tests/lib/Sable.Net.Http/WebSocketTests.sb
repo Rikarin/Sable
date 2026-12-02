@@ -1,0 +1,357 @@
+module WebSocketTests
+
+// WebSocket (Sable.Net.Http), a client against a server of the same type on
+// loopback, tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import HttpSupport
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Text
+
+/// A server that accepts one WebSocket and echoes every message, until the
+/// client closes: how many messages it echoed. "close:N" closes with N.
+fn echo(_ listener: TcpListener, subprotocols: String[>..] = [], compression: Bool = false, tls: TlsServerOptions? = none) async -> Int {
+    guard let tcp = try? await listener.accept() else {
+        return -1
+    }
+
+    var count = 0
+    do {
+        var input: any AsyncReader = tcp
+        var output: any AsyncWriter = tcp
+        if let options = tls {
+            let secured = try await TlsStream.accept(tcp, options: options)
+            input = secured
+            output = secured
+        }
+
+        let reader = Http1Reader(input)
+        guard let head = try await reader.readRequestHead() else {
+            return -1
+        }
+
+        let socket = try await WebSocket.accept(head, reader: reader, writer: output, subprotocols: subprotocols, compression: compression, maxMessageSize: 1 << 22, ending: { tcp.close() })
+        while let message = try await socket.receive() {
+            if message == .Text("close:4000") {
+                try await socket.close(WebSocketCloseStatus(code: 4000), reason: "asked")
+                return count
+            }
+
+            if message == .Text("ping") {
+                try await socket.ping([7])
+            }
+
+            try await socket.send(message)
+            count += 1
+        }
+    } catch {
+        tcp.close()
+        return -2
+    }
+
+    tcp.close()
+    return count
+}
+
+fn url(_ listener: TcpListener, _ path: String = "/chat") -> String {
+    return "ws://127.0.0.1:\(listener.port)\(path)"
+}
+
+fn plain() -> WebSocketOptions {
+    var options = WebSocketOptions()
+    options.connection.useEnvironmentProxy = false
+    return options
+}
+
+@test
+fn messagesGoBothWays() async throws {
+    let listener = listen()
+    let server = Task.spawn { await echo(listener) }
+    let socket = try await WebSocket.connect(url(listener), options: plain())
+    expect(socket.subprotocol == none && !socket.isCompressed)
+    try await socket.send(text: "héllo")
+    expect(try await socket.receive() == .Text("héllo"))
+    try await socket.send(binary: [0, 1, 255])
+    expect(try await socket.receive() == .Binary([0, 1, 255]))
+    try await socket.send(text: "")
+    expect(try await socket.receive() == .Text(""))
+    try await socket.send(text: "ping")
+    expect(try await socket.receive() == .Text("ping"))
+    try await socket.ping([1, 2])
+    try await socket.close()
+    expect(socket.isClosed)
+    expect(socket.closeStatus == .normalClosure)
+    expect(await server.value == 4)
+    listener.close()
+}
+
+@test(arguments: [100, 200, 70_000, 1_000_000])
+fn messagesOfEveryLengthGoBothWays(_ length: Int) async throws {
+    let listener = listen()
+    let server = Task.spawn { await echo(listener) }
+    let socket = try await WebSocket.connect(url(listener), options: plain())
+    var bytes: U8[>..] = []
+    for i in 0..<length {
+        bytes.append(U8(i % 253))
+    }
+
+    try await socket.send(binary: bytes)
+    expect(try await socket.receive() == .Binary(bytes))
+    try await socket.close()
+    _ = await server.value
+    listener.close()
+}
+
+@test
+fn compressedMessagesGoBothWays() async throws {
+    let listener = listen()
+    let server = Task.spawn { await echo(listener, compression: true) }
+    var options = plain()
+    options.compression = true
+    let socket = try await WebSocket.connect(url(listener), options: options)
+    expect(socket.isCompressed)
+    var text = ""
+    for i in 0..<500 {
+        text += "repeated line \(i % 10)\n"
+    }
+
+    for _ in 0..<3 {
+        try await socket.send(text: text)
+        expect(try await socket.receive() == .Text(text))
+    }
+
+    try await socket.send(binary: [])
+    expect(try await socket.receive() == .Binary([]))
+    try await socket.close()
+    expect(await server.value == 4)
+    listener.close()
+}
+
+@test
+fn compressionIsLeftOffWhereTheServerTakesNone() async throws {
+    let listener = listen()
+    let server = Task.spawn { await echo(listener, compression: false) }
+    var options = plain()
+    options.compression = true
+    let socket = try await WebSocket.connect(url(listener), options: options)
+    expect(!socket.isCompressed)
+    try await socket.send(text: "x")
+    expect(try await socket.receive() == .Text("x"))
+    try await socket.close()
+    _ = await server.value
+    listener.close()
+}
+
+@test
+fn aSubprotocolIsChosenOfThoseOffered() async throws {
+    let listener = listen()
+    let server = Task.spawn { await echo(listener, subprotocols: ["chat.v1", "chat.v2"]) }
+    var options = plain()
+    options.subprotocols = ["chat.v2", "chat.v1"]
+    options.headers.add("X-Token", "t")
+    let socket = try await WebSocket.connect(url(listener), options: options)
+    expect(socket.subprotocol == "chat.v2")
+    try await socket.close()
+    _ = await server.value
+    listener.close()
+}
+
+@test
+fn theServersCloseIsAnswered() async throws {
+    let listener = listen()
+    let server = Task.spawn { await echo(listener) }
+    let socket = try await WebSocket.connect(url(listener), options: plain())
+    try await socket.send(text: "close:4000")
+    expect(try await socket.receive() == none)
+    expect(socket.closeStatus == WebSocketCloseStatus(code: 4000))
+    expect(socket.closeReason == "asked")
+    expect(try await socket.receive() == none)
+    await expectThrows(saying: "the WebSocket failed (1000 normal closure): the WebSocket is closed") { try await socket.send(text: "late") }
+    expect(await server.value == 0)
+    listener.close()
+}
+
+@test
+fn aRefusedUpgradeThrows() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in Reply(.notFound) }
+    }
+
+    await expectThrows(saying: "the response was 404 Not Found") { _ = try await WebSocket.connect(url(listener), options: plain()) }
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn anAnswerThatIsNotAWebSocketsThrows() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            var reply = Reply.raw("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\n\r\n")
+            reply.close = true
+            return reply
+        }
+    }
+
+    await expectThrows(saying: "the WebSocket failed (1002 protocol error): the server's Sec-WebSocket-Accept is not the key's") {
+        _ = try await WebSocket.connect(url(listener), options: plain())
+    }
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn aUrlThatIsNotAWebSocketsThrows() async {
+    await expectThrows(saying: "the URL cannot be requested: 'http://example.com/' is not ws or wss") { _ = try await WebSocket.connect("http://example.com/") }
+    await expectThrows { _ = try await WebSocket.connect("::") }
+}
+
+/// A server that answers the upgrade, then sends the raw frames and reads
+/// what comes back until the client closes.
+fn rawServer(_ listener: TcpListener, _ frames: U8[>..], hangUp: Bool = false) async -> U8[>..] {
+    guard let tcp = try? await listener.accept() else {
+        return []
+    }
+
+    let reader = Http1Reader(tcp)
+    guard let head = try? await reader.readRequestHead() else {
+        return []
+    }
+
+    var headers = HttpHeaders()
+    headers.add("Upgrade", "websocket")
+    headers.add("Connection", "Upgrade")
+    headers.add("Sec-WebSocket-Accept", WebSocket.acceptKey(head!.headers["Sec-WebSocket-Key"] ?? ""))
+    var bytes = Http1.responseHead(Http1ResponseHead(.switchingProtocols, headers: headers))
+    bytes.append(contentsOf: frames)
+    try? await tcp.write(bytes)
+    var back: U8[>..] = []
+    while !hangUp {
+        guard let got = try? await reader.read(upTo: 4096) else {
+            break
+        }
+
+        if got.isEmpty {
+            break
+        }
+
+        back.append(contentsOf: got)
+    }
+
+    tcp.close()
+    return back
+}
+
+@test
+fn fragmentsAreJoinedAndControlFramesBetweenThemAnswered() async throws {
+    let listener = listen()
+    // "Hel" | ping "p" | "lo" (FIN) | close 1001 "bye"
+    let frames: U8[>..] = [0x01, 3, 72, 101, 108, 0x89, 1, 112, 0x80, 2, 108, 111, 0x88, 5, 0x03, 0xE9, 98, 121, 101]
+    let server = Task.spawn { await rawServer(listener, frames) }
+    let socket = try await WebSocket.connect(url(listener), options: plain())
+    expect(try await socket.receive() == .Text("Hello"))
+    expect(try await socket.receive() == none)
+    expect(socket.closeStatus == .goingAway && socket.closeReason == "bye")
+    let back = await server.value
+    // A masked pong of "p", then a masked close of 1001.
+    expect(back.count == 7 + 8 && back[0] == 0x8A && back[1] == 0x81)
+    expect(back[7] == 0x88 && back[8] == 0x82)
+    listener.close()
+}
+
+@test(arguments: [
+    "masked",
+    "rsv2",
+    "long ping",
+    "continuation first",
+    "text within text",
+    "opcode 3",
+    "rsv1 without extension",
+    "bad utf-8",
+    "close of one byte",
+    "too big",
+])
+fn aFrameThatBreaksTheProtocolClosesTheWebSocket(_ broken: String) async throws {
+    let frames: U8[>..] = match broken {
+        case "masked"                 => [0x81, 0x81, 0, 0, 0, 0, 65]
+        case "rsv2"                   => [0xA1, 1, 65]
+        case "long ping"              => [0x09, 1, 65]
+        case "continuation first"     => [0x80, 1, 65]
+        case "text within text"       => [0x01, 1, 65, 0x81, 1, 65]
+        case "opcode 3"               => [0x83, 0]
+        case "rsv1 without extension" => [0xC1, 1, 65]
+        case "bad utf-8"              => [0x81, 1, 0xFF]
+        case "close of one byte"      => [0x88, 1, 3]
+        default                       => [0x82, 127, 0, 0, 0, 0, 0x7F, 0, 0, 0]
+    }
+
+    let listener = listen()
+    let server = Task.spawn { await rawServer(listener, frames) }
+    var options = plain()
+    options.maxMessageSize = 1000
+    let socket = try await WebSocket.connect(url(listener), options: options)
+    await expectThrows { _ = try await socket.receive() }
+    expect(socket.isClosed)
+    _ = await server.value
+    listener.close()
+}
+
+@test
+fn aConnectionEndingWithoutACloseThrows() async throws {
+    let listener = listen()
+    let server = Task.spawn { await rawServer(listener, [0x81, 1, 65], hangUp: true) }
+    let socket = try await WebSocket.connect(url(listener), options: plain())
+    expect(try await socket.receive() == .Text("A"))
+    await expectThrows(saying: "the WebSocket failed (1006 abnormal closure): the connection ended without a close") { _ = try await socket.receive() }
+    expect(socket.closeStatus == .abnormalClosure)
+    _ = await server.value
+    listener.close()
+}
+
+@test
+fn aWebSocketGoesOverTls() async throws {
+    let pki = TestPki()
+    let listener = listen()
+    let options = pki.serverOptions(["http/1.1"])
+    let server = Task.spawn { await echo(listener, tls: options) }
+    var client = plain()
+    client.connection.tls = pki.clientOptions()
+    let socket = try await WebSocket.connect("wss://localhost:\(listener.port)/secure", options: client)
+    try await socket.send(text: "secret")
+    expect(try await socket.receive() == .Text("secret"))
+    try await socket.close()
+    expect(await server.value == 1)
+    listener.close()
+}
+
+@test
+fn aRequestThatIsNotForAWebSocketIsRefused() async throws {
+    var headers = HttpHeaders()
+    headers.add("Upgrade", "websocket")
+    headers.add("Connection", "Upgrade")
+    let pipe = Pipe()
+    let reader = Http1Reader(pipe.reader)
+    await expectThrows(saying: "the request cannot be sent: the request has no Sec-WebSocket-Key") {
+        _ = try await WebSocket.accept(Http1RequestHead(.get, "/", headers: headers), reader: reader, writer: pipe.writer)
+    }
+    headers.add("Sec-WebSocket-Key", "k")
+    await expectThrows(saying: "the request cannot be sent: the request is not for a WebSocket") {
+        _ = try await WebSocket.accept(Http1RequestHead(.post, "/", headers: headers), reader: reader, writer: pipe.writer)
+    }
+    await expectThrows(saying: "the request cannot be sent: the request's Sec-WebSocket-Version is not 13") {
+        _ = try await WebSocket.accept(Http1RequestHead(.get, "/", headers: headers), reader: reader, writer: pipe.writer)
+    }
+}
+
+@test
+fn closeStatusesSayWhatTheyAre() {
+    expect("\(WebSocketCloseStatus(code: 4001))" == "4001")
+    for code in [1000, 1001, 1002, 1003, 1005, 1006, 1007, 1008, 1009, 1010, 1011] {
+        expect("\(WebSocketCloseStatus(code: code))".count > 5)
+    }
+}

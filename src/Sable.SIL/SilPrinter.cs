@@ -438,7 +438,7 @@ public static class SilPrinter {
                         break;
 
                     case StructInst structInst:
-                        builder.Append(" $").Append(structInst.Type).Append(" (")
+                        builder.Append(structInst.Borrowed ? " [borrowed]" : "").Append(" $").Append(structInst.Type).Append(" (")
                             .Append(string.Join(", ", structInst.Operands.Select(Name))).Append(')');
                         break;
 

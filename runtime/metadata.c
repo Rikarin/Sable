@@ -283,6 +283,7 @@ typedef SableString *(*SableDescriber)(void *value, const SableTypeMetadata *typ
 static struct {
     const SableTypeMetadata *type;
     SableDescriber describe;
+    int64_t image;
 } *describers;
 static int64_t describer_count, describer_capacity;
 
@@ -297,6 +298,7 @@ void sable_register_describer(const SableTypeMetadata *type, SableDescriber desc
 
     describers[describer_count].type = type;
     describers[describer_count].describe = describe;
+    describers[describer_count].image = registering_image;
     describer_count++;
 }
 
@@ -320,6 +322,7 @@ SableString *sable_opaque_describe(void *value, const SableTypeMetadata *type) {
 static struct {
     const SableTypeMetadata *type;
     SableDescriber describe;
+    int64_t image;
 } *debug_describers;
 static int64_t debug_describer_count, debug_describer_capacity;
 
@@ -334,6 +337,7 @@ void sable_register_debug_describer(const SableTypeMetadata *type, SableDescribe
 
     debug_describers[debug_describer_count].type = type;
     debug_describers[debug_describer_count].describe = describe;
+    debug_describers[debug_describer_count].image = registering_image;
     debug_describer_count++;
 }
 
@@ -370,6 +374,7 @@ typedef void *(*SableErrorEraser)(void *value, const SableTypeMetadata *type);
 static struct {
     const SableTypeMetadata *type;
     SableErrorEraser erase;
+    int64_t image;
 } *erasers;
 static int64_t eraser_count, eraser_capacity;
 
@@ -384,6 +389,7 @@ void sable_register_error_eraser(const SableTypeMetadata *type, SableErrorEraser
 
     erasers[eraser_count].type = type;
     erasers[eraser_count].erase = erase;
+    erasers[eraser_count].image = registering_image;
     eraser_count++;
 }
 
@@ -626,6 +632,7 @@ typedef void *(*SableBoxer)(void *value, const SableTypeMetadata *type);
 static struct {
     const SableTypeMetadata *type;
     SableBoxer box;
+    int64_t image;
 } *boxers;
 static int64_t boxer_count, boxer_capacity;
 
@@ -640,6 +647,7 @@ void sable_register_boxer(const SableTypeMetadata *type, SableBoxer box) {
 
     boxers[boxer_count].type = type;
     boxers[boxer_count].box = box;
+    boxers[boxer_count].image = registering_image;
     boxer_count++;
 }
 
@@ -651,6 +659,7 @@ typedef void *(*SableCallables)(void);
 static struct {
     const SableTypeMetadata *type;
     SableCallables members;
+    int64_t image;
 } *callables;
 static int64_t callable_count, callable_capacity;
 
@@ -665,6 +674,7 @@ void sable_register_callable(const SableTypeMetadata *type, SableCallables membe
 
     callables[callable_count].type = type;
     callables[callable_count].members = members;
+    callables[callable_count].image = registering_image;
     callable_count++;
 }
 
@@ -678,6 +688,11 @@ const SableTypeMetadata *sable_callable_type(int64_t index) {
 
 SableCallables sable_callable_members(int64_t index) {
     return callables[index].members;
+}
+
+// The image that registered it: 0, the program, or a plugin's (#243).
+int64_t sable_callable_image(int64_t index) {
+    return callables[index].image;
 }
 
 static void *box_made(void *value, const SableTypeMetadata *type);
@@ -720,6 +735,7 @@ typedef bool (*SableCaster)(void *box, void *into);
 static struct {
     const SableTypeMetadata *type;
     SableCaster cast;
+    int64_t image;
 } *casters;
 static int64_t caster_count, caster_capacity;
 
@@ -734,6 +750,7 @@ void sable_register_caster(const SableTypeMetadata *type, SableCaster cast) {
 
     casters[caster_count].type = type;
     casters[caster_count].cast = cast;
+    casters[caster_count].image = registering_image;
     caster_count++;
 }
 
@@ -857,7 +874,10 @@ void *sable_box_unique(void **slot, const SableTypeMetadata *type) {
 typedef struct SableWitnessCacheEntry {
     const SableTypeMetadata *type;
     const SableWitnessTable *table;
+    struct SableWitnessCacheEntry *made_before; // every entry made, for a plugin's to be forgotten
 } SableWitnessCacheEntry;
+
+static SableWitnessCacheEntry *witness_cache_entries;
 
 const SableWitnessTable *sable_witness_table_cached(SableWitnessCacheEntry **cache, const SableTypeMetadata *type, const SableProtocol *protocol) {
     SableWitnessCacheEntry *entry = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
@@ -880,6 +900,11 @@ const SableWitnessTable *sable_witness_table_cached(SableWitnessCacheEntry **cac
     SableWitnessCacheEntry *expected = NULL;
     if (!__atomic_compare_exchange_n(cache, &expected, made, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
         free(made);
+        return table;
+    }
+
+    made->made_before = __atomic_load_n(&witness_cache_entries, __ATOMIC_ACQUIRE);
+    while (!__atomic_compare_exchange_n(&witness_cache_entries, &made->made_before, made, true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
     }
 
     return table;
@@ -1547,6 +1572,7 @@ static SpinLock class_lock;
 static struct {
     const char *name; // 'M.Cell'
     void (*deinit)(void *object);
+    int64_t image;
 } *generic_deinits;
 static int64_t generic_deinit_count, generic_deinit_capacity;
 
@@ -1561,12 +1587,14 @@ void sable_register_generic_deinit(const char *name, void (*deinit)(void *object
 
     generic_deinits[generic_deinit_count].name = name;
     generic_deinits[generic_deinit_count].deinit = deinit;
+    generic_deinits[generic_deinit_count].image = registering_image;
     generic_deinit_count++;
 }
 
 static struct {
     const SableAggregateShape *shape;
     const SableTypeMetadata *type;
+    int64_t image;
 } *registered_classes;
 static int64_t registered_class_count, registered_class_capacity;
 
@@ -1582,6 +1610,7 @@ void sable_register_generic_class(const SableAggregateShape *shape, const SableT
 
     registered_classes[registered_class_count].shape = shape;
     registered_classes[registered_class_count].type = type;
+    registered_classes[registered_class_count].image = registering_image;
     registered_class_count++;
     spin_unlock(&class_lock);
 }
@@ -1807,4 +1836,62 @@ static void *box_made(void *value, const SableTypeMetadata *type) {
     void *box = sable_alloc(type_object(made), type_object(made)->size);
     type->witnesses->initialize_with_copy((char *)box + type_fields(made)[0].offset, value, type);
     return box;
+}
+
+// ---- Images forgotten -----------------------------------------------------------
+
+// What a plugin's image registered here, forgotten as it is unloaded (#243),
+// and what was made of its types never found again: code elsewhere may still
+// point at a record made of them, so none is freed, but a type of another
+// image loaded at the same address must not find it.
+static const SableAggregateShape dead_shape;
+
+static bool parts_owned(int64_t image, const SableTypeMetadata *const *parts, int64_t count) {
+    for (int64_t i = 0; i < count; i++) {
+        if (parts[i] != NULL && image_owns(image, parts[i])) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static void forget_image_metadata(int64_t image) {
+    FORGET_IMAGE(describers, describer_count, image);
+    FORGET_IMAGE(debug_describers, debug_describer_count, image);
+    FORGET_IMAGE(erasers, eraser_count, image);
+    FORGET_IMAGE(boxers, boxer_count, image);
+    FORGET_IMAGE(callables, callable_count, image);
+    FORGET_IMAGE(casters, caster_count, image);
+    FORGET_IMAGE(generic_deinits, generic_deinit_count, image);
+
+    spin_lock(&class_lock);
+    FORGET_IMAGE(registered_classes, registered_class_count, image);
+    for (SableClassInstance *at = class_instances; at != NULL; at = at->next) {
+        if (at->shape != &dead_shape
+            && (image_owns(image, at->shape) || image_owns(image, (const void *)at->deinit)
+                || parts_owned(image, at->parts, at->shape->part_count + at->shape->argument_count))) {
+            at->shape = &dead_shape;
+        }
+    }
+
+    spin_unlock(&class_lock);
+
+    for (SableAggregateInstance *at = __atomic_load_n(&aggregate_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+        if (at->key_count >= 0 && (image_owns(image, at->shape) || parts_owned(image, at->parts, at->key_count))) {
+            at->key_count = -1;
+        }
+    }
+
+    for (SableStructuralUnion *at = __atomic_load_n(&structural_unions, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+        if (at->count >= 0 && parts_owned(image, at->cases, at->count)) {
+            at->count = -1;
+        }
+    }
+
+    for (SableWitnessCacheEntry *at = __atomic_load_n(&witness_cache_entries, __ATOMIC_ACQUIRE); at != NULL; at = at->made_before) {
+        if (image_owns(image, at->type) || image_owns(image, at->table)) {
+            at->type = NULL;
+        }
+    }
 }

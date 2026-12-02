@@ -1,0 +1,86 @@
+module Sable.Interop
+
+import Sable.IO
+
+@builtin("hot_apply")
+unsafe fn hotApply(_ path: Int) -> Int
+
+/// How many of the patches `sable run --hot` writes this program has applied.
+var hotPatchesApplied = 0
+
+/// Hot reload: a program's functions given new bodies as it runs. A program
+/// built with `sable build --hot` (as `sable run --hot` builds it) calls
+/// each function of its own through a slot, and a patch — its files built
+/// again with `--emit patch`, which must declare what they declared, only
+/// the bodies changed — gives each slot the function's new body. Code running
+/// in an old body finishes there; every call after goes to the new one.
+///
+/// A patch is applied where the program says, a point at which nothing it
+/// replaces is half done: a game's frame loop between frames, a server's
+/// between requests.
+///
+/// ```sable ignore
+/// while running {
+///     _ = try HotReload.applyPending()   // what 'sable run --hot' has rebuilt
+///     update()
+/// }
+/// ```
+///
+/// A patch that changes a declaration — a signature, a type's fields, a new
+/// global — is refused (`PluginError.Incompatible`): the program has to be
+/// restarted to see it. A function's instances for type arguments are not
+/// replaced, nor a closure already made: each keeps the body it was made of.
+public struct HotReload {
+    init() { }
+
+    /// Applies a patch: how many functions it gave new bodies.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try HotReload.apply(patch: "no-such.patch")
+    ///     assert(false)
+    /// } catch {
+    ///     assert(!error.description().isEmpty)
+    /// }
+    /// ```
+    public static fn apply<P: PathLike>(patch path: P) throws(PluginError) -> Int {
+        let file = path.filePath
+        let name = "\(file)"
+        if file.bytes.contains(0) || file.isEmpty {
+            throw PluginError.NotLoaded(path: name, reason: file.isEmpty ? "it has no name" : "its name has a NUL in it")
+        }
+
+        let replaced = withNulTerminated(file.bytes) { text in
+            unsafe {
+                return hotApply(text.pointer.address)
+            }
+        }
+
+        if replaced < 0 {
+            throw PluginContext.failure(replaced, name)
+        }
+
+        return replaced
+    }
+
+    /// Applies the patches `sable run --hot` has written since the last call
+    /// (`SABLE_HOT_PATCHES` names where, `1.patch`, `2.patch`, …): how many
+    /// functions they gave new bodies; 0 where it wrote none, or the program
+    /// was not started by it.
+    public static fn applyPending() throws(PluginError) -> Int {
+        guard let directory = Environment.variable("SABLE_HOT_PATCHES") else {
+            return 0
+        }
+
+        var replaced = 0
+        while true {
+            let next = FilePath(directory).appending("\(hotPatchesApplied + 1).patch")
+            if !File.exists(next) {
+                return replaced
+            }
+
+            hotPatchesApplied += 1
+            replaced += try HotReload.apply(patch: next)
+        }
+    }
+}

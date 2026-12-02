@@ -1,0 +1,797 @@
+module Sable.Net.Http
+
+import Sable.IO
+import Sable.Text
+
+// HTTP/1.1's messages (RFC 9112): a head of lines — a start line and
+// header fields, each ended by CRLF, the head by an empty line — and a body
+// framed by Content-Length, by chunks, or by the connection's end. What
+// is here reads and writes them for a client and for a server alike.
+
+/// The head of a request: its request line and header fields.
+@derive(Equatable, Debug)
+public struct Http1RequestHead: Sendable {
+    public var method: HttpMethod
+    public var target: String
+    public var version: HttpVersion
+    public var headers: HttpHeaders
+
+    public init(_ method: HttpMethod, _ target: String, version: HttpVersion = .Http11, headers: HttpHeaders = HttpHeaders()) {
+        self.method = method
+        self.target = target
+        self.version = version
+        self.headers = headers
+    }
+}
+
+/// The head of a response: its status line and header fields.
+@derive(Equatable, Debug)
+public struct Http1ResponseHead: Sendable {
+    public var version: HttpVersion
+    public var status: HttpStatus
+    public var reason: String
+    public var headers: HttpHeaders
+
+    public init(_ status: HttpStatus, version: HttpVersion = .Http11, reason: String? = none, headers: HttpHeaders = HttpHeaders()) {
+        self.version = version
+        self.status = status
+        self.reason = reason ?? status.reasonPhrase
+        self.headers = headers
+    }
+}
+
+/// How a message's body is delimited (RFC 9112 §6).
+@derive(Equatable, Debug)
+public union Http1Framing: Sendable {
+    /// There is no body.
+    None
+
+    /// So many bytes.
+    Length(Int)
+
+    /// Chunks, each after its length, to one of none; trailer fields after.
+    Chunked
+
+    /// Everything until the connection ends: a response's only.
+    UntilClose
+}
+
+/// Reading and writing HTTP/1.1's messages.
+///
+/// ```sable
+/// var headers = HttpHeaders()
+/// headers.add("Host", "example.com")
+/// let head = Http1.requestHead(Http1RequestHead(.get, "/", headers: headers))
+/// assert(String.fromUtf8Lossy(head) == "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+///
+/// let response = try! Http1.parseResponseHead("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n".utf8Bytes())
+/// assert(response.status == .ok && try! Http1.responseFraming(response, method: .get) == .Length(2))
+/// ```
+public struct Http1 {
+    /// The request's head as it is sent.
+    public static fn requestHead(_ head: Http1RequestHead) -> U8[>..] {
+        var text = "\(head.method) \(head.target) \(head.version)\r\n"
+        appendFields(&text, head.headers)
+        return text.utf8Bytes()
+    }
+
+    /// The response's head as it is sent.
+    public static fn responseHead(_ head: Http1ResponseHead) -> U8[>..] {
+        var text = "\(head.version) \(head.status.code) \(head.reason)\r\n"
+        appendFields(&text, head.headers)
+        return text.utf8Bytes()
+    }
+
+    static fn appendFields(_ text: inout String, _ headers: HttpHeaders) {
+        for field in headers {
+            text += field.name
+            text += ": "
+            text += field.value
+            text += "\r\n"
+        }
+
+        text += "\r\n"
+    }
+
+    /// The bytes as one chunk of a chunked body: their length in hex, CRLF,
+    /// the bytes, CRLF. No bytes make the last chunk, "0\r\n\r\n".
+    ///
+    /// ```sable
+    /// assert(String.fromUtf8Lossy(Http1.chunk("hello".utf8Bytes())) == "5\r\nhello\r\n")
+    /// assert(String.fromUtf8Lossy(Http1.chunk([])) == "0\r\n\r\n")
+    /// ```
+    public static fn chunk(_ bytes: U8[:]) -> U8[>..] {
+        if bytes.isEmpty {
+            return "0\r\n\r\n".utf8Bytes()
+        }
+
+        var framed = "\(bytes.count:x)".utf8Bytes()
+        framed.reserveCapacity(framed.count + bytes.count + 4)
+        framed.append(13)
+        framed.append(10)
+        framed.append(contentsOf: bytes)
+        framed.append(13)
+        framed.append(10)
+        return framed
+    }
+
+    /// The head's lines: the start line first, then the fields' lines,
+    /// each without its line end. A bare LF ends a line as CRLF does.
+    static fn lines(_ bytes: U8[:]) -> String[>..] {
+        var lines: String[>..] = []
+        var start = 0
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 10 {
+                var end = i
+                if end > start && bytes[end - 1] == 13 {
+                    end -= 1
+                }
+
+                if end == start {
+                    break
+                }
+
+                lines.append(String.fromUtf8Lossy(bytes[start..<end]))
+                start = i + 1
+            }
+
+            i += 1
+        }
+
+        return lines
+    }
+
+    /// The header fields of the lines after the start line.
+    static fn fields(_ lines: String[:], _ fail: (String) -> HttpError) throws(HttpError) -> HttpHeaders {
+        var headers = HttpHeaders()
+        var i = 1
+        while i < lines.count {
+            let line = lines[i]
+            if line.hasPrefix(" ") || line.hasPrefix("\t") {
+                throw fail("a header field is folded over lines")
+            }
+
+            guard let colon = line.firstIndex(of: ':') else {
+                throw fail("a header field has no ':'")
+            }
+
+            let name = line[..<colon].toString()
+            if name.isEmpty || !Http1.isToken(name) {
+                throw fail("'\(name)' is not a field name")
+            }
+
+            let value = line[line.index(after: colon)...].trimmed().toString()
+            headers.add(name, value)
+            i += 1
+        }
+
+        return headers
+    }
+
+    /// Whether the text is a token (RFC 9110 §5.6.2).
+    public static fn isToken(_ text: String) -> Bool {
+        if text.isEmpty {
+            return false
+        }
+
+        for b in text.utf8Bytes() {
+            let ok = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+                || b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26 || b == 0x27 || b == 0x2A
+                || b == 0x2B || b == 0x2D || b == 0x2E || b == 0x5E || b == 0x5F || b == 0x60 || b == 0x7C || b == 0x7E
+            if !ok {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn version(_ text: String) -> HttpVersion? {
+        return match text {
+            case "HTTP/1.1" => HttpVersion.Http11
+            case "HTTP/1.0" => HttpVersion.Http10
+            default         => none
+        }
+    }
+
+    /// The response head of the bytes, up to the empty line that ends it.
+    ///
+    /// ```sable
+    /// let head = try! Http1.parseResponseHead("HTTP/1.1 404 Nope\r\nA: 1\r\n\r\n".utf8Bytes())
+    /// assert(head.status == .notFound && head.reason == "Nope" && head.headers["a"] == "1")
+    /// ```
+    public static fn parseResponseHead(_ bytes: U8[:]) throws(HttpError) -> Http1ResponseHead {
+        let lines = Http1.lines(bytes)
+        if lines.isEmpty {
+            throw HttpError.InvalidResponse("the status line is empty")
+        }
+
+        let line = lines[0]
+        let parts = line.split(' ', maxSplits: 2)
+        if parts.count < 2 {
+            throw HttpError.InvalidResponse("'\(line)' is not a status line")
+        }
+
+        guard let version = Http1.version(parts[0].toString()) else {
+            throw HttpError.InvalidResponse("'\(parts[0])' is not a version of HTTP/1")
+        }
+
+        let digits = parts[1].toString()
+        guard digits.utf8Bytes().count == 3, let code = try? Int.parse(digits), code >= 100 else {
+            throw HttpError.InvalidResponse("'\(digits)' is not a status code")
+        }
+
+        let reason = parts.count > 2 ? parts[2].toString() : ""
+        let headers = try Http1.fields(lines, { HttpError.InvalidResponse($0) })
+        return Http1ResponseHead(HttpStatus(code: code), version: version, reason: reason, headers: headers)
+    }
+
+    /// The request head of the bytes, up to the empty line that ends it.
+    ///
+    /// ```sable
+    /// let head = try! Http1.parseRequestHead("POST /x?y HTTP/1.1\r\nHost: h\r\n\r\n".utf8Bytes())
+    /// assert(head.method == .post && head.target == "/x?y" && head.headers["host"] == "h")
+    /// ```
+    public static fn parseRequestHead(_ bytes: U8[:]) throws(HttpError) -> Http1RequestHead {
+        let lines = Http1.lines(bytes)
+        if lines.isEmpty {
+            throw HttpError.InvalidRequest("the request line is empty")
+        }
+
+        let line = lines[0]
+        let parts = line.split(' ')
+        if parts.count != 3 {
+            throw HttpError.InvalidRequest("'\(line)' is not a request line")
+        }
+
+        let method = parts[0].toString()
+        if !Http1.isToken(method) {
+            throw HttpError.InvalidRequest("'\(method)' is not a method")
+        }
+
+        guard let version = Http1.version(parts[2].toString()) else {
+            throw HttpError.InvalidRequest("'\(parts[2])' is not a version of HTTP/1")
+        }
+
+        let headers = try Http1.fields(lines, { HttpError.InvalidRequest($0) })
+        return Http1RequestHead(HttpMethod(method), parts[1].toString(), version: version, headers: headers)
+    }
+
+    /// How a request's body is framed: chunked, by its length, or none.
+    public static fn requestFraming(_ head: Http1RequestHead) throws(HttpError) -> Http1Framing {
+        return try framing(head.headers, otherwise: .None, { HttpError.InvalidRequest($0) })
+    }
+
+    /// How the body of a response to a request of the method is framed: a
+    /// HEAD's, a 1xx, 204 or 304 has none; else chunked, by its length, or
+    /// to the connection's end.
+    public static fn responseFraming(_ head: Http1ResponseHead, method: HttpMethod) throws(HttpError) -> Http1Framing {
+        let code = head.status.code
+        if method == .head || code < 200 || code == 204 || code == 304 {
+            return .None
+        }
+
+        if method == .connect && head.status.isSuccess {
+            return .None
+        }
+
+        return try framing(head.headers, otherwise: .UntilClose, { HttpError.InvalidResponse($0) })
+    }
+
+    static fn framing(_ headers: HttpHeaders, otherwise: Http1Framing, _ fail: (String) -> HttpError) throws(HttpError) -> Http1Framing {
+        if let coding = headers.combined(for: "Transfer-Encoding") {
+            let codings = coding.split(',')
+            if HttpHeaders.sameName(codings[codings.count - 1].trimmed().toString(), "chunked") {
+                return .Chunked
+            }
+
+            if otherwise == .None {
+                throw fail("a request's transfer coding must end with chunked")
+            }
+
+            return .UntilClose
+        }
+
+        let lengths = headers.values(for: "Content-Length")
+        if lengths.isEmpty {
+            return otherwise
+        }
+
+        var length = -1
+        for text in lengths {
+            for part in text.split(',') {
+                let digits = part.trimmed().toString()
+                guard let value = try? Int.parse(digits), value >= 0, !digits.hasPrefix("+") else {
+                    throw fail("'\(text)' is not a Content-Length")
+                }
+
+                if length >= 0 && value != length {
+                    throw fail("Content-Length is given twice, differently")
+                }
+
+                length = value
+            }
+        }
+
+        return length == 0 ? .None : .Length(length)
+    }
+
+    /// Whether the connection may carry another message after this one: an
+    /// HTTP/1.1 message without `Connection: close`, or an HTTP/1.0 one
+    /// with `Connection: keep-alive`.
+    public static fn keepsAlive(_ version: HttpVersion, _ headers: HttpHeaders) -> Bool {
+        if headers.hasToken("close", in: "Connection") {
+            return false
+        }
+
+        return version >= .Http11 || headers.hasToken("keep-alive", in: "Connection")
+    }
+
+    /// The body written to the writer: as it is, or in chunks and the last
+    /// one after them.
+    public static fn writeBody(_ body: HttpBody, chunked: Bool, to writer: any AsyncWriter) async throws(HttpError) {
+        while true {
+            var bytes: U8[>..] = []
+            do {
+                bytes = try await body.read(upTo: 65536)
+                if bytes.isEmpty {
+                    if chunked {
+                        try await writer.write(Http1.chunk([]))
+                    }
+
+                    return
+                }
+
+                try await writer.write(chunked ? Http1.chunk(bytes) : bytes)
+            } catch {
+                throw HttpError.of(error)
+            }
+        }
+    }
+}
+
+/// HTTP/1.1's messages read off a stream: heads whole, then their bodies
+/// by their framing. What is read past a message is kept for the next, or,
+/// after an upgrade, is the first of the other protocol's bytes.
+///
+/// ```sable
+/// let pipe = Pipe()
+/// try! await pipe.writer.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nX: 1\r\n\r\n".utf8Bytes())
+/// await pipe.writer.complete()
+/// let reader = Http1Reader(pipe.reader)
+/// let head = try! await reader.readResponseHead()
+/// let body = reader.body(try! Http1.responseFraming(head, method: .get))
+/// assert(try! await body.text() == "hi" && body.trailers["x"] == "1")
+/// ```
+public final class Http1Reader: AsyncReader {
+    let source: any AsyncReader
+    var buffer: U8[>..] = []
+    var start: Int = 0
+    var sourceEnded: Bool = false
+
+    public init(_ source: any AsyncReader) {
+        self.source = source
+    }
+
+    /// How many bytes have been read off the stream and not yet taken.
+    public var bufferedCount: Int => buffer.count - start
+
+    /// More read into the buffer: false if the stream has ended.
+    fn fill() async throws(IoError) -> Bool {
+        if sourceEnded {
+            return false
+        }
+
+        if start > 0 && start >= buffer.count / 2 {
+            buffer = buffer[start...].toArray()
+            start = 0
+        }
+
+        let more = try await source.read(upTo: 16384)
+        if more.isEmpty {
+            sourceEnded = true
+            return false
+        }
+
+        buffer.append(contentsOf: more)
+        return true
+    }
+
+    /// Where the head that begins at 'start' ends, past its empty line.
+    fn headEnd(from: Int) -> Int? {
+        var i = from > start ? from : start
+        while i < buffer.count {
+            if buffer[i] == 10 {
+                if i + 1 < buffer.count && buffer[i + 1] == 10 {
+                    return i + 2
+                }
+
+                if i + 2 < buffer.count && buffer[i + 1] == 13 && buffer[i + 2] == 10 {
+                    return i + 3
+                }
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    /// The bytes of the next head, past the empty line; none if the stream
+    /// ended before any byte of it came.
+    fn headBytes(limit: Int, _ fail: (String) -> HttpError) async throws(HttpError) -> U8[>..]? {
+        // Empty lines before a head are passed over (RFC 9112 §2.2).
+        // How far past 'start' was searched: a fill may move the bytes.
+        var searched = 0
+        while true {
+            while start < buffer.count && (buffer[start] == 13 || buffer[start] == 10) {
+                start += 1
+            }
+
+            if let end = headEnd(from: start + searched - 3) {
+                if end - start > limit {
+                    throw fail("the head is longer than \(limit) bytes")
+                }
+
+                let head = buffer[start..<end].toArray()
+                start = end
+                return head
+            }
+
+            searched = buffer.count - start
+            if buffer.count - start > limit {
+                throw fail("the head is longer than \(limit) bytes")
+            }
+
+            var more = false
+            do {
+                more = try await fill()
+            } catch {
+                throw HttpError.of(error)
+            }
+
+            if !more {
+                if start == buffer.count {
+                    return none
+                }
+
+                throw fail("the stream ended within a head")
+            }
+        }
+    }
+
+    /// The next request's head; none if the stream ended before it.
+    public fn readRequestHead(limit: Int = 65536) async throws(HttpError) -> Http1RequestHead? {
+        guard let bytes = try await headBytes(limit: limit, { HttpError.InvalidRequest($0) }) else {
+            return none
+        }
+
+        return try Http1.parseRequestHead(bytes)
+    }
+
+    /// The next response's head; none if the stream ended before any of it.
+    fn readResponseHeadIfAny(limit: Int) async throws(HttpError) -> Http1ResponseHead? {
+        guard let bytes = try await headBytes(limit: limit, { HttpError.InvalidResponse($0) }) else {
+            return none
+        }
+
+        return try Http1.parseResponseHead(bytes)
+    }
+
+    /// The next response's head.
+    public fn readResponseHead(limit: Int = 65536) async throws(HttpError) -> Http1ResponseHead {
+        guard let bytes = try await headBytes(limit: limit, { HttpError.InvalidResponse($0) }) else {
+            throw HttpError.InvalidResponse("the connection was closed before a response came")
+        }
+
+        return try Http1.parseResponseHead(bytes)
+    }
+
+    /// The body that follows, of the framing, read from here as it is read.
+    /// 'onEnd' is told, once, whether it was read to its end — the
+    /// connection then at the next message — or was closed before it.
+    public fn body(_ framing: Http1Framing, contentType: String? = none, onEnd: ((Bool) -> ())? = none) -> HttpBody {
+        let box = TrailerBox()
+        var length: Int? = none
+        match framing {
+            case .None => {
+                length = 0
+            }
+            case .Length(let count) => {
+                length = count
+            }
+            default => { }
+        }
+
+        let stream = Http1BodyStream(self, framing, box)
+        let body = HttpBody(source: .Stream(stream), length: length, contentType: contentType, trailerBox: box)
+        if let told = onEnd {
+            body.onEnd = { told(stream.finished) }
+        }
+
+        return body
+    }
+
+    /// Up to 'count' bytes: those kept first, then the stream's.
+    public fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if count <= 0 {
+            return []
+        }
+
+        if start == buffer.count {
+            if sourceEnded {
+                return []
+            }
+
+            buffer = []
+            start = 0
+            if count >= 16384 {
+                let direct = try await source.read(upTo: count)
+                if direct.isEmpty {
+                    sourceEnded = true
+                }
+
+                return direct
+            }
+
+            if !(try await fill()) {
+                return []
+            }
+        }
+
+        let end = start + count < buffer.count ? start + count : buffer.count
+        let taken = buffer[start..<end].toArray()
+        start = end
+        return taken
+    }
+
+    /// Up to as many bytes as the slice has, read into it: those kept
+    /// first, then the stream's, straight into it when it is large.
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+
+        if start == buffer.count {
+            if sourceEnded {
+                return 0
+            }
+
+            buffer = []
+            start = 0
+            if bytes.count >= 16384 {
+                let direct = try await source.read(into: &bytes)
+                if direct == 0 {
+                    sourceEnded = true
+                }
+
+                return direct
+            }
+
+            if !(try await fill()) {
+                return 0
+            }
+        }
+
+        let n = bytes.count < buffer.count - start ? bytes.count : buffer.count - start
+        bytes[0..<n] = buffer[start..<start + n]
+        start += n
+        return n
+    }
+
+    /// A line up to its LF, without its line end: none if the stream ended
+    /// first.
+    fn readLine(limit: Int) async throws(IoError) -> String? {
+        var searched = 0
+        while true {
+            var i = start + searched
+            while i < buffer.count {
+                if buffer[i] == 10 {
+                    var end = i
+                    if end > start && buffer[end - 1] == 13 {
+                        end -= 1
+                    }
+
+                    let line = String.fromUtf8Lossy(buffer[start..<end])
+                    start = i + 1
+                    return line
+                }
+
+                i += 1
+            }
+
+            searched = buffer.count - start
+            if buffer.count - start > limit {
+                throw IoError.InvalidData(what: "a chunk's line is longer than \(limit) bytes")
+            }
+
+            if !(try await fill()) {
+                return none
+            }
+        }
+    }
+}
+
+/// A body of a framing, read off an Http1Reader.
+final class Http1BodyStream: AsyncReader {
+    let reader: Http1Reader
+    let framing: Http1Framing
+    let trailers: TrailerBox
+
+    /// The bytes left of the length, or of the chunk being read; -1 before
+    /// a chunk's size is read.
+    var remaining: Int = 0
+
+    /// Whether it was read to its end.
+    var finished: Bool = false
+
+    init(_ reader: Http1Reader, _ framing: Http1Framing, _ trailers: TrailerBox) {
+        self.reader = reader
+        self.framing = framing
+        self.trailers = trailers
+        match framing {
+            case .Length(let count) => {
+                remaining = count
+            }
+            case .Chunked => {
+                remaining = -1
+            }
+            case .None => {
+                finished = true
+            }
+            default => { }
+        }
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if finished || count <= 0 {
+            return []
+        }
+
+        match framing {
+            case .Length(_) => {
+                let got = try await reader.read(upTo: count < remaining ? count : remaining)
+                if got.isEmpty {
+                    throw IoError.UnexpectedEof
+                }
+
+                remaining -= got.count
+                if remaining == 0 {
+                    finished = true
+                }
+
+                return got
+            }
+            case .UntilClose => {
+                let got = try await reader.read(upTo: count)
+                if got.isEmpty {
+                    finished = true
+                }
+
+                return got
+            }
+            case .Chunked => {
+                return try await readChunked(count)
+            }
+            default => {
+                return []
+            }
+        }
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if finished || bytes.isEmpty {
+            return 0
+        }
+
+        match framing {
+            case .Length(_) => {
+                let most = bytes.count < remaining ? bytes.count : remaining
+                let got = try await reader.read(into: &bytes[0..<most])
+                if got == 0 {
+                    throw IoError.UnexpectedEof
+                }
+
+                remaining -= got
+                if remaining == 0 {
+                    finished = true
+                }
+
+                return got
+            }
+            case .UntilClose => {
+                let got = try await reader.read(into: &bytes)
+                if got == 0 {
+                    finished = true
+                }
+
+                return got
+            }
+            default => {
+                let got = try await read(upTo: bytes.count)
+                bytes[0..<got.count] = got
+                return got.count
+            }
+        }
+    }
+
+    fn readChunked(_ count: Int) async throws(IoError) -> U8[>..] {
+        while remaining <= 0 {
+            if remaining == 0 {
+                // The CRLF after a chunk's data.
+                guard let end = try await reader.readLine(limit: 2) else {
+                    throw IoError.UnexpectedEof
+                }
+
+                if !end.isEmpty {
+                    throw IoError.InvalidData(what: "a chunk is longer than its size")
+                }
+            }
+
+            guard let line = try await reader.readLine(limit: 4096) else {
+                throw IoError.UnexpectedEof
+            }
+
+            var sizeText = line
+            if let semicolon = line.firstIndex(of: ';') {
+                sizeText = line[..<semicolon].toString()
+            }
+
+            sizeText = sizeText.trimmed()
+            guard let size = try? Int.parse(sizeText, radix: 16), size >= 0, !sizeText.isEmpty, !sizeText.hasPrefix("+"), !sizeText.hasPrefix("-") else {
+                throw IoError.InvalidData(what: "'\(line)' is not a chunk's size")
+            }
+
+            if size == 0 {
+                try await readTrailers()
+                finished = true
+                return []
+            }
+
+            remaining = size
+            let got = try await reader.read(upTo: count < remaining ? count : remaining)
+            if got.isEmpty {
+                throw IoError.UnexpectedEof
+            }
+
+            remaining -= got.count
+            return got
+        }
+
+        let got = try await reader.read(upTo: count < remaining ? count : remaining)
+        if got.isEmpty {
+            throw IoError.UnexpectedEof
+        }
+
+        remaining -= got.count
+        return got
+    }
+
+    fn readTrailers() async throws(IoError) {
+        var lines: String[>..] = [""]
+        var total = 0
+        while true {
+            guard let line = try await reader.readLine(limit: 65536) else {
+                throw IoError.UnexpectedEof
+            }
+
+            if line.isEmpty {
+                break
+            }
+
+            total += line.utf8Bytes().count
+            if total > 65536 {
+                throw IoError.InvalidData(what: "the trailer fields are longer than 65536 bytes")
+            }
+
+            lines.append(line)
+        }
+
+        do {
+            trailers.headers = try Http1.fields(lines, { HttpError.InvalidResponse($0) })
+        } catch {
+            throw error.asIoError
+        }
+    }
+}

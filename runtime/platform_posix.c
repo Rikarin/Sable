@@ -769,6 +769,35 @@ static int64_t peak_memory(void) {
 #endif
 }
 
+// The memory the process holds now: its resident set. Linux says so in
+// /proc/self/statm (in pages, the second number), macOS in its task's basic
+// information; elsewhere 0.
+static int64_t resident_memory(void) {
+#if defined(__linux__)
+    FILE *statm = fopen("/proc/self/statm", "re");
+    if (statm != NULL) {
+        long long size = 0, resident = -1;
+        int read = fscanf(statm, "%lld %lld", &size, &resident);
+        fclose(statm);
+        if (read == 2 && resident >= 0) {
+            return (int64_t)resident * (int64_t)sysconf(_SC_PAGESIZE);
+        }
+    }
+
+    return 0;
+#elif defined(__APPLE__)
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) {
+        return 0;
+    }
+
+    return (int64_t)info.resident_size;
+#else
+    return 0;
+#endif
+}
+
 // The children's is in microseconds, as getrusage has it; the process's own
 // from its clock, which is finer.
 static int64_t processor_time(bool children) {
@@ -1618,6 +1647,85 @@ static bool library_symbol(void *library, const char *name, void **address, char
 static void library_close(void *library) {
     dlclose(library);
 }
+
+#if defined(__APPLE__)
+// The image holding the address: its Mach-O header, from dladdr, and its
+// segments' extent, slid as the image was loaded.
+static bool library_bounds(void *library, const void *inside, uintptr_t *low, uintptr_t *high) {
+    (void)library;
+    Dl_info info;
+    if (dladdr(inside, &info) == 0 || info.dli_fbase == NULL) {
+        return false;
+    }
+
+    const struct mach_header_64 *header = info.dli_fbase;
+    const struct load_command *command = (const struct load_command *)(header + 1);
+    uintptr_t text = 0, end = 0;
+    bool found = false;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (command->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+            if (strcmp(segment->segname, "__TEXT") == 0) {
+                text = (uintptr_t)segment->vmaddr;
+                found = true;
+            }
+
+            if (strcmp(segment->segname, "__PAGEZERO") != 0 && segment->vmaddr + segment->vmsize > end) {
+                end = (uintptr_t)(segment->vmaddr + segment->vmsize);
+            }
+        }
+
+        command = (const struct load_command *)((const char *)command + command->cmdsize);
+    }
+
+    if (!found) {
+        return false;
+    }
+
+    uintptr_t slide = (uintptr_t)header - text;
+    *low = (uintptr_t)header;
+    *high = end + slide;
+    return true;
+}
+#else
+typedef struct {
+    uintptr_t address, low, high;
+    bool found;
+} LibraryBounds;
+
+// The loaded object whose segments hold the address: from its first loaded segment to past its last.
+static int library_bounds_of(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    LibraryBounds *bounds = data;
+    uintptr_t low = UINTPTR_MAX, high = 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        if (info->dlpi_phdr[i].p_type == PT_LOAD) {
+            uintptr_t start = (uintptr_t)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+            uintptr_t end = start + (uintptr_t)info->dlpi_phdr[i].p_memsz;
+            low = start < low ? start : low;
+            high = end > high ? end : high;
+        }
+    }
+
+    if (bounds->address >= low && bounds->address < high) {
+        bounds->low = low;
+        bounds->high = high;
+        bounds->found = true;
+        return 1;
+    }
+
+    return 0;
+}
+
+static bool library_bounds(void *library, const void *inside, uintptr_t *low, uintptr_t *high) {
+    (void)library;
+    LibraryBounds bounds = { (uintptr_t)inside, 0, 0, false };
+    dl_iterate_phdr(library_bounds_of, &bounds);
+    *low = bounds.low;
+    *high = bounds.high;
+    return bounds.found;
+}
+#endif
 
 // ---- The I/O reactor -------------------------------------------------------
 

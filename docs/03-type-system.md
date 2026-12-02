@@ -452,16 +452,17 @@ members, not conformances — SYNTAX.md §11):
   `Int[4]` and `Int[5]` are different types, and generic code that holds
   one (`T[4]`) is copied for each element type, as code over a value
   parameter is (docs/06 §6.2). An inline array takes at most 64 KiB (S7004).
-- **`T[>..]` grows at its end and nowhere else**: `append`,
-  `append(contentsOf:)`, `reserveCapacity`, `capacity`, and, at the end,
-  `removeLast` and `clear`. It does not insert or remove in the middle:
-  that would move every element after the place, which a grow-only array —
-  the common, stable-reference case — never does. `T[>..<]` has the same.
-- **Inserting and removing anywhere** — `insert(_:at:)`, `remove(at:)`,
+- **`T[>..]` grows at its end**: `append`, `append(contentsOf:)`,
+  `reserveCapacity`, `capacity`, and, at the end, `removeLast` and `clear`.
+  It also puts in or takes out one element anywhere, `insert(_:at:)` and
+  `remove(at:)`, moving every element after the place up or down one.
+  `T[>..<]` has the same.
+- **The rest of editing in the middle** — `insert(contentsOf:at:)`,
   `removeAll(where:)`, `retain(where:)`, `dedup()`, `truncate(to:)`,
   `drain`, `replaceSubrange`, `swapRemove(at:)` — is `List<Element>`'s
   (Sable.Collections), a value that holds a `T[>..]` and converts to and
-  from one with no copy. (A growable array is a `RangeReplaceableCollection`,
+  from one with no copy; its `insert(_:at:)` and `remove(at:)` are the
+  array's. (A growable array is a `RangeReplaceableCollection`,
   so generic code can still replace a range of one: the protocol's default
   `replaceSubrange` rebuilds the array, where List's moves elements in place.)
 

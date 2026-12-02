@@ -37,6 +37,7 @@ sable bindgen <header.h>           generate .sbi from a C header
 sable repl                         interactive, backed by the const evaluator
 sable lsp                          language server (stdio)
 sable explain <S1234>              print the full documentation for a diagnostic
+sable diag <counters|trace|heap> <pid>  a running program's counters, events and heap (§6.4, "Runtime diagnostics")
 sable toolchain <install|list|pin>  manage toolchain versions
 sable target <add|list|remove>     provide another machine's C library (§5.2.14)
 sable completions <bash|zsh|fish>  print a shell completion script
@@ -313,7 +314,17 @@ value. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
 struct C never defines a handle type of its own (and a typedef of one an
 alias), structs chained by `sType`/`pNext` or by WebGPU's `nextInChain`
 `Chainable`, and each `…Get<Handle>ProcAddr` loads a table of that handle's
-functions; what cannot cross (`va_list`) is listed in a comment. `sable bindgen --cpp` binds C++ headers
+functions. An interface table, JNI's — a typedef `T` of a pointer to a struct
+of functions each given `T *` first — makes `T *` a type `T` with a method of
+each function (`env.FindClass(name)`). Several headers are bound together as
+one module, their types shared (`jni.h` with the NDK's
+`android/native_window_jni.h`); `--objc` reads Objective-C (Metal, AppKit,
+UIKit): each class and protocol is a struct of an object's pointer with a
+method of each message it takes, its superclasses', protocols' and
+categories' too, labelled by the selector (`add:to:` is `add(_:to:)`) and sent
+through `objc_msgSend` declared of the message's C type (`objc_msgSend_stret`
+on x86-64 for a struct returned in memory). What cannot cross (`va_list`, a
+block) is listed in a comment. `sable bindgen --cpp` binds C++ headers
 the same way, through a C++ shim it writes beside the module (docs/06,
 "Calling C++"). `sable toolchain` installs
 toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded
@@ -477,6 +488,12 @@ let manifest = Package {
   is compiled for the DLL C runtime, as `/MD` is, and a static library also
   holds compiler-rt's builtins, which Microsoft's toolchain lacks. A single file
   is built so by `sable build file.sb --emit staticlib` (or `dylib`). A
+  plugin (docs/06 §6.3, "Plugins") is a shared library too, built by
+  `sable build plugin.sb --emit plugin --shared api.sb`: its units and the
+  standard library's, compiled to run on the runtime of the program that
+  loads it, with none of its own; `--shared` names the files of the modules
+  it shares with that program, which is built with the same `--shared` and
+  `--plugin-host`. A
   package's library is built as a binary is (§5.4, "As built"): each package
   a unit, cached, the package's own unit setting up every global as the
   library loads. A shared library is the units' objects linked `-shared`; a
@@ -853,6 +870,11 @@ directories named) run the program where it runs (`DeviceRun`):
   shell`, whose status is the program's, on `ANDROID_SERIAL` or the first
   device adb lists — an emulator booted with `emulator -avd <name>
   -no-window`.
+- WASI (not a phone, but run as one is): the module is run by wasmtime
+  (`WASMTIME`, or on the path) with this directory (`--dir=.`), the network
+  and name lookups (`-S inherit-network=y,allow-ip-name-lookup=y`), and
+  threads on a shared memory for `wasm32-wasip1-threads`; a module starts no
+  other program, so a harness runs its tests in its one process.
 
 The app's entry is `main`, which runs and returns: enough for a program
 and its tests. Not done yet: `UIApplication`'s lifecycle on iOS
@@ -954,8 +976,9 @@ the network (`SysrootTests`): a sysroot made and found by a build for its
 target, a package that does not match its checksum, one with a file outside
 its root. The pins themselves were checked by hand: the x86-64 sysroot,
 made on Windows, built a program that ran on Ubuntu 22.04 (WSL), and the
-arm64 one linked one. Not done yet: CI cross-building a program for arm64
-Linux on the x86-64 runner and running it on the arm64 runner.
+arm64 one linked one. CI cross-builds programs for arm64 Linux on the
+x86-64 runner with the sysroot `sable target add` makes, and runs them on
+the arm64 runner (`linux-cross` in ci.yml).
 
 ### 5.2.15 Cross-building for Windows
 
@@ -978,7 +1001,7 @@ package manifest, each file checked against the manifest's SHA-256:
 
 ```sh
 xwin --accept-license --arch x86_64 splat --use-winsysroot-style \
-    --output ~/.sable/sysroots/x86_64-pc-windows-msvc
+    --preserve-ms-arch-notation --output ~/.sable/sysroots/x86_64-pc-windows-msvc
 ```
 
 It is found where every target's is (§5.2.14, #396):
@@ -1001,10 +1024,14 @@ archived with the compiler's own `llvm-lib`. What is missing says so: no
 `lld-link`, or a sysroot without the CRT (`msvcrt.lib`, `ucrt.lib`) or the
 headers, is a setup error naming the layout and the xwin command.
 
-*Not done yet.* CI does not cross-build: a job would download the SDK (a
-few hundred MB from Microsoft) on each run. `TargetTests` checks clang's
-link command against a sysroot of empty directories instead. Running a
-cross-built program on the Windows runner is #397's last item.
+*In CI*, `windows-cross` makes the sysroot on the x86-64 Linux runner with
+xwin (a pinned release, checked against its SHA-256), adds compiler-rt's
+builtins from LLVM's release for Windows (pinned the same way), and keeps
+both in the Actions cache, so Microsoft's few hundred MB are downloaded
+only when the cache key changes; it cross-builds examples 01 and 02, and
+`windows-cross-run` runs them on the Windows runner. `TargetTests` checks
+clang's link command against a sysroot of empty directories, which needs
+no download.
 
 ### Deliberate departures from Cargo
 
@@ -1293,7 +1320,11 @@ at come out as they do when the file was declared. Lowering lists the library's
 functions, accessors, globals and `@builtin`s from the symbols
 (`Compilation.InterfaceDeclarations`) rather than from the outline of its
 files. `--timings` says how many of the library's files a build parsed
-(`library files parsed`): for the program below, none.
+(`library files parsed`): for the program below, none. Nor does an
+extension the program writes of its own type cost one: the incremental
+build looks for an extended name in the library's text only when no unit
+declares a type of it, and only as a whole word, so `extension Point` of the
+program's `Point` reads neither `CodePoint` nor `FloatingPoint` (#479).
 
 The library is declared from its source, as before, whenever that could differ
 or is not worth it: a program that brings a file of the library or declares
@@ -1302,9 +1333,31 @@ another order); a first build, which compiles the library; an optimised
 build of a single file and a fallback to compiling whole; `sable check`,
 `sable test`'s harness, the documentation, and the language server, whose
 hovers and navigation read the library's files all the time. A library with
-something the symbols do not hold — a generator, a lazy or observed property,
-a `comptime` block, a hidden `some`, an attribute of its own — has none;
-`LibrarySymbolsTests` fails when the standard library gains one.
+something the symbols do not hold — a generator function (one that
+`yield`s), a lazy or observed property, a `comptime` block, a hidden `some`,
+an attribute of its own — has none; `LibrarySymbolsTests` fails when the
+standard library gains one. What a source generator wrote is not among
+these: it is source like any other, and its declarations are in the symbols
+of the library it was written for.
+
+**A dependency's declarations from its interface** (#471). A registry, git
+or path dependency's entry has its symbols too, `<package>.symbols` beside its
+`.sbi`: of its own files, and what its generators wrote for them, written
+from the compilation it was compiled in, naming the declarations of the
+libraries it was compiled against — the standard library's, its own
+dependencies' — by module and path, and the facts that name one of theirs (a
+protocol a member is derived for, an initialiser a class inherits) the same
+way. A program given them reads the standard library's first, then each
+dependency's after those it depends on, against those read before it
+(`Compilation.Create(trees, libraries: [...])`), each over the dependency's
+files deferred as the standard library's are. As far as each is kept and has
+them: a dependency compiled now, or with none, is declared from its source,
+and so is every one after it, which may name it; without the standard
+library's, none is used. `--timings` says how many of the kept dependencies'
+files a build parsed (`kept dependencies' files parsed`). The generators'
+run over a kept dependency's files is kept as well (docs/08 §8.6), so a
+second project using it parses none of them
+(`BuildCacheTests.AWarmBuildParsesNoFileOfAKeptDependency`).
 `SABLE_LIBRARY_SYMBOLS=source` turns them off, and `=interface` gives them to
 every compilation, made in the process: what the tests hold the two to each
 other with. `LibrarySymbolsTests` compares the diagnostics, SIL, layouts and
@@ -1670,7 +1723,10 @@ with them, and needed by nothing at run time:
   names are full of (`~A` is `witnesses`, `~B` `generic`), or `~`, a number
   and `_` for a prefix of a chain the name has had before, numbered as each
   chain ends where it is four characters or more; a `~` of the name is
-  `~~`. `sable.witnesses.Sable.Core.ClosedRange$of$Int.Sable.Core.Collection`
+  `~~`, and an `@` (SIL's `@thick`, `@opaque(T)`) `~^`, since an ELF linker
+  reads `name@version` as a symbol's version — lld truncates the name, and
+  fails a shared library's link (a plugin's, `-shared`) on a version no
+  script defines. `sable.witnesses.Sable.Core.ClosedRange$of$Int.Sable.Core.Collection`
   is `sable.~A.~a.ClosedRange$of$~M.~a.Collection`; most of a program's own
   names have nothing to substitute and are as they were. The emitter writes
   SIL names throughout and shortens every `@"sable.…"` last; a backtrace
@@ -1954,6 +2010,53 @@ series' items 1–3 in both):
 The key computation (`unit graph`) takes 33 ms against 28 ms before.
 `IncrementalTests.AnInterfaceChangeRecompilesOnlyTheUnitsThatUseWhatChanged`
 holds the counts.
+
+### Hot reload (#324)
+
+`sable run --hot file.sb` runs the program built for hot reload and, each
+time the file is saved, builds a patch of it, which the program applies
+where it calls `HotReload.applyPending()` (`Sable.Interop`): a game between
+frames, a server between requests. A function's new body runs from the next
+call on; one running finishes in its old body.
+
+- *Through slots, not patched code.* A program built with `--hot` calls each
+  function its own units own through a stub of its name, which jumps to what
+  a slot holds — the body, at first — so every call, closure, vtable and
+  witness table reaches it through the slot (src/Sable.CodeGen/LlvmEmitter.Hot.cs).
+  A reload writes another body's address there: data, which every platform
+  lets a program write, where code patched in place is refused on macOS.
+- *A patch is the unit compiled again* (`--emit patch`), as a plugin is
+  (docs/06 §6.3, "Plugins") but bound to the running program: the runtime,
+  the functions of other units and every global are the program's, found by
+  name in the table each hot unit registers as it starts
+  (`sable_hot_register`); its own functions are exported by name and put in
+  the program's slots (`sable_hot_apply`, runtime/plugins.c). Its types'
+  records are its own, known by name as any image's are. A patch is never
+  unloaded, as a frame may be in it.
+- *Bodies only.* A patch carries the manifest of the program's files —
+  their interfaces, the declarations' shapes — and one that differs (a
+  signature, a type's fields, a new global) is refused, `PluginError.Incompatible`:
+  the program has to restart to see it. Migrating state across a layout
+  change, which the issue names next, is not built. Nor is a generic
+  function's instance replaced, nor a closure made before the patch: each
+  keeps the body it was made of. A change that calls a function of the
+  library the program never linked traps when it is called.
+- *Measured* (Windows x64, a shared machine under load, a 40-line program
+  importing Sable.Concurrency, Sable.Interop, Sable.IO and Sable.Time, from
+  the save to the program printing what the new body returns): 514–576 ms
+  with `sable run --hot -g`, of which the patch's build is about 500 ms,
+  and 575–649 ms with lldb attached to the program;
+  946–970 ms without `-g`, where clang optimises the unit. `sable run --hot`
+  keeps the compiler in its process, so a patch costs the unit's lowering,
+  compile and link alone: the libraries are the program's, compiled once,
+  and a patch lowers no global's initialiser (`SilGen`'s `patch`), which
+  halved it. A cold `sable build --emit patch` costs more: the process's
+  start and its first lowering.
+- *With a debugger.* A `-g` program run under lldb, with a breakpoint on a
+  function, stops in the patch's body once it is applied — lldb adds the
+  patch's location to the breakpoint as it loads, and shows the new line —
+  and the slot's stub is a tail call, so it is no frame of its own
+  (Windows, CodeView; macOS and Linux, DWARF, not tried).
 
 ### The query engine: what is left
 

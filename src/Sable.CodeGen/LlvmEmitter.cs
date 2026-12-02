@@ -243,7 +243,8 @@ public sealed partial class LlvmEmitter {
             constructors.Add(classes);
         }
 
-        if (CallableRegistration(module) is { } callables) {
+        // A patch's types are the program's, which registered them already.
+        if (!module.HotPatch && CallableRegistration(module) is { } callables) {
             constructors.Add(callables);
         }
 
@@ -260,7 +261,16 @@ public sealed partial class LlvmEmitter {
             constructors.Add("@\"sable.library.start\"");
         }
 
-        if (constructors.Count > 0) {
+        // A hot program's unit gives the runtime its table (LlvmEmitter.Hot.cs).
+        if (module.HotManifest is not null) {
+            functions.Append(HotRegistration);
+            constructors.Add("@\"sable.hot.register\"");
+        }
+
+        // A plugin's unit is started by the plugin's start, not as it is loaded.
+        if (module.PluginUnit is { } pluginUnit) {
+            functions.Append(PluginStart(pluginUnit, constructors));
+        } else if (constructors.Count > 0) {
             functions.Append($"@llvm.global_ctors = appending global [{constructors.Count} x {{ i32, ptr, ptr }}] [")
                 .Append(string.Join(", ", constructors.Select(static c => $"{{ i32, ptr, ptr }} {{ i32 65535, ptr {c}, ptr null }}")))
                 .Append("]\n\n");
@@ -334,7 +344,20 @@ public sealed partial class LlvmEmitter {
 
         // Every symbol shortened as the last step, so that what is written above
         // names each by its SIL name, and only the object file sees the symbol.
-        return SymbolNames.MangleIr(output.ToString());
+        var ir = output.ToString();
+        if (module.HotManifest is not null) {
+            ir = HotStubs(ir, module);
+        }
+
+        if (module.PluginUnit is not null) {
+            ir = PluginImports(ir, module.HotPatch ? module : null);
+        }
+
+        if (module.HotPatch) {
+            ir += HotExports(module);
+        }
+
+        return SymbolNames.MangleIr(ir);
     }
 
     /// <summary>
@@ -644,6 +667,7 @@ public sealed partial class LlvmEmitter {
                                 declare ptr @sable_file_metadata(i64, ptr)
                                 declare zeroext i1 @sable_file_close(i64)
                                 declare i64 @sable_file_standard(i64)
+                                declare void @sable_file_flush_standard(i64)
                                 declare zeroext i1 @sable_file_copy(ptr, ptr, i1 zeroext)
                                 declare ptr @sable_fs_metadata(ptr, i1 zeroext, ptr)
                                 declare zeroext i1 @sable_fs_set_permissions(ptr, i64)
@@ -683,6 +707,8 @@ public sealed partial class LlvmEmitter {
                                 declare i64 @sable_system_number(i64)
                                 declare i64 @sable_memory_statistic(i64)
                                 declare void @sable_memory_counting(i1 zeroext)
+                                declare ptr @sable_heap_report(i64)
+                                declare void @sable_diagnostics_event(ptr)
                                 declare i64 @sable_measurement(i64)
                                 declare zeroext i1 @sable_io_succeeded()
                                 declare void @sable_set_arguments(i32, ptr)
@@ -912,6 +938,9 @@ public sealed partial class LlvmEmitter {
                                 declare void @sable_condition_wait(ptr, ptr, i64)
                                 declare void @sable_condition_signal(ptr)
                                 declare void @sable_condition_broadcast(ptr)
+                                declare void @sable_epoch_pin()
+                                declare void @sable_epoch_unpin()
+                                declare void @sable_epoch_retire(ptr)
                                 declare void @sable_waitlist_free(ptr)
                                 declare void @sable_waitlist_wake(ptr)
                                 declare void @sable_waitlist_wake_one(ptr)
@@ -1110,9 +1139,15 @@ public sealed partial class LlvmEmitter {
         var takesArguments = _target.Family == NativePlatform.MacOS
             || _target.Family == NativePlatform.Linux && !_target.Triple.Contains("musl", StringComparison.Ordinal);
         var text = new StringBuilder();
-        text.Append("declare void @sable_runtime_start()\ndeclare void @sable_runtime_at_exit(ptr)\n\n")
-            .Append("define internal void @\"sable.library.start\"(i32 %argc, ptr %argv) {\nentry:\n  call void @sable_runtime_start()\n  call void @sable_threads_begin()\n")
-            .Append(takesArguments ? "  call void @sable_set_arguments(i32 %argc, ptr %argv)\n" : "  call void @sable_set_arguments(i32 0, ptr null)\n");
+        if (module.PluginUnit is not null) {
+            // A plugin's (#243): the program's runtime is started, its
+            // threads are its own, and so are its arguments.
+            text.Append("declare void @sable_runtime_at_exit(ptr)\n\ndefine internal void @\"sable.library.start\"() {\nentry:\n");
+        } else {
+            text.Append("declare void @sable_runtime_start()\ndeclare void @sable_runtime_at_exit(ptr)\n\n")
+                .Append("define internal void @\"sable.library.start\"(i32 %argc, ptr %argv) {\nentry:\n  call void @sable_runtime_start()\n  call void @sable_threads_begin()\n")
+                .Append(takesArguments ? "  call void @sable_set_arguments(i32 %argc, ptr %argv)\n" : "  call void @sable_set_arguments(i32 0, ptr null)\n");
+        }
         if (module.Find(init) is not null && (_reachable?.Contains(init) ?? true)) {
             text.Append($"  call void @{Global(init)}()\n");
         }
@@ -1342,8 +1377,13 @@ public sealed partial class LlvmEmitter {
     // Value witnesses and metadata
     // =======================================================================
 
-    /// <summary>The bytes of the header every counted object starts with (docs/06 §6.2).</summary>
-    const int ObjectHeaderSize = 16;
+    /// <summary>
+    ///     The bytes of the header every counted object starts with (docs/06
+    ///     §6.2), <c>%SableObjectHeader</c>: its metadata's pointer and two
+    ///     32-bit words — 16 bytes, but 12 where a pointer is 4 (wasm32), as
+    ///     the runtime's <c>sizeof(SableObject)</c> is there (#483).
+    /// </summary>
+    static int ObjectHeaderSize => PointerBytes + 8;
 
     /// <summary>A class's fields and where each is in an object, past the header — as <see cref="ObjectType" /> lays them out.</summary>
     static IEnumerable<(string Name, SilType Type, int Offset)> ObjectFields(ClassType type) {
@@ -5668,6 +5708,16 @@ public sealed partial class LlvmEmitter {
                     Line($"{Result()} = call zeroext i1 @sable_lock_try_acquire(ptr {RawAddress(operands[0])})");
                     return;
 
+                // Epochs (runtime/epochs.c): what a lock-free collection reads its
+                // shared pointers under, and frees what it unlinked through.
+                case "epoch_pin" or "epoch_unpin":
+                    Line($"call void @sable_{builtin.Name}()");
+                    return;
+
+                case "epoch_retire":
+                    Line($"call void @sable_epoch_retire(ptr {RawAddress(operands[0])})");
+                    return;
+
                 case "rwlock_read": {
                     var counted = Fresh();
                     Line($"{counted} = call ptr @sable_rwlock_read(ptr {RawAddress(operands[0])})");
@@ -6751,6 +6801,10 @@ public sealed partial class LlvmEmitter {
                     Line($"{Result()} = call ptr @sable_file_metadata(i64 {operands[0]}, ptr {module.ArrayMetadata(new ArrayType(SilType.Int))})");
                     return;
 
+                case "file_flush_standard":
+                    Line($"call void @sable_file_flush_standard(i64 {operands[0]})");
+                    return;
+
                 case "file_standard":
                     Line($"{Result()} = call i64 @sable_file_standard(i64 {operands[0]})");
                     return;
@@ -6935,8 +6989,8 @@ public sealed partial class LlvmEmitter {
                     Line($"{Result()} = call ptr @sable_env_all()");
                     return;
 
-                case "system_text":
-                    Line($"{Result()} = call ptr @sable_system_text(i64 {operands[0]})");
+                case "system_text" or "heap_report":
+                    Line($"{Result()} = call ptr @sable_{builtin.Name}(i64 {operands[0]})");
                     return;
 
                 case "system_number" or "memory_statistic" or "measurement":
@@ -6945,6 +6999,10 @@ public sealed partial class LlvmEmitter {
 
                 case "memory_counting":
                     Line($"call void @sable_memory_counting(i1 zeroext {operands[0]})");
+                    return;
+
+                case "diagnostics_event":
+                    Line($"call void @sable_diagnostics_event(ptr {operands[0]})");
                     return;
 
                 case "io_argument":

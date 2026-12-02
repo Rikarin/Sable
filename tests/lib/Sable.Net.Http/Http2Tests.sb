@@ -1,0 +1,502 @@
+module Http2Tests
+
+// HTTP/2 in Sable.Net.Http — HPACK, frames, and the client's connection
+// against a server on loopback — tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import HttpSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Text
+
+fn hex(_ text: String) -> U8[>..] {
+    var bytes: U8[>..] = []
+    let digits = text.replacing(" ", with: "").utf8Bytes()
+    var i = 0
+    while i + 1 < digits.count {
+        bytes.append(U8(try! Int.parse(String.fromUtf8Lossy(digits[i..<i + 2]), radix: 16)))
+        i += 2
+    }
+
+    return bytes
+}
+
+@test
+fn theRfcsResponsesAreDecodedWithTheirTable() throws {
+    // RFC 7541 C.6: three responses, Huffman-coded, in a table of 256 bytes.
+    var decoder = HpackDecoder(maxTableSize: 256)
+    let first = try decoder.decode(hex("4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff6e 919d 29ad 1718 63c7 8f0b 97c8 e9ae 82ae 43d3"))
+    expect(first[":status"] == "302" && first["cache-control"] == "private")
+    expect(first["location"] == "https://www.example.com")
+    expect(decoder.tableSize == 222)
+    let second = try decoder.decode(hex("4883 640e ffc1 c0bf"))
+    expect(second[":status"] == "307" && second["location"] == "https://www.example.com")
+    expect(decoder.tableSize == 222)
+    let third = try decoder.decode(hex("88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab 77ad 94e7 821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f 9587 3160 65c0 03ed 4ee5 b106 3d50 07"))
+    expect(third[":status"] == "200" && third["content-encoding"] == "gzip")
+    expect(third["set-cookie"] == "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1")
+    expect(decoder.tableSize == 215)
+}
+
+@test
+fn anEncoderAndADecoderKeepTheirTablesInStep() throws {
+    var encoder = HpackEncoder()
+    var decoder = HpackDecoder()
+    for round in 0..<50 {
+        var fields = HttpHeaders()
+        fields.add(":method", round % 2 == 0 ? "GET" : "POST")
+        fields.add(":path", "/items/\(round % 7)")
+        fields.add("x-round", "\(round)")
+        fields.add("authorization", "Bearer secret")
+        fields.add("x-long", "\(round % 3)" + "abcdefghijklmnopqrstuvwxyz0123456789")
+        expect(try decoder.decode(encoder.encode(fields)) == fields)
+        if round == 20 {
+            encoder.setMaxTableSize(100)
+        }
+    }
+
+    expect(decoder.tableSize <= 100)
+}
+
+@test(arguments: [
+    "ff",
+    "bf",
+    "7f",
+    "0085",
+    "0001",
+    "0081ff",
+    "40",
+    "fe80808080808080808080",
+    "82 3fe11f",
+])
+fn aBrokenHeaderBlockThrows(_ block: String) {
+    var decoder = HpackDecoder()
+    expect((try? decoder.decode(hex(block))) == none)
+}
+
+@test
+fn huffmanStringsWithEosOrBadPaddingThrow() {
+    expect((try? Hpack.huffmanDecode([0xFF, 0xFF, 0xFF, 0xFF])) == none)
+    expect((try? Hpack.huffmanDecode([0x00])) == none)
+    expect(try! Hpack.huffmanDecode([]) == [])
+    var all: U8[>..] = []
+    for b in 0..<256 {
+        all.append(U8(b))
+    }
+
+    expect(try! Hpack.huffmanDecode(Hpack.huffmanEncode(all)) == all)
+}
+
+@test
+fn aHeaderListPastItsLimitThrows() {
+    var decoder = HpackDecoder(maxHeaderListSize: 40)
+    var encoder = HpackEncoder()
+    var fields = HttpHeaders()
+    fields.add("x-a", "0123456789")
+    fields.add("x-b", "0123456789")
+    expect((try? decoder.decode(encoder.encode(fields))) == none)
+}
+
+@test
+fn framesAndSettingsAreReadAsTheyWereWritten() async throws {
+    var settings = Http2Settings()
+    settings.headerTableSize = 0
+    settings.maxConcurrentStreams = 10
+    settings.maxFrameSize = 32768
+    settings.maxHeaderListSize = 1000
+    let pipe = Pipe()
+    try await pipe.writer.write(Http2Frame.clientPreface)
+    try await pipe.writer.write(settings.frame().encoded())
+    try await pipe.writer.write(Http2Frame(.data, flags: Http2Frame.padded, streamId: 1, payload: [2, 7, 8, 0, 0]).encoded())
+    try await pipe.writer.write(Http2Frame(.headers, flags: Http2Frame.priority, streamId: 3, payload: [0, 0, 0, 1, 16, 0x82]).encoded())
+    try await pipe.writer.write(Http2Frame.goaway(lastStreamId: 5, .enhanceYourCalm, debug: "slow").encoded())
+    try await pipe.writer.write(Http2Frame.rstStream(7, .cancel).encoded())
+    await pipe.writer.complete()
+    let reader = Http2FrameReader(pipe.reader)
+    expect(try await reader.readPreface())
+    var read = Http2Settings()
+    try read.apply((try await reader.next())!.payload)
+    expect(read == settings)
+    expect(try (try await reader.next())!.unpadded() == [7, 8])
+    expect(try (try await reader.next())!.headerBlock() == [0x82])
+    let goaway = (try await reader.next())!
+    expect(goaway.errorCode == .enhanceYourCalm && goaway.type == .goaway)
+    expect((try await reader.next())!.errorCode == .cancel)
+    expect(try await reader.next() == none)
+    expect("\(Http2FrameType(code: 77))" == "frame type 77")
+}
+
+@test
+fn brokenFramesAndSettingsThrow() async {
+    var settings = Http2Settings()
+    expect((try? settings.apply([0, 2, 0, 0, 0, 2])) == none)
+    expect((try? settings.apply([0, 4, 0x80, 0, 0, 0])) == none)
+    expect((try? settings.apply([0, 5, 0, 0, 0, 1])) == none)
+    expect((try? settings.apply([0, 5])) == none)
+    _ = try? settings.apply([0, 99, 0, 0, 0, 1])
+    expect((try? Http2Frame(.data, flags: Http2Frame.padded, payload: [5, 1]).unpadded()) == none)
+    expect((try? Http2Frame(.headers, flags: Http2Frame.priority, payload: [1]).headerBlock()) == none)
+    expect(Http2Frame(.rstStream, payload: [1]).errorCode == .frameSizeError)
+    let pipe = Pipe()
+    try! await pipe.writer.write(Http2Frame(.data, payload: U8[>..](repeating: 0, count: 20000)).encoded())
+    try! await pipe.writer.write([0, 0])
+    await pipe.writer.complete()
+    let reader = Http2FrameReader(pipe.reader)
+    await expectThrows(saying: "FRAME_SIZE_ERROR: a frame of 20000 bytes is longer than 16384") { _ = try await reader.next() }
+}
+
+fn base(_ listener: TcpListener) -> String {
+    return "http://127.0.0.1:\(listener.port)"
+}
+
+/// A request of HTTP/2 with prior knowledge, over cleartext.
+fn priorKnowledge(_ method: HttpMethod, _ url: String, body: HttpBody? = none) -> HttpRequest {
+    var request = HttpRequest(method, try! Url.parse(url), body: body)
+    request.version = .Http2
+    request.versionPolicy = .Exact
+    return request
+}
+
+@test
+fn aRequestIsSentOverHttp2WithPriorKnowledge() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log, http2: true) { request in
+            var headers = HttpHeaders()
+            headers.add("X-Path", request.head.target)
+            return Reply(.ok, text: "hello over h2", headers: headers)
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.send(priorKnowledge(.get, base(listener) + "/a?b"))
+    expect(response.version == .Http2)
+    expect(response.headers["x-path"] == "/a?b")
+    expect(try await response.body.text() == "hello over h2")
+    let again = try await client.send(priorKnowledge(.get, base(listener) + "/"))
+    expect(try await again.body.text() == "hello over h2")
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 2)
+    let head = log.requests[0].head
+    expect(head.method == .get && head.headers["accept-encoding"] == "gzip, deflate, br, zstd")
+}
+
+@test
+fn requestsGoSideBySideOnOneConnection() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        // Nothing is answered until all eight have come.
+        await serve(listener, http2: true, batch: 8) { request in Reply(.ok, text: request.head.target) }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let url = base(listener)
+    let answers = await withTaskGroup(of: Bool.self) { group in
+        for i in 0..<8 {
+            group.spawn {
+                guard let response = try? await client.send(priorKnowledge(.get, url + "/\(i)")) else {
+                    return false
+                }
+
+                return (try? await response.body.text()) == "/\(i)"
+            }
+        }
+
+        var all = 0
+        while let ok = await group.next() {
+            all += ok ? 1 : 0
+        }
+
+        return all
+    }
+
+    expect(answers == 8)
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 8)
+}
+
+@test
+fn largeBodiesGoBothWaysOverHttp2() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener, http2: true) { request in Reply(.ok, bytes: request.body) }
+    }
+
+    var bytes: U8[>..] = []
+    for i in 0..<3_000_000 {
+        bytes.append(U8(i * 13 % 251))
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.send(priorKnowledge(.post, base(listener) + "/", body: HttpBody(bytes: bytes)))
+    expect(try await response.body.bytes() == bytes)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn trailersAndCompressedBodiesComeOverHttp2() async throws {
+    let listener = listen()
+    let packed = Gzip.compress("squeezed".utf8Bytes())
+    let server = Task.spawn {
+        await serve(listener, http2: true) { request in
+            if request.head.target == "/gzip" {
+                var headers = HttpHeaders()
+                headers.add("Content-Encoding", "gzip")
+                return Reply(.ok, bytes: packed, headers: headers)
+            }
+
+            var reply = Reply(.ok, text: "body")
+            reply.trailers.add("grpc-status", "0")
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.send(priorKnowledge(.get, base(listener) + "/"))
+    expect(try await response.body.text() == "body")
+    expect(response.body.trailers["grpc-status"] == "0")
+    let squeezed = try await client.send(priorKnowledge(.get, base(listener) + "/gzip"))
+    expect(try await squeezed.body.text() == "squeezed")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn aStreamTheServerResetsThrows() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener, http2: true) { request in
+            var reply = Reply()
+            if request.head.target == "/reset" {
+                reply.reset = .refusedStream
+            }
+
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    await expectThrows(saying: "REFUSED_STREAM: the server reset the stream") { _ = try await client.send(priorKnowledge(.get, base(listener) + "/reset")) }
+    let after = try await client.send(priorKnowledge(.head, base(listener) + "/"))
+    expect(after.status == .ok)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn aBodyClosedEarlyResetsItsStream() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener, http2: true) { request in Reply(.ok, bytes: U8[>..](repeating: 9, count: 100_000)) }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.send(priorKnowledge(.get, base(listener) + "/"))
+    expect(try await response.body.read(upTo: 10).count == 10)
+    response.body.close()
+    let next = try await client.send(priorKnowledge(.get, base(listener) + "/"))
+    expect(try await next.body.bytes().count == 100_000)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn aServerEndingTheConnectionIsLeftForANewOne() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener, connections: 2, http2: true) { request in
+            var reply = Reply(.ok, text: "once")
+            reply.close = true
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    expect(try await (try await client.send(priorKnowledge(.get, base(listener) + "/"))).body.text() == "once")
+    expect(try await (try await client.send(priorKnowledge(.get, base(listener) + "/"))).body.text() == "once")
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 2)
+}
+
+@test
+fn http2IsChosenOverTlsWhereTheServerTakesIt() async throws {
+    let pki = TestPki()
+    let listener = listen()
+    let options = pki.serverOptions(["h2", "http/1.1"])
+    let server = Task.spawn {
+        await serve(listener, tls: options) { request in Reply(.ok, text: "\(request.head.version)") }
+    }
+
+    let connections = directHandler { $0.tls = pki.clientOptions() }
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.port)/"
+    let response = try await client.get(url)
+    expect(response.version == .Http2)
+    expect(try await response.body.text() == "HTTP/2")
+    expect(try await client.getText(url) == "HTTP/2")
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 2)
+}
+
+@test
+fn http11IsSpokenWhereTheServerTakesNoHttp2() async throws {
+    let pki = TestPki()
+    let listener = listen()
+    let options = pki.serverOptions(["http/1.1"])
+    let server = Task.spawn {
+        await serve(listener, connections: 2, tls: options) { request in Reply(.ok, text: "\(request.head.version)") }
+    }
+
+    let connections = directHandler { $0.tls = pki.clientOptions() }
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.port)/"
+    expect(try await client.getText(url) == "HTTP/1.1")
+    var exact = HttpRequest(.get, try Url.parse(url))
+    exact.version = .Http2
+    exact.versionPolicy = .Exact
+    await expectThrows { _ = try await client.send(exact) }
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn http2CanBeTurnedOff() async throws {
+    let connections = directHandler { $0.allowHttp2 = false }
+    let client = HttpClient(connections)
+    await expectThrows(saying: "the server does not speak HTTP/2") { _ = try await client.send(priorKnowledge(.get, "http://127.0.0.1:1/")) }
+}
+
+fn frames(_ list: Http2Frame[:]) -> U8[>..] {
+    var bytes: U8[>..] = []
+    for frame in list {
+        bytes.append(contentsOf: frame.encoded())
+    }
+
+    return bytes
+}
+
+@test
+fn whatAServerMaySendIsTaken() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await scripted(listener) { _ in
+            var settings = Http2Settings()
+            settings.maxConcurrentStreams = 10
+            settings.initialWindowSize = 1000
+            settings.headerTableSize = 256
+            let head = block([":status", "103", "link", "</a>"])
+            let last = block([":status", "200", "content-type", "text/plain", "x-long", "0123456789abcdef"])
+            let half = last.count / 2
+            var first: U8[>..] = [2]
+            first.append(contentsOf: last[0..<half])
+            first.append(contentsOf: [0, 0])
+            return frames([
+                settings.frame(),
+                Http2Frame(.ping, payload: [1, 2, 3, 4, 5, 6, 7, 8]),
+                Http2Frame(.ping, flags: Http2Frame.ack, payload: [0, 0, 0, 0, 0, 0, 0, 0]),
+                Http2Frame.windowUpdate(0, 1000),
+                Http2Frame.windowUpdate(9, 1000),
+                Http2Frame(.priority, streamId: 1, payload: [0, 0, 0, 0, 16]),
+                Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: head),
+                Http2Frame(.headers, flags: Http2Frame.padded, streamId: 1, payload: first),
+                Http2Frame(.continuation, flags: Http2Frame.endHeaders, streamId: 1, payload: last[half...].toArray()),
+                Http2Frame(.data, flags: Http2Frame.padded, streamId: 1, payload: [3, 104, 105, 0, 0, 0]),
+                Http2Frame(.data, streamId: 7, payload: [1, 2]),
+                Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: [33]),
+                Http2Frame(Http2FrameType(code: 200), streamId: 1, payload: [9]),
+            ])
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.send(priorKnowledge(.get, base(listener) + "/"))
+    expect(response.status == .ok && response.headers["x-long"] == "0123456789abcdef")
+    expect(try await response.body.text() == "hi!")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test(arguments: [
+    "push",
+    "window update of 0",
+    "continuation alone",
+    "broken block",
+    "data first",
+    "no status",
+    "bad settings",
+    "short window update",
+    "broken hpack",
+])
+fn whatBreaksHttp2EndsTheRequest(_ broken: String) async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await scripted(listener) { _ in
+            let ok = block([":status", "200"])
+            return match broken {
+                case "push"                => frames([Http2Frame(.pushPromise, flags: Http2Frame.endHeaders, streamId: 1, payload: [0, 0, 0, 2])])
+                case "window update of 0"  => frames([Http2Frame.windowUpdate(0, 0)])
+                case "continuation alone"  => frames([Http2Frame(.continuation, flags: Http2Frame.endHeaders, streamId: 1, payload: ok)])
+                case "broken block"        => frames([Http2Frame(.headers, streamId: 1, payload: ok), Http2Frame(.ping, payload: [0, 0, 0, 0, 0, 0, 0, 0])])
+                case "data first"          => frames([Http2Frame(.data, streamId: 1, payload: [1])])
+                case "no status"           => frames([Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block(["x", "y"]))])
+                case "bad settings"        => frames([Http2Frame(.settings, payload: [0, 5, 0, 0, 0, 1])])
+                case "short window update" => frames([Http2Frame(.windowUpdate, payload: [0, 1])])
+                default                    => frames([Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: [0xFF])])
+            }
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    await expectThrows { _ = try await client.send(priorKnowledge(.get, base(listener) + "/")) }
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn aRequestTheServerWillNotAnswerIsSentOnANewConnection() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await scripted(listener, connections: 2) { number in
+            if number == 0 {
+                return frames([Http2Frame.goaway(lastStreamId: 0, .noError, debug: "restarting")])
+            }
+
+            return frames([Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: 1, payload: block([":status", "204"]))])
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.send(priorKnowledge(.get, base(listener) + "/"))
+    expect(response.status == .noContent)
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 2)
+}

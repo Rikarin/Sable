@@ -85,7 +85,15 @@ public sealed record NativeOptions {
     public RuntimeProfile Runtime { get; init; } = RuntimeProfile.Full;
 
     /// <summary>The settings as text, every one of them: what a cache of builds made with them is keyed by.</summary>
-    public string Key => $"{OptLevel}|{DebugInfo}|{Lto}|{Strip}|{Rpath}|{Target?.Triple}|{NativeBuild.SysrootFor(this)}|{string.Join(' ', LinkArguments)}|{LinkInputs}|{PositionIndependent}{(Runtime == RuntimeProfile.Full ? "" : "|runtime=" + Runtime.Name())}";
+    public string Key => $"{OptLevel}|{DebugInfo}|{Lto}|{Strip}|{Rpath}|{Target?.Triple}|{NativeBuild.SysrootFor(this)}|{string.Join(' ', LinkArguments)}|{LinkInputs}|{PositionIndependent}{(Runtime == RuntimeProfile.Full ? "" : "|runtime=" + Runtime.Name())}{(PluginHostManifest is null ? "" : "|plugin-host=" + CacheKey.Checksum(PluginHostManifest))}";
+
+    /// <summary>
+    ///     A program that loads plugins (#243, <c>--plugin-host</c>): its
+    ///     manifest, which a plugin's is checked against, and with it a table
+    ///     of the runtime's symbols linked in (<see cref="NativeBuild.PluginHostObject" />).
+    ///     Null for any other program, which carries neither.
+    /// </summary>
+    public string? PluginHostManifest { get; init; }
 
     /// <summary>
     ///     Compile the program and the runtime as position-independent code,
@@ -138,7 +146,7 @@ public sealed record NativeBuildResult(bool Succeeded, string Output, bool Setup
 ///     IR is written for clarity, every slot an <c>alloca</c>, and LLVM's own
 ///     passes make it fast.
 /// </remarks>
-public static class NativeBuild {
+public static partial class NativeBuild {
     /// <summary>
     ///     The runtime's C source, carried inside this assembly: each file of
     ///     <c>runtime/</c> by its name. <c>sable_runtime.c</c> is the one
@@ -311,7 +319,17 @@ public static class NativeBuild {
                 arguments.Add("-Wl,-object_path_lto," + kept);
             }
 
-            arguments.AddRange([..target.IrFlags, irPath, runtime.Archive, "-o", outputPath, ..LinkFlags(options, target.Family), ..CrossLinkFlags(target, options)]);
+            List<string> host = [];
+            if (options.PluginHostManifest is { } manifest) {
+                var made = PluginHostObject(options, manifest, cache ?? BuildCache.Default, directory.FullName);
+                if (!made.Result.Succeeded) {
+                    return Explained(made.Result, options);
+                }
+
+                host.Add(made.Object);
+            }
+
+            arguments.AddRange([..target.IrFlags, irPath, ..host, runtime.Archive, "-o", outputPath, ..LinkFlags(options, target.Family), ..CrossLinkFlags(target, options)]);
 
             var (exitCode, output) = Run(CompilerPath, arguments);
             if (exitCode == 0 && options.DebugInfo) {
@@ -632,7 +650,7 @@ public static class NativeBuild {
     ///     libunwind the link takes, and whose headers agree with them.
     ///     Windows's is Microsoft's C runtime and Windows SDK laid out as
     ///     clang's <c>/winsysroot</c> takes them (<c>VC/Tools/MSVC/&lt;version&gt;</c>,
-    ///     <c>Windows Kits/10</c>), as <c>xwin splat --use-winsysroot-style</c>
+    ///     <c>Windows Kits/10</c>), as <c>xwin splat --use-winsysroot-style --preserve-ms-arch-notation</c>
     ///     makes one: clang takes its headers and its libraries from there.
     /// </summary>
     public static IReadOnlyList<string> SysrootFlags(NativeOptions options) {
@@ -688,7 +706,7 @@ public static class NativeBuild {
             NativePlatform.MacOS => " For macOS it is an SDK, such as Xcode's MacOSX.sdk.",
             NativePlatform.IOS => " For iOS it is Xcode's iPhoneSimulator.sdk (iPhoneOS.sdk for a device), found through xcrun.",
             NativePlatform.Android => " For Android it is the NDK's toolchains/llvm/prebuilt/<host>/sysroot, found through ANDROID_NDK_HOME, ANDROID_NDK_ROOT or the SDK's ndk/ (ANDROID_HOME).",
-            NativePlatform.Windows => " For Windows it is Microsoft's C runtime and the Windows SDK laid out as clang's /winsysroot takes them (VC/Tools/MSVC/<version>, Windows Kits/10), as 'xwin --accept-license splat --use-winsysroot-style --output <dir>' makes one; on Windows, clang finds Visual Studio's by itself.",
+            NativePlatform.Windows => " For Windows it is Microsoft's C runtime and the Windows SDK laid out as clang's /winsysroot takes them (VC/Tools/MSVC/<version>, Windows Kits/10), as 'xwin --accept-license splat --use-winsysroot-style --preserve-ms-arch-notation --output <dir>' makes one; on Windows, clang finds Visual Studio's by itself.",
             _ => "",
         };
         return $"the C library for {target.Triple} is not {where}: the runtime is compiled with its headers, and the program linked with it. "

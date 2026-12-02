@@ -136,6 +136,43 @@ public sealed partial class Compilation {
     internal static IEnumerable<AttributeSyntax> AttributesOf(SyntaxNode declaration) =>
         declaration.ChildNodes().OfType<AttributeSyntax>();
 
+    /// <summary>
+    ///     The type declared in a body that an attribute is written on, or on a
+    ///     member of: the declaration statement reached before any body. None
+    ///     for an attribute at file scope, or on a statement or local function.
+    /// </summary>
+    static DeclarationSyntax? LocalTypeDeclaration(AttributeSyntax attribute) {
+        for (var node = attribute.Parent; node is not null; node = node.Parent) {
+            switch (node) {
+                case BlockSyntax:
+                    return null;
+                case DeclarationStatementSyntax { Declaration: FunctionDeclarationSyntax }:
+                    return null;
+                case DeclarationStatementSyntax statement:
+                    return statement.Declaration;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    ///     The program's own attributes on a type a body declares, and on its
+    ///     members, checked now that the body's types are declared (the
+    ///     binder forces this as it hoists them).
+    /// </summary>
+    internal void CheckLocalTypeAttributes(DeclarationSyntax declaration, SyntaxTree tree) {
+        foreach (var attribute in declaration.DescendantNodesAndSelf().OfType<AttributeSyntax>()) {
+            var name = AttributeName(attribute);
+            if (name.Length == 0 || KnownAttributes.ContainsKey(name) || LocalTypeDeclaration(attribute) != declaration
+                || IsGeneratorAttribute(tree, attribute, name, out _)) {
+                continue;
+            }
+
+            TypeBinder.DeferLate(() => CheckUserAttribute(tree, attribute, name));
+        }
+    }
+
     /// <summary>Checks every attribute in a file: that it is one there is, written where it applies, and with the arguments it takes.</summary>
     void CheckAttributes(SyntaxTree tree) {
         foreach (var attribute in tree.Root.DescendantNodes().OfType<AttributeSyntax>()) {
@@ -154,9 +191,14 @@ public sealed partial class Compilation {
                 }
 
                 // A struct conforming to Attribute, once every type is
-                // declared and its conformances known.
-                var unknown = attribute;
-                TypeBinder.DeferLate(() => CheckUserAttribute(tree, unknown, name));
+                // declared and its conformances known. One on a type declared
+                // in a body is checked when its body declares it, since the
+                // attribute's own type may be declared there too.
+                if (LocalTypeDeclaration(attribute) is null) {
+                    var unknown = attribute;
+                    TypeBinder.DeferLate(() => CheckUserAttribute(tree, unknown, name));
+                }
+
                 continue;
             }
 
@@ -554,6 +596,7 @@ public sealed partial class Compilation {
     /// </summary>
     public static readonly IReadOnlyList<(string Module, IReadOnlyList<string> Types, IReadOnlyList<string> Members)> LibraryGeneratorAttributes = [
         ("Sable.DependencyInjection", ["injectable", "container"], ["keyed", "inject", "include", "singleton", "scoped", "transient"]),
+        ("Sable.Diagnostics", ["events"], ["event"]),
         ("Sable.Localization", ["localizable"], []),
         ("Sable.Syntax", ["syntax"], ["base", "category", "kinds", "trivia"]),
         ("Sable.Testing", ["mockable"], []),

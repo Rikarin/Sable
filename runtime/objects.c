@@ -1,6 +1,49 @@
 // The Sable runtime: objects — the header every counted object starts with, and what is counted.
 // Part of sable_runtime.c, which includes every part in order (see there).
 
+// ---- Images ------------------------------------------------------------------
+
+// The images a program is made of: the program, 0, and each plugin loaded as
+// it runs (plugins.c, #243), numbered from 1. What an image registers as it
+// starts — describers, boxers, callables, witness tables, … — is tagged with
+// the image starting, so that a plugin's are forgotten as it is unloaded.
+static int64_t registering_image;
+
+// A registry of records tagged by image, without the image's.
+#define FORGET_IMAGE(records, count, image)                        do {                                                               int64_t kept_ = 0;                                             for (int64_t at_ = 0; at_ < (count); at_++) {                      if ((records)[at_].image != (image)) {                             (records)[kept_++] = (records)[at_];                       }                                                          }                                                              (count) = kept_;                                           } while (0)
+
+enum { PLUGIN_IMAGES = 64 };
+
+// Where each loaded plugin lies, for whether an object's metadata is a
+// plugin's: written by the loader alone, read by anyone.
+static struct {
+    int64_t image; // 0: the slot is free
+    uintptr_t low, high;
+} plugin_ranges[PLUGIN_IMAGES];
+
+static bool plugin_owns(const void *address) {
+    uintptr_t at = (uintptr_t)address;
+    for (int i = 0; i < PLUGIN_IMAGES; i++) {
+        if (__atomic_load_n(&plugin_ranges[i].image, __ATOMIC_ACQUIRE) != 0 && at >= plugin_ranges[i].low && at < plugin_ranges[i].high) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Whether an address lies in the image of one plugin.
+static bool image_owns(int64_t image, const void *address) {
+    uintptr_t at = (uintptr_t)address;
+    for (int i = 0; i < PLUGIN_IMAGES; i++) {
+        if (plugin_ranges[i].image == image) {
+            return at >= plugin_ranges[i].low && at < plugin_ranges[i].high;
+        }
+    }
+
+    return false;
+}
+
 // ---- Objects -----------------------------------------------------------
 
 // What a type is to the runtime (docs/06 §6.2): its kind, its layout, how
@@ -297,6 +340,7 @@ static const SableTypeMetadata *superclass_of(const SableTypeMetadata *type) {
 static struct {
     const SableTypeMetadata *type;
     const SableWitnessTable *table;
+    int64_t image;
 } *registered_tables;
 static int64_t registered_count, registered_capacity;
 
@@ -311,6 +355,7 @@ void sable_register_witness_table(const SableTypeMetadata *type, const SableWitn
 
     registered_tables[registered_count].type = type;
     registered_tables[registered_count].table = table;
+    registered_tables[registered_count].image = registering_image;
     registered_count++;
 }
 
@@ -350,6 +395,7 @@ static struct {
     size_t length;
     const SableWitnessTable *table;
     const SableAssociatedAccessor *associated; // null: the table is every instance's
+    int64_t image;
 } *templates;
 static int64_t template_count, template_capacity;
 
@@ -366,6 +412,7 @@ void sable_register_template(const char *name, const SableWitnessTable *table, c
     templates[template_count].length = strlen(name);
     templates[template_count].table = table;
     templates[template_count].associated = associated;
+    templates[template_count].image = registering_image;
     template_count++;
 }
 
@@ -464,6 +511,7 @@ typedef struct SableStructuralConformance {
 static struct {
     const SableStructuralConformance *list;
     int64_t count;
+    int64_t image;
 } *structural;
 static int64_t structural_count;
 
@@ -475,7 +523,24 @@ void sable_register_structural(const SableStructuralConformance *list, int64_t c
 
     structural[structural_count].list = list;
     structural[structural_count].count = count;
+    structural[structural_count].image = registering_image;
     structural_count++;
+}
+
+// What a plugin's image registered here, forgotten as it is unloaded, and
+// the tables made of its templates never found again: code elsewhere may
+// still point at one, so it is not freed, but a type of another image at the
+// same address must not find it.
+static void forget_image_tables(int64_t image) {
+    FORGET_IMAGE(registered_tables, registered_count, image);
+    FORGET_IMAGE(templates, template_count, image);
+    FORGET_IMAGE(structural, structural_count, image);
+    for (SableTemplateInstance *at = __atomic_load_n(&template_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+        if (image_owns(image, at->type) || image_owns(image, at->template_table)) {
+            at->type = NULL;
+            at->template_table = NULL;
+        }
+    }
 }
 
 const SableConformance *sable_type_conformance(const SableTypeMetadata *type, const SableProtocol *protocol);
@@ -682,9 +747,17 @@ static inline void object_gone_on(SableThread *thread, SableObject *object);
 static void report_leaks(void);
 static void report_frames(void);
 static void report_tasks(void);
+static void report_epochs(void);
 static void forget_immortal_reach(void);
 static void trap_hook_forget(void);
+// Whether objects are kept in a set: for SABLE_CHECK_LEAKS, a plugin's, or a
+// watch of the heap (leaks.c).
 static bool tracking, checking_shared;
+// Whether every object is tracked, for SABLE_CHECK_LEAKS; else only those of
+// a plugin's types are, once one is loaded (plugins.c), and those made
+// while a watch of the heap is open.
+static bool tracking_all;
+
 // Whether an allocation is looked at: tracked, or its bytes counted.
 static bool observing;
 static void check_shared(SableObject *object);
@@ -718,12 +791,30 @@ static int64_t live_object_count(void) {
 // its start-up (LlvmEmitter's LibraryLifetime). Run here, before the report,
 // rather than as destructors of their own: the order of one image's
 // destructors is the linker's, and the report must come after them.
-static void (*exit_hooks[8])(void);
+// A plugin's (plugins.c) are its image's, run as it is unloaded instead.
+static struct {
+    void (*hook)(void);
+    int64_t image;
+} exit_hooks[PLUGIN_IMAGES + 8];
 static int exit_hook_count;
 
 void sable_runtime_at_exit(void (*hook)(void)) {
     if (exit_hook_count < (int)(sizeof exit_hooks / sizeof exit_hooks[0])) {
-        exit_hooks[exit_hook_count++] = hook;
+        exit_hooks[exit_hook_count].hook = hook;
+        exit_hooks[exit_hook_count].image = registering_image;
+        exit_hook_count++;
+    }
+}
+
+// An image's exit hooks run, latest first, and forgotten.
+static void run_image_exit_hooks(int64_t image) {
+    for (int i = exit_hook_count - 1; i >= 0; i--) {
+        if (exit_hooks[i].image == image) {
+            void (*hook)(void) = exit_hooks[i].hook;
+            memmove(&exit_hooks[i], &exit_hooks[i + 1], (size_t)(exit_hook_count - i - 1) * sizeof exit_hooks[0]);
+            exit_hook_count--;
+            hook();
+        }
     }
 }
 
@@ -736,7 +827,7 @@ static int64_t slabs_held, slabs_most, slabs_returned;
 // says what ARC did. Run as the program exits (platform.h).
 SABLE_AT_EXIT(sable_report) {
     while (exit_hook_count > 0) {
-        exit_hooks[--exit_hook_count]();
+        exit_hooks[--exit_hook_count].hook();
     }
 
     trap_hook_forget();
@@ -746,7 +837,7 @@ SABLE_AT_EXIT(sable_report) {
     if (live_objects != 0 && !process_exiting && getenv("SABLE_CHECK_LEAKS") != NULL) {
         fflush(stdout);
         fprintf(stderr, "sable: %lld object(s) leaked\n", (long long)live_objects);
-        if (tracking) {
+        if (tracking_all) {
             report_leaks();
         }
     }
@@ -760,6 +851,7 @@ SABLE_AT_EXIT(sable_report) {
             (long long)__atomic_load_n(&slabs_returned, __ATOMIC_RELAXED));
         report_tasks();
         report_frames();
+        report_epochs();
         fprintf(stderr, "sable: peak memory %lld KiB\n", (long long)(peak_memory() / 1024));
     }
 }

@@ -1107,6 +1107,14 @@ public sealed class BuiltinInst(string name, SilType type, params SilValue[] ope
 /// <summary><c>struct $Point (%0, %1)</c>: a struct from its fields, in order.</summary>
 public sealed class StructInst(StructType type, params SilValue[] fields) : SilInstruction(fields) {
     public StructType StructType { get; } = type;
+
+    /// <summary>
+    ///     <c>struct [borrowed]</c>: made of fields it borrows, and itself
+    ///     borrowed, as long as they are — consuming none, never destroyed:
+    ///     what an unmanaged slot holds of a view of borrowed storage,
+    ///     <c>let bytes = text.utf8</c> (<see cref="BorrowLets" />, #477).
+    /// </summary>
+    public bool Borrowed { get; set; }
     public override SilType Type => StructType;
     public override string Opcode => "struct";
 }
@@ -1945,6 +1953,29 @@ public sealed class SilModule {
     public bool IsLibrary { get; set; }
 
     /// <summary>
+    ///     The unit of a plugin (#243) this module is, by its name: what the
+    ///     runtime is called through, and what its start function is named
+    ///     for (<c>sable.plugin.start.&lt;name&gt;</c>), which the plugin's
+    ///     start calls rather than the loader running constructors. Null for
+    ///     any other module.
+    /// </summary>
+    public string? PluginUnit { get; set; }
+
+    /// <summary>
+    ///     A unit of a program built for hot reload (#324), with the manifest
+    ///     a patch of it is checked against: its functions are called through
+    ///     slots a patch may fill with others. Null for any other module.
+    /// </summary>
+    public string? HotManifest { get; set; }
+
+    /// <summary>
+    ///     A patch (#324): the unit compiled again to replace its functions'
+    ///     bodies in the running program, bound to that program's globals and
+    ///     other functions. It is a plugin unit too (<see cref="PluginUnit" />).
+    /// </summary>
+    public bool HotPatch { get; set; }
+
+    /// <summary>
     ///     Built with <c>--deny-reflection</c> (docs/06 §6.1): the types'
     ///     field descriptors carry no names, and <c>Mirror</c> and
     ///     <c>TypeInfo</c> were refused (S3450).
@@ -2353,6 +2384,12 @@ public static class SilBuiltins {
         ["library_symbol"] = "b:ppp",
         ["library_close"] = "v:p",
         ["library_error"] = "p:",
+        // Sable.Interop: plugins (#243), and the image a callable type is of.
+        ["plugin_load"] = "i:p",
+        ["plugin_unload"] = "i:i",
+        ["plugin_error"] = "p:",
+        ["callable_image"] = "i:i",
+        ["hot_apply"] = "i:p",
         // Sable.Core: an array over memory C owns, and its end.
         ["array_foreign"] = "v:iiiiiii",
         ["array_foreign_end"] = "v:i",
@@ -2403,6 +2440,12 @@ public static class SilBuiltins {
         // '#available' where the build's minimum does not settle it: whether
         // the system running the program is at least major.minor.patch.
         ["os_version_at_least"] = "b:iii",
+        // Sable.Concurrency's TaskStatistics, and Sable.Diagnostics': a watch
+        // of the heap opened or closed, and whether a tool is tracing the
+        // program's events.
+        ["task_statistic"] = "i:i",
+        ["heap_watch"] = "v:i",
+        ["diagnostics_tracing"] = "b:",
     };
 
     /// <summary>The kinds of a runtime call's result and parameters (<see cref="RuntimeCallKinds" />), or null for a builtin that is not one.</summary>
@@ -3495,6 +3538,8 @@ public static class SilBuiltins {
         Add("system_number", SilType.Int, SilType.Int);
         Add("memory_statistic", SilType.Int, SilType.Int);
         Add("memory_counting", SilType.Unit, SilType.Bool);
+        Add("heap_report", SilType.String, SilType.Int);
+        Add("diagnostics_event", SilType.Unit, SilType.String);
         Add("measurement", SilType.Int, SilType.Int);
         Add("io_succeeded", SilType.Bool);
         // Files by handle (runtime/io.c, "File handles"): a call that fails
@@ -3511,6 +3556,7 @@ public static class SilBuiltins {
         Add("file_metadata", new ArrayType(SilType.Int), SilType.Int);
         Add("file_close", SilType.Bool, SilType.Int);
         Add("file_standard", SilType.Int, SilType.Int);
+        Add("file_flush_standard", SilType.Unit, SilType.Int);
         Add("file_copy", SilType.Bool, SilType.String, SilType.String, SilType.Bool);
         Add("file_canonical", SilType.String, SilType.String);
         Add("file_map", new ArrayType(SilType.U8), SilType.Int, SilType.Int, SilType.Int);
@@ -3739,6 +3785,12 @@ public static class SilBuiltins {
         Add("condition_wait", SilType.Unit, SilType.Int, SilType.Int, SilType.Int);
         Add("condition_signal", SilType.Unit, SilType.Int);
         Add("condition_broadcast", SilType.Unit, SilType.Int);
+        // Epochs (runtime/epochs.c): the calling thread pinned for one
+        // operation of a lock-free collection, and unpinned; a block of raw
+        // memory it unlinked retired, freed once no pinned thread can reach it.
+        Add("epoch_pin", SilType.Unit);
+        Add("epoch_unpin", SilType.Unit);
+        Add("epoch_retire", SilType.Unit, SilType.Int);
 
         // Threads (runtime/parallel.c), by handle — made with a name, a stack's
         // size and a priority, named, joined, parked — blocking on a task;

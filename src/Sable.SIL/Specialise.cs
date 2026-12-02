@@ -1294,7 +1294,7 @@ sealed partial class SpecialisedCopy(Specialiser specialiser, Specialiser.Plan p
                 return;
 
             case StructInst structInst:
-                Map(instruction, Emit(new StructInst(AsStruct(Substitute(structInst.StructType)), [..structInst.Operands.Select(Value)]), instruction));
+                Map(instruction, Emit(new StructInst(AsStruct(Substitute(structInst.StructType)), [..structInst.Operands.Select(Value)]) { Borrowed = structInst.Borrowed }, instruction));
                 return;
 
             // The unit value a 'T?' with T Never or Void would carry is not carried: the copy's 'Some' has no payload.

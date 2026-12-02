@@ -10,7 +10,7 @@
 // (the tables below, which a test holds to the compiler's), or '~', a number
 // and '_' for a prefix of a chain the name has had before. Each chain's
 // prefixes of four characters or more that are not in the tables are
-// numbered as the chain ends. A '~' of the name itself is '~~'.
+// numbered as the chain ends. A '~' of the name itself is '~~', an '@' '~^'.
 
 // The substitutions by the character after '~': lower case the modules, upper
 // case the words.
@@ -142,8 +142,8 @@ static const char *symbol_demangle(const char *symbol, char *out, size_t size) {
     }
 
     while (symbol[at] != '\0') {
-        if (symbol[at] == '~' && symbol[at + 1] == '~') {
-            SYMBOL_PUT('~');
+        if (symbol[at] == '~' && (symbol[at + 1] == '~' || symbol[at + 1] == '^')) {
+            SYMBOL_PUT(symbol[at + 1] == '~' ? '~' : '@');
             at += 2;
             continue;
         }

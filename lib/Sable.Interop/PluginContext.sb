@@ -1,0 +1,167 @@
+module Sable.Interop
+
+import Sable.IO
+
+@builtin("plugin_load")
+unsafe fn pluginLoad(_ path: Int) -> Int
+
+@builtin("plugin_unload")
+fn pluginUnload(_ image: Int) -> Int
+
+@builtin("plugin_error")
+fn pluginError() -> Int
+
+@builtin("callable_type_count")
+fn registeredCount() -> Int
+
+@builtin("callable_type")
+fn registeredType(_ index: Int) -> Type
+
+@builtin("callable_image")
+fn registeredImage(_ index: Int) -> Int
+
+/// A Sable library loaded as the program runs: a plugin, which .NET loads
+/// into an `AssemblyLoadContext`. One is built by
+/// `sable build plugin.sb --emit plugin --shared api.sb`, and the program
+/// that loads it by `sable build host.sb --shared api.sb --plugin-host`: the
+/// module of `api.sb` is the one they share, its protocols what the program
+/// calls the plugin by.
+///
+/// A plugin has its own code and its own copies of the library's, and no
+/// runtime: the program's serves it, so a value made on either side is
+/// freed on the other. Its types are found as any are by reflection
+/// (docs/06 §6.3): those that are `@reflectable(callable)` are its `types`,
+/// made by their initialisers and called by their members.
+///
+/// ```sable ignore
+/// let plugin = try PluginContext.load("filters/upper.dll")
+/// for type in plugin.subtypes(of: (any Filter).self) {
+///     let filter = try type.callable("init")!.call() as! any Filter
+///     print(filter.apply("text"))
+/// }
+///
+/// try plugin.unload()
+/// ```
+///
+/// Loading one built against another toolchain or target, or against
+/// another interface of a module it shares with the program, fails
+/// (`PluginError.Incompatible`) before any of its code runs. Unloading one
+/// stops it — its globals are destroyed, and what it registered (its types,
+/// among them) forgotten — and lets its code go once none of its objects is
+/// alive; while any is, the unload fails (`PluginError.InUse`), and a later
+/// one may succeed. A rebuilt plugin is loaded again by its path.
+public final class PluginContext {
+    /// Where it was loaded from.
+    public let path: FilePath
+
+    let image: Int
+    var stopped: Bool
+
+    init(path: FilePath, image: Int) {
+        self.path = path
+        self.image = image
+        stopped = false
+    }
+
+    /// Loads the plugin at a path and starts it: its units' globals are set
+    /// up, and its types registered.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try PluginContext.load("")
+    ///     assert(false)
+    /// } catch .NotLoaded(let path, _) {
+    ///     assert(path.isEmpty)
+    /// } catch {
+    ///     assert(false)
+    /// }
+    /// ```
+    public static fn load<P: PathLike>(_ path: P) throws(PluginError) -> PluginContext {
+        let file = path.filePath
+        let name = "\(file)"
+        if file.bytes.contains(0) || file.isEmpty {
+            throw PluginError.NotLoaded(path: name, reason: file.isEmpty ? "it has no name" : "its name has a NUL in it")
+        }
+
+        let image = withNulTerminated(file.bytes) { text in
+            unsafe {
+                return pluginLoad(text.pointer.address)
+            }
+        }
+
+        if image <= 0 {
+            throw PluginContext.failure(image, name)
+        }
+
+        return PluginContext(path: file, image: image)
+    }
+
+    static fn failure(_ code: Int, _ path: String) -> PluginError {
+        let reason = PluginContext.message()
+        return match code {
+            case -1 => PluginError.NotAHost
+            case -3 => PluginError.NotAPlugin(path: path)
+            case -4 => PluginError.Incompatible(path: path, reason: reason)
+            case -5 => PluginError.Unsupported(reason: reason)
+            case _  => PluginError.NotLoaded(path: path, reason: reason)
+        }
+    }
+
+    static fn message() -> String {
+        unsafe {
+            return CStr(pointer: RawPtr<CChar>(address: pluginError())).string
+        }
+    }
+
+    /// Whether it is started: loaded, and not unloaded since.
+    public var isLoaded: Bool => !stopped
+
+    /// The plugin's `@reflectable(callable)` types, ordered by name; none
+    /// once it is unloaded.
+    public var types: Type[>..] {
+        get {
+            var found: Type[>..] = []
+            if stopped {
+                return found
+            }
+
+            for index in 0..<registeredCount() {
+                if registeredImage(index) == image {
+                    found.append(registeredType(index))
+                }
+            }
+
+            return found.sorted(by: { $0.name < $1.name })
+        }
+    }
+
+    /// Those of its types that are subtypes of a type: of a protocol's,
+    /// `(any Filter).self`, the types that conform to it.
+    public fn subtypes(of type: Type) -> Type[>..] {
+        var found: Type[>..] = []
+        for each in types {
+            if each.isSubtype(of: type) {
+                found.append(each)
+            }
+        }
+
+        return found
+    }
+
+    /// Stops the plugin — destroys its globals and forgets its types — and
+    /// lets its code go, unless some of its objects are alive: then it
+    /// throws `PluginError.InUse`, and it stays loaded until an unload
+    /// finds none.
+    public fn unload() throws(PluginError) {
+        let alive = pluginUnload(image)
+        stopped = true
+        if alive > 0 {
+            let reason = PluginContext.message()
+            throw PluginError.InUse(objects: alive, types: reason)
+        }
+
+        if alive < 0 {
+            throw PluginError.NotLoaded(path: "\(path)", reason: PluginContext.message())
+        }
+    }
+}

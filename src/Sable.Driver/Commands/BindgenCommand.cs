@@ -6,12 +6,14 @@ public sealed class BindgenCommand : Command {
     public override string Summary => "generate Sable declarations (@extern functions, structs, constants) from a C header";
 
     public override string Usage => """
-        usage: sable bindgen <header.h> [-o <file.sb>] [--module <name>] [-- <clang arguments>]
+        usage: sable bindgen [--objc] <header.h>... [-o <file.sb>] [--module <name>] [-- <clang arguments>]
                sable bindgen --cpp <header>... [-o <file.sb>] [--shim <file.cpp>] [--module <name>]
                              [--bind <name,...>] [-- <clang arguments>]
 
           -o <file.sb>       write the declarations there (default: standard output)
-          --module <name>    the module they are in (default: from the header's name: my_lib.h is MyLib)
+          --module <name>    the module they are in (default: from the last header's name: my_lib.h is MyLib)
+          --objc             the headers are Objective-C's (Metal, AppKit, UIKit): their classes and
+                             protocols are bound too, each message a method that sends it
           what follows '--' is passed to clang as it reads the header: -I <dir>, -D <name>=<value>
 
         C's types are Sable.Interop's: CInt, CLong, RawPtr, CFunction. A function that takes a
@@ -21,7 +23,10 @@ public sealed class BindgenCommand : Command {
         typedef an alias of it; another enum is a struct of its integer. A typedef of a pointer
         to a struct the header never defines is a handle of its own. A struct starting with
         sType and pNext is Chainable. Each ...Get<Handle>ProcAddr(handle, name) has a
-        <Handle>Dispatch table of the functions it loads. What cannot cross is listed in a
+        <Handle>Dispatch table of the functions it loads. A typedef T of a pointer to a table of
+        functions each given 'T *' first (JNI's JNIEnv) makes 'T *' a type T with a method of
+        each: env.FindClass(name). Several headers are bound together, as one module, their
+        types shared (jni.h and android/native_window_jni.h). What cannot cross is listed in a
         comment and left out.
 
         --cpp binds C++ (docs/06, "Calling C++"): a class by handle, its constructors, methods
@@ -38,6 +43,7 @@ public sealed class BindgenCommand : Command {
         string? module = null;
         string? shim = null;
         var cpp = false;
+        var objc = false;
         var headers = new List<string>();
         var bind = new List<string>();
         var clang = new List<string>();
@@ -50,6 +56,7 @@ public sealed class BindgenCommand : Command {
                 case "-o" when i + 1 < arguments.Count: output = arguments[++i]; break;
                 case "--module" when i + 1 < arguments.Count: module = arguments[++i]; break;
                 case "--cpp": cpp = true; break;
+                case "--objc": objc = true; break;
                 case "--shim" when i + 1 < arguments.Count: shim = arguments[++i]; break;
                 case "--bind" when i + 1 < arguments.Count: bind.AddRange(arguments[++i].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)); break;
                 default:
@@ -64,16 +71,16 @@ public sealed class BindgenCommand : Command {
         }
 
         if (cpp) {
-            return headers.Count == 0 ? BadUsage() : RunCpp(headers, output, shim, module, bind, clang);
+            return headers.Count == 0 || objc ? BadUsage() : RunCpp(headers, output, shim, module, bind, clang);
         }
 
-        if (header is null || headers.Count > 1 || shim is not null || bind.Count > 0) {
+        if (header is null || shim is not null || bind.Count > 0) {
             return BadUsage();
         }
 
         string text;
         try {
-            text = Bindgen.Generate(header, module ?? Bindgen.ModuleNameFor(header), clang);
+            text = Bindgen.Generate(headers, module ?? Bindgen.ModuleNameFor(headers[^1]), clang, objc);
         } catch (BindgenException e) {
             Console.Error.WriteLine($"error: {e.Message}");
             return 1;

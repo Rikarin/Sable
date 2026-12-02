@@ -20,6 +20,9 @@ public sealed partial class SilInterpreter {
     /// <summary>What the last failure to open a library or find a symbol in one said, as C text in raw memory; 0 for none yet.</summary>
     long _libraryError;
 
+    /// <summary>Why a plugin was not loaded, as plugin_error gives it.</summary>
+    long _pluginError;
+
     object? RuntimeCall(string name, object?[] operands) {
         switch (name) {
             case "fd_close":
@@ -71,8 +74,40 @@ public sealed partial class SilInterpreter {
             case "library_error":
                 return _libraryError != 0 ? _libraryError : RawCText("");
 
+            // A plugin is native code built against the native runtime: the
+            // interpreter loads none (PluginError.Unsupported), and every
+            // callable type it knows is the program's.
+            case "plugin_load":
+                _pluginError = RawCText("the interpreter loads no plugins: build the program to load one");
+                return -5L;
+
+            case "plugin_unload":
+                _pluginError = RawCText("no plugin is loaded");
+                return -1L;
+
+            case "plugin_error":
+                return _pluginError != 0 ? _pluginError : RawCText("");
+
+            case "callable_image":
+                return 0L;
+
+            case "hot_apply":
+                _pluginError = RawCText("the interpreter applies no patches: build the program with --hot");
+                return -5L;
+
             // macOS's product version and Windows's, as the runtime reads
             // them (runtime/platform.c); no other system has versions to ask.
+            // No executor: the interpreter runs tasks one at a time, on its own.
+            case "task_statistic":
+                return 0L;
+
+            case "heap_watch":
+                HeapWatch((long)operands[0]! != 0);
+                return null;
+
+            case "diagnostics_tracing":
+                return false;
+
             case "os_version_at_least": {
                 var asked = new Version((int)(long)operands[0]!, (int)(long)operands[1]!, (int)(long)operands[2]!);
                 var running = Environment.OSVersion.Version;

@@ -95,7 +95,7 @@ public sealed partial class SilInterpreter {
 
             Failed(e, name is "file_open" or "file_copy" or "file_canonical" ? PathFor(operands[0], SilAccess.Read) : null);
             return name switch {
-                "file_read" or "file_metadata" or "file_map" or "file_map_advise" => null,
+                "file_read" or "file_metadata" or "file_map" or "file_map_advise" or "file_flush_standard" => null,
                 "file_map_store" or "file_map_flush" => false,
                 "file_canonical" => Allocate(new HeapString("")),
                 "file_sync" or "file_set_length" or "file_close" or "file_copy" => false,
@@ -294,6 +294,10 @@ public sealed partial class SilInterpreter {
             }
 
             case "file_map_advise":
+                return null;
+
+            // The interpreter's output holds nothing back.
+            case "file_flush_standard":
                 return null;
 
             case "file_standard":

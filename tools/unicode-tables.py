@@ -79,6 +79,11 @@ The text tables (Sable.Text):
   64 for East_Asian_Width F, W or H, plus 128 for an Extended_Pictographic
   code point not yet assigned), staged. Each value's number is a constant
   written beside them.
+- lineBreakProperty, staged: Line_Break as LineBreak.txt has it, before
+  LB1 (its place in LINE_BREAK_PROPERTY, LineBreakClass's order), plus 64
+  times East_Asian_Width (its place in EAST_ASIAN_WIDTH, EastAsianWidth's
+  order): what Char.lineBreakClass and Char.eastAsianWidth answer, and what
+  a tailored LineBreakIterator asks of a scalar.
 - normalization, staged: Canonical_Combining_Class in the low 8 bits; then,
   for a code point with a full canonical decomposition (applied until nothing
   more decomposes; Hangul syllables are computed, not listed), where its
@@ -322,8 +327,7 @@ def case_table(name, mapping, special, what):
     # One shape for the three, so that one loop reads whichever it is given.
     # A blank line between the two, where sable fmt puts one.
     return staged_table(name, values, f"{what}: what is added, modulo 2^16, + 2^16 for a special one.", shifts=(6,)) + (
-        "
-// The same for U+0080 to U+07FF, as the bits of the two bytes that change.\n"
+        "\n// The same for U+0080 to U+07FF, as the bits of the two bytes that change.\n"
         f"const {name}Pairs = {lines_literal([''.join(pairs) + '0' * 8])}\n"
     )
 
@@ -372,6 +376,13 @@ LINE_BREAK = ["AL", "BK", "CR", "LF", "NL", "CM", "ZWJ", "WJ", "ZW", "GL", "SP",
               "CB", "CL", "CP", "EX", "IN", "NS", "OP", "QU", "QU_Pi", "QU_Pf", "IS", "NU", "PO", "PR",
               "SY", "EB", "EM", "H2", "H3", "HL", "ID", "JL", "JV", "JT", "RI", "AK", "AP", "AS", "VF",
               "VI"]
+# Line_Break, as LineBreak.txt names it, in the order of Sable.Text's
+# LineBreakClass; and East_Asian_Width, in the order of its EastAsianWidth.
+LINE_BREAK_PROPERTY = ["AI", "AK", "AL", "AP", "AS", "B2", "BA", "BB", "BK", "CB", "CJ", "CL", "CM", "CP",
+                       "CR", "EB", "EM", "EX", "GL", "H2", "H3", "HL", "HY", "ID", "IN", "IS", "JL", "JT",
+                       "JV", "LF", "NL", "NS", "NU", "OP", "PO", "PR", "QU", "RI", "SA", "SG", "SP", "SY",
+                       "VF", "VI", "WJ", "XX", "ZW", "ZWJ"]
+EAST_ASIAN_WIDTH = ["A", "F", "H", "N", "Na", "W"]
 
 
 def ranged(ucd, file, default, field=1, where=None):
@@ -671,6 +682,8 @@ def text_tables(ucd):
         if c in pictographic and category[c] == "Cn":
             value += 128
         line_values.append(value)
+    property_values = [LINE_BREAK_PROPERTY.index(line[c]) + 64 * EAST_ASIAN_WIDTH.index(width[c])
+                       for c in range(0x110000)]
 
     combining = [0] * 0x110000
     for code, fields in rows.items():
@@ -699,6 +712,9 @@ def text_tables(ucd):
                      "+ 64 for East_Asian_Width F, W or H, + 128 for an unassigned Extended_Pictographic."),
         named("lineBreak", LINE_BREAK),
         line_low_table(line_values),
+        staged_table("lineBreakProperty", property_values,
+                     "Line_Break (LineBreak.txt) before LB1, as LineBreakClass, + 64 x East_Asian_Width "
+                     "(EastAsianWidth.txt), as EastAsianWidth."),
         *bidi_tables(bidi_classes, bidi_mirrors),
         staged_table("joiningType", joining_values(ucd, category),
                      "Joining_Type (ArabicShaping.txt; T for Mn, Me and Cf it does not list): "

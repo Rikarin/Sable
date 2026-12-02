@@ -1,0 +1,183 @@
+module Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.Time
+
+/// What sends a request and gives its response: `HttpClientHandler`, which
+/// does it over connections of its own, a `FakeHttpHandler` in a test, or a
+/// handler of the program's own in front of another — one that adds a
+/// header, logs, or retries — as .NET's `DelegatingHandler` is.
+///
+/// ```sable
+/// /// Adds a bearer token to every request, and sends it on.
+/// @immutable
+/// final class BearerToken: HttpHandler {
+///     let token: String
+///     let inner: any HttpHandler
+///
+///     init(_ token: String, _ inner: any HttpHandler) {
+///         self.token = token
+///         self.inner = inner
+///     }
+///
+///     fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+///         var request = request
+///         request.headers["Authorization"] = "Bearer \(token)"
+///         return try await inner.send(request)
+///     }
+/// }
+///
+/// let fake = FakeHttpHandler()
+/// fake.respond(.ok)
+/// let client = HttpClient(BearerToken("t0k3n", fake))
+/// _ = try! await client.get("https://example.com/")
+/// assert(fake.requests[0].headers["Authorization"] == "Bearer t0k3n")
+/// ```
+public protocol HttpHandler: Sendable {
+    /// The response to the request, its body still to be read.
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse
+}
+
+/// Whether a request is sent again, and after how long: what a
+/// `RetryHandler` asks after each attempt.
+@derive(Equatable, Debug)
+public union RetryDecision: Sendable {
+    /// The response, or the error, is the request's.
+    Stop
+
+    /// Sent again after the delay.
+    RetryAfter(Duration)
+}
+
+/// A handler that sends a request again, through the one it is in front of,
+/// while its policy says to: by default up to three more times, a second
+/// apart and twice as long each time, after an I/O error, a 408, 429, 502,
+/// 503 or 504. A request whose body cannot be sent again is sent once.
+/// The delays are waited on the clock given.
+///
+/// ```sable
+/// let fake = FakeHttpHandler()
+/// fake.respond(.serviceUnavailable)
+/// fake.respond(.ok, text: "at last")
+/// let retrying = RetryHandler(fake, clock: TestClock(), policy: { attempt, outcome in
+///     if case .Ok(let status) = outcome {
+///         if status == .serviceUnavailable && attempt < 3 {
+///             return .RetryAfter(Duration.zero)
+///         }
+///     }
+///     return .Stop
+/// })
+/// let client = HttpClient(retrying)
+/// assert(try! await client.getText("https://example.com/") == "at last")
+/// assert(fake.requests.count == 2)
+/// ```
+@immutable
+public final class RetryHandler: HttpHandler {
+    /// The handler requests are sent through.
+    public let inner: any HttpHandler
+
+    /// After the attempt (1 for the first) and what it came to — a
+    /// response, or the error thrown — whether to send it again.
+    let policy: (Int, Outcome<HttpStatus, HttpError>) -> RetryDecision
+
+    let sleep: async (Duration) throws -> ()
+
+    /// Retrying through the handler as the policy says, waiting on the clock.
+    public init<C: Clock>(_ inner: any HttpHandler, clock: C, policy: @escaping @Sendable (Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = RetryHandler.standard) {
+        self.inner = inner
+        self.policy = policy
+        sleep = { duration in try await clock.sleep(for: duration) }
+    }
+
+    /// Retrying through the handler as the policy says, waiting on the
+    /// monotonic clock.
+    public convenience init(_ inner: any HttpHandler, policy: @escaping @Sendable (Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = RetryHandler.standard) {
+        self.init(inner, clock: MonotonicClock(), policy: policy)
+    }
+
+    /// The policy by default: up to 4 attempts, after an I/O error or a
+    /// status that says to try later, waiting 1, 2 and 4 seconds.
+    public static fn standard(_ attempt: Int, _ outcome: Outcome<HttpStatus, HttpError>) -> RetryDecision {
+        if attempt >= 4 {
+            return .Stop
+        }
+
+        let delay = Duration.seconds(1 << (attempt - 1))
+        match outcome {
+            case .Ok(let status) => {
+                let code = status.code
+                if code == 408 || code == 429 || code == 502 || code == 503 || code == 504 {
+                    return .RetryAfter(delay)
+                }
+
+                return .Stop
+            }
+            case .Err(let error) => {
+                if case .Io(_) = error {
+                    return .RetryAfter(delay)
+                }
+
+                return .Stop
+            }
+            default => {
+                return .Stop
+            }
+        }
+    }
+
+    public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        var attempt = 1
+        var next = request
+        while true {
+            // A body is sent again from its start; one of a stream, once.
+            var replay: HttpBody? = none
+            var canRetry = true
+            if let body = next.body {
+                replay = body.replayed()
+                canRetry = replay != none
+            }
+
+            var decision = RetryDecision.Stop
+            var response: HttpResponse? = none
+            var failure: HttpError? = none
+            do {
+                let got = try await inner.send(next)
+                decision = canRetry ? policy(attempt, .Ok(got.status)) : .Stop
+                response = got
+            } catch {
+                if case .Cancelled = error {
+                    throw error
+                }
+
+                decision = canRetry ? policy(attempt, .Err(error)) : .Stop
+                failure = error
+            }
+
+            match decision {
+                case .Stop => {
+                    if let got = response {
+                        return got
+                    }
+
+                    throw failure!
+                }
+                case .RetryAfter(let delay) => {
+                    if let got = response {
+                        got.body.close()
+                    }
+
+                    if delay > Duration.zero {
+                        do {
+                            try await sleep(delay)
+                        } catch {
+                            throw HttpError.Cancelled
+                        }
+                    }
+
+                    next.body = replay
+                    attempt += 1
+                }
+            }
+        }
+    }
+}

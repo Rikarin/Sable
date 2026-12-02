@@ -1,4 +1,5 @@
-// The Sable runtime: leaks — which objects are alive, for SABLE_CHECK_LEAKS.
+// The Sable runtime: leaks — which objects are alive, for SABLE_CHECK_LEAKS
+// and for a watch of the heap (Sable.Diagnostics' Heap).
 // Part of sable_runtime.c, which includes every part in order (see there).
 
 // ---- Leaks -----------------------------------------------------------------
@@ -10,87 +11,238 @@
 // strong references through its metadata's visitor, which the compiler
 // writes per class and per array element type; weak and unowned
 // references keep nothing alive, and are not followed.
+//
+// A watch (sable_heap_watch) keeps a set of its own, of the objects made
+// while it is open, so that the program can ask which of them outlived what
+// it watched, and the cycles among those (sable_heap_report): a test's
+// "this leaks nothing". Watches nest; each sees what was made since it
+// opened. Every object is numbered as it is made, which orders a report:
+// a cycle is written from the object made first, and the reference back to
+// that object is the one suggested to be weak.
 
 // Open addressing, by address; a removed object leaves a tombstone. Every
-// thread makes and frees objects, so the set is taken under a lock.
+// thread makes and frees objects, so the sets are taken under a lock.
+typedef struct ObjectSet {
+    SableObject **slots;
+    uint64_t *serials; // the number each was made with; in birth_set, the address of its frames
+    size_t capacity, used;
+} ObjectSet;
+
 static SpinLock tracked_lock;
-static SableObject **tracked;
-static size_t tracked_capacity, tracked_used;
+static ObjectSet leak_set, watch_set, birth_set;
+static uint64_t births;
 #define TRACKED_GONE ((SableObject *)1)
 
-static size_t tracked_slot(const SableObject *object) {
+// The watches open, innermost last: the number of the last object made
+// before each opened; and how many of them want to know where each object
+// was made.
+enum { WATCHES_MOST = 16 };
+static uint64_t watch_starts[WATCHES_MOST];
+static bool watch_wants_births[WATCHES_MOST];
+static int64_t watch_depth, watch_births;
+
+// Where each object was made, when asked (SABLE_CHECK_LEAKS=backtraces, or
+// a watch's 'backtraces'): the return addresses of the calls that made it,
+// in birth_set, a malloc'd count and then the frames. It costs a backtrace
+// for every object, and is for finding where a leak's objects come from.
+enum { BIRTH_FRAMES = 24 };
+static bool births_checked;
+
+static size_t set_slot(const ObjectSet *set, const SableObject *object) {
     uint64_t h = (uintptr_t)object;
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;
-    return (size_t)h & (tracked_capacity - 1);
+    return (size_t)h & (set->capacity - 1);
 }
 
-static void track_insert(SableObject *object);
+static void set_insert(ObjectSet *set, SableObject *object, uint64_t serial);
 
-static void tracked_grow(void) {
-    SableObject **old = tracked;
-    size_t old_capacity = tracked_capacity;
-    tracked_capacity = old_capacity < 1024 ? 1024 : old_capacity * 2;
-    tracked = calloc(tracked_capacity, sizeof(SableObject *));
-    if (tracked == NULL) {
+static void set_grow(ObjectSet *set) {
+    SableObject **old = set->slots;
+    uint64_t *old_serials = set->serials;
+    size_t old_capacity = set->capacity;
+    set->capacity = old_capacity < 1024 ? 1024 : old_capacity * 2;
+    set->slots = calloc(set->capacity, sizeof(SableObject *));
+    set->serials = calloc(set->capacity, sizeof(uint64_t));
+    if (set->slots == NULL || set->serials == NULL) {
         sable_trap("out of memory");
     }
 
-    tracked_used = 0;
+    set->used = 0;
     for (size_t i = 0; i < old_capacity; i++) {
         if (old[i] != NULL && old[i] != TRACKED_GONE) {
-            track_insert(old[i]);
+            set_insert(set, old[i], old_serials[i]);
         }
     }
 
     free(old);
+    free(old_serials);
 }
 
-static void track_insert(SableObject *object) {
-    if ((tracked_used + 1) * 2 > tracked_capacity) {
-        tracked_grow();
+static void set_insert(ObjectSet *set, SableObject *object, uint64_t serial) {
+    if ((set->used + 1) * 2 > set->capacity) {
+        set_grow(set);
     }
 
-    size_t i = tracked_slot(object);
-    while (tracked[i] != NULL && tracked[i] != TRACKED_GONE) {
-        i = (i + 1) & (tracked_capacity - 1);
+    size_t i = set_slot(set, object);
+    while (set->slots[i] != NULL && set->slots[i] != TRACKED_GONE) {
+        i = (i + 1) & (set->capacity - 1);
     }
 
-    if (tracked[i] == NULL) {
-        tracked_used++;
+    if (set->slots[i] == NULL) {
+        set->used++;
     }
 
-    tracked[i] = object;
+    set->slots[i] = object;
+    set->serials[i] = serial;
 }
 
-static void track_remove(SableObject *object) {
-    if (tracked_capacity == 0) {
-        return;
+// Out of the set: what was kept with it, or 0 when it was not there.
+static uint64_t set_remove(ObjectSet *set, const SableObject *object) {
+    if (set->capacity == 0) {
+        return 0;
     }
 
-    for (size_t i = tracked_slot(object); tracked[i] != NULL; i = (i + 1) & (tracked_capacity - 1)) {
-        if (tracked[i] == object) {
-            tracked[i] = TRACKED_GONE;
-            return;
+    for (size_t i = set_slot(set, object); set->slots[i] != NULL; i = (i + 1) & (set->capacity - 1)) {
+        if (set->slots[i] == object) {
+            set->slots[i] = TRACKED_GONE;
+            return set->serials[i];
         }
     }
+
+    return 0;
+}
+
+// What is kept with the object, or 0.
+static uint64_t set_find(const ObjectSet *set, const SableObject *object) {
+    if (set->capacity == 0) {
+        return 0;
+    }
+
+    for (size_t i = set_slot(set, object); set->slots[i] != NULL; i = (i + 1) & (set->capacity - 1)) {
+        if (set->slots[i] == object) {
+            return set->serials[i];
+        }
+    }
+
+    return 0;
+}
+
+static bool set_contains(const ObjectSet *set, const SableObject *object) {
+    if (set->capacity == 0) {
+        return false;
+    }
+
+    for (size_t i = set_slot(set, object); set->slots[i] != NULL; i = (i + 1) & (set->capacity - 1)) {
+        if (set->slots[i] == object) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static void set_clear(ObjectSet *set) {
+    free(set->slots);
+    free(set->serials);
+    *set = (ObjectSet){ 0 };
 }
 
 static void leaks_start(void) {
-    tracking = getenv("SABLE_CHECK_LEAKS") != NULL;
+    const char *leaks = getenv("SABLE_CHECK_LEAKS");
+    tracking_all = leaks != NULL;
+    births_checked = leaks != NULL && strcmp(leaks, "backtraces") == 0;
+    tracking = tracking_all;
     checking_shared = getenv("SABLE_CHECK_SHARED") != NULL;
 }
 
-// Into the set, or out of it: apart, as hardly any program runs with it.
-__attribute__((noinline)) static void track(SableObject *object, bool born) {
-    spin_lock(&tracked_lock);
-    if (born) {
-        track_insert(object);
-    } else {
-        track_remove(object);
+// Whether a plugin is loaded, whose objects are kept (plugins.c).
+static bool plugins_tracked(void) {
+    for (int i = 0; i < PLUGIN_IMAGES; i++) {
+        if (__atomic_load_n(&plugin_ranges[i].image, __ATOMIC_ACQUIRE) != 0) {
+            return true;
+        }
     }
 
+    return false;
+}
+
+// Into the sets, or out of them: apart, as hardly any program runs with it.
+// With no leak check, only a plugin's objects are kept in the leak set:
+// those whose metadata is in a plugin's image, which hold its code
+// (plugins.c).
+__attribute__((noinline)) static void track(SableObject *object, bool born) {
+    void **frames = NULL;
+    if (born && (births_checked || __atomic_load_n(&watch_births, __ATOMIC_RELAXED) > 0)) {
+        frames = malloc((BIRTH_FRAMES + 1) * sizeof(void *));
+        if (frames != NULL) {
+            frames[0] = (void *)(intptr_t)capture_frames(frames + 1, BIRTH_FRAMES);
+        }
+    }
+
+    spin_lock(&tracked_lock);
+    void *gone = NULL;
+    if (born) {
+        if (frames != NULL) {
+            // An address used before, by an object that went untracked.
+            gone = (void *)(uintptr_t)set_remove(&birth_set, object);
+            set_insert(&birth_set, object, (uint64_t)(uintptr_t)frames);
+        }
+
+        uint64_t serial = ++births;
+        if (tracking_all || plugin_owns(object->type)) {
+            set_insert(&leak_set, object, serial);
+        }
+
+        if (watch_depth > 0) {
+            set_insert(&watch_set, object, serial);
+        }
+    } else {
+        set_remove(&leak_set, object);
+        set_remove(&watch_set, object);
+        gone = (void *)(uintptr_t)set_remove(&birth_set, object);
+    }
+
+    spin_unlock(&tracked_lock);
+    free(gone);
+}
+
+// A watch opened, or the innermost closed: when the last closes, its set
+// goes, and objects are tracked only as SABLE_CHECK_LEAKS asks.
+// 'how': 0 closes the innermost, 1 opens one, 2 opens one that wants to
+// know where each object was made.
+void sable_heap_watch(int64_t how) {
+    spin_lock(&tracked_lock);
+    if (how != 0) {
+        if (watch_depth == WATCHES_MOST) {
+            spin_unlock(&tracked_lock);
+            sable_trap("more than 16 heap watches open at once");
+        }
+
+        watch_wants_births[watch_depth] = how == 2;
+        watch_births += how == 2;
+        watch_starts[watch_depth++] = births;
+    } else if (watch_depth > 0) {
+        watch_births -= watch_wants_births[--watch_depth];
+        if (watch_depth == 0) {
+            set_clear(&watch_set);
+            // Objects are no longer followed to their end: where they were
+            // made goes too, unless the leak check keeps it.
+            if (!births_checked) {
+                for (size_t i = 0; i < birth_set.capacity; i++) {
+                    if (birth_set.slots[i] != NULL && birth_set.slots[i] != TRACKED_GONE) {
+                        free((void *)(uintptr_t)birth_set.serials[i]);
+                    }
+                }
+
+                set_clear(&birth_set);
+            }
+        }
+    }
+
+    tracking = tracking_all || watch_depth > 0 || plugins_tracked();
+    observing = tracking || sable_counting;
     spin_unlock(&tracked_lock);
 }
 
@@ -114,15 +266,21 @@ static void object_gone(SableObject *object) {
     object_gone_on(current_thread(), object);
 }
 
-// The walk: the leaked objects sorted by address, and the references found
-// from the one being visited.
+// The walk: the objects looked at sorted by address, with the number each
+// was made with, and the references found from the one being visited.
 static SableObject **leaked;
+static uint64_t *leaked_serials;
 static int64_t leaked_count, visiting;
 static int64_t *edge_from, *edge_to;
 static int64_t edge_count, edge_capacity;
 
+typedef struct NumberedObject {
+    SableObject *object;
+    uint64_t serial;
+} NumberedObject;
+
 static int compare_addresses(const void *a, const void *b) {
-    uintptr_t x = (uintptr_t)*(SableObject *const *)a, y = (uintptr_t)*(SableObject *const *)b;
+    uintptr_t x = (uintptr_t)((const NumberedObject *)a)->object, y = (uintptr_t)((const NumberedObject *)b)->object;
     return x < y ? -1 : x > y;
 }
 
@@ -143,6 +301,7 @@ static int64_t leaked_index(const void *object) {
 
     return -1;
 }
+
 
 // With SABLE_CHECK_SHARED set, whether what an object reachable from more than
 // one thread holds is counted atomically too, looked at as the object goes: a
@@ -247,21 +406,67 @@ static const char *type_name(const SableObject *object) {
     return object->type != NULL && object->type->name != NULL ? object->type->name : "?";
 }
 
+// The objects of the set made after 'after' to look at, at most 'most' of
+// them: copied out under the lock, and sorted by address.
+static bool heap_gather_locked(const ObjectSet *set, uint64_t after, int64_t most);
+
+static bool heap_gather(const ObjectSet *set, uint64_t after, int64_t most) {
+    spin_lock(&tracked_lock);
+    bool gathered = heap_gather_locked(set, after, most);
+    spin_unlock(&tracked_lock);
+    return gathered;
+}
+
+// The same, the set's lock held.
+static bool heap_gather_locked(const ObjectSet *set, uint64_t after, int64_t most) {
+    NumberedObject *found = malloc((set->capacity > 0 ? set->capacity : 1) * sizeof(NumberedObject));
+    int64_t count = 0;
+    for (size_t i = 0; i < set->capacity && found != NULL && count < most; i++) {
+        if (set->slots[i] != NULL && set->slots[i] != TRACKED_GONE && set->serials[i] > after) {
+            found[count++] = (NumberedObject){ set->slots[i], set->serials[i] };
+        }
+    }
+
+    if (found == NULL) {
+        return false;
+    }
+
+    qsort(found, (size_t)count, sizeof(NumberedObject), compare_addresses);
+    leaked = malloc((size_t)(count > 0 ? count : 1) * sizeof(SableObject *));
+    leaked_serials = malloc((size_t)(count > 0 ? count : 1) * sizeof(uint64_t));
+    if (leaked == NULL || leaked_serials == NULL) {
+        free(found);
+        return false;
+    }
+
+    for (int64_t i = 0; i < count; i++) {
+        leaked[i] = found[i].object;
+        leaked_serials[i] = found[i].serial;
+    }
+
+    leaked_count = count;
+    free(found);
+    return true;
+}
+
 // The strongly connected components of the references, by Tarjan's
 // algorithm without recursion: a leak can be a long list.
 static int64_t *component_of;
 
 static void find_components(const int64_t *first_edge, const int64_t *targets) {
     int64_t n = leaked_count;
-    int64_t *index = malloc((size_t)n * sizeof(int64_t));
-    int64_t *low = malloc((size_t)n * sizeof(int64_t));
-    bool *on_stack = calloc((size_t)n, sizeof(bool));
-    int64_t *stack = malloc((size_t)n * sizeof(int64_t));
-    int64_t *calls = malloc((size_t)n * sizeof(int64_t)); // the node, on the call stack
-    int64_t *next_edge = malloc((size_t)n * sizeof(int64_t));
-    component_of = malloc((size_t)n * sizeof(int64_t));
+    size_t size = (size_t)(n > 0 ? n : 1);
+    int64_t *index = malloc(size * sizeof(int64_t));
+    int64_t *low = malloc(size * sizeof(int64_t));
+    bool *on_stack = calloc(size, sizeof(bool));
+    int64_t *stack = malloc(size * sizeof(int64_t));
+    int64_t *calls = malloc(size * sizeof(int64_t)); // the node, on the call stack
+    int64_t *next_edge = malloc(size * sizeof(int64_t));
+    component_of = malloc(size * sizeof(int64_t));
     if (index == NULL || low == NULL || on_stack == NULL || stack == NULL || calls == NULL || next_edge == NULL || component_of == NULL) {
-        return;
+        free(component_of);
+        component_of = NULL;
+        goto done;
     }
 
     for (int64_t i = 0; i < n; i++) {
@@ -313,6 +518,7 @@ static void find_components(const int64_t *first_edge, const int64_t *targets) {
         }
     }
 
+done:
     free(index);
     free(low);
     free(on_stack);
@@ -321,31 +527,17 @@ static void find_components(const int64_t *first_edge, const int64_t *targets) {
     free(next_edge);
 }
 
-enum { CYCLES_SHOWN = 5, CYCLE_LENGTH_SHOWN = 8 };
-
-// One step of a cycle: the object's type, and the field by which it holds
-// the next, when its metadata names it.
-static void print_step(const SableObject *object, const SableObject *next) {
-    const SableField *field = field_holding(object->type, object, next);
-    if (field != NULL && field_name(field) != NULL) {
-        fprintf(stderr, "%s.%s", type_name(object), field_name(field));
-    } else {
-        fprintf(stderr, "%s", type_name(object));
-    }
-}
-
 // One cycle through 'start', inside its component: the shortest way back,
-// found breadth first, written as the types along it.
-static void print_cycle(int64_t start, const int64_t *first_edge, const int64_t *targets) {
+// found breadth first. 'path' has room for every object; it is filled with
+// the objects along the cycle, 'start' first, and their count returned.
+static int64_t find_cycle(int64_t start, const int64_t *first_edge, const int64_t *targets, int64_t *path) {
     int64_t n = leaked_count;
     int64_t *parent = malloc((size_t)n * sizeof(int64_t));
     int64_t *queue = malloc((size_t)n * sizeof(int64_t));
-    int64_t *path = malloc((size_t)(n + 1) * sizeof(int64_t));
-    if (parent == NULL || queue == NULL || path == NULL) {
+    if (parent == NULL || queue == NULL) {
         free(parent);
         free(queue);
-        free(path);
-        return;
+        return 0;
     }
 
     for (int64_t i = 0; i < n; i++) {
@@ -374,53 +566,170 @@ static void print_cycle(int64_t start, const int64_t *first_edge, const int64_t 
         }
     }
 
-    // The way back, from its end: start ← … ← back.
+    // The way back, from its end (start ← … ← back), turned around.
     int64_t length = 0;
     for (int64_t v = back; v >= 0 && v != start; v = parent[v]) {
         path[length++] = v;
     }
 
-    // Each step names the field that holds the next object, where the
-    // metadata's field descriptors say which: Test.Pet.toy -> Test.Toy.
-    fprintf(stderr, "  a reference cycle: ");
-    int64_t from = start;
-    for (int64_t i = length - 1, shown = 1; i >= -1; i--, shown++) {
-        int64_t to = i >= 0 ? path[i] : start;
-        if (shown > 1) {
-            fprintf(stderr, " -> ");
-        }
-
-        print_step(leaked[from], leaked[to]);
-        if (shown == CYCLE_LENGTH_SHOWN && i > 0) {
-            fprintf(stderr, " -> … (%lld more)", (long long)i);
-            break;
-        }
-
-        from = to;
+    path[length++] = start;
+    for (int64_t i = 0, j = length - 1; i < j; i++, j--) {
+        int64_t swap = path[i];
+        path[i] = path[j];
+        path[j] = swap;
     }
 
-    fprintf(stderr, " -> %s\n", type_name(leaked[start]));
     free(parent);
     free(queue);
-    free(path);
+    return length;
 }
 
-// What leaked: each type and how many, then the cycles that keep them.
-static void report_leaks(void) {
-    int64_t live_objects = live_object_count();
-    leaked = malloc((size_t)live_objects * sizeof(SableObject *));
-    if (leaked == NULL) {
+// The field by which an object holds the next, when its metadata names it.
+static const char *step_field(const SableObject *object, const SableObject *next) {
+    const SableField *field = field_holding(object->type, object, next);
+    return field != NULL ? field_name(field) : NULL;
+}
+
+static void buffer_text(Buffer *out, const char *text) {
+    buffer_add(out, text, strlen(text));
+}
+
+static void buffer_number(Buffer *out, int64_t number) {
+    char text[32];
+    snprintf(text, sizeof text, "%lld", (long long)number);
+    buffer_text(out, text);
+}
+
+// A cyclic component, by the first object made of it.
+typedef struct HeapCycle {
+    uint64_t serial;
+    int64_t start;
+} HeapCycle;
+
+static int compare_cycles(const void *a, const void *b) {
+    uint64_t x = ((const HeapCycle *)a)->serial, y = ((const HeapCycle *)b)->serial;
+    return x < y ? -1 : x > y;
+}
+
+enum { CYCLES_SHOWN = 5, CYCLE_LENGTH_SHOWN = 8 };
+
+// Where the object was made, a frame each, written to 'out' as 'prefix',
+// the frame and 'suffix': at most 'most' frames, the runtime's that made it
+// left out — those up to its entry point the compiled code called (a
+// "sable_" function), or the two of the tracking where no name says. None
+// when it was not asked for.
+static void write_birth(Buffer *out, const SableObject *object, const char *prefix, const char *suffix, int most) {
+    void *frames[BIRTH_FRAMES];
+    int count = 0;
+    spin_lock(&tracked_lock);
+    void **kept = (void **)(uintptr_t)set_find(&birth_set, object);
+    if (kept != NULL) {
+        count = (int)(intptr_t)kept[0];
+        memcpy(frames, kept + 1, (size_t)count * sizeof(void *));
+    }
+
+    spin_unlock(&tracked_lock);
+    char names[BIRTH_FRAMES][320];
+    int first = count > 2 ? 2 : count;
+    for (int i = 0; i < count; i++) {
+        name_frame(frames[i], names[i], sizeof names[i]);
+        if (i < 8 && strncmp(names[i], "sable_", 6) == 0) {
+            first = i + 1;
+        }
+    }
+
+    for (int i = first, written = 0; i < count && written < most; i++, written++) {
+        buffer_text(out, prefix);
+        buffer_text(out, names[i]);
+        buffer_text(out, suffix);
+    }
+}
+
+// One cycle written: for a person, the types along it, each step naming the
+// field that holds the next object where the metadata's field descriptors
+// say which (Test.Pet.toy -> Test.Toy.pet -> Test.Pet), then the reference
+// that could be weak; for Sable.Diagnostics, "cycle", the step suggested
+// (-1 for none), and each step's type and field, tab-separated.
+static void write_cycle(Buffer *out, const int64_t *path, int64_t length, bool human) {
+    // The reference back to the first object made is most likely the one
+    // from a child to its parent: of the named, the last.
+    int64_t suggested = -1;
+    for (int64_t i = length - 1; i >= 0 && suggested < 0; i--) {
+        if (step_field(leaked[path[i]], leaked[path[(i + 1) % length]]) != NULL) {
+            suggested = i;
+        }
+    }
+
+    if (!human) {
+        buffer_text(out, "cycle\t");
+        buffer_number(out, suggested);
+        for (int64_t i = 0; i < length; i++) {
+            const char *field = step_field(leaked[path[i]], leaked[path[(i + 1) % length]]);
+            buffer_text(out, "\t");
+            buffer_text(out, type_name(leaked[path[i]]));
+            buffer_text(out, "\t");
+            buffer_text(out, field != NULL ? field : "");
+        }
+
+        buffer_text(out, "\n");
+        for (int64_t i = 0; i < length; i++) {
+            char prefix[48];
+            snprintf(prefix, sizeof prefix, "made\t%lld\t", (long long)i);
+            write_birth(out, leaked[path[i]], prefix, "\n", 16);
+        }
+
         return;
     }
 
-    for (size_t i = 0; i < tracked_capacity; i++) {
-        if (tracked[i] != NULL && tracked[i] != TRACKED_GONE && leaked_count < live_objects) {
-            leaked[leaked_count++] = tracked[i];
+    buffer_text(out, "  a reference cycle: ");
+    for (int64_t i = 0; i < length; i++) {
+        if (i > 0) {
+            buffer_text(out, " -> ");
+        }
+
+        if (i == CYCLE_LENGTH_SHOWN) {
+            char more[64];
+            snprintf(more, sizeof more, "… (%lld more)", (long long)(length - i));
+            buffer_text(out, more);
+            break;
+        }
+
+        const char *field = step_field(leaked[path[i]], leaked[path[(i + 1) % length]]);
+        buffer_text(out, type_name(leaked[path[i]]));
+        if (field != NULL) {
+            buffer_text(out, ".");
+            buffer_text(out, field);
         }
     }
 
-    qsort(leaked, (size_t)leaked_count, sizeof(SableObject *), compare_addresses);
+    buffer_text(out, " -> ");
+    buffer_text(out, type_name(leaked[path[0]]));
+    buffer_text(out, "\n");
+    if (suggested >= 0) {
+        buffer_text(out, "    to break it, make ");
+        buffer_text(out, type_name(leaked[path[suggested]]));
+        buffer_text(out, ".");
+        buffer_text(out, step_field(leaked[path[suggested]], leaked[path[(suggested + 1) % length]]));
+        buffer_text(out, " weak or unowned\n");
+    }
 
+    for (int64_t i = 0; i < length && i < CYCLE_LENGTH_SHOWN; i++) {
+        Buffer made = { 0 };
+        write_birth(&made, leaked[path[i]], "        ", "\n", 4);
+        if (made.length > 0) {
+            buffer_text(out, "    a ");
+            buffer_text(out, type_name(leaked[path[i]]));
+            buffer_text(out, " made at\n");
+            buffer_add(out, made.bytes, made.length);
+        }
+
+        free(made.bytes);
+    }
+}
+
+// What the gathered objects are: each type and how many, then the cycles
+// that keep them, written as write_cycle says.
+static void heap_write(Buffer *out, bool human, bool cycles) {
     // By type, the most first.
     LeakedType *types = calloc((size_t)leaked_count + 1, sizeof(LeakedType));
     int64_t type_count = 0;
@@ -441,21 +750,31 @@ static void report_leaks(void) {
     if (types != NULL) {
         qsort(types, (size_t)type_count, sizeof(LeakedType), compare_leaked_types);
         for (int64_t t = 0; t < type_count; t++) {
-            fprintf(stderr, "  %lld %s\n", (long long)types[t].count, types[t].name);
+            buffer_text(out, human ? "  " : "type\t");
+            buffer_number(out, types[t].count);
+            buffer_text(out, human ? " " : "\t");
+            buffer_text(out, types[t].name);
+            buffer_text(out, "\n");
         }
 
         free(types);
     }
 
+    if (!cycles || leaked_count == 0) {
+        return;
+    }
+
     // The references among them, grouped by where they start.
+    edge_count = 0;
     for (visiting = 0; visiting < leaked_count; visiting++) {
         visit_object(leaked[visiting]);
     }
 
     int64_t *first_edge = calloc((size_t)leaked_count + 1, sizeof(int64_t));
     int64_t *targets = malloc((size_t)(edge_count > 0 ? edge_count : 1) * sizeof(int64_t));
-    if (first_edge == NULL || targets == NULL) {
-        return;
+    int64_t *filled = calloc((size_t)leaked_count + 1, sizeof(int64_t));
+    if (first_edge == NULL || targets == NULL || filled == NULL) {
+        goto done;
     }
 
     for (int64_t e = 0; e < edge_count; e++) {
@@ -466,51 +785,530 @@ static void report_leaks(void) {
         first_edge[i + 1] += first_edge[i];
     }
 
-    int64_t *filled = calloc((size_t)leaked_count + 1, sizeof(int64_t));
-    if (filled == NULL) {
-        return;
-    }
-
     for (int64_t e = 0; e < edge_count; e++) {
         targets[first_edge[edge_from[e]] + filled[edge_from[e]]++] = edge_to[e];
     }
 
-    free(filled);
     find_components(first_edge, targets);
     if (component_of == NULL) {
-        return;
+        goto done;
     }
 
     // A component of more than one object is a cycle, and so is one object
-    // that refers to itself. Each is shown once, from its first object.
-    bool *shown = calloc((size_t)leaked_count + 1, sizeof(bool));
-    int64_t cycles = 0;
-    for (int64_t i = 0; i < leaked_count && shown != NULL; i++) {
-        int64_t component = component_of[i];
-        if (shown[component]) {
-            continue;
+    // that refers to itself: each written from the first object made of it,
+    // the first made first.
+    HeapCycle *found = malloc((size_t)leaked_count * sizeof(HeapCycle));
+    int64_t *first_of = malloc((size_t)leaked_count * sizeof(int64_t));
+    bool *cyclic = calloc((size_t)leaked_count, sizeof(bool));
+    int64_t *path = malloc((size_t)leaked_count * sizeof(int64_t));
+    if (found != NULL && first_of != NULL && cyclic != NULL && path != NULL) {
+        for (int64_t c = 0; c < leaked_count; c++) {
+            first_of[c] = -1;
         }
 
-        bool cyclic = false;
-        for (int64_t e = first_edge[i]; e < first_edge[i + 1] && !cyclic; e++) {
-            cyclic = component_of[targets[e]] == component;
+        for (int64_t i = 0; i < leaked_count; i++) {
+            int64_t component = component_of[i];
+            if (first_of[component] < 0 || leaked_serials[i] < leaked_serials[first_of[component]]) {
+                first_of[component] = i;
+            }
+
+            for (int64_t e = first_edge[i]; e < first_edge[i + 1]; e++) {
+                cyclic[component] |= component_of[targets[e]] == component;
+            }
         }
 
-        if (!cyclic) {
-            continue;
+        int64_t count = 0;
+        for (int64_t c = 0; c < leaked_count; c++) {
+            if (first_of[c] >= 0 && cyclic[c]) {
+                found[count++] = (HeapCycle){ leaked_serials[first_of[c]], first_of[c] };
+            }
         }
 
-        shown[component] = true;
-        if (cycles++ < CYCLES_SHOWN) {
-            print_cycle(i, first_edge, targets);
+        qsort(found, (size_t)count, sizeof(HeapCycle), compare_cycles);
+        for (int64_t c = 0; c < count && (!human || c < CYCLES_SHOWN); c++) {
+            int64_t length = find_cycle(found[c].start, first_edge, targets, path);
+            if (length > 0) {
+                write_cycle(out, path, length, human);
+            }
+        }
+
+        if (human && count > CYCLES_SHOWN) {
+            char more[96];
+            snprintf(more, sizeof more, "  and %lld more reference cycle(s)\n", (long long)(count - CYCLES_SHOWN));
+            buffer_text(out, more);
         }
     }
 
-    if (cycles > CYCLES_SHOWN) {
-        fprintf(stderr, "  and %lld more reference cycle(s)\n", (long long)(cycles - CYCLES_SHOWN));
+    free(found);
+    free(first_of);
+    free(cyclic);
+    free(path);
+
+done:
+    free(first_edge);
+    free(targets);
+    free(filled);
+}
+
+// The walk's memory, given back.
+static void heap_forget(void) {
+    free(leaked);
+    free(leaked_serials);
+    free(component_of);
+    leaked = NULL;
+    leaked_serials = NULL;
+    component_of = NULL;
+    leaked_count = 0;
+    edge_count = 0;
+}
+
+// The lock that makes one walk at a time: its globals are the walk's.
+static SpinLock walk_lock;
+
+// What leaked: each type and how many, then the cycles that keep them.
+static void report_leaks(void) {
+    spin_lock(&walk_lock);
+    Buffer out = { 0 };
+    if (heap_gather(&leak_set, 0, live_object_count())) {
+        heap_write(&out, true, true);
     }
 
-    free(shown);
+    heap_forget();
+    spin_unlock(&walk_lock);
+    if (out.length > 0) {
+        fwrite(out.bytes, 1, out.length, stderr);
+    }
+
+    free(out.bytes);
+}
+
+// Every object alive by type, a "type<TAB>count<TAB>name" line each, the
+// most first; "unavailable" when SABLE_CHECK_LEAKS keeps no set of them.
+// Counted under the set's lock, which an object leaves before its memory
+// goes: so any thread may ask, the diagnostics endpoint's among them.
+static void heap_types(Buffer *out) {
+    if (!tracking_all) {
+        buffer_text(out, "unavailable\n");
+        return;
+    }
+
+    spin_lock(&tracked_lock);
+    LeakedType *types = calloc(leak_set.used + 1, sizeof(LeakedType));
+    int64_t type_count = 0;
+    for (size_t i = 0; i < leak_set.capacity && types != NULL; i++) {
+        SableObject *object = leak_set.slots[i];
+        if (object == NULL || object == TRACKED_GONE) {
+            continue;
+        }
+
+        const char *name = type_name(object);
+        int64_t t = 0;
+        while (t < type_count && strcmp(types[t].name, name) != 0) {
+            t++;
+        }
+
+        if (t == type_count) {
+            types[type_count++] = (LeakedType){ name, 0 };
+        }
+
+        types[t].count++;
+    }
+
+    spin_unlock(&tracked_lock);
+    if (types == NULL) {
+        return;
+    }
+
+    qsort(types, (size_t)type_count, sizeof(LeakedType), compare_leaked_types);
+    for (int64_t t = 0; t < type_count; t++) {
+        buffer_text(out, "type\t");
+        buffer_number(out, types[t].count);
+        buffer_text(out, "\t");
+        buffer_text(out, types[t].name);
+        buffer_text(out, "\n");
+    }
+
+    free(types);
+}
+
+enum { RETAINERS_SHOWN = 10 };
+
+// The retainers heap_snapshot writes: node n is the root, which holds the
+// first made of each component nothing outside it holds (an object nothing
+// holds is such a component). Dominators by Cooper, Harvey and Kennedy's
+// iteration over the reverse postorder from the root; each object's
+// retained bytes summed up its dominator tree; the way to it the depth-first
+// walk's, from the root.
+static void heap_retainers(Buffer *out, int64_t n, const int64_t *bytes, const char **names, const int64_t *first_edge, const int64_t *targets, const char **fields) {
+    find_components(first_edge, targets);
+    int64_t edges = first_edge[n];
+    size_t nodes = (size_t)n + 1;
+    bool *entered = calloc((size_t)n, sizeof(bool));         // per component: held from outside it
+    int64_t *entry = malloc((size_t)n * sizeof(int64_t));    // per component: its first made
+    int64_t *first = calloc(nodes + 1, sizeof(int64_t));     // the graph with the root, node n
+    int64_t *to = malloc((size_t)(edges + n + 1) * sizeof(int64_t));
+    const char **via = malloc((size_t)(edges + n + 1) * sizeof(char *));
+    int64_t *order = malloc(nodes * sizeof(int64_t));
+    int64_t *number = malloc(nodes * sizeof(int64_t));
+    int64_t *parent = malloc(nodes * sizeof(int64_t));
+    const char **parent_field = calloc(nodes, sizeof(char *));
+    int64_t *idom = malloc(nodes * sizeof(int64_t));
+    int64_t *kept = malloc(nodes * sizeof(int64_t));
+    int64_t *stack = malloc(nodes * sizeof(int64_t));
+    int64_t *next = malloc(nodes * sizeof(int64_t));
+    int64_t *preds_first = calloc(nodes + 1, sizeof(int64_t));
+    int64_t *preds = malloc((size_t)(edges + n + 1) * sizeof(int64_t));
+    int64_t *filled = calloc(nodes + 1, sizeof(int64_t));
+    bool *written = calloc(nodes, sizeof(bool));
+    int64_t *way = malloc(nodes * sizeof(int64_t));
+    if (component_of == NULL || entered == NULL || entry == NULL || first == NULL || to == NULL || via == NULL || order == NULL || number == NULL
+        || parent == NULL || parent_field == NULL || idom == NULL || kept == NULL || stack == NULL || next == NULL || preds_first == NULL
+        || preds == NULL || filled == NULL || written == NULL || way == NULL) {
+        goto done;
+    }
+
+    for (int64_t c = 0; c < n; c++) {
+        entry[c] = -1;
+    }
+
+    for (int64_t v = 0; v < n; v++) {
+        int64_t c = component_of[v];
+        if (entry[c] < 0 || leaked_serials[v] < leaked_serials[entry[c]]) {
+            entry[c] = v;
+        }
+
+        for (int64_t e = first_edge[v]; e < first_edge[v + 1]; e++) {
+            if (component_of[targets[e]] != c) {
+                entered[component_of[targets[e]]] = true;
+            }
+        }
+    }
+
+    // The objects' edges, then the root's: to each entry nothing outside
+    // its component holds.
+    int64_t at = 0;
+    for (int64_t v = 0; v < n; v++) {
+        first[v] = at;
+        for (int64_t e = first_edge[v]; e < first_edge[v + 1]; e++) {
+            to[at] = targets[e];
+            via[at++] = fields[e];
+        }
+    }
+
+    first[n] = at;
+    for (int64_t c = 0; c < n; c++) {
+        if (entry[c] >= 0 && !entered[c]) {
+            to[at] = entry[c];
+            via[at++] = NULL;
+        }
+    }
+
+    first[n + 1] = at;
+
+    // The depth-first walk from the root: postorder numbers, and parents.
+    for (size_t v = 0; v < nodes; v++) {
+        number[v] = -1;
+        parent[v] = -1;
+        idom[v] = -1;
+    }
+
+    int64_t count = 0, depth = 0;
+    stack[depth++] = n;
+    next[n] = first[n];
+    number[n] = -2; // on the walk
+    while (depth > 0) {
+        int64_t v = stack[depth - 1];
+        if (next[v] < first[v + 1]) {
+            int64_t e = next[v]++, w = to[e];
+            if (number[w] == -1) {
+                number[w] = -2;
+                parent[w] = v;
+                parent_field[w] = via[e];
+                next[w] = first[w];
+                stack[depth++] = w;
+            }
+
+            continue;
+        }
+
+        depth--;
+        number[v] = count;
+        order[count++] = v;
+    }
+
+    // Each node's predecessors among those reached.
+    for (int64_t v = 0; v <= n; v++) {
+        for (int64_t e = first[v]; e < first[v + 1] && number[v] >= 0; e++) {
+            preds_first[to[e] + 1]++;
+        }
+    }
+
+    for (int64_t v = 0; v <= n; v++) {
+        preds_first[v + 1] += preds_first[v];
+    }
+
+    for (int64_t v = 0; v <= n; v++) {
+        for (int64_t e = first[v]; e < first[v + 1] && number[v] >= 0; e++) {
+            preds[preds_first[to[e]] + filled[to[e]]++] = v;
+        }
+    }
+
+    // Dominators: iterate in reverse postorder until nothing changes.
+    idom[n] = n;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int64_t k = count - 2; k >= 0; k--) {
+            int64_t v = order[k], found = -1;
+            for (int64_t p = preds_first[v]; p < preds_first[v + 1]; p++) {
+                int64_t u = preds[p];
+                if (idom[u] < 0) {
+                    continue;
+                }
+
+                if (found < 0) {
+                    found = u;
+                    continue;
+                }
+
+                int64_t a = u, b = found;
+                while (a != b) {
+                    while (number[a] < number[b]) {
+                        a = idom[a];
+                    }
+
+                    while (number[b] < number[a]) {
+                        b = idom[b];
+                    }
+                }
+
+                found = a;
+            }
+
+            if (found >= 0 && idom[v] != found) {
+                idom[v] = found;
+                changed = true;
+            }
+        }
+    }
+
+    // Retained: each node's bytes added to its dominator's, children first.
+    for (int64_t v = 0; v < n; v++) {
+        kept[v] = bytes[v];
+    }
+
+    for (int64_t k = 0; k < count; k++) {
+        int64_t v = order[k];
+        if (v != n && idom[v] >= 0 && idom[v] != n) {
+            kept[idom[v]] += kept[v];
+        }
+    }
+
+    // The most kept, each with the way to it.
+    for (int shown = 0; shown < RETAINERS_SHOWN; shown++) {
+        int64_t best = -1;
+        for (int64_t v = 0; v < n; v++) {
+            if (!written[v] && number[v] >= 0 && (best < 0 || kept[v] > kept[best])) {
+                best = v;
+            }
+        }
+
+        if (best < 0) {
+            break;
+        }
+
+        written[best] = true;
+        int64_t length = 0;
+        for (int64_t v = best; v >= 0 && v != n && length <= n; v = parent[v]) {
+            way[length++] = v;
+        }
+
+        buffer_text(out, "retainer\t");
+        buffer_number(out, kept[best]);
+        buffer_text(out, "\t");
+        buffer_number(out, bytes[best]);
+        for (int64_t i = length - 1; i >= 0; i--) {
+            buffer_text(out, "\t");
+            buffer_text(out, names[way[i]]);
+            buffer_text(out, "\t");
+            const char *field = i > 0 ? parent_field[way[i - 1]] : NULL;
+            buffer_text(out, field != NULL ? field : "");
+        }
+
+        buffer_text(out, "\n");
+    }
+
+done:
+    free(entered);
+    free(entry);
+    free(first);
+    free(to);
+    free(via);
+    free(order);
+    free(number);
+    free(parent);
+    free(parent_field);
+    free(idom);
+    free(kept);
+    free(stack);
+    free(next);
+    free(preds_first);
+    free(preds);
+    free(filled);
+    free(written);
+    free(way);
+}
+
+// The bytes an object takes, its header's among them: its class's size; a
+// string's and an array's, by what they hold (an array's elements are a
+// block of their own). Its block may be a little larger.
+static int64_t object_bytes(const SableObject *object) {
+    const SableMetadata *type = object->type;
+    if (type == &sable_string_metadata) {
+        return (int64_t)sizeof(SableString) + ((const SableString *)object)->length;
+    }
+
+    if (type != NULL && type->destroy == sable_array_destroy) {
+        return (int64_t)sizeof(SableArray) + ((const SableArray *)object)->capacity * type->element_size;
+    }
+
+    return type != NULL && type->size > 0 ? type->size : (int64_t)sizeof(SableObject);
+}
+
+// Every object alive (SABLE_CHECK_LEAKS's set) as 'heap_types' writes it,
+// then, a line each, "bytes", a type's name and the bytes its objects take;
+// and with 'retained', "retainer", the bytes an object keeps alive (its own
+// and those only it holds: its dominator tree's, from the roots — the
+// objects nothing holds, and the first made of each cycle nothing outside
+// holds), its own bytes, then the way to it from a root, each step's type
+// and field as a cycle's are, its own type last with an empty field: the
+// RETAINERS_SHOWN that keep the most. Read with every allocation and free
+// held at the set's lock, but other threads still store to the objects: a
+// program at rest is read right, a busy one roughly.
+static void heap_snapshot(Buffer *out, bool retained) {
+    heap_types(out);
+    if (!tracking_all) {
+        return;
+    }
+
+    spin_lock(&walk_lock);
+    spin_lock(&tracked_lock);
+    if (!heap_gather_locked(&leak_set, 0, INT64_MAX) || leaked_count == 0) {
+        spin_unlock(&tracked_lock);
+        heap_forget();
+        spin_unlock(&walk_lock);
+        return;
+    }
+
+    int64_t n = leaked_count;
+    int64_t *bytes = malloc((size_t)n * sizeof(int64_t));
+    const char **names = malloc((size_t)n * sizeof(char *));
+    if (bytes == NULL || names == NULL) {
+        spin_unlock(&tracked_lock);
+        free(bytes);
+        free(names);
+        heap_forget();
+        spin_unlock(&walk_lock);
+        return;
+    }
+
+    for (int64_t i = 0; i < n; i++) {
+        bytes[i] = object_bytes(leaked[i]);
+        names[i] = type_name(leaked[i]);
+    }
+
+    edge_count = 0;
+    if (retained) {
+        for (visiting = 0; visiting < n; visiting++) {
+            visit_object(leaked[visiting]);
+        }
+    }
+
+    // The fields along the way, named while the objects are sure to be there.
+    int64_t *first_edge = calloc((size_t)n + 1, sizeof(int64_t));
+    int64_t *targets = malloc((size_t)(edge_count > 0 ? edge_count : 1) * sizeof(int64_t));
+    const char **fields = malloc((size_t)(edge_count > 0 ? edge_count : 1) * sizeof(char *));
+    int64_t *filled = calloc((size_t)n + 1, sizeof(int64_t));
+    if (first_edge != NULL && targets != NULL && fields != NULL && filled != NULL) {
+        for (int64_t e = 0; e < edge_count; e++) {
+            first_edge[edge_from[e] + 1]++;
+        }
+
+        for (int64_t i = 0; i < n; i++) {
+            first_edge[i + 1] += first_edge[i];
+        }
+
+        for (int64_t e = 0; e < edge_count; e++) {
+            int64_t at = first_edge[edge_from[e]] + filled[edge_from[e]]++;
+            targets[at] = edge_to[e];
+            fields[at] = step_field(leaked[edge_from[e]], leaked[edge_to[e]]);
+        }
+    }
+
+    spin_unlock(&tracked_lock);
+
+    // By type, the bytes.
+    for (int64_t i = 0; i < n; i++) {
+        bool seen = false;
+        for (int64_t j = 0; j < i && !seen; j++) {
+            seen = names[j] == names[i] || strcmp(names[j], names[i]) == 0;
+        }
+
+        if (seen) {
+            continue;
+        }
+
+        int64_t sum = 0;
+        for (int64_t j = i; j < n; j++) {
+            if (names[j] == names[i] || strcmp(names[j], names[i]) == 0) {
+                sum += bytes[j];
+            }
+        }
+
+        buffer_text(out, "bytes\t");
+        buffer_text(out, names[i]);
+        buffer_text(out, "\t");
+        buffer_number(out, sum);
+        buffer_text(out, "\n");
+    }
+
+    if (retained && first_edge != NULL && targets != NULL && fields != NULL && filled != NULL) {
+        heap_retainers(out, n, bytes, names, first_edge, targets, fields);
+    }
+
+    free(first_edge);
+    free(targets);
+    free(fields);
+    free(filled);
+    free(bytes);
+    free(names);
+    heap_forget();
+    spin_unlock(&walk_lock);
+}
+
+// The heap as Sable.Diagnostics' Heap reads it, a line each, tab-separated:
+// "type", a count and a type's name; "cycle", as write_cycle has it.
+// 0 is what the innermost watch saw made and still alive, with its cycles;
+// 1 every object alive, by type, with their bytes, and 2 with the objects
+// that keep the most alive too (heap_snapshot). A watch's report, taken while
+// other threads change what is looked at, may be wrong: it is for objects
+// at rest.
+SableString *sable_heap_report(int64_t which) {
+    Buffer out = { 0 };
+    if (which == 1 || which == 2) {
+        heap_snapshot(&out, which == 2);
+    } else if (which == 0 && __atomic_load_n(&watch_depth, __ATOMIC_ACQUIRE) > 0) {
+        spin_lock(&walk_lock);
+        if (heap_gather(&watch_set, watch_starts[watch_depth - 1], INT64_MAX)) {
+            heap_write(&out, false, true);
+        }
+
+        heap_forget();
+        spin_unlock(&walk_lock);
+    }
+
+    SableString *text = make_string(out.bytes != NULL ? out.bytes : "", (int64_t)out.length);
+    free(out.bytes);
+    return text;
 }
 
 // ---- Immortal objects ------------------------------------------------------
@@ -547,20 +1345,6 @@ void sable_make_immortal(void *pointer) {
     spin_unlock(&tracked_lock);
 }
 
-static bool track_contains(const SableObject *object) {
-    if (tracked_capacity == 0) {
-        return false;
-    }
-
-    for (size_t i = tracked_slot(object); tracked[i] != NULL; i = (i + 1) & (tracked_capacity - 1)) {
-        if (tracked[i] == object) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
 // The walk from the immortal objects: each live object found is taken out
 // of the count, and its own references followed in turn.
 static SableObject **reached;
@@ -568,11 +1352,11 @@ static int64_t reached_count, reached_capacity;
 
 static void reach_from_immortal(void *pointer) {
     SableObject *object = pointer;
-    if (object == NULL || (object->flags & SABLE_IMMORTAL) || !track_contains(object)) {
+    if (object == NULL || (object->flags & SABLE_IMMORTAL) || !set_contains(&leak_set, object)) {
         return;
     }
 
-    track_remove(object);
+    set_remove(&leak_set, object);
     thread_count(&current_thread()->gone_objects, 1);
     if (reached_count == reached_capacity) {
         reached_capacity = reached_capacity < 64 ? 64 : reached_capacity * 2;
@@ -586,7 +1370,7 @@ static void reach_from_immortal(void *pointer) {
 }
 
 static void forget_immortal_reach(void) {
-    if (!tracking || immortal_count == 0) {
+    if (!tracking_all || immortal_count == 0) {
         return;
     }
 

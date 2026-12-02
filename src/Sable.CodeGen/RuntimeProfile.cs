@@ -97,7 +97,7 @@ public static partial class RuntimeProfiles {
     }
 
     /// <summary>Each function and variable a module of IR defines that another can link to: its name, its line, and whether it is a function.</summary>
-    static IEnumerable<(string Name, string Line, bool Function)> Exported(string ir) {
+    internal static IEnumerable<(string Name, string Line, bool Function)> Exported(string ir) {
         foreach (var raw in ir.Split('\n')) {
             var line = raw.TrimEnd('\r');
             if (line.StartsWith("define ", StringComparison.Ordinal)) {

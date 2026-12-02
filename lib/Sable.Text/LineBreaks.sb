@@ -5,7 +5,9 @@ module Sable.Text
 // a word, after a hyphen, between two ideographs, but not before a closing
 // bracket or a full stop, between a number and its unit or currency, or
 // inside a word; it must break after a line feed or paragraph separator.
-// The rules are Unicode 16's defaults, with no tailoring.
+// The rules are Unicode 16's defaults; LineBreakOptions tailors them as
+// CSS's line-break and word-break do, and as ICU's rules for them
+// (line_normal, line_loose and their _cj files) and ICU4X do.
 
 /// A place a line may break: before the scalar at the index, or at the end.
 public struct LineBreak: Equatable, Debug {
@@ -25,6 +27,88 @@ public struct LineBreak: Equatable, Debug {
     }
 }
 
+/// How strictly lines break in Chinese and Japanese text: CSS's
+/// `line-break`.
+@derive(Equatable, Hashable, Debug)
+public enum LineBreakStrictness {
+    /// No break before small kana and the prolonged sound mark (class CJ
+    /// taken as NS): UAX #14's default, and CSS's `strict`.
+    Strict
+
+    /// A break before them too (CJ taken as ID): CSS's `normal`. In Chinese
+    /// or Japanese, a break before '〜' U+301C and '゠' U+30A0 as well.
+    Normal
+
+    /// As `Normal`, and a break before the iteration marks ('々', '〻', 'ゝ',
+    /// 'ゞ', 'ヽ', 'ヾ'), between two inseparables (class IN, as '…'), and
+    /// before '‐' U+2010 or '–' U+2013 after an ideograph: CSS's `loose`. In
+    /// Chinese or Japanese, a break before centred punctuation ('・', '：',
+    /// '！', '‼' and their like), before a suffix and after a prefix of
+    /// East_Asian_Width A, F or W ('°', '％', '€', '＄') as well.
+    Loose
+}
+
+/// How lines break inside words: CSS's `word-break`.
+@derive(Equatable, Hashable, Debug)
+public enum WordBreakTailoring {
+    /// As UAX #14 has it: between ideographs, not inside a word of letters.
+    Normal
+
+    /// Between any two letters or digits too: letters, digits and Southeast
+    /// Asian scripts (classes AL, HL, NU, SA, and CJ) are taken as
+    /// ideographs.
+    BreakAll
+
+    /// Not even between ideographs: no break between two letters, digits,
+    /// ideographs or Hangul (classes AL, HL, NU, ID, CJ, H2, H3, JL, JV, JT).
+    KeepAll
+}
+
+/// A tailoring of the line-break rules: what CSS's `line-break` and
+/// `word-break` ask, and whether the text is Chinese or Japanese, as its
+/// language would say. The default is UAX #14's rules untailored.
+///
+/// ```sable
+/// fn pieces(_ text: String, _ options: LineBreakOptions) -> String[>..] {
+///     var found: String[>..] = []
+///     var start = text.startIndex
+///     for opportunity in text.lineBreaks(options) {
+///         found.append(text[start..<opportunity.index].toString())
+///         start = opportunity.index
+///     }
+///     return found
+/// }
+///
+/// assert(pieces("サぁサ", LineBreakOptions()) == ["サぁ", "サ"])
+/// assert(pieces("サぁサ", LineBreakOptions(strictness: .Normal)) == ["サ", "ぁ", "サ"])
+/// assert(pieces("latin", LineBreakOptions(wordBreak: .BreakAll)) == ["l", "a", "t", "i", "n"])
+/// assert(pieces("日本語", LineBreakOptions(wordBreak: .KeepAll)) == ["日本語"])
+/// assert(pieces("文€文", LineBreakOptions(strictness: .Loose, chineseOrJapanese: true)) == ["文", "€", "文"])
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct LineBreakOptions {
+    /// CSS's `line-break`: `Strict` by default, UAX #14's.
+    public var strictness: LineBreakStrictness
+
+    /// CSS's `word-break`: `Normal` by default.
+    public var wordBreak: WordBreakTailoring
+
+    /// Whether the text is Chinese or Japanese, which ICU's `_cj` rules
+    /// tailor further: '“' U+201C opens and '”' U+201D closes, as brackets
+    /// do, and `Normal` and `Loose` allow more breaks.
+    public var chineseOrJapanese: Bool
+
+    /// The tailoring of these; with none given, the rules untailored.
+    public init(strictness: LineBreakStrictness = .Strict, wordBreak: WordBreakTailoring = .Normal, chineseOrJapanese: Bool = false) {
+        self.strictness = strictness
+        self.wordBreak = wordBreak
+        self.chineseOrJapanese = chineseOrJapanese
+    }
+
+    /// Whether these change any rule.
+    var isTailored: Bool => strictness != .Strict || wordBreak != .Normal || chineseOrJapanese
+}
+
 extension String {
     /// Each place a line may break, after the start, in order: the end of
     /// the text is the last.
@@ -39,7 +123,21 @@ extension String {
     /// }
     /// assert(lines == ["Wrap ", "me, ", "(please)!\n", "Done"])
     /// ```
-    public var lineBreaks: LineBreakView => LineBreakView { text: self }
+    public var lineBreaks: LineBreakView => LineBreakView { text: self, options: LineBreakOptions() }
+
+    /// Each place a line may break, as `lineBreaks`, with the rules
+    /// tailored as the options say.
+    ///
+    /// ```sable
+    /// var count = 0
+    /// for _ in "東京都".lineBreaks(LineBreakOptions(wordBreak: .KeepAll)) {
+    ///     count += 1
+    /// }
+    /// assert(count == 1)
+    /// ```
+    public fn lineBreaks(_ options: LineBreakOptions) -> LineBreakView {
+        return LineBreakView { text: self, options: options }
+    }
 }
 
 /// A text's line-break opportunities: `String.lineBreaks`.
@@ -48,23 +146,41 @@ public struct LineBreakView: Sequence {
     public alias Iter = LineBreakIterator
 
     let text: String
+    let options: LineBreakOptions
 
     public fn makeIterator() -> LineBreakIterator {
-        return LineBreakIterator(text)
+        return LineBreakIterator(text, options)
     }
 }
 
 // A unit, as LineBreakIterator keeps it, is an Int: its class (the low six
 // bits, lineBreakOf's), the flags below, and the byte offset it starts at,
 // shifted by lineUnitShift; lineUnitNone is before the start and past the
-// end, sot and eot. The first two flags are lineBreakOf's own.
+// end, sot and eot. The first two flags are lineBreakOf's own; the last
+// three, and the class lineUnitPlain, only a tailoring gives.
 const lineUnitEastAsian = 64
 const lineUnitPictographic = 128
 const lineUnitJoined = 256
 const lineUnitDottedCircle = 512
 const lineUnitHyphen = 1024
-const lineUnitShift = 11
+
+// A PO or PR of East_Asian_Width A, F or W, in loose Chinese or Japanese:
+// ICU's POX and PRX, with a break before the one and after the other.
+const lineUnitWide = 2048
+
+// U+2010 or U+2013 in loose text, before which a line may break after ID.
+const lineUnitLooseHyphen = 4096
+
+// A letter, digit, ideograph or Hangul, with word-break keep-all: no line
+// breaks between two.
+const lineUnitLetter = 8192
+const lineUnitShift = 14
 const lineUnitNone = -1
+
+// The class of what a tailoring takes out of NS or EX (ICU's NSX and EXX):
+// no rule names it, so a line may break on either side but where a rule
+// for any class says otherwise.
+const lineUnitPlain = 45
 
 /// Gives a text's line-break opportunities, from the first, as it reads
 /// the text, and allocates nothing.
@@ -78,6 +194,10 @@ const lineUnitNone = -1
 /// number.
 public struct LineBreakIterator: Iterator {
     let text: String
+
+    // The tailoring, and whether it changes anything.
+    let options: LineBreakOptions
+    let tailored: Bool
 
     // Where the next scalar to read starts, in bytes.
     var at: Int = 0
@@ -107,8 +227,10 @@ public struct LineBreakIterator: Iterator {
     var started: Bool = false
     var finished: Bool = false
 
-    init(_ text: String) {
+    init(_ text: String, _ options: LineBreakOptions) {
         self.text = text
+        self.options = options
+        self.tailored = options.isTailored
     }
 
     public mutating fn next() -> LineBreak? {
@@ -118,17 +240,25 @@ public struct LineBreakIterator: Iterator {
 
         if !started {
             started = true
-            current = readUnit()
-            following = readUnit()
-            afterFollowing = readUnit()
+            current = nextUnit(tailored)
+            following = nextUnit(tailored)
+            afterFollowing = nextUnit(tailored)
             if current == lineUnitNone {
                 finished = true
                 return none
             }
         }
 
+        // The loop twice over, so that untailored text pays nothing a unit
+        // for the tailoring.
+        return tailored ? nextBreak(tailoring: true) : nextBreak(tailoring: false)
+    }
+
+    /// The next opportunity, from unit i on.
+    @inline(always)
+    mutating fn nextBreak(tailoring: Bool) -> LineBreak? {
         while true {
-            advance()
+            advance(tailoring)
             if current == lineUnitNone {
                 // The end, a break; a mandatory one after BK, CR, LF or NL.
                 finished = true
@@ -145,7 +275,8 @@ public struct LineBreakIterator: Iterator {
     }
 
     /// Moves on a unit: unit i joins those before, and one more is read.
-    mutating fn advance() {
+    @inline(always)
+    mutating fn advance(_ tailoring: Bool) {
         let kind = lineUnitKind(current)
         if kind != lineBreakSP {
             beforeSpaced = last
@@ -164,7 +295,14 @@ public struct LineBreakIterator: Iterator {
         last = current
         current = following
         following = afterFollowing
-        afterFollowing = readUnit()
+        afterFollowing = nextUnit(tailoring)
+    }
+
+    /// The text's next unit, as the tailoring has it if there is one.
+    @inline(always)
+    mutating fn nextUnit(_ tailoring: Bool) -> Int {
+        let unit = readUnit()
+        return tailoring ? tailorUnit(unit) : unit
     }
 
     /// The text's next unit, with the marks and ZWJs it takes; lineUnitNone
@@ -227,34 +365,23 @@ public struct LineBreakIterator: Iterator {
     }
 
     /// The scalar at 'at', which it moves past: the text is valid UTF-8.
+    @inline(always)
     mutating fn readScalar() -> Int {
         let bytes = text.utf8
         let lead = Int(bytes[at])
         if lead < 0x80 {
-            at += 1
+            at &+= 1
             return lead
         }
 
-        if lead < 0xE0 {
-            let code = ((lead & 0x1F) << 6) | (Int(bytes[at + 1]) & 0x3F)
-            at += 2
-            return code
-        }
-
-        if lead < 0xF0 {
-            let code = ((lead & 0x0F) << 12) | ((Int(bytes[at + 1]) & 0x3F) << 6) | (Int(bytes[at + 2]) & 0x3F)
-            at += 3
-            return code
-        }
-
-        let code = ((lead & 0x07) << 18) | ((Int(bytes[at + 1]) & 0x3F) << 12) | ((Int(bytes[at + 2]) & 0x3F) << 6)
-            | (Int(bytes[at + 3]) & 0x3F)
-        at += 4
+        let (code, width) = scalarIn(text.utf8Window(at))
+        at &+= width
         return code
     }
 
     /// Between unit i - 1 and unit i: -1 for a mandatory break, 1 for a
     /// break the line may take, 0 for none.
+    @inline(always)
     fn decide() -> Int {
         let a = lineUnitKind(last)
         let b = lineUnitKind(current)
@@ -382,7 +509,10 @@ public struct LineBreakIterator: Iterator {
         }
 
         if b == lineBreakBA || b == lineBreakHY || b == lineBreakNS || a == lineBreakBB {
-            return 0 // LB21
+            // LB21; but loose text may break before '‐' or '–' after ID.
+            if a != lineBreakID || !lineUnitHas(current, lineUnitLooseHyphen) {
+                return 0
+            }
         }
 
         if (a == lineBreakHY || a == lineBreakBA && !lineUnitHas(last, lineUnitEastAsian)) && before == lineBreakHL
@@ -394,8 +524,8 @@ public struct LineBreakIterator: Iterator {
             return 0 // LB21b
         }
 
-        if b == lineBreakIN {
-            return 0 // LB22
+        if b == lineBreakIN && (a != lineBreakIN || options.strictness != .Loose) {
+            return 0 // LB22; loose text may break between two IN
         }
 
         let letter = a == lineBreakAL || a == lineBreakHL
@@ -404,13 +534,15 @@ public struct LineBreakIterator: Iterator {
             return 0 // LB23
         }
 
-        if a == lineBreakPR && (b == lineBreakID || b == lineBreakEB || b == lineBreakEM)
-            || (a == lineBreakID || a == lineBreakEB || a == lineBreakEM) && b == lineBreakPO {
+        if a == lineBreakPR && (b == lineBreakID || b == lineBreakEB || b == lineBreakEM) && !lineUnitHas(last, lineUnitWide)
+            || (a == lineBreakID || a == lineBreakEB || a == lineBreakEM) && b == lineBreakPO && !lineUnitHas(current, lineUnitWide) {
             return 0 // LB23a
         }
 
-        if (a == lineBreakPR || a == lineBreakPO) && toLetter || letter && (b == lineBreakPR || b == lineBreakPO) {
-            return 0 // LB24
+        // LB24, where a wide PR is neither side of a letter but a wide PO is.
+        if (a == lineBreakPR && !lineUnitHas(last, lineUnitWide) || a == lineBreakPO) && toLetter
+            || letter && (b == lineBreakPR && !lineUnitHas(current, lineUnitWide) || b == lineBreakPO) {
+            return 0
         }
 
         if numberJoins(a, b, next) {
@@ -425,7 +557,8 @@ public struct LineBreakIterator: Iterator {
         }
 
         let toJamo = b == lineBreakJL || b == lineBreakJV || b == lineBreakJT || b == lineBreakH2 || b == lineBreakH3
-        if jamo && b == lineBreakPO || a == lineBreakPR && toJamo {
+        if jamo && b == lineBreakPO && !lineUnitHas(current, lineUnitWide)
+            || a == lineBreakPR && toJamo && !lineUnitHas(last, lineUnitWide) {
             return 0 // LB27
         }
 
@@ -459,19 +592,90 @@ public struct LineBreakIterator: Iterator {
             return 0 // LB30b
         }
 
+        if (last & current & lineUnitLetter) != 0 {
+            return 0 // word-break keep-all: no rule above breaks between two letters
+        }
+
         return 1 // LB31
+    }
+
+    /// The unit as the tailoring has it: of another class, or with flags of
+    /// the tailoring's. It reads the unit's scalar again rather than being
+    /// part of readUnit, where untailored text would pay for it.
+    @inline(never)
+    fn tailorUnit(_ unit: Int) -> Int {
+        if unit == lineUnitNone {
+            return unit
+        }
+
+        let (code, _) = scalarIn(text.utf8Window(unit >> lineUnitShift))
+        let value = lineBreakOf(code)
+        let kind = value & 63
+        if kind == lineBreakCM || kind == lineBreakZWJ {
+            return unit // LB10's AL, which no tailoring changes
+        }
+
+        return unit + tailor(code, value) - value
+    }
+
+    /// LineBreakOptions' tailoring of a scalar: lineBreakOf's value of it
+    /// with another class, or with flags of the tailoring's.
+    fn tailor(_ code: Int, _ value: Int) -> Int {
+        let kind = value & 63
+        let property = lineBreakPropertyOf(code)
+        let cj = (property & 63) == Int(LineBreakClass.ConditionalJapaneseStarter as U8)
+        let loose = options.strictness == .Loose
+        let chineseOrJapanese = options.chineseOrJapanese
+        var tailored = kind
+        var flags = value - kind
+        if cj && (options.strictness != .Strict || options.wordBreak == .BreakAll) {
+            tailored = lineBreakID // LB1's CJ as ID, CSS's normal and loose
+        } else if chineseOrJapanese && code == 0x201C {
+            tailored = lineBreakOP // the _cj rules' opening quotation mark
+        } else if chineseOrJapanese && code == 0x201D {
+            tailored = lineBreakCL
+        } else if isLooserNonstarter(code, loose: loose, chineseOrJapanese: chineseOrJapanese, normal: options.strictness == .Normal) {
+            tailored = lineUnitPlain
+        } else if loose && chineseOrJapanese {
+            let width = property >> 6
+            if code == 0xFF01 || code == 0xFF1F {
+                tailored = lineUnitPlain // centred EX
+            } else if (kind == lineBreakPO || kind == lineBreakPR)
+                && (width == Int(EastAsianWidth.Ambiguous as U8) || width == Int(EastAsianWidth.Fullwidth as U8)
+                    || width == Int(EastAsianWidth.Wide as U8)) {
+                flags += lineUnitWide
+            }
+        }
+
+        if loose && (code == 0x2010 || code == 0x2013) {
+            flags += lineUnitLooseHyphen
+        }
+
+        if options.wordBreak == .BreakAll {
+            if tailored == lineBreakAL || tailored == lineBreakHL || tailored == lineBreakNU {
+                tailored = lineBreakID // SA is AL here, or CM where it is a mark
+            }
+        } else if options.wordBreak == .KeepAll {
+            if cj || tailored == lineBreakAL || tailored == lineBreakHL || tailored == lineBreakNU
+                || tailored == lineBreakID || tailored == lineBreakH2 || tailored == lineBreakH3
+                || tailored == lineBreakJL || tailored == lineBreakJV || tailored == lineBreakJT {
+                flags += lineUnitLetter
+            }
+        }
+
+        return tailored + flags
     }
 
     /// LB25: no break inside a number with its prefix, suffix, separators
     /// and brackets, as its regular expressions say; a and b are the
     /// classes of units i - 1 and i, next that of unit i + 1.
     fn numberJoins(_ a: Int, _ b: Int, _ next: Int) -> Bool {
-        if b == lineBreakPO || b == lineBreakPR {
-            // NU (SY | IS)* (CL | CP)? × (PO | PR)
+        if b == lineBreakPO && !lineUnitHas(current, lineUnitWide) || b == lineBreakPR {
+            // NU (SY | IS)* (CL | CP)? × (PO | PR), but a wide PO
             return a == lineBreakCL || a == lineBreakCP ? wasInNumber : inNumber
         }
 
-        if a == lineBreakPO || a == lineBreakPR {
+        if a == lineBreakPO || a == lineBreakPR && !lineUnitHas(last, lineUnitWide) {
             // (PO | PR) × OP? IS? NU
             if b == lineBreakNU {
                 return true
@@ -512,4 +716,22 @@ fn isLineQuote(_ kind: Int) -> Bool {
 fn isSyllableBase(_ unit: Int) -> Bool {
     let kind = lineUnitKind(unit)
     return kind == lineBreakAK || kind == lineBreakAS || kind == lineBreakAL && lineUnitHas(unit, lineUnitDottedCircle)
+}
+
+/// Whether the scalar, of class NS, is one a line may break before at
+/// that strictness (ICU's NSX): the iteration marks in loose text; '〜' and
+/// '゠' in Chinese or Japanese not strict; the centred punctuation in loose
+/// Chinese or Japanese.
+fn isLooserNonstarter(_ code: Int, loose: Bool, chineseOrJapanese: Bool, normal: Bool) -> Bool {
+    if loose && (code == 0x3005 || code == 0x303B || code == 0x309D || code == 0x309E || code == 0x30FD || code == 0x30FE) {
+        return true
+    }
+
+    if chineseOrJapanese && (normal || loose) && (code == 0x301C || code == 0x30A0) {
+        return true
+    }
+
+    return loose && chineseOrJapanese
+        && (code == 0x203C || code >= 0x2047 && code <= 0x2049 || code == 0x30FB || code == 0xFF1A || code == 0xFF1B
+            || code == 0xFF65)
 }

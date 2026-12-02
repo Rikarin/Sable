@@ -1,5 +1,7 @@
 module Sable.Math.Geometry
 
+import Sable.Concurrency
+
 /// A tree of boxes over things that have one, for asking which of them a
 /// box, a sphere, a frustum or a ray meets, and which is nearest a point,
 /// without asking each. Built by the surface area heuristic over binned
@@ -42,7 +44,21 @@ public struct BoundingVolumeHierarchy<Payload> {
     /// The tree of the things, each of the box of its index. A node of no
     /// more than `leafSize` things is a leaf; so is one the heuristic finds
     /// no better split of, up to four times as many.
-    public init(_ payloads: Payload[>..], bounds: BoundingBox[:], leafSize: Int = 4) {
+    ///
+    /// Built on at most `degree` threads (0: as many as there are workers):
+    /// past its top, each part of the tree is built on its own. The tree is
+    /// the same on any number of threads, but for where its nodes are.
+    ///
+    /// ```sable
+    /// var boxes: BoundingBox[>..] = []
+    /// for i in 0..<5000 {
+    ///     boxes.append(BoundingBox(Vector3(F32(i), 0, 0), Vector3(F32(i) + 1, 1, 1)))
+    /// }
+    /// let serial = BoundingVolumeHierarchy(Int[>..](0..<5000), bounds: boxes)
+    /// let parallel = BoundingVolumeHierarchy(Int[>..](0..<5000), bounds: boxes, degree: 0)
+    /// assert(parallel.nodeCount == serial.nodeCount && parallel.depth == serial.depth)
+    /// ```
+    public init(_ payloads: Payload[>..], bounds: BoundingBox[:], leafSize: Int = 4, degree: Int = 1) {
         precondition(leafSize >= 1, "a leaf holds a thing at least")
         precondition(bounds.count == payloads.count, "a thing has a box")
         self.leafSize = leafSize
@@ -61,15 +77,15 @@ public struct BoundingVolumeHierarchy<Payload> {
             boxes.append(box)
             centroids.append(box.center)
             order.append(i)
-            all = all.merged(with: box)
-            middles = middles.merged(with: box.center)
+            all = grown(all, box)
+            middles = grown(middles, box.center)
         }
 
         var built: BvhNode[>..] = []
         built.reserveCapacity(2 * count + 1)
         built.append(BvhNode(bounds: all, first: 0, count: I32(count)))
         if count > 0 {
-            buildBvh(&built, &order, &boxes, &centroids, middles, leafSize)
+            buildBvh(&built, &order, &boxes, &centroids, middles, leafSize, degree)
         }
 
         nodes = built
@@ -315,7 +331,7 @@ public struct BoundingVolumeHierarchy<Payload> {
 
 // A node: its box, and either its children's index (count 0) or its things'.
 // 24 bytes of box and 8 of the two: 32.
-struct BvhNode {
+struct BvhNode: Sendable {
     var bounds: BoundingBox
     var first: I32
     var count: I32
@@ -362,13 +378,11 @@ fn distanceSquared(_ point: Vector3, _ box: BoundingBox) -> F32 {
     return point.distanceSquared(to: point.clamped(lower: box.minimum, upper: box.maximum))
 }
 
-// Half the area of the box's faces: what the heuristic prices a box by.
+// Half the area of the box's faces: what the heuristic prices a box by; 0
+// of an empty one, whose size is below 0 along an axis at least, and which
+// is taken for 0 along each without a branch.
 fn halfArea(_ box: BoundingBox) -> F32 {
-    if box.isEmpty {
-        return 0
-    }
-
-    let size = box.size
+    let size = upper(box.size, Vector3.zero)
     return size.x * size.y + size.y * size.z + size.z * size.x
 }
 
@@ -377,9 +391,73 @@ fn halfArea(_ box: BoundingBox) -> F32 {
 // least, or left a leaf where that is no cheaper than its things. The boxes
 // and centroids are reordered with their numbers, so that a node's are side
 // by side; a node's box and its centroids' are its parent's work.
-fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: inout BoundingBox[>..], _ centroids: inout Vector3[>..], _ rootMiddles: BoundingBox, _ leafSize: Int) {
+//
+// On more threads than one, a node of no more than an eighth of a thread's
+// share of the things (and bvhPartLeast at least) is split on its own: its
+// things, copied out, make a tree of their own on a thread, whose nodes are
+// then put after the others', their numbers moved on.
+fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: inout BoundingBox[>..], _ centroids: inout Vector3[>..], _ rootMiddles: BoundingBox, _ leafSize: Int, _ degree: Int) {
+    let threads = degree == 0 ? Runtime.workerCount() : degree
+    if threads <= 1 {
+        var noParts: BvhPart[>..] = []
+        splitBvh(&nodes, &order, &boxes, &centroids, (0, 1, rootMiddles), leafSize, 0, &noParts)
+        return
+    }
+
+    var parts: BvhPart[>..] = []
+    let handOff = (order.count / (8 * threads)).max(other: bvhPartLeast)
+    splitBvh(&nodes, &order, &boxes, &centroids, (0, 1, rootMiddles), leafSize, handOff, &parts)
+    parts.parallelModify(degree: threads) { part in
+        part.build(leafSize)
+    }
+
+    for part in parts {
+        for k in 0..<part.order.count {
+            order[part.start + k] = part.order[k]
+        }
+
+        // Part node i is node 'moved + i', i > 0; its root is the node left to it.
+        let moved = nodes.count - 1
+        for i in 0..<part.nodes.count {
+            var node = part.nodes[i]
+            node.first += I32(node.isLeaf ? part.start : moved)
+            if i == 0 {
+                nodes[part.at] = node
+            } else {
+                nodes.append(node)
+            }
+        }
+    }
+}
+
+// Fewer things than this are not worth a thread of their own.
+const bvhPartLeast = 1024
+
+// A node's things, split into a tree of their own on a thread of their own;
+// its nodes' and things' numbers are its own, from 0.
+struct BvhPart: Sendable {
+    // The node it is the tree of, how deep that is and where its things begin.
+    let at: Int
+    let depth: Int
+    let start: Int
+    let middles: BoundingBox
+    var order: Int[>..]
+    var boxes: BoundingBox[>..]
+    var centroids: Vector3[>..]
+    var nodes: BvhNode[>..]
+
+    mutating fn build(_ leafSize: Int) {
+        var noParts: BvhPart[>..] = []
+        splitBvh(&nodes, &order, &boxes, &centroids, (0, depth, middles), leafSize, 0, &noParts)
+    }
+}
+
+// Splits the root, and what that makes, down to the leaves; or, of
+// no more than 'handOff' things, leaves the node as it is and its things to a
+// part of the tree of its own.
+fn splitBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: inout BoundingBox[>..], _ centroids: inout Vector3[>..], _ root: (Int, Int, BoundingBox), _ leafSize: Int, _ handOff: Int, _ parts: inout BvhPart[>..]) {
     // (node, depth, the box of its centroids) of what is still to be split.
-    var pending: (Int, Int, BoundingBox)[>..] = [(0, 1, rootMiddles)]
+    var pending: (Int, Int, BoundingBox)[>..] = [root]
     // Three axes of bins, one after another.
     var binCounts = Int[>..](repeating: 0, count: 3 * bvhBins)
     var binBoxes = BoundingBox[>..](repeating: BoundingBox.empty, count: 3 * bvhBins)
@@ -390,6 +468,12 @@ fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: inout
         let count = Int(nodes[at].count)
         let box = nodes[at].bounds
         if count <= leafSize || depth >= bvhMaxDepth - 2 {
+            continue
+        }
+
+        if count <= handOff {
+            let things = start..<(start + count)
+            parts.append(BvhPart(at: at, depth: depth, start: start, middles: middles, order: Int[>..](order[things]), boxes: BoundingBox[>..](boxes[things]), centroids: Vector3[>..](centroids[things]), nodes: [BvhNode(bounds: box, first: 0, count: I32(count))]))
             continue
         }
 
@@ -407,13 +491,13 @@ fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: inout
             let thing = boxes[k]
             let bx = binOf(middle.x, low.x, scale.x)
             binCounts[bx] += 1
-            binBoxes[bx] = binBoxes[bx].merged(with: thing)
+            binBoxes[bx] = grown(binBoxes[bx], thing)
             let by = bvhBins + binOf(middle.y, low.y, scale.y)
             binCounts[by] += 1
-            binBoxes[by] = binBoxes[by].merged(with: thing)
+            binBoxes[by] = grown(binBoxes[by], thing)
             let bz = 2 * bvhBins + binOf(middle.z, low.z, scale.z)
             binCounts[bz] += 1
-            binBoxes[bz] = binBoxes[bz].merged(with: thing)
+            binBoxes[bz] = grown(binBoxes[bz], thing)
         }
 
         // The cheapest split: by axis, and the bins left of it.
@@ -429,7 +513,7 @@ fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: inout
             var right = BoundingBox.empty
             var b = bvhBins - 1
             while b > 0 {
-                right = right.merged(with: binBoxes[base + b])
+                right = grown(right, binBoxes[base + b])
                 rightAreas[b] = halfArea(right)
                 b -= 1
             }
@@ -437,7 +521,7 @@ fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: inout
             var left = BoundingBox.empty
             var leftCount = 0
             for split in 1..<bvhBins {
-                left = left.merged(with: binBoxes[base + split - 1])
+                left = grown(left, binBoxes[base + split - 1])
                 leftCount += binCounts[base + split - 1]
                 let rightCount = count - leftCount
                 if leftCount == 0 || rightCount == 0 {
@@ -464,6 +548,12 @@ fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: inout
         }
 
         // Partition: what is left of the split first, and the boxes of each side's things and centroids.
+        // A thing goes left where its bin is before the split, which is where
+        // its place among the bins is not as far as the split: a NaN's is
+        // not, and its bin is the first.
+        let axisLow = bestAxis < 0 ? 0 : low[bestAxis]
+        let axisScale = bestAxis < 0 ? 0 : scale[bestAxis]
+        let split = F32(bestBin)
         var middle = start
         var end = start + count - 1
         var leftBox = BoundingBox.empty
@@ -472,10 +562,10 @@ fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: inout
         var rightMiddles = BoundingBox.empty
         while middle <= end {
             // Where every centroid is one point: halves, by order.
-            let goesLeft = bestAxis < 0 ? middle < start + count / 2 : binOf(centroids[middle][bestAxis], low[bestAxis], scale[bestAxis]) < bestBin
+            let goesLeft = bestAxis < 0 ? middle < start + count / 2 : !((coordinate(centroids[middle], bestAxis) - axisLow) * axisScale >= split)
             if goesLeft {
-                leftBox = leftBox.merged(with: boxes[middle])
-                leftMiddles = leftMiddles.merged(with: centroids[middle])
+                leftBox = grown(leftBox, boxes[middle])
+                leftMiddles = grown(leftMiddles, centroids[middle])
                 middle += 1
             } else {
                 let heldOrder = order[middle]
@@ -487,8 +577,8 @@ fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: inout
                 let heldMiddle = centroids[middle]
                 centroids[middle] = centroids[end]
                 centroids[end] = heldMiddle
-                rightBox = rightBox.merged(with: boxes[end])
-                rightMiddles = rightMiddles.merged(with: centroids[end])
+                rightBox = grown(rightBox, boxes[end])
+                rightMiddles = grown(rightMiddles, centroids[end])
                 end -= 1
             }
         }
@@ -503,10 +593,29 @@ fn buildBvh(_ nodes: inout BvhNode[>..], _ order: inout Int[>..], _ boxes: inout
     }
 }
 
-// The bin of a centroid's coordinate. Truncated, which the clamp makes
-// rounding down: rounding down is a call to C's floorf on an x86-64 of no
-// SSE4.1, which every register of a float is spilled around.
+// The bin of a centroid's coordinate: its place among the bins clamped to
+// them, NaN to the first, then truncated. Clamped as a float, by x86's
+// maxss and minss, the conversion has no bounds of its own to test.
 fn binOf(_ value: F32, _ low: F32, _ scale: F32) -> Int {
-    let b = ((value - low) * scale) unchecked as Int
-    return b < 0 ? 0 : b >= bvhBins ? bvhBins - 1 : b
+    let at = (value - low) * scale
+    let clamped = at >= 0 ? (at < F32(bvhBins - 1) ? at : F32(bvhBins - 1)) : 0
+    return clamped unchecked as Int
 }
+
+// The box of both, as the build merges them: each bound x86's minss or
+// maxss, where a float's minimum and maximum are three instructions of SSE2
+// (their order of zeros and their NaN are no matter to a bound).
+fn grown(_ box: BoundingBox, _ other: BoundingBox) -> BoundingBox {
+    return BoundingBox(lower(box.minimum, other.minimum), upper(box.maximum, other.maximum))
+}
+
+// The box and the point.
+fn grown(_ box: BoundingBox, _ point: Vector3) -> BoundingBox => BoundingBox(lower(box.minimum, point), upper(box.maximum, point))
+
+// Each component the lesser and the greater: a's, unless b's is beyond it.
+fn lower(_ a: Vector3, _ b: Vector3) -> Vector3 => Vector3(b.x < a.x ? b.x : a.x, b.y < a.y ? b.y : a.y, b.z < a.z ? b.z : a.z)
+
+fn upper(_ a: Vector3, _ b: Vector3) -> Vector3 => Vector3(b.x > a.x ? b.x : a.x, b.y > a.y ? b.y : a.y, b.z > a.z ? b.z : a.z)
+
+// The component of the axis, 0, 1 or 2, without a branch.
+fn coordinate(_ point: Vector3, _ axis: Int) -> F32 => axis == 0 ? point.x : axis == 1 ? point.y : point.z

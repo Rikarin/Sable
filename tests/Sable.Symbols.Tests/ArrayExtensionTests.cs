@@ -71,16 +71,12 @@ public sealed class ArrayExtensionTests {
         Assert.Equal(everyArray, Names(ArrayKind.Fixed));
         Assert.Equal(Names(ArrayKind.Grow), Names(ArrayKind.GrowShrink));
         Assert.Equal(
-            ["append", "append", "append", "capacity", "clear", "init", "init", "init", "merge", "merge", "removeAll", "removeLast", "removeLast", "reserveCapacity"],
+            ["append", "append", "append", "capacity", "clear", "init", "init", "init", "insert", "merge", "merge", "remove", "removeAll", "removeLast", "removeLast", "reserveCapacity"],
             Names(ArrayKind.Grow).Where(n => !everyArray.Contains(n))
         );
         foreach (var name in (string[])["append", "clear", "removeLast"]) {
             Assert.Contains(name, Names(ArrayKind.Inline));
         }
-
-        // Nothing inserts or removes in the middle of an array: that is List's.
-        Assert.DoesNotContain("insert", Names(ArrayKind.Grow));
-        Assert.DoesNotContain("remove", Names(ArrayKind.Grow));
 
         // Bytes read as text; and 'contains' is only where the element is Equatable.
         Assert.Contains("toString", Names(ArrayKind.Grow, compilation.Core.U8));

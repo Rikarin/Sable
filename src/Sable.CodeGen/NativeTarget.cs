@@ -147,12 +147,12 @@ public sealed record NativeTarget {
     };
 
     /// <summary>
-    ///     Whether a program for it runs on a device or a simulator, not on
-    ///     this machine: iOS's (installed in a booted simulator with
-    ///     <c>simctl</c>) and Android's (pushed to a device or an emulator
-    ///     with <c>adb</c>).
+    ///     Whether a program for it is run by something else than this
+    ///     machine's system (<see cref="DeviceRun" />): iOS's (installed in a
+    ///     booted simulator with <c>simctl</c>), Android's (pushed to a device
+    ///     or an emulator with <c>adb</c>) and WASI's (a module wasmtime runs).
     /// </summary>
-    public bool RunsOnDevice => Platform is NativePlatform.IOS or NativePlatform.Android;
+    public bool RunsOnDevice => Platform is NativePlatform.IOS or NativePlatform.Android or NativePlatform.Wasi;
 
     /// <summary>The architecture, as <c>#if arch(...)</c> names it: <c>arm64</c>, <c>x86_64</c> or <c>wasm32</c>.</summary>
     public string Arch { get; }
@@ -183,8 +183,9 @@ public sealed record NativeTarget {
     ///     linked: the runtime's platform layer (threads, a trap's backtrace,
     ///     files, processes) is POSIX on macOS and Linux, Win32 on Windows,
     ///     and WASI's on WebAssembly, with one thread unless it has
-    ///     <see cref="HasThreads" />, and no sockets or processes
-    ///     (runtime/platform_wasi.c).
+    ///     <see cref="HasThreads" />, no processes, and sockets only for
+    ///     <c>wasm32-wasip2</c>, a component, whose wasi-libc has
+    ///     wasi:sockets' TCP (runtime/platform_wasi.c).
     /// </summary>
     /// <remarks>
     ///     iOS's and Android's are POSIX's, with what their systems keep from

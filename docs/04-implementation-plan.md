@@ -386,7 +386,8 @@ Order matters; each of these is a self-contained lowering:
   `platform_wasi.c` (WASI preview 1: one thread, so no executor pool and the
   blocking pool's work runs inline — but for `wasm32-wasip1-threads`, where
   they and `Thread` are wasi-libc's pthreads on a shared memory the module
-  imports; no reactor, sockets or processes; a trap exits 134). For another machine the target's C library comes from
+  imports — and for `wasm32-wasip2`, a component with wasi:sockets' TCP and
+  a reactor on poll(); no processes; a trap exits 134). For another machine the target's C library comes from
   `--sysroot`, else `$SABLE_HOME/sysroots/<triple>`, else for WASI
   `$WASI_SYSROOT`, wasi-sdk's or wasi-libc's installed sysroot; a build that
   finds none says so and where it looked, not as an internal error, and the
@@ -395,8 +396,10 @@ Order matters; each of these is a self-contained lowering:
   no entry point, its globals set up by a constructor and destroyed by the
   runtime at exit. CI builds and tests on Linux x64 and arm64, macOS arm64
   and Windows x64, and runs WASI programs under wasmtime (46, the last with
-  wasi-threads), with threads and without. Not yet: WASI sockets and a
-  reactor for them (#395).
+  wasi-threads), with threads and without; `sable run` and `sable test
+  --target` a WASI triple run the module there (`DeviceRun`), the tests in one
+  process. CI runs Sable.Concurrency's tests on wasm32-wasip1-threads and
+  Sable.Net's TCP and UDP tests on wasm32-wasip2.
 
 ### 2.4 Minimal runtime (C)
 
@@ -905,7 +908,10 @@ literal in its frame, so the arrays' change leaves these as they are.
       (shapes: 903K to 2.6K); a field read across a call that writes only
       on its way to stopping the program — a precondition, inlined or not —
       borrowed rather than copied (`BorrowLoads`, #407: a CSS selector
-      matcher generic over its class store, 143K retains a pass to 1);
+      matcher generic over its class store, 143K retains a pass to 1), and
+      across a call that writes only through the closures it is lent, given
+      closures whose code writes nothing (#481: `binarySearch(by:)` of a
+      field, 1,024 retains a pass to 0);
       `return result` a move; and an optional class
       reference one nullable word rather than a tag and a payload. The C
       ports in `benchmarks/programs` — same allocations, checks and output — are
@@ -1075,11 +1081,14 @@ of `@builtin` members naming no builtin, whose bodies the compiler writes, per t
 
 - `Mirror(of: value)` on any value: `typeName`, `kind` (struct, class,
   actor, union, enum, optional, tuple, array, dictionary, function,
-  existential, primitive), `caseName`, `fields` (name, type name and value,
-  described) and `description` — `Point(x: 1, y: 2)`,
+  existential, primitive), `caseName`, `fields` (name, type name, the
+  part itself as `(any Any)?` — none for a function, a reference, a view or
+  a move-only value, which no box holds — and the part described) and
+  `description` — `Point(x: 1, y: 2)`,
   `Shape.Circle(radius: 2.5)`, `[1, 2]`, `["a": 1]`, `none`. A class's
   superclass fields come first; weak and unowned fields are read without
-  keeping the object; objects are followed eight levels deep, so a cycle
+  keeping the object (the mirror's box of one keeps it while the mirror
+  lives); objects are followed eight levels deep, so a cycle
   ends in `...`. Closures, existentials, regions and `@inline_layout`
   values are named, not taken apart: `<(Int) -> Int>`.
 - `@reflectable` is a conformance to `Reflectable` (writing `: Reflectable`
@@ -1089,10 +1098,14 @@ of `@builtin` members naming no builtin, whose bodies the compiler writes, per t
   visibility), methods, initialisers and operators (signature, parameter
   names and types, return type, static/public/mutating), union and enum
   cases with their payloads, declared conformances and the attributes as
-  written; generic code reaches it through `T: Reflectable`.
+  written, and the program's own attributes as values
+  (`attributes(of: Route.self)`, `attribute(of:)` for the first); generic
+  code reaches it through `T: Reflectable`.
 - `@reflectable(callable)` (tests in
   `tests/Sable.CodeGen.Tests/CallableTests.cs`) makes the type's public
-  initialisers, methods and operators callable with boxed arguments, and
+  initialisers, methods and operators, and its public instance properties'
+  getters and public setters (`CallableKind.Getter`, `.Setter`:
+  `callable("x", kind: .Setter)`), callable with boxed arguments, and
   registers the type with the runtime, for `Type.callableMembers` and
   `Type.callableSubtypes()` (docs/06 §6.3).
 - Nothing is emitted for a type until a program reflects on it: each
@@ -1104,7 +1117,8 @@ of `@builtin` members naming no builtin, whose bodies the compiler writes, per t
 
 Deferred: a class reference is described as its static type, not the
 subclass it is; `Mirror(of:)` on `()` (a generic parameter of type `()`
-does not lower yet); computed properties; attribute payloads as values;
+does not lower yet); attributes of members (fields, methods) as values;
+static properties by reflection;
 `Runtime.lookupType` and the manifest's
 `reflect` list; `--explain-reflection` (there is no graph to print until
 metadata is emitted as data rather than code).
@@ -1588,7 +1602,15 @@ loop versioning, simplification again (#179, #228).
   through its fields — where the array was: no copy and no destroy, as
   `for p in items` holds one, when the array is lent or its storage stays
   as it is (#408; what a closure captured is a `let` field of its context,
-  so the store a closure reads through stays too); an element switched on
+  so the store a closure reads through stays too). A view bound by
+  `let bytes = text.utf8` — a struct of one copied reference and trivial
+  fields — is held the same way, made `struct [borrowed]` of what it
+  copied, which consumes nothing; in a slot or an `inout` parameter, a
+  write to another field (`at += 1` beside `self.text`) leaves the field
+  read as it is (#477); where nothing inlines (-O1, -Oz), a call of a
+  function that only views what it is lent, the getter `utf8`, is made
+  where it is called (`ExpandViews`), so the copy is the caller's to
+  borrow. An element switched on
   is read in place when the array's borrow outlives the switch, a load switched on is borrowed
   when the case it does not destroy in only traps (`!`), and a copy loaded
   out of a slot destroyed after it is put away whole — into an enum, an

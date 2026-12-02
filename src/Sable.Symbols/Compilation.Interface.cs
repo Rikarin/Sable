@@ -4,9 +4,9 @@ using Sable.Syntax;
 namespace Sable.Symbols;
 
 /// <summary>
-///     A compilation that takes the standard library's declarations from its
-///     interface (<see cref="LibrarySymbols" />, docs/05 §5.4) rather than from
-///     its files.
+///     A compilation that takes libraries' declarations — the standard
+///     library's, and its dependencies' — from their interfaces
+///     (<see cref="LibrarySymbols" />, docs/05 §5.4) rather than from their files.
 /// </summary>
 /// <remarks>
 ///     The symbols answer as those declared from source do. What only a file
@@ -53,9 +53,11 @@ public sealed partial class Compilation {
     internal IEnumerable<Symbol> ExtensionRoots() =>
         [..ArrayExtensions, ..Extensions.Select(e => GetDeclaredSymbol(e.Syntax)).OfType<ExtensionSymbol>()];
 
-    internal bool HasUserAttributes => _userAttributes.Count > 0;
+    /// <summary>Where an attribute of the program's own types is written.</summary>
+    internal IEnumerable<AttributeSyntax> UserAttributeSyntax => _userAttributes.Keys;
 
-    internal bool HasInlineLayouts => _inlineLayouts.Count > 0;
+    /// <summary>Where an inline layout is asked for.</summary>
+    internal IEnumerable<AttributeSyntax> InlineLayoutSyntax => _inlineLayouts.Select(static l => l.Attribute);
 
     /// <summary>The names functions with an <c>@autoclosure</c> parameter are called by, as the files declare them.</summary>
     internal IEnumerable<string> DeclaredAutoclosureCallees => AutoclosureCallees;
@@ -95,23 +97,28 @@ public sealed partial class Compilation {
     }
 }
 
-/// <summary>The library a compilation takes from an interface: its symbols, by the files they are declared in.</summary>
+/// <summary>The libraries a compilation takes from interfaces: their symbols, by the files they are declared in.</summary>
 internal sealed class InterfaceLibrary {
     readonly Compilation _compilation;
-    readonly LibrarySymbols _library;
-    readonly IReadOnlyList<Symbol> _table;
+    readonly List<(LibrarySymbols Library, IReadOnlyList<Symbol> Table)> _libraries = [];
     readonly Dictionary<SyntaxTree, List<Symbol>> _declared = [];
     readonly HashSet<SyntaxTree> _recorded = [];
     readonly HashSet<ModuleSymbol> _modules;
 
-    public InterfaceLibrary(Compilation compilation, LibrarySymbols library) {
+    /// <param name="libraries">The standard library's first, then each after those it names.</param>
+    public InterfaceLibrary(Compilation compilation, IReadOnlyList<LibrarySymbols> libraries) {
         _compilation = compilation;
-        _library = library;
-        Modules = library.ReadModules(out _table);
-        _modules = new(Modules, ReferenceEqualityComparer.Instance);
-        foreach (var tree in library.Trees) {
-            _declared[tree] = [];
+        List<ModuleSymbol> modules = [];
+        foreach (var library in libraries) {
+            modules.AddRange(library.ReadModules(modules, out var table));
+            _libraries.Add((library, table));
+            foreach (var tree in library.Trees) {
+                _declared[tree] = [];
+            }
         }
+
+        Modules = modules;
+        _modules = new(Modules, ReferenceEqualityComparer.Instance);
     }
 
     public IReadOnlyList<ModuleSymbol> Modules { get; }
@@ -132,7 +139,10 @@ internal sealed class InterfaceLibrary {
 
     /// <summary>Puts the library's declarations in the compilation, once it has its core types.</summary>
     public void Attach() {
-        _library.ReadFacts(_compilation, _table, this);
+        foreach (var (library, table) in _libraries) {
+            library.ReadFacts(_compilation, table, this);
+        }
+
         foreach (var declared in _declared.Values) {
             declared.Sort(static (a, b) => a.Source!.Start.CompareTo(b.Source!.Start));
         }

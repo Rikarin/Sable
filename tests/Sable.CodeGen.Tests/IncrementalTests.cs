@@ -938,6 +938,36 @@ public sealed class IncrementalTests {
 
     // ---- Interface fingerprints ---------------------------------------------
 
+    /// <summary>
+    ///     A name a unit's extension extends is looked for in the standard
+    ///     library's text as a word, not inside another (#479); the names a
+    ///     program declares a type of, whatever kind, are known.
+    /// </summary>
+    [Theory]
+    [InlineData("public struct Point {}", true)]
+    [InlineData("extension Point: Debug {}", true)]
+    [InlineData("fn f(_ p: Point) {}", true)]
+    [InlineData("Point", true)]
+    [InlineData("public struct CodePoint {}", false)]
+    [InlineData("protocol FloatingPoint {}", false)]
+    [InlineData("let Point_s = 1; let Points = 2", false)]
+    public void AnExtendedNameIsFoundAsAWord(string text, bool found) => Assert.Equal(found, InterfaceFingerprint.MentionsWord(text, "Point"));
+
+    [Fact]
+    public void EveryKindOfTypeAProgramDeclaresIsNamed() {
+        var tree = SyntaxTree.Parse(new SourceText("""
+            module M
+
+            public struct Point {}
+            struct Box<T> {}
+            protocol Shape { associatedtype Unit }
+            class Base { enum Kind { case a } }
+            alias Count = Int
+            extension Int {}
+            """, "f.sb"));
+        Assert.Equal(["Base", "Box", "Count", "Kind", "Point", "Shape", "Unit"], InterfaceFingerprint.DeclaredTypeNames([tree]).Order(StringComparer.Ordinal));
+    }
+
     static string Fingerprint(string source) {
         var tree = SyntaxTree.Parse(new SourceText(source, "f.sb"));
         return InterfaceFingerprint.Of(tree, InterfaceFingerprint.ConcreteTypeNames([tree]));

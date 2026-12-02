@@ -1,0 +1,144 @@
+module EventTests
+
+// EventSource, Events, EventListener and RuntimeMetrics (Sable.Diagnostics),
+// tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics
+// Each test that listens stops listening before it ends: the listeners are
+// the process's, and a process may run several tests.
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Testing
+
+let checkout = EventSource("Tests.Checkout")
+let other = EventSource("Tests.Other")
+
+@test
+fn withNothingListeningAnEventGoesNowhere() {
+    expect(!Events.isListening)
+    expect(!checkout.isEnabled)
+    checkout.write("Quiet", [KeyValue("n", 1)])
+}
+
+@test
+fn aListenerHearsEachEventWithItsAttributes() {
+    let listener = InMemoryEventListener()
+    let listening = Events.addListener(listener)
+    expect(checkout.isEnabled)
+    checkout.write("OrderPlaced", [KeyValue("items", 3), KeyValue("total", 9.5), KeyValue("currency", "EUR"), KeyValue("gift", false)])
+    other.write("Started")
+    listening.cancel()
+    listening.cancel()
+    checkout.write("Unheard")
+
+    let events = listener.events
+    assertEqual(events.count, 2)
+    assertEqual(events[0], EventRecord(source: "Tests.Checkout", name: "OrderPlaced", attributes: [KeyValue("items", 3), KeyValue("total", 9.5), KeyValue("currency", "EUR"), KeyValue("gift", false)]))
+    assertEqual(events[0].description(), "Tests.Checkout/OrderPlaced items=3 total=9.5 currency=EUR gift=false")
+    assertEqual(events[1].description(), "Tests.Other/Started")
+    expect(!Events.isListening)
+}
+
+@test
+fn aListenerChoosesItsSources() {
+    let only = InMemoryEventListener(sources: ["Tests.Other"])
+    let every = InMemoryEventListener()
+    let first = Events.addListener(only)
+    let second = Events.addListener(every)
+    checkout.write("One")
+    other.write("Two")
+    first.cancel()
+    other.write("Three")
+    second.cancel()
+
+    assertEqual(only.events.map { $0.name }, ["Two"])
+    assertEqual(every.events.map { $0.name }, ["One", "Two", "Three"])
+    every.clear()
+    expect(every.events.isEmpty)
+}
+
+// A listener of its own, which hears every source but counts them.
+@immutable
+final class Counting: EventListener {
+    let heard: Atomic<Int> = Atomic(0)
+
+    fn written(_ event: EventRecord) {
+        _ = heard.add(1)
+    }
+}
+
+@test
+fn aListenerOfOnesOwnHearsEverySourceByDefault() {
+    let counting = Counting()
+    let listening = Events.addListener(counting)
+    expect(counting.wants(checkout) && counting.wants(other))
+    checkout.write("A")
+    other.write("B")
+    listening.cancel()
+    assertEqual(counting.heard.load(), 2)
+}
+
+@test
+fn eventsFromManyTasksAreEachHeard() async {
+    let counting = Counting()
+    let listening = Events.addListener(counting)
+    await withTaskGroup(of: Int.self) { group in
+        var task = 0
+        while task < 8 {
+            let n = task
+            group.spawn {
+                checkout.write("Tick", [KeyValue("task", n)])
+                return n
+            }
+
+            task += 1
+        }
+
+        for await _ in group { }
+    }
+
+    listening.cancel()
+    assertEqual(counting.heard.load(), 8)
+}
+
+@test
+fn theRuntimeMetricsAreCollected() {
+    let meter = Meter("tests.runtime")
+    RuntimeMetrics.observe(on: meter)
+    let reader = MetricReader()
+    let data = reader.collect().filter { $0.meter == "tests.runtime" }
+    reader.shutdown()
+
+    let names = data.map { $0.name }
+    for name in ["sable.memory.allocations", "sable.memory.frees", "sable.memory.allocated", "sable.memory.retains", "sable.memory.releases", "sable.memory.live_objects", "process.memory.usage", "process.memory.peak", "sable.tasks.spawned", "sable.tasks.alive", "sable.tasks.queued", "sable.tasks.workers", "sable.tasks.sleeping", "sable.reactor.sources", "sable.reactor.waiting"] {
+        expect(names.contains(name), name)
+    }
+
+    let live = data.filter { $0.name == "sable.memory.live_objects" }[0]
+    expect(live.point()!.number > 0.0)
+    assertEqual(live.unit, "{object}")
+}
+
+// A protocol whose calls are events: '@events' writes CheckoutEventsSource.
+@events("Tests.Generated")
+protocol CheckoutEvents {
+    @event("OrderPlaced")
+    fn orderPlaced(items: Int, currency: String)
+
+    fn refunded(_ amount: F64, partial: Bool)
+}
+
+@test
+fn anEventsProtocolWritesEachCallAsAnEvent() {
+    let events = CheckoutEventsSource()
+    expect(!events.isEnabled)
+    events.orderPlaced(items: 1, currency: "CZK")
+    let listener = InMemoryEventListener(sources: ["Tests.Generated"])
+    let listening = Events.addListener(listener)
+    expect(events.isEnabled)
+    events.orderPlaced(items: 2, currency: "EUR")
+    events.refunded(1.5, partial: true)
+    listening.cancel()
+    assertEqual(listener.events.map { $0.description() }, ["Tests.Generated/OrderPlaced items=2 currency=EUR", "Tests.Generated/refunded amount=1.5 partial=true"])
+    assertEqual(events.source.name, "Tests.Generated")
+}

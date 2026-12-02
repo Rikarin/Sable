@@ -91,7 +91,7 @@ public sealed record BuildSettings(string Profile, bool Optimise, string? DebugD
     ///     is skipped.
     /// </summary>
     public bool Separate =>
-        !Whole && (!Optimise || !Debug && Native.Lto != LtoMode.Fat)
+        Plugin || !Whole && (!Optimise || !Debug && Native.Lto != LtoMode.Fat)
         && (Library is not { } kind || NativeObjects.LinksLibrary(kind, Native.TargetOrHost));
 
     /// <summary>
@@ -113,6 +113,7 @@ public sealed record BuildSettings(string Profile, bool Optimise, string? DebugD
         $"optimised-program={OptimisedProgram}",
         $"clang={string.Join(' ', [..NativeObjects.Flags(Native), ..NativeBuild.PositionIndependentFlags(Native)])}",
         $"cc={CacheKey.Checksum(NativeObjects.CompilerIdentity)}",
+        ..Plugin ? ["plugin=True"] : Array.Empty<string>(),
     ];
 
     /// <summary>
@@ -126,6 +127,31 @@ public sealed record BuildSettings(string Profile, bool Optimise, string? DebugD
 
     /// <summary>Compile the program whole even where it could be compiled separately: what a separate build is checked against.</summary>
     public bool Whole { get; init; }
+
+    /// <summary>
+    ///     Build a plugin (#243, docs/06 §6.3), with this manifest: a shared
+    ///     library of the units, the standard library's among them, compiled
+    ///     to run on the runtime of the program that loads it, and linked
+    ///     without one (<see cref="LlvmEmitter.PluginGlue" />). Null for any
+    ///     other build.
+    /// </summary>
+    public string? PluginManifest { get; init; }
+
+    public bool Plugin => PluginManifest is not null;
+
+    /// <summary>
+    ///     A program built for hot reload (#324), with its manifest: its own
+    ///     units call their functions through slots a patch may fill
+    ///     (<see cref="LlvmEmitter" />, LlvmEmitter.Hot.cs). Null for any other.
+    /// </summary>
+    public string? HotManifest { get; init; }
+
+    /// <summary>
+    ///     A patch of a program built for hot reload (#324): its own units,
+    ///     compiled as a plugin's but bound to the program, which has the
+    ///     rest; <see cref="PluginManifest" /> is the manifest it is checked by.
+    /// </summary>
+    public bool HotPatch { get; init; }
 
     /// <summary>Built without reflection (docs/06 §6.1): <c>Mirror</c> and <c>TypeInfo</c> are refused, and field descriptors have no names.</summary>
     public bool DenyReflection { get; init; }
@@ -164,12 +190,15 @@ public sealed record BuildSettings(string Profile, bool Optimise, string? DebugD
     ///     are built with stays as the profile says: exclusivity, overflow,
     ///     ARC, and <c>DEBUG</c>, and with it <c>assert</c>.
     /// </summary>
-    public BuildSettings ForLibrary => Optimise ? this : this with {
+    public BuildSettings ForLibrary => (Optimise ? this : this with {
         Optimise = true,
         OptimisedProgram = false,
         DebugAssertions = DebugAssertions,
         Native = Native with { OptLevel = LibraryOptLevel, Lto = LtoMode.Off },
-    };
+    }) is var library && library.HotPatch
+        // A patch links no library: the program's are what it calls, compiled as the program's were.
+        ? library with { PluginManifest = null, HotPatch = false }
+        : library;
 
     /// <summary>Whether the program is optimised, whatever a library's own unit is (<see cref="Sable.SIL.SilGen.UseOptimised" />): its units agree on it.</summary>
     public bool OptimisedProgram {
@@ -277,7 +306,7 @@ public static class IncrementalBuild {
             _ = Toolchain;
         }
 
-        var settingsKey = $"{CacheVersion}|{Toolchain}|{settings.Profile}|opt={settings.Optimise}|debug={settings.DebugDirectory}|exclusivity={settings.Exclusivity}|overflow={settings.OverflowChecks}|whole={settings.Whole}|deny-reflection={settings.DenyReflection}|arc={settings.ArcChecks}|sil={settings.SilLevel}|debug-assertions={settings.DebugAssertions}|native={settings.Native.Key}|library={settings.Library}|generics={SilGen.Generics}";
+        var settingsKey = $"{CacheVersion}|{Toolchain}|{settings.Profile}|opt={settings.Optimise}|debug={settings.DebugDirectory}|exclusivity={settings.Exclusivity}|overflow={settings.OverflowChecks}|whole={settings.Whole}|deny-reflection={settings.DenyReflection}|arc={settings.ArcChecks}|sil={settings.SilLevel}|debug-assertions={settings.DebugAssertions}|native={settings.Native.Key}|library={settings.Library}|generics={SilGen.Generics}|plugin={settings.Plugin}|hot={settings.HotManifest is not null}|patch={settings.HotPatch}";
 
         // ---- Read and hash every file --------------------------------------
         string[][] texts;
@@ -413,6 +442,21 @@ public static class IncrementalBuild {
             return Trees[unit];
         }
 
+        /// <summary>
+        ///     A unit's trees over its source, each parsed only when something
+        ///     first asks for its nodes (<see cref="SyntaxTree.Deferred" />): a
+        ///     kept library's, whose declarations come from its symbols.
+        /// </summary>
+        public IReadOnlyList<SyntaxTree> Deferred(int unit) {
+            var files = plans[unit].Files;
+            for (var j = 0; j < files.Count; j++) {
+                Trees[unit][j] = SyntaxTree.Deferred(new SourceText(texts[unit][j], files[j].Name), options(files[j]));
+            }
+
+            _fromInterface[unit] = false;
+            return Trees[unit];
+        }
+
         /// <summary>The whole program from its sources.</summary>
         public List<SyntaxTree> Whole() {
             for (var i = 0; i < plans.Count; i++) {
@@ -534,12 +578,18 @@ public static class IncrementalBuild {
         var interfaces = Path.Combine(cacheDirectory, "interfaces");
         var interfaceFiles = new string[own.Count];
         using (BuildTimings.Of(timings, "interface")) {
-            // Only the names the program's extensions extend are asked about: a
-            // file of the standard library that has none of them is not read.
-            var extendedNames = own.SelectMany(static u => u.Trees).SelectMany(InterfaceFingerprint.ExtendedNames).ToHashSet(StringComparer.Ordinal);
-            var naming = standard.Trees.Where(t => extendedNames.Any(name => t.Text.Text.Contains(name, StringComparison.Ordinal))).ToList();
+            // Only the names the program's extensions extend are asked about,
+            // and of those only the ones no unit declares a type of — its own
+            // type, which the standard library cannot declare (#479): a file
+            // of the standard library that has none of them as a word is not read.
+            var ownTrees = own.SelectMany(static u => u.Trees).ToList();
+            var declared = InterfaceFingerprint.DeclaredTypeNames(ownTrees);
+            var extendedNames = ownTrees.SelectMany(InterfaceFingerprint.ExtendedNames).Where(name => !declared.Contains(name)).ToHashSet(StringComparer.Ordinal);
+            var naming = extendedNames.Count == 0
+                ? []
+                : standard.Trees.Where(t => extendedNames.Any(name => InterfaceFingerprint.MentionsWord(t.Text.Text, name))).ToList();
             SyntaxTree.ParseAll(naming);
-            var concrete = InterfaceFingerprint.ConcreteTypeNames([..own.SelectMany(static u => u.Trees), ..naming]);
+            var concrete = InterfaceFingerprint.ConcreteTypeNames([..ownTrees, ..naming]);
             var read = 0;
             Parallel.For(0, own.Count, GlobalOptions.Current.ParallelOptions, i => {
                 var unit = own[i];
@@ -652,6 +702,10 @@ public static class IncrementalBuild {
             });
         }
 
+        // The libraries' declarations from their symbols, where each is kept:
+        // the standard library's, then each dependency's after those it was
+        // compiled against — as far as each is kept and has them.
+        var symbols = LibrariesOf(standard, own, sources);
         var program = sources.Program;
 
         // The runtime, as an archive of its own: bitcode where the link
@@ -668,7 +722,7 @@ public static class IncrementalBuild {
             List<string> errors;
             using (BuildTimings.Of(timings, "bind")) {
                 using (BuildTimings.Of(timings, "bind: declare")) {
-                    compilation = Compilation.Create([..program, ..library], library: SymbolsOf(standard));
+                    compilation = Compilation.Create([..program, ..library], libraries: symbols);
                 }
 
                 using (BuildTimings.Of(timings, "bind: signatures")) {
@@ -713,7 +767,9 @@ public static class IncrementalBuild {
             foreach (var unit in stale) {
                 var leads = settings.Library is not null && ReferenceEquals(unit, own[0]);
                 IReadOnlyList<LibraryInterface> before = [..compiled.Where(c => !ReferenceEquals(c.Key, unit)).Select(static c => c.Value)];
-                var lowered = Lower(compilation, index, unit.Trees, unit.IsLibrary, leads, unit.IsLibrary ? settings.ForLibrary : settings, embedded, timings, before);
+                // A patch sets up no global: the program's are live.
+                var lowered = Lower(compilation, index, unit.Trees, unit.IsLibrary, leads && !settings.HotPatch, unit.IsLibrary ? settings.ForLibrary : settings, embedded, timings, before,
+                    pluginUnit: settings.Plugin && !(settings.HotPatch && unit.IsLibrary) ? unit.Name : null, hot: unit.IsLibrary ? null : settings.HotManifest, patch: settings.HotPatch && !unit.IsLibrary);
 
                 if (lowered.Alone) {
                     // A unit sees less than the whole program: what it reports,
@@ -731,7 +787,8 @@ public static class IncrementalBuild {
                     compiled[unit] = built;
                 }
 
-                var face = InterfaceFiles(unit.Library, built, ReferenceEquals(unit, standard) ? library : null, program[0].Options);
+                var face = InterfaceFiles(unit.Library, built, ReferenceEquals(unit, standard) ? library : null, program[0].Options,
+                    unit.Library is not null && !ReferenceEquals(unit, standard) ? (compilation, unit.Trees) : null);
                 compiling.Add((unit, Task.Run(async () => {
                     await throttle.WaitAsync();
                     try {
@@ -782,11 +839,39 @@ public static class IncrementalBuild {
             // runtime's last: a linker takes from an archive only the members
             // what came before it needs. A static library C links is the
             // objects joined whole (-r), the libraries' and the runtime's too.
+            // A plugin: its units — the libraries' first, its own last — and
+            // their start, with no runtime: the program's serves it. A program
+            // that loads plugins: its runtime's symbols, for them.
+            List<string> host = [];
+            if (settings.PluginManifest is { } manifest) {
+                // A patch has its own units alone: the program has the rest.
+                var glue = LlvmEmitter.PluginGlue(manifest, settings.HotPatch
+                    ? [..own.Skip(1).Reverse().Select(static u => u.Name), own[0].Name]
+                    : [standard.Name, ..own.Skip(1).Reverse().Select(static u => u.Name), own[0].Name], target);
+                var gluePath = Path.Combine(objects, "plugin-" + Hash(glue)[..16] + (target.Platform == NativePlatform.Windows ? ".obj" : ".o"));
+                var compiledGlue = File.Exists(gluePath) ? new NativeBuildResult(true, "") : NativeObjects.CompileIr(glue, gluePath, settings.Native);
+                link = compiledGlue.Succeeded
+                    ? NativeObjects.LinkLibrary([gluePath, ..units.Where(u => !settings.HotPatch || !u.IsLibrary).Select(static u => u.Linked)], executable, LibraryKind.Dynamic, settings.Native, Path.Combine(cacheDirectory, "thinlto"))
+                    : compiledGlue;
+                return link.Succeeded
+                    ? new(true, [], "incremental", stale.Count, units.Count - stale.Count) { Warnings = warnings }
+                    : BuildOutcome.Failed([$"the plugin did not link:\n{link.Output}"]);
+            }
+
+            if (settings.Native.PluginHostManifest is { } hostManifest) {
+                var made = NativeBuild.PluginHostObject(settings.Native, hostManifest, cache, objects);
+                if (!made.Result.Succeeded) {
+                    return BuildOutcome.Failed([$"internal error: the table of the runtime's symbols did not compile:\n{made.Result.Output}"]);
+                }
+
+                host.Add(made.Object);
+            }
+
             link = settings.Library is LibraryKind.Static
                 ? NativeObjects.LinkLibrary([..units.Select(static u => u.ObjectPath), ..runtime.Objects], executable, LibraryKind.Static, settings.Native, Path.Combine(cacheDirectory, "thinlto"))
                 : settings.Library is { } kind
                     ? NativeObjects.LinkLibrary([..units.Select(static u => u.Linked), runtime.Archive], executable, kind, settings.Native, Path.Combine(cacheDirectory, "thinlto"))
-                    : NativeObjects.Link([..units.Select(static u => u.Linked), runtime.Archive], executable, settings.Native, Path.Combine(cacheDirectory, "thinlto"));
+                    : NativeObjects.Link([..units.Select(static u => u.Linked), ..host, runtime.Archive], executable, settings.Native, Path.Combine(cacheDirectory, "thinlto"));
         }
 
         if (!link.Succeeded) {
@@ -794,6 +879,7 @@ public static class IncrementalBuild {
         }
 
         timings?.Count("library files parsed", standard.Trees.Count(static t => t.IsParsed));
+        timings?.Count("kept dependencies' files parsed", own.Where(static u => u.IsLibrary && u.Cached).Sum(static u => u.Trees.Count(static t => t.IsParsed)));
         using (BuildTimings.Of(timings, "cache upkeep")) {
             Collect(objects, units);
             CollectInterfaces(interfaces, interfaceFiles);
@@ -811,6 +897,11 @@ public static class IncrementalBuild {
         // The program compiled whole instead, saying why: in the log, and in
         // the outcome with all that the step that failed said.
         BuildOutcome FallBack(string reason, string said) {
+            // A plugin is made of units, or not at all.
+            if (settings.Plugin) {
+                return BuildOutcome.Failed([said.Length == 0 ? reason : $"{reason}:\n{said.TrimEnd()}"]);
+            }
+
             log?.WriteLine($"note: {reason}; compiling the program whole");
             var whole = Whole(sources.Whole(), settings, executable, cacheDirectory, cache, timings);
             return whole with { FellBack = said.Length == 0 ? reason : $"{reason}:\n{said.TrimEnd()}" };
@@ -932,18 +1023,62 @@ public static class IncrementalBuild {
             : null;
 
     /// <summary>
+    ///     The libraries whose declarations a compilation of the program takes
+    ///     from their symbols (<see cref="Compilation.Create(IEnumerable{SyntaxTree}, ParseOptions, IReadOnlyList{LibrarySymbols})" />):
+    ///     the standard library's, then each kept dependency's after those it
+    ///     depends on (which come after it in <paramref name="own" />), its
+    ///     trees then over its source, parsed only where something asks. As
+    ///     far as each is kept and has symbols: one that is not is declared
+    ///     from source, and so is every one after it, which may name it.
+    /// </summary>
+    static IReadOnlyList<LibrarySymbols>? LibrariesOf(Unit standard, List<Unit> own, ProgramSources sources) {
+        if (SymbolsOf(standard) is not { } symbols) {
+            return null;
+        }
+
+        List<LibrarySymbols> libraries = [symbols];
+        for (var i = own.Count - 1; i >= 0; i--) {
+            var unit = own[i];
+            if (!unit.IsLibrary) {
+                continue;
+            }
+
+            if (!unit.Cached || unit.Library is not { Symbols: var path } || !File.Exists(path)) {
+                break;
+            }
+
+            var bytes = File.ReadAllBytes(path);
+            unit.Trees = sources.Deferred(i);
+            if (LibrarySymbols.Read(bytes, unit.Trees) is not { } read) {
+                break;
+            }
+
+            libraries.Add(read);
+        }
+
+        return libraries;
+    }
+
+    /// <summary>
     ///     What writes a library unit's interface in its entry, given the path
-    ///     of its <c>.sbi</c> there; with the standard library's, its symbols.
-    ///     Worked out here, before the unit's object is compiled on another thread.
+    ///     of its <c>.sbi</c> there, and its symbols: the standard library's,
+    ///     declared alone, or a dependency's, of the compilation it is compiled
+    ///     in. Worked out here, before the unit's object is compiled on another thread.
     /// </summary>
     /// <param name="library">For the standard library's unit, the modules that come with the core.</param>
-    static Action<string>? InterfaceFiles(LibraryUnit? unit, LibraryInterface? built, IReadOnlyList<SyntaxTree>? library, ParseOptions options) {
+    /// <param name="dependency">For a dependency's unit, the compilation and the unit's files.</param>
+    static Action<string>? InterfaceFiles(
+        LibraryUnit? unit, LibraryInterface? built, IReadOnlyList<SyntaxTree>? library, ParseOptions options,
+        (Compilation Compilation, IReadOnlyList<SyntaxTree> Trees)? dependency
+    ) {
         if (unit is null || built is null) {
             return null;
         }
 
         var face = built.Write();
-        var symbols = library is null ? null : LibrarySymbols.Of(library, options)?.Write();
+        var symbols = library is not null ? LibrarySymbols.Of(library, options)?.Write()
+            : dependency is ({ } compilation, { } trees) ? LibrarySymbols.Of(compilation, trees, out _)?.Write()
+            : null;
         return path => {
             File.WriteAllBytes(path, face);
             if (symbols is not null) {
@@ -977,7 +1112,8 @@ public static class IncrementalBuild {
     /// <param name="libraries">The library units lowered or kept before this one, whose generic code compiled once it calls in their archives.</param>
     static LoweredUnit Lower(
         Compilation compilation, SilProgram index, IReadOnlyList<SyntaxTree> trees, bool library, bool leads, BuildSettings settings,
-        IReadOnlyDictionary<string, string> embedded, BuildTimings? timings, IReadOnlyList<LibraryInterface>? libraries = null
+        IReadOnlyDictionary<string, string> embedded, BuildTimings? timings, IReadOnlyList<LibraryInterface>? libraries = null, string? pluginUnit = null,
+        string? hot = null, bool patch = false
     ) {
         var owned = trees.ToHashSet();
         SilModule module;
@@ -989,7 +1125,10 @@ public static class IncrementalBuild {
                 Libraries = [..(libraries ?? []).Select(static l => l.CompiledGenerics())],
             };
             using var optimised = SilGen.UseOptimised(settings.OptimisedProgram);
-            (module, lowering) = SilGen.LowerUnit(compilation, unit, index, denyReflection: settings.DenyReflection, library: leads);
+            (module, lowering) = SilGen.LowerUnit(compilation, unit, index, denyReflection: settings.DenyReflection, library: leads, patch: patch);
+            module.PluginUnit = pluginUnit;
+            module.HotManifest = hot;
+            module.HotPatch = patch;
             // A library's interface keeps the SIL other units may copy.
             sil = library && lowering.Count == 0 ? LibraryInterface.InlinableSil(module, module.Unit!) : null;
 
@@ -1116,7 +1255,7 @@ public static class IncrementalBuild {
             return BuildOutcome.Failed(lowered.Errors);
         }
 
-        var face = InterfaceFiles(unit, InterfaceOf(compilation, "std", trees, lowered, settings, program.Options), library, program.Options);
+        var face = InterfaceFiles(unit, InterfaceOf(compilation, "std", trees, lowered, settings, program.Options), library, program.Options, null);
         var written = unit.Write(lowered.Abi, temporary => NativeObjects.CompileIr(lowered.Ir!, temporary, settings.ForLibrary.Native), target, face);
         if (!written.Succeeded) {
             return BuildOutcome.Failed([$"internal error: compiling the standard library failed:\n{written.Output}"]);

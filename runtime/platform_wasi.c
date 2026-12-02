@@ -1,4 +1,4 @@
-// The Sable runtime's platform layer for WebAssembly under WASI (preview 1),
+// The Sable runtime's platform layer for WebAssembly under WASI (preview 1, and 2),
 // with wasi-libc: what platform.h says each platform gives the rest.
 //
 // A WASI module has one thread (PLATFORM_THREADS is 0): the executor runs
@@ -7,10 +7,12 @@
 // wasm32-wasip1-threads (SABLE_WASI_THREADS) it has wasi-libc's pthreads:
 // each thread an instance of the module the engine starts on its shared
 // memory, the executor's pool and Thread as elsewhere — but a thread's
-// stack is from the heap, with nothing below it to stop an overflow. There
-// is no reactor: WASI preview 1 opens no socket of its own, so Sable.IO's
+// stack is from the heap, with nothing below it to stop an overflow.
+// Preview 1 opens no socket of its own, so there is no reactor: Sable.Net's
 // TCP fails to listen or connect, and a sleeping task's wait is a sleep
-// (with threads, the pool's timekeeper's).
+// (with threads, the pool's timekeeper's). Built for wasm32-wasip2
+// (SABLE_WASI_SOCKETS), a component, it has wasi:sockets' TCP, through
+// wasi-libc's POSIX calls, and a reactor on poll() over its pollables.
 // Nor are there processes, signals or a stack to watch: a trap names no
 // frames, and the link puts the stack first in memory, so that running
 // off its end is an out-of-bounds access, which the engine stops.
@@ -21,6 +23,20 @@
 #include <time.h>
 #include <unistd.h>
 #include <wasi/api.h>
+#include <sys/socket.h>
+
+// Preview 2's wasi-libc has POSIX's sockets, over wasi:sockets.
+#if defined(__wasip2__) || defined(__wasilibc_use_wasip2)
+#define SABLE_WASI_SOCKETS 1
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+// musl's header declares it only for _GNU_SOURCE; wasi-libc has it either way.
+int accept4(int socket, struct sockaddr *restrict address, socklen_t *restrict length, int flags);
+#else
+#define SABLE_WASI_SOCKETS 0
+#endif
 
 // A destructor: run as the program exits, after main returns or exit is called.
 #define SABLE_AT_EXIT(name) __attribute__((destructor)) static void name(void)
@@ -83,6 +99,11 @@ static void unmap_slab(void *slab, size_t size) {
 
 // Linear memory never shrinks: its size now is the most there has been.
 static int64_t peak_memory(void) {
+    return (int64_t)__builtin_wasm_memory_size(0) * 65536;
+}
+
+// Linear memory is all the process holds.
+static int64_t resident_memory(void) {
     return (int64_t)__builtin_wasm_memory_size(0) * 65536;
 }
 
@@ -374,7 +395,620 @@ static void library_close(void *library) {
     (void)library;
 }
 
+static bool library_bounds(void *library, const void *inside, uintptr_t *low, uintptr_t *high) {
+    (void)library, (void)inside, (void)low, (void)high;
+    return false;
+}
+
 // ---- The I/O reactor -------------------------------------------------------
+
+// WASI preview 2 (wasm32-wasip2, SABLE_WASI_SOCKETS) has sockets,
+// wasi:sockets, which wasi-libc gives as POSIX's: socket, bind, listen,
+// accept, connect, send, recv, and poll over wasi:io's pollables. Preview 1
+// can open none — it can only accept on a listener the engine opened, which
+// nothing here is given — so there sockets are unsupported and a module has
+// no reactor: a sleeping task's wait is a sleep.
+#if SABLE_WASI_SOCKETS
+
+// poll() is level-triggered, and the reactor is to be edge-triggered. So
+// each socket's directions are armed: a direction reported is disarmed
+// until a call that way finds the socket would block (socket_rearm), which
+// is when an edge-triggered reactor would next say it. Preview 2 has one
+// thread, so neither the table nor a wake needs a lock: a wake is asked for
+// only by the thread that would be in reactor_wait.
+typedef struct WatchedSocket {
+    int fd;
+    int armed; // REACTOR_*
+    void *key;
+} WatchedSocket;
+
+static WatchedSocket *watched;
+static int watched_count, watched_capacity;
+static bool reactor_woken;
+
+static bool reactor_open(void) {
+    return true;
+}
+
+static WatchedSocket *watched_find(int fd) {
+    for (int i = 0; i < watched_count; i++) {
+        if (watched[i].fd == fd) {
+            return &watched[i];
+        }
+    }
+
+    return NULL;
+}
+
+static bool reactor_add(PlatformSocket socket, void *key) {
+    if (watched_count == watched_capacity) {
+        int capacity = watched_capacity == 0 ? 16 : watched_capacity * 2;
+        WatchedSocket *more = realloc(watched, (size_t)capacity * sizeof *more);
+        if (more == NULL) {
+            return false;
+        }
+
+        watched = more;
+        watched_capacity = capacity;
+    }
+
+    // Both ways, so that what it is ready for already is said.
+    watched[watched_count++] = (WatchedSocket){ .fd = (int)socket, .armed = REACTOR_READABLE | REACTOR_WRITABLE, .key = key };
+    return true;
+}
+
+static void reactor_remove(PlatformSocket socket) {
+    WatchedSocket *found = watched_find((int)socket);
+    if (found != NULL) {
+        *found = watched[--watched_count];
+    }
+}
+
+// A call on the socket found it would block that way: the reactor is to
+// say when it is ready again.
+static void socket_rearm(PlatformSocket socket, int direction) {
+    WatchedSocket *found = watched_find((int)socket);
+    if (found != NULL) {
+        found->armed |= direction;
+    }
+}
+
+static int reactor_wait(ReactorEvent *events, int capacity, int64_t until) {
+    if (reactor_woken) {
+        reactor_woken = false;
+        return 0;
+    }
+
+    int timeout = -1;
+    if (until >= 0) {
+        int64_t left = until - sable_time_monotonic();
+        // Milliseconds, rounded up: never woken before the deadline.
+        timeout = left <= 0 ? 0 : left / 1000000 >= INT32_MAX ? INT32_MAX : (int)((left + 999999) / 1000000);
+    }
+
+    struct pollfd *polled = watched_count == 0 ? NULL : malloc((size_t)watched_count * sizeof *polled);
+    if (watched_count > 0 && polled == NULL) {
+        sable_trap("out of memory");
+    }
+
+    int count = 0;
+    for (int i = 0; i < watched_count; i++) {
+        int armed = watched[i].armed;
+        if (armed != 0) {
+            polled[count++] = (struct pollfd){
+                .fd = watched[i].fd,
+                .events = (short)((armed & REACTOR_READABLE ? POLLIN : 0) | (armed & REACTOR_WRITABLE ? POLLOUT : 0)),
+            };
+        }
+    }
+
+    // Nothing armed: a wait is a sleep until then, or none at all.
+    int ready;
+    if (count == 0) {
+        if (timeout > 0) {
+            sable_time_sleep(until - sable_time_monotonic());
+        }
+
+        ready = 0;
+    } else {
+        ready = poll(polled, (nfds_t)count, timeout);
+    }
+
+    int n = 0;
+    for (int i = 0; i < count && ready > 0 && n < capacity; i++) {
+        short what = polled[i].revents;
+        WatchedSocket *socket = what == 0 ? NULL : watched_find(polled[i].fd);
+        if (socket == NULL) {
+            continue;
+        }
+
+        // A hang-up or an error is readiness too: the call made next says what it is.
+        int now = (what & (POLLIN | POLLHUP | POLLERR) ? REACTOR_READABLE : 0) | (what & (POLLOUT | POLLHUP | POLLERR) ? REACTOR_WRITABLE : 0);
+        now &= socket->armed;
+        if (now != 0) {
+            socket->armed &= ~now;
+            events[n].key = socket->key;
+            events[n].events = now;
+            n++;
+        }
+    }
+
+    free(polled);
+    return n;
+}
+
+static void reactor_wake(void) {
+    reactor_woken = true;
+}
+
+// ---- Sockets -----------------------------------------------------------------
+
+// TCP and UDP over IPv4 and IPv6; never Unix domain sockets, multicast,
+// broadcast, linger or a port shared, which WASI has not: those fail as
+// unsupported.
+
+// What the system said of the last call that failed, as the library tells
+// failures apart. wasi-libc has WASI's codes, which are fewer than POSIX's.
+static int socket_error_kind(int code) {
+    switch (code) {
+        case ECONNRESET: case EPIPE: case ENOTCONN: case ECONNABORTED: case ENETRESET: return NET_ERROR_DISCONNECTED;
+        case ECONNREFUSED: return NET_ERROR_REFUSED;
+        case ETIMEDOUT: return NET_ERROR_TIMED_OUT;
+        case ENETUNREACH: case EHOSTUNREACH: case ENETDOWN: case EADDRNOTAVAIL: return NET_ERROR_UNREACHABLE;
+        case EADDRINUSE: return NET_ERROR_IN_USE;
+        case EACCES: case EPERM: return NET_ERROR_PERMISSION;
+#ifdef ENOTCAPABLE
+        // The engine was not given the network.
+        case ENOTCAPABLE: return NET_ERROR_PERMISSION;
+#endif
+        case EMFILE: case ENFILE: case ENOBUFS: case ENOMEM: return NET_ERROR_TRY_LATER;
+        case EINVAL: case EDESTADDRREQ: case EISCONN: return NET_ERROR_INVALID;
+        case EMSGSIZE: return NET_ERROR_TOO_LONG;
+        case ENOTSUP: case ENOPROTOOPT: case EAFNOSUPPORT: case EPROTONOSUPPORT: case EPROTOTYPE: case ENOSYS: return NET_ERROR_UNSUPPORTED;
+        default: return NET_ERROR_OTHER;
+    }
+}
+
+static int socket_fail(void) {
+    net_last_failure.code = errno;
+    net_last_failure.kind = socket_error_kind(errno);
+    return IO_FAILED;
+}
+
+static int socket_fail_as(int kind) {
+    net_last_failure.code = 0;
+    net_last_failure.kind = kind;
+    return IO_FAILED;
+}
+
+static int socket_unsupported(void) {
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+}
+
+// Would block: so said, and the reactor told to say when it no longer does.
+static int64_t socket_blocked(PlatformSocket socket, int direction) {
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        socket_rearm(socket, direction);
+        return IO_WOULD_BLOCK;
+    }
+
+    return socket_fail();
+}
+
+// The address as the system takes it: its length, or 0 for one it cannot.
+static socklen_t socket_address(const PlatformAddress *address, struct sockaddr_storage *to) {
+    memset(to, 0, sizeof *to);
+    if (address->family == NET_IPV4) {
+        struct sockaddr_in *at = (struct sockaddr_in *)to;
+        at->sin_family = AF_INET;
+        at->sin_port = htons((uint16_t)address->port);
+        at->sin_addr.s_addr = htonl((uint32_t)address->low);
+        return sizeof *at;
+    }
+
+    if (address->family == NET_IPV6) {
+        struct sockaddr_in6 *at = (struct sockaddr_in6 *)to;
+        at->sin6_family = AF_INET6;
+        at->sin6_port = htons((uint16_t)address->port);
+        at->sin6_scope_id = address->scope;
+        for (int i = 0; i < 8; i++) {
+            at->sin6_addr.s6_addr[i] = (uint8_t)(address->high >> (56 - 8 * i));
+            at->sin6_addr.s6_addr[8 + i] = (uint8_t)(address->low >> (56 - 8 * i));
+        }
+
+        return sizeof *at;
+    }
+
+    return 0;
+}
+
+static void socket_address_from(const struct sockaddr_storage *from, socklen_t length, PlatformAddress *address) {
+    memset(address, 0, sizeof *address);
+    if (length >= (socklen_t)sizeof(struct sockaddr_in) && from->ss_family == AF_INET) {
+        const struct sockaddr_in *at = (const struct sockaddr_in *)from;
+        address->family = NET_IPV4;
+        address->port = ntohs(at->sin_port);
+        address->low = ntohl(at->sin_addr.s_addr);
+    } else if (length >= (socklen_t)sizeof(struct sockaddr_in6) && from->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *at = (const struct sockaddr_in6 *)from;
+        address->family = NET_IPV6;
+        address->port = ntohs(at->sin6_port);
+        address->scope = at->sin6_scope_id;
+        for (int i = 0; i < 8; i++) {
+            address->high = address->high << 8 | at->sin6_addr.s6_addr[i];
+            address->low = address->low << 8 | at->sin6_addr.s6_addr[8 + i];
+        }
+    }
+}
+
+static bool socket_set(int fd, int level, int name, int value) {
+    return setsockopt(fd, level, name, &value, sizeof value) == 0;
+}
+
+static int socket_give_up(int fd) {
+    int code = errno;
+    close(fd);
+    errno = code;
+    return socket_fail();
+}
+
+// A nonblocking socket of the kind (SOCK_STREAM, SOCK_DGRAM) for the
+// address's family; or -1.
+static int socket_open(const PlatformAddress *address, int kind) {
+    return socket(address->family == NET_IPV4 ? AF_INET : AF_INET6, kind | SOCK_NONBLOCK, 0);
+}
+
+// A socket of the kind bound to the address; or IO_FAILED. A port is taken
+// again while connections of the last on it close, as wasi:sockets has
+// every bind do: SO_REUSEADDR is not asked for, and no two sockets share a
+// port. An IPv6 socket takes IPv6 alone, which is WASI's default; asked to
+// take IPv4 too, it says whether it can.
+static int socket_bound(const PlatformAddress *address, int kind, int flags) {
+    struct sockaddr_storage at;
+    socklen_t length = socket_address(address, &at);
+    if (length == 0 || (flags & (NET_REUSE_ADDRESS | NET_REUSE_PORT))) {
+        return socket_unsupported();
+    }
+
+    int fd = socket_open(address, kind);
+    if (fd < 0) {
+        return socket_fail();
+    }
+
+    if (address->family == NET_IPV6 && !socket_set(fd, IPPROTO_IPV6, IPV6_V6ONLY, !(flags & NET_DUAL_STACK)) && (flags & NET_DUAL_STACK)) {
+        return socket_give_up(fd);
+    }
+
+    if (bind(fd, (struct sockaddr *)&at, length) != 0) {
+        return socket_give_up(fd);
+    }
+
+    return fd;
+}
+
+static PlatformSocket socket_listen(const PlatformAddress *address, int backlog, int flags) {
+    int fd = socket_bound(address, SOCK_STREAM, flags);
+    if (fd < 0) {
+        return fd;
+    }
+
+    if (listen(fd, backlog) != 0) {
+        return socket_give_up(fd);
+    }
+
+    return fd;
+}
+
+static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *peer) {
+    for (;;) {
+        struct sockaddr_storage from;
+        socklen_t length = sizeof from;
+        memset(&from, 0, sizeof from);
+        int fd = accept4((int)listener, (struct sockaddr *)&from, &length, SOCK_NONBLOCK);
+        if (fd >= 0) {
+            socket_set(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+            socket_address_from(&from, length, peer);
+            return fd;
+        }
+
+        // A connection that went before it was accepted is the next one's turn.
+        if (errno == EINTR || errno == ECONNABORTED) {
+            continue;
+        }
+
+        return socket_blocked(listener, REACTOR_READABLE);
+    }
+}
+
+static PlatformSocket socket_connect(const PlatformAddress *address) {
+    struct sockaddr_storage to;
+    socklen_t length = socket_address(address, &to);
+    if (length == 0) {
+        return address->family == NET_UNIX ? socket_unsupported() : socket_fail_as(NET_ERROR_INVALID);
+    }
+
+    int fd = socket_open(address, SOCK_STREAM);
+    if (fd < 0) {
+        return socket_fail();
+    }
+
+    if (connect(fd, (struct sockaddr *)&to, length) != 0 && errno != EINPROGRESS && errno != EINTR) {
+        return socket_give_up(fd);
+    }
+
+    socket_set(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+    return fd;
+}
+
+static int socket_connected(PlatformSocket socket) {
+    // wasi-libc finishes the connection as poll finds it writable, and keeps
+    // how it went for SO_ERROR.
+    int error = 0;
+    socklen_t length = sizeof error;
+    if (getsockopt((int)socket, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error != 0) {
+        errno = error;
+        return socket_fail();
+    }
+
+    struct sockaddr_storage peer;
+    socklen_t peer_length = sizeof peer;
+    if (getpeername((int)socket, (struct sockaddr *)&peer, &peer_length) == 0) {
+        return 0;
+    }
+
+    int code = errno;
+    struct pollfd now = { .fd = (int)socket, .events = POLLOUT };
+    if (poll(&now, 1, 0) == 0) {
+        socket_rearm(socket, REACTOR_WRITABLE);
+        return IO_WOULD_BLOCK;
+    }
+
+    // Finished by that poll, perhaps: how it went.
+    error = 0;
+    length = sizeof error;
+    if (getsockopt((int)socket, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error != 0) {
+        errno = error;
+        return socket_fail();
+    }
+
+    peer_length = sizeof peer;
+    if (getpeername((int)socket, (struct sockaddr *)&peer, &peer_length) == 0) {
+        return 0;
+    }
+
+    errno = code;
+    return socket_fail();
+}
+
+// Unix's are not WASI's, nor several sockets on one port (for multicast).
+static PlatformSocket socket_datagram(const PlatformAddress *address, int flags) {
+    return socket_bound(address, SOCK_DGRAM, flags);
+}
+
+static int socket_connect_datagram(PlatformSocket socket, const PlatformAddress *address) {
+    struct sockaddr_storage to;
+    socklen_t length = socket_address(address, &to);
+    if (length == 0) {
+        return socket_unsupported();
+    }
+
+    return connect((int)socket, (struct sockaddr *)&to, length) == 0 ? 0 : socket_fail();
+}
+
+static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size) {
+    for (;;) {
+        ssize_t got = recv((int)socket, bytes, (size_t)size, 0);
+        if (got >= 0) {
+            return got;
+        }
+
+        if (errno != EINTR) {
+            return socket_blocked(socket, REACTOR_READABLE);
+        }
+    }
+}
+
+static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t size) {
+    for (;;) {
+        ssize_t sent = send((int)socket, bytes, (size_t)size, 0);
+        if (sent >= 0) {
+            return sent;
+        }
+
+        if (errno != EINTR) {
+            return socket_blocked(socket, REACTOR_WRITABLE);
+        }
+    }
+}
+
+static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address) {
+    struct sockaddr_storage to;
+    socklen_t length = 0;
+    if (address->family != NET_NONE) {
+        length = socket_address(address, &to);
+        if (length == 0) {
+            return socket_unsupported();
+        }
+    }
+
+    for (;;) {
+        ssize_t sent = sendto((int)socket, bytes, (size_t)size, 0, length == 0 ? NULL : (struct sockaddr *)&to, length);
+        if (sent >= 0) {
+            return sent;
+        }
+
+        if (errno != EINTR) {
+            return socket_blocked(socket, REACTOR_WRITABLE);
+        }
+    }
+}
+
+// wasi-libc has no recvmsg, and so no MSG_TRUNC: a datagram is taken whole,
+// into room for the longest there is, and cut to 'size' here, which says
+// whether it was. One thread, so the room is the runtime's own.
+static char datagram_room[65536];
+
+static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated) {
+    for (;;) {
+        struct sockaddr_storage address;
+        socklen_t length = sizeof address;
+        memset(&address, 0, sizeof address);
+        ssize_t got = recvfrom((int)socket, datagram_room, sizeof datagram_room, 0, (struct sockaddr *)&address, &length);
+        if (got >= 0) {
+            socket_address_from(&address, length, from);
+            *truncated = got > size;
+            int64_t kept = got > size ? size : got;
+            memcpy(bytes, datagram_room, (size_t)kept);
+            return kept;
+        }
+
+        if (errno != EINTR) {
+            return socket_blocked(socket, REACTOR_READABLE);
+        }
+    }
+}
+
+static bool socket_name(PlatformSocket socket, bool peer, PlatformAddress *address) {
+    struct sockaddr_storage at;
+    socklen_t length = sizeof at;
+    memset(&at, 0, sizeof at);
+    if ((peer ? getpeername : getsockname)((int)socket, (struct sockaddr *)&at, &length) != 0) {
+        socket_fail();
+        return false;
+    }
+
+    socket_address_from(&at, length, address);
+    return true;
+}
+
+// The level and name of an option wasi:sockets has; false for one it has not.
+static bool socket_option_of(int fd, int option, int *level, int *name) {
+    struct sockaddr_storage at;
+    socklen_t length = sizeof at;
+    memset(&at, 0, sizeof at);
+    if (getsockname(fd, (struct sockaddr *)&at, &length) != 0) {
+        socket_fail();
+        return false;
+    }
+
+    bool six = at.ss_family == AF_INET6;
+    *level = SOL_SOCKET;
+    switch (option) {
+        case NET_OPTION_NO_DELAY: *level = IPPROTO_TCP; *name = TCP_NODELAY; return true;
+        case NET_OPTION_KEEP_ALIVE: *name = SO_KEEPALIVE; return true;
+        case NET_OPTION_KEEP_IDLE: *level = IPPROTO_TCP; *name = TCP_KEEPIDLE; return true;
+        case NET_OPTION_KEEP_INTERVAL: *level = IPPROTO_TCP; *name = TCP_KEEPINTVL; return true;
+        case NET_OPTION_KEEP_COUNT: *level = IPPROTO_TCP; *name = TCP_KEEPCNT; return true;
+        case NET_OPTION_RECEIVE_BUFFER: *name = SO_RCVBUF; return true;
+        case NET_OPTION_SEND_BUFFER: *name = SO_SNDBUF; return true;
+        case NET_OPTION_HOPS: *level = six ? IPPROTO_IPV6 : IPPROTO_IP; *name = six ? IPV6_UNICAST_HOPS : IP_TTL; return true;
+        case NET_OPTION_IPV6_ONLY: *level = IPPROTO_IPV6; *name = IPV6_V6ONLY; return true;
+        default: socket_unsupported(); return false;
+    }
+}
+
+static bool socket_set_option(PlatformSocket socket, int option, int64_t value) {
+    if (value < INT32_MIN || value > INT32_MAX) {
+        socket_fail_as(NET_ERROR_INVALID);
+        return false;
+    }
+
+    int level, name;
+    if (!socket_option_of((int)socket, option, &level, &name)) {
+        return false;
+    }
+
+    if (!socket_set((int)socket, level, name, (int)value)) {
+        socket_fail();
+        return false;
+    }
+
+    return true;
+}
+
+static bool socket_get_option(PlatformSocket socket, int option, int64_t *value) {
+    int level, name;
+    if (!socket_option_of((int)socket, option, &level, &name)) {
+        return false;
+    }
+
+    int got = 0;
+    socklen_t length = sizeof got;
+    if (getsockopt((int)socket, level, name, &got, &length) != 0) {
+        socket_fail();
+        return false;
+    }
+
+    *value = got;
+    return true;
+}
+
+static bool socket_membership(PlatformSocket socket, bool join, const PlatformAddress *group, uint32_t index) {
+    (void)socket;
+    (void)join;
+    (void)group;
+    (void)index;
+    socket_unsupported();
+    return false;
+}
+
+static void socket_shutdown(PlatformSocket socket, bool writing) {
+    shutdown((int)socket, writing ? SHUT_WR : SHUT_RD);
+}
+
+static void socket_close(PlatformSocket socket) {
+    close((int)socket);
+}
+
+static int unix_datagram_send(const char *name, size_t name_length, const void *bytes, size_t length) {
+    (void)name, (void)name_length, (void)bytes, (void)length;
+    return 1;
+}
+
+// wasi:sockets' ip-name-lookup, which the engine may refuse
+// ('wasmtime run -S allow-ip-name-lookup=y' allows it).
+static int host_resolve(const char *host, int family, PlatformAddress **addresses, int *code) {
+    *addresses = NULL;
+    *code = 0;
+    struct addrinfo hints = { 0 };
+    hints.ai_family = family == NET_IPV4 ? AF_INET : family == NET_IPV6 ? AF_INET6 : AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *found = NULL;
+    int error = getaddrinfo(host, NULL, &hints, &found);
+    if (error != 0) {
+        *code = error == EAI_NONAME || error == EAI_FAMILY ? NET_ERROR_NOT_FOUND : error == EAI_AGAIN ? NET_ERROR_TRY_LATER : NET_ERROR_OTHER;
+        return -1;
+    }
+
+    int count = 0;
+    for (struct addrinfo *at = found; at != NULL; at = at->ai_next) {
+        count++;
+    }
+
+    PlatformAddress *all = calloc((size_t)count + 1, sizeof *all);
+    if (all == NULL) {
+        sable_trap("out of memory");
+    }
+
+    int n = 0;
+    for (struct addrinfo *at = found; at != NULL; at = at->ai_next) {
+        struct sockaddr_storage address;
+        memset(&address, 0, sizeof address);
+        if (at->ai_addrlen <= sizeof address) {
+            memcpy(&address, at->ai_addr, at->ai_addrlen);
+            socket_address_from(&address, at->ai_addrlen, &all[n]);
+            n += all[n].family == NET_IPV4 || all[n].family == NET_IPV6 ? 1 : 0;
+        }
+    }
+
+    freeaddrinfo(found);
+    *addresses = all;
+    return n;
+}
+
+#else
+
+// ---- Preview 1: no reactor, and no sockets ------------------------------------
 
 // None: no socket is ever added (socket_listen and socket_connect fail).
 static bool reactor_open(void) {
@@ -403,8 +1037,6 @@ static int reactor_wait(ReactorEvent *events, int capacity, int64_t until) {
 
 static void reactor_wake(void) {
 }
-
-// ---- Sockets -----------------------------------------------------------------
 
 // WASI preview 1 can only accept on a socket the engine opened for the
 // program; it cannot open one, nor resolve a name.
@@ -540,6 +1172,7 @@ static int host_resolve(const char *host, int family, PlatformAddress **addresse
     *code = NET_ERROR_UNSUPPORTED;
     return -1;
 }
+#endif
 
 static int interfaces_list(PlatformInterface **interfaces) {
     *interfaces = NULL;
@@ -1111,4 +1744,33 @@ static bool watch_read(void *state) {
 
 static void watch_close(void *state) {
     (void)state;
+}
+
+// No diagnostics endpoint: WASI has no local sockets to listen on.
+static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size) {
+    (void)pid, (void)path, (void)size;
+    return -1;
+}
+
+static intptr_t diagnostics_accept(intptr_t listener) {
+    (void)listener;
+    return -1;
+}
+
+static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size) {
+    (void)connection, (void)bytes, (void)size;
+    return -1;
+}
+
+static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size) {
+    (void)connection, (void)bytes, (void)size;
+    return false;
+}
+
+static void diagnostics_hang_up(intptr_t connection) {
+    (void)connection;
+}
+
+static void diagnostics_unlisten(const char *path) {
+    (void)path;
 }

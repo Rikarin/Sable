@@ -94,4 +94,46 @@ public sealed class BindgenTests {
                                """;
         Assert.Equal("1548 15 48\n237\n", CliTests.RunWithC(fixture, program, bound, "messagebox"));
     }
+
+    [Fact]
+    public void AFieldThatFirstNamesAStructPointsAtIt() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        // vulkan_wayland.h: nothing declares 'struct wl_display' before the field that points at it.
+        using var fixture = new PackageFixture();
+        var bound = Bind(fixture, "wayland", """
+                                             typedef struct VkWaylandSurfaceCreateInfoKHR {
+                                                 int                 flags;
+                                                 struct wl_display*  display;
+                                                 struct wl_surface*  surface;
+                                             } VkWaylandSurfaceCreateInfoKHR;
+                                             int same_display(const VkWaylandSurfaceCreateInfoKHR *info, struct wl_display *display);
+                                             """);
+        Assert.Contains("public enum wl_display { }", bound, StringComparison.Ordinal);
+        Assert.Contains("public enum wl_surface { }", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct VkWaylandSurfaceCreateInfoKHR {\n    public var flags: CInt = 0\n    public var display: RawPtr<wl_display> = RawPtr<wl_display>.null\n", bound, StringComparison.Ordinal);
+        Assert.DoesNotContain("Not bound", bound, StringComparison.Ordinal);
+
+        fixture.Write("wayland.c", "#include \"wayland.h\"\nint same_display(const VkWaylandSurfaceCreateInfoKHR *info, struct wl_display *display) { return info->flags + (info->display == display) * 10; }\n");
+        const string program = """
+                               module Main
+
+                               import Sable.Interop
+                               import Wayland
+
+                               fn main() {
+                                   var place: U8 = 0
+                                   let same = Memory.withPointer(to: &place) { (byte: RawPtr<U8>) -> CInt in
+                                       var info = VkWaylandSurfaceCreateInfoKHR(flags: 2, display: byte.cast(to: wl_display.self))
+                                       return Memory.withPointer(to: &info) { (p: RawPtr<VkWaylandSurfaceCreateInfoKHR>) -> CInt in
+                                           unsafe { return same_display(p, byte.cast(to: wl_display.self)) }
+                                       }
+                                   }
+                                   print(same)
+                               }
+                               """;
+        Assert.Equal("12\n", CliTests.RunWithC(fixture, program, bound, "wayland"));
+    }
 }

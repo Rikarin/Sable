@@ -448,7 +448,9 @@ public static partial class Bindgen {
                     continue;
                 }
 
-                if (parts.Exists(static p => Kind(p) == "RecordDecl")) {
+                // A field's 'struct wl_display *' that first names the struct declares it, incomplete, at
+                // file scope (C11 6.7.2.3): clang puts it here, with no body, and it is no struct of this one's.
+                if (parts.Exists(static p => Kind(p) == "RecordDecl" && p["completeDefinition"] is not null)) {
                     unbindable[id] = "it has a struct or union of its own inside it";
                     changed = true;
                     continue;

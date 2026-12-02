@@ -487,11 +487,15 @@ public static partial class Bindgen {
             var values = new List<(string Name, long Value)>();
             long next = 0;
             foreach (var constant in node["inner"]?.AsArray().OfType<JsonObject>().Where(static c => Kind(c) == "EnumConstantDecl") ?? []) {
-                var value = constant["inner"]?.AsArray().OfType<JsonObject>().Select(static v => v["value"]?.GetValue<string>()).FirstOrDefault(static v => v is not null) is { } text
+                // The initialiser's value, under the cast to the enum's integer where it is written
+                // of another type ('0x16762004u' is an unsigned int's).
+                var value = FirstValue(constant) is { } text
                     ? long.Parse(text, CultureInfo.InvariantCulture)
                     : next;
                 next = value + 1;
-                values.Add((constant["name"]!.GetValue<string>(), value));
+
+                // An unsigned int's value past CInt's is its bits as a CInt, as C keeps it.
+                values.Add((constant["name"]!.GetValue<string>(), value is > int.MaxValue and <= uint.MaxValue ? unchecked((int)value) : value));
             }
 
             if (!context.Enums.TryGetValue(id, out var name)) {

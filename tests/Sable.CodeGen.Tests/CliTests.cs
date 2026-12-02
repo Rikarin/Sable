@@ -482,7 +482,7 @@ public sealed class CliTests {
     }
 
     /// <summary>What <paramref name="program" /> prints, built with the binding <paramref name="bound" /> and the C of '<paramref name="name" />.c'.</summary>
-    static string RunWithC(PackageFixture fixture, string program, string bound, string name, params string[] link) {
+    internal static string RunWithC(PackageFixture fixture, string program, string bound, string name, params string[] link) {
         var result = Pipeline.Compile(
             [SyntaxTree.Parse(new SourceText(program, "main.sb")), SyntaxTree.Parse(new SourceText(bound, name + ".sb"))], null, false);
         Assert.True(result.Succeeded, string.Join("\n", result.Errors));

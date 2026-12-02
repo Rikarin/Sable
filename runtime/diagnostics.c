@@ -306,7 +306,10 @@ static void counters_write(Buffer *out) {
         { "tasks.workers", false, 3 },
         { "tasks.queued", false, 4 },
         { "tasks.stolen", false, 5 },
-        { "tasks.reactor_wakes", false, 6 },
+        { "tasks.sleeping", false, 9 },
+        { "reactor.wakes", false, 6 },
+        { "reactor.sources", false, 7 },
+        { "reactor.waiting", false, 8 },
     };
     for (size_t i = 0; i < sizeof counters / sizeof counters[0]; i++) {
         int64_t value = counters[i].memory ? sable_memory_statistic(counters[i].which) : sable_task_statistic(counters[i].which);

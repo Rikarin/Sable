@@ -2594,8 +2594,10 @@ a reference-counted runtime (#244):
   pass, or a tool reading them), and the memory the process holds now and at
   most, as the system says (`/proc/self/statm` and `VmHWM`, `task_info`, the
   working set). `TaskStatistics` (Sable.Concurrency) has the executor's: tasks
-  spawned, alive and queued, workers, tasks stolen. `RuntimeMetrics.observe(on:)`
-  makes both a meter's observable instruments.
+  spawned, alive, queued and asleep, workers, tasks stolen, and the
+  reactor's: its wakes, the sockets, pipes and events it watches, and the
+  tasks waiting for one. `RuntimeMetrics.observe(on:)` makes both a meter's
+  observable instruments.
 - **Events.** An `EventSource` writes named events with attributes to the
   listeners in the program (`Events.addListener`; `InMemoryEventListener`
   for a test) and, while a tool traces it, into a buffer the runtime keeps

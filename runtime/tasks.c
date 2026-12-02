@@ -3817,7 +3817,8 @@ static void tasks_write(Buffer *out) {
 // The executor's counts (TaskStatistics): 0 tasks spawned, 1 alive now, 2
 // the most alive at once (counted only under SABLE_STATS), 3 workers, 4
 // tasks queued now, 5 taken from another worker's queue and 6 wakes of the
-// reactor (both counted only so).
+// reactor (both counted only so), 7 the reactor's sources in use (sockets,
+// pipes, events), 8 the tasks suspended waiting for one and 9 those asleep.
 int64_t sable_task_statistic(int64_t which) {
     switch (which) {
         case 0:
@@ -3854,6 +3855,31 @@ int64_t sable_task_statistic(int64_t which) {
             return __atomic_load_n(&task_steals, __ATOMIC_RELAXED);
         case 6:
             return __atomic_load_n(&reactor_wakes, __ATOMIC_RELAXED);
+        case 7: {
+            spin_lock(&sources_lock);
+            int64_t open = source_count;
+            for (IoSource *source = free_sources; source != NULL; source = source->next_free) {
+                open--;
+            }
+
+            spin_unlock(&sources_lock);
+            return open;
+        }
+        case 8: {
+            int64_t waiting = 0;
+            for (int i = 0; i < ALIVE_LISTS; i++) {
+                spin_lock(&alive_lists[i].lock);
+                for (SableTask *task = alive_lists[i].head; task != NULL; task = task->next_alive) {
+                    waiting += __atomic_load_n(&task->suspended, __ATOMIC_ACQUIRE) == PENDING_IO;
+                }
+
+                spin_unlock(&alive_lists[i].lock);
+            }
+
+            return waiting;
+        }
+        case 9:
+            return __atomic_load_n(&timers.count, __ATOMIC_ACQUIRE);
         default:
             return 0;
     }

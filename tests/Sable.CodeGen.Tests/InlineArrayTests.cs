@@ -195,7 +195,7 @@ public sealed class InlineArrayTests {
                 let m = Mirror(of: Cell(xs: [1, 2, 3], tag: ["a"]))
                 print("\(m.typeName) \(m.kind) \(m.count)")
                 print(m.description)
-                print("\(m.fields[0].name): \(m.fields[0].typeName) = \(m.fields[0].value)")
+                print("\(m.fields[0].name): \(m.fields[0].typeName) = \(m.fields[0].description)")
             }
             """).Stdout
         );

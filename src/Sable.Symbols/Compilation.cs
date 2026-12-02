@@ -1102,6 +1102,7 @@ public sealed partial class Compilation {
             DeclareMember(declaration, container);
             DeclareInlineLayouts();
             DeclareDerivations();
+            CheckLocalTypeAttributes(declaration, scope.Tree);
         } finally {
             CurrentScope = saved;
         }

@@ -930,8 +930,10 @@ thunks — is emitted only for `@reflectable` types.
 // Always available, on any type. Read-only, cheap.
 let m = Mirror(of: value)
 for field in m.fields {
-    print("\(field.name): \(field.typeName) = \(field.value)")
+    print("\(field.name): \(field.typeName) = \(field.description)")
 }
+let x = m.field(named: "x")?.value as? Int   // each part also as itself, in an 'any Any'
+
 
 // Requires @reflectable
 let t = TypeInfo.of(Document.self)
@@ -942,6 +944,8 @@ for method in t.methods where method.isPublic {
 // Requires @reflectable(callable): its public members, called with boxed arguments
 let doc = try Document.callable("init")!.call("Untitled")
 let result = try type(of: doc).callable("render")!.call(on: doc)
+var boxed: any Any = doc
+_ = try Document.callable("title", kind: .Setter)!.call(mutating: &boxed, "Draft")  // a public property
 
 // The types that ask for it and conform to a protocol — the plugin story
 let plugins: Type = (any Plugin).self
@@ -951,6 +955,7 @@ for type in plugins.callableSubtypes() {
 
 // Attribute reading
 for route in t.attributes(of: Route.self) { }  // Route: a struct conforming to Attribute
+let route = t.attribute(of: Route.self)?.path   // the first, its arguments as its fields
 ```
 
 ### Calling by reflection
@@ -965,6 +970,23 @@ main actor's, which hop as written code does. An argument is taken out of
 its box as the parameter's type, the receiver as the type's; one that is not
 it is a `CallError` thrown, and what the member throws is thrown on. A
 mutating method called on an `any Any` in a variable changes it.
+
+A public instance property is two members of the same name: its getter
+(`CallableKind.Getter`, `var x: Int { get }`, called on a value) and,
+where its setter is public too, its setter (`.Setter`, `var x: Int { set }`,
+given `newValue`), mutating for a value, not for an object;
+`callable("x")` finds the getter and `callable("x", kind: .Setter)` the
+setter. An actor's `var` is read on the actor, so its getter waits, and is
+not written from outside (refused); a property isolated to the main actor
+is refused both ways. Static properties are not among them.
+
+*What it costs* (#75; Windows x64, `sable build`, a struct of two public
+`var`s, an initialiser and a method): 25,600 bytes as a plain type, as
+`@reflectable` and as `@reflectable(callable)` that nothing calls, which
+is nothing at all; 67,584 once one member is called by reflection (61,952
+before properties were members: their four descriptors and thunks are the
+difference). A `Mirror(of:)` of it is 46,592 bytes, 41,984 before each
+part was boxed as itself.
 
 - *Opt-in, and only public members.* A type is asked for by its author, and
   what is called by name could be called by any code, so access control

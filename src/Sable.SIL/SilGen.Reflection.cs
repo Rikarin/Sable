@@ -378,8 +378,12 @@ public sealed partial class SilGen {
         return name;
     }
 
-    /// <summary>A function a question about a type is answered by, made the first time it is asked.</summary>
-    string? Reflector(string question, TypeSymbol type) {
+    /// <summary>
+    ///     A function a question about a type is answered by, made the first
+    ///     time it is asked. Boxing the parts lowers a conversion of each to
+    ///     <c>any Any</c>, which wants the call's place in the source: <paramref name="site" />.
+    /// </summary>
+    string? Reflector(string question, TypeSymbol type, (SyntaxNode At, SourceText Text)? site = null) {
         if (_reflectors.TryGetValue((question, type), out var known)) {
             return known;
         }
@@ -393,7 +397,7 @@ public sealed partial class SilGen {
             name = $"$reflect.{question}${Sanitise(type.ToDisplayString())}${n}";
         }
 
-        var function = new SilFunction(name, ReflectorType(question, lowered));
+        var function = new SilFunction(name, ReflectorType(question, lowered, BoxesType()));
         _reflectors[(question, type)] = name;
         _module.Add(function);
 
@@ -408,19 +412,77 @@ public sealed partial class SilGen {
                 ForEachArm(s, value, type, shape, arm => s.Emit(new ReturnInst(s.Text(arm.Case ?? ""))));
                 break;
             default:
-                SynthesiseParts(s, value, type, shape, question);
+                SynthesiseParts(s, value, type, shape, question, site);
                 break;
         }
 
         return name;
     }
 
-    static FunctionType ReflectorType(string question, SilType lowered) =>
+    static FunctionType ReflectorType(string question, SilType lowered, SilType? boxes) =>
         question switch {
             "describe" => new([lowered, SilType.Int], SilType.String),
             "case" => new([lowered], SilType.String),
+            "boxes" when boxes is not null => new([lowered], boxes),
             _ => new([lowered], new ArrayType(SilType.String)),
         };
+
+    /// <summary><c>Reflect.fieldValues</c>'s result, <c>(any Any)?[&gt;..]</c>, as Sable.Core declares it.</summary>
+    ArrayTypeSymbol? BoxesTypeSymbol() =>
+        Core.Module.GetType("Reflect")?.GetMembers("fieldValues").OfType<FunctionSymbol>().FirstOrDefault()?.ReturnType as ArrayTypeSymbol;
+
+    SilType? BoxesType() => BoxesTypeSymbol() is { } boxes ? Lower(boxes) : null;
+
+    /// <summary>
+    ///     What no <c>any Any</c> holds: a value moved rather than copied, a
+    ///     view, a reference, a function, a hidden type, raw storage.
+    /// </summary>
+    static bool Unboxable(TypeSymbol type, SilType lowered) =>
+        IsMoveOnly(lowered)
+        || type is OpaqueTypeSymbol or ReferenceTypeSymbol or FunctionTypeSymbol or MetatypeTypeSymbol or ErrorTypeSymbol or TypeParameterSymbol
+            or ArrayTypeSymbol { ArrayKind: ArrayKind.Slice }
+        || lowered == SilType.Region || lowered == SilType.Object || lowered is OpaqueType or AddressType or FunctionType or ThickFunctionType
+        || type is OptionalTypeSymbol { UnderlyingType: var wrapped } && lowered is EnumType { Cases: [.., (_, { } payload)] } && Unboxable(wrapped, payload);
+
+    /// <summary>
+    ///     The function that puts a value of the type in an <c>any Any</c>:
+    ///     <c>return value</c> with the conversion, lowered as the program's
+    ///     own would be. It borrows the value and gives the box.
+    /// </summary>
+    string? Boxer(TypeSymbol type, ExistentialTypeSymbol anyAny, (SyntaxNode At, SourceText Text) site) {
+        if (_reflectors.TryGetValue(("box", type), out var known)) {
+            return known;
+        }
+
+        var symbol = FunctionSymbol.SynthesizedClosure(Core.Module, "value", type, ParameterModifier.None, anyAny);
+        if (SignatureOf(symbol, site.At, TypeSubstitution.Empty) is not { } signature) {
+            return null;
+        }
+
+        var name = $"$reflect.box${Sanitise(type.ToDisplayString())}";
+        for (var n = 2; _module.Find(name) is not null; n++) {
+            name = $"$reflect.box${Sanitise(type.ToDisplayString())}${n}";
+        }
+
+        var function = new SilFunction(name, signature);
+        _reflectors[("box", type)] = name;
+        var at = site.At;
+        var boxed = new BoundConversion(at, anyAny, new BoundParameterAccess(at, symbol.Parameters[0]), ConversionKind.Existential);
+        new FunctionLowering(this, symbol, function, site.Text, TypeSubstitution.Empty).Lower(new BoundBlock(at, [], [new BoundReturn(at, boxed)]));
+        function.RemoveUnreachableBlocks();
+        _module.Add(function);
+        return name;
+    }
+
+    /// <summary>A part in a box, owned, as <c>(any Any)?</c>: none for one no box holds.</summary>
+    SilValue BoxPart(Synthesis s, SilValue value, TypeSymbol type, EnumType optional, ExistentialTypeSymbol anyAny, (SyntaxNode At, SourceText Text) site) {
+        if (Unboxable(type, value.Type) || Boxer(type, anyAny, site) is not { } boxer || _module.Find(boxer) is not { } function) {
+            return s.Emit(new EnumInst(optional, optional.CaseIndex("None"), null));
+        }
+
+        var boxed = s.Emit(new ApplyInst(s.Emit(new FunctionRefInst(boxer, function.Type)), function.Type.Result, value));
+        return s.Emit(new EnumInst(optional, optional.CaseIndex("Some"), boxed));
+    }
 
     /// <summary>A part written out, owned: scalars in place, anything else by its own describing function.</summary>
     SilValue DescribePart(Synthesis s, SilValue value, TypeSymbol type, SilValue depth) {
@@ -453,7 +515,7 @@ public sealed partial class SilGen {
 
         // An optional is no deeper than what it holds.
         var deeper = type is OptionalTypeSymbol ? depth : s.Emit(new BuiltinInst("add_Int", SilType.Int, depth, s.Int(1)));
-        var callee = s.Emit(new FunctionRefInst(describe, ReflectorType("describe", lowered)));
+        var callee = s.Emit(new FunctionRefInst(describe, ReflectorType("describe", lowered, null)));
         return s.Emit(new ApplyInst(callee, SilType.String, value, deeper));
     }
 
@@ -595,19 +657,33 @@ public sealed partial class SilGen {
         });
     }
 
-    /// <summary>The names, types or descriptions of a value's parts, as an array of strings.</summary>
-    void SynthesiseParts(Synthesis s, SilValue value, TypeSymbol type, Shape shape, string question) {
-        var strings = new ArrayType(SilType.String);
+    /// <summary>
+    ///     The names, types or descriptions of a value's parts, as an array of
+    ///     strings; or, for <c>boxes</c>, the parts themselves, each in an
+    ///     <c>any Any</c> where one holds it.
+    /// </summary>
+    void SynthesiseParts(Synthesis s, SilValue value, TypeSymbol type, Shape shape, string question, (SyntaxNode At, SourceText Text)? site) {
         var zero = s.Int(0);
+        var result = (ArrayType)s.Function.Type.Result;
+        var boxes = question == "boxes" && site is { } where && result.Element is EnumType optional
+            && BoxesTypeSymbol() is { ElementType: OptionalTypeSymbol { UnderlyingType: ExistentialTypeSymbol anyAny } }
+            ? (Optional: optional, AnyAny: anyAny, Site: where)
+            : default;
+
+        // A part borrowed: its name, its type, itself boxed, or it described.
+        SilValue Part(SilValue item, TypeSymbol of, Func<SilValue> name) =>
+            question switch {
+                "names" => name(),
+                "types" => s.Text(of.ToDisplayString()),
+                "boxes" => BoxPart(s, item, of, boxes.Optional, boxes.AnyAny, boxes.Site),
+                _ => DescribePart(s, item, of, zero),
+            };
+
         if (shape is Shape.Array) {
             var element = ((ArrayTypeSymbol)type).ElementType;
-            var slot = s.Slot(strings, s.Emit(new BuiltinInst("array_empty", strings)));
+            var slot = s.Slot(result, s.Emit(new BuiltinInst("array_empty", result)));
             s.Loop(value, (index, item) => {
-                var part = question switch {
-                    "names" => s.Emit(new BuiltinInst("string_from_Int", SilType.String, index)),
-                    "types" => s.Text(element.ToDisplayString()),
-                    _ => DescribePart(s, item, element, zero),
-                };
+                var part = Part(item, element, () => s.Emit(new BuiltinInst("string_from_Int", SilType.String, index)));
                 s.Emit(new BuiltinInst("array_append", SilType.Unit, slot, part));
             });
             s.Emit(new ReturnInst(s.Close(slot)));
@@ -618,13 +694,9 @@ public sealed partial class SilGen {
         if (shape is Shape.Dictionary) {
             var key = ((NamedTypeSymbol)type).TypeArguments[0];
             var element = ((NamedTypeSymbol)type).TypeArguments[1];
-            var slot = s.Slot(strings, s.Emit(new BuiltinInst("array_empty", strings)));
+            var slot = s.Slot(result, s.Emit(new BuiltinInst("array_empty", result)));
             EachEntry(s, value, (_, entryKey, item) => {
-                var part = question switch {
-                    "names" => DescribePart(s, entryKey, key, zero),
-                    "types" => s.Text(element.ToDisplayString()),
-                    _ => DescribePart(s, item, element, zero),
-                };
+                var part = Part(item, element, () => DescribePart(s, entryKey, key, zero));
                 s.Emit(new BuiltinInst("array_append", SilType.Unit, slot, part));
             });
             s.Emit(new ReturnInst(s.Close(slot)));
@@ -632,14 +704,20 @@ public sealed partial class SilGen {
         }
 
         ForEachArm(s, value, type, shape, arm => {
-            var slot = s.Slot(strings, s.Emit(new BuiltinInst("array_empty", strings)));
+            var slot = s.Slot(result, s.Emit(new BuiltinInst("array_empty", result)));
             foreach (var part in arm.Parts) {
-                var text = question switch {
-                    "names" => s.Text(part.Name),
-                    "types" => s.Text(part.Type.ToDisplayString()),
-                    _ => DescribePart(s, part, zero),
-                };
-                s.Emit(new BuiltinInst("array_append", SilType.Unit, slot, text));
+                SilValue made;
+                if (question is "names" or "types") {
+                    made = Part(value, part.Type, () => s.Text(part.Name));
+                } else {
+                    var (read, owned) = part.Read(s);
+                    made = Part(read, part.Type, () => s.Text(part.Name));
+                    if (owned) {
+                        s.Emit(new DestroyValueInst(read));
+                    }
+                }
+
+                s.Emit(new BuiltinInst("array_append", SilType.Unit, slot, made));
             }
 
             s.Emit(new ReturnInst(s.Close(slot)));
@@ -887,7 +965,8 @@ public sealed partial class SilGen {
                 "caseName" => "case",
                 "fieldNames" => "names",
                 "fieldTypeNames" => "types",
-                "fieldValues" => "values",
+                "fieldDescriptions" => "values",
+                "fieldValues" => "boxes",
                 _ => null,
             };
 
@@ -905,6 +984,7 @@ public sealed partial class SilGen {
                 return question switch {
                     "describe" => Emit(new StringLiteralInst("()")),
                     "case" => Emit(new StringLiteralInst("")),
+                    "boxes" when LowerType(call.Type) is { } boxes => Emit(new BuiltinInst("array_empty", boxes)),
                     _ => Emit(new BuiltinInst("array_empty", new ArrayType(SilType.String))),
                 };
             }
@@ -913,12 +993,12 @@ public sealed partial class SilGen {
                 return null;
             }
 
-            if (generator.Reflector(question, type) is not { } reflector) {
+            if (generator.Reflector(question, type, (call.Syntax, source)) is not { } reflector) {
                 End(value);
                 return Missing(call, $"reflecting on '{type.ToDisplayString()}'");
             }
 
-            var signature = ReflectorType(question, value.Type);
+            var signature = ReflectorType(question, value.Type, generator.BoxesType());
             var arguments = question == "describe"
                 ? new[] { value, Emit(new IntegerLiteralInst(SilType.Int, 0)) }
                 : [value];

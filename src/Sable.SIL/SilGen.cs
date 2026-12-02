@@ -9746,7 +9746,7 @@ public sealed partial class SilGen {
                 return Missing(part, $"interpolating a value of type '{part.Type.ToDisplayString()}'");
             }
 
-            var signature = ReflectorType("describe", borrowed.Type);
+            var signature = ReflectorType("describe", borrowed.Type, null);
             var described = Emit(new ApplyInst(Emit(new FunctionRefInst(describer, signature)), SilType.String, borrowed, Emit(new IntegerLiteralInst(SilType.Int, 0))));
             End(borrowed);
             return described;

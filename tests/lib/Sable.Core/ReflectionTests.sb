@@ -1,0 +1,157 @@
+module ReflectionTests
+
+// Mirror, Reflect and TypeInfo (Sable.Core), tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Core
+
+import Sable.Testing
+
+class Node {
+    var v = 1
+}
+
+struct Point {
+    var x: Int
+    var label: String
+    var node: Node
+    var maybe: Int?
+    var f: (Int) -> Int
+}
+
+union Shape {
+    Circle(radius: F64)
+    Pair(Int, String)
+    Empty
+}
+
+struct Route: Attribute {
+    let path: String
+
+    init(_ path: String) { self.path = path }
+}
+
+struct Version: Attribute {
+    let number: Int
+
+    init(_ number: Int) { self.number = number }
+}
+
+@reflectable
+@Route("/users")
+@Route("/people")
+struct Users {
+    public var count: Int
+}
+
+@reflectable
+struct Bare { }
+
+fn point() -> Point => Point { x: 3, label: "p", node: Node(), maybe: 4, f: { $0 + 1 } }
+
+@test
+fn aMirrorGivesEachPartAsItselfAndWrittenOut() {
+    let mirror = Mirror(of: point())
+    assertEqual(mirror.typeName, "Point")
+    assertEqual(mirror.kind, "struct")
+    assertEqual(mirror.count, 5)
+    assert(mirror.caseName == none)
+    let x = mirror.field(named: "x")!
+    assertEqual(x.typeName, "Int")
+    assertEqual(x.description, "3")
+    assertEqual(x.value as? Int ?? -1, 3)
+    assertEqual(mirror.field(named: "label")!.value as? String ?? "", "p")
+    assertEqual(mirror.field(named: "label")!.description, "\"p\"")
+    assertEqual((mirror.field(named: "node")!.value as? Node)!.v, 1)
+    if let held = mirror.field(named: "maybe")!.value, let inner = held as? Int? {
+        assertEqual(inner ?? -2, 4)
+    } else {
+        fail("an optional part is boxed as itself")
+    }
+
+    // No box holds a function.
+    assert(mirror.field(named: "f")!.value == none)
+    assert(mirror.field(named: "missing") == none)
+}
+
+@test
+fn aMirrorOfAUnionACollectionOrAScalar() {
+    let circle = Mirror(of: Shape.Circle(radius: 2.5))
+    assertEqual(circle.kind, "union")
+    assertEqual(circle.caseName ?? "", "Circle")
+    assertEqual(circle.fields[0].value as? F64 ?? 0.0, 2.5)
+    assertEqual(circle.description, "Shape.Circle(radius: 2.5)")
+    assertEqual(Mirror(of: Shape.Pair(1, "z")).fields[1].value as? String ?? "", "z")
+    assertEqual(Mirror(of: Shape.Empty).count, 0)
+    assertEqual(Mirror(of: [5, 6]).fields[1].value as? Int ?? 0, 6)
+    assertEqual(Mirror(of: ["k": 7]).fields[0].value as? Int ?? 0, 7)
+    assertEqual(Mirror(of: ["k": 7]).fields[0].name, "\"k\"")
+    assertEqual(Mirror(of: (1, "t")).fields[1].value as? String ?? "", "t")
+    assertEqual(Mirror(of: 3).count, 0)
+    assertEqual(Mirror(of: ()).description, "()")
+}
+
+@test
+fn reflectAnswersForAnyValue() {
+    assertEqual(Reflect.fieldValues(point()).count, 5)
+    assertEqual(Reflect.fieldDescriptions(point())[0], "3")
+    assertEqual(Reflect.fieldNames(Shape.Pair(1, "z")), ["0", "1"])
+    assertEqual(Reflect.fieldValues(()).count, 0)
+}
+
+@test
+fn typedAttributesAreRead() {
+    let info = TypeInfo.of(Users.self)
+    assertEqual(info.attribute(of: Route.self)?.path ?? "", "/users")
+    assertEqual(info.attributes(of: Route.self).map { $0.path }, ["/users", "/people"])
+    assert(info.attribute(of: Version.self) == none)
+    assert(TypeInfo.of(Bare.self).attribute(of: Route.self) == none)
+    assert(info.hasAttribute("Route") && info.field(named: "count") != none)
+}
+
+@reflectable
+@derive(Equatable)
+struct Account: Equatable {
+    public var owner: String
+    let id: Int
+
+    public init(owner: String, id: Int) {
+        self.owner = owner
+        self.id = id
+    }
+
+    public mutating fn rename(to name: String) { owner = name }
+
+    static fn blank() -> Account => Account(owner: "", id: 0)
+}
+
+@reflectable
+union Event {
+    Opened(at: Int)
+    Closed
+}
+
+@test
+fn aTypeInfoDescribesTheDeclaration() {
+    let info = TypeInfo.of(Account.self)
+    assertEqual(info.name, "Account")
+    assertEqual(info.kind, "struct")
+    let owner = info.field(named: "owner")!
+    assert(owner.isMutable && owner.isPublic && owner.typeName == "String")
+    let id = info.field(named: "id")!
+    assert(!id.isMutable && !id.isPublic)
+    assert(info.field(named: "missing") == none)
+    let rename = info.method(named: "rename")!
+    assert(rename.isMutating && rename.isPublic && !rename.isStatic)
+    assertEqual(rename.parameterNames, ["name"])
+    assertEqual(rename.parameterTypeNames, ["String"])
+    assert(info.method(named: "blank")!.isStatic && info.method(named: "missing") == none)
+    assert(info.conforms(to: "Equatable") && !info.conforms(to: "Hashable"))
+    assert(info.hasAttribute("reflectable") && info.hasAttribute("derive") && !info.hasAttribute("re"))
+    assert(info.attributeValues.isEmpty && info.attribute(of: Route.self) == none)
+    assertEqual(TypeInfo.of(Account(owner: "a", id: 1)).name, "Account")
+
+    let event = TypeInfo.of(Event.self)
+    assertEqual(event.kind, "union")
+    assertEqual(event.cases.map { $0.name }, ["Opened", "Closed"])
+    assertEqual(event.cases[0].fieldNames, ["at"])
+    assertEqual(event.cases[0].fieldTypeNames, ["Int"])
+}

@@ -203,7 +203,11 @@ public sealed class CallableTests {
         """;
 
     const string Expected =
-        "init(x: Int, y: Int) \n"
+        "var x: Int { get } \n"
+        + "var x: Int { set } \n"
+        + "var y: Int { get } \n"
+        + "var y: Int { set } \n"
+        + "init(x: Int, y: Int) \n"
         + "mutating fn move(by d: Int, _ twice: Bool) -> Int \n"
         + "static fn origin() -> Point \n"
         + "operator + (a: Point, b: Point) -> Point \n"
@@ -222,7 +226,7 @@ public sealed class CallableTests {
         + "! argument 1 is 'Int', and was given 'String'\n"
         + "10\n"
         + "! it is mutating: 'call(mutating:)' calls it\n"
-        + "! it is a method, called on a value: 'call(on:)' calls it\n"
+        + "! it is called on a value, and was given none: 'call(on:)' calls it\n"
         + "(0, 0)\n"
         + "(20, 0)\n"
         + "none\n"
@@ -273,6 +277,119 @@ public sealed class CallableTests {
             var separate = BuildSeparatelyAndRun(Members);
             Assert.Equal((Expected, 0), (separate.Stdout + separate.Stderr, separate.ExitCode));
         }
+    }
+
+    const string Properties = """
+            module Test
+
+            @reflectable(callable)
+            struct Point {
+                public var x: Int
+                public let y: Int
+                public private(set) var z: Int = 0
+                public var sum: Int => x + y
+                public var doubled: Int {
+                    get { return x * 2 }
+                    set { x = newValue / 2 }
+                }
+                var hidden: Int = 0
+                public var f: (Int) -> Int = { $0 }
+                public init(x: Int, y: Int) { self.x = x; self.y = y }
+            }
+
+            @reflectable(callable)
+            class Node {
+                public var label: String = "a"
+                public init() { }
+            }
+
+            @reflectable(callable)
+            actor Tally {
+                public var count: Int = 4
+                public let name: String = "t"
+                public init() { }
+            }
+
+            @reflectable(callable)
+            struct Box<T> {
+                public var item: T
+                public init(_ item: T) { self.item = item }
+            }
+
+            fn say(_ what: () throws -> any Any) {
+                do {
+                    _ = try what()
+                    print("called")
+                } catch let e as CallError {
+                    print("! \(e.description())")
+                } catch {
+                    print("other")
+                }
+            }
+
+            @main
+            fn main() async {
+                for m in Point.callableMembers() {
+                    print("\(m.name) \(m.signature) \(m.kind == .Getter) \(m.kind == .Setter) \(m.isMutating) \(m.isCallable ? "" : m.refusal!)")
+                }
+                var p: any Any = Point(x: 1, y: 2)
+                print(try! Point.callable("x")!.call(on: p) as! Int)
+                _ = try! Point.callable("x", kind: .Setter)!.call(mutating: &p, 10)
+                print("\((p as! Point).x) \(try! Point.callable("sum")!.call(on: p) as! Int)")
+                _ = try! Point.callable("doubled", kind: .Setter)!.call(mutating: &p, 40)
+                print("\((p as! Point).x) \(Point.callable("y", kind: .Setter) == none) \(Point.callable("hidden") == none)")
+                say { try Point.callable("x", kind: .Setter)!.call(mutating: &p, "s") }
+                say { try Point.callable("x", kind: .Setter)!.call(on: p, 1) }
+                say { try Point.callable("x")!.call() }
+                say { try Point.callable("f")!.call(on: p) }
+                let n: any Any = Node()
+                _ = try! Node.callable("label", kind: .Setter)!.call(on: n, "b")
+                print("\(try! Node.callable("label")!.call(on: n) as! String) \(Node.callable("label", kind: .Setter)!.isMutating)")
+                let t: any Any = Tally()
+                print("\(Tally.callable("count")!.isAsync) \(Tally.callable("name")!.isAsync)")
+                print("\(try! await Tally.callable("count")!.callAsync(on: t) as! Int) \(try! Tally.callable("name")!.call(on: t) as! String)")
+                print(Tally.callable("count", kind: .Setter)!.refusal!)
+                var b: any Any = Box(3)
+                _ = try! Box<Int>.callable("item", kind: .Setter)!.call(mutating: &b, 9)
+                print(try! Box<Int>.callable("item")!.call(on: b) as! Int)
+            }
+        """;
+
+    const string PropertiesExpected =
+        "x var x: Int { get } true false false \n"
+        + "x var x: Int { set } false true true \n"
+        + "y var y: Int { get } true false false \n"
+        + "z var z: Int { get } true false false \n"
+        + "sum var sum: Int { get } true false false \n"
+        + "doubled var doubled: Int { get } true false false \n"
+        + "doubled var doubled: Int { set } false true true \n"
+        + "f var f: (Int) -> Int { get } true false false it is of type '(Int) -> Int', which 'any Any' does not hold\n"
+        + "f var f: (Int) -> Int { set } false true true it is of type '(Int) -> Int', which 'any Any' does not hold\n"
+        + "init init(x: Int, y: Int) false false false \n"
+        + "1\n"
+        + "10 12\n"
+        + "20 true true\n"
+        + "! argument 0 is 'Int', and was given 'String'\n"
+        + "! it is mutating: 'call(mutating:)' calls it\n"
+        + "! it is called on a value, and was given none: 'call(on:)' calls it\n"
+        + "! it cannot be called with boxed arguments: it is of type '(Int) -> Int', which 'any Any' does not hold\n"
+        + "b false\n"
+        + "true false\n"
+        + "4 t\n"
+        + "it is isolated to its actor, whose own code alone writes it\n"
+        + "9\n";
+
+    /// <summary>
+    ///     A public property is read and written by reflection (#75): its
+    ///     getter, and its setter where that is public too; a value's is
+    ///     mutating, an actor's 'var' is read on the actor and not written.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void PublicPropertiesAreReadAndWrittenWithBoxedValues(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        Assert.Equal(PropertiesExpected, AssertAgree(Properties).Stdout);
     }
 
     /// <summary>A program none of whose types asks holds none of it: nothing registered, no descriptor, no member kept for it.</summary>

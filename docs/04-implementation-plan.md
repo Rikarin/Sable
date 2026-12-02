@@ -1078,11 +1078,14 @@ of `@builtin` members naming no builtin, whose bodies the compiler writes, per t
 
 - `Mirror(of: value)` on any value: `typeName`, `kind` (struct, class,
   actor, union, enum, optional, tuple, array, dictionary, function,
-  existential, primitive), `caseName`, `fields` (name, type name and value,
-  described) and `description` — `Point(x: 1, y: 2)`,
+  existential, primitive), `caseName`, `fields` (name, type name, the
+  part itself as `(any Any)?` — none for a function, a reference, a view or
+  a move-only value, which no box holds — and the part described) and
+  `description` — `Point(x: 1, y: 2)`,
   `Shape.Circle(radius: 2.5)`, `[1, 2]`, `["a": 1]`, `none`. A class's
   superclass fields come first; weak and unowned fields are read without
-  keeping the object; objects are followed eight levels deep, so a cycle
+  keeping the object (the mirror's box of one keeps it while the mirror
+  lives); objects are followed eight levels deep, so a cycle
   ends in `...`. Closures, existentials, regions and `@inline_layout`
   values are named, not taken apart: `<(Int) -> Int>`.
 - `@reflectable` is a conformance to `Reflectable` (writing `: Reflectable`
@@ -1092,10 +1095,14 @@ of `@builtin` members naming no builtin, whose bodies the compiler writes, per t
   visibility), methods, initialisers and operators (signature, parameter
   names and types, return type, static/public/mutating), union and enum
   cases with their payloads, declared conformances and the attributes as
-  written; generic code reaches it through `T: Reflectable`.
+  written, and the program's own attributes as values
+  (`attributes(of: Route.self)`, `attribute(of:)` for the first); generic
+  code reaches it through `T: Reflectable`.
 - `@reflectable(callable)` (tests in
   `tests/Sable.CodeGen.Tests/CallableTests.cs`) makes the type's public
-  initialisers, methods and operators callable with boxed arguments, and
+  initialisers, methods and operators, and its public instance properties'
+  getters and public setters (`CallableKind.Getter`, `.Setter`:
+  `callable("x", kind: .Setter)`), callable with boxed arguments, and
   registers the type with the runtime, for `Type.callableMembers` and
   `Type.callableSubtypes()` (docs/06 §6.3).
 - Nothing is emitted for a type until a program reflects on it: each
@@ -1107,7 +1114,8 @@ of `@builtin` members naming no builtin, whose bodies the compiler writes, per t
 
 Deferred: a class reference is described as its static type, not the
 subclass it is; `Mirror(of:)` on `()` (a generic parameter of type `()`
-does not lower yet); computed properties; attribute payloads as values;
+does not lower yet); attributes of members (fields, methods) as values;
+static properties by reflection;
 `Runtime.lookupType` and the manifest's
 `reflect` list; `--explain-reflection` (there is no graph to print until
 metadata is emitted as data rather than code).

@@ -6,11 +6,19 @@ namespace Sable.Symbols;
 ///     initialiser, method and operator the type declares, and whose
 ///     <c>callMember</c> and <c>callMemberAsync</c> call the one of an index:
 ///     a match on it, each arm taking the arguments out of their boxes as the
-///     types the member has and calling it as code written out would.
+///     types the member has and calling it as code written out would. A
+///     public instance property is two members: its getter and, where code
+///     outside may write it, its setter.
 /// </summary>
 internal sealed partial class DerivedBodies {
-    /// <summary>A member, whether a call of it waits, and why it cannot be called, if it cannot.</summary>
-    readonly record struct CallableMember(FunctionSymbol Function, bool Waits, string? Refusal);
+    /// <summary>
+    ///     A member — a function, or a property's getter or setter — whether a
+    ///     call of it waits, and why it cannot be called, if it cannot.
+    /// </summary>
+    readonly record struct CallableMember(Symbol Member, bool Waits, string? Refusal, bool Setter = false) {
+        public FunctionSymbol? Function => Member as FunctionSymbol;
+        public FieldSymbol? Property => Member as FieldSymbol;
+    }
 
     NamedTypeSymbol CallableHelpers => compilation.GetModule("Sable.Core")!.GetType("CallableMember")!;
 
@@ -37,14 +45,66 @@ internal sealed partial class DerivedBodies {
         return [Statement(new BoundMatch(_at, core.Void, new BoundParameterAccess(_at, _function.Parameters[0]), [..arms]))];
     }
 
-    /// <summary>The public initialisers, methods and operators a type and its extensions declare, in the order declared.</summary>
-    List<CallableMember> CallableMembers(NamedTypeSymbol type, NamedTypeSymbol self) => [
-        ..type.Members.OfType<FunctionSymbol>()
-            .Where(f => f.FunctionKind is FunctionKind.Ordinary or FunctionKind.Initializer or FunctionKind.Operator
-                && f.DeclaredAccessibility == Accessibility.Public
-                && compilation.GetDerivation(f) is not { Member: DerivedMember.DescribeCallables or DerivedMember.CallMember or DerivedMember.CallMemberAsync })
-            .Select(f => new CallableMember(f, f.IsAsync || Isolated(f, type), Refusal(f, type, self))),
-    ];
+    /// <summary>
+    ///     The public initialisers, methods, operators and instance properties
+    ///     a type and its extensions declare, in the order declared: a
+    ///     property's getter, then its setter where that is public too.
+    /// </summary>
+    List<CallableMember> CallableMembers(NamedTypeSymbol type, NamedTypeSymbol self) {
+        var found = new List<CallableMember>();
+        foreach (var each in type.Members) {
+            switch (each) {
+                case FunctionSymbol f when f.FunctionKind is FunctionKind.Ordinary or FunctionKind.Initializer or FunctionKind.Operator
+                    && f.DeclaredAccessibility == Accessibility.Public
+                    && compilation.GetDerivation(f) is not { Member: DerivedMember.DescribeCallables or DerivedMember.CallMember or DerivedMember.CallMemberAsync }:
+                    found.Add(new(f, f.IsAsync || Isolated(f, type), Refusal(f, type, self)));
+                    break;
+
+                case FieldSymbol { IsStatic: false, IsConstant: false, BackedProperty: null, DeclaredAccessibility: Accessibility.Public } property:
+                    found.Add(new(property, property.IsAsyncGetter || IsolatedRead(property, type), PropertyRefusal(property, type, self, setter: false)));
+                    if (property.IsMutable && (!property.IsComputed || property.HasSetter)
+                        && (property.SetterAccessibility ?? Accessibility.Public) == Accessibility.Public) {
+                        found.Add(new(property, false, PropertyRefusal(property, type, self, setter: true), Setter: true));
+                    }
+
+                    break;
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>An actor's 'var' read from outside it: on the actor, so the read waits. Its 'let' is read where it is.</summary>
+    static bool IsolatedRead(FieldSymbol property, NamedTypeSymbol type) =>
+        type.TypeKind == TypeKind.Actor && property.IsMutable && !property.IsNonisolated;
+
+    /// <summary>Why a property's getter or setter cannot be called with boxed arguments, if it cannot.</summary>
+    string? PropertyRefusal(FieldSymbol property, NamedTypeSymbol type, NamedTypeSymbol self, bool setter) {
+        var of = TypeSubstitution.For(self).Apply(property.Type);
+        if (property.ContainingSymbol is ExtensionSymbol { IsConstrained: true }) {
+            return "its extension holds only of some instances of the type";
+        }
+
+        if (Unboxable(of)) {
+            return $"it is of type '{property.Type.ToDisplayString()}', which 'any Any' does not hold";
+        }
+
+        if (property.IsOnMainActor && !property.IsNonisolated) {
+            return "it is isolated to the main actor";
+        }
+
+        if (type.TypeKind == TypeKind.Actor && !property.IsNonisolated) {
+            if (setter) {
+                return "it is isolated to its actor, whose own code alone writes it";
+            }
+
+            if (IsolatedRead(property, type) && !Sendability.IsSendable(of)) {
+                return $"it is of type '{property.Type.ToDisplayString()}', which is not Sendable, and it is isolated to its actor";
+            }
+        }
+
+        return null;
+    }
 
     /// <summary>Whether a call from outside its actor hops: what is isolated to an actor, or to the main one.</summary>
     static bool Isolated(FunctionSymbol function, NamedTypeSymbol type) =>
@@ -104,10 +164,26 @@ internal sealed partial class DerivedBodies {
 
     /// <summary><c>CallableMember.described("move", "mutating fn move(by d: Int)", ["d"], [Int.self], Void.self, flags, "")</c>.</summary>
     BoundExpression Describe(CallableMember member, NamedTypeSymbol self) {
-        var function = member.Function;
         var members = TypeSubstitution.For(self);
         BoundExpression TypeValue(TypeSymbol type) => new BoundConversion(_at, core.Type, new BoundMetatype(_at, members.Apply(type)), ConversionKind.Identity);
 
+        if (member.Property is { } property) {
+            // 'var count: Int { get }', and its setter 'var count: Int { set }', given 'newValue'.
+            var of = members.Apply(property.Type);
+            var callableProperty = member.Refusal is null;
+            var propertyFlags = (member.Setter && !self.IsReferenceType ? 2 : 0) | (member.Waits ? 4 : 0) | (member.Setter ? 128 : 64);
+            return Helper("described", [], [
+                Literal(property.Name),
+                Literal($"var {property.Name}: {of.ToDisplayString()} {{ {(member.Setter ? "set" : "get")} }}"),
+                new BoundArray(_at, new ArrayTypeSymbol(core.String, ArrayKind.Grow), member.Setter ? [Literal("newValue")] : []),
+                new BoundArray(_at, new ArrayTypeSymbol(core.Type, ArrayKind.Grow), callableProperty && member.Setter ? [TypeValue(of)] : []),
+                TypeValue(callableProperty && !member.Setter ? of : core.Void),
+                Literal((long)propertyFlags),
+                Literal(member.Refusal ?? ""),
+            ]);
+        }
+
+        var function = member.Function!;
         var isInitializer = function.FunctionKind == FunctionKind.Initializer;
         var flags = (function.IsStatic || function.FunctionKind == FunctionKind.Operator ? 1 : 0)
             | (function.IsMutating ? 2 : 0)
@@ -152,7 +228,11 @@ internal sealed partial class DerivedBodies {
     ///     a mutating one's receiver is a local of its own, put back.
     /// </summary>
     BoundBlock CallArm(CallableMember member, NamedTypeSymbol self) {
-        var function = member.Function;
+        if (member.Property is { } property) {
+            return PropertyArm(member, property, self);
+        }
+
+        var function = member.Function!;
         var members = TypeSubstitution.For(self);
         var boxed = _function.Parameters[1];
         var statements = new List<BoundStatement>();
@@ -201,6 +281,46 @@ internal sealed partial class DerivedBodies {
         }
 
         statements.Add(new BoundReturn(_at, value));
+        return new BoundBlock(_at, [..locals], [..statements]);
+    }
+
+    /// <summary>
+    ///     <c>return CallableMember.boxed(try CallableMember.receiver(receiver, S.self).count)</c>;
+    ///     a setter assigns the argument taken out of its box, and puts a
+    ///     value's receiver back.
+    /// </summary>
+    BoundBlock PropertyArm(CallableMember member, FieldSymbol property, NamedTypeSymbol self) {
+        var of = TypeSubstitution.For(self).Apply(property.Type);
+        var boxed = _function.Parameters[1];
+        var putBack = member.Setter && !self.IsReferenceType;
+        var locals = new List<LocalSymbol>();
+        var statements = new List<BoundStatement>();
+
+        LocalSymbol Keep(string name, TypeSymbol type, BoundExpression value, bool isMutable = false) {
+            var local = new LocalSymbol(name, _function, null, isMutable) { TypeResolver = () => type };
+            locals.Add(local);
+            statements.Add(new BoundLocalDeclaration(_at, local, value));
+            return local;
+        }
+
+        var receiver = Keep("receiver", self, Try(Helper("receiver", [self], [new BoundParameterAccess(_at, boxed), new BoundMetatype(_at, self)])), putBack);
+        BoundExpression access = new BoundFieldAccess(_at, Local(receiver), property, of);
+        if (!member.Setter) {
+            if (member.Waits) {
+                access = new BoundUnaryOperator(_at, of, UnaryOperatorKind.Await, access);
+            }
+
+            statements.Add(new BoundReturn(_at, Helper("boxed", [of], [Local(Keep("result", of, access))])));
+            return new BoundBlock(_at, [..locals], [..statements]);
+        }
+
+        var value = Keep("value", of, Try(Helper("argument", [of], [new BoundParameterAccess(_at, _function.Parameters[2]), Literal(0L), new BoundMetatype(_at, of)])));
+        statements.Add(Statement(new BoundAssignment(_at, access, Local(value))));
+        if (putBack) {
+            statements.Add(Statement(new BoundAssignment(_at, new BoundParameterAccess(_at, boxed), Helper("boxed", [self], [Local(receiver)]))));
+        }
+
+        statements.Add(new BoundReturn(_at, Helper("nothing", [], [])));
         return new BoundBlock(_at, [..locals], [..statements]);
     }
 

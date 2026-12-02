@@ -1,3 +1,4 @@
+using Sable.Syntax;
 using static Sable.CodeGen.Tests.Programs;
 
 namespace Sable.CodeGen.Tests;
@@ -12,6 +13,52 @@ public sealed class ReflectionTests {
     static void Prints(string expected, string declarations, string body) =>
         Assert.Equal(expected, AssertAgree(Program(declarations, body)).Stdout);
 
+    /// <summary>
+    ///     Each part is also there as itself, in an <c>any Any</c> (#75): of a
+    ///     struct, a class, a union case, a tuple, an array and a dictionary;
+    ///     none for a function, which no box holds.
+    /// </summary>
+    [Fact]
+    public void AMirrorGivesEachPartAsAValueOfItsType() =>
+        Prints(
+            "3 p a 1 4 true\nz 2.5 6 7 t\n0 0\n",
+            """
+            class Node { var v: Int = 1 }
+            struct Point {
+                var x: Int
+                var label: String
+                var tags: String[>..]
+                var node: Node
+                var maybe: Int?
+                var f: (Int) -> Int
+            }
+            union Shape {
+                Circle(radius: F64)
+                Pair(Int, String)
+                Empty
+            }
+            """,
+            """
+                let m = Mirror(of: Point { x: 3, label: "p", tags: ["a"], node: Node(), maybe: 4, f: { $0 } })
+                let x = m.field(named: "x")!.value as? Int ?? -1
+                let label = m.field(named: "label")!.value as? String ?? "?"
+                let tags = m.field(named: "tags")!.value as? String[>..] ?? []
+                let node = m.field(named: "node")!.value as? Node
+                var maybe = -1
+                if let held = m.field(named: "maybe")!.value, let inner = held as? Int? {
+                    maybe = inner ?? -2
+                }
+                print("\(x) \(label) \(tags[0]) \(node!.v) \(maybe) \(m.field(named: "f")!.value == none)")
+                let pair = Mirror(of: Shape.Pair(1, "z")).fields[1].value as? String ?? "?"
+                let radius = Mirror(of: Shape.Circle(radius: 2.5)).fields[0].value as? F64 ?? 0.0
+                let element = Mirror(of: [5, 6]).fields[1].value as? Int ?? 0
+                let entry = Mirror(of: ["k": 7]).fields[0].value as? Int ?? 0
+                let second = Mirror(of: (1, "t")).fields[1].value as? String ?? "?"
+                print("\(pair) \(radius) \(element) \(entry) \(second)")
+                print("\(Mirror(of: Shape.Empty).fields.count) \(Mirror(of: 3).fields.count)")
+            """
+        );
+
     [Fact]
     public void AMirrorShowsAStructsTypeFieldsAndValues() =>
         Prints(
@@ -22,11 +69,11 @@ public sealed class ReflectionTests {
                 print("\(m.typeName) \(m.kind) \(m.count)")
                 print(m.description)
                 for f in m.fields {
-                    print("\(f.name): \(f.typeName) = \(f.value)")
+                    print("\(f.name): \(f.typeName) = \(f.description)")
                 }
                 print(m.caseName ?? "none")
                 if let y = m.field(named: "y") {
-                    print(y.value)
+                    print(y.description)
                 }
                 if m.field(named: "z") == none {
                     print("missing")
@@ -52,17 +99,17 @@ public sealed class ReflectionTests {
             """
                 let c = Mirror(of: Shape.Circle(radius: 2.5))
                 print(c.description)
-                print("\(c.caseName ?? "") \(c.fields[0].name) \(c.fields[0].typeName) \(c.fields[0].value)")
+                print("\(c.caseName ?? "") \(c.fields[0].name) \(c.fields[0].typeName) \(c.fields[0].description)")
                 let r = Mirror(of: Shape.Rect(3, 4))
                 print(r.description)
-                print("\(r.fields[0].name)=\(r.fields[0].value) \(r.fields[1].name)=\(r.fields[1].value)")
+                print("\(r.fields[0].name)=\(r.fields[0].description) \(r.fields[1].name)=\(r.fields[1].description)")
                 let e = Mirror(of: Shape.Empty)
                 print("\(e.description) \(e.count)")
                 let g = Mirror(of: Color.Green)
                 print("\(g.description) \(g.caseName ?? "") \(g.kind)")
                 let present: Int? = 7
                 let s = Mirror(of: present)
-                print("\(s.caseName ?? "") \(s.fields[0].value)")
+                print("\(s.caseName ?? "") \(s.fields[0].description)")
                 let nothing: Int? = none
                 let n = Mirror(of: nothing)
                 print("\(n.caseName ?? "") \(n.count) \(n.description)")
@@ -156,7 +203,7 @@ public sealed class ReflectionTests {
                 print(Reflect.describe(a))
                 b.next = none
                 let m = Mirror(of: list)
-                print("\(m.kind) \(m.fields[1].typeName) \(m.fields[1].value)")
+                print("\(m.kind) \(m.fields[1].typeName) \(m.fields[1].description)")
             """
         );
 
@@ -188,8 +235,8 @@ public sealed class ReflectionTests {
                 var ann: Person? = Person(name: "ann")
                 d.owner = ann
                 print(Reflect.describe(d))
-                let m = Mirror(of: d)
-                print("\(m.fields[0].name) \(m.fields[1].name) \(m.fields[2].name)")
+                // The mirror holds what it read: once it is gone, so is its hold.
+                print(Mirror(of: d).fields.map { $0.name }.joined(separator: " "))
                 ann = none
                 print(Reflect.describe(d))
             """
@@ -324,7 +371,7 @@ public sealed class ReflectionTests {
                 let h = Holder(f: { x in x + 1 }, n: Dog(), c: 'z', u: 7, g: 1.5)
                 print(Reflect.describe(h))
                 let n = Mirror(of: h).fields[1]
-                print("\(n.name) \(n.typeName) \(n.value)")
+                print("\(n.name) \(n.typeName) \(n.description)")
                 let o = Owner(label: "o")
                 print(Reflect.describe(Pet(owner: o)))
                 print("\(Reflect.kind(h.f)) \(Reflect.kind(h.n))")
@@ -475,4 +522,51 @@ public sealed class ReflectionTests {
                 print(plain())
             """
         );
+
+    /// <summary>
+    ///     <c>attribute(of:)</c> gives the first of a type, or none (#75); an
+    ///     attribute declared in a body serves a type declared there, checked
+    ///     once the body declares both, and one there is not is still an error.
+    /// </summary>
+    [Fact]
+    public void TheFirstAttributeOfATypeIsGivenAndOneDeclaredInABodyIsFound() =>
+        Prints(
+            "/users none\n/local\n",
+            """
+            struct Route: Attribute {
+                var path: String
+            }
+
+            struct Unused: Attribute { }
+
+            @reflectable
+            @Route("/users")
+            @Route("/people")
+            struct Users { }
+            """,
+            """
+                let info = TypeInfo.of(Users.self)
+                print("\(info.attribute(of: Route.self)?.path ?? "none") \(info.attribute(of: Unused.self) == none ? "none" : "some")")
+                struct Here: Attribute {
+                    let path: String
+                    init(_ path: String) { self.path = path }
+                }
+
+                @reflectable
+                @Here("/local")
+                struct Local { }
+
+                print(TypeInfo.of(Local.self).attribute(of: Here.self)?.path ?? "none")
+            """
+        );
+
+    [Fact]
+    public void AnAttributeOnATypeInABodyThatIsNoneIsAnError() {
+        var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(Program("", """
+                @reflectable
+                @Nowhere("/x")
+                struct Local { }
+            """), "test.sb"))]);
+        Assert.Contains(result.Errors, static e => e.Contains("there is no attribute '@Nowhere'", StringComparison.Ordinal));
+    }
 }

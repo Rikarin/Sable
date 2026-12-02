@@ -1377,8 +1377,13 @@ public sealed partial class LlvmEmitter {
     // Value witnesses and metadata
     // =======================================================================
 
-    /// <summary>The bytes of the header every counted object starts with (docs/06 §6.2).</summary>
-    const int ObjectHeaderSize = 16;
+    /// <summary>
+    ///     The bytes of the header every counted object starts with (docs/06
+    ///     §6.2), <c>%SableObjectHeader</c>: its metadata's pointer and two
+    ///     32-bit words — 16 bytes, but 12 where a pointer is 4 (wasm32), as
+    ///     the runtime's <c>sizeof(SableObject)</c> is there (#483).
+    /// </summary>
+    static int ObjectHeaderSize => PointerBytes + 8;
 
     /// <summary>A class's fields and where each is in an object, past the header — as <see cref="ObjectType" /> lays them out.</summary>
     static IEnumerable<(string Name, SilType Type, int Offset)> ObjectFields(ClassType type) {

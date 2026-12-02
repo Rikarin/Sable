@@ -1066,7 +1066,8 @@ public sealed partial class LlvmEmitter {
             if (builtin.Name.StartsWith("witness_generic:", StringComparison.Ordinal)) {
                 var index = int.Parse(builtin.Name["witness_generic:".Length..], CultureInfo.InvariantCulture);
                 var slot = Fresh();
-                Line($"{slot} = getelementptr inbounds i8, ptr {operands[0]}, i64 {WitnessTableEntries + 8 * index}");
+                // The requirements are pointers: 4 bytes each on wasm32 (#483).
+                Line($"{slot} = getelementptr inbounds i8, ptr {operands[0]}, i64 {WitnessTableEntries + PointerBytes * index}");
                 Line($"{Result()} = load ptr, ptr {slot}");
                 return true;
             }

@@ -60,6 +60,58 @@ public sealed class WasiTests {
         Assert.Equal("7 true wasi wasm32 32\n", stdout);
     }
 
+    /// <summary>
+    ///     A requirement past the first, called through an existential, and the
+    ///     value in the existential's box: on wasm32 a witness table's entries
+    ///     are 4 bytes apart and an object's header is 12 bytes, not 8 and 16
+    ///     (#483, where SharedStoreTests called a witness from the wrong entry).
+    /// </summary>
+    [Theory]
+    [InlineData("wasm32-wasi")]
+    [InlineData(Threads)]
+    public void AnExistentialCallsItsWitnessesAndReachesItsValue(string triple) {
+        if (!CanRun) {
+            return;
+        }
+
+        var (stdout, stderr, exitCode) = BuildAndRun(triple, """
+            module Main
+
+            final class Held {
+                let n: Int
+                init(_ n: Int) { self.n = n }
+            }
+
+            protocol Keeper {
+                fn name() -> String
+                mutating fn keep(_ held: Held)
+                fn kept() -> Held?
+            }
+
+            struct Plain: Keeper {
+                var held: Held?
+                fn name() -> String { return "plain" }
+                mutating fn keep(_ held: Held) { self.held = held }
+                fn kept() -> Held? { return held }
+            }
+
+            final class Box {
+                var keeper: any Keeper = Plain { held: none }
+            }
+
+            fn main() {
+                var local: any Keeper = Plain { held: none }
+                local.keep(Held(1))
+                let box = Box()
+                let empty = box.keeper.kept() == none
+                box.keeper.keep(Held(2))
+                print("\(local.name()) \(local.kept()!.n) \(empty) \(box.keeper.kept()!.n)")
+            }
+            """);
+        Assert.True(exitCode == 0, stderr);
+        Assert.Equal("plain 1 true 2\n", stdout);
+    }
+
     /// <summary>Tasks, a sleep and blocking work: on the one thread, in the order a single executor runs them, or on WASI's threads.</summary>
     [Theory]
     [InlineData("wasm32-wasi")]

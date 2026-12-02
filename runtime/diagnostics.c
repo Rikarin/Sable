@@ -136,6 +136,107 @@ void sable_diagnostics_event(const SableString *fields) {
 }
 
 #if SABLE_RUNTIME_STANDARD
+// ---- Samples ---------------------------------------------------------------
+
+// While a trace asks for them ("trace-start <microseconds>"), a thread of
+// its own takes the frames of every other thread every so often
+// (each_thread_frames, as the watchdog does) and keeps them as addresses:
+// "sample", the time in microseconds, and the frames, the innermost first,
+// in hexadecimal, tab-separated. They are named once each as the trace
+// stops ("frame", the address, its name). Every thread is sampled, waiting
+// or not: what each is in, by the clock.
+static Buffer samples;
+static int64_t sample_interval;
+static int64_t samplers; // the sampler threads that have not yet seen tracing stop
+enum { SAMPLES_MOST = 64 << 20 };
+
+static void sample_told(void **frames, int count) {
+    char text[40];
+    Buffer line = { 0 };
+    snprintf(text, sizeof text, "sample\t%lld", (long long)(sable_time_monotonic() / 1000));
+    buffer_text(&line, text);
+    for (int i = 0; i < count; i++) {
+        snprintf(text, sizeof text, "\t%llx", (unsigned long long)(uintptr_t)frames[i]);
+        buffer_text(&line, text);
+    }
+
+    buffer_text(&line, "\n");
+    spin_lock(&events_lock);
+    if (samples.length + line.length <= SAMPLES_MOST) {
+        buffer_add(&samples, line.bytes, line.length);
+    } else {
+        events_dropped++;
+    }
+
+    spin_unlock(&events_lock);
+    free(line.bytes);
+}
+
+static void sampler_run(void *argument) {
+    (void)argument;
+    while (__atomic_load_n(&events_on, __ATOMIC_ACQUIRE)) {
+        each_thread_frames(sample_told);
+        sable_time_sleep(__atomic_load_n(&sample_interval, __ATOMIC_RELAXED) * 1000);
+    }
+
+    __atomic_sub_fetch(&samplers, 1, __ATOMIC_RELEASE);
+}
+
+// The samples kept, each frame they hold named once: "frame", the address
+// in hexadecimal and its name (name_frame's), then the samples.
+static void samples_write(Buffer *out, Buffer taken) {
+    void **seen = NULL;
+    size_t seen_count = 0, seen_capacity = 0;
+    for (size_t at = 0; at < taken.length;) {
+        char *end = memchr(taken.bytes + at, '\n', taken.length - at);
+        size_t stop = end == NULL ? taken.length : (size_t)(end - taken.bytes);
+        // The fields after the time: the frames.
+        char *field = memchr(taken.bytes + at, '\t', stop - at);
+        field = field == NULL ? NULL : memchr(field + 1, '\t', (size_t)(taken.bytes + stop - field - 1));
+        while (field != NULL && field < taken.bytes + stop) {
+            void *frame = (void *)(uintptr_t)strtoull(field + 1, NULL, 16);
+            bool known = false;
+            for (size_t i = 0; i < seen_count && !known; i++) {
+                known = seen[i] == frame;
+            }
+
+            if (!known) {
+                if (seen_count == seen_capacity) {
+                    seen_capacity = seen_capacity < 256 ? 256 : seen_capacity * 2;
+                    void **grown = realloc(seen, seen_capacity * sizeof(void *));
+                    if (grown == NULL) {
+                        break;
+                    }
+
+                    seen = grown;
+                }
+
+                seen[seen_count++] = frame;
+                char name[600];
+                name_frame(frame, name, sizeof name);
+                for (char *c = name; *c != '\0'; c++) {
+                    if (*c == '\t' || *c == '\n') {
+                        *c = ' ';
+                    }
+                }
+
+                char head[48];
+                snprintf(head, sizeof head, "frame\t%llx\t", (unsigned long long)(uintptr_t)frame);
+                buffer_text(out, head);
+                buffer_text(out, name);
+                buffer_text(out, "\n");
+            }
+
+            field = memchr(field + 1, '\t', (size_t)(taken.bytes + stop - field - 1));
+        }
+
+        at = stop + 1;
+    }
+
+    free(seen);
+    buffer_add(out, taken.bytes != NULL ? taken.bytes : "", taken.length);
+}
+
 // The events kept, taken: tracing stops.
 static Buffer events_take(void) {
     __atomic_store_n(&events_on, false, __ATOMIC_RELEASE);
@@ -198,8 +299,12 @@ static void counters_write(Buffer *out) {
 //
 //     counters      the counters, a "name value" line each; the first asks
 //                   the memory manager to count retains, releases and bytes
-//     trace-start   events kept from now on: "ok"
-//     trace-stop    the events kept since, a line of JSON each; tracing stops
+//     trace-start   events kept from now on: "ok"; with a number after it,
+//                   every thread's frames sampled every that many
+//                   microseconds too (100 at least)
+//     trace-stop    the events kept since, a line of JSON each, then the
+//                   samples' frames and the samples (samples_write);
+//                   tracing stops
 //     heap          the objects alive by type, a "type<TAB>count<TAB>name"
 //                   line each, and their bytes, or "unavailable" without
 //                   SABLE_CHECK_LEAKS (leaks.c's heap_snapshot)
@@ -240,14 +345,36 @@ static void diagnostics_answer(intptr_t connection) {
         }
 
         counters_write(&out);
-    } else if (strcmp(command, "trace-start") == 0) {
+    } else if (strncmp(command, "trace-start", 11) == 0 && (command[11] == '\0' || command[11] == ' ')) {
+        // A sampler from a trace before that has not yet seen it stop is
+        // waited for, so that one runs at a time.
+        while (__atomic_load_n(&samplers, __ATOMIC_ACQUIRE) > 0) {
+            sable_time_sleep(1000000);
+        }
+
         spin_lock(&events_lock);
         events.length = 0;
+        samples.length = 0;
         spin_unlock(&events_lock);
+        int64_t interval = command[11] == ' ' ? strtoll(command + 12, NULL, 10) : 0;
         __atomic_store_n(&events_on, true, __ATOMIC_RELEASE);
+        if (interval > 0) {
+            __atomic_store_n(&sample_interval, interval < 100 ? 100 : interval, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&samplers, 1, __ATOMIC_RELEASE);
+            if (!thread_start_sized(sampler_run, NULL, 256 * 1024)) {
+                __atomic_sub_fetch(&samplers, 1, __ATOMIC_RELEASE);
+            }
+        }
+
         buffer_text(&out, "ok\n");
     } else if (strcmp(command, "trace-stop") == 0) {
         out = events_take();
+        spin_lock(&events_lock);
+        Buffer taken = samples;
+        samples = (Buffer){ 0 };
+        spin_unlock(&events_lock);
+        samples_write(&out, taken);
+        free(taken.bytes);
     } else if (strcmp(command, "tasks") == 0) {
         tasks_write(&out);
     } else if (strcmp(command, "heap") == 0 || strcmp(command, "heap-retained") == 0) {

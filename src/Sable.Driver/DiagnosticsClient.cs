@@ -80,7 +80,7 @@ public static class DiagnosticsClient {
             json.WriteStartObject();
             json.WriteString("displayTimeUnit", "ms");
             json.WriteStartArray("traceEvents");
-            foreach (var line in events.Split('\n', StringSplitOptions.RemoveEmptyEntries)) {
+            foreach (var line in events.Split('\n', StringSplitOptions.RemoveEmptyEntries).Where(static l => l.StartsWith('{'))) {
                 using var parsed = JsonDocument.Parse(line);
                 parsed.RootElement.WriteTo(json);
             }
@@ -102,6 +102,108 @@ public static class DiagnosticsClient {
                 }
             }
 
+            json.WriteEndArray();
+            json.WriteEndObject();
+        }
+
+        return Encoding.UTF8.GetString(buffer.ToArray());
+    }
+}
+
+/// <summary>The samples of a trace's answer: each named frame, and each sample's time and frames, the innermost first.</summary>
+public sealed record TraceSamples(IReadOnlyDictionary<string, string> Frames, IReadOnlyList<(long Microseconds, IReadOnlyList<string> Frames)> Samples) {
+    /// <summary>The "frame" and "sample" lines of a "trace-stop" answer (runtime/diagnostics.c's samples_write).</summary>
+    public static TraceSamples Parse(string answer) {
+        var frames = new Dictionary<string, string>(StringComparer.Ordinal);
+        var samples = new List<(long, IReadOnlyList<string>)>();
+        foreach (var line in answer.Split('\n', StringSplitOptions.RemoveEmptyEntries)) {
+            var parts = line.Split('\t');
+            if (parts is ["frame", var address, var name]) {
+                frames[address] = name;
+            } else if (parts.Length >= 3 && parts[0] == "sample" && long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var time)) {
+                samples.Add((time, parts[2..]));
+            }
+        }
+
+        return new(frames, samples);
+    }
+
+    /// <summary>The calls a thread blocks in, waiting: a sample whose innermost frames are in one is of a thread that does nothing.</summary>
+    static readonly string[] Waits = [
+        "pthread_cond_wait", "pthread_cond_timedwait", "__psynch_cvwait", "epoll_wait", "kevent", "poll", "accept", "nanosleep", "__ulock_wait",
+        "sem_wait", "read +", "recv", "SleepConditionVariable", "WaitForSingleObject", "WaitForMultipleObjects", "NtWait", "ZwWait",
+        "NtDelayExecution", "ConnectNamedPipe", "ReadFile", "NtReadFile", "GetQueuedCompletionStatus", "NtRemoveIoCompletion",
+    ];
+
+    /// <summary>Whether a sample is of a thread waiting: one of its three innermost frames is a call that blocks.</summary>
+    public bool IsWaiting((long Microseconds, IReadOnlyList<string> Frames) sample) =>
+        sample.Frames.Take(3).Any(address => Frames.GetValueOrDefault(address) is { } name && Waits.Any(w => name.StartsWith(w, StringComparison.Ordinal)));
+
+    /// <summary>
+    ///     The samples as a speedscope file (https://www.speedscope.app): one
+    ///     sampled profile, each sample's stack from its outermost frame, each
+    ///     weighing the interval they were taken at; those of threads waiting
+    ///     left out unless <paramref name="waiting" />.
+    /// </summary>
+    public string Speedscope(long pid, long interval, bool waiting = false) {
+        var kept = Samples.Where(sample => waiting || !IsWaiting(sample)).ToList();
+        var index = new Dictionary<string, int>(StringComparer.Ordinal);
+        var names = new List<string>();
+        int Frame(string address) {
+            var name = Frames.GetValueOrDefault(address) ?? "0x" + address;
+            if (!index.TryGetValue(name, out var at)) {
+                at = names.Count;
+                index[name] = at;
+                names.Add(name);
+            }
+
+            return at;
+        }
+
+        var stacks = kept.Select(sample => sample.Frames.Reverse().Select(Frame).ToList()).ToList();
+        using var buffer = new MemoryStream();
+        using (var json = new Utf8JsonWriter(buffer)) {
+            json.WriteStartObject();
+            json.WriteString("$schema", "https://www.speedscope.app/file-format-schema.json");
+            json.WriteString("name", $"Sable program {pid}");
+            json.WriteStartObject("shared");
+            json.WriteStartArray("frames");
+            foreach (var name in names) {
+                json.WriteStartObject();
+                json.WriteString("name", name);
+                json.WriteEndObject();
+            }
+
+            json.WriteEndArray();
+            json.WriteEndObject();
+            json.WriteStartArray("profiles");
+            json.WriteStartObject();
+            json.WriteString("type", "sampled");
+            json.WriteString("name", $"every thread of {pid}");
+            json.WriteString("unit", "microseconds");
+            var start = kept.Count > 0 ? kept.Min(static s => s.Microseconds) : 0;
+            var end = kept.Count > 0 ? kept.Max(static s => s.Microseconds) : 0;
+            json.WriteNumber("startValue", start);
+            json.WriteNumber("endValue", end);
+            json.WriteStartArray("samples");
+            foreach (var stack in stacks) {
+                json.WriteStartArray();
+                foreach (var frame in stack) {
+                    json.WriteNumberValue(frame);
+                }
+
+                json.WriteEndArray();
+            }
+
+            json.WriteEndArray();
+            json.WriteStartArray("weights");
+            // Each sample stands for the time to the next of its thread: the interval.
+            foreach (var _ in kept) {
+                json.WriteNumberValue(interval);
+            }
+
+            json.WriteEndArray();
+            json.WriteEndObject();
             json.WriteEndArray();
             json.WriteEndObject();
         }

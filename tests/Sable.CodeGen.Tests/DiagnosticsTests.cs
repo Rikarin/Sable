@@ -293,6 +293,120 @@ public sealed class DiagnosticsTests {
         }
     }
 
+    /// <summary>
+    ///     A trace with samples finds where a busy program spends its time: the
+    ///     function it spins in is at the top of its thread's stack. The
+    ///     samples are taken by the program's own clock; the test asks again,
+    ///     a bounded number of times, until one has landed there.
+    /// </summary>
+    [Fact]
+    public async Task ATraceSamplesWhereTheProgramSpendsItsTime() {
+        if (!CanBuild) {
+            return;
+        }
+
+        const string Program = """
+            module Busy
+
+            import Sable.Concurrency
+
+            @inline(never)
+            fn churn(_ seed: Int) -> Int {
+                var x = seed
+                for i in 0..<10_000 {
+                    x = (x &* 6364136223846793005 &+ i) ^ (x >> 7)
+                }
+
+                return x
+            }
+
+            @main
+            fn main() {
+                let stop = Atomic<Bool>(false)
+                let reader = Thread.spawn {
+                    _ = Runtime.readLine()
+                    stop.store(true)
+                }
+
+                print("ready")
+                var total = 0
+                var round = 0
+                while !stop.load() {
+                    total = total ^ churn(round)
+                    round += 1
+                }
+
+                reader.join()
+                print(round > 0)
+            }
+            """;
+        var result = Pipeline.Compile(new SourceText(Program, "test.sb"));
+        Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+        var executable = Platform.Executable(Path.Combine(Path.GetTempPath(), $"sable-test-{Guid.NewGuid():N}"));
+        var output = Path.Combine(Path.GetTempPath(), $"sable-trace-{Guid.NewGuid():N}");
+        try {
+            Assert.True(NativeBuild.Build(result.LlvmIr!, executable, optimise: false, debug: true) is { Succeeded: true });
+            var start = new ProcessStartInfo(executable) { RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true }.Utf8();
+            start.Environment["SABLE_DIAGNOSTICS"] = "1";
+            using var process = Process.Start(start)!;
+            var errors = process.StandardError.ReadToEndAsync();
+            try {
+                Assert.Equal("ready", process.StandardOutput.ReadLine());
+                TraceSamples samples = new(new Dictionary<string, string>(), []);
+                for (var attempt = 0; attempt < 20; attempt++) {
+                    Assert.Equal("ok\n", DiagnosticsClient.Ask(process.Id, "trace-start 1000"));
+                    await Task.Delay(200);
+                    samples = TraceSamples.Parse(DiagnosticsClient.Ask(process.Id, "trace-stop"));
+                    if (samples.Samples.Any(s => s.Frames.Count > 0 && samples.Frames.GetValueOrDefault(s.Frames[0], "").Contains("churn", StringComparison.Ordinal))) {
+                        break;
+                    }
+                }
+
+                Assert.True(samples.Samples.Count > 0, "no samples");
+                Assert.Contains(samples.Samples, s => s.Frames.Count > 0 && samples.Frames.GetValueOrDefault(s.Frames[0], "").Contains("churn", StringComparison.Ordinal));
+
+                // The command writes them as speedscope's file, every frame named.
+                Assert.Equal(0, new DiagCommand().Run(["trace", process.Id.ToString(), "--duration", "0", "--sample-every", "1", "-o", output + ".json", "--samples", output + ".speedscope.json"]));
+                using var file = JsonDocument.Parse(File.ReadAllText(output + ".speedscope.json"));
+                Assert.Equal("sampled", file.RootElement.GetProperty("profiles")[0].GetProperty("type").GetString());
+            } finally {
+                process.StandardInput.WriteLine();
+                process.StandardInput.Close();
+                Assert.True(process.WaitForExit(ChildProcess.ProgramLimit), "the program did not end");
+            }
+
+            Assert.Equal("true", (await process.StandardOutput.ReadToEndAsync()).Trim());
+            Assert.Equal("", await errors);
+        } finally {
+            Platform.DeleteExecutable(executable);
+            File.Delete(output + ".json");
+            File.Delete(output + ".speedscope.json");
+        }
+    }
+
+    /// <summary>A speedscope file of samples: each stack from its outermost frame, named, weighing the interval.</summary>
+    [Fact]
+    public void SamplesAreWrittenForSpeedscope() {
+        var samples = TraceSamples.Parse("frame\ta\tmain\nframe\tb\tchurn\nsample\t10\tb\ta\nsample\t20\ta\n");
+        using var file = JsonDocument.Parse(samples.Speedscope(7, 1000));
+        var frames = file.RootElement.GetProperty("shared").GetProperty("frames").EnumerateArray().Select(static f => f.GetProperty("name").GetString()).ToList();
+        var profile = file.RootElement.GetProperty("profiles")[0];
+        var stacks = profile.GetProperty("samples").EnumerateArray().Select(s => s.EnumerateArray().Select(i => frames[i.GetInt32()]).ToList()).ToList();
+        Assert.Equal([["main", "churn"], ["main"]], stacks);
+        Assert.Equal([1000, 1000], profile.GetProperty("weights").EnumerateArray().Select(static w => w.GetInt64()));
+        Assert.Equal(10, profile.GetProperty("startValue").GetInt64());
+        Assert.Equal(20, profile.GetProperty("endValue").GetInt64());
+
+        // A thread waiting is left out, unless asked for.
+        var waiting = TraceSamples.Parse("frame\ta\tworker_main + 12\nframe\tc\tpthread_cond_wait + 529\nframe\td\t0x7f42\nsample\t10\td\tc\ta\nsample\t11\ta\n");
+        Assert.True(waiting.IsWaiting(waiting.Samples[0]));
+        Assert.False(waiting.IsWaiting(waiting.Samples[1]));
+        using var some = JsonDocument.Parse(waiting.Speedscope(7, 1000));
+        Assert.Equal(1, some.RootElement.GetProperty("profiles")[0].GetProperty("samples").GetArrayLength());
+        using var all = JsonDocument.Parse(waiting.Speedscope(7, 1000, waiting: true));
+        Assert.Equal(2, all.RootElement.GetProperty("profiles")[0].GetProperty("samples").GetArrayLength());
+    }
+
     // A line served: written to the program, and its answer read.
     static void Serve(Process process, string line) {
         process.StandardInput.WriteLine(line);

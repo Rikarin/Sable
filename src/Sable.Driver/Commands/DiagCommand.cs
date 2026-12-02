@@ -16,6 +16,7 @@ public sealed class DiagCommand : Command {
     public override string Usage => """
         usage: sable diag counters <pid> [--refresh <seconds>]
                sable diag trace <pid> [--duration <seconds>] [--interval <seconds>] [-o <file>]
+                                      [--sample-every <milliseconds>] [--samples <file>] [--all-threads]
                sable diag heap <pid> [--retained]
                sable diag tasks <pid>
 
@@ -25,7 +26,11 @@ public sealed class DiagCommand : Command {
           trace      the events its EventSources write for --duration seconds (default 10),
                      with its counters every --interval seconds (default 1), into a Chrome
                      trace file (-o, default sable-trace-<pid>.json) that Perfetto,
-                     chrome://tracing and speedscope open
+                     chrome://tracing and speedscope open; and every thread's stack every
+                     --sample-every milliseconds (default 10; 0 for none) into a speedscope
+                     file (--samples, default sable-trace-<pid>.speedscope.json), whose
+                     flame graph shows where the program spends its time: the samples of
+                     threads blocked in a wait are left out, unless --all-threads
           heap       the objects alive by type, the most first, and the bytes they take; with
                      --retained, the objects that keep the most alive (their dominator trees)
                      and the way to each from a root. The program must run with
@@ -46,8 +51,9 @@ public sealed class DiagCommand : Command {
 
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         var retained = arguments is [_, _, .., "--retained"];
-        for (var i = 2; i < arguments.Count - (retained ? 1 : 0); i += 2) {
-            if (i + 1 >= arguments.Count || arguments[i] is not ("--refresh" or "--duration" or "--interval" or "-o")) {
+        var allThreads = arguments is [_, _, .., "--all-threads"];
+        for (var i = 2; i < arguments.Count - (retained || allThreads ? 1 : 0); i += 2) {
+            if (i + 1 >= arguments.Count || arguments[i] is not ("--refresh" or "--duration" or "--interval" or "-o" or "--sample-every" or "--samples")) {
                 return BadUsage();
             }
 
@@ -59,13 +65,14 @@ public sealed class DiagCommand : Command {
 
         try {
             switch (arguments[0]) {
-                case "counters" when !retained && options.Keys.All(static k => k == "--refresh"):
+                case "counters" when !retained && !allThreads && options.Keys.All(static k => k == "--refresh"):
                     return Counters(pid, options.ContainsKey("--refresh") ? Seconds("--refresh", 1) : null);
                 case "trace" when !retained && !options.ContainsKey("--refresh"):
-                    return Trace(pid, Seconds("--duration", 10), Seconds("--interval", 1), options.GetValueOrDefault("-o") ?? $"sable-trace-{pid}.json");
-                case "heap" when options.Count == 0:
+                    return Trace(pid, Seconds("--duration", 10), Seconds("--interval", 1), options.GetValueOrDefault("-o") ?? $"sable-trace-{pid}.json",
+                        Seconds("--sample-every", 10), options.GetValueOrDefault("--samples") ?? $"sable-trace-{pid}.speedscope.json", allThreads);
+                case "heap" when options.Count == 0 && !allThreads:
                     return Heap(pid, retained);
-                case "tasks" when options.Count == 0 && !retained:
+                case "tasks" when options.Count == 0 && !retained && !allThreads:
                     return Tasks(pid);
                 default:
                     return BadUsage();
@@ -95,8 +102,9 @@ public sealed class DiagCommand : Command {
         }
     }
 
-    static int Trace(long pid, double duration, double interval, string output) {
-        _ = DiagnosticsClient.Ask(pid, "trace-start");
+    static int Trace(long pid, double duration, double interval, string output, double sampleEvery, string samplesOutput, bool allThreads) {
+        var microseconds = (long)Math.Round(sampleEvery * 1000);
+        _ = DiagnosticsClient.Ask(pid, microseconds > 0 ? $"trace-start {microseconds}" : "trace-start");
         var samples = new List<(double, IReadOnlyList<(string, long)>)>();
         var clock = Stopwatch.StartNew();
         Console.Error.WriteLine($"sable diag: tracing {pid} for {duration.ToString(CultureInfo.InvariantCulture)}s");
@@ -112,9 +120,17 @@ public sealed class DiagCommand : Command {
             Thread.Sleep(TimeSpan.FromSeconds(Math.Min(interval, left)));
         }
 
-        var events = DiagnosticsClient.Ask(pid, "trace-stop");
-        File.WriteAllText(output, DiagnosticsClient.TraceFile(pid, events, samples));
-        Console.Error.WriteLine($"sable diag: {events.Count(static c => c == '\n')} event(s) and {samples.Count} sample(s) of the counters written to {output}");
+        var answer = DiagnosticsClient.Ask(pid, "trace-stop");
+        File.WriteAllText(output, DiagnosticsClient.TraceFile(pid, answer, samples));
+        var events = answer.Split('\n').Count(static l => l.StartsWith('{'));
+        Console.Error.WriteLine($"sable diag: {events} event(s) and {samples.Count} sample(s) of the counters written to {output}");
+        if (microseconds > 0) {
+            var stacks = TraceSamples.Parse(answer);
+            File.WriteAllText(samplesOutput, stacks.Speedscope(pid, microseconds, allThreads));
+            var working = allThreads ? stacks.Samples.Count : stacks.Samples.Count(sample => !stacks.IsWaiting(sample));
+            Console.Error.WriteLine($"sable diag: {working} sample(s) of the threads' stacks written to {samplesOutput}{(allThreads ? "" : $" ({stacks.Samples.Count - working} of threads waiting left out)")}");
+        }
+
         return 0;
     }
 

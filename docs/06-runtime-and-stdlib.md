@@ -2610,7 +2610,12 @@ a reference-counted runtime (#244):
   and WASI has none: the program says so. `sable diag counters <pid>`
   prints the counters (and `--refresh`), `sable diag trace <pid>` records the
   events with samples of the counters into a file Perfetto and speedscope
-  open, `sable diag heap <pid>` the objects alive by type and their bytes —
+  open, and every thread's stack every few milliseconds into a speedscope
+  file: a thread of the program's own takes them while the trace runs
+  (`each_thread_frames`, the watchdog's: a signal to each thread on macOS
+  and Linux, a suspension on Windows), keeps their addresses, and names each
+  once as the trace stops; the samples of threads blocked in a wait are
+  left out of the flame graph unless `--all-threads`, `sable diag heap <pid>` the objects alive by type and their bytes —
   kept only under `SABLE_CHECK_LEAKS`, the leak check's set — and with
   `--retained` the objects that keep the most alive (`Heap.snapshot`), and
   `sable diag tasks <pid>` every task alive as a tree, what each is doing or
@@ -2648,8 +2653,8 @@ a reference-counted runtime (#244):
   a Windows program's metadata too, whose records hold addresses where
   macOS's and Linux's hold distances.
 
-Not yet: sampled CPU stacks in a trace, `sable diag dump`, and `@event`
-functions generated at compile time (#473).
+Not yet: `sable diag dump`, and `@event` functions generated at compile time
+(#473).
 
 ### Pipes, local streams, shared memory and serial ports
 

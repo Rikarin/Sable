@@ -682,6 +682,7 @@ static inline void object_gone_on(SableThread *thread, SableObject *object);
 static void report_leaks(void);
 static void report_frames(void);
 static void report_tasks(void);
+static void report_epochs(void);
 static void forget_immortal_reach(void);
 static void trap_hook_forget(void);
 static bool tracking, checking_shared;
@@ -760,6 +761,7 @@ SABLE_AT_EXIT(sable_report) {
             (long long)__atomic_load_n(&slabs_returned, __ATOMIC_RELAXED));
         report_tasks();
         report_frames();
+        report_epochs();
         fprintf(stderr, "sable: peak memory %lld KiB\n", (long long)(peak_memory() / 1024));
     }
 }

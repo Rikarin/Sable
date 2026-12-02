@@ -912,6 +912,9 @@ public sealed partial class LlvmEmitter {
                                 declare void @sable_condition_wait(ptr, ptr, i64)
                                 declare void @sable_condition_signal(ptr)
                                 declare void @sable_condition_broadcast(ptr)
+                                declare void @sable_epoch_pin()
+                                declare void @sable_epoch_unpin()
+                                declare void @sable_epoch_retire(ptr)
                                 declare void @sable_waitlist_free(ptr)
                                 declare void @sable_waitlist_wake(ptr)
                                 declare void @sable_waitlist_wake_one(ptr)
@@ -5666,6 +5669,16 @@ public sealed partial class LlvmEmitter {
 
                 case "lock_try_acquire":
                     Line($"{Result()} = call zeroext i1 @sable_lock_try_acquire(ptr {RawAddress(operands[0])})");
+                    return;
+
+                // Epochs (runtime/epochs.c): what a lock-free collection reads its
+                // shared pointers under, and frees what it unlinked through.
+                case "epoch_pin" or "epoch_unpin":
+                    Line($"call void @sable_{builtin.Name}()");
+                    return;
+
+                case "epoch_retire":
+                    Line($"call void @sable_epoch_retire(ptr {RawAddress(operands[0])})");
                     return;
 
                 case "rwlock_read": {

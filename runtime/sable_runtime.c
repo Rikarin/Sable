@@ -78,6 +78,7 @@ static bool frame_function(const void *at, const void *image, const char **name,
 #include "memory.c"
 #include "exclusivity.c"
 #include "references.c"
+#include "epochs.c"
 #if SABLE_RUNTIME_FULL
 #include "coverage.c"
 #include "profile.c"

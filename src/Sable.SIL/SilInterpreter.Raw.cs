@@ -125,16 +125,7 @@ public sealed partial class SilInterpreter {
                     return null;
                 }
 
-                if (!_rawBlocks.TryGetValue(address, out var block)) {
-                    throw new SilTrap($"freeing 0x{address:x}, which no allocation starts at");
-                }
-
-                if (block.Freed) {
-                    throw new SilTrap($"freeing 0x{address:x} twice");
-                }
-
-                block.Freed = true;
-                block.Values.Clear();
+                FreeRaw(address);
                 return null;
             }
 
@@ -418,6 +409,71 @@ public sealed partial class SilInterpreter {
         };
         Write(NarrowBig(Wrapped(result, bits, signed), type));
         return found;
+    }
+
+    /// <summary>How deep the one thread is pinned (runtime/epochs.c).</summary>
+    int _epochDepth;
+
+    /// <summary>Raw blocks retired while it was pinned, to free as it unpins.</summary>
+    readonly List<long> _retired = [];
+
+    /// <summary>Blocks retired, and freed of them (Runtime.memoryStatistic 10 and 11).</summary>
+    long _blocksRetired, _blocksReclaimed;
+
+    /// <summary>
+    ///     An epoch, interpreted: one thread runs every task, so a block
+    ///     retired while it is pinned is freed as it unpins, when no pinned
+    ///     thread can reach it, as natively a while later.
+    /// </summary>
+    object? EpochBuiltin(BuiltinInst builtin, object?[] operands) {
+        switch (builtin.Name) {
+            case "epoch_pin":
+                _epochDepth++;
+                return null;
+
+            case "epoch_unpin":
+                if (_epochDepth == 0) {
+                    throw new SilTrap("unpinning a thread that is not pinned");
+                }
+
+                if (--_epochDepth == 0) {
+                    foreach (var block in _retired) {
+                        FreeRaw(block);
+                        _blocksReclaimed++;
+                    }
+
+                    _retired.Clear();
+                }
+
+                return null;
+
+            case "epoch_retire":
+                _blocksRetired++;
+                if (_epochDepth == 0) {
+                    FreeRaw((long)operands[0]!);
+                    _blocksReclaimed++;
+                } else {
+                    _retired.Add((long)operands[0]!);
+                }
+
+                return null;
+
+            default:
+                throw new InvalidOperationException($"unknown builtin {builtin.Name}");
+        }
+    }
+
+    void FreeRaw(long address) {
+        if (!_rawBlocks.TryGetValue(address, out var block)) {
+            throw new SilTrap($"freeing 0x{address:x}, which no allocation starts at");
+        }
+
+        if (block.Freed) {
+            throw new SilTrap($"freeing 0x{address:x} twice");
+        }
+
+        block.Freed = true;
+        block.Values.Clear();
     }
 
     /// <summary>The locks made, by handle: whether each is held.</summary>

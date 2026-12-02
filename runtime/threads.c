@@ -42,6 +42,11 @@ typedef struct SableThread {
     bool attached;            // its thread is one C may call into: foreign.c
     bool ends;                // its thread may end while the program runs on (foreign.c)
     struct SableChunk *spare_chunk; // a region's chunk, zero, kept for the next region (references.c)
+    // Its epoch (epochs.c): 0 while it is not pinned, else the global epoch
+    // it pinned in, twice, plus one; how deep it is pinned, and how many
+    // times it has pinned.
+    int64_t epoch_local;
+    int32_t epoch_depth, epoch_pins;
 } SableThread;
 
 static SableThread *all_threads;

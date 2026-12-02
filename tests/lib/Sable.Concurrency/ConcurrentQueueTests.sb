@@ -182,3 +182,148 @@ final class Kept {
         live.subtract(1)
     }
 }
+
+@test
+fn peeksBesideConsumersSeeOnlyValuesStillThere() async {
+    let live = Atomic<Int>(0)
+    let total = 20000
+    if true {
+        let queue = ConcurrentQueue<Kept>()
+        let taken = Atomic<Int>(0)
+        let peeked = await withTaskGroup(of: Int.self) { group -> Int in
+            group.spawn {
+                for i in 0..<total {
+                    queue.enqueue(Kept(i, live))
+                    if i % 1000 == 0 {
+                        await yieldNow()
+                    }
+                }
+
+                return 0
+            }
+
+            for _ in 0..<2 {
+                group.spawn {
+                    var last = -1
+                    while taken.load() < total {
+                        if let kept = queue.dequeue() {
+                            // One producer: each consumer's values rise.
+                            assert(kept.number > last, "dequeued \(kept.number) after \(last)")
+                            last = kept.number
+                            taken.add(1)
+                        } else {
+                            await yieldNow()
+                        }
+                    }
+
+                    return 0
+                }
+            }
+
+            group.spawn {
+                var seen = 0
+                while taken.load() < total {
+                    if let kept = queue.peek() {
+                        assert(kept.number >= 0 && kept.number < total, "peeked \(kept.number)")
+                        seen += 1
+                    } else {
+                        await yieldNow()
+                    }
+                }
+
+                return seen
+            }
+
+            var all = 0
+            for await part in group {
+                all += part
+            }
+
+            return all
+        }
+
+        expect(peeked >= 0)
+        expect(queue.isEmpty)
+        assertEqual(queue.count, 0)
+    }
+
+    assertEqual(live.load(), 0)
+}
+
+// Pins and unpins until every block retired is freed, a bounded number of
+// times: native code frees what has waited as threads pin.
+fn reclaimAll() -> Bool {
+    for _ in 0..<100000 {
+        let now = MemoryStatistics.current()
+        if now.blocksReclaimed == now.blocksRetired {
+            return true
+        }
+
+        Runtime.epochPin()
+        Runtime.epochUnpin()
+    }
+
+    return false
+}
+
+@test
+fn aSegmentLeftBehindIsRetiredAndFreed() {
+    let before = MemoryStatistics.current()
+    if true {
+        let queue = ConcurrentQueue<Int>()
+        for i in 0..<5000 {
+            queue.enqueue(i)
+        }
+
+        for i in 0..<5000 {
+            assertEqual(queue.dequeue() ?? -1, i)
+        }
+
+        expect(queue.dequeue() == none)
+    }
+
+    // 32, 64, … 2048 left behind as the head moved on to the 4096.
+    assertEqual(MemoryStatistics.current().blocksRetired - before.blocksRetired, 7)
+    expect(reclaimAll())
+}
+
+@test
+fn aBlockRetiredIsNotFreedWhileAThreadPinnedBeforeIsPinnedStill() {
+    require(reclaimAll())
+    let before = MemoryStatistics.current()
+    Runtime.epochPin()
+    unsafe {
+        Runtime.epochRetire(RawPtr<Int>.allocate(count: 4).address)
+    }
+
+    // Others pin, unpin and retire as much as they like: nothing retired
+    // since this thread pinned is freed.
+    let thread = Thread.spawn {
+        for _ in 0..<10000 {
+            Runtime.epochPin()
+            Runtime.epochUnpin()
+        }
+
+        for _ in 0..<10 {
+            Runtime.epochPin()
+            unsafe {
+                Runtime.epochRetire(RawPtr<Int>.allocate(count: 4).address)
+            }
+
+            Runtime.epochUnpin()
+        }
+    }
+
+    thread.join()
+    for _ in 0..<1000 {
+        Runtime.epochPin()
+        Runtime.epochUnpin()
+    }
+
+    let pinned = MemoryStatistics.current()
+    assertEqual(pinned.blocksRetired - before.blocksRetired, 11)
+    assertEqual(pinned.blocksReclaimed, before.blocksReclaimed)
+    Runtime.epochUnpin()
+    expect(reclaimAll())
+    assertEqual(MemoryStatistics.current().blocksReclaimed - before.blocksReclaimed, 11)
+}

@@ -1,0 +1,99 @@
+module QueueStress
+
+import Sable.Concurrency
+
+// ConcurrentQueue's lock-free segments, for ThreadSanitizer
+// (tools/tsan/run.sh): producers and consumers on threads of the program's
+// own and on the pool's workers, a peeker beside them, segments frozen,
+// appended and retired through the runtime's epochs as the queue grows and
+// drains, and queues let go with values left in them.
+
+@immutable
+final class Counted {
+    let number: Int
+    let gone: Atomic<Int>
+
+    init(_ number: Int, _ gone: Atomic<Int>) {
+        self.number = number
+        self.gone = gone
+    }
+
+    deinit { gone.add(1) }
+}
+
+@main
+fn main() async {
+    let gone = Atomic(0)
+    let made = 4 * 20000
+    var sum = 0
+    for round in 0..<3 {
+        let queue = ConcurrentQueue<Counted>()
+        let taken = Atomic(0)
+        let producers = (0..<2).map { p in
+            Thread.spawn {
+                for i in 0..<20000 {
+                    queue.enqueue(Counted(p * 20000 + i, gone))
+                }
+            }
+        }
+
+        let tasks = (2..<4).map { p in
+            Task.spawn {
+                for i in 0..<20000 {
+                    queue.enqueue(Counted(p * 20000 + i, gone))
+                    if i % 500 == 0 {
+                        await Task.yield()
+                    }
+                }
+
+                return 0
+            }
+        }
+
+        let consumers = (0..<3).map { _ in
+            Thread.spawn { () -> Int in
+                var total = 0
+                while taken.load() < made - 100 * round {
+                    if let value = queue.dequeue() {
+                        total += value.number
+                        taken.add(1)
+                    }
+                }
+
+                return total
+            }
+        }
+
+        let peeker = Thread.spawn { () -> Int in
+            var seen = 0
+            while taken.load() < made - 100 * round {
+                if let value = queue.peek() {
+                    seen += value.number >= 0 ? 1 : 0
+                }
+
+                seen += queue.count > 0 ? 0 : 1
+            }
+
+            return seen
+        }
+
+        for producer in producers {
+            producer.join()
+        }
+
+        for task in tasks {
+            _ = await task.value
+        }
+
+        for consumer in consumers {
+            sum += consumer.join()
+        }
+
+        _ = peeker.join()
+        // Each round but the first leaves values in the queue it lets go.
+        print("round \(round): \(queue.count) left")
+    }
+
+    print("\(gone.load()) of \(3 * made) let go, \(sum > 0)")
+    precondition(gone.load() == 3 * made, "a value was lost or let go twice")
+}

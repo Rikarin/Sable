@@ -2222,6 +2222,8 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                 return (long)operands[0]! switch {
                     0 => Allocations,
                     1 => _live.Count(static c => !c.Freed),
+                    10 => _blocksRetired,
+                    11 => _blocksReclaimed,
                     _ => 0L,
                 };
 
@@ -2729,6 +2731,10 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
         if (builtin.Name.StartsWith("atomic_", StringComparison.Ordinal)) {
             return AtomicBuiltin(builtin, operands);
+        }
+
+        if (builtin.Name.StartsWith("epoch_", StringComparison.Ordinal)) {
+            return EpochBuiltin(builtin, operands);
         }
 
         if (builtin.Name.StartsWith("lock_", StringComparison.Ordinal) || builtin.Name.StartsWith("rwlock_", StringComparison.Ordinal) || builtin.Name.StartsWith("condition_", StringComparison.Ordinal)) {

@@ -1339,7 +1339,7 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     parallelForEach, an array's and a range's parallel,
                     parallelModify parallelSort (§6.7),
                     ConcurrentDictionary (sharded)
-                    ConcurrentQueue (two-lock) ConcurrentStack,
+                    ConcurrentQueue (lock-free) ConcurrentStack,
                     CancellationTokenSource/CancellationToken (handlers,
                     linked, cancel(after:), withCancellation), Promise,
                     Continuation (checked; a leak traps in debug),
@@ -3489,6 +3489,20 @@ recover at the task boundary.
   A task waiting for a lower-priority one escalates it, what it waits for
   and its children, so it does not invert; one waiting for an actor
   escalates the task holding it.
+
+- **Epochs** (runtime/epochs.c) free what a lock-free collection unlinked
+  once no thread can be reading it, as Rust's crossbeam-epoch does: an
+  operation pins its thread (`Runtime.epochPin`, a store and a fence on the
+  thread's own state) before it loads the collection's shared pointers, and
+  unpins with no suspension between; a block of raw memory unlinked is
+  retired with the global epoch of then; the epoch moves on only once every
+  pinned thread has pinned in it, and a block is freed two epochs on. Every
+  so many pins a thread frees what has waited long enough.
+  `MemoryStatistics`' `blocksRetired` and `blocksReclaimed`, and
+  `SABLE_STATS`, count them. `ConcurrentQueue` is a list of ring segments
+  (.NET's design, Vyukov's ring), each slot claimed by one compare-and-swap,
+  a lock taken only to append a segment, the segments left behind retired
+  so. The interpreter, one thread, frees what was retired as it unpins.
 
 ### Threads, locals and parallel loops
 

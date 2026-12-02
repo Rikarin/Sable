@@ -3739,6 +3739,12 @@ public static class SilBuiltins {
         Add("condition_wait", SilType.Unit, SilType.Int, SilType.Int, SilType.Int);
         Add("condition_signal", SilType.Unit, SilType.Int);
         Add("condition_broadcast", SilType.Unit, SilType.Int);
+        // Epochs (runtime/epochs.c): the calling thread pinned for one
+        // operation of a lock-free collection, and unpinned; a block of raw
+        // memory it unlinked retired, freed once no pinned thread can reach it.
+        Add("epoch_pin", SilType.Unit);
+        Add("epoch_unpin", SilType.Unit);
+        Add("epoch_retire", SilType.Unit, SilType.Int);
 
         // Threads (runtime/parallel.c), by handle — made with a name, a stack's
         // size and a priority, named, joined, parked — blocking on a task;

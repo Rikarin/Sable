@@ -687,7 +687,8 @@ SableArray *sable_env_bytes(const SableMetadata *type) {
 // now, 2 retains and 3 releases — counted only under SABLE_STATS — 4 slabs
 // held, 5 the most held at once, 6 given back to the system, 7 bytes allocated,
 // objects' and buffers', counted as retains are, 8 and 9 raw memory's blocks
-// and bytes, counted so too).
+// and bytes, counted so too, 10 and 11 blocks retired through the epochs and
+// freed of them, counted always: epochs.c).
 int64_t sable_memory_statistic(int64_t which) {
     switch (which) {
         case 0:
@@ -710,6 +711,10 @@ int64_t sable_memory_statistic(int64_t which) {
             return __atomic_load_n(&native_allocations, __ATOMIC_RELAXED);
         case 9:
             return __atomic_load_n(&native_bytes, __ATOMIC_RELAXED);
+        case 10:
+            return __atomic_load_n(&blocks_retired, __ATOMIC_RELAXED);
+        case 11:
+            return __atomic_load_n(&blocks_reclaimed, __ATOMIC_RELAXED);
         default:
             return 0;
     }

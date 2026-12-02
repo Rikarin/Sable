@@ -35,9 +35,12 @@ namespace Sable.CodeGen;
 ///         </item>
 ///     </list>
 ///     <para>
-///         A <c>~</c> of the name itself is <c>~~</c>. A name with nothing to
-///         substitute is its symbol as it is (<c>sable.Main.main</c>), as
-///         most of a program's own are. The symbol depends on the name alone,
+///         A <c>~</c> of the name itself is <c>~~</c>, and an <c>@</c>
+///         (SIL's <c>@thick</c>, <c>@opaque(T)</c>) <c>~^</c>: an ELF linker
+///         reads <c>name@version</c> as a symbol's version, and one linking a
+///         shared library fails on a version it does not know. A name with
+///         nothing to substitute is its symbol as it is
+///         (<c>sable.Main.main</c>), as most of a program's own are. The symbol depends on the name alone,
 ///         so that every unit gives a function or a record the same one,
 ///         which <c>linkonce_odr</c> needs. A backtrace names a frame by its
 ///         SIL name again: the runtime reads the symbol back with the same
@@ -107,7 +110,9 @@ public static partial class SymbolNames {
         while (i < name.Length) {
             var c = name[i];
             if (!IsStart(c)) {
-                output.Append(c == '~' ? "~~" : c);
+                // '@' (SIL's '@thick', '@opaque(T)') is never written: an ELF
+                // linker reads 'name@version' as a symbol's version.
+                _ = c switch { '~' => output.Append("~~"), '@' => output.Append("~^"), _ => output.Append(c) };
                 i++;
                 continue;
             }
@@ -172,8 +177,8 @@ public static partial class SymbolNames {
         var chain = new StringBuilder();
         var i = 0;
         while (i < symbol.Length) {
-            if (symbol[i] == '~' && i + 1 < symbol.Length && symbol[i + 1] == '~') {
-                output.Append('~');
+            if (symbol[i] == '~' && i + 1 < symbol.Length && symbol[i + 1] is '~' or '^') {
+                output.Append(symbol[i + 1] == '~' ? '~' : '@');
                 i += 2;
                 continue;
             }

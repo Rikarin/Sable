@@ -16,6 +16,8 @@ public sealed partial class SymbolNamesTests {
     [InlineData("Sable.Math.Geometry.Vector.length", "~g.Geometry.Vector.length")]
     [InlineData("Main.~", "Main.~~")]
     [InlineData("cache.53", "~I.53")]
+    [InlineData("type.@thick () -> ()", "type.~^~P () -> ()")]
+    [InlineData("meta.[[@opaque(Element):]]", "meta.[[~^~D(~K):]]")]
     public void ANameIsWrittenWithItsSubstitutions(string name, string symbol) {
         Assert.Equal(symbol, SymbolNames.Mangle(name));
         Assert.Equal(name, SymbolNames.Demangle(symbol));
@@ -28,14 +30,23 @@ public sealed partial class SymbolNamesTests {
     [InlineData("a.b.c.abcd.abcd.abcd$abcd.efgh$abcd.efgh.x")]
     [InlineData("Sable.Core.Dictionary$of$Sable.Core.String$Sable.Core.Dictionary$of$Sable.Core.String$Int.Sable.Core.Dictionary")]
     [InlineData("M.$generic$witness$M.Box$of$$opaque$T$M.P$0$f.cold.1")]
+    [InlineData("~^@~@^@@x.@y")]
     [InlineData("_._.__.x9.9x.__init__")]
     [InlineData("")]
     public void ASymbolIsReadBackAsItsName(string name) =>
         Assert.Equal(name, SymbolNames.Demangle(SymbolNames.Mangle(name)));
 
-    /// <summary>Every symbol of a program that uses the library's generic code, read back, and no two the same.</summary>
-    [Fact]
-    public void EveryFunctionAndRecordOfAProgramHasASymbolOfItsOwn() {
+    /// <summary>
+    ///     Every symbol of a program that uses the library's generic code,
+    ///     read back, and no two the same; none with an <c>@</c>, which an ELF
+    ///     linker reads as a version (#243: a plugin's link failed on the
+    ///     unspecialised library's <c>sable.type.@thick () -> ()</c>).
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void EveryFunctionAndRecordOfAProgramHasASymbolOfItsOwn(GenericsMode mode) {
+        using var generics = SilGen.UseGenerics(mode);
         var source = """
                      module Words
 
@@ -57,6 +68,7 @@ public sealed partial class SymbolNamesTests {
                      """;
         var result = Pipeline.Compile(new SourceText(source, "words.sb"));
         Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+        Assert.DoesNotContain(QuotedName().Matches(result.LlvmIr!), static m => m.Groups[1].Value.Contains('@', StringComparison.Ordinal));
         var symbols = Symbol().Matches(result.LlvmIr!).Select(static m => m.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
         Assert.Contains(symbols, static s => s.Contains('~', StringComparison.Ordinal));
         var names = symbols.Select(SymbolNames.Demangle).ToList();
@@ -90,4 +102,7 @@ public sealed partial class SymbolNamesTests {
 
     [GeneratedRegex("@\"sable\\.([^\"]*)\"")]
     private static partial Regex Symbol();
+
+    [GeneratedRegex("[@$]\"([^\"]*)\"")]
+    private static partial Regex QuotedName();
 }

@@ -38,7 +38,7 @@ public sealed partial class LlvmEmitter {
         "internal", "hidden", "private", "dso_local", "linkonce_odr", "linkonce", "weak_odr", "weak", "protected", "default", "unnamed_addr", "local_unnamed_addr", "dllexport",
     ];
 
-    static string HotSlot(string name) => $"@\"sablehot.slot.{name}\"";
+    static string HotSlot(string name) => $"@\"sablehot.slot.{SymbolNames.Mangle(name)}\"";
 
     /// <summary>A definition line: what comes before the name, the name, and the parameters as written.</summary>
     static (string Prefix, string Name, string Parameters)? Definition(string line) {

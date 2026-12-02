@@ -1723,7 +1723,10 @@ with them, and needed by nothing at run time:
   names are full of (`~A` is `witnesses`, `~B` `generic`), or `~`, a number
   and `_` for a prefix of a chain the name has had before, numbered as each
   chain ends where it is four characters or more; a `~` of the name is
-  `~~`. `sable.witnesses.Sable.Core.ClosedRange$of$Int.Sable.Core.Collection`
+  `~~`, and an `@` (SIL's `@thick`, `@opaque(T)`) `~^`, since an ELF linker
+  reads `name@version` as a symbol's version — lld truncates the name, and
+  fails a shared library's link (a plugin's, `-shared`) on a version no
+  script defines. `sable.witnesses.Sable.Core.ClosedRange$of$Int.Sable.Core.Collection`
   is `sable.~A.~a.ClosedRange$of$~M.~a.Collection`; most of a program's own
   names have nothing to substitute and are as they were. The emitter writes
   SIL names throughout and shortens every `@"sable.…"` last; a backtrace

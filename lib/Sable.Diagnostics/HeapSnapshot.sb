@@ -1,0 +1,93 @@
+module Sable.Diagnostics
+
+/// Every object alive at a moment (`Heap.snapshot`): how many of each
+/// type and the bytes they take, and the objects that keep the most alive.
+/// What .NET's `dotnet-gcdump` and a memory profiler's dominator view show.
+@derive(Equatable, Debug)
+public struct HeapSnapshot {
+    /// Each type and how many of its objects, the most first, then by name.
+    public let types: TypeCount[>..]
+
+    /// The bytes each type's objects take, their headers' among them, in
+    /// the order of `types`.
+    public let bytes: TypeBytes[>..]
+
+    /// The objects that keep the most bytes alive, the most first: asked
+    /// for with `Heap.snapshot(retainers: true)`, empty otherwise.
+    public let retainers: Retainer[>..]
+
+    /// The bytes every object takes.
+    public var totalBytes: Int {
+        get {
+            var sum = 0
+            for type in bytes {
+                sum += type.bytes
+            }
+
+            return sum
+        }
+    }
+
+    // heap_snapshot's lines (runtime/leaks.c): "type" as a watch's report
+    // has them; "bytes", a name and a number; "retainer", the bytes kept,
+    // the object's own, then the way to it as a cycle's steps are.
+    static fn parse(_ text: String) -> HeapSnapshot {
+        let report = HeapReport.parse(text)
+        var bytes: TypeBytes[>..] = []
+        var retainers: Retainer[>..] = []
+        for line in text.split(separator: '\n') {
+            let parts = line.split(separator: '\t')
+            if parts.count == 3 && parts[0] == "bytes" {
+                bytes.append(TypeBytes(name: parts[1], bytes: (try? Int.parse(parts[2])) ?? 0))
+            } else if parts.count >= 5 && parts[0] == "retainer" {
+                var path: CycleStep[>..] = []
+                var i = 3
+                while i + 1 < parts.count {
+                    path.append(CycleStep(typeName: parts[i], field: parts[i + 1].isEmpty ? none : parts[i + 1]))
+                    i += 2
+                }
+
+                retainers.append(Retainer(retainedBytes: (try? Int.parse(parts[1])) ?? 0, ownBytes: (try? Int.parse(parts[2])) ?? 0, path: path))
+            }
+        }
+
+        return HeapSnapshot(types: report.types, bytes: bytes, retainers: retainers)
+    }
+}
+
+/// The bytes a type's objects take.
+@derive(Equatable, Hashable, Debug)
+public struct TypeBytes {
+    public let name: String
+    public let bytes: Int
+}
+
+/// An object that keeps others alive: the bytes it keeps (its own and
+/// those of every object only it holds, its dominator tree's), its own,
+/// and the way to it from a root — an object nothing holds, or the first
+/// made of a cycle nothing holds — each step the field that holds the next.
+@derive(Equatable, Debug)
+public struct Retainer {
+    public let retainedBytes: Int
+    public let ownBytes: Int
+    public let path: CycleStep[>..]
+
+    /// The object's type: the last step's.
+    public var typeName: String => path.isEmpty ? "" : path[path.count - 1].typeName
+
+    /// "Root.field -> Middle.field -> Type".
+    ///
+    /// ```sable
+    /// let retainer = Retainer(retainedBytes: 96, ownBytes: 32, path: [CycleStep(typeName: "A", field: "b"), CycleStep(typeName: "B", field: none)])
+    /// assert(retainer.description() == "A.b -> B")
+    /// assert(retainer.typeName == "B")
+    /// ```
+    public fn description() -> String {
+        var parts: String[>..] = []
+        for step in path {
+            parts.append(step.description())
+        }
+
+        return parts.joined(separator: " -> ")
+    }
+}

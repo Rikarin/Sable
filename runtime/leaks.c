@@ -408,8 +408,17 @@ static const char *type_name(const SableObject *object) {
 
 // The objects of the set made after 'after' to look at, at most 'most' of
 // them: copied out under the lock, and sorted by address.
+static bool heap_gather_locked(const ObjectSet *set, uint64_t after, int64_t most);
+
 static bool heap_gather(const ObjectSet *set, uint64_t after, int64_t most) {
     spin_lock(&tracked_lock);
+    bool gathered = heap_gather_locked(set, after, most);
+    spin_unlock(&tracked_lock);
+    return gathered;
+}
+
+// The same, the set's lock held.
+static bool heap_gather_locked(const ObjectSet *set, uint64_t after, int64_t most) {
     NumberedObject *found = malloc((set->capacity > 0 ? set->capacity : 1) * sizeof(NumberedObject));
     int64_t count = 0;
     for (size_t i = 0; i < set->capacity && found != NULL && count < most; i++) {
@@ -418,7 +427,6 @@ static bool heap_gather(const ObjectSet *set, uint64_t after, int64_t most) {
         }
     }
 
-    spin_unlock(&tracked_lock);
     if (found == NULL) {
         return false;
     }
@@ -923,16 +931,371 @@ static void heap_types(Buffer *out) {
     free(types);
 }
 
+enum { RETAINERS_SHOWN = 10 };
+
+// The retainers heap_snapshot writes: node n is the root, which holds the
+// first made of each component nothing outside it holds (an object nothing
+// holds is such a component). Dominators by Cooper, Harvey and Kennedy's
+// iteration over the reverse postorder from the root; each object's
+// retained bytes summed up its dominator tree; the way to it the depth-first
+// walk's, from the root.
+static void heap_retainers(Buffer *out, int64_t n, const int64_t *bytes, const char **names, const int64_t *first_edge, const int64_t *targets, const char **fields) {
+    find_components(first_edge, targets);
+    int64_t edges = first_edge[n];
+    size_t nodes = (size_t)n + 1;
+    bool *entered = calloc((size_t)n, sizeof(bool));         // per component: held from outside it
+    int64_t *entry = malloc((size_t)n * sizeof(int64_t));    // per component: its first made
+    int64_t *first = calloc(nodes + 1, sizeof(int64_t));     // the graph with the root, node n
+    int64_t *to = malloc((size_t)(edges + n + 1) * sizeof(int64_t));
+    const char **via = malloc((size_t)(edges + n + 1) * sizeof(char *));
+    int64_t *order = malloc(nodes * sizeof(int64_t));
+    int64_t *number = malloc(nodes * sizeof(int64_t));
+    int64_t *parent = malloc(nodes * sizeof(int64_t));
+    const char **parent_field = calloc(nodes, sizeof(char *));
+    int64_t *idom = malloc(nodes * sizeof(int64_t));
+    int64_t *kept = malloc(nodes * sizeof(int64_t));
+    int64_t *stack = malloc(nodes * sizeof(int64_t));
+    int64_t *next = malloc(nodes * sizeof(int64_t));
+    int64_t *preds_first = calloc(nodes + 1, sizeof(int64_t));
+    int64_t *preds = malloc((size_t)(edges + n + 1) * sizeof(int64_t));
+    int64_t *filled = calloc(nodes + 1, sizeof(int64_t));
+    bool *written = calloc(nodes, sizeof(bool));
+    int64_t *way = malloc(nodes * sizeof(int64_t));
+    if (component_of == NULL || entered == NULL || entry == NULL || first == NULL || to == NULL || via == NULL || order == NULL || number == NULL
+        || parent == NULL || parent_field == NULL || idom == NULL || kept == NULL || stack == NULL || next == NULL || preds_first == NULL
+        || preds == NULL || filled == NULL || written == NULL || way == NULL) {
+        goto done;
+    }
+
+    for (int64_t c = 0; c < n; c++) {
+        entry[c] = -1;
+    }
+
+    for (int64_t v = 0; v < n; v++) {
+        int64_t c = component_of[v];
+        if (entry[c] < 0 || leaked_serials[v] < leaked_serials[entry[c]]) {
+            entry[c] = v;
+        }
+
+        for (int64_t e = first_edge[v]; e < first_edge[v + 1]; e++) {
+            if (component_of[targets[e]] != c) {
+                entered[component_of[targets[e]]] = true;
+            }
+        }
+    }
+
+    // The objects' edges, then the root's: to each entry nothing outside
+    // its component holds.
+    int64_t at = 0;
+    for (int64_t v = 0; v < n; v++) {
+        first[v] = at;
+        for (int64_t e = first_edge[v]; e < first_edge[v + 1]; e++) {
+            to[at] = targets[e];
+            via[at++] = fields[e];
+        }
+    }
+
+    first[n] = at;
+    for (int64_t c = 0; c < n; c++) {
+        if (entry[c] >= 0 && !entered[c]) {
+            to[at] = entry[c];
+            via[at++] = NULL;
+        }
+    }
+
+    first[n + 1] = at;
+
+    // The depth-first walk from the root: postorder numbers, and parents.
+    for (size_t v = 0; v < nodes; v++) {
+        number[v] = -1;
+        parent[v] = -1;
+        idom[v] = -1;
+    }
+
+    int64_t count = 0, depth = 0;
+    stack[depth++] = n;
+    next[n] = first[n];
+    number[n] = -2; // on the walk
+    while (depth > 0) {
+        int64_t v = stack[depth - 1];
+        if (next[v] < first[v + 1]) {
+            int64_t e = next[v]++, w = to[e];
+            if (number[w] == -1) {
+                number[w] = -2;
+                parent[w] = v;
+                parent_field[w] = via[e];
+                next[w] = first[w];
+                stack[depth++] = w;
+            }
+
+            continue;
+        }
+
+        depth--;
+        number[v] = count;
+        order[count++] = v;
+    }
+
+    // Each node's predecessors among those reached.
+    for (int64_t v = 0; v <= n; v++) {
+        for (int64_t e = first[v]; e < first[v + 1] && number[v] >= 0; e++) {
+            preds_first[to[e] + 1]++;
+        }
+    }
+
+    for (int64_t v = 0; v <= n; v++) {
+        preds_first[v + 1] += preds_first[v];
+    }
+
+    for (int64_t v = 0; v <= n; v++) {
+        for (int64_t e = first[v]; e < first[v + 1] && number[v] >= 0; e++) {
+            preds[preds_first[to[e]] + filled[to[e]]++] = v;
+        }
+    }
+
+    // Dominators: iterate in reverse postorder until nothing changes.
+    idom[n] = n;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int64_t k = count - 2; k >= 0; k--) {
+            int64_t v = order[k], found = -1;
+            for (int64_t p = preds_first[v]; p < preds_first[v + 1]; p++) {
+                int64_t u = preds[p];
+                if (idom[u] < 0) {
+                    continue;
+                }
+
+                if (found < 0) {
+                    found = u;
+                    continue;
+                }
+
+                int64_t a = u, b = found;
+                while (a != b) {
+                    while (number[a] < number[b]) {
+                        a = idom[a];
+                    }
+
+                    while (number[b] < number[a]) {
+                        b = idom[b];
+                    }
+                }
+
+                found = a;
+            }
+
+            if (found >= 0 && idom[v] != found) {
+                idom[v] = found;
+                changed = true;
+            }
+        }
+    }
+
+    // Retained: each node's bytes added to its dominator's, children first.
+    for (int64_t v = 0; v < n; v++) {
+        kept[v] = bytes[v];
+    }
+
+    for (int64_t k = 0; k < count; k++) {
+        int64_t v = order[k];
+        if (v != n && idom[v] >= 0 && idom[v] != n) {
+            kept[idom[v]] += kept[v];
+        }
+    }
+
+    // The most kept, each with the way to it.
+    for (int shown = 0; shown < RETAINERS_SHOWN; shown++) {
+        int64_t best = -1;
+        for (int64_t v = 0; v < n; v++) {
+            if (!written[v] && number[v] >= 0 && (best < 0 || kept[v] > kept[best])) {
+                best = v;
+            }
+        }
+
+        if (best < 0) {
+            break;
+        }
+
+        written[best] = true;
+        int64_t length = 0;
+        for (int64_t v = best; v >= 0 && v != n && length <= n; v = parent[v]) {
+            way[length++] = v;
+        }
+
+        buffer_text(out, "retainer\t");
+        buffer_number(out, kept[best]);
+        buffer_text(out, "\t");
+        buffer_number(out, bytes[best]);
+        for (int64_t i = length - 1; i >= 0; i--) {
+            buffer_text(out, "\t");
+            buffer_text(out, names[way[i]]);
+            buffer_text(out, "\t");
+            const char *field = i > 0 ? parent_field[way[i - 1]] : NULL;
+            buffer_text(out, field != NULL ? field : "");
+        }
+
+        buffer_text(out, "\n");
+    }
+
+done:
+    free(entered);
+    free(entry);
+    free(first);
+    free(to);
+    free(via);
+    free(order);
+    free(number);
+    free(parent);
+    free(parent_field);
+    free(idom);
+    free(kept);
+    free(stack);
+    free(next);
+    free(preds_first);
+    free(preds);
+    free(filled);
+    free(written);
+    free(way);
+}
+
+// The bytes an object takes, its header's among them: its class's size; a
+// string's and an array's, by what they hold (an array's elements are a
+// block of their own). Its block may be a little larger.
+static int64_t object_bytes(const SableObject *object) {
+    const SableMetadata *type = object->type;
+    if (type == &sable_string_metadata) {
+        return (int64_t)sizeof(SableString) + ((const SableString *)object)->length;
+    }
+
+    if (type != NULL && type->destroy == sable_array_destroy) {
+        return (int64_t)sizeof(SableArray) + ((const SableArray *)object)->capacity * type->element_size;
+    }
+
+    return type != NULL && type->size > 0 ? type->size : (int64_t)sizeof(SableObject);
+}
+
+// Every object alive (SABLE_CHECK_LEAKS's set) as 'heap_types' writes it,
+// then, a line each, "bytes", a type's name and the bytes its objects take;
+// and with 'retained', "retainer", the bytes an object keeps alive (its own
+// and those only it holds: its dominator tree's, from the roots — the
+// objects nothing holds, and the first made of each cycle nothing outside
+// holds), its own bytes, then the way to it from a root, each step's type
+// and field as a cycle's are, its own type last with an empty field: the
+// RETAINERS_SHOWN that keep the most. Read with every allocation and free
+// held at the set's lock, but other threads still store to the objects: a
+// program at rest is read right, a busy one roughly.
+static void heap_snapshot(Buffer *out, bool retained) {
+    heap_types(out);
+    if (!tracking_all) {
+        return;
+    }
+
+    spin_lock(&walk_lock);
+    spin_lock(&tracked_lock);
+    if (!heap_gather_locked(&leak_set, 0, INT64_MAX) || leaked_count == 0) {
+        spin_unlock(&tracked_lock);
+        heap_forget();
+        spin_unlock(&walk_lock);
+        return;
+    }
+
+    int64_t n = leaked_count;
+    int64_t *bytes = malloc((size_t)n * sizeof(int64_t));
+    const char **names = malloc((size_t)n * sizeof(char *));
+    if (bytes == NULL || names == NULL) {
+        spin_unlock(&tracked_lock);
+        free(bytes);
+        free(names);
+        heap_forget();
+        spin_unlock(&walk_lock);
+        return;
+    }
+
+    for (int64_t i = 0; i < n; i++) {
+        bytes[i] = object_bytes(leaked[i]);
+        names[i] = type_name(leaked[i]);
+    }
+
+    edge_count = 0;
+    if (retained) {
+        for (visiting = 0; visiting < n; visiting++) {
+            visit_object(leaked[visiting]);
+        }
+    }
+
+    // The fields along the way, named while the objects are sure to be there.
+    int64_t *first_edge = calloc((size_t)n + 1, sizeof(int64_t));
+    int64_t *targets = malloc((size_t)(edge_count > 0 ? edge_count : 1) * sizeof(int64_t));
+    const char **fields = malloc((size_t)(edge_count > 0 ? edge_count : 1) * sizeof(char *));
+    int64_t *filled = calloc((size_t)n + 1, sizeof(int64_t));
+    if (first_edge != NULL && targets != NULL && fields != NULL && filled != NULL) {
+        for (int64_t e = 0; e < edge_count; e++) {
+            first_edge[edge_from[e] + 1]++;
+        }
+
+        for (int64_t i = 0; i < n; i++) {
+            first_edge[i + 1] += first_edge[i];
+        }
+
+        for (int64_t e = 0; e < edge_count; e++) {
+            int64_t at = first_edge[edge_from[e]] + filled[edge_from[e]]++;
+            targets[at] = edge_to[e];
+            fields[at] = step_field(leaked[edge_from[e]], leaked[edge_to[e]]);
+        }
+    }
+
+    spin_unlock(&tracked_lock);
+
+    // By type, the bytes.
+    for (int64_t i = 0; i < n; i++) {
+        bool seen = false;
+        for (int64_t j = 0; j < i && !seen; j++) {
+            seen = names[j] == names[i] || strcmp(names[j], names[i]) == 0;
+        }
+
+        if (seen) {
+            continue;
+        }
+
+        int64_t sum = 0;
+        for (int64_t j = i; j < n; j++) {
+            if (names[j] == names[i] || strcmp(names[j], names[i]) == 0) {
+                sum += bytes[j];
+            }
+        }
+
+        buffer_text(out, "bytes\t");
+        buffer_text(out, names[i]);
+        buffer_text(out, "\t");
+        buffer_number(out, sum);
+        buffer_text(out, "\n");
+    }
+
+    if (retained && first_edge != NULL && targets != NULL && fields != NULL && filled != NULL) {
+        heap_retainers(out, n, bytes, names, first_edge, targets, fields);
+    }
+
+    free(first_edge);
+    free(targets);
+    free(fields);
+    free(filled);
+    free(bytes);
+    free(names);
+    heap_forget();
+    spin_unlock(&walk_lock);
+}
+
 // The heap as Sable.Diagnostics' Heap reads it, a line each, tab-separated:
 // "type", a count and a type's name; "cycle", as write_cycle has it.
 // 0 is what the innermost watch saw made and still alive, with its cycles;
-// 1 every object alive, by type (heap_types). A watch's report, taken while
+// 1 every object alive, by type, with their bytes, and 2 with the objects
+// that keep the most alive too (heap_snapshot). A watch's report, taken while
 // other threads change what is looked at, may be wrong: it is for objects
 // at rest.
 SableString *sable_heap_report(int64_t which) {
     Buffer out = { 0 };
-    if (which == 1) {
-        heap_types(&out);
+    if (which == 1 || which == 2) {
+        heap_snapshot(&out, which == 2);
     } else if (which == 0 && __atomic_load_n(&watch_depth, __ATOMIC_ACQUIRE) > 0) {
         spin_lock(&walk_lock);
         if (heap_gather(&watch_set, watch_starts[watch_depth - 1], INT64_MAX)) {

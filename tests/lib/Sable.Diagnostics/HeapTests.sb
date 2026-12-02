@@ -173,16 +173,59 @@ fn aWatchClosesWhenItsBodyThrows() {
     expect(after.isEmpty)
 }
 
+// A tree the snapshot is asked of: a root holding a chain of three, each
+// with a payload array of its own.
+final class Holder {
+    var chain: Link? = none
+}
+
+final class Link {
+    var next: Link? = none
+    var payload: Int[>..] = []
+}
+
 @test
 fn theLiveObjectsAreKeptUnderTheLeakCheck() {
     let ring = Ring()
-    guard let types = Heap.liveObjects() else {
+    guard let snapshot = Heap.snapshot() else {
         expect(Runtime.environment("SABLE_CHECK_LEAKS") == none)
         return
     }
 
-    expect(types.contains { $0.name == "HeapTests.Ring" && $0.count >= 1 })
+    expect(snapshot.types.contains { $0.name == "HeapTests.Ring" && $0.count >= 1 })
+    expect(snapshot.bytes.contains { $0.name == "HeapTests.Ring" && $0.bytes >= 16 }, "\(snapshot.bytes)")
+    expect(snapshot.totalBytes > 0)
+    expect(snapshot.retainers.isEmpty)
     expect(ring.next == none)
+}
+
+@test
+fn theObjectsThatKeepTheMostAreFoundWithTheWayToThem() {
+    let holder = Holder()
+    var link: Link? = none
+    for _ in 0..<3 {
+        let made = Link()
+        made.payload = (0..<100_000).toArray()
+        made.next = link
+        link = made
+    }
+
+    holder.chain = link
+    guard let snapshot = Heap.snapshot(retainers: true) else {
+        expect(Runtime.environment("SABLE_CHECK_LEAKS") == none)
+        return
+    }
+
+    // The holder keeps the chain and its payloads: the most of all, as nothing holds it.
+    let top = snapshot.retainers[0]
+    assertEqual(top.typeName, "HeapTests.Holder", snapshot.retainers.map { $0.description() }.joined(separator: "; "))
+    expect(top.retainedBytes > 3 * 800_000 && top.ownBytes < 100, "\(top)")
+    assertEqual(top.path.count, 1)
+    // The chain's first link, held by the holder alone, keeps the rest.
+    let second = snapshot.retainers[1]
+    assertEqual(second.description(), "HeapTests.Holder.chain -> HeapTests.Link")
+    expect(second.retainedBytes > 3 * 800_000 && second.retainedBytes < top.retainedBytes, "\(second)")
+    expect(holder.chain != none)
 }
 
 // Without SABLE_CHECK_LEAKS there is no list of the objects alive: run by
@@ -193,7 +236,7 @@ fn noList() {
         return
     }
 
-    if Heap.liveObjects() != none {
+    if Heap.snapshot() != none {
         print("a list")
     }
 }

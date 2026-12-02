@@ -2610,8 +2610,17 @@ a reference-counted runtime (#244):
   and WASI has none: the program says so. `sable diag counters <pid>`
   prints the counters (and `--refresh`), `sable diag trace <pid>` records the
   events with samples of the counters into a file Perfetto and speedscope
-  open, `sable diag heap <pid>` the objects alive by type — kept only under
-  `SABLE_CHECK_LEAKS`, the leak check's set.
+  open, `sable diag heap <pid>` the objects alive by type and their bytes —
+  kept only under `SABLE_CHECK_LEAKS`, the leak check's set — and with
+  `--retained` the objects that keep the most alive (`Heap.snapshot`).
+- **Retained sizes.** A snapshot takes each object's bytes (its class's
+  size; a string's and an array's by what they hold), its strong
+  references, and a root for the objects nothing holds and for the first
+  made of each cycle nothing outside holds; dominators by Cooper, Harvey and
+  Kennedy's iteration give each object the bytes only it keeps alive, and
+  the depth-first walk from the root the way to it, field by field. It is
+  read with every allocation and free held at the set's lock, but other
+  threads' stores go on: right for a program at rest, rough for a busy one.
 - **Cycles.** `Heap.watch { … }` reports what its body made that outlives it:
   by type, and each reference cycle among those objects, by Tarjan's
   algorithm over the strong references the compiler's visitors give, written

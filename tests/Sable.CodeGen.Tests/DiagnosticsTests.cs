@@ -176,6 +176,11 @@ public sealed class DiagnosticsTests {
 
                 var heap = DiagnosticsClient.Ask(pid, "heap").Split('\n', StringSplitOptions.RemoveEmptyEntries);
                 Assert.Contains("type\t4\tServer.Session", heap);
+                Assert.Contains(heap, static l => l.StartsWith("bytes\tServer.Session\t", StringComparison.Ordinal));
+                Assert.DoesNotContain(heap, static l => l.StartsWith("retainer\t", StringComparison.Ordinal));
+                // The array of sessions keeps them: the way to it ends at it.
+                var retained = DiagnosticsClient.Ask(pid, "heap-retained").Split('\n', StringSplitOptions.RemoveEmptyEntries);
+                Assert.Contains(retained, static l => l.StartsWith("retainer\t", StringComparison.Ordinal) && l.EndsWith("\t[Server.Session]\t", StringComparison.Ordinal));
                 Assert.Equal("unknown command\n", DiagnosticsClient.Ask(pid, "nonsense"));
 
                 // The command: a trace of no time is one sample of the counters, in a Chrome trace file.
@@ -188,6 +193,8 @@ public sealed class DiagnosticsTests {
 
                 Assert.Equal(0, new DiagCommand().Run(["counters", pid.ToString()]));
                 Assert.Equal(0, new DiagCommand().Run(["heap", pid.ToString()]));
+                Assert.Equal(0, new DiagCommand().Run(["heap", pid.ToString(), "--retained"]));
+                Assert.Equal(2, new DiagCommand().Run(["counters", pid.ToString(), "--retained"]));
                 Assert.Equal(2, new DiagCommand().Run(["counters", pid.ToString(), "--duration", "1"]));
             } finally {
                 process.StandardInput.WriteLine("quit");

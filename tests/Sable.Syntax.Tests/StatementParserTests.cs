@@ -25,6 +25,10 @@ public sealed class StatementParserTests {
     [InlineData("any(x)", "(ExpressionStatement (Invocation (IdentifierName any) (ArgumentList (Argument (IdentifierName x)))))")]
     [InlineData("let q = open + 1", "(LocalDeclarationStatement let (VariableDeclarator (BindingPattern q) (EqualsValueClause = (Binary (IdentifierName open) + (Literal 1)))))")]
     [InlineData("items.forEach { set($0) }", "(ExpressionStatement (Invocation (MemberAccess (IdentifierName items) . (IdentifierName forEach)) (BraceClosure (ExpressionStatement (Invocation (IdentifierName set) (ArgumentList (Argument (ImplicitParameter $ 0))))))))")]
+    // #503: a trailing closure that reads 'set' is not an accessor block.
+    [InlineData("run { set }", "(ExpressionStatement (Invocation (IdentifierName run) (BraceClosure (ExpressionStatement (IdentifierName set)))))")]
+    [InlineData("items.map { get }", "(ExpressionStatement (Invocation (MemberAccess (IdentifierName items) . (IdentifierName map)) (BraceClosure (ExpressionStatement (IdentifierName get)))))")]
+    [InlineData("run { set(value) }", "(ExpressionStatement (Invocation (IdentifierName run) (BraceClosure (ExpressionStatement (Invocation (IdentifierName set) (ArgumentList (Argument (IdentifierName value))))))))")]
     public void AWordThatBeginsNoExpressionIsAName(string source, string expected) =>
         Assert.Equal(expected, Parse(source));
 

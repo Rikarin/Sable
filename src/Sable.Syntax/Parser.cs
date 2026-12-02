@@ -2285,37 +2285,44 @@ internal sealed class Parser {
     bool CanTakeTrailingClosure() =>
         !_noBrace && At(SyntaxKind.OpenBraceToken) && !AtStatementStart && !IsAccessorBlockAhead();
 
+    /// <summary>A subscript's <c>modify</c>: the identifier, in its accessor list.</summary>
+    internal static bool IsModifyAccessor(GreenToken token) =>
+        token.Kind == SyntaxKind.IdentifierToken && token.Text == SyntaxFacts.ModifyAccessorName;
+
     /// <summary>
     ///     True when the brace at the current token opens a property's accessors.
     /// </summary>
     /// <remarks>
     ///     `var tracked: Int = 0 { willSet { ... } }` has an initialiser and then
     ///     an accessor block, so the brace must not be read as a trailing closure
-    ///     on the initialiser. Swift decides the same way: by the first token
-    ///     inside the brace. None of these keywords is a valid expression, so the
-    ///     test is safe to apply everywhere.
+    ///     on the initialiser. Swift decides the same way: by the first tokens
+    ///     inside the brace. An accessor word is a name too, so it opens
+    ///     accessors only where an accessor follows it: a body
+    ///     (<c>set {</c>, <c>set =&gt;</c>, <c>set(v) {</c>) or another accessor
+    ///     (<c>get set</c>). <c>run { set }</c> is a closure that reads
+    ///     <c>set</c>, and <c>{ set(0) }</c> one that calls it.
     /// </remarks>
-    /// <summary>A subscript's <c>modify</c>: the identifier, in its accessor list.</summary>
-    internal static bool IsModifyAccessor(GreenToken token) =>
-        token.Kind == SyntaxKind.IdentifierToken && token.Text == SyntaxFacts.ModifyAccessorName;
+    bool IsAccessorBlockAhead() {
+        if (!IsAccessorKeyword(Peek(1).Kind)) {
+            return false;
+        }
 
-    bool IsAccessorBlockAhead() =>
-        Peek(1).Kind is SyntaxKind.GetKeyword
+        var next = 2;
+        if (Peek(next).Kind == SyntaxKind.OpenParenToken
+            && Peek(next + 1).Kind == SyntaxKind.IdentifierToken
+            && Peek(next + 2).Kind == SyntaxKind.CloseParenToken) {
+            next += 3;
+        }
+
+        var after = Peek(next).Kind;
+        return after is SyntaxKind.OpenBraceToken or SyntaxKind.FatArrowToken || IsAccessorKeyword(after);
+    }
+
+    static bool IsAccessorKeyword(SyntaxKind kind) =>
+        kind is SyntaxKind.GetKeyword
             or SyntaxKind.SetKeyword
             or SyntaxKind.WillSetKeyword
-            or SyntaxKind.DidSetKeyword
-        && !IsCallOfAccessorKeyword(1);
-
-    /// <summary>
-    ///     True when the accessor keyword at <paramref name="offset" /> is a
-    ///     call, <c>{ set(0) }</c>, rather than an accessor that names its
-    ///     parameter, <c>{ set(value) { ... } }</c>.
-    /// </summary>
-    bool IsCallOfAccessorKeyword(int offset) =>
-        Peek(offset + 1).Kind == SyntaxKind.OpenParenToken
-        && !(Peek(offset + 2).Kind == SyntaxKind.IdentifierToken
-            && Peek(offset + 3).Kind == SyntaxKind.CloseParenToken
-            && Peek(offset + 4).Kind is SyntaxKind.OpenBraceToken or SyntaxKind.FatArrowToken);
+            or SyntaxKind.DidSetKeyword;
 
     /// <summary>
     ///     Keywords that never begin an expression, so that where one is
@@ -2323,12 +2330,7 @@ internal sealed class Parser {
     ///     method), <c>open</c> and <c>any</c>.
     /// </summary>
     static bool IsSoftKeyword(SyntaxKind kind) =>
-        kind is SyntaxKind.GetKeyword
-            or SyntaxKind.SetKeyword
-            or SyntaxKind.WillSetKeyword
-            or SyntaxKind.DidSetKeyword
-            or SyntaxKind.OpenKeyword
-            or SyntaxKind.AnyKeyword;
+        IsAccessorKeyword(kind) || kind is SyntaxKind.OpenKeyword or SyntaxKind.AnyKeyword;
 
     /// <summary>
     ///     True for a closure capture list: <c>[weak self] { ... }</c>.
@@ -4630,11 +4632,7 @@ internal sealed class Parser {
 
         // 'modify' is a word only here, where it names an accessor: elsewhere
         // it is an identifier, as Dictionary's 'modify(_:default:_:)' is.
-        var keyword = Current.Kind is SyntaxKind.GetKeyword
-            or SyntaxKind.SetKeyword
-            or SyntaxKind.WillSetKeyword
-            or SyntaxKind.DidSetKeyword
-            || IsModifyAccessor(Current)
+        var keyword = IsAccessorKeyword(Current.Kind) || IsModifyAccessor(Current)
             ? EatToken()
             : EatToken(SyntaxKind.GetKeyword);
 

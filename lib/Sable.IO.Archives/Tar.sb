@@ -7,37 +7,43 @@ import Sable.IO.Compression
 public struct Tar {
     /// An archive, in a file, of what a directory has: its files, directories
     /// and links, by the order of their names; links as links. A file that is
-    /// there already is replaced. One whose name ends with ".gz" or ".tgz",
-    /// ".zst" or ".br" is compressed so.
+    /// there already is replaced. One whose name ends with a compression
+    /// format's extension (`CompressionFormat.of(fileExtension:)`: ".gz",
+    /// ".tgz", ".xz", ".zst", ".bz2", ".lz4"…) is compressed so.
     ///
     /// ```sable
     /// let temp = try! Temp.directory()
     /// try! Directory.create(temp.path.appending("in/sub"), recursive: true)
     /// try! File.write(temp.path.appending("in/sub/a.txt"), "hello")
-    /// try! Tar.create(temp.path.appending("a.tar.gz"), from: temp.path.appending("in"))
-    /// try! Tar.extract(temp.path.appending("a.tar.gz"), to: temp.path.appending("out"))
+    /// try! Tar.create(temp.path.appending("a.tar.xz"), from: temp.path.appending("in"))
+    /// try! Tar.extract(temp.path.appending("a.tar.xz"), to: temp.path.appending("out"))
     /// assert(try! File.read(temp.path.appending("out/sub/a.txt")) == "hello")
     /// ```
     public static fn create<Target: PathLike, Source: PathLike>(_ path: Target, from directory: Source, format: TarFormat = .Pax) throws(IoError) {
         let file = BufferedWriter(try File.open(path, options: .writing))
-        match path.filePath.pathExtension ?? "" {
-            case "gz" | "tgz" => {
-                let packed = GzipWriter(file)
-                try Tar.write(packed, from: directory, format: format)
-                try packed.finish()
-            }
-            case "zst" => {
-                let packed = ZstdWriter(file)
-                try Tar.write(packed, from: directory, format: format)
-                try packed.finish()
-            }
-            case "br" => {
-                let packed = BrotliWriter(file)
-                try Tar.write(packed, from: directory, format: format)
-                try packed.finish()
-            }
-            case _ => { try Tar.write(file, from: directory, format: format) }
+        guard let packing = CompressionFormat.of(fileExtension: path.filePath.pathExtension ?? "") else {
+            try Tar.write(file, from: directory, format: format)
+            return
         }
+
+        match packing {
+            case .Gzip   => try Tar.write(file, GzipEncoder(), directory, format)
+            case .Zlib   => try Tar.write(file, ZlibEncoder(), directory, format)
+            case .Zstd   => try Tar.write(file, ZstdEncoder(), directory, format)
+            case .Brotli => try Tar.write(file, BrotliEncoder(), directory, format)
+            case .Lz4    => try Tar.write(file, Lz4Encoder(), directory, format)
+            case .Snappy => try Tar.write(file, SnappyEncoder(), directory, format)
+            case .Bzip2  => try Tar.write(file, Bzip2Encoder(), directory, format)
+            case .Xz     => try Tar.write(file, XzEncoder(), directory, format)
+            case .Lzma   => try Tar.write(file, LzmaEncoder(format: .Alone), directory, format)
+            case .Lzip   => try Tar.write(file, LzmaEncoder(format: .Lzip), directory, format)
+        }
+    }
+
+    static fn write<Target: Writer, Encoder: Compressor, Source: PathLike>(_ target: Target, _ encoder: Encoder, _ directory: Source, _ format: TarFormat) throws(IoError) {
+        let packed = CompressingWriter(target, encoder: encoder)
+        try Tar.write(packed, from: directory, format: format)
+        try packed.finish()
     }
 
     /// The same, to anything that takes bytes: what compresses them, say.
@@ -84,22 +90,32 @@ public struct Tar {
     /// What an archive has made files, directories and links in a directory,
     /// which is made if it is not there. An entry that would be outside it
     /// fails, and those after it are not made; see `ExtractOptions`. Devices
-    /// and pipes are passed over. An archive compressed by gzip or zstd is
-    /// known by how it begins, and one by brotli by its name.
+    /// and pipes are passed over. An archive compressed is known by how it
+    /// begins (`Compression.detect`), and by brotli by its name.
     public static fn extract<Source: PathLike, Target: PathLike>(_ path: Source, to directory: Target, options: ExtractOptions = ExtractOptions()) throws(IoError) {
         let file = try File.open(path)
-        let start = try file.read(at: 0, upTo: 4)
+        guard let packing = try Tar.compression(file, path.filePath) else {
+            try Tar.extract(reading: BufferedReader(file), to: directory, options: options)
+            return
+        }
+
+        try Tar.extract(reading: ArchiveInput(Compression.reader(file, format: packing)), to: directory, options: options)
+    }
+
+    /// The format a tar file is compressed in, by how it begins or, for
+    /// brotli, its name; its position is at its start again after.
+    static fn compression(_ file: FileHandle, _ path: FilePath) throws(IoError) -> CompressionFormat? {
+        let start = try file.read(at: 0, upTo: 16)
         // Windows moves the position there, too.
         try file.seek(0, from: .Start)
-        if start.count == 4 && start[0] == 0x1F && start[1] == 0x8B {
-            try Tar.extract(reading: GzipReader(file), to: directory, options: options)
-        } else if start.count == 4 && start.readU32(at: 0, endian: .Little) == 0xFD2F_B528 {
-            try Tar.extract(reading: ZstdReader(file), to: directory, options: options)
-        } else if path.filePath.pathExtension == "br" {
-            try Tar.extract(reading: BrotliReader(file), to: directory, options: options)
-        } else {
-            try Tar.extract(reading: BufferedReader(file), to: directory, options: options)
+        // A tar header's name may begin as zlib's two bytes do: its magic,
+        // at 257, says what it is.
+        if let found = Compression.detect(start), found != .Zlib {
+            return found
         }
+
+        let named = CompressionFormat.of(fileExtension: path.pathExtension ?? "")
+        return named == .Brotli || named == .Zlib ? named : none
     }
 
     /// The same, of what is read.

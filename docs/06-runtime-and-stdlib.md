@@ -2030,7 +2030,11 @@ module has the bytes.
   buffers are joined in order.
 - **As fast as Vixen's.** `benchmarks/library/archetype-iterate` moves a
   million entities' positions by their velocities, `(inout Position,
-  Velocity)`, in the time of Vixen's span loop over its chunks in .NET.
+  Velocity)`, in the time of Vixen's span loop over its chunks in .NET,
+  and in C and Rust ports of the same layout. `tools/bench/vixen-ecs/run.py`
+  holds a small ECS over this module to Vixen's own `World`, built from a
+  checkout of it, on the same machine: a pass over a million entities is to
+  take at most 1.2 of Vixen's time (#313).
 
 ### Audio
 

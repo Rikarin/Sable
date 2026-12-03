@@ -386,8 +386,14 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
 // never set. Where the system marks datagrams itself, from the option, it is
 // no matter in sending; in receiving it says whether to ask for the
 // datagram's codepoint, and is it then, or 0.
-static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn);
-static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn);
+// A 'segment' over 0 and under 'size' sends the bytes as datagrams of so many
+// each, the last the rest, in one call where the system can (Linux's
+// UDP_SEGMENT, Windows' UDP_SEND_MSG_SIZE); NET_ERROR_UNSUPPORTED where not.
+// In receiving, 'segment' says whether NET_OPTION_COALESCE was set, and is
+// then the size of each of the datagrams the bytes are, if several came as
+// one, or 0.
+static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn, int64_t segment);
+static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn, int64_t *segment);
 // Its own address, or its peer's.
 static bool socket_name(PlatformSocket socket, bool peer, PlatformAddress *address);
 
@@ -411,6 +417,7 @@ enum {
     NET_OPTION_PEER_PROCESS = 17,  // a Unix domain socket's peer's process, read only; -1 unknown
     NET_OPTION_PEER_USER = 18,     // and its user
     NET_OPTION_ECN = 19,           // the ECN codepoint sent (0-3), and those received told (RFC 3168)
+    NET_OPTION_COALESCE = 20,      // datagrams of a peer received several as one, of a segment size told (GRO, URO)
 };
 
 static bool socket_set_option(PlatformSocket socket, int option, int64_t value);

@@ -21,6 +21,7 @@ static _Thread_local int64_t net_last_status;
 static _Thread_local PlatformAddress net_last_address;
 static _Thread_local bool net_last_truncated;
 static _Thread_local uint8_t net_last_ecn;
+static _Thread_local int64_t net_last_segment;
 
 int64_t sable_net_status(void) {
     return net_last_status;
@@ -36,7 +37,7 @@ int64_t sable_net_error_code(void) {
 
 // A part of the address: 0 its family, 1 and 2 its high and low halves, 3
 // its scope, 4 its port; 5, whether the datagram was cut short; 6, its
-// ECN codepoint.
+// ECN codepoint; 7, the size of each datagram it is, if several came as one.
 int64_t sable_net_address(int64_t part) {
     switch (part) {
         case 0: return net_last_address.family;
@@ -45,7 +46,8 @@ int64_t sable_net_address(int64_t part) {
         case 3: return net_last_address.scope;
         case 4: return net_last_address.port;
         case 5: return net_last_truncated;
-        default: return net_last_ecn;
+        case 6: return net_last_ecn;
+        default: return net_last_segment;
     }
 }
 
@@ -299,7 +301,7 @@ int64_t sable_net_write(int64_t handle, const SableArray *buffer, int64_t start,
 }
 
 // A datagram sent: how many bytes; or 0, with net_status saying how it went.
-int64_t sable_net_send(int64_t handle, const SableArray *buffer, int64_t start, int64_t count, int64_t family, int64_t high, int64_t low, int64_t scope, int64_t port, const SableString *path) {
+int64_t sable_net_send(int64_t handle, const SableArray *buffer, int64_t start, int64_t count, int64_t family, int64_t high, int64_t low, int64_t scope, int64_t port, const SableString *path, int64_t segment) {
     PlatformAddress address;
     if (!net_make_address(&address, family, high, low, scope, port, path)) {
         return 0;
@@ -313,7 +315,7 @@ int64_t sable_net_send(int64_t handle, const SableArray *buffer, int64_t start, 
         return 0;
     }
 
-    int64_t sent = socket_send_to(at, count == 0 ? (const void *)"" : slice_bytes(buffer, start), count, &address, source->ecn);
+    int64_t sent = socket_send_to(at, count == 0 ? (const void *)"" : slice_bytes(buffer, start), count, &address, source->ecn, segment > 0 && segment < count ? segment : 0);
     if (sent == IO_WOULD_BLOCK) {
         io_would_block(source, 1, ticks);
     }
@@ -336,7 +338,8 @@ SableArray *sable_net_receive(int64_t handle, int64_t most, const SableMetadata 
     char buffer[65536];
     most = most < 0 ? 0 : most > (int64_t)sizeof buffer ? (int64_t)sizeof buffer : most;
     net_last_ecn = source->ecn;
-    int64_t got = socket_receive(at, buffer, most, &net_last_address, &net_last_truncated, &net_last_ecn);
+    net_last_segment = source->coalesce;
+    int64_t got = socket_receive(at, buffer, most, &net_last_address, &net_last_truncated, &net_last_ecn, &net_last_segment);
     if (got == IO_WOULD_BLOCK) {
         io_would_block(source, 0, ticks);
     }
@@ -371,6 +374,10 @@ bool sable_net_set_option(int64_t handle, int64_t option, int64_t value) {
     bool done = socket_set_option(at, (int)option, value);
     if (done && option == NET_OPTION_ECN) {
         source->ecn = (uint8_t)(4 | value);
+    }
+
+    if (done && option == NET_OPTION_COALESCE) {
+        source->coalesce = value != 0;
     }
 
     io_end(source);

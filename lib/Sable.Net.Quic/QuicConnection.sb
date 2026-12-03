@@ -173,7 +173,7 @@ public final class QuicConnection {
         // Datagrams are not broken up on the way, so that a probe of the
         // path's MTU too large is lost, as it must be.
         _ = try? socket!.setDontFragment(true)
-        let connection = QuicConnection(engine, socket: socket!, ownsSocket: true, listener: none, options: options.connection, ecnMark: Mutex(QuicConnection.ecnReady(socket!)))
+        let connection = QuicConnection(engine, socket: socket!, ownsSocket: true, listener: none, options: options.connection, ecnMark: Mutex(QuicConnection.socketReady(socket!)))
         connection.start(receiving: true)
         do {
             _ = try await connection.waitUntil { engine in engine.isEstablished || engine.canSendEarlyData ? true : none }
@@ -339,13 +339,16 @@ public final class QuicConnection {
     /// The socket sent from, its ECN mark set again.
     fn use(_ socket: UdpSocket) {
         sockets.withLock { $0 = socket }
-        ecnMark.withLock { $0 = QuicConnection.ecnReady(socket) }
+        ecnMark.withLock { $0 = QuicConnection.socketReady(socket) }
     }
 
-    /// A socket asked to tell the ECN codepoints of what it receives, before
-    /// it receives anything, and marking nothing yet: what `ecnMark` begins
-    /// with, -2 where the system cannot.
-    static fn ecnReady(_ socket: UdpSocket) -> Int {
+    /// A socket made ready before it receives anything: asked to tell the
+    /// ECN codepoints of what it receives, marking nothing yet, and to have
+    /// datagrams that come one after another coalesced where the system
+    /// can. What `ecnMark` begins with: -2 where the system cannot tell
+    /// codepoints.
+    static fn socketReady(_ socket: UdpSocket) -> Int {
+        _ = try? socket.setCoalescing(true)
         return (try? socket.setEcn(.NotEct)) != none ? 0 : -2
     }
 
@@ -444,8 +447,17 @@ public final class QuicConnection {
                 return
             }
 
-            if inbox.trySend(.Datagram(datagram!.bytes, datagram!.source, datagram!.ecn)) != .Sent {
-                return
+            let got = datagram!
+            if got.segmentSize == none {
+                if inbox.trySend(.Datagram(got.bytes, got.source, got.ecn)) != .Sent {
+                    return
+                }
+            } else {
+                for segment in got.segments {
+                    if inbox.trySend(.Datagram(segment.toArray(), got.source, got.ecn)) != .Sent {
+                        return
+                    }
+                }
             }
         }
     }
@@ -470,13 +482,7 @@ public final class QuicConnection {
                 shared.withLock { $0.engine.ecnUnavailable() }
             }
 
-            for datagram in datagrams {
-                do {
-                    try await socket.send(datagram, to: address)
-                } catch {
-                    // A datagram that cannot go is as one lost.
-                }
-            }
+            await send(datagrams, to: address)
 
             if let listener = listener {
                 listener.update(self)
@@ -515,6 +521,38 @@ public final class QuicConnection {
                     state.engine.handleTimeout(now: later)
                 }
             }
+        }
+    }
+
+    /// The datagrams sent, each run of those of one size (the last of a run
+    /// may be shorter) as one buffer the system breaks up, where it can. A
+    /// datagram that cannot go is as one lost.
+    fn send(_ datagrams: U8[>..][>..], to address: SocketAddress) async {
+        var i = 0
+        while i < datagrams.count {
+            let size = datagrams[i].count
+            var end = i + 1
+            var total = size
+            while end < datagrams.count && end - i < 64 && total + datagrams[end].count <= 65000 && datagrams[end - 1].count == size && datagrams[end].count <= size {
+                total += datagrams[end].count
+                end += 1
+            }
+
+            do {
+                if end == i + 1 {
+                    try await socket.send(datagrams[i], to: address)
+                } else {
+                    var run: U8[>..] = []
+                    run.reserveCapacity(total)
+                    for k in i..<end {
+                        run.append(contentsOf: datagrams[k])
+                    }
+
+                    try await socket.send(run, to: address, segmentSize: size)
+                }
+            } catch { }
+
+            i = end
         }
     }
 

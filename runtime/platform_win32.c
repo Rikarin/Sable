@@ -1274,13 +1274,27 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
 
 static bool socket_is_six(SOCKET handle);
 
+// UDP segmentation offload (Windows 10 2004 and later): datagrams of a size
+// sent as one buffer, and received as one; named here for older headers.
+#ifndef UDP_SEND_MSG_SIZE
+#define UDP_SEND_MSG_SIZE 2
+#endif
+#ifndef UDP_RECV_MAX_COALESCED_SIZE
+#define UDP_RECV_MAX_COALESCED_SIZE 3
+#endif
+#ifndef UDP_COALESCED_INFO
+#define UDP_COALESCED_INFO 3
+#endif
+
 // Windows marks a datagram with an ECN codepoint only as WSASendMsg's
-// control data, and tells one only as WSARecvMsg's.
-static int64_t socket_send_marked(SOCKET handle, const void *bytes, int64_t size, struct sockaddr_storage *to, int length, int codepoint) {
+// control data, and tells one only as WSARecvMsg's; it sends a buffer as
+// datagrams of a size the same way. A codepoint of -1 marks nothing, a
+// segment of 0 is one datagram.
+static int64_t socket_send_marked(SOCKET handle, const void *bytes, int64_t size, struct sockaddr_storage *to, int length, int codepoint, int64_t segment) {
     bool four = length == 0 ? !socket_is_six(handle) : to->ss_family == AF_INET || IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)to)->sin6_addr);
     union {
         WSACMSGHDR align;
-        char bytes[WSA_CMSG_SPACE(sizeof(INT))];
+        char bytes[WSA_CMSG_SPACE(sizeof(INT)) + WSA_CMSG_SPACE(sizeof(DWORD))];
     } control;
     memset(&control, 0, sizeof control);
     WSABUF part = { .len = (ULONG)size, .buf = (char *)bytes };
@@ -1290,17 +1304,43 @@ static int64_t socket_send_marked(SOCKET handle, const void *bytes, int64_t size
     message.lpBuffers = &part;
     message.dwBufferCount = 1;
     message.Control.buf = control.bytes;
-    message.Control.len = sizeof control.bytes;
-    WSACMSGHDR *data = WSA_CMSG_FIRSTHDR(&message);
-    data->cmsg_level = four ? IPPROTO_IP : IPPROTO_IPV6;
-    data->cmsg_type = four ? IP_ECN : IPV6_ECN;
-    data->cmsg_len = WSA_CMSG_LEN(sizeof(INT));
-    *(INT *)WSA_CMSG_DATA(data) = codepoint;
+    message.Control.len = 0;
+    WSACMSGHDR *data = (WSACMSGHDR *)control.bytes;
+    if (codepoint >= 0) {
+        data->cmsg_level = four ? IPPROTO_IP : IPPROTO_IPV6;
+        data->cmsg_type = four ? IP_ECN : IPV6_ECN;
+        data->cmsg_len = WSA_CMSG_LEN(sizeof(INT));
+        *(INT *)WSA_CMSG_DATA(data) = codepoint;
+        message.Control.len += WSA_CMSG_SPACE(sizeof(INT));
+        data = (WSACMSGHDR *)(control.bytes + WSA_CMSG_SPACE(sizeof(INT)));
+    }
+
+    if (segment > 0) {
+        data->cmsg_level = IPPROTO_UDP;
+        data->cmsg_type = UDP_SEND_MSG_SIZE;
+        data->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
+        *(DWORD *)WSA_CMSG_DATA(data) = (DWORD)segment;
+        message.Control.len += WSA_CMSG_SPACE(sizeof(DWORD));
+    }
+
+    if (message.Control.len == 0) {
+        message.Control.buf = NULL;
+    }
+
     DWORD sent = 0;
-    return WSASendMsg(handle, &message, 0, &sent, NULL, NULL) == 0 ? (int64_t)sent : socket_status();
+    if (WSASendMsg(handle, &message, 0, &sent, NULL, NULL) == 0) {
+        return (int64_t)sent;
+    }
+
+    // A Windows without the offload: the caller sends them one by one.
+    if (segment > 0 && (WSAGetLastError() == WSAEINVAL || WSAGetLastError() == WSAEOPNOTSUPP || WSAGetLastError() == WSAENOPROTOOPT)) {
+        return socket_fail_as(NET_ERROR_UNSUPPORTED);
+    }
+
+    return socket_status();
 }
 
-static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn) {
+static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn, int64_t segment) {
     if (size > INT32_MAX) {
         return socket_fail_as(NET_ERROR_TOO_LONG);
     }
@@ -1314,8 +1354,8 @@ static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t 
         }
     }
 
-    if ((ecn & 3) != 0) {
-        return socket_send_marked((SOCKET)socket, bytes, size, &to, length, ecn & 3);
+    if ((ecn & 3) != 0 || segment > 0) {
+        return socket_send_marked((SOCKET)socket, bytes, size, &to, length, (ecn & 3) != 0 ? ecn & 3 : -1, segment);
     }
 
     if (length == 0) {
@@ -1329,7 +1369,7 @@ static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t 
 // WSARecvMsg, which is had only through WSAIoctl; the same for every socket.
 static LPFN_WSARECVMSG volatile socket_recvmsg_call;
 
-static int64_t socket_receive_marked(SOCKET handle, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn) {
+static int64_t socket_receive_marked(SOCKET handle, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn, int64_t *segment) {
     LPFN_WSARECVMSG call = socket_recvmsg_call;
     if (call == NULL) {
         GUID id = WSAID_WSARECVMSG;
@@ -1345,7 +1385,7 @@ static int64_t socket_receive_marked(SOCKET handle, void *bytes, int64_t size, P
     memset(&address, 0, sizeof address);
     union {
         WSACMSGHDR align;
-        char bytes[WSA_CMSG_SPACE(sizeof(INT)) * 2];
+        char bytes[WSA_CMSG_SPACE(sizeof(INT)) * 2 + WSA_CMSG_SPACE(sizeof(DWORD))];
     } control;
     WSABUF part = { .len = size > INT32_MAX ? INT32_MAX : (ULONG)size, .buf = bytes };
     WSAMSG message = { 0 };
@@ -1356,7 +1396,10 @@ static int64_t socket_receive_marked(SOCKET handle, void *bytes, int64_t size, P
     message.Control.buf = control.bytes;
     message.Control.len = sizeof control.bytes;
     DWORD got = 0;
+    bool marked = *ecn != 0;
+    bool coalesced = *segment != 0;
     *ecn = 0;
+    *segment = 0;
     if (call(handle, &message, &got, NULL, NULL) != 0) {
         if (WSAGetLastError() != WSAEMSGSIZE) {
             return socket_status();
@@ -1367,8 +1410,12 @@ static int64_t socket_receive_marked(SOCKET handle, void *bytes, int64_t size, P
 
     *truncated = (message.dwFlags & MSG_TRUNC) != 0 || got > (DWORD)part.len;
     for (WSACMSGHDR *data = WSA_CMSG_FIRSTHDR(&message); data != NULL; data = WSA_CMSG_NXTHDR(&message, data)) {
-        if ((data->cmsg_level == IPPROTO_IP && data->cmsg_type == IP_ECN) || (data->cmsg_level == IPPROTO_IPV6 && data->cmsg_type == IPV6_ECN)) {
+        if (marked && ((data->cmsg_level == IPPROTO_IP && data->cmsg_type == IP_ECN) || (data->cmsg_level == IPPROTO_IPV6 && data->cmsg_type == IPV6_ECN))) {
             *ecn = (uint8_t)(*(INT *)WSA_CMSG_DATA(data) & 3);
+        }
+
+        if (coalesced && data->cmsg_level == IPPROTO_UDP && data->cmsg_type == UDP_COALESCED_INFO) {
+            *segment = *(DWORD *)WSA_CMSG_DATA(data);
         }
     }
 
@@ -1376,9 +1423,9 @@ static int64_t socket_receive_marked(SOCKET handle, void *bytes, int64_t size, P
     return got;
 }
 
-static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn) {
-    if (*ecn != 0) {
-        return socket_receive_marked((SOCKET)socket, bytes, size, from, truncated, ecn);
+static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn, int64_t *segment) {
+    if (*ecn != 0 || *segment != 0) {
+        return socket_receive_marked((SOCKET)socket, bytes, size, from, truncated, ecn, segment);
     }
 
     struct sockaddr_storage address;
@@ -1471,6 +1518,10 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
         } else {
             done = socket_set(handle, IPPROTO_IP, IP_RECVECN, 1);
         }
+    } else if (option == NET_OPTION_COALESCE) {
+        // As large as a datagram can be: the system coalesces up to it.
+        DWORD most = value != 0 ? 65535 - 8 - 20 : 0;
+        done = setsockopt(handle, IPPROTO_UDP, UDP_RECV_MAX_COALESCED_SIZE, (const char *)&most, sizeof most) == 0;
     } else if (option != NET_OPTION_IPV6_ONLY && socket_option_name(handle, option, &level, &name)) {
         // An IPv4 interface's index is given in network order.
         done = socket_set(handle, level, name, option == NET_OPTION_MULTICAST_INTERFACE && level == IPPROTO_IP ? (int)htonl((u_long)value) : (int)value);

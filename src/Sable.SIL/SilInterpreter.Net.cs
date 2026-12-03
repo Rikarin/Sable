@@ -312,7 +312,20 @@ public sealed partial class SilInterpreter {
             case "net_send":
                 return WithSocket(operands, 0L, target => {
                     var bytes = BytesOf(operands[1]);
-                    return AddressOf(operands, 2) is { } to ? target.SendTo(bytes, to) : target.Send(bytes);
+                    // Datagrams of a size, sent one by one: the interpreter
+                    // has no offload, and sends them as a system without one.
+                    var segment = (int)Math.Clamp((long)operands[8]!, 0, int.MaxValue);
+                    var to = AddressOf(operands, 2);
+                    long sent = 0;
+                    var at = 0;
+                    do {
+                        var each = segment > 0 ? Math.Min(segment, bytes.Length - at) : bytes.Length;
+                        var part = bytes.AsSpan(at, each);
+                        sent += to is { } address ? target.SendTo(part, address) : target.Send(part);
+                        at += each;
+                    } while (at < bytes.Length);
+
+                    return sent;
                 });
 
             case "net_receive":

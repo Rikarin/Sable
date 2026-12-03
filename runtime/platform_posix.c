@@ -2276,8 +2276,63 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
     }
 }
 
+// Linux's segmentation offload (4.18 and later), named here for older headers.
+#if defined(__linux__)
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
+
+// The bytes sent as datagrams of 'segment' bytes each, the last the rest, in
+// one call: UDP_SEGMENT's control data.
+static int64_t socket_send_segments(int fd, const void *bytes, int64_t size, struct sockaddr_storage *to, socklen_t length, int64_t segment) {
+    struct iovec part = { .iov_base = (void *)bytes, .iov_len = (size_t)size };
+    struct msghdr message = { 0 };
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(uint16_t))];
+    } control;
+    memset(&control, 0, sizeof control);
+    message.msg_name = length == 0 ? NULL : to;
+    message.msg_namelen = length;
+    message.msg_iov = &part;
+    message.msg_iovlen = 1;
+    message.msg_control = control.bytes;
+    message.msg_controllen = sizeof control.bytes;
+    struct cmsghdr *data = CMSG_FIRSTHDR(&message);
+    data->cmsg_level = SOL_UDP;
+    data->cmsg_type = UDP_SEGMENT;
+    data->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+    uint16_t each = (uint16_t)segment;
+    memcpy(CMSG_DATA(data), &each, sizeof each);
+    for (;;) {
+        ssize_t sent = sendmsg(fd, &message, SOCKET_SEND_FLAGS);
+        if (sent >= 0) {
+            return sent;
+        }
+
+        if (errno == EINTR) {
+            continue;
+        }
+
+        // An older kernel, or a device that cannot checksum what it is
+        // given: the caller sends them one by one.
+        if (errno == EINVAL || errno == ENOPROTOOPT || errno == EIO || errno == EOPNOTSUPP) {
+            return socket_fail_as(NET_ERROR_UNSUPPORTED);
+        }
+
+        return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+    }
+}
+#endif
+
 // The system marks what is sent with NET_OPTION_ECN's codepoint itself.
-static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn) {
+static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn, int64_t segment) {
     (void)ecn;
     struct sockaddr_storage to;
     socklen_t length = 0;
@@ -2286,6 +2341,14 @@ static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t 
         if (length == 0) {
             return socket_fail_as(NET_ERROR_INVALID);
         }
+    }
+
+    if (segment > 0) {
+#if defined(__linux__)
+        return socket_send_segments((int)socket, bytes, size, &to, length, segment);
+#else
+        return socket_fail_as(NET_ERROR_UNSUPPORTED);
+#endif
     }
 
     for (;;) {
@@ -2340,14 +2403,30 @@ static uint8_t socket_ecn_of(struct msghdr *message) {
     return 0;
 }
 
-static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn) {
+// The size of each datagram of those that came as one (UDP_GRO), or 0.
+static int64_t socket_segment_of(struct msghdr *message) {
+#if defined(__linux__)
+    for (struct cmsghdr *data = CMSG_FIRSTHDR(message); data != NULL; data = CMSG_NXTHDR(message, data)) {
+        if (data->cmsg_level == SOL_UDP && data->cmsg_type == UDP_GRO) {
+            int size;
+            memcpy(&size, CMSG_DATA(data), sizeof size);
+            return size;
+        }
+    }
+#else
+    (void)message;
+#endif
+    return 0;
+}
+
+static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn, int64_t *segment) {
     for (;;) {
         struct sockaddr_storage address;
         struct iovec part = { .iov_base = bytes, .iov_len = (size_t)size };
         struct msghdr message = { 0 };
         union {
             struct cmsghdr align;
-            char bytes[CMSG_SPACE(sizeof(int)) * 2];
+            char bytes[CMSG_SPACE(sizeof(int)) * 3];
         } control;
         memset(&address, 0, sizeof address);
         message.msg_name = &address;
@@ -2361,6 +2440,7 @@ static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, 
             socket_address_from(&address, message.msg_namelen, from);
             *truncated = (message.msg_flags & MSG_TRUNC) != 0;
             *ecn = *ecn != 0 ? socket_ecn_of(&message) : 0;
+            *segment = *segment != 0 ? socket_segment_of(&message) : 0;
             return got;
         }
 
@@ -2462,6 +2542,13 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
                 errno = ENOPROTOOPT;
 #endif
             }
+            break;
+        case NET_OPTION_COALESCE:
+#if defined(__linux__)
+            done = socket_set(fd, SOL_UDP, UDP_GRO, number != 0);
+#else
+            errno = ENOPROTOOPT;
+#endif
             break;
         case NET_OPTION_MULTICAST_LOOP: {
             unsigned char loop = number != 0;

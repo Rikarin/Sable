@@ -335,3 +335,55 @@ fn aDatagramCarriesItsEcnCodepoint(_ six: Bool) async throws {
     try await sender.send([4], to: other.localAddress)
     expect((try await other.receive()).ecn == .NotEct)
 }
+
+/// Datagrams of a size sent as one buffer arrive as so many datagrams,
+/// whether the system sent them in one call or one by one; a socket asked
+/// to coalesce them may have several come as one, and its segments are
+/// they.
+@test(arguments: [false, true])
+fn datagramsOfASizeAreSentAsOne(_ coalesce: Bool) async throws {
+    let receiver = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let sender = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    if coalesce {
+        try skip(if: (try? receiver.setCoalescing(true)) == none, "the system does not coalesce datagrams received (macOS, WebAssembly, the interpreter)")
+    }
+
+    var bytes = U8[>..](repeating: 0, count: 2500)
+    for i in 0..<bytes.count {
+        bytes[i] = U8(i / 1000)
+    }
+
+    try await sender.send(bytes, to: receiver.localAddress, segmentSize: 1000)
+    var sizes: Int[>..] = []
+    var first: U8[>..] = []
+    var total = 0
+    while total < 2500 {
+        let datagram = try await receiver.receive()
+        for segment in datagram.segments {
+            sizes.append(segment.count)
+            total += segment.count
+            first.append(segment[0])
+        }
+    }
+
+    expect(sizes == [1000, 1000, 500])
+    expect(first == [0, 1, 2])
+
+    // One no longer than the segment is one datagram as it is.
+    try await sender.send([9, 9], to: receiver.localAddress, segmentSize: 1000)
+    let one = try await receiver.receive()
+    expect(one.bytes == [9, 9] && one.segmentSize == none && one.segments.count == 1)
+}
+
+@test(arguments: [(none, [5]), (2, [2, 2, 1]), (5, [5]), (1, [1, 1, 1, 1, 1])])
+fn aCoalescedDatagramIsSplitIntoItsSegments(_ size: Int?, _ counts: Int[>..]) {
+    let datagram = Datagram(bytes: [1, 2, 3, 4, 5], source: SocketAddress(.v4Loopback, port: 9), isTruncated: false, ecn: .NotEct, segmentSize: size)
+    let segments = datagram.segments
+    expect(segments.map { $0.count } == counts)
+    var joined: U8[>..] = []
+    for segment in segments {
+        joined.append(contentsOf: segment)
+    }
+
+    expect(joined == datagram.bytes)
+}

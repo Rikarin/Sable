@@ -1569,7 +1569,11 @@ Sable.Web           WebApplication and its builder (a host and a server),
                     JsonBody, FormData, Body, Service, …), WebResult and
                     TypedResults, Results, ProblemDetails (Sable.Validation's)
                     and content negotiation, MultipartReader (streamed parts,
-                    limits); the standard middleware (below, "Middleware")
+                    limits); the standard middleware (below, "Middleware");
+                    controllers (@controller, found at compile
+                    time): ControllerAction, ActionContext, ActionFilter,
+                    ActionResult, AuthorizationPolicies, ResponseFormat
+                    (JSON, XML), ApiVersion and ApiVersioning, conventions
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Insecure.Md5 and Sha1; SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
@@ -3373,6 +3377,36 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   binding that fails is a 400 (415 for a body of another type) of
   `ProblemDetails`; a handler that throws, a 500 that says nothing of why.
   Each request has a scope of the application's services.
+- **Controllers.** ASP.NET Core MVC's, found as the program is compiled
+  rather than by reflection: `@controller("api/[controller]")` on a class
+  makes it a `Controller` whose `actions()` are its methods with a verb's
+  attribute (`@get("{id:int}", name: "order")`, `@post`, `@put`, `@patch`,
+  `@delete`), and gives each module of controllers a `mapControllers()`;
+  `mapActions` maps any list of them, a group's or another package's. Each
+  action is an `Endpoint` as a handler is, so middleware, groups, endpoint
+  filters (MVC's resource filters) and URLs see no difference. Its
+  parameters are bound by their attributes (`@route`, `@query`, `@header`,
+  `@body`, `@service`) or else their types — a `FromRequest` extracts
+  itself, a `Parsable` is the route's value of its name or the query's, any
+  other the body (JSON, or XML where the action reads it) — and the
+  controller is made for each request, its initialiser given the request's
+  services. What is `Validatable` is validated (Sable.Validation), and an
+  action of invalid arguments is answered 400 with the fields' messages
+  unless it takes the `ValidationResult`. `ActionFilter`s — the
+  application's (`ControllerOptions.filters`), the controller's, the
+  action's (`@filter`) — have the stages of MVC's authorization, action,
+  result and exception filters; `@authorize("policy")` names
+  `AuthorizationPolicies` (403), `@allowAnonymous` skips them.
+  `ActionResult<T>` is a value or another result; a value is written in
+  the first of the formats (`ResponseFormat`: JSON, XML) the request's
+  `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415.
+  Asp.Versioning's API versions: a controller's `versions:` and an
+  action's `@apiVersion`; the actions of one route and methods are one
+  endpoint, which answers by the version the request asks for in its query,
+  a header or its route (`ApiVersioning`), and says `api-supported-versions`.
+  `ControllerConvention`s change actions before they are mapped. The
+  `web-controllers` benchmark holds a controller's action to the minimal
+  handler of the same route.
 
 ### Middleware
 

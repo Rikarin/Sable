@@ -600,6 +600,7 @@ public sealed partial class Compilation {
         ("Sable.Localization", ["localizable"], []),
         ("Sable.Syntax", ["syntax"], ["base", "body", "category", "kinds", "text", "tokens", "trivia"]),
         ("Sable.Testing", ["mockable"], []),
+        ("Sable.Web", ["controller"], ["allowAnonymous", "apiVersion", "authorize", "body", "consumes", "delete", "filter", "get", "header", "patch", "post", "produces", "put", "query", "route", "service"]),
     ];
 
     /// <summary>

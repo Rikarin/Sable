@@ -1,0 +1,565 @@
+module ControllerTests
+
+// Sable.Web's controllers: actions '@controller' found as the program was
+// compiled, bound from the request, validated, filtered, versioned and
+// written in the formats a request takes, each an endpoint as a
+// minimal-API handler is. Tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Testing
+import Sable.Validation
+import Sable.Web
+import Sable.Web.Server
+
+@derive(Serializable, Equatable, Debug)
+struct Order: Sendable {
+    var id: Int
+    var item: String
+    var quantity: Int
+}
+
+@derive(Serializable, Validatable)
+struct NewOrder {
+    @notEmpty
+    var item: String
+
+    @range(1...100)
+    var quantity: Int
+}
+
+/// The orders a test's application keeps: a service of its scope.
+@immutable
+final class OrderStore {
+    let orders: Mutex<Order[>..]> = Mutex([])
+
+    init() { }
+
+    fn add(_ order: NewOrder) -> Order {
+        return orders.withLock { all in
+            let made = Order(id: all.count + 1, item: order.item, quantity: order.quantity)
+            all.append(made)
+            return made
+        }
+    }
+
+    fn find(_ id: Int) -> Order? {
+        return orders.withLock { all in
+            all.first(where: { $0.id == id })
+        }
+    }
+
+    var all: Order[>..] => orders.withLock { $0 }
+}
+
+@controller("api/[controller]")
+final class OrdersController {
+    let store: OrderStore
+
+    init(store: OrderStore) {
+        self.store = store
+    }
+
+    @get
+    fn list(page: Int = 1, tag: String[>..]) -> Order[>..] {
+        return store.all
+    }
+
+    @get("{id:int}", name: "order")
+    fn get(id: Int) -> ActionResult<Order> {
+        guard let order = store.find(id) else {
+            return .Result(TypedResults.notFound("no order \(id)"))
+        }
+
+        return .Value(order)
+    }
+
+    @post
+    @authorize("orders:write")
+    fn create(order: NewOrder, context: RequestContext) -> ActionResult<Order> {
+        let made = store.add(order)
+        return .Created(context.url(name: "order", ["id": "\(made.id)"]) ?? "", made)
+    }
+
+    @delete("{id:int}")
+    async fn remove(id: Int, @header("X-Reason") reason: String?) throws {
+        if reason == "fail" {
+            throw BindingError.Missing("a better reason")
+        }
+    }
+}
+
+/// What filters write down, in order: a service of the test's application.
+@immutable
+final class Trail {
+    let entries: Mutex<String[>..]> = Mutex([])
+
+    init() { }
+
+    fn add(_ entry: String) {
+        entries.withLock { $0.append(entry) }
+    }
+
+    var all: String[>..] => entries.withLock { $0 }
+}
+
+fn services(_ trail: Trail = Trail()) -> ServiceProvider {
+    var collection = ServiceCollection()
+    collection.addSingleton(OrderStore.self, value: OrderStore())
+    collection.addSingleton(Trail.self, value: trail)
+    return try! collection.build()
+}
+
+fn options() -> ControllerOptions {
+    var options = ControllerOptions()
+    options.policies.add("orders:write") { context in context.header("X-Role") == "writer" }
+    options.policies.add("admin") { context in context.header("X-Role") == "admin" }
+    return options
+}
+
+fn post(_ target: String, json: String, role: String? = "writer") -> HttpServerRequest {
+    var fields = HttpHeaders()
+    fields.add("Content-Type", "application/json")
+    if let given = role {
+        fields.add("X-Role", given)
+    }
+
+    return HttpServerRequest(.post, target, headers: fields, body: HttpBody(text: json))
+}
+
+@test
+fn actionsAnswerAsTheirRoutesSay() async throws {
+    let app = WebApplication(services: services())
+    try app.mapControllers(options())
+    let created = await app.handle(post("/api/orders", json: "{\"item\":\"tea\",\"quantity\":2}"))
+    expect(created.status == .created && created.headers["Location"] == "/api/orders/1")
+    expect(try await created.body.json(Order.self) == Order(id: 1, item: "tea", quantity: 2))
+    let found = await app.handle(HttpServerRequest(.get, "/api/orders/1"))
+    expect(found.status == .ok && try await found.body.json(Order.self).item == "tea")
+    let missing = await app.handle(HttpServerRequest(.get, "/api/orders/9"))
+    expect(missing.status == .notFound && missing.contentType == "application/problem+json")
+    let all = await app.handle(HttpServerRequest(.get, "/api/orders?page=2"))
+    expect(try await all.body.text() == "[{\"id\":1,\"item\":\"tea\",\"quantity\":2}]")
+    let removed = await app.handle(HttpServerRequest(.delete, "/api/orders/1"))
+    expect(removed.status == .noContent)
+}
+
+@test
+fn anInvalidModelIsAProblemOfItsFields() async throws {
+    let app = WebApplication(services: services())
+    try app.mapControllers(options())
+    let invalid = await app.handle(post("/api/orders", json: "{\"item\":\"\",\"quantity\":0}"))
+    expect(invalid.status == .badRequest && invalid.contentType == "application/problem+json")
+    let problem = try await invalid.body.json(ProblemDetails.self)
+    expect(problem.errors["item"] != none && problem.errors["quantity"] != none)
+    let forbidden = await app.handle(post("/api/orders", json: "{\"item\":\"tea\",\"quantity\":2}", role: none))
+    expect(forbidden.status == .forbidden)
+}
+
+// Filters that write down what they see.
+struct Mark: ActionFilter {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    async fn executing(_ action: ActionContext) throws -> HttpResponse? {
+        try action.service(Trail.self).add("\(name) before \(action.action.name)")
+        return none
+    }
+
+    async fn executed(_ action: ActionContext, _ response: HttpResponse) throws -> HttpResponse {
+        try action.service(Trail.self).add("\(name) after \(response.status.code)")
+        var marked = response
+        marked.headers.add("X-Mark", name)
+        return marked
+    }
+}
+
+struct Refuse: ActionFilter {
+    async fn executing(_ action: ActionContext) throws -> HttpResponse? {
+        return try HttpStatus.conflict.response(in: action.context)
+    }
+}
+
+struct Recover: ActionFilter {
+    async fn failed(_ action: ActionContext, _ error: any Error) throws -> HttpResponse? {
+        if error is BindingError {
+            return try TypedResults.problem(.serviceUnavailable, detail: "recovered").response(in: action.context)
+        }
+
+        return none
+    }
+}
+
+struct Gate: ActionFilter {
+    async fn authorize(_ action: ActionContext) throws -> HttpResponse? {
+        return action.context.header("X-Gate") == "closed" ? try HttpStatus.unauthorized.response(in: action.context) : none
+    }
+}
+
+@controller("filtered", authorize: "admin", filters: [Mark("controller"), Recover()])
+final class FilteredController {
+    init() { }
+
+    @get("plain")
+    @filter(Mark("action"))
+    fn plain() -> String {
+        return "plain"
+    }
+
+    @get("refused")
+    @filter(Refuse())
+    @filter(Mark("late"))
+    fn refused() -> String {
+        return "never"
+    }
+
+    @get("fails")
+    fn fails() throws -> String {
+        throw BindingError.Missing("anything")
+    }
+
+    @get("breaks")
+    fn breaks() throws -> String {
+        throw ParseError.Empty
+    }
+
+    @get("open")
+    @allowAnonymous
+    @filter(Gate())
+    fn open() -> String {
+        return "open"
+    }
+
+    @get("gated")
+    @filter(Gate())
+    fn gated() -> String {
+        return "gated"
+    }
+}
+
+fn filteredApp(_ trail: Trail) throws -> WebApplication {
+    let app = WebApplication(services: services(trail))
+    var given = options()
+    given.filters = [Mark("global")]
+    try app.mapControllers(given)
+    return app
+}
+
+fn admin(_ target: String, _ more: HttpField[:] = []) -> HttpServerRequest {
+    var fields = HttpHeaders([HttpField("X-Role", "admin")])
+    for field in more {
+        fields.add(field.name, field.value)
+    }
+
+    return HttpServerRequest(.get, target, headers: fields)
+}
+
+@test
+fn filtersRunAroundTheActionTheApplicationsFirst() async throws {
+    let trail = Trail()
+    let app = try filteredApp(trail)
+    let response = await app.handle(admin("/filtered/plain"))
+    expect(try await response.body.text() == "plain")
+    expect(response.headers.values(for: "X-Mark") == ["action", "controller", "global"])
+    expect(trail.all == ["global before plain", "controller before plain", "action before plain", "action after 200", "controller after 200", "global after 200"])
+}
+
+@test
+fn aFilterMayAnswerInTheActionsPlace() async throws {
+    let trail = Trail()
+    let app = try filteredApp(trail)
+    let response = await app.handle(admin("/filtered/refused"))
+    expect(response.status == .conflict)
+    expect(trail.all == ["global before refused", "controller before refused", "controller after 409", "global after 409"])
+}
+
+@test
+fn anExceptionFilterAnswersWhatItKnows() async throws {
+    let app = try filteredApp(Trail())
+    let recovered = await app.handle(admin("/filtered/fails"))
+    expect(recovered.status == .serviceUnavailable)
+    expect(try await recovered.body.json(ProblemDetails.self).detail == "recovered")
+    let broken = await app.handle(admin("/filtered/breaks"))
+    expect(broken.status == .internalServerError)
+}
+
+@test
+fn policiesAndAuthorizationFiltersComeFirst() async throws {
+    let trail = Trail()
+    let app = try filteredApp(trail)
+    expect((await app.handle(HttpServerRequest(.get, "/filtered/plain"))).status == .forbidden)
+    expect((await app.handle(admin("/filtered/gated", [HttpField("X-Gate", "closed")]))).status == .unauthorized)
+    expect(try await (await app.handle(admin("/filtered/gated"))).body.text() == "gated")
+    let opened = await app.handle(HttpServerRequest(.get, "/filtered/open", headers: HttpHeaders([HttpField("X-Gate", "closed")])))
+    expect(try await opened.body.text() == "open")
+    expect(!trail.all.contains("global before plain"))
+}
+
+@controller("api/{version}/items", versions: ["1.0"])
+struct ItemsV1Controller {
+    @get("{id:int}")
+    fn get(id: Int) -> String {
+        return "item \(id) of v1"
+    }
+}
+
+@controller("api/{version}/items", versions: ["2.0", "2.1"])
+struct ItemsV2Controller {
+    @get("{id:int}")
+    fn get(id: Int, action: ActionContext) -> String {
+        return "item \(id) of v\(action.version!)"
+    }
+}
+
+@controller("api/stock", versions: ["1", "2"])
+struct StockController {
+    @get
+    @apiVersion("1.0")
+    fn plain() -> Int {
+        return 5
+    }
+
+    @get
+    @apiVersion("2.0", "3.0")
+    fn detailed() -> Order[>..] {
+        return [Order(id: 1, item: "tea", quantity: 5)]
+    }
+}
+
+@test
+fn versionsAreToldApartByTheRoute() async throws {
+    let app = WebApplication(services: services())
+    var given = options()
+    given.versioning.readers = [.Route("version")]
+    try app.mapControllers(given)
+    let first = await app.handle(HttpServerRequest(.get, "/api/v1/items/3"))
+    expect(try await first.body.text() == "item 3 of v1")
+    expect(first.headers["api-supported-versions"] == "1.0, 2.0, 2.1")
+    expect(try await (await app.handle(HttpServerRequest(.get, "/api/v2.1/items/3"))).body.text() == "item 3 of v2.1")
+    let unsupported = await app.handle(HttpServerRequest(.get, "/api/v4/items/3"))
+    expect(unsupported.status == .badRequest)
+    expect(try await unsupported.body.json(ProblemDetails.self).detail == "the API version '4.0' is not supported: one of '1.0', '2.0', '2.1'")
+    let invalid = await app.handle(HttpServerRequest(.get, "/api/vx/items/3"))
+    expect(try await invalid.body.json(ProblemDetails.self).detail == "the API version 'vx' is not valid")
+}
+
+@test
+fn versionsAreReadFromTheQueryOrAHeaderOrAssumed() async throws {
+    let app = WebApplication(services: services())
+    var given = options()
+    given.versioning.readers = [.Header("X-Api-Version"), .Query("api-version")]
+    given.versioning.reportsVersions = false
+    try app.mapControllers(given)
+    let plain = await app.handle(HttpServerRequest(.get, "/api/stock?api-version=1.0"))
+    expect(try await plain.body.text() == "5" && plain.headers["api-supported-versions"] == none)
+    let detailed = await app.handle(HttpServerRequest(.get, "/api/stock", headers: HttpHeaders([HttpField("X-Api-Version", "3")])))
+    expect(try await detailed.body.json(Order[>..].self).count == 1)
+    let unsaid = await app.handle(HttpServerRequest(.get, "/api/stock"))
+    expect(unsaid.status == .badRequest)
+    expect(try await unsaid.body.json(ProblemDetails.self).detail == "an API version is required: one of '1.0', '2.0', '3.0'")
+    let assumed = WebApplication(services: services())
+    given.versioning.defaultVersion = ApiVersion(2)
+    try assumed.mapActions(StockController.actions(), given)
+    expect(try await (await assumed.handle(HttpServerRequest(.get, "/api/stock"))).body.text() == "[{\"id\":1,\"item\":\"tea\",\"quantity\":5}]")
+}
+
+@test(arguments: [("1", "1.0"), ("v2", "2.0"), ("1.5", "1.5"), (" V3.10 ", "3.10")])
+fn versionsAreReadAsTheyAreWritten(_ text: String, _ written: String) throws {
+    expect("\(try ApiVersion.parse(text))" == written)
+}
+
+@test(arguments: ["", "v", "1.2.3", "a", "1.x", "-1"])
+fn whatIsNoVersionIsAnError(_ text: String) {
+    expect((try? ApiVersion.parse(text)) == none)
+}
+
+@test
+fn versionsAreOrdered() {
+    var versions = [ApiVersion(2), ApiVersion(1, 5), ApiVersion(1)]
+    versions.sort()
+    expect(versions == [ApiVersion(1), ApiVersion(1, 5), ApiVersion(2)])
+    expect(ApiVersion(1, 2).major == 1 && ApiVersion(1, 2).minor == 2)
+}
+
+@controller("formats")
+struct FormatsController {
+    @get("value")
+    fn value() -> Order {
+        return Order(id: 7, item: "tea", quantity: 1)
+    }
+
+    @get("xml")
+    @produces("application/xml")
+    fn xml() -> ActionResult<Order> {
+        return .Value(Order(id: 8, item: "milk", quantity: 2))
+    }
+
+    @post("echo")
+    @consumes("application/xml")
+    fn echo(@body order: Order) -> Order {
+        return order
+    }
+}
+
+@test
+fn valuesAreWrittenInAFormatTheRequestTakes() async throws {
+    let app = WebApplication(services: services())
+    var given = options()
+    given.formats = [.Json, .Xml]
+    try app.mapControllers(given)
+    let json = await app.handle(HttpServerRequest(.get, "/formats/value"))
+    expect(json.contentType == "application/json" && try await json.body.json(Order.self).id == 7)
+    let xml = await app.handle(HttpServerRequest(.get, "/formats/value", headers: HttpHeaders([HttpField("Accept", "application/xml")])))
+    expect(xml.contentType == "application/xml; charset=utf-8")
+    let text = try await xml.body.text()
+    expect(text.contains("<id>7</id>") && text.contains("<item>tea</item>"))
+    let neither = await app.handle(HttpServerRequest(.get, "/formats/value", headers: HttpHeaders([HttpField("Accept", "text/html")])))
+    expect(neither.status == .notAcceptable)
+}
+
+@test
+fn anActionSaysWhatItProducesAndConsumes() async throws {
+    let app = WebApplication(services: services())
+    try app.mapControllers(options())
+    let xml = await app.handle(HttpServerRequest(.get, "/formats/xml"))
+    expect(xml.contentType == "application/xml; charset=utf-8" && (try await xml.body.text()).contains("<item>milk</item>"))
+    let order = try Sable.Serialize.Xml.Xml.encode(Order(id: 9, item: "jam", quantity: 3))
+    let echoed = await app.handle(HttpServerRequest(.post, "/formats/echo", headers: HttpHeaders([HttpField("Content-Type", "application/xml")]), body: HttpBody(text: order)))
+    expect(try await echoed.body.json(Order.self) == Order(id: 9, item: "jam", quantity: 3))
+    let json = await app.handle(post("/formats/echo", json: "{\"id\":1,\"item\":\"x\",\"quantity\":1}"))
+    expect(json.status == .unsupportedMediaType)
+    let plain = await app.handle(post("/api/orders", json: ""))
+    expect(plain.status == .badRequest)
+    let typed = await app.handle(HttpServerRequest(.post, "/api/orders", headers: HttpHeaders([HttpField("Content-Type", "text/plain"), HttpField("X-Role", "writer")]), body: HttpBody(text: "x")))
+    expect(typed.status == .unsupportedMediaType)
+}
+
+@controller("binding")
+final class BindingController {
+    let store: OrderStore
+    let context: RequestContext
+
+    init(store: OrderStore, context: RequestContext) {
+        self.store = store
+        self.context = context
+    }
+
+    @get("{id:int}/{name}")
+    async fn all(id: Int, name: String, @query("q") search: String?, tag: Int[>..], @header("X-Count") count: Int = 3, @service trail: Trail, path: RouteValues<Int, String>) throws -> String {
+        trail.add("bound")
+        return "\(id) \(name) \(search ?? "-") \(tag) \(count) \(path.second) \(context.request.path)"
+    }
+
+    @get("needs")
+    fn needs(@header("X-Id") id: Int, @route("missing") other: String?) -> String {
+        return "\(id) \(other ?? "-")"
+    }
+
+    @post("check")
+    fn check(order: NewOrder, validation: ValidationResult) -> String {
+        return validation.isValid ? order.item : "\(validation.failures.count) failures"
+    }
+
+    @put("{id:int}")
+    fn replace(@route id: Int, @body order: NewOrder?) -> HttpStatus {
+        return order == none ? .noContent : .accepted
+    }
+}
+
+@test
+fn parametersAreBoundFromWhereTheySay() async throws {
+    let trail = Trail()
+    let app = WebApplication(services: services(trail))
+    try app.mapControllers(options())
+    let response = await app.handle(HttpServerRequest(.get, "/binding/4/tea?q=green&tag=1&tag=2", headers: HttpHeaders([HttpField("X-Count", "9")])))
+    expect(try await response.body.text() == "4 tea green [1, 2] 9 tea /binding/4/tea")
+    let defaults = await app.handle(HttpServerRequest(.get, "/binding/4/tea"))
+    expect(try await defaults.body.text() == "4 tea - [] 3 tea /binding/4/tea")
+    expect(trail.all == ["bound", "bound"])
+    let wrongTag = await app.handle(HttpServerRequest(.get, "/binding/4/tea?tag=x"))
+    expect(wrongTag.status == .badRequest)
+    let wrongCount = await app.handle(HttpServerRequest(.get, "/binding/4/tea", headers: HttpHeaders([HttpField("X-Count", "many")])))
+    expect(try await wrongCount.body.json(ProblemDetails.self).detail == "the header 'X-Count' is not valid: many")
+    let missing = await app.handle(HttpServerRequest(.get, "/binding/needs"))
+    expect(try await missing.body.json(ProblemDetails.self).detail == "the request has no header 'X-Id'")
+    expect(try await (await app.handle(HttpServerRequest(.get, "/binding/needs", headers: HttpHeaders([HttpField("X-Id", "5")])))).body.text() == "5 -")
+}
+
+@test
+fn anActionThatTakesItsValidationIsAnsweredByIt() async throws {
+    let app = WebApplication(services: services())
+    try app.mapControllers(options())
+    let invalid = await app.handle(post("/binding/check", json: "{\"item\":\"\",\"quantity\":500}"))
+    expect(invalid.status == .ok && try await invalid.body.text() == "2 failures")
+    let valid = await app.handle(post("/binding/check", json: "{\"item\":\"tea\",\"quantity\":5}"))
+    expect(try await valid.body.text() == "tea")
+    let replaced = await app.handle(HttpServerRequest(.put, "/binding/3", headers: HttpHeaders([HttpField("Content-Type", "application/json")]), body: HttpBody(text: "{\"item\":\"\",\"quantity\":0}")))
+    expect(replaced.status == .badRequest)
+}
+
+@test
+fn conventionsChangeActionsBeforeTheyAreMapped() async throws {
+    let app = WebApplication(services: services())
+    var given = options()
+    given.conventions.append(ClosureConvention { action in
+        action.metadata["area"] = "orders"
+        action.template = action.template.replacing("{id:int}", with: "number/{id:int}")
+        action.policies = []
+    })
+
+    let endpoints = try app.group("/v2").mapActions(OrdersController.actions(), given)
+    expect(endpoints.count == 4 && endpoints[1].metadata["area"] == "orders" && endpoints[1].metadata["action"] == "get")
+    expect(endpoints[1].name == "order" && app.url(name: "order", ["id": "5"]) == "/v2/api/orders/number/5")
+    let created = await app.handle(post("/v2/api/orders", json: "{\"item\":\"tea\",\"quantity\":2}", role: none))
+    expect(created.status == .created)
+}
+
+@test
+fn whatCannotBeMappedIsAnError() throws {
+    let app = WebApplication(services: services())
+    let unknown = expectThrows(ControllerError.self) { _ = try app.mapActions(OrdersController.actions()) }
+    expect(unknown == .UnknownPolicy("orders.create", "orders:write"))
+    expect(unknown?.description() == "the action 'orders.create' needs the policy 'orders:write', which is not among the options' policies")
+    var twice = ItemsV1Controller.actions()
+    twice.append(contentsOf: ItemsV1Controller.actions())
+    let ambiguous = expectThrows(ControllerError.self) { _ = try app.mapActions(twice) }
+    expect(ambiguous == .Ambiguous("/api/{version}/items/{id:int}"))
+    expect(ambiguous?.description() == "the actions of '/api/{version}/items/{id:int}' cannot be told apart: give each its own route, or versions none of the others has")
+    var unversioned = FormatsController.actions()
+    unversioned.append(contentsOf: FormatsController.actions())
+    expect(expectThrows(ControllerError.self) { _ = try app.mapActions(unversioned) } == .Ambiguous("/formats/value"))
+}
+
+@test
+fn everyControllersActionsAreRoutesOfOneRouter() throws {
+    let app = WebApplication(services: services())
+    let endpoints = try app.mapControllers(options())
+    _ = try app.routes()
+    expect(endpoints.count == 19)
+    expect(app.url(name: "order", ["id": "5"]) == "/api/orders/5")
+}
+
+@test
+fn resultsOutsideAnActionAreJson() throws {
+    let context = RequestContext(HttpServerRequest(.get, "/"))
+    let response = try ActionResult<Int>.Value(3).response(in: context)
+    expect(response.contentType == "application/json")
+    expect(ResponseFormat.Xml.mediaType == "application/xml" && ResponseFormat.Json.reads("application/problem+json"))
+    expect(ResponseFormat.Xml.reads("text/xml") && !ResponseFormat.Xml.reads("application/json"))
+}
+
+@test
+fn aPolicyThereIsNoneOfAllowsNothing() async throws {
+    var policies = AuthorizationPolicies()
+    policies.add("open") { _ in true }
+    let context = RequestContext(HttpServerRequest(.get, "/"))
+    expect(try await policies.allows("open", context))
+    expect(!(try await policies.allows("closed", context)))
+    expect(policies.has("open") && !policies.has("closed"))
+}

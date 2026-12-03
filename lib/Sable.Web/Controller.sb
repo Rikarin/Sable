@@ -1,0 +1,421 @@
+module Sable.Web
+
+import Sable.Net.Http
+import Sable.Validation
+import Sable.Web.Server
+
+// Controllers, as ASP.NET Core MVC's are: a class whose methods are the
+// actions of routes under its own. They are found as the program is
+// compiled: '@controller' (lib/Sable.Web/generators/Controller.sb) writes
+// for each such class its actions, each binding its parameters from the
+// request and making the controller from the request's services, and for
+// each module a `mapControllers()` of all of its controllers. Mapped, an
+// action is an endpoint as a minimal-API handler is: middleware, groups,
+// endpoint filters and URLs see no difference.
+
+/// A class whose actions `@controller` wrote: its methods with a verb's
+/// attribute, each an endpoint of a route under the controller's.
+///
+/// ```sable ignore
+/// // A doc example cannot use a generator of the module it documents; the
+/// // tests and examples/22-controllers.sb run this.
+/// @controller("api/greetings", versions: ["1.0"])
+/// final class GreetingsController {
+///     @get("{name}", name: "greeting")
+///     fn get(name: String, @query("times") times: Int = 1) -> ActionResult<String[>..]> {
+///         if times < 1 {
+///             return .Result(TypedResults.badRequest("times must be positive"))
+///         }
+///
+///         return .Value(String[>..](repeating: "hello \(name)", count: times))
+///     }
+///
+///     @post
+///     @authorize("greeter")
+///     fn create(@body name: String) -> ActionResult<String> {
+///         return .Created("/api/greetings/\(name)", "hello \(name)")
+///     }
+/// }
+///
+/// let app = WebApplication()
+/// var options = ControllerOptions()
+/// options.policies.add("greeter") { context in context.header("X-Role") == "greeter" }
+/// options.versioning.defaultVersion = ApiVersion(1)
+/// try! app.mapControllers(options)
+/// let response = await app.handle(HttpServerRequest(.get, "/api/greetings/ada?times=2"))
+/// assert(try! await response.body.text() == "[\"hello ada\",\"hello ada\"]")
+/// assert((await app.handle(HttpServerRequest(.post, "/api/greetings"))).status == .forbidden)
+/// assert(app.url(name: "greeting", ["name": "bo"]) == "/api/greetings/bo")
+/// ```
+///
+/// Each parameter of an action is bound by its attribute: `@route`,
+/// `@query`, `@header("X-Name")`, `@body`, `@service`; else by its type: a
+/// `FromRequest` type extracts itself, an `ActionContext` is the action's,
+/// a `ValidationResult` is what validating the others found, a `Parsable`
+/// type is the route's value of the parameter's name if the route has one
+/// and the query's if not, and any other type is the body. A value that is
+/// `Validatable` is validated, and an action whose arguments are not valid
+/// is answered 400 unless it takes the `ValidationResult`. The controller is made for each request,
+/// its initialiser given the request's services.
+public protocol Controller {
+    /// Its actions, as `@controller` wrote them.
+    static fn actions() -> ControllerAction[>..]
+}
+
+/// What runs an action once it has its context: the code `@controller`
+/// wrote, binding its arguments and calling it.
+public alias ActionDelegate = async (ActionContext) throws -> HttpResponse
+
+/// One action of a controller: its route, what is said of it, and what
+/// runs it. Conventions (`ControllerOptions.conventions`) may change any of
+/// it but what runs it before it is mapped.
+public struct ControllerAction: Sendable {
+    /// The controller's name, without "Controller": `[controller]` in its
+    /// route, lowercase.
+    public var controller: String
+
+    /// The method's name: `[action]` in its route, lowercase.
+    public var name: String
+
+    /// The methods it answers.
+    public var methods: HttpMethod[>..]
+
+    /// The controller's route, which the action's is under.
+    public var base: String
+
+    /// The action's route, under the controller's; one that starts with
+    /// '/' is not.
+    public var template: String
+
+    /// The name of its route, for URLs.
+    public var routeName: String? = none
+
+    /// The versions it answers; none, any.
+    public var versions: ApiVersion[>..] = []
+
+    /// The policies a request must meet.
+    public var policies: String[>..] = []
+
+    /// Whether it is answered without authorization: its controller's
+    /// policies and the filters' `authorize` are not asked.
+    public var allowsAnonymous: Bool = false
+
+    /// The media types of the bodies it reads; none, any its formats read.
+    public var consumes: String[>..] = []
+
+    /// The media types it writes its value in; none, the application's
+    /// formats.
+    public var produces: String[>..] = []
+
+    /// Its filters, run in order: the application's, its controller's, its
+    /// own.
+    public var filters: (any ActionFilter)[>..] = []
+
+    /// What is said of its endpoint (`Endpoint.metadata`).
+    public var metadata: Dictionary<String, String> = Dictionary<String, String>()
+
+    /// Whether it is answered 400 when its arguments are not valid: not if
+    /// it takes what validating them found.
+    public var answersInvalid: Bool = true
+
+    let invoke: ActionBody
+
+    /// The formats it writes and reads in, chosen as it is mapped.
+    var writing: ResponseFormat[>..] = []
+    var reading: ResponseFormat[>..] = []
+
+    public init(controller: String, name: String, methods: HttpMethod[:], base: String, template: String, _ invoke: @escaping @Sendable ActionDelegate) {
+        self.controller = controller
+        self.name = name
+        self.methods = methods.toArray()
+        self.base = base
+        self.template = template
+        self.invoke = ActionBody(invoke)
+    }
+
+    /// Its whole route: the controller's and its own, `[controller]` and
+    /// `[action]` replaced.
+    ///
+    /// ```sable
+    /// let action = ControllerAction(controller: "orders", name: "list", methods: [.get], base: "api/[controller]", template: "[action]") { _ in HttpResponse(.ok) }
+    /// assert(action.pattern == "/api/orders/list")
+    /// ```
+    public var pattern: String {
+        get {
+            let route = template.hasPrefix("/") ? template : RouteGroup.join(base, template)
+            return route.replacing("[controller]", with: controller).replacing("[action]", with: name)
+        }
+    }
+}
+
+/// How controllers' actions are mapped: their filters, policies, formats,
+/// versions and conventions. ASP.NET Core's `MvcOptions`.
+///
+/// ```sable
+/// var options = ControllerOptions()
+/// options.formats = [.Json, .Xml]
+/// options.policies.add("admin") { context in context.header("X-Role") == "admin" }
+/// options.conventions.append(ClosureConvention { action in action.metadata["area"] = "api" })
+/// ```
+public struct ControllerOptions: Sendable {
+    /// Filters of every action, before the controllers' own.
+    public var filters: (any ActionFilter)[>..] = []
+
+    /// The policies `@authorize` names.
+    public var policies: AuthorizationPolicies = AuthorizationPolicies()
+
+    /// The formats actions write their values in, the first that a
+    /// request's `Accept` takes; and read their bodies in.
+    public var formats: ResponseFormat[>..] = [.Json]
+
+    /// How versions are read and answered.
+    public var versioning: ApiVersioning = ApiVersioning()
+
+    /// What changes each action before it is mapped, in order: ASP.NET Core's
+    /// application model conventions.
+    public var conventions: (any ControllerConvention)[>..] = []
+
+    public init() { }
+}
+
+/// What changes controllers' actions before they are mapped: their routes,
+/// filters, policies, metadata. ASP.NET Core's `IActionModelConvention`.
+public protocol ControllerConvention: Sendable {
+    fn apply(_ action: inout ControllerAction)
+}
+
+/// A convention that is a closure.
+@immutable
+public final class ClosureConvention: ControllerConvention {
+    let body: (inout ControllerAction) -> Void
+
+    public init(_ body: @escaping @Sendable (inout ControllerAction) -> Void) {
+        self.body = body
+    }
+
+    public fn apply(_ action: inout ControllerAction) {
+        body(&action)
+    }
+}
+
+/// What runs an action, held.
+@immutable
+final class ActionBody {
+    let body: ActionDelegate
+
+    init(_ body: @escaping @Sendable ActionDelegate) {
+        self.body = body
+    }
+}
+
+/// Why controllers' actions could not be mapped.
+@derive(Equatable, Debug)
+public union ControllerError: Error {
+    /// An action names a policy there is none of: the action, the policy.
+    UnknownPolicy(String, String)
+
+    /// Actions of one route and method cannot be told apart by their
+    /// versions: the route.
+    Ambiguous(String)
+
+    public fn description() -> String {
+        return match self {
+            case .UnknownPolicy(let action, let policy) => "the action '\(action)' needs the policy '\(policy)', which is not among the options' policies"
+            case .Ambiguous(let route)                  => "the actions of '\(route)' cannot be told apart: give each its own route, or versions none of the others has"
+        }
+    }
+}
+
+extension RouteBuilder {
+    /// The actions as endpoints, under the builder's prefix: one for each
+    /// route and methods, which answers by the version asked for where
+    /// there are several. `UnknownPolicy` or `Ambiguous` if they are not
+    /// ones.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// let hello = ControllerAction(controller: "greetings", name: "hello", methods: [.get], base: "api/[controller]", template: "") { action in
+    ///     try await action.execute { try action.value("hello") }
+    /// }
+    /// let endpoints = try! app.mapActions([hello])
+    /// assert(endpoints[0].metadata["controller"] == "greetings")
+    /// let response = await app.handle(HttpServerRequest(.get, "/api/greetings"))
+    /// assert(try! await response.body.text() == "\"hello\"")
+    /// ```
+    @discardable
+    public fn mapActions(_ actions: ControllerAction[:], _ options: ControllerOptions = ControllerOptions()) throws(ControllerError) -> Endpoint[>..] {
+        // By route and methods, in the order first seen.
+        var keys: String[>..] = []
+        var groups: Dictionary<String, ControllerAction[>..]> = Dictionary<String, ControllerAction[>..]>()
+        for each in actions {
+            var action = each
+            var filters = options.filters
+            filters.append(contentsOf: action.filters)
+            action.filters = filters
+            for convention in options.conventions {
+                convention.apply(&action)
+            }
+
+            action.writing = ActionContext.writing(action, options.formats)
+            action.reading = ActionContext.reading(action, options.formats)
+            for policy in action.policies {
+                if !options.policies.has(policy) {
+                    throw ControllerError.UnknownPolicy("\(action.controller).\(action.name)", policy)
+                }
+            }
+
+            let key = ControllerDispatch.key(action)
+            if !groups.contains(key) {
+                keys.append(key)
+                groups[key] = []
+            }
+
+            groups[key]!.append(action)
+        }
+
+        var endpoints: Endpoint[>..] = []
+        for key in keys {
+            let group = groups[key]!
+            try ControllerDispatch.check(group)
+            let endpoint = addEndpoint(group[0].methods, group[0].pattern, { context in try await ControllerDispatch.run(context, group, options) })
+            for action in group {
+                if let name = action.routeName {
+                    endpoint.named(name)
+                }
+
+                for (key, value) in action.metadata {
+                    endpoint.with(key, value)
+                }
+            }
+
+            endpoint.with("controller", group[0].controller).with("action", group[0].name)
+            endpoints.append(endpoint)
+        }
+
+        return endpoints
+    }
+}
+
+/// What runs the actions of one endpoint.
+struct ControllerDispatch {
+    /// The route and methods, as one key: the same whatever their case.
+    static fn key(_ action: ControllerAction) -> String {
+        var methods: String[>..] = []
+        for method in action.methods {
+            methods.append(method.name)
+        }
+
+        methods.sort()
+        return "\(action.pattern.asciiLowercased()) \(methods.joined(separator: ","))"
+    }
+
+    /// `Ambiguous` unless the actions are one, or each of versions no other
+    /// has.
+    static fn check(_ group: ControllerAction[>..]) throws(ControllerError) {
+        if group.count == 1 {
+            return
+        }
+
+        var seen: ApiVersion[>..] = []
+        for action in group {
+            if action.versions.isEmpty {
+                throw ControllerError.Ambiguous(action.pattern)
+            }
+
+            for version in action.versions {
+                if seen.contains(version) {
+                    throw ControllerError.Ambiguous(action.pattern)
+                }
+
+                seen.append(version)
+            }
+        }
+    }
+
+    /// The request answered by the action of the version it asks for,
+    /// once it is authorized.
+    static fn run(_ context: RequestContext, _ group: ControllerAction[>..], _ options: ControllerOptions) async throws -> HttpResponse {
+        var chosen = group[0]
+        var version: ApiVersion? = none
+        if !chosen.versions.isEmpty {
+            var supported: ApiVersion[>..] = []
+            for action in group {
+                supported.append(contentsOf: action.versions)
+            }
+
+            supported.sort()
+            if options.versioning.reportsVersions {
+                var texts: String[>..] = []
+                for each in supported {
+                    texts.append("\(each)")
+                }
+
+                context.responseHeaders.add("api-supported-versions", texts.joined(separator: ", "))
+            }
+
+            var asked = options.versioning.defaultVersion
+            for reader in options.versioning.readers {
+                if let text = reader.read(context) {
+                    guard let parsed = try? ApiVersion.parse(text) else {
+                        return try ProblemDetails.of(.badRequest, detail: "the API version '\(text)' is not valid").response(in: context)
+                    }
+
+                    asked = parsed
+                    break
+                }
+            }
+
+            guard let wanted = asked else {
+                return try ProblemDetails.of(.badRequest, detail: "an API version is required: one of \(ControllerDispatch.list(supported))").response(in: context)
+            }
+
+            guard let found = group.first(where: { $0.versions.contains(wanted) }) else {
+                return try ProblemDetails.of(.badRequest, detail: "the API version '\(wanted)' is not supported: one of \(ControllerDispatch.list(supported))").response(in: context)
+            }
+
+            chosen = found
+            version = wanted
+        }
+
+        let action = ActionContext(context, chosen, version, chosen.writing, chosen.reading)
+        // What an `ActionResult` writes in: JSON unless it is said.
+        if chosen.writing.count != 1 || chosen.writing[0] != .Json {
+            context.setItem(ActionContext.formatsKey, chosen.writing)
+        }
+
+        if !chosen.consumes.isEmpty {
+            if let contentType = context.header("Content-Type") {
+                let media = contentType.split(';')
+                let base = media.isEmpty ? "" : media[0].trimmed().toString().asciiLowercased()
+                if !chosen.consumes.contains(base) {
+                    return try ProblemDetails.of(.unsupportedMediaType, detail: "a body of '\(contentType)' is not read here").response(in: context)
+                }
+            }
+        }
+
+        if !chosen.allowsAnonymous {
+            for policy in chosen.policies {
+                if !(try await options.policies.allows(policy, context)) {
+                    return try ProblemDetails.of(.forbidden).response(in: context)
+                }
+            }
+
+            for filter in chosen.filters {
+                if let answered = try await filter.authorize(action) {
+                    return answered
+                }
+            }
+        }
+
+        return try await chosen.invoke.body(action)
+    }
+
+    static fn list(_ versions: ApiVersion[>..]) -> String {
+        var texts: String[>..] = []
+        for version in versions {
+            texts.append("'\(version)'")
+        }
+
+        return texts.joined(separator: ", ")
+    }
+}

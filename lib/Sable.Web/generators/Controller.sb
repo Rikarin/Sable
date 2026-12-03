@@ -1,0 +1,622 @@
+module WebGenerators
+
+import Sable.Generators
+import Sable.Text
+
+// '@controller("api/orders")' on a class: an extension that makes it a
+// `Controller`, whose `actions()` are its methods with a verb's attribute
+// ('@get("{id}")', '@post', '@put', '@patch', '@delete'), each binding its
+// parameters from the request, making the controller from the request's
+// services and calling the method; and for each module with controllers, a
+// `mapControllers()` of a route builder that maps them all. Nothing is
+// looked up as the program runs: what binds each parameter is chosen here.
+//
+// The controller's attribute says its route (default "[controller]") and,
+// for all its actions, `versions:`, `authorize:`, `filters:`, `produces:`
+// and `consumes:`; an action's own attributes say the same of it alone
+// ('@apiVersion', '@authorize', '@allowAnonymous', '@filter', '@produces',
+// '@consumes'). A parameter's attribute says where it is bound from
+// ('@route', '@query', '@header', '@body', '@service'), else its type does.
+@generator(
+    "controller",
+    members: ["get", "post", "put", "patch", "delete", "route", "query", "header", "body", "service", "authorize", "allowAnonymous", "filter", "apiVersion", "produces", "consumes"]
+)
+fn controllers(_ pkg: Package, into output: inout Output) {
+    var modules: String[>..] = []
+    var names: String[>..][>..] = []
+    for declaration in pkg.declarations {
+        if !declaration.packageName.isEmpty {
+            continue
+        }
+
+        guard let text = controller(declaration, &output) else {
+            continue
+        }
+
+        let file = declaration.moduleName.replacing(".", with: "_") + "_" + declaration.qualifiedName.replacing(".", with: "_")
+        output.add(file: "\(file).controller.sb", text, inModule: declaration.moduleName)
+        var found = false
+        for i in 0..<modules.count {
+            if modules[i] == declaration.moduleName {
+                names[i].append(declaration.qualifiedName)
+                found = true
+            }
+        }
+
+        if !found {
+            modules.append(declaration.moduleName)
+            names.append([declaration.qualifiedName])
+        }
+    }
+
+    for i in 0..<modules.count {
+        let body = TextBuilder()
+        body.appendLine("import Sable.Web")
+        body.appendLine()
+        body.appendLine("extension RouteBuilder {")
+        body.appendLine("    /// The actions of the module's controllers as endpoints: what '@controller' wrote.")
+        body.appendLine("    @discardable")
+        body.appendLine("    fn mapControllers(_ options: ControllerOptions = ControllerOptions()) throws(ControllerError) -> Endpoint[>..] {")
+        body.appendLine("        var actions: ControllerAction[>..] = []")
+        for name in names[i] {
+            body.appendLine("        actions.append(contentsOf: \(name).actions())")
+        }
+
+        body.appendLine("        return try mapActions(actions, options)")
+        body.appendLine("    }")
+        body.appendLine("}")
+        output.add(file: "\(modules[i].replacing(".", with: "_")).controllers.sb", body.build(), inModule: modules[i])
+    }
+}
+
+fn verbs() -> String[>..] {
+    return ["get", "post", "put", "patch", "delete"]
+}
+
+// The controller's extension; none, with errors, if it is not one.
+fn controller(_ declaration: Declaration, _ output: inout Output) -> String? {
+    let name = declaration.qualifiedName
+    if declaration.keyword != "class" && declaration.keyword != "struct" {
+        output.error("'@controller' is put on a class or a struct, whose methods are actions; '\(name)' is \("aeiou".contains(declaration.keyword.first ?? 'x') ? "an" : "a") \(declaration.keyword)", at: declaration.location)
+        return none
+    }
+
+    if !declaration.typeParameters.isEmpty {
+        output.error("'@controller' is put on a type that is not generic; '\(name)' has generic parameters", at: declaration.location)
+        return none
+    }
+
+    let trigger = declaration.trigger
+    var base = "[controller]"
+    for argument in trigger.arguments {
+        if argument.label.isEmpty {
+            guard let text = argument.string else {
+                output.error("'@controller' takes its route as a string literal: '@controller(\"api/[controller]\")'", at: declaration.location)
+                return none
+            }
+
+            base = text
+        } else if argument.label != "versions" && argument.label != "authorize" && argument.label != "filters" && argument.label != "produces" && argument.label != "consumes" {
+            output.error("'@controller' takes a route, 'versions:', 'authorize:', 'filters:', 'produces:' and 'consumes:', not '\(argument.label):'", at: declaration.location)
+            return none
+        }
+    }
+
+    let controllerName = shortName(declaration.name)
+    let common = Settings.of(controller: trigger, declaration.location, &output)
+    var wrong = common == none
+    let made = making(declaration, &output)
+    if made == none {
+        wrong = true
+    }
+
+    let access = declaration.isPublic ? "public " : ""
+    let body = TextBuilder()
+    body.appendLine("import Sable.Net.Http")
+    body.appendLine("import Sable.Web")
+    body.appendLine()
+    body.appendLine("extension \(name): Controller {")
+    body.appendLine("    /// Its actions, which '@controller' wrote.")
+    body.appendLine("    \(access)static fn actions() -> ControllerAction[>..] {")
+    body.appendLine("        var actions: ControllerAction[>..] = []")
+    var count = 0
+    for method in declaration.methods {
+        var methods: String[>..] = []
+        var template: String? = none
+        var routeName: String? = none
+        for attribute in method.attributes {
+            if verbs().contains(attribute.name) {
+                methods.append(".\(attribute.name)")
+                for argument in attribute.arguments {
+                    if argument.label.isEmpty && argument.string != none && template == none {
+                        template = argument.string
+                    } else if argument.label == "name" && argument.string != none {
+                        routeName = argument.string
+                    } else {
+                        output.error("'@\(attribute.name)' takes the action's route and 'name:', each a string literal", at: method.location)
+                        wrong = true
+                    }
+                }
+            }
+        }
+
+        if methods.isEmpty {
+            continue
+        }
+
+        if method.isStatic || method.keyword != "fn" {
+            output.error("an action is a method of the controller's values; '\(method.name)' is not one", at: method.location)
+            wrong = true
+            continue
+        }
+
+        guard let settings = Settings.of(action: method, &output) else {
+            wrong = true
+            continue
+        }
+
+        let route = (template ?? "").hasPrefix("/") ? template ?? "" : base + "/" + (template ?? "")
+        guard let invoked = invocation(declaration, method, routeParameters(route), made ?? "", &output) else {
+            wrong = true
+            continue
+        }
+
+        let (invoke, takesValidation) = invoked
+
+        count += 1
+        body.appendLine("        var action\(count) = ControllerAction(controller: \(quoted(controllerName)), name: \(quoted(method.name.asciiLowercased())), methods: [\(methods.joined(separator: ", "))], base: \(quoted(base)), template: \(quoted(template ?? ""))) { actionContext in")
+        body.append(invoke)
+        body.appendLine("        }")
+        if let given = routeName {
+            body.appendLine("        action\(count).routeName = \(quoted(given))")
+        }
+
+        if takesValidation {
+            body.appendLine("        action\(count).answersInvalid = false")
+        }
+
+        settings.write(over: common ?? Settings(), "action\(count)", body)
+        body.appendLine("        actions.append(action\(count))")
+    }
+
+    body.appendLine("        return actions")
+    body.appendLine("    }")
+    body.appendLine("}")
+    if count == 0 {
+        output.warning("'\(name)' has no actions: none of its methods has a verb's attribute ('@get', '@post', '@put', '@patch', '@delete')", at: declaration.location)
+    }
+
+    return wrong ? none : body.build()
+}
+
+// "OrdersController": "orders".
+fn shortName(_ name: String) -> String {
+    let short = name.hasSuffix("Controller") && name != "Controller" ? name.trimmingSuffix("Controller") : name
+    return short.asciiLowercased()
+}
+
+fn quoted(_ text: String) -> String {
+    return "\"" + text.replacing("\\", with: "\\\\").replacing("\"", with: "\\\"") + "\""
+}
+
+// The names of a route's parameters: 'id' of "{id:int}", 'rest' of "{*rest}".
+fn routeParameters(_ route: String) -> String[>..] {
+    var names: String[>..] = []
+    var current = ""
+    var inside = false
+    var naming = false
+    for c in route {
+        if c == '{' {
+            inside = true
+            naming = true
+            current = ""
+        } else if c == '}' {
+            if inside && !current.isEmpty {
+                names.append(current)
+            }
+
+            inside = false
+            naming = false
+        } else if inside && naming {
+            if c == ':' || c == '=' || c == '?' {
+                naming = false
+            } else if c != '*' {
+                current = "\(current)\(c)"
+            }
+        }
+    }
+
+    return names
+}
+
+// The strings of an argument's text: '"a"' or '["a", "b"]'.
+fn strings(_ text: String) -> String[>..] {
+    var found: String[>..] = []
+    let pieces = text.split('"')
+    var i = 1
+    while i < pieces.count {
+        found.append(pieces[i].toString())
+        i += 2
+    }
+
+    return found
+}
+
+// "1.0" as code: 'ApiVersion(1, 0)'; none if it is not a version.
+fn version(_ text: String) -> String? {
+    var written = text
+    if written.hasPrefix("v") {
+        written = written.trimmingPrefix("v")
+    }
+
+    let parts = written.split('.')
+    if parts.isEmpty || parts.count > 2 {
+        return none
+    }
+
+    for part in parts {
+        if part.isEmpty {
+            return none
+        }
+
+        for c in part {
+            if c < '0' || c > '9' {
+                return none
+            }
+        }
+    }
+
+    return parts.count == 1 ? "ApiVersion(\(parts[0]), 0)" : "ApiVersion(\(parts[0]), \(parts[1]))"
+}
+
+// What is said of a controller's actions, or of one.
+struct Settings {
+    var versions: String[>..] = []
+    var policies: String[>..] = []
+    var allowsAnonymous = false
+    var filters: String[>..] = []
+    var filterLists: String[>..] = []
+    var produces: String[>..] = []
+    var consumes: String[>..] = []
+
+    // The controller's attribute's.
+    static fn of(controller trigger: AttributeUse, _ location: Location, _ output: inout Output) -> Settings? {
+        var settings = Settings()
+        for argument in trigger.arguments {
+            if argument.label == "versions" {
+                guard let versions = Settings.versions(argument.text, location, &output) else {
+                    return none
+                }
+
+                settings.versions = versions
+            } else if argument.label == "authorize" {
+                settings.policies = strings(argument.text)
+            } else if argument.label == "filters" {
+                settings.filterLists.append(argument.text)
+            } else if argument.label == "produces" {
+                settings.produces = strings(argument.text)
+            } else if argument.label == "consumes" {
+                settings.consumes = strings(argument.text)
+            }
+        }
+
+        return settings
+    }
+
+    // The method's attributes'.
+    static fn of(action method: Member, _ output: inout Output) -> Settings? {
+        var settings = Settings()
+        for attribute in method.attributes {
+            if attribute.name == "apiVersion" {
+                var texts: String[>..] = []
+                for argument in attribute.arguments {
+                    texts.append(argument.text)
+                }
+
+                guard let versions = Settings.versions(texts.joined(separator: ","), method.location, &output) else {
+                    return none
+                }
+
+                settings.versions.append(contentsOf: versions)
+            } else if attribute.name == "authorize" {
+                for argument in attribute.arguments {
+                    settings.policies.append(contentsOf: strings(argument.text))
+                }
+            } else if attribute.name == "allowAnonymous" {
+                settings.allowsAnonymous = true
+            } else if attribute.name == "filter" {
+                for argument in attribute.arguments {
+                    settings.filters.append(argument.text)
+                }
+            } else if attribute.name == "produces" {
+                for argument in attribute.arguments {
+                    settings.produces.append(contentsOf: strings(argument.text))
+                }
+            } else if attribute.name == "consumes" {
+                for argument in attribute.arguments {
+                    settings.consumes.append(contentsOf: strings(argument.text))
+                }
+            }
+        }
+
+        return settings
+    }
+
+    static fn versions(_ text: String, _ location: Location, _ output: inout Output) -> String[>..]? {
+        var versions: String[>..] = []
+        for each in strings(text) {
+            guard let code = version(each) else {
+                output.error("'\(each)' is not an API version: a major and a minor number, as \"1.0\"", at: location)
+                return none
+            }
+
+            versions.append(code)
+        }
+
+        return versions
+    }
+
+    // The action's settings, its own over its controller's.
+    fn write(over common: Settings, _ action: String, _ body: TextBuilder) {
+        let versions = self.versions.isEmpty ? common.versions : self.versions
+        if !versions.isEmpty {
+            body.appendLine("        \(action).versions = [\(versions.joined(separator: ", "))]")
+        }
+
+        var policies = common.policies
+        policies.append(contentsOf: self.policies)
+        if !policies.isEmpty {
+            body.appendLine("        \(action).policies = [\(Settings.quotedList(policies))]")
+        }
+
+        if allowsAnonymous {
+            body.appendLine("        \(action).allowsAnonymous = true")
+        }
+
+        for (i, list) in common.filterLists.enumerated() {
+            body.appendLine("        let \(action)Filters\(i): (any ActionFilter)[>..] = \(list)")
+            body.appendLine("        \(action).filters.append(contentsOf: \(action)Filters\(i))")
+        }
+
+        for filter in filters {
+            body.appendLine("        \(action).filters.append(\(filter))")
+        }
+
+        let produces = self.produces.isEmpty ? common.produces : self.produces
+        if !produces.isEmpty {
+            body.appendLine("        \(action).produces = [\(Settings.quotedList(produces))]")
+        }
+
+        let consumes = self.consumes.isEmpty ? common.consumes : self.consumes
+        if !consumes.isEmpty {
+            body.appendLine("        \(action).consumes = [\(Settings.quotedList(consumes))]")
+        }
+    }
+
+    static fn quotedList(_ texts: String[>..]) -> String {
+        var all: String[>..] = []
+        for text in texts {
+            all.append(quoted(text))
+        }
+
+        return all.joined(separator: ", ")
+    }
+}
+
+// How a request's controller is made: its initialiser given the request's
+// services ("Name(store: try actionContext.service(Store.self))").
+fn making(_ declaration: Declaration, _ output: inout Output) -> String? {
+    let name = declaration.container.isEmpty ? declaration.name : declaration.container + "." + declaration.name
+    guard let initializer = declaration.initializers.first else {
+        return "\(name)()"
+    }
+
+    var arguments: String[>..] = []
+    for parameter in initializer.parameters {
+        let label = parameter.label.isEmpty ? "" : "\(parameter.label): "
+        if parameter.resolved.conforms(to: "FromRequest") {
+            arguments.append("\(label)try await \(grouped(parameter.type)).extract(from: actionContext.context)")
+        } else if parameter.resolved.kind == "optional" {
+            arguments.append("\(label)try? actionContext.service(\(grouped(unwrapped(parameter.type))).self)")
+        } else {
+            arguments.append("\(label)try actionContext.service(\(grouped(parameter.type)).self)")
+        }
+    }
+
+    let effects = (initializer.isThrowing ? "try " : "") + (initializer.isAsync ? "await " : "")
+    return "\(effects)\(name)(\(arguments.joined(separator: ", ")))"
+}
+
+// A type where a member follows it: '(any Clock)'.
+fn grouped(_ type: String) -> String {
+    return type.hasPrefix("any ") || type.contains("->") ? "(\(type))" : type
+}
+
+// 'Int?': 'Int'.
+fn unwrapped(_ type: String) -> String {
+    var text = type.trimmingSuffix("?")
+    if text.hasPrefix("(") && text.hasSuffix(")") {
+        text = text.trimmingPrefix("(").trimmingSuffix(")")
+    }
+
+    return text
+}
+
+// Where a parameter is bound from.
+@derive(Equatable)
+enum Source {
+    Route
+    Query
+    Header
+    Body
+    Service
+    Extract
+    Validation
+    Action
+}
+
+// The source the parameter's attribute says, or its type; none, with an
+// error, if it says two.
+fn source(of parameter: Parameter, _ routeNames: String[>..], _ output: inout Output) -> (Source, String)? {
+    var found: (Source, String)[>..] = []
+    let sources: (String, Source)[>..] = [("route", .Route), ("query", .Query), ("header", .Header), ("body", .Body), ("service", .Service)]
+    for (attributeName, source) in sources {
+        if let attribute = parameter.attribute(named: attributeName) {
+            var named = parameter.name
+            for argument in attribute.arguments {
+                if let text = argument.string {
+                    named = text
+                }
+            }
+
+            found.append((source, named))
+        }
+    }
+
+    if found.count > 1 {
+        output.error("'\(parameter.name)' is bound from one place; it has \(found.count) attributes that say where", at: parameter.location)
+        return none
+    }
+
+    if found.count == 1 {
+        return found[0]
+    }
+
+    let type = parameter.resolved
+    let inner = type.kind == "optional" || type.kind == "array" ? type.arguments[0] : type
+    if type.conforms(to: "FromRequest") {
+        return (.Extract, parameter.name)
+    }
+
+    if type.name == "ActionContext" {
+        return (.Action, parameter.name)
+    }
+
+    if type.name == "ValidationResult" {
+        return (.Validation, parameter.name)
+    }
+
+    if inner.conforms(to: "Parsable") {
+        return (routeNames.contains(parameter.name) && type.kind != "array" ? .Route : .Query, parameter.name)
+    }
+
+    return (.Body, parameter.name)
+}
+
+// The body of the closure that runs the action.
+fn invocation(_ declaration: Declaration, _ method: Member, _ routeNames: String[>..], _ made: String, _ output: inout Output) -> (String, Bool)? {
+    let body = TextBuilder()
+    var arguments: String[>..] = []
+    var validations: String[>..] = []
+    var takesValidation = ""
+    var bodies = 0
+    var wrong = false
+    for (i, parameter) in method.parameters.enumerated() {
+        guard let found = source(of: parameter, routeNames, &output) else {
+            wrong = true
+            continue
+        }
+
+        let (source, named) = found
+
+        let local = "argument\(i)"
+        let label = parameter.label.isEmpty ? "" : "\(parameter.label): "
+        arguments.append("\(label)\(local)")
+        let type = parameter.resolved
+        let isOptional = type.kind == "optional"
+        let inner = isOptional ? unwrapped(parameter.type) : parameter.type
+        if source == .Validation {
+            takesValidation = local
+            continue
+        }
+
+        var value = ""
+        match source {
+            case .Extract => {
+                value = "try await \(grouped(parameter.type)).extract(from: actionContext.context)"
+            }
+            case .Validation => { }
+            case .Action => {
+                value = "actionContext"
+            }
+            case .Service => {
+                value = isOptional ? "try? actionContext.service(\(grouped(inner)).self)" : "try actionContext.service(\(grouped(inner)).self)"
+            }
+            case .Body => {
+                bodies += 1
+                value = "try await actionContext.body(\(grouped(parameter.type)).self)"
+            }
+            case .Route => {
+                value = optionalValue("actionContext.route(\(quoted(named)), as: \(grouped(inner)).self)", parameter, "route value '\(named)'")
+            }
+            case .Header => {
+                value = optionalValue("actionContext.header(\(quoted(named)), as: \(grouped(inner)).self)", parameter, "header '\(named)'")
+            }
+            case .Query => {
+                if type.kind == "array" {
+                    let element = parameter.type.trimmingSuffix(type.suffix)
+                    value = "try actionContext.queryValues(\(quoted(named)), as: \(grouped(element)).self)"
+                } else {
+                    value = optionalValue("actionContext.query(\(quoted(named)), as: \(grouped(inner)).self)", parameter, "query item '\(named)'")
+                }
+            }
+        }
+
+        body.appendLine("            let \(local) = \(value)")
+        let checked = isOptional ? type.arguments[0] : type
+        if checked.conforms(to: "Validatable") {
+            validations.append(isOptional ? "if let checked = \(local) { await actionContext.validate(checked) }" : "await actionContext.validate(\(local))")
+        }
+    }
+
+    if bodies > 1 {
+        output.error("'\(method.name)' reads the body into \(bodies) parameters; one is the body, the others say where they are from ('@route', '@query', '@header', '@service')", at: method.location)
+        wrong = true
+    }
+
+    if wrong {
+        return none
+    }
+
+    for validation in validations {
+        body.appendLine("            \(validation)")
+    }
+
+    if !takesValidation.isEmpty {
+        body.appendLine("            let \(takesValidation) = actionContext.validation")
+    }
+
+    body.appendLine("            let made = \(made)")
+    let effects = (method.isThrowing ? "try " : "") + (method.isAsync ? "await " : "")
+    let call = "\(effects)made.\(method.name)(\(arguments.joined(separator: ", ")))"
+    let returned = method.returned ?? TypeRef { kind: "tuple", name: "", moduleName: "", text: "Void" }
+    if returned.text == "Void" || returned.text == "()" || returned.text.isEmpty {
+        body.appendLine("            return try await actionContext.execute {")
+        body.appendLine("                \(call)")
+        body.appendLine("                return try actionContext.noContent()")
+        body.appendLine("            }")
+    } else if returned.conforms(to: "WebResult") {
+        body.appendLine("            return try await actionContext.execute { try actionContext.result(\(call)) }")
+    } else if returned.conforms(to: "Serializable") || returned.kind == "array" || returned.kind == "dictionary" || returned.kind == "optional" {
+        body.appendLine("            return try await actionContext.execute { try actionContext.value(\(call)) }")
+    } else {
+        output.error("'\(method.name)' returns '\(returned.text)', which is no response: an action returns a 'WebResult' (an 'ActionResult', a problem, a status), a 'Serializable' value, or nothing", at: method.location)
+        return none
+    }
+
+    return (body.build(), !takesValidation.isEmpty)
+}
+
+// A value read as optional: as it is for an optional parameter, its
+// default where it has one, else required.
+fn optionalValue(_ read: String, _ parameter: Parameter, _ what: String) -> String {
+    if parameter.resolved.kind == "optional" {
+        return "try \(read)"
+    }
+
+    if parameter.hasDefault {
+        return "try \(read) ?? \(parameter.defaultText)"
+    }
+
+    return "try actionContext.require(\(read), \(quoted(what)))"
+}

@@ -183,6 +183,24 @@ public sealed class ExampleProgramTests {
             Run("09-todo-api.sb")
         );
 
+    [Fact]
+    public void TheOrdersApiOfControllersAnswersItsOwnRequests() =>
+        Assert.Equal(
+            """
+            201 orders.create {"id":1,"item":"tea","quantity":3}
+            201 orders.create {"id":2,"item":"jam","quantity":2}
+            400 - {"type":"https://www.rfc-editor.org/rfc/rfc9110#section-15.5.1","title":"One or more validation errors occurred.","status":400,"instance":"/api/orders","errors":{"item":["'Item' must not be empty."],"quantity":["'Quantity' must be between 1 and 100. You entered 0."]}}
+            403 - {"title":"Forbidden","status":403}
+            200 orders.get {"id":1,"item":"tea","quantity":3}
+            404 orders.get {"title":"Not Found","status":404,"detail":"there is no order 7"}
+            200 orders.list [{"id":1,"item":"tea","quantity":3},{"id":2,"item":"jam","quantity":2}]
+            200 - 2 orders of 5 items
+            400 - {"title":"Bad Request","status":400,"detail":"the API version '3.0' is not supported: one of '1.0', '2.0'"}
+
+            """,
+            Run("10-orders-controllers.sb")
+        );
+
     /// <summary>Run with no pool, for the service: which of its workers serves which request depends on how they interleave.</summary>
     static string Run(string example, IReadOnlyDictionary<string, string>? environment = null) =>
         AssertAgree(File.ReadAllText(Path.Combine(Root, "examples", example)), stepLimit: 50_000_000, environment: environment).Stdout;

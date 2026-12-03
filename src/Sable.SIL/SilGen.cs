@@ -9477,6 +9477,7 @@ public sealed partial class SilGen {
         /// </summary>
         SilValue? SubscriptForWriteBack(BoundIndexAccess subscripted, FunctionSymbol setter, List<SilValue> borrows) {
             var indices = ImmutableArray.CreateBuilder<BoundExpression>(subscripted.Indices.Length);
+            var indexSlots = new List<SilValue>();
             foreach (var index in subscripted.Indices) {
                 if (Expression(index) is not { } value) {
                     return null;
@@ -9484,6 +9485,7 @@ public sealed partial class SilGen {
 
                 var indexSlot = NewSlot(value.Type, "$index");
                 Emit(new StoreInst(Owned(value), indexSlot, StoreKind.Init));
+                indexSlots.Add(indexSlot);
                 var indexLocal = new LocalSymbol("$index", Core.Module, null, true);
                 _slots[indexLocal] = indexSlot;
                 indices.Add(new BoundLocalAccess(index.Syntax, indexLocal, index.Type));
@@ -9506,7 +9508,14 @@ public sealed partial class SilGen {
             var setterCall = new BoundCall(subscripted.Syntax, subscripted.Receiver, setter, [..indices, taken]) {
                 Substitution = subscripted.Substitution
             };
-            borrows.Add(new WriteBack(() => Expression(setterCall)));
+            // The indices are copied into the read and the setter's call, so
+            // their slots are emptied once it is made: a loop fills them again.
+            borrows.Add(new WriteBack(() => {
+                Expression(setterCall);
+                foreach (var indexSlot in indexSlots) {
+                    Emit(new DestroyAddrInst(indexSlot));
+                }
+            }));
             return slot;
         }
 

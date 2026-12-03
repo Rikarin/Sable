@@ -1,0 +1,96 @@
+module WebControllersBench
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Testing
+import Sable.Validation
+import Sable.Web
+import Sable.Web.Server
+
+// A controller's action against the minimal-API handler of the same route,
+// each answering so many requests in process (`WebApplication.handle`, no
+// server): GET /orders/{id:int}, the order found in a service of the
+// request's scope and written as JSON. A controller's overhead is what it
+// adds to the minimal handler: its controller made for each request, its
+// filters' stages, its format's negotiation. What it comes to is the bytes
+// of the bodies.
+
+@derive(Serializable)
+struct Order: Sendable {
+    var id: Int
+    var item: String
+    var quantity: Int
+}
+
+@immutable
+final class OrderStore {
+    let orders: Order[>..]
+
+    init() {
+        var made: Order[>..] = []
+        for i in 0..<16 {
+            made.append(Order(id: i, item: "item \(i)", quantity: i * 3))
+        }
+
+        orders = made
+    }
+
+    fn find(_ id: Int) -> Order? {
+        return id >= 0 && id < orders.count ? orders[id] : none
+    }
+}
+
+@controller("orders")
+final class OrdersController {
+    let store: OrderStore
+
+    init(store: OrderStore) {
+        self.store = store
+    }
+
+    @get("{id:int}")
+    fn get(id: Int) -> ActionResult<Order> {
+        guard let order = store.find(id) else {
+            return .Result(TypedResults.notFound())
+        }
+
+        return .Value(order)
+    }
+}
+
+fn application(_ mode: String) -> WebApplication {
+    var services = ServiceCollection()
+    services.addSingleton(OrderStore.self, value: OrderStore())
+    let app = WebApplication(services: try! services.build())
+    if mode == "controller" {
+        try! app.mapControllers()
+    } else {
+        app.get("/orders/{id:int}") { (id: RouteValue<Int>, store: Service<OrderStore>) -> Results<JsonBody<Order>, ProblemDetails> in
+            guard let order = store.value.find(id.value) else {
+                return .Second(TypedResults.notFound())
+            }
+
+            return .First(JsonBody(order))
+        }
+    }
+
+    return app
+}
+
+fn run(_ app: WebApplication, _ requests: Int) async -> String {
+    var total = 0
+    for i in 0..<requests {
+        let response = await app.handle(HttpServerRequest(.get, "/orders/\(i % 16)"))
+        total += (try! await response.body.bytes()).count
+    }
+
+    return "\(total)"
+}
+
+@bench(arguments: [("minimal", 1024), ("controller", 1024)])
+fn measure(_ b: Bencher, _ mode: String, _ requests: Int) async {
+    let app = application(mode)
+    b.check(await b.iterateAsync { await run(app, requests) })
+}

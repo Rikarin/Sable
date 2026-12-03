@@ -67,15 +67,47 @@ extension ServiceCollection {
         return provider
     }
 
-    fn provided(_ validate: Bool) throws(ServiceError) -> (ServiceProvider, ServiceEntry[>..]) {
+    // A provider of these, for a scope of the one they were added to.
+    fn build(under parent: ServiceProvider) throws(ServiceError) -> ServiceProvider {
+        let waiting = descriptors.filter { $0.isAsync }.map { $0.key }.toArray()
+        if !waiting.isEmpty {
+            throw ServiceError.NeedsAsync(services: waiting)
+        }
+
+        let (provider, all) = try provided(true, under: parent)
+        for entry in all.filter({ $0.eager }) {
+            _ = try entry.value(in: ServiceScope(provider, isRoot: true))
+        }
+
+        return provider
+    }
+
+    fn provided(_ validate: Bool, under parent: ServiceProvider? = none) throws(ServiceError) -> (ServiceProvider, ServiceEntry[>..]) {
+        let decorated = descriptors.map { decorations.isEmpty ? $0 : decorate($0) }.toArray()
+        var scoped = 0
+        for descriptor in decorated {
+            scoped += descriptor.lifetime == .Scoped ? 1 : 0
+        }
+
+        // A scope's own take places after all its provider's family has, and
+        // are linked to nothing: the links are the provider's.
+        var slot = 0
+        var place = 0
+        var numbering = Numbering(slots: decorated.count, places: scoped)
+        if let parent = parent {
+            numbering = parent.numbering
+            slot = numbering.slots.add(decorated.count)
+            place = numbering.places.add(scoped)
+        }
+
         var entries: [ServiceKey: ServiceEntry[>..]] = [:]
         var all: ServiceEntry[>..] = []
         var firstLink = 0
-        var places = 0
-        for descriptor in descriptors {
-            let entry = descriptor.entry(slot: all.count, place: places, firstLink: firstLink)
+        for descriptor in decorated {
+            let entry = descriptor.entry(slot: slot, place: place, firstLink: parent == none ? firstLink : -1)
             all.append(entry)
-            places += descriptor.lifetime == .Scoped ? 1 : 0
+            slot += 1
+            place += descriptor.lifetime == .Scoped ? 1 : 0
             firstLink += descriptor.dependencies.count
             var list = entries[descriptor.key] ?? []
             list.append(entry)
@@ -84,26 +116,28 @@ extension ServiceCollection {
 
         // What each is linked to, in the places it has; the rest of them are
         // linked to nothing that is asked for.
-        var links: ServiceLink[>..] = []
-        for entry in all {
-            for dependency in entry.dependencies {
-                let single = dependency.kind == .Required || dependency.kind == .Optional
-                if single && dependency.key.key == none {
-                    if let found = entries[dependency.key] {
-                        links.append(ServiceLink { type: dependency.key.type, entry: found[found.count - 1] })
+        var links: ServiceLink[>..] = parent?.links ?? []
+        if parent == none {
+            for entry in all {
+                for dependency in entry.dependencies {
+                    let single = dependency.kind == .Required || dependency.kind == .Optional
+                    if single && dependency.key.key == none {
+                        if let found = entries[dependency.key] {
+                            links.append(ServiceLink { type: dependency.key.type, entry: found[found.count - 1] })
+                        }
                     }
                 }
-            }
 
-            while links.count < entry.firstLink + entry.linkCount {
-                links.append(ServiceLink { type: Never.self, entry: entry })
+                while links.count < entry.firstLink + entry.linkCount {
+                    links.append(ServiceLink { type: Never.self, entry: entry })
+                }
             }
         }
 
-        let provider = ServiceProvider(entries: entries, links: links, generics: openServices, slots: all.count, places: places)
+        let provider = ServiceProvider(entries: entries, links: links, generics: openServices, places: scoped, parent: parent, numbering: numbering)
         if validate {
             var check = ServiceValidation(provider)
-            for descriptor in descriptors {
+            for descriptor in decorated {
                 check.check(descriptor.key)
             }
 

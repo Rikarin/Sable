@@ -1488,7 +1488,9 @@ Sable.DependencyInjection
                     @injectable and @container (a graph checked and made as
                     it is compiled); ServiceCollection (singleton, scoped,
                     transient; keyed, open generics; checked as it is built),
-                    ServiceProvider, ServiceScope
+                    ServiceProvider, ServiceScope; Autofac's decorators,
+                    @interceptable proxies, Owned, Factory, KeyedServices,
+                    Meta, tagged scopes and scopes of their own registrations
 Sable.Validation    Validator and Rules over key paths, FieldRules' built-in
                     and custom rules, rule sets, MessageCatalog,
                     @derive(Validatable), ValidationResult, ProblemDetails
@@ -2828,6 +2830,27 @@ provider.withScope { scope in
   where it must be awaited; a `ServiceProvider`'s is `withAsyncScope`. What is
   transient is its scope's to dispose; asked of the provider, the provider's,
   as in .NET. A singleton's `Lazy` and factories do not keep their provider.
+
+What Autofac has beyond Microsoft.Extensions.DependencyInjection (#82) is
+the collection's, as it runs. From Autofac's idioms:
+
+| Autofac | Sable.DependencyInjection |
+|---|---|
+| `Module.Load(builder)` | a `ServiceModule`'s `register(in:)`, added by `services.add(module)` |
+| `RegisterDecorator<CachingRepo, IRepo>()` | `services.decorate((any Repo).self) { inner, scope in CachingRepo(inner) }`: every registration of the service, added before or after; the one said last is outermost, and what it wraps is disposed apart, after it |
+| `OnActivated(e => …)`, property injection | `services.onActivated(T.self) { value, scope in value.log = try scope.resolve(Log.self) }` |
+| `OnRelease(x => …)` | `services.onRelease(T.self) { value in … }`, called after it is disposed |
+| `EnableInterfaceInterceptors()`, `InterceptedBy(…)` | `@interceptable` on the protocol writes `Intercepted<Name>`; `services.intercept((any Repo).self, by: InterceptedRepo.self, with: [Timing()])`. An `Interceptor` is given an `Invocation` (`method`, `arguments`, `proceed()`), the first outermost; a call that waits goes through `interceptAsync`. Nothing is made as the program runs |
+| `Owned<T>` | `scope.owned(T.self)`: an `Owned<T>`, made in a scope of its own that `dispose()` ends |
+| `Func<X, T>` | `services.addFactory(T.self, taking: X.self) { scope, x in … }`; `scope.factory(T.self, taking: X.self)`, or a parameter of type `Factory<X, T>`, gives it, and `make(x)` calls it |
+| `IIndex<K, T>` | `scope.keyed(T.self)`: `keys`, `resolve(key)`, `find(key)` |
+| `Meta<Lazy<T>, M>`, `WithMetadata` | `ServiceDescriptor.of(…).with(metadata: m)`; `scope.withMetadata(T.self, M.self)` has each registration's `metadata`, and its `value`, made when it is read |
+| `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `Lazy<T>`, `() -> T`, `T[>..]`, as above |
+| `Named`, `Keyed` | `key:` |
+| `BeginLifetimeScope()` in a scope | `scope.withScope { inner in … }`; `inner.parent` is the scope |
+| `BeginLifetimeScope(b => b.Register…)` | `withScope(adding: { $0.addScoped(…) }) { scope in … }`: its own are checked with the provider's and given after them where all are asked for, the last otherwise; its singletons are its own, disposed as it ends. What the provider registered is made of the provider's registrations |
+| `BeginLifetimeScope("request")`, `InstancePerMatchingLifetimeScope("request")` | `withScope(tag: "request")` and `addScoped(T.self, tag: "request")` (a descriptor's `tagged`): one for the scope of the tag, shared by those begun in it; made where there is none, `ServiceError.NoTaggedScope` |
+| `RegisterAssemblyTypes(…).AsImplementedInterfaces()` | not yet (#82): a package's `@injectable(.Scoped, as: P.self)` types are registered by its `Services` |
 
 Over the fifty-service graph of `benchmarks/library/dependency-container`, the
 container takes 0.5 to 0.7 of .NET's time, and `dependency-injection`'s

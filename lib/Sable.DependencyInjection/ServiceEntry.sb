@@ -28,6 +28,10 @@ final class ServiceEntry {
     // Whether it is made as the provider is built.
     let eager: Bool
 
+    // A scoped one's scope tag, and what it says of itself.
+    let tag: String?
+    let metadata: (any Sendable)?
+
     // A singleton's, once made.
     let cell: OnceCell<any Any>
     let making: Mutex<Bool>
@@ -35,7 +39,7 @@ final class ServiceEntry {
     // The type of what it made first, when there is nothing to dispose of one.
     let plain: OnceCell<Type>
 
-    init(key: ServiceKey, lifetime: ServiceLifetime, dependencies: ServiceDependency[>..], slot: Int, place: Int, firstLink: Int, owned: Bool, maker: ServiceMaker, eager: Bool = false) {
+    init(key: ServiceKey, lifetime: ServiceLifetime, dependencies: ServiceDependency[>..], slot: Int, place: Int, firstLink: Int, owned: Bool, maker: ServiceMaker, eager: Bool = false, tag: String? = none, metadata: (any Sendable)? = none) {
         self.key = key
         self.lifetime = lifetime
         self.dependencies = dependencies
@@ -46,6 +50,8 @@ final class ServiceEntry {
         self.owned = owned
         self.maker = maker
         self.eager = eager
+        self.tag = tag
+        self.metadata = metadata
         cell = OnceCell<any Any>()
         making = Mutex(false)
         plain = OnceCell<Type>()
@@ -63,6 +69,10 @@ final class ServiceEntry {
             case .Scoped => {
                 if scope.isRoot {
                     throw scope.scopedFromRoot(self)
+                }
+
+                if let tag = tag {
+                    return try shared(in: tag, scope)
                 }
 
                 if place < scope.kept.count {
@@ -93,7 +103,7 @@ final class ServiceEntry {
             throw ServiceError.Circular(path: scope.path(to: key))
         }
 
-        let root = ServiceScope(root: scope)
+        let root = ServiceScope(root: scope, scope.provider.owner(of: self))
         return try making.withLock { (_done: inout Bool) throws(ServiceError) -> any Any in
             if let made = cell.get() {
                 return made
@@ -102,6 +112,23 @@ final class ServiceEntry {
             let made = try build(root)
             return cell.getOrInit { made }
         }
+    }
+
+    // A tagged one's, kept by the nearest scope of the tag and made there.
+    fn shared(in tag: String, _ scope: ServiceScope) throws(ServiceError) -> any Any {
+        guard let owner = scope.tagged(tag) else {
+            throw ServiceError.NoTaggedScope(service: key, tag: tag)
+        }
+
+        if place < owner.kept.count {
+            if let held = owner.kept[place] {
+                return held
+            }
+        }
+
+        let made = try build(owner)
+        owner.keep(made, at: place)
+        return made
     }
 
     fn isPlain(_ type: Type) -> Bool {

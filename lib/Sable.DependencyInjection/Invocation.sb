@@ -1,0 +1,112 @@
+module Sable.DependencyInjection
+
+/// A call of an intercepted service, as each interceptor is given it: what
+/// is called, with what, and the way on to the next interceptor, and from
+/// the last to the service itself.
+///
+/// ```sable
+/// struct Doubling: Interceptor {
+///     fn intercept(_ invocation: Invocation) throws -> any Any {
+///         return (try invocation.proceed() as! Int) * 2
+///     }
+/// }
+///
+/// let invocation = Invocation(Int.self, "answer()", [], through: [Doubling()]) { 21 }
+/// assert(invocation.method == "answer()")
+/// assert(try! invocation.returning(Int.self) == 42)
+/// ```
+public final class Invocation {
+    /// The service: its protocol, as `any P`.
+    public let service: Type
+
+    /// The method, as `name(label:)`.
+    public let method: String
+
+    /// The arguments, in order.
+    public let arguments: (any Any)[>..]
+    let interceptors: (any Interceptor)[>..]
+    let call: (() throws -> any Any)?
+    let wait: (async () throws -> any Any)?
+
+    // The next interceptor.
+    var at: Int = 0
+
+    /// A call that does not wait.
+    public init(_ service: Type, _ method: String, _ arguments: (any Any)[>..], through interceptors: (any Interceptor)[>..], _ call: @escaping () throws -> any Any) {
+        self.service = service
+        self.method = method
+        self.arguments = arguments
+        self.interceptors = interceptors
+        self.call = call
+        wait = none
+    }
+
+    /// A call that waits.
+    public init(_ service: Type, _ method: String, _ arguments: (any Any)[>..], through interceptors: (any Interceptor)[>..], waiting call: @escaping async () throws -> any Any) {
+        self.service = service
+        self.method = method
+        self.arguments = arguments
+        self.interceptors = interceptors
+        self.call = none
+        wait = call
+    }
+
+    /// Whether the call waits, so that it goes through `interceptAsync`.
+    public var isAsync: Bool => wait != none
+
+    /// What the rest give: the next interceptor's, or the service's.
+    public fn proceed() throws -> any Any {
+        guard let call = call else {
+            fatalError("\(method) waits: an interceptor goes on with it by 'proceedAsync'")
+        }
+
+        if at == interceptors.count {
+            return try call()
+        }
+
+        let next = interceptors[at]
+        at += 1
+        defer {
+            at -= 1
+        }
+
+        return try next.intercept(self)
+    }
+
+    /// What the rest give, of a call that waits.
+    public async fn proceedAsync() throws -> any Any {
+        guard let wait = wait else {
+            return try proceed()
+        }
+
+        if at == interceptors.count {
+            return try await wait()
+        }
+
+        let next = interceptors[at]
+        at += 1
+        defer {
+            at -= 1
+        }
+
+        return try await next.interceptAsync(self)
+    }
+
+    /// What the call gives, through every interceptor, as the type it returns.
+    public fn returning<T>(_ type: T.Type) throws -> T {
+        return result(try proceed(), type)
+    }
+
+    /// What the call that waits gives, through every interceptor.
+    public async fn returningAsync<T>(_ type: T.Type) throws -> T {
+        return result(try await proceedAsync(), type)
+    }
+
+    fn result<T>(_ value: any Any, _ type: T.Type) -> T {
+        guard let given = value as? T else {
+            fatalError("an interceptor of \(method) gave a \(Sable.Core.type(of: value).name), not a \(T.self)")
+        }
+
+        return given
+    }
+}

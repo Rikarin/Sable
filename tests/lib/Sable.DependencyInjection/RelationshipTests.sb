@@ -1,0 +1,160 @@
+module RelationshipTests
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Testing
+
+import InjectionSupport
+
+final class Session: Disposable {
+    let record: Record
+    let name: String
+
+    init(_ record: Record, _ name: String) {
+        self.record = record
+        self.name = name
+    }
+
+    fn dispose() { record.add("closed \(name)") }
+}
+
+@test
+fn anOwnedServiceIsDisposedByWhoeverHasIt() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped(Session.self) { _scope in Session(record, "s") }
+    let provider = try! services.build()
+    provider.withScope { scope in
+        let shared = try! scope.resolve(Session.self)
+        let owned = try! scope.owned(Session.self)
+        expect(owned.value !== shared)
+        owned.dispose()
+        assertEqual(record.all, "closed s")
+        owned.dispose()
+        assertEqual(record.all, "closed s")
+    }
+
+    assertEqual(record.all, "closed s closed s")
+}
+
+@test
+fn anOwnedServiceOfTheProviderAndOneThatCannotBeMade() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addTransient(Session.self) { _scope in Session(record, "t") }
+    let provider = try! services.build()
+    do {
+        let owned = try! provider.withScope { scope in try scope.owned(Session.self) }
+        assertEqual(record.all, "")
+        owned.dispose()
+        assertEqual(record.all, "closed t")
+    }
+
+    provider.withScope { scope in
+        let error = expectThrows(ServiceError.self) { _ = try scope.owned(Int.self) }
+        assertEqual(error?.description() ?? "", "nothing provides Int")
+    }
+}
+
+struct Line {
+    let lead: String
+    let width: Int
+}
+
+@test
+fn aFactoryMakesOfWhatItIsGiven() {
+    var services = ServiceCollection()
+    services.addSingleton(String.self, value: "> ")
+    services.addFactory(Line.self, taking: Int.self) { scope, width in Line { lead: try scope.resolve(String.self), width: width } }
+    services.addFactory(Line.self, taking: (String, Int).self, key: "both") { _scope, given in Line { lead: given.0, width: given.1 } }
+    let provider = try! services.build()
+    provider.withScope { scope in
+        let make = try! scope.factory(Line.self, taking: Int.self)
+        let line = try! make.make(80)
+        assertEqual(line.lead, "> ")
+        assertEqual(line.width, 80)
+        let both = try! scope.factory(Line.self, taking: (String, Int).self, key: "both")
+        assertEqual((try! both.make(("# ", 2))).lead, "# ")
+        expectThrows(ServiceError.self) { _ = try scope.factory(Line.self, taking: String.self) }
+    }
+}
+
+@test
+fn whatAFactoryThrowsIsItsCallers() {
+    var services = ServiceCollection()
+    services.addFactory(Int.self, taking: String.self) { _scope, text in
+        if text.isEmpty {
+            throw TestError("nothing to count")
+        }
+
+        return text.count
+    }
+
+    let make = try! (try! services.build()).resolve(Factory<String, Int>.self)
+    assertEqual(try! make.make("12"), 2)
+    expectThrows(saying: "nothing to count") { _ = try make.make("") }
+}
+
+@test
+fn keyedServicesAreFoundByTheirKey() {
+    var services = ServiceCollection()
+    services.addSingleton(Int.self, key: "http", value: 80)
+    services.addTransient(Int.self, key: "https") { _scope in 443 }
+    services.addSingleton(Int.self, value: 1)
+    services.addSingleton(String.self, key: "other", value: "x")
+    let provider = try! services.build()
+    provider.withScope { scope in
+        let ports = scope.keyed(Int.self)
+        assertEqual(ports.keys.sorted(), ["http", "https"])
+        assertEqual(try! ports.resolve("http"), 80)
+        assertEqual(try! ports.find("gopher"), none)
+        expectThrows(ServiceError.self) { _ = try ports.resolve("gopher") }
+    }
+
+    try! provider.withScope(adding: { $0.addSingleton(Int.self, key: "ftp", value: 21) }) { scope in
+        assertEqual(scope.keyed(Int.self).keys.sorted(), ["ftp", "http", "https"])
+    }
+}
+
+struct Weight: Sendable {
+    let grams: Int
+}
+
+@test
+fn metadataIsReadBeforeAnythingIsMade() {
+    let made = Record()
+    var services = ServiceCollection()
+    services.add(ServiceDescriptor.of(String.self, .Transient) { _scope in
+        made.add("feather")
+        return "feather"
+    }.with(metadata: Weight { grams: 1 }))
+
+    services.add(ServiceDescriptor.of(String.self, .Singleton) { _scope in
+        made.add("brick")
+        return "brick"
+    }.with(metadata: Weight { grams: 2000 }))
+
+    services.addSingleton(String.self, value: "plain")
+    let provider = try! services.build()
+    let check = { (scope: ServiceScope) -> Void in
+        let all = try! scope.withMetadata(String.self, Weight.self)
+        assertEqual(all.count, 2)
+        let heavy = all.filter { $0.metadata.grams > 100 }.toArray()
+        expect(!heavy[0].isMade)
+        assertEqual(heavy[0].value, "brick")
+        expect(heavy[0].isMade)
+        assertEqual(try! scope.withMetadata(String.self, Int.self).count, 0)
+    }
+
+    provider.withScope(check)
+    check(try! provider.resolve(ServiceScope.self))
+    assertEqual(made.all, "brick")
+}
+
+@test
+fn aTagIsOnlyAScopedServices() {
+    let described = ServiceDescriptor.of(Int.self, .Scoped) { _scope in 1 }.tagged("t").with(metadata: Weight { grams: 3 })
+    assertEqual(described.tag, "t")
+    assertEqual((described.metadata as? Weight)?.grams, 3)
+    expect(ServiceDescriptor.of(Int.self, .Scoped) { _scope in 1 }.tag == none)
+}

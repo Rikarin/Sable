@@ -1,0 +1,108 @@
+module Sable.DependencyInjection
+
+extension ServiceCollection {
+    /// Wraps each of the service's registrations, those added before and
+    /// after alike, in what the closure makes of it: Autofac's
+    /// `RegisterDecorator`. Of several, the one said last is outermost. What
+    /// is wrapped is disposed apart from the decorator, after it.
+    ///
+    /// ```sable
+    /// protocol Greeting {
+    ///     fn text() -> String
+    /// }
+    ///
+    /// struct Plain: Greeting {
+    ///     fn text() -> String { return "hello" }
+    /// }
+    ///
+    /// struct Loud: Greeting {
+    ///     let inner: any Greeting
+    ///     fn text() -> String { return inner.text().uppercased() + "!" }
+    /// }
+    ///
+    /// var services = ServiceCollection()
+    /// services.decorate((any Greeting).self) { inner, _scope in Loud { inner: inner } }
+    /// services.addTransient((any Greeting).self) { _scope in Plain() }
+    /// assert(try! (try! services.build()).resolve((any Greeting).self).text() == "HELLO!")
+    /// ```
+    public mutating fn decorate<S>(_ service: S.Type, key: String? = none, _ wrap: @escaping @Sendable (S, ServiceScope) throws -> S) {
+        let wanted = ServiceKey(service, key: key)
+        decorations.append(Decoration(key: wanted, wrap: { value, scope in
+            return try wrap(try Decoration.given(value, wanted, service), scope)
+        }, isNew: true))
+    }
+
+    /// Has the closure called with each of the service as it is made, before
+    /// anything is given it: Autofac's `OnActivated`, and the way to set a
+    /// property that the initialiser does not.
+    ///
+    /// ```sable
+    /// class Page {
+    ///     var title: String = ""
+    /// }
+    ///
+    /// var services = ServiceCollection()
+    /// services.addSingleton(String.self, value: "Home")
+    /// services.addTransient(Page.self) { _scope in Page() }
+    /// services.onActivated(Page.self) { page, scope in page.title = try scope.resolve(String.self) }
+    /// assert(try! (try! services.build()).resolve(Page.self).title == "Home")
+    /// ```
+    public mutating fn onActivated<S>(_ service: S.Type, key: String? = none, _ hook: @escaping @Sendable (S, ServiceScope) throws -> Void) {
+        let wanted = ServiceKey(service, key: key)
+        decorations.append(Decoration(key: wanted, wrap: { value, scope in
+            try hook(try Decoration.given(value, wanted, service), scope)
+            return value
+        }, isNew: false))
+    }
+
+    /// Has the closure called with each of the service as whose it is lets
+    /// go of it, after it is disposed: as its scope ends, or for a singleton,
+    /// its provider. Autofac's `OnRelease`.
+    ///
+    /// ```sable
+    /// class Job { }
+    ///
+    /// var services = ServiceCollection()
+    /// services.addScoped(Job.self) { _scope in Job() }
+    /// services.onRelease(Job.self) { _job in print("released") }
+    /// (try! services.build()).withScope { scope in _ = try! scope.resolve(Job.self) }   // released
+    /// ```
+    public mutating fn onRelease<S>(_ service: S.Type, key: String? = none, _ hook: @escaping @Sendable (S) -> Void) {
+        let wanted = ServiceKey(service, key: key)
+        decorations.append(Decoration(key: wanted, wrap: { value, scope in
+            let made = try Decoration.given(value, wanted, service)
+            scope.note(Released({ hook(made) }))
+            return value
+        }, isNew: false))
+    }
+
+    /// Has each call of the service's methods go through the interceptors,
+    /// the first outermost, by the proxy that `@interceptable` writes for its
+    /// protocol: Autofac's `EnableInterfaceInterceptors`.
+    ///
+    /// ```sable ignore
+    /// @interceptable
+    /// protocol Orders {
+    ///     fn total() -> Int
+    /// }
+    ///
+    /// services.intercept((any Orders).self, by: InterceptedOrders.self, with: [Timing()])
+    /// ```
+    public mutating fn intercept<S, P: Intercepting<S>>(_ service: S.Type, key: String? = none, by proxy: P.Type, with interceptors: (any Interceptor)[>..]) {
+        decorate(service, key: key) { inner, _scope in P.intercepting(inner, by: interceptors) }
+    }
+
+    // The descriptor with the decorations of its service around its maker.
+    fn decorate(_ descriptor: ServiceDescriptor) -> ServiceDescriptor {
+        var maker = descriptor.maker
+        var changed = false
+        for each in decorations {
+            if each.key == descriptor.key {
+                maker = each.around(maker, owned: descriptor.owned)
+                changed = true
+            }
+        }
+
+        return changed ? ServiceDescriptor(descriptor, tag: descriptor.tag, metadata: descriptor.metadata, maker: maker) : descriptor
+    }
+}

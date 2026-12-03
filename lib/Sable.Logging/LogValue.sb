@@ -1,0 +1,299 @@
+module Sable.Logging
+
+import Sable.Serialize
+import Sable.Text
+
+// Structured logging (#285): Serilog's event pipeline, behind
+// Sable.Diagnostics' Logger and LoggerFactory. An event is a template and
+// the values it captured, typed (LogValue), which sinks keep apart from the
+// text they make of them.
+
+/// A value an event captured: a scalar, or what a value was destructured
+/// into (`{@Name}`) — a sequence, a structure of named properties, or a
+/// dictionary. Serilog's `ScalarValue`, `SequenceValue`, `StructureValue`
+/// and `DictionaryValue`.
+///
+/// ```sable
+/// let order = LogValue.Structure(type: "Order", properties: [LogProperty("Id", .Int(7)), LogProperty("Total", .Float(9.5))])
+/// assert(order.render() == "Order { Id: 7, Total: 9.5 }")
+/// assert(LogValue.Text("ada").render() == "\"ada\"" && LogValue.Text("ada").render(format: "l") == "ada")
+/// assert(order.json() == "{\"Id\":7,\"Total\":9.5,\"$type\":\"Order\"}")
+/// ```
+@derive(Equatable, Debug)
+public union LogValue: Sendable {
+    Null
+    Bool(Bool)
+    Int(Int)
+    Float(F64)
+    Text(String)
+    Sequence(LogValue[>..])
+    Structure(type: String?, properties: LogProperty[>..])
+    Dictionary(LogEntry[>..])
+
+    /// Whether it is a scalar: not a sequence, a structure or a dictionary.
+    public var isScalar: Bool {
+        get {
+            return match self {
+                case .Sequence(_)     => false
+                case .Structure(_, _) => false
+                case .Dictionary(_)   => false
+                default               => true
+            }
+        }
+    }
+
+    /// The value as a message writes it, as Serilog does: text in quotes
+    /// unless the format is "l" (literal), a structure as
+    /// `Type { Name: value }`, a sequence in brackets; "j" writes it as
+    /// JSON. Another format is a number's spec (`FormatSpec`: ".2", ">8").
+    public fn render(format: String = "") -> String {
+        if format.contains("j") && !isScalar {
+            return json()
+        }
+
+        // A scalar's text is made with no builder.
+        match self {
+            case .Text(let text) => {
+                if format.contains("l") || format.contains("j") {
+                    return text
+                }
+            }
+            case .Int(let n) => {
+                return LogValue.formatted(self, format) ?? "\(n)"
+            }
+            default => { }
+        }
+
+        let text = TextBuilder()
+        write(text, format: format, top: true)
+        return text.build()
+    }
+
+    fn write(_ buffer: TextBuilder, format: String, top: Bool) {
+        match self {
+            case .Null => {
+                buffer.append("null")
+            }
+            case .Bool(let b) => {
+                buffer.append(b ? "true" : "false")
+            }
+            case .Int(let n) => {
+                buffer.append(LogValue.formatted(self, format) ?? "\(n)")
+            }
+            case .Float(let x) => {
+                buffer.append(LogValue.formatted(self, format) ?? "\(x)")
+            }
+            case .Text(let text) => {
+                if top && (format.contains("l") || format.contains("j")) {
+                    buffer.append(text)
+                } else {
+                    buffer.append("\"")
+                    buffer.append(text.replacing("\"", with: "\\\""))
+                    buffer.append("\"")
+                }
+            }
+            case .Sequence(let items) => {
+                buffer.append("[")
+                for (i, item) in items.enumerated() {
+                    if i > 0 {
+                        buffer.append(", ")
+                    }
+
+                    item.write(buffer, format: "", top: false)
+                }
+
+                buffer.append("]")
+            }
+            case .Structure(let type, let properties) => {
+                if let name = type {
+                    buffer.append(name)
+                    buffer.append(" ")
+                }
+
+                buffer.append("{ ")
+                for (i, property) in properties.enumerated() {
+                    if i > 0 {
+                        buffer.append(", ")
+                    }
+
+                    buffer.append(property.name)
+                    buffer.append(": ")
+                    property.value.write(buffer, format: "", top: false)
+                }
+
+                buffer.append(properties.isEmpty ? "}" : " }")
+            }
+            case .Dictionary(let entries) => {
+                buffer.append("[")
+                for (i, entry) in entries.enumerated() {
+                    if i > 0 {
+                        buffer.append(", ")
+                    }
+
+                    buffer.append("(")
+                    entry.key.write(buffer, format: "", top: false)
+                    buffer.append(": ")
+                    entry.value.write(buffer, format: "", top: false)
+                    buffer.append(")")
+                }
+
+                buffer.append("]")
+            }
+        }
+    }
+
+    // A number as its spec writes it (Sable's format specs, #17); the text
+    // it has without one.
+    static fn formatted(_ value: LogValue, _ format: String) -> String? {
+        if format.isEmpty || format == "l" || format == "j" {
+            return none
+        }
+
+        guard let spec = try? FormatSpec.parse(format) else {
+            return none
+        }
+
+        return match value {
+            case .Int(let n)   => n.format(spec)
+            case .Float(let x) => x.format(spec)
+            default            => none
+        }
+    }
+
+    /// The value as JSON: a structure is an object, its type the member
+    /// "$type" (as Serilog's JSON formatters write it), a dictionary an
+    /// object of its keys' text.
+    public fn json() -> String {
+        var writer = JsonWriter()
+        writeJson(&writer)
+        return writer.toString()
+    }
+
+    /// Writes the value as JSON to the writer.
+    public fn writeJson(_ writer: inout JsonWriter) {
+        match self {
+            case .Null => {
+                writer.writeNull()
+            }
+            case .Bool(let b) => {
+                writer.writeBool(b)
+            }
+            case .Int(let n) => {
+                writer.writeInt(n)
+            }
+            case .Float(let x) => {
+                if x.isFinite {
+                    try! writer.writeFloat(x)
+                } else {
+                    writer.writeString("\(x)")
+                }
+            }
+            case .Text(let text) => {
+                writer.writeString(text)
+            }
+            case .Sequence(let items) => {
+                writer.writeBeginArray()
+                for item in items {
+                    item.writeJson(&writer)
+                }
+
+                writer.writeEndArray()
+            }
+            case .Structure(let type, let properties) => {
+                writer.writeBeginObject()
+                for property in properties {
+                    writer.writeKey(property.name)
+                    property.value.writeJson(&writer)
+                }
+
+                if let name = type {
+                    writer.writeKey("$type")
+                    writer.writeString(name)
+                }
+
+                writer.writeEndObject()
+            }
+            case .Dictionary(let entries) => {
+                writer.writeBeginObject()
+                for entry in entries {
+                    writer.writeKey(entry.key.render(format: "l"))
+                    entry.value.writeJson(&writer)
+                }
+
+                writer.writeEndObject()
+            }
+        }
+    }
+
+    /// The value a JSON value is, as the JSON formatters wrote it: an object
+    /// with "$type" a structure of that type, any other object a structure
+    /// of none; a whole number an `Int`.
+    public static fn from(json value: JsonValue) -> LogValue {
+        return match value {
+            case .Null             => .Null
+            case .Bool(let b)      => .Bool(b)
+            case .Number(let x)    => x == x.rounded() && x.abs() < 9.0e15 ? LogValue.Int(wholeNumber(x)) : LogValue.Float(x)
+            case .Text(let text)   => .Text(text)
+            case .Array(let items) => .Sequence(items.map { LogValue.from(json: $0) })
+            case .Object(let members) => {
+                var type: String? = none
+                var properties: LogProperty[>..] = []
+                for member in members {
+                    if member.key == "$type" {
+                        if case .Text(let name) = member.value {
+                            type = name
+                            continue
+                        }
+                    }
+
+                    properties.append(LogProperty(member.key, LogValue.from(json: member.value)))
+                }
+
+                return .Structure(type: type, properties: properties)
+            }
+            default => .Null
+        }
+    }
+
+    /// The property of a structure by its name; none for another value.
+    public fn property(_ name: String) -> LogValue? {
+        if case .Structure(_, let properties) = self {
+            for property in properties {
+                if property.name == name {
+                    return property.value
+                }
+            }
+        }
+
+        return none
+    }
+}
+
+/// A named value: an event's property, or a structure's.
+@derive(Equatable, Debug)
+public struct LogProperty: Sendable {
+    public let name: String
+    public let value: LogValue
+
+    public init(_ name: String, _ value: LogValue) {
+        self.name = name
+        self.value = value
+    }
+}
+
+/// A dictionary's key and its value.
+@derive(Equatable, Debug)
+public struct LogEntry: Sendable {
+    public let key: LogValue
+    public let value: LogValue
+
+    public init(_ key: LogValue, _ value: LogValue) {
+        self.key = key
+        self.value = value
+    }
+}
+
+// The number, a whole one, as an Int: inside `LogValue`, `Int` is its case.
+fn wholeNumber(_ x: F64) -> Int {
+    return Int(x)
+}

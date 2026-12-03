@@ -1096,9 +1096,9 @@ fn main() {
                         super.init("counting")
                     }
 
-                    override fn log(_ level: Level, _ message: String, _ fields: Field[>..]) {
+                    override fn log(_ level: Level, _ message: String, _ fields: Field[>..], template: String? = none) {
                         kept.n.append(message.count)
-                        super.log(level, message, fields)
+                        super.log(level, message, fields, template: template)
                     }
                 }
 

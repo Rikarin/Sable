@@ -1,0 +1,150 @@
+module FormattingTests
+
+// Formatters (Sable.Logging): output templates, CLEF and JSON, each line
+// compared whole with what Serilog's formatter writes for the same event.
+
+import Sable.Diagnostics
+import Sable.Logging
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+fn at(_ seconds: Int) -> UtcDateTime {
+    return UtcDateTime.fromUnix(seconds)
+}
+
+fn order() -> LogEvent {
+    return LogEvent(level: .Info, template: "Placed {OrderId} for {Total:.2} by {User}", properties: [
+        LogProperty("OrderId", .Int(42)), LogProperty("Total", .Float(9.5)), LogProperty("User", .Text("ann")), LogProperty("App", .Text("shop")),
+    ], timestamp: at(1_700_000_000))
+}
+
+@test(arguments: [
+    (Level.Trace, "", "Verbose"), (.Debug, "u3", "DBG"), (.Info, "u3", "INF"), (.Warning, "w3", "wrn"), (.Error, "t3", "Err"),
+    (.Critical, "u", "FATAL"), (.Info, "u4", "INFO"), (.Warning, "w", "warning"),
+])
+fn aLevelIsNamedAsSerilogNamesIt(_ level: Level, _ format: String, _ name: String) {
+    expect(LogEvent.levelName(level, format: format) == name)
+}
+
+@test(arguments: [
+    ("Information", Level.Info), ("warn", .Warning), ("FTL", .Critical), ("trace", .Trace), ("Dbg", .Debug), ("err", .Error),
+])
+fn aLevelIsFoundByItsName(_ name: String, _ level: Level) {
+    expect(LogEvent.level(named: name) == level)
+}
+
+@test
+fn anUnknownLevelNameIsNone() {
+    expect(LogEvent.level(named: "loud") == none)
+}
+
+@test
+fn theConsoleDefaultTemplate() {
+    let line = OutputTemplateFormatter().format(order())
+    expect(line == "[22:13:20 INF] Placed 42 for 9.50 by ann\n", line)
+}
+
+@test
+fn anOutputTemplateOfEveryPart() {
+    var event = order()
+    event.error = LogError(kind: "IoError", message: "disk full")
+    let formatter = OutputTemplateFormatter("{Timestamp:yyyy-MM-dd} {Level,-12} {User,5} {Message:l} {Properties}{NewLine}{Exception}")
+    let line = formatter.format(event)
+    expect(line == "2023-11-14 Information  \"ann\" Placed 42 for 9.50 by ann { App: \"shop\" }\nIoError: disk full\n", line)
+    let json = OutputTemplateFormatter("{Properties:j}|{Missing}|{Timestamp}").format(event)
+    expect(json == "{\"App\":\"shop\"}||2023-11-14T22:13:20Z", json)
+}
+
+@test
+fn theAnsiThemeColoursTheLevelAndTheValues() {
+    let line = OutputTemplateFormatter("{Level:u3} {Message}", theme: .Ansi).format(order())
+    expect(line == "\u{1B}[97mINF\u{1B}[0m Placed \u{1B}[35m42\u{1B}[0m for \u{1B}[35m9.50\u{1B}[0m by \u{1B}[36m\"ann\"\u{1B}[0m", line)
+    let error = OutputTemplateFormatter("{Level}", theme: .Ansi).format(LogEvent(level: .Critical, template: "x"))
+    expect(error == "\u{1B}[1;37;41mFatal\u{1B}[0m")
+}
+
+@test
+fn aClefLineHasEveryPart() {
+    var event = order()
+    event.level = .Warning
+    event.error = LogError(message: "boom")
+    event.traceId = TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")
+    event.spanId = SpanId.parse(hex: "00f067aa0ba902b7")
+    event.add(LogProperty("@odd", .Bool(true)))
+    let line = ClefFormatter().format(event)
+    let id = ClefFormatter.eventId("Placed {OrderId} for {Total:.2} by {User}")
+    expect(line == "{\"@t\":\"2023-11-14T22:13:20Z\",\"@mt\":\"Placed {OrderId} for {Total:.2} by {User}\",\"@m\":\"Placed 42 for 9.50 by ann\",\"@i\":\"" + id
+        + "\",\"@l\":\"Warning\",\"@x\":\"boom\",\"@r\":[\"9.50\"],\"@tr\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"@sp\":\"00f067aa0ba902b7\",\"OrderId\":42,\"Total\":9.5,\"User\":\"ann\",\"App\":\"shop\",\"@@odd\":true}", line)
+}
+
+@test
+fn aClefLineIsReadBack() {
+    var event = order()
+    event.level = .Debug
+    event.traceId = TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")
+    event.spanId = SpanId.parse(hex: "00f067aa0ba902b7")
+    event.error = LogError(message: "boom")
+    event.add(LogProperty("@odd", .Sequence([.Int(1)])))
+    let back = ClefFormatter.parse(ClefFormatter().format(event))!
+    expect(back.timestamp == event.timestamp && back.level == .Debug)
+    expect(back.template.text == event.template.text && back.message == event.message)
+    expect(back.properties == event.properties)
+    expect(back.traceId == event.traceId && back.spanId == event.spanId)
+    expect(back.error?.message == "boom")
+}
+
+@test(arguments: ["", "not json", "[1]", "{\"@mt\":\"no time\"}", "{\"@t\":\"yesterday\"}"])
+fn whatIsNotAClefLineIsNone(_ line: String) {
+    expect(ClefFormatter.parse(line) == none)
+}
+
+@test
+fn aClefLineOfAMessageAloneKeepsItsBraces() {
+    let back = ClefFormatter.parse("{\"@t\":\"2023-11-14T22:13:20Z\",\"@m\":\"set {x}\",\"@l\":\"nonsense\"}")!
+    expect(back.message == "set {x}" && back.level == .Info)
+}
+
+// Serilog's EventIdHash of the same templates.
+@test(arguments: [("Failed {Id}", "db888d9d"), ("Hello {Name}", "7eb6ecf0"), ("Café {X} 😀", "dd6010fd")])
+fn anEventIdIsSerilogs(_ template: String, _ id: String) {
+    expect(ClefFormatter.eventId(template) == id)
+}
+
+@test
+fn jsonOfSerilogsNames() {
+    var event = order()
+    event.error = LogError(message: "boom")
+    let line = JsonEventFormatter().format(event)
+    expect(line == "{\"Timestamp\":\"2023-11-14T22:13:20Z\",\"Level\":\"Information\",\"MessageTemplate\":\"Placed {OrderId} for {Total:.2} by {User}\",\"RenderedMessage\":\"Placed 42 for 9.50 by ann\",\"Exception\":\"boom\",\"Properties\":{\"OrderId\":42,\"Total\":9.5,\"User\":\"ann\",\"App\":\"shop\"}}", line)
+}
+
+@test
+fn jsonOfOpenTelemetrysNames() {
+    var event = LogEvent(level: .Warning, template: "Hi", timestamp: at(0))
+    event.traceId = TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")
+    event.spanId = SpanId.parse(hex: "00f067aa0ba902b7")
+    let line = JsonEventFormatter(.openTelemetry).format(event)
+    expect(line == "{\"Timestamp\":\"1970-01-01T00:00:00Z\",\"SeverityText\":\"WARN\",\"Body\":\"Hi\",\"TraceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"SpanId\":\"00f067aa0ba902b7\"}", line)
+}
+
+@test
+fn jsonWithThePropertiesAtTheTop() {
+    var names = LogJsonNames.serilog
+    names.properties = none
+    names.template = none
+    names.timestamp = none
+    let event = LogEvent(level: .Error, template: "Lost {N}", properties: [LogProperty("N", .Int(3))], timestamp: at(0))
+    expect(JsonEventFormatter(names).format(event) == "{\"Level\":\"Error\",\"RenderedMessage\":\"Lost 3\",\"N\":3}")
+}
+
+@test(arguments: [(LogLevelNames.Serilog, "Fatal"), (.Lower, "fatal"), (.OpenTelemetry, "FATAL")])
+fn levelNamesInJson(_ names: LogLevelNames, _ fatal: String) {
+    expect(names.name(.Critical) == fatal)
+}
+
+@test
+fn anErrorDescribesItself() {
+    expect(LogError(kind: "IoError", message: "gone", backtrace: ["a", "b"]).description() == "IoError: gone\n   at a\n   at b")
+    expect(LogError(message: "plain").description() == "plain")
+}

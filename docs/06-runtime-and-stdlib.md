@@ -1633,6 +1633,19 @@ Sable.Diagnostics.OpenTelemetry
                     MetricView, MetricTemporality (cumulative or delta),
                     OtlpCompression, PrometheusText (the text format and
                     OpenMetrics'; Sable.Web's scraping endpoint)
+Sable.Logging       A structured pipeline, Serilog's shape (below):
+                    LoggerConfiguration (levels and overrides, a
+                    LevelSwitch, enrichers, filter expressions,
+                    destructuring, sub-loggers, sinks each batched on a
+                    task of its own, a DurableLogBuffer) and its
+                    LogPipeline; MessageTemplate, LogEvent, LogValue,
+                    LogContext; formatters (output templates, CLEF, JSON,
+                    ECS, OpenTelemetry's); sinks: console, rolling file,
+                    Seq, Elasticsearch, Loki, Splunk, syslog (RFC 5424,
+                    UDP and TCP), OTLP, a Sable.Diagnostics LogSink;
+                    LogSettings (from a configuration's section, JSON or
+                    TOML); Sable.Hosting's useLogPipeline; Sable.Web's
+                    RequestLoggingMiddleware and RequestLogContext
 Sable.Testing       @test @bench; assert, assertEqual and the like; expect and
                     require, which show their expression's parts; requireAll;
                     expectEquivalent (deep, by path), expectAll,
@@ -2835,6 +2848,47 @@ parts; "No" is not done, and "—" does not apply.
 | Instrumentation | Sockets and DNS; the runtime's memory and tasks | Yes |
 | Instrumentation | Databases | — (the library has no database client) |
 | Instrumentation | Suppression of the SDK's own requests | Yes |
+
+### The structured logging pipeline
+
+`Sable.Logging` (#285, an extension) is Serilog's pipeline, over
+`Sable.Diagnostics`' levels and trace context:
+
+- **Message templates.** `log.info("Order {OrderId} shipped in {Elapsed}ms",
+  id, ms)` keeps the template and its values as properties; `{@Order}`
+  destructures a `Serializable` value into a structure, `{$X}` stringifies,
+  `{X:000}` and `{X,8}` format and align. A template is parsed once and
+  cached by its text. Below the pipeline's level a call costs a load and a
+  compare (`benchmarks/library/log-pipeline-disabled`: 2M calls in 1.3 ms
+  on Windows, nothing allocated).
+- **Destructuring** is bounded (`maxDepth`, `maxStringLength`,
+  `maxCollectionCount`) and masks properties by name.
+- **Enrichers and filters.** `FromContext` (`LogContext.push`, a
+  task-local), machine, process, thread and the current span's trace
+  context; `FilterExpression` is Serilog.Expressions' language
+  (`@l = 'Error' and StatusCode >= 500`, `like`, `in`, `ci`, functions).
+- **Sinks never block the caller.** Each has a bounded queue and a task that
+  sends it batches (a size and a period), retries with backoff, and counts
+  what it emitted, dropped and failed (`deliveries`). A `DurableLogBuffer`
+  keeps batches in files until the sink takes them, so a restart while the
+  sink is down loses nothing. `flush()` and `close()` wait for the sinks.
+- **Rolling files** by interval and size, keeping the newest `retain`;
+  processes sharing one file append whole batches.
+- **Configured from a file**: `LoggerConfiguration.from(section)` reads
+  Serilog's settings shape (`MinimumLevel`, `Enrich`, `Properties`,
+  `Filter`, `Destructure`, `WriteTo` with a sink's `Name` and `Args`) from any
+  configuration source, JSON or TOML; `LogSettings` names the sinks and
+  enrichers it knows. A host's `useLogPipeline()` makes the pipeline from
+  its configuration, follows `MinimumLevel` on reload, and closes it once
+  stopped; `RequestLoggingMiddleware` logs one event a request.
+- **What it costs** (`benchmarks/library/log-pipeline-file`, 100,000 events
+  of two values through a batched file sink): 181 ms on a loaded Windows
+  machine, about 550,000 events a second, 21 allocations an event, memory
+  bounded by the queue. #285's target is a million a second: not met yet.
+- **Not yet:** `@sensitive` fields masked in destructuring (masking is by
+  name), syslog over TLS, templates checked as the program is compiled
+  (#77), level overrides followed on reload, and a check of the CLEF output
+  by Seq's own tools.
 
 ### Runtime diagnostics
 

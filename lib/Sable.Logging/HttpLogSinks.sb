@@ -1,0 +1,269 @@
+module Sable.Logging
+
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Text
+
+// The sinks that post their batches over HTTP: Seq, Elasticsearch or
+// OpenSearch, Grafana Loki, Splunk's HTTP Event Collector, and an OTLP
+// collector. Each is given its HttpClient — one of an HttpClientFactory's,
+// with its handlers, or one of its own — and treats a status that is not a
+// success as a failure, which its pipeline tries again.
+
+// A batch posted: the failure, or none.
+fn posted(_ client: HttpClient, _ url: String, _ body: U8[>..], _ contentType: String, _ headers: HttpHeaders) async throws(LogSinkError) {
+    var failure: String? = none
+    do {
+        let response = try await client.post(url, body: HttpBody(bytes: body, contentType: contentType), headers: headers)
+        let reply = (try? await response.body.text(limit: 65536)) ?? ""
+        if !response.isSuccess {
+            failure = "\(response.status.code) \(reply)"
+        }
+    } catch {
+        failure = "\(error)"
+    }
+
+    if let reason = failure {
+        throw LogSinkError("\(url): \(reason)")
+    }
+}
+
+/// A sink that posts its batches to Seq as CLEF (`ClefFormatter`), to the
+/// server's `/ingest/clef`, with its API key if it has one.
+///
+/// ```sable
+/// let fake = FakeHttpHandler()
+/// fake.respond(.created, always: true)
+/// let log = LoggerConfiguration().writeTo(SeqSink("http://seq:5341", apiKey: "k", client: HttpClient(fake))).create()
+/// log.info("Hello {Name}", "seq")
+/// log.flushNow()
+/// assert(fake.requests[0].url.href == "http://seq:5341/ingest/clef" && fake.requests[0].headers["X-Seq-ApiKey"] == "k")
+/// ```
+@immutable
+public final class SeqSink: LogEventSink {
+    public let serverUrl: String
+    let apiKey: String?
+    let client: HttpClient
+
+    public init(_ serverUrl: String, apiKey: String? = none, client: HttpClient = HttpClient()) {
+        self.serverUrl = serverUrl.hasSuffix("/") ? serverUrl.slice(from: 0, to: serverUrl.count - 1) : serverUrl
+        self.apiKey = apiKey
+        self.client = client
+    }
+
+    public fn emit(_ batch: LogEvent[>..]) async throws(LogSinkError) {
+        let text = TextBuilder()
+        let clef = ClefFormatter()
+        for event in batch {
+            text.append(clef.format(event))
+            text.append("\n")
+        }
+
+        var headers = HttpHeaders()
+        if let key = apiKey {
+            headers.set("X-Seq-ApiKey", key)
+        }
+
+        try await posted(client, serverUrl + "/ingest/clef", text.build().utf8.toArray(), "application/vnd.serilog.clef", headers)
+    }
+}
+
+/// A sink that indexes its events in Elasticsearch or OpenSearch through
+/// the `_bulk` API, each a document of the Elastic Common Schema
+/// (`LogJsonNames.ecs`) created in the index or data stream named.
+@immutable
+public final class ElasticsearchSink: LogEventSink {
+    public let url: String
+    public let index: String
+    let headers: HttpHeaders
+    let client: HttpClient
+
+    /// To the index — a data stream, "logs-sable-default", by default —
+    /// with the headers given (an `Authorization`, say).
+    public init(_ url: String, index: String = "logs-sable-default", headers: HttpHeaders = HttpHeaders(), client: HttpClient = HttpClient()) {
+        self.url = url.hasSuffix("/") ? url.slice(from: 0, to: url.count - 1) : url
+        self.index = index
+        self.headers = headers
+        self.client = client
+    }
+
+    public fn emit(_ batch: LogEvent[>..]) async throws(LogSinkError) {
+        try await posted(client, url + "/_bulk", ElasticsearchSink.body(batch, index: index).utf8.toArray(), "application/x-ndjson", headers)
+    }
+
+    /// The bulk request's body: an action and a document a line each.
+    public static fn body(_ batch: LogEvent[>..], index: String) -> String {
+        let formatter = JsonEventFormatter(.ecs)
+        var action = JsonWriter()
+        action.writeBeginObject()
+        action.writeKey("create")
+        action.writeBeginObject()
+        action.writeKey("_index")
+        action.writeString(index)
+        action.writeEndObject()
+        action.writeEndObject()
+        let line = action.toString()
+        let text = TextBuilder()
+        for event in batch {
+            text.append(line)
+            text.append("\n")
+            text.append(formatter.format(event))
+            text.append("\n")
+        }
+
+        return text.build()
+    }
+}
+
+/// A sink that pushes its events to Grafana Loki: a stream for each
+/// level, of the labels given and `level`, each event a line of JSON
+/// (`JsonEventFormatter`) at its time in nanoseconds.
+@immutable
+public final class LokiSink: LogEventSink {
+    public let url: String
+    public let labels: [String: String]
+    let headers: HttpHeaders
+    let client: HttpClient
+
+    public init(_ url: String, labels: [String: String] = ["app": "sable"], headers: HttpHeaders = HttpHeaders(), client: HttpClient = HttpClient()) {
+        self.url = url.hasSuffix("/") ? url.slice(from: 0, to: url.count - 1) : url
+        self.labels = labels
+        self.headers = headers
+        self.client = client
+    }
+
+    public fn emit(_ batch: LogEvent[>..]) async throws(LogSinkError) {
+        try await posted(client, url + "/loki/api/v1/push", LokiSink.body(batch, labels: labels).utf8.toArray(), "application/json", headers)
+    }
+
+    /// The push request's body.
+    public static fn body(_ batch: LogEvent[>..], labels: [String: String]) -> String {
+        let formatter = JsonEventFormatter()
+        var keys: String[>..] = []
+        for (key, _) in labels {
+            keys.append(key)
+        }
+
+        keys.sort()
+        var writer = JsonWriter()
+        writer.writeBeginObject()
+        writer.writeKey("streams")
+        writer.writeBeginArray()
+        for level in [Level.Trace, Level.Debug, Level.Info, Level.Warning, Level.Error, Level.Critical] {
+            var found = false
+            for event in batch {
+                if rank(event.level) == rank(level) {
+                    found = true
+                    break
+                }
+            }
+
+            if !found {
+                continue
+            }
+
+            writer.writeBeginObject()
+            writer.writeKey("stream")
+            writer.writeBeginObject()
+            for key in keys {
+                writer.writeKey(key)
+                writer.writeString(labels[key]!)
+            }
+
+            writer.writeKey("level")
+            writer.writeString(LogEvent.levelName(level).lowercased())
+            writer.writeEndObject()
+            writer.writeKey("values")
+            writer.writeBeginArray()
+            for event in batch {
+                if rank(event.level) != rank(level) {
+                    continue
+                }
+
+                writer.writeBeginArray()
+                writer.writeString("\(event.timestamp.secondsSinceEpoch * 1_000_000_000 + event.timestamp.nanosecond)")
+                writer.writeString(formatter.format(event))
+                writer.writeEndArray()
+            }
+
+            writer.writeEndArray()
+            writer.writeEndObject()
+        }
+
+        writer.writeEndArray()
+        writer.writeEndObject()
+        return writer.toString()
+    }
+}
+
+/// A sink that sends its events to Splunk's HTTP Event Collector, with
+/// its token: each an event object of its time in seconds, its host, its
+/// source type and the event as JSON (`JsonEventFormatter`).
+@immutable
+public final class SplunkSink: LogEventSink {
+    public let url: String
+    let token: String
+    public let sourceType: String
+    let client: HttpClient
+
+    public init(_ url: String, token: String, sourceType: String = "_json", client: HttpClient = HttpClient()) {
+        self.url = url.hasSuffix("/") ? url.slice(from: 0, to: url.count - 1) : url
+        self.token = token
+        self.sourceType = sourceType
+        self.client = client
+    }
+
+    public fn emit(_ batch: LogEvent[>..]) async throws(LogSinkError) {
+        var headers = HttpHeaders()
+        headers.set("Authorization", "Splunk " + token)
+        try await posted(client, url + "/services/collector/event", SplunkSink.body(batch, sourceType: sourceType, host: Platform.hostName).utf8.toArray(), "application/json", headers)
+    }
+
+    /// The collector's body: its events' objects, one after another.
+    public static fn body(_ batch: LogEvent[>..], sourceType: String, host: String) -> String {
+        let formatter = JsonEventFormatter()
+        let text = TextBuilder()
+        for event in batch {
+            var writer = JsonWriter()
+            writer.writeBeginObject()
+            writer.writeKey("time")
+            try! writer.writeFloat(F64(event.timestamp.secondsSinceEpoch) + F64(event.timestamp.nanosecond / 1000) / 1e6)
+            writer.writeKey("host")
+            writer.writeString(host)
+            writer.writeKey("sourcetype")
+            writer.writeString(sourceType)
+            writer.writeKey("event")
+            formatter.write(event, &writer)
+            writer.writeEndObject()
+            text.append(writer.toString())
+        }
+
+        return text.build()
+    }
+}
+
+/// A sink that gives its events to an OTLP exporter (Sable.Diagnostics.
+/// OpenTelemetry's `OtlpExporter`) as log records: the rendered message
+/// the body, the properties its attributes, the span its context.
+@immutable
+public final class OtlpEventSink: LogEventSink {
+    public let exporter: OtlpExporter
+
+    public init(_ exporter: OtlpExporter) {
+        self.exporter = exporter
+    }
+
+    public fn emit(_ batch: LogEvent[>..]) async throws(LogSinkError) {
+        for event in batch {
+            exporter.write(LogRecordSink.record(event))
+        }
+
+        // The batch sent before the next is taken: the exporter's own
+        // retries are its.
+        if !(await exporter.forceFlush()) {
+            throw LogSinkError("the OTLP exporter is shut down")
+        }
+    }
+}

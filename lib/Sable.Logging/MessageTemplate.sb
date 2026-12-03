@@ -1,0 +1,258 @@
+module Sable.Logging
+
+import Sable.Concurrency
+import Sable.Text
+
+/// A message template, parsed: the text of an event's kind, its holes named
+/// for the values it captures. `{Name}` captures a scalar, `{@Name}`
+/// destructures the value, `{$Name}` keeps its text; `,10` or `,-10`
+/// after the name pads it right or left, and `:spec` after that formats
+/// it (a number's `FormatSpec`, "l" for a text without quotes, "j" for
+/// JSON). `{{` and `}}` are braces. A hole that is not one is text, as
+/// Serilog has it: a template never fails to parse.
+///
+/// Templates are cached by their text (`MessageTemplate.parse`), so an
+/// event's template is parsed once.
+///
+/// ```sable
+/// let template = MessageTemplate.parse("User {UserId} placed {@Order} in {Elapsed:.1} ms {{x}}")
+/// assert(template.names == ["UserId", "Order", "Elapsed"])
+/// let text = template.render([LogProperty("UserId", .Int(4)), LogProperty("Elapsed", .Float(12.345))])
+/// assert(text == "User 4 placed {@Order} in 12.3 ms {x}")
+/// ```
+@derive(Equatable, Debug)
+public struct MessageTemplate: Sendable {
+    static let cache: Mutex<[String: MessageTemplate]> = Mutex([:])
+
+    /// The template's text.
+    public let text: String
+    public let tokens: TemplateToken[>..]
+
+    /// The template of the text, parsed once and kept (as many as 1000
+    /// templates; past that, each is parsed as it comes).
+    public static fn parse(_ text: String) -> MessageTemplate {
+        if let found = MessageTemplate.cache.withLock({ $0[text] }) {
+            return found
+        }
+
+        let made = MessageTemplate(text)
+        MessageTemplate.cache.withLock { cache in
+            if cache.count < 1000 {
+                cache[text] = made
+            }
+        }
+
+        return made
+    }
+
+    /// The template of the text, parsed now.
+    public init(_ text: String) {
+        self.text = text
+        tokens = MessageTemplate.tokens(text)
+    }
+
+    /// The names of its holes, in order.
+    public var names: String[>..] {
+        get {
+            var all: String[>..] = []
+            for token in tokens {
+                if case .Hole(let hole) = token {
+                    all.append(hole.name)
+                }
+            }
+
+            return all
+        }
+    }
+
+    /// Its holes, in order.
+    public var holes: TemplateHole[>..] {
+        get {
+            var all: TemplateHole[>..] = []
+            for token in tokens {
+                if case .Hole(let hole) = token {
+                    all.append(hole)
+                }
+            }
+
+            return all
+        }
+    }
+
+    /// The message: each hole the property of its name, formatted and
+    /// padded; a hole with no property as it was written.
+    /// The format given is that of a hole with none of its own: "l" writes
+    /// texts without quotes, "j" structures as JSON (an output template's
+    /// `{Message:lj}`).
+    public fn render(_ properties: LogProperty[>..], format given: String = "") -> String {
+        let buffer = TextBuilder()
+        for token in tokens {
+            match token {
+                case .Text(let text) => {
+                    buffer.append(text)
+                }
+                case .Hole(let hole) => {
+                    var found: LogValue? = none
+                    for property in properties {
+                        if property.name == hole.name {
+                            found = property.value
+                            break
+                        }
+                    }
+
+                    guard let value = found else {
+                        buffer.append(hole.raw)
+                        continue
+                    }
+
+                    let format = hole.format.isEmpty ? given : hole.format
+                    buffer.append(hole.aligned(value.render(format: format)))
+                }
+            }
+        }
+
+        return buffer.build()
+    }
+
+    // The text as its tokens.
+    static fn tokens(_ text: String) -> TemplateToken[>..] {
+        var tokens: TemplateToken[>..] = []
+        let piece = TextBuilder()
+        let chars = charsOf(text)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            if c == '{' && i + 1 < chars.count && chars[i + 1] == '{' {
+                piece.append('{')
+                i += 2
+                continue
+            }
+
+            if c == '}' && i + 1 < chars.count && chars[i + 1] == '}' {
+                piece.append('}')
+                i += 2
+                continue
+            }
+
+            if c != '{' {
+                piece.append(c)
+                i += 1
+                continue
+            }
+
+            // A hole, to its '}': one if it parses, else text.
+            var end = i + 1
+            while end < chars.count && chars[end] != '}' && chars[end] != '{' {
+                end += 1
+            }
+
+            if end >= chars.count || chars[end] != '}' {
+                piece.append(c)
+                i += 1
+                continue
+            }
+
+            let inner = text.slice(from: i + 1, to: end)
+
+            guard let hole = TemplateHole.parse(inner) else {
+                piece.append("{" + inner + "}")
+                i = end + 1
+                continue
+            }
+
+            if !piece.isEmpty {
+                tokens.append(.Text(piece.build()))
+                piece.reset()
+            }
+
+            tokens.append(.Hole(hole))
+            i = end + 1
+        }
+
+        if !piece.isEmpty {
+            tokens.append(.Text(piece.build()))
+        }
+
+        return tokens
+    }
+}
+
+/// A piece of a template: text, or a hole.
+@derive(Equatable, Debug)
+public union TemplateToken: Sendable {
+    Text(String)
+    Hole(TemplateHole)
+}
+
+/// A template's hole: the property's name, how it captures its value, its
+/// alignment (a width; less than nought pads on the right) and its format.
+@derive(Equatable, Debug)
+public struct TemplateHole: Sendable {
+    public let name: String
+    public let capture: LogCapture
+    public let alignment: Int?
+    public let format: String
+
+    /// The hole as it was written, braces and all.
+    public let raw: String
+
+    /// The hole of the text between the braces; none if it is not one.
+    public static fn parse(_ inner: String) -> TemplateHole? {
+        var rest = inner
+        var capture = LogCapture.Scalar
+        if rest.hasPrefix("@") {
+            capture = .Destructure
+            rest = rest.slice(from: 1, to: rest.count)
+        } else if rest.hasPrefix("$") {
+            capture = .Stringify
+            rest = rest.slice(from: 1, to: rest.count)
+        }
+
+        var format = ""
+        if let (before, after) = rest.splitOnce(":") {
+            format = after
+            rest = before
+        }
+
+        var alignment: Int? = none
+        if let (before, after) = rest.splitOnce(",") {
+            guard let width = try? Int.parse(after) else {
+                return none
+            }
+
+            alignment = width
+            rest = before
+        }
+
+        if rest.isEmpty {
+            return none
+        }
+
+        for c in rest {
+            if !(c.isLetter || c.isDigit || c == '_' || c == '.') {
+                return none
+            }
+        }
+
+        return TemplateHole { name: rest, capture: capture, alignment: alignment, format: format, raw: "{" + inner + "}" }
+    }
+
+    /// The text padded to the alignment's width.
+    public fn aligned(_ text: String) -> String {
+        guard let width = alignment else {
+            return text
+        }
+
+        return width < 0 ? text.paddedEnd(toWidth: -width) : text.paddedStart(toWidth: width)
+    }
+}
+
+// The text's characters, to read by position.
+fn charsOf(_ text: String) -> Char[>..] {
+    var chars: Char[>..] = []
+    for c in text {
+        chars.append(c)
+    }
+
+    return chars
+}

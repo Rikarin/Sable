@@ -1,0 +1,227 @@
+module SettingsTests
+
+// A pipeline from configuration (Sable.Logging): Serilog.Settings.
+// Configuration's shape, from a JSON file, TOML and plain values.
+
+import Sable.Configuration
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Logging
+import Sable.Testing
+import Sable.Time
+
+struct Text: ConfigurationProvider {
+    let text: String
+    let format: ConfigurationFormat
+    var name: String => "settings"
+
+    fn load() async throws(ConfigurationError) -> ConfigurationValues {
+        return try format.parse(text, source: name)
+    }
+}
+
+fn section(_ text: String, _ format: ConfigurationFormat = .Json) async -> ConfigurationSection {
+    var builder = ConfigurationBuilder()
+    builder.add(Text { text: text, format: format })
+    return (try! await builder.build()).section("Serilog")
+}
+
+fn memory() -> (LogSettings, InMemoryEventSink) {
+    var settings = LogSettings()
+    let sink = InMemoryEventSink()
+    settings.sink("Memory") { _ in sink }
+    return (settings, sink)
+}
+
+fn failure(_ text: String, _ settings: LogSettings = LogSettings()) async -> String {
+    do {
+        _ = try LoggerConfiguration.from(await section(text), settings: settings)
+    } catch {
+        return error.description()
+    }
+
+    return ""
+}
+
+@test
+fn aWholePipelineFromAJsonFile() async {
+    let directory = "target/sable-logging-tests"
+    try! Directory.create(directory, recursive: true)
+    let path = directory + "/settings-\(Runtime.processId()).json"
+    try! File.write(path, """
+        {
+          "Serilog": {
+            "MinimumLevel": { "Default": "Debug", "Override": { "Noisy": "Error", "Noisy.Loud": "Verbose" } },
+            "Enrich": [ "FromLogContext", "WithMachineName", "WithProcessId", "WithThreadId", "WithTraceContext" ],
+            "Properties": { "Application": "orders" },
+            "Filter": [
+              { "Name": "ByExcluding", "Args": { "expression": "RequestPath like '/health%'" } },
+              { "Name": "ByIncludingOnly", "Args": { "expression": "@l >= Debug" } }
+            ],
+            "Destructure": [
+              { "Name": "ToMaximumDepth", "Args": { "maximumDestructuringDepth": 3 } },
+              { "Name": "ToMaximumStringLength", "Args": { "maximumStringLength": 7 } },
+              { "Name": "ToMaximumCollectionCount", "Args": { "maximumCollectionCount": 2 } },
+              { "Name": "Masking", "Args": { "names": [ "password" ], "mask": "#" } }
+            ],
+            "WriteTo": [
+              { "Name": "Memory", "Args": { "batchSizeLimit": 10, "period": "00:00:00.5", "queueSizeLimit": 100, "retries": 1 } },
+              { "Name": "Logger", "Args": { "configureLogger": {
+                  "MinimumLevel": "Error",
+                  "WriteTo": [ { "Name": "Errors", "Args": { "restrictedToMinimumLevel": "Fatal" } } ]
+              } } }
+            ]
+          }
+        }
+        """)
+    var builder = ConfigurationBuilder()
+    builder.addFile(FilePath(path))
+    let configuration = try! await builder.build()
+    var (settings, sink) = memory()
+    let errors = InMemoryEventSink()
+    settings.sink("Errors") { _ in errors }
+    let log = try! LoggerConfiguration.from(configuration.section("Serilog"), settings: settings).create()
+    log.verbose("hidden")
+    log.debug("{@Name}", "abcdefgh")
+    log.info("{RequestPath} polled", "/health")
+    log.forContext("Noisy").warning("hidden too")
+    log.forContext("Noisy.Loud").debug("shown")
+    log.fatal("both")
+    _ = await log.flush()
+    await log.close()
+    _ = try? File.remove(path)
+    expect(sink.messages == ["\"abcdefg…\"", "shown", "both"], "\(sink.messages)")
+    expect(errors.messages == ["both"])
+    let event = sink.events[0]
+    expect(event.property("Application") == .Text("orders") && event.property("ProcessId") == .Int(Runtime.processId()))
+    expect(event.property("MachineName") != none && event.property("ThreadId") != none)
+    expect(log.deliveries.count == 2)
+    expect(log.deliveries[0].batching.size == 10 && log.deliveries[0].batching.period == Duration.milliseconds(500))
+    expect(log.deliveries[0].batching.queueLimit == 100 && log.deliveries[0].batching.retries == 1)
+    expect(log.deliveries[1].minimumLevel?.minimumLevel == .Critical)
+}
+
+@test
+fn aPipelineFromToml() async {
+    let (settings, sink) = memory()
+    let configured = await section("""
+        [Serilog]
+        MinimumLevel = "Warning"
+        [[Serilog.WriteTo]]
+        Name = "memory"
+        """, .Toml)
+    let log = try! LoggerConfiguration.from(configured, settings: settings).create()
+    log.info("no")
+    log.warning("yes")
+    log.flushNow()
+    expect(sink.messages == ["yes"])
+}
+
+@test
+fn aPipelineFromPlainValues() async {
+    let (settings, sink) = memory()
+    var builder = ConfigurationBuilder()
+    builder.addValues(["Logging:WriteTo:0": "Memory", "Logging:Enrich:0:Name": "WithProcessId", "Logging:MinimumLevel:Default": "Verbose"])
+    let log = try! LoggerConfiguration.from((try! await builder.build()).section("Logging"), settings: settings).create()
+    log.verbose("v")
+    log.flushNow()
+    expect(sink.events[0].property("ProcessId") != none)
+}
+
+@test
+fn everyBuiltInSinkIsMadeFromItsArguments() async {
+    let configured = await section("""
+        {
+          "Serilog": {
+            "WriteTo": [
+              { "Name": "Console", "Args": { "theme": "Ansi", "outputTemplate": "{Message}", "standardError": "true" } },
+              { "Name": "Console", "Args": { "formatter": "Compact" } },
+              { "Name": "File", "Args": { "path": "target/sable-logging-tests/unused-.log", "rollingInterval": "Hour", "fileSizeLimitBytes": "null", "retainedFileCountLimit": 3, "formatter": "Ecs" } },
+              { "Name": "Seq", "Args": { "serverUrl": "http://seq:5341", "apiKey": "k" } },
+              { "Name": "Elasticsearch", "Args": { "nodeUris": "http://es:9200", "indexFormat": "logs-x-default", "headers": { "Authorization": "ApiKey k" } } },
+              { "Name": "Loki", "Args": { "uri": "http://loki:3100", "labels": { "app": "x" } } },
+              { "Name": "Splunk", "Args": { "splunkHost": "http://splunk:8088", "eventCollectorToken": "t" } },
+              { "Name": "Syslog", "Args": { "server": "127.0.0.1:514", "transport": "Tcp", "facility": 3, "appName": "x" } },
+              { "Name": "OpenTelemetry", "Args": { "endpoint": "http://otel:4318", "protocol": "http/json" } },
+              { "Name": "Console", "Args": { "formatter": "Json" } },
+              { "Name": "Console", "Args": { "formatter": "OpenTelemetry" } }
+            ]
+          }
+        }
+        """)
+    let made = try! LoggerConfiguration.from(configured)
+    let log = made.create()
+    let sinks = log.deliveries.map { $0.sink }
+    expect(sinks.count == 11)
+    expect((sinks[2] as? FileEventSink)?.rolling == .Hour && (sinks[2] as? FileEventSink)?.sizeLimit == none && (sinks[2] as? FileEventSink)?.retain == 3)
+    expect((sinks[3] as? SeqSink)?.serverUrl == "http://seq:5341")
+    expect((sinks[4] as? ElasticsearchSink)?.index == "logs-x-default")
+    expect((sinks[5] as? LokiSink)?.labels?["app"] == "x")
+    expect((sinks[6] as? SplunkSink)?.url == "http://splunk:8088")
+    expect((sinks[7] as? SyslogSink)?.transport == .Tcp && (sinks[7] as? SyslogSink)?.facility == 3)
+    expect((sinks[8] as? OtlpEventSink) != none)
+    await log.close()
+}
+
+@test(arguments: [
+    ("{\"Serilog\":{\"MinimumLevel\":\"Loud\"}}", "Serilog:MinimumLevel is 'Loud'"),
+    ("{\"Serilog\":{\"MinimumLevel\":{\"Override\":{\"A\":\"x\"}}}}", "Serilog:MinimumLevel:Override:A is 'x'"),
+    ("{\"Serilog\":{\"Enrich\":[\"WithNothing\"]}}", "no enricher is named 'WithNothing'"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"Nowhere\"}]}}", "no sink is named 'Nowhere'"),
+    ("{\"Serilog\":{\"Filter\":[{\"Name\":\"ByExcluding\",\"Args\":{\"expression\":\"Id ==\"}}]}}", "Serilog:Filter:0"),
+    ("{\"Serilog\":{\"Filter\":[{\"Name\":\"Sometimes\",\"Args\":{\"expression\":\"Id = 1\"}}]}}", "ByExcluding or ByIncludingOnly"),
+    ("{\"Serilog\":{\"Destructure\":[{\"Name\":\"ToEverything\"}]}}", "no destructuring is named"),
+    ("{\"Serilog\":{\"Destructure\":[{\"Name\":\"ToMaximumDepth\",\"Args\":{\"maximumDestructuringDepth\":\"deep\"}}]}}", "a whole number"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"File\"}]}}", "'path' is needed"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"File\",\"Args\":{\"path\":\"a.log\",\"rollingInterval\":\"Week\"}}]}}", "Infinite, Year, Month, Day, Hour or Minute"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"Console\",\"Args\":{\"formatter\":\"Xml\"}}]}}", "Compact, Json, Ecs or OpenTelemetry"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"Console\",\"Args\":{\"standardError\":\"maybe\"}}]}}", "true or false"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"Console\",\"Args\":{\"period\":\"soon\"}}]}}", "a duration"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"Console\",\"Args\":{\"restrictedToMinimumLevel\":\"Loud\"}}]}}", "should be a level"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"Syslog\",\"Args\":{\"server\":\"localhost\"}}]}}", "an address and a port"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"Syslog\",\"Args\":{\"server\":\"127.0.0.1:514\",\"transport\":\"Tls\"}}]}}", "Udp or Tcp"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"OpenTelemetry\",\"Args\":{\"protocol\":\"grpc\"}}]}}", "http/protobuf or http/json"),
+    ("{\"Serilog\":{\"WriteTo\":[{\"Name\":\"Splunk\",\"Args\":{\"splunkHost\":\"http://s\"}}]}}", "'eventCollectorToken' is needed"),
+])
+fn whatTheSettingsDoNotKnowIsAnError(_ json: String, _ said: String) async {
+    let text = await failure(json)
+    expect(text.contains(said), text)
+}
+
+@test(arguments: [
+    ("2s", Duration.seconds(2)), ("1m 30s", Duration.seconds(90)), ("PT1M", Duration.minutes(1)), ("00:00:02", Duration.seconds(2)),
+    ("01:02:03.5", Duration.milliseconds(3_723_500)), ("1.00:00:00", Duration.hours(24)),
+])
+fn aDurationIsAnyOfItsSpellings(_ text: String, _ duration: Duration) async {
+    var builder = ConfigurationBuilder()
+    builder.addValues(["Serilog:WriteTo:0:Name": "Console", "Serilog:WriteTo:0:Args:period": text])
+    let log = try! LoggerConfiguration.from((try! await builder.build()).section("Serilog")).create()
+    expect(log.deliveries[0].batching.period == duration, text)
+    await log.close()
+}
+
+@test(arguments: ["1:2", "x:00:00", "00:y:00", "00:00:z", "d.00:00:00"])
+fn aTimeSpanThatIsNotOneIsAnError(_ text: String) async {
+    var builder = ConfigurationBuilder()
+    builder.addValues(["Serilog:WriteTo:0:Name": "Console", "Serilog:WriteTo:0:Args:period": text])
+    var failed = false
+    do {
+        _ = try LoggerConfiguration.from((try! await builder.build()).section("Serilog"))
+    } catch {
+        failed = error.description().contains("a duration")
+    }
+
+    expect(failed, text)
+}
+
+@test
+fn aDurableBufferFromItsPath() async {
+    let (settings, _) = memory()
+    var builder = ConfigurationBuilder()
+    builder.addValues(["Serilog:WriteTo:0:Name": "Memory", "Serilog:WriteTo:0:Args:bufferPath": "target/sable-logging-tests/buffer-\(Runtime.processId())"])
+    let log = try! LoggerConfiguration.from((try! await builder.build()).section("Serilog"), settings: settings).create()
+    log.info("kept")
+    _ = await log.flush()
+    await log.close()
+    expect(log.deliveries[0].emitted == 1)
+}

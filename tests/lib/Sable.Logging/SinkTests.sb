@@ -1,0 +1,388 @@
+module SinkTests
+
+// The sinks (Sable.Logging): rolling files, two processes on one file, the
+// console, the HTTP sinks against a fake handler, and syslog over
+// loopback.
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.IO
+import Sable.Logging
+import Sable.Net
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+fn event(_ template: String, at seconds: Int, _ properties: LogProperty[>..] = [], level: Level = .Info) -> LogEvent {
+    return LogEvent(level: level, template: template, properties: properties, timestamp: UtcDateTime.fromUnix(seconds))
+}
+
+fn text(_ files: InMemoryFileSystem, _ path: String) -> String {
+    return String.fromUtf8Lossy((try? files.readBytes(path)) ?? [])
+}
+
+fn written(_ sink: any LogEventSink, _ events: LogEvent[>..]) {
+    let log = LoggerConfiguration().minimumLevel(.Trace).writeTo(sink).create()
+    for each in events {
+        log.write(each)
+    }
+
+    log.flushNow()
+}
+
+let plain = OutputTemplateFormatter("{Message}{NewLine}")
+
+// 2023-11-14T22:13:20Z, and the next day.
+let day1: Int = 1_700_000_000
+let day2: Int = 1_700_000_000 + 86_400
+
+@test
+fn aFileOfNoIntervalIsOne() {
+    let files = InMemoryFileSystem()
+    written(FileEventSink("app.log", formatter: plain, files: files), [event("one", at: day1), event("two", at: day2)])
+    expect(text(files, "app.log") == "one\ntwo\n")
+}
+
+@test
+fn aFileRollsEachPeriod() {
+    let files = InMemoryFileSystem()
+    written(FileEventSink("logs/app-.log", rolling: .Day, formatter: plain, files: files), [event("one", at: day1), event("two", at: day2), event("three", at: day2)])
+    expect(text(files, "logs/app-20231114.log") == "one\n")
+    expect(text(files, "logs/app-20231115.log") == "two\nthree\n")
+}
+
+@test(arguments: [
+    (RollingInterval.Year, "app2023.log"), (.Month, "app202311.log"), (.Day, "app20231114.log"), (.Hour, "app2023111422.log"),
+    (.Minute, "app202311142213.log"), (.Infinite, "app.log"),
+])
+fn aPeriodNamesItsFile(_ interval: RollingInterval, _ name: String) {
+    let files = InMemoryFileSystem()
+    written(FileEventSink("app.log", rolling: interval, formatter: plain, files: files), [event("x", at: day1)])
+    expect(text(files, name) == "x\n", name)
+}
+
+@test
+fn aFullFileIsFollowedByAnother() {
+    let files = InMemoryFileSystem()
+    let sink = FileEventSink("app.log", sizeLimit: 8, retain: none, formatter: plain, files: files)
+    // A batch each, so that each finds the file as the last left it.
+    for word in ["aaa", "bbb", "ccc", "ddd", "eee"] {
+        written(sink, [event(word, at: day1)])
+    }
+
+    expect(text(files, "app.log") == "aaa\nbbb\n")
+    expect(text(files, "app_001.log") == "ccc\nddd\n")
+    expect(text(files, "app_002.log") == "eee\n")
+}
+
+@test
+fn aLineLongerThanTheLimitStillHasAFile() {
+    let files = InMemoryFileSystem()
+    let sink = FileEventSink("app.log", sizeLimit: 2, formatter: plain, files: files)
+    written(sink, [event("a long line", at: day1)])
+    written(sink, [event("another", at: day1)])
+    expect(text(files, "app.log") == "a long line\n")
+    expect(text(files, "app_001.log") == "another\n")
+}
+
+@test
+fn theNewestFilesAreKept() {
+    let files = InMemoryFileSystem()
+    let sink = FileEventSink("logs/app-.log", rolling: .Day, retain: 2, formatter: plain, files: files)
+    for day in 0..<4 {
+        written(sink, [event("day \(day)", at: day1 + day * 86_400)])
+    }
+
+    expect(try! files.list("logs").sorted() == ["app-20231116.log", "app-20231117.log"])
+}
+
+@test
+fn aFileThatCannotBeWrittenFailsTheBatch() async {
+    let files = InMemoryFileSystem()
+    try! files.writeBytes("blocked", [1])
+    let sink = FileEventSink("blocked/app.log", formatter: plain, files: files)
+    var failed = false
+    do {
+        try await sink.emit([event("x", at: day1)])
+    } catch {
+        failed = error.description().contains("blocked")
+    }
+
+    expect(failed)
+}
+
+// Two processes append to one file at once: the test's own, and the
+// process its death test starts (the test run again up to there, which
+// knows itself by its "--role"). Each line of each is there, whole.
+@test(tags: ["process"])
+fn twoProcessesShareAFile() {
+    let isOther = Environment.arguments().contains("--role")
+    // Under the build output, where both find it; one test run at a time.
+    let directory = "target/sable-logging-tests"
+    let path = directory + "/shared.log"
+    let lines = 2000
+    let format = OutputTemplateFormatter("{Who} {N}{NewLine}")
+    var mine: Task<Void>? = none
+    if !isOther {
+        try! Directory.create(directory, recursive: true)
+        _ = try? File.remove(path)
+        // This process's lines, written while the other's are.
+        mine = Task.detached {
+            let log = LoggerConfiguration().writeTo(FileEventSink(path, formatter: format), batching: LogBatching.size(20, every: Duration.milliseconds(1))).create()
+            for n in 0..<lines {
+                log.info("{Who} {N}", "parent", n)
+            }
+
+            await log.close()
+        }
+    }
+
+    let ended = expectExit(0) {
+        let log = LoggerConfiguration().writeTo(FileEventSink(path, formatter: format), batching: LogBatching.size(20, every: Duration.milliseconds(1))).create()
+        for n in 0..<lines {
+            log.info("{Who} {N}", "child", n)
+        }
+
+        log.flushNow()
+        Runtime.exit(0)
+    }
+
+    if let task = mine {
+        Thread.blockOn { await task.value }
+    }
+
+    var parent = Bool[>..](repeating: false, count: lines)
+    var child = Bool[>..](repeating: false, count: lines)
+    for line in String.fromUtf8Lossy(try! File.readBytes(path)).split("\n", omittingEmpty: true) {
+        let parts = line.split(separator: ' ')
+        require(parts.count == 2, "a whole line: \(line)")
+        let n = try! Int.parse(parts[1])
+        if parts[0] == "\"parent\"" {
+            parent[n] = true
+        } else if parts[0] == "\"child\"" {
+            child[n] = true
+        } else {
+            expect(false, "a line of neither: \(line)")
+        }
+    }
+
+    expect(!parent.contains(false), "every line of this process")
+    if ended != none {
+        expect(!child.contains(false), "every line of the other")
+    }
+
+    _ = try? File.remove(path)
+}
+
+@test
+fn theConsoleWritesALineAnEvent() {
+    let said = Mutex<String[>..]>([])
+    written(ConsoleEventSink(formatter: JsonEventFormatter(LogJsonNames.openTelemetry)) { text in
+        said.withLock { $0.append(text) }
+    }, [
+        event("one", at: 0), event("two", at: 0, level: .Error),
+    ])
+
+    let all = said.withLock { $0 }.joined()
+    expect(all == "{\"Timestamp\":\"1970-01-01T00:00:00Z\",\"SeverityText\":\"INFO\",\"Body\":\"one\"}\n{\"Timestamp\":\"1970-01-01T00:00:00Z\",\"SeverityText\":\"ERROR\",\"Body\":\"two\"}\n", all)
+    let lines = Mutex<String[>..]>([])
+    written(ConsoleEventSink { text in
+        lines.withLock { $0.append(text) }
+    }, [event("three", at: 0)])
+
+    expect(lines.withLock { $0 }.joined() == "[22:13:20 INF] three\n" || lines.withLock { $0 }.joined().hasSuffix(" INF] three\n"))
+}
+
+@test
+fn theConsoleSinksOfTheProcess() async {
+    // What they write is the test's output; that they take a batch is
+    // what is checked.
+    try! await ConsoleEventSink().emit([event("to standard output", at: 0)])
+    try! await ConsoleEventSink(standardError: true).emit([event("to standard error", at: 0)])
+}
+
+fn fake() -> FakeHttpHandler {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    return fake
+}
+
+@test
+fn seqIsPostedCLEF() async throws {
+    let served = fake()
+    written(SeqSink("http://seq:5341/", apiKey: "key", client: HttpClient(served)), [event("A {N}", at: day1, [LogProperty("N", .Int(1))]), event("B", at: day1)])
+    let request = served.requests[0]
+    expect(request.url.href == "http://seq:5341/ingest/clef")
+    expect(request.headers["X-Seq-ApiKey"] == "key" && request.body!.contentType == "application/vnd.serilog.clef")
+    let body = try await request.body!.text()
+    let lines = body.split("\n", omittingEmpty: true)
+    expect(lines.count == 2)
+    expect(ClefFormatter.parse(lines[0])!.message == "A 1")
+}
+
+@test
+fn seqWithoutAKeySendsNone() async {
+    let served = fake()
+    written(SeqSink("http://seq", client: HttpClient(served)), [event("A", at: day1)])
+    expect(served.requests[0].headers["X-Seq-ApiKey"] == none)
+}
+
+@test
+fn aStatusThatIsNotASuccessFailsTheBatch() async {
+    let served = FakeHttpHandler()
+    served.respond(.badRequest, text: "bad clef", always: true)
+    var reason = ""
+    do {
+        try await SeqSink("http://seq", client: HttpClient(served)).emit([event("A", at: day1)])
+    } catch {
+        reason = error.description()
+    }
+
+    expect(reason.contains("400") && reason.contains("bad clef"), reason)
+}
+
+@test
+fn aFailedRequestFailsTheBatch() async {
+    let served = FakeHttpHandler()
+    served.fail(with: .InvalidRequest("refused"), always: true)
+    var failed = false
+    do {
+        try await SeqSink("http://seq", client: HttpClient(served)).emit([event("A", at: day1)])
+    } catch {
+        failed = error.description().hasPrefix("http://seq/ingest/clef")
+    }
+
+    expect(failed)
+}
+
+@test
+fn elasticsearchIsABulkOfEcsDocuments() async throws {
+    let served = fake()
+    var headers = HttpHeaders()
+    headers.set("Authorization", "ApiKey abc")
+    written(ElasticsearchSink("http://es:9200", index: "logs-app-default", headers: headers, client: HttpClient(served)), [event("A {N}", at: day1, [LogProperty("N", .Int(1))])])
+    let request = served.requests[0]
+    expect(request.url.href == "http://es:9200/_bulk" && request.headers["Authorization"] == "ApiKey abc")
+    expect(try await request.body!.text() == "{\"create\":{\"_index\":\"logs-app-default\"}}\n"
+        + "{\"@timestamp\":\"2023-11-14T22:13:20Z\",\"log.level\":\"information\",\"message_template.text\":\"A {N}\",\"message\":\"A 1\",\"labels\":{\"N\":1}}\n")
+}
+
+@test
+fn lokiHasAStreamALevel() {
+    let body = LokiSink.body([event("a", at: 1), event("b", at: 2, level: .Error), event("c", at: 3)], labels: ["app": "shop", "env": "test"])
+    let json = try! Sable.Serialize.parse(body)
+    expect(body.hasPrefix("{\"streams\":[{\"stream\":{\"app\":\"shop\",\"env\":\"test\",\"level\":\"information\"},\"values\":[[\"1000000000\","), body)
+    guard case .Object(let top) = json else {
+        expect(false, body)
+        return
+    }
+
+    guard case .Array(let streams) = top[0].value else {
+        expect(false, body)
+        return
+    }
+
+    expect(streams.count == 2)
+    expect(body.contains("\"level\":\"error\"},\"values\":[[\"2000000000\""), body)
+}
+
+@test
+fn lokiIsPushed() async {
+    let served = fake()
+    written(LokiSink("http://loki:3100", client: HttpClient(served)), [event("a", at: 1)])
+    expect(served.requests[0].url.href == "http://loki:3100/loki/api/v1/push")
+}
+
+@test
+fn splunkIsAnEventObjectAnEvent() async throws {
+    let body = SplunkSink.body([event("a", at: 1), event("b", at: 2)], sourceType: "_json", host: "web1")
+    expect(body == "{\"time\":1.0,\"host\":\"web1\",\"sourcetype\":\"_json\",\"event\":{\"Timestamp\":\"1970-01-01T00:00:01Z\",\"Level\":\"Information\",\"MessageTemplate\":\"a\",\"RenderedMessage\":\"a\"}}"
+        + "{\"time\":2.0,\"host\":\"web1\",\"sourcetype\":\"_json\",\"event\":{\"Timestamp\":\"1970-01-01T00:00:02Z\",\"Level\":\"Information\",\"MessageTemplate\":\"b\",\"RenderedMessage\":\"b\"}}", body)
+    let served = fake()
+    written(SplunkSink("http://splunk:8088", token: "t0k", client: HttpClient(served)), [event("a", at: 1)])
+    expect(served.requests[0].url.href == "http://splunk:8088/services/collector/event" && served.requests[0].headers["Authorization"] == "Splunk t0k")
+}
+
+@test
+fn otlpIsGivenLogRecords() async throws {
+    let served = fake()
+    let exporter = OtlpExporter(endpoint: "http://otel:4318", exportProtocol: .HttpJson, resource: Resource([KeyValue("service.name", "shop")]), pipeline: served)
+    var traced = event("Paid {Order}", at: day1, [LogProperty("Order", .Int(7)), LogProperty("SourceContext", .Text("Billing"))], level: .Warning)
+    traced.traceId = TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")
+    traced.spanId = SpanId.parse(hex: "00f067aa0ba902b7")
+    written(OtlpEventSink(exporter), [traced])
+    let request = served.requests[0]
+    expect(request.url.href == "http://otel:4318/v1/logs")
+    let body = try await request.body!.text()
+    expect(body.contains("\"Paid 7\"") && body.contains("4bf92f3577b34da6a3ce929d0e0e4736") && body.contains("\"Order\"") && body.contains("Billing"), body)
+}
+
+@test
+fn aRecordOfAnEvent() {
+    var made = event("Lost {N}", at: 0, [LogProperty("N", .Int(3)), LogProperty("SourceContext", .Text("Shop"))], level: .Error)
+    made.traceId = TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")
+    made.spanId = SpanId.parse(hex: "00f067aa0ba902b7")
+    let record = LogRecordSink.record(made)
+    expect(record.name == "Shop" && record.message == "Lost 3" && record.template == "Lost {N}")
+    expect(record.fields.map { $0.key } == ["N", "trace_id", "span_id"])
+}
+
+@test
+fn syslogOverUdp() async throws {
+    let server = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let sink = SyslogSink(server.localAddress, facility: 1, application: "shop")
+    try await sink.emit([event("Disk {Name} low", at: 0, [LogProperty("Name", .Text("sd\"a]"))], level: .Error)])
+    let datagram = try await server.receive()
+    let message = String.fromUtf8Lossy(datagram.bytes)
+    expect(message.hasPrefix("<11>1 1970-01-01T00:00:00Z "), message)
+    expect(message.hasSuffix(" shop \(Runtime.processId()) \(ClefFormatter.eventId("Disk {Name} low")) [meta@32473 Name=\"sd\\\"a\\]\"] Disk sd\"a] low"), message)
+    server.close()
+}
+
+@test
+fn syslogOverTcpIsFramedByLength() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let sink = SyslogSink(listener.localAddress, transport: .Tcp, application: "a b")
+    let accepted = Task.spawn { try! await listener.accept() }
+    try await sink.emit([event("one", at: 0), event("two", at: 0, level: .Debug)])
+    let stream = await accepted.value
+    var received: U8[>..] = []
+    // Read until both frames are there: the bytes come as the network gives them.
+    for _ in 0..<100 {
+        received.append(contentsOf: try await stream.read(upTo: 4096))
+        if String.fromUtf8Lossy(received).hasSuffix("two") {
+            break
+        }
+    }
+
+    let text = String.fromUtf8Lossy(received)
+    // "<length> <message><length> <message>": each frame its length.
+    let (length, rest) = text.splitOnce(" ")!
+    let size = try! Int.parse(length)
+    let bytes = rest.utf8.toArray()
+    let first = String.fromUtf8Lossy(bytes[0..<size])
+    expect(first.hasPrefix("<134>1 1970-01-01T00:00:00Z ") && first.contains(" ab ") && first.hasSuffix(" - one"), first)
+    let (secondLength, second) = String.fromUtf8Lossy(bytes[size..<bytes.count]).splitOnce(" ")!
+    expect(second.utf8.count == (try! Int.parse(secondLength)), second)
+    expect(second.hasPrefix("<135>1 ") && second.hasSuffix(" - two"), second)
+    stream.close()
+    listener.close()
+}
+
+@test
+fn syslogToNobodyFails() async {
+    // A port nothing listens on, found by listening and stopping.
+    let listener = try! TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let address = listener.localAddress
+    listener.close()
+    var failed = false
+    do {
+        try await SyslogSink(address, transport: .Tcp).emit([event("x", at: 0)])
+    } catch {
+        failed = error.description().hasPrefix("syslog ")
+    }
+
+    expect(failed)
+}

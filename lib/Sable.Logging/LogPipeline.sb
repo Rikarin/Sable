@@ -1,0 +1,782 @@
+module Sable.Logging
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Serialize
+import Sable.Time
+
+/// What a pipeline is built from: its minimum level (fixed, or a
+/// `LevelSwitch` to change while it runs) and the minimum of each source
+/// below it, its enrichers, its filters, how it destructures, and where its
+/// events go — sinks, each given its batches by a task of its own, and
+/// pipelines of their own (`writeTo(subLogger:)`). Serilog's
+/// `LoggerConfiguration`; `LoggerConfiguration.from(_:)` reads one from
+/// configuration.
+///
+/// ```sable
+/// let sink = InMemoryEventSink()
+/// let log = LoggerConfiguration()
+///     .minimumLevel(.Debug)
+///     .override("Noisy", .Warning)
+///     .enrich([.Property("app", .Text("orders"))])
+///     .filter(excluding: try! FilterExpression.parse("RequestPath like '/health%'"))
+///     .writeTo(sink)
+///     .create()
+/// log.info("Placed {OrderId} for {Total:.2}", 42, 9.5)
+/// log.forContext("Noisy.Part").info("not kept")
+/// log.info("{RequestPath} polled", "/health")
+/// log.flushNow()
+/// assert(sink.events.count == 1 && sink.events[0].message == "Placed 42 for 9.50")
+/// assert(sink.events[0].property("app") == .Text("orders"))
+/// ```
+public final class LoggerConfiguration {
+    var minimum: LevelSwitch? = none
+    var minimumFixed: Level = .Info
+    var overrides: LevelOverride[>..] = []
+    var enrichers: (any LogEnricher)[>..] = []
+    var filters: LogFilter[>..] = []
+    var destinations: LogDestinationSpec[>..] = []
+    var policy: DestructuringPolicy = DestructuringPolicy()
+    var sleep: any LogSleeper = ClockSleeper(MonotonicClock())
+
+    public init() { }
+
+    /// The least level an event must have.
+    @discardable
+    public fn minimumLevel(_ level: Level) -> LoggerConfiguration {
+        minimumFixed = level
+        minimum = none
+        return self
+    }
+
+    /// The least level, as the switch has it while the pipeline runs.
+    @discardable
+    public fn levelSwitch(_ levels: LevelSwitch) -> LoggerConfiguration {
+        minimum = levels
+        return self
+    }
+
+    /// The least level of the events of a source — a `SourceContext` that
+    /// is it or begins with it and a '.' — in place of the pipeline's.
+    @discardable
+    public fn override(_ source: String, _ level: Level) -> LoggerConfiguration {
+        overrides.append(LevelOverride(source: source, levels: LevelSwitch(level)))
+        return self
+    }
+
+    /// A source's least level, as the switch has it.
+    @discardable
+    public fn override(_ source: String, _ levels: LevelSwitch) -> LoggerConfiguration {
+        overrides.append(LevelOverride(source: source, levels: levels))
+        return self
+    }
+
+    /// Enrichers every event goes through, in order.
+    @discardable
+    public fn enrich(_ enrichments: Enrichment[>..]) -> LoggerConfiguration {
+        for each in enrichments {
+            enrichers.append(each)
+        }
+
+        return self
+    }
+
+    /// An enricher of its own.
+    @discardable
+    public fn enrich(with enricher: any LogEnricher) -> LoggerConfiguration {
+        enrichers.append(enricher)
+        return self
+    }
+
+    /// Keeps only the events the expression matches.
+    ///
+    /// ```sable
+    /// let sink = InMemoryEventSink()
+    /// let log = LoggerConfiguration().filter(including: try! FilterExpression.parse("Elapsed > 100")).writeTo(sink).create()
+    /// log.info("Took {Elapsed}", 20)
+    /// log.info("Took {Elapsed}", 200)
+    /// log.flushNow()
+    /// assert(sink.messages == ["Took 200"])
+    /// ```
+    @discardable
+    public fn filter(including expression: FilterExpression) -> LoggerConfiguration {
+        filters.append(LogFilter(expression: expression, including: true))
+        return self
+    }
+
+    /// Drops the events the expression matches.
+    @discardable
+    public fn filter(excluding expression: FilterExpression) -> LoggerConfiguration {
+        filters.append(LogFilter(expression: expression, including: false))
+        return self
+    }
+
+    /// How `{@Name}` destructures values.
+    @discardable
+    public fn destructure(_ policy: DestructuringPolicy) -> LoggerConfiguration {
+        self.policy = policy
+        return self
+    }
+
+    /// What the sinks' tasks wait with between batches and tries: a test's
+    /// clock (`TestClock`) in place of the system's.
+    @discardable
+    public fn sleeping<C: Clock>(on clock: C) -> LoggerConfiguration {
+        self.sleep = ClockSleeper(clock)
+        return self
+    }
+
+    /// A sink, given its events in batches by a task of its own; only those
+    /// of the level or above, if one is given; kept in a directory until it
+    /// has them, if one is given (`DurableLogBuffer`).
+    @discardable
+    public fn writeTo(
+        _ sink: any LogEventSink, batching: LogBatching = LogBatching(), minimumLevel: Level? = none, durable: DurableLogBuffer? = none
+    ) -> LoggerConfiguration {
+        destinations.append(.Sink(sink, batching, minimumLevel == none ? none : LevelSwitch(minimumLevel!), durable))
+        return self
+    }
+
+    /// A pipeline of its own below this one: it is given every event this
+    /// one keeps, enriched, and has its own minimum level, filters,
+    /// enrichers and sinks (Serilog's `WriteTo.Logger`).
+    @discardable
+    public fn writeTo(subLogger configure: (LoggerConfiguration) -> LoggerConfiguration) -> LoggerConfiguration {
+        let inner = LoggerConfiguration()
+        inner.minimumFixed = .Trace
+        inner.sleep = sleep
+        destinations.append(.Sub(configure(inner)))
+        return self
+    }
+
+    /// The pipeline, whose sinks' tasks start now.
+    public fn create() -> LogPipeline {
+        var made: LogDestination[>..] = []
+        for each in destinations {
+            match each {
+                case .Sink(let sink, let batching, let level, let durable) => {
+                    made.append(.Delivery(LogDelivery(sink, batching, level, durable, sleep)))
+                }
+                case .Sub(let inner) => {
+                    made.append(.Sub(inner.create().core))
+                }
+            }
+        }
+
+        // The longest source first: the most particular wins.
+        var sorted = overrides
+        sorted.sort { $0.source.count > $1.source.count }
+        let core = LogPipelineCore(
+            root: minimum ?? LevelSwitch(minimumFixed), overrides: sorted, enrichers: enrichers, filters: filters, destinations: made, policy: policy)
+        return LogPipeline(core, core.root, [], none)
+    }
+}
+
+struct LevelOverride: Sendable {
+    let source: String
+    let levels: LevelSwitch
+}
+
+struct LogFilter: Sendable {
+    let expression: FilterExpression
+    let including: Bool
+}
+
+union LogDestinationSpec {
+    Sink(any LogEventSink, LogBatching, LevelSwitch?, DurableLogBuffer?)
+    Sub(LoggerConfiguration)
+}
+
+union LogDestination: Sendable {
+    Delivery(LogDelivery)
+    Sub(LogPipelineCore)
+}
+
+// What a pipeline and those made of it for a source share.
+@immutable
+final class LogPipelineCore: Sendable {
+    let root: LevelSwitch
+    let overrides: LevelOverride[>..]
+    let enrichers: (any LogEnricher)[>..]
+    let filters: LogFilter[>..]
+    let destinations: LogDestination[>..]
+    let policy: DestructuringPolicy
+
+    init(
+        root: LevelSwitch, overrides: LevelOverride[>..], enrichers: (any LogEnricher)[>..], filters: LogFilter[>..], destinations: LogDestination[>..],
+        policy: DestructuringPolicy
+    ) {
+        self.root = root
+        self.overrides = overrides
+        self.enrichers = enrichers
+        self.filters = filters
+        self.destinations = destinations
+        self.policy = policy
+    }
+
+    // The switch of the source's minimum level.
+    fn levels(for source: String) -> LevelSwitch {
+        for each in overrides {
+            if source == each.source || (source.hasPrefix(each.source) && source.count > each.source.count && source.at(each.source.count) == '.') {
+                return each.levels
+            }
+        }
+
+        return root
+    }
+
+    // The event of a pipeline above: kept if its level passes its source's
+    // minimum.
+    fn take(_ event: LogEvent) {
+        var levels = root
+        if !overrides.isEmpty {
+            if case .Some(.Text(let from)) = event.property("SourceContext") {
+                levels = self.levels(for: from)
+            }
+        }
+
+        if levels.allows(event.level) {
+            dispatch(event)
+        }
+    }
+
+    // Enriched, filtered and given to the sinks: what is done once an
+    // event passes the minimum level.
+    fn dispatch(_ event: LogEvent) {
+        var enriched = event
+        for enricher in enrichers {
+            enricher.enrich(&enriched)
+        }
+
+        for filter in filters {
+            if filter.expression.matches(enriched) != filter.including {
+                return
+            }
+        }
+
+        for destination in destinations {
+            match destination {
+                case .Delivery(let delivery) => {
+                    delivery.offer(enriched)
+                }
+                case .Sub(let inner) => {
+                    inner.take(enriched)
+                }
+            }
+        }
+    }
+
+    fn flush() async -> Bool {
+        var all = true
+        for destination in destinations {
+            match destination {
+                case .Delivery(let delivery) => {
+                    if !(await delivery.flush()) {
+                        all = false
+                    }
+                }
+                case .Sub(let inner) => {
+                    if !(await inner.flush()) {
+                        all = false
+                    }
+                }
+            }
+        }
+
+        return all
+    }
+
+    fn close() async {
+        for destination in destinations {
+            match destination {
+                case .Delivery(let delivery) => {
+                    await delivery.close()
+                }
+                case .Sub(let inner) => {
+                    await inner.close()
+                }
+            }
+        }
+    }
+
+    fn deliveries(into all: inout LogDelivery[>..]) {
+        for destination in destinations {
+            match destination {
+                case .Delivery(let delivery) => {
+                    all.append(delivery)
+                }
+                case .Sub(let inner) => {
+                    inner.deliveries(into: &all)
+                }
+            }
+        }
+    }
+}
+
+/// A pipeline: events made of templates and values, enriched, filtered and
+/// given to its sinks. Serilog's `ILogger`. Logging a level below the
+/// minimum costs a load and a comparison; above it, the template is found
+/// in the cache, its values captured, and the event queued for each sink,
+/// none of them waited for. `flush()` waits until the sinks have what was
+/// logged before it; `close()` does, and stops their tasks.
+///
+/// `forContext(_:)` is the pipeline of a source ("SourceContext"), its
+/// minimum level that source's; `sink` is the pipeline as a
+/// Sable.Diagnostics `LogSink`, for a `Logger` or a `LoggerFactory` to
+/// write to.
+@immutable
+public final class LogPipeline: Sendable {
+    let core: LogPipelineCore
+    let gate: LevelSwitch
+    let context: LogProperty[>..]
+    let source: String?
+
+    init(_ core: LogPipelineCore, _ gate: LevelSwitch, _ context: LogProperty[>..], _ source: String?) {
+        self.core = core
+        self.gate = gate
+        self.context = context
+        self.source = source
+    }
+
+    /// Whether an event of the level would be kept by the minimum level.
+    @inline(always)
+    public fn isEnabled(_ level: Level) -> Bool {
+        return gate.allows(level)
+    }
+
+    /// The pipeline of the source: its events carry "SourceContext", and
+    /// its minimum level is the source's.
+    public fn forContext(_ source: String) -> LogPipeline {
+        var properties = context
+        properties.append(LogProperty("SourceContext", .Text(source)))
+        return LogPipeline(core, core.levels(for: source), properties, source)
+    }
+
+    /// The pipeline whose events all carry the property.
+    public fn forContext<T: Serializable>(_ name: String, _ value: T, destructure: Bool = false) -> LogPipeline {
+        var properties = context
+        properties.append(LogProperty(name, core.policy.capture(value, as: destructure ? .Destructure : .Scalar)))
+        return LogPipeline(core, gate, properties, source)
+    }
+
+    /// An event of the level, its holes given the values in order.
+    public fn log(_ level: Level, _ template: String, _ values: LogValue[>..] = [], error: LogError? = none) {
+        if !gate.allows(level) {
+            return
+        }
+
+        let holes = MessageTemplate.parse(template).holes
+        var properties: LogProperty[>..] = []
+        for (i, value) in values.enumerated() {
+            if i < holes.count {
+                properties.append(LogProperty(holes[i].name, value))
+            }
+        }
+
+        emit(level, template, properties, error)
+    }
+
+    /// The event through the pipeline: kept if its level passes its
+    /// source's minimum, enriched, filtered, and given to each sink.
+    public fn write(_ event: LogEvent) {
+        var levels = gate
+        if source == none && !core.overrides.isEmpty {
+            if case .Some(.Text(let from)) = event.property("SourceContext") {
+                levels = core.levels(for: from)
+            }
+        }
+
+        if !levels.allows(event.level) {
+            return
+        }
+
+        var enriched = event
+        for property in context {
+            enriched.add(property)
+        }
+
+        core.dispatch(enriched)
+    }
+
+    @inline(never)
+    fn emitCaptured(_ level: Level, _ template: String, _ captured: LogProperty?[>..], _ error: LogError?) {
+        var properties: LogProperty[>..] = []
+        for each in captured {
+            if let property = each {
+                properties.append(property)
+            }
+        }
+
+        emit(level, template, properties, error)
+    }
+
+    @inline(never)
+    fn emit(_ level: Level, _ template: String, _ properties: LogProperty[>..], _ error: LogError?) {
+        var event = LogEvent(level: level, template: template, properties: properties, error: error)
+        for property in context {
+            event.add(property)
+        }
+
+        core.dispatch(event)
+    }
+
+    // The value of the hole at the index, as the hole captures it.
+    fn captured<A: Serializable>(_ holes: TemplateHole[>..], _ i: Int, _ value: A) -> LogProperty? {
+        if i >= holes.count {
+            return none
+        }
+
+        return LogProperty(holes[i].name, core.policy.capture(value, as: holes[i].capture))
+    }
+
+    /// Waits until every sink has been given what was logged before:
+    /// whether each was.
+    @discardable
+    public fn flush() async -> Bool {
+        return await core.flush()
+    }
+
+    /// `flush()`, from code that is not async: the calling thread blocks
+    /// until it is done, as `Thread.blockOn` blocks it — so not on a thread
+    /// that runs tasks, where async code awaits `flush()` instead.
+    public fn flushNow() {
+        let pipeline = self
+        _ = Thread.blockOn { await pipeline.flush() }
+    }
+
+    /// Flushes, and stops the sinks' tasks: what is logged after is
+    /// dropped.
+    public fn close() async {
+        await core.close()
+    }
+
+    /// The sinks' deliveries, this pipeline's and its sub-loggers': their
+    /// counts of events emitted, dropped and failed.
+    public var deliveries: LogDelivery[>..] {
+        get {
+            var all: LogDelivery[>..] = []
+            core.deliveries(into: &all)
+            return all
+        }
+    }
+
+    /// An event of level Trace, if it passes the minimum level.
+    @inline(always)
+    public fn verbose(_ template: String) {
+        if gate.allows(.Trace) {
+            emit(.Trace, template, [], none)
+        }
+    }
+
+    @inline(always)
+    public fn verbose<A: Serializable>(_ template: String, _ a: A) {
+        if gate.allows(.Trace) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Trace, template, [captured(holes, 0, a)], none)
+        }
+    }
+
+    @inline(always)
+    public fn verbose<A: Serializable, B: Serializable>(_ template: String, _ a: A, _ b: B) {
+        if gate.allows(.Trace) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Trace, template, [captured(holes, 0, a), captured(holes, 1, b)], none)
+        }
+    }
+
+    @inline(always)
+    public fn verbose<A: Serializable, B: Serializable, C: Serializable>(_ template: String, _ a: A, _ b: B, _ c: C) {
+        if gate.allows(.Trace) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Trace, template, [captured(holes, 0, a), captured(holes, 1, b), captured(holes, 2, c)], none)
+        }
+    }
+
+    @inline(always)
+    public fn verbose<A: Serializable, B: Serializable, C: Serializable, D: Serializable>(_ template: String, _ a: A, _ b: B, _ c: C, _ d: D) {
+        if gate.allows(.Trace) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Trace, template, [captured(holes, 0, a), captured(holes, 1, b), captured(holes, 2, c), captured(holes, 3, d)], none)
+        }
+    }
+
+    /// An event of level Debug, if it passes the minimum level.
+    @inline(always)
+    public fn debug(_ template: String) {
+        if gate.allows(.Debug) {
+            emit(.Debug, template, [], none)
+        }
+    }
+
+    @inline(always)
+    public fn debug<A: Serializable>(_ template: String, _ a: A) {
+        if gate.allows(.Debug) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Debug, template, [captured(holes, 0, a)], none)
+        }
+    }
+
+    @inline(always)
+    public fn debug<A: Serializable, B: Serializable>(_ template: String, _ a: A, _ b: B) {
+        if gate.allows(.Debug) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Debug, template, [captured(holes, 0, a), captured(holes, 1, b)], none)
+        }
+    }
+
+    @inline(always)
+    public fn debug<A: Serializable, B: Serializable, C: Serializable>(_ template: String, _ a: A, _ b: B, _ c: C) {
+        if gate.allows(.Debug) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Debug, template, [captured(holes, 0, a), captured(holes, 1, b), captured(holes, 2, c)], none)
+        }
+    }
+
+    @inline(always)
+    public fn debug<A: Serializable, B: Serializable, C: Serializable, D: Serializable>(_ template: String, _ a: A, _ b: B, _ c: C, _ d: D) {
+        if gate.allows(.Debug) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Debug, template, [captured(holes, 0, a), captured(holes, 1, b), captured(holes, 2, c), captured(holes, 3, d)], none)
+        }
+    }
+
+    /// An event of level Info, if it passes the minimum level.
+    @inline(always)
+    public fn info(_ template: String) {
+        if gate.allows(.Info) {
+            emit(.Info, template, [], none)
+        }
+    }
+
+    @inline(always)
+    public fn info<A: Serializable>(_ template: String, _ a: A) {
+        if gate.allows(.Info) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Info, template, [captured(holes, 0, a)], none)
+        }
+    }
+
+    @inline(always)
+    public fn info<A: Serializable, B: Serializable>(_ template: String, _ a: A, _ b: B) {
+        if gate.allows(.Info) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Info, template, [captured(holes, 0, a), captured(holes, 1, b)], none)
+        }
+    }
+
+    @inline(always)
+    public fn info<A: Serializable, B: Serializable, C: Serializable>(_ template: String, _ a: A, _ b: B, _ c: C) {
+        if gate.allows(.Info) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Info, template, [captured(holes, 0, a), captured(holes, 1, b), captured(holes, 2, c)], none)
+        }
+    }
+
+    @inline(always)
+    public fn info<A: Serializable, B: Serializable, C: Serializable, D: Serializable>(_ template: String, _ a: A, _ b: B, _ c: C, _ d: D) {
+        if gate.allows(.Info) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Info, template, [captured(holes, 0, a), captured(holes, 1, b), captured(holes, 2, c), captured(holes, 3, d)], none)
+        }
+    }
+
+    /// An event of level Warning, if it passes the minimum level.
+    @inline(always)
+    public fn warning(_ template: String) {
+        if gate.allows(.Warning) {
+            emit(.Warning, template, [], none)
+        }
+    }
+
+    @inline(always)
+    public fn warning<A: Serializable>(_ template: String, _ a: A) {
+        if gate.allows(.Warning) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Warning, template, [captured(holes, 0, a)], none)
+        }
+    }
+
+    @inline(always)
+    public fn warning<A: Serializable, B: Serializable>(_ template: String, _ a: A, _ b: B) {
+        if gate.allows(.Warning) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Warning, template, [captured(holes, 0, a), captured(holes, 1, b)], none)
+        }
+    }
+
+    @inline(always)
+    public fn warning<A: Serializable, B: Serializable, C: Serializable>(_ template: String, _ a: A, _ b: B, _ c: C) {
+        if gate.allows(.Warning) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Warning, template, [captured(holes, 0, a), captured(holes, 1, b), captured(holes, 2, c)], none)
+        }
+    }
+
+    @inline(always)
+    public fn warning<A: Serializable, B: Serializable, C: Serializable, D: Serializable>(_ template: String, _ a: A, _ b: B, _ c: C, _ d: D) {
+        if gate.allows(.Warning) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Warning, template, [captured(holes, 0, a), captured(holes, 1, b), captured(holes, 2, c), captured(holes, 3, d)], none)
+        }
+    }
+
+    /// An event of level Error, if it passes the minimum level.
+    @inline(always)
+    public fn error(_ template: String) {
+        if gate.allows(.Error) {
+            emit(.Error, template, [], none)
+        }
+    }
+
+    @inline(always)
+    public fn error<A: Serializable>(_ template: String, _ a: A) {
+        if gate.allows(.Error) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Error, template, [captured(holes, 0, a)], none)
+        }
+    }
+
+    @inline(always)
+    public fn error<A: Serializable, B: Serializable>(_ template: String, _ a: A, _ b: B) {
+        if gate.allows(.Error) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Error, template, [captured(holes, 0, a), captured(holes, 1, b)], none)
+        }
+    }
+
+    @inline(always)
+    public fn error<A: Serializable, B: Serializable, C: Serializable>(_ template: String, _ a: A, _ b: B, _ c: C) {
+        if gate.allows(.Error) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Error, template, [captured(holes, 0, a), captured(holes, 1, b), captured(holes, 2, c)], none)
+        }
+    }
+
+    @inline(always)
+    public fn error<A: Serializable, B: Serializable, C: Serializable, D: Serializable>(_ template: String, _ a: A, _ b: B, _ c: C, _ d: D) {
+        if gate.allows(.Error) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Error, template, [captured(holes, 0, a), captured(holes, 1, b), captured(holes, 2, c), captured(holes, 3, d)], none)
+        }
+    }
+
+    /// An event of level Critical, if it passes the minimum level.
+    @inline(always)
+    public fn fatal(_ template: String) {
+        if gate.allows(.Critical) {
+            emit(.Critical, template, [], none)
+        }
+    }
+
+    @inline(always)
+    public fn fatal<A: Serializable>(_ template: String, _ a: A) {
+        if gate.allows(.Critical) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Critical, template, [captured(holes, 0, a)], none)
+        }
+    }
+
+    @inline(always)
+    public fn fatal<A: Serializable, B: Serializable>(_ template: String, _ a: A, _ b: B) {
+        if gate.allows(.Critical) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Critical, template, [captured(holes, 0, a), captured(holes, 1, b)], none)
+        }
+    }
+
+    @inline(always)
+    public fn fatal<A: Serializable, B: Serializable, C: Serializable>(_ template: String, _ a: A, _ b: B, _ c: C) {
+        if gate.allows(.Critical) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Critical, template, [captured(holes, 0, a), captured(holes, 1, b), captured(holes, 2, c)], none)
+        }
+    }
+
+    @inline(always)
+    public fn fatal<A: Serializable, B: Serializable, C: Serializable, D: Serializable>(_ template: String, _ a: A, _ b: B, _ c: C, _ d: D) {
+        if gate.allows(.Critical) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Critical, template, [captured(holes, 0, a), captured(holes, 1, b), captured(holes, 2, c), captured(holes, 3, d)], none)
+        }
+    }
+
+    /// An event of level Warning carrying the error.
+    public fn warning<E: Error>(_ error: E, _ template: String) {
+        if gate.allows(.Warning) {
+            emit(.Warning, template, [], LogError(error))
+        }
+    }
+
+    public fn warning<E: Error, A: Serializable>(_ error: E, _ template: String, _ a: A) {
+        if gate.allows(.Warning) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Warning, template, [captured(holes, 0, a)], LogError(error))
+        }
+    }
+
+    public fn warning<E: Error, A: Serializable, B: Serializable>(_ error: E, _ template: String, _ a: A, _ b: B) {
+        if gate.allows(.Warning) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Warning, template, [captured(holes, 0, a), captured(holes, 1, b)], LogError(error))
+        }
+    }
+
+    /// An event of level Error carrying the error.
+    public fn error<E: Error>(_ error: E, _ template: String) {
+        if gate.allows(.Error) {
+            emit(.Error, template, [], LogError(error))
+        }
+    }
+
+    public fn error<E: Error, A: Serializable>(_ error: E, _ template: String, _ a: A) {
+        if gate.allows(.Error) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Error, template, [captured(holes, 0, a)], LogError(error))
+        }
+    }
+
+    public fn error<E: Error, A: Serializable, B: Serializable>(_ error: E, _ template: String, _ a: A, _ b: B) {
+        if gate.allows(.Error) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Error, template, [captured(holes, 0, a), captured(holes, 1, b)], LogError(error))
+        }
+    }
+
+    /// An event of level Critical carrying the error.
+    public fn fatal<E: Error>(_ error: E, _ template: String) {
+        if gate.allows(.Critical) {
+            emit(.Critical, template, [], LogError(error))
+        }
+    }
+
+    public fn fatal<E: Error, A: Serializable>(_ error: E, _ template: String, _ a: A) {
+        if gate.allows(.Critical) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Critical, template, [captured(holes, 0, a)], LogError(error))
+        }
+    }
+
+    public fn fatal<E: Error, A: Serializable, B: Serializable>(_ error: E, _ template: String, _ a: A, _ b: B) {
+        if gate.allows(.Critical) {
+            let holes = MessageTemplate.parse(template).holes
+            emitCaptured(.Critical, template, [captured(holes, 0, a), captured(holes, 1, b)], LogError(error))
+        }
+    }
+}
+
+// What a pipeline's tasks wait with: its clock.
+protocol LogSleeper: Sendable {
+    fn sleep(_ duration: Duration) async throws
+}
+
+struct ClockSleeper<C: Clock>: LogSleeper {
+    let clock: C
+
+    init(_ clock: C) {
+        self.clock = clock
+    }
+
+    fn sleep(_ duration: Duration) async throws {
+        try await clock.sleep(for: duration)
+    }
+}

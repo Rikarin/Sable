@@ -1,0 +1,343 @@
+module Sable.Logging
+
+import Sable.Serialize
+import Sable.Text
+
+/// How a value an event captures becomes a `LogValue`: by its
+/// `Serializable` conformance (no reflection), within limits, as Serilog's
+/// `Destructure.ToMaximumDepth`, `ToMaximumStringLength` and
+/// `ToMaximumCollectionCount` limit it. Below `maxDepth` a structure,
+/// sequence or dictionary is null; a longer text ends at `maxStringLength`
+/// with "…"; a longer sequence or dictionary keeps its first
+/// `maxCollectionCount`. A property or a dictionary's key named in `masked`
+/// is written as `mask`, at any depth.
+///
+/// ```sable
+/// @derive(Serializable)
+/// struct Card {
+///     var holder: String
+///     var number: String
+/// }
+/// var policy = DestructuringPolicy()
+/// policy.masked = ["number"]
+/// let value = policy.destructure(Card { holder: "Ada", number: "4111 1111 1111 1111" })
+/// assert(value == .Structure(type: "Card", properties: [LogProperty("holder", .Text("Ada")), LogProperty("number", .Text("***"))]))
+/// assert(policy.capture(7, as: .Scalar) == .Int(7) && policy.capture(7, as: .Stringify) == .Text("7"))
+/// ```
+@derive(Equatable, Debug)
+public struct DestructuringPolicy: Sendable {
+    public var maxDepth: Int = 10
+    public var maxStringLength: Int? = none
+    public var maxCollectionCount: Int? = none
+    public var masked: String[>..] = []
+    public var mask: String = "***"
+
+    public init() { }
+
+    /// The value as a structure, a sequence, a dictionary or a scalar: what
+    /// `{@Name}` captures.
+    public fn destructure<T: Serializable>(_ value: T) -> LogValue {
+        let encoder = LogValueEncoder(self)
+        do {
+            try value.encode(to: encoder)
+        } catch {
+            return .Text("<\(error.description())>")
+        }
+
+        return encoder.result ?? .Null
+    }
+
+    /// The value as the capture takes it: a scalar as it is, and anything
+    /// else as the text of its structure (`{Name}`); destructured
+    /// (`{@Name}`); or as text (`{$Name}`).
+    public fn capture<T: Serializable>(_ value: T, as capture: LogCapture) -> LogValue {
+        let made = destructure(value)
+        return match capture {
+            case .Destructure => made
+            case .Stringify   => .Text(made.render(format: "l"))
+            default           => made.isScalar ? made : .Text(made.render(format: "l"))
+        }
+    }
+
+    // A text within the limit.
+    fn limited(_ text: String) -> String {
+        guard let most = maxStringLength else {
+            return text
+        }
+
+        return text.count <= most ? text : text.slice(from: 0, to: most) + "…"
+    }
+}
+
+/// How a template's property captures its value: `{Name}`, `{@Name}` or
+/// `{$Name}`.
+@derive(Equatable, Hashable, Debug)
+public enum LogCapture: Sendable {
+    Scalar
+    Destructure
+    Stringify
+}
+
+// What is open as a value is encoded.
+union LogFrame {
+    Items(items: LogValue[>..], seen: Int)
+    Entries(entries: LogEntry[>..], key: String?, seen: Int)
+    Fields(type: String, properties: LogProperty[>..], field: String?)
+    Case(name: String, payload: LogValue?)
+    Flattened
+}
+
+// The Encoder that makes a LogValue of what a value encodes, by the policy.
+final class LogValueEncoder: Encoder {
+    let policy: DestructuringPolicy
+    var stack: LogFrame[>..] = []
+    var result: LogValue? = none
+
+    // Containers below the depth allowed, open: their contents are let go.
+    var skipped = 0
+    var flattenNextOne = false
+    var depth = 0
+
+    init(_ policy: DestructuringPolicy) {
+        self.policy = policy
+    }
+
+    fn put(_ value: LogValue) {
+        if skipped > 0 {
+            return
+        }
+
+        // The innermost frame that is not a flattened one's.
+        var at = stack.count - 1
+        while at >= 0 {
+            if case .Flattened = stack[at] {
+                at -= 1
+                continue
+            }
+
+            break
+        }
+
+        if at < 0 {
+            result = value
+            return
+        }
+
+        match stack[at] {
+            case .Items(let items, let seen) => {
+                var kept = items
+                if policy.maxCollectionCount == none || seen < policy.maxCollectionCount! {
+                    kept.append(value)
+                }
+
+                stack[at] = .Items(items: kept, seen: seen + 1)
+            }
+            case .Entries(let entries, let key, let seen) => {
+                var kept = entries
+                let name = key ?? ""
+                if policy.maxCollectionCount == none || seen < policy.maxCollectionCount! {
+                    kept.append(LogEntry(.Text(name), policy.masked.contains(name) ? .Text(policy.mask) : value))
+                }
+
+                stack[at] = .Entries(entries: kept, key: none, seen: seen + 1)
+            }
+            case .Fields(let type, let properties, let field) => {
+                var kept = properties
+                let name = field ?? ""
+                kept.append(LogProperty(name, policy.masked.contains(name) ? .Text(policy.mask) : value))
+                stack[at] = .Fields(type: type, properties: kept, field: none)
+            }
+            case .Case(let name, _) => {
+                stack[at] = .Case(name: name, payload: value)
+            }
+            case .Flattened => { }
+        }
+    }
+
+    // Whether a container begun now is let go, being below the depth.
+    fn opening() -> Bool {
+        if skipped > 0 || depth >= policy.maxDepth {
+            skipped += 1
+            return true
+        }
+
+        depth += 1
+        return false
+    }
+
+    // A container ended: the value it made given to the one around it.
+    fn closing() -> LogFrame? {
+        if skipped > 0 {
+            skipped -= 1
+            if skipped == 0 {
+                put(.Null)
+            }
+
+            return none
+        }
+
+        depth -= 1
+        return stack.removeLast()
+    }
+
+    fn encodeNull() throws(SerializeError) { put(.Null) }
+
+    fn encodeBool(_ value: Bool) throws(SerializeError) { put(.Bool(value)) }
+
+    fn encodeInt(_ value: Int) throws(SerializeError) { put(.Int(value)) }
+
+    fn encodeUInt(_ value: U64) throws(SerializeError) { put(value <= U64(Int.max) ? .Int(Int(value)) : .Float(F64(value))) }
+
+    fn encodeFloat(_ value: F64) throws(SerializeError) { put(.Float(value)) }
+
+    fn encodeString(_ value: String) throws(SerializeError) { put(.Text(policy.limited(value))) }
+
+    fn encodeBytes(_ value: U8[>..]) throws(SerializeError) { put(.Text(policy.limited(LogValueEncoder.hex(value)))) }
+
+    fn beginSequence(count: Int?) throws(SerializeError) {
+        if !opening() {
+            stack.append(.Items(items: [], seen: 0))
+        }
+    }
+
+    fn endSequence() throws(SerializeError) {
+        if let frame = closing() {
+            if case .Items(let items, _) = frame {
+                put(.Sequence(items))
+            }
+        }
+    }
+
+    fn beginMap(count: Int?) throws(SerializeError) {
+        if flattenNextOne {
+            flattenNextOne = false
+            stack.append(.Flattened)
+            return
+        }
+
+        if !opening() {
+            stack.append(.Entries(entries: [], key: none, seen: 0))
+        }
+    }
+
+    fn encodeKey(_ key: String) throws(SerializeError) {
+        if skipped > 0 {
+            return
+        }
+
+        try name(key)
+    }
+
+    fn endMap() throws(SerializeError) {
+        if case .Some(.Flattened) = stack.last {
+            _ = stack.removeLast()
+            return
+        }
+
+        if let frame = closing() {
+            if case .Entries(let entries, _, _) = frame {
+                put(.Dictionary(entries))
+            }
+        }
+    }
+
+    fn beginStruct(_ name: String, count: Int?) throws(SerializeError) {
+        if flattenNextOne {
+            flattenNextOne = false
+            stack.append(.Flattened)
+            return
+        }
+
+        if !opening() {
+            stack.append(.Fields(type: name, properties: [], field: none))
+        }
+    }
+
+    fn encodeField(_ key: String) throws(SerializeError) {
+        if skipped > 0 {
+            return
+        }
+
+        try name(key)
+    }
+
+    fn endStruct() throws(SerializeError) {
+        if case .Some(.Flattened) = stack.last {
+            _ = stack.removeLast()
+            return
+        }
+
+        if let frame = closing() {
+            if case .Fields(let type, let properties, _) = frame {
+                put(.Structure(type: type, properties: properties))
+            }
+        }
+    }
+
+    fn flattenNext() throws(SerializeError) {
+        flattenNextOne = true
+    }
+
+    fn encodeUnitCase(_ name: String, of type: String) throws(SerializeError) {
+        put(.Text(name))
+    }
+
+    fn beginCase(_ name: String, of type: String) throws(SerializeError) {
+        if !opening() {
+            stack.append(.Case(name: name, payload: none))
+        }
+    }
+
+    fn endCase() throws(SerializeError) {
+        if let frame = closing() {
+            if case .Case(let name, let payload) = frame {
+                // A case's payload is its structure, named for the case; a
+                // payload of another kind is the structure's one property.
+                if case .Some(.Structure(_, let properties)) = payload {
+                    put(.Structure(type: name, properties: properties))
+                } else {
+                    put(.Structure(type: name, properties: [LogProperty("Value", payload ?? .Null)]))
+                }
+            }
+        }
+    }
+
+    // The key or the field the next value is of, in the innermost map or
+    // struct (a flattened one's being the one around it).
+    fn name(_ key: String) throws(SerializeError) {
+        var at = stack.count - 1
+        while at >= 0 {
+            match stack[at] {
+                case .Flattened => {
+                    at -= 1
+                    continue
+                }
+                case .Entries(let entries, _, let seen) => {
+                    stack[at] = .Entries(entries: entries, key: key, seen: seen)
+                    return
+                }
+                case .Fields(let type, let properties, _) => {
+                    stack[at] = .Fields(type: type, properties: properties, field: key)
+                    return
+                }
+                default => {
+                    throw SerializeError.InvalidValue(path: key, reason: "a key where no map or struct is open")
+                }
+            }
+        }
+
+        throw SerializeError.InvalidValue(path: key, reason: "a key where no map or struct is open")
+    }
+
+    // Bytes as hexadecimal digits, as Serilog writes a byte array.
+    static fn hex(_ bytes: U8[>..]) -> String {
+        let digits = "0123456789ABCDEF"
+        let text = TextBuilder()
+        for byte in bytes {
+            text.append(digits.at(Int(byte >> 4)))
+            text.append(digits.at(Int(byte & 15)))
+        }
+
+        return text.build()
+    }
+}

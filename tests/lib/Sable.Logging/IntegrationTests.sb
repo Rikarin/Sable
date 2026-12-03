@@ -1,0 +1,150 @@
+module IntegrationTests
+
+// The pipeline in a host (Sable.Hosting) and in a web application's
+// requests (Sable.Web).
+
+import Sable.Concurrency
+import Sable.Configuration
+import Sable.Diagnostics
+import Sable.Hosting
+import Sable.Logging
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+import Sable.Validation
+import Sable.Web
+import Sable.Web.Server
+
+fn app(_ sink: InMemoryEventSink, logQuery: Bool = false) -> (WebApplication, LogPipeline) {
+    let log = LoggerConfiguration().enrich([.FromContext]).writeTo(sink).create()
+    let app = WebApplication()
+    app.use(RequestLoggingMiddleware(log, logQuery: logQuery))
+    return (app, log)
+}
+
+@test
+fn aFailedStatusIsAnError() async {
+    let sink = InMemoryEventSink()
+    let (app, log) = app(sink)
+    app.get("/down") { () in HttpResponse(.serviceUnavailable) }
+    _ = await app.handle(HttpServerRequest(.get, "/down"))
+    _ = await log.flush()
+    expect(sink.events[0].level == .Error && sink.events[0].property("StatusCode") == .Int(503))
+    if case .Some(.Float(let ms)) = sink.events[0].property("Elapsed") {
+        expect(ms >= 0.0)
+    } else {
+        expect(false, "an elapsed time")
+    }
+}
+
+@test
+fn aRequestThatThrowsIsAnErrorWithItsError() async {
+    let sink = InMemoryEventSink()
+    let (app, log) = app(sink)
+    app.get("/fail") { () throws -> String in
+        throw BindingError.Missing("everything")
+    }
+
+    _ = await app.handle(HttpServerRequest(.get, "/fail"))
+    _ = await log.flush()
+    expect(sink.events[0].level == .Error && sink.events[0].property("StatusCode") == .Int(500))
+    expect(sink.events[0].error != none)
+}
+
+@test
+fn whatAHandlerLogsCarriesTheRequest() async {
+    let sink = InMemoryEventSink()
+    let (app, log) = app(sink, logQuery: true)
+    app.get("/work") { (context: RequestContext) in
+        log.info("working")
+        RequestLogContext.of(context).set("Items", [1, 2] as Int[>..], destructure: true)
+        RequestLogContext.of(context).set("Items", 3)
+        return "done"
+    }
+
+    _ = await app.handle(HttpServerRequest(.get, "/work?page=2"))
+    _ = await log.flush()
+    expect(sink.messages[0] == "working")
+    expect(sink.events[0].property("RequestPath") == .Text("/work") && sink.events[0].property("RequestMethod") == .Text("GET"))
+    expect(sink.events[1].property("RequestQuery") == .Text("page=2"))
+    expect(sink.events[1].property("Items") == .Int(3))
+    expect(sink.events[1].property("SourceContext") == .Text("Sable.Web.RequestLogging"))
+}
+
+@test
+fn aRequestBelowTheLevelIsNotLogged() async {
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().minimumLevel(.Warning).writeTo(sink).create()
+    let app = WebApplication()
+    app.use(RequestLoggingMiddleware(log, template: "{StatusCode}", clock: TestClock()))
+    app.get("/") { () in "ok" }
+    app.get("/bad") { () in HttpResponse(.internalServerError) }
+    _ = await app.handle(HttpServerRequest(.get, "/"))
+    _ = await app.handle(HttpServerRequest(.get, "/bad"))
+    _ = await log.flush()
+    expect(sink.messages == ["500"])
+}
+
+// A file's text, as a host's `addFile` would read it.
+@immutable
+final class Settings: ConfigurationProvider {
+    let text: Mutex<String>
+
+    init(_ text: String) {
+        self.text = Mutex(text)
+    }
+
+    var name: String => "settings.json"
+
+    fn load() async throws(ConfigurationError) -> ConfigurationValues {
+        return try ConfigurationFormat.Json.parse(text.withLock { $0 }, source: name)
+    }
+}
+
+@test
+fn aHostsLoggersWriteToThePipelineUntilItStops() async {
+    let sink = InMemoryEventSink()
+    let settings = Settings("{\"Serilog\":{\"MinimumLevel\":\"Warning\",\"Properties\":{\"App\":\"orders\"}}}")
+    var builder = ApplicationBuilder()
+    builder.options.handleSignals = false
+    builder.options.reloadOnChange = false
+    builder.configuration.add(settings)
+    builder.useLogPipeline { $0.writeTo(sink) }
+    // Written before the pipeline is made: kept, and given to it.
+    builder.logging.logger("early").warning("before the host")
+    let host = try! await builder.build()
+    let log = host.logging.logger("orders")
+    log.info("hidden")
+    log.warning("shown")
+    // The configuration says otherwise, and is reloaded.
+    settings.text.withLock { $0 = "{\"Serilog\":{\"MinimumLevel\":{\"Default\":\"Debug\"}}}" }
+    _ = host.lifetime.started.register { host.lifetime.requestStop() }
+    let ran = Task.spawn { try! await host.run() }
+    _ = await host.lifetime.started.cancellationRequested()
+    host.reload()
+    await ran.value
+    expect(sink.messages.contains("before the host") && sink.messages.contains("shown") && !sink.messages.contains("hidden"), "\(sink.messages)")
+    expect(sink.events[0].property("App") == .Text("orders"))
+    expect(sink.messages.contains("stopping") == false || sink.messages.contains("stopped"))
+    // Closed: what is logged now is dropped.
+    log.warning("after")
+    expect(!(await Log.logger.flush()))
+    expect(!sink.messages.contains("after"))
+    Log.reset()
+}
+
+@test
+fn aHostWhoseSettingsAreWrongDoesNotStart() async {
+    var builder = ApplicationBuilder()
+    builder.options.handleSignals = false
+    builder.configuration.addValues(["Serilog:WriteTo:0:Name": "Nowhere"])
+    builder.useLogPipeline()
+    var said = ""
+    do {
+        _ = try await builder.build()
+    } catch {
+        said = error.description()
+    }
+
+    expect(said.contains("no sink is named 'Nowhere'"), said)
+}

@@ -1,0 +1,119 @@
+module Sable.Logging
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Time
+
+/// A pipeline as a Sable.Diagnostics `LogSink`: what a `Logger`, a
+/// `LoggerFactory` or a host's logging writes to, so that the code that
+/// logs through them keeps doing so with the pipeline behind it (Serilog's
+/// `AddSerilog`). A record is an event: its template where it had one (a
+/// `LogMessage`, a `@logMessage` method's), else its message as a template
+/// of no holes; its logger's name its "SourceContext", whose overrides
+/// apply; its fields properties of their text.
+///
+/// ```sable
+/// let sink = InMemoryEventSink()
+/// let pipeline = LoggerConfiguration().writeTo(sink).create()
+/// let log = Logger("Orders", sinks: [pipeline.sink])
+/// LogMessage(.Warning, "Low stock of {Sku}").log(log, "a-1")
+/// log.flush()
+/// assert(sink.events[0].template.text == "Low stock of {Sku}" && sink.events[0].property("Sku") == .Text("a-1"))
+/// assert(sink.events[0].property("SourceContext") == .Text("Orders"))
+/// ```
+@immutable
+public final class PipelineLogSink: LogSink {
+    public let pipeline: LogPipeline
+
+    public init(_ pipeline: LogPipeline) {
+        self.pipeline = pipeline
+    }
+
+    public fn write(_ record: LogRecord) {
+        var properties: LogProperty[>..] = []
+        if !record.name.isEmpty {
+            properties.append(LogProperty("SourceContext", .Text(record.name)))
+        }
+
+        for field in record.fields {
+            // The span is the event's own.
+            if field.key == "trace_id" || field.key == "span_id" {
+                continue
+            }
+
+            properties.append(LogProperty(field.key, .Text(field.value)))
+        }
+
+        let template = record.template ?? record.message.replacing("{", with: "{{").replacing("}", with: "}}")
+        pipeline.write(LogEvent(level: record.level, template: template, properties: properties, timestamp: record.time ?? UtcDateTime.now()))
+    }
+
+    /// Blocks until the pipeline's sinks have what was written: the
+    /// pipeline's `flushNow()`, of code that is not async.
+    public fn flush() {
+        pipeline.flushNow()
+    }
+}
+
+extension LogPipeline {
+    /// The pipeline as a Sable.Diagnostics `LogSink`.
+    public var sink: PipelineLogSink => PipelineLogSink(self)
+}
+
+/// The pipeline of code that has none given it: Serilog's static `Log`.
+/// Until one is set it is a pipeline of no sinks, which keeps nothing.
+///
+/// ```sable
+/// let sink = InMemoryEventSink()
+/// Log.set(LoggerConfiguration().writeTo(sink).create())
+/// Log.logger.info("Ready")
+/// Log.logger.flushNow()
+/// assert(sink.messages == ["Ready"])
+/// Log.reset()
+/// ```
+public struct Log {
+    static let current: Mutex<LogPipeline?> = Mutex(none)
+    static let silent: Mutex<LogPipeline?> = Mutex(none)
+
+    /// The pipeline set, or one that keeps nothing.
+    public static var logger: LogPipeline {
+        get {
+            if let set = Log.current.withLock({ $0 }) {
+                return set
+            }
+
+            return Log.silent.withLock { made in
+                if let pipeline = made {
+                    return pipeline
+                }
+
+                let pipeline = LoggerConfiguration().minimumLevel(.Critical).create()
+                made = pipeline
+                return pipeline
+            }
+        }
+    }
+
+    public static fn set(_ pipeline: LogPipeline) {
+        Log.current.withLock { $0 = pipeline }
+    }
+
+    /// Takes the pipeline set away, without flushing it.
+    public static fn reset() {
+        Log.current.withLock { $0 = none }
+    }
+
+    /// Flushes and closes the pipeline set, and takes it away: what a
+    /// program does before it ends (Serilog's `Log.CloseAndFlushAsync`).
+    public static fn closeAndFlush() async {
+        guard let pipeline = Log.current.withLock({ made in
+            let was = made
+            made = none
+            return was
+        }) else {
+            return
+        }
+
+        await pipeline.close()
+    }
+}

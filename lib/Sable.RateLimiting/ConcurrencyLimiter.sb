@@ -1,0 +1,93 @@
+module Sable.RateLimiting
+
+import Sable.Concurrency
+import Sable.Time
+
+/// So many permits out at once, each given back as its lease is released or
+/// let go: .NET's `ConcurrencyLimiter`. An acquire that finds none free
+/// waits in the queue, of at most `queueLimit` permits, until a lease gives
+/// some back. Its refusals say no `retryAfter`: when permits come back is
+/// the holders' to say.
+///
+/// ```sable
+/// let limiter = ConcurrencyLimiter(permitLimit: 2, queueLimit: 1)
+/// let first = limiter.tryAcquire()
+/// let second = limiter.tryAcquire()
+/// assert(first.isAcquired && second.isAcquired && !limiter.tryAcquire().isAcquired)
+/// let waiting = Task.spawn { try! await limiter.acquire().isAcquired }
+/// await Task.settle()
+/// first.release()
+/// assert(await waiting.value)
+/// ```
+@immutable
+public final class ConcurrencyLimiter: RateLimiter {
+    let core: LimiterCore<ConcurrencyBank>
+
+    /// At most so many permits out at once, and so many more queued for,
+    /// granted in the order given. The clock says how long it has been
+    /// idle.
+    public init<C: Clock>(permitLimit: Int, queueLimit: Int = 0, queueOrder: QueueProcessingOrder = QueueProcessingOrder.OldestFirst, clock: C) {
+        precondition(permitLimit > 0, "a limiter of \(permitLimit) permits")
+        core = LimiterCore<ConcurrencyBank>(ConcurrencyBank(permitLimit), queueLimit: queueLimit, order: queueOrder, timeline: Timeline(clock))
+    }
+
+    /// At most so many permits out at once, on the monotonic clock.
+    public convenience init(permitLimit: Int, queueLimit: Int = 0, queueOrder: QueueProcessingOrder = QueueProcessingOrder.OldestFirst) {
+        self.init(permitLimit: permitLimit, queueLimit: queueLimit, queueOrder: queueOrder, clock: MonotonicClock())
+    }
+
+    public fn tryAcquire(permits: Int) -> RateLimitLease {
+        return core.tryAcquire(permits)
+    }
+
+    public fn acquire(permits: Int, cancellation: CancellationToken) async throws(CancellationError) -> RateLimitLease {
+        return try await core.acquire(permits, cancellation)
+    }
+
+    public var statistics: RateLimiterStatistics => core.statistics
+
+    public var idleDuration: Duration? => core.idleDuration
+}
+
+struct ConcurrencyBank: PermitBank {
+    let limit: Int
+    var available: Int
+
+    // When the last permit out came back.
+    var freeSince: Duration? = Duration.zero
+
+    init(_ limit: Int) {
+        self.limit = limit
+        available = limit
+    }
+
+    var givesBackOnRelease: Bool => true
+
+    mutating fn refresh(at now: Duration) { }
+
+    mutating fn take(_ count: Int, at now: Duration) {
+        available -= count
+        if count > 0 {
+            freeSince = none
+        }
+    }
+
+    mutating fn giveBack(_ count: Int, at now: Duration) {
+        available += count
+        if available == limit && freeSince == none {
+            freeSince = now
+        }
+    }
+
+    fn nextRefill(at now: Duration) -> Duration? {
+        return none
+    }
+
+    fn retryAfter(_ count: Int, queued: Int, at now: Duration) -> Duration? {
+        return none
+    }
+
+    fn idleSince(at now: Duration) -> Duration? {
+        return freeSince
+    }
+}

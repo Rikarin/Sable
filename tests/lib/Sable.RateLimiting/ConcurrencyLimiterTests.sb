@@ -1,0 +1,206 @@
+module ConcurrencyLimiterTests
+
+// ConcurrencyLimiter and the queue every limiter has: run with
+//     tools/stdlib-coverage.sh Sable.RateLimiting
+
+import Sable.Concurrency
+import Sable.RateLimiting
+import Sable.Testing
+import Sable.Time
+
+// Who was granted, in order.
+@immutable
+final class Order {
+    let names: Mutex<String[>..]>
+
+    init() {
+        names = Mutex([])
+    }
+
+    fn add(_ name: String) {
+        names.withLock { $0.append(name) }
+    }
+
+    var text: String => names.withLock { $0.joined(separator: " ") }
+}
+
+@test
+fn permitsComeBackAsALeaseIsReleased() {
+    let limiter = ConcurrencyLimiter(permitLimit: 3)
+    let two = limiter.tryAcquire(permits: 2)
+    expect(two.isAcquired)
+    let refused = limiter.tryAcquire(permits: 2)
+    expect(!refused.isAcquired)
+    expect(refused.retryAfter == none)
+    assertEqual(limiter.statistics.availablePermits, 1)
+    two.release()
+    two.release()
+    assertEqual(limiter.statistics.availablePermits, 3)
+    assertEqual(limiter.statistics.successfulLeases, 1)
+    assertEqual(limiter.statistics.failedLeases, 1)
+}
+
+@test
+fn aLeaseLetGoGivesItsPermitsBack() {
+    let limiter = ConcurrencyLimiter(permitLimit: 1)
+    for _ in 0..<3 {
+        expect(limiter.tryAcquire().isAcquired)
+    }
+}
+
+@test
+fn zeroPermitsAsksWhetherAnyIsFree() {
+    let limiter = ConcurrencyLimiter(permitLimit: 1)
+    expect(limiter.tryAcquire(permits: 0).isAcquired)
+    let held = limiter.tryAcquire()
+    expect(!limiter.tryAcquire(permits: 0).isAcquired)
+    held.release()
+}
+
+@test
+fn queuedAcquiresAreGrantedOldestFirst() async {
+    let limiter = ConcurrencyLimiter(permitLimit: 1, queueLimit: 3)
+    let held = limiter.tryAcquire()
+    let order = Order()
+    var tasks: Task<Void>[>..] = []
+    for name in ["a", "b", "c"] {
+        tasks.append(Task.spawn {
+            let lease = try! await limiter.acquire()
+            order.add(name)
+            lease.release()
+        })
+
+        await Task.settle()
+    }
+
+    assertEqual(limiter.statistics.queuedPermits, 3)
+    // A full queue refuses at once.
+    let refused = try! await limiter.acquire()
+    expect(!refused.isAcquired)
+    held.release()
+    for task in tasks {
+        await task.value
+    }
+
+    assertEqual(order.text, "a b c")
+    assertEqual(limiter.statistics.availablePermits, 1)
+}
+
+@test
+fn newestFirstGrantsTheLastAndPutsTheOldestOutOfAFullQueue() async {
+    let limiter = ConcurrencyLimiter(permitLimit: 1, queueLimit: 2, queueOrder: QueueProcessingOrder.NewestFirst)
+    let held = limiter.tryAcquire()
+    let order = Order()
+    let outcomes = Mutex<String[>..]>([])
+    var tasks: Task<Void>[>..] = []
+    for name in ["a", "b", "c"] {
+        tasks.append(Task.spawn {
+            let lease = try! await limiter.acquire()
+            if lease.isAcquired {
+                order.add(name)
+                lease.release()
+            } else {
+                outcomes.withLock { $0.append("\(name): \(lease.reason!)") }
+            }
+        })
+
+        await Task.settle()
+    }
+
+    held.release()
+    for task in tasks {
+        await task.value
+    }
+
+    assertEqual(order.text, "c b")
+    assertEqual(outcomes.withLock { $0 }, ["a: put out of the queue by a newer request"])
+}
+
+@test
+fn aRequestBiggerThanTheQueueIsRefusedAtOnce() async {
+    let limiter = ConcurrencyLimiter(permitLimit: 4, queueLimit: 2, queueOrder: QueueProcessingOrder.NewestFirst)
+    let held = limiter.tryAcquire(permits: 4)
+    expect(!(try! await limiter.acquire(permits: 3)).isAcquired)
+    held.release()
+}
+
+@test
+fn aCancelledTaskLeavesTheQueue() async {
+    let limiter = ConcurrencyLimiter(permitLimit: 1, queueLimit: 1)
+    let held = limiter.tryAcquire()
+    let waiting = Task.spawn { () -> Bool in
+        do {
+            _ = try await limiter.acquire()
+            return false
+        } catch {
+            return true
+        }
+    }
+
+    await Task.settle()
+    assertEqual(limiter.statistics.queuedPermits, 1)
+    waiting.cancel()
+    expect(await waiting.value)
+    assertEqual(limiter.statistics.queuedPermits, 0)
+    held.release()
+    assertEqual(limiter.statistics.availablePermits, 1)
+}
+
+@test
+fn aCancelledTokenLeavesTheQueue() async {
+    let limiter = ConcurrencyLimiter(permitLimit: 1, queueLimit: 1)
+    let held = limiter.tryAcquire()
+    let source = CancellationTokenSource()
+    let waiting = Task.spawn { () -> Bool in
+        do {
+            _ = try await limiter.acquire(permits: 1, cancellation: source.token)
+            return false
+        } catch {
+            return true
+        }
+    }
+
+    await Task.settle()
+    source.cancel()
+    expect(await waiting.value)
+    assertEqual(limiter.statistics.queuedPermits, 0)
+    await expectThrows { try await limiter.acquire(permits: 1, cancellation: source.token) }
+    held.release()
+}
+
+@test
+fn leavingTheQueueLetsThoseBehindThrough() async {
+    let limiter = ConcurrencyLimiter(permitLimit: 2, queueLimit: 3)
+    let held = limiter.tryAcquire()
+    let big = Task.spawn { () -> Bool in
+        do {
+            _ = try await limiter.acquire(permits: 2)
+            return false
+        } catch {
+            return true
+        }
+    }
+
+    await Task.settle()
+    let small = Task.spawn { try! await limiter.acquire().isAcquired }
+    await Task.settle()
+    assertEqual(limiter.statistics.queuedPermits, 3)
+    big.cancel()
+    expect(await big.value)
+    expect(await small.value)
+    held.release()
+}
+
+@test
+fn theLimiterIsIdleSinceItsLastPermitCameBack() async {
+    let clock = TestClock()
+    let limiter = ConcurrencyLimiter(permitLimit: 2, clock: clock)
+    await clock.advance(by: Duration.seconds(3))
+    assertEqual(limiter.idleDuration, Duration.seconds(3))
+    let lease = limiter.tryAcquire()
+    expect(limiter.idleDuration == none)
+    await clock.advance(by: Duration.seconds(3))
+    lease.release()
+    await clock.advance(by: Duration.seconds(2))
+    assertEqual(limiter.idleDuration, Duration.seconds(2))
+}

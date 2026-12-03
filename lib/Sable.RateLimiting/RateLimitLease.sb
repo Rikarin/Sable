@@ -1,0 +1,75 @@
+module Sable.RateLimiting
+
+import Sable.Concurrency
+import Sable.Time
+
+/// What a limiter gave for an acquire: whether it had its permits, and
+/// where it did not, how long until it might and why — .NET's
+/// `RateLimitLease` with its `RetryAfter` and `ReasonPhrase` metadata.
+///
+/// A lease of a limiter whose permits come back (a `ConcurrencyLimiter`'s,
+/// or a chain with one) gives them back once: as `release()` is called, or
+/// as the lease is let go.
+///
+/// ```sable
+/// let limiter = ConcurrencyLimiter(permitLimit: 1)
+/// do {
+///     let lease = limiter.tryAcquire()
+///     assert(lease.isAcquired && !limiter.tryAcquire().isAcquired)
+/// }
+/// assert(limiter.tryAcquire().isAcquired)   // the first lease is gone
+/// ```
+@immutable
+public final class RateLimitLease: Sendable {
+    /// Whether it has the permits asked for.
+    public let isAcquired: Bool
+
+    /// Where it has not, how long until as many might be had, if the
+    /// limiter can tell: what an HTTP server's `Retry-After` says.
+    public let retryAfter: Duration?
+
+    /// Where it has not, why, if the limiter says.
+    public let reason: String?
+
+    // What gives its permits back, once.
+    let giveBack: () -> Void
+    let released: Atomic<Bool>
+
+    /// A lease that has its permits, and nothing to give back.
+    public convenience init() {
+        self.init(onRelease: { })
+    }
+
+    /// A lease that has its permits, giving them back with the closure as
+    /// it is released: for a limiter of the program's own.
+    public init(onRelease giveBack: @escaping @Sendable () -> Void) {
+        isAcquired = true
+        retryAfter = none
+        reason = none
+        self.giveBack = giveBack
+        released = Atomic(false)
+    }
+
+    /// A lease that has not its permits.
+    public init(failedWithRetryAfter retryAfter: Duration?, reason: String? = none) {
+        isAcquired = false
+        self.retryAfter = retryAfter
+        self.reason = reason
+        giveBack = { }
+        released = Atomic(true)
+    }
+
+    deinit {
+        release()
+    }
+
+    /// Gives its permits back to the limiter, if they come back; nothing
+    /// the second time, or for a lease that has none.
+    public fn release() {
+        if released.exchange(true) {
+            return
+        }
+
+        giveBack()
+    }
+}

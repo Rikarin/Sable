@@ -1499,6 +1499,11 @@ Sable.Localization  Fluent resources (FluentResource), ResourceBundle (one
                     directory), LocalizedString, RequestLocalization
                     (query, cookie, Accept-Language); @localizable, typed
                     accessors checked as the program is compiled
+Sable.RateLimiting  RateLimiter: ConcurrencyLimiter, TokenBucketRateLimiter,
+                    FixedWindowRateLimiter, SlidingWindowRateLimiter
+                    (queues oldest or newest first, cancellation, a
+                    lease's retryAfter), ChainedRateLimiter,
+                    PartitionedRateLimiter (idle partitions let go)
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Insecure.Md5 and Sha1; SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
@@ -2896,6 +2901,32 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
 - **What is not here**: the HTTP middleware (there is no HTTP server yet;
   `RequestLocalization` decides from the values a request has), Fluent's
   isolation marks around placeables, and `DATETIME`.
+
+### Rate limiting
+
+`Sable.RateLimiting` is .NET's `System.Threading.RateLimiting` (issue #85),
+for servers that answer 429 and clients that keep to an API's quota.
+
+- **One protocol.** `RateLimiter` has `tryAcquire(permits:)`, which says at
+  once, and `acquire(permits:cancellation:)`, which waits in the limiter's
+  queue (`queueLimit` permits, `QueueProcessingOrder`); both give a
+  `RateLimitLease`, whose `retryAfter` says when to come again. A
+  `ConcurrencyLimiter`'s permits come back as the lease is released or let
+  go; a bucket's or a window's are spent.
+- **Time is a `Clock`'s,** read lazily: a limiter brings its bucket or window
+  up to now as it is asked, and only while acquires wait in its queue does a
+  task sleep on the clock to grant them. On a `TestClock` everything is
+  deterministic, and the tests wait for nothing real.
+- **As .NET has it**: a fixed window's windows and a sliding window's
+  segments follow one another from the limiter's making, a bucket starts
+  full, a grant that a cancellation races with is spent, and a full queue
+  that is newest-first puts its oldest out. `PartitionedRateLimiter` makes a
+  limiter for each key (of any kind, and differing between keys) and lets
+  one go once it has been idle `idleTimeout` (`RateLimiter.idleDuration`).
+- **What is not here**: .NET's open-ended lease metadata (a lease has
+  `retryAfter` and `reason`), replenishment by hand (`TryReplenish`), and
+  chains of partitioned limiters. The HTTP client's limiting is
+  `Sable.Resilience`'s rate limiter strategy.
 
 ### Hosting
 

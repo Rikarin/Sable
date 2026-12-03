@@ -1,0 +1,82 @@
+module TokenBucketTests
+
+// TokenBucketRateLimiter, on a TestClock: run with
+//     tools/stdlib-coverage.sh Sable.RateLimiting
+
+import Sable.Concurrency
+import Sable.RateLimiting
+import Sable.Testing
+import Sable.Time
+
+@test
+fn aFullBucketLetsABurstThroughThenSoManyAPeriod() async {
+    let clock = TestClock()
+    let limiter = TokenBucketRateLimiter(tokenLimit: 5, tokensPerPeriod: 2, replenishmentPeriod: Duration.seconds(1), clock: clock)
+    expect(limiter.tryAcquire(permits: 5).isAcquired)
+    let empty = limiter.tryAcquire()
+    expect(!empty.isAcquired)
+    expect(empty.retryAfter == Duration.seconds(1))
+    await clock.advance(by: Duration.milliseconds(999))
+    expect(!limiter.tryAcquire().isAcquired)
+    await clock.advance(by: Duration.milliseconds(1))
+    expect(limiter.tryAcquire(permits: 2).isAcquired)
+    expect(!limiter.tryAcquire().isAcquired)
+    await clock.advance(by: Duration.seconds(10))
+    assertEqual(limiter.statistics.availablePermits, 5)
+    assertEqual(limiter.statistics, RateLimiterStatistics(availablePermits: 5, queuedPermits: 0, successfulLeases: 2, failedLeases: 3))
+}
+
+@test
+fn retryAfterCountsThePeriodsTheShortfallNeeds() async {
+    let clock = TestClock()
+    let limiter = TokenBucketRateLimiter(tokenLimit: 6, tokensPerPeriod: 2, replenishmentPeriod: Duration.seconds(10), clock: clock)
+    expect(limiter.tryAcquire(permits: 6).isAcquired)
+    await clock.advance(by: Duration.seconds(4))
+    assertEqual(limiter.tryAcquire(permits: 1).retryAfter, Duration.seconds(6))
+    assertEqual(limiter.tryAcquire(permits: 5).retryAfter, Duration.seconds(26))
+    await clock.advance(by: Duration.seconds(6))
+    assertEqual(limiter.tryAcquire(permits: 3).retryAfter, Duration.seconds(10))
+}
+
+@test
+fn aQueuedAcquireIsGrantedAsTokensCome() async {
+    let clock = TestClock()
+    let limiter = TokenBucketRateLimiter(tokenLimit: 2, tokensPerPeriod: 1, replenishmentPeriod: Duration.seconds(1), queueLimit: 4, clock: clock)
+    expect(limiter.tryAcquire(permits: 2).isAcquired)
+    let waiting = Task.spawn { try! await limiter.acquire(permits: 2).isAcquired }
+    await Task.settle()
+    assertEqual(limiter.statistics.queuedPermits, 2)
+    expect(limiter.idleDuration == none)
+    await clock.advance(by: Duration.seconds(1))
+    assertEqual(limiter.statistics.queuedPermits, 2)
+    await clock.advance(by: Duration.seconds(1))
+    expect(await waiting.value)
+    assertEqual(limiter.statistics.queuedPermits, 0)
+    assertEqual(limiter.statistics.availablePermits, 0)
+}
+
+@test
+fn theBucketIsIdleOnceFull() async {
+    let clock = TestClock()
+    let limiter = TokenBucketRateLimiter(tokenLimit: 3, tokensPerPeriod: 1, replenishmentPeriod: Duration.seconds(1), clock: clock)
+    await clock.advance(by: Duration.seconds(5))
+    assertEqual(limiter.idleDuration, Duration.seconds(5))
+    expect(limiter.tryAcquire(permits: 2).isAcquired)
+    expect(limiter.idleDuration == none)
+    await clock.advance(by: Duration.seconds(10))
+    // Full again two refills after it was taken from, at 7s.
+    assertEqual(limiter.idleDuration, Duration.seconds(8))
+}
+
+@test
+fn aBucketsZeroPermitsTakeNone() async {
+    let clock = TestClock()
+    let limiter = TokenBucketRateLimiter(tokenLimit: 1, tokensPerPeriod: 1, replenishmentPeriod: Duration.seconds(1), queueLimit: 1, clock: clock)
+    expect(limiter.tryAcquire(permits: 0).isAcquired)
+    assertEqual(limiter.idleDuration, Duration.zero)
+    expect(limiter.tryAcquire().isAcquired)
+    let waiting = Task.spawn { try! await limiter.acquire(permits: 0).isAcquired }
+    await clock.advance(by: Duration.seconds(1))
+    expect(await waiting.value)
+    assertEqual(limiter.statistics.availablePermits, 1)
+}

@@ -1,0 +1,111 @@
+module Sable.RateLimiting
+
+import Sable.Concurrency
+import Sable.Time
+
+/// A bucket of tokens, each a permit, refilled by so many every period up to
+/// its limit: .NET's `TokenBucketRateLimiter`. It starts full, so a burst
+/// of up to `tokenLimit` goes through at once, and then `tokensPerPeriod` a
+/// period. Tokens taken do not come back as a lease goes; an acquire that
+/// finds too few waits in the queue for the refills.
+///
+/// ```sable
+/// let clock = TestClock()
+/// let limiter = TokenBucketRateLimiter(tokenLimit: 4, tokensPerPeriod: 2, replenishmentPeriod: Duration.seconds(1), clock: clock)
+/// assert(limiter.tryAcquire(permits: 4).isAcquired)
+/// let refused = limiter.tryAcquire(permits: 3)
+/// assert(!refused.isAcquired && refused.retryAfter == Duration.seconds(2))
+/// await clock.advance(by: Duration.seconds(1))
+/// assert(limiter.statistics.availablePermits == 2)
+/// ```
+@immutable
+public final class TokenBucketRateLimiter: RateLimiter {
+    let core: LimiterCore<TokenBucket>
+
+    /// A bucket of so many tokens, refilled by so many each period on the
+    /// clock, and a queue for so many more, granted in the order given.
+    public init<C: Clock>(tokenLimit: Int, tokensPerPeriod: Int, replenishmentPeriod: Duration, queueLimit: Int = 0, queueOrder: QueueProcessingOrder = QueueProcessingOrder.OldestFirst, clock: C) {
+        precondition(tokenLimit > 0 && tokensPerPeriod > 0, "a bucket of \(tokenLimit) tokens refilled by \(tokensPerPeriod)")
+        precondition(replenishmentPeriod > Duration.zero, "a bucket refilled every \(replenishmentPeriod)")
+        core = LimiterCore<TokenBucket>(TokenBucket(tokenLimit, tokensPerPeriod, replenishmentPeriod), queueLimit: queueLimit, order: queueOrder, timeline: Timeline(clock))
+    }
+
+    /// A bucket refilled on the monotonic clock.
+    public convenience init(tokenLimit: Int, tokensPerPeriod: Int, replenishmentPeriod: Duration, queueLimit: Int = 0, queueOrder: QueueProcessingOrder = QueueProcessingOrder.OldestFirst) {
+        self.init(tokenLimit: tokenLimit, tokensPerPeriod: tokensPerPeriod, replenishmentPeriod: replenishmentPeriod, queueLimit: queueLimit, queueOrder: queueOrder, clock: MonotonicClock())
+    }
+
+    public fn tryAcquire(permits: Int) -> RateLimitLease {
+        return core.tryAcquire(permits)
+    }
+
+    public fn acquire(permits: Int, cancellation: CancellationToken) async throws(CancellationError) -> RateLimitLease {
+        return try await core.acquire(permits, cancellation)
+    }
+
+    public var statistics: RateLimiterStatistics => core.statistics
+
+    public var idleDuration: Duration? => core.idleDuration
+}
+
+struct TokenBucket: PermitBank {
+    let limit: Int
+    let perPeriod: Int
+    let period: Duration
+    var available: Int
+
+    // The refills made so far: the one at so many periods from the start
+    // is the last.
+    var periods: Int = 0
+
+    // When it was last full.
+    var fullSince: Duration? = Duration.zero
+
+    init(_ limit: Int, _ perPeriod: Int, _ period: Duration) {
+        self.limit = limit
+        self.perPeriod = perPeriod
+        self.period = period
+        available = limit
+    }
+
+    var givesBackOnRelease: Bool => false
+
+    mutating fn refresh(at now: Duration) {
+        let due = now.count(of: period)
+        if due <= periods {
+            return
+        }
+
+        if available < limit {
+            let toFill = (limit - available + perPeriod - 1) / perPeriod
+            if due - periods >= toFill {
+                available = limit
+                fullSince = period * (periods + toFill)
+            } else {
+                available += (due - periods) * perPeriod
+            }
+        }
+
+        periods = due
+    }
+
+    mutating fn take(_ count: Int, at now: Duration) {
+        available -= count
+        if count > 0 {
+            fullSince = none
+        }
+    }
+
+    fn nextRefill(at now: Duration) -> Duration? {
+        return period * (periods + 1)
+    }
+
+    fn retryAfter(_ count: Int, queued: Int, at now: Duration) -> Duration? {
+        let short = count + queued - available
+        return period * (periods + (short + perPeriod - 1) / perPeriod) - now
+    }
+
+    fn idleSince(at now: Duration) -> Duration? {
+        return available == limit ? fullSince : none
+    }
+}

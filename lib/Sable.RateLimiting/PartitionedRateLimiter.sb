@@ -1,0 +1,115 @@
+module Sable.RateLimiting
+
+import Sable.Concurrency
+import Sable.Time
+
+/// A limiter for each partition of what is limited — each user, client
+/// address or API key — made as the first request of the partition comes
+/// and let go once it has been idle a while: .NET's
+/// `PartitionedRateLimiter<TResource>`. `partition` says which partition a
+/// resource is of, and `limiter` makes a partition's limiter, which may be
+/// of any kind, and differ between partitions.
+///
+/// A partition whose limiter has been idle (`RateLimiter.idleDuration`) for
+/// `idleTimeout` or longer is let go; they are looked over at most once a
+/// second (or `idleTimeout`, if that is shorter) as requests come, and when
+/// `removeIdle()` is called.
+///
+/// ```sable
+/// let clock = TestClock()
+/// let perUser = PartitionedRateLimiter<String, String>(partition: { $0 }, limiter: { _user in
+///     FixedWindowRateLimiter(permitLimit: 1, window: Duration.seconds(1), clock: clock)
+/// }, clock: clock)
+/// assert(perUser.tryAcquire("ada").isAcquired)
+/// assert(!perUser.tryAcquire("ada").isAcquired)
+/// assert(perUser.tryAcquire("grace").isAcquired)
+/// assert(perUser.partitionCount == 2)
+/// ```
+@immutable
+public final class PartitionedRateLimiter<Resource, Key: Hashable & Sendable>: Sendable {
+    let partition: (Resource) -> Key
+    let create: (Key) -> (any RateLimiter)
+    let table: Mutex<PartitionTable<Key>>
+    let timeline: Timeline
+
+    /// How long a partition's limiter is kept idle before it is let go.
+    public let idleTimeout: Duration
+
+    /// Limiters made by `limiter` for each partition `partition` gives,
+    /// each let go once idle for so long on the clock.
+    public init<C: Clock>(partition: @escaping @Sendable (Resource) -> Key, limiter: @escaping @Sendable (Key) -> (any RateLimiter), idleTimeout: Duration = Duration.seconds(10), clock: C) {
+        self.partition = partition
+        create = limiter
+        self.idleTimeout = idleTimeout
+        table = Mutex(PartitionTable<Key>())
+        timeline = Timeline(clock)
+    }
+
+    /// Limiters for each partition, let go once idle on the monotonic clock.
+    public convenience init(partition: @escaping @Sendable (Resource) -> Key, limiter: @escaping @Sendable (Key) -> (any RateLimiter), idleTimeout: Duration = Duration.seconds(10)) {
+        self.init(partition: partition, limiter: limiter, idleTimeout: idleTimeout, clock: MonotonicClock())
+    }
+
+    /// So many permits of the resource's partition, if they are free now.
+    public fn tryAcquire(_ resource: Resource, permits: Int = 1) -> RateLimitLease {
+        return limiter(for: resource).tryAcquire(permits: permits)
+    }
+
+    /// So many permits of the resource's partition, waiting in its queue.
+    public fn acquire(_ resource: Resource, permits: Int = 1, cancellation: CancellationToken = CancellationToken.never) async throws(CancellationError) -> RateLimitLease {
+        return try await limiter(for: resource).acquire(permits: permits, cancellation: cancellation)
+    }
+
+    /// The statistics of the resource's partition.
+    public fn statistics(for resource: Resource) -> RateLimiterStatistics {
+        return limiter(for: resource).statistics
+    }
+
+    /// How many partitions have a limiter now.
+    public var partitionCount: Int => table.withLock { $0.limiters.count }
+
+    /// Lets go the limiters idle for `idleTimeout` or longer.
+    public fn removeIdle() {
+        let now = timeline.elapsed()
+        table.withLock { (t: inout PartitionTable<Key>) -> Void in
+            t.sweep(idleTimeout, at: now)
+        }
+    }
+
+    fn limiter(for resource: Resource) -> any RateLimiter {
+        let key = partition(resource)
+        let now = timeline.elapsed()
+        let every = idleTimeout < Duration.seconds(1) ? idleTimeout : Duration.seconds(1)
+        return table.withLock { (t: inout PartitionTable<Key>) -> any RateLimiter in
+            if now - t.lastSweep >= every {
+                t.sweep(idleTimeout, at: now)
+            }
+
+            if let found = t.limiters[key] {
+                return found
+            }
+
+            let made = create(key)
+            t.limiters[key] = made
+            return made
+        }
+    }
+}
+
+struct PartitionTable<Key: Hashable & Sendable> {
+    var limiters: [Key: (any RateLimiter)] = [:]
+    var lastSweep: Duration = Duration.zero
+
+    init() { }
+
+    mutating fn sweep(_ timeout: Duration, at now: Duration) {
+        lastSweep = now
+        limiters.retain { _key, limiter in
+            if let idle = limiter.idleDuration {
+                return idle < timeout
+            }
+
+            return true
+        }
+    }
+}

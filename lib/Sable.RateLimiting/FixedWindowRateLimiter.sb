@@ -1,0 +1,102 @@
+module Sable.RateLimiting
+
+import Sable.Concurrency
+import Sable.Time
+
+/// So many permits in each window of time, every one of them free again as
+/// the next window starts: .NET's `FixedWindowRateLimiter`. The windows
+/// follow one another from the limiter's making. Simple, but a burst at the
+/// end of one window and another at the start of the next let twice the
+/// limit through in a window's time: a `SlidingWindowRateLimiter` does not.
+///
+/// ```sable
+/// let clock = TestClock()
+/// let limiter = FixedWindowRateLimiter(permitLimit: 2, window: Duration.minutes(1), clock: clock)
+/// assert(limiter.tryAcquire(permits: 2).isAcquired)
+/// await clock.advance(by: Duration.seconds(45))
+/// assert(limiter.tryAcquire().retryAfter == Duration.seconds(15))
+/// await clock.advance(by: Duration.seconds(15))
+/// assert(limiter.tryAcquire(permits: 2).isAcquired)
+/// ```
+@immutable
+public final class FixedWindowRateLimiter: RateLimiter {
+    let core: LimiterCore<FixedWindow>
+
+    /// So many permits each window on the clock, and a queue for so many
+    /// more, granted in the order given.
+    public init<C: Clock>(permitLimit: Int, window: Duration, queueLimit: Int = 0, queueOrder: QueueProcessingOrder = QueueProcessingOrder.OldestFirst, clock: C) {
+        precondition(permitLimit > 0, "a limiter of \(permitLimit) permits")
+        precondition(window > Duration.zero, "a window of \(window)")
+        core = LimiterCore<FixedWindow>(FixedWindow(permitLimit, window), queueLimit: queueLimit, order: queueOrder, timeline: Timeline(clock))
+    }
+
+    /// So many permits each window on the monotonic clock.
+    public convenience init(permitLimit: Int, window: Duration, queueLimit: Int = 0, queueOrder: QueueProcessingOrder = QueueProcessingOrder.OldestFirst) {
+        self.init(permitLimit: permitLimit, window: window, queueLimit: queueLimit, queueOrder: queueOrder, clock: MonotonicClock())
+    }
+
+    public fn tryAcquire(permits: Int) -> RateLimitLease {
+        return core.tryAcquire(permits)
+    }
+
+    public fn acquire(permits: Int, cancellation: CancellationToken) async throws(CancellationError) -> RateLimitLease {
+        return try await core.acquire(permits, cancellation)
+    }
+
+    public var statistics: RateLimiterStatistics => core.statistics
+
+    public var idleDuration: Duration? => core.idleDuration
+}
+
+struct FixedWindow: PermitBank {
+    let limit: Int
+    let window: Duration
+    var used: Int = 0
+
+    // The window it is in, counted from 0.
+    var index: Int = 0
+
+    // The last window anything was taken in, or -1.
+    var lastBusy: Int = -1
+
+    init(_ limit: Int, _ window: Duration) {
+        self.limit = limit
+        self.window = window
+    }
+
+    var available: Int => limit - used
+
+    var givesBackOnRelease: Bool => false
+
+    mutating fn refresh(at now: Duration) {
+        let current = now.count(of: window)
+        if current > index {
+            index = current
+            used = 0
+        }
+    }
+
+    mutating fn take(_ count: Int, at now: Duration) {
+        used += count
+        if count > 0 {
+            lastBusy = index
+        }
+    }
+
+    fn nextRefill(at now: Duration) -> Duration? {
+        return window * (index + 1)
+    }
+
+    fn retryAfter(_ count: Int, queued: Int, at now: Duration) -> Duration? {
+        // Each window to come has the whole limit; the queue's go first.
+        return window * (index + (count + queued + limit - 1) / limit) - now
+    }
+
+    fn idleSince(at now: Duration) -> Duration? {
+        if used > 0 {
+            return none
+        }
+
+        return lastBusy < 0 ? Duration.zero : window * (lastBusy + 1)
+    }
+}

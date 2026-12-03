@@ -28,6 +28,7 @@ python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
 python3 -I tools/conformance/audio/run.py data/flac-test-files/subset
+python3 -I tools/conformance/websocket/report.py reports/server
 ```
 
 A script builds the Sable program beside it (`answer.sb`, `stream.sb`), which
@@ -351,6 +352,25 @@ written back byte for byte, by the descriptor and as unknown fields, and
 through JSON. protobuf's own conformance suite is not run: its cases are in
 its C++ runner, which would have to be built and run, and downloaded code is
 not.
+
+## websocket: the Autobahn testsuite
+
+https://github.com/crossbario/autobahn-testsuite (Apache-2.0) is a program,
+not data: its fuzzingclient connects to a server and drives each case, so it
+is not run here. Whoever runs it starts the server, an echo of every message
+with permessage-deflate agreed when offered —
+
+```bash
+sable run tools/conformance/websocket/server.sb -- 9001
+```
+
+— runs the fuzzingclient of their own copy of the suite against it with
+`tools/conformance/websocket/fuzzingclient.json` (its Docker image:
+`docker run -it --rm --network host -v "$PWD/tools/conformance/websocket:/config"
+-v "$PWD/reports:/reports" crossbario/autobahn-testsuite wstest -m
+fuzzingclient -s /config/fuzzingclient.json`, which writes to `reports/server`),
+and gives `report.py` the directory of its report, which reads `index.json`
+alone and tallies each case by its section.
 
 ## toml: toml-test
 

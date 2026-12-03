@@ -366,3 +366,62 @@ fn aConnectNamesItsAuthorityAlone() async {
     raw.close()
     await running.stop()
 }
+
+@test
+fn theServerSaysItTakesTheExtendedConnect() async throws {
+    let running = await start { request in text("ok") }
+    let raw = await RawHttp2.connect(running.port)
+    let frame = (await raw.next(.settings))!
+    var settings = Http2Settings()
+    try settings.apply(frame.payload)
+    expect(settings.enableConnectProtocol)
+    raw.close()
+    await running.stop()
+}
+
+/// An extended CONNECT of the protocol, on the stream.
+fn extendedConnect(_ raw: RawHttp2, _ id: Int, method: String = "CONNECT", protocolName: String = "websocket") -> Http2Frame {
+    return raw.headers(id, [":method", method, ":protocol", protocolName, ":scheme", "http", ":path", "/chat", ":authority", "a"], end: false)
+}
+
+@test
+fn anExtendedConnectCarriesBytesBothWaysAsTheyCome() async throws {
+    let running = await start { request in
+        if request.connectProtocol != "websocket" || !request.isWebSocketRequest || request.path != "/chat" {
+            return text("not a tunnel", .badRequest)
+        }
+
+        // Each read sent back as it comes: a body of no length.
+        return HttpResponse(.ok, body: HttpBody(stream: request.body))
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(extendedConnect(raw, 1))
+    let head = (await raw.next(.headers))!
+    expect((try raw.decoder.decode(head.headerBlock()))[":status"] == "200" && !head.has(Http2Frame.endStream))
+    await raw.send(Http2Frame(.data, streamId: 1, payload: "one".utf8Bytes()))
+    let first = (await raw.next(.data))!
+    expect(first.payload == "one".utf8Bytes() && !first.has(Http2Frame.endStream))
+    await raw.send(Http2Frame(.data, streamId: 1, payload: "two".utf8Bytes()))
+    expect((await raw.next(.data))!.payload == "two".utf8Bytes())
+    await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1))
+    let last = (await raw.next(.data))!
+    expect(last.payload.isEmpty && last.has(Http2Frame.endStream))
+    raw.close()
+    await running.stop()
+}
+
+@test(arguments: [("GET", "websocket"), ("CONNECT", "")])
+fn aProtocolOfAnythingButAWellFormedConnectResetsTheStream(_ method: String, _ named: String) async {
+    let running = await start { request in text("ok") }
+    let raw = await RawHttp2.connect(running.port)
+    if named.isEmpty {
+        await raw.send(raw.headers(1, [":method", "CONNECT", ":protocol", "websocket", ":authority", "a"], end: false))
+    } else {
+        await raw.send(extendedConnect(raw, 1, method: method, protocolName: named))
+    }
+
+    expect((await raw.reset())?.1 == .protocolError)
+    raw.close()
+    await running.stop()
+}

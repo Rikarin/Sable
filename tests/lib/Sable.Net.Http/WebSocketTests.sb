@@ -11,6 +11,8 @@ import Sable.Net.Http
 import Sable.Net.Tls
 import Sable.Testing
 import Sable.Text
+import Sable.Time
+import Sable.Concurrency
 
 /// A server that accepts one WebSocket and echoes every message, until the
 /// client closes: how many messages it echoed. "close:N" closes with N.
@@ -354,4 +356,118 @@ fn closeStatusesSayWhatTheyAre() {
     for code in [1000, 1001, 1002, 1003, 1005, 1006, 1007, 1008, 1009, 1010, 1011] {
         expect("\(WebSocketCloseStatus(code: code))".count > 5)
     }
+}
+
+@test
+fn aServerAgreesToTheFirstSubprotocolOfferedThatItHas() {
+    var headers = HttpHeaders()
+    headers.add("Sec-WebSocket-Protocol", "a, b")
+    headers.add("Sec-WebSocket-Protocol", "c")
+    headers.add("Sec-WebSocket-Extensions", "x-other, permessage-deflate")
+    // The client's order: "b" before "c".
+    let agreed = WebSocket.agree(headers, subprotocols: ["c", "b"], compression: true)
+    expect(agreed.subprotocol == "b" && agreed.compressed)
+    expect(agreed.headers["Sec-WebSocket-Extensions"] == "permessage-deflate; server_no_context_takeover")
+    let refused = WebSocket.agree(headers, subprotocols: ["d"], compression: false)
+    expect(refused.subprotocol == none && !refused.compressed && refused.headers.isEmpty)
+}
+
+/// A server's WebSocket over pipes, as over a stream of HTTP/2: what the
+/// test sends it, and what it writes.
+struct Piped {
+    let socket: WebSocket
+    let input: Pipe
+    let output: Pipe
+
+    init(_ ending: @escaping () -> () = { }) {
+        input = Pipe()
+        output = Pipe()
+        socket = WebSocket.over(input.reader, writer: output.writer, WebSocket.agree(HttpHeaders()), ending: ending)
+    }
+
+    /// Bytes the WebSocket wrote: so many.
+    fn written(_ count: Int) async -> U8[>..] {
+        var all: U8[>..] = []
+        while all.count < count {
+            guard let got = try? await output.reader.read(upTo: count - all.count) else {
+                break
+            }
+
+            if got.isEmpty {
+                break
+            }
+
+            all.append(contentsOf: got)
+        }
+
+        return all
+    }
+}
+
+@test
+fn aMessageLongerThanTheFragmentSizeGoesInFragments() async throws {
+    let piped = Piped()
+    piped.socket.fragmentSize = 4
+    try await piped.socket.send(text: "hello world")
+    let frames = await piped.written(17)
+    expect(frames[0..<6] == [0x01, 4, 104, 101, 108, 108])
+    expect(frames[6..<12] == [0x00, 4, 111, 32, 119, 111])
+    expect(frames[12..<17] == [0x80, 3, 114, 108, 100])
+    try await piped.socket.send(binary: [1, 2])
+    expect(await piped.written(4) == [0x82, 2, 1, 2])
+}
+
+@test
+fn messagesAreGoneThroughUntilTheClose() async throws {
+    let piped = Piped()
+    // Masked by a key of zeros: "a", "b", then a close of 1000.
+    try await piped.input.writer.write([0x81, 0x81, 0, 0, 0, 0, 97, 0x82, 0x81, 0, 0, 0, 0, 98, 0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8])
+    var got: WebSocketMessage[>..] = []
+    for try await message in piped.socket.messages {
+        got.append(message)
+    }
+
+    expect(got == [.Text("a"), .Binary([98])])
+    expect(piped.socket.closeStatus == .normalClosure && piped.socket.isClosed)
+}
+
+@test
+fn theKeepAlivePingsAndClosesAWebSocketThatGoesQuiet() async throws {
+    let clock = TestClock()
+    let ended = Atomic(false)
+    let piped = Piped({ ended.store(true) })
+    let socket = piped.socket
+    let reading = Task.spawn {
+        while true {
+            guard let message = try? await socket.receive() else {
+                return
+            }
+
+            if message == none {
+                return
+            }
+        }
+    }
+
+    let keeping = Task.spawn { await socket.keepAlive(every: Duration.seconds(10), timeout: Duration.seconds(25), clock: clock) }
+    try await clock.waitForSleepers()
+    await clock.advance(by: Duration.seconds(10))
+    expect(await piped.written(2) == [0x89, 0])
+    // A pong comes: the other end is there.
+    try await piped.input.writer.write([0x8A, 0x80, 0, 0, 0, 0])
+    await Task.settle()
+    await clock.advance(by: Duration.seconds(10))
+    expect(await piped.written(2) == [0x89, 0])
+    await clock.advance(by: Duration.seconds(10))
+    expect(await piped.written(2) == [0x89, 0])
+    await clock.advance(by: Duration.seconds(10))
+    expect(await piped.written(2) == [0x89, 0])
+    // Nothing for 30 seconds since the pong: closed with 1001.
+    await clock.advance(by: Duration.seconds(10))
+    let close = await piped.written(4)
+    expect(close[0] == 0x88 && close[2] == 0x03 && close[3] == 0xE9)
+    await keeping.value
+    expect(socket.isClosed && socket.closeStatus == .goingAway && ended.load())
+    await piped.input.writer.complete()
+    await reading.value
 }

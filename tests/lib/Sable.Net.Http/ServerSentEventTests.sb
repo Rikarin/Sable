@@ -1,0 +1,162 @@
+module ServerSentEventTests
+
+// Server-sent events (Sable.Net.Http): events written as a text/event-stream
+// and read back as HTML's EventSource reads them. Tested with '@test': run
+// with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import Sable.IO
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+
+/// A reader of the text that gives so many bytes at a time: lines that
+/// end across reads.
+final class Trickle: AsyncReader {
+    let bytes: U8[>..]
+    let step: Int
+    var at: Int = 0
+
+    init(_ text: String, step: Int) {
+        bytes = text.utf8Bytes()
+        self.step = step
+    }
+
+    init(bytes: U8[>..], step: Int) {
+        self.bytes = bytes
+        self.step = step
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        let most = count < step ? count : step
+        let end = bytes.count - at > most ? at + most : bytes.count
+        let taken = bytes[at..<end].toArray()
+        at = end
+        return taken
+    }
+
+    fn read(into buffer: inout U8[:]) async throws(IoError) -> Int {
+        let taken = try await read(upTo: buffer.count)
+        buffer[0..<taken.count] = taken[0..<taken.count]
+        return taken.count
+    }
+}
+
+/// Every event of the stream, read off it a few bytes at a time.
+fn events(_ text: String, step: Int = 3, lastEventId: String? = none) async throws -> ServerSentEvent[>..] {
+    var all: ServerSentEvent[>..] = []
+    for try await event in ServerSentEventReader(Trickle(text, step: step), lastEventId: lastEventId) {
+        all.append(event)
+    }
+
+    return all
+}
+
+@test(arguments: [
+    ("one", "message", none, "data: one\n\n"),
+    ("", "message", none, "data: \n\n"),
+    ("a\nb", "message", none, "data: a\ndata: b\n\n"),
+    ("a\r\nb\rc", "message", none, "data: a\ndata: b\ndata: c\n\n"),
+    ("x", "update", "42", "event: update\nid: 42\ndata: x\n\n"),
+    ("x", "two\nlines", "4\r2", "event: twolines\nid: 42\ndata: x\n\n"),
+])
+fn eventsAreWrittenAsTheStreamCarriesThem(_ data: String, _ type: String, _ id: String?, _ expected: String) {
+    expect(ServerSentEvent(data, event: type, id: id).encoded() == expected)
+}
+
+@test
+fn aRetryAndACommentAreWritten() {
+    var event = ServerSentEvent("go")
+    event.retry = Duration.milliseconds(1500)
+    expect(event.encoded() == "retry: 1500\ndata: go\n\n")
+    expect(ServerSentEvent.comment("a\nb") == ": a\n: b\n\n")
+}
+
+@test(arguments: [1, 2, 7, 4096])
+fn linesEndByCrlfLfOrCrWhereverTheReadsBreak(_ step: Int) async throws {
+    let read = try await events("data: one\r\ndata: two\r\n\r\ndata: three\rdata: four\r\rdata: five\n\n", step: step)
+    expect(read.map({ $0.data }) == ["one\ntwo", "three\nfour", "five"])
+}
+
+@test
+fn fieldsAreReadAsAnEventSourceReadsThem() async throws {
+    let text = "\u{FEFF}: a comment\nevent: first\nid: 1\ndata:no space\ndata:  two spaces\nunknown: field\n\nevent\ndata\nid: 2\u{0}x\n\n"
+    let read = try await events(text)
+    require(read.count == 2)
+    expect(read[0] == ServerSentEvent("no space\n two spaces", event: "first", id: "1"))
+    // A bare "event" is of no type, and so "message"; the id with a NUL is
+    // passed over, and the last kept.
+    expect(read[1] == ServerSentEvent("", event: "message", id: "1"))
+}
+
+@test
+fn anIdPersistsUntilAnotherOrAnEmptyOneComes() async throws {
+    let read = try await events("data: a\n\nid: 9\ndata: b\n\ndata: c\n\nid\ndata: d\n\n", lastEventId: "5")
+    expect(read.map({ $0.id }) == ["5", "9", "9", none])
+}
+
+@test
+fn aBlockOfNoDataDispatchesNothingAndAnUnfinishedEventIsDropped() async throws {
+    let read = try await events("event: lonely\nid: 3\n\nretry: 10\n\ndata: kept\n\ndata: cut off")
+    expect(read.count == 1 && read[0].data == "kept" && read[0].event == "message" && read[0].id == "3")
+}
+
+@test
+fn aRetryOfDigitsIsTakenAndAnyOtherPassedOver() async throws {
+    let reader = ServerSentEventReader(Trickle("retry: 2500\ndata: a\n\nretry: 1.5\ndata: b\n\nretry: x\n\n", step: 5))
+    var retries: Duration?[>..] = []
+    for try await event in reader {
+        retries.append(event.retry)
+    }
+
+    expect(retries == [Duration.milliseconds(2500), none])
+    expect(reader.retry == Duration.milliseconds(2500))
+}
+
+@test
+fn anEventPastTheLimitThrows() async {
+    var text = "data: "
+    for _ in 0..<100 {
+        text += "0123456789"
+    }
+
+    text += "\n\n"
+    let reader = ServerSentEventReader(Trickle(text, step: 64), limit: 256)
+    await expectThrows {
+        for try await _ in reader { }
+    }
+}
+
+@test
+fn aResponsesBodyIsReadAsEvents() async throws {
+    let body = HttpBody(text: "id: 1\ndata: hello\n\n")
+    var read: ServerSentEvent[>..] = []
+    for try await event in body.serverSentEvents(lastEventId: "0") {
+        read.append(event)
+    }
+
+    expect(read == [ServerSentEvent("hello", id: "1")])
+}
+
+@test
+fn eventsWrittenAreReadBackTheSame() async {
+    await forAll { (data: String) in
+        let named = data.utf8Count % 2 == 0
+        var event = ServerSentEvent(data, event: named ? "named" : "message", id: named ? "7" : none)
+        if data.utf8Count % 3 == 0 {
+            event.retry = Duration.milliseconds(250)
+        }
+
+        var stream = event.encoded()
+        stream += ServerSentEvent("end").encoded()
+        var read: ServerSentEvent[>..] = []
+        for try await got in ServerSentEventReader(Trickle(stream, step: 5)) {
+            read.append(got)
+        }
+
+        // Each line break is "\n" once read.
+        var expected = event
+        expected.data = data.replacing("\r\n", with: "\n").replacing("\r", with: "\n")
+        expect(read.count == 2 && read[0] == expected)
+    }
+}

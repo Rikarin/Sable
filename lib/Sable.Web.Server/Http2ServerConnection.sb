@@ -208,6 +208,7 @@ final class Http2ServerConnection: ServerConnection {
         settings.maxConcurrentStreams = limits.maxConcurrentStreams
         settings.initialWindowSize = limits.http2StreamWindow
         settings.maxHeaderListSize = limits.maxRequestHeadSize
+        settings.enableConnectProtocol = true
         var bytes = settings.frame().encoded()
         if limits.http2ConnectionWindow > 65535 {
             bytes.append(contentsOf: Http2Frame.windowUpdate(0, limits.http2ConnectionWindow - 65535).encoded())
@@ -659,6 +660,7 @@ final class Http2ServerConnection: ServerConnection {
         var scheme: String? = none
         var authority: String? = none
         var path: String? = none
+        var named: String? = none
         var regular = HttpHeaders()
         var pseudoDone = false
         for field in fields {
@@ -676,6 +678,8 @@ final class Http2ServerConnection: ServerConnection {
                     authority = field.value
                 } else if name == ":path" && path == none {
                     path = field.value
+                } else if name == ":protocol" && named == none {
+                    named = field.value
                 } else {
                     return none
                 }
@@ -701,7 +705,13 @@ final class Http2ServerConnection: ServerConnection {
             return none
         }
 
-        if verb == "CONNECT" {
+        // An extended CONNECT (RFC 8441 §4) has a scheme and a path, as
+        // other requests do; a plain one has only its authority.
+        if named != none {
+            if verb != "CONNECT" || authority == none || scheme == none || (path ?? "").isEmpty {
+                return none
+            }
+        } else if verb == "CONNECT" {
             if authority == none || scheme != none || path != none {
                 return none
             }
@@ -710,25 +720,37 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         let host = authority ?? regular["host"] ?? ""
-        return Http2RequestFields(method: HttpMethod(verb), scheme: scheme ?? "https", authority: host, path: path ?? host, headers: regular)
+        return Http2RequestFields(method: HttpMethod(verb), scheme: scheme ?? "https", authority: host, path: path ?? host, connectProtocol: named, headers: regular)
     }
 
     /// The request answered on its stream, by a task of its own.
     fn answer(_ id: Int, _ fields: Http2RequestFields, _ events: ThrowingChannel<Http2BodyEvent, HttpError>, _ abort: CancellationTokenSource, _ declared: Int?, _ ended: Bool) async {
-        let bodyState = BodyState(limit: limits.maxRequestBodySize)
+        // A tunnel's bytes (an extended CONNECT's: a WebSocket's) are no
+        // body of a size, and come when they come.
+        let tunnel = fields.connectProtocol != none
+        let bodyState = BodyState(limit: tunnel ? none : limits.maxRequestBodySize)
         bodyState.declared = declared
         let timer = self.timer
         let rate = limits.minRequestBodyDataRate
         let length: Int? = ended ? 0 : declared
         let stream = Http2RequestStream(self, id, events, ended: ended)
-        let body = RequestBodyReader(HttpBody(stream: stream, length: length), bodyState, progress: { count, end in timer.bodyRead(count, ended: end) })
-        body.beforeFirst = { timer.bodyStarted(rate: rate) }
+        let body = RequestBodyReader(HttpBody(stream: stream, length: length), bodyState, progress: { count, end in
+            if !tunnel {
+                timer.bodyRead(count, ended: end)
+            }
+        })
+
+        if !tunnel {
+            body.beforeFirst = { timer.bodyStarted(rate: rate) }
+        }
+
         let outer = HttpBody(stream: body, length: length, contentType: fields.headers["content-type"])
         body.outer = outer
         stream.trailersTo = outer
         let request = HttpServerRequest(
             fields.method, target: fields.path, headers: fields.headers, body: outer, bodyState: bodyState, version: .Http2, scheme: fields.scheme,
             authority: fields.authority, connection: info, aborted: abort.token)
+        request.connectProtocol = fields.connectProtocol
         let response = await server.respond(to: request)
         do {
             if response.status == .switchingProtocols {
@@ -832,8 +854,14 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         try await sendHeaders(id, fields, end: false)
-        // A chunk is held back until the next is read, so that the last
-        // carries END_STREAM.
+        // A body of a length is sent whole, END_STREAM on its last chunk;
+        // one of none is streamed — events, a tunnel's bytes — each chunk
+        // sent as it is read, and END_STREAM after the last on its own.
+        if body.length == none {
+            try await stream(id, body)
+            return
+        }
+
         var held: U8[>..] = []
         while true {
             var step: U8[>..] = []
@@ -866,6 +894,37 @@ final class Http2ServerConnection: ServerConnection {
             }
 
             held = step
+        }
+    }
+
+    /// A body of no length sent a chunk at a time as it is read, and the
+    /// stream ended after it.
+    fn stream(_ id: Int, _ body: HttpBody) async throws(HttpError) {
+        while true {
+            var step: U8[>..] = []
+            do {
+                step = try await body.read(upTo: 16384)
+            } catch {
+                try await reset(id, .internalError)
+                return
+            }
+
+            if step.isEmpty {
+                let trailers = body.trailers
+                if !trailers.isEmpty {
+                    try await sendHeaders(id, Http2ServerConnection.lowercased(trailers), end: true)
+                } else if !(try await sendData(id, [], end: true)) {
+                    return
+                }
+
+                markResponded(id)
+                return
+            }
+
+            if !(try await sendData(id, step, end: false)) {
+                body.close()
+                return
+            }
         }
     }
 
@@ -1132,6 +1191,9 @@ struct Http2RequestFields {
     let scheme: String
     let authority: String
     let path: String
+
+    /// The protocol an extended CONNECT asks for: `:protocol`.
+    let connectProtocol: String?
     let headers: HttpHeaders
 }
 

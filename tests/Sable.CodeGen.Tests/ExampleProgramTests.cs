@@ -201,6 +201,28 @@ public sealed class ExampleProgramTests {
             Run("10-orders-controllers.sb")
         );
 
+    [Fact]
+    public void TheChatRoomTalksToItself() =>
+        Assert.Equal(
+            """
+            ada hears: ada joined
+            ada hears: bob joined
+            bob hears: bob joined
+            bob hears: ada: hello, bob
+            ada hears: ada: hello, bob
+            ada hears: bob: hi, ada
+            bob hears: bob: hi, ada
+            ada hears: bob left
+            feed 3: ada: hello, bob
+            feed 4: bob: hi, ada
+            feed 5: bob left
+            feed 6: ada: bye
+            feed 7: ada left
+
+            """,
+            Run("10-chat.sb")
+        );
+
     /// <summary>Run with no pool, for the service: which of its workers serves which request depends on how they interleave.</summary>
     static string Run(string example, IReadOnlyDictionary<string, string>? environment = null) =>
         AssertAgree(File.ReadAllText(Path.Combine(Root, "examples", example)), stepLimit: 50_000_000, environment: environment).Stdout;

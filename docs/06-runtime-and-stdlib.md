@@ -1330,8 +1330,13 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     Http3Frame Http3FrameReader Http3Settings
                     Http3ErrorCode, QpackEncoder QpackDecoder (RFC 9204).
                     WebSocket (RFC 6455), client and server, with
-                    permessage-deflate (RFC 7692). Not yet: QPACK's dynamic
-                    table, HTTP/3 server push, WebSocket over HTTP/3
+                    permessage-deflate (RFC 7692), fragments, a keep-alive
+                    of pings on a Clock, its messages an AsyncSequence and
+                    a server's end over an HTTP/2 stream (RFC 8441);
+                    ServerSentEvent and ServerSentEventReader (HTML's
+                    text/event-stream, as an EventSource reads it). Not
+                    yet: QPACK's dynamic table, HTTP/3 server push,
+                    WebSocket over HTTP/3, a client's WebSocket over HTTP/2
 Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     QuicConnection with QuicStream (an AsyncReader and an
                     AsyncWriter; streams both ways or one, side by side,
@@ -1572,6 +1577,10 @@ Sable.Web           WebApplication and its builder (a host and a server),
                     Router (a trie of RouteTemplates: constraints, optional
                     and catch-all parameters, names and URLs, ambiguity
                     found at start), Middleware, EndpointFilter, RouteGroup,
+                    WebSocket endpoints (`webSocket`, `acceptWebSocket`:
+                    HTTP/1.1's upgrade and HTTP/2's extended CONNECT,
+                    origins, keep-alive), server-sent events
+                    (`TypedResults.serverSentEvents`, `lastEventId`),
                     RequestContext (route values, query, cookies, services
                     of a scope per request, items), handlers bound by their
                     parameters' types (FromRequest: RouteValue, Query,
@@ -3578,6 +3587,8 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   byte of no field are 400; a coding other than chunked 501; another
   `Expect` 417. An upgrade (`request.upgrade`) hands the connection to
   what the handler gives, which writes its own 101 (`WebSocket.accept`).
+  A body of no known length is written a read at a time, as it comes, so
+  that server-sent events are sent as they happen.
 - **HTTP/2.** A task reads every frame and keeps the streams' states; each
   request is answered by a task of its own, its frames written under a
   lock with HPACK's table. Flow control both ways: what is sent waits for
@@ -3589,7 +3600,12 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   `maxConcurrentStreams` are refused; a client that resets more than
   `maxRapidResets` streams before their responses (CVE-2023-44487), or
   sends `maxControlFrameFlood` frames that carry nothing in a row, is told
-  ENHANCE_YOUR_CALM.
+  ENHANCE_YOUR_CALM. SETTINGS_ENABLE_CONNECT_PROTOCOL is sent, and an
+  extended CONNECT (RFC 8441: `:protocol`, with a scheme and a path) is a
+  request whose `connectProtocol` says what it asks for; its stream's bytes
+  are no body of a size, so neither the body's limit nor its rate applies.
+  A body of no known length is sent a DATA frame as each read comes, and
+  END_STREAM after it; one of a length, its last chunk with END_STREAM.
 - **Time.** All the server knows of time is the clock it is given (a test's
   `TestClock`). A heartbeat each second of it closes connections past their
   deadline — a keep-alive's wait, a head's coming, a TLS handshake — or
@@ -3651,6 +3667,27 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   `ControllerConvention`s change actions before they are mapped. The
   `web-controllers` benchmark holds a controller's action to the minimal
   handler of the same route.
+- **WebSockets.** `app.webSocket("/chat") { (socket: WebSocket, context:
+  RequestContext) in … }` takes GET's upgrade (HTTP/1.1) and the extended
+  CONNECT (HTTP/2) at the pattern, and gives the handler the client's own
+  type, `WebSocket`, which is Sendable: one task reads its `messages` while
+  others send. `WebSocketOptions` is the client's and the server's: the
+  subprotocols (the first the client offers that the server has), whether
+  permessage-deflate is agreed, the largest message (1009 past it), the
+  fragment size, the keep-alive's interval and timeout (pings on the
+  application's clock; 1001 once nothing comes), and the origins taken
+  (403 otherwise). Any other request is 426 (400 over HTTP/2). Once the
+  handler returns the WebSocket is closed, 1011 if it threw.
+  `context.acceptWebSocket` is the same from any handler or middleware.
+  `tools/conformance/websocket` is the server the Autobahn testsuite's
+  fuzzingclient is pointed at, and the reader of its report; the suite is a
+  program, not run here.
+- **Server-sent events.** `TypedResults.serverSentEvents(events)` answers
+  with a text/event-stream of an AsyncSequence of `ServerSentEvent`s, each
+  written as it comes (`Cache-Control: no-cache`), a retry first if one is
+  given; a client that reconnects sends `Last-Event-ID`
+  (`context.lastEventId`) for the handler to go on after.
+  `HttpBody.serverSentEvents()` is a client's reading of them.
 
 ### Middleware
 

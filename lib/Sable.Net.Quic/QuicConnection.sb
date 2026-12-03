@@ -83,7 +83,9 @@ struct QuicShared {
 /// ```
 @immutable
 public final class QuicConnection {
-    let socket: UdpSocket
+    /// The socket datagrams go from: a client's own, which `migrate`
+    /// changes, or its listener's.
+    let sockets: Mutex<UdpSocket>
     let ownsSocket: Bool
     let shared: Mutex<QuicShared>
     let inbox: Channel<QuicInbound> = Channel<QuicInbound>()
@@ -91,15 +93,16 @@ public final class QuicConnection {
     let options: QuicConnectionOptions
 
     /// This end's address.
-    public let localAddress: SocketAddress
+    public var localAddress: SocketAddress => socket.localAddress
+
+    var socket: UdpSocket => sockets.withLock { $0 }
 
     init(_ engine: QuicEngine, socket: UdpSocket, ownsSocket: Bool, listener: QuicListener?, options: QuicConnectionOptions) {
         shared = Mutex(QuicShared(engine))
-        self.socket = socket
+        sockets = Mutex(socket)
         self.ownsSocket = ownsSocket
         self.listener = listener
         self.options = options
-        localAddress = socket.localAddress
     }
 
     /// A connection to the host — a name or a numeric address — and port,
@@ -175,7 +178,8 @@ public final class QuicConnection {
         unsafe {
             _ = Task.detached { await self.drive() }
             if receiving {
-                _ = Task.detached { await self.receive() }
+                let socket = self.socket
+                _ = Task.detached { await self.receive(from: socket) }
             }
         }
     }
@@ -243,6 +247,70 @@ public final class QuicConnection {
     /// The next datagram the peer sent, once one comes.
     public fn receiveDatagram() async throws(QuicError) -> U8[>..] {
         return try await waitUntil { engine in engine.receiveDatagram() }
+    }
+
+    /// The client moved to a new UDP socket of its own, as when its network
+    /// changes (RFC 9000 §9): its datagrams go from the new socket with a
+    /// connection id of the server's not used before, and the new path is
+    /// challenged. True once the server has answered on it, the old socket
+    /// closed; false, and the old socket kept, where the connection cannot
+    /// move — a server's end, a server that disabled migration or gave no
+    /// id to spare, a handshake not yet confirmed — or the server did not
+    /// answer within three probe timeouts.
+    ///
+    /// ```sable
+    /// fn moved(_ connection: QuicConnection) async throws(QuicError) -> Bool {
+    ///     let before = connection.localAddress
+    ///     guard try await connection.migrate() else {
+    ///         return false
+    ///     }
+    ///
+    ///     return connection.localAddress != before
+    /// }
+    /// ```
+    public fn migrate() async throws(QuicError) -> Bool {
+        if !isClient {
+            return false
+        }
+
+        let old = socket
+        var fresh: UdpSocket? = none
+        do {
+            fresh = try UdpSocket.bind(SocketAddress(old.localAddress.ip.isV4 ? IpAddress.v4Any : IpAddress.v6Any, port: 0))
+        } catch {
+            throw QuicError.Io(error)
+        }
+
+        let moved = fresh!
+        sockets.withLock { $0 = moved }
+        let started = shared.withLock { state in state.engine.migrate(now: Instant.now()) }
+        if !started {
+            sockets.withLock { $0 = old }
+            moved.close()
+            return false
+        }
+
+        unsafe {
+            _ = Task.detached { await self.receive(from: moved) }
+        }
+
+        kick()
+        var validated = false
+        do {
+            validated = try await waitUntil { engine in engine.isPathValidated }
+        } catch {
+            moved.close()
+            throw error
+        }
+
+        if validated {
+            old.close()
+        } else {
+            sockets.withLock { $0 = old }
+            moved.close()
+        }
+
+        return validated
     }
 
     /// The connection closed with the application's code and a reason for
@@ -329,9 +397,9 @@ public final class QuicConnection {
 
     // ---- The connection's tasks ----------------------------------------------------
 
-    /// The client's socket read, each datagram handed to the connection's
+    /// A socket of the client's read, each datagram handed to the connection's
     /// task, until it closes.
-    fn receive() async {
+    fn receive(from socket: UdpSocket) async {
         while true {
             var datagram: Datagram? = none
             do {

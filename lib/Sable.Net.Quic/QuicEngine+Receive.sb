@@ -418,6 +418,7 @@ extension QuicEngine {
                     pathDeadline = none
                     previousAddress = none
                     addressValidated = true
+                    pathValidated = true
                 }
             }
             case .ConnectionClose(let code, _, let reason, let application) => {
@@ -694,14 +695,76 @@ extension QuicEngine {
 
         let sameHost = address.ip == remoteAddress.ip
         remoteAddress = address
-        pathChallenge = SecureRandom.bytes(8)
-        pathChallengePending = true
-        pathDeadline = now + Duration.nanoseconds(3 * rtt.probeBase)
+        challengePath(now)
+        // Datagrams to the new address go with a connection id not used on
+        // the old (RFC 9000 §9.5), if the client gave one.
+        _ = useNewPeerId()
         if !sameHost {
             congestion = QuicCongestion(options.congestionControl, datagramSize: QuicEngine.datagramSize)
             rtt = QuicRtt()
         }
     }
+
+    /// The path a PATH_CHALLENGE is owed on, and answered on within three
+    /// probe timeouts.
+    mutating fn challengePath(_ now: Instant) {
+        pathChallenge = SecureRandom.bytes(8)
+        pathChallengePending = true
+        pathValidated = none
+        pathDeadline = now + Duration.nanoseconds(3 * rtt.probeBase)
+    }
+
+    /// A connection id of the peer's not used yet taken in the place of
+    /// the one in use, which is retired: whether there was one.
+    mutating fn useNewPeerId() -> Bool {
+        for each in peerIds {
+            if each.sequence > peerIdInUse {
+                retirePending.append(peerIdInUse)
+                var kept: PeerConnectionId[>..] = []
+                for other in peerIds {
+                    if other.sequence != peerIdInUse {
+                        kept.append(other)
+                    }
+                }
+
+                peerIds = kept
+                peerIdInUse = each.sequence
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The client moved to another address of its own — another socket,
+    /// another network (RFC 9000 §9): its datagrams go with a connection id
+    /// of the server's not used before, the old retired, and the new path
+    /// is challenged, with a PING the server moves for. The congestion
+    /// window begins again. False, and nothing changed, on a server, before
+    /// the handshake is confirmed, where the server disabled migration, or
+    /// where it gave no connection id to spare.
+    public mutating fn migrate(now: Instant) -> Bool {
+        if !isClient || !handshakeConfirmed || isClosing {
+            return false
+        }
+
+        if let parameters = peerParameters, parameters.disableActiveMigration {
+            return false
+        }
+
+        if !useNewPeerId() {
+            return false
+        }
+
+        challengePath(now)
+        pingPending = true
+        congestion = QuicCongestion(options.congestionControl, datagramSize: QuicEngine.datagramSize)
+        return true
+    }
+
+    /// Whether the last path challenged answered: none while it is being,
+    /// or if none was.
+    public var isPathValidated: Bool? => pathValidated
 
     /// The new path did not answer: datagrams go back to the old one.
     mutating fn pathFailed() {
@@ -713,5 +776,6 @@ extension QuicEngine {
         pathChallenge = none
         pathChallengePending = false
         pathDeadline = none
+        pathValidated = false
     }
 }

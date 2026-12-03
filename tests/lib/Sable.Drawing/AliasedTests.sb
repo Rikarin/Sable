@@ -1,0 +1,279 @@
+module AliasedTests
+
+// Drawing without anti-aliasing (Sable.Drawing): a fill or a clip covers
+// the pixels whose centres are inside, all or nothing, and a stroke a pixel
+// wide or narrower is Bresenham's line, each pixel inked once, however many
+// strokes cross it.
+
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Testing
+
+/// Bresenham's line between two pixels, as the textbooks give it: the error
+/// kept in integers, a step along each axis the error allows.
+fn bresenham(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int, width: Int, height: Int) -> Bool[>..] {
+    var covered = Bool[>..](repeating: false, count: width * height)
+    let dx = (x1 - x0).abs()
+    let dy = -(y1 - y0).abs()
+    let sx = x0 < x1 ? 1 : -1
+    let sy = y0 < y1 ? 1 : -1
+    var err = dx + dy
+    var x = x0
+    var y = y0
+    while true {
+        if x >= 0 && x < width && y >= 0 && y < height {
+            covered[y * width + x] = true
+        }
+
+        if x == x1 && y == y1 {
+            break
+        }
+
+        let e2 = 2 * err
+        if e2 >= dy {
+            err += dy
+            x += sx
+        }
+
+        if e2 <= dx {
+            err += dx
+            y += sy
+        }
+    }
+
+    return covered
+}
+
+/// Which pixels the canvas has inked, each all or not at all.
+fn inked(_ canvas: Canvas) -> Bool[>..] {
+    let pixels = canvas.premultipliedImage.pixels
+    for p in pixels {
+        expect(p.a == 0 || p.a == 255, "a pixel of alpha \(p.a)")
+    }
+
+    return pixels.map { $0.a != 0 }
+}
+
+/// The path through the points.
+fn polyline(_ points: (F32, F32)[>..]) -> Path2D {
+    var path = Path2D()
+    path.moveTo(PointF(x: points[0].0, y: points[0].1))
+    for i in 1..<points.count {
+        path.lineTo(PointF(x: points[i].0, y: points[i].1))
+    }
+
+    return path
+}
+
+fn aliasedCanvas(_ width: Int, _ height: Int) -> Canvas {
+    var canvas = Canvas(width: width, height: height)
+    canvas.antialias = false
+    return canvas
+}
+
+// The lines run from pixel centres, without a midway step, where every way
+// of rounding gives Bresenham's pixels.
+@test(arguments: [(0, 0, 9, 9), (9, 0, 0, 9), (0, 0, 9, 4), (9, 4, 0, 0), (1, 7, 4, 0), (2, 9, 7, 2), (0, 5, 9, 5), (4, 0, 4, 9), (0, 9, 9, 6)])
+fn anAliasedLineAPixelWideCoversBresenhamsPixels(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int) {
+    var canvas = aliasedCanvas(10, 10)
+    let from = (F32(x0) + 0.5, F32(y0) + 0.5)
+    let to = (F32(x1) + 0.5, F32(y1) + 0.5)
+    canvas.stroke(polyline([from, to]), Stroke(width: 1), with: .Solid(Color.black))
+    expect(inked(canvas) == bresenham(x0, y0, x1, y1, width: 10, height: 10))
+}
+
+@test
+fn anAliasedLineIsBetweenThePixelsItsEndsAreIn() {
+    var canvas = aliasedCanvas(10, 10)
+    canvas.stroke(polyline([(0.1, 0.9), (7.9, 3.2)]), Stroke(width: 0.25), with: .Solid(Color.black))
+    expect(inked(canvas) == bresenham(0, 0, 7, 3, width: 10, height: 10))
+}
+
+@test
+fn overlappingStrokesInkTheSamePixelsAsOne() {
+    // A zigzag of 400 rows, a few to a column, and a line down each column
+    // from its least to its greatest, as M4 decimation keeps them: the
+    // same pixels, each inked once.
+    var zigzag: (F32, F32)[>..] = []
+    for i in 0..<400 {
+        zigzag.append((2.5 + F32(i) * 0.04, i % 2 == 0 ? 1.5 : 18.5))
+    }
+
+    let ink = Paint.Solid(Color.rgba(0, 0, 0, 0.5))
+    var many = aliasedCanvas(24, 20)
+    many.stroke(polyline(zigzag), Stroke(width: 1), with: ink)
+    var columns = Path2D()
+    for x in 2..<19 {
+        columns.moveTo(PointF(x: F32(x) + 0.5, y: 1.5))
+        columns.lineTo(PointF(x: F32(x) + 0.5, y: 18.5))
+    }
+
+    var few = aliasedCanvas(24, 20)
+    few.stroke(columns, Stroke(width: 1), with: ink)
+    expect(many.premultipliedImage == few.premultipliedImage)
+    let img = many.premultipliedImage
+    for y in 0..<20 {
+        for x in 0..<24 {
+            expect(img[x, y].a == (x >= 2 && x < 19 && y >= 1 && y < 19 ? 128 : 0), "(\(x), \(y))")
+        }
+    }
+}
+
+@test
+fn aTranslucentPolylineInksItsCornersOnce() {
+    var canvas = aliasedCanvas(10, 10)
+    canvas.stroke(polyline([(0.5, 0.5), (8.5, 0.5), (8.5, 8.5), (0.5, 8.5)]), Stroke(width: 1), with: .Solid(Color.rgba(0, 0, 0, 0.5)))
+    let img = canvas.premultipliedImage
+    expect(img[8, 0].a == 128 && img[4, 0].a == 128 && img[8, 8].a == 128 && img[0, 8].a == 128)
+    expect(img[0, 4].a == 0 && img[4, 4].a == 0)
+}
+
+@test
+fn aClosedContourIsClosedAndADashedOneDashed() {
+    var closed = aliasedCanvas(10, 10)
+    closed.stroke(Path2D.rect(RectF(x: 1.5, y: 1.5, width: 6, height: 6)), Stroke(width: 1), with: .Solid(Color.black))
+    let img = closed.premultipliedImage
+    expect(img[1, 4].a == 255 && img[7, 4].a == 255 && img[4, 1].a == 255 && img[4, 7].a == 255 && img[4, 4].a == 0)
+    var dashed = aliasedCanvas(10, 1)
+    dashed.stroke(polyline([(0, 0.5), (10, 0.5)]), Stroke(width: 1, dash: [2, 2]), with: .Solid(Color.black))
+    expect(inked(dashed) == [true, true, true, false, true, true, true, false, true, true])
+    var dashedLoop = aliasedCanvas(10, 10)
+    dashedLoop.stroke(Path2D.rect(RectF(x: 1.5, y: 1.5, width: 6, height: 6)), Stroke(width: 1, dash: [3, 2]), with: .Solid(Color.black))
+    let loop = dashedLoop.premultipliedImage
+    expect(loop[1, 1].a == 255 && loop[5, 1].a == 0 && loop[4, 4].a == 0)
+}
+
+@test
+fn aDotIsAPixelUnlessItsCapIsButt() {
+    var round = aliasedCanvas(4, 4)
+    round.stroke(polyline([(2.5, 1.5), (2.5, 1.5)]), Stroke(width: 1, cap: .Round), with: .Solid(Color.black))
+    expect(round.premultipliedImage.pixels.filter { $0.a != 0 }.count == 1 && round.premultipliedImage[2, 1].a == 255)
+    var butt = aliasedCanvas(4, 4)
+    butt.stroke(polyline([(2.5, 1.5), (2.5, 1.5)]), Stroke(width: 1), with: .Solid(Color.black))
+    expect(butt.premultipliedImage.pixels.allSatisfy { $0.a == 0 })
+}
+
+@test
+fn anAliasedStrokeIsAsSolidAsItsPaintHoweverNarrow() {
+    var canvas = aliasedCanvas(10, 3)
+    canvas.stroke(polyline([(0, 1.5), (10, 1.5)]), Stroke(width: 0.1), with: .Solid(Color.black))
+    let covered = inked(canvas)
+    for i in 0..<30 {
+        expect(covered[i] == (i >= 10 && i < 20), "pixel \(i)")
+    }
+}
+
+@test
+fn theTransformWidensAStrokeBeyondAPixel() {
+    var hair = aliasedCanvas(12, 12)
+    hair.transform = Matrix3x2(scale: Vector2(2, 2))
+    hair.stroke(polyline([(0, 3.25), (6, 3.25)]), Stroke(width: 0.5), with: .Solid(Color.black))
+    expect(hair.premultipliedImage.pixels.filter { $0.a != 0 }.count == 12)
+    var wide = aliasedCanvas(12, 12)
+    wide.transform = Matrix3x2(scale: Vector2(2, 2))
+    wide.stroke(polyline([(0, 3), (6, 3)]), Stroke(width: 1.5), with: .Solid(Color.black))
+    let rows = inked(wide)
+    for y in 0..<12 {
+        expect(rows[y * 12 + 5] == (y >= 4 && y < 7), "row \(y)")
+    }
+}
+
+@test
+fn anAliasedFillCoversThePixelsWhoseCentresAreInside() {
+    var canvas = aliasedCanvas(20, 20)
+    canvas.fill(Path2D.circle(center: PointF(x: 10, y: 10), radius: 7.3), with: .Solid(Color.black))
+    let covered = inked(canvas)
+    for y in 0..<20 {
+        for x in 0..<20 {
+            let dx = F32(x) + 0.5 - 10
+            let dy = F32(y) + 0.5 - 10
+            let d = (dx * dx + dy * dy).squareRoot()
+            if (d - 7.3).abs() > 0.05 {
+                expect(covered[y * 20 + x] == (d < 7.3), "(\(x), \(y))")
+            }
+        }
+    }
+}
+
+@test
+fn anAliasedFillHonoursTheRule() {
+    var rings = Path2D.circle(center: PointF(x: 8, y: 8), radius: 7)
+    rings.append(Path2D.circle(center: PointF(x: 8, y: 8), radius: 3))
+    var evenOdd = aliasedCanvas(16, 16)
+    evenOdd.fill(rings, with: .Solid(Color.black), rule: .EvenOdd)
+    let img = evenOdd.premultipliedImage
+    expect(img[8, 8].a == 0 && img[8, 2].a == 255 && img[0, 0].a == 0)
+    var nonZero = aliasedCanvas(16, 16)
+    nonZero.fill(rings, with: .Solid(Color.black))
+    expect(nonZero.premultipliedImage[8, 8].a == 255)
+    _ = inked(evenOdd)
+}
+
+@test
+fn anAliasedFillOffTheCanvasOrPastItsSidesIsCut() {
+    var canvas = aliasedCanvas(4, 4)
+    canvas.fill(Path2D.rect(RectF(x: -10, y: -10, width: 11.6, height: 30)), with: .Solid(Color.black))
+    canvas.fill(Path2D.rect(RectF(x: 3.2, y: 2.5, width: 30, height: 0.4)), with: .Solid(Color.black))
+    canvas.fill(Path2D.rect(RectF(x: 20, y: 0, width: 2, height: 2)), with: .Solid(Color.black))
+    expect(inked(canvas) == [true, true, false, false, true, true, false, false, true, true, false, true, true, true, false, false])
+}
+
+@test
+fn aGradientAndAClipColourAnAliasedStroke() {
+    var canvas = aliasedCanvas(10, 2)
+    canvas.clip(Path2D.rect(RectF(x: 0, y: 0, width: 6.4, height: 2)))
+    let fade = Paint.Linear(LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 10, y: 0), stops: [GradientStop(0, Color.red), GradientStop(1, Color.blue)]))
+    canvas.stroke(polyline([(0, 0.5), (10, 0.5)]), Stroke(width: 1), with: fade)
+    let img = canvas.image
+    expect(img[0, 0].a == 255 && img[5, 0].a == 255 && img[6, 0].a == 0 && img[0, 1].a == 0)
+    expect(img[0, 0].r > img[5, 0].r && img[5, 0].b > img[0, 0].b)
+    expect(canvas.clip!.values.allSatisfy { $0 == 0 || $0 == 255 })
+}
+
+@test
+fn anAliasedStrokeOutsideTheCanvasOrItsClipPaintsNothing() {
+    var canvas = aliasedCanvas(8, 8)
+    canvas.stroke(polyline([(-1e9, -5), (1e9, -3)]), Stroke(width: 1), with: .Solid(Color.black))
+    canvas.stroke(polyline([(20, 20), (30, 25)]), Stroke(width: 1), with: .Solid(Color.black))
+    canvas.stroke(polyline([(F32.nan, 1), (5, 1)]), Stroke(width: 1), with: .Solid(Color.black))
+    canvas.clip(Path2D.rect(RectF(x: 0, y: 0, width: 2, height: 2)))
+    canvas.stroke(polyline([(4.5, 4.5), (7.5, 6.5)]), Stroke(width: 1), with: .Solid(Color.black))
+    expect(canvas.premultipliedImage.pixels.allSatisfy { $0.a == 0 })
+}
+
+@test
+fn aLongLineIsDrawnOnlyWhereTheCanvasIs() {
+    var canvas = aliasedCanvas(8, 8)
+    canvas.stroke(polyline([(-1e8, 4.5), (1e8, 4.5)]), Stroke(width: 1), with: .Solid(Color.black))
+    canvas.stroke(polyline([(2.5, -1e8), (2.5, 1e8)]), Stroke(width: 1), with: .Solid(Color.black))
+    let covered = inked(canvas)
+    for y in 0..<8 {
+        for x in 0..<8 {
+            expect(covered[y * 8 + x] == (y == 4 || x == 2), "(\(x), \(y))")
+        }
+    }
+}
+
+@test
+fn saveAndLayersKeepWhetherToAntialias() {
+    var canvas = Canvas(width: 4, height: 1)
+    expect(canvas.antialias)
+    canvas.save()
+    canvas.antialias = false
+    canvas.beginLayer()
+    canvas.antialias = true
+    canvas.endLayer()
+    expect(!canvas.antialias)
+    canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 2.4, height: 1)), with: .Solid(Color.black))
+    canvas.restore()
+    expect(canvas.antialias)
+    canvas.fill(Path2D.rect(RectF(x: 2.4, y: 0, width: 1, height: 1)), with: .Solid(Color.black))
+    expect(canvas.premultipliedImage.pixels.map { $0.a } == [255, 255, 153, 102])
+}
+
+@test
+fn anAliasedMaskIsAllOrNothing() {
+    let mask = Mask(filling: Path2D.circle(center: PointF(x: 4, y: 4), radius: 3.2), width: 8, height: 8, antialias: false)
+    expect(mask.values.allSatisfy { $0 == 0 || $0 == 255 })
+    expect(mask[4, 4] == 255 && mask[0, 0] == 0 && mask[1, 4] == 255 && mask[0, 4] == 0)
+}

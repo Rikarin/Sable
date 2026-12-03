@@ -150,7 +150,9 @@ extension Canvas {
     /// Paints the path's outline as the stroke draws it, moved by
     /// `transform` (which stretches the width with the path). A stroke
     /// narrower than a pixel once moved is drawn a pixel wide, as faint as
-    /// it is narrow.
+    /// it is narrow; aliased (`antialias` false), one a pixel wide or
+    /// narrower is a line of single pixels, as solid as the paint, its
+    /// dashes kept and its joins and caps left out.
     ///
     /// ```sable
     /// var canvas = Canvas(width: 10, height: 10)
@@ -170,6 +172,11 @@ extension Canvas {
         let device = stroke.width * scale
         var half = stroke.width / 2
         var opacity: F32 = 1
+        if !antialias && device <= 1 {
+            hairline(path, stroke, scale, paint)
+            return
+        }
+
         if device < 1 {
             half = 0.5 / scale
             opacity = device
@@ -180,6 +187,177 @@ extension Canvas {
         outliner.add(path, Matrix3x2.identity, userTolerance / 2)
         fill(outliner.path, with: paint, rule: .NonZero, opacity: opacity)
     }
+
+    /// The aliased stroke a pixel wide or narrower: its lines, dashed, drawn
+    /// a pixel at a time, each pixel once.
+    mutating fn hairline(_ path: Path2D, _ stroke: Stroke, _ scale: F32, _ paint: Paint) {
+        let userTolerance = tolerance / maximumScale(transform)
+        var outliner = Outliner(stroke, 0.5 / scale, userTolerance)
+        outliner.centreLine = true
+        outliner.add(path, Matrix3x2.identity, userTolerance / 2)
+        guard var window = pixelWindow(outliner.path, transform, surface.width, surface.height) else { return }
+        if let bounds = clipBounds {
+            guard let inside = window.intersection(bounds) else { return }
+            window = inside
+        }
+
+        raster.reset(window)
+        var plotter = LinePlotter(window, raster.cells)
+        raster.cells = []
+        outliner.path.walk(transform, tolerance, &plotter)
+        raster.cells = plotter.cells
+        if rowCoverage.count < window.width {
+            rowCoverage.append(contentsOf: U8[>..](repeating: 0, count: window.width - rowCoverage.count))
+        }
+
+        let shader = Shader(paint, transform, 1)
+        let stride = window.width + 2
+        for y in 0..<window.height {
+            let lineStart = y * stride
+            for x in 0..<window.width {
+                rowCoverage[x] = raster.cells[lineStart + x] != 0 ? 255 : 0
+                raster.cells[lineStart + x] = 0
+            }
+
+            paintCoverage(window, y, shader)
+        }
+    }
+}
+
+/// The pixels of the device a path's points, moved by the transform, are
+/// in, within the device: none when it misses.
+fn pixelWindow(_ path: Path2D, _ transform: Matrix3x2, _ width: Int, _ height: Int) -> Rect? {
+    if path.points.isEmpty {
+        return none
+    }
+
+    let shift = isTranslation(transform)
+    var box = Extent(moved(path.points[0], transform, shift))
+    for p in path.points {
+        box.add(moved(p, transform, shift))
+    }
+
+    if !(box.minX == box.minX && box.maxX == box.maxX && box.minY == box.minY && box.maxY == box.maxY) {
+        return none
+    }
+
+    let x0 = box.minX <= 0 ? 0 : (box.minX >= F32(width) ? width : Int(box.minX.floor()))
+    let y0 = box.minY <= 0 ? 0 : (box.minY >= F32(height) ? height : Int(box.minY.floor()))
+    let x1 = box.maxX < 0 ? 0 : (box.maxX >= F32(width) ? width : Int(box.maxX.floor()) + 1)
+    let y1 = box.maxY < 0 ? 0 : (box.maxY >= F32(height) ? height : Int(box.maxY.floor()) + 1)
+    if x1 <= x0 || y1 <= y0 {
+        return none
+    }
+
+    return Rect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+}
+
+/// The line sink that marks, in a window's accumulation cells, the pixels
+/// of each line: Bresenham's, between the pixels its ends are in, one
+/// pixel for each step along the longer axis, the other axis's pixel the
+/// nearest to the line (the lower where it is midway). Only the window's
+/// steps are taken, so a line far outside it costs nothing.
+struct LinePlotter {
+    var cells: F32[>..]
+    let left: Int
+    let top: Int
+    let width: Int
+    let height: Int
+    var first: PointF = PointF.zero
+    var last: PointF = PointF.zero
+
+    init(_ window: Rect, _ cells: F32[>..]) {
+        self.cells = cells
+        left = window.x
+        top = window.y
+        width = window.width
+        height = window.height
+    }
+
+    /// Marks the pixels of the line from one point of the device to another.
+    mutating fn plot(_ a: PointF, _ b: PointF) {
+        if !(a.x == a.x && a.y == a.y && b.x == b.x && b.y == b.y) {
+            return
+        }
+
+        let x0 = pixelOf(a.x) - left
+        let y0 = pixelOf(a.y) - top
+        let x1 = pixelOf(b.x) - left
+        let y1 = pixelOf(b.y) - top
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let adx = dx < 0 ? -dx : dx
+        let ady = dy < 0 ? -dy : dy
+        if adx >= ady {
+            if adx == 0 {
+                mark(x0, y0)
+                return
+            }
+
+            // Across: the columns of the line within the window.
+            let lo = x0 < x1 ? (x0 < 0 ? 0 : x0) : (x1 < 0 ? 0 : x1)
+            let far = x0 < x1 ? x1 : x0
+            let hi = far < width ? far : width - 1
+            var x = lo
+            while x <= hi {
+                let k = dx > 0 ? x - x0 : x0 - x
+                mark(x, y0 + nearest(k * dy, adx))
+                x += 1
+            }
+        } else {
+            let lo = y0 < y1 ? (y0 < 0 ? 0 : y0) : (y1 < 0 ? 0 : y1)
+            let far = y0 < y1 ? y1 : y0
+            let hi = far < height ? far : height - 1
+            var y = lo
+            while y <= hi {
+                let k = dy > 0 ? y - y0 : y0 - y
+                mark(x0 + nearest(k * dx, ady), y)
+                y += 1
+            }
+        }
+    }
+
+    /// Marks the pixel of the window, if it is in it.
+    @inline(always)
+    mutating fn mark(_ x: Int, _ y: Int) {
+        if x >= 0 && x < width && y >= 0 && y < height {
+            cells[y * (width + 2) + x] = 1
+        }
+    }
+}
+
+extension LinePlotter: LineSink {
+    mutating fn start(_ point: PointF) {
+        first = point
+        last = point
+    }
+
+    mutating fn line(_ point: PointF) {
+        plot(last, point)
+        last = point
+    }
+
+    mutating fn end(closed: Bool) {
+        if closed {
+            plot(last, first)
+        }
+
+        last = first
+    }
+}
+
+/// The pixel a coordinate of the device is in, as far out as 2^28 either
+/// way, so that a line's steps can be multiplied without overflow.
+fn pixelOf(_ v: F32) -> Int {
+    let limit: F32 = 268_435_456
+    return v <= -limit ? -268_435_456 : (v >= limit ? 268_435_456 : Int(v.floor()))
+}
+
+/// n / d, d positive, rounded to the nearest whole number, halves up.
+fn nearest(_ n: Int, _ d: Int) -> Int {
+    let t = 2 * n + d
+    let q = t / (2 * d)
+    return t < 0 && q * 2 * d != t ? q - 1 : q
 }
 
 /// How much the transform scales an area's side, on average: the square
@@ -239,6 +417,11 @@ struct Outliner {
     /// Whether the contour being taken has had a line, so that a contour
     /// of only a start draws nothing, as SVG's does not.
     var drew: Bool = false
+
+    /// Whether `path` is to be the contours' lines, dashed, rather than
+    /// their outlines: open pieces, and closed contours closed, a dot a
+    /// line of no length where the cap is not butt.
+    var centreLine: Bool = false
 
     init(_ stroke: Stroke, _ half: F32, _ tolerance: F32) {
         cap = stroke.cap
@@ -386,6 +569,14 @@ struct Outliner {
     mutating fn outlineOpen(_ pts: Vector2[>..], _ facing: Vector2) {
         var line = distinct(pts)
         let n = line.count
+        if centreLine {
+            if n > 1 || cap != .Butt {
+                centre(line, false)
+            }
+
+            return
+        }
+
         if n == 1 {
             if cap == .Butt {
                 return
@@ -418,6 +609,11 @@ struct Outliner {
     /// side round the other way; or the pieces of it.
     mutating fn outlineClosed() {
         var line = distinct(points)
+        if centreLine {
+            centre(line, true)
+            return
+        }
+
         if line.count == 1 {
             outlineOpen(line, Vector2(1, 0))
             return
@@ -624,6 +820,22 @@ struct Outliner {
         for i in 1..<count {
             let a = begin + step * F32(i)
             linePoint(center + Vector2(F32.cos(a), F32.sin(a)) * half)
+        }
+    }
+
+    /// The contour's lines, as they are: a line of no length for one point.
+    mutating fn centre(_ line: Vector2[>..], _ closed: Bool) {
+        path.moveTo(PointF(line[0]))
+        if line.count == 1 {
+            path.lineTo(PointF(line[0]))
+        }
+
+        for i in 1..<line.count {
+            path.lineTo(PointF(line[i]))
+        }
+
+        if closed {
+            path.close()
         }
     }
 

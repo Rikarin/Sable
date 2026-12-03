@@ -7,7 +7,9 @@ import Sable.Math.Geometry
 // a row at a time into coverage, the fill rule applied to the sum of the
 // signed areas (as FreeType's and AGG's are). A pixel no edge crosses is
 // exact for either rule; one that an edge crosses is the area to the
-// edge's right, exact for a single edge.
+// edge's right, exact for a single edge. Aliased, each line adds its
+// direction to the first pixel of each row whose centre is right of it, so
+// that the running sum is the winding number at the pixels' centres.
 
 /// Which points a path fills, from its winding number there: how many times
 /// its contours go round the point, down counted one way and up the other.
@@ -38,6 +40,9 @@ struct Rasterizer {
     var top: Int = 0
     var width: Int = 0
     var height: Int = 0
+
+    /// Whether a pixel is covered by its centre alone, not by its area.
+    var aliased: Bool = false
 
     /// Where the last contour's lines started and are, in the window.
     var first: PointF = PointF.zero
@@ -122,6 +127,11 @@ struct Rasterizer {
             return
         }
 
+        if aliased {
+            sample(ax, ay, bx, by)
+            return
+        }
+
         let down = ay < by
         let dir: F32 = down ? 1 : -1
         let x0 = down ? ax : bx
@@ -198,6 +208,33 @@ struct Rasterizer {
             }
 
             x = xnext
+            row += 1
+        }
+    }
+
+    /// Adds the line's direction, downward positive, to the first pixel of
+    /// each row whose centre is on or right of it: rows whose centres are
+    /// from its top, included, to its bottom, not.
+    mutating fn sample(_ ax: F32, _ ay: F32, _ bx: F32, _ by: F32) {
+        let down = ay < by
+        let dir: F32 = down ? 1 : -1
+        let x0 = down ? ax : bx
+        let y0 = down ? ay : by
+        let x1 = down ? bx : ax
+        let y1 = down ? by : ay
+        let fh = F32(height)
+        let top = y0 - 0.5
+        let bottom = y1 - 0.5
+        let rowFirst = top <= 0 ? 0 : (top >= fh ? height : Int(top.ceiling()))
+        let rowEnd = bottom <= 0 ? 0 : (bottom >= fh ? height : Int(bottom.ceiling()))
+        let dxdy = (x1 - x0) / (y1 - y0)
+        let maxX = F32(width)
+        let stride = width + 2
+        var row = rowFirst
+        while row < rowEnd {
+            let x = x0 + (F32(row) + 0.5 - y0) * dxdy - 0.5
+            let column = x <= 0 ? 0 : (x >= maxX ? width : Int(x.ceiling()))
+            cells[row * stride + column] += dir
             row += 1
         }
     }
@@ -284,11 +321,14 @@ fn deviceWindow(_ path: Path2D, _ transform: Matrix3x2, _ width: Int, _ height: 
 }
 
 /// How much of each pixel a path covers, 0 to 255: the anti-aliased area
-/// that a fill paints, of which a clip is made.
+/// that a fill paints, of which a clip is made. Aliased, a pixel is all
+/// covered or not at all, as its centre is inside or not.
 ///
 /// ```sable
 /// let half = Mask(filling: Path2D.rect(RectF(x: 0, y: 0, width: 2.5, height: 1)), width: 4, height: 1)
 /// assert(half.values == [255, 255, 128, 0])
+/// let crisp = Mask(filling: Path2D.rect(RectF(x: 0, y: 0, width: 2.4, height: 1)), width: 4, height: 1, antialias: false)
+/// assert(crisp.values == [255, 255, 0, 0])
 /// ```
 @derive(Equatable, Debug)
 public struct Mask {
@@ -310,12 +350,14 @@ public struct Mask {
     }
 
     /// The coverage of the path, moved by the transform, under the rule, its
-    /// curves made lines within `tolerance` of a pixel.
-    public init(filling path: Path2D, width: Int, height: Int, rule: FillRule = .NonZero, transform: Matrix3x2 = Matrix3x2.identity, tolerance: F32 = 0.02) {
+    /// curves made lines within `tolerance` of a pixel: of each pixel's
+    /// area, or of its centre alone where `antialias` is false.
+    public init(filling path: Path2D, width: Int, height: Int, rule: FillRule = .NonZero, transform: Matrix3x2 = Matrix3x2.identity, tolerance: F32 = 0.02, antialias: Bool = true) {
         self.init(width: width, height: height)
         guard let window = deviceWindow(path, transform, width, height) else { return }
         var raster = Rasterizer()
         raster.reset(window)
+        raster.aliased = !antialias
         raster.add(path, transform, tolerance)
         var row = U8[>..](repeating: 0, count: window.width)
         for y in 0..<window.height {

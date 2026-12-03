@@ -858,6 +858,22 @@ public sealed class SilParser {
 
         if (Current is { Kind: TokenKind.Global, Text: "sil_unowned" }) {
             Next();
+            // '@sil_unowned(unsafe) Node' or '... Node?': an uncounted address.
+            if (Current.Text == "(") {
+                Next();
+                if (Current.Text != "unsafe") {
+                    throw Error("@sil_unowned(...) is '(unsafe)'");
+                }
+
+                Next();
+                Expect(")");
+                return ParseTypeBody() switch {
+                    ClassType unsafeReferent => new UnownedStorageType(unsafeReferent, isUnsafe: true),
+                    EnumType optional when TypeMetadata.OptionalPayload(optional) is ClassType payload => new UnownedStorageType(payload, isUnsafe: true, optional),
+                    _ => throw Error("@sil_unowned(unsafe) needs a class or an optional of one"),
+                };
+            }
+
             return ParseTypeBody() is ClassType referent
                 ? new UnownedStorageType(referent)
                 : throw Error("@sil_unowned needs a class");

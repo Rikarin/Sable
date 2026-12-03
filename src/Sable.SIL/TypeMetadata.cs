@@ -304,6 +304,8 @@ public sealed class TypeMetadata {
     /// <summary>What a field holds, as the runtime's <c>SABLE_FIELD_*</c> says: what the leak report follows.</summary>
     public static int FieldKind(SilType type) =>
         type switch {
+            // An unsafe unowned reference is an address the leak report does not follow.
+            UnownedStorageType { IsUnsafe: true } => 0,
             WeakStorageType or UnownedStorageType => 3,
             ClassType or ArrayType => 1,
             EnumType enumType when TypeLayout.IsNullable(enumType) => 1,
@@ -327,6 +329,7 @@ public sealed class TypeMetadata {
             FunctionType function => FunctionName(function),
             AddressType address => "inout " + DisplayName(address.Pointee),
             WeakStorageType weak => "weak " + DisplayName(weak.Optional),
+            UnownedStorageType { IsUnsafe: true } unsafeUnowned => "unowned(unsafe) " + DisplayName(unsafeUnowned.Value),
             UnownedStorageType unowned => "unowned " + DisplayName(unowned.Referent),
             NominalType { DisplayName: { } written } => written,
             _ when type == SilType.Metadata => "Type",

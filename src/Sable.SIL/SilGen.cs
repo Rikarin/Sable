@@ -4699,6 +4699,9 @@ public sealed partial class SilGen {
         (kind, type) switch {
             (ReferenceKind.Weak, EnumType optional) => new WeakStorageType(optional),
             (ReferenceKind.Unowned, ClassType referent) => new UnownedStorageType(referent),
+            (ReferenceKind.UnownedUnsafe, ClassType referent) => new UnownedStorageType(referent, isUnsafe: true),
+            (ReferenceKind.UnownedUnsafe, EnumType optional) when TypeMetadata.OptionalPayload(optional) is ClassType referent
+                => new UnownedStorageType(referent, isUnsafe: true, optional),
             _ => type,
         };
 
@@ -4712,7 +4715,7 @@ public sealed partial class SilGen {
             return value;
         }
 
-        var made = emit(field is WeakStorageType ? new WeakCopyValueInst(value) : new UnownedCopyValueInst(value));
+        var made = emit(field is WeakStorageType ? new WeakCopyValueInst(value) : new UnownedCopyValueInst(value, field as UnownedStorageType));
         emit(new DestroyValueInst(value));
         return made;
     }

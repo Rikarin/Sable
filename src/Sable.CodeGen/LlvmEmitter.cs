@@ -1502,6 +1502,11 @@ public sealed partial class LlvmEmitter {
             return;
         }
 
+        // An unsafe unowned reference is an address: nothing to count, copy or visit.
+        if (type is UnownedStorageType { IsUnsafe: true }) {
+            return;
+        }
+
         // A weak or unowned reference keeps nothing alive.
         if (type is WeakStorageType or UnownedStorageType) {
             // But another thread may read it, and retain the object: an unowned
@@ -4149,6 +4154,28 @@ public sealed partial class LlvmEmitter {
                     _names[weak] = WeakOptional((EnumType)weak.Type, target);
                     return;
                 }
+
+                // An unsafe one is the address, uncounted; read, the object retained.
+                case UnownedCopyValueInst { Storage.IsUnsafe: true } unsafeCopy:
+                    _names[unsafeCopy] = Name(unsafeCopy.Value);
+                    return;
+
+                case StrongCopyUnownedValueInst { Value.Type: UnownedStorageType { IsUnsafe: true } } unsafeRead:
+                    _names[unsafeRead] = Name(unsafeRead.Value);
+                    Own(true, unsafeRead.Type, _names[unsafeRead]);
+                    return;
+
+                case LoadUnownedInst { Address.Type: AddressType { Pointee: UnownedStorageType { IsUnsafe: true } } } unsafeLoad: {
+                    var name = Fresh();
+                    _names[unsafeLoad] = name;
+                    Line($"{name} = load ptr, ptr {Name(unsafeLoad.Address)}");
+                    Own(true, unsafeLoad.Type, name);
+                    return;
+                }
+
+                case StoreUnownedInst { Address.Type: AddressType { Pointee: UnownedStorageType { IsUnsafe: true } } } unsafeStore:
+                    Line($"store ptr {Name(unsafeStore.Value)}, ptr {Name(unsafeStore.Address)}");
+                    return;
 
                 // A struct's unowned field as a value is the object, its unowned count raised.
                 case UnownedCopyValueInst unowned: {

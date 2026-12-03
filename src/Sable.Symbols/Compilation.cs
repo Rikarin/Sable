@@ -1252,7 +1252,7 @@ public sealed partial class Compilation {
             SetterAccessibility = SetterAccessibilityOf(declaration.Modifiers),
             IsLazy = declaration.Modifiers.Any(SyntaxKind.LazyKeyword),
             ReferenceKind = declaration.Modifiers.Any(SyntaxKind.WeakKeyword) ? ReferenceKind.Weak
-                : declaration.Modifiers.Any(SyntaxKind.UnownedKeyword) ? ReferenceKind.Unowned
+                : declaration.Modifiers.Any(SyntaxKind.UnownedKeyword) ? (IsUnsafeUnowned(declaration.Modifiers) ? ReferenceKind.UnownedUnsafe : ReferenceKind.Unowned)
                 : ReferenceKind.Strong,
             IsComputed = declaration.Accessors is not null,
             // 'var value: T { async get }': reading it is awaited.
@@ -2364,4 +2364,16 @@ public sealed partial class Compilation {
             QualifiedNameSyntax qualified => $"{NameOf(qualified.Left)}.{qualified.Right.Identifier.Text}",
             _ => string.Empty,
         };
+
+    /// <summary>Whether the modifiers say <c>unowned(unsafe)</c>, not plain or <c>(safe)</c>.</summary>
+    static bool IsUnsafeUnowned(SyntaxTokenList modifiers) {
+        var tokens = modifiers.ToList();
+        for (var i = 0; i + 2 < tokens.Count; i++) {
+            if (tokens[i].Kind == SyntaxKind.UnownedKeyword && tokens[i + 1].Kind == SyntaxKind.OpenParenToken && tokens[i + 2].Kind == SyntaxKind.UnsafeKeyword) {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }

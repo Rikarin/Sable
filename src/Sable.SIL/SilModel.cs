@@ -461,11 +461,24 @@ public sealed class WeakStorageType(EnumType optional) : SilType {
 ///     <c>@sil_unowned Node</c>: what an <c>unowned</c> field holds — a
 ///     reference that does not keep its object alive; reading it with
 ///     <c>load_unowned</c> once the object is gone traps.
+///     <c>@sil_unowned(unsafe) Node</c>, or of <c>Node?</c>: what an
+///     <c>unowned(unsafe)</c> field holds — the object's address alone, never
+///     counted or checked, so trivial; read, the object is retained.
 /// </summary>
-public sealed class UnownedStorageType(ClassType referent) : SilType {
+public sealed class UnownedStorageType(ClassType referent, bool isUnsafe = false, EnumType? optional = null) : SilType {
     public ClassType Referent { get; } = referent;
-    public override bool IsTrivial => false;
-    public override string ToString() => $"@sil_unowned {Referent}";
+
+    /// <summary>Whether it is <c>unowned(unsafe)</c>: an address, counted by nothing.</summary>
+    public bool IsUnsafe { get; } = isUnsafe;
+
+    /// <summary>For an unsafe one, the optional it reads as, or null for the class.</summary>
+    public EnumType? Optional { get; } = optional;
+
+    /// <summary>What it reads as: the class, or the optional.</summary>
+    public SilType Value => Optional is null ? Referent : Optional;
+
+    public override bool IsTrivial => IsUnsafe;
+    public override string ToString() => IsUnsafe ? $"@sil_unowned(unsafe) {Value}" : $"@sil_unowned {Referent}";
 }
 
 /// <summary><c>(Int, Bool)</c>: a tuple, laid out inline. The empty tuple is <see cref="SilType.Unit" />.</summary>
@@ -1362,7 +1375,7 @@ public sealed class StoreWeakInst(SilValue value, SilValue address) : SilInstruc
 /// <summary><c>load_unowned %0</c>: the object an unowned reference holds, retained; a trap if it is gone.</summary>
 public sealed class LoadUnownedInst(SilValue address) : SilInstruction(address) {
     public SilValue Address => Operands[0];
-    public override SilType Type => ((Address.Type as AddressType)?.Pointee as UnownedStorageType)?.Referent ?? SilType.Unit; // the verifier rejects the rest
+    public override SilType Type => ((Address.Type as AddressType)?.Pointee as UnownedStorageType)?.Value ?? SilType.Unit; // the verifier rejects the rest
     public override string Opcode => "load_unowned";
 }
 
@@ -1386,9 +1399,13 @@ public sealed class WeakCopyValueInst(SilValue value) : SilInstruction(value) {
 }
 
 /// <summary><c>unowned_copy_value %0</c>: an object held unowned, as a value — what a struct's <c>unowned</c> field holds — borrowing it.</summary>
-public sealed class UnownedCopyValueInst(SilValue value) : SilInstruction(value) {
+public sealed class UnownedCopyValueInst(SilValue value, UnownedStorageType? storage = null) : SilInstruction(value) {
     public SilValue Value => Operands[0];
-    public override SilType Type => Value.Type is ClassType referent ? new UnownedStorageType(referent) : Value.Type;
+
+    /// <summary>The storage it makes, when it is not the class's counted one: an unsafe one's.</summary>
+    public UnownedStorageType? Storage { get; } = storage;
+
+    public override SilType Type => Storage ?? (Value.Type is ClassType referent ? new UnownedStorageType(referent) : Value.Type);
     public override string Opcode => "unowned_copy_value";
 }
 
@@ -1402,7 +1419,7 @@ public sealed class StrongCopyWeakValueInst(SilValue value) : SilInstruction(val
 /// <summary><c>strong_copy_unowned_value %0</c>: the object an unowned value holds, retained; a trap if it is gone.</summary>
 public sealed class StrongCopyUnownedValueInst(SilValue value) : SilInstruction(value) {
     public SilValue Value => Operands[0];
-    public override SilType Type => (Value.Type as UnownedStorageType)?.Referent ?? Value.Type;
+    public override SilType Type => (Value.Type as UnownedStorageType)?.Value ?? Value.Type;
     public override string Opcode => "strong_copy_unowned_value";
 }
 

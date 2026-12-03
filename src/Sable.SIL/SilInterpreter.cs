@@ -442,6 +442,20 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
     HeapString Text(object? value) => Alive((HeapString)value!);
 
+    /// <summary>
+    ///     What an unsafe unowned reference reads as: the object (or the
+    ///     optional of it), retained. One that is gone traps here, where
+    ///     natively reading it is undefined.
+    /// </summary>
+    object? UnsafeUnowned(SilType type, object? held) {
+        if ((held is EnumValue optional ? optional.Payload : held) is HeapObject target && (target.Deinited || target.Freed)) {
+            throw new SilTrap("read an unowned(unsafe) reference to an object that is gone");
+        }
+
+        Retain(type, held);
+        return held;
+    }
+
     /// <summary>A copy of a value: every reference it holds retained.</summary>
     void Retain(SilType type, object? value) {
         if (value is null || type.IsTrivial) {
@@ -1184,6 +1198,25 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                         values[weak] = entry;
                         break;
                     }
+
+                    // An unsafe one is the value itself, counted by nothing; read, it is
+                    // retained, and reading an object that is gone traps here, as
+                    // natively it would be undefined.
+                    case UnownedCopyValueInst { Storage.IsUnsafe: true } unsafeCopy:
+                        values[unsafeCopy] = Get(unsafeCopy.Value);
+                        break;
+
+                    case StrongCopyUnownedValueInst { Value.Type: UnownedStorageType { IsUnsafe: true } } unsafeRead:
+                        values[unsafeRead] = UnsafeUnowned(unsafeRead.Type, Get(unsafeRead.Value));
+                        break;
+
+                    case LoadUnownedInst { Address.Type: AddressType { Pointee: UnownedStorageType { IsUnsafe: true } } } unsafeLoad:
+                        values[unsafeLoad] = UnsafeUnowned(unsafeLoad.Type, ((IReference)Get(unsafeLoad.Address)!).Get());
+                        break;
+
+                    case StoreUnownedInst { Address.Type: AddressType { Pointee: UnownedStorageType { IsUnsafe: true } } } unsafeStore:
+                        ((IReference)Get(unsafeStore.Address)!).Set(Get(unsafeStore.Value));
+                        break;
 
                     case UnownedCopyValueInst unowned: {
                         var held = (HeapObject)Get(unowned.Value)!;

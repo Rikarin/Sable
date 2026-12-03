@@ -302,7 +302,77 @@ public sealed class WeakTests {
         Assert.StartsWith("fatal error: read an unowned reference to an object that is gone\n", execution.Stderr, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    ///     <c>unowned(unsafe)</c> holds an object's address, counted and
+    ///     checked by nothing, and may be optional: a node holds its parent so,
+    ///     the parent goes as its last strong reference does though children
+    ///     still name it, and nothing of an unowned count is emitted for it.
+    /// </summary>
+    [Fact]
+    public void AnUnsafeUnownedReferenceIsAnAddressCountedByNothing() {
+        const string source = """
+                              module Test
+
+                              final class Node {
+                                  let name: String
+                                  unowned(unsafe) let parent: Node?
+                                  unowned(unsafe) var last: Node?
+                                  var children: Node[>..] = []
+
+                                  init(_ name: String, _ parent: Node?) {
+                                      self.name = name
+                                      self.parent = parent
+                                      self.last = none
+                                  }
+
+                                  fn add(_ name: String) -> Node {
+                                      let child = Node(name, self)
+                                      children.append(child)
+                                      last = child
+                                      return child
+                                  }
+
+                                  deinit {
+                                      print(name + " gone")
+                                  }
+                              }
+
+                              struct Handle {
+                                  let root: Node
+                                  unowned(unsafe) let at: Node
+                                  unowned(unsafe) let maybe: Node?
+                              }
+
+                              fn path(_ handle: Handle) -> String {
+                                  var names = handle.at.name
+                                  var up = handle.at.parent
+                                  while let node = up {
+                                      names += " " + node.name
+                                      up = node.parent
+                                  }
+
+                                  return names
+                              }
+
+                              @main
+                              fn main() {
+                                  let root = Node("root", none)
+                                  let b = root.add("a").add("b")
+                                  let handle = Handle { root: root, at: b, maybe: none }
+                                  let copy = handle
+                                  print(path(copy))
+                                  print("\(root.parent == none) \(copy.maybe == none) \(root.last!.name)")
+                              }
+                              """;
+        Assert.Equal("b a root\ntrue true a\nroot gone\na gone\nb gone\n", AssertAgree(source).Stdout);
+        var compiled = Pipeline.Compile(new SourceText(source, "test.sb"));
+        Assert.Contains("@sil_unowned(unsafe) Optional$Test.Node", SilPrinter.Print(compiled.Sil!), StringComparison.Ordinal);
+        Assert.DoesNotContain("call void @sable_unowned_", compiled.LlvmIr!, StringComparison.Ordinal);
+    }
+
     [Theory]
+    [InlineData("class C {}\nclass D { unowned var c: C? }", "an optional one is 'unowned(unsafe)' or 'weak'")]
+    [InlineData("class D { unowned(unsafe) var n: Int }", "'unowned(unsafe)' needs a class type or an optional one")]
     [InlineData("class C {}\nclass D { weak let c: C? }", "'weak' needs a 'var'")]
     [InlineData("class C {}\nclass D { weak var c: C }", "'weak' needs a 'var' of an optional class type")]
     [InlineData("class D { unowned var n: Int }", "'unowned' needs a class type")]

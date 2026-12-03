@@ -765,6 +765,16 @@ public sealed partial class SemanticModel {
                     ErrorCode.ERR_UnownedNeedsClass,
                     span,
                     $"'unowned' needs a class type; '{field.Name}' is '{field.Type.ToDisplayString()}'"
+                    + (field.Type is OptionalTypeSymbol { UnderlyingType.TypeKind: TypeKind.Class } ? " (an optional one is 'unowned(unsafe)' or 'weak')" : "")
+                ));
+                break;
+
+            // 'unowned(unsafe)' is an address: of a class, or none.
+            case ReferenceKind.UnownedUnsafe when field.Type.TypeKind != TypeKind.Class && field.Type is not OptionalTypeSymbol { UnderlyingType.TypeKind: TypeKind.Class }:
+                _diagnostics.Add(Diagnostic.Error(
+                    ErrorCode.ERR_UnownedNeedsClass,
+                    span,
+                    $"'unowned(unsafe)' needs a class type or an optional one; '{field.Name}' is '{field.Type.ToDisplayString()}'"
                 ));
                 break;
         }

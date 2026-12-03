@@ -1,0 +1,773 @@
+module Sable.Serialize.Xml
+
+import Sable.Serialize
+
+// The document every XmlDecoder of it reads: its UTF-8 bytes, checked
+// once by an XmlReader, so that an element, an attribute or text is found
+// where it lies by stepping over what is before it, with no tree of the
+// document made. A document with a DOCTYPE, whose entities and default
+// attributes only a reader knows, is read as a tree and written again
+// without one first.
+final class XmlSource {
+    var bytes: U8[>..]
+
+    // Where the root element starts.
+    var root: Int = 0
+
+    // The elements of xsi:nil="true", by where each starts, in order.
+    var nils: Int[>..] = []
+
+    // For each depth: the element whose children were last looked for
+    // there, where those children start as far as they have been found,
+    // and whether that is all of them.
+    var parents: Int[>..] = []
+    var children: Int[>..][>..] = []
+    var complete: Bool[>..] = []
+
+    // For each depth: the element last read there as a struct, map or
+    // sequence, and the key or index it was found by, which a path names
+    // it by.
+    var stepAt: Int[>..] = []
+    var stepKey: String?[>..] = []
+    var stepIndex: Int[>..] = []
+
+    // Where text with references is replaced before it is made a string.
+    var scratch: U8[>..] = []
+
+    init(_ bytes: consuming U8[>..]) {
+        self.bytes = move bytes
+    }
+
+    // The document the bytes are, checked; an error if it is not
+    // well-formed. The bytes are the text's, UTF-8.
+    static fn checked(_ bytes: consuming U8[>..], _ options: XmlOptions) throws(XmlError) -> XmlSource {
+        let reader = XmlReader(utf8: move bytes, options)
+        var root = -1
+        var nils: Int[>..] = []
+        while let kind = try reader.next() {
+            if kind == .StartElement {
+                if root < 0 {
+                    root = reader.nodeStart
+                }
+
+                if !reader.attributeNames.isEmpty && reader.attribute("nil", namespace: xmlNamespaceXsi) == "true" {
+                    nils.append(reader.nodeStart)
+                }
+            }
+        }
+
+        if reader.sawDocumentType {
+            // Its entities replaced and its defaults written out.
+            let document = try XmlDocument.read(from: XmlReader(xmlString(reader.bytes), options))
+            var printed: U8[>..] = []
+            printed.append(utf8: try Xml.print(document.root))
+            return try XmlSource.checked(move printed, options)
+        }
+
+        let source = XmlSource(reader.takeBytes())
+        source.root = root
+        source.nils = nils
+        return source
+    }
+
+    // The bytes, none left.
+    fn takeBytes() -> U8[>..] {
+        let taken = bytes
+        bytes = []
+        return taken
+    }
+
+    // ---- Stepping over ---------------------------------------------------
+
+    fn isSpace(_ b: U8) -> Bool {
+        return b == 0x20 || b == 0x0A || b == 0x09 || b == 0x0D
+    }
+
+    // The next '<' from 'i' on.
+    fn markup(_ i: Int) -> Int {
+        var at = i
+        while bytes[at] != 0x3C {
+            at += 1
+        }
+
+        return at
+    }
+
+    // The '>' that ends the tag at 'i', past any in a quoted value.
+    fn tagEnd(_ i: Int) -> Int {
+        var at = i + 1
+        var quote: U8 = 0
+        while true {
+            let b = bytes[at]
+            if quote != 0 {
+                if b == quote {
+                    quote = 0
+                }
+            } else if b == 0x22 || b == 0x27 {
+                quote = b
+            } else if b == 0x3E {
+                return at
+            }
+
+            at += 1
+        }
+    }
+
+    // Past the comment, CDATA section or processing instruction at 'i';
+    // -1 for a tag.
+    fn otherEnd(_ i: Int) -> Int {
+        let c = bytes[i + 1]
+        if c == 0x21 {
+            if bytes[i + 2] == 0x5B {
+                return xmlFind(bytes, i + 9, 0x5D, 0x5D, 0x3E) + 3
+            }
+
+            return xmlFind(bytes, i + 4, 0x2D, 0x2D, 0x3E) + 3
+        }
+
+        if c == 0x3F {
+            return xmlFind(bytes, i + 2, 0x3F, 0x3E, 0) + 2
+        }
+
+        return -1
+    }
+
+    // Whether the start tag at 'i' is of an empty element, '<a/>'; its end.
+    fn isEmptyTag(_ end: Int) -> Bool {
+        return bytes[end - 1] == 0x2F
+    }
+
+    // Past the element at 'i', its end tag and all.
+    fn elementEnd(_ i: Int) -> Int {
+        let end = tagEnd(i)
+        if isEmptyTag(end) {
+            return end + 1
+        }
+
+        var depth = 1
+        var at = end + 1
+        while true {
+            at = markup(at)
+            let other = otherEnd(at)
+            if other >= 0 {
+                at = other
+                continue
+            }
+
+            let close = tagEnd(at)
+            if bytes[at + 1] == 0x2F {
+                depth -= 1
+                if depth == 0 {
+                    return close + 1
+                }
+            } else if !isEmptyTag(close) {
+                depth += 1
+            }
+
+            at = close + 1
+        }
+    }
+
+    // The first element from 'i' on, among an element's content, or -1 at
+    // the end of that element.
+    fn elementFrom(_ i: Int) -> Int {
+        var at = i
+        while true {
+            at = markup(at)
+            let other = otherEnd(at)
+            if other < 0 {
+                return bytes[at + 1] == 0x2F ? -1 : at
+            }
+
+            at = other
+        }
+    }
+
+    // The first child element of the element at 'i', or -1.
+    fn firstChild(_ i: Int) -> Int {
+        let end = tagEnd(i)
+        return isEmptyTag(end) ? -1 : elementFrom(end + 1)
+    }
+
+    // The element after the one at 'i' in the same element, or -1.
+    fn nextSibling(_ i: Int) -> Int {
+        return elementFrom(elementEnd(i))
+    }
+
+    fn childCount(_ i: Int) -> Int {
+        var count = 0
+        var child = firstChild(i)
+        while child >= 0 {
+            count += 1
+            child = nextSibling(child)
+        }
+
+        return count
+    }
+
+    // ---- Names -----------------------------------------------------------
+
+    fn nameEnd(_ i: Int) -> Int {
+        var at = i + 1
+        while true {
+            let b = bytes[at]
+            if isSpace(b) || b == 0x2F || b == 0x3E || b == 0x3D {
+                return at
+            }
+
+            at += 1
+        }
+    }
+
+    // Where the local name of the element at 'i' starts, after its prefix.
+    fn localStart(_ i: Int, _ end: Int) -> Int {
+        for j in (i + 1)..<end {
+            if bytes[j] == 0x3A {
+                return j > i + 1 ? j + 1 : i + 1
+            }
+        }
+
+        return i + 1
+    }
+
+    fn localName(_ i: Int) -> String {
+        let end = nameEnd(i)
+        return xmlString(bytes[localStart(i, end)..<end])
+    }
+
+    // Whether the bytes from one offset to another are those of the text
+    // from 'from' on.
+    fn equals(_ start: Int, _ end: Int, _ text: String, from: Int) -> Bool {
+        if end - start != text.utf8Count - from {
+            return false
+        }
+
+        let utf8 = text.utf8
+        for i in 0..<(end - start) {
+            if bytes[start + i] != utf8[from + i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // The first child element of the parent at 'depth' - 1 whose local
+    // name is the key, or -1; the children found are kept for the next
+    // key, as a struct's fields are asked for one after another.
+    fn find(_ key: String, in parent: Int, depth: Int) -> Int {
+        while parents.count <= depth {
+            parents.append(-1)
+            children.append([])
+            complete.append(false)
+        }
+
+        if parents[depth] != parent {
+            parents[depth] = parent
+            children[depth].removeAll(keepingCapacity: true)
+            complete[depth] = false
+        }
+
+        var i = 0
+        while true {
+            if i == children[depth].count {
+                if complete[depth] {
+                    return -1
+                }
+
+                let next = i == 0 ? firstChild(parent) : nextSibling(children[depth][i - 1])
+                if next < 0 {
+                    complete[depth] = true
+                    return -1
+                }
+
+                children[depth].append(next)
+            }
+
+            let child = children[depth][i]
+            let end = nameEnd(child)
+            if equals(localStart(child, end), end, key, from: 0) {
+                return child
+            }
+
+            i += 1
+        }
+    }
+
+    // ---- Attributes ------------------------------------------------------
+
+    // Where the value of the attribute named (the name from 'from' on) in
+    // the start tag at 'i' starts, past its quote, or -1.
+    fn attribute(_ i: Int, _ name: String, from: Int) -> Int {
+        var at = nameEnd(i)
+        while true {
+            while isSpace(bytes[at]) {
+                at += 1
+            }
+
+            let b = bytes[at]
+            if b == 0x3E || b == 0x2F {
+                return -1
+            }
+
+            let start = at
+            let end = nameEnd(at - 1)
+            at = end
+            while bytes[at] != 0x22 && bytes[at] != 0x27 {
+                at += 1
+            }
+
+            let value = at + 1
+            at = valueEnd(value)
+            if equals(start, end, name, from: from) {
+                return value
+            }
+
+            at += 1
+        }
+    }
+
+    // The closing quote of the value that starts at 'value'.
+    fn valueEnd(_ value: Int) -> Int {
+        let quote = bytes[value - 1]
+        var at = value
+        while bytes[at] != quote {
+            at += 1
+        }
+
+        return at
+    }
+
+    // Whether the start tag at 'i' has an attribute that is not a namespace
+    // declaration.
+    fn hasAttributes(_ i: Int) -> Bool {
+        var at = nameEnd(i)
+        while true {
+            while isSpace(bytes[at]) {
+                at += 1
+            }
+
+            let b = bytes[at]
+            if b == 0x3E || b == 0x2F {
+                return false
+            }
+
+            let start = at
+            let end = nameEnd(at - 1)
+            if !(equals(start, end, "xmlns", from: 0) || end - start > 6 && equals(start, start + 6, "xmlns:", from: 0)) {
+                return true
+            }
+
+            at = end
+            while bytes[at] != 0x22 && bytes[at] != 0x27 {
+                at += 1
+            }
+
+            at = valueEnd(at + 1) + 1
+        }
+    }
+
+    // The attribute's value, its references replaced and its white space
+    // made spaces, or none.
+    fn attributeText(_ i: Int, _ name: String, from: Int) -> String? {
+        let value = attribute(i, name, from: from)
+        if value < 0 {
+            return none
+        }
+
+        let end = valueEnd(value)
+        for at in value..<end {
+            let b = bytes[at]
+            if b == 0x26 || b == 0x0D || b == 0x0A || b == 0x09 {
+                scratch.removeAll(keepingCapacity: true)
+                appendDecoded(value, end, attribute: true)
+                return xmlString(scratch[0..<scratch.count])
+            }
+        }
+
+        return xmlString(bytes[value..<end])
+    }
+
+    // The bounds of the attribute's value when nothing in it is replaced,
+    // its white space at either end left out; (-1, -1) otherwise.
+    fn plainAttribute(_ i: Int, _ name: String, from: Int) -> (Int, Int) {
+        let value = attribute(i, name, from: from)
+        if value < 0 {
+            return (-1, -1)
+        }
+
+        let end = valueEnd(value)
+        for at in value..<end {
+            if bytes[at] == 0x26 {
+                return (-1, -1)
+            }
+        }
+
+        return trim(value, end)
+    }
+
+    // ---- Text ------------------------------------------------------------
+
+    fn isWhite(_ start: Int, _ end: Int) -> Bool {
+        for at in start..<end {
+            if !isSpace(bytes[at]) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    fn trim(_ start: Int, _ end: Int) -> (Int, Int) {
+        var from = start
+        var to = end
+        while from < to && isSpace(bytes[from]) {
+            from += 1
+        }
+
+        while to > from && isSpace(bytes[to - 1]) {
+            to -= 1
+        }
+
+        return (from, to)
+    }
+
+    // The bounds of the text of the element at 'i' when it is one run with
+    // nothing in it to replace, white space between markup left out, as the
+    // reader leaves it out; (0, 0) when there is none, and (-1, -1) when it
+    // is more than that or the element holds elements.
+    fn plainText(_ i: Int) -> (Int, Int) {
+        let end = tagEnd(i)
+        if isEmptyTag(end) {
+            return (0, 0)
+        }
+
+        var start = -1
+        var stop = 0
+        var at = end + 1
+        while true {
+            let run = at
+            var plain = true
+            var b = bytes[at]
+            while b != 0x3C {
+                plain = plain && b != 0x26 && b != 0x0D
+                at += 1
+                b = bytes[at]
+            }
+
+            if at > run && !isWhite(run, at) {
+                if start >= 0 || !plain {
+                    return (-1, -1)
+                }
+
+                start = run
+                stop = at
+            }
+
+            let c = bytes[at + 1]
+            if c == 0x2F {
+                return start >= 0 ? (start, stop) : (0, 0)
+            }
+
+            if c == 0x21 && bytes[at + 2] == 0x5B {
+                return (-1, -1)
+            }
+
+            let other = otherEnd(at)
+            if other < 0 {
+                return (-1, -1)
+            }
+
+            at = other
+        }
+    }
+
+    // The text of the element at 'i', and of the elements in it where
+    // 'deep': each run that is not all white space, references replaced,
+    // and CDATA sections.
+    fn text(_ i: Int, deep: Bool) -> String {
+        if !deep {
+            let (start, end) = plainText(i)
+            if start >= 0 {
+                return xmlString(bytes[start..<end])
+            }
+        }
+
+        scratch.removeAll(keepingCapacity: true)
+        let end = tagEnd(i)
+        if isEmptyTag(end) {
+            return ""
+        }
+
+        var depth = 0
+        var at = end + 1
+        while true {
+            let run = at
+            at = markup(at)
+            if at > run && (depth == 0 || deep) && !isWhite(run, at) {
+                appendDecoded(run, at, attribute: false)
+            }
+
+            if bytes[at + 1] == 0x21 && bytes[at + 2] == 0x5B {
+                let close = xmlFind(bytes, at + 9, 0x5D, 0x5D, 0x3E)
+                if depth == 0 || deep {
+                    appendLines(at + 9, close)
+                }
+
+                at = close + 3
+                continue
+            }
+
+            let other = otherEnd(at)
+            if other >= 0 {
+                at = other
+                continue
+            }
+
+            let close = tagEnd(at)
+            if bytes[at + 1] == 0x2F {
+                if depth == 0 {
+                    break
+                }
+
+                depth -= 1
+            } else if !isEmptyTag(close) {
+                depth += 1
+            }
+
+            at = close + 1
+        }
+
+        return xmlString(scratch[0..<scratch.count])
+    }
+
+    // The bytes as XML reads them: each line's end a line feed.
+    fn appendLines(_ start: Int, _ end: Int) {
+        var at = start
+        while at < end {
+            let b = bytes[at]
+            if b == 0x0D {
+                scratch.append(0x0A)
+                if at + 1 < end && bytes[at + 1] == 0x0A {
+                    at += 1
+                }
+            } else {
+                scratch.append(b)
+            }
+
+            at += 1
+        }
+    }
+
+    // Text or an attribute's value as XML reads it: references replaced,
+    // each line's end a line feed, and in a value white space a space.
+    fn appendDecoded(_ start: Int, _ end: Int, attribute: Bool) {
+        var at = start
+        while at < end {
+            let b = bytes[at]
+            if b == 0x26 {
+                var semicolon = at + 1
+                while bytes[semicolon] != 0x3B {
+                    semicolon += 1
+                }
+
+                if bytes[at + 1] == 0x23 {
+                    var code = 0
+                    if bytes[at + 2] == 0x78 {
+                        for j in (at + 3)..<semicolon {
+                            let d = Int(bytes[j])
+                            code = code * 16 + (d <= 0x39 ? d - 0x30 : (d | 0x20) - 0x61 + 10)
+                        }
+                    } else {
+                        for j in (at + 2)..<semicolon {
+                            code = code * 10 + Int(bytes[j]) - 0x30
+                        }
+                    }
+
+                    xmlAppend(code, to: &scratch)
+                } else {
+                    let first = bytes[at + 1]
+                    let second = bytes[at + 2]
+                    if first == 0x6C {
+                        scratch.append(0x3C)
+                    } else if first == 0x67 {
+                        scratch.append(0x3E)
+                    } else if second == 0x6D {
+                        scratch.append(0x26)
+                    } else if first == 0x61 {
+                        scratch.append(0x27)
+                    } else {
+                        scratch.append(0x22)
+                    }
+                }
+
+                at = semicolon + 1
+                continue
+            }
+
+            if b == 0x0D {
+                scratch.append(attribute ? 0x20 : 0x0A)
+                if at + 1 < end && bytes[at + 1] == 0x0A {
+                    at += 1
+                }
+            } else if attribute && (b == 0x0A || b == 0x09) {
+                scratch.append(0x20)
+            } else {
+                scratch.append(b)
+            }
+
+            at += 1
+        }
+    }
+
+    // ---- What it is --------------------------------------------------------
+
+    fn isNil(_ i: Int) -> Bool {
+        var low = 0
+        var high = nils.count
+        while low < high {
+            let middle = (low + high) / 2
+            if nils[middle] < i {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low < nils.count && nils[low] == i
+    }
+
+    // ---- Where a value is ----------------------------------------------------
+
+    // The element at 'at', at the depth, read by the key or index: what a
+    // path names it by while its values are read.
+    fn record(_ depth: Int, _ at: Int, _ key: String?, _ index: Int) {
+        while stepAt.count <= depth {
+            stepAt.append(-1)
+            stepKey.append(none)
+            stepIndex.append(-1)
+        }
+
+        stepAt[depth] = at
+        stepKey[depth] = key
+        stepIndex[depth] = index
+    }
+
+    // The path of the element at 'target', from the root's down, its own
+    // step left out unless 'inclusive'. An element is named as it was
+    // read, or by its name when that is not known.
+    fn path(to target: Int, inclusive: Bool) -> String {
+        var path = "$"
+        var at = root
+        var depth = 0
+        while at != target {
+            var child = firstChild(at)
+            var found = -1
+            while child >= 0 && found < 0 {
+                let end = elementEnd(child)
+                if target >= child && target < end {
+                    found = child
+                } else {
+                    child = elementFrom(end)
+                }
+            }
+
+            if found < 0 {
+                return path
+            }
+
+            depth += 1
+            if found != target || inclusive {
+                path = path + step(found, depth)
+            }
+
+            at = found
+        }
+
+        return path
+    }
+
+    fn step(_ element: Int, _ depth: Int) -> String {
+        if depth < stepAt.count && stepAt[depth] == element {
+            if let key = stepKey[depth] {
+                return xmlPathKey(key)
+            }
+
+            return stepIndex[depth] >= 0 ? "[\(stepIndex[depth])]" : ""
+        }
+
+        return xmlPathKey(localName(element))
+    }
+}
+
+// ---- Numbers -------------------------------------------------------------
+
+// An Int of no more than 18 digits, a '-' before them or not, or none.
+fn xmlInt(_ bytes: U8[:], _ start: Int, _ end: Int) -> Int? {
+    let negative = start < end && bytes[start] == 0x2D
+    let first = negative ? start + 1 : start
+    guard let value = xmlDigits(bytes, first, end, 18) else {
+        return none
+    }
+
+    return negative ? -Int(value) : Int(value)
+}
+
+// The value of no more than 'most' decimal digits, or none.
+fn xmlDigits(_ bytes: U8[:], _ start: Int, _ end: Int, _ most: Int) -> U64? {
+    if end <= start || end - start > most {
+        return none
+    }
+
+    var value: U64 = 0
+    for i in start..<end {
+        let b = bytes[i]
+        if b < 0x30 || b > 0x39 {
+            return none
+        }
+
+        value = value * 10 + U64(b - 0x30)
+    }
+
+    return value
+}
+
+// A decimal of no more than 15 digits and no exponent, which one division
+// makes exactly: the digits and the power of ten are both exact. None for
+// anything else.
+fn xmlFloat(_ bytes: U8[:], _ start: Int, _ end: Int) -> F64? {
+    let negative = start < end && bytes[start] == 0x2D
+    var i = negative ? start + 1 : start
+    var mantissa: U64 = 0
+    var digits = 0
+    var places = 0
+    var point = false
+    while i < end {
+        let b = bytes[i]
+        if b >= 0x30 && b <= 0x39 {
+            mantissa = mantissa * 10 + U64(b - 0x30)
+            digits += 1
+            if point {
+                places += 1
+            }
+        } else if b == 0x2E && !point && digits > 0 {
+            point = true
+        } else {
+            return none
+        }
+
+        i += 1
+    }
+
+    if digits == 0 || digits > 15 || point && places == 0 {
+        return none
+    }
+
+    var scale = 1.0
+    for _ in 0..<places {
+        scale = scale * 10.0
+    }
+
+    let value = F64(mantissa) / scale
+    return negative ? -value : value
+}

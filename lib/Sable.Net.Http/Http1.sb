@@ -418,9 +418,6 @@ public final class Http1Reader: AsyncReader {
     var start: Int = 0
     var sourceEnded: Bool = false
 
-    /// What each fill reads into before it is kept, made once.
-    var scratch: U8[>..] = []
-
     public init(_ source: any AsyncReader) {
         self.source = source
     }
@@ -434,22 +431,37 @@ public final class Http1Reader: AsyncReader {
             return false
         }
 
-        if start > 0 && start >= buffer.count / 2 {
-            buffer = buffer[start...].toArray()
+        // Read into the buffer's own room: what was taken is let go of
+        // where it is, and what is kept moved to the start, in place.
+        if start == buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+            start = 0
+        } else if start > 0 && start >= buffer.count / 2 {
+            let kept = buffer.count - start
+            for i in 0..<kept {
+                buffer[i] = buffer[start + i]
+            }
+
+            buffer.removeLast(start)
             start = 0
         }
 
-        if scratch.isEmpty {
-            scratch = U8[>..](repeating: 0, count: 16384)
+        let at = buffer.count
+        buffer.append(repeating: 0, count: 16384)
+        var got = 0
+        do {
+            got = try await source.read(into: &buffer[at..<at + 16384])
+        } catch {
+            buffer.removeLast(16384)
+            throw error
         }
 
-        let got = try await source.read(into: &scratch[0..<scratch.count])
+        buffer.removeLast(16384 - got)
         if got == 0 {
             sourceEnded = true
             return false
         }
 
-        buffer.append(contentsOf: scratch[0..<got])
         return true
     }
 
@@ -600,7 +612,7 @@ public final class Http1Reader: AsyncReader {
                 return []
             }
 
-            buffer = []
+            buffer.removeAll(keepingCapacity: true)
             start = 0
             if count >= 16384 {
                 let direct = try await source.read(upTo: count)
@@ -625,7 +637,14 @@ public final class Http1Reader: AsyncReader {
     /// Up to as many bytes as the slice has, read into it: those kept
     /// first, then the stream's, straight into it when it is large.
     public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
-        if bytes.isEmpty {
+        return try await read(into: &bytes, most: bytes.count)
+    }
+
+    /// Up to 'most' bytes read into the start of the slice: what a body
+    /// that ends before the slice does reads, with no range of the slice
+    /// passed on, which would be a copy (SilGen's SliceForWriteBack).
+    fn read(into bytes: inout U8[:], most: Int) async throws(IoError) -> Int {
+        if most <= 0 {
             return 0
         }
 
@@ -634,9 +653,9 @@ public final class Http1Reader: AsyncReader {
                 return 0
             }
 
-            buffer = []
+            buffer.removeAll(keepingCapacity: true)
             start = 0
-            if bytes.count >= 16384 {
+            if most == bytes.count && most >= 16384 {
                 let direct = try await source.read(into: &bytes)
                 if direct == 0 {
                     sourceEnded = true
@@ -650,10 +669,85 @@ public final class Http1Reader: AsyncReader {
             }
         }
 
-        let n = bytes.count < buffer.count - start ? bytes.count : buffer.count - start
+        let n = most < buffer.count - start ? most : buffer.count - start
         bytes[0..<n] = buffer[start..<start + n]
         start += n
         return n
+    }
+
+    /// The size of the next chunk, read off its line as bytes: none if
+    /// the stream ended first. Its extensions are passed over.
+    fn readChunkSize() async throws(IoError) -> Int? {
+        var searched = 0
+        while true {
+            var i = start + searched
+            while i < buffer.count {
+                if buffer[i] == 10 {
+                    let size = Http1Reader.chunkSize(buffer[start..<i])
+                    let line = start
+                    start = i + 1
+                    guard let known = size else {
+                        throw IoError.InvalidData(what: "'\(String.fromUtf8Lossy(buffer[line..<(i > line && buffer[i - 1] == 13 ? i - 1 : i)]))' is not a chunk's size")
+                    }
+
+                    return known
+                }
+
+                i += 1
+            }
+
+            searched = buffer.count - start
+            if buffer.count - start > 4096 {
+                throw IoError.InvalidData(what: "a chunk's line is longer than 4096 bytes")
+            }
+
+            if !(try await fill()) {
+                return none
+            }
+        }
+    }
+
+    /// A chunk's size, of hexadecimal digits with blanks around them, up
+    /// to its line end or the ';' of its extensions; none if it is not one.
+    static fn chunkSize(_ line: U8[:]) -> Int? {
+        var i = 0
+        while i < line.count && (line[i] == 32 || line[i] == 9) {
+            i += 1
+        }
+
+        var size = 0
+        var digits = 0
+        while i < line.count {
+            let b = line[i]
+            var digit = -1
+            if b >= 48 && b <= 57 {
+                digit = Int(b) - 48
+            } else if b >= 97 && b <= 102 {
+                digit = Int(b) - 87
+            } else if b >= 65 && b <= 70 {
+                digit = Int(b) - 55
+            } else {
+                break
+            }
+
+            if size > (Int.max >> 4) {
+                return none
+            }
+
+            size = size << 4 | digit
+            digits += 1
+            i += 1
+        }
+
+        while i < line.count && (line[i] == 32 || line[i] == 9 || line[i] == 13) {
+            i += 1
+        }
+
+        if digits == 0 || i < line.count && line[i] != 59 {
+            return none
+        }
+
+        return size
     }
 
     /// A line up to its LF, without its line end: none if the stream ended
@@ -764,7 +858,7 @@ final class Http1BodyStream: AsyncReader {
         match framing {
             case .Length(_) => {
                 let most = bytes.count < remaining ? bytes.count : remaining
-                let got = try await reader.read(into: &bytes[0..<most])
+                let got = try await reader.read(into: &bytes, most: most)
                 if got == 0 {
                     throw IoError.UnexpectedEof
                 }
@@ -784,55 +878,61 @@ final class Http1BodyStream: AsyncReader {
 
                 return got
             }
+            case .Chunked => {
+                if !(try await chunkReady()) {
+                    return 0
+                }
+
+                let got = try await reader.read(into: &bytes, most: bytes.count < remaining ? bytes.count : remaining)
+                if got == 0 {
+                    throw IoError.UnexpectedEof
+                }
+
+                remaining -= got
+                return got
+            }
             default => {
-                let got = try await read(upTo: bytes.count)
-                bytes[0..<got.count] = got
-                return got.count
+                return 0
             }
         }
     }
 
+    /// Whether a chunk has bytes left to read: the CRLF after the one
+    /// before and the next one's size read if not; false once the last
+    /// chunk and the trailers after it are.
+    fn chunkReady() async throws(IoError) -> Bool {
+        if remaining > 0 {
+            return true
+        }
+
+        if remaining == 0 {
+            // The CRLF after a chunk's data.
+            guard let end = try await reader.readLine(limit: 2) else {
+                throw IoError.UnexpectedEof
+            }
+
+            if !end.isEmpty {
+                throw IoError.InvalidData(what: "a chunk is longer than its size")
+            }
+        }
+
+        guard let size = try await reader.readChunkSize() else {
+            throw IoError.UnexpectedEof
+        }
+
+        if size == 0 {
+            try await readTrailers()
+            finished = true
+            return false
+        }
+
+        remaining = size
+        return true
+    }
+
     fn readChunked(_ count: Int) async throws(IoError) -> U8[>..] {
-        while remaining <= 0 {
-            if remaining == 0 {
-                // The CRLF after a chunk's data.
-                guard let end = try await reader.readLine(limit: 2) else {
-                    throw IoError.UnexpectedEof
-                }
-
-                if !end.isEmpty {
-                    throw IoError.InvalidData(what: "a chunk is longer than its size")
-                }
-            }
-
-            guard let line = try await reader.readLine(limit: 4096) else {
-                throw IoError.UnexpectedEof
-            }
-
-            var sizeText = line
-            if let semicolon = line.firstIndex(of: ';') {
-                sizeText = line[..<semicolon].toString()
-            }
-
-            sizeText = sizeText.trimmed()
-            guard let size = try? Int.parse(sizeText, radix: 16), size >= 0, !sizeText.isEmpty, !sizeText.hasPrefix("+"), !sizeText.hasPrefix("-") else {
-                throw IoError.InvalidData(what: "'\(line)' is not a chunk's size")
-            }
-
-            if size == 0 {
-                try await readTrailers()
-                finished = true
-                return []
-            }
-
-            remaining = size
-            let got = try await reader.read(upTo: count < remaining ? count : remaining)
-            if got.isEmpty {
-                throw IoError.UnexpectedEof
-            }
-
-            remaining -= got.count
-            return got
+        if !(try await chunkReady()) {
+            return []
         }
 
         let got = try await reader.read(upTo: count < remaining ? count : remaining)

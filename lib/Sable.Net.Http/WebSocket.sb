@@ -66,6 +66,13 @@ public union WebSocketMessage: Sendable {
     Binary(U8[>..])
 }
 
+/// What a message of a WebSocket holds: UTF-8 text, or bytes.
+@derive(Equatable, Debug)
+public enum WebSocketMessageType: Sendable {
+    text,
+    binary
+}
+
 /// How a WebSocket is made, by a client that connects or a server that
 /// accepts: the subprotocols — a client's offer, in the order it prefers
 /// them, or those a server has — the fields its handshake adds, whether
@@ -560,33 +567,49 @@ public final class WebSocket {
 
     /// The bytes sent as a message.
     public fn send(binary: U8[:]) async throws(HttpError) {
-        try await send(.Binary(binary.toArray()))
+        try await send(opcode: 2, binary)
     }
 
     /// The message sent, compressed if that was agreed.
     public fn send(_ message: WebSocketMessage) async throws(HttpError) {
+        match message {
+            case .Text(let text) => {
+                try await send(opcode: 1, text.utf8Bytes())
+            }
+            case .Binary(let bytes) => {
+                try await send(opcode: 2, bytes)
+            }
+        }
+    }
+
+    /// The bytes sent as a message of the type: text must be UTF-8. What
+    /// sends back what `receive(into:)` read.
+    ///
+    /// ```sable
+    /// fn hello(_ socket: WebSocket) async throws(HttpError) {
+    ///     try await socket.send("hello".utf8Bytes(), type: .text)
+    /// }
+    /// ```
+    public fn send(_ bytes: U8[:], type: WebSocketMessageType) async throws(HttpError) {
+        try await send(opcode: type == .text ? 1 : 2, bytes)
+    }
+
+    /// A message of the opcode sent, compressed if that was agreed, in
+    /// fragments if they were asked for.
+    fn send(opcode: Int, _ payload: U8[:]) async throws(HttpError) {
         if closeSent {
             throw HttpError.WebSocket(.normalClosure, "the WebSocket is closed")
         }
 
-        var opcode = 2
-        var payload: U8[>..] = []
-        match message {
-            case .Text(let text) => {
-                opcode = 1
-                payload = text.utf8Bytes()
-            }
-            case .Binary(let bytes) => {
-                payload = bytes
-            }
-        }
-
-        var compressed = false
         if isCompressed && payload.count > 0 {
-            payload = WebSocket.deflated(payload)
-            compressed = true
+            try await sendFrames(opcode, WebSocket.deflated(payload), compressed: true)
+        } else {
+            try await sendFrames(opcode, payload, compressed: false)
         }
+    }
 
+    /// The payload written as one frame, or as fragments of 'fragmentSize'.
+    fn sendFrames(_ opcode: Int, _ payload: U8[:], compressed: Bool) async throws(HttpError) {
         let size = fragmentSize ?? 0
         if size <= 0 || payload.count <= size {
             try await writeFrame(opcode, payload, compressed: compressed)
@@ -600,9 +623,8 @@ public final class WebSocket {
         while at < payload.count {
             let end = payload.count - at > size ? at + size : payload.count
             let first = at == 0
-            let frame = frameBytes(first ? opcode : 0, payload[at..<end], compressed: first && compressed, fin: end == payload.count)
             do {
-                try await writer.write(frame)
+                try await writeHeld(first ? opcode : 0, payload[at..<end], compressed: first && compressed, fin: end == payload.count)
             } catch {
                 writeLock.unlock()
                 throw HttpError.of(error)
@@ -678,11 +700,10 @@ public final class WebSocket {
 
     /// A frame written: its head, masked by a key of its own if this end
     /// masks, and its payload.
-    fn writeFrame(_ opcode: Int, _ payload: U8[>..], compressed: Bool) async throws(HttpError) {
-        let frame = frameBytes(opcode, payload, compressed: compressed, fin: true)
+    fn writeFrame(_ opcode: Int, _ payload: U8[:], compressed: Bool) async throws(HttpError) {
         await writeLock.lock()
         do {
-            try await writer.write(frame)
+            try await writeHeld(opcode, payload, compressed: compressed, fin: true)
         } catch {
             writeLock.unlock()
             throw HttpError.of(error)
@@ -691,11 +712,28 @@ public final class WebSocket {
         writeLock.unlock()
     }
 
-    /// A frame's bytes: its head, and its payload masked by a key of its
-    /// own if this end masks.
-    fn frameBytes(_ opcode: Int, _ payload: U8[:], compressed: Bool, fin: Bool) -> U8[>..] {
-        var frame: U8[>..] = []
-        frame.reserveCapacity(payload.count + 14)
+    /// A frame written by the task that holds the write lock, made in the
+    /// buffer the WebSocket keeps for its frames, which a message of up to
+    /// 64 KiB leaves for the next.
+    fn writeHeld(_ opcode: Int, _ payload: U8[:], compressed: Bool, fin: Bool) async throws(IoError) {
+        var frame = state.withLock { all in
+            let kept = all.frame
+            all.frame = []
+            return kept
+        }
+
+        frame.removeAll(keepingCapacity: true)
+        appendFrame(&frame, opcode, payload, compressed: compressed, fin: fin)
+        try await writer.write(frame)
+        if frame.capacity <= 65550 {
+            state.withLock { $0.frame = frame }
+        }
+    }
+
+    /// A frame's bytes appended: its head, and its payload masked by a key
+    /// of its own if this end masks.
+    fn appendFrame(_ frame: inout U8[>..], _ opcode: Int, _ payload: U8[:], compressed: Bool, fin: Bool) {
+        frame.reserveCapacity(frame.count + payload.count + 14)
         frame.append(U8((fin ? 0x80 : 0) | (compressed ? 0x40 : 0) | opcode))
         let maskBit = masks ? 0x80 : 0
         let n = payload.count
@@ -714,40 +752,42 @@ public final class WebSocket {
             }
         }
 
-        if masks {
-            let key = SecureRandom.bytes(4)
-            frame.append(contentsOf: key)
-            for i in 0..<n {
-                frame.append(payload[i] ^ key[i & 3])
-            }
-        } else {
+        if !masks {
             frame.append(contentsOf: payload)
+            return
         }
 
-        return frame
+        let key = frame.count
+        frame.append(repeating: 0, count: 4)
+        SecureRandom.fill(&frame[key..<key + 4])
+        let at = frame.count
+        frame.append(contentsOf: payload)
+        for i in 0..<n {
+            frame[at + i] = frame[at + i] ^ frame[key + (i & 3)]
+        }
     }
 
-    /// Exactly so many bytes off the reader.
-    fn readExactly(_ count: Int) async throws(HttpError) -> U8[>..] {
-        var all: U8[>..] = []
-        while all.count < count {
-            var got: U8[>..] = []
+    /// The bytes from one position to another filled off the reader. A
+    /// range of the array each time, not of a slice of it: a range of an
+    /// inout slice passed inout is a copy (SilGen's SliceForWriteBack).
+    fn readExactly(into bytes: inout U8[>..], from: Int, to: Int) async throws(HttpError) {
+        var at = from
+        while at < to {
+            var got = 0
             do {
-                got = try await reader.read(upTo: count - all.count)
+                got = try await reader.read(into: &bytes[at..<to])
             } catch {
                 throw HttpError.of(error)
             }
 
-            if got.isEmpty {
+            if got == 0 {
                 closed(.abnormalClosure)
                 ending()
                 throw HttpError.WebSocket(.abnormalClosure, "the connection ended without a close")
             }
 
-            all.append(contentsOf: got)
+            at += got
         }
-
-        return all
     }
 
     /// The connection failed by the other end's fault: the close of the
@@ -767,7 +807,49 @@ public final class WebSocket {
     /// RFC 6455 closes the WebSocket with the status it calls for, and
     /// throws `WebSocket`.
     public fn receive() async throws(HttpError) -> WebSocketMessage? {
-        var message: U8[>..] = []
+        var bytes: U8[>..] = []
+        guard let type = try await receive(into: &bytes) else {
+            return none
+        }
+
+        return type == .text ? .Text(String.fromUtf8Lossy(bytes)) : .Binary(bytes)
+    }
+
+    /// The next message's bytes in place of the buffer's, its capacity
+    /// kept, and whether they are text (UTF-8, checked) or binary; none
+    /// once the other end has closed. What reads many messages without
+    /// making each its own array, as `receive()` does.
+    ///
+    /// ```sable
+    /// fn echo(_ socket: WebSocket) async throws(HttpError) {
+    ///     var buffer: U8[>..] = []
+    ///     while let type = try await socket.receive(into: &buffer) {
+    ///         try await socket.send(buffer, type: type)
+    ///     }
+    /// }
+    /// ```
+    public fn receive(into message: inout U8[>..]) async throws(HttpError) -> WebSocketMessageType? {
+        message.removeAll(keepingCapacity: true)
+        // A frame's head: its two bytes, then up to eight of its length
+        // and four of its mask's key, in the bytes kept for it.
+        var head = state.withLock { all in
+            let kept = all.head
+            all.head = []
+            return kept
+        }
+
+        if head.count != 14 {
+            head = U8[>..](repeating: 0, count: 14)
+        }
+
+        let type = try await receiveFrames(into: &message, &head)
+        state.withLock { $0.head = head }
+        return type
+    }
+
+    /// The frames of the next message read into it, each frame's head into
+    /// the bytes given.
+    fn receiveFrames(into message: inout U8[>..], _ head: inout U8[>..]) async throws(HttpError) -> WebSocketMessageType? {
         var messageOpcode = 0
         var messageCompressed = false
         while true {
@@ -775,7 +857,7 @@ public final class WebSocket {
                 return none
             }
 
-            let head = try await readExactly(2)
+            try await readExactly(into: &head, from: 0, to: 2)
             _ = framesReceived.add(1)
             let fin = (head[0] & 0x80) != 0
             let rsv1 = (head[0] & 0x40) != 0
@@ -791,13 +873,13 @@ public final class WebSocket {
             }
 
             if length == 126 {
-                let ext = try await readExactly(2)
-                length = Int(ext[0]) << 8 | Int(ext[1])
+                try await readExactly(into: &head, from: 2, to: 4)
+                length = Int(head[2]) << 8 | Int(head[3])
             } else if length == 127 {
-                let ext = try await readExactly(8)
+                try await readExactly(into: &head, from: 2, to: 10)
                 length = 0
-                for b in ext {
-                    length = length << 8 | Int(b)
+                for i in 2..<10 {
+                    length = length << 8 | Int(head[i])
                 }
 
                 if length < 0 {
@@ -814,56 +896,77 @@ public final class WebSocket {
                 throw await failing(.messageTooBig, "a message is longer than \(maxMessageSize) bytes")
             }
 
-            var key: U8[>..] = []
             if masked {
-                key = try await readExactly(4)
+                try await readExactly(into: &head, from: 10, to: 14)
             }
 
-            var payload = try await readExactly(length)
+            if !control {
+                match opcode {
+                    case 0 => {
+                        if messageOpcode == 0 {
+                            throw await failing(.protocolError, "a continuation frame continues no message")
+                        }
+
+                        if rsv1 {
+                            throw await failing(.protocolError, "a continuation frame has RSV1 set")
+                        }
+                    }
+                    case 1, 2 => {
+                        if messageOpcode != 0 {
+                            throw await failing(.protocolError, "a message begins within another")
+                        }
+
+                        if rsv1 && !isCompressed {
+                            throw await failing(.protocolError, "a frame has RSV1 set, and no extension was agreed")
+                        }
+
+                        messageOpcode = opcode
+                        messageCompressed = rsv1
+                    }
+                    default => {
+                        throw await failing(.protocolError, "a frame of opcode \(opcode)")
+                    }
+                }
+
+                // The payload read straight into the message, after what
+                // its frames before it carried.
+                let at = message.count
+                message.append(repeating: 0, count: length)
+                try await readExactly(into: &message, from: at, to: at + length)
+                if masked {
+                    for i in 0..<length {
+                        message[at + i] = message[at + i] ^ head[10 + (i & 3)]
+                    }
+                }
+
+                if !fin {
+                    continue
+                }
+
+                if messageCompressed {
+                    message = try await inflated(message)
+                }
+
+                if messageOpcode == 1 {
+                    if !Utf8.isValid(message) {
+                        throw await failing(.invalidPayload, "a text message is not UTF-8")
+                    }
+
+                    return .text
+                }
+
+                return .binary
+            }
+
+            var payload = U8[>..](repeating: 0, count: length)
+            try await readExactly(into: &payload, from: 0, to: length)
             if masked {
-                for i in 0..<payload.count {
-                    payload[i] = payload[i] ^ key[i & 3]
+                for i in 0..<length {
+                    payload[i] = payload[i] ^ head[10 + (i & 3)]
                 }
             }
 
             match opcode {
-                case 0 => {
-                    if messageOpcode == 0 {
-                        throw await failing(.protocolError, "a continuation frame continues no message")
-                    }
-
-                    if rsv1 {
-                        throw await failing(.protocolError, "a continuation frame has RSV1 set")
-                    }
-
-                    message.append(contentsOf: payload)
-                }
-                case 1 => {
-                    if messageOpcode != 0 {
-                        throw await failing(.protocolError, "a message begins within another")
-                    }
-
-                    if rsv1 && !isCompressed {
-                        throw await failing(.protocolError, "a frame has RSV1 set, and no extension was agreed")
-                    }
-
-                    messageOpcode = opcode
-                    messageCompressed = rsv1
-                    message = payload
-                }
-                case 2 => {
-                    if messageOpcode != 0 {
-                        throw await failing(.protocolError, "a message begins within another")
-                    }
-
-                    if rsv1 && !isCompressed {
-                        throw await failing(.protocolError, "a frame has RSV1 set, and no extension was agreed")
-                    }
-
-                    messageOpcode = opcode
-                    messageCompressed = rsv1
-                    message = payload
-                }
                 case 8 => {
                     try await receivedClose(payload)
                     return none
@@ -872,34 +975,12 @@ public final class WebSocket {
                     if !closeSent {
                         try await writeFrame(10, payload, compressed: false)
                     }
-
-                    continue
                 }
-                case 10 => {
-                    continue
-                }
+                case 10 => { }
                 default => {
                     throw await failing(.protocolError, "a frame of opcode \(opcode)")
                 }
             }
-
-            if !fin {
-                continue
-            }
-
-            if messageCompressed {
-                message = try await inflated(message)
-            }
-
-            if messageOpcode == 1 {
-                guard let text = try? String.fromUtf8(message) else {
-                    throw await failing(.invalidPayload, "a text message is not UTF-8")
-                }
-
-                return .Text(text)
-            }
-
-            return .Binary(message)
         }
     }
 
@@ -1018,6 +1099,12 @@ struct WebSocketState {
     var closeReason: String = ""
     var fragmentSize: Int? = none
 
+    /// The buffer frames are made in, by the task that holds the write lock.
+    var frame: U8[>..] = []
+
     /// Read only by the task that reads.
     var inflater: DeflateDecoder = DeflateDecoder()
+
+    /// The bytes a frame's head is read into, by the task that reads.
+    var head: U8[>..] = []
 }

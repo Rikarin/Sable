@@ -214,3 +214,48 @@ fn bodiesAreReadIntoBuffers() async throws {
     expect(try await bytes.read(into: &buffer[0..<2]) == 1 && buffer[0] == 3)
     expect(try await bytes.read(into: &buffer[0..<0]) == 0)
 }
+
+@test
+fn aChunkedBodyIsReadIntoASmallBufferAcrossItsChunks() async throws {
+    let reader = await readerOf("3\r\nabc\r\n 4 ;x=y\r\ndefg\r\nA\t\r\n0123456789\r\n0\r\nX-T: 1\r\n\r\nrest")
+    let body = reader.body(.Chunked)
+    var buffer = U8[>..](repeating: 0, count: 4)
+    var all: U8[>..] = []
+    while true {
+        let got = try await body.read(into: &buffer[0..<4])
+        if got == 0 {
+            break
+        }
+
+        all.append(contentsOf: buffer[0..<got])
+    }
+
+    expect(String.fromUtf8Lossy(all) == "abcdefg0123456789")
+    expect(body.trailers["x-t"] == "1")
+    expect(try await reader.body(.UntilClose).text() == "rest")
+}
+
+@test(arguments: ["g", "", "1 2", "+1", "-1", "10000000000000000"])
+fn aChunkSizeThatIsNotOneThrows(_ size: String) async {
+    let reader = await readerOf(size + "\r\nab\r\n0\r\n\r\n")
+    var buffer = U8[>..](repeating: 0, count: 8)
+    await expectThrows(saying: "'\(size)' is not a chunk's size") { _ = try await reader.body(.Chunked).read(into: &buffer[0..<8]) }
+}
+
+@test
+fn aChunkSizesLinePastItsLimitThrows() async {
+    let reader = await readerOf("1;" + "x".repeated(20_000) + "\r\na\r\n0\r\n\r\n")
+    await expectThrows(saying: "a chunk's line is longer than 4096 bytes") { _ = try await reader.body(.Chunked).bytes() }
+    let ended = await readerOf("1")
+    await expectThrows { _ = try await ended.body(.Chunked).bytes() }
+}
+
+@test
+fn aBodyReadPastItsBufferGrowsNoArrayForWhatIsKept() async throws {
+    // What a reader keeps of one read is taken before it reads again, and
+    // a head longer than its buffer is read whole.
+    let reader = await readerOf("HTTP/1.1 200 OK\r\nX-Long: " + "y".repeated(20_000) + "\r\nContent-Length: 2\r\n\r\nok")
+    let head = try await reader.readResponseHead(limit: 30_000)
+    expect(head.headers["X-Long"]?.utf8Count == 20_000)
+    expect(try await reader.body(.Length(2)).text() == "ok")
+}

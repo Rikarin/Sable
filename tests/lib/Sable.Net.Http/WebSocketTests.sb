@@ -471,3 +471,67 @@ fn theKeepAlivePingsAndClosesAWebSocketThatGoesQuiet() async throws {
     await piped.input.writer.complete()
     await reading.value
 }
+
+@test
+fn messagesAreReceivedIntoTheBufferGiven() async throws {
+    let listener = listen()
+    // Binary [1, 2] | "Hel" | ping | "lo" (FIN) | text "é" | close 1000.
+    let frames: U8[>..] = [0x82, 2, 1, 2, 0x01, 3, 72, 101, 108, 0x89, 0, 0x80, 2, 108, 111, 0x81, 2, 0xC3, 0xA9, 0x88, 2, 0x03, 0xE8]
+    let server = Task.spawn { await rawServer(listener, frames) }
+    let socket = try await WebSocket.connect(url(listener), options: plain())
+    var buffer: U8[>..] = [9, 9, 9, 9, 9, 9, 9, 9]
+    expect(try await socket.receive(into: &buffer) == .binary)
+    expect(buffer == [1, 2])
+    let capacity = buffer.capacity
+    expect(try await socket.receive(into: &buffer) == .text)
+    expect(String.fromUtf8Lossy(buffer) == "Hello" && buffer.capacity >= capacity)
+    expect(try await socket.receive(into: &buffer) == .text)
+    expect(String.fromUtf8Lossy(buffer) == "é")
+    expect(try await socket.receive(into: &buffer) == none)
+    expect(socket.closeStatus == .normalClosure)
+    _ = await server.value
+    listener.close()
+}
+
+@test
+fn bytesAreSentAsAMessageOfTheTypeGiven() async throws {
+    let listener = listen()
+    let server = Task.spawn { await echo(listener) }
+    let socket = try await WebSocket.connect(url(listener), options: plain())
+    try await socket.send("hé".utf8Bytes(), type: .text)
+    expect(try await socket.receive() == .Text("hé"))
+    try await socket.send([0, 255], type: .binary)
+    expect(try await socket.receive() == .Binary([0, 255]))
+    try await socket.close()
+    expect(await server.value == 2)
+    listener.close()
+}
+
+@test
+fn framesOfEveryLengthOneAfterAnotherGoBothWays() async throws {
+    // The buffer frames are made in is kept for the next up to 64 KiB, and
+    // a longer one is let go of.
+    let listener = listen()
+    let server = Task.spawn { await echo(listener) }
+    let socket = try await WebSocket.connect(url(listener), options: plain())
+    var buffer: U8[>..] = []
+    for length in [70_000, 3, 65_536, 200, 0] {
+        var message = U8[>..](repeating: 0, count: length)
+        for i in 0..<length {
+            message[i] = U8.truncating(i * 7)
+        }
+
+        try await socket.send(binary: message)
+        expect(try await socket.receive(into: &buffer) == .binary)
+        expect(buffer == message)
+    }
+
+    try await socket.close()
+    expect(await server.value == 5)
+    listener.close()
+}
+
+@test
+fn messageTypesAreTold() {
+    expect(WebSocketMessageType.text != .binary)
+}

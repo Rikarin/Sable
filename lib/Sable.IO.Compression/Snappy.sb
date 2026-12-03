@@ -1,0 +1,105 @@
+module Sable.IO.Compression
+
+/// Snappy, all at once: its raw format, the length and the elements, as
+/// databases and wire protocols hold it; or, framed, its stream format
+/// (`.sz`), in checksummed chunks of 64 KiB, as snzip and Hadoop write.
+///
+/// ```sable
+/// let text = "so so so so so so so so so so".utf8Bytes()
+/// let raw = Snappy.compress(text)
+/// assert(try! Snappy.decompress(raw) == text)
+/// assert(try! Snappy.decompressedLength(raw) == text.count)
+/// let framed = Snappy.compress(text, framed: true)
+/// assert(try! Snappy.decompress(framed, framed: true) == text)
+/// ```
+public struct Snappy {
+    /// The bytes compressed, raw or framed.
+    public static fn compress(_ source: U8[:], framed: Bool = false) -> U8[>..] {
+        var output = ByteBuffer()
+        compress(source, into: &output, framed: framed)
+        return output.takeBytes()
+    }
+
+    /// The bytes compressed at the buffer's end: to how many.
+    @discardable
+    public static fn compress(_ source: U8[:], into output: inout ByteBuffer, framed: Bool = false) -> Int {
+        let before = output.count
+        if framed {
+            let encoder = SnappyEncoder()
+            encoder.compress(source, into: &output)
+            encoder.finish(into: &output)
+            return output.count - before
+        }
+
+        precondition(source.count <= 0xFFFF_FFFF, "\(source.count) bytes, more than Snappy holds")
+        output.writeVarUInt(U64(source.count))
+        let matcher = SnappyMatcher()
+        let input = Block(count: source.count + 64)
+        let room = Block(count: snappyBound(source.count) + 64)
+        unsafe {
+            NativeMemory.copy(from: source, to: RawPtr<U8>(address: input.address))
+            clearAfter(input.address &+ source.count)
+            let end = matcher.compress(from: input.address, to: input.address &+ source.count, into: room.address)
+            output.append(from: RawPtr<U8>(address: room.address), byteCount: end &- room.address)
+        }
+
+        return output.count - before
+    }
+
+    /// The bytes decompressed, raw or framed: raw ones to no more than the
+    /// limits allow.
+    public static fn decompress(_ source: U8[:], framed: Bool = false, limits: DecompressionLimits = DecompressionLimits()) throws(CompressionError) -> U8[>..] {
+        var output = ByteBuffer()
+        try decompress(source, into: &output, framed: framed, limits: limits)
+        return output.takeBytes()
+    }
+
+    /// The bytes decompressed at the buffer's end: to how many.
+    @discardable
+    public static fn decompress(_ source: U8[:], into output: inout ByteBuffer, framed: Bool = false, limits: DecompressionLimits = DecompressionLimits()) throws(CompressionError) -> Int {
+        if framed {
+            var decoder = SnappyDecoder(limits: limits)
+            return try decompressWhole(&decoder, source, into: &output)
+        }
+
+        let length = try decompressedLength(source)
+        let header = snappyLength(source)!.1
+        if !limits.allows(written: length, read: source.count) {
+            throw .LimitExceeded
+        }
+
+        let count = source.count - header
+        var result = 0
+        output.write(reserving: length + 32) { (bytes: inout U8[>..], start: Int) -> Int in
+            bytes.withMutablePointer { (target: RawPtr<U8>) in
+                source.withPointer { (from: RawPtr<U8>) in
+                    unsafe {
+                        result = snappyDecode(from.address &+ header, count, into: target.address &+ start, length: length, slack: false)
+                    }
+                }
+            }
+
+            return result < 0 ? 0 : length
+        }
+
+        if result < 0 {
+            throw snappyProblem(result)
+        }
+
+        return length
+    }
+
+    /// How many bytes raw ones decompress to, as they say before them.
+    public static fn decompressedLength(_ source: U8[:]) throws(CompressionError) -> Int {
+        if let (length, _) = snappyLength(source) {
+            return length
+        }
+
+        throw source.count < 5 && (source.isEmpty || source[source.count - 1] >= 0x80) ? .Truncated : .Corrupt("a length of more than 32 bits")
+    }
+
+    /// The most bytes so many can be compressed to, raw.
+    public static fn maxCompressedLength(_ count: Int) -> Int {
+        return 5 + snappyBound(count)
+    }
+}

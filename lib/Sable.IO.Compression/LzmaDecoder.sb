@@ -47,6 +47,11 @@ public final class LzmaDecoder: Decompressor {
     var totalRead: Int
     var totalWritten: Int
 
+    /// Where it is LZMA alone: its five bytes of properties, given beside
+    /// it, and how many bytes it is, if that is known.
+    let raw: U8[>..]?
+    let rawLength: Int
+
     /// Of `.lzma`.
     public convenience init() {
         self.init(format: .Alone)
@@ -70,6 +75,40 @@ public final class LzmaDecoder: Decompressor {
         hadMember = false
         totalRead = 0
         totalWritten = 0
+        raw = none
+        rawLength = -1
+    }
+
+    /// Of LZMA alone, with no header: its five bytes of properties (lc, lp
+    /// and pb, then the dictionary's size) and its length, where they are
+    /// given beside it, as 7-Zip's archives and zip's method 14 do. Without
+    /// a length, it ends with its end marker.
+    ///
+    /// ```sable
+    /// let packed = Lzma.compress([1, 2, 3])
+    /// let decoder = LzmaDecoder(properties: packed[..<5], length: 3)
+    /// var bytes = ByteBuffer()
+    /// _ = try! decoder.decompress(packed[13...], into: &bytes)
+    /// assert(bytes.bytes == [1, 2, 3])
+    /// ```
+    public init(properties: U8[:], length: Int?, limits: DecompressionLimits = DecompressionLimits(), maximumWindow: Int = 1 << 30) {
+        precondition(properties.count == 5, "\(properties.count) bytes of LZMA properties")
+        format = .Alone
+        self.limits = limits
+        self.maximumWindow = maximumWindow
+        input = InputBuffer(capacity: 65536)
+        window = OutputWindow(history: 0, room: 65536)
+        lzma = LzmaState()
+        saved = LzmaState()
+        stage = .Start
+        expected = -1
+        crc = Crc32()
+        memberRead = 0
+        hadMember = false
+        totalRead = 0
+        totalWritten = 0
+        raw = properties.toArray()
+        rawLength = length ?? -1
     }
 
     /// lzip's members, one after another, are one (`.lzma` has no more than
@@ -134,6 +173,17 @@ public final class LzmaDecoder: Decompressor {
     fn startAlone() throws(CompressionError) -> Bool {
         if hadMember {
             stage = .Finished
+            return true
+        }
+
+        if let properties = raw {
+            if !lzma.setProperties(Int(properties[0])) {
+                throw .Corrupt("LZMA properties of no known kind")
+            }
+
+            let dictionary = Int(properties.readU32(at: 1, endian: .Little))
+            expected = rawLength
+            try self.begin(dictionary < 4096 ? 4096 : dictionary, at: input.position)
             return true
         }
 

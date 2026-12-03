@@ -1,0 +1,281 @@
+module Sable.IO.Archives
+
+import Sable.IO
+import Sable.IO.Compression
+
+/// What an archive is read through: another reader, of any type, read a run
+/// or a byte at a time; a 7z coder's input, or a tar archive decompressed.
+final class ArchiveInput: Reader {
+    var inner: any Reader
+    var buffer: U8[>..]
+    var at: Int
+
+    init(_ inner: any Reader) {
+        self.inner = inner
+        buffer = []
+        at = 0
+    }
+
+    fn read(upTo count: Int) throws(IoError) -> U8[>..] {
+        if count <= 0 {
+            return []
+        }
+
+        if at < buffer.count {
+            let n = buffer.count - at < count ? buffer.count - at : count
+            at += n
+            return buffer[at - n..<at].toArray()
+        }
+
+        return try inner.read(upTo: count)
+    }
+
+    /// The next byte, or -1 at the end.
+    fn byte() throws(IoError) -> Int {
+        if at >= buffer.count {
+            buffer = try inner.read(upTo: 65536)
+            at = 0
+            if buffer.isEmpty {
+                return -1
+            }
+        }
+
+        at += 1
+        return Int(buffer[at - 1])
+    }
+}
+
+/// A packed stream: so many bytes of the archive from an offset.
+final class SevenZipPacked: Reader {
+    let source: ArchiveSource
+    var at: Int
+    let end: Int
+
+    init(_ source: ArchiveSource, at offset: Int, count: Int) {
+        self.source = source
+        at = offset
+        end = offset + count
+    }
+
+    fn read(upTo count: Int) throws(IoError) -> U8[>..] {
+        if at >= end || count <= 0 {
+            return []
+        }
+
+        let bytes = try source.read(at: at, upTo: end - at < count ? end - at : count)
+        if bytes.isEmpty {
+            throw .InvalidData(what: "the 7z archive ends before its packed streams do")
+        }
+
+        at += bytes.count
+        return bytes
+    }
+}
+
+/// A coder's output, of exactly the size the folder says.
+final class SevenZipSized: Reader {
+    var inner: any Reader
+    var left: Int
+
+    init(_ inner: any Reader, _ size: Int) {
+        self.inner = inner
+        left = size
+    }
+
+    fn read(upTo count: Int) throws(IoError) -> U8[>..] {
+        if left <= 0 || count <= 0 {
+            return []
+        }
+
+        let bytes = try inner.read(upTo: count < left ? count : left)
+        if bytes.isEmpty {
+            throw .InvalidData(what: "a 7z coder made fewer bytes than its folder says")
+        }
+
+        left -= bytes.count
+        return bytes
+    }
+}
+
+/// x86's, ARM's or ARM64's branches, or delta, undone as xz's filters do.
+final class SevenZipFilter: Reader {
+    let input: ArchiveInput
+    let state: XzFilterState
+    var held: U8[>..]
+    var ready: U8[>..]
+    var readyAt: Int
+    var ended: Bool
+
+    init(_ input: ArchiveInput, _ filter: XzFilter) {
+        self.input = input
+        state = XzFilterState(filter, encoding: false)
+        held = []
+        ready = []
+        readyAt = 0
+        ended = false
+    }
+
+    fn read(upTo count: Int) throws(IoError) -> U8[>..] {
+        while readyAt >= ready.count {
+            if ended {
+                return []
+            }
+
+            let more = try input.read(upTo: 65536)
+            if more.isEmpty {
+                // What was held for what follows is as it is.
+                ended = true
+                ready = held
+                held = []
+            } else {
+                held.append(contentsOf: more)
+                let (done, count) = state.run(held)
+                ready = done[..<count].toArray()
+                held = done[count...].toArray()
+            }
+
+            readyAt = 0
+        }
+
+        let n = ready.count - readyAt < count ? ready.count - readyAt : count
+        readyAt += n
+        return ready[readyAt - n..<readyAt].toArray()
+    }
+}
+
+/// The coders of 7z's methods that are read here.
+struct SevenZipMethods {
+    /// A coder's output, of its inputs.
+    static fn reader(_ coder: SevenZipCoder, _ inputs: ArchiveInput[>..], size: Int) throws(IoError) -> any Reader {
+        let id = SevenZipMethods.id(coder.method)
+        let p = coder.properties
+        let limits = DecompressionLimits(maximumLength: size)
+        if coder.inputs != (id == 0x0303_011B ? 4 : 1) || coder.outputs != 1 {
+            throw IoError.Unsupported(what: "a 7z coder of method \(SevenZipMethods.name(coder.method)) with \(coder.inputs) streams in and \(coder.outputs) out")
+        }
+
+        let input = inputs[0]
+        match id {
+            case 0x00 => {
+                return input
+            }
+            case 0x03_0101 => {
+                if p.count != 5 {
+                    throw SevenZipParser.corrupt("LZMA's properties are not five bytes")
+                }
+
+                return DecompressingReader(input, decoder: LzmaDecoder(properties: p, length: size, limits: limits))
+            }
+            case 0x21 => {
+                if p.count != 1 || p[0] > 40 {
+                    throw SevenZipParser.corrupt("LZMA2's properties are wrong")
+                }
+
+                let byte = Int(p[0])
+                let dictionary = byte == 40 ? 0xFFFF_FFFF : (2 | (byte & 1)) << (byte / 2 + 11)
+                return DecompressingReader(input, decoder: Lzma2Decoder(dictionarySize: dictionary, limits: limits))
+            }
+            case 0x04_0108 => {
+                return DecompressingReader(input, decoder: DeflateDecoder(limits: limits))
+            }
+            case 0x04_0202 => {
+                return DecompressingReader(input, decoder: Bzip2Decoder(limits: limits))
+            }
+            case 0x03_0401 => {
+                if p.count != 5 {
+                    throw SevenZipParser.corrupt("PPMd's properties are not five bytes")
+                }
+
+                return try SevenZipPpmd(input, order: Int(p[0]), memory: Int(p.readU32(at: 1, endian: .Little)), size: size)
+            }
+            case 0x03 => {
+                if p.count != 1 {
+                    throw SevenZipParser.corrupt("delta's properties are not one byte")
+                }
+
+                return SevenZipFilter(input, .Delta(distance: Int(p[0]) + 1))
+            }
+            case 0x04 | 0x0303_0103 => {
+                return SevenZipFilter(input, .X86)
+            }
+            case 0x07 | 0x0303_0501 => {
+                return SevenZipFilter(input, .Arm)
+            }
+            case 0x0A => {
+                if p.count != 0 {
+                    throw IoError.Unsupported(what: "a 7z ARM64 filter with a start offset")
+                }
+
+                return SevenZipFilter(input, .Arm64)
+            }
+            case 0x0303_011B => {
+                return SevenZipBcj2(inputs, size: size)
+            }
+            case 0x06F1_0701 => {
+                throw IoError.Unsupported(what: "a 7z archive encrypted with a password")
+            }
+            case _ => {
+                throw IoError.Unsupported(what: "a 7z coder of method \(SevenZipMethods.name(coder.method))")
+            }
+        }
+    }
+
+    static fn id(_ method: U8[:]) -> Int {
+        var id = 0
+        for byte in method {
+            id = id << 8 | Int(byte)
+        }
+
+        return method.count > 7 ? -1 : id
+    }
+
+    static fn name(_ method: U8[:]) -> String {
+        var text = ""
+        for byte in method {
+            let digits = "0123456789ABCDEF".utf8Bytes()
+            text += String.fromUtf8Lossy([digits[Int(byte) >> 4], digits[Int(byte) & 15]])
+        }
+
+        return text
+    }
+
+    /// A folder's bytes, its coders' streams bound as it says.
+    static fn folder(_ folder: SevenZipFolder, _ streams: SevenZipStreams, _ source: ArchiveSource) throws(IoError) -> ArchiveInput {
+        return ArchiveInput(try SevenZipMethods.output(folder, folder.mainOutput, streams, source, depth: 0))
+    }
+
+    static fn output(_ folder: SevenZipFolder, _ output: Int, _ streams: SevenZipStreams, _ source: ArchiveSource, depth: Int) throws(IoError) -> any Reader {
+        if depth > folder.coders.count {
+            throw SevenZipParser.corrupt("a folder's streams are bound in a circle")
+        }
+
+        let k = folder.coder(ofOutput: output)
+        let coder = folder.coders[k]
+        let first = folder.firstInput(of: k)
+        var inputs: ArchiveInput[>..] = []
+        var i = 0
+        while i < coder.inputs {
+            let input = first + i
+            if let b = folder.boundInputs.firstIndex(of: input) {
+                inputs.append(ArchiveInput(try SevenZipMethods.output(folder, folder.boundOutputs[b], streams, source, depth: depth + 1)))
+            } else if let p = folder.packedInputs.firstIndex(of: input) {
+                let index = folder.firstPacked + p
+                var offset = 32 + streams.packPosition
+                var j = 0
+                while j < index {
+                    offset += streams.packSizes[j]
+                    j += 1
+                }
+
+                inputs.append(ArchiveInput(SevenZipPacked(source, at: offset, count: streams.packSizes[index])))
+            } else {
+                throw SevenZipParser.corrupt("a coder's stream is fed by nothing")
+            }
+
+            i += 1
+        }
+
+        let size = folder.outputSizes[output]
+        return SevenZipSized(try SevenZipMethods.reader(coder, inputs, size: size), size)
+    }
+}

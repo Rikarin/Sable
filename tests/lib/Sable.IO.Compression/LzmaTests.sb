@@ -181,3 +181,56 @@ fn theStreamsToo() throws {
     var reader = LzmaReader(MemoryStream(writer.inner.bytes), decoder: LzmaDecoder(format: .Lzip))
     expect((try reader.readToEnd()) == bytes)
 }
+
+/// The LZMA2 of an xz stream's block: after the stream's header and the
+/// block's, to its end chunk.
+fn lzma2Of(_ packed: U8[>..]) -> U8[>..] {
+    let start = 12 + (Int(packed[12]) + 1) * 4
+    return packed[start...].toArray()
+}
+
+@test(arguments: [0, 3, 6])
+fn lzma2AloneIsRead(_ level: Int) throws {
+    let bytes = sample(4, 300_000 + level, seed: U64(level))
+    let raw = lzma2Of(Xz.compress(bytes, level: level, check: .None))
+    var decoder = Lzma2Decoder(dictionarySize: 1 << 20)
+    expect((try decompressInPieces(&decoder, raw, seed: U64(level))) == bytes)
+    expect(decoder.isFinished)
+    var whole = ByteBuffer()
+    let alone = Lzma2Decoder()
+    let step = try alone.decompress(raw, into: &whole)
+    expect(step.status == .Finished && whole.bytes == bytes && step.consumed < raw.count)
+}
+
+@test
+fn lzma2AloneKeepsItsLimits() {
+    let raw = lzma2Of(Xz.compress(U8[>..](repeating: 7, count: 3_000_000), level: 1, check: .None))
+    var bytes = ByteBuffer()
+    let limited = Lzma2Decoder(dictionarySize: 1 << 20, limits: DecompressionLimits(maximumLength: 2_999_999))
+    expectThrows(CompressionError.LimitExceeded) { _ = try limited.decompress(raw, into: &bytes) }
+    let narrow = Lzma2Decoder(dictionarySize: 1 << 24, maximumWindow: 1 << 20)
+    expectThrows(CompressionError.WindowTooLarge(bytes: 1 << 24)) { _ = try narrow.decompress(raw, into: &bytes) }
+    let unknown = Lzma2Decoder()
+    expectThrows(CompressionError.Corrupt("an LZMA2 chunk of no known kind")) { _ = try unknown.decompress([0x05], into: &bytes) }
+    let decoder = Lzma2Decoder()
+    let step = try! decoder.decompress(raw[..<100], into: &bytes)
+    expect(step.status == .NeedsInput && !decoder.isFinished)
+}
+
+@test
+fn lzmaAloneIsRead() throws {
+    let bytes = sample(6, 70_000)
+    // Ours ends with its end marker, its length not in its header.
+    let packed = Lzma.compress(bytes, level: 2)
+    var marked = LzmaDecoder(properties: packed[..<5], length: none)
+    expect((try decompressInPieces(&marked, packed[13...].toArray(), seed: 4)) == bytes)
+    // Of a length known, it ends there: the marker after is not read.
+    let known = LzmaDecoder(properties: packed[..<5], length: bytes.count)
+    var whole = ByteBuffer()
+    let step = try known.decompress(packed[13...], into: &whole)
+    expect(step.status == .Finished && whole.bytes == bytes && step.consumed < packed.count - 13)
+    var wrong = packed[..<5].toArray()
+    wrong[0] = 225
+    let refused = LzmaDecoder(properties: wrong, length: none)
+    expectThrows(CompressionError.Corrupt("LZMA properties of no known kind")) { _ = try refused.decompress(packed[13...], into: &whole) }
+}

@@ -1,0 +1,153 @@
+module SourceMappingTests
+
+// Mapped locations: a generated text's spans mapped to the file they came
+// from, a location and a diagnostic placed there, and the mappings an edit
+// keeps.
+
+import Sable.Diagnostics
+import Sable.Syntax
+import Sable.Testing
+
+let undefined = DiagnosticDescriptor("T2010", "Undefined name", "The name '{0}' does not exist", "Binding", .Error)
+
+fn at(_ line: Int, _ character: Int) -> LinePosition {
+    return LinePosition(line: line, character: character)
+}
+
+fn span(_ start: LinePosition, _ end: LinePosition) -> LinePositionSpan {
+    return LinePositionSpan(start: start, end: end)
+}
+
+// "let x = name + 1\n" with "name" copied from View.axml(3,11) and "+ 1"
+// made from a tag at View.axml(5,1)-(5,9).
+fn generated() -> SourceText {
+    let name = SourceMapping(TextSpan(start: 8, length: 4), "View.axml", span(at(2, 10), at(2, 14)), copied: true)
+    let tag = SourceMapping(TextSpan(start: 13, length: 3), "View.axml", span(at(4, 0), at(4, 8)))
+    return SourceText("let x = name + 1\n", mappings: [name, tag])
+}
+
+@test(arguments: [
+    (8, 4, "View.axml(3,11)-(3,15)"),
+    (9, 2, "View.axml(3,12)-(3,14)"),
+    (12, 0, "View.axml(3,15)-(3,15)"),
+    (10, 4, "View.axml(3,13)-(3,15)"),
+    (13, 1, "View.axml(5,1)-(5,9)"),
+    (15, 0, "View.axml(5,1)-(5,9)"),
+])
+fn aSpanInAMappingIsWhereItCameFrom(_ start: Int, _ length: Int, _ expected: String) {
+    let text = generated()
+    let mapped = require(text.mappedLineSpan(of: TextSpan(start: start, length: length)))
+    expect("\(mapped)" == expected)
+    expect(SourceLocation("View.g.sb", TextSpan(start: start, length: length), text).isMapped)
+}
+
+@test(arguments: [(0, 3), (12, 1), (16, 1), (17, 0)])
+fn aSpanOutsideEveryMappingIsNotMapped(_ start: Int, _ length: Int) {
+    let text = generated()
+    let place = TextSpan(start: start, length: length)
+    expect(text.mapping(of: place) == none)
+    expect(text.mappedLineSpan(of: place) == none)
+    let location = SourceLocation("View.g.sb", place, text)
+    expect(!location.isMapped)
+    expect(location.mappedLineSpan == FileLinePositionSpan("View.g.sb", location.lineSpan))
+}
+
+@test
+fn aCopiedMappingMapsLineForLine() {
+    // "f(a,\n  b)": "a,\n  b" copied from lines 5 and 6 of v.axml.
+    let origin = span(at(4, 2), at(5, 3))
+    let text = SourceText("f(a,\n  b)", mappings: [SourceMapping(TextSpan(start: 2, length: 6), "v.axml", origin, copied: true)])
+    expect(require(text.mappedLineSpan(of: TextSpan(start: 2, length: 1))).span == span(at(4, 2), at(4, 3)))
+    expect(require(text.mappedLineSpan(of: TextSpan(start: 3, length: 4))).span == span(at(4, 3), at(5, 2)))
+    // A span that runs out of its mapping ends where the mapping does.
+    expect(require(text.mappedLineSpan(of: TextSpan(start: 7, length: 2))).span == span(at(5, 2), at(5, 3)))
+}
+
+@test
+fn aPlacePastACopiedOriginIsItsEnd() {
+    // The generated text is longer than the origin said: its end is kept.
+    let text = SourceText("abcdef", mappings: [SourceMapping(TextSpan(start: 0, length: 6), "o.t", span(at(0, 0), at(0, 2)), copied: true)])
+    expect(require(text.mappedLineSpan(of: TextSpan(start: 1, length: 4))).span == span(at(0, 1), at(0, 2)))
+    expect(require(text.mappedLineSpan(of: TextSpan(start: 4, length: 1))).span == span(at(0, 2), at(0, 2)))
+}
+
+@test
+fn anEmptySpanAtAMappingsEndIsInIt() {
+    let a = SourceMapping(TextSpan(start: 0, length: 2), "a.t", span(at(0, 0), at(0, 2)), copied: true)
+    let b = SourceMapping(TextSpan(start: 2, length: 2), "b.t", span(at(1, 0), at(1, 2)), copied: true)
+    let text = SourceText("abcdef", mappings: [a, b])
+    expect(text.mapping(of: TextSpan(start: 2, length: 0)) == b, "the next one starts there")
+    expect(text.mapping(of: TextSpan(start: 4, length: 0)) == b)
+    expect(text.mapping(of: TextSpan(start: 4, length: 1)) == none)
+    expect(text.mapping(of: TextSpan(start: 1, length: 3)) == a)
+    let empty = SourceText("xy", mappings: [SourceMapping(TextSpan(start: 1, length: 0), "e.t", span(at(3, 3), at(3, 3)))])
+    expect(empty.mapping(of: TextSpan(start: 1, length: 0)) != none)
+    expect(empty.mapping(of: TextSpan(start: 1, length: 1)) == none)
+}
+
+@test
+fn mappingsAreInOrderApartAndInTheText() {
+    let origin = span(at(0, 0), at(0, 1))
+    expectPanic("mappings in order") {
+        _ = SourceText("abcd", mappings: [SourceMapping(TextSpan(start: 0, length: 2), "a", origin), SourceMapping(TextSpan(start: 1, length: 2), "a", origin)])
+    }
+    expectPanic("in the text") {
+        _ = SourceText("ab", mappings: [SourceMapping(TextSpan(start: 1, length: 2), "a", origin)])
+    }
+    expect(SourceText("ab").mappings.isEmpty)
+    expect(generated().mappings.count == 2)
+}
+
+@test
+fn anEditMovesTheMappingsItDoesNotTouch() {
+    let text = generated()
+    // Before both: both move on; at the first's start, before it.
+    let longer = text.withChanges([TextChange(TextSpan(start: 4, length: 1), "xyz")])
+    expect(longer.mappings.map({ $0.span.start }) == [10, 15])
+    expect(longer.encoding == text.encoding)
+    let atStart = text.withChanges([TextChange(TextSpan(start: 8, length: 0), "(")])
+    expect(atStart.mappings.map({ $0.span }) == [TextSpan(start: 9, length: 4), TextSpan(start: 14, length: 3)])
+    // Inside the first: it is dropped, the second moves.
+    let inside = text.withChanges([TextChange(TextSpan(start: 9, length: 2), "")])
+    expect(inside.mappings.map({ $0.span }) == [TextSpan(start: 11, length: 3)])
+    // At the first's end, and after the second: both stay.
+    let around = text.withChanges([TextChange(TextSpan(start: 12, length: 0), " "), TextChange(TextSpan(start: 16, length: 1), ";\n")])
+    expect(around.mappings.map({ $0.span }) == [TextSpan(start: 8, length: 4), TextSpan(start: 14, length: 3)])
+    expect("\(require(around.mappedLineSpan(of: TextSpan(start: 9, length: 1))))" == "View.axml(3,12)-(3,13)")
+}
+
+@test
+fn aMappedDiagnosticIsWrittenWhereItCameFrom() {
+    let text = generated()
+    let diagnostic = Diagnostic(undefined, SourceLocation("View.g.sb", TextSpan(start: 8, length: 4), text), ["name"])
+    expect("\(diagnostic)" == "View.axml(3,11): error T2010: The name 'name' does not exist")
+    expect("\(diagnostic.location:?)" == "View.axml(3,11)")
+    let expected = "View.axml(3,11): error T2010: The name 'name' does not exist\n\n  generated at View.g.sb(1,9)\n  1 | let x = name + 1\n    |         ^^^^\n"
+    expect(DiagnosticFormatter.format(diagnostic) == expected)
+    expect(DiagnosticFormatter.format(diagnostic, DiagnosticFormatterOptions.plain) == "View.axml(3,11): error T2010: The name 'name' does not exist\n")
+    // A generated file with no name.
+    let unnamed = Diagnostic(undefined, SourceLocation("", TextSpan(start: 13, length: 1), text), ["x"])
+    expect(DiagnosticFormatter.format(unnamed).contains("  generated at <unknown>(1,14)\n"))
+    let colored = DiagnosticFormatter.format(diagnostic, DiagnosticFormatterOptions(useColor: true))
+    expect(colored.contains("\u{1B}[90m  generated at View.g.sb(1,9)\u{1B}[0m\n"))
+}
+
+@test
+fn aTreesLocationsAreMappedThroughItsText() {
+    let text = SourceText("ab", mappings: [SourceMapping(TextSpan(start: 0, length: 2), "src.x", span(at(7, 0), at(7, 2)), copied: true)])
+    let tree = SyntaxTree(text, GreenNode.node(9, [GreenNode.token(1, "ab")]), path: "gen.x")
+    let location = tree.location(of: TextSpan(start: 1, length: 1))
+    expect(location.mappedLineSpan == FileLinePositionSpan("src.x", span(at(7, 1), at(7, 2))))
+    expect("\(location)" == "src.x(8,2)")
+}
+
+@test
+fn aFileSpanIsWrittenWithItsFile() {
+    let place = FileLinePositionSpan("a.t", span(at(0, 1), at(2, 0)))
+    expect("\(place)" == "a.t(1,2)-(3,1)")
+    expect("\(place:?)" == "a.t(1,2)-(3,1)")
+    expect("\(FileLinePositionSpan("", span(at(0, 0), at(0, 0))))" == "<unknown>(1,1)-(1,1)")
+    expect(place != FileLinePositionSpan("b.t", place.span))
+    let mapping = SourceMapping(TextSpan(start: 0, length: 1), "a.t", place.span)
+    expect(!mapping.copied && mapping.path == "a.t" && mapping.origin == place.span)
+}

@@ -30,6 +30,10 @@ public final class SourceText: Sendable {
     /// told otherwise.
     public let encoding: TextEncoding
 
+    /// Where its generated spans came from, in order and apart: none for a
+    /// text that is not generated.
+    public let mappings: SourceMapping[>..]
+
     // Whether it was read with a byte order mark, which its bytes keep.
     let byteOrderMark: Bool
     let lineStarts: Int[>..]
@@ -42,10 +46,18 @@ public final class SourceText: Sendable {
     let predecessor: SourceTextIdentity?
     let edits: TextChange[>..]
 
-    /// A text with no history, in an encoding.
-    public init(_ text: String, encoding: TextEncoding = .Utf8) {
+    /// A text with no history, in an encoding; a generated one with where its
+    /// spans came from, which are in order, apart and in the text, or trap.
+    public init(_ text: String, encoding: TextEncoding = .Utf8, mappings: SourceMapping[:] = []) {
+        var end = 0
+        for mapping in mappings {
+            precondition(mapping.span.start >= end && mapping.span.end <= text.utf8Count, "mappings in order, apart and in the text")
+            end = mapping.span.end
+        }
+
         self.text = text
         self.encoding = encoding
+        self.mappings = mappings.toArray()
         self.byteOrderMark = false
         self.lineStarts = SourceText.lines(of: text)
         self.identity = SourceTextIdentity()
@@ -80,6 +92,7 @@ public final class SourceText: Sendable {
         let text = try! reader.readToEnd()
         self.text = text
         self.encoding = read
+        self.mappings = []
         self.byteOrderMark = markLength > 0
         self.lineStarts = SourceText.lines(of: text)
         self.identity = SourceTextIdentity()
@@ -87,9 +100,10 @@ public final class SourceText: Sendable {
         self.edits = []
     }
 
-    init(_ text: String, encoding: TextEncoding, byteOrderMark: Bool, predecessor: SourceTextIdentity, edits: TextChange[>..]) {
+    init(_ text: String, encoding: TextEncoding, mappings: SourceMapping[>..], byteOrderMark: Bool, predecessor: SourceTextIdentity, edits: TextChange[>..]) {
         self.text = text
         self.encoding = encoding
+        self.mappings = mappings
         self.byteOrderMark = byteOrderMark
         self.lineStarts = SourceText.lines(of: text)
         self.identity = SourceTextIdentity()
@@ -108,13 +122,15 @@ public final class SourceText: Sendable {
 
     /// The text with the changes made, which remembers them. The changes are
     /// in this text's positions, in order and apart; changes that are not
-    /// trap. No change gives this text.
+    /// trap. No change gives this text. A mapping a change is inside is
+    /// dropped; the others are moved with their text.
     public fn withChanges(_ changes: TextChange[:]) -> SourceText {
         if changes.isEmpty {
             return self
         }
 
-        return SourceText(TextChange.apply(changes, to: text), encoding: encoding, byteOrderMark: byteOrderMark, predecessor: identity, edits: changes.toArray())
+        let moved = SourceMapping.moved(mappings, by: changes)
+        return SourceText(TextChange.apply(changes, to: text), encoding: encoding, mappings: moved, byteOrderMark: byteOrderMark, predecessor: identity, edits: changes.toArray())
     }
 
     /// Where this text differs from an older one, in the older one's
@@ -196,6 +212,73 @@ public final class SourceText: Sendable {
         }
 
         return algorithm.digest(of: encoded())
+    }
+
+    // ---- Where it came from -----------------------------------------------
+
+    /// The mapping a span starts in, or none: an empty span at a mapping's
+    /// end is in it too.
+    public fn mapping(of span: TextSpan) -> SourceMapping? {
+        var low = 0
+        var high = mappings.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if mappings[middle].span.start <= span.start {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        if low == 0 {
+            return none
+        }
+
+        let mapping = mappings[low - 1]
+        if mapping.span.contains(span.start) || (span.isEmpty && span.start == mapping.span.end) {
+            return mapping
+        }
+
+        return none
+    }
+
+    /// Where a span came from, in the file of the mapping it starts in;
+    /// none when it is in none. In a copied mapping, its start and end are
+    /// found line for line and column for column from the origin's start,
+    /// up to the origin's end; in another, it is the whole origin.
+    ///
+    /// ```sable
+    /// let origin = LinePositionSpan(start: LinePosition(line: 4, character: 2), end: LinePosition(line: 5, character: 3))
+    /// let text = SourceText("f(a,\n  b)", mappings: [SourceMapping(TextSpan(start: 2, length: 6), "v.axml", origin, copied: true)])
+    /// let b = text.mappedLineSpan(of: TextSpan(start: 7, length: 1))!
+    /// assert(b.path == "v.axml" && "\(b.span)" == "(6,3)-(6,4)")
+    /// assert(text.mappedLineSpan(of: TextSpan(start: 0, length: 1)) == none)
+    /// ```
+    public fn mappedLineSpan(of span: TextSpan) -> FileLinePositionSpan? {
+        guard let mapping = mapping(of: span) else {
+            return none
+        }
+
+        if !mapping.copied {
+            return FileLinePositionSpan(mapping.path, mapping.origin)
+        }
+
+        let start = mapped(span.start, mapping)
+        let end = mapped(span.end.min(other: mapping.span.end), mapping)
+        return FileLinePositionSpan(mapping.path, LinePositionSpan(start: start, end: end))
+    }
+
+    // Where an offset in a copied mapping is in its origin.
+    fn mapped(_ offset: Int, _ mapping: SourceMapping) -> LinePosition {
+        let from = linePosition(of: mapping.span.start)
+        let at = linePosition(of: offset)
+        let origin = mapping.origin
+        var position = LinePosition(line: origin.start.line + at.line - from.line, character: at.character)
+        if at.line == from.line {
+            position = LinePosition(line: origin.start.line, character: origin.start.character + at.character - from.character)
+        }
+
+        return origin.end < position ? origin.end : position
     }
 
     // ---- Lines ------------------------------------------------------------

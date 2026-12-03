@@ -119,7 +119,9 @@ public sealed partial class SilInterpreter {
             2 => bytes.Length == 16 ? (long)Word(bytes.AsSpan(8)) : (long)Word(bytes),
             3 => bytes.Length == 16 ? ip!.Address.ScopeId : 0,
             4 => ip?.Port ?? 0,
-            _ => _netTruncated ? 1 : 0,
+            5 => _netTruncated ? 1 : 0,
+            // .NET tells no ECN codepoint, and the option is refused.
+            _ => 0,
         };
     }
 

@@ -1,11 +1,13 @@
 module Sable.Net.Quic
 
+import Sable.Net
+
 /// A frame of a QUIC packet's payload (RFC 9000 §19, and RFC 9221's
 /// DATAGRAM).
 union QuicFrame: Sendable {
     Padding
     Ping
-    Ack(largest: Int, delay: Int, ranges: QuicRanges)
+    Ack(largest: Int, delay: Int, ranges: QuicRanges, ecn: QuicEcnCounts?)
     ResetStream(Int, code: Int, finalSize: Int)
     StopSending(Int, code: Int)
     Crypto(offset: Int, U8[>..])
@@ -28,7 +30,7 @@ union QuicFrame: Sendable {
     /// Whether a packet of it must be acknowledged (RFC 9002 §2).
     var isAckEliciting: Bool => match self {
         case .Padding                     => false
-        case .Ack(_, _, _)                => false
+        case .Ack(_, _, _, _)             => false
         case .ConnectionClose(_, _, _, _) => false
         default                           => true
     }
@@ -38,7 +40,7 @@ union QuicFrame: Sendable {
     var isAllowedBeforeOneRtt: Bool => match self {
         case .Padding                                   => true
         case .Ping                                      => true
-        case .Ack(_, _, _)                              => true
+        case .Ack(_, _, _, _)                           => true
         case .Crypto(_, _)                              => true
         case .ConnectionClose(_, _, _, let application) => !application
         default                                         => false
@@ -94,13 +96,14 @@ union QuicFrame: Sendable {
                         ranges.insert(from: low, to: high + 1)
                     }
 
+                    var ecn: QuicEcnCounts? = none
                     if type == 0x03 {
-                        _ = try reader.varint()
-                        _ = try reader.varint()
-                        _ = try reader.varint()
+                        let ect0 = try reader.varint()
+                        let ect1 = try reader.varint()
+                        ecn = QuicEcnCounts(ect0: ect0, ect1: ect1, ce: try reader.varint())
                     }
 
-                    frames.append(QuicFrame.Ack(largest: largest, delay: delay, ranges: ranges))
+                    frames.append(QuicFrame.Ack(largest: largest, delay: delay, ranges: ranges, ecn: ecn))
                 }
                 case 0x04 => {
                     let id = try reader.varint()
@@ -203,8 +206,8 @@ union QuicFrame: Sendable {
         match self {
             case .Padding => bytes.append(0)
             case .Ping    => bytes.append(1)
-            case .Ack(let largest, let delay, let ranges) => {
-                QuicFrame.encodeAck(&bytes, largest, delay, ranges)
+            case .Ack(let largest, let delay, let ranges, let ecn) => {
+                QuicFrame.encodeAck(&bytes, largest, delay, ranges, ecn: ecn)
             }
             case .ResetStream(let id, let code, let finalSize) => {
                 bytes.append(0x04)
@@ -314,9 +317,10 @@ union QuicFrame: Sendable {
         return 1 + varintLength(id) + (offset > 0 ? varintLength(offset) : 0) + varintLength(count)
     }
 
-    /// An ACK of the ranges, the highest first, as many as 'most' of them.
-    static fn encodeAck(_ bytes: inout U8[>..], _ largest: Int, _ delay: Int, _ ranges: QuicRanges, most: Int = 64) {
-        bytes.append(0x02)
+    /// An ACK of the ranges, the highest first, as many as 'most' of them;
+    /// with the counts of ECN codepoints received, an ACK_ECN.
+    static fn encodeAck(_ bytes: inout U8[>..], _ largest: Int, _ delay: Int, _ ranges: QuicRanges, ecn: QuicEcnCounts? = none, most: Int = 64) {
+        bytes.append(ecn == none ? 0x02 : 0x03)
         appendVarint(&bytes, largest)
         appendVarint(&bytes, delay)
         let count = ranges.count < most ? ranges.count : most
@@ -333,6 +337,39 @@ union QuicFrame: Sendable {
             appendVarint(&bytes, upper - 1 - lower)
             smallest = lower
             written += 1
+        }
+
+        if let counts = ecn {
+            appendVarint(&bytes, counts.ect0)
+            appendVarint(&bytes, counts.ect1)
+            appendVarint(&bytes, counts.ce)
+        }
+    }
+}
+
+/// How many packets of a space came marked with each ECN codepoint: what an
+/// ACK_ECN frame carries (RFC 9000 §19.3.2).
+@derive(Equatable)
+struct QuicEcnCounts: Sendable {
+    var ect0: Int = 0
+    var ect1: Int = 0
+    var ce: Int = 0
+
+    init(ect0: Int = 0, ect1: Int = 0, ce: Int = 0) {
+        self.ect0 = ect0
+        self.ect1 = ect1
+        self.ce = ce
+    }
+
+    var total: Int => ect0 + ect1 + ce
+
+    /// One more of the codepoint's.
+    mutating fn count(_ codepoint: EcnCodepoint) {
+        match codepoint {
+            case .Ect0   => { ect0 += 1 }
+            case .Ect1   => { ect1 += 1 }
+            case .Ce     => { ce += 1 }
+            case .NotEct => { }
         }
     }
 }

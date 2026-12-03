@@ -7,6 +7,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #include <afunix.h>
 #include <iphlpapi.h>
 #include <bcrypt.h>
@@ -1271,26 +1272,115 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
     return sent >= 0 ? sent : socket_status();
 }
 
-static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address) {
+static bool socket_is_six(SOCKET handle);
+
+// Windows marks a datagram with an ECN codepoint only as WSASendMsg's
+// control data, and tells one only as WSARecvMsg's.
+static int64_t socket_send_marked(SOCKET handle, const void *bytes, int64_t size, struct sockaddr_storage *to, int length, int codepoint) {
+    bool four = length == 0 ? !socket_is_six(handle) : to->ss_family == AF_INET || IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)to)->sin6_addr);
+    union {
+        WSACMSGHDR align;
+        char bytes[WSA_CMSG_SPACE(sizeof(INT))];
+    } control;
+    memset(&control, 0, sizeof control);
+    WSABUF part = { .len = (ULONG)size, .buf = (char *)bytes };
+    WSAMSG message = { 0 };
+    message.name = length == 0 ? NULL : (LPSOCKADDR)to;
+    message.namelen = length;
+    message.lpBuffers = &part;
+    message.dwBufferCount = 1;
+    message.Control.buf = control.bytes;
+    message.Control.len = sizeof control.bytes;
+    WSACMSGHDR *data = WSA_CMSG_FIRSTHDR(&message);
+    data->cmsg_level = four ? IPPROTO_IP : IPPROTO_IPV6;
+    data->cmsg_type = four ? IP_ECN : IPV6_ECN;
+    data->cmsg_len = WSA_CMSG_LEN(sizeof(INT));
+    *(INT *)WSA_CMSG_DATA(data) = codepoint;
+    DWORD sent = 0;
+    return WSASendMsg(handle, &message, 0, &sent, NULL, NULL) == 0 ? (int64_t)sent : socket_status();
+}
+
+static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn) {
     if (size > INT32_MAX) {
         return socket_fail_as(NET_ERROR_TOO_LONG);
     }
 
-    if (address->family == NET_NONE) {
-        return socket_write(socket, bytes, size);
+    struct sockaddr_storage to;
+    int length = 0;
+    if (address->family != NET_NONE) {
+        length = socket_address(address, &to);
+        if (length == 0) {
+            return socket_fail_as(NET_ERROR_INVALID);
+        }
     }
 
-    struct sockaddr_storage to;
-    int length = socket_address(address, &to);
+    if ((ecn & 3) != 0) {
+        return socket_send_marked((SOCKET)socket, bytes, size, &to, length, ecn & 3);
+    }
+
     if (length == 0) {
-        return socket_fail_as(NET_ERROR_INVALID);
+        return socket_write(socket, bytes, size);
     }
 
     int sent = sendto((SOCKET)socket, bytes, (int)size, 0, (struct sockaddr *)&to, length);
     return sent >= 0 ? sent : socket_status();
 }
 
-static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated) {
+// WSARecvMsg, which is had only through WSAIoctl; the same for every socket.
+static LPFN_WSARECVMSG volatile socket_recvmsg_call;
+
+static int64_t socket_receive_marked(SOCKET handle, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn) {
+    LPFN_WSARECVMSG call = socket_recvmsg_call;
+    if (call == NULL) {
+        GUID id = WSAID_WSARECVMSG;
+        DWORD length = 0;
+        if (WSAIoctl(handle, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof id, &call, sizeof call, &length, NULL, NULL) != 0) {
+            return socket_status();
+        }
+
+        socket_recvmsg_call = call;
+    }
+
+    struct sockaddr_storage address;
+    memset(&address, 0, sizeof address);
+    union {
+        WSACMSGHDR align;
+        char bytes[WSA_CMSG_SPACE(sizeof(INT)) * 2];
+    } control;
+    WSABUF part = { .len = size > INT32_MAX ? INT32_MAX : (ULONG)size, .buf = bytes };
+    WSAMSG message = { 0 };
+    message.name = (LPSOCKADDR)&address;
+    message.namelen = sizeof address;
+    message.lpBuffers = &part;
+    message.dwBufferCount = 1;
+    message.Control.buf = control.bytes;
+    message.Control.len = sizeof control.bytes;
+    DWORD got = 0;
+    *ecn = 0;
+    if (call(handle, &message, &got, NULL, NULL) != 0) {
+        if (WSAGetLastError() != WSAEMSGSIZE) {
+            return socket_status();
+        }
+
+        got = (DWORD)part.len;
+    }
+
+    *truncated = (message.dwFlags & MSG_TRUNC) != 0 || got > (DWORD)part.len;
+    for (WSACMSGHDR *data = WSA_CMSG_FIRSTHDR(&message); data != NULL; data = WSA_CMSG_NXTHDR(&message, data)) {
+        if ((data->cmsg_level == IPPROTO_IP && data->cmsg_type == IP_ECN) || (data->cmsg_level == IPPROTO_IPV6 && data->cmsg_type == IPV6_ECN)) {
+            *ecn = (uint8_t)(*(INT *)WSA_CMSG_DATA(data) & 3);
+        }
+    }
+
+    socket_address_from(&address, message.namelen, from);
+    return got;
+}
+
+static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn) {
+    if (*ecn != 0) {
+        return socket_receive_marked((SOCKET)socket, bytes, size, from, truncated, ecn);
+    }
+
     struct sockaddr_storage address;
     int length = sizeof address;
     memset(&address, 0, sizeof address);
@@ -1369,6 +1459,18 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
 
         struct linger linger = { .l_onoff = value >= 0, .l_linger = (u_short)(value < 0 ? 0 : value) };
         done = setsockopt(handle, SOL_SOCKET, SO_LINGER, (const char *)&linger, sizeof linger) == 0;
+    } else if (option == NET_OPTION_ECN) {
+        // What is sent is marked as it is sent (socket_send_marked); what
+        // is received is told if asked, by IPv4's option too on a
+        // dual-stack socket.
+        if (value < 0 || value > 3) {
+            WSASetLastError(WSAEINVAL);
+        } else if (socket_is_six(handle)) {
+            done = socket_set(handle, IPPROTO_IPV6, IPV6_RECVECN, 1);
+            (void)socket_set(handle, IPPROTO_IP, IP_RECVECN, 1);
+        } else {
+            done = socket_set(handle, IPPROTO_IP, IP_RECVECN, 1);
+        }
     } else if (option != NET_OPTION_IPV6_ONLY && socket_option_name(handle, option, &level, &name)) {
         // An IPv4 interface's index is given in network order.
         done = socket_set(handle, level, name, option == NET_OPTION_MULTICAST_INTERFACE && level == IPPROTO_IP ? (int)htonl((u_long)value) : (int)value);

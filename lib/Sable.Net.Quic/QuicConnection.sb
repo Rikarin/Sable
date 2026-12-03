@@ -18,7 +18,7 @@ import Sable.Time
 
 /// What comes to a connection's task.
 union QuicInbound: Sendable {
-    Datagram(U8[>..], SocketAddress)
+    Datagram(U8[>..], SocketAddress, EcnCodepoint)
     Wake
 }
 
@@ -92,17 +92,23 @@ public final class QuicConnection {
     let listener: QuicListener?
     let options: QuicConnectionOptions
 
+    /// The ECN codepoint its socket marks what it sends with, -2 if the
+    /// system cannot. The listener's, shared by its connections, for
+    /// theirs.
+    let ecnMark: Mutex<Int>
+
     /// This end's address.
     public var localAddress: SocketAddress => socket.localAddress
 
     var socket: UdpSocket => sockets.withLock { $0 }
 
-    init(_ engine: QuicEngine, socket: UdpSocket, ownsSocket: Bool, listener: QuicListener?, options: QuicConnectionOptions) {
+    init(_ engine: QuicEngine, socket: UdpSocket, ownsSocket: Bool, listener: QuicListener?, options: QuicConnectionOptions, ecnMark: Mutex<Int>) {
         shared = Mutex(QuicShared(engine))
         sockets = Mutex(socket)
         self.ownsSocket = ownsSocket
         self.listener = listener
         self.options = options
+        self.ecnMark = ecnMark
     }
 
     /// A connection to the host — a name or a numeric address — and port,
@@ -163,7 +169,7 @@ public final class QuicConnection {
         // Datagrams are not broken up on the way, so that a probe of the
         // path's MTU too large is lost, as it must be.
         _ = try? socket!.setDontFragment(true)
-        let connection = QuicConnection(engine, socket: socket!, ownsSocket: true, listener: none, options: options.connection)
+        let connection = QuicConnection(engine, socket: socket!, ownsSocket: true, listener: none, options: options.connection, ecnMark: Mutex(QuicConnection.ecnReady(socket!)))
         connection.start(receiving: true)
         do {
             _ = try await connection.waitUntil { engine in engine.isEstablished ? true : none }
@@ -194,6 +200,11 @@ public final class QuicConnection {
 
     /// Where the peer is.
     public var remoteAddress: SocketAddress => shared.withLock { $0.engine.remoteAddress }
+
+    /// Whether what it sends goes marked for ECN, and the peer's ACKs have
+    /// shown the marks arrive (RFC 9000 §13.4): not where the system cannot
+    /// mark datagrams, nor where `QuicConnectionOptions.ecn` is off.
+    public var isEcnValidated: Bool => shared.withLock { $0.engine.isEcnValidated }
 
     /// The application protocol the handshake chose (ALPN).
     public var applicationProtocol: String? => shared.withLock { $0.engine.applicationProtocol }
@@ -286,10 +297,10 @@ public final class QuicConnection {
 
         let moved = fresh!
         _ = try? moved.setDontFragment(true)
-        sockets.withLock { $0 = moved }
+        use(moved)
         let started = shared.withLock { state in state.engine.migrate(now: Instant.now()) }
         if !started {
-            sockets.withLock { $0 = old }
+            use(old)
             moved.close()
             return false
         }
@@ -310,11 +321,24 @@ public final class QuicConnection {
         if validated {
             old.close()
         } else {
-            sockets.withLock { $0 = old }
+            use(old)
             moved.close()
         }
 
         return validated
+    }
+
+    /// The socket sent from, its ECN mark set again.
+    fn use(_ socket: UdpSocket) {
+        sockets.withLock { $0 = socket }
+        ecnMark.withLock { $0 = QuicConnection.ecnReady(socket) }
+    }
+
+    /// A socket asked to tell the ECN codepoints of what it receives, before
+    /// it receives anything, and marking nothing yet: what `ecnMark` begins
+    /// with, -2 where the system cannot.
+    static fn ecnReady(_ socket: UdpSocket) -> Int {
+        return (try? socket.setEcn(.NotEct)) != none ? 0 : -2
     }
 
     /// The connection closed with the application's code and a reason for
@@ -395,8 +419,8 @@ public final class QuicConnection {
     }
 
     /// A datagram of the peer's, from the listener.
-    fn deliver(_ bytes: U8[>..], from address: SocketAddress) -> Bool {
-        return inbox.trySend(.Datagram(bytes, address)) == .Sent
+    fn deliver(_ bytes: U8[>..], from address: SocketAddress, ecn: EcnCodepoint) -> Bool {
+        return inbox.trySend(.Datagram(bytes, address, ecn)) == .Sent
     }
 
     // ---- The connection's tasks ----------------------------------------------------
@@ -412,7 +436,7 @@ public final class QuicConnection {
                 return
             }
 
-            if inbox.trySend(.Datagram(datagram!.bytes, datagram!.source)) != .Sent {
+            if inbox.trySend(.Datagram(datagram!.bytes, datagram!.source, datagram!.ecn)) != .Sent {
                 return
             }
         }
@@ -424,14 +448,18 @@ public final class QuicConnection {
     fn drive() async {
         while true {
             let now = Instant.now()
-            let (datagrams, address, deadline, closed) = shared.withLock { (state: inout QuicShared) -> (U8[>..][>..], SocketAddress, Instant?, Bool) in
+            let (datagrams, address, deadline, closed, ecn) = shared.withLock { (state: inout QuicShared) -> (U8[>..][>..], SocketAddress, Instant?, Bool, EcnCodepoint) in
                 var sent: U8[>..][>..] = []
                 while let datagram = state.engine.poll(now: now) {
                     sent.append(datagram)
                 }
 
                 state.wake()
-                return (sent, state.engine.remoteAddress, state.engine.nextTimeout, state.engine.isClosed)
+                return (sent, state.engine.remoteAddress, state.engine.nextTimeout, state.engine.isClosed, state.engine.ecnCodepoint)
+            }
+
+            if !datagrams.isEmpty && !mark(ecn) {
+                shared.withLock { $0.engine.ecnUnavailable() }
             }
 
             for datagram in datagrams {
@@ -481,8 +509,32 @@ public final class QuicConnection {
     }
 
     static fn take(_ item: QuicInbound, _ engine: inout QuicEngine, _ now: Instant) {
-        if case .Datagram(let bytes, let source) = item {
-            engine.receive(bytes, from: source, now: now)
+        if case .Datagram(let bytes, let source, let ecn) = item {
+            engine.receive(bytes, from: source, now: now, ecn: ecn)
+        }
+    }
+
+    /// The socket set to mark what it sends with the codepoint, if it is
+    /// not already: false if the system cannot.
+    fn mark(_ codepoint: EcnCodepoint) -> Bool {
+        let socket = self.socket
+        return ecnMark.withLock { current in
+            if current == -2 {
+                return codepoint == .NotEct
+            }
+
+            if current == codepoint.bits {
+                return true
+            }
+
+            do {
+                try socket.setEcn(codepoint)
+                current = codepoint.bits
+                return true
+            } catch {
+                current = -2
+                return false
+            }
         }
     }
 

@@ -1283,7 +1283,8 @@ Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
                     tools/idna-tables.py) and Punycode (RFC 3492);
                     IpAddress (strict parsing, RFC 5952, scopes, IANA's
                     special-purpose registries), SocketAddress, IpNetwork;
-                    TcpListener TcpStream, UdpSocket (multicast),
+                    TcpListener TcpStream, UdpSocket (multicast, ECN:
+                    EcnCodepoint),
                     UnixListener UnixStream UnixDatagramSocket
                     (PeerCredentials); Dns, HappyEyeballs (RFC 8305),
                     NetworkInterface (below); Ping (PingOptions PingReply
@@ -1329,10 +1330,13 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     datagrams (RFC 9221); the handshake is Sable.Net.Tls's,
                     carried in CRYPTO frames; flow control, loss recovery,
                     NewReno or CUBIC; Retry, stateless reset, Version
-                    Negotiation, key update, a peer that moves followed once
-                    its path answers. QuicEngine is the same with no I/O,
-                    driven by hand with a clock of its own. Not yet: 0-RTT,
-                    path MTU discovery, ECN, GSO
+                    Negotiation, key update, NEW_TOKEN (QuicTokenCache), a
+                    client that moves to another address of its own and a
+                    peer that moves followed once its path answers, path
+                    MTU discovery (RFC 8899's DPLPMTUD, black holes found),
+                    ECN where the system marks datagrams. QuicEngine is the
+                    same with no I/O, driven by hand with a clock of its
+                    own. Not yet: 0-RTT, GSO
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
                     dictionaries, Duration, UtcDateTime and JsonValue;

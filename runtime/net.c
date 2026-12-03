@@ -20,6 +20,7 @@ static _Thread_local int64_t net_last_status;
 // datagram with it was cut short: taken before the task suspends.
 static _Thread_local PlatformAddress net_last_address;
 static _Thread_local bool net_last_truncated;
+static _Thread_local uint8_t net_last_ecn;
 
 int64_t sable_net_status(void) {
     return net_last_status;
@@ -34,7 +35,8 @@ int64_t sable_net_error_code(void) {
 }
 
 // A part of the address: 0 its family, 1 and 2 its high and low halves, 3
-// its scope, 4 its port; 5, whether the datagram was cut short.
+// its scope, 4 its port; 5, whether the datagram was cut short; 6, its
+// ECN codepoint.
 int64_t sable_net_address(int64_t part) {
     switch (part) {
         case 0: return net_last_address.family;
@@ -42,7 +44,8 @@ int64_t sable_net_address(int64_t part) {
         case 2: return (int64_t)net_last_address.low;
         case 3: return net_last_address.scope;
         case 4: return net_last_address.port;
-        default: return net_last_truncated;
+        case 5: return net_last_truncated;
+        default: return net_last_ecn;
     }
 }
 
@@ -310,7 +313,7 @@ int64_t sable_net_send(int64_t handle, const SableArray *buffer, int64_t start, 
         return 0;
     }
 
-    int64_t sent = socket_send_to(at, count == 0 ? (const void *)"" : slice_bytes(buffer, start), count, &address);
+    int64_t sent = socket_send_to(at, count == 0 ? (const void *)"" : slice_bytes(buffer, start), count, &address, source->ecn);
     if (sent == IO_WOULD_BLOCK) {
         io_would_block(source, 1, ticks);
     }
@@ -332,7 +335,8 @@ SableArray *sable_net_receive(int64_t handle, int64_t most, const SableMetadata 
 
     char buffer[65536];
     most = most < 0 ? 0 : most > (int64_t)sizeof buffer ? (int64_t)sizeof buffer : most;
-    int64_t got = socket_receive(at, buffer, most, &net_last_address, &net_last_truncated);
+    net_last_ecn = source->ecn;
+    int64_t got = socket_receive(at, buffer, most, &net_last_address, &net_last_truncated, &net_last_ecn);
     if (got == IO_WOULD_BLOCK) {
         io_would_block(source, 0, ticks);
     }
@@ -365,6 +369,10 @@ bool sable_net_set_option(int64_t handle, int64_t option, int64_t value) {
     }
 
     bool done = socket_set_option(at, (int)option, value);
+    if (done && option == NET_OPTION_ECN) {
+        source->ecn = (uint8_t)(4 | value);
+    }
+
     io_end(source);
     net_last_status = done ? NET_DONE : NET_FAILED;
     return done;

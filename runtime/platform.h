@@ -382,8 +382,12 @@ static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size);
 static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t size);
 // A datagram sent, to the one it is connected to for a family of NET_NONE;
 // or received, no more of it than 'size'.
-static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address);
-static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated);
+// 'ecn' is what NET_OPTION_ECN set: 4 and the codepoint sent, 0 if it was
+// never set. Where the system marks datagrams itself, from the option, it is
+// no matter in sending; in receiving it says whether to ask for the
+// datagram's codepoint, and is it then, or 0.
+static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn);
+static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn);
 // Its own address, or its peer's.
 static bool socket_name(PlatformSocket socket, bool peer, PlatformAddress *address);
 
@@ -406,6 +410,7 @@ enum {
     NET_OPTION_HEADER_INCLUDED = 16, // a raw IPv4 socket's sends have their own header
     NET_OPTION_PEER_PROCESS = 17,  // a Unix domain socket's peer's process, read only; -1 unknown
     NET_OPTION_PEER_USER = 18,     // and its user
+    NET_OPTION_ECN = 19,           // the ECN codepoint sent (0-3), and those received told (RFC 3168)
 };
 
 static bool socket_set_option(PlatformSocket socket, int option, int64_t value);

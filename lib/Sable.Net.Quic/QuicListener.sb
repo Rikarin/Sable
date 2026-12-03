@@ -57,6 +57,10 @@ public final class QuicListener {
     let routes: Mutex<QuicRoutes> = Mutex(QuicRoutes())
     let accepted: ThrowingChannel<QuicConnection, QuicError> = ThrowingChannel<QuicConnection, QuicError>()
 
+    /// The ECN codepoint its socket marks what it sends with, as its
+    /// connections set it (`QuicConnection.ecnMark`).
+    let ecnMark: Mutex<Int>
+
     /// The key stateless reset tokens and Retry tokens are made under.
     let key: SymmetricKey = SymmetricKey.random(byteCount: 32)
 
@@ -67,6 +71,7 @@ public final class QuicListener {
     init(_ socket: UdpSocket, _ options: QuicListenerOptions) {
         self.socket = socket
         self.options = options
+        ecnMark = Mutex(QuicConnection.ecnReady(socket))
         localAddress = socket.localAddress
     }
 
@@ -129,18 +134,18 @@ public final class QuicListener {
                 return
             }
 
-            await route(datagram!.bytes, from: datagram!.source)
+            await route(datagram!.bytes, from: datagram!.source, ecn: datagram!.ecn)
         }
     }
 
-    fn route(_ bytes: U8[>..], from source: SocketAddress) async {
+    fn route(_ bytes: U8[>..], from source: SocketAddress, ecn: EcnCodepoint) async {
         guard let header = QuicPacketHeader.parse(bytes, at: 0, idLength: QuicEngine.idLength) else {
             return
         }
 
         let found = routes.withLock { $0.connections[header.destination] }
         if let connection = found {
-            _ = connection.deliver(bytes, from: source)
+            _ = connection.deliver(bytes, from: source, ecn: ecn)
             return
         }
 
@@ -210,12 +215,12 @@ public final class QuicListener {
             return
         }
 
-        guard let engine = QuicEngine.accepting(bytes, from: source, options: options, now: Instant.now(), originalDestination: originalDestination, retrySource: retrySource, resetKey: key, addressValidated: validated) else {
+        guard let engine = QuicEngine.accepting(bytes, from: source, options: options, now: Instant.now(), originalDestination: originalDestination, retrySource: retrySource, resetKey: key, addressValidated: validated, ecn: ecn) else {
             routes.withLock { $0.pending -= 1 }
             return
         }
 
-        let connection = QuicConnection(engine, socket: socket, ownsSocket: false, listener: self, options: options.connection)
+        let connection = QuicConnection(engine, socket: socket, ownsSocket: false, listener: self, options: options.connection, ecnMark: ecnMark)
         update(connection)
         connection.start(receiving: false)
     }

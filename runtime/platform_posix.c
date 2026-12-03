@@ -2276,7 +2276,9 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
     }
 }
 
-static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address) {
+// The system marks what is sent with NET_OPTION_ECN's codepoint itself.
+static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn) {
+    (void)ecn;
     struct sockaddr_storage to;
     socklen_t length = 0;
     if (address->family != NET_NONE) {
@@ -2298,20 +2300,67 @@ static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t 
     }
 }
 
-static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated) {
+// macOS names these only for RFC 3542's API.
+#if defined(__APPLE__)
+#ifndef IPV6_TCLASS
+#define IPV6_TCLASS 36
+#endif
+#ifndef IPV6_RECVTCLASS
+#define IPV6_RECVTCLASS 35
+#endif
+#endif
+
+// The ECN codepoint of a datagram received, from the control data a socket
+// asked to have (NET_OPTION_ECN): the low two bits of IPv4's type of service,
+// or IPv6's traffic class.
+static uint8_t socket_ecn_of(struct msghdr *message) {
+    for (struct cmsghdr *data = CMSG_FIRSTHDR(message); data != NULL; data = CMSG_NXTHDR(message, data)) {
+        if (data->cmsg_level == IPPROTO_IP && (data->cmsg_type == IP_TOS
+#ifdef IP_RECVTOS
+                                                  || data->cmsg_type == IP_RECVTOS
+#endif
+                                                  )) {
+            // One byte on Linux and macOS, an int on some others.
+            if (data->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                int whole;
+                memcpy(&whole, CMSG_DATA(data), sizeof whole);
+                return (uint8_t)(whole & 3);
+            }
+
+            return *(const uint8_t *)CMSG_DATA(data) & 3;
+        }
+
+        if (data->cmsg_level == IPPROTO_IPV6 && data->cmsg_type == IPV6_TCLASS) {
+            int whole;
+            memcpy(&whole, CMSG_DATA(data), sizeof whole);
+            return (uint8_t)(whole & 3);
+        }
+    }
+
+    return 0;
+}
+
+static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn) {
     for (;;) {
         struct sockaddr_storage address;
         struct iovec part = { .iov_base = bytes, .iov_len = (size_t)size };
         struct msghdr message = { 0 };
+        union {
+            struct cmsghdr align;
+            char bytes[CMSG_SPACE(sizeof(int)) * 2];
+        } control;
         memset(&address, 0, sizeof address);
         message.msg_name = &address;
         message.msg_namelen = sizeof address;
         message.msg_iov = &part;
         message.msg_iovlen = 1;
+        message.msg_control = control.bytes;
+        message.msg_controllen = sizeof control.bytes;
         ssize_t got = recvmsg((int)socket, &message, 0);
         if (got >= 0) {
             socket_address_from(&address, message.msg_namelen, from);
             *truncated = (message.msg_flags & MSG_TRUNC) != 0;
+            *ecn = *ecn != 0 ? socket_ecn_of(&message) : 0;
             return got;
         }
 
@@ -2392,6 +2441,28 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
 #endif
             break;
         case NET_OPTION_HEADER_INCLUDED: done = !six && socket_set(fd, IPPROTO_IP, IP_HDRINCL, number != 0); errno = six ? EINVAL : errno; break;
+        case NET_OPTION_ECN:
+            if (number < 0 || number > 3) {
+                errno = EINVAL;
+                break;
+            }
+
+            // A dual-stack socket's IPv4 datagrams take IPv4's options; an
+            // IPv6-only socket may refuse them, which is no matter.
+            if (six) {
+                done = socket_set(fd, IPPROTO_IPV6, IPV6_TCLASS, number) && socket_set(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, 1);
+                (void)socket_set(fd, IPPROTO_IP, IP_TOS, number);
+#ifdef IP_RECVTOS
+                (void)socket_set(fd, IPPROTO_IP, IP_RECVTOS, 1);
+#endif
+            } else {
+#ifdef IP_RECVTOS
+                done = socket_set(fd, IPPROTO_IP, IP_TOS, number) && socket_set(fd, IPPROTO_IP, IP_RECVTOS, 1);
+#else
+                errno = ENOPROTOOPT;
+#endif
+            }
+            break;
         case NET_OPTION_MULTICAST_LOOP: {
             unsigned char loop = number != 0;
             done = six ? socket_set(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, number != 0)

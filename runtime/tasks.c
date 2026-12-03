@@ -1471,6 +1471,7 @@ typedef struct IoSource {
     PlatformSocket socket;      // or the pipe; -1 once closed
     uint8_t kind;               // SOURCE_*
     uint8_t ready;              // REACTOR_* reported and not yet used up
+    uint8_t ecn;                // NET_OPTION_ECN's: 4 and the codepoint, or 0
     int32_t users;              // calls on it now
     int64_t generation;
     int64_t index;              // in the table
@@ -1593,6 +1594,7 @@ static int64_t io_source_open(PlatformSocket socket, uint8_t kind, uint8_t ready
     __atomic_store_n(&source->socket, socket, __ATOMIC_RELEASE);
     source->kind = kind;
     source->ready = ready;
+    source->ecn = 0;
     source->waiter[0] = source->waiter[1] = NULL;
     int64_t handle = source_handle(source);
     spin_unlock(&source->lock);

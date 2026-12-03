@@ -1,0 +1,283 @@
+module Sable.IO.Compression
+
+/// bzip2 decompressed as it comes: every stream of it, as pbzip2 and
+/// `cat a.bz2 b.bz2` make, each block's CRC and each stream's checked. Bytes
+/// after the last stream that start no other are left unread.
+///
+/// ```sable
+/// let decoder = Bzip2Decoder()
+/// var bytes = ByteBuffer()
+/// let step = try! decoder.decompress(Bzip2.compress([1, 2, 3]), into: &bytes)
+/// assert(step.status == .Finished && bytes.bytes == [1, 2, 3])
+/// ```
+public final class Bzip2Decoder: Decompressor {
+    @derive(Equatable)
+    enum Stage {
+        /// Before a stream's header.
+        Start
+
+        /// Before a block's magic, or the end's.
+        Magic
+
+        /// In a block, read once it all is there.
+        Block
+
+        /// Giving a block out.
+        Emit
+
+        /// After bytes that start no stream.
+        Finished
+    }
+
+    let limits: DecompressionLimits
+    var input: InputBuffer
+    var window: OutputWindow
+    let blocks: Bzip2Blocks
+    var stage: Stage
+
+    /// How many bits of the byte at the input's position are read already.
+    var bitOffset: Int
+
+    /// This stream's most bytes a block may have, and its CRC so far.
+    var maximumBlock: Int
+    var streamCrc: U32
+    var hadStream: Bool
+
+    /// How many bytes a block is tried again with, once it was too few; and
+    /// whether there is no more to be had now.
+    var tryAt: Int
+    var isExhausted: Bool
+    var totalRead: Int
+    var totalWritten: Int
+
+    /// Of streams of any length.
+    public convenience init() {
+        self.init(limits: DecompressionLimits())
+    }
+
+    /// Decompressing no more than the limits.
+    public init(limits: DecompressionLimits) {
+        self.limits = limits
+        input = InputBuffer(capacity: 65536)
+        window = OutputWindow(history: 0, room: 65536)
+        blocks = Bzip2Blocks()
+        stage = .Start
+        bitOffset = 0
+        maximumBlock = 0
+        streamCrc = 0
+        hadStream = false
+        tryAt = 0
+        isExhausted = false
+        totalRead = 0
+        totalWritten = 0
+    }
+
+    public static var isConcatenable: Bool => true
+
+    public var isFinished: Bool => (stage == .Start && hadStream && input.count == 0 || stage == .Finished) && window.pending == 0
+
+    public fn decompress(_ source: U8[:], into output: inout ByteBuffer, limit: Int) throws(CompressionError) -> CompressionProgress {
+        precondition(limit >= 0, "a limit of \(limit) bytes")
+        var consumed = 0
+        var produced = 0
+        while true {
+            produced += window.drain(into: &output, limit: limit - produced)
+            if window.pending > 0 {
+                let back = self.giveBack()
+                return CompressionProgress(consumed: consumed - back, produced: produced, status: .NeedsOutput)
+            }
+
+            if try self.step() {
+                if stage == .Finished {
+                    let back = self.giveBack()
+                    return CompressionProgress(consumed: consumed - back, produced: produced, status: .Finished)
+                }
+
+                continue
+            }
+
+            let taken = consumed < source.count ? input.fill(source, from: consumed) : 0
+            if taken == 0 {
+                // A last try with what there is, of a block that waits for more.
+                if !isExhausted && stage == .Block {
+                    isExhausted = true
+                    let done = try self.step()
+                    isExhausted = false
+                    if done {
+                        continue
+                    }
+                }
+
+                let status = isFinished ? CompressionStatus.Finished : CompressionStatus.NeedsInput
+                return CompressionProgress(consumed: consumed, produced: produced, status: status)
+            }
+
+            consumed += taken
+            totalRead += taken
+        }
+    }
+
+    /// Every unread byte given back, but where a block has begun to be read:
+    /// how many.
+    fn giveBack() -> Int {
+        if bitOffset != 0 || stage == .Emit {
+            return 0
+        }
+
+        let back = input.giveBack()
+        totalRead -= back
+        return back
+    }
+
+    /// One thing done, with nothing pending: false where it needs input.
+    fn step() throws(CompressionError) -> Bool {
+        match stage {
+            case .Start    => { return try self.startStream() }
+            case .Magic    => { return try self.readMagic() }
+            case .Block    => { return try self.readBlock() }
+            case .Emit     => { return try self.emit() }
+            case .Finished => { return true }
+        }
+    }
+
+    fn startStream() throws(CompressionError) -> Bool {
+        let count = input.count
+        if count == 0 {
+            return false
+        }
+
+        unsafe {
+            let at = input.position
+            let magic: U8[>..] = [0x42, 0x5A, 0x68]
+            var i = 0
+            while i < 3 && i < count {
+                if load8(at + i) != Int(magic[i]) {
+                    if hadStream {
+                        stage = .Finished
+                        return true
+                    }
+
+                    throw .Corrupt("no bzip2 stream")
+                }
+
+                i += 1
+            }
+
+            if count < 4 {
+                return false
+            }
+
+            let level = load8(at + 3) - 0x30
+            if level < 1 || level > 9 {
+                if hadStream {
+                    stage = .Finished
+                    return true
+                }
+
+                throw .Corrupt("a bzip2 stream of level \(level)")
+            }
+
+            maximumBlock = level * 100_000
+            input.position = at + 4
+            input.reserve(maximumBlock + maximumBlock / 4 + 65536)
+        }
+
+        bitOffset = 0
+        streamCrc = 0
+        hadStream = true
+        stage = .Magic
+        return true
+    }
+
+    fn readMagic() throws(CompressionError) -> Bool {
+        unsafe {
+            var reader = BzBits(input.position, end: input.end, skip: bitOffset)
+            let high = reader.read(24)
+            let low = reader.read(24)
+            if reader.isShort {
+                return false
+            }
+
+            let magic = high << 24 | low
+            if magic == 0x3141_5926_5359 {
+                self.advance(to: reader.consumed)
+                tryAt = 0
+                stage = .Block
+                return true
+            }
+
+            if magic != 0x1772_4538_5090 {
+                throw .Corrupt("no block where one should be")
+            }
+
+            let crc = (reader.read(16) << 16 | reader.read(16)) unchecked as U32
+            if reader.isShort {
+                return false
+            }
+
+            if crc != streamCrc {
+                throw .Corrupt("the stream's CRC is wrong")
+            }
+
+            // The end, padded to a byte.
+            self.advance(to: (reader.consumed + 7) / 8 * 8)
+        }
+
+        stage = .Start
+        return true
+    }
+
+    /// So many bits read from the start of the byte at the input's position.
+    fn advance(to bits: Int) {
+        input.position += bits / 8
+        bitOffset = bits % 8
+    }
+
+    fn readBlock() throws(CompressionError) -> Bool {
+        if input.count < tryAt && !isExhausted && input.count < input.capacity {
+            return false
+        }
+
+        unsafe {
+            var reader = BzBits(input.position, end: input.end, skip: bitOffset)
+            if !(try blocks.decode(&reader, most: maximumBlock)) {
+                if input.count >= input.capacity {
+                    throw .Corrupt("a block longer than its level allows")
+                }
+
+                tryAt = input.count * 2
+                return false
+            }
+
+            self.advance(to: reader.consumed)
+        }
+
+        stage = .Emit
+        return true
+    }
+
+    fn emit() throws(CompressionError) -> Bool {
+        window.makeRoom(for: 65536)
+        unsafe {
+            let written = blocks.emit(into: window.end, room: window.limit - window.end)
+            window.end = window.end + written
+            totalWritten += written
+        }
+
+        if !limits.allows(written: totalWritten, read: totalRead - input.count) {
+            throw .LimitExceeded
+        }
+
+        if blocks.isDrained {
+            let crc = ~blocks.crc
+            if crc != blocks.expectedCrc {
+                throw .Corrupt("a block's CRC is wrong")
+            }
+
+            streamCrc = (streamCrc << 1 | streamCrc >> 31) ^ crc
+            stage = .Magic
+        }
+
+        return true
+    }
+}

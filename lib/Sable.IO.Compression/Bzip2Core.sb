@@ -1,0 +1,273 @@
+module Sable.IO.Compression
+
+// bzip2's blocks: the bytes with runs of four to 255 shortened (RLE1), the
+// Burrows-Wheeler transform of that, its bytes moved to the front of a list
+// (MTF) with runs of the first written in base 2 (RUNA, RUNB), and those
+// symbols in groups of 50, each by one of two to six Huffman codes. Bits are
+// written the most significant first, and blocks are not aligned to bytes.
+
+/// Bits read the most significant first, from an address to an end; past
+/// the end they are zeros, and 'isShort' says so.
+struct BzBits {
+    var at: Int
+    let end: Int
+    let start: Int
+    var bits: U64
+    var count: Int
+    var isShort: Bool
+
+    /// From 'skip' bits into the byte at 'address'.
+    unsafe init(_ address: Int, end: Int, skip: Int) {
+        at = address
+        start = address
+        self.end = end
+        bits = 0
+        count = 0
+        isShort = false
+        self.refill()
+        if skip > 0 {
+            _ = self.read(skip)
+        }
+    }
+
+    /// How many bits have been read.
+    var consumed: Int => (at &- start) &* 8 &- count
+
+    @inline(always)
+    unsafe mutating fn refill() {
+        while count <= 56 && at < end {
+            bits = bits | (load8(at) unchecked as U64) << ((56 &- count) unchecked as U64)
+            at = at &+ 1
+            count = count &+ 8
+        }
+    }
+
+    /// The next 'width' bits, from 1 to 32.
+    @inline(always)
+    unsafe mutating fn read(_ width: Int) -> Int {
+        if count < width {
+            self.refill()
+            if count < width {
+                isShort = true
+                count = width
+            }
+        }
+
+        let value = (bits >> ((64 &- width) unchecked as U64)) unchecked as Int
+        bits = bits << (width unchecked as U64)
+        count = count &- width
+        return value
+    }
+
+    /// The next 'width' bits, not read yet: zeros past the end.
+    @inline(always)
+    unsafe mutating fn peek(_ width: Int) -> Int {
+        if count < width {
+            self.refill()
+        }
+
+        return (bits >> ((64 &- width) unchecked as U64)) unchecked as Int
+    }
+
+    @inline(always)
+    mutating fn skip(_ width: Int) {
+        if count < width {
+            isShort = true
+            count = width
+        }
+
+        bits = bits << (width unchecked as U64)
+        count = count &- width
+    }
+}
+
+/// Bits written the most significant first, at an address where there is
+/// room for them and eight bytes more.
+struct BzWriter {
+    var bits: U64
+    var count: Int
+    var position: Int
+
+    init(_ address: Int) {
+        bits = 0
+        count = 0
+        position = address
+    }
+
+    /// Up to 32 bits of a value.
+    @inline(always)
+    unsafe mutating fn write(_ value: Int, _ width: Int) {
+        bits = bits | (value unchecked as U64) << ((64 &- count &- width) unchecked as U64)
+        count = count &+ width
+        while count >= 8 {
+            store8((bits >> 56) unchecked as Int, position)
+            position = position &+ 1
+            bits = bits << 8
+            count = count &- 8
+        }
+    }
+
+    /// Zeros to the end of a byte.
+    unsafe mutating fn align() {
+        if count > 0 {
+            store8((bits >> 56) unchecked as Int, position)
+            position = position &+ 1
+            bits = 0
+            count = 0
+        }
+    }
+}
+
+/// bzip2's CRC-32: the IEEE polynomial, not reflected, the most significant
+/// bit first.
+static let bzip2CrcTable: Int = {
+        () -> Int in
+        var values: U32[>..] = []
+        var i: U32 = 0
+        while i < 256 {
+            var crc = i << 24
+            var bit = 0
+            while bit < 8 {
+                crc = (crc & 0x8000_0000) != 0 ? crc << 1 ^ 0x04C1_1DB7 : crc << 1
+                bit += 1
+            }
+
+            values.append(crc)
+            i += 1
+        }
+
+        return constantTable(values)
+    }()
+
+/// The CRC of so many bytes at an address, after 'crc'.
+unsafe fn bzip2Crc(_ crc: U32, _ address: Int, _ count: Int) -> U32 {
+    let table = bzip2CrcTable
+    var value = crc
+    var at = address
+    let end = address &+ count
+    while at < end {
+        value = value << 8 ^ load32(table &+ 4 &* ((value >> 24 ^ (load8(at) unchecked as U32)) unchecked as Int))
+        at = at &+ 1
+    }
+
+    return value
+}
+
+/// The longest code bzip2 writes, and reads.
+let bzip2MaxCode = 20
+
+/// How the codes of a block are read: for each table, the symbol and length
+/// of each first ten bits that a code of no more than ten has, and for the
+/// longer ones each length's first code, how many there are and where their
+/// symbols start in a list sorted by length.
+final class Bzip2Tables {
+    /// 1024 words a table: symbol << 8 | length, or 0.
+    let fast: Block
+
+    /// 21 words a table of each: first code, count, start.
+    let first: Block
+    let counts: Block
+    let starts: Block
+
+    /// 258 symbols a table, by length.
+    let sorted: Block
+    let lengths: Block
+
+    init() {
+        fast = Block(count: 6 * 1024 * 4)
+        first = Block(count: 6 * 21 * 8)
+        counts = Block(count: 6 * 21 * 8)
+        starts = Block(count: 6 * 21 * 8)
+        sorted = Block(count: 6 * 258 * 2)
+        lengths = Block(count: 6 * 258)
+    }
+
+    /// Table 't' made of its lengths: false where they are no code.
+    unsafe fn make(_ t: Int, alphabet: Int) -> Bool {
+        let lengths = self.lengths.address &+ 258 &* t
+        let first = self.first.address &+ 168 &* t
+        let counts = self.counts.address &+ 168 &* t
+        let starts = self.starts.address &+ 168 &* t
+        let sorted = self.sorted.address &+ 516 &* t
+        let fast = self.fast.address &+ 4096 &* t
+        fillBytes(counts, with: 0, 168)
+        fillBytes(fast, with: 0, 4096)
+        var s = 0
+        while s < alphabet {
+            let length = load8(lengths &+ s)
+            store64(load64(counts &+ 8 &* length) &+ 1, counts &+ 8 &* length)
+            s = s &+ 1
+        }
+
+        // The first code of each length, which must leave no more codes than
+        // there are; and where each length's symbols start.
+        var code = 0
+        var start = 0
+        var length = 1
+        while length <= bzip2MaxCode {
+            let n = load64(counts &+ 8 &* length) unchecked as Int
+            store64(code unchecked as U64, first &+ 8 &* length)
+            store64(start unchecked as U64, starts &+ 8 &* length)
+            code = code &+ n
+            if code > 1 << length {
+                return false
+            }
+
+            start = start &+ n
+            code = code << 1
+            length = length &+ 1
+        }
+
+        // Symbols by length, and the short ones in the fast table.
+        let next = Block(count: 21 * 8)
+        copyBytes(from: starts, to: next.address, 168)
+        s = 0
+        while s < alphabet {
+            let l = load8(lengths &+ s)
+            let place = load64(next.address &+ 8 &* l) unchecked as Int
+            store64((place &+ 1) unchecked as U64, next.address &+ 8 &* l)
+            store16(s, sorted &+ 2 &* place)
+            if l <= 10 {
+                let c = (load64(first &+ 8 &* l) unchecked as Int) &+ place &- (load64(starts &+ 8 &* l) unchecked as Int)
+                var entry = c << (10 &- l)
+                let stop = (c &+ 1) << (10 &- l)
+                while entry < stop {
+                    store32((s << 8 | l) unchecked as U32, fast &+ 4 &* entry)
+                    entry = entry &+ 1
+                }
+            }
+
+            s = s &+ 1
+        }
+
+        return true
+    }
+
+    /// The next symbol by table 't': -1 where the bits are no code.
+    @inline(always)
+    unsafe fn decode(_ t: Int, _ reader: inout BzBits) -> Int {
+        let peeked = reader.peek(bzip2MaxCode)
+        let entry = load32(fast.address &+ 4096 &* t &+ 4 &* (peeked >> 10)) unchecked as Int
+        if entry != 0 {
+            reader.skip(entry & 0xFF)
+            return entry >> 8
+        }
+
+        let first = self.first.address &+ 168 &* t
+        let counts = self.counts.address &+ 168 &* t
+        var length = 11
+        while length <= bzip2MaxCode {
+            let code = peeked >> (bzip2MaxCode &- length)
+            let index = code &- (load64(first &+ 8 &* length) unchecked as Int)
+            if index >= 0 && index < load64(counts &+ 8 &* length) unchecked as Int {
+                reader.skip(length)
+                let place = (load64(starts.address &+ 168 &* t &+ 8 &* length) unchecked as Int) &+ index
+                return load16(sorted.address &+ 516 &* t &+ 2 &* place)
+            }
+
+            length = length &+ 1
+        }
+
+        return -1
+    }
+}

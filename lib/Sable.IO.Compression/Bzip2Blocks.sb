@@ -1,0 +1,347 @@
+module Sable.IO.Compression
+
+/// A bzip2 block read, then given out a run at a time: its symbols decoded to
+/// the bytes of the transform, the transform undone, and the runs of RLE1
+/// written out again.
+final class Bzip2Blocks {
+    let tables: Bzip2Tables
+
+    /// For each byte of the block, it in the low 8 bits and, once the
+    /// transform is undone, the next one's place above them.
+    var tt: Block
+    let mtf: Block
+    let selectors: Block
+    let seqToUnseq: Block
+
+    /// The block's CRC as it says, its length, and where its first byte is.
+    var expectedCrc: U32
+    var length: Int
+    var origin: Int
+
+    /// What is left to give out: the place of the next byte, how many bytes
+    /// of the transform are left, how many times the last byte is still to
+    /// be written, and the run so far of the same byte.
+    var place: Int
+    var left: Int
+    var repeats: Int
+    var last: Int
+    var run: Int
+    var crc: U32
+
+    init() {
+        tables = Bzip2Tables()
+        tt = Block(count: 4 * 100_000)
+        mtf = Block(count: 256 + 64)
+        selectors = Block(count: 18002 + 64)
+        seqToUnseq = Block(count: 256)
+        expectedCrc = 0
+        length = 0
+        origin = 0
+        place = 0
+        left = 0
+        repeats = 0
+        last = -1
+        run = 0
+        crc = 0xFFFF_FFFF
+    }
+
+    /// Whether everything of the block has been given out.
+    var isDrained: Bool => left == 0 && repeats == 0
+
+    /// A block decoded, from just after its magic, of at most 'most' bytes:
+    /// false where the bits end first, with nothing read.
+    unsafe fn decode(_ reader: inout BzBits, most: Int) throws(CompressionError) -> Bool {
+        if tt.count < 4 * most {
+            tt = Block(count: 4 * most)
+        }
+
+        expectedCrc = (reader.read(16) << 16 | reader.read(16)) unchecked as U32
+        if reader.read(1) != 0 {
+            if reader.isShort {
+                return false
+            }
+
+            throw .Corrupt("a randomised block, which bzip2 has not written since 0.9.5")
+        }
+
+        origin = reader.read(24)
+
+        // Which bytes are used, in 16 ranges of 16.
+        let ranges = reader.read(16)
+        var used = 0
+        var range = 0
+        while range < 16 {
+            if (ranges >> (15 &- range) & 1) != 0 {
+                let bits = reader.read(16)
+                var i = 0
+                while i < 16 {
+                    if (bits >> (15 &- i) & 1) != 0 {
+                        store8(range &* 16 &+ i, seqToUnseq.address &+ used)
+                        used = used &+ 1
+                    }
+
+                    i = i &+ 1
+                }
+            }
+
+            range = range &+ 1
+        }
+
+        if reader.isShort {
+            return false
+        }
+
+        if used == 0 {
+            throw .Corrupt("a block that uses no byte")
+        }
+
+        let alphabet = used &+ 2
+        let groups = reader.read(3)
+        let selectorCount = reader.read(15)
+        if reader.isShort {
+            return false
+        }
+
+        if groups < 2 || groups > 6 {
+            throw .Corrupt("a block of \(groups) tables")
+        }
+
+        if selectorCount < 1 {
+            throw .Corrupt("a block of no selectors")
+        }
+
+        // The selectors, moved to the front and written in unary.
+        var order: U64 = 0x0504_0302_0100
+        var s = 0
+        while s < selectorCount {
+            var j = 0
+            while reader.read(1) == 1 {
+                j = j &+ 1
+                if j >= groups {
+                    if reader.isShort {
+                        return false
+                    }
+
+                    throw .Corrupt("a selector of no table")
+                }
+            }
+
+            let shift = (8 &* j) unchecked as U64
+            let chosen = order >> shift & 0xFF
+            let below = order & ((1 << shift) &- 1)
+            order = (order & ~((1 << (shift &+ 8)) &- 1)) | below << 8 | chosen
+            if s < 18002 {
+                store8(chosen unchecked as Int, selectors.address &+ s)
+            }
+
+            s = s &+ 1
+        }
+
+        let selectorsUsed = selectorCount < 18002 ? selectorCount : 18001
+
+        // Each table's lengths, each from the one before.
+        var t = 0
+        while t < groups {
+            var current = reader.read(5)
+            var i = 0
+            while i < alphabet {
+                while true {
+                    if current < 1 || current > bzip2MaxCode {
+                        if reader.isShort {
+                            return false
+                        }
+
+                        throw .Corrupt("a code of \(current) bits")
+                    }
+
+                    if reader.read(1) == 0 {
+                        break
+                    }
+
+                    current = reader.read(1) == 0 ? current &+ 1 : current &- 1
+                }
+
+                store8(current, tables.lengths.address &+ 258 &* t &+ i)
+                i = i &+ 1
+            }
+
+            if reader.isShort {
+                return false
+            }
+
+            if !tables.make(t, alphabet: alphabet) {
+                throw .Corrupt("a table of more codes than there can be")
+            }
+
+            t = t &+ 1
+        }
+
+        // The symbols: runs of the first byte of the list, and others moved to
+        // the front of it.
+        var i = 0
+        while i < used {
+            store8(i, mtf.address &+ i)
+            i = i &+ 1
+        }
+
+        let end = alphabet &- 1
+        let counts = Block(count: 256 * 8, zeroed: true)
+        let tt = self.tt.address
+        var count = 0
+        var group = -1
+        var inGroup = 0
+        var table = 0
+        var runLength = 0
+        var runBit = 0
+        while true {
+            if inGroup == 0 {
+                group = group &+ 1
+                if group >= selectorsUsed {
+                    if reader.isShort {
+                        return false
+                    }
+
+                    throw .Corrupt("more symbols than selectors")
+                }
+
+                inGroup = 50
+                table = load8(selectors.address &+ group)
+                if table >= groups {
+                    throw .Corrupt("a selector of no table")
+                }
+            }
+
+            inGroup = inGroup &- 1
+            let symbol = tables.decode(table, &reader)
+            if reader.isShort {
+                return false
+            }
+
+            if symbol < 0 {
+                throw .Corrupt("bits that are no code")
+            }
+
+            if symbol <= 1 {
+                if runBit > 20 {
+                    throw .Corrupt("a run longer than a block")
+                }
+
+                runLength = runLength &+ ((symbol &+ 1) << runBit)
+                runBit = runBit &+ 1
+                continue
+            }
+
+            if runLength > 0 {
+                if runLength > most &- count {
+                    throw .Corrupt("a block longer than its level allows")
+                }
+
+                let byte = load8(seqToUnseq.address &+ load8(mtf.address))
+                store64(load64(counts.address &+ 8 &* byte) &+ (runLength unchecked as U64), counts.address &+ 8 &* byte)
+                var k = 0
+                while k < runLength {
+                    store32(byte unchecked as U32, tt &+ 4 &* (count &+ k))
+                    k = k &+ 1
+                }
+
+                count = count &+ runLength
+                runLength = 0
+                runBit = 0
+            }
+
+            if symbol == end {
+                break
+            }
+
+            if count >= most {
+                throw .Corrupt("a block longer than its level allows")
+            }
+
+            let index = symbol &- 1
+            let front = load8(mtf.address &+ index)
+            copyBytes(from: mtf.address, to: mtf.address &+ 1, index)
+            store8(front, mtf.address)
+            let byte = load8(seqToUnseq.address &+ front)
+            store64(load64(counts.address &+ 8 &* byte) &+ 1, counts.address &+ 8 &* byte)
+            store32(byte unchecked as U32, tt &+ 4 &* count)
+            count = count &+ 1
+        }
+
+        if origin >= count {
+            throw .Corrupt("a block whose first byte is past its end")
+        }
+
+        // The transform undone: each byte's place after it, in the high bits.
+        var start = 0
+        var b = 0
+        while b < 256 {
+            let n = load64(counts.address &+ 8 &* b)
+            store64(start unchecked as U64, counts.address &+ 8 &* b)
+            start = start &+ (n unchecked as Int)
+            b = b &+ 1
+        }
+
+        i = 0
+        while i < count {
+            let byte = (load32(tt &+ 4 &* i) & 0xFF) unchecked as Int
+            let slot = counts.address &+ 8 &* byte
+            let to = load64(slot) unchecked as Int
+            store64((to &+ 1) unchecked as U64, slot)
+            store32(load32(tt &+ 4 &* to) | (i unchecked as U32) << 8, tt &+ 4 &* to)
+            i = i &+ 1
+        }
+
+        length = count
+        place = (load32(tt &+ 4 &* origin) >> 8) unchecked as Int
+        left = count
+        repeats = 0
+        last = -1
+        run = 0
+        crc = 0xFFFF_FFFF
+        return true
+    }
+
+    /// As much of the block as there is, up to 'room' bytes, written at
+    /// 'target': how many.
+    unsafe fn emit(into target: Int, room: Int) -> Int {
+        let tt = self.tt.address
+        var to = target
+        let stop = target &+ room
+        while to < stop {
+            if repeats > 0 {
+                let n = repeats < stop &- to ? repeats : stop &- to
+                fillBytes(to, with: last unchecked as U8, n)
+                to = to &+ n
+                repeats = repeats &- n
+                continue
+            }
+
+            if left == 0 {
+                break
+            }
+
+            let next = load32(tt &+ 4 &* place) unchecked as Int
+            let byte = next & 0xFF
+            place = next >> 8
+            left = left &- 1
+            if run == 4 {
+                repeats = byte
+                run = 0
+                continue
+            }
+
+            store8(byte, to)
+            to = to &+ 1
+            if byte == last {
+                run = run &+ 1
+            } else {
+                last = byte
+                run = 1
+            }
+        }
+
+        let written = to &- target
+        crc = bzip2Crc(crc, target, written)
+        return written
+    }
+}

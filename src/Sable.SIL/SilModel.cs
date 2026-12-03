@@ -3699,6 +3699,8 @@ public static class SilBuiltins {
         Add("net_receive", new ArrayType(SilType.U8), SilType.Int, SilType.Int);
         // A datagram received into a slice, made the only reference to its run first.
         Add("bytes_net_receive", SilType.Int, SilType.Address(new SliceType(SilType.U8)), SilType.Int);
+        // Datagrams received into a slice, each into a slot of so many bytes, made the only reference to its run first: how many.
+        Add("bytes_net_receive_many", SilType.Int, SilType.Address(new SliceType(SilType.U8)), SilType.Int, SilType.Int);
         Add("net_name", SilType.Bool, SilType.Int, SilType.Bool);
         Add("net_set_option", SilType.Bool, SilType.Int, SilType.Int, SilType.Int);
         Add("net_option", SilType.Int, SilType.Int, SilType.Int);
@@ -3716,6 +3718,10 @@ public static class SilBuiltins {
         Add("net_datagram", SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.String, SilType.Int);
         Add("net_connect_datagram", SilType.Bool, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.String);
         Add("net_send", SilType.Int, SilType.Int, new SliceType(SilType.U8), SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.String, SilType.Int);
+        // Datagrams of the sizes, back to back in the bytes, sent in one call where the system can: how many went.
+        Add("net_send_many", SilType.Int, SilType.Int, new SliceType(SilType.U8), new SliceType(SilType.Int), SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.String);
+        // Of the datagrams 'bytes_net_receive_many' received, the one of the index made the last call's: its count, or -1.
+        Add("net_received", SilType.Int, SilType.Int);
 
         // Names looked up, and the machine's interfaces.
         Add("net_resolve", SilType.Int, SilType.String, SilType.Int);

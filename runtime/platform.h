@@ -396,6 +396,25 @@ static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t 
 static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn, int64_t *segment);
 // Its own address, or its peer's.
 static bool socket_name(PlatformSocket socket, bool peer, PlatformAddress *address);
+// Several datagrams in one call where the system can (Linux's sendmmsg and
+// recvmmsg), one by one elsewhere (socket_send_each, socket_receive_each),
+// NET_MANY_MOST at most. Sent: datagrams of 'sizes' bytes each, back to back
+// in 'bytes', how many went; received: into slots of 'slot' bytes each, how
+// many came, each one's count, source, truncation, codepoint and segment
+// size as socket_receive gives them ('ecn' and 'segment' of the first say,
+// as there, whether to ask). IO_WOULD_BLOCK or IO_FAILED if none.
+enum { NET_MANY_MOST = 64 };
+typedef struct {
+    int64_t count;
+    PlatformAddress from;
+    bool truncated;
+    uint8_t ecn;
+    int64_t segment;
+} NetReceived;
+static int64_t socket_send_many(PlatformSocket socket, const char *bytes, const int64_t *sizes, int64_t count, const PlatformAddress *address, uint8_t ecn);
+static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received);
+static int64_t socket_send_each(PlatformSocket socket, const char *bytes, const int64_t *sizes, int64_t count, const PlatformAddress *address, uint8_t ecn);
+static int64_t socket_receive_each(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received);
 
 enum {
     NET_OPTION_NO_DELAY = 1,

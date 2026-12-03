@@ -2820,6 +2820,32 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
             return Task(builtin.Name, operands, depth);
         }
 
+        // Datagrams into slots of a slice: one, as the interpreter has no
+        // batching, and receives as a system without it.
+        if (builtin.Name is "bytes_net_receive_many") {
+            var (_, _, room) = ElementsOf(((IReference)operands[0]!).Peek());
+            var slot = (long)operands[2]!;
+            _netReceived = null;
+            if (slot <= 0 || slot > room) {
+                FailedAs(8);
+                return 0L;
+            }
+
+            if (NetReceive((long)operands[1]!, slot) is not { } bytes) {
+                return 0L;
+            }
+
+            _netReceived = (bytes.Length, _netAddress, _netTruncated);
+            if (bytes.Length > 0) {
+                var (array, first) = Writable(builtin.Operands[0], (IReference)operands[0]!, 0);
+                for (var i = 0; i < bytes.Length; i++) {
+                    array.Elements[first + i] = (long)bytes[i];
+                }
+            }
+
+            return 1L;
+        }
+
         if (builtin.Name is "bytes_net_read" or "bytes_net_receive") {
             var (_, _, most) = ElementsOf(((IReference)operands[0]!).Peek());
             if (most == 0) {
@@ -3575,6 +3601,17 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
         }
 
         return bytes;
+    }
+
+    /// <summary>A slice of Ints, or an array of them, as the numbers.</summary>
+    static long[] IntsOf(object? value) {
+        var (buffer, start, count) = ElementsOf(value);
+        var numbers = new long[count];
+        for (var i = 0; i < count; i++) {
+            numbers[i] = (long)buffer!.Elements[start + i]!;
+        }
+
+        return numbers;
     }
 
     /// <summary>

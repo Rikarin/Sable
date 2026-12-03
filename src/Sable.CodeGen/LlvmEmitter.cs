@@ -967,6 +967,7 @@ public sealed partial class LlvmEmitter {
                                 declare i64 @sable_net_read_into(i64, ptr, i64)
                                 declare ptr @sable_net_receive(i64, i64, ptr)
                                 declare i64 @sable_net_receive_into(i64, ptr, i64)
+                                declare i64 @sable_net_receive_many(i64, ptr, i64, i64)
                                 declare zeroext i1 @sable_net_name(i64, i1 zeroext)
                                 declare zeroext i1 @sable_net_set_option(i64, i64, i64)
                                 declare i64 @sable_net_option(i64, i64)
@@ -980,6 +981,8 @@ public sealed partial class LlvmEmitter {
                                 declare i64 @sable_net_datagram(i64, i64, i64, i64, i64, ptr, i64)
                                 declare zeroext i1 @sable_net_connect_datagram(i64, i64, i64, i64, i64, i64, ptr)
                                 declare i64 @sable_net_send(i64, ptr, i64, i64, i64, i64, i64, i64, i64, ptr, i64)
+                                declare i64 @sable_net_send_many(i64, ptr, i64, i64, ptr, i64, i64, i64, i64, i64, i64, i64, ptr)
+                                declare i64 @sable_net_received(i64)
                                 declare i64 @sable_net_resolve(ptr, i64)
                                 declare i64 @sable_net_resolve_event(i64)
                                 declare i64 @sable_net_resolved(i64)
@@ -6394,7 +6397,8 @@ public sealed partial class LlvmEmitter {
                 // Bytes read from a socket into a slice, made the only
                 // reference to its run first: none read into an empty one.
                 case "bytes_net_read":
-                case "bytes_net_receive": {
+                case "bytes_net_receive":
+                case "bytes_net_receive_many": {
                     var type = (SliceType)((AddressType)builtin.Operands[0].Type).Pointee;
                     var slice = Fresh();
                     var empty = Fresh();
@@ -6408,8 +6412,13 @@ public sealed partial class LlvmEmitter {
                     Line($"br i1 {empty}, label %{none}, label %{any}");
                     Continue(any);
                     var first = SliceMutableElement(operands[0], "0", type);
-                    var function = builtin.Name == "bytes_net_read" ? "sable_net_read_into" : "sable_net_receive_into";
-                    Line($"{read} = call i64 @{function}(i64 {operands[1]}, ptr {first}, i64 {count})");
+                    var function = builtin.Name switch {
+                        "bytes_net_read" => "sable_net_read_into",
+                        "bytes_net_receive" => "sable_net_receive_into",
+                        _ => "sable_net_receive_many",
+                    };
+                    var slot = builtin.Name == "bytes_net_receive_many" ? $", i64 {operands[2]}" : "";
+                    Line($"{read} = call i64 @{function}(i64 {operands[1]}, ptr {first}, i64 {count}{slot})");
                     var from = _currentLabel;
                     Line($"br label %{after}");
                     Continue(none);

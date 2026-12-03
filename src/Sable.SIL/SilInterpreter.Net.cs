@@ -43,12 +43,15 @@ public sealed partial class SilInterpreter {
     EndPoint? _netAddress;
 
     bool _netTruncated;
+
+    /// <summary>What 'bytes_net_receive_many' received, for 'net_received': its count, source and truncation.</summary>
+    (int Count, EndPoint? From, bool Truncated)? _netReceived;
     readonly Dictionary<long, IPAddress[]> _lookups = [];
     readonly List<(NetworkInterface Interface, int Index, UnicastIPAddressInformation? Address)> _interfaces = [];
 
     /// <summary>The calls that are given no handle first, which a number of theirs could be taken for.</summary>
     static readonly HashSet<string> _handleless = [
-        "net_error", "net_error_code", "net_address", "net_path", "net_listen", "net_connect", "net_datagram", "net_resolve", "net_resolve_event",
+        "net_error", "net_error_code", "net_address", "net_path", "net_received", "net_listen", "net_connect", "net_datagram", "net_resolve", "net_resolve_event",
         "net_resolved", "net_resolved_take", "net_resolve_end", "net_interfaces", "net_interface_name", "net_interface", "net_interface_index",
         "net_adopt",
     ];
@@ -232,6 +235,13 @@ public sealed partial class SilInterpreter {
                 return _netErrorCode;
             case "net_address":
                 return AddressPart((long)operands[0]!);
+            case "net_received":
+                if ((long)operands[0]! != 0 || _netReceived is not var (count, from, truncated)) {
+                    return -1L;
+                }
+
+                (_netAddress, _netTruncated) = (from, truncated);
+                return (long)count;
             case "net_path":
                 return Allocate(new HeapString(_netAddress is UnixDomainSocketEndPoint unix ? unix.ToString() : ""));
         }
@@ -353,6 +363,27 @@ public sealed partial class SilInterpreter {
                     } while (at < bytes.Length);
 
                     return sent;
+                });
+
+            case "net_send_many":
+                return WithSocket(operands, 0L, target => {
+                    var bytes = BytesOf(operands[1]);
+                    var sizes = IntsOf(operands[2]);
+                    if (sizes.Any(static size => size < 0) || sizes.Sum() > bytes.Length) {
+                        FailedAs(8);
+                        return 0L;
+                    }
+
+                    // One by one: the interpreter has no batching.
+                    var to = AddressOf(operands, 3);
+                    var at = 0;
+                    foreach (var size in sizes) {
+                        var part = bytes.AsSpan(at, (int)size);
+                        _ = to is { } address ? target.SendTo(part, address) : target.Send(part);
+                        at += (int)size;
+                    }
+
+                    return (long)sizes.Length;
                 });
 
             case "net_receive":

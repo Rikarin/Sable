@@ -2561,6 +2561,106 @@ static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, 
     }
 }
 
+#if defined(__linux__)
+// The datagrams in one sendmmsg: as many as the system took. A kernel with
+// no sendmmsg sends them one by one.
+static int64_t socket_send_many(PlatformSocket socket, const char *bytes, const int64_t *sizes, int64_t count, const PlatformAddress *address, uint8_t ecn) {
+    struct sockaddr_storage to;
+    socklen_t length = 0;
+    if (address->family != NET_NONE) {
+        length = socket_address(address, &to);
+        if (length == 0) {
+            return socket_fail_as(NET_ERROR_INVALID);
+        }
+    }
+
+    count = count > NET_MANY_MOST ? NET_MANY_MOST : count;
+    struct mmsghdr messages[NET_MANY_MOST];
+    struct iovec parts[NET_MANY_MOST];
+    memset(messages, 0, sizeof messages);
+    int64_t at = 0;
+    for (int64_t i = 0; i < count; i++) {
+        parts[i].iov_base = (void *)(bytes + at);
+        parts[i].iov_len = (size_t)sizes[i];
+        messages[i].msg_hdr.msg_name = length == 0 ? NULL : &to;
+        messages[i].msg_hdr.msg_namelen = length;
+        messages[i].msg_hdr.msg_iov = &parts[i];
+        messages[i].msg_hdr.msg_iovlen = 1;
+        at += sizes[i];
+    }
+
+    for (;;) {
+        int sent = sendmmsg((int)socket, messages, (unsigned int)count, SOCKET_SEND_FLAGS);
+        if (sent >= 0) {
+            return sent;
+        }
+
+        if (errno == EINTR) {
+            continue;
+        }
+
+        if (errno == ENOSYS) {
+            return socket_send_each(socket, bytes, sizes, count, address, ecn);
+        }
+
+        return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+    }
+}
+
+// The datagrams waiting, up to 'most', in one recvmmsg: returns once one has
+// come (MSG_WAITFORONE), the socket not blocking.
+static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received) {
+    most = most > NET_MANY_MOST ? NET_MANY_MOST : most;
+    bool askEcn = received[0].ecn != 0;
+    bool askSegment = received[0].segment != 0;
+    struct mmsghdr messages[NET_MANY_MOST];
+    struct iovec parts[NET_MANY_MOST];
+    struct sockaddr_storage addresses[NET_MANY_MOST];
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(int)) * 3];
+    } controls[NET_MANY_MOST];
+    memset(messages, 0, sizeof messages);
+    memset(addresses, 0, sizeof addresses);
+    for (int64_t i = 0; i < most; i++) {
+        parts[i].iov_base = bytes + i * slot;
+        parts[i].iov_len = (size_t)slot;
+        messages[i].msg_hdr.msg_name = &addresses[i];
+        messages[i].msg_hdr.msg_namelen = sizeof addresses[i];
+        messages[i].msg_hdr.msg_iov = &parts[i];
+        messages[i].msg_hdr.msg_iovlen = 1;
+        messages[i].msg_hdr.msg_control = controls[i].bytes;
+        messages[i].msg_hdr.msg_controllen = sizeof controls[i].bytes;
+    }
+
+    for (;;) {
+        int got = recvmmsg((int)socket, messages, (unsigned int)most, MSG_WAITFORONE, NULL);
+        if (got >= 0) {
+            for (int i = 0; i < got; i++) {
+                struct msghdr *message = &messages[i].msg_hdr;
+                socket_address_from(&addresses[i], message->msg_namelen, &received[i].from);
+                received[i].count = (int64_t)messages[i].msg_len;
+                received[i].truncated = (message->msg_flags & MSG_TRUNC) != 0;
+                received[i].ecn = askEcn ? socket_ecn_of(message) : 0;
+                received[i].segment = askSegment ? socket_segment_of(message) : 0;
+            }
+
+            return got;
+        }
+
+        if (errno == EINTR) {
+            continue;
+        }
+
+        if (errno == ENOSYS) {
+            return socket_receive_each(socket, bytes, slot, most, received);
+        }
+
+        return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+    }
+}
+#endif
+
 static bool socket_name(PlatformSocket socket, bool peer, PlatformAddress *address) {
     struct sockaddr_storage at;
     socklen_t length = sizeof at;

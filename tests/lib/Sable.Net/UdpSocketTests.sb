@@ -440,3 +440,113 @@ fn aCoalescedDatagramIsSplitIntoItsSegments(_ size: Int?, _ counts: Int[>..]) {
 
     expect(joined == datagram.bytes)
 }
+
+@test
+fn datagramsOfSizesGoInOneSend() async throws {
+    let a = try loopback()
+    let b = try loopback()
+    var bytes = U8[>..](repeating: 0, count: 600)
+    for i in 0..<600 {
+        bytes[i] = U8(i % 251)
+    }
+
+    try await a.send(bytes, sizes: [100, 300, 0, 200], to: b.localAddress)
+    var at = 0
+    for size in [100, 300, 0, 200] {
+        let datagram = try await b.receive()
+        assertEqual(datagram.bytes, bytes[at..<at + size].toArray())
+        assertEqual(datagram.source, a.localAddress)
+        at += size
+    }
+}
+
+@test
+fn moreThanASendCanTakeGoesInSeveral() async throws {
+    let a = try loopback()
+    let b = try loopback()
+    let sizes = Int[>..](repeating: 3, count: 150)
+    try await a.send(U8[>..](repeating: 5, count: 450), sizes: sizes, to: b.localAddress)
+    for _ in 0..<150 {
+        assertEqual((try await b.receive()).bytes, [5, 5, 5])
+    }
+}
+
+@test
+fn datagramsAreReceivedIntoSlots() async throws {
+    let a = try loopback()
+    let b = try loopback()
+    try await a.send([1, 2, 3], to: b.localAddress)
+    try await a.send([], to: b.localAddress)
+    try await a.send([4, 5, 6, 7, 8, 9], to: b.localAddress)
+    var buffer = U8[>..](repeating: 0, count: 4 * 4)
+    var datagrams: ReceivedDatagram[>..] = []
+    var got: U8[>..][>..] = []
+    var cut: Bool[>..] = []
+    while got.count < 3 {
+        try await b.receive(into: &buffer, slot: 4, datagrams: &datagrams)
+        expect(!datagrams.isEmpty)
+        for (index, datagram) in datagrams.enumerated() {
+            assertEqual(datagram.source, a.localAddress)
+            got.append(buffer[index * 4..<index * 4 + datagram.count].toArray())
+            cut.append(datagram.isTruncated)
+        }
+    }
+
+    assertEqual(got, [[1, 2, 3], [], [4, 5, 6, 7]])
+    assertEqual(cut, [false, false, true])
+}
+
+@test
+fn sizesOrSlotsThatDoNotFitAreRefused() async throws {
+    let a = try loopback()
+    await expectThrows(IoError.self) {
+        try await a.send([1, 2, 3], sizes: [2, 2], to: a.localAddress)
+    }
+    await expectThrows(IoError.self) {
+        try await a.send([1, 2, 3], sizes: [-1], to: a.localAddress)
+    }
+    var buffer = U8[>..](repeating: 0, count: 8)
+    var datagrams: ReceivedDatagram[>..] = []
+    await expectThrows(saying: "'a slot of 0 bytes' was given something the system does not take") {
+        try await a.receive(into: &buffer, slot: 0, datagrams: &datagrams)
+    }
+    await expectThrows(saying: "'a slot of 9 bytes' was given something the system does not take") {
+        try await a.receive(into: &buffer, slot: 9, datagrams: &datagrams)
+    }
+    a.close()
+    await expectThrows(saying: "the connection failed or was closed") {
+        try await a.send([1], sizes: [1], to: a.localAddress)
+    }
+}
+
+@test
+fn aBatchedReceiveWaitsForADatagram() async throws {
+    let a = try loopback()
+    let b = try loopback()
+    let waiting = Task.spawn {
+        var buffer = U8[>..](repeating: 0, count: 64)
+        var datagrams: ReceivedDatagram[>..] = []
+        try? await b.receive(into: &buffer, slot: 32, datagrams: &datagrams)
+        let empty: U8[>..] = []
+        return datagrams.isEmpty ? empty : buffer[0..<datagrams[0].count].toArray()
+    }
+
+    await Task.yield()
+    try await a.send([1, 2], sizes: [2], to: b.localAddress)
+    assertEqual(await waiting.value, [1, 2])
+}
+
+@test
+fn batchesOnAClosedSocketThrow() async throws {
+    let a = try loopback()
+    a.close()
+    var buffer = U8[>..](repeating: 0, count: 8)
+    var datagrams: ReceivedDatagram[>..] = []
+    let closed = "the connection failed or was closed"
+    await expectThrows(saying: closed) {
+        try await a.receive(into: &buffer, slot: 8, datagrams: &datagrams)
+    }
+    await expectThrows(saying: closed) {
+        try await a.send([1, 2], sizes: [1, 1], to: SocketAddress(.v4Loopback, port: 9))
+    }
+}

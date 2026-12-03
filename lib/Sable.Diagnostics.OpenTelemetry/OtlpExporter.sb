@@ -3,21 +3,24 @@ module Sable.Diagnostics.OpenTelemetry
 import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO.Compression
+import Sable.Net.Grpc
 import Sable.Net.Http
 import Sable.Serialize
 import Sable.Serialize.Protobuf
 import Sable.Time
 
 /// The exporter that sends spans, metrics and log records to an
-/// OpenTelemetry collector by OTLP over HTTP, as protobuf or as JSON
-/// (`OtlpProtocol`): to /v1/traces,
-/// /v1/metrics and /v1/logs under its endpoint, gzipped where told, with
-/// the headers given, and sent again after a while where the collector
-/// says to (429, 502, 503, 504, or the connection failed). The Collector,
+/// OpenTelemetry collector by OTLP (`OtlpProtocol`): over HTTP, as protobuf
+/// or as JSON, to /v1/traces, /v1/metrics and /v1/logs under its endpoint
+/// (or to a signal's own endpoint, whole), gzipped where told, with the
+/// headers given, and sent again after a while where the collector says to
+/// (429, 502, 503, 504, or the connection failed); or over gRPC, each
+/// signal's export service called on its endpoint (`OtlpProto`'s clients),
+/// its messages gzipped where told, the headers its metadata, and called
+/// again where the status says to (`grpcRetryPolicy`). The Collector,
 /// Jaeger, Tempo, Prometheus, the Aspire dashboard and the vendors' agents
-/// take it. .NET's `OtlpExporter` with `OtlpExportProtocol.HttpProtobuf`.
-/// Its requests are not themselves traced: its task runs
-/// `Instrumentation.suppressed`.
+/// take it. .NET's `OtlpExporter`. Its requests are not themselves traced:
+/// its task runs `Instrumentation.suppressed`.
 ///
 /// A span exporter for a `BatchSpanProcessor`, a metric exporter for a
 /// `MetricReader`, and a log sink for a `LoggerFactory`: each export only
@@ -41,9 +44,17 @@ import Sable.Time
 /// ```
 @immutable
 public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
-    /// Where the collector listens, its paths under it: http://localhost:4318
-    /// unless given.
+    /// Where the collector listens, its paths under it: the protocol's
+    /// default (http://localhost:4318, or :4317 for gRPC) unless given.
     public let endpoint: String
+
+    /// Where spans, metrics and log records go: each signal's endpoint as
+    /// given (OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, ...), whole, or the
+    /// endpoint's path for it (/v1/traces, ...); for gRPC, the address
+    /// its service is called at.
+    public let tracesEndpoint: String
+    public let metricsEndpoint: String
+    public let logsEndpoint: String
 
     /// The fields every request has: an API key, an authorization.
     public let headers: HttpHeaders
@@ -64,6 +75,9 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// The most log records sent in one request.
     public let maxLogBatchSize: Int
 
+    /// How much of each log record is sent.
+    public let logLimits: LogRecordLimits
+
     let pipeline: any HttpHandler
     let queue: Channel<OtlpDelivery>
     let counts: OtlpCounts
@@ -76,16 +90,23 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// pipeline (a connection of its own unless given one: a test gives a
     /// `FakeHttpHandler`), each request within the timeout, at most
     /// 'maxQueueSize' requests waiting to be sent; after a failure sent
-    /// again as 'retry' says, by default up to 5 times, 1, 2, 4 and 8
-    /// seconds apart.
+    /// again as 'retry' (HTTP) or 'grpcRetry' says, by default up to 5
+    /// times, 1, 2, 4 and 8 seconds apart.
     public init(
-        endpoint: String = "http://localhost:4318", headers: HttpHeaders = HttpHeaders(), compression: OtlpCompression = .None,
+        endpoint: String? = none, headers: HttpHeaders = HttpHeaders(), compression: OtlpCompression = .None,
         exportProtocol: OtlpProtocol = .HttpProtobuf, resource: Resource = Resource.detect(), temporality: MetricTemporality = .Cumulative, views: MetricView[>..] = [],
         timeout: Duration = Duration.seconds(10), maxQueueSize: Int = 64, maxLogBatchSize: Int = 512,
+        tracesEndpoint: String? = none, metricsEndpoint: String? = none, logsEndpoint: String? = none, logLimits: LogRecordLimits = LogRecordLimits(),
         pipeline: any HttpHandler = HttpClientHandler(),
-        retry: @escaping @Sendable (Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy
+        retry: @escaping @Sendable (Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy,
+        grpcRetry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision = OtlpExporter.grpcRetryPolicy
     ) {
-        self.endpoint = endpoint.hasSuffix("/") ? endpoint.slice(from: 0, to: endpoint.count - 1) : endpoint
+        let base = OtlpExporter.trimmed(endpoint ?? exportProtocol.defaultEndpoint)
+        let grpc = exportProtocol == .Grpc
+        self.endpoint = base
+        self.tracesEndpoint = tracesEndpoint ?? (grpc ? base : base + "/v1/traces")
+        self.metricsEndpoint = metricsEndpoint ?? (grpc ? base : base + "/v1/metrics")
+        self.logsEndpoint = logsEndpoint ?? (grpc ? base : base + "/v1/logs")
         self.headers = headers
         self.compression = compression
         self.exportProtocol = exportProtocol
@@ -93,11 +114,16 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         self.temporality = temporality
         self.views = views
         self.maxLogBatchSize = maxLogBatchSize < 1 ? 1 : maxLogBatchSize
+        self.logLimits = logLimits
         start = Runtime.wallClockNanoseconds()
         deltas = MetricDeltas(start: start)
         let queue = Channel<OtlpDelivery>(capacity: maxQueueSize < 1 ? 1 : maxQueueSize, fullMode: .DropWrite)
         let counts = OtlpCounts()
         let client = HttpClient(RetryHandler(pipeline, policy: retry), timeout: timeout)
+        let calls = OtlpGrpcCalls(
+            grpc ? [self.tracesEndpoint, self.metricsEndpoint, self.logsEndpoint] : [], pipeline,
+            GrpcCallOptions(timeout: timeout, metadata: headers, compressed: compression == .Gzip), grpcRetry
+        )
         self.pipeline = pipeline
         self.queue = queue
         self.counts = counts
@@ -107,6 +133,9 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                     match delivery {
                         case .Send(let url, let body, let items) => {
                             await OtlpExporter.deliver(client, url, body, items, headers, compression, exportProtocol, counts)
+                        }
+                        case .Call(let signal, let body, let items) => {
+                            await calls.deliver(signal, body, items, counts)
                         }
                         case .Flush(let done) => {
                             _ = done.send(true)
@@ -153,9 +182,99 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         }
     }
 
+    /// After the attempt (1 for the first) and the status a gRPC call
+    /// ended with, whether to call again: OTLP/gRPC's retryable codes
+    /// (cancelled, deadlineExceeded, aborted, outOfRange, unavailable,
+    /// dataLoss), and resourceExhausted where the status's details have a
+    /// google.rpc.RetryInfo, after its delay; up to 5 attempts, waiting
+    /// twice as long each time.
+    ///
+    /// ```sable
+    /// assert(OtlpExporter.grpcRetryPolicy(1, GrpcStatus(.unavailable)) == .RetryAfter(.seconds(1)))
+    /// assert(OtlpExporter.grpcRetryPolicy(3, GrpcStatus(.aborted)) == .RetryAfter(.seconds(4)))
+    /// assert(OtlpExporter.grpcRetryPolicy(5, GrpcStatus(.unavailable)) == .Stop)
+    /// assert(OtlpExporter.grpcRetryPolicy(1, GrpcStatus(.invalidArgument)) == .Stop)
+    /// assert(OtlpExporter.grpcRetryPolicy(1, GrpcStatus(.resourceExhausted)) == .Stop)
+    /// ```
+    public static fn grpcRetryPolicy(_ attempt: Int, _ status: GrpcStatus) -> RetryDecision {
+        if attempt >= 5 {
+            return .Stop
+        }
+
+        let delay = Duration.seconds(1 << (attempt - 1))
+        let code = status.code
+        if code == .cancelled || code == .deadlineExceeded || code == .aborted || code == .outOfRange || code == .unavailable || code == .dataLoss {
+            return .RetryAfter(delay)
+        }
+
+        if code == .resourceExhausted {
+            if let asked = OtlpExporter.retryInfo(status) {
+                return .RetryAfter(asked)
+            }
+        }
+
+        return .Stop
+    }
+
+    /// The delay a status's google.rpc.RetryInfo detail asks for: its
+    /// retry_delay, a google.protobuf.Duration; none where it has none.
+    ///
+    /// ```sable
+    /// var delay = ProtoWriter()
+    /// delay.writeInt64(1, 3)
+    /// delay.writeInt32(2, 500_000_000)
+    /// var info = ProtoWriter()
+    /// info.writeBytes(1, delay.bytes)
+    /// var anyDetail = ProtoWriter()
+    /// anyDetail.writeString(1, "type.googleapis.com/google.rpc.RetryInfo")
+    /// anyDetail.writeBytes(2, info.bytes)
+    /// var details = ProtoWriter()
+    /// details.writeInt32(1, 8)
+    /// details.writeBytes(3, anyDetail.bytes)
+    /// let status = GrpcStatus(.resourceExhausted, details: details.bytes)
+    /// assert(OtlpExporter.retryInfo(status) == Duration.milliseconds(3500))
+    /// assert(OtlpExporter.retryInfo(GrpcStatus(.resourceExhausted)) == none)
+    /// ```
+    public static fn retryInfo(_ status: GrpcStatus) -> Duration? {
+        for (typeUrl, value) in status.richDetails() {
+            if typeUrl != "type.googleapis.com/google.rpc.RetryInfo" {
+                continue
+            }
+
+            var seconds = 0
+            var nanos = 0
+            var reader = ProtoReader(value)
+            do {
+                while let tag = try reader.next() {
+                    if tag.field != 1 {
+                        try reader.skip()
+                        continue
+                    }
+
+                    var duration = try reader.readMessage()
+                    while let inner = try duration.next() {
+                        if inner.field == 1 {
+                            seconds = try duration.readInt64()
+                        } else if inner.field == 2 {
+                            nanos = Int(try duration.readInt32())
+                        } else {
+                            try duration.skip()
+                        }
+                    }
+                }
+            } catch {
+                return none
+            }
+
+            return Duration.nanoseconds(seconds * 1_000_000_000 + nanos)
+        }
+
+        return none
+    }
+
     public fn export(_ spans: SpanRecord[>..]) {
         if !spans.isEmpty {
-            enqueue("/v1/traces", Otlp.traces(spans, resource: resource), "ExportTraceServiceRequest", spans.count)
+            enqueue(0, Otlp.traces(spans, resource: resource), spans.count)
         }
     }
 
@@ -174,7 +293,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         }
 
         if points > 0 {
-            enqueue("/v1/metrics", Otlp.metrics(data, resource: resource, start: from, temporality: temporality), "ExportMetricsServiceRequest", points)
+            enqueue(1, Otlp.metrics(data, resource: resource, start: from, temporality: temporality), points)
         }
     }
 
@@ -230,15 +349,27 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
     fn sendLogs(_ records: LogRecord[>..]) {
         if !records.isEmpty {
-            enqueue("/v1/logs", Otlp.logs(records, resource: resource, observed: Runtime.wallClockNanoseconds()), "ExportLogsServiceRequest", records.count)
+            enqueue(2, Otlp.logs(records, resource: resource, observed: Runtime.wallClockNanoseconds(), limits: logLimits), records.count)
         }
     }
 
-    fn enqueue(_ path: String, _ body: U8[>..], _ message: String, _ items: Int) {
-        let encoded = exportProtocol == .HttpJson ? OtlpJson.transcode(body, message).utf8.toArray() : body
-        if queue.trySend(.Send(url: endpoint + path, body: encoded, items: items)) != .Sent {
+    // A signal's request (0 traces, 1 metrics, 2 logs) queued to be sent.
+    fn enqueue(_ signal: Int, _ body: U8[>..], _ items: Int) {
+        var delivery = OtlpDelivery.Call(signal: signal, body: body, items: items)
+        if exportProtocol != .Grpc {
+            let url = signal == 0 ? tracesEndpoint : (signal == 1 ? metricsEndpoint : logsEndpoint)
+            let message = signal == 0 ? "ExportTraceServiceRequest" : (signal == 1 ? "ExportMetricsServiceRequest" : "ExportLogsServiceRequest")
+            let encoded = exportProtocol == .HttpJson ? OtlpJson.transcode(body, message).utf8.toArray() : body
+            delivery = .Send(url: url, body: encoded, items: items)
+        }
+
+        if queue.trySend(delivery) != .Sent {
             _ = counts.dropped.add(items)
         }
+    }
+
+    static fn trimmed(_ endpoint: String) -> String {
+        return endpoint.hasSuffix("/") ? endpoint.slice(from: 0, to: endpoint.count - 1) : endpoint
     }
 
     // The request sent, and what came of it counted.
@@ -339,11 +470,95 @@ extension OtlpExporter {
 }
 
 // What the exporter's task is given: a request to send, its URL, its body
-// and how many items it holds; or a flush, told once what came before has
-// been sent.
+// and how many items it holds; a gRPC call of a signal's service with the
+// request's bytes; or a flush, told once what came before has been sent.
 union OtlpDelivery: Sendable {
     Send(url: String, body: U8[>..], items: Int)
+    Call(signal: Int, body: U8[>..], items: Int)
     Flush(Oneshot<Bool>)
+}
+
+// The gRPC calls of an exporter: a channel for each signal's endpoint over
+// the exporter's connections, the options each call is made with, and when
+// to call again.
+@immutable
+final class OtlpGrpcCalls: Sendable {
+    let channels: GrpcChannel[>..]
+    let options: GrpcCallOptions
+    let retry: (Int, GrpcStatus) -> RetryDecision
+
+    init(_ endpoints: String[>..], _ pipeline: any HttpHandler, _ options: GrpcCallOptions, _ retry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision) {
+        var channels: GrpcChannel[>..] = []
+        for endpoint in endpoints {
+            if let channel = try? GrpcChannel(endpoint, over: pipeline) {
+                channels.append(channel)
+            }
+        }
+
+        self.channels = channels
+        self.options = options
+        self.retry = retry
+    }
+
+    // The signal's service called with the request, again while the policy
+    // says to, and what came of it counted. The request's bytes are Otlp's,
+    // carried as the generated message's fields (unknownFields, which are
+    // written as they are), not read and written again.
+    fn deliver(_ signal: Int, _ body: U8[>..], _ items: Int, _ counts: OtlpCounts) async {
+        if channels.count != 3 {
+            _ = counts.failed.add(items)
+            return
+        }
+
+        var attempt = 1
+        while true {
+            do {
+                let rejected = try await call(signal, body)
+                _ = counts.failed.add(rejected)
+                _ = counts.exported.add(items - rejected)
+                return
+            } catch {
+                match retry(attempt, error) {
+                    case .RetryAfter(let delay) => {
+                        do {
+                            try await Task.sleep(nanoseconds: delay.totalNanoseconds)
+                        } catch {
+                            _ = counts.failed.add(items)
+                            return
+                        }
+                    }
+                    default => {
+                        _ = counts.failed.add(items)
+                        return
+                    }
+                }
+            }
+
+            attempt += 1
+        }
+    }
+
+    // One call; how many of its items the collector refused.
+    fn call(_ signal: Int, _ body: U8[>..]) async throws(GrpcStatus) -> Int {
+        if signal == 0 {
+            var request = OtlpProto.ExportTraceServiceRequest()
+            request.unknownFields = body
+            let reply = try await OtlpProto.TraceServiceClient(channels[0], options: options).export(request)
+            return reply.partialSuccess?.rejectedSpans ?? 0
+        }
+
+        if signal == 1 {
+            var request = OtlpProto.ExportMetricsServiceRequest()
+            request.unknownFields = body
+            let reply = try await OtlpProto.MetricsServiceClient(channels[1], options: options).export(request)
+            return reply.partialSuccess?.rejectedDataPoints ?? 0
+        }
+
+        var request = OtlpProto.ExportLogsServiceRequest()
+        request.unknownFields = body
+        let reply = try await OtlpProto.LogsServiceClient(channels[2], options: options).export(request)
+        return reply.partialSuccess?.rejectedLogRecords ?? 0
+    }
 }
 
 @immutable

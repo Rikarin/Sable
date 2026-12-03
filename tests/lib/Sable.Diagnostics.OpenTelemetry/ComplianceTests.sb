@@ -1,0 +1,370 @@
+module ComplianceTests
+
+// What closes rows of the compliance table (docs/06): span links and log
+// record limits and event names as OTLP has them, Prometheus' target_info
+// and OpenMetrics' exemplars, the metadata services' resource detectors,
+// the exporter's TLS files, and Jaeger's remote sampler. Run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+
+import OtelSupport
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.IO
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Time
+
+let resource = Resource([KeyValue("service.name", "orders")])
+let traceId: TraceId = TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")!
+let context = SpanContext(traceId: traceId, spanId: SpanId.parse(hex: "00f067aa0ba902b7")!, flags: 1, traceState: "k=v", isRemote: true)
+
+// ---- Links ------------------------------------------------------------------
+
+@test
+fn aSpansLinksAreSent() {
+    let span = SpanRecord {
+        name: "batch", context: SpanContext(traceId: TraceId.random(), spanId: SpanId.random()), parentSpanId: none, kind: .Consumer, tracer: "q",
+        tracerVersion: "", startTime: 1, endTime: 2, attributes: [], events: [], status: .Unset,
+        links: [SpanLink(context, attributes: [KeyValue("n", 1)]), SpanLink(SpanContext(traceId: traceId, spanId: SpanId(value: 1), flags: 0))],
+        duration: 1,
+    }
+    let json = OtlpJson.transcode(Otlp.traces([span], resource: resource), "ExportTraceServiceRequest")
+    expect(json.contains("\"links\":[{\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\",\"traceState\":\"k=v\""), json)
+    expect(json.contains("\"flags\":769"), json)
+    expect(json.contains("\"spanId\":\"0000000000000001\",\"flags\":256"), json)
+    let read = try! OtlpProto.ExportTraceServiceRequest.parse(Otlp.traces([span], resource: resource))
+    let links = read.resourceSpans[0].scopeSpans[0].spans[0].links
+    expect(links.count == 2 && links[0].attributes[0].key == "n")
+}
+
+// ---- Log records --------------------------------------------------------------
+
+// A generated value's text, if it is a string.
+fn text(_ value: OtlpProto.AnyValue?) -> String? {
+    if case .Some(.StringValue(let s)) = value?.value {
+        return s
+    }
+
+    return none
+}
+
+@test
+fn aRecordKeepsAsManyAttributesAsTheLimitsSay() {
+    let record = LogRecord(level: .Info, name: "l", message: "m", fields: [field("a", "long value"), field("event.name", "order.placed"), field("b", "x"), field("c", "y")])
+    let request = Otlp.logs([record], resource: resource, observed: 5, limits: LogRecordLimits(attributeCount: 2, attributeValueLength: 4))
+    let read = try! OtlpProto.ExportLogsServiceRequest.parse(request)
+    let sent = read.resourceLogs[0].scopeLogs[0].logRecords[0]
+    expect(sent.eventName == "order.placed")
+    expect(sent.attributes.map { $0.key } == ["a", "b"])
+    expect(text(sent.attributes[0].value) == "long")
+    expect(sent.droppedAttributesCount == 1)
+    let whole = try! OtlpProto.ExportLogsServiceRequest.parse(Otlp.logs([record], resource: resource, observed: 5))
+    let all = whole.resourceLogs[0].scopeLogs[0].logRecords[0]
+    expect(all.attributes.count == 3 && all.droppedAttributesCount == 0 && text(all.attributes[0].value) == "long value")
+}
+
+@test
+fn theExporterSendsRecordsWithinItsLimits() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let exporter = OtlpExporter(resource: resource, logLimits: LogRecordLimits(attributeCount: 0), pipeline: fake)
+    expect(exporter.logLimits.attributeCount == 0)
+    exporter.write(LogRecord(level: .Info, name: "l", message: "m", fields: [field("a", "1")]))
+    await exporter.shutdown()
+    let read = try! OtlpProto.ExportLogsServiceRequest.parse(try! await fake.requests[0].body!.bytes())
+    expect(read.resourceLogs[0].scopeLogs[0].logRecords[0].attributes.isEmpty)
+}
+
+@test
+fn theLimitsAndTheIdsAreReadFromTheEnvironment() {
+    let options = OpenTelemetryOptions.fromEnvironment([
+        "OTEL_ATTRIBUTE_COUNT_LIMIT": "10", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT": "20", "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT": "11",
+        "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT": "21", "OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT": "3", "OTEL_SPAN_LINK_COUNT_LIMIT": "4",
+        "OTEL_LINK_ATTRIBUTE_COUNT_LIMIT": "5", "OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT": "6", "OTEL_PROPAGATORS": "ottrace",
+    ])
+    expect(options.spanLimits.attributeCount == 11 && options.spanLimits.attributeValueLength == 21)
+    expect(options.spanLimits.eventAttributeCount == 3 && options.spanLimits.linkCount == 4 && options.spanLimits.linkAttributeCount == 5)
+    expect(options.logLimits.attributeCount == 6 && options.logLimits.attributeValueLength == 20)
+    expect(options.propagator is OtTracePropagator)
+    let lengths = OpenTelemetryOptions.fromEnvironment(["OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT": "7"])
+    expect(lengths.logLimits.attributeValueLength == 7 && lengths.spanLimits.attributeValueLength == none)
+}
+
+@immutable
+final class FixedIds: IdGenerator {
+    fn newTraceId() -> TraceId => traceId
+
+    fn newSpanId() -> SpanId => SpanId(value: 9)
+}
+
+@test
+fn theSdkTakesTheIdGeneratorGiven() async {
+    let collector = FakeHttpHandler()
+    collector.respond(.ok, always: true)
+    let otel = OpenTelemetry.configure { o in
+        o.resource = resource
+        o.sampler = AlwaysOnSampler()
+        o.idGenerator = FixedIds()
+        o.exporter = OtlpExporter(resource: o.resource, pipeline: collector)
+    }
+
+    var made = SpanContext(traceId: TraceId.random(), spanId: SpanId.random())
+    Tracer("ids").withSpan("a") { span in
+        made = span.context
+    }
+
+    await otel.shutdown()
+    expect(made.traceId == traceId && made.spanId == SpanId(value: 9))
+    var after = made
+    let kept = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(kept))
+    Tracer("ids").withSpan("b") { span in
+        after = span.context
+    }
+
+    listening.cancel()
+    expect(after.traceId != traceId)
+}
+
+// ---- Prometheus ---------------------------------------------------------------
+
+fn exemplars() -> MetricData[>..] {
+    let early = Exemplar(value: 0.05, time: 1_700_000_000_000_000_000, context: context)
+    let late = Exemplar(value: 3.0, time: 1_700_000_001_500_000_000, context: none, filteredAttributes: [KeyValue("user", "7")])
+    return [
+        MetricData {
+            meter: "web", meterVersion: "", name: "latency", unit: "s", description: "", kind: .Histogram, isInteger: false,
+            points: [
+                MetricPoint {
+                    attributes: [], value: .Histogram(HistogramData { count: 2, sum: 3.05, min: 0.05, max: 3.0, boundaries: [0.1, 1.0], counts: [1, 0, 1] }),
+                    exemplars: [early, late],
+                },
+            ],
+            time: 0,
+        },
+        MetricData {
+            meter: "web", meterVersion: "", name: "hits", unit: "", description: "", kind: .Counter, isInteger: true,
+            points: [MetricPoint { attributes: [], value: .Sum(2.0), exemplars: [early] }], time: 0,
+        },
+    ]
+}
+
+@test
+fn openMetricsCarriesTheExemplars() {
+    let text = PrometheusText.format(exemplars(), openMetrics: true)
+    expect(text.contains("latency_seconds_bucket{le=\"0.1\"} 1 # {trace_id=\"4bf92f3577b34da6a3ce929d0e0e4736\",span_id=\"00f067aa0ba902b7\"} 0.05 1700000000\n"), text)
+    expect(text.contains("latency_seconds_bucket{le=\"1\"} 1\n"), text)
+    expect(text.contains("latency_seconds_bucket{le=\"+Inf\"} 2 # {user=\"7\"} 3 1700000001.5\n"), text)
+    expect(text.contains("hits_total 2 # {trace_id=\"4bf92f3577b34da6a3ce929d0e0e4736\",span_id=\"00f067aa0ba902b7\"} 0.05 1700000000\n"), text)
+    // Prometheus' own text format has none.
+    expect(!PrometheusText.format(exemplars()).contains("#  {"))
+    expect(!PrometheusText.format(exemplars()).contains("trace_id"))
+    expect(PrometheusText.exemplar([Exemplar(value: 1.0, time: 0, context: none)], from: 0.0, to: 2.0) == " # {} 1 0")
+}
+
+@test
+fn theResourceIsTargetInfo() {
+    let text = PrometheusText.format(exemplars(), resource: Resource([KeyValue("service.name", "orders"), KeyValue("host.name", "a\"b")]))
+    expect(text.hasPrefix("# HELP target_info Target metadata\n# TYPE target_info gauge\ntarget_info{service_name=\"orders\",host_name=\"a\\\"b\"} 1\n"), text)
+    expect(!PrometheusText.format([], resource: Resource([])).contains("target_info"))
+}
+
+// ---- Metadata services ----------------------------------------------------------
+
+fn answering(_ pairs: (String, String)[>..]) -> FakeHttpHandler {
+    let fake = FakeHttpHandler()
+    for (url, text) in pairs {
+        fake.respond(.ok, text: text, url: url, always: true)
+    }
+
+    return fake
+}
+
+@test
+fn ec2IsAskedWithASessionsToken() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, text: "t0k3n", to: .put, url: "http://169.254.169.254/latest/api/token")
+    fake.respond(
+        .ok,
+        text: "{\"accountId\":\"1234\",\"availabilityZone\":\"eu-west-1a\",\"region\":\"eu-west-1\",\"instanceId\":\"i-0abc\",\"instanceType\":\"t3.micro\",\"imageId\":\"ami-1\"}",
+        url: "http://169.254.169.254/latest/dynamic/instance-identity/document",
+    )
+    fake.respond(.ok, text: "ip-10-0-0-1.ec2.internal", url: "http://169.254.169.254/latest/meta-data/hostname")
+    let found = Resource(await Resource.cloudMetadata(pipeline: fake))
+    expect(found["cloud.provider"] == .Text("aws") && found["cloud.platform"] == .Text("aws_ec2"))
+    expect(found["cloud.account.id"] == .Text("1234") && found["cloud.region"] == .Text("eu-west-1") && found["cloud.availability_zone"] == .Text("eu-west-1a"))
+    expect(found["host.id"] == .Text("i-0abc") && found["host.type"] == .Text("t3.micro") && found["host.image.id"] == .Text("ami-1"))
+    expect(found["host.name"] == .Text("ip-10-0-0-1.ec2.internal"))
+    let requests = fake.requests
+    expect(requests[0].headers["X-aws-ec2-metadata-token-ttl-seconds"] == "60")
+    expect(requests[1].headers["X-aws-ec2-metadata-token"] == "t0k3n")
+}
+
+@test
+fn anAzureVirtualMachineIsDescribed() async {
+    let fake = answering([(
+        "http://169.254.169.254/metadata/instance/compute?api-version=2021-12-13&format=json",
+        "{\"location\":\"westeurope\",\"name\":\"web-1\",\"vmId\":\"02aab8a4\",\"vmSize\":\"Standard_D2s_v3\",\"osType\":\"Linux\",\"subscriptionId\":\"s-1\",\"resourceGroupName\":\"rg\",\"vmScaleSetName\":\"set\",\"resourceId\":\"/subscriptions/s-1/vm\",\"version\":\"22.04\"}",
+    )])
+    let found = Resource(await Resource.cloudMetadata(pipeline: fake))
+    expect(found["cloud.platform"] == .Text("azure.vm") && found["cloud.account.id"] == .Text("s-1") && found["os.type"] == .Text("linux"))
+    expect(found["azure.vm.scaleset.name"] == .Text("set") && found["azure.resourcegroup.name"] == .Text("rg") && found["host.type"] == .Text("Standard_D2s_v3"))
+    expect(fake.requests.filter { $0.url.href.contains("/metadata/instance") && $0.headers["Metadata"] == "true" }.count == 1)
+}
+
+@test(arguments: [false, true])
+fn googleComputeEngineAndKubernetesEngineAreDescribed(_ gke: Bool) async {
+    let base = "http://metadata.google.internal/computeMetadata/v1/"
+    var pairs: (String, String)[>..] = [
+        (base + "project/project-id", "shop-prod"), (base + "instance/zone", "projects/123/zones/us-central1-a"), (base + "instance/id", "4520031799277581759"),
+        (base + "instance/name", "vm-1"), (base + "instance/machine-type", "projects/123/machineTypes/e2-medium"),
+    ]
+    if gke {
+        pairs.append((base + "instance/attributes/cluster-name", "main"))
+    }
+
+    let fake = answering(pairs)
+    let found = Resource(await Resource.cloudMetadata(pipeline: fake))
+    expect(found["cloud.provider"] == .Text("gcp") && found["cloud.account.id"] == .Text("shop-prod"))
+    expect(found["cloud.platform"] == .Text(gke ? "gcp_kubernetes_engine" : "gcp_compute_engine"))
+    expect(found["cloud.availability_zone"] == .Text("us-central1-a") && found["cloud.region"] == .Text("us-central1"))
+    expect(found["host.id"] == .Text("4520031799277581759") && found["host.name"] == .Text("vm-1") && found["host.type"] == .Text("e2-medium"))
+    expect((found["k8s.cluster.name"] == .Text("main")) == gke)
+    expect(fake.requests.filter { $0.headers["Metadata-Flavor"] == "Google" }.count == fake.requests.filter { $0.url.href.contains("metadata.google.internal") }.count)
+}
+
+@test
+fn noMetadataServiceIsNothing() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.notFound, url: "http://169.254.169.254/latest/api/token")
+    fake.respond(.ok, text: "not json", url: "http://169.254.169.254/metadata/instance/compute?api-version=2021-12-13&format=json")
+    expect((await Resource.cloudMetadata(pipeline: fake)).isEmpty)
+    let badDocument = FakeHttpHandler()
+    badDocument.respond(.ok, text: "t", to: .put)
+    badDocument.respond(.ok, text: "[", url: "http://169.254.169.254/latest/dynamic/instance-identity/document")
+    badDocument.respond(.ok, text: "{}", url: "http://169.254.169.254/metadata/instance/compute?api-version=2021-12-13&format=json")
+    expect((await Resource.cloudMetadata(pipeline: badDocument)).isEmpty)
+    let noToken = FakeHttpHandler()
+    noToken.respond(.ok, text: "", to: .put)
+    expect((await Resource.cloudMetadata(pipeline: noToken)).isEmpty)
+    let unread = FakeHttpHandler()
+    unread.respond(.ok, text: "t", to: .put)
+    expect((await Resource.cloudMetadata(pipeline: unread)).isEmpty)
+}
+
+// ---- TLS ------------------------------------------------------------------------
+
+fn written(_ name: String, _ text: String) -> String {
+    let path = "\(Environment.temporaryDirectory)/sable-otlp-\(Runtime.processId())-\(name)"
+    try! File.write(path, text)
+    return path
+}
+
+@test
+fn theTlsFilesMakeTheConnectionsOptions() {
+    let authorityKey = EcdsaPrivateKey<P256>.generate().anyKey
+    let authority = try! CertificateBuilder(subject: DistinguishedName(commonName: "Collector CA"), isAuthority: true).selfSigned(with: authorityKey)
+    let clientKey = EcdsaPrivateKey<P256>.generate().anyKey
+    let client = try! CertificateBuilder(subject: DistinguishedName(commonName: "orders"), isAuthority: false).selfSigned(with: clientKey)
+    let ca = written("ca.pem", authority.pem)
+    let certificate = written("client.pem", client.pem)
+    let key = written("client.key", clientKey.pem())
+    let garbage = written("garbage.pem", "not pem")
+    let options = OpenTelemetryOptions.fromEnvironment([
+        "OTEL_EXPORTER_OTLP_CERTIFICATE": ca, "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": certificate, "OTEL_EXPORTER_OTLP_CLIENT_KEY": key,
+    ])
+    let tls = options.tls!
+    match tls.trust {
+        case .Verified(let verifier) => expect(verifier.roots.certificates.count == 1)
+        default                      => expect(false, "the authority is not trusted")
+    }
+
+    expect(tls.certificateChain.count == 1 && tls.privateKey != none)
+    let trustOnly = OpenTelemetryOptions.tls(certificate: ca, clientCertificate: none, clientKey: none)!
+    expect(trustOnly.certificateChain.isEmpty && trustOnly.privateKey == none)
+    expect(OpenTelemetryOptions.tls(certificate: none, clientCertificate: certificate, clientKey: none) == none)
+    expect(OpenTelemetryOptions.tls(certificate: garbage, clientCertificate: none, clientKey: none) == none)
+    expect(OpenTelemetryOptions.tls(certificate: none, clientCertificate: garbage, clientKey: key) == none)
+    expect(OpenTelemetryOptions.fromEnvironment([:]).tls == none)
+    for path in [ca, certificate, key, garbage] {
+        try? File.remove(path)
+    }
+}
+
+// ---- Jaeger's remote sampler ----------------------------------------------------
+
+@immutable
+final class TestTime: Sendable {
+    let now: Atomic<Int> = Atomic<Int>(0)
+}
+
+fn sample(_ sampler: JaegerRemoteSampler, _ name: String, _ low: U64) -> SamplingDecision {
+    return sampler.shouldSample(traceId: TraceId(high: 0, low: low), parent: none, name: name, kind: .Server)
+}
+
+@test
+fn eachOperationIsSampledAsJaegerSays() {
+    let time = TestTime()
+    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), now: { time.now.load() })
+    expect(sampler.apply(
+        "{\"strategyType\":\"PROBABILISTIC\",\"operationSampling\":{\"defaultSamplingProbability\":0.0,\"defaultLowerBoundTracesPerSecond\":1.0,"
+        + "\"perOperationStrategies\":[{\"operation\":\"GET /\",\"probabilisticSampling\":{\"samplingRate\":1.0}},{\"operation\":\"bad\"},{\"probabilisticSampling\":{}}]}}"
+    ))
+    expect(sampler.description == "JaegerRemoteSampler{PerOperationSampler{1 operations}}")
+    expect(sample(sampler, "GET /", 5) == .RecordAndSample)
+    // The rest: none by the share, one a second by the lower bound.
+    expect(sample(sampler, "POST /", 5) == .RecordAndSample)
+    expect(sample(sampler, "POST /", 6) == .Drop)
+    _ = time.now.add(1_000_000_000)
+    expect(sample(sampler, "POST /", 7) == .RecordAndSample)
+}
+
+@test
+fn aRateLimitIsSoManyTracesASecond() {
+    let time = TestTime()
+    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), now: { time.now.load() })
+    expect(sampler.apply("{\"strategyType\":\"RATE_LIMITING\",\"rateLimitingSampling\":{\"maxTracesPerSecond\":2}}"))
+    expect(sample(sampler, "a", 1) == .RecordAndSample && sample(sampler, "a", 2) == .RecordAndSample && sample(sampler, "a", 3) == .Drop)
+    _ = time.now.add(500_000_000)
+    expect(sample(sampler, "a", 4) == .RecordAndSample && sample(sampler, "a", 5) == .Drop)
+    expect(sampler.apply("{\"rateLimitingSampling\":{\"maxTracesPerSecond\":0}}"))
+    expect(sample(sampler, "a", 6) == .Drop)
+    expect(sampler.apply("{\"probabilisticSampling\":{\"samplingRate\":0.0}}") && sample(sampler, "a", 7) == .Drop)
+    expect(!sampler.apply("{\"probabilisticSampling\":{}}") && !sampler.apply("{\"rateLimitingSampling\":{}}"))
+}
+
+@test
+fn aFailedPollKeepsWhatItWasTold() async {
+    let jaeger = FakeHttpHandler()
+    jaeger.respond(.serviceUnavailable)
+    jaeger.respond(.ok, text: "{\"strategyType\":\"PROBABILISTIC\",\"probabilisticSampling\":{\"samplingRate\":0.5}}")
+    let sampler = JaegerRemoteSampler(serviceName: "web shop", endpoint: "http://jaeger:5778/sampling", initialSampler: AlwaysOnSampler(), pipeline: jaeger)
+    expect(!(await sampler.poll()))
+    expect(sampler.description == "JaegerRemoteSampler{AlwaysOnSampler}")
+    expect(await sampler.poll())
+    expect(!(await sampler.poll()))
+    expect(sampler.description == "JaegerRemoteSampler{TraceIdRatioBased{0.5}}")
+    expect(jaeger.requests[0].url.href == "http://jaeger:5778/sampling?service=web%20shop")
+}
+
+@test
+fn theSdkPollsTheRemoteSamplerItIsGiven() async {
+    let options = OpenTelemetryOptions.fromEnvironment([
+        "OTEL_SERVICE_NAME": "orders", "OTEL_TRACES_SAMPLER": "parentbased_jaeger_remote", "OTEL_TRACES_SAMPLER_ARG": "endpoint=http://127.0.0.1:1/sampling,bogus,initialSamplingRate=x",
+    ])
+    let remote = options.remoteSampler!
+    expect(remote.serviceName == "orders" && remote.endpoint == "http://127.0.0.1:1/sampling" && remote.pollingInterval == .seconds(60))
+    expect(options.sampler.description == "ParentBased{root:JaegerRemoteSampler{TraceIdRatioBased{0.001}}}")
+    let direct = OpenTelemetryOptions.fromEnvironment(["OTEL_TRACES_SAMPLER": "jaeger_remote", "OTEL_TRACES_SAMPLER_ARG": "pollingIntervalMs=10"])
+    expect(direct.sampler is JaegerRemoteSampler && direct.remoteSampler!.pollingInterval == .milliseconds(10))
+    var given = options
+    let collector = FakeHttpHandler()
+    collector.respond(.ok, always: true)
+    given.exporter = OtlpExporter(resource: resource, pipeline: collector)
+    given.metrics = false
+    let otel = OpenTelemetry(given)
+    await otel.shutdown()
+}

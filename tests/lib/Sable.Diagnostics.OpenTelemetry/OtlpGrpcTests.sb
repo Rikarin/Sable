@@ -1,0 +1,190 @@
+module OtlpGrpcTests
+
+// OtlpExporter over gRPC: to a collector of Sable.Web.Grpc on loopback
+// (OtlpGrpcSupport), which reads each request into OtlpProto's generated
+// messages; its retries, partial successes, metadata and compression, and
+// each signal's own endpoint. Run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+
+import OtelSupport
+import OtlpGrpcSupport
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Net.Grpc
+import Sable.Net.Http
+import Sable.Serialize.Protobuf
+import Sable.Testing
+import Sable.Time
+
+let resource = Resource([KeyValue("service.name", "orders")])
+
+fn span(_ name: String) -> SpanRecord {
+    return SpanRecord {
+        name: name, context: SpanContext(traceId: TraceId.random(), spanId: SpanId.random()), parentSpanId: none, kind: .Internal,
+        tracer: "t", tracerVersion: "", startTime: 1, endTime: 2, attributes: [KeyValue("k", "v")], events: [], status: .Unset, duration: 1,
+    }
+}
+
+fn counter(_ value: F64) -> MetricData {
+    return MetricData {
+        meter: "m", meterVersion: "", name: "requests", unit: "", description: "", kind: .Counter, isInteger: true,
+        points: [MetricPoint { attributes: [], value: .Sum(value) }], time: 10,
+    }
+}
+
+// Called again at once, up to five attempts, for what OTLP retries.
+fn quickly(_ attempt: Int, _ status: GrpcStatus) -> RetryDecision {
+    return match OtlpExporter.grpcRetryPolicy(attempt, status) {
+        case .RetryAfter(_) => .RetryAfter(Duration.zero)
+        default             => .Stop
+    }
+}
+
+fn exporter(_ collector: GrpcCollector, compression: OtlpCompression = .None, headers: HttpHeaders = HttpHeaders()) -> OtlpExporter {
+    return OtlpExporter(
+        endpoint: collector.endpoint, headers: headers, compression: compression, exportProtocol: .Grpc, resource: resource, pipeline: directHandler(),
+        grpcRetry: quickly,
+    )
+}
+
+@test(arguments: [OtlpCompression.None, OtlpCompression.Gzip])
+fn eachSignalCallsItsService(_ compression: OtlpCompression) async {
+    let collector = await GrpcCollector.start()
+    var headers = HttpHeaders()
+    headers.add("api-key", "s3cret")
+    let exporter = exporter(collector, compression: compression, headers: headers)
+    let spans: SpanRecord[>..] = [span("a"), span("b")]
+    exporter.export(spans)
+    exporter.export([counter(3.0)])
+    exporter.write(LogRecord(level: .Info, name: "l", message: "m", fields: []))
+    await exporter.shutdown()
+    await collector.stop()
+    expect(exporter.exported == 4 && exporter.failed == 0 && exporter.dropped == 0)
+    let calls = collector.calls
+    require(calls.count == 3)
+    let methods = calls.map { $0.method }
+    expect(methods.contains("traces") && methods.contains("metrics") && methods.contains("logs"))
+    for call in calls {
+        expect(call.metadata["api-key"] == "s3cret")
+        expect(call.metadata["content-type"] == "application/grpc")
+        expect(call.metadata["grpc-encoding"] == (compression == .Gzip ? "gzip" : none))
+    }
+
+    // What the collector read is what Otlp wrote.
+    let traces = calls.filter { $0.method == "traces" }[0]
+    let written = Otlp.traces(spans, resource: resource)
+    expect(OtlpJson.transcode(traces.request, "ExportTraceServiceRequest") == OtlpJson.transcode(written, "ExportTraceServiceRequest"))
+    let read = try! OtlpProto.ExportTraceServiceRequest.parse(traces.request)
+    expect(read.resourceSpans[0].scopeSpans[0].spans.map { $0.name } == ["a", "b"])
+    expect(read.resourceSpans[0].resource!.attributes[0].key == "service.name")
+}
+
+@test
+fn aCallIsMadeAgainWhileTheStatusSaysTo() async {
+    let collector = await GrpcCollector.start(statuses: [GrpcStatus(.unavailable), GrpcStatus(.aborted)])
+    let exporter = exporter(collector)
+    exporter.export([span("a")])
+    await exporter.shutdown()
+    await collector.stop()
+    expect(collector.calls.count == 3)
+    expect(exporter.exported == 1 && exporter.failed == 0)
+}
+
+@test
+fn aStatusNotRetriedFailsTheItems() async {
+    let collector = await GrpcCollector.start(statuses: [GrpcStatus(.invalidArgument, "bad")])
+    let exporter = exporter(collector)
+    exporter.export([span("a"), span("b")])
+    await exporter.shutdown()
+    await collector.stop()
+    expect(collector.calls.count == 1)
+    expect(exporter.exported == 0 && exporter.failed == 2)
+}
+
+@test
+fn retriesEnd() async {
+    let statuses: GrpcStatus[>..] = [GrpcStatus(.unavailable), GrpcStatus(.unavailable), GrpcStatus(.unavailable), GrpcStatus(.unavailable), GrpcStatus(.unavailable)]
+    let collector = await GrpcCollector.start(statuses: statuses)
+    let exporter = exporter(collector)
+    exporter.export([span("a")])
+    await exporter.shutdown()
+    await collector.stop()
+    expect(collector.calls.count == 5)
+    expect(exporter.failed == 1)
+}
+
+@test
+fn exhaustedResourcesAreRetriedOnlyWhenTheServerSaysWhen() async {
+    var delay = ProtoWriter()
+    delay.writeInt32(2, 1000)
+    var info = ProtoWriter()
+    info.writeBytes(1, delay.bytes)
+    var anyDetail = ProtoWriter()
+    anyDetail.writeString(1, "type.googleapis.com/google.rpc.RetryInfo")
+    anyDetail.writeBytes(2, info.bytes)
+    var details = ProtoWriter()
+    details.writeInt32(1, 8)
+    details.writeBytes(3, anyDetail.bytes)
+    let collector = await GrpcCollector.start(statuses: [GrpcStatus(.resourceExhausted, "slow down", details: details.bytes), GrpcStatus(.resourceExhausted)])
+    let exporter = OtlpExporter(endpoint: collector.endpoint, exportProtocol: .Grpc, resource: resource, pipeline: directHandler())
+    exporter.export([span("a")])
+    exporter.export([span("b")])
+    await exporter.shutdown()
+    await collector.stop()
+    // The first call is made again after the microsecond asked for; the
+    // second, which says nothing of when, is not.
+    expect(collector.calls.count == 3)
+    expect(exporter.exported == 1 && exporter.failed == 1)
+}
+
+@test
+fn aPartialSuccessCountsWhatWasRejected() async {
+    let collector = await GrpcCollector.start(rejected: 1)
+    let exporter = exporter(collector)
+    exporter.export([span("a"), span("b")])
+    exporter.export([counter(1.0), counter(2.0)])
+    exporter.write(LogRecord(level: .Info, name: "l", message: "m", fields: []))
+    exporter.write(LogRecord(level: .Info, name: "l", message: "n", fields: []))
+    await exporter.shutdown()
+    await collector.stop()
+    expect(exporter.exported == 3 && exporter.failed == 3)
+}
+
+@test
+fn eachSignalMayHaveAnEndpointOfItsOwn() async {
+    let collector = await GrpcCollector.start()
+    let exporter = OtlpExporter(
+        endpoint: "http://127.0.0.1:1", exportProtocol: .Grpc, resource: resource, tracesEndpoint: collector.endpoint, metricsEndpoint: collector.endpoint,
+        logsEndpoint: collector.endpoint, pipeline: directHandler(), grpcRetry: quickly,
+    )
+    expect(exporter.endpoint == "http://127.0.0.1:1" && exporter.tracesEndpoint == collector.endpoint)
+    exporter.export([span("a")])
+    await exporter.shutdown()
+    await collector.stop()
+    expect(exporter.exported == 1)
+
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let http = OtlpExporter(endpoint: "http://c:4318", resource: resource, tracesEndpoint: "http://t:9/spans", pipeline: fake)
+    expect(http.tracesEndpoint == "http://t:9/spans" && http.metricsEndpoint == "http://c:4318/v1/metrics" && http.logsEndpoint == "http://c:4318/v1/logs")
+    http.export([span("a")])
+    http.export([counter(1.0)])
+    await http.shutdown()
+    expect(fake.requests.map { $0.url.href } == ["http://t:9/spans", "http://c:4318/v1/metrics"])
+}
+
+@test
+fn anEndpointThatIsNoAddressFailsWhatIsSentToIt() async {
+    let exporter = OtlpExporter(endpoint: "ftp://collector", exportProtocol: .Grpc, resource: resource, pipeline: directHandler())
+    exporter.export([span("a")])
+    await exporter.shutdown()
+    expect(exporter.failed == 1 && exporter.exported == 0)
+}
+
+@test
+fn grpcListensOnItsOwnPortUnlessTold() {
+    let exporter = OtlpExporter(exportProtocol: .Grpc, resource: resource, pipeline: FakeHttpHandler())
+    expect(exporter.endpoint == "http://localhost:4317" && exporter.logsEndpoint == "http://localhost:4317")
+    let options = OpenTelemetryOptions.fromEnvironment(["OTEL_EXPORTER_OTLP_PROTOCOL": "grpc", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": " http://m:4317 ", "OTEL_EXPORTER_OTLP_ENDPOINT": ""])
+    expect(options.exportProtocol == .Grpc && options.endpoint == none && options.metricsEndpoint == "http://m:4317")
+}

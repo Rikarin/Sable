@@ -37,8 +37,12 @@ final class Instrument {
     let plain: MetricSeries
 
     // How many exemplars a series keeps: one a bucket of a histogram of
-    // explicit bounds, one for any other.
+    // explicit bounds, the reservoir's size for any other.
     let exemplarSlots: Int
+
+    // Whether the slots are a reservoir (Metrics.setExemplarReservoirSize),
+    // not a histogram's buckets.
+    let reservoir: Bool
 
     // The address of the table's cell, once there is one: 0 until a set of
     // attributes is first recorded.
@@ -87,8 +91,10 @@ final class Instrument {
         self.maxSize = maxSize
         self.maxScale = maxScale
         self.octave = octave
-        let slots = kind == .Histogram && maxSize == 0 ? boundaries.count + 1 : 1
+        let bucketed = kind == .Histogram && maxSize == 0
+        let slots = bucketed ? boundaries.count + 1 : Metrics.exemplarReservoirSize
         self.exemplarSlots = slots
+        self.reservoir = !bucketed && slots > 1
         self.plain = MetricSeries(attributes: [], cellCount: Instrument.cells(kind, boundaries), exponential: maxSize > 0, exemplarSlots: slots)
         self.tableCell = AtomicCells(count: 1)
         self.lock = Mutex(0)
@@ -162,9 +168,10 @@ final class Instrument {
     }
 
     // The measurement kept as the slot's exemplar, if the filter lets it:
-    // the last one wins.
+    // the last one wins; in a reservoir, the slot is the n-th measurement's
+    // since the last collection, or past the slots, a random one of n.
     @inline(never)
-    fn offer(_ value: F64, _ slot: Int, _ series: MetricSeries) {
+    fn offer(_ value: F64, _ given: Int, _ series: MetricSeries) {
         let filter = Int.atomicLoad(Metrics.exemplarCell, 0)
         let context = Tracing.currentContext
         if filter == 2 {
@@ -173,6 +180,15 @@ final class Instrument {
             }
 
             if !sampled.isSampled {
+                return
+            }
+        }
+
+        var slot = given
+        if reservoir {
+            let seen = series.offered.add(1)
+            slot = seen < exemplarSlots ? seen : Int.random(in: 0..<seen + 1)
+            if slot >= exemplarSlots {
                 return
             }
         }
@@ -286,6 +302,7 @@ final class Instrument {
             for series in all {
                 if let value = point(series) {
                     points.append(MetricPoint(attributes: series.attributes, value: value, exemplars: series.kept()))
+                    series.offered.store(0)
                 }
             }
         }
@@ -346,8 +363,10 @@ final class MetricSeries {
     // buckets, made as a value first falls in it; 0 for none yet.
     let chunks: AtomicCells?
 
-    // The exemplars kept, a slot each (Instrument.exemplarSlots).
+    // The exemplars kept, a slot each (Instrument.exemplarSlots), and how
+    // many measurements were offered a reservoir's since it was collected.
     let exemplars: Mutex<Exemplar?[>..]>
+    let offered: Atomic<Int> = Atomic<Int>(0)
 
     init(attributes: KeyValue[>..], cellCount: Int, exponential: Bool, exemplarSlots: Int) {
         self.attributes = attributes

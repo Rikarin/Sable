@@ -1,0 +1,142 @@
+module OtlpGrpcSupport
+
+// A collector of OTLP over gRPC on loopback, for the tests: Sable.Web.Grpc
+// serving the three export services, which read each request into
+// OtlpProto's generated messages and keep it with its metadata, and answer
+// with the statuses and partial successes a test gives, then success.
+
+import Sable.Concurrency
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Net.Grpc
+import Sable.Net.Http
+import Sable.Time
+import Sable.Web
+import Sable.Web.Grpc
+import Sable.Web.Server
+
+/// A call the collector was made: its method, its metadata, and its
+/// request, written again from the generated message it was read into.
+public struct GrpcCollected: Sendable {
+    public let method: String
+    public let metadata: HttpHeaders
+    public let request: U8[>..]
+}
+
+/// What the collector does with the calls it is made: what it keeps, and
+/// the statuses to end the next calls with.
+@immutable
+public final class GrpcCollectorState: Sendable {
+    let kept: Mutex<GrpcCollected[>..]> = Mutex([])
+    let statuses: Mutex<GrpcStatus[>..]>
+    public let rejected: Int
+
+    init(_ statuses: GrpcStatus[>..], _ rejected: Int) {
+        self.statuses = Mutex(statuses)
+        self.rejected = rejected
+    }
+
+    // The call kept; the status it is to fail with, if one is left.
+    fn take(_ method: String, _ context: GrpcContext, _ request: U8[>..]) -> GrpcStatus? {
+        kept.withLock { $0.append(GrpcCollected(method: method, metadata: context.metadata, request: request)) }
+        return statuses.withLock { all in all.isEmpty ? none : all.remove(at: 0) }
+    }
+}
+
+struct OtlpServices: GrpcService {
+    let state: GrpcCollectorState
+
+    fn grpcMethods() -> GrpcMethod[>..] {
+        let state = self.state
+        unsafe {
+            return [
+                GrpcMethod.unary("/opentelemetry.proto.collector.trace.v1.TraceService/Export", { (request: OtlpProto.ExportTraceServiceRequest, context: GrpcContext) throws -> OtlpProto.ExportTraceServiceResponse in
+                    if let failed = state.take("traces", context, request.serializedBytes()) {
+                        throw failed
+                    }
+
+                    var reply = OtlpProto.ExportTraceServiceResponse()
+                    if state.rejected > 0 {
+                        var partial = OtlpProto.ExportTracePartialSuccess()
+                        partial.rejectedSpans = state.rejected
+                        partial.errorMessage = "too old"
+                        reply.partialSuccess = partial
+                    }
+
+                    return reply
+                }),
+                GrpcMethod.unary("/opentelemetry.proto.collector.metrics.v1.MetricsService/Export", { (request: OtlpProto.ExportMetricsServiceRequest, context: GrpcContext) throws -> OtlpProto.ExportMetricsServiceResponse in
+                    if let failed = state.take("metrics", context, request.serializedBytes()) {
+                        throw failed
+                    }
+
+                    var reply = OtlpProto.ExportMetricsServiceResponse()
+                    if state.rejected > 0 {
+                        var partial = OtlpProto.ExportMetricsPartialSuccess()
+                        partial.rejectedDataPoints = state.rejected
+                        reply.partialSuccess = partial
+                    }
+
+                    return reply
+                }),
+                GrpcMethod.unary("/opentelemetry.proto.collector.logs.v1.LogsService/Export", { (request: OtlpProto.ExportLogsServiceRequest, context: GrpcContext) throws -> OtlpProto.ExportLogsServiceResponse in
+                    if let failed = state.take("logs", context, request.serializedBytes()) {
+                        throw failed
+                    }
+
+                    var reply = OtlpProto.ExportLogsServiceResponse()
+                    if state.rejected > 0 {
+                        var partial = OtlpProto.ExportLogsPartialSuccess()
+                        partial.rejectedLogRecords = state.rejected
+                        reply.partialSuccess = partial
+                    }
+
+                    return reply
+                }),
+            ]
+        }
+    }
+}
+
+/// The collector, served on loopback at a port of the system's choosing
+/// until `stop`.
+@immutable
+public final class GrpcCollector {
+    let server: HttpServer
+    let source: CancellationTokenSource
+    let task: Task<()>
+    public let state: GrpcCollectorState
+
+    init(_ server: HttpServer, _ source: CancellationTokenSource, _ task: Task<()>, _ state: GrpcCollectorState) {
+        self.server = server
+        self.source = source
+        self.task = task
+        self.state = state
+    }
+
+    /// The collector started: the first calls ended with these statuses,
+    /// and each call answered with so many items rejected.
+    public static fn start(statuses: GrpcStatus[>..] = [], rejected: Int = 0) async -> GrpcCollector {
+        let state = GrpcCollectorState(statuses, rejected)
+        let app = WebApplication()
+        app.mapGrpcService(OtlpServices(state: state))
+        var options = HttpServerOptions()
+        options.endpoints = [ServerEndpoint.loopback(port: 0)]
+        let server = HttpServer(options: options, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
+        try! await server.start(cancellation: CancellationToken.never)
+        let source = CancellationTokenSource()
+        let token = source.token
+        let task = Task.spawn { try! await server.run(cancellation: token) }
+        return GrpcCollector(server, source, task, state)
+    }
+
+    /// Where an exporter calls it.
+    public var endpoint: String => "http://127.0.0.1:\(server.ports[0])"
+
+    /// The calls it was made, in the order they came.
+    public var calls: GrpcCollected[>..] => state.kept.withLock { $0 }
+
+    public fn stop() async {
+        source.cancel()
+        await task.value
+    }
+}

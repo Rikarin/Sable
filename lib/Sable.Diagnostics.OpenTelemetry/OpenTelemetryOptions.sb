@@ -1,8 +1,11 @@
 module Sable.Diagnostics.OpenTelemetry
 
+import Sable.Crypto
+import Sable.Crypto.X509
 import Sable.Diagnostics
 import Sable.IO
 import Sable.Net.Http
+import Sable.Net.Tls
 import Sable.Time
 
 /// How `OpenTelemetry.configure` sets the SDK up: what the telemetry comes
@@ -13,9 +16,11 @@ import Sable.Time
 /// ```sable
 /// var options = OpenTelemetryOptions.fromEnvironment([
 ///     "OTEL_SERVICE_NAME": "orders", "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4318",
+///     "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://logs:4318/v1/logs",
 ///     "OTEL_TRACES_SAMPLER": "parentbased_traceidratio", "OTEL_TRACES_SAMPLER_ARG": "0.25", "OTEL_METRICS_EXPORTER": "none",
 /// ])
 /// assert(options.resource.serviceName == "orders" && options.endpoint == "http://collector:4318")
+/// assert(options.logsEndpoint == "http://logs:4318/v1/logs" && options.tracesEndpoint == none)
 /// assert(options.sampler.description == "ParentBased{root:TraceIdRatioBased{0.25}}")
 /// assert(options.traces && !options.metrics && options.logs)
 /// options.view("http.server.request.duration", buckets: .exponential)
@@ -32,9 +37,23 @@ public struct OpenTelemetryOptions: Sendable {
     /// Which spans are recorded (OTEL_TRACES_SAMPLER and its _ARG).
     public var sampler: any Sampler = ParentBasedSampler()
 
+    /// The Jaeger remote sampler the sampler is, or is the root of, which
+    /// `OpenTelemetry` polls while it runs (OTEL_TRACES_SAMPLER's
+    /// jaeger_remote and parentbased_jaeger_remote, their argument's
+    /// "endpoint", "pollingIntervalMs" and "initialSamplingRate").
+    public var remoteSampler: JaegerRemoteSampler? = none
+
     /// How much of a span is kept (OTEL_SPAN_*_LIMIT,
     /// OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT).
     public var spanLimits: SpanLimits = SpanLimits()
+
+    /// How much of a log record is exported
+    /// (OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT,
+    /// OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT).
+    public var logLimits: LogRecordLimits = LogRecordLimits()
+
+    /// What new traces' and spans' ids come from: random ones unless set.
+    public var idGenerator: (any IdGenerator)? = none
 
     /// How a span's context and baggage cross to other services
     /// (OTEL_PROPAGATORS): W3C's by default.
@@ -47,16 +66,31 @@ public struct OpenTelemetryOptions: Sendable {
     public var metrics: Bool = true
     public var logs: Bool = true
 
-    /// Where the collector is (OTEL_EXPORTER_OTLP_ENDPOINT), what each
-    /// request has (OTEL_EXPORTER_OTLP_HEADERS), how its body is sent
+    /// Where the collector is (OTEL_EXPORTER_OTLP_ENDPOINT; the protocol's
+    /// default where none), what each request has
+    /// (OTEL_EXPORTER_OTLP_HEADERS), how its body is sent
     /// (OTEL_EXPORTER_OTLP_COMPRESSION), and how long it may take
     /// (OTEL_EXPORTER_OTLP_TIMEOUT).
-    public var endpoint: String = "http://localhost:4318"
+    public var endpoint: String? = none
+
+    /// Where each signal goes, whole, in place of the endpoint's path for it
+    /// (OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, _METRICS_ENDPOINT,
+    /// _LOGS_ENDPOINT).
+    public var tracesEndpoint: String? = none
+    public var metricsEndpoint: String? = none
+    public var logsEndpoint: String? = none
     public var headers: HttpHeaders = HttpHeaders()
     public var compression: OtlpCompression = .None
     public var timeout: Duration = Duration.seconds(10)
 
-    /// Protobuf or JSON (OTEL_EXPORTER_OTLP_PROTOCOL).
+    /// How the exporter's TLS connections are made, where not as the
+    /// system's: the certificates of the collector's authority
+    /// (OTEL_EXPORTER_OTLP_CERTIFICATE) and the client's own certificate
+    /// and key (OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE, _CLIENT_KEY), PEM
+    /// files (`tls(certificate:clientCertificate:clientKey:)`).
+    public var tls: TlsClientOptions? = none
+
+    /// Protobuf, JSON or gRPC (OTEL_EXPORTER_OTLP_PROTOCOL).
     public var exportProtocol: OtlpProtocol = .HttpProtobuf
 
     /// Which measurements are kept as exemplars
@@ -110,11 +144,15 @@ public struct OpenTelemetryOptions: Sendable {
             options.disabled = disabled.trimmed().lowercased() == "true"
         }
 
-        if let endpoint = env["OTEL_EXPORTER_OTLP_ENDPOINT"] {
-            if !endpoint.trimmed().isEmpty {
-                options.endpoint = endpoint.trimmed()
-            }
-        }
+        options.tls = OpenTelemetryOptions.tls(
+            certificate: OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_CERTIFICATE"]),
+            clientCertificate: OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE"]),
+            clientKey: OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_CLIENT_KEY"]),
+        )
+        options.endpoint = OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_ENDPOINT"])
+        options.tracesEndpoint = OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"])
+        options.metricsEndpoint = OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"])
+        options.logsEndpoint = OpenTelemetryOptions.text(env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"])
 
         if let headers = env["OTEL_EXPORTER_OTLP_HEADERS"] {
             for header in Resource.parse(headers) {
@@ -146,6 +184,17 @@ public struct OpenTelemetryOptions: Sendable {
             options.sampler = sampler
         }
 
+        let samplerName = (env["OTEL_TRACES_SAMPLER"] ?? "").trimmed().lowercased()
+        if samplerName == "jaeger_remote" || samplerName == "parentbased_jaeger_remote" {
+            let remote = OpenTelemetryOptions.jaegerRemote(options.resource.serviceName, env["OTEL_TRACES_SAMPLER_ARG"] ?? "")
+            options.remoteSampler = remote
+            if samplerName == "jaeger_remote" {
+                options.sampler = remote
+            } else {
+                options.sampler = ParentBasedSampler(root: remote)
+            }
+        }
+
         if let propagators = env["OTEL_PROPAGATORS"] {
             options.propagator = OpenTelemetryOptions.propagator(propagators)
         }
@@ -169,16 +218,46 @@ public struct OpenTelemetryOptions: Sendable {
             options.maxExportBatchSize = size
         }
 
-        if let count = OpenTelemetryOptions.number(env["OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT"]) {
-            options.spanLimits.attributeCount = count
-        }
-
         if let count = OpenTelemetryOptions.number(env["OTEL_SPAN_EVENT_COUNT_LIMIT"]) {
             options.spanLimits.eventCount = count
         }
 
         if let length = OpenTelemetryOptions.number(env["OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"]) {
             options.spanLimits.attributeValueLength = length
+            options.logLimits.attributeValueLength = length
+        }
+
+        if let count = OpenTelemetryOptions.number(env["OTEL_ATTRIBUTE_COUNT_LIMIT"]) {
+            options.spanLimits.attributeCount = count
+            options.logLimits.attributeCount = count
+        }
+
+        if let count = OpenTelemetryOptions.number(env["OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT"]) {
+            options.spanLimits.attributeCount = count
+        }
+
+        if let length = OpenTelemetryOptions.number(env["OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT"]) {
+            options.spanLimits.attributeValueLength = length
+        }
+
+        if let count = OpenTelemetryOptions.number(env["OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT"]) {
+            options.spanLimits.eventAttributeCount = count
+        }
+
+        if let count = OpenTelemetryOptions.number(env["OTEL_SPAN_LINK_COUNT_LIMIT"]) {
+            options.spanLimits.linkCount = count
+        }
+
+        if let count = OpenTelemetryOptions.number(env["OTEL_LINK_ATTRIBUTE_COUNT_LIMIT"]) {
+            options.spanLimits.linkAttributeCount = count
+        }
+
+        if let count = OpenTelemetryOptions.number(env["OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT"]) {
+            options.logLimits.attributeCount = count
+        }
+
+        if let length = OpenTelemetryOptions.number(env["OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT"]) {
+            options.logLimits.attributeValueLength = length
         }
 
         return options
@@ -222,8 +301,49 @@ public struct OpenTelemetryOptions: Sendable {
         return none
     }
 
+    /// The Jaeger remote sampler of the service its argument describes:
+    /// "endpoint=http://jaeger:5778/sampling,pollingIntervalMs=5000,
+    /// initialSamplingRate=0.25", each part optional.
+    ///
+    /// ```sable
+    /// let remote = OpenTelemetryOptions.jaegerRemote("orders", "endpoint=http://jaeger:5778/sampling, pollingIntervalMs=5000,initialSamplingRate=0.25")
+    /// assert(remote.endpoint == "http://jaeger:5778/sampling" && remote.pollingInterval == .seconds(5))
+    /// assert(remote.description == "JaegerRemoteSampler{TraceIdRatioBased{0.25}}")
+    /// ```
+    public static fn jaegerRemote(_ serviceName: String, _ argument: String) -> JaegerRemoteSampler {
+        var endpoint = "http://localhost:5778/sampling"
+        var interval = Duration.seconds(60)
+        var rate = 0.001
+        for part in argument.split(separator: ',') {
+            let pair = part.trimmed().split(separator: '=')
+            if pair.count != 2 {
+                continue
+            }
+
+            let value = pair[1].trimmed()
+            match pair[0].trimmed() {
+                case "endpoint" => {
+                    endpoint = value
+                }
+                case "pollingIntervalMs" => {
+                    if let ms = OpenTelemetryOptions.number(value) {
+                        interval = Duration.milliseconds(ms)
+                    }
+                }
+                case "initialSamplingRate" => {
+                    if let given = try? F64.parse(value) {
+                        rate = given
+                    }
+                }
+                default => { }
+            }
+        }
+
+        return JaegerRemoteSampler(serviceName: serviceName, endpoint: endpoint, pollingInterval: interval, initialSampler: TraceIdRatioSampler(rate))
+    }
+
     /// The propagators OTEL_PROPAGATORS names, "tracecontext,b3": W3C's,
-    /// "b3" (one header), "b3multi", "jaeger"; "baggage" is carried by
+    /// "b3" (one header), "b3multi", "jaeger", "ottrace"; "baggage" is carried by
     /// `Baggage` itself, and "none" or nothing known is W3C's.
     public static fn propagator(_ names: String) -> any TextMapPropagator {
         var all: (any TextMapPropagator)[>..] = []
@@ -237,6 +357,8 @@ public struct OpenTelemetryOptions: Sendable {
                 all.append(B3Propagator(singleHeader: false))
             } else if name == "jaeger" {
                 all.append(JaegerPropagator())
+            } else if name == "ottrace" {
+                all.append(OtTracePropagator())
             }
         }
 
@@ -245,6 +367,59 @@ public struct OpenTelemetryOptions: Sendable {
         }
 
         return all.count == 1 ? all[0] : CompositePropagator(all)
+    }
+
+    /// The TLS options the PEM files at the paths make: the certificates of
+    /// the first trusted (in place of the system's), the second and its key
+    /// the client's (mutual TLS). None where no path is given, or a file
+    /// cannot be read or is not PEM of its kind, or a client's certificate
+    /// comes without its key: the system's trust is used then.
+    ///
+    /// ```sable
+    /// assert(OpenTelemetryOptions.tls(certificate: none, clientCertificate: none, clientKey: none) == none)
+    /// assert(OpenTelemetryOptions.tls(certificate: "/no/such/ca.pem", clientCertificate: none, clientKey: none) == none)
+    /// ```
+    public static fn tls(certificate: String?, clientCertificate: String?, clientKey: String?) -> TlsClientOptions? {
+        if certificate == none && clientCertificate == none && clientKey == none {
+            return none
+        }
+
+        if (clientCertificate == none) != (clientKey == none) {
+            return none
+        }
+
+        var tls = TlsClientOptions()
+        do {
+            if let path = certificate {
+                let roots = try Certificate.parseAll(pem: try File.read(path))
+                if roots.isEmpty {
+                    return none
+                }
+
+                tls.trust = .Verified(CertificateVerifier(roots: TrustStore(roots)))
+            }
+
+            if let path = clientCertificate {
+                tls.certificateChain = try Certificate.parseAll(pem: try File.read(path))
+                tls.privateKey = try PrivateKey.parse(pem: try File.read(clientKey!))
+                if tls.certificateChain.isEmpty {
+                    return none
+                }
+            }
+        } catch {
+            return none
+        }
+
+        return tls
+    }
+
+    static fn text(_ text: String?) -> String? {
+        guard let value = text else {
+            return none
+        }
+
+        let trimmed = value.trimmed()
+        return trimmed.isEmpty ? none : trimmed
     }
 
     static fn number(_ text: String?) -> Int? {

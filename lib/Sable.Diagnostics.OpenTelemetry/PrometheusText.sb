@@ -9,7 +9,10 @@ import Sable.Math
 /// characters as '_', the unit as a suffix ("s" as "_seconds", "By" as
 /// "_bytes"), a counter's ending "_total", an up-down counter a gauge, and
 /// a histogram's buckets cumulative, with "+Inf" last; an exponential
-/// histogram's at the bounds of its buckets.
+/// histogram's at the bounds of its buckets. The resource, where given, is
+/// the series `target_info`, its attributes the labels; in OpenMetrics, a
+/// counter's sample and each bucket of a histogram carry an exemplar, the
+/// last kept in it, with its span's 'trace_id' and 'span_id'.
 ///
 /// ```sable
 /// let metric = MetricData {
@@ -25,9 +28,24 @@ public struct PrometheusText {
     }
 
     /// The metrics as the text a scrape is answered with; in OpenMetrics'
-    /// form, which ends "# EOF", where told.
-    public static fn format(_ metrics: MetricData[>..], openMetrics: Bool = false) -> String {
+    /// form, which ends "# EOF", where told; the resource first as
+    /// `target_info`, where given.
+    ///
+    /// ```sable
+    /// let resource = Resource([KeyValue("service.name", "orders")])
+    /// assert(PrometheusText.format([], resource: resource) == "# HELP target_info Target metadata\n# TYPE target_info gauge\ntarget_info{service_name=\"orders\"} 1\n")
+    /// assert(PrometheusText.format([], resource: resource, openMetrics: true).hasPrefix("# HELP target Target metadata\n# TYPE target info\n"))
+    /// ```
+    public static fn format(_ metrics: MetricData[>..], resource: Resource? = none, openMetrics: Bool = false) -> String {
         var text = ""
+        if let target = resource {
+            if !target.attributes.isEmpty {
+                let family = openMetrics ? "target" : "target_info"
+                text = "# HELP \(family) Target metadata\n# TYPE \(family) \(openMetrics ? "info" : "gauge")\n"
+                text = text + "target_info" + PrometheusText.labels(target.attributes, "") + " 1\n"
+            }
+        }
+
         for metric in metrics {
             let kind = metric.kind
             let isCounter = kind == .Counter || kind == .ObservableCounter
@@ -48,7 +66,8 @@ public struct PrometheusText {
             for point in metric.points {
                 match point.value {
                     case .Sum(let n) => {
-                        text = text + name + PrometheusText.labels(point.attributes, "") + " " + PrometheusText.number(n, metric.isInteger) + "\n"
+                        let exemplar = openMetrics && isCounter ? PrometheusText.exemplar(point.exemplars, from: -F64.infinity, to: F64.infinity) : ""
+                        text = text + name + PrometheusText.labels(point.attributes, "") + " " + PrometheusText.number(n, metric.isInteger) + exemplar + "\n"
                     }
                     case .Gauge(let n) => {
                         text = text + name + PrometheusText.labels(point.attributes, "") + " " + PrometheusText.number(n, metric.isInteger) + "\n"
@@ -58,7 +77,14 @@ public struct PrometheusText {
                         for i in 0..<h.counts.count {
                             running += h.counts[i]
                             let bound = i < h.boundaries.count ? PrometheusText.number(h.boundaries[i], false) : "+Inf"
-                            text = text + name + "_bucket" + PrometheusText.labels(point.attributes, bound) + " \(running)\n"
+                            var exemplar = ""
+                            if openMetrics {
+                                let low = i == 0 ? -F64.infinity : h.boundaries[i - 1]
+                                let high = i < h.boundaries.count ? h.boundaries[i] : F64.infinity
+                                exemplar = PrometheusText.exemplar(point.exemplars, from: low, to: high)
+                            }
+
+                            text = text + name + "_bucket" + PrometheusText.labels(point.attributes, bound) + " \(running)" + exemplar + "\n"
                         }
 
                         text = text + PrometheusText.totals(name, point.attributes, h.sum, h.count)
@@ -126,6 +152,53 @@ public struct PrometheusText {
             "%": "percent", "Hz": "hertz", "Cel": "celsius", "m": "meters", "V": "volts", "A": "amperes", "J": "joules", "W": "watts",
         ]
         return names[unit] ?? PrometheusText.name(unit, "")
+    }
+
+    /// An OpenMetrics exemplar of a sample: the last of those kept whose
+    /// value is above 'from' and at most 'to' (a bucket's bounds), with its
+    /// span's ids as labels and its time in seconds; "" where none is.
+    ///
+    /// ```sable
+    /// let context = SpanContext(traceId: TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")!, spanId: SpanId.parse(hex: "00f067aa0ba902b7")!)
+    /// let kept = [Exemplar(value: 0.5, time: 1_700_000_000_250_000_000, context: context)]
+    /// assert(PrometheusText.exemplar(kept, from: 0.0, to: 1.0) == " # {trace_id=\"4bf92f3577b34da6a3ce929d0e0e4736\",span_id=\"00f067aa0ba902b7\"} 0.5 1700000000.25")
+    /// assert(PrometheusText.exemplar(kept, from: 1.0, to: 2.0) == "")
+    /// ```
+    public static fn exemplar(_ exemplars: Exemplar[:], from: F64, to: F64) -> String {
+        var i = exemplars.count - 1
+        while i >= 0 {
+            let exemplar = exemplars[i]
+            if exemplar.value > from && exemplar.value <= to {
+                var labels: KeyValue[>..] = []
+                if let context = exemplar.context {
+                    labels.append(KeyValue("trace_id", context.traceId.hex))
+                    labels.append(KeyValue("span_id", context.spanId.hex))
+                }
+
+                for attribute in exemplar.filteredAttributes {
+                    labels.append(attribute)
+                }
+
+                let seconds = exemplar.time / 1_000_000_000
+                let fraction = exemplar.time % 1_000_000_000
+                var time = "\(seconds)"
+                if fraction != 0 {
+                    var digits = "\(1_000_000_000 + fraction)".slice(from: 1, to: 10)
+                    while digits.hasSuffix("0") {
+                        digits = digits.slice(from: 0, to: digits.count - 1)
+                    }
+
+                    time = time + "." + digits
+                }
+
+                let shown = labels.isEmpty ? "{}" : PrometheusText.labels(labels, "")
+                return " # " + shown + " " + PrometheusText.number(exemplar.value, false) + " " + time
+            }
+
+            i -= 1
+        }
+
+        return ""
     }
 
     static fn totals(_ name: String, _ attributes: KeyValue[>..], _ sum: F64, _ count: Int) -> String {

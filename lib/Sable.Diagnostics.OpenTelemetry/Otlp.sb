@@ -80,10 +80,11 @@ public struct Otlp {
     }
 
     /// The records as an ExportLogsServiceRequest: each logger's category
-    /// its scope, the message its body, its fields its attributes, and its
-    /// 'trace_id' and 'span_id' (a record logged in a span) its trace
-    /// context. A record without a time is stamped with 'observed'.
-    public static fn logs(_ records: LogRecord[:], resource: Resource, observed: Int) -> U8[>..] {
+    /// its scope, the message its body, its fields its attributes (as many
+    /// as the limits keep), its 'trace_id' and 'span_id' (a record logged in
+    /// a span) its trace context, and its 'event.name' its event's name. A
+    /// record without a time is stamped with 'observed'.
+    public static fn logs(_ records: LogRecord[:], resource: Resource, observed: Int, limits: LogRecordLimits = LogRecordLimits()) -> U8[>..] {
         var w = ProtoWriter()
         w.beginLengthDelimited(1)
         Otlp.resource(&w, 1, resource)
@@ -98,7 +99,7 @@ public struct Otlp {
             Otlp.scope(&w, record.name, "")
             for each in records {
                 if each.name == record.name {
-                    Otlp.log(&w, each, observed)
+                    Otlp.log(&w, each, observed, limits)
                 }
             }
 
@@ -206,6 +207,24 @@ public struct Otlp {
                 Otlp.keyValue(&w, 3, attribute)
             }
 
+            w.endLengthDelimited()
+        }
+
+        for link in span.links {
+            w.beginLengthDelimited(13)
+            w.writeBytes(1, Otlp.traceId(link.context.traceId))
+            w.writeBytes(2, Otlp.bigEndian(link.context.spanId.value))
+            if !link.context.traceState.isEmpty {
+                w.writeString(3, link.context.traceState)
+            }
+
+            for attribute in link.attributes {
+                Otlp.keyValue(&w, 4, attribute)
+            }
+
+            // The flags, and whether the context is known to be remote (bit
+            // 8) and is (bit 9).
+            w.writeFixed32(6, U32(link.context.flags & 0xFF) | 0x100 | (link.context.isRemote ? 0x200 : 0))
             w.endLengthDelimited()
         }
 
@@ -403,7 +422,7 @@ public struct Otlp {
 
     // ---- Logs ----------------------------------------------------------------
 
-    static fn log(_ w: inout ProtoWriter, _ record: LogRecord, _ observed: Int) {
+    static fn log(_ w: inout ProtoWriter, _ record: LogRecord, _ observed: Int, _ limits: LogRecordLimits) {
         w.beginLengthDelimited(2)
         var time = observed
         if let stamped = record.time {
@@ -418,6 +437,9 @@ public struct Otlp {
         w.endLengthDelimited()
         var traceId: TraceId? = none
         var spanId: SpanId? = none
+        var eventName: String? = none
+        var kept = 0
+        var dropped = 0
         for f in record.fields {
             if f.key == "trace_id" {
                 traceId = TraceId.parse(hex: f.value)
@@ -433,7 +455,22 @@ public struct Otlp {
                 }
             }
 
-            Otlp.keyValue(&w, 6, KeyValue(f.key, f.value))
+            if f.key == "event.name" && eventName == none {
+                eventName = f.value
+                continue
+            }
+
+            if kept >= limits.attributeCount {
+                dropped += 1
+                continue
+            }
+
+            kept += 1
+            Otlp.keyValue(&w, 6, KeyValue(f.key, limits.cut(f.value)))
+        }
+
+        if dropped > 0 {
+            w.writeUInt32(7, U32(dropped))
         }
 
         if let id = traceId {
@@ -445,6 +482,10 @@ public struct Otlp {
         }
 
         w.writeFixed64(11, U64(observed))
+        if let name = eventName {
+            w.writeString(12, name)
+        }
+
         w.endLengthDelimited()
     }
 }

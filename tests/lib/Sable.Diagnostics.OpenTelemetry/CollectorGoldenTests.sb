@@ -2,13 +2,15 @@ module CollectorGoldenTests
 
 // What a collector is sent, whole, against snapshots (__snapshots__/):
 // spans, metrics and log records of fixed ids and times, exported to the
-// tests' collector on loopback as OTLP/JSON and as protobuf, the protobuf
-// read as JSON (OtlpJson.transcode). Both must be the snapshot, but for the
+// tests' collectors on loopback as OTLP/JSON, as protobuf, and over gRPC
+// (read into OtlpProto's generated messages and written again), the
+// protobuf read as JSON (OtlpJson.transcode). All must be the snapshot, but for the
 // times a test cannot choose: when the exporter started (a cumulative
 // metric's start) and when a record was observed. A change to what is sent
 // shows as a diff of the snapshot; 'sable test --bless' takes it.
 
 import OtelSupport
+import OtlpGrpcSupport
 import Sable.Diagnostics
 import Sable.Diagnostics.OpenTelemetry
 import Sable.Testing
@@ -114,13 +116,41 @@ fn sent(_ chosen: OtlpProtocol) async -> String[>..] {
     return all
 }
 
+// What the gRPC collector was called with, each request as JSON, the times
+// a test cannot choose zeroed.
+fn called() async -> String[>..] {
+    let collector = await GrpcCollector.start()
+    let exporter = OtlpExporter(endpoint: collector.endpoint, exportProtocol: .Grpc, resource: resource, pipeline: directHandler())
+    exporter.export(spans())
+    exporter.export(metrics())
+    for record in logs() {
+        exporter.write(record)
+    }
+
+    await exporter.shutdown()
+    await collector.stop()
+    let methods = ["traces", "metrics", "logs"]
+    let messages = ["ExportTraceServiceRequest", "ExportMetricsServiceRequest", "ExportLogsServiceRequest"]
+    var all: String[>..] = []
+    for i in 0..<3 {
+        let found = collector.calls.filter { $0.method == methods[i] }
+        require(found.count == 1, methods[i])
+        let unchosen: String[>..] = i == 1 ? ["startTimeUnixNano"] : (i == 2 ? ["observedTimeUnixNano"] : [])
+        all.append(indented(zeroed(OtlpJson.transcode(found[0].request, messages[i]), unchosen)))
+    }
+
+    return all
+}
+
 @test
 fn theCollectorIsSentWhatTheSnapshotsSay() async {
     let json = await sent(.HttpJson)
     let protobuf = await sent(.HttpProtobuf)
-    require(json.count == 3 && protobuf.count == 3)
+    let grpc = await called()
+    require(json.count == 3 && protobuf.count == 3 && grpc.count == 3)
     for i in 0..<3 {
         expect(json[i] == protobuf[i])
+        expect(json[i] == grpc[i])
     }
 
     assertSnapshot(json[0], named: "traces")

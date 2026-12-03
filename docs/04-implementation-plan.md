@@ -2301,21 +2301,56 @@ next on the same processor (`runnext`), no more than half the processors
 spin looking for work, and a thief takes half a queue at a time; the
 main goroutine is one like any other.
 
-To be done, each to be measured where the load is steady (Linux, `sable
-bench --counters`, instructions rather than cycles), since no benchmark
-may get slower:
+Of what that named to be done, two are built and one is half built,
+measured on the same machine as loaded (about 90 % of its processor
+busy), by the processor time of whole processes — the median of seven —
+since its cycles, under that load, were as far apart between runs of one
+build as between builds. The program spawns a thousand batches of two
+thousand tasks from the program's own task and awaits each; the other
+runs `channel-bounded` three hundred times:
 
-1. A thief takes half its victim's queue, not one task. Tried here: on
-   four workers it took `task-spawn` from the main thread from 702 to
-   509 M cycles, and `channel-bounded` from 38 to 56 M (the machine's
-   load was not the same between the runs: one worker's 301 and 12.3 M
-   were 315 and 14.1 M), so it was left out.
-2. Tasks spawned on the main thread go to a queue of its own that the
-   workers steal from, as a worker's, not to the injection queue.
-3. Wake another worker for a backlog only when it is long in time, not
-   in count: a burst of tasks each shorter than a wake runs fastest, and
-   cheapest, on the worker that has it ('quick' says so of a burst of a
-   few, today).
+| processor time | no pool | 4 workers | 24 workers |
+|---|---|---|---|
+| spawn and await, before | 0.47 s | 1.94 s | 2.67 s |
+| spawn and await, now | 0.47 s | 1.23 s | 1.53 s |
+| `channel-bounded` ×300, before | | 4.3–5.0 s | 3.8–4.2 s |
+| `channel-bounded` ×300, now | | 4.4–5.0 s | 4.0–4.4 s |
+
+(each range the medians of three sets of runs at different times: the
+load moved them more than the change did, and `channel-bounded` on 24
+workers is the one to measure again where the load is steady.)
+
+By the clock the first is faster too (809 to 696 ms on four workers, 918
+to 689 on 24), and `sable bench --counters` reads the library's
+`task-spawn` as 625 M cycles to 409 M on four workers, 840 to 419 M on
+24.
+
+1. **Tasks made ready on the main thread** go to a queue of its own, a
+   deque by band that it alone pushes to and only the workers take from,
+   not to the injection queue under its lock. Each counts as active until
+   a worker takes it, as an injected one does.
+2. **A thief takes half of that queue** (at most 32), the rest into its own
+   queue. Not of another worker's: there the tasks were made ready by the
+   one it runs, and run fastest where they are. Taking half of those cost
+   `channel-bounded` 15 % more processor time on four workers, and gave
+   `task-spawn` nothing more, so it was left out.
+3. **A backlog is left to a quick worker while it is short in time**, not
+   in count: quick workers note what their tasks took of late, and a task
+   queued wakes no other while a quick one runs and the backlog's tasks
+   at that rate take less than 50 µs, about what a wake and the search
+   after it cost. On four workers the program woke workers 9,116 times
+   rather than 41,028, and watched 4,675 times rather than 23,568.
+
+What is left is the main thread's hand-off itself: with one worker the
+program takes 0.86 s against no pool's 0.47 — each task made on one core
+and run on another, its kilobyte crossing between their caches. Go has
+none, as its main goroutine is one like any other, run by a processor
+that runs what it spawns as it waits; .NET's tasks continue on its pool,
+not on the main thread. Here the program's own task is the main actor's,
+as Swift's is, and its thread runs no other task, so that a task that
+leaves the main actor leaves its thread (`sable_actor_hop`). The CI
+runner's `task-spawn` was 229 ms against .NET's 68; the change above
+takes about half away, which is not yet .NET's.
 
 Task-local values are `Sable.Concurrency.TaskLocal` (#57): bound by
 `withValue` on the task's own list, which its children take a reference

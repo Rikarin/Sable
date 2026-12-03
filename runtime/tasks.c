@@ -295,6 +295,7 @@ static struct {
     struct Worker *idle_head;
     int32_t parked, searching, polling, watched;
     int32_t quick; // how many workers are (left_to_others)
+    int64_t task_time; // what each of their tasks took, of late
     struct Worker *timekeeper;
 
     // The number of the next tasks spawned (task_serial).
@@ -903,16 +904,22 @@ static bool must_look(void) {
 // Tasks that are left to the workers that run, while one watches — sleeps for
 // a moment, and then looks, and takes what is there still (worker_main). So
 // no other is woken for the only task a worker sees, made ready by the one it
-// runs: it will take it as a rule at once. Nor for a few, by a worker or by a
-// thread that is none ('self' NULL), while a worker is quick: it has run so
-// many tasks in so short a time that it will be at them sooner than another
-// would wake, and a wake costs the two more than the tasks. Looked at after
-// the task was queued, and a fence: whoever watches says it no longer does
-// before it looks.
+// runs: it will take it as a rule at once. Nor for a backlog, by a worker or
+// by a thread that is none ('self' NULL), while a worker is quick — it has
+// run so many tasks in so short a time — and the backlog is short in time,
+// not in count: as many of the tasks quick workers ran last as take less
+// than LEAVE, about what a wake and the search after it cost. A burst of
+// tasks each shorter than a wake runs fastest, and cheapest, on the worker
+// that has it; one that takes longer, or more of them, wakes another.
+// Looked at after the task was queued, and a fence: whoever watches says it
+// no longer does before it looks.
 enum { QUICK_TASKS = 8, QUICK_LEFT = 4 };
 
 // What a task takes, at most, on the whole, of those a quick worker ran last.
 static const int64_t QUICK = 4000;
+
+// How long a backlog is left to a quick worker, in nanoseconds.
+static const int64_t LEAVE = 50000;
 
 static bool left_to_others(Worker *self) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -921,7 +928,16 @@ static bool left_to_others(Worker *self) {
     }
 
     int64_t queued = queued_off_workers() + (self != NULL ? own_queued(self) : 0);
-    return (queued <= 1 && self != NULL) || (queued <= QUICK_LEFT && __atomic_load_n(&hot.quick, __ATOMIC_RELAXED) > 0);
+    if (queued <= 1 && self != NULL) {
+        return true;
+    }
+
+    if (__atomic_load_n(&hot.quick, __ATOMIC_RELAXED) == 0) {
+        return false;
+    }
+
+    int64_t each = __atomic_load_n(&hot.task_time, __ATOMIC_RELAXED);
+    return queued <= QUICK_LEFT || queued * each <= LEAVE;
 }
 
 // A worker has found a task: whether it is quick, from now on.
@@ -931,8 +947,16 @@ static void note_task(Worker *self) {
     }
 
     int64_t now = sable_time_monotonic();
-    bool quick = now - self->since < QUICK_TASKS * QUICK;
+    int64_t each = (now - self->since) / QUICK_TASKS;
+    bool quick = each < QUICK;
     self->since = now;
+    // What a quick worker's tasks take, written only as it changes by half
+    // or more, so that the line is mostly read.
+    int64_t known = __atomic_load_n(&hot.task_time, __ATOMIC_RELAXED);
+    if (quick && (each * 2 < known || each > known * 2 || known == 0)) {
+        __atomic_store_n(&hot.task_time, each > 0 ? each : 1, __ATOMIC_RELAXED);
+    }
+
     if (quick != self->quick) {
         self->quick = quick;
         __atomic_fetch_add(&hot.quick, quick ? 1 : -1, __ATOMIC_RELAXED);

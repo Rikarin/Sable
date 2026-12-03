@@ -4270,11 +4270,17 @@ public sealed partial class SilGen {
             }
         }
 
-        // None of its own: the default an extension of the protocol gives —
-        // the one with the requirement's labels and type parameters, where
-        // the extension overloads the name ('clamping(wideValue:)' beside
-        // the generic 'clamping(_:)').
+        // None of its own: the default of a protocol refining the
+        // requirement's that the type conforms to, the most specific, as a
+        // call on the type itself finds; else the default an extension of the
+        // protocol gives — the one with the requirement's labels and type
+        // parameters, where the extension overloads the name
+        // ('clamping(wideValue:)' beside the generic 'clamping(_:)').
         if (Owner(requirement) is { TypeKind: TypeKind.Protocol } protocol) {
+            if (RefinedDefault(concrete, protocol.OriginalDefinition, requirement, relatedOnly: true) is { } refined) {
+                return refined;
+            }
+
             return protocol.OriginalDefinition.Members.OfType<FunctionSymbol>()
                     .Where(f =>
                         f.ContainingSymbol is ExtensionSymbol
@@ -4308,10 +4314,8 @@ public sealed partial class SilGen {
             return null;
         }
 
-        if (In(required, requirement) is { } own) {
-            return own;
-        }
-
+        // The nearest protocol's, as for a method (RefinedDefault): one
+        // refining the requirement's is reached before the requirement's own.
         var seen = new HashSet<NamedTypeSymbol>();
         var pending = new Queue<NamedTypeSymbol>();
         for (var type = (NamedTypeSymbol?)concrete.OriginalDefinition; type is not null; type = SuperclassOf(type)?.OriginalDefinition) {
@@ -4339,18 +4343,19 @@ public sealed partial class SilGen {
             }
         }
 
-        return unrelated;
+        return In(required, requirement) ?? unrelated;
     }
 
     /// <summary>
     ///     The default a protocol that refines the requirement's gives, among
     ///     those the type conforms to: <c>extension Error { fn
     ///     debugDescription() }</c> meets Debug's requirement for every Error.
-    ///     Failing that, one any protocol the type conforms to gives, as the
-    ///     conformance checker finds it: <c>extension Int: Summable {}</c> has
-    ///     its <c>+</c> from AdditiveArithmetic's extension, the built-in one.
+    ///     Failing that (unless <paramref name="relatedOnly" />), one any
+    ///     protocol the type conforms to gives, as the conformance checker
+    ///     finds it: <c>extension Int: Summable {}</c> has its <c>+</c> from
+    ///     AdditiveArithmetic's extension, the built-in one.
     /// </summary>
-    static FunctionSymbol? RefinedDefault(NamedTypeSymbol concrete, NamedTypeSymbol required, FunctionSymbol requirement) {
+    static FunctionSymbol? RefinedDefault(NamedTypeSymbol concrete, NamedTypeSymbol required, FunctionSymbol requirement, bool relatedOnly = false) {
         FunctionSymbol? unrelated = null;
         var seen = new HashSet<NamedTypeSymbol>();
         var pending = new Queue<NamedTypeSymbol>();
@@ -4388,7 +4393,7 @@ public sealed partial class SilGen {
             }
         }
 
-        return unrelated;
+        return relatedOnly ? null : unrelated;
     }
 
     /// <summary>

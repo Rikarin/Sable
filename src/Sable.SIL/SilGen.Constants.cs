@@ -87,6 +87,23 @@ public sealed partial class SilGen {
         public ConstantTable Table { get; } = new();
         public HashSet<FieldSymbol> InProgress { get; } = [];
 
+        /// <summary>
+        ///     Of each constant being computed, how deep in lowering what is
+        ///     wanted (<see cref="LowerDemanded" />) its computing began.
+        /// </summary>
+        public Dictionary<FieldSymbol, int> Depth { get; } = [];
+
+        /// <summary>How deep in lowering what is wanted, alongside a constant's initialiser, lowering is.</summary>
+        public int Wanting { get; set; }
+
+        /// <summary>
+        ///     Set when the constant being computed reads one that is being
+        ///     computed further out, reached only through code wanted
+        ///     alongside that one's initialiser, which it may never run: it
+        ///     is computed later, in its own turn, and not now.
+        /// </summary>
+        public bool Deferred { get; set; }
+
         /// <summary>Whether what is being lowered is a constant's initialiser itself, not what else is wanted with it.</summary>
         public bool InInitialiser { get; set; }
         public HashSet<FieldSymbol> Failed { get; } = [];
@@ -220,10 +237,12 @@ public sealed partial class SilGen {
         function.RemoveUnreachableBlocks();
         _module.Add(function);
         evaluation.InInitialiser = false;
+        evaluation.Wanting++;
         try {
             LowerDemanded();
         } finally {
             evaluation.InInitialiser = outer;
+            evaluation.Wanting--;
         }
 
         return _diagnostics.Count == before;
@@ -241,6 +260,13 @@ public sealed partial class SilGen {
             return;
         }
 
+        if (evaluation.InProgress.Contains(field) && evaluation.Depth[field] < evaluation.Wanting) {
+            // Reached through code merely wanted while it is computed, not
+            // through its initialiser: what reads it waits until it is.
+            evaluation.Deferred = true;
+            return;
+        }
+
         if (!evaluation.InProgress.Add(field)) {
             evaluation.Failed.Add(field);
             evaluation.Table.Diagnostics.Add((Diagnostic.Error(
@@ -251,6 +277,9 @@ public sealed partial class SilGen {
             return;
         }
 
+        evaluation.Depth[field] = evaluation.Wanting;
+        var outerDeferred = evaluation.Deferred;
+        evaluation.Deferred = false;
         try {
             if (model.GetFieldInitializer(field) is not { } initial || model.GetConstantFunction(field) is not { } symbol
                 || GlobalOf(field) is not var (global, _)) {
@@ -263,7 +292,15 @@ public sealed partial class SilGen {
             var target = new BoundFieldAccess(initial.Syntax, null, field);
             var store = new BoundExpressionStatement(initial.Syntax, new BoundAssignment(initial.Syntax, target, initial));
             var name = $"$const.{global}";
-            if (!Lower(name, symbol, new BoundBlock(declaration, [], [store]), model) || evaluation.Interpreter is not { } interpreter
+            var lowered = Lower(name, symbol, new BoundBlock(declaration, [], [store]), model);
+            if (evaluation.Deferred) {
+                // Its initialiser reads a constant not computed yet: it is
+                // lowered again, and run, when its turn comes.
+                _module.RemoveAll(f => f.Name == name);
+                return;
+            }
+
+            if (!lowered || evaluation.Interpreter is not { } interpreter
                 || !Run(interpreter, name, declaration.Initializer.Value, model.SyntaxTree, $"the constant '{field.Name}'")) {
                 evaluation.Failed.Add(field);
                 return;
@@ -272,6 +309,8 @@ public sealed partial class SilGen {
             evaluation.Table.Values[field] = interpreter.GlobalValue(global);
         } finally {
             evaluation.InProgress.Remove(field);
+            evaluation.Depth.Remove(field);
+            evaluation.Deferred = outerDeferred;
         }
     }
 
@@ -399,6 +438,10 @@ public sealed partial class SilGen {
             EnsureEvaluated(field);
             if (evaluation.Failed.Contains(field)) {
                 evaluation.ReadAFailure = true;
+            } else if (evaluation.InInitialiser && !evaluation.Table.Values.ContainsKey(field)) {
+                // Not computed yet (EnsureEvaluated deferred it): nor is the
+                // constant whose initialiser reads it.
+                evaluation.Deferred = true;
             }
 
             return null;

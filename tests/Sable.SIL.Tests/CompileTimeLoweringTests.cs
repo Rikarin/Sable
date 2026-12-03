@@ -215,6 +215,28 @@ public sealed class CompileTimeLoweringTests {
     }
 
     [Fact]
+    public void AConstantReachedThroughCodeLoweredWithAnotherWaitsForIt() {
+        // Computing Limit lowers every method of Box, 'over' among them,
+        // which reads Twice, whose initialiser reads Limit: Twice is not a
+        // cycle, as computing Limit does not call 'over'; it is computed
+        // once Limit is.
+        var module = Lower(
+            """
+            final class Box {
+                let n: Int
+                const init(_ n: Int) { self.n = n }
+                fn over() -> Bool => n > Twice
+            }
+            const Limit = Box(3)
+            const Twice: Int = Limit.n * 2
+            fn read() -> Int => Twice
+            """
+        );
+
+        Assert.Equal(6L, Run(module, "read"));
+    }
+
+    [Fact]
     public void ALoopThatNeverEndsStopsAtTheStepLimit() =>
         Assert.Contains("steps", Reports(ErrorCode.ERR_ConstantEvaluationFailed,
             """

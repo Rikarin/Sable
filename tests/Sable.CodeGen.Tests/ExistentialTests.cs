@@ -538,6 +538,44 @@ public sealed class ExistentialTests {
                 }
             """
         );
+
+    [Fact]
+    public void ARefiningProtocolsDefaultIsTheWitnessOverItsBasesDefault() =>
+        // Through 'any Base' as on the type itself: the default of the
+        // protocol nearest the type, which a generated service's protocol
+        // gives for GrpcService's 'grpcFiles()'.
+        Prints(
+            "2 2 10 2 2\n",
+            """
+            protocol Base {
+                var v: Int { get }
+                fn a() -> Int
+                fn b() -> Int
+            }
+
+            extension Base {
+                var v: Int => 1
+                fn b() -> Int { return 1 }
+            }
+
+            protocol Refined: Base {
+            }
+
+            extension Refined {
+                var v: Int => 2
+                fn a() -> Int { return 10 }
+                fn b() -> Int { return 2 }
+            }
+
+            struct S: Refined {
+            }
+            """,
+            """
+            let s = S()
+            let e: any Base = S()
+            print("\(s.b()) \(e.b()) \(e.a()) \(s.v) \(e.v)")
+            """
+        );
 }
 
 /// <summary>Computed properties: a getter lowered as a method, read directly, generically and through existentials.</summary>

@@ -1,0 +1,207 @@
+module Sable.Resilience
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.RateLimiting
+import Sable.Time
+
+/// What makes a `ResiliencePipeline`: Polly's `ResiliencePipelineBuilder<T>`.
+/// Strategies are added outermost first — the first added runs around all
+/// the others — and `build()` makes a pipeline of them, with state of its
+/// own (a circuit breaker's), each time it is called.
+///
+/// The usual order is Polly's: a fallback, a total timeout, retries, a
+/// circuit breaker, a rate limiter or hedging, a timeout of each attempt.
+/// Waits are on the clock given, so a pipeline on a `TestClock` runs in a
+/// test without waiting for anything real.
+///
+/// ```sable
+/// let clock = TestClock()
+/// let pipeline = ResiliencePipelineBuilder<String>(name: "profile", clock: clock)
+///     .addFallback { _failed in "anonymous" }
+///     .addRetry(RetryOptions<String>(maxRetryAttempts: 1, delay: Duration.seconds(1)))
+///     .build()
+/// let name = Task.spawn {
+///     try! await pipeline.execute { throw TimeoutError(Duration.zero) }
+/// }
+/// await clock.advance(by: Duration.seconds(1))
+/// assert(await name.value == "anonymous")
+/// ```
+public final class ResiliencePipelineBuilder<T> {
+    /// The name the pipeline reports its events and metrics by.
+    public var name: String
+
+    var planned: Planned<T>[>..] = []
+    let clock: ElapsedClock
+    var listener: EventListener = EventListener(ResiliencePipelineBuilder<T>.ignore)
+    var meter: Meter? = none
+    var random: RandomSource = RandomSource(ResiliencePipelineBuilder<T>.systemRandom)
+    var discarder: Discarder<T> = Discarder<T>(ResiliencePipelineBuilder<T>.keep)
+
+    /// A builder of pipelines that wait on the clock.
+    public init<C: Clock>(name: String = "", clock: C) {
+        self.name = name
+        self.clock = ElapsedClock(clock)
+    }
+
+    /// A builder of pipelines that wait on the monotonic clock.
+    public convenience init(name: String = "") {
+        self.init(name: name, clock: MonotonicClock())
+    }
+
+    static fn ignore(_ event: ResilienceEvent) { }
+
+    static fn systemRandom() -> F64 {
+        return F64.random(in: 0.0..<1.0)
+    }
+
+    static fn keep(_ value: T) { }
+
+    /// Retries, as the options say.
+    @discardable
+    public fn addRetry(_ options: RetryOptions<T> = RetryOptions<T>()) -> ResiliencePipelineBuilder<T> {
+        planned.append(.Ready(.Retry(RetryStrategy<T>(options))))
+        return self
+    }
+
+    /// A circuit breaker, as the options say: each pipeline built has one
+    /// of its own.
+    @discardable
+    public fn addCircuitBreaker(_ options: CircuitBreakerOptions<T> = CircuitBreakerOptions<T>()) -> ResiliencePipelineBuilder<T> {
+        planned.append(.CircuitBreaker(options))
+        return self
+    }
+
+    /// A timeout: what it is around is cancelled, and TimeoutError thrown
+    /// once it has stopped, if it has not finished in time.
+    @discardable
+    public fn addTimeout(_ timeout: Duration) -> ResiliencePipelineBuilder<T> {
+        planned.append(.Ready(.Timeout(TimeoutStrategy<T>(timeout))))
+        return self
+    }
+
+    /// A permit of the limiter for each call, waited for in its queue and
+    /// given back as the call ends: a refusal throws
+    /// RateLimiterRejectedError. Every pipeline built shares the limiter.
+    @discardable
+    public fn addRateLimiter(_ limiter: any RateLimiter) -> ResiliencePipelineBuilder<T> {
+        planned.append(.Ready(.RateLimiter(RateLimiterStrategy<T>(limiter))))
+        return self
+    }
+
+    /// At most so many calls at once, and so many more waiting: a
+    /// `ConcurrencyLimiter` of the builder's clock, as Polly's
+    /// `AddConcurrencyLimiter`.
+    @discardable
+    public fn addConcurrencyLimiter(permitLimit: Int, queueLimit: Int = 0) -> ResiliencePipelineBuilder<T> {
+        return addRateLimiter(ConcurrencyLimiter(permitLimit: permitLimit, queueLimit: queueLimit, clock: clock))
+    }
+
+    /// Hedging, as the options say.
+    @discardable
+    public fn addHedging(_ options: HedgingOptions<T> = HedgingOptions<T>()) -> ResiliencePipelineBuilder<T> {
+        planned.append(.Ready(.Hedging(HedgingStrategy<T>(options))))
+        return self
+    }
+
+    /// A fallback: an outcome `shouldHandle` says yes to is replaced by
+    /// what the action makes of it.
+    @discardable
+    public fn addFallback(_ action: @escaping @Sendable async (Outcome<T, any Error>) throws -> T, shouldHandle: @escaping @Sendable (Outcome<T, any Error>) -> Bool = ResiliencePipeline<T>.handlesErrors) -> ResiliencePipelineBuilder<T> {
+        planned.append(.Ready(.Fallback(FallbackStrategy<T>(shouldHandle, action))))
+        return self
+    }
+
+    /// A fault, the error made, thrown in place of the call at the rate
+    /// (0 to 1) while `enabled` says: Simmy's `AddChaosFault`.
+    @discardable
+    public fn addChaosFault(injectionRate: F64, _ fault: @escaping @Sendable () -> any Error, enabled: @escaping @Sendable () -> Bool = ResiliencePipelineBuilder<T>.always) -> ResiliencePipelineBuilder<T> {
+        planned.append(.Ready(.Chaos(ChaosStrategy<T>(.Fault, injectionRate, enabled, fault: fault, latency: Duration.zero, outcome: ResiliencePipelineBuilder<T>.nothing))))
+        return self
+    }
+
+    /// So long waited before the call at the rate while `enabled` says:
+    /// Simmy's `AddChaosLatency`.
+    @discardable
+    public fn addChaosLatency(injectionRate: F64, _ latency: Duration, enabled: @escaping @Sendable () -> Bool = ResiliencePipelineBuilder<T>.always) -> ResiliencePipelineBuilder<T> {
+        planned.append(.Ready(.Chaos(ChaosStrategy<T>(.Latency, injectionRate, enabled, fault: ResiliencePipelineBuilder<T>.noFault, latency: latency, outcome: ResiliencePipelineBuilder<T>.nothing))))
+        return self
+    }
+
+    /// The value made given in place of the call at the rate while
+    /// `enabled` says: Simmy's `AddChaosOutcome`.
+    @discardable
+    public fn addChaosOutcome(injectionRate: F64, _ outcome: @escaping @Sendable () -> T, enabled: @escaping @Sendable () -> Bool = ResiliencePipelineBuilder<T>.always) -> ResiliencePipelineBuilder<T> {
+        planned.append(.Ready(.Chaos(ChaosStrategy<T>(.Outcome, injectionRate, enabled, fault: ResiliencePipelineBuilder<T>.noFault, latency: Duration.zero, outcome: outcome))))
+        return self
+    }
+
+    static fn always() -> Bool {
+        return true
+    }
+
+    static fn noFault() -> any Error {
+        return CancellationError()
+    }
+
+    static fn nothing() -> T {
+        fatalError("no outcome to inject")
+    }
+
+    /// Each event of the pipeline's strategies given to the listener, on
+    /// the task they happen in.
+    @discardable
+    public fn onEvent(_ listener: @escaping @Sendable (ResilienceEvent) -> Void) -> ResiliencePipelineBuilder<T> {
+        self.listener = EventListener(listener)
+        return self
+    }
+
+    /// The pipeline's events counted, and its runs timed, in the meter's
+    /// instruments (`ResilienceEvent` names them).
+    @discardable
+    public fn withMeter(_ meter: Meter) -> ResiliencePipelineBuilder<T> {
+        self.meter = meter
+        return self
+    }
+
+    /// The randomness of jitter and chaos drawn from the closure, each
+    /// number in 0..<1, rather than the system's generator: for a test.
+    @discardable
+    public fn withRandom(_ random: @escaping @Sendable () -> F64) -> ResiliencePipelineBuilder<T> {
+        self.random = RandomSource(random)
+        return self
+    }
+
+    /// What is done with a value a strategy lets go — one retried, a
+    /// hedged attempt's that lost, one a fallback replaced — such as
+    /// closing a response's body.
+    @discardable
+    public fn onDiscard(_ discard: @escaping @Sendable (T) -> Void) -> ResiliencePipelineBuilder<T> {
+        discarder = Discarder<T>(discard)
+        return self
+    }
+
+    /// A pipeline of the strategies added.
+    public fn build() -> ResiliencePipeline<T> {
+        let context = PipelineContext<T>(clock, Telemetry(name, listener, meter), random, discarder)
+        var strategies: Strategy<T>[>..] = []
+        for plan in planned {
+            match plan {
+                case .Ready(let strategy) => {
+                    strategies.append(strategy)
+                }
+                case .CircuitBreaker(let options) => {
+                    strategies.append(.CircuitBreaker(CircuitBreakerStrategy<T>(options, clock)))
+                }
+            }
+        }
+
+        return ResiliencePipeline<T>(name, strategies, context)
+    }
+}
+
+// A strategy added: made, or made anew for each pipeline built.
+union Planned<T> {
+    Ready(Strategy<T>)
+    CircuitBreaker(CircuitBreakerOptions<T>)
+}

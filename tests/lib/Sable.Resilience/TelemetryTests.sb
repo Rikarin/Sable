@@ -1,0 +1,77 @@
+module TelemetryTests
+
+// What resilience pipelines report: metrics in a meter, events on the
+// current span. Run with
+//     tools/stdlib-coverage.sh Sable.Resilience
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Resilience
+import Sable.Testing
+import Sable.Time
+
+import ResilienceSupport
+
+fn metric(_ reader: MetricReader, _ meter: Meter, _ name: String) -> MetricData? {
+    for data in reader.collect() {
+        if data.meter == meter.name && data.name == name {
+            return data
+        }
+    }
+
+    return none
+}
+
+@test
+fn eventsAreCountedAndRunsTimedInTheMeter() async {
+    let reader = MetricReader()
+    let meter = Meter("resilience-telemetry-test")
+    let clock = TestClock()
+    let pipeline = ResiliencePipelineBuilder<Int>(name: "metered", clock: clock)
+        .addRetry(RetryOptions<Int>(maxRetryAttempts: 2, delay: Duration.seconds(1)))
+        .withMeter(meter)
+        .build()
+    let failing = Task.spawn { await pipeline.executeOutcome {
+        throw Broken.Down
+    } }
+
+    await clock.advance(by: Duration.seconds(2))
+    expect(await failing.value.isFailure)
+    assertEqual(try! await pipeline.execute { 1 }, 1)
+    let events = metric(reader, meter, "resilience.strategy.events")
+    let durations = metric(reader, meter, "resilience.pipeline.duration")
+    reader.shutdown()
+    let retries = events!.point([KeyValue("pipeline.name", "metered"), KeyValue("strategy.name", "Retry"), KeyValue("event.name", "OnRetry")])
+    assertEqual(retries!.number, 2.0)
+    expect(durations!.point([KeyValue("pipeline.name", "metered"), KeyValue("outcome", "failure")]) != none)
+    expect(durations!.point([KeyValue("pipeline.name", "metered"), KeyValue("outcome", "success")]) != none)
+}
+
+@test
+fn eventsAreAddedToTheCurrentSpan() async {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let tracer = Tracer("resilience-test")
+    let pipeline = ResiliencePipelineBuilder<Int>(name: "traced", clock: TestClock())
+        .addFallback({ _failed in 0 })
+        .build()
+    let value = await tracer.withSpan("call") { _span in
+        try! await pipeline.execute {
+            throw Broken.Down
+        }
+    }
+
+    listening.cancel()
+    assertEqual(value, 0)
+    let spans = exporter.spans
+    assertEqual(spans.count, 1)
+    assertEqual(spans[0].events.map { $0.name }, ["OnFallback"])
+    expect(spans[0].events[0].attributes.contains(KeyValue("pipeline.name", "traced")))
+}
+
+@test
+fn anEventSaysWhatItIs() {
+    let event = ResilienceEvent(pipeline: "p", strategy: "Retry", name: "OnRetry", attempt: 2, duration: Duration.seconds(4))
+    assertEqual(event, ResilienceEvent(pipeline: "p", strategy: "Retry", name: "OnRetry", attempt: 2, duration: Duration.seconds(4)))
+    expect(event != ResilienceEvent(pipeline: "p", strategy: "Retry", name: "OnRetry"))
+}

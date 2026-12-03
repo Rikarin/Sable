@@ -1,0 +1,157 @@
+module Sable.Resilience
+
+import Sable.Concurrency
+import Sable.Math
+import Sable.Time
+
+/// How a retry's delay grows from one attempt to the next: Polly's
+/// `DelayBackoffType`.
+@derive(Equatable, Hashable, Debug)
+public enum BackoffType: Sendable {
+    /// The same delay each time.
+    Constant
+
+    /// The delay, twice it, three times it…
+    Linear
+
+    /// The delay, twice it, four times it…
+    Exponential
+}
+
+/// How a pipeline retries: Polly's `RetryStrategyOptions<T>`. An outcome
+/// `shouldHandle` says yes to is tried again, up to `maxRetryAttempts`
+/// times, after a delay that grows by `backoff` from `delay`, with jitter
+/// if `useJitter` says (for exponential backoff, Polly's decorrelated
+/// jitter), and at most `maxDelay`. `delayGenerator`, where it gives a
+/// delay, says instead: what a response's `Retry-After` asks for.
+///
+/// ```sable
+/// let options = RetryOptions<Int>(maxRetryAttempts: 4, delay: Duration.seconds(1), backoff: .Exponential)
+/// let failed: Outcome<Int, any Error> = .Err(TimeoutError(Duration.zero))
+/// assert(options.retryDelay(attempt: 2, after: failed, random: { 0.5 }) == Duration.seconds(4))
+/// ```
+public struct RetryOptions<T>: Sendable {
+    /// How many times an attempt is made again, at most.
+    public var maxRetryAttempts: Int
+
+    /// The first delay, from which the others grow.
+    public var delay: Duration
+
+    public var backoff: BackoffType
+
+    /// Whether the delays are spread at random about what `backoff` says:
+    /// so that many callers who failed together do not retry together.
+    public var useJitter: Bool
+
+    /// The longest delay, if any.
+    public var maxDelay: Duration?
+
+    // Which outcomes are tried again.
+    let handles: OutcomeTest<T>
+
+    // The delay after the attempt with the outcome, where it gives one.
+    let delays: DelayRule<T>
+
+    /// Polly's defaults: 3 retries, a constant 2 seconds apart, of any error
+    /// but a cancellation. `shouldHandle` says which outcomes are tried
+    /// again; `delayGenerator`, where it gives a delay after the attempt
+    /// (counted from 0) with the outcome, says how long to wait instead of
+    /// `backoff`.
+    public init(maxRetryAttempts: Int = 3, delay: Duration = Duration.seconds(2), backoff: BackoffType = BackoffType.Constant, useJitter: Bool = false, maxDelay: Duration? = none, shouldHandle: @escaping @Sendable (Outcome<T, any Error>) -> Bool = ResiliencePipeline<T>.handlesErrors, delayGenerator: @escaping @Sendable (Int, Outcome<T, any Error>) -> Duration? = RetryOptions<T>.noDelay) {
+        precondition(maxRetryAttempts >= 0, "\(maxRetryAttempts) retries")
+        self.maxRetryAttempts = maxRetryAttempts
+        self.delay = delay
+        self.backoff = backoff
+        self.useJitter = useJitter
+        self.maxDelay = maxDelay
+        handles = OutcomeTest<T>(shouldHandle)
+        delays = DelayRule<T>(delayGenerator)
+    }
+
+    static fn noDelay(_ attempt: Int, _ outcome: Outcome<T, any Error>) -> Duration? {
+        return none
+    }
+
+    /// The delay before the retry after the attempt (counted from 0) with
+    /// the outcome, its randomness drawn from `random` (each in 0..<1).
+    public fn retryDelay(attempt: Int, after outcome: Outcome<T, any Error>, random: () -> F64) -> Duration {
+        var jitter = DecorrelatedJitter()
+        return delay(attempt, outcome, random, &jitter)
+    }
+
+    fn delay(_ attempt: Int, _ outcome: Outcome<T, any Error>, _ random: () -> F64, _ jitter: inout DecorrelatedJitter) -> Duration {
+        var wait = delays.rule(attempt, outcome) ?? backedOff(attempt, random, &jitter)
+        if let most = maxDelay {
+            wait = wait < most ? wait : most
+        }
+
+        return wait < Duration.zero ? Duration.zero : wait
+    }
+
+    fn backedOff(_ attempt: Int, _ random: () -> F64, _ jitter: inout DecorrelatedJitter) -> Duration {
+        match backoff {
+            case .Constant => {
+                return useJitter ? spread(delay, random) : delay
+            }
+            case .Linear => {
+                let grown = delay.saturatingMul(attempt + 1)
+                return useJitter ? spread(grown, random) : grown
+            }
+            case .Exponential => {
+                if useJitter {
+                    return jitter.next(attempt, delay, random)
+                }
+
+                return attempt < 62 ? delay.saturatingMul(1 << attempt) : Duration.max
+            }
+        }
+    }
+
+    // A quarter either way, as Polly's jitter of constant and linear delays.
+    fn spread(_ wait: Duration, _ random: () -> F64) -> Duration {
+        return wait.saturatingMul(0.75 + random() * 0.5)
+    }
+}
+
+// Polly's DecorrelatedJitterBackoffV2: exponential growth, with the delay
+// drawn from a curve fitted to the decorrelated jitter's, each relative to
+// the last.
+struct DecorrelatedJitter {
+    var previous: F64 = 0.0
+
+    init() { }
+
+    mutating fn next(_ attempt: Int, _ median: Duration, _ random: () -> F64) -> Duration {
+        let t = F64(attempt) + random()
+        let next = F64.pow(2.0, t) * F64.tanh((4.0 * t).squareRoot())
+        let step = next - previous
+        previous = next
+        return median.saturatingMul(step / 1.4)
+    }
+}
+
+@immutable
+final class RetryStrategy<T>: Sendable {
+    let options: RetryOptions<T>
+
+    init(_ options: RetryOptions<T>) {
+        self.options = options
+    }
+
+    fn execute(_ next: @escaping @Sendable async () throws -> T, _ context: PipelineContext<T>) async throws -> T {
+        var attempt = 0
+        var jitter = DecorrelatedJitter()
+        while true {
+            let outcome = await capture(next)
+            if attempt >= options.maxRetryAttempts || Task.isCancelled || !options.handles.test(outcome) {
+                return try outcome.get()
+            }
+
+            let wait = options.delay(attempt, outcome, context.random.next, &jitter)
+            context.telemetry.report("Retry", "OnRetry", attempt: attempt + 1, duration: wait)
+            context.drop(outcome)
+            try await context.clock.sleep(for: wait)
+            attempt += 1
+        }
+    }
+}

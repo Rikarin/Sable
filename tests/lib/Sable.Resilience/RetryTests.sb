@@ -1,0 +1,193 @@
+module RetryTests
+
+// The retry strategy (Sable.Resilience), on a TestClock: run with
+//     tools/stdlib-coverage.sh Sable.Resilience
+
+import Sable.Concurrency
+import Sable.Resilience
+import Sable.Testing
+import Sable.Time
+
+import ResilienceSupport
+
+@test
+fn aFailedCallIsRetriedAfterTheDelay() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let pipeline = ResiliencePipelineBuilder<Int>(name: "r", clock: clock)
+        .addRetry(RetryOptions<Int>(maxRetryAttempts: 3, delay: Duration.seconds(2)))
+        .onEvent(events.add)
+        .build()
+    let calls = Atomic(0)
+    let result = Task.spawn {
+        try! await pipeline.execute {
+            if calls.add(1) < 2 {
+                throw Broken.Down
+            }
+
+            return 7
+        }
+    }
+
+    await clock.advance(by: Duration.seconds(2))
+    assertEqual(calls.load(), 2)
+    await clock.advance(by: Duration.seconds(2))
+    assertEqual(await result.value, 7)
+    assertEqual(events.text, "Retry.OnRetry#1 2s, Retry.OnRetry#2 2s")
+}
+
+@test
+fn retriesStopAtTheMostAndTheLastErrorIsThrown() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let pipeline = ResiliencePipelineBuilder<Int>(name: "r", clock: clock)
+        .addRetry(RetryOptions<Int>(maxRetryAttempts: 2, delay: Duration.seconds(1)))
+        .onEvent(events.add)
+        .build()
+    let calls = Atomic(0)
+    let result = Task.spawn {
+        await pipeline.executeOutcome {
+            _ = calls.add(1)
+            throw Broken.Down
+        }
+    }
+
+    await clock.advance(by: Duration.seconds(5))
+    let outcome = await result.value
+    expect(outcome.error is Broken)
+    assertEqual(calls.load(), 3)
+    assertEqual(events.text, "Retry.OnRetry#1 1s, Retry.OnRetry#2 1s")
+}
+
+@test
+fn aValueMayBeRetriedAndTheOneLetGoIsDiscarded() async {
+    let clock = TestClock()
+    let discarded = Mutex<Int[>..]>([])
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addRetry(RetryOptions<Int>(delay: Duration.zero, shouldHandle: { $0.ok == 0 }))
+        .onDiscard { value in
+        discarded.withLock { $0.append(value) }
+    }
+        .build()
+
+    let calls = Atomic(0)
+    let value = Task.spawn {
+        try! await pipeline.execute {
+            return calls.add(1) < 2 ? 0 : 5
+        }
+    }
+
+    await clock.advance(by: Duration.zero)
+    assertEqual(await value.value, 5)
+    assertEqual(discarded.withLock { $0 }, [0, 0])
+}
+
+@test
+fn aCancellationIsNotRetried() async {
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: TestClock())
+        .addRetry()
+        .build()
+    let calls = Atomic(0)
+    let outcome = await pipeline.executeOutcome {
+        _ = calls.add(1)
+        throw CancellationError()
+    }
+
+    expect(outcome.error is CancellationError)
+    assertEqual(calls.load(), 1)
+}
+
+@test
+fn cancellingTheTaskEndsTheWaitBeforeARetry() async {
+    let clock = TestClock()
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addRetry(RetryOptions<Int>(delay: Duration.hours(1)))
+        .build()
+    let calls = Atomic(0)
+    let waiting = Task.spawn {
+        await pipeline.executeOutcome {
+            _ = calls.add(1)
+            throw Broken.Down
+        }
+    }
+
+    try! await clock.waitForSleepers(1)
+    waiting.cancel()
+    expect(await waiting.value.error is CancellationError)
+    assertEqual(calls.load(), 1)
+}
+
+@test(arguments: [
+    (BackoffType.Constant, 0, 2),
+    (BackoffType.Constant, 3, 2),
+    (BackoffType.Linear, 0, 2),
+    (BackoffType.Linear, 2, 6),
+    (BackoffType.Exponential, 0, 2),
+    (BackoffType.Exponential, 3, 16),
+    (BackoffType.Exponential, 70, 60),
+])
+fn theDelayGrowsAsTheBackoffSays(_ backoff: BackoffType, _ attempt: Int, _ seconds: Int) {
+    let options = RetryOptions<Int>(delay: Duration.seconds(2), backoff: backoff, maxDelay: Duration.minutes(1))
+    let failed: Outcome<Int, any Error> = .Err(Broken.Down)
+    assertEqual(options.retryDelay(attempt: attempt, after: failed, random: { 0.5 }), Duration.seconds(seconds))
+}
+
+@test
+fn jitterSpreadsTheDelay() {
+    let failed: Outcome<Int, any Error> = .Err(Broken.Down)
+    let constant = RetryOptions<Int>(delay: Duration.seconds(4), useJitter: true)
+    assertEqual(constant.retryDelay(attempt: 0, after: failed, random: { 0.0 }), Duration.seconds(3))
+    assertEqual(constant.retryDelay(attempt: 5, after: failed, random: { 0.5 }), Duration.seconds(4))
+    let linear = RetryOptions<Int>(delay: Duration.seconds(4), backoff: .Linear, useJitter: true)
+    assertEqual(linear.retryDelay(attempt: 1, after: failed, random: { 0.0 }), Duration.seconds(6))
+    // Decorrelated: about the median at first, growing about twice each time.
+    let exponential = RetryOptions<Int>(delay: Duration.seconds(1), backoff: .Exponential, useJitter: true)
+    let first = exponential.retryDelay(attempt: 0, after: failed, random: { 0.5 })
+    expect(first > Duration.milliseconds(850) && first < Duration.milliseconds(950), "\(first)")
+}
+
+@test
+fn decorrelatedJitterGrowsThroughThePipeline() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addRetry(RetryOptions<Int>(maxRetryAttempts: 4, delay: Duration.seconds(1), backoff: .Exponential, useJitter: true))
+        .withRandom { 0.5 }
+        .onEvent(events.add)
+        .build()
+    let result = Task.spawn {
+        await pipeline.executeOutcome {
+            throw Broken.Down
+        }
+    }
+
+    await clock.advance(by: Duration.minutes(1))
+    expect(await result.value.isFailure)
+    let delays = events.all.map { $0.duration! }
+    assertEqual(delays.count, 4)
+    for i in 1..<4 {
+        expect(delays[i] > delays[i - 1], "\(delays)")
+    }
+}
+
+@test
+fn theDelayGeneratorSaysWhereItCan() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addRetry(RetryOptions<Int>(maxRetryAttempts: 2, delay: Duration.seconds(1), delayGenerator: { attempt, _outcome in
+            attempt == 0 ? Duration.seconds(30) : none
+        }))
+        .onEvent(events.add)
+        .build()
+
+    let result = Task.spawn {
+        await pipeline.executeOutcome {
+            throw Broken.Down
+        }
+    }
+
+    await clock.advance(by: Duration.seconds(31))
+    expect(await result.value.isFailure)
+    assertEqual(events.text, "Retry.OnRetry#1 30s, Retry.OnRetry#2 1s")
+}

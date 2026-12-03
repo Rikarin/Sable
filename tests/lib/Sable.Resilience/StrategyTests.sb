@@ -1,0 +1,215 @@
+module StrategyTests
+
+// The timeout, rate limiter, fallback and chaos strategies
+// (Sable.Resilience), on a TestClock: run with
+//     tools/stdlib-coverage.sh Sable.Resilience
+
+import Sable.Concurrency
+import Sable.RateLimiting
+import Sable.Resilience
+import Sable.Testing
+import Sable.Time
+
+import ResilienceSupport
+
+@test
+fn aSlowCallTimesOutAndIsCancelled() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let pipeline = ResiliencePipelineBuilder<Int>(name: "t", clock: clock)
+        .addTimeout(Duration.seconds(5))
+        .onEvent(events.add)
+        .build()
+    let sawCancel = Atomic(false)
+    let slow = Task.spawn {
+        await pipeline.executeOutcome {
+            do {
+                try await clock.sleep(for: Duration.minutes(1))
+            } catch {
+                sawCancel.store(true)
+                throw error
+            }
+
+            return 1
+        }
+    }
+
+    await clock.advance(by: Duration.seconds(5))
+    let outcome = await slow.value
+    assertEqual((outcome.error as? TimeoutError)!.duration, Duration.seconds(5))
+    expect(sawCancel.load())
+    assertEqual(events.text, "Timeout.OnTimeout 5s")
+}
+
+@test
+fn aQuickCallIsNotTimedOut() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addTimeout(Duration.seconds(5))
+        .onEvent(events.add)
+        .build()
+    assertEqual(try! await pipeline.execute { 3 }, 3)
+    // A TimeoutError of the call's own goes through, unreported.
+    expect(await pipeline.executeOutcome {
+        throw TimeoutError(Duration.seconds(1))
+    }.error is TimeoutError)
+
+    assertEqual(events.text, "")
+}
+
+@test
+fn cancellingTheTaskCancelsATimedCall() async {
+    let clock = TestClock()
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addTimeout(Duration.seconds(5))
+        .build()
+    let gate = Channel<Int>()
+    let waiting = Task.spawn {
+        await pipeline.executeOutcome { await gate.receive() ?? -1 }
+    }
+
+    await Task.settle()
+    waiting.cancel()
+    let outcome = await waiting.value
+    expect(outcome.isFailure || outcome.ok == -1)
+}
+
+@test
+fn aRateLimiterRefusesWhatItHasNoPermitFor() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let pipeline = ResiliencePipelineBuilder<Int>(name: "rl", clock: clock)
+        .addConcurrencyLimiter(permitLimit: 1)
+        .onEvent(events.add)
+        .build()
+    let gate = Channel<Int>()
+    let first = Task.spawn { await pipeline.executeOutcome { await gate.receive() ?? 0 } }
+    await Task.settle()
+    let refused = await pipeline.executeOutcome { 2 }
+    let error = refused.error as? RateLimiterRejectedError
+    assertEqual(error, RateLimiterRejectedError(retryAfter: none))
+    assertEqual(error!.description(), "the rate limiter refused the call")
+    await gate.send(1)
+    assertEqual(try! (await first.value).get(), 1)
+    // The permit came back, and comes back after an error too.
+    expect(await pipeline.executeOutcome {
+        throw Broken.Down
+    }.error is Broken)
+
+    assertEqual(try! await pipeline.execute { 3 }, 3)
+    assertEqual(events.text, "RateLimiter.OnRateLimiterRejected")
+}
+
+@test
+fn aRateLimitersQueueIsWaitedIn() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let bucket = TokenBucketRateLimiter(tokenLimit: 1, tokensPerPeriod: 1, replenishmentPeriod: Duration.seconds(1), queueLimit: 1, clock: clock)
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addRateLimiter(bucket)
+        .onEvent(events.add)
+        .build()
+    assertEqual(try! await pipeline.execute { 1 }, 1)
+    let second = Task.spawn { await pipeline.executeOutcome { 2 } }
+    await Task.settle()
+    let third = await pipeline.executeOutcome { 3 }
+    let error = third.error as? RateLimiterRejectedError
+    assertEqual(error!.retryAfter, Duration.seconds(2))
+    assertEqual(error!.description(), "the rate limiter refused the call; again in 2s")
+    await clock.advance(by: Duration.seconds(1))
+    assertEqual(try! (await second.value).get(), 2)
+    assertEqual(events.text, "RateLimiter.OnRateLimiterRejected 2s")
+}
+
+@test
+fn aFallbackReplacesWhatItHandles() async {
+    let events = EventLog()
+    let seen = Mutex<String[>..]>([])
+    let pipeline = ResiliencePipelineBuilder<String>(clock: TestClock())
+        .addFallback({ failed in
+            seen.withLock { $0.append(failed.error!.description()) }
+            return "cached"
+        })
+        .onEvent(events.add)
+        .build()
+
+    assertEqual(try! await pipeline.execute {
+        throw Broken.Down
+    }, "cached")
+
+    assertEqual(try! await pipeline.execute { "fresh" }, "fresh")
+    assertEqual(seen.withLock { $0 }, ["down"])
+    assertEqual(events.text, "Fallback.OnFallback")
+}
+
+@test
+fn aFallbackMayHandleValuesAndThrow() async {
+    let discarded = Atomic(0)
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: TestClock())
+        .addFallback({ _failed in
+            throw Broken.Down
+        }, shouldHandle: { $0.ok == 0 })
+        .onDiscard { _value in _ = discarded.add(1) }
+        .build()
+
+    expect(await pipeline.executeOutcome { 0 }.error is Broken)
+    assertEqual(discarded.load(), 1)
+    assertEqual(try! await pipeline.execute { 4 }, 4)
+}
+
+@test
+fn chaosInjectsAtItsRate() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let enabled = Atomic(true)
+    let pipeline = ResiliencePipelineBuilder<Int>(name: "chaos", clock: clock)
+        .addChaosFault(injectionRate: 0.5, { Broken.Down }, enabled: { enabled.load() })
+        .addChaosOutcome(injectionRate: 0.2) { -1 }
+        .withRandom { 0.3 }
+        .onEvent(events.add)
+        .build()
+    // 0.3 is under 0.5: a fault; and not under 0.2.
+    expect(await pipeline.executeOutcome { 1 }.error is Broken)
+    enabled.store(false)
+    assertEqual(try! await pipeline.execute { 1 }, 1)
+    assertEqual(events.text, "Chaos.Chaos.OnFault")
+    let always = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addChaosOutcome(injectionRate: 1.0) { -1 }
+        .build()
+    assertEqual(try! await always.execute { 1 }, -1)
+    let never = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addChaosFault(injectionRate: 0.0) { Broken.Down }
+        .build()
+    assertEqual(try! await never.execute { 1 }, 1)
+}
+
+@test
+fn chaosLatencyWaitsOnTheClock() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addChaosLatency(injectionRate: 1.0, Duration.seconds(3))
+        .onEvent(events.add)
+        .build()
+    let late = Task.spawn {
+        let value = try! await pipeline.execute { 1 }
+        return (clock.now() - Instant.origin, value)
+    }
+
+    await clock.advance(by: Duration.seconds(3))
+    let (at, value) = await late.value
+    assertEqual(at, Duration.seconds(3))
+    assertEqual(value, 1)
+    assertEqual(events.text, "Chaos.Chaos.OnLatency 3s")
+}
+
+@test
+fn anEmptyPipelineRunsTheCall() async {
+    let pipeline = ResiliencePipeline<Int>.empty
+    assertEqual(pipeline.name, "")
+    assertEqual(try! await pipeline.execute { 9 }, 9)
+    let named = ResiliencePipelineBuilder<Int>(name: "first")
+    named.name = "second"
+    assertEqual(named.build().name, "second")
+}

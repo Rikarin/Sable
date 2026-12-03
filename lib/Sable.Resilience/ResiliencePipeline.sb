@@ -1,0 +1,240 @@
+module Sable.Resilience
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.RateLimiting
+import Sable.Time
+
+/// Strategies run around an async call, outermost first: retries, a circuit
+/// breaker, timeouts, a rate limiter, hedging, a fallback and injected
+/// faults — Polly 8's `ResiliencePipeline<T>`, which
+/// Microsoft.Extensions.Resilience builds on. A `ResiliencePipelineBuilder`
+/// makes one; it is made once and kept, as a circuit breaker's state is the
+/// pipeline's, and used from any task.
+///
+/// Each strategy is given the call as the strategies after it make it, and
+/// decides by its outcome — the value, or the error thrown — through a
+/// `shouldHandle` predicate: by default, any error but CancellationError.
+/// Waits are on the builder's clock, so a test runs a pipeline on a
+/// `TestClock` and waits for nothing real. Cancelling the task cancels the
+/// call and every wait, and a cancellation is never retried.
+///
+/// ```sable
+/// let clock = TestClock()
+/// let pipeline = ResiliencePipelineBuilder<Int>(name: "prices", clock: clock)
+///     .addRetry(RetryOptions<Int>(maxRetryAttempts: 2, delay: Duration.seconds(1)))
+///     .addTimeout(Duration.seconds(5))
+///     .build()
+/// let tries = Atomic(0)
+/// let price = Task.spawn {
+///     try! await pipeline.execute {
+///         if tries.add(1) == 0 {
+///             throw TimeoutError(Duration.zero)   // failing the first time
+///         }
+///         return 42
+///     }
+/// }
+/// await clock.advance(by: Duration.seconds(1))
+/// assert(await price.value == 42 && tries.load() == 2)
+/// ```
+@immutable
+public final class ResiliencePipeline<T>: Sendable {
+    /// The name it reports its events and metrics by.
+    public let name: String
+
+    let strategies: Strategy<T>[>..]
+    let context: PipelineContext<T>
+
+    init(_ name: String, _ strategies: Strategy<T>[>..], _ context: PipelineContext<T>) {
+        self.name = name
+        self.strategies = strategies
+        self.context = context
+    }
+
+    /// A pipeline with no strategies, which runs the call as it is.
+    public static var empty: ResiliencePipeline<T> => ResiliencePipelineBuilder<T>().build()
+
+    /// The call's value, as the strategies make it: what it gives, or what
+    /// one of them gives in its place; else the error of the last attempt,
+    /// or the strategy's own (TimeoutError, CircuitBreakerError,
+    /// RateLimiterRejectedError).
+    public fn execute(_ body: @escaping @Sendable async () throws -> T) async throws -> T {
+        let start = context.clock.now()
+        do {
+            let value = try await run(0, body)
+            context.telemetry.finished(context.clock.now() - start, failed: false)
+            return value
+        } catch {
+            context.telemetry.finished(context.clock.now() - start, failed: true)
+            throw error
+        }
+    }
+
+    /// As `execute(_:)`, the outcome given rather than thrown.
+    public fn executeOutcome(_ body: @escaping @Sendable async () throws -> T) async -> Outcome<T, any Error> {
+        return await capture { try await self.execute(body) }
+    }
+
+    // The call as the strategies from the one at this place on make it.
+    fn run(_ at: Int, _ body: @escaping @Sendable async () throws -> T) async throws -> T {
+        if at == strategies.count {
+            return try await body()
+        }
+
+        match strategies[at] {
+            case .Retry(let retry) => {
+                return try await retry.execute({ try await self.run(at + 1, body) }, context)
+            }
+            case .CircuitBreaker(let breaker) => {
+                return try await breaker.execute({ try await self.run(at + 1, body) }, context)
+            }
+            case .Timeout(let timeout) => {
+                return try await timeout.execute({ try await self.run(at + 1, body) }, context)
+            }
+            case .RateLimiter(let limiter) => {
+                return try await limiter.execute({ try await self.run(at + 1, body) }, context)
+            }
+            case .Hedging(let hedging) => {
+                return try await hedging.execute({ try await self.run(at + 1, body) }, context)
+            }
+            case .Fallback(let fallback) => {
+                return try await fallback.execute({ try await self.run(at + 1, body) }, context)
+            }
+            case .Chaos(let chaos) => {
+                return try await chaos.execute({ try await self.run(at + 1, body) }, context)
+            }
+        }
+    }
+
+    /// The predicate strategies take by default: any error but a
+    /// cancellation, and no value.
+    ///
+    /// ```sable
+    /// let failed: Outcome<Int, any Error> = .Err(TimeoutError(Duration.seconds(1)))
+    /// assert(ResiliencePipeline<Int>.handlesErrors(failed))
+    /// assert(!ResiliencePipeline<Int>.handlesErrors(.Ok(1)))
+    /// assert(!ResiliencePipeline<Int>.handlesErrors(.Err(CancellationError())))
+    /// ```
+    public static fn handlesErrors(_ outcome: Outcome<T, any Error>) -> Bool {
+        if let error = outcome.error {
+            return !(error is CancellationError)
+        }
+
+        return false
+    }
+}
+
+// A strategy, as the pipeline runs it.
+union Strategy<T> {
+    Retry(RetryStrategy<T>)
+    CircuitBreaker(CircuitBreakerStrategy<T>)
+    Timeout(TimeoutStrategy<T>)
+    RateLimiter(RateLimiterStrategy<T>)
+    Hedging(HedgingStrategy<T>)
+    Fallback(FallbackStrategy<T>)
+    Chaos(ChaosStrategy<T>)
+}
+
+// What every strategy of a pipeline shares: its clock, its telemetry, its
+// randomness and how a value let go is disposed of.
+@immutable
+final class PipelineContext<T>: Sendable {
+    let clock: ElapsedClock
+    let telemetry: Telemetry
+    let random: RandomSource
+    let discarder: Discarder<T>
+
+    init(_ clock: ElapsedClock, _ telemetry: Telemetry, _ random: RandomSource, _ discarder: Discarder<T>) {
+        self.clock = clock
+        self.telemetry = telemetry
+        self.random = random
+        self.discarder = discarder
+    }
+
+    // Lets go of an outcome no one will see.
+    fn drop(_ outcome: Outcome<T, any Error>) {
+        if let value = outcome.ok {
+            discarder.discard(value)
+        }
+    }
+
+    // Whether to inject, at the rate.
+    fn rolls(_ rate: F64) -> Bool {
+        return rate >= 1.0 || (rate > 0.0 && random.next() < rate)
+    }
+}
+
+// A predicate of outcomes, kept to be run on any task.
+@immutable
+final class OutcomeTest<T>: Sendable {
+    let test: (Outcome<T, any Error>) -> Bool
+
+    init(_ test: @escaping @Sendable (Outcome<T, any Error>) -> Bool) {
+        self.test = test
+    }
+}
+
+// A retry's delay after an attempt with an outcome, where it says one.
+@immutable
+final class DelayRule<T>: Sendable {
+    let rule: (Int, Outcome<T, any Error>) -> Duration?
+
+    init(_ rule: @escaping @Sendable (Int, Outcome<T, any Error>) -> Duration?) {
+        self.rule = rule
+    }
+}
+
+// Numbers in 0..<1, for jitter and chaos.
+@immutable
+final class RandomSource: Sendable {
+    let next: () -> F64
+
+    init(_ next: @escaping @Sendable () -> F64) {
+        self.next = next
+    }
+}
+
+// What is done with a value let go.
+@immutable
+final class Discarder<T>: Sendable {
+    let discard: (T) -> Void
+
+    init(_ discard: @escaping @Sendable (T) -> Void) {
+        self.discard = discard
+    }
+}
+
+// What the call came to.
+async fn capture<T>(_ body: async () throws -> T) async -> Outcome<T, any Error> {
+    do {
+        return .Ok(try await body())
+    } catch {
+        return .Err(error)
+    }
+}
+
+// A clock's time as so long since the pipeline was made, on Instant's line:
+// one type, whatever clock the builder was given.
+@immutable
+final class ElapsedClock: Clock {
+    let elapsed: () -> Duration
+    let sleeper: async (Duration) throws -> ()
+
+    init<C: Clock>(_ clock: C) {
+        let start = clock.now()
+        elapsed = { clock.now().durationSince(start) }
+        sleeper = { (at: Duration) in try await clock.sleep(until: start.saturatingAdding(at)) }
+    }
+
+    fn now() -> Instant {
+        return Instant.origin + elapsed()
+    }
+
+    fn sleep(until deadline: Instant) async throws(CancellationError) {
+        do {
+            try await sleeper(deadline - Instant.origin)
+        } catch {
+            throw CancellationError()
+        }
+    }
+}

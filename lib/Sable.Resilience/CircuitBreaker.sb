@@ -1,0 +1,342 @@
+module Sable.Resilience
+
+import Sable.Concurrency
+import Sable.Time
+
+/// Where a circuit breaker is: Polly's `CircuitState`.
+@derive(Equatable, Hashable, Debug)
+public enum CircuitState {
+    /// Calls go through, their outcomes counted.
+    Closed
+
+    /// Too many failed: calls are refused until the break is over.
+    Open
+
+    /// The break is over: one call goes through to try, and its outcome
+    /// closes the circuit or opens it again; others are refused meanwhile.
+    HalfOpen
+
+    /// Opened by hand (`CircuitBreakerControl.isolate`), until it is closed
+    /// by hand.
+    Isolated
+}
+
+/// Why a circuit breaker refused a call: Polly's `BrokenCircuitException`
+/// and `IsolatedCircuitException`.
+@derive(Equatable, Debug)
+public union CircuitBreakerError: Error {
+    /// The circuit is open, for so much longer.
+    Open(Duration)
+
+    /// The circuit is isolated.
+    Isolated
+
+    public fn description() -> String {
+        return match self {
+            case .Open(let left) => "the circuit is open, for \(left) more"
+            case .Isolated       => "the circuit is isolated"
+        }
+    }
+
+    /// How long until a call might go through, where the circuit can tell.
+    public var retryAfter: Duration? => match self {
+        case .Open(let left) => left
+        case .Isolated       => none
+    }
+}
+
+/// When a circuit breaker opens, and for how long: Polly's
+/// `CircuitBreakerStrategyOptions<T>`. It opens once, within the last
+/// `samplingDuration`, at least `minimumThroughput` calls have been made and
+/// at least `failureRatio` of them had an outcome `shouldHandle` says yes
+/// to; it stays open for `breakDuration`, then lets one call try.
+///
+/// ```sable
+/// let options = CircuitBreakerOptions<Int>(failureRatio: 0.5, minimumThroughput: 4, breakDuration: Duration.seconds(30))
+/// assert(options.samplingDuration == Duration.seconds(30))
+/// ```
+public struct CircuitBreakerOptions<T>: Sendable {
+    /// The share of calls failed, from 0 to 1, at which it opens.
+    public var failureRatio: F64
+
+    /// How many calls must have been made, within the sampling duration,
+    /// before it may open.
+    public var minimumThroughput: Int
+
+    /// How far back calls are counted.
+    public var samplingDuration: Duration
+
+    /// How long it stays open.
+    public var breakDuration: Duration
+
+    // Which outcomes are failures.
+    let handles: OutcomeTest<T>
+
+    /// What the program sees the circuit with and opens or closes it by
+    /// hand, if anything.
+    public var control: CircuitBreakerControl?
+
+    /// Polly's defaults: open once a tenth of at least 100 calls in 30
+    /// seconds failed, for 5 seconds; `shouldHandle` says which outcomes
+    /// are failures.
+    public init(failureRatio: F64 = 0.1, minimumThroughput: Int = 100, samplingDuration: Duration = Duration.seconds(30), breakDuration: Duration = Duration.seconds(5), shouldHandle: @escaping @Sendable (Outcome<T, any Error>) -> Bool = ResiliencePipeline<T>.handlesErrors, control: CircuitBreakerControl? = none) {
+        precondition(failureRatio > 0.0 && failureRatio <= 1.0, "a failure ratio of \(failureRatio)")
+        precondition(minimumThroughput >= 2, "a minimum throughput of \(minimumThroughput)")
+        precondition(samplingDuration > Duration.zero && breakDuration > Duration.zero, "a sampling duration of \(samplingDuration) and a break of \(breakDuration)")
+        self.failureRatio = failureRatio
+        self.minimumThroughput = minimumThroughput
+        self.samplingDuration = samplingDuration
+        self.breakDuration = breakDuration
+        handles = OutcomeTest<T>(shouldHandle)
+        self.control = control
+    }
+}
+
+/// What the program sees circuit breakers' state by, and isolates and closes
+/// them with: Polly's `CircuitBreakerStateProvider` and
+/// `CircuitBreakerManualControl` in one. Given to the options of one
+/// breaker, or several: those of every pipeline built with them.
+///
+/// ```sable
+/// let control = CircuitBreakerControl()
+/// let pipeline = ResiliencePipelineBuilder<Int>(clock: TestClock())
+///     .addCircuitBreaker(CircuitBreakerOptions<Int>(control: control))
+///     .build()
+/// control.isolate()
+/// assert(control.state == .Isolated)
+/// assert(await pipeline.executeOutcome { 1 }.isFailure)
+/// control.close()
+/// assert(try! await pipeline.execute { 1 } == 1)
+/// ```
+@immutable
+public final class CircuitBreakerControl: Sendable {
+    let isolated: Atomic<Bool>
+    let breakers: Mutex<(any CircuitHandle)[>..]>
+
+    public init() {
+        isolated = Atomic(false)
+        breakers = Mutex([])
+    }
+
+    /// The state of the first breaker it is of: `Isolated` while isolated,
+    /// `Closed` where it is of none yet.
+    public var state: CircuitState {
+        get {
+            if isolated.load() {
+                return CircuitState.Isolated
+            }
+
+            let first = breakers.withLock { (all: inout (any CircuitHandle)[>..]) -> (any CircuitHandle)? in all.isEmpty ? none : all[0] }
+            if let breaker = first {
+                return breaker.circuitState
+            }
+
+            return CircuitState.Closed
+        }
+    }
+
+    /// Opens its breakers until `close()`: every call refused with
+    /// `CircuitBreakerError.Isolated`. A breaker built after is isolated as
+    /// well.
+    public fn isolate() {
+        isolated.store(true)
+    }
+
+    /// Closes its breakers, isolated or open, their counts begun again.
+    public fn close() {
+        isolated.store(false)
+        let all = breakers.withLock { $0 }
+        for breaker in all {
+            breaker.reset()
+        }
+    }
+
+    fn attach(_ breaker: any CircuitHandle) {
+        breakers.withLock { $0.append(breaker) }
+    }
+}
+
+// A breaker as its control sees it.
+protocol CircuitHandle: Sendable {
+    var circuitState: CircuitState { get }
+    fn reset()
+}
+
+// The calls of a stretch of the sampling duration.
+struct HealthWindow {
+    let start: Duration
+    var calls: Int = 0
+    var failures: Int = 0
+
+    init(_ start: Duration) {
+        self.start = start
+    }
+}
+
+struct BreakerState {
+    var circuit: CircuitState = CircuitState.Closed
+    var openUntil: Duration = Duration.zero
+    var probing: Bool = false
+
+    // A tenth of the sampling duration each, the oldest first.
+    var windows: HealthWindow[>..] = []
+
+    init() { }
+
+    mutating fn record(_ failed: Bool, at now: Duration, sampling: Duration) {
+        var kept: HealthWindow[>..] = []
+        for window in windows {
+            if now - window.start < sampling {
+                kept.append(window)
+            }
+        }
+
+        let length = sampling / 10
+        if kept.isEmpty || now - kept[kept.count - 1].start >= length {
+            kept.append(HealthWindow(now))
+        }
+
+        kept[kept.count - 1].calls += 1
+        if failed {
+            kept[kept.count - 1].failures += 1
+        }
+
+        windows = kept
+    }
+
+    // The calls and failures counted.
+    var health: (Int, Int) {
+        get {
+            var calls = 0
+            var failures = 0
+            for window in windows {
+                calls += window.calls
+                failures += window.failures
+            }
+
+            return (calls, failures)
+        }
+    }
+}
+
+@immutable
+final class CircuitBreakerStrategy<T>: CircuitHandle {
+    let options: CircuitBreakerOptions<T>
+    let state: Mutex<BreakerState>
+    let clock: ElapsedClock
+
+    init(_ options: CircuitBreakerOptions<T>, _ clock: ElapsedClock) {
+        self.options = options
+        self.clock = clock
+        state = Mutex(BreakerState())
+        if let control = options.control {
+            control.attach(self)
+        }
+    }
+
+    var circuitState: CircuitState {
+        get {
+            let now = clock.elapsed()
+            return state.withLock { (s: inout BreakerState) -> CircuitState in
+                // An open circuit whose break is over lets the next call try.
+                if s.circuit == CircuitState.Open && now >= s.openUntil {
+                    return CircuitState.HalfOpen
+                }
+
+                return s.circuit
+            }
+        }
+    }
+
+    fn reset() {
+        state.withLock { $0 = BreakerState() }
+    }
+
+    fn execute(_ next: @escaping @Sendable async () throws -> T, _ context: PipelineContext<T>) async throws -> T {
+        if let control = options.control {
+            if control.isolated.load() {
+                throw CircuitBreakerError.Isolated
+            }
+        }
+
+        let now = clock.elapsed()
+        // Whether this call is the half-open circuit's try; the time left
+        // where the call is refused.
+        let (probe, refused) = state.withLock { (s: inout BreakerState) -> (Bool, Duration?) in
+            match s.circuit {
+                case .Closed => {
+                    return (false, none)
+                }
+                case .Open => {
+                    if now < s.openUntil {
+                        return (false, s.openUntil - now)
+                    }
+
+                    s.circuit = CircuitState.HalfOpen
+                    s.probing = true
+                    return (true, none)
+                }
+                default => {
+                    if s.probing {
+                        return (false, Duration.zero)
+                    }
+
+                    s.probing = true
+                    return (true, none)
+                }
+            }
+        }
+
+        if let left = refused {
+            throw CircuitBreakerError.Open(left)
+        }
+
+        if probe {
+            context.telemetry.report("CircuitBreaker", "OnCircuitHalfOpened")
+        }
+
+        let outcome = await capture(next)
+        let failed = options.handles.test(outcome)
+        let cancelled = outcome.error is CancellationError
+        let after = clock.elapsed()
+        let event = state.withLock { (s: inout BreakerState) -> String? in
+            if probe {
+                s.probing = false
+                if cancelled {
+                    // No answer: the next call tries.
+                    s.circuit = CircuitState.Open
+                    return none
+                }
+
+                if failed {
+                    s.circuit = CircuitState.Open
+                    s.openUntil = after + options.breakDuration
+                    return "OnCircuitOpened"
+                }
+
+                s = BreakerState()
+                return "OnCircuitClosed"
+            }
+
+            if s.circuit != CircuitState.Closed {
+                return none
+            }
+
+            s.record(failed, at: after, sampling: options.samplingDuration)
+            let (calls, failures) = s.health
+            if failed && calls >= options.minimumThroughput && F64(failures) >= options.failureRatio * F64(calls) {
+                s.circuit = CircuitState.Open
+                s.openUntil = after + options.breakDuration
+                return "OnCircuitOpened"
+            }
+
+            return none
+        }
+
+        if let name = event {
+            context.telemetry.report("CircuitBreaker", name, duration: name == "OnCircuitOpened" ? options.breakDuration : none)
+        }
+
+        return try outcome.get()
+    }
+}

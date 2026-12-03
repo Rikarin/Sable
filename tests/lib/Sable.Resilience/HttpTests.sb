@@ -1,0 +1,196 @@
+module HttpTests
+
+// ResilienceHandler and the standard HTTP pipeline (Sable.Resilience), with
+// a FakeHttpHandler on a TestClock: run with
+//     tools/stdlib-coverage.sh Sable.Resilience
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Resilience
+import Sable.Testing
+import Sable.Time
+
+import ResilienceSupport
+
+// A handler that sends a request on only once let through: a value sent on
+// the gate, which a cancelled wait never gets.
+@immutable
+final class GatedHandler: HttpHandler {
+    let gate: Channel<Int>
+    let inner: any HttpHandler
+
+    init(_ gate: Channel<Int>, _ inner: any HttpHandler) {
+        self.gate = gate
+        self.inner = inner
+    }
+
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        if await gate.receive() == none {
+            throw HttpError.Cancelled
+        }
+
+        return try await inner.send(request)
+    }
+}
+
+fn retrying(_ clock: TestClock<Instant>) -> ResiliencePipeline<HttpResponse> {
+    return ResiliencePipelineBuilder<HttpResponse>(clock: clock)
+        .addRetry(RetryOptions<HttpResponse>(maxRetryAttempts: 2, delay: Duration.seconds(1), shouldHandle: ResiliencePipeline<HttpResponse>.isTransient))
+        .onDiscard { response in response.body.close() }
+        .build()
+}
+
+@test
+fn aTransientAnswerIsRetriedWithTheBodySentAgain() async {
+    let clock = TestClock()
+    let fake = FakeHttpHandler()
+    fake.respond(.badGateway)
+    fake.respond(.ok, text: "done")
+    let client = HttpClient(ResilienceHandler(fake, pipeline: retrying(clock)))
+    let response = Task.spawn { () -> String in
+        let got = try! await client.post("https://example.com/", body: HttpBody(text: "payload"))
+        return try! await got.body.text()
+    }
+
+    await clock.advance(by: Duration.seconds(1))
+    assertEqual(await response.value, "done")
+    let requests = fake.requests
+    assertEqual(requests.count, 2)
+    for request in requests {
+        assertEqual(try! await request.body!.text(), "payload")
+    }
+}
+
+@test
+fn aBodyOfAStreamIsSentOnce() async throws {
+    let clock = TestClock()
+    let fake = FakeHttpHandler()
+    fake.respond(.serviceUnavailable)
+    fake.respond(.ok)
+    let client = HttpClient(ResilienceHandler(fake, pipeline: retrying(clock)))
+    let pipe = Pipe()
+    try await pipe.writer.write([1])
+    await pipe.writer.complete()
+    let response = try await client.post("https://example.com/", body: HttpBody(stream: pipe.reader))
+    expect(response.status == .serviceUnavailable)
+    assertEqual(fake.requests.count, 1)
+}
+
+@test
+fn thePipelinesErrorsAreHttpErrors() async {
+    let clock = TestClock()
+    let fake = FakeHttpHandler()
+    fake.fail(with: .InvalidUrl("x"))
+    fake.respond(.ok, always: true)
+    let control = CircuitBreakerControl()
+    let pipeline = ResiliencePipelineBuilder<HttpResponse>(clock: clock)
+        .addCircuitBreaker(CircuitBreakerOptions<HttpResponse>(control: control))
+        .addTimeout(Duration.seconds(1))
+        .build()
+    let client = HttpClient(ResilienceHandler(fake, pipeline: pipeline))
+    do {
+        _ = try await client.get("https://example.com/")
+        expect(false, "an HttpError goes through")
+    } catch {
+        expect(error.description() == HttpError.InvalidUrl("x").description())
+    }
+
+    control.isolate()
+    do {
+        _ = try await client.get("https://example.com/")
+        expect(false, "an isolated circuit refuses")
+    } catch {
+        assertEqual(error.description(), "the request was not sent: the circuit is isolated")
+    }
+
+    control.close()
+    let slow = FakeHttpHandler()
+    slow.respond { _request in
+        HttpResponse(.ok)
+    }
+
+    let gate = Channel<Int>()
+    let blocking = HttpClient(ResilienceHandler(GatedHandler(gate, slow), pipeline: pipeline))
+    let timedOut = Task.spawn { () -> String in
+        do {
+            _ = try await blocking.get("https://example.com/")
+            return "answered"
+        } catch {
+            return error.description()
+        }
+    }
+
+    await clock.advance(by: Duration.seconds(1))
+    assertEqual(await timedOut.value, HttpError.Timeout(Duration.seconds(1)).description())
+}
+
+@test
+fn aCancelledRequestIsCancelled() async {
+    let clock = TestClock()
+    let gate = Channel<Int>()
+    let fake = FakeHttpHandler()
+    fake.respond(.ok)
+    let pipeline = ResiliencePipelineBuilder<HttpResponse>(clock: clock)
+        .addRetry(RetryOptions<HttpResponse>(delay: Duration.hours(1)))
+        .build()
+    let handler = ResilienceHandler(GatedHandler(gate, fake), pipeline: pipeline)
+    let waiting = Task.spawn { () -> String in
+        do {
+            _ = try await handler.send(HttpRequest(.get, try! Url.parse("https://example.com/")))
+            return "answered"
+        } catch {
+            return error.description()
+        }
+    }
+
+    await Task.settle()
+    waiting.cancel()
+    let said = await waiting.value
+    expect(said == HttpError.Cancelled.description() || said == "answered", said)
+}
+
+@test(arguments: [(408, true), (429, true), (500, true), (503, true), (200, false), (404, false)])
+fn whichStatusesAreTransient(_ code: Int, _ transient: Bool) {
+    assertEqual(ResiliencePipeline<HttpResponse>.isTransient(.Ok(HttpResponse(HttpStatus(code: code)))), transient)
+}
+
+@test
+fn whichErrorsAreTransient() {
+    expect(ResiliencePipeline<HttpResponse>.isTransient(.Err(HttpError.Io(.TimedOut))))
+    expect(ResiliencePipeline<HttpResponse>.isTransient(.Err(Broken.Down)))
+    expect(!ResiliencePipeline<HttpResponse>.isTransient(.Err(HttpError.Cancelled)))
+    expect(!ResiliencePipeline<HttpResponse>.isTransient(.Err(CancellationError())))
+}
+
+@test
+fn retryAfterIsReadInSeconds() {
+    var busy = HttpResponse(.serviceUnavailable)
+    expect(ResiliencePipeline<HttpResponse>.retryAfter(0, .Ok(busy)) == none)
+    busy.headers["Retry-After"] = " 12 "
+    assertEqual(ResiliencePipeline<HttpResponse>.retryAfter(0, .Ok(busy)), Duration.seconds(12))
+    busy.headers["Retry-After"] = "-3"
+    expect(ResiliencePipeline<HttpResponse>.retryAfter(0, .Ok(busy)) == none)
+    busy.headers["Retry-After"] = "Wed, 21 Oct 2015 07:28:00 GMT"
+    expect(ResiliencePipeline<HttpResponse>.retryAfter(0, .Ok(busy)) == none)
+    expect(ResiliencePipeline<HttpResponse>.retryAfter(0, .Err(Broken.Down)) == none)
+}
+
+@test
+fn theStandardPipelineWaitsAsRetryAfterSays() async {
+    let clock = TestClock()
+    let fake = FakeHttpHandler()
+    var headers = HttpHeaders()
+    headers["Retry-After"] = "7"
+    fake.respond(.tooManyRequests, headers: headers)
+    fake.respond(.ok, text: "now")
+    let client = HttpClient(ResilienceHandler(fake, pipeline: ResiliencePipeline<HttpResponse>.standardHttp(name: "api", clock: clock)))
+    let text = Task.spawn { try! await client.getText("https://example.com/") }
+    await clock.advance(by: Duration.seconds(6))
+    assertEqual(fake.requests.count, 1)
+    await clock.advance(by: Duration.seconds(1))
+    assertEqual(await text.value, "now")
+    assertEqual(fake.requests.count, 2)
+    assertEqual(ResiliencePipeline<HttpResponse>.standardHttp().name, "standard")
+}

@@ -1504,6 +1504,11 @@ Sable.RateLimiting  RateLimiter: ConcurrencyLimiter, TokenBucketRateLimiter,
                     (queues oldest or newest first, cancellation, a
                     lease's retryAfter), ChainedRateLimiter,
                     PartitionedRateLimiter (idle partitions let go)
+Sable.Resilience    ResiliencePipeline and its builder: retry (backoff,
+                    decorrelated jitter), circuit breaker, timeout, rate
+                    limiter, hedging, fallback, chaos; ResilienceEvent
+                    (a listener, span events, metrics); ResilienceHandler
+                    and the standard HTTP pipeline
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Insecure.Md5 and Sha1; SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
@@ -2927,6 +2932,46 @@ for servers that answer 429 and clients that keep to an API's quota.
   `retryAfter` and `reason`), replenishment by hand (`TryReplenish`), and
   chains of partitioned limiters. The HTTP client's limiting is
   `Sable.Resilience`'s rate limiter strategy.
+
+### Resilience
+
+`Sable.Resilience` is Polly 8's `ResiliencePipeline<T>` with
+Microsoft.Extensions.Http.Resilience's handler (issue #86).
+
+- **A pipeline of strategies**, added to a `ResiliencePipelineBuilder<T>`
+  outermost first and run around an `async throws` closure: retry,
+  circuit breaker, timeout, rate limiter (any `RateLimiter` of
+  `Sable.RateLimiting`), hedging, fallback, and Simmy's chaos (fault,
+  latency, outcome). Each decides by the outcome, a value or the error
+  thrown, through a `shouldHandle` predicate; by default any error but
+  CancellationError. A cancellation is never retried or hedged, and
+  cancelling the task cancels every wait.
+- **Polly's defaults and names**: 3 retries 2 seconds apart; a breaker that
+  opens once a tenth of at least 100 calls in 30 seconds failed, for 5
+  seconds, then lets one call try; exponential backoff with jitter is
+  Polly's decorrelated jitter. Events have Polly's names (`OnRetry`,
+  `OnCircuitOpened`…) and go to the builder's listener, to the current
+  span as span events, and to its meter as `resilience.strategy.events`
+  and `resilience.pipeline.duration`.
+- **The strategies' errors** are the library's where it has one:
+  `TimeoutError` (Sable.Concurrency) for a timeout; `CircuitBreakerError`
+  and `RateLimiterRejectedError` are this module's.
+- **Time and chance are given**: waits are on the builder's `Clock` and
+  jitter and chaos draw from `withRandom`, so tests run on a `TestClock`
+  with fixed numbers.
+- **HTTP.** `ResilienceHandler` is an `HttpHandler` in front of another,
+  each attempt sending the request's body from its start (a stream's is
+  sent once), responses let go closed; what the pipeline throws becomes an
+  `HttpError` (`Timeout`, `Cancelled`, or `Rejected` with the strategy's
+  error). `ResiliencePipeline<HttpResponse>.standardHttp` is
+  `AddStandardResilienceHandler`'s pipeline, retrying 408, 429, 5xx and
+  errors and waiting as `Retry-After` says, in seconds. `RetryHandler`
+  (Sable.Net.Http) stays for the core library's own use, which cannot
+  import an extension.
+- **What is not here**: strategies of the program's own, an action of its
+  own for each hedged attempt, `Retry-After` as an HTTP date, and
+  registering pipelines by key in a container (with the HTTP client
+  factory, #247).
 
 ### Hosting
 

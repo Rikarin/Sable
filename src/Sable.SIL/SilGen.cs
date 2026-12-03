@@ -7813,13 +7813,7 @@ public sealed partial class SilGen {
 
                 case BoundConversion { ConversionKind: ConversionKind.OptionalWrap, Operand: BoundCall { Receiver: { } chainedFrom } chainedCall }
                     when IsChainedThrough(chainedFrom, chainedCall.Function):
-                    return OptionalChain(
-                        expression,
-                        chainedFrom,
-                        through => new BoundCall(chainedCall.Syntax, through, chainedCall.Function, chainedCall.Arguments, chainedCall.Type) {
-                            Substitution = chainedCall.Substitution,
-                        }
-                    );
+                    return ChainedCall(expression, chainedCall, chainedFrom, flatten: false);
 
                 // 'x?[i]': the binder unwraps x to index it, and wraps what it
                 // gives; indexed only when there is an x, and none when not.
@@ -7855,14 +7849,7 @@ public sealed partial class SilGen {
                 case BoundCall { Receiver: { } chainedFrom, Type: OptionalTypeSymbol } flatCall
                     when IsChainedThrough(chainedFrom, flatCall.Function)
                     && flatCall.Syntax is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { OperatorToken.Kind: SyntaxKind.QuestionDotToken } }:
-                    return OptionalChain(
-                        expression,
-                        chainedFrom,
-                        through => new BoundCall(flatCall.Syntax, through, flatCall.Function, flatCall.Arguments, flatCall.Type) {
-                            Substitution = flatCall.Substitution,
-                        },
-                        flatten: true
-                    );
+                    return ChainedCall(expression, flatCall, chainedFrom, flatten: true);
 
                 // 'f?(x)': the function called when there is one, its result
                 // wrapped — or, when it gives an optional, that one.
@@ -10919,13 +10906,61 @@ public sealed partial class SilGen {
             && !(member.ContainingSymbol is NamedTypeSymbol owner && ReferenceEquals(owner.OriginalDefinition, Core.Optional));
 
         /// <summary>
+        ///     'x?.call()': the method called on what the optional holds. A
+        ///     mutating method of a value is called where the value is, with
+        ///     the chain of value fields to it taken apart down to the
+        ///     optional — 'o.inner?.items.append(1)' calls 'append' on the
+        ///     'items' of the 'inner' in 'o' — so that what it changes stays
+        ///     there (#487).
+        /// </summary>
+        SilValue? ChainedCall(BoundExpression chained, BoundCall call, BoundExpression chainedFrom, bool flatten) {
+            BoundExpression Called(BoundExpression receiver) =>
+                new BoundCall(call.Syntax, receiver, call.Function, call.Arguments, call.Type) { Substitution = call.Substitution };
+
+            if (!call.Function.IsMutating) {
+                return OptionalChain(chained, chainedFrom, Called, flatten);
+            }
+
+            var optional = chainedFrom;
+            Func<BoundExpression, BoundExpression> receiverOf = static through => through;
+            while (optional is BoundFieldAccess { Receiver: { } inner, Type: OptionalTypeSymbol reached, FlattensChain: false } field
+                   && IsChainedThrough(inner, field.Field)) {
+                var outer = receiverOf;
+                receiverOf = through => outer(new BoundFieldAccess(field.Syntax, through, field.Field, reached.UnderlyingType));
+                optional = inner;
+            }
+
+            return OptionalChain(chained, optional, through => Called(receiverOf(through)), flatten, changes: true);
+        }
+
+        /// <summary>
         ///     '?.': the receiver unwrapped into a temporary, the member reached
         ///     through it and its result wrapped; none when the receiver is none.
         /// </summary>
         /// <remarks>With <paramref name="flatten" />, what is reached is optional already, and is the result as it is.</remarks>
-        SilValue? OptionalChain(BoundExpression chained, BoundExpression receiver, Func<BoundExpression, BoundExpression> through, bool flatten = false) {
-            if (Expression(receiver) is not { Type: EnumType optional } value || LowerType(chained.Type) is not EnumType resultType) {
-                return Missing(chained, "this '?.'");
+        /// <remarks>
+        ///     With <paramref name="changes" />, the member is a mutating method
+        ///     of a value, 'h.items?.append(5)': it is called on the optional's
+        ///     payload where it is (<c>enum_payload_addr</c>), as a store through
+        ///     '?.' is (<see cref="ChainedAssignment" />), so that what it changes
+        ///     stays in the optional (#487).
+        /// </remarks>
+        SilValue? OptionalChain(BoundExpression chained, BoundExpression receiver, Func<BoundExpression, BoundExpression> through, bool flatten = false, bool changes = false) {
+            var unwrappedType = ((OptionalTypeSymbol)Sub(receiver.Type)).UnderlyingType;
+            changes = changes && !unwrappedType.IsReferenceType;
+            var borrows = new List<SilValue>();
+            SilValue? place = null;
+            SilValue? received;
+            if (changes) {
+                place = Address(receiver, borrows);
+                received = place is null ? null : Emit(new LoadInst(place));
+            } else {
+                received = Expression(receiver);
+            }
+
+            if (received is not { Type: EnumType optional } value || LowerType(chained.Type) is not EnumType resultType) {
+                EndAll(borrows);
+                return received is null && changes ? null : Missing(chained, "this '?.'");
             }
 
             var some = optional.CaseIndex("Some");
@@ -10937,12 +10972,19 @@ public sealed partial class SilGen {
             Jump(new SwitchEnumInst(value, [(some, present)], absent));
 
             _current = present;
-            var unwrappedType = ((OptionalTypeSymbol)Sub(receiver.Type)).UnderlyingType;
-            var temporary = new LocalSymbol("$chained", Core.Module, null, false);
-            _slots[temporary] = NewSlot(payload.Type, "$chained");
-            BindLocal(temporary, payload, chained.Syntax, declaration: true);
-            Destroy(value);
-            if (Expression(through(new BoundLocalAccess(receiver.Syntax, temporary, unwrappedType))) is { } reached) {
+            BoundExpression reachedThrough;
+            if (changes) {
+                Destroy(value);
+                reachedThrough = new BoundPayloadPlace(receiver.Syntax, unwrappedType, place!, some);
+            } else {
+                var temporary = new LocalSymbol("$chained", Core.Module, null, false);
+                _slots[temporary] = NewSlot(payload.Type, "$chained");
+                BindLocal(temporary, payload, chained.Syntax, declaration: true);
+                Destroy(value);
+                reachedThrough = new BoundLocalAccess(receiver.Syntax, temporary, unwrappedType);
+            }
+
+            if (Expression(through(reachedThrough)) is { } reached) {
                 // A member that gives Void makes a Void?, whose 'Some' carries nothing.
                 var resultSome = resultType.CaseIndex("Some");
                 Branch(after, flatten ? Owned(reached)
@@ -10954,6 +10996,7 @@ public sealed partial class SilGen {
             Branch(after, Emit(new EnumInst(resultType, resultType.CaseIndex("None"), null)));
 
             _current = after;
+            EndAll(borrows);
             return result;
         }
 

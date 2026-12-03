@@ -532,4 +532,35 @@ public sealed class OptionalAndUnionLoweringTests {
         Assert.Equal(10L + 100 + 35 + 1 + 2, Run(module, "total"));
         Assert.Contains("unwrapped a none", Assert.Throws<SilTrap>(() => Run(module, "missing")).Message);
     }
+
+    /// <summary>
+    ///     A mutating method called through '?.' is called on the optional's
+    ///     payload where it is (enum_payload_addr), as a store through '?.'
+    ///     is, so that what it changes stays in the optional (#487); a none
+    ///     is left alone.
+    /// </summary>
+    [Fact]
+    public void AMutatingCallThroughAChainChangesTheOptionalWhereItIs() {
+        var module = Lower(
+            """
+            struct Holder { var items: Int[>..]? = [] }
+            fn change(_ h: inout Holder) {
+                h.items?.append(1)
+            }
+            fn total() -> Int {
+                var h = Holder()
+                h.items?.append(5)
+                change(&h)
+                var empty: Int[>..]? = none
+                empty?.append(1)
+                return h.items!.count * 10 + h.items![1] + (empty == none ? 100 : 0)
+            }
+            """
+        );
+
+        var instructions = module.Functions.Single(static f => f.Name == "M.change").Blocks.SelectMany(static b => b.Instructions).ToList();
+        Assert.Contains(instructions, static i => i is EnumPayloadAddrInst);
+        Assert.DoesNotContain(instructions, static i => i is EnumInst { Payload: not null });
+        Assert.Equal(121L, Run(module, "total"));
+    }
 }

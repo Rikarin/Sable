@@ -231,6 +231,57 @@ public sealed class OptionalAndUnionTests {
             """
         );
 
+    /// <summary>
+    ///     A mutating method called through '?.' changes what the optional
+    ///     holds where it is (#487): on a local, through an inout parameter,
+    ///     through value fields after the '?.', on an element of an array of
+    ///     optionals, in generic code, and with a result; a none is left alone.
+    /// </summary>
+    [Fact]
+    public void AMutatingCallThroughAChainChangesTheOptionalWhereItIs() =>
+        Prints(
+            "1 1\n2 2\ntrue\n1 true\n2\n",
+            """
+            struct Inner {
+                var items: Int[>..] = []
+                mutating fn add(_ v: Int) -> Int {
+                    items.append(v)
+                    return items.count
+                }
+            }
+            struct Holder {
+                var items: Int[>..]? = []
+                var inner: Inner? = Inner()
+            }
+            fn change(_ h: inout Holder) {
+                h.items?.append(1)
+                h.inner?.items.append(1)
+            }
+            fn grow<T>(_ xs: inout T[>..]?, _ v: T) {
+                xs?.append(v)
+            }
+            """,
+            """
+                var h = Holder()
+                h.items?.append(5)
+                let added = h.inner?.add(7)
+                print("\(h.items!.count) \(added ?? -1)")
+                change(&h)
+                print("\(h.items!.count) \(h.inner!.items.count)")
+                var empty: Int[>..]? = none
+                empty?.append(1)
+                let gone = empty?.removeLast()
+                print(empty == none && gone == none)
+                var a: Inner?[>..] = [Inner(), none]
+                a[0]?.items.append(4)
+                a[1]?.items.append(4)
+                print("\(a[0]!.items.count) \(a[1] == none)")
+                var s: String[>..]? = ["a"]
+                grow(&s, "b")
+                print(s!.count)
+            """
+        );
+
     [Fact]
     public void ReachesATupleElementThroughAnOptional() =>
         Prints(

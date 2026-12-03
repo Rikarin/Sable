@@ -31,6 +31,7 @@ python3 -I tools/conformance/text/run.py data/bidi
 python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
 python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server
+python3 -I tools/conformance/grpc/run.py self | server <interop_client> | client <interop_server>
 ```
 
 A script builds the Sable program beside it (`answer.sb`, `stream.sb`), which
@@ -389,6 +390,21 @@ sable run tools/conformance/websocket/server.sb -- 9001
 fuzzingclient -s /config/fuzzingclient.json`, which writes to `reports/server`),
 and gives `report.py` the directory of its report, which reads `index.json`
 alone and tallies each case by its section.
+
+## grpc: gRPC's interoperability tests
+
+https://github.com/grpc/grpc/blob/master/doc/interop-test-descriptions.md
+(Apache-2.0) describes them; its test service is `grpc.testing.TestService`,
+which `grpc/interop.sb` declares in its own `@protobuf` source and serves.
+There is no data to download. `run.py self` runs interop.sb's client against
+its own server, which needs nothing more. `run.py server <interop_client>`
+runs another implementation's interop client against interop.sb's server, a
+case at a time, and `run.py client <interop_server>` interop.sb's client
+against another's server: those programs are built by whoever runs this from
+their own copy of gRPC (C++'s `bins/opt/interop_client`, grpc-go's
+`interop/client`...), without TLS, and are not run here. Loopback only. The
+cases are the fourteen the script lists: those of TLS, compression, OAuth and
+other credentials are not among them.
 
 ## toml: toml-test
 

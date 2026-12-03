@@ -1,0 +1,434 @@
+module Conformance.Grpc
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Grpc
+import Sable.Net.Http
+import Sable.Serialize.Protobuf
+import Sable.Text
+import Sable.Time
+import Sable.Web
+import Sable.Web.Grpc
+import Sable.Web.Server
+
+// gRPC's interoperability tests (grpc/doc/interop-test-descriptions.md),
+// the Sable side of either end: a server of grpc.testing.TestService that
+// another language's interop_client tests, and a client that runs a test
+// case against another's interop_server. run.py drives both.
+//
+//     sable run tools/conformance/grpc/interop.sb -- server 10000
+//     sable run tools/conformance/grpc/interop.sb -- client 127.0.0.1 10000 large_unary
+//
+// The messages and services are those of src/proto/grpc/testing's
+// empty.proto, messages.proto and test.proto that the test cases use.
+
+@protobuf(server: true, source: """
+    syntax = "proto3";
+    package grpc.testing;
+
+    message Empty {}
+
+    enum PayloadType {
+      COMPRESSABLE = 0;
+    }
+
+    message BoolValue {
+      bool value = 1;
+    }
+
+    message Payload {
+      PayloadType type = 1;
+      bytes body = 2;
+    }
+
+    message EchoStatus {
+      int32 code = 1;
+      string message = 2;
+    }
+
+    message SimpleRequest {
+      PayloadType response_type = 1;
+      int32 response_size = 2;
+      Payload payload = 3;
+      bool fill_username = 4;
+      bool fill_oauth_scope = 5;
+      BoolValue response_compressed = 6;
+      EchoStatus response_status = 7;
+      BoolValue expect_compressed = 8;
+      bool fill_server_id = 9;
+    }
+
+    message SimpleResponse {
+      Payload payload = 1;
+      string username = 2;
+      string oauth_scope = 3;
+      string server_id = 4;
+      string hostname = 6;
+    }
+
+    message StreamingInputCallRequest {
+      Payload payload = 1;
+      BoolValue expect_compressed = 2;
+    }
+
+    message StreamingInputCallResponse {
+      int32 aggregated_payload_size = 1;
+    }
+
+    message ResponseParameters {
+      int32 size = 1;
+      int32 interval_us = 2;
+      BoolValue compressed = 3;
+    }
+
+    message StreamingOutputCallRequest {
+      PayloadType response_type = 1;
+      repeated ResponseParameters response_parameters = 2;
+      Payload payload = 3;
+      EchoStatus response_status = 7;
+    }
+
+    message StreamingOutputCallResponse {
+      Payload payload = 1;
+    }
+
+    service TestService {
+      rpc EmptyCall(Empty) returns (Empty);
+      rpc UnaryCall(SimpleRequest) returns (SimpleResponse);
+      rpc CacheableUnaryCall(SimpleRequest) returns (SimpleResponse);
+      rpc StreamingOutputCall(StreamingOutputCallRequest) returns (stream StreamingOutputCallResponse);
+      rpc StreamingInputCall(stream StreamingInputCallRequest) returns (StreamingInputCallResponse);
+      rpc FullDuplexCall(stream StreamingOutputCallRequest) returns (stream StreamingOutputCallResponse);
+      rpc HalfDuplexCall(stream StreamingOutputCallRequest) returns (stream StreamingOutputCallResponse);
+      rpc UnimplementedCall(Empty) returns (Empty);
+    }
+
+    service UnimplementedService {
+      rpc UnimplementedCall(Empty) returns (Empty);
+    }
+    """)
+public enum Testing { }
+
+/// A payload of so many zero bytes.
+public fn zeros(_ size: Int) -> Testing.Payload {
+    var payload = Testing.Payload()
+    payload.body = U8[>..](repeating: 0, count: size)
+    return payload
+}
+
+// ---- The server ------------------------------------------------------------------
+
+/// The metadata the tests ask to be echoed: initial in the head, trailing
+/// in the trailers.
+fn echoMetadata(_ context: GrpcContext) {
+    if let initial = context.metadata["x-grpc-test-echo-initial"] {
+        context.responseHeaders.add("x-grpc-test-echo-initial", initial)
+    }
+
+    if let trailing = context.metadata["x-grpc-test-echo-trailing-bin"] {
+        context.responseTrailers.add("x-grpc-test-echo-trailing-bin", trailing)
+    }
+}
+
+/// The status the request asks the call to end with, thrown.
+fn failIfAsked(_ status: Testing.EchoStatus?) throws(GrpcStatus) {
+    if let asked = status, asked.code != 0 {
+        throw GrpcStatus(GrpcStatusCode(rawValue: Int(asked.code)), asked.message)
+    }
+}
+
+/// Each response a request of a stream asks for, after the wait it asks.
+fn respond(_ request: Testing.StreamingOutputCallRequest, _ responses: GrpcResponseWriter<Testing.StreamingOutputCallResponse>) async throws {
+    for parameters in request.responseParameters {
+        if parameters.intervalUs > 0 {
+            try await Task.sleep(nanoseconds: Int(parameters.intervalUs) * 1000)
+        }
+
+        var response = Testing.StreamingOutputCallResponse()
+        response.payload = zeros(Int(parameters.size))
+        try await responses.send(response)
+    }
+}
+
+struct TestServer: TestServiceService {
+    fn emptyCall(_ request: Testing.Empty, _ context: GrpcContext) async throws -> Testing.Empty {
+        echoMetadata(context)
+        return Testing.Empty()
+    }
+
+    fn unaryCall(_ request: Testing.SimpleRequest, _ context: GrpcContext) async throws -> Testing.SimpleResponse {
+        echoMetadata(context)
+        try failIfAsked(request.responseStatus)
+        var response = Testing.SimpleResponse()
+        response.payload = zeros(Int(request.responseSize))
+        return response
+    }
+
+    fn cacheableUnaryCall(_ request: Testing.SimpleRequest, _ context: GrpcContext) async throws -> Testing.SimpleResponse {
+        return try await unaryCall(request, context)
+    }
+
+    fn streamingOutputCall(_ request: Testing.StreamingOutputCallRequest, _ responses: GrpcResponseWriter<Testing.StreamingOutputCallResponse>, _ context: GrpcContext) async throws {
+        try failIfAsked(request.responseStatus)
+        try await respond(request, responses)
+    }
+
+    fn streamingInputCall(_ requests: GrpcRequests<Testing.StreamingInputCallRequest>, _ context: GrpcContext) async throws -> Testing.StreamingInputCallResponse {
+        var response = Testing.StreamingInputCallResponse()
+        for try await request in requests {
+            response.aggregatedPayloadSize += I32(request.payload?.body.count ?? 0)
+        }
+
+        return response
+    }
+
+    fn fullDuplexCall(_ requests: GrpcRequests<Testing.StreamingOutputCallRequest>, _ responses: GrpcResponseWriter<Testing.StreamingOutputCallResponse>, _ context: GrpcContext) async throws {
+        echoMetadata(context)
+        for try await request in requests {
+            try failIfAsked(request.responseStatus)
+            try await respond(request, responses)
+        }
+    }
+
+    fn halfDuplexCall(_ requests: GrpcRequests<Testing.StreamingOutputCallRequest>, _ responses: GrpcResponseWriter<Testing.StreamingOutputCallResponse>, _ context: GrpcContext) async throws {
+        var all: Testing.StreamingOutputCallRequest[>..] = []
+        for try await request in requests {
+            all.append(request)
+        }
+
+        for request in all {
+            try await respond(request, responses)
+        }
+    }
+
+    fn unimplementedCall(_ request: Testing.Empty, _ context: GrpcContext) async throws -> Testing.Empty {
+        throw GrpcStatus(.unimplemented, "UnimplementedCall is not implemented")
+    }
+}
+
+fn serve(_ port: Int) async throws {
+    let builder = WebApplication.builder()
+    builder.server.endpoints = [ServerEndpoint(SocketAddress(.v4Any, port: port))]
+    let app = try await builder.build()
+    app.mapGrpcService(TestServer())
+    try await app.run()
+}
+
+// ---- The client ------------------------------------------------------------------
+
+/// What a test case found wrong.
+struct Mismatch: Error {
+    let what: String
+
+    fn description() -> String {
+        return what
+    }
+}
+
+fn check(_ holds: Bool, _ what: String) throws(Mismatch) {
+    if !holds {
+        throw Mismatch(what: what)
+    }
+}
+
+fn output(_ sizes: Int[>..]) -> Testing.StreamingOutputCallRequest {
+    var request = Testing.StreamingOutputCallRequest()
+    for size in sizes {
+        var parameters = Testing.ResponseParameters()
+        parameters.size = I32(size)
+        request.responseParameters.append(parameters)
+    }
+
+    return request
+}
+
+fn payloadSize(_ response: Testing.StreamingOutputCallResponse?) -> Int {
+    return response?.payload?.body.count ?? -1
+}
+
+/// The status a call ended with, or none if it ended `ok`.
+fn failure(_ run: async () throws(GrpcStatus) -> ()) async -> GrpcStatus? {
+    do {
+        try await run()
+    } catch {
+        return error
+    }
+
+    return none
+}
+
+let specialMessage: String = "\t\ntest with whitespace\r\nand Unicode BMP \u{263A} and non-BMP \u{1F608}\t\n"
+
+fn runCase(_ name: String, _ client: Testing.TestServiceClient, _ channel: GrpcChannel) async throws {
+    match name {
+        case "empty_unary" => {
+            _ = try await client.emptyCall(Testing.Empty())
+        }
+        case "large_unary" => {
+            var request = Testing.SimpleRequest()
+            request.responseSize = 314159
+            request.payload = zeros(271828)
+            let response = try await client.unaryCall(request)
+            try check(response.payload?.body.count == 314159, "the response's payload is not 314159 bytes")
+        }
+        case "client_streaming" => {
+            let call = try await client.streamingInputCall()
+            for size in [27182, 8, 1828, 45904] {
+                var request = Testing.StreamingInputCallRequest()
+                request.payload = zeros(size)
+                try await call.send(request)
+            }
+
+            await call.complete()
+            let response = try await call.receive()
+            try check(response?.aggregatedPayloadSize == 74922, "the aggregated size is not 74922")
+        }
+        case "server_streaming" => {
+            let call = try await client.streamingOutputCall(output([31415, 9, 2653, 58979]))
+            var sizes: Int[>..] = []
+            while let response = try await call.receive() {
+                sizes.append(payloadSize(response))
+            }
+
+            try check(sizes == [31415, 9, 2653, 58979], "the sizes are \(sizes)")
+        }
+        case "ping_pong" => {
+            let call = try await client.fullDuplexCall()
+            for (asked, sent) in [(31415, 27182), (9, 8), (2653, 1828), (58979, 45904)] {
+                var request = output([asked])
+                request.payload = zeros(sent)
+                try await call.send(request)
+                try check(payloadSize(try await call.receive()) == asked, "a response is not \(asked) bytes")
+            }
+
+            await call.complete()
+            try check(try await call.receive() == none, "the server answered more")
+        }
+        case "empty_stream" => {
+            let call = try await client.fullDuplexCall()
+            await call.complete()
+            try check(try await call.receive() == none, "the server answered an empty stream")
+        }
+        case "status_code_and_message", "special_status_message" => {
+            let message = name == "status_code_and_message" ? "test status message" : specialMessage
+            var status = Testing.EchoStatus()
+            status.code = 2
+            status.message = message
+            var unary = Testing.SimpleRequest()
+            unary.responseStatus = status
+            let failed = await failure({ _ = try await client.unaryCall(unary) })
+            try check(failed == GrpcStatus(.unknown, message), "the unary call ended \(failed?.description() ?? "ok")")
+            if name == "status_code_and_message" {
+                var request = output([])
+                request.responseStatus = status
+                let call = try await client.fullDuplexCall()
+                try await call.send(request)
+                await call.complete()
+                let streamed = await failure({ _ = try await call.receive() })
+                try check(streamed == GrpcStatus(.unknown, message), "the stream ended \(streamed?.description() ?? "ok")")
+            }
+        }
+        case "custom_metadata" => {
+            var options = GrpcCallOptions()
+            options.metadata.add("x-grpc-test-echo-initial", "test_initial_metadata_value")
+            options.metadata.add("x-grpc-test-echo-trailing-bin", Base64.encode([0xAB, 0xAB, 0xAB]))
+            var request = Testing.SimpleRequest()
+            request.responseSize = 314159
+            request.payload = zeros(271828)
+            let call = try await GrpcCall<Testing.SimpleRequest, Testing.SimpleResponse>.start(channel, "/grpc.testing.TestService/UnaryCall", options: options)
+            try await call.send(request)
+            await call.complete()
+            _ = try await call.receive()
+            try check(try await call.receive() == none, "the server answered more")
+            try check(try await call.headers()["x-grpc-test-echo-initial"] == "test_initial_metadata_value", "the initial metadata was not echoed")
+            try check(call.trailers["x-grpc-test-echo-trailing-bin"] == "q6ur", "the trailing metadata was not echoed")
+        }
+        case "unimplemented_method" => {
+            let failed = await failure({ _ = try await client.unimplementedCall(Testing.Empty()) })
+            try check(failed?.code == .unimplemented, "the call ended \(failed?.description() ?? "ok")")
+        }
+        case "unimplemented_service" => {
+            let failed = await failure({
+                _ = try await GrpcCall<Testing.Empty, Testing.Empty>.unary(channel, "/grpc.testing.UnimplementedService/UnimplementedCall", Testing.Empty())
+            })
+            try check(failed?.code == .unimplemented, "the call ended \(failed?.description() ?? "ok")")
+        }
+        case "cancel_after_begin" => {
+            let call = try await client.streamingInputCall()
+            call.cancel()
+            let failed = await failure({ _ = try await call.receive() })
+            try check(failed?.code == .cancelled, "the call ended \(failed?.description() ?? "ok")")
+        }
+        case "cancel_after_first_response" => {
+            let call = try await client.fullDuplexCall()
+            var request = output([31415])
+            request.payload = zeros(27182)
+            try await call.send(request)
+            try check(payloadSize(try await call.receive()) == 31415, "the first response is not 31415 bytes")
+            call.cancel()
+            let failed = await failure({ _ = try await call.receive() })
+            try check(failed?.code == .cancelled, "the call ended \(failed?.description() ?? "ok")")
+        }
+        case "timeout_on_sleeping_server" => {
+            let call = try await client.fullDuplexCall(options: GrpcCallOptions(timeout: .milliseconds(1)))
+            var request = Testing.StreamingOutputCallRequest()
+            request.payload = zeros(27182)
+            _ = await failure({ try await call.send(request) })
+            let failed = await failure({ _ = try await call.receive() })
+            try check(failed?.code == .deadlineExceeded, "the call ended \(failed?.description() ?? "ok")")
+        }
+        case _ => {
+            throw Mismatch(what: "no test case '\(name)'")
+        }
+    }
+}
+
+/// The cases the client runs, in the order run.py asks for them.
+let clientCases: String[>..] = [
+    "empty_unary", "large_unary", "client_streaming", "server_streaming", "ping_pong", "empty_stream", "status_code_and_message",
+    "special_status_message", "custom_metadata", "unimplemented_method", "unimplemented_service", "cancel_after_begin",
+    "cancel_after_first_response", "timeout_on_sleeping_server",
+]
+
+/// Each case run against the server, a line each: "ok <case>" or
+/// "failed <case>: <why>".
+fn runClient(_ host: String, _ port: Int, _ cases: String[>..]) async -> Bool {
+    var options = GrpcChannelOptions()
+    options.connection.useEnvironmentProxy = false
+    let channel = try! GrpcChannel("http://\(host):\(port)", options: options)
+    let client = Testing.TestServiceClient(channel)
+    var passed = true
+    for name in cases {
+        do {
+            try await runCase(name, client, channel)
+            print("ok \(name)")
+        } catch {
+            print("failed \(name): \(error)")
+            passed = false
+        }
+    }
+
+    channel.close()
+    return passed
+}
+
+fn main() async throws {
+    let arguments = Environment.arguments()
+    if arguments.count >= 2 && arguments[0] == "server" {
+        try await serve(try Int.parse(arguments[1]))
+        return
+    }
+
+    if arguments.count >= 3 && arguments[0] == "client" {
+        let cases = arguments.count > 3 ? arguments[3...].toArray() : clientCases
+        if !(await runClient(arguments[1], try Int.parse(arguments[2]), cases)) {
+            Runtime.exit(1)
+        }
+
+        return
+    }
+
+    print("interop.sb server <port> | client <host> <port> [case ...]")
+    Runtime.exit(2)
+}

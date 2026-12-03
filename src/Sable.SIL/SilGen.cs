@@ -4626,7 +4626,9 @@ public sealed partial class SilGen {
                     }
                 }
 
-                current.Append(new BranchInst(joined, [current.Append(new EnumInst(optional, some, produced))]));
+                // 'Void?' carries nothing: what the box held is not given to it.
+                var carried = optional.Cases[some].Payload is null ? null : produced;
+                current.Append(new BranchInst(joined, [current.Append(new EnumInst(optional, some, carried))]));
             }
         }
 

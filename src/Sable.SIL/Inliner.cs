@@ -549,6 +549,11 @@ public sealed class Inliner : ISilPass {
             if (apply.HasResult) {
                 var result = rest.AddArgument(apply.Type);
                 Uses.Replace(caller, apply, result);
+            } else if (apply.Type == SilType.Unit) {
+                // A call that gives '()' may still be stored: the rest is given a '()' of its own.
+                var unit = new TupleInst(new TupleType([])) { Location = apply.Location, Block = rest };
+                rest.Instructions.Insert(0, unit);
+                Uses.Replace(caller, apply, unit);
             }
         }
 

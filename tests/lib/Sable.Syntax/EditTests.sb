@@ -1,0 +1,166 @@
+module EditTests
+
+// Many edits of a tree in one rebuild, annotations, and finding a node again
+// after edits (tracking), over Calc.
+
+import CalcSyntax
+import Sable.Syntax
+import Sable.Testing
+
+fn program(_ text: String) -> SyntaxNode {
+    return CalcParser.parse(text).root
+}
+
+fn statements(_ root: SyntaxNode) -> SyntaxNode[>..] {
+    return require(ProgramSyntax.cast(root)).statements.map({ $0.node })
+}
+
+fn name(_ text: String, _ leading: String = "") -> GreenNode {
+    let trivia: GreenNode[>..] = leading.isEmpty ? [] : [GreenNode.trivia(CalcKind.Space.raw, leading)]
+    return GreenNode.token(CalcKind.Name.raw, text, leading: trivia)
+}
+
+@test
+fn manyNodesAreReplacedInOneRebuild() {
+    let root = program("x = a + a * b; print a; y = f(a);")
+    let references = root.descendantNodes().filter({ ReferenceSyntax.cast($0)?.name.text == "a" })
+    assertEqual(references.count, 4)
+    let made = root.replacing(nodes: references, with: { (old, _) in
+        ReferenceSyntax.make(name: name("z", old.fullText.hasPrefix(" ") ? " " : ""))
+    })
+
+    assertEqual(made.fullText, "x = z + z * b; print z; y = f(z);")
+    // One at a time comes to the same.
+    var one = root
+    for reference in references {
+        let again = require(one.node(covering: reference.span))
+        one = again.replacing(with: ReferenceSyntax.make(name: name("z", reference.fullText.hasPrefix(" ") ? " " : ""))).root
+    }
+
+    assertEqual(one.fullText, made.fullText)
+}
+
+@test
+fn aNodeInAReplacedOneIsReplacedFirst() {
+    let root = program("x = (1 + 2);")
+    let group = require(root.descendantNodes().first(where: { $0.kind == CalcKind.Group.raw }))
+    let one = require(root.descendantNodes().first(where: { $0.text == "1" }))
+    var seen = ""
+    let made = root.replacing(nodes: [group, one], with: { (old, inner) in
+        if old.kind == CalcKind.Group.raw {
+            seen = inner.fullText
+            return require(GroupSyntax.cast(SyntaxNode(inner))).inner.node.green
+        }
+
+        return LiteralSyntax.make(value: GreenNode.token(CalcKind.Number.raw, "10"))
+    })
+
+    assertEqual(seen, " (10 + 2)")
+    assertEqual(made.fullText, "x =10 + 2;")
+}
+
+@test
+fn tokensAndTriviaAreReplaced() {
+    let root = program("x = 1; # a\nprint x; # b\n")
+    let semicolons = root.descendantTokens().filter({ $0.kind == CalcKind.Semicolon.raw })
+    let made = root.replacing(tokens: semicolons, with: { (_, token) in token.withTrivia(leading: [GreenNode.trivia(CalcKind.Space.raw, " ")], trailing: []) })
+    assertEqual(made.fullText, "x = 1 ; # a\nprint x ; # b\n")
+    let comments = root.descendantTrivia().filter({ $0.kind == CalcKind.Comment.raw })
+    assertEqual(root.replacing(trivia: comments, with: { _ in none }).fullText, "x = 1; \nprint x; \n")
+    let first = comments[0]
+    assertEqual(root.replacing(trivia: [first], with: { GreenNode.trivia($0.kind, "# one") }).fullText, "x = 1; # one\nprint x; # b\n")
+}
+
+@test
+fn statementsAreInsertedAndRemoved() {
+    let root = program("a = 1;\nb = 2;")
+    let b = statements(root)[1]
+    let c = AssignmentSyntax.make(name: name("c", "\n"), equals: GreenNode.token(CalcKind.Equals.raw, "="), value: LiteralSyntax.make(value: GreenNode.token(CalcKind.Number.raw, "3")))
+    assertEqual(root.inserting([c], before: b).fullText, "a = 1;\nc=3;\nb = 2;")
+    assertEqual(root.inserting([c, c], after: b).fullText, "a = 1;\nb = 2;\nc=3;\nc=3;")
+    let a = statements(root)[0]
+    assertEqual(root.removing([a]).fullText, "\nb = 2;")
+    assertEqual(root.removing([a, b]).fullText, "")
+    assertEqual(root.removing([b]).fullText, "a = 1;")
+    assertEqual(root.removing([b], keeping: .LeadingTrivia).fullText, "a = 1;\n")
+}
+
+@test
+fn removedTriviaGoesToTheTokenAfterOrBefore() {
+    let root = program("# head\na = 1; # tail\nb = 2;")
+    let a = statements(root)[0]
+    assertEqual(root.removing([a], keeping: .ExteriorTrivia).fullText, "# head\n # tail\nb = 2;")
+    // At the end, to the token before: here the end of the text's token is
+    // after, so the trivia stays at the end.
+    let b = statements(root)[1]
+    assertEqual(root.removing([b], keeping: .LeadingTrivia).fullText, "# head\na = 1; # tail\n")
+}
+
+@test(arguments: [
+    (0, "x = f( 2, 3);"),
+    (1, "x = f(1, 3);"),
+    (2, "x = f(1, 2);"),
+])
+fn anArgumentIsRemovedWithItsSeparator(_ index: Int, _ expected: String) {
+    let root = program("x = f(1, 2, 3);")
+    let call = require(root.descendantNodes().first(where: { $0.kind == CalcKind.Call.raw }))
+    let argument = require(CallSyntax.cast(call)).arguments[index].node
+    assertEqual(root.removing([argument]).fullText, expected)
+}
+
+@test
+fn anArgumentIsInsertedWithASeparator() {
+    let root = program("x = f(1, 3);")
+    let call = require(CallSyntax.cast(require(root.descendantNodes().first(where: { $0.kind == CalcKind.Call.raw }))))
+    let two = LiteralSyntax.make(value: GreenNode.token(CalcKind.Number.raw, "2", leading: [GreenNode.trivia(CalcKind.Space.raw, " ")]))
+    assertEqual(root.inserting([two], before: call.arguments[1].node).fullText, "x = f(1, 2, 3);")
+    assertEqual(root.inserting([two], after: call.arguments[1].node).fullText, "x = f(1, 3, 2);")
+    assertEqual(root.inserting([two], after: call.arguments[0].node).fullText, "x = f(1, 2, 3);")
+}
+
+@test
+fn trackedNodesAreFoundAfterEdits() {
+    let root = program("a = 1; b = 2; c = 3;")
+    let all = statements(root)
+    let tracked = root.tracking([all[1], all[2]])
+    assertEqual(tracked.fullText, root.fullText)
+    let b = require(tracked.currentNode(of: all[1]))
+    assertEqual(b.text, "b = 2;")
+    // Edit before them, then take one out: each is found where it went.
+    let inserted = tracked.inserting([AssignmentSyntax.make(name: name("z"), value: LiteralSyntax.make(value: GreenNode.token(CalcKind.Number.raw, "0")))], before: require(tracked.currentNode(of: all[1])))
+    assertEqual(inserted.fullText, "a = 1;z=0; b = 2; c = 3;")
+    assertEqual(require(inserted.currentNode(of: all[2])).text, "c = 3;")
+    let removed = inserted.removing([require(inserted.currentNode(of: all[1]))])
+    expect(removed.currentNode(of: all[1]) == none, "a node taken out is not found")
+    assertEqual(require(removed.currentNode(of: all[2])).position, 10)
+    assertEqual(removed.currentNodes(of: all[2]).count, 1)
+    expect(removed.currentNode(of: all[0]) == none, "an untracked node is not found")
+}
+
+@test
+fn annotationsAreKeptByAReparseAndIgnoredByEquivalence() {
+    let mark = SyntaxAnnotation("Keep", "b")
+    let tree = CalcParser.parse("a = 1 + 1;\nb = 2;\n")
+    let b = statements(tree.root)[1]
+    let annotated = tree.root.replacing(nodes: [b], with: { (_, made) in made.withAnnotations([mark]) })
+    expect(annotated.green.isEquivalent(to: tree.root.green), "annotations are not what a tree is")
+    assertEqual(annotated.annotatedNodes(mark).map({ $0.text }), ["b = 2;"])
+    expect(annotated.green.containsAnnotations && !annotated.green.hasAnnotation(mark))
+    let old = SyntaxTree(tree.text, annotated.green)
+    let (reparsed, parser) = CalcParser.reparse(old, [TextChange(TextSpan(start: 4, length: 1), "7")])
+    expect(parser.reused > 0)
+    assertEqual(reparsed.root.fullText, "a = 7 + 1;\nb = 2;\n")
+    assertEqual(reparsed.root.annotatedNodes(mark).map({ $0.text }), ["b = 2;"])
+    let first = require(reparsed.root.annotatedNodes(mark).first)
+    assertEqual(first.annotations, [mark])
+    expect(first.green.withoutAnnotations([mark]).annotations.isEmpty)
+    expect(first.green.withoutAnnotations([SyntaxAnnotation("Other")]) === first.green)
+    expect(first.green.withAnnotations([mark]).annotations.count == 1, "a mark is not put on twice")
+    // A token's annotation.
+    let token = GreenNode.token(CalcKind.Name.raw, "q").withAnnotations([mark])
+    let withToken = SyntaxNode(ReferenceSyntax.make(name: token))
+    assertEqual(withToken.annotatedTokens(mark).map({ $0.text }), ["q"])
+    // Kept as the token's trivia changes, and through a rewrite of its node.
+    expect(token.withTrivia(leading: [GreenNode.trivia(CalcKind.Space.raw, " ")], trailing: []).hasAnnotation(mark))
+    expect(withToken.green.adding(diagnostics: []).containsAnnotations)
+}

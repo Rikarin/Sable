@@ -46,6 +46,33 @@ public sealed class SyntaxGeneratorTests {
             }
             """));
 
+    [Fact]
+    public void FixedTokensBodiesARewriterAndWithsAreWritten() =>
+        Assert.Equal("", Errors("""
+            @syntax
+            public union Mini {
+                Word
+                @text(",") Comma
+                @text("{") Open
+                @tokens(comma: "Comma") Pair(first: SyntaxToken, comma: SyntaxToken, second: SyntaxToken?)
+                @tokens(open: "Open") @body("inner") Block(open: SyntaxToken, inner: PairSyntax?)
+            }
+
+            struct Swap: MiniRewriter {
+                mutating fn visit(_ node: PairSyntax) -> GreenNode? {
+                    return node.withFirst(GreenNode.token(MiniKind.Word.raw, "b")).node.green
+                }
+            }
+
+            fn use() -> Bool {
+                let pair = PairSyntax.make(first: GreenNode.token(MiniKind.Word.raw, "a"), second: none)
+                let block = SyntaxNode(BlockSyntax.make(inner: pair))
+                var swap = Swap()
+                return MiniKind.Comma.text == "," && MiniKind.isBody(MiniKind.Block.raw, slot: 1)
+                    && swap.rewritten(block).fullText == "{b,"
+            }
+            """));
+
     [Theory]
     [InlineData("@syntax\nstruct S { }", "6:8 syntax: '@syntax' describes a language by a union of its kinds; 'S' is a struct")]
     [InlineData("@syntax\nunion U<T> { A(x: SyntaxToken) }", "'@syntax' is put on a union at the top of a file, with no generic parameters")]
@@ -67,5 +94,14 @@ public sealed class SyntaxGeneratorTests {
     [InlineData("@syntax\nunion U { @base B(x: SyntaxToken)\n @category(\"B\") A(y: SyntaxToken) }", "'A' is a 'B', so it has the slot 'x: SyntaxToken'")]
     [InlineData("@syntax\nunion U { @base B(x: SyntaxToken)\n @category(\"B\") A(x: SyntaxToken?) }", "'A' is a 'B', so it has the slot 'x: SyntaxToken'")]
     [InlineData("@syntax\nunion U { @category(\"A\") A(x: SyntaxToken) }", "the category 'A' and a kind of node would both be 'ASyntax'")]
+    [InlineData("@syntax\nunion U { @text(\"x\") A(x: SyntaxToken) }", "'@text' gives a kind of token the one text its tokens have, as a string; 'A' is a node")]
+    [InlineData("@syntax\nunion U { @text A }", "'@text' gives a kind of token the one text its tokens have, as a string; 'A' is given no string")]
+    [InlineData("@syntax\nunion U { B\n @tokens(\"B\") A(x: SyntaxToken) }", "'@tokens' names a slot and the kinds it holds")]
+    [InlineData("@syntax\nunion U { B\n @tokens(y: \"B\") A(x: SyntaxToken) }", "'@tokens' names the slot 'y', which 'A' does not have")]
+    [InlineData("@syntax\nunion U { B\n @tokens(x: \"C\") A(x: SyntaxToken) }", "'@tokens' gives 'x' of 'A' the kind 'C', which 'U' does not have")]
+    [InlineData("@syntax\nunion U { @trivia B\n @tokens(x: \"B\") A(x: SyntaxToken) }", "'@tokens' gives 'x' of 'A' the kind 'B', which is not a kind of token")]
+    [InlineData("@syntax\nunion U { B\n @tokens(x: \"B\") A(x: SyntaxTokenList) }", "'@tokens' names the kinds of a token slot; 'x' of 'A' is not one")]
+    [InlineData("@syntax\nunion U { @body(\"y\") A(x: SyntaxToken) }", "'@body' names the slot 'y', which 'A' does not have")]
+    [InlineData("@syntax\nunion U { @body(y) A(x: SyntaxToken) }", "'@body' takes the body slots' names as strings")]
     public void WhatCannotBeWrittenIsSaid(string source, string message) => Assert.Contains(message, Errors(source));
 }

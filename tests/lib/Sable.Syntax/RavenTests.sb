@@ -117,3 +117,66 @@ fn aRavenVisitorSeesEachKindOfAView() {
     assertEqual(counter.unary, 1)
     assertEqual(counter.declarations, 1)
 }
+
+// Every name 'a' renamed: a RavenRewriter over the identifiers.
+struct Renamer: RavenRewriter {
+    let from: String
+    let to: String
+
+    mutating fn visit(_ node: IdentifierNameSyntax) -> GreenNode? {
+        if node.identifier.text != from {
+            return node.node.green
+        }
+
+        let old = node.identifier.green
+        return IdentifierNameSyntax.make(identifier: GreenNode.token(RavenKind.IdentifierToken.raw, to, leading: old.leadingTrivia, trailing: old.trailingTrivia))
+    }
+}
+
+@test
+fn aRavenRewriterRenames() {
+    var renamer = Renamer(from: "a", to: "alpha")
+    let root = renamer.rewritten(field())
+    assertEqual(root.fullText, "static const x: float = -alpha.b")
+    var nothing = Renamer(from: "q", to: "r")
+    let same = field()
+    expect(nothing.rewritten(same).green === same.green, "a rewrite of nothing keeps the tree")
+}
+
+fn accessor(_ statement: RavenKind, _ keyword: String, _ space: String) -> GreenNode {
+    let item = match statement {
+        case .BreakStatement => BreakStatementSyntax.make(attributeLists: GreenNode.list([]), keyword: token(.BreakKeyword, keyword))
+        default              => ContinueStatementSyntax.make(attributeLists: GreenNode.list([]), keyword: token(.ContinueKeyword, keyword))
+    }
+
+    let block = BlockSyntax.make(attributeLists: GreenNode.list([]), openBraceToken: GreenNode.token(RavenKind.OpenBraceToken.raw, "{", trailing: [GreenNode.trivia(RavenKind.WhitespaceTrivia.raw, space)]), statements: GreenNode.list([item]), closeBraceToken: token(.CloseBraceToken, "}"))
+    return AccessorDeclarationSyntax.make(.GetAccessorDeclaration, attributeLists: GreenNode.list([]), keyword: token(.GetKeyword, "get", true), body: block, expressionBody: none)
+}
+
+@test
+fn topLevelEquivalenceDoesNotLookIntoBodies() {
+    let breaking = accessor(.BreakStatement, "break", " ")
+    let continuing = accessor(.ContinueStatement, "continue", "  ")
+    expect(!breaking.isEquivalent(to: continuing), "the bodies differ")
+    expect(breaking.isEquivalent(to: continuing, topLevel: RavenKind.isBody))
+    let bodiless = AccessorDeclarationSyntax.make(.GetAccessorDeclaration, attributeLists: GreenNode.list([]), keyword: token(.GetKeyword, "get", true), body: none, expressionBody: none)
+    expect(!breaking.isEquivalent(to: bodiless, topLevel: RavenKind.isBody), "a body there and one not")
+    let setter = AccessorDeclarationSyntax.make(.SetAccessorDeclaration, attributeLists: GreenNode.list([]), keyword: token(.SetKeyword, "set", true), body: none, expressionBody: none)
+    expect(!setter.isEquivalent(to: bodiless, topLevel: RavenKind.isBody), "the kind differs")
+    expect(RavenKind.isBody(RavenKind.MethodDeclaration.raw, slot: 9) && !RavenKind.isBody(RavenKind.MethodDeclaration.raw, slot: 3))
+    expect(!RavenKind.isBody(GreenNode.listKind, slot: 0))
+    assertEqual(RavenKind.OpenParenToken.text, "(")
+    assertEqual(ParenthesizedExpressionSyntax.make(expression: name("a")).fullText, "(a)")
+}
+
+@test
+fn aRavenFieldIsEditedInOneBatch() {
+    let root = field()
+    let member = require(MemberDeclarationSyntax.cast(root))
+    // 'const' made 'static' too, then every name renamed, in one rebuild.
+    let made = root.inserting(tokens: [token(.ReadOnlyKeyword, "readonly", true)], after: member.modifiers[0])
+    assertEqual(made.fullText, "static readonly const x: float = -a.b")
+    let names = made.descendantTokens().filter({ $0.kind == RavenKind.IdentifierToken.raw && $0.text != "x" })
+    let renamed = made.replacing(tokens: names, with: { (old, _) in token(.IdentifierToken, old.text + old.text) })
+    assertEqual(renamed.fullText, "static readonly const x: float = -aa.bb")
+}

@@ -16,6 +16,13 @@ import Sable.Text
 // - '@category("...")' puts a case in categories, a '@base' case too: a
 //   category in a category, whose nodes are the outer one's as well. A
 //   category with no '@base' case is named by '@category' alone.
+// - '@text("(")' on a kind of token is the text every token of it has
+//   ('LKind.text').
+// - '@tokens(open: "OpenParen", op: "Plus|Star")' on a kind of node names the
+//   kinds of token a token slot may hold: 'make' checks them, and gives a slot
+//   of one kind with a '@text' its token by default.
+// - '@body("block")' names a node's slots that are bodies, which top-level
+//   equivalence does not look into ('LKind.isBody').
 //
 // A slot's type is 'SyntaxToken', a view ('<Case>Syntax' of a kind of node
 // or of a category), 'SyntaxList<View>', 'SeparatedSyntaxList<View>' or
@@ -24,8 +31,9 @@ import Sable.Text
 // For a union 'L' it writes 'LKind', the kinds' enum; a struct for each node
 // case and each category, a SyntaxView with an accessor for each slot, an
 // 'as' for each category it is in, and, for a node case, a 'make' that builds
-// the green node; and 'LVisitor', which walks a tree.
-@generator("syntax", members: ["base", "category", "kinds", "trivia"])
+// the green node and a 'with' for each slot; 'LVisitor', which walks a tree;
+// and 'LRewriter', which makes one again.
+@generator("syntax", members: ["base", "body", "category", "kinds", "text", "tokens", "trivia"])
 fn syntax(_ declaration: Declaration, into output: inout Output) {
     let name = declaration.qualifiedName
     if declaration.keyword != "union" {
@@ -69,6 +77,37 @@ fn syntax(_ declaration: Declaration, into output: inout Output) {
             }
         }
 
+        if let text = c.attribute(named: "text") {
+            if entry.isNode || text.arguments.count != 1 || text.arguments[0].string == none {
+                output.error("'@text' gives a kind of token the one text its tokens have, as a string; '\(c.name)' \(entry.isNode ? "is a node" : "is given no string")", at: c.location)
+                wrong = true
+            } else {
+                entry.text = text.arguments[0].string
+            }
+        }
+
+        if let tokens = c.attribute(named: "tokens") {
+            for argument in tokens.arguments {
+                if argument.label.isEmpty || argument.string == none {
+                    output.error("'@tokens' names a slot and the kinds it holds: 'slot: \"A|B\"'", at: c.location)
+                    wrong = true
+                } else {
+                    entry.fixed.append((argument.label, argument.string!.split(separator: '|').map({ $0.trimmed() })))
+                }
+            }
+        }
+
+        if let body = c.attribute(named: "body") {
+            for argument in body.arguments {
+                if let text = argument.string {
+                    entry.bodies.append(text)
+                } else {
+                    output.error("'@body' takes the body slots' names as strings", at: c.location)
+                    wrong = true
+                }
+            }
+        }
+
         if entry.isTrivia && entry.isNode {
             output.error("'@trivia' is a kind of trivia, which has no slots; '\(c.name)' has them", at: c.location)
             wrong = true
@@ -108,6 +147,20 @@ fn syntax(_ declaration: Declaration, into output: inout Output) {
                 wrong = true
             } else {
                 entry.slots.append(Slot(name: field.name, type: field.type.trimmed()))
+            }
+        }
+
+        for (slot, _) in entry.fixed {
+            if !entry.slots.contains(where: { $0.name == slot }) {
+                output.error("'@tokens' names the slot '\(slot)', which '\(c.name)' does not have", at: c.location)
+                wrong = true
+            }
+        }
+
+        for slot in entry.bodies {
+            if !entry.slots.contains(where: { $0.name == slot }) {
+                output.error("'@body' names the slot '\(slot)', which '\(c.name)' does not have", at: c.location)
+                wrong = true
             }
         }
 
@@ -192,6 +245,32 @@ fn syntax(_ declaration: Declaration, into output: inout Output) {
             }
 
             language.entries[i].slots[j].shape = shape
+            for (name, kinds) in language.entries[i].fixed {
+                if name != slot.name {
+                    continue
+                }
+
+                if shape.form != "token" {
+                    output.error("'@tokens' names the kinds of a token slot; '\(slot.name)' of '\(language.entries[i].name)' is not one", at: declaration.location)
+                    wrong = true
+                }
+
+                for kind in kinds {
+                    guard let found = language.kinds.first(where: { $0.name == kind }) else {
+                        output.error("'@tokens' gives '\(slot.name)' of '\(language.entries[i].name)' the kind '\(kind)', which '\(language.name)' does not have", at: declaration.location)
+                        wrong = true
+                        continue
+                    }
+
+                    let entry = language.entries[found.entry]
+                    if entry.isNode || entry.isTrivia {
+                        output.error("'@tokens' gives '\(slot.name)' of '\(language.entries[i].name)' the kind '\(kind)', which is not a kind of token", at: declaration.location)
+                        wrong = true
+                    }
+                }
+
+                language.entries[i].slots[j].kinds = kinds
+            }
         }
     }
 
@@ -236,6 +315,7 @@ fn syntax(_ declaration: Declaration, into output: inout Output) {
     }
 
     writer.writeVisitor()
+    writer.writeRewriter()
     output.add(file: "\(name).syntax.sb", writer.text.build())
 }
 
@@ -300,6 +380,9 @@ struct Slot {
     var name: String
     var type: String
     var shape: SlotShape = SlotShape(form: "", view: "", isOptional: false)
+
+    // The kinds a token slot may hold ('@tokens'), or none for any.
+    var kinds: String[>..] = []
 }
 
 // A case of the union: a kind of token or trivia, a node's view and its
@@ -312,6 +395,13 @@ struct Entry {
     var kinds: String[>..] = []
     var categories: String[>..] = []
     var slots: Slot[>..] = []
+
+    // A kind of token's one text ('@text').
+    var text: String? = none
+
+    // The token slots' kinds ('@tokens') and the body slots ('@body').
+    var fixed: (String, String[>..])[>..] = []
+    var bodies: String[>..] = []
 
     var view: String => name + "Syntax"
 
@@ -371,6 +461,17 @@ struct Language {
         for category in categories {
             if category.name == name {
                 return category
+            }
+        }
+
+        return none
+    }
+
+    // The '@text' of a kind of token, by its name.
+    fn text(of kind: String) -> String? {
+        for each in kinds {
+            if each.name == kind {
+                return entries[each.entry].text
             }
         }
 
@@ -480,6 +581,40 @@ let reserved: String[>..] = [
     "using", "var", "weak", "where", "while", "yield",
 ]
 
+// A name with its first letter in capitals, without the backquotes a
+// reserved word is written in: 'withOpen' of 'open', 'withIn' of '`in`'.
+fn capitalized(_ name: String) -> String {
+    var first = true
+    var all = ""
+    for c in name {
+        if c == '`' {
+            continue
+        }
+
+        all += first ? c.uppercased() : "\(c)"
+        first = false
+    }
+
+    return all
+}
+
+// A string literal of the text.
+fn quoted(_ text: String) -> String {
+    var all = "\""
+    for c in text {
+        all += match c {
+            case '"'  => "\\\""
+            case '\\' => "\\\\"
+            case '\n' => "\\n"
+            case '\r' => "\\r"
+            case '\t' => "\\t"
+            default   => "\(c)"
+        }
+    }
+
+    return all + "\""
+}
+
 fn word(_ name: String) -> String {
     return reserved.contains(name) ? "`\(name)`" : name
 }
@@ -562,7 +697,77 @@ struct SyntaxWriter {
         writeTest("isToken", "a kind of token", tokens)
         writeTest("isTrivia", "a kind of trivia", trivia)
         writeTest("isNode", "a kind of node", nodes)
+        writeText()
+        writeBodies()
         line("}")
+        line("")
+    }
+
+    // 'text': each '@text' kind's text.
+    fn writeText() {
+        let a = language.access
+        var cases: (String, String)[>..] = []
+        for kind in language.kinds {
+            if let text = language.entries[kind.entry].text {
+                cases.append((kind.name, text))
+            }
+        }
+
+        line("    /// The text every token of the kind has, or none for a kind whose")
+        line("    /// tokens' texts vary.")
+        if cases.isEmpty {
+            line("    \(a)var text: String? => none")
+        } else {
+            line("    \(a)var text: String? {")
+            line("        get {")
+            line("            return match self {")
+            for (name, text) in cases {
+                line("                case .\(name) => \(quoted(text))")
+            }
+
+            line("                default => none")
+            line("            }")
+            line("        }")
+            line("    }")
+        }
+
+        line("")
+    }
+
+    // 'isBody': the '@body' slots of each kind of node.
+    fn writeBodies() {
+        let a = language.access
+        line("    /// Whether a slot of a node of that kind is a body, which top-level")
+        line("    /// equivalence (`GreenNode.isEquivalent(to:topLevel:)`) does not look into.")
+        line("    \(a)static fn isBody(_ kind: U16, slot: Int) -> Bool {")
+        var groups: (String[>..], Int[>..])[>..] = []
+        for entry in language.entries {
+            if !entry.isNode || entry.isBase || entry.bodies.isEmpty {
+                continue
+            }
+
+            groups.append((entry.kinds, entry.bodies.map({ entry.index(ofSlot: $0) })))
+        }
+
+        if groups.isEmpty {
+            line("        return false")
+        } else {
+            line("        guard let of = \(language.kindType).of(kind) else {")
+            line("            return false")
+            line("        }")
+            line("")
+            line("        return match of {")
+            for (kinds, slots) in groups {
+                let cases = kinds.map({ "." + $0 }).joined(separator: ", ")
+                let test = slots.map({ "slot == \($0)" }).joined(separator: " || ")
+                line("            case \(cases) => \(test)")
+            }
+
+            line("            default => false")
+            line("        }")
+        }
+
+        line("    }")
         line("")
     }
 
@@ -670,7 +875,14 @@ struct SyntaxWriter {
 
         for slot in entry.slots {
             let optional = slot.shape.isOptional ? "?" : ""
-            parameters.append("\(word(slot.name)): GreenNode\(optional)")
+            var given = ""
+            if slot.kinds.count == 1 && !slot.shape.isOptional {
+                if let text = language.text(of: slot.kinds[0]) {
+                    given = " = GreenNode.token(\(k).\(slot.kinds[0]).raw, \(quoted(text)))"
+                }
+            }
+
+            parameters.append("\(word(slot.name)): GreenNode\(optional)\(given)")
         }
 
         parameters.append("diagnostics: SyntaxDiagnostic[>..] = []")
@@ -693,12 +905,20 @@ struct SyntaxWriter {
                 default      => "a list"
             }
 
+            let subject = slot.shape.isOptional ? "given" : name
+            var test = check(slot.shape.form, subject)
+            var said = what
+            if !slot.kinds.isEmpty {
+                test = test + " && (" + slot.kinds.map({ "\(subject).kind == \(k).\($0).raw" }).joined(separator: " || ") + ")"
+                said = "a token of " + slot.kinds.map({ "'\($0)'" }).joined(separator: " or ")
+            }
+
             if slot.shape.isOptional {
                 line("        if let given = \(name) {")
-                line("            precondition(\(check(slot.shape.form, "given")), \"'\(slot.name)' of a '\(entry.name)' is \(what)\")")
+                line("            precondition(\(test), \"'\(slot.name)' of a '\(entry.name)' is \(said)\")")
                 line("        }")
             } else {
-                line("        precondition(\(check(slot.shape.form, name)), \"'\(slot.name)' of a '\(entry.name)' is \(what)\")")
+                line("        precondition(\(test), \"'\(slot.name)' of a '\(entry.name)' is \(said)\")")
             }
 
             line("        slots.append(\(name))")
@@ -707,6 +927,26 @@ struct SyntaxWriter {
         let kind = entry.hasKinds ? "kind" : "\(k).\(entry.name)"
         line("        return GreenNode.node(\(kind).raw, slots, diagnostics: diagnostics)")
         line("    }")
+        // A 'with' for each slot: the view in the tree made again.
+        for (i, slot) in entry.slots.enumerated() {
+            let optional = slot.shape.isOptional ? "?" : ""
+            let name = word(slot.name)
+            line("")
+            line("    /// The same node with another '\(slot.name)', in its new tree: the nodes it is")
+            line("    /// in are made again, the rest shared.")
+            line("    \(a)fn with\(capitalized(slot.name))(_ \(name): GreenNode\(optional)) -> \(view) {")
+            if slot.shape.isOptional {
+                line("        if let given = \(name) {")
+                line("            precondition(\(check(slot.shape.form, "given")), \"'\(slot.name)' of a '\(entry.name)' is of its slot's shape\")")
+                line("        }")
+            } else {
+                line("        precondition(\(check(slot.shape.form, name)), \"'\(slot.name)' of a '\(entry.name)' is of its slot's shape\")")
+            }
+
+            line("        return \(view) { node: node.replacing(with: node.green.replacing(slot: \(i), with: \(name))) }")
+            line("    }")
+        }
+
         line("}")
         line("")
     }
@@ -806,8 +1046,9 @@ struct SyntaxWriter {
             line("")
         }
 
-        line("    /// Visits the node and, as the visits say, what is in it, in order.")
-        line("    \(a)mutating fn walk(_ node: SyntaxNode) {")
+        line("    /// Visits the node and, as the visits say, what is in it, in order; with")
+        line("    /// 'intoTrivia', the trees of structured trivia too, where they are.")
+        line("    \(a)mutating fn walk(_ node: SyntaxNode, intoTrivia: Bool = false) {")
         line("        var into = true")
         line("        if let kind = \(k).of(node.kind) {")
         line("            switch kind {")
@@ -819,11 +1060,89 @@ struct SyntaxWriter {
         line("                default: break")
         line("            }")
         line("        }")
-        line("        if into {")
-        line("            for child in node.childNodes {")
-        line("                walk(child)")
+        line("        if !into {")
+        line("            return")
+        line("        }")
+        line("")
+        line("        for child in node.children {")
+        line("            if let inner = child.node {")
+        line("                walk(inner, intoTrivia: intoTrivia)")
+        line("            } else if intoTrivia && child.green.containsStructuredTrivia {")
+        line("                let token = child.token!")
+        line("                for piece in token.leadingTrivia {")
+        line("                    if let tree = piece.structure {")
+        line("                        walk(tree, intoTrivia: true)")
+        line("                    }")
+        line("                }")
+        line("")
+        line("                for piece in token.trailingTrivia {")
+        line("                    if let tree = piece.structure {")
+        line("                        walk(tree, intoTrivia: true)")
+        line("                    }")
+        line("                }")
         line("            }")
         line("        }")
+        line("    }")
+        line("}")
+    }
+
+    fn writeRewriter() {
+        let a = language.access
+        let k = language.kindType
+        let rewriter = language.name + "Rewriter"
+        var nodes: Entry[>..] = []
+        for entry in language.entries {
+            if entry.isNode && !entry.isBase {
+                nodes.append(entry)
+            }
+        }
+
+        line("")
+        line("/// Makes a tree of \(language.name) again, which '@syntax' wrote: 'rewrite' calls the")
+        line("/// 'visit' of each node's kind, which gives the green node to put in its")
+        line("/// place, or none to take it out of a list. Each 'visit' rewrites the")
+        line("/// node's children unless a conformer says otherwise, and the tokens' and")
+        line("/// trivia's 'rewrite' keep them; only the nodes on a path to a change are")
+        line("/// made again.")
+        line("\(a)protocol \(rewriter): SyntaxRewriter {")
+        for node in nodes {
+            line("    mutating fn visit(_ node: \(node.view)) -> GreenNode?")
+        }
+
+        line("}")
+        line("")
+        line("extension \(rewriter) {")
+        for node in nodes {
+            line("    \(a)mutating fn visit(_ node: \(node.view)) -> GreenNode? {")
+            line("        return rewriteChildren(node.node)")
+            line("    }")
+            line("")
+        }
+
+        line("    /// The node's kind's 'visit', or, for a list, its items rewritten.")
+        line("    \(a)mutating fn rewrite(_ node: SyntaxNode) -> GreenNode? {")
+        line("        if let kind = \(k).of(node.kind) {")
+        line("            switch kind {")
+        for node in nodes {
+            let cases = node.kinds.map({ "." + $0 }).joined(separator: ", ")
+            line("                case \(cases): return visit(\(node.view) { node: node })")
+        }
+
+        line("                default: break")
+        line("            }")
+        line("        }")
+        line("")
+        line("        return rewriteChildren(node)")
+        line("    }")
+        line("")
+        line("    /// The token, its trivia rewritten.")
+        line("    \(a)mutating fn rewrite(token: SyntaxToken) -> GreenNode? {")
+        line("        return rewriteTrivia(of: token)")
+        line("    }")
+        line("")
+        line("    /// The piece of trivia as it is.")
+        line("    \(a)mutating fn rewrite(trivia: SyntaxTrivia) -> GreenNode? {")
+        line("        return trivia.green")
         line("    }")
         line("}")
     }

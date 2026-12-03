@@ -49,11 +49,16 @@ public final class GreenNode: Sendable {
     // finding one is not a sum of those before it; empty for a smaller one.
     let offsets: Int[>..]
 
+    /// What is attached to it to find it again (SyntaxAnnotation): kept
+    /// through rewrites and edits that keep it, and by a reparse that reuses
+    /// it. Not part of what it is: equivalence ignores them.
+    public let annotations: SyntaxAnnotation[>..]
+
     /// The errors found here, relative to its start, its trivia counted:
     /// its own, not its children's.
     public let ownDiagnostics: SyntaxDiagnostic[>..]
 
-    init(kind: U16, width: Int, text: String, shape: GreenShape, marks: GreenMarks, children: GreenNode?[>..], leading: GreenNode[>..], trailing: GreenNode[>..], diagnostics: SyntaxDiagnostic[>..], offsets: Int[>..] = []) {
+    init(kind: U16, width: Int, text: String, shape: GreenShape, marks: GreenMarks, children: GreenNode?[>..], leading: GreenNode[>..], trailing: GreenNode[>..], diagnostics: SyntaxDiagnostic[>..], offsets: Int[>..] = [], annotations: SyntaxAnnotation[>..] = []) {
         self.kind = kind
         self.width = width
         self.text = text
@@ -64,6 +69,7 @@ public final class GreenNode: Sendable {
         self.trailing = trailing
         self.ownDiagnostics = diagnostics
         self.offsets = offsets
+        self.annotations = annotations
     }
 
     /// How many slots a node has before it keeps their offsets: a list
@@ -75,19 +81,21 @@ public final class GreenNode: Sendable {
     /// A token: its text, and the trivia before and after it.
     public static fn token(_ kind: U16, _ text: String, leading: GreenNode[>..] = [], trailing: GreenNode[>..] = [], diagnostics: SyntaxDiagnostic[>..] = []) -> GreenNode {
         var width = text.utf8Count
+        var marks: GreenMarks = []
         for piece in leading {
             precondition(piece.isTrivia, "a token's leading trivia is trivia")
             width += piece.width
+            marks = marks | piece.inherited
         }
 
         for piece in trailing {
             precondition(piece.isTrivia, "a token's trailing trivia is trivia")
             width += piece.width
+            marks = marks | piece.inherited
         }
 
-        var marks: GreenMarks = []
         if !diagnostics.isEmpty {
-            marks = .Diagnostics
+            marks = marks | .Diagnostics
         }
 
         return GreenNode(kind: kind, width: width, text: text, shape: .Token, marks: marks, children: [], leading: leading, trailing: trailing, diagnostics: diagnostics)
@@ -105,10 +113,38 @@ public final class GreenNode: Sendable {
     }
 
     /// A piece of trivia: what a token carries that is not part of the
-    /// grammar, as white space and comments.
-    public static fn trivia(_ kind: U16, _ text: String) -> GreenNode {
-        return GreenNode(kind: kind, width: text.utf8Count, text: text, shape: .Trivia, marks: [], children: [], leading: [], trailing: [], diagnostics: [])
+    /// grammar, as white space and comments. Elastic trivia is white space
+    /// a formatter may replace (`SyntaxNode.normalizingWhitespace`): what a
+    /// tool puts between tokens it made, not what a person wrote.
+    public static fn trivia(_ kind: U16, _ text: String, elastic: Bool = false) -> GreenNode {
+        let marks: GreenMarks = elastic ? .Elastic : []
+        return GreenNode(kind: kind, width: text.utf8Count, text: text, shape: .Trivia, marks: marks, children: [], leading: [], trailing: [], diagnostics: [])
     }
+
+    /// A piece of structured trivia: trivia with a tree of its own, as a doc
+    /// comment, a directive or skipped tokens, whose text is the tree's.
+    /// Roslyn's `SyntaxTrivia.GetStructure()` is its `structure`.
+    ///
+    /// ```sable
+    /// let directive = GreenNode.node(40, [GreenNode.token(41, "#if"), GreenNode.token(42, " X")])
+    /// let trivia = GreenNode.trivia(43, structure: directive)
+    /// assert(trivia.text == "#if X" && trivia.width == 5 && trivia.structure! === directive)
+    /// assert(GreenNode.trivia(9, " ").structure == none)
+    /// ```
+    public static fn trivia(_ kind: U16, structure: GreenNode) -> GreenNode {
+        precondition(structure.isNode, "trivia's structure is a node")
+        let children: GreenNode?[>..] = [structure]
+        return GreenNode(kind: kind, width: structure.width, text: structure.fullText, shape: .Trivia, marks: structure.inherited | .Structured, children: children, leading: [], trailing: [], diagnostics: [])
+    }
+
+    /// The tree of a piece of structured trivia, or none.
+    public var structure: GreenNode? => shape == .Trivia && !children.isEmpty ? children[0] : none
+
+    /// Whether it is elastic trivia.
+    public var isElastic: Bool => marks.contains(.Elastic)
+
+    /// Whether it is, or a token or node with, structured trivia.
+    public var containsStructuredTrivia: Bool => marks.contains(.Structured) || marks.contains(.ContainsStructured)
 
     /// A node of those children, a slot each: none for an optional child
     /// that is not there.
@@ -162,7 +198,7 @@ public final class GreenNode: Sendable {
         var all = ownDiagnostics
         all.append(contentsOf: more)
         let marks = more.isEmpty ? self.marks : self.marks | .Diagnostics
-        return GreenNode(kind: kind, width: width, text: text, shape: shape, marks: marks, children: children, leading: leading, trailing: trailing, diagnostics: all, offsets: offsets)
+        return GreenNode(kind: kind, width: width, text: text, shape: shape, marks: marks, children: children, leading: leading, trailing: trailing, diagnostics: all, offsets: offsets, annotations: annotations)
     }
 
     /// The same node with another child in one slot: none takes it away.
@@ -170,7 +206,19 @@ public final class GreenNode: Sendable {
         precondition(isNode, "only a node has slots")
         var children = self.children
         children[index] = child
-        return GreenNode.node(kind, children, diagnostics: ownDiagnostics)
+        return GreenNode.node(kind, children, diagnostics: ownDiagnostics).carrying(annotations)
+    }
+
+    /// The same node with other children, a slot each, its diagnostics
+    /// kept: what a rewrite makes of a node whose children changed.
+    ///
+    /// ```sable
+    /// let sum = GreenNode.node(20, [GreenNode.token(1, "a"), GreenNode.token(2, "+"), GreenNode.token(1, "b")])
+    /// assert(sum.withSlots([GreenNode.token(1, "c"), sum.slot(1), sum.slot(2)]).fullText == "c+b")
+    /// ```
+    public fn withSlots(_ slots: GreenNode?[>..]) -> GreenNode {
+        precondition(isNode, "only a node has slots")
+        return GreenNode.node(kind, slots, diagnostics: ownDiagnostics).carrying(annotations)
     }
 
     /// The same token with other trivia.
@@ -180,7 +228,60 @@ public final class GreenNode: Sendable {
             return self
         }
 
-        return GreenNode.token(kind, text, leading: leading, trailing: trailing, diagnostics: ownDiagnostics)
+        return GreenNode.token(kind, text, leading: leading, trailing: trailing, diagnostics: ownDiagnostics).carrying(annotations)
+    }
+
+    /// The same node, token or piece of trivia with those annotations as well
+    /// as its own (one it has already is not added again).
+    ///
+    /// ```sable
+    /// let mark = SyntaxAnnotation("Rename", "x")
+    /// let x = GreenNode.token(1, "x").withAnnotations([mark])
+    /// assert(x.hasAnnotation(mark) && x.containsAnnotations)
+    /// let sum = GreenNode.node(20, [x, GreenNode.token(2, "+")])
+    /// assert(sum.containsAnnotations && !sum.hasAnnotation(mark))
+    /// assert(!x.withoutAnnotations([mark]).containsAnnotations)
+    /// ```
+    public fn withAnnotations(_ more: SyntaxAnnotation[:]) -> GreenNode {
+        var all = annotations
+        for annotation in more {
+            if !all.contains(annotation) {
+                all.append(annotation)
+            }
+        }
+
+        return carrying(all)
+    }
+
+    /// The same without those of its annotations.
+    public fn withoutAnnotations(_ which: SyntaxAnnotation[:]) -> GreenNode {
+        let kept = annotations.filter({ !which.contains($0) })
+        return kept.count == annotations.count ? self : carrying(kept)
+    }
+
+    /// Whether it has the annotation itself.
+    public fn hasAnnotation(_ annotation: SyntaxAnnotation) -> Bool {
+        return annotations.contains(annotation)
+    }
+
+    /// Whether it or anything in it has an annotation.
+    public var containsAnnotations: Bool => marks.contains(.Annotations) || marks.contains(.ContainsAnnotations)
+
+    // The same with exactly those annotations.
+    fn carrying(_ all: SyntaxAnnotation[>..]) -> GreenNode {
+        if all.isEmpty && annotations.isEmpty {
+            return self
+        }
+
+        var marks: GreenMarks = all.isEmpty ? [] : .Annotations
+        let kept: GreenMarks[>..] = [.Missing, .ContainsMissing, .Diagnostics, .ContainsDiagnostics, .ContainsAnnotations, .Elastic, .Structured, .ContainsStructured]
+        for flag in kept {
+            if self.marks.contains(flag) {
+                marks = marks | flag
+            }
+        }
+
+        return GreenNode(kind: kind, width: width, text: text, shape: shape, marks: marks, children: children, leading: leading, trailing: trailing, diagnostics: ownDiagnostics, offsets: offsets, annotations: all)
     }
 
     // ---- What it is -------------------------------------------------------
@@ -216,6 +317,14 @@ public final class GreenNode: Sendable {
 
             if containsDiagnostics {
                 marks = marks | .ContainsDiagnostics
+            }
+
+            if containsAnnotations {
+                marks = marks | .ContainsAnnotations
+            }
+
+            if containsStructuredTrivia {
+                marks = marks | .ContainsStructured
             }
 
             return marks
@@ -424,7 +533,7 @@ public final class GreenNode: Sendable {
                 return false
             }
         } else {
-            if width != other.width || marks != other.marks || ownDiagnostics != other.ownDiagnostics {
+            if width != other.width || isMissing != other.isMissing || containsMissing != other.containsMissing || containsDiagnostics != other.containsDiagnostics || ownDiagnostics != other.ownDiagnostics {
                 return false
             }
 
@@ -444,6 +553,56 @@ public final class GreenNode: Sendable {
                 }
 
                 if !a.isEquivalent(to: b, ignoringTrivia: ignoringTrivia) {
+                    return false
+                }
+            } else if let _ = other.children[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether the two are the same at the top level: the same tokens in the
+    /// same nodes, trivia ignored, but for what is in their bodies, which the
+    /// language names (`<Language>Kind.isBody`, from `@body`): a body is
+    /// there in both or in neither, and what is in it is not compared. So an
+    /// edit inside a body keeps a tree equivalent; one that changes a
+    /// declaration does not.
+    ///
+    /// ```sable
+    /// // A function (20) of a name and a body (slot 1).
+    /// fn function(_ name: String, _ body: String) -> GreenNode {
+    ///     return GreenNode.node(20, [GreenNode.token(1, name), GreenNode.node(21, [GreenNode.token(2, body)])])
+    /// }
+    /// let isBody = { (kind: U16, slot: Int) -> Bool in kind == 20 && slot == 1 }
+    /// assert(function("f", "x").isEquivalent(to: function("f", "y"), topLevel: isBody))
+    /// assert(!function("f", "x").isEquivalent(to: function("g", "x"), topLevel: isBody))
+    /// ```
+    public fn isEquivalent(to other: GreenNode, topLevel isBody: (U16, Int) -> Bool) -> Bool {
+        if self === other {
+            return true
+        }
+
+        if kind != other.kind || shape != other.shape || text != other.text || isMissing != other.isMissing {
+            return false
+        }
+
+        if children.count != other.children.count {
+            return false
+        }
+
+        for i in 0..<children.count {
+            if let a = children[i] {
+                guard let b = other.children[i] else {
+                    return false
+                }
+
+                if shape == .Node && isBody(kind, i) {
+                    continue
+                }
+
+                if !a.isEquivalent(to: b, topLevel: isBody) {
                     return false
                 }
             } else if let _ = other.children[i] {
@@ -479,10 +638,15 @@ enum GreenShape: U8 {
 
 // What a GreenNode or what is in it has.
 @flags
-enum GreenMarks: U8 {
+enum GreenMarks: U16 {
     None = 0
     Missing = 1
     ContainsMissing = 2
     Diagnostics = 4
     ContainsDiagnostics = 8
+    Annotations = 16
+    ContainsAnnotations = 32
+    Elastic = 64
+    Structured = 128
+    ContainsStructured = 256
 }

@@ -1,0 +1,422 @@
+module Sable.Syntax
+
+// Many changes to a tree in one rebuild, and finding a node again after them
+// (annotations, tracking): Roslyn's ReplaceNodes, InsertNodesBefore,
+// RemoveNodes, TrackNodes and GetCurrentNode. Each gives this node made again
+// in its new tree, as SyntaxNode.replacing does: the nodes on a path to a
+// change are made again, the rest shared.
+
+extension SyntaxNode {
+    /// The nodes' replacements, each given the node and it with what is in it
+    /// already replaced (a node under another replaced is replaced first),
+    /// none taking it out of its list or slot.
+    ///
+    /// ```sable
+    /// fn word(_ text: String) -> GreenNode => GreenNode.node(21, [GreenNode.token(1, text)])
+    /// let root = SyntaxNode(GreenNode.node(20, [word("a"), GreenNode.token(2, "+"), word("b")]))
+    /// let words = root.childNodes
+    /// let made = root.replacing(nodes: words, with: { (old, _) in word(old.text.uppercased()) })
+    /// assert(made.fullText == "A+B")
+    /// ```
+    public fn replacing(nodes: SyntaxNode[:], with replacement: @escaping (SyntaxNode, GreenNode) -> GreenNode?) -> SyntaxNode {
+        var editor = SyntaxEditor()
+        for node in nodes {
+            editor.add(node)
+        }
+
+        editor.onNode = replacement
+        return edit(with: editor)
+    }
+
+    /// The tokens' replacements, each given the token and it with its trivia
+    /// already replaced.
+    ///
+    /// ```sable
+    /// let root = SyntaxNode(GreenNode.node(20, [GreenNode.token(1, "a"), GreenNode.token(2, "+"), GreenNode.token(1, "b")]))
+    /// let made = root.replacing(tokens: [root.firstToken!, root.lastToken!], with: { (_, token) in GreenNode.token(1, token.text + "1") })
+    /// assert(made.fullText == "a1+b1")
+    /// ```
+    public fn replacing(tokens: SyntaxToken[:], with replacement: @escaping (SyntaxToken, GreenNode) -> GreenNode?) -> SyntaxNode {
+        var editor = SyntaxEditor()
+        for token in tokens {
+            editor.add(token)
+        }
+
+        editor.onToken = replacement
+        return edit(with: editor)
+    }
+
+    /// The pieces of trivia's replacements, none taking one out.
+    ///
+    /// ```sable
+    /// let x = GreenNode.token(1, "x", trailing: [GreenNode.trivia(9, " "), GreenNode.trivia(8, "#c")])
+    /// let root = SyntaxNode(GreenNode.node(20, [x]))
+    /// let comments = root.descendantTrivia().filter({ $0.kind == 8 })
+    /// assert(root.replacing(trivia: comments, with: { _ in none }).fullText == "x ")
+    /// ```
+    public fn replacing(trivia: SyntaxTrivia[:], with replacement: @escaping (SyntaxTrivia) -> GreenNode?) -> SyntaxNode {
+        var editor = SyntaxEditor()
+        for piece in trivia {
+            editor.add(piece)
+        }
+
+        editor.onTrivia = replacement
+        return edit(with: editor)
+    }
+
+    /// Nodes put into a list before one of its items. In a separated list,
+    /// each new item is followed by a copy of the list's first separator.
+    ///
+    /// ```sable
+    /// fn word(_ text: String) -> GreenNode => GreenNode.node(21, [GreenNode.token(1, text)])
+    /// let list = GreenNode.list([word("a"), GreenNode.token(2, ","), word("c")])
+    /// let root = SyntaxNode(GreenNode.node(20, [list]))
+    /// let c = root.childNode(0)!.childNode(2)!
+    /// assert(root.inserting([word("b")], before: c).fullText == "a,b,c")
+    /// assert(root.inserting([word("d")], after: c).fullText == "a,c,d")
+    /// ```
+    public fn inserting(_ new: GreenNode[:], before node: SyntaxNode) -> SyntaxNode {
+        return inserting(new.toArray(), at: node.parent, index: node.indexInParent, after: false)
+    }
+
+    /// Nodes put into a list after one of its items.
+    public fn inserting(_ new: GreenNode[:], after node: SyntaxNode) -> SyntaxNode {
+        return inserting(new.toArray(), at: node.parent, index: node.indexInParent, after: true)
+    }
+
+    /// Tokens put into a list of tokens before one of them.
+    ///
+    /// ```sable
+    /// let space = GreenNode.trivia(9, " ")
+    /// let modifiers = GreenNode.list([GreenNode.token(1, "static", trailing: [space])])
+    /// let root = SyntaxNode(GreenNode.node(20, [modifiers, GreenNode.token(2, "x")]))
+    /// let made = root.inserting(tokens: [GreenNode.token(1, "public", trailing: [space])], before: root.firstToken!)
+    /// assert(made.fullText == "public static x")
+    /// ```
+    public fn inserting(tokens new: GreenNode[:], before token: SyntaxToken) -> SyntaxNode {
+        return inserting(new.toArray(), at: token.parent, index: token.indexInParent, after: false)
+    }
+
+    /// Tokens put into a list of tokens after one of them.
+    public fn inserting(tokens new: GreenNode[:], after token: SyntaxToken) -> SyntaxNode {
+        return inserting(new.toArray(), at: token.parent, index: token.indexInParent, after: true)
+    }
+
+    fn inserting(_ new: GreenNode[>..], at parent: SyntaxNode?, index: Int, after: Bool) -> SyntaxNode {
+        guard let list = parent else {
+            fatalError("what is inserted next to is in a list")
+        }
+
+        precondition(list.isList, "what is inserted next to is in a list")
+        let green = list.green
+        let separated = SyntaxRewriting.isSeparated(green)
+        var slots: GreenNode?[>..] = []
+        slots.reserveCapacity(green.slotCount + new.count * 2)
+        let at = after ? index + 1 : index
+        for i in 0..<at {
+            slots.append(green.slot(i))
+        }
+
+        for item in new {
+            if separated && after {
+                slots.append(green.slot(1))
+            }
+
+            slots.append(item)
+            if separated && !after {
+                slots.append(green.slot(1))
+            }
+        }
+
+        for i in at..<green.slotCount {
+            slots.append(green.slot(i))
+        }
+
+        let made = green.withSlots(slots)
+        var editor = SyntaxEditor()
+        editor.add(list)
+        editor.onNode = { (_, _) in made }
+        return edit(with: editor)
+    }
+
+    /// The nodes taken out: an item of a list (with its separator), or what
+    /// is in a slot, left empty. What `keeping` says of their trivia goes to
+    /// the token after them, or, at the end, the token before.
+    ///
+    /// ```sable
+    /// let space = GreenNode.trivia(9, " ")
+    /// fn word(_ text: String, _ comment: String) -> GreenNode {
+    ///     return GreenNode.node(21, [GreenNode.token(1, text, leading: [GreenNode.trivia(8, comment)], trailing: [GreenNode.trivia(9, " ")])])
+    /// }
+    /// let root = SyntaxNode(GreenNode.node(20, [GreenNode.list([word("a", "#1"), word("b", "#2")]), GreenNode.token(2, ";")]))
+    /// let a = root.childNode(0)!.childNode(0)!
+    /// assert(root.removing([a]).fullText == "#2b ;")
+    /// assert(root.removing([a], keeping: .LeadingTrivia).fullText == "#1#2b ;")
+    /// ```
+    public fn removing(_ nodes: SyntaxNode[:], keeping options: SyntaxRemoveOptions = .None) -> SyntaxNode {
+        var editor = SyntaxEditor()
+        let removed = nodes.toArray()
+        for node in removed {
+            editor.add(node)
+        }
+
+        editor.onNode = { (_, _) in none }
+        for node in removed {
+            var kept: GreenNode[>..] = []
+            if options.contains(.LeadingTrivia) {
+                if let first = node.green.firstToken {
+                    kept.append(contentsOf: first.leadingTrivia)
+                }
+            }
+
+            if options.contains(.TrailingTrivia) {
+                if let last = node.green.lastToken {
+                    kept.append(contentsOf: last.trailingTrivia)
+                }
+            }
+
+            if kept.isEmpty {
+                continue
+            }
+
+            if let next = SyntaxNode.outside(node.lastToken?.next, removed, after: node) {
+                editor.move(kept, before: next)
+            } else if let previous = SyntaxNode.outside(node.firstToken?.previous, removed, after: none) {
+                editor.move(kept, after: previous)
+            }
+        }
+
+        return edit(with: editor)
+    }
+
+    // The first token from there on, going the way it was found, that is in
+    // no node removed (nor a removed item's separator).
+    static fn outside(_ start: SyntaxToken?, _ removed: SyntaxNode[>..], after item: SyntaxNode?) -> SyntaxToken? {
+        var token = start
+        while let each = token {
+            var inside = removed.contains(where: { $0.fullSpan.contains(each.fullSpan) && $0.green.width > 0 })
+            if let item = item {
+                if let list = item.parent {
+                    if each.parent == list && each.indexInParent == item.indexInParent + 1 && SyntaxRewriting.isSeparated(list.green) {
+                        inside = true
+                    }
+                }
+            }
+
+            if !inside {
+                return each
+            }
+
+            token = item == none ? each.previous : each.next
+        }
+
+        return none
+    }
+
+    fn edit(with editor: SyntaxEditor) -> SyntaxNode {
+        var each = editor
+        each.prepare()
+        return each.rewritten(self)
+    }
+
+    // ---- Annotations and tracking -----------------------------------------
+
+    /// Its own annotations.
+    public var annotations: SyntaxAnnotation[>..] => green.annotations
+
+    /// The nodes in it, itself among them, that have the annotation, in
+    /// order: only the nodes that contain one are gone into.
+    public fn annotatedNodes(_ annotation: SyntaxAnnotation) -> SyntaxNode[>..] {
+        return descendantNodesAndSelf(descendInto: { $0.green.containsAnnotations }).filter({ $0.green.hasAnnotation(annotation) })
+    }
+
+    /// The tokens in it that have the annotation, in order.
+    ///
+    /// ```sable
+    /// let mark = SyntaxAnnotation("Here")
+    /// let root = SyntaxNode(GreenNode.node(20, [GreenNode.token(1, "a"), GreenNode.token(1, "b").withAnnotations([mark])]))
+    /// assert(root.annotatedTokens(mark).map({ $0.text }) == ["b"])
+    /// ```
+    public fn annotatedTokens(_ annotation: SyntaxAnnotation) -> SyntaxToken[>..] {
+        return descendantTokens(descendInto: { $0.green.containsAnnotations }).filter({ $0.green.hasAnnotation(annotation) })
+    }
+
+    /// The tree with the nodes marked so that each is found again after
+    /// edits (`currentNode(of:)`): Roslyn's `TrackNodes`.
+    ///
+    /// ```sable
+    /// fn word(_ text: String) -> GreenNode => GreenNode.node(21, [GreenNode.token(1, text)])
+    /// let root = SyntaxNode(GreenNode.node(20, [GreenNode.list([word("a"), word("b")])]))
+    /// let b = root.childNode(0)!.childNode(1)!
+    /// let tracked = root.tracking([b])
+    /// let edited = tracked.inserting([word("x")], before: tracked.currentNode(of: b)!)
+    /// assert(edited.fullText == "axb" && edited.currentNode(of: b)!.position == 2)
+    /// ```
+    public fn tracking(_ nodes: SyntaxNode[:]) -> SyntaxNode {
+        return replacing(nodes: nodes, with: { (old, made) in made.withAnnotations([SyntaxAnnotation.tracking(old)]) })
+    }
+
+    /// The nodes in this tree that a node of the tree it was tracked in
+    /// (`tracking`) became, in order: more than one where an edit copied it,
+    /// none where one took it out.
+    public fn currentNodes(of original: SyntaxNode) -> SyntaxNode[>..] {
+        return annotatedNodes(SyntaxAnnotation.tracking(original))
+    }
+
+    /// The first node a tracked node became, or none.
+    public fn currentNode(of original: SyntaxNode) -> SyntaxNode? {
+        return currentNodes(of: original).first
+    }
+}
+
+/// What `SyntaxNode.removing` keeps of what it takes out: the trivia before
+/// its first token, after its last, or both.
+///
+/// ```sable
+/// let both: SyntaxRemoveOptions = .ExteriorTrivia
+/// assert(both.contains(.LeadingTrivia) && both.contains(.TrailingTrivia))
+/// ```
+@flags
+public enum SyntaxRemoveOptions {
+    /// None of it.
+    None = 0
+
+    /// The leading trivia of its first token.
+    LeadingTrivia = 1
+
+    /// The trailing trivia of its last token.
+    TrailingTrivia = 2
+
+    /// Both.
+    ExteriorTrivia = 3
+}
+
+// The rewriter of a batch of edits: the nodes, tokens and pieces of trivia to
+// replace, found by their places, and trivia to put next to tokens. It goes
+// only into nodes that have something to change.
+struct SyntaxEditor: SyntaxRewriter {
+    var nodes: [SyntaxNode: Int] = [:]
+    var tokens: [SyntaxToken: Int] = [:]
+    var trivia: [Int: GreenNode] = [:]
+    var before: [SyntaxToken: GreenNode[>..]] = [:]
+    var after: [SyntaxToken: GreenNode[>..]] = [:]
+    var onNode: ((SyntaxNode, GreenNode) -> GreenNode?)? = none
+    var onToken: ((SyntaxToken, GreenNode) -> GreenNode?)? = none
+    var onTrivia: ((SyntaxTrivia) -> GreenNode?)? = none
+
+    // Every target's full span, by where it starts.
+    var spans: TextSpan[>..] = []
+
+    mutating fn add(_ node: SyntaxNode) {
+        nodes[node] = 0
+        spans.append(node.fullSpan)
+    }
+
+    mutating fn add(_ token: SyntaxToken) {
+        tokens[token] = 0
+        spans.append(token.fullSpan)
+    }
+
+    mutating fn add(_ piece: SyntaxTrivia) {
+        trivia[piece.position] = piece.green
+        spans.append(piece.span)
+    }
+
+    mutating fn move(_ pieces: GreenNode[>..], before token: SyntaxToken) {
+        var all = before[token] ?? []
+        all.append(contentsOf: pieces)
+        before[token] = all
+        spans.append(token.fullSpan)
+    }
+
+    mutating fn move(_ pieces: GreenNode[>..], after token: SyntaxToken) {
+        var all = after[token] ?? []
+        all.append(contentsOf: pieces)
+        after[token] = all
+        spans.append(token.fullSpan)
+    }
+
+    mutating fn prepare() {
+        spans.sort(by: { $0.start < $1.start })
+    }
+
+    // Whether a target is within the span.
+    fn reaches(_ span: TextSpan) -> Bool {
+        var low = 0
+        var high = spans.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if spans[middle].start < span.start {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        var i = low
+        while i < spans.count && spans[i].start <= span.end {
+            if spans[i].end <= span.end {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    mutating fn rewrite(_ node: SyntaxNode) -> GreenNode? {
+        let target = nodes[node] != none
+        if !target && !reaches(node.fullSpan) {
+            return node.green
+        }
+
+        let made = rewriteChildren(node)
+        if target {
+            if let replace = onNode {
+                return replace(node, made)
+            }
+        }
+
+        return made
+    }
+
+    mutating fn rewrite(token: SyntaxToken) -> GreenNode? {
+        var made = token.green
+        if !trivia.isEmpty && reaches(token.fullSpan) {
+            made = rewriteTrivia(of: token)
+        }
+
+        if let lead = before[token] {
+            var leading = lead
+            leading.append(contentsOf: made.leadingTrivia)
+            made = made.withTrivia(leading: leading, trailing: made.trailingTrivia)
+        }
+
+        if let trail = after[token] {
+            var trailing = made.trailingTrivia
+            trailing.append(contentsOf: trail)
+            made = made.withTrivia(leading: made.leadingTrivia, trailing: trailing)
+        }
+
+        if tokens[token] != none {
+            if let replace = onToken {
+                return replace(token, made)
+            }
+        }
+
+        return made
+    }
+
+    mutating fn rewrite(trivia piece: SyntaxTrivia) -> GreenNode? {
+        if let old = trivia[piece.position] {
+            if old === piece.green {
+                if let replace = onTrivia {
+                    return replace(piece)
+                }
+            }
+        }
+
+        return piece.green
+    }
+}

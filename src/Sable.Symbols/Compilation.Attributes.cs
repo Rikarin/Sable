@@ -598,7 +598,7 @@ public sealed partial class Compilation {
         ("Sable.DependencyInjection", ["injectable", "container", "interceptable"], ["keyed", "inject", "include", "singleton", "scoped", "transient"]),
         ("Sable.Diagnostics", ["events"], ["event"]),
         ("Sable.Localization", ["localizable"], []),
-        ("Sable.Syntax", ["syntax"], ["base", "category", "kinds", "trivia"]),
+        ("Sable.Syntax", ["syntax"], ["base", "body", "category", "kinds", "text", "tokens", "trivia"]),
         ("Sable.Testing", ["mockable"], []),
     ];
 

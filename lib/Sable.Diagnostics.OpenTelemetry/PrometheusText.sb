@@ -1,0 +1,194 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Diagnostics
+import Sable.Math
+
+/// Metrics in Prometheus' text exposition format (0.0.4), or in
+/// OpenMetrics', for a scrape of /metrics to be answered with, as
+/// OpenTelemetry's Prometheus exporter maps them: names with '.' and other
+/// characters as '_', the unit as a suffix ("s" as "_seconds", "By" as
+/// "_bytes"), a counter's ending "_total", an up-down counter a gauge, and
+/// a histogram's buckets cumulative, with "+Inf" last; an exponential
+/// histogram's at the bounds of its buckets.
+///
+/// ```sable
+/// let metric = MetricData {
+///     meter: "web", meterVersion: "", name: "http.server.requests", unit: "", description: "Requests served.",
+///     kind: .Counter, isInteger: true, points: [MetricPoint { attributes: [KeyValue("route", "/a")], value: .Sum(3.0) }], time: 0,
+/// }
+/// assert(PrometheusText.format([metric]) == "# HELP http_server_requests_total Requests served.\n# TYPE http_server_requests_total counter\nhttp_server_requests_total{route=\"/a\"} 3\n")
+/// ```
+public struct PrometheusText {
+    /// The content type of the text format, or of OpenMetrics'.
+    public static fn contentType(openMetrics: Bool = false) -> String {
+        return openMetrics ? "application/openmetrics-text; version=1.0.0; charset=utf-8" : "text/plain; version=0.0.4; charset=utf-8"
+    }
+
+    /// The metrics as the text a scrape is answered with; in OpenMetrics'
+    /// form, which ends "# EOF", where told.
+    public static fn format(_ metrics: MetricData[>..], openMetrics: Bool = false) -> String {
+        var text = ""
+        for metric in metrics {
+            let kind = metric.kind
+            let isCounter = kind == .Counter || kind == .ObservableCounter
+            let isHistogram = kind == .Histogram
+            let base = PrometheusText.name(metric.name, metric.unit)
+            let name = isCounter ? base + "_total" : base
+            let family = openMetrics ? base : name
+            let type = isCounter ? "counter" : (isHistogram ? "histogram" : "gauge")
+            if !metric.description.isEmpty {
+                text = text + "# HELP \(family) \(PrometheusText.escaped(metric.description, quote: false))\n"
+            }
+
+            text = text + "# TYPE \(family) \(type)\n"
+            if openMetrics && !metric.unit.isEmpty && PrometheusText.unit(metric.unit) != "" {
+                text = text + "# UNIT \(family) \(PrometheusText.unit(metric.unit))\n"
+            }
+
+            for point in metric.points {
+                match point.value {
+                    case .Sum(let n) => {
+                        text = text + name + PrometheusText.labels(point.attributes, "") + " " + PrometheusText.number(n, metric.isInteger) + "\n"
+                    }
+                    case .Gauge(let n) => {
+                        text = text + name + PrometheusText.labels(point.attributes, "") + " " + PrometheusText.number(n, metric.isInteger) + "\n"
+                    }
+                    case .Histogram(let h) => {
+                        var running = 0
+                        for i in 0..<h.counts.count {
+                            running += h.counts[i]
+                            let bound = i < h.boundaries.count ? PrometheusText.number(h.boundaries[i], false) : "+Inf"
+                            text = text + name + "_bucket" + PrometheusText.labels(point.attributes, bound) + " \(running)\n"
+                        }
+
+                        text = text + PrometheusText.totals(name, point.attributes, h.sum, h.count)
+                    }
+                    case .ExponentialHistogram(let h) => {
+                        var running = h.zeroCount
+                        text = text + name + "_bucket" + PrometheusText.labels(point.attributes, "0") + " \(running)\n"
+                        for i in 0..<h.counts.count {
+                            running += h.counts[i]
+                            let bound = PrometheusText.power(F64(h.offset + i + 1), h.scale)
+                            text = text + name + "_bucket" + PrometheusText.labels(point.attributes, PrometheusText.number(bound, false)) + " \(running)\n"
+                        }
+
+                        text = text + name + "_bucket" + PrometheusText.labels(point.attributes, "+Inf") + " \(h.count)\n"
+                        text = text + PrometheusText.totals(name, point.attributes, h.sum, h.count)
+                    }
+                    default => { }
+                }
+            }
+        }
+
+        if openMetrics {
+            text = text + "# EOF\n"
+        }
+
+        return text
+    }
+
+    /// The Prometheus name of an instrument of the name and unit.
+    ///
+    /// ```sable
+    /// assert(PrometheusText.name("http.server.request.duration", "s") == "http_server_request_duration_seconds")
+    /// assert(PrometheusText.name("queue-size", "{item}") == "queue_size")
+    /// ```
+    public static fn name(_ name: String, _ unit: String) -> String {
+        var bytes: U8[>..] = []
+        for b in name.utf8.toArray() {
+            let ok = (b >= 0x61 && b <= 0x7A) || (b >= 0x41 && b <= 0x5A) || (b >= 0x30 && b <= 0x39) || b == 0x5F || b == 0x3A
+            bytes.append(ok ? b : 0x5F)
+        }
+
+        if !bytes.isEmpty && bytes[0] >= 0x30 && bytes[0] <= 0x39 {
+            bytes.insert(0x5F, at: 0)
+        }
+
+        var text = PrometheusText.ascii(bytes)
+        let suffix = PrometheusText.unit(unit)
+        if !suffix.isEmpty && !text.hasSuffix("_" + suffix) {
+            text = text + "_" + suffix
+        }
+
+        return text
+    }
+
+    // A unit as Prometheus' suffix: UCUM's common units by name, an
+    // annotation ("{request}") as nothing.
+    static fn unit(_ unit: String) -> String {
+        if unit.isEmpty || unit.hasPrefix("{") {
+            return ""
+        }
+
+        let names: [String: String] = [
+            "s": "seconds", "ms": "milliseconds", "us": "microseconds", "ns": "nanoseconds", "min": "minutes", "h": "hours",
+            "By": "bytes", "KiBy": "kibibytes", "MiBy": "mebibytes", "KBy": "kilobytes", "MBy": "megabytes", "1": "ratio",
+            "%": "percent", "Hz": "hertz", "Cel": "celsius", "m": "meters", "V": "volts", "A": "amperes", "J": "joules", "W": "watts",
+        ]
+        return names[unit] ?? PrometheusText.name(unit, "")
+    }
+
+    static fn totals(_ name: String, _ attributes: KeyValue[>..], _ sum: F64, _ count: Int) -> String {
+        let labels = PrometheusText.labels(attributes, "")
+        return name + "_sum" + labels + " " + PrometheusText.number(sum, false) + "\n" + name + "_count" + labels + " \(count)\n"
+    }
+
+    // The point's labels, and 'le' where it is a bucket's.
+    static fn labels(_ attributes: KeyValue[>..], _ le: String) -> String {
+        if attributes.isEmpty && le.isEmpty {
+            return ""
+        }
+
+        var parts: String[>..] = []
+        for attribute in attributes {
+            parts.append(PrometheusText.name(attribute.key, "") + "=\"" + PrometheusText.escaped(attribute.value.description(), quote: true) + "\"")
+        }
+
+        if !le.isEmpty {
+            parts.append("le=\"" + le + "\"")
+        }
+
+        return "{" + parts.joined(separator: ",") + "}"
+    }
+
+    // '\' and a line break escaped, and '"' in a label's value.
+    static fn escaped(_ text: String, quote: Bool) -> String {
+        var escaped = text.replacing("\\", with: "\\\\").replacing("\n", with: "\\n")
+        if quote {
+            escaped = escaped.replacing("\"", with: "\\\"")
+        }
+
+        return escaped
+    }
+
+    static fn number(_ value: F64, _ isInteger: Bool) -> String {
+        if isInteger || (value == value.rounded() && value < 1e15 && value > -1e15) {
+            return "\(Int(value))"
+        }
+
+        return "\(value)"
+    }
+
+    // 2^(index / 2^scale): an exponential bucket's upper bound.
+    static fn power(_ index: F64, _ scale: Int) -> F64 {
+        var exponent = index
+        var s = scale
+        while s > 0 {
+            exponent = exponent / 2.0
+            s -= 1
+        }
+
+        while s < 0 {
+            exponent = exponent * 2.0
+            s += 1
+        }
+
+        return exp2(exponent)
+    }
+
+    static fn ascii(_ bytes: U8[>..]) -> String {
+        unsafe {
+            return Runtime.stringFromValidUtf8(bytes)
+        }
+    }
+}

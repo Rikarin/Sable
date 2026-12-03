@@ -1535,7 +1535,9 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     LogSampler), LogSink (ConsoleSink with Simple- or
                     SystemdLogFormatter, InMemoryLogSink, BufferingSink;
                     Sable.IO's FileLogSink, rolled by size; Sable.Serialize's
-                    JsonLogFormatter), LoggerFactory and LogFilters (by
+                    JsonLogFormatter; Sable.Hosting's JournalLogSink, systemd's
+                    journal by its native protocol; OtlpExporter, below),
+                    LoggerFactory and LogFilters (by
                     category; Sable.Configuration's from `Logging:LogLevel`),
                     LogMessage (a template read once, nothing made below
                     its level; a literal one checked as the program is
@@ -1544,14 +1546,31 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     redacted),
                     Backtrace, Panic, Debugger; tracing: Tracer (withSpan,
                     startSpan), Span, SpanContext (W3C traceparent),
-                    TraceContextPropagator, Tracing (listeners, the current
-                    span as a task-local), SpanListener SimpleSpanProcessor
-                    SpanExporter InMemorySpanExporter; metrics: Meter,
+                    TextMapPropagator (TraceContextPropagator, B3Propagator,
+                    JaegerPropagator, CompositePropagator), Baggage (W3C,
+                    a task-local), Tracing (listeners, the current span as
+                    a task-local), SpanListener, SimpleSpanProcessor and
+                    BatchSpanProcessor (a bounded queue that drops and
+                    counts), Sampler (AlwaysOn, AlwaysOff, TraceIdRatio,
+                    ParentBased), SpanLimits, SpanExporter
+                    InMemorySpanExporter; metrics: Meter,
                     Counter UpDownCounter Histogram (explicit or exponential
-                    buckets) Gauge and observable ones, MetricReader
-                    MetricExporter MetricData; ConsoleExporter (below);
+                    buckets, a view's by `Metrics.setBuckets`) Gauge and
+                    observable ones, MetricReader MetricExporter MetricData;
+                    ConsoleExporter (below);
                     Severity (a validation's failure, a compiler's
                     diagnostic)
+Sable.Diagnostics.OpenTelemetry
+                    OpenTelemetry's SDK over Sable.Diagnostics (below):
+                    OpenTelemetry.configure and OpenTelemetryOptions (the
+                    OTEL_* variables), Resource (detected: service,
+                    process, host, OS, container, Kubernetes), OtlpExporter
+                    (OTLP/HTTP protobuf of spans, metrics and logs, gzip,
+                    headers, retries; a span and metric exporter and a log
+                    sink), Otlp (the messages), MetricView,
+                    MetricTemporality (cumulative or delta),
+                    OtlpCompression, PrometheusText (the text format and
+                    OpenMetrics')
 Sable.Testing       @test @bench; assert, assertEqual and the like; expect and
                     require, which show their expression's parts; requireAll;
                     expectEquivalent (deep, by path), expectAll,
@@ -2574,8 +2593,9 @@ console's and the kitty protocol's.
 
 `Sable.Diagnostics` has OpenTelemetry's API, in the library: what libraries and
 programs say of their work, and an exporter protocol for where it goes (the
-console exporter here; OTLP, Prometheus and the SDK are #249's; the runtime's
-own counters are `RuntimeMetrics`, below).
+console exporter here; the SDK, OTLP and Prometheus' format are
+`Sable.Diagnostics.OpenTelemetry`'s, below; the runtime's own counters are
+`RuntimeMetrics`, further below).
 
 - **Nothing listening costs one load.** `Tracing.isListening` and
   `Metrics.isCollecting` read a cell of their own, by its address, with a
@@ -2599,6 +2619,37 @@ own counters are `RuntimeMetrics`, below).
   they are collected, to `maxSize` buckets and `maxScale`.
 - **Collection** is cumulative, from the first reader on; a reader exports
   when asked or every so often.
+
+### The OpenTelemetry SDK
+
+`Sable.Diagnostics.OpenTelemetry` (#249) sends what `Sable.Diagnostics`
+records to an OpenTelemetry collector, with no code of anyone else's:
+
+- **One call.** `OpenTelemetry.configure { o in ... }` reads the standard
+  `OTEL_*` variables (`OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`,
+  `_HEADERS`, `_COMPRESSION`, `_TIMEOUT`, `OTEL_TRACES_SAMPLER` and its
+  argument, `OTEL_PROPAGATORS`, the `OTEL_BSP_*` and span limits,
+  `OTEL_SDK_DISABLED`, ...), then the closure, and sets up a
+  `BatchSpanProcessor` listening for spans, a `MetricReader` exporting every
+  so often, and an `OtlpExporter` that is also the loggers' sink
+  (`otel.logSink`). `shutdown()` sends what is left.
+- **Nothing waits on the collector.** A processor and the exporter hold
+  bounded queues; what finds one full is dropped and counted (`dropped`). The
+  exporter encodes on the caller and sends on a task of its own, retrying
+  429, 502, 503, 504 and failed connections with backoff.
+- **OTLP over HTTP, as protobuf**, written by hand from opentelemetry-proto 1.x
+  with `Sable.Serialize.Protobuf` (`Otlp`). Log records carry their span's
+  `trace_id` and `span_id` as the record's trace context.
+- **Metrics** go cumulative, or as deltas of counters and histograms
+  (`MetricTemporality.Delta`; up-down counters stay cumulative). A
+  `MetricView` renames, drops, or keeps only some attributes (merging the
+  points that become one); its buckets apply to histograms made after it.
+  `PrometheusText` writes metrics in Prometheus' text format or
+  OpenMetrics', for a scrape of `/metrics`.
+- **Not yet:** OTLP over gRPC (#113) and as JSON, exemplars, the cloud
+  providers' metadata detectors, a Prometheus endpoint (it needs the HTTP
+  server, #88), and instrumentation built into the HTTP client and server,
+  databases and the runtime's metrics.
 ### Runtime diagnostics
 
 What .NET's `EventSource`, `dotnet-counters`, `dotnet-trace` and

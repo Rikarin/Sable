@@ -1,0 +1,142 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Diagnostics
+
+/// What the SDK makes of an instrument's metrics before they are exported:
+/// a name, a description, only some of the attributes (the points that are
+/// then one merged), other buckets, or nothing at all. The instrument is
+/// named, or a prefix is, ending in '*' ("http.*", or "*" for all); the
+/// first view that names it is the one. OpenTelemetry's View,
+/// `AddView` in .NET. Buckets apply to the histograms made after the
+/// views are set (`OpenTelemetry.configure`), as they are counted as
+/// they are recorded.
+///
+/// ```sable
+/// let metric = MetricData {
+///     meter: "web", meterVersion: "", name: "requests", unit: "", description: "", kind: .Counter, isInteger: true,
+///     points: [
+///         MetricPoint { attributes: [KeyValue("route", "/a"), KeyValue("user", "1")], value: .Sum(2.0) },
+///         MetricPoint { attributes: [KeyValue("route", "/a"), KeyValue("user", "2")], value: .Sum(3.0) },
+///     ],
+///     time: 0,
+/// }
+/// let views = [MetricView("requests", name: "http.requests", attributeKeys: ["route"]), MetricView("debug.*", drop: true)]
+/// let seen = MetricView.apply(views, to: [metric])
+/// assert(seen[0].name == "http.requests" && seen[0].points.count == 1)
+/// assert(seen[0].point([KeyValue("route", "/a")])!.number == 5.0)
+/// ```
+public struct MetricView: Sendable {
+    /// The instrument's name, or a prefix of names ending in '*'.
+    public let instrument: String
+
+    /// The name and description its metric is exported under; none for its
+    /// own.
+    public let name: String?
+    public let description: String?
+
+    /// The attributes its points keep; none for all of them.
+    public let attributeKeys: String[>..]?
+
+    /// The buckets a histogram of the name counts in.
+    public let buckets: HistogramBuckets?
+
+    /// Whether it is not exported at all.
+    public let drop: Bool
+
+    public init(_ instrument: String, name: String? = none, description: String? = none, attributeKeys: String[>..]? = none, buckets: HistogramBuckets? = none, drop: Bool = false) {
+        self.instrument = instrument
+        self.name = name
+        self.description = description
+        self.attributeKeys = attributeKeys
+        self.buckets = buckets
+        self.drop = drop
+    }
+
+    /// Whether it is a view of the instrument of the name.
+    public fn matches(_ name: String) -> Bool {
+        if instrument.hasSuffix("*") {
+            return name.hasPrefix(instrument.slice(from: 0, to: instrument.count - 1))
+        }
+
+        return name == instrument
+    }
+
+    /// The metrics as the views make them: each by the first view of its
+    /// instrument, and as it is where there is none.
+    public static fn apply(_ views: MetricView[:], to metrics: MetricData[:]) -> MetricData[>..] {
+        if views.isEmpty {
+            return metrics.toArray()
+        }
+
+        var all: MetricData[>..] = []
+        for metric in metrics {
+            var view: MetricView? = none
+            for each in views {
+                if view == none && each.matches(metric.name) {
+                    view = each
+                }
+            }
+
+            guard let chosen = view else {
+                all.append(metric)
+                continue
+            }
+
+            if !chosen.drop {
+                all.append(chosen.applied(metric))
+            }
+        }
+
+        return all
+    }
+
+    fn applied(_ metric: MetricData) -> MetricData {
+        var points = metric.points
+        if let keys = attributeKeys {
+            points = []
+            for point in metric.points {
+                var attributes: KeyValue[>..] = []
+                for attribute in point.attributes {
+                    if keys.contains(attribute.key) {
+                        attributes.append(attribute)
+                    }
+                }
+
+                var merged = false
+                for i in 0..<points.count {
+                    if !merged && sameAttributes(points[i].attributes, attributes) {
+                        if let sum = MetricPoints.sum(points[i].value, point.value) {
+                            points[i] = MetricPoint { attributes: attributes, value: sum }
+                            merged = true
+                        }
+                    }
+                }
+
+                if !merged {
+                    points.append(MetricPoint { attributes: attributes, value: point.value })
+                }
+            }
+        }
+
+        return MetricData {
+            meter: metric.meter, meterVersion: metric.meterVersion, name: name ?? metric.name, unit: metric.unit,
+            description: description ?? metric.description, kind: metric.kind, isInteger: metric.isInteger, points: points,
+            time: metric.time,
+        }
+    }
+}
+
+// Whether two sets of attributes are the same, in whatever order.
+fn sameAttributes(_ a: KeyValue[>..], _ b: KeyValue[>..]) -> Bool {
+    if a.count != b.count {
+        return false
+    }
+
+    for attribute in a {
+        if !b.contains(attribute) {
+            return false
+        }
+    }
+
+    return true
+}

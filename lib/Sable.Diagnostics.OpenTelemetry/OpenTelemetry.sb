@@ -1,0 +1,168 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Net.Http
+
+/// The OpenTelemetry SDK, set up: spans sampled and batched, metrics
+/// collected every so often, log records batched, all sent to a collector
+/// by OTLP — with one call, from OpenTelemetry's environment variables and
+/// what the closure changes. `shutdown` sends what is left; until then the
+/// program's tracers, meters and loggers (given `logSink`) are exported.
+/// .NET's `services.AddOpenTelemetry().WithTracing().WithMetrics()
+/// .WithLogging().UseOtlpExporter()`.
+///
+/// ```sable
+/// let collector = FakeHttpHandler()
+/// collector.respond(.ok, always: true)
+/// let otel = OpenTelemetry.configure { o in
+///     o.resource = Resource([KeyValue("service.name", "orders")])
+///     o.sampler = ParentBasedSampler(root: TraceIdRatioSampler(1.0))
+///     o.exporter = OtlpExporter(endpoint: "http://collector:4318", resource: o.resource, pipeline: collector)
+/// }
+/// let log = LoggerFactory(sinks: [otel.logSink]).logger("orders")
+/// Tracer("orders").withSpan("place") { _ in
+///     log.info("placed")
+/// }
+/// await otel.shutdown()
+/// let paths = collector.requests.map { $0.url.path }
+/// assert(paths.contains("/v1/traces") && paths.contains("/v1/logs"))
+/// ```
+@immutable
+public final class OpenTelemetry {
+    /// The SDK's version, as 'telemetry.sdk.version' says it.
+    public static var version: String => "0.1.0"
+
+    public let options: OpenTelemetryOptions
+
+    /// Where everything is sent; none where the SDK is disabled.
+    public let exporter: OtlpExporter?
+
+    /// What batches the spans, and what collects the metrics; none where
+    /// they are not exported.
+    public let spanProcessor: BatchSpanProcessor?
+    public let metricReader: MetricReader?
+
+    let listening: ListenerRegistration?
+    let tasks: Task<Void>[>..]
+    let isOpen: Atomic<Bool> = Atomic<Bool>(true)
+
+    /// The SDK set up from the environment's variables and then the
+    /// closure.
+    public static fn configure(_ configure: (inout OpenTelemetryOptions) -> Void = { _ in }) -> OpenTelemetry {
+        var options = OpenTelemetryOptions.fromEnvironment()
+        configure(&options)
+        return OpenTelemetry(options)
+    }
+
+    /// The SDK set up as the options say.
+    public init(_ options: OpenTelemetryOptions) {
+        self.options = options
+        if options.disabled {
+            exporter = none
+            spanProcessor = none
+            metricReader = none
+            listening = none
+            tasks = []
+            return
+        }
+
+        let exporter = options.exporter ?? OtlpExporter(
+            endpoint: options.endpoint, headers: options.headers, compression: options.compression, resource: options.resource,
+            temporality: options.temporality, views: options.views, timeout: options.timeout,
+        )
+        self.exporter = exporter
+        for view in options.views {
+            if let buckets = view.buckets {
+                if !view.instrument.hasSuffix("*") {
+                    Metrics.setBuckets(buckets, for: view.instrument)
+                }
+            }
+        }
+
+        var tasks: Task<Void>[>..] = []
+        if options.traces {
+            let processor = BatchSpanProcessor(
+                exporter, sampler: options.sampler, limits: options.spanLimits, maxQueueSize: options.maxQueueSize,
+                maxExportBatchSize: options.maxExportBatchSize,
+            )
+            spanProcessor = processor
+            listening = Tracing.addListener(processor)
+            tasks.append(processor.exportPeriodically(every: options.spanInterval))
+        } else {
+            spanProcessor = none
+            listening = none
+        }
+
+        if options.metrics {
+            let reader = MetricReader()
+            metricReader = reader
+            tasks.append(reader.exportPeriodically(to: exporter, every: options.metricInterval))
+        } else {
+            metricReader = none
+        }
+
+        self.tasks = tasks
+    }
+
+    /// Where loggers' records go to be exported: a sink for a
+    /// `LoggerFactory`, beside the console. One that keeps nothing where
+    /// logs are not exported.
+    public var logSink: any LogSink {
+        get {
+            if options.logs {
+                if let exporter = exporter {
+                    return exporter
+                }
+            }
+
+            return DiscardingLogSink()
+        }
+    }
+
+    /// The propagator the options name.
+    public var propagator: any TextMapPropagator => options.propagator
+
+    /// Everything so far sent now: the spans queued, the metrics as they
+    /// are, the log records held.
+    public fn flush() async {
+        guard let exporter = exporter else {
+            return
+        }
+
+        spanProcessor?.flush()
+        if let reader = metricReader {
+            reader.export(to: exporter)
+        }
+
+        _ = await exporter.forceFlush()
+    }
+
+    /// Everything sent, and the SDK stopped: no more spans listened for,
+    /// metrics collected, nor anything sent. Shutting it down again does
+    /// nothing.
+    public fn shutdown() async {
+        if !isOpen.exchange(false) {
+            return
+        }
+
+        listening?.cancel()
+        for task in tasks {
+            task.cancel()
+        }
+
+        for task in tasks {
+            await task.value
+        }
+
+        await flush()
+        spanProcessor?.shutdown()
+        metricReader?.shutdown()
+        await exporter?.shutdown()
+    }
+}
+
+// A sink that keeps nothing: the logs not exported.
+struct DiscardingLogSink: LogSink {
+    fn write(_ record: LogRecord) { }
+}

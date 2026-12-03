@@ -1,0 +1,108 @@
+module OpenTelemetryTests
+
+// OpenTelemetry, the SDK set up (Sable.Diagnostics.OpenTelemetry): run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+// Each test shuts what it set up down: its listener and its reader are the
+// process's.
+
+import OtelSupport
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+
+fn options(_ fake: FakeHttpHandler) -> OpenTelemetryOptions {
+    var options = OpenTelemetryOptions(resource: Resource([KeyValue("service.name", "tests")]))
+    options.exporter = OtlpExporter(resource: options.resource, pipeline: fake)
+    options.spanInterval = Duration.seconds(3600)
+    options.metricInterval = Duration.seconds(3600)
+    return options
+}
+
+@test
+fn everySignalIsSentByFlushAndShutdown() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let otel = OpenTelemetry(options(fake))
+    expect(otel.spanProcessor != none && otel.metricReader != none && otel.exporter != none)
+    expect(otel.propagator.fields == ["traceparent", "tracestate"])
+    let counter = Meter("otel-tests").counter("otel.tests.done")
+    let log = LoggerFactory(sinks: [otel.logSink]).logger("otel")
+    Tracer("otel-tests").withSpan("work") { _ in
+        counter.add(1)
+        log.info("inside")
+    }
+
+    await otel.flush()
+    let paths = fake.requests.map { $0.url.path }
+    expect(paths.contains("/v1/traces") && paths.contains("/v1/metrics") && paths.contains("/v1/logs"), "\(paths)")
+    await otel.shutdown()
+    await otel.shutdown()
+    expect(!Tracing.isListening)
+}
+
+@test
+fn aDisabledSdkDoesNothing() async {
+    let fake = FakeHttpHandler()
+    var disabled = options(fake)
+    disabled.disabled = true
+    let otel = OpenTelemetry(disabled)
+    expect(otel.exporter == none && otel.spanProcessor == none && otel.metricReader == none)
+    expect(!Tracing.isListening)
+    otel.logSink.write(LogRecord(level: .Info, name: "n", message: "m", fields: []))
+    await otel.flush()
+    await otel.shutdown()
+    expect(fake.requests.isEmpty)
+}
+
+@test
+fn aSignalNotExportedIsNotListenedFor() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var fewer = options(fake)
+    fewer.traces = false
+    fewer.metrics = false
+    fewer.logs = false
+    let otel = OpenTelemetry(fewer)
+    expect(otel.spanProcessor == none && otel.metricReader == none)
+    expect(!Tracing.isListening)
+    otel.logSink.write(LogRecord(level: .Info, name: "n", message: "m", fields: []))
+    await otel.shutdown()
+    expect(fake.requests.isEmpty)
+}
+
+@test
+fn aViewsBucketsAreThoseOfItsHistogram() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var bucketed = options(fake)
+    bucketed.view("otel.tests.latency", buckets: .Explicit(boundaries: [1.0]))
+    bucketed.view("otel.tests.*", buckets: .Explicit(boundaries: [2.0]))
+    let otel = OpenTelemetry(bucketed)
+    let latency = Meter("otel-tests").histogram("otel.tests.latency")
+    latency.record(0.5)
+    let data = otel.metricReader!.collect().filter { $0.name == "otel.tests.latency" }
+    if case .Histogram(let h) = data[0].points[0].value {
+        expect(h.boundaries == [1.0])
+    } else {
+        expect(false, "not a histogram")
+    }
+
+    await otel.shutdown()
+    Metrics.setBuckets(none, for: "otel.tests.latency")
+}
+
+@test
+fn configureReadsTheEnvironmentThenTheClosure() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let otel = OpenTelemetry.configure { o in
+        o.traces = false
+        o.metrics = false
+        o.exporter = OtlpExporter(resource: o.resource, pipeline: fake)
+    }
+
+    expect(!otel.options.traces)
+    await otel.shutdown()
+}

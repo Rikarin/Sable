@@ -1,0 +1,114 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Diagnostics
+
+// Arithmetic on metric points: two points' values added (a view that
+// drops attributes merges the points it makes one), and one taken from
+// another (a delta from two cumulative collections). Exponential
+// histograms are first brought to the coarser of their scales.
+struct MetricPoints {
+    // The values added; none where they are not of one kind.
+    static fn sum(_ a: MetricValue, _ b: MetricValue) -> MetricValue? {
+        return combine(a, b, 1)
+    }
+
+    // What 'now' adds to 'before': a sum's and a histogram's counts less
+    // those before (a histogram's min and max are 'now''s, as no others are
+    // known); a gauge's is its value.
+    static fn delta(_ now: MetricValue, _ before: MetricValue) -> MetricValue? {
+        return combine(now, before, -1)
+    }
+
+    static fn combine(_ a: MetricValue, _ b: MetricValue, _ sign: Int) -> MetricValue? {
+        match a {
+            case .Sum(let x) => {
+                if case .Sum(let y) = b {
+                    return .Sum(x + F64(sign) * y)
+                }
+            }
+            case .Gauge(let x) => {
+                if case .Gauge(_) = b {
+                    return .Gauge(x)
+                }
+            }
+            case .Histogram(let x) => {
+                if case .Histogram(let y) = b {
+                    if x.boundaries == y.boundaries && x.counts.count == y.counts.count {
+                        var counts: Int[>..] = []
+                        for i in 0..<x.counts.count {
+                            counts.append(x.counts[i] + sign * y.counts[i])
+                        }
+
+                        let min = sign > 0 && y.count > 0 && (x.count == 0 || y.min < x.min) ? y.min : x.min
+                        let max = sign > 0 && y.count > 0 && (x.count == 0 || y.max > x.max) ? y.max : x.max
+                        return .Histogram(HistogramData {
+                            count: x.count + sign * y.count, sum: x.sum + F64(sign) * y.sum, min: min, max: max, boundaries: x.boundaries,
+                            counts: counts,
+                        })
+                    }
+                }
+            }
+            case .ExponentialHistogram(let x) => {
+                if case .ExponentialHistogram(let y) = b {
+                    return .ExponentialHistogram(MetricPoints.combine(x, y, sign))
+                }
+            }
+            default => { }
+        }
+
+        return none
+    }
+
+    static fn combine(_ a: ExponentialHistogramData, _ b: ExponentialHistogramData, _ sign: Int) -> ExponentialHistogramData {
+        let scale = a.scale < b.scale ? a.scale : b.scale
+        let x = MetricPoints.downscale(a, scale)
+        let y = MetricPoints.downscale(b, scale)
+        var low = x.offset
+        var high = x.offset + x.counts.count
+        if !y.counts.isEmpty {
+            if x.counts.isEmpty || y.offset < low {
+                low = y.offset
+            }
+
+            if x.counts.isEmpty || y.offset + y.counts.count > high {
+                high = y.offset + y.counts.count
+            }
+        }
+
+        var counts = Int[>..](repeating: 0, count: high > low ? high - low : 0)
+        for i in 0..<x.counts.count {
+            counts[x.offset + i - low] += x.counts[i]
+        }
+
+        for i in 0..<y.counts.count {
+            counts[y.offset + i - low] += sign * y.counts[i]
+        }
+
+        let min = sign > 0 && b.count > 0 && (a.count == 0 || b.min < a.min) ? b.min : a.min
+        let max = sign > 0 && b.count > 0 && (a.count == 0 || b.max > a.max) ? b.max : a.max
+        return ExponentialHistogramData {
+            count: a.count + sign * b.count, sum: a.sum + F64(sign) * b.sum, min: min, max: max, scale: scale,
+            zeroCount: a.zeroCount + sign * b.zeroCount, offset: low, counts: counts,
+        }
+    }
+
+    // The histogram's buckets at a coarser scale: each 2^(scale - to) of
+    // them made one.
+    static fn downscale(_ h: ExponentialHistogramData, _ to: Int) -> ExponentialHistogramData {
+        let shift = h.scale - to
+        if shift <= 0 {
+            return h
+        }
+
+        let offset = h.offset >> shift
+        let last = (h.offset + h.counts.count - 1) >> shift
+        var counts = Int[>..](repeating: 0, count: h.counts.isEmpty ? 0 : last - offset + 1)
+        for i in 0..<h.counts.count {
+            counts[((h.offset + i) >> shift) - offset] += h.counts[i]
+        }
+
+        return ExponentialHistogramData {
+            count: h.count, sum: h.sum, min: h.min, max: h.max, scale: to, zeroCount: h.zeroCount, offset: offset, counts: counts,
+        }
+    }
+}

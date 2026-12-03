@@ -1,0 +1,169 @@
+module OtlpTests
+
+// Otlp's messages (Sable.Diagnostics.OpenTelemetry), read back by field
+// number as opentelemetry-proto numbers them: run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+
+import OtelSupport
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Testing
+import Sable.Time
+
+let resource = Resource([KeyValue("service.name", "orders")])
+let traceId: TraceId = TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")!
+let spanId: SpanId = SpanId.parse(hex: "00f067aa0ba902b7")!
+
+fn span(_ name: String, tracer: String = "web", status: SpanStatus = .Unset, parent: SpanId? = none, traceState: String = "") -> SpanRecord {
+    return SpanRecord {
+        name: name, context: SpanContext(traceId: traceId, spanId: spanId, flags: 1, traceState: traceState), parentSpanId: parent,
+        kind: .Client, tracer: tracer, tracerVersion: tracer == "web" ? "1.0" : "", startTime: 1000, endTime: 3000,
+        attributes: [KeyValue("s", "x"), KeyValue("b", true), KeyValue("i", 3), KeyValue("d", 0.5)],
+        events: [SpanEvent(name: "e", time: 2000, attributes: [KeyValue("n", 1)])], status: status, duration: 2000,
+    }
+}
+
+fn metric(_ name: String, _ kind: InstrumentKind, _ value: MetricValue, isInteger: Bool = false, meter: String = "m") -> MetricData {
+    return MetricData {
+        meter: meter, meterVersion: "", name: name, unit: "s", description: "d", kind: kind, isInteger: isInteger,
+        points: [MetricPoint { attributes: [KeyValue("k", "v")], value: value }], time: 5000,
+    }
+}
+
+@test
+fn spansAreGroupedUnderTheirResourceAndTracer() {
+    let request = Message(Otlp.traces([span("a"), span("b", tracer: "db"), span("c")], resource: resource))
+    let resourceSpans = request.one(1)
+    expect(resourceSpans.one(1).attributes(1) == ["service.name=s:orders"])
+    let scopes = resourceSpans.all(2)
+    expect(scopes.count == 2)
+    expect(scopes[0].one(1).text(1) == "web" && scopes[0].one(1).text(2) == "1.0")
+    expect(scopes[0].all(2).map { $0.text(5) } == ["a", "c"])
+    expect(scopes[1].one(1).text(1) == "db" && !scopes[1].one(1).has(2))
+}
+
+@test
+fn aSpanHasAllItWasTold() {
+    let request = Message(Otlp.traces([span("GET", status: .Ok, parent: SpanId(value: 7), traceState: "k=v")], resource: resource))
+    let s = request.one(1).one(2).one(2)
+    expect(s.one(1).bytes == [0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e, 0x47, 0x36])
+    expect(s.one(2).bytes == [0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7])
+    expect(s.text(3) == "k=v")
+    expect(s.one(4).bytes == [0, 0, 0, 0, 0, 0, 0, 7])
+    expect(s.number(6) == 3)
+    expect(s.number(7) == 1000 && s.number(8) == 3000)
+    expect(s.attributes(9) == ["s=s:x", "b=b:true", "i=i:3", "d=d:0.5"])
+    let event = s.one(11)
+    expect(event.number(1) == 2000 && event.text(2) == "e" && event.attributes(3) == ["n=i:1"])
+    expect(s.one(15).number(3) == 1)
+    expect(s.number(16) == 1)
+}
+
+@test(arguments: [(SpanStatus.Unset, 0, ""), (SpanStatus.Error("boom"), 2, "boom"), (SpanStatus.Error(""), 2, "")])
+fn aSpansStatusIsItsCode(_ status: SpanStatus, _ code: Int, _ message: String) {
+    let s = Message(Otlp.traces([span("a", status: status)], resource: resource)).one(1).one(2).one(2)
+    if code == 0 {
+        expect(!s.has(15))
+        expect(!s.has(4) && !s.has(3))
+        return
+    }
+
+    expect(s.one(15).number(3) == U64(code))
+    expect(s.one(15).has(2) == !message.isEmpty)
+}
+
+@test(arguments: [
+    (SpanKind.Internal, 1), (SpanKind.Server, 2), (SpanKind.Client, 3), (SpanKind.Producer, 4), (SpanKind.Consumer, 5),
+])
+fn aSpansKindIsOtlps(_ kind: SpanKind, _ number: Int) {
+    let record = SpanRecord {
+        name: "a", context: SpanContext(traceId: traceId, spanId: spanId), parentSpanId: none, kind: kind, tracer: "t",
+        tracerVersion: "", startTime: 0, endTime: 0, attributes: [], events: [], status: .Unset, duration: 0,
+    }
+    expect(Message(Otlp.traces([record], resource: resource)).one(1).one(2).one(2).number(6) == U64(number))
+}
+
+@test
+fn sumsAreMonotonicOnlyForCounters() {
+    let request = Message(Otlp.metrics([
+        metric("c", .Counter, .Sum(4.0), isInteger: true), metric("u", .UpDownCounter, .Sum(-2.5)), metric("o", .ObservableCounter, .Sum(1.0), meter: "other"),
+    ], resource: resource, start: 100, temporality: .Delta))
+    let scopes = request.one(1).all(2)
+    expect(scopes.count == 2)
+    let metrics = scopes[0].all(2)
+    expect(metrics[0].text(1) == "c" && metrics[0].text(2) == "d" && metrics[0].text(3) == "s")
+    let counter = metrics[0].one(7)
+    expect(counter.number(2) == 1 && counter.number(3) == 1)
+    let point = counter.one(1)
+    expect(point.number(2) == 100 && point.number(3) == 5000)
+    expect(Int(point.number(6)) == 4 && !point.has(4))
+    expect(point.attributes(7) == ["k=s:v"])
+    let upDown = metrics[1].one(7)
+    expect(upDown.number(2) == 2 && upDown.number(3) == 0)
+    expect(upDown.one(1).double(4) == -2.5)
+}
+
+@test
+fn aGaugeHasNoTemporality() {
+    let gauge = Message(Otlp.metrics([metric("g", .Gauge, .Gauge(7.5))], resource: resource, start: 0)).one(1).one(2).one(2)
+    expect(gauge.has(5) && !gauge.has(7))
+    expect(!gauge.one(5).has(2))
+    expect(gauge.one(5).one(1).double(4) == 7.5)
+}
+
+@test
+fn aHistogramHasItsBucketsAndBounds() {
+    let data = HistogramData { count: 3, sum: 6.0, min: 1.0, max: 4.0, boundaries: [2.0, 5.0], counts: [1, 2, 0] }
+    let histogram = Message(Otlp.metrics([metric("h", .Histogram, .Histogram(data))], resource: resource, start: 0)).one(1).one(2).one(2).one(9)
+    expect(histogram.number(2) == 2)
+    let point = histogram.one(1)
+    expect(point.number(4) == 3 && point.double(5) == 6.0)
+    expect(point.one(6).bytes.count == 24 && point.one(7).bytes.count == 16)
+    expect(point.double(11) == 1.0 && point.double(12) == 4.0)
+    expect(point.attributes(9) == ["k=s:v"])
+    let empty = HistogramData { count: 0, sum: 0.0, min: 0.0, max: 0.0, boundaries: [], counts: [0] }
+    let blank = Message(Otlp.metrics([metric("h", .Histogram, .Histogram(empty))], resource: resource, start: 0)).one(1).one(2).one(2).one(9).one(1)
+    expect(!blank.has(7) && !blank.has(11))
+}
+
+@test
+fn anExponentialHistogramHasItsScaleAndBuckets() {
+    let data = ExponentialHistogramData { count: 4, sum: 10.0, min: 0.0, max: 5.0, scale: 2, zeroCount: 1, offset: -3, counts: [1, 0, 2] }
+    let histogram = Message(Otlp.metrics([metric("x", .Histogram, .ExponentialHistogram(data))], resource: resource, start: 0)).one(1).one(2).one(2).one(10)
+    let point = histogram.one(1)
+    expect(point.attributes(1) == ["k=s:v"])
+    expect(point.number(4) == 4 && point.number(6) == 4 && point.number(7) == 1)
+    let positive = point.one(8)
+    expect(positive.number(1) == 5)
+    expect(positive.one(2).bytes == [1, 0, 2])
+    expect(point.double(12) == 0.0 && point.double(13) == 5.0)
+    let empty = ExponentialHistogramData { count: 0, sum: 0.0, min: 0.0, max: 0.0, scale: 0, zeroCount: 0, offset: 0, counts: [] }
+    let nothing = Message(Otlp.metrics([metric("x", .Histogram, .ExponentialHistogram(empty))], resource: resource, start: 0)).one(1).one(2).one(2).one(10).one(1)
+    expect(!nothing.one(8).has(2) && !nothing.has(12))
+}
+
+@test
+fn aLogRecordCarriesItsTraceContext() {
+    let stamped = UtcDateTime.fromUnix(2)
+    let records = [
+        LogRecord(level: .Warning, name: "orders", message: "slow", fields: [field("sku", "a"), field("trace_id", traceId.hex), field("span_id", spanId.hex)], time: stamped),
+        LogRecord(level: .Info, name: "db", message: "q", fields: [field("trace_id", "not hex"), field("span_id", "nope")]),
+    ]
+    let scopes = Message(Otlp.logs(records, resource: resource, observed: 99)).one(1).all(2)
+    expect(scopes.count == 2 && scopes[0].one(1).text(1) == "orders")
+    let warned = scopes[0].one(2)
+    expect(warned.number(1) == 2_000_000_000 && warned.number(11) == 99)
+    expect(warned.number(2) == 13 && warned.text(3) == "WARN")
+    expect(warned.one(5).text(1) == "slow")
+    expect(warned.attributes(6) == ["sku=s:a"])
+    expect(warned.one(9).bytes.count == 16 && warned.one(10).bytes.count == 8)
+    let queried = scopes[1].one(2)
+    expect(queried.number(1) == 99)
+    expect(queried.attributes(6) == ["trace_id=s:not hex", "span_id=s:nope"])
+    expect(!queried.has(9) && !queried.has(10))
+}
+
+@test(arguments: [(Level.Trace, 1), (Level.Debug, 5), (Level.Info, 9), (Level.Warning, 13), (Level.Error, 17), (Level.Critical, 21)])
+fn aLevelIsItsSeverity(_ level: Level, _ severity: I32) {
+    expect(Otlp.severity(level) == severity)
+}

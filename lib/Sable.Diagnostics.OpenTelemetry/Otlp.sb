@@ -1,0 +1,424 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Diagnostics
+import Sable.Serialize.Protobuf
+
+/// The OTLP messages a collector is sent, as protobuf: an
+/// ExportTraceServiceRequest of spans, an ExportMetricsServiceRequest of
+/// metrics, an ExportLogsServiceRequest of log records, each under one
+/// resource, grouped by the tracer, meter or logger that made them (an
+/// instrumentation scope). What `OtlpExporter` posts to /v1/traces,
+/// /v1/metrics and /v1/logs (opentelemetry-proto 1.x).
+///
+/// ```sable
+/// let span = SpanRecord {
+///     name: "GET /orders", context: SpanContext(traceId: TraceId.random(), spanId: SpanId.random()), parentSpanId: none,
+///     kind: .Server, tracer: "web", tracerVersion: "1.0", startTime: 1, endTime: 2, attributes: [], events: [],
+///     status: .Ok, duration: 1,
+/// }
+/// let request = Otlp.traces([span], resource: Resource([KeyValue("service.name", "orders")]))
+/// assert(!request.isEmpty)
+/// ```
+public struct Otlp {
+    /// The spans as an ExportTraceServiceRequest.
+    public static fn traces(_ spans: SpanRecord[:], resource: Resource) -> U8[>..] {
+        var w = ProtoWriter()
+        w.beginLengthDelimited(1)
+        Otlp.resource(&w, 1, resource)
+        var scopes: String[>..] = []
+        for span in spans {
+            let scope = span.tracer + "\n" + span.tracerVersion
+            if scopes.contains(scope) {
+                continue
+            }
+
+            scopes.append(scope)
+            w.beginLengthDelimited(2)
+            Otlp.scope(&w, span.tracer, span.tracerVersion)
+            for each in spans {
+                if each.tracer == span.tracer && each.tracerVersion == span.tracerVersion {
+                    Otlp.span(&w, each)
+                }
+            }
+
+            w.endLengthDelimited()
+        }
+
+        w.endLengthDelimited()
+        return w.bytes
+    }
+
+    /// The metrics as an ExportMetricsServiceRequest: cumulative from
+    /// 'start' (nanoseconds since 1970), or deltas, as the temporality
+    /// says; the metrics given are what was collected, or what changed, to
+    /// match.
+    public static fn metrics(_ metrics: MetricData[:], resource: Resource, start: Int, temporality: MetricTemporality = .Cumulative) -> U8[>..] {
+        var w = ProtoWriter()
+        w.beginLengthDelimited(1)
+        Otlp.resource(&w, 1, resource)
+        var scopes: String[>..] = []
+        for metric in metrics {
+            let scope = metric.meter + "\n" + metric.meterVersion
+            if scopes.contains(scope) {
+                continue
+            }
+
+            scopes.append(scope)
+            w.beginLengthDelimited(2)
+            Otlp.scope(&w, metric.meter, metric.meterVersion)
+            for each in metrics {
+                if each.meter == metric.meter && each.meterVersion == metric.meterVersion {
+                    Otlp.metric(&w, each, start, temporality)
+                }
+            }
+
+            w.endLengthDelimited()
+        }
+
+        w.endLengthDelimited()
+        return w.bytes
+    }
+
+    /// The records as an ExportLogsServiceRequest: each logger's category
+    /// its scope, the message its body, its fields its attributes, and its
+    /// 'trace_id' and 'span_id' (a record logged in a span) its trace
+    /// context. A record without a time is stamped with 'observed'.
+    public static fn logs(_ records: LogRecord[:], resource: Resource, observed: Int) -> U8[>..] {
+        var w = ProtoWriter()
+        w.beginLengthDelimited(1)
+        Otlp.resource(&w, 1, resource)
+        var scopes: String[>..] = []
+        for record in records {
+            if scopes.contains(record.name) {
+                continue
+            }
+
+            scopes.append(record.name)
+            w.beginLengthDelimited(2)
+            Otlp.scope(&w, record.name, "")
+            for each in records {
+                if each.name == record.name {
+                    Otlp.log(&w, each, observed)
+                }
+            }
+
+            w.endLengthDelimited()
+        }
+
+        w.endLengthDelimited()
+        return w.bytes
+    }
+
+    /// The OTLP severity of a level: TRACE 1, DEBUG 5, INFO 9, WARN 13,
+    /// ERROR 17, FATAL 21.
+    public static fn severity(_ level: Level) -> I32 {
+        return match level {
+            case .Trace    => 1
+            case .Debug    => 5
+            case .Info     => 9
+            case .Warning  => 13
+            case .Error    => 17
+            case .Critical => 21
+        }
+    }
+
+    // ---- Common --------------------------------------------------------------
+
+    static fn resource(_ w: inout ProtoWriter, _ field: Int, _ resource: Resource) {
+        w.beginLengthDelimited(field)
+        for attribute in resource.attributes {
+            Otlp.keyValue(&w, 1, attribute)
+        }
+
+        w.endLengthDelimited()
+    }
+
+    static fn scope(_ w: inout ProtoWriter, _ name: String, _ version: String) {
+        w.beginLengthDelimited(1)
+        w.writeString(1, name)
+        if !version.isEmpty {
+            w.writeString(2, version)
+        }
+
+        w.endLengthDelimited()
+    }
+
+    static fn keyValue(_ w: inout ProtoWriter, _ field: Int, _ attribute: KeyValue) {
+        w.beginLengthDelimited(field)
+        w.writeString(1, attribute.key)
+        w.beginLengthDelimited(2)
+        match attribute.value {
+            case .Text(let text) => w.writeString(1, text)
+            case .Boolean(let b) => w.writeBool(2, b)
+            case .Integer(let n) => w.writeInt64(3, n)
+            case .Number(let x)  => w.writeDouble(4, x)
+            default              => w.writeString(1, attribute.value.description())
+        }
+
+        w.endLengthDelimited()
+        w.endLengthDelimited()
+    }
+
+    static fn traceId(_ id: TraceId) -> U8[>..] {
+        var bytes = Otlp.bigEndian(id.high)
+        bytes.append(contentsOf: Otlp.bigEndian(id.low))
+        return bytes
+    }
+
+    static fn bigEndian(_ value: U64) -> U8[>..] {
+        var bytes: U8[>..] = []
+        var shift = 56
+        while shift >= 0 {
+            bytes.append(U8((value >> U64(shift)) & 0xFF))
+            shift -= 8
+        }
+
+        return bytes
+    }
+
+    // ---- Traces --------------------------------------------------------------
+
+    static fn span(_ w: inout ProtoWriter, _ span: SpanRecord) {
+        w.beginLengthDelimited(2)
+        w.writeBytes(1, Otlp.traceId(span.context.traceId))
+        w.writeBytes(2, Otlp.bigEndian(span.context.spanId.value))
+        if !span.context.traceState.isEmpty {
+            w.writeString(3, span.context.traceState)
+        }
+
+        if let parent = span.parentSpanId {
+            w.writeBytes(4, Otlp.bigEndian(parent.value))
+        }
+
+        w.writeString(5, span.name)
+        w.writeEnum(6, Otlp.kind(span.kind))
+        w.writeFixed64(7, U64(span.startTime))
+        w.writeFixed64(8, U64(span.endTime))
+        for attribute in span.attributes {
+            Otlp.keyValue(&w, 9, attribute)
+        }
+
+        for event in span.events {
+            w.beginLengthDelimited(11)
+            w.writeFixed64(1, U64(event.time))
+            w.writeString(2, event.name)
+            for attribute in event.attributes {
+                Otlp.keyValue(&w, 3, attribute)
+            }
+
+            w.endLengthDelimited()
+        }
+
+        match span.status {
+            case .Unset => { }
+            case .Ok => {
+                w.beginLengthDelimited(15)
+                w.writeEnum(3, 1)
+                w.endLengthDelimited()
+            }
+            case .Error(let message) => {
+                w.beginLengthDelimited(15)
+                if !message.isEmpty {
+                    w.writeString(2, message)
+                }
+
+                w.writeEnum(3, 2)
+                w.endLengthDelimited()
+            }
+            default => { }
+        }
+
+        w.writeFixed32(16, U32(span.context.flags & 0xFF))
+        w.endLengthDelimited()
+    }
+
+    static fn kind(_ kind: SpanKind) -> I32 {
+        return match kind {
+            case .Internal => 1
+            case .Server   => 2
+            case .Client   => 3
+            case .Producer => 4
+            case .Consumer => 5
+        }
+    }
+
+    // ---- Metrics -------------------------------------------------------------
+
+    static fn metric(_ w: inout ProtoWriter, _ metric: MetricData, _ start: Int, _ temporality: MetricTemporality) {
+        w.beginLengthDelimited(2)
+        w.writeString(1, metric.name)
+        if !metric.description.isEmpty {
+            w.writeString(2, metric.description)
+        }
+
+        if !metric.unit.isEmpty {
+            w.writeString(3, metric.unit)
+        }
+
+        let kind = metric.kind
+        let isGauge = kind == .Gauge || kind == .ObservableGauge
+        let isHistogram = kind == .Histogram
+        let isExponential = isHistogram && metric.points.count > 0 && Otlp.isExponential(metric.points[0].value)
+        let monotonic = kind == .Counter || kind == .ObservableCounter
+        let upDown = kind == .UpDownCounter || kind == .ObservableUpDownCounter
+        let chosen = upDown ? MetricTemporality.Cumulative : temporality
+        let field = isGauge ? 5 : (isExponential ? 10 : (isHistogram ? 9 : 7))
+        w.beginLengthDelimited(field)
+        for point in metric.points {
+            match point.value {
+                case .Sum(let n)                  => Otlp.number(&w, point.attributes, n, metric.isInteger, start, metric.time)
+                case .Gauge(let n)                => Otlp.number(&w, point.attributes, n, metric.isInteger, start, metric.time)
+                case .Histogram(let h)            => Otlp.histogram(&w, point.attributes, h, start, metric.time)
+                case .ExponentialHistogram(let h) => Otlp.exponential(&w, point.attributes, h, start, metric.time)
+                default                           => { }
+            }
+        }
+
+        if !isGauge {
+            w.writeEnum(2, chosen.number)
+            if !isHistogram {
+                w.writeBool(3, monotonic)
+            }
+        }
+
+        w.endLengthDelimited()
+        w.endLengthDelimited()
+    }
+
+    static fn isExponential(_ value: MetricValue) -> Bool {
+        if case .ExponentialHistogram(_) = value {
+            return true
+        }
+
+        return false
+    }
+
+    static fn number(_ w: inout ProtoWriter, _ attributes: KeyValue[>..], _ value: F64, _ isInteger: Bool, _ start: Int, _ time: Int) {
+        w.beginLengthDelimited(1)
+        w.writeFixed64(2, U64(start))
+        w.writeFixed64(3, U64(time))
+        if isInteger {
+            w.writeSFixed64(6, Int(value))
+        } else {
+            w.writeDouble(4, value)
+        }
+
+        for attribute in attributes {
+            Otlp.keyValue(&w, 7, attribute)
+        }
+
+        w.endLengthDelimited()
+    }
+
+    static fn histogram(_ w: inout ProtoWriter, _ attributes: KeyValue[>..], _ h: HistogramData, _ start: Int, _ time: Int) {
+        w.beginLengthDelimited(1)
+        w.writeFixed64(2, U64(start))
+        w.writeFixed64(3, U64(time))
+        w.writeFixed64(4, U64(h.count))
+        w.writeDouble(5, h.sum)
+        w.beginLengthDelimited(6)
+        for count in h.counts {
+            w.writeRawFixed64(U64(count))
+        }
+
+        w.endLengthDelimited()
+        if !h.boundaries.isEmpty {
+            w.beginLengthDelimited(7)
+            for bound in h.boundaries {
+                w.writeRawFixed64(bound.bits)
+            }
+
+            w.endLengthDelimited()
+        }
+
+        for attribute in attributes {
+            Otlp.keyValue(&w, 9, attribute)
+        }
+
+        if h.count > 0 {
+            w.writeDouble(11, h.min)
+            w.writeDouble(12, h.max)
+        }
+
+        w.endLengthDelimited()
+    }
+
+    static fn exponential(_ w: inout ProtoWriter, _ attributes: KeyValue[>..], _ h: ExponentialHistogramData, _ start: Int, _ time: Int) {
+        w.beginLengthDelimited(1)
+        for attribute in attributes {
+            Otlp.keyValue(&w, 1, attribute)
+        }
+
+        w.writeFixed64(2, U64(start))
+        w.writeFixed64(3, U64(time))
+        w.writeFixed64(4, U64(h.count))
+        w.writeDouble(5, h.sum)
+        w.writeSInt32(6, I32(h.scale))
+        w.writeFixed64(7, U64(h.zeroCount))
+        w.beginLengthDelimited(8)
+        w.writeSInt32(1, I32(h.offset))
+        if !h.counts.isEmpty {
+            w.beginLengthDelimited(2)
+            for count in h.counts {
+                w.writeRawVarint(U64(count))
+            }
+
+            w.endLengthDelimited()
+        }
+
+        w.endLengthDelimited()
+        if h.count > 0 {
+            w.writeDouble(12, h.min)
+            w.writeDouble(13, h.max)
+        }
+
+        w.endLengthDelimited()
+    }
+
+    // ---- Logs ----------------------------------------------------------------
+
+    static fn log(_ w: inout ProtoWriter, _ record: LogRecord, _ observed: Int) {
+        w.beginLengthDelimited(2)
+        var time = observed
+        if let stamped = record.time {
+            time = stamped.secondsSinceEpoch * 1_000_000_000 + stamped.nanosecond
+        }
+
+        w.writeFixed64(1, U64(time))
+        w.writeEnum(2, Otlp.severity(record.level))
+        w.writeString(3, levelName(record.level))
+        w.beginLengthDelimited(5)
+        w.writeString(1, record.message)
+        w.endLengthDelimited()
+        var traceId: TraceId? = none
+        var spanId: SpanId? = none
+        for f in record.fields {
+            if f.key == "trace_id" {
+                traceId = TraceId.parse(hex: f.value)
+                if traceId != none {
+                    continue
+                }
+            }
+
+            if f.key == "span_id" {
+                spanId = SpanId.parse(hex: f.value)
+                if spanId != none {
+                    continue
+                }
+            }
+
+            Otlp.keyValue(&w, 6, KeyValue(f.key, f.value))
+        }
+
+        if let id = traceId {
+            w.writeBytes(9, Otlp.traceId(id))
+        }
+
+        if let id = spanId {
+            w.writeBytes(10, Otlp.bigEndian(id.value))
+        }
+
+        w.writeFixed64(11, U64(observed))
+        w.endLengthDelimited()
+    }
+}

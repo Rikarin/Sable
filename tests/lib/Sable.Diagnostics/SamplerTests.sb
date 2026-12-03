@@ -1,0 +1,169 @@
+module SamplerTests
+
+// The samplers, SpanLimits and BatchSpanProcessor (Sable.Diagnostics),
+// tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics
+// Each test that listens stops listening before it ends.
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Testing
+import Sable.Time
+
+let tracer = Tracer("sampler-tests")
+
+fn context(sampled: Bool, remote: Bool) -> SpanContext {
+    return SpanContext(traceId: TraceId.random(), spanId: SpanId.random(), flags: sampled ? 1 : 0, isRemote: remote)
+}
+
+fn record(_ name: String, attributes: KeyValue[:] = [], events: SpanEvent[:] = []) -> SpanRecord {
+    return SpanRecord {
+        name: name, context: SpanContext(traceId: TraceId.random(), spanId: SpanId.random()), parentSpanId: none, kind: .Internal,
+        tracer: "t", tracerVersion: "", startTime: 0, endTime: 1, attributes: attributes.toArray(), events: events.toArray(), status: .Unset, duration: 1,
+    }
+}
+
+@test
+fn theRatioIsKeptBetweenNoneAndAll() {
+    expect(TraceIdRatioSampler(-1.0).ratio == 0.0)
+    expect(TraceIdRatioSampler(2.0).ratio == 1.0)
+    let all = TraceIdRatioSampler(1.0)
+    expect(all.shouldSample(traceId: TraceId(high: 0, low: 0x00FF_FFFF_FFFF_FFFF), parent: none, name: "a", kind: .Internal) == .RecordAndSample)
+    expect(AlwaysOnSampler().description == "AlwaysOnSampler" && AlwaysOffSampler().description == "AlwaysOffSampler")
+    expect(TraceIdRatioSampler(0.25).description == "TraceIdRatioBased{0.25}")
+}
+
+@test
+fn aSimpleProcessorExportsOnlyWhatIsSampled() {
+    let exporter = InMemorySpanExporter()
+    let processor = SimpleSpanProcessor(exporter, sampler: AlwaysOffSampler())
+    let unsampled = SpanRecord {
+        name: "u", context: SpanContext(traceId: TraceId.random(), spanId: SpanId.random(), flags: 0), parentSpanId: none,
+        kind: .Internal, tracer: "t", tracerVersion: "", startTime: 0, endTime: 1, attributes: [], events: [], status: .Unset, duration: 1,
+    }
+    processor.ended(unsampled)
+    processor.ended(record("sampled"))
+    expect(exporter.spans.map { $0.name } == ["sampled"])
+    expect(processor.sampler.description == "AlwaysOffSampler")
+}
+
+@test(arguments: [(true, true, SamplingDecision.RecordAndSample), (true, false, SamplingDecision.Drop), (false, true, SamplingDecision.RecordAndSample), (false, false, SamplingDecision.Drop)])
+fn aParentBasedSamplerDoesAsTheParentDid(_ remote: Bool, _ sampled: Bool, _ decision: SamplingDecision) {
+    let parent = context(sampled: sampled, remote: remote)
+    let sampler = ParentBasedSampler(root: AlwaysOffSampler())
+    expect(sampler.shouldSample(traceId: parent.traceId, parent: parent, name: "a", kind: .Internal) == decision)
+}
+
+@test
+fn eachKindOfParentMayHaveASamplerOfItsOwn() {
+    let sampler = ParentBasedSampler(
+        root: AlwaysOnSampler(), remoteSampled: AlwaysOffSampler(), remoteNotSampled: AlwaysOnSampler(),
+        localSampled: AlwaysOffSampler(), localNotSampled: AlwaysOnSampler()
+    )
+    for remote in [true, false] {
+        for sampled in [true, false] {
+            let parent = context(sampled: sampled, remote: remote)
+            let expected = sampled ? SamplingDecision.Drop : SamplingDecision.RecordAndSample
+            expect(sampler.shouldSample(traceId: parent.traceId, parent: parent, name: "a", kind: .Internal) == expected)
+        }
+    }
+
+    expect(sampler.description == "ParentBased{root:AlwaysOnSampler}")
+}
+
+@test
+fn limitsCutWhatASpanKeeps() {
+    let limits = SpanLimits(attributeCount: 2, attributeValueLength: 2, eventCount: 1, eventAttributeCount: 1)
+    let events = [SpanEvent(name: "a", time: 1, attributes: [KeyValue("x", 1), KeyValue("y", 2)]), SpanEvent(name: "b", time: 2)]
+    let kept = limits.apply(record("s", attributes: [KeyValue("t", "long"), KeyValue("n", 1), KeyValue("o", "x")], events: events))
+    expect(kept.attributes == [KeyValue("t", "lo"), KeyValue("n", 1)])
+    expect(kept.events.count == 1 && kept.events[0].attributes == [KeyValue("x", 1)])
+    expect(kept.name == "s" && kept.duration == 1)
+}
+
+@test
+fn aSpanWithinTheLimitsIsKeptAsItIs() {
+    let span = record("s", attributes: [KeyValue("a", "b")], events: [SpanEvent(name: "e", time: 1, attributes: [KeyValue("x", 1)])])
+    expect(SpanLimits().apply(span).attributes == span.attributes)
+    let tight = SpanLimits(eventAttributeCount: 0)
+    expect(tight.apply(span).events[0].attributes.isEmpty)
+}
+
+@test
+fn aBatchIsExportedOnceItIsFull() {
+    let exporter = InMemorySpanExporter()
+    let processor = BatchSpanProcessor(exporter, maxQueueSize: 10, maxExportBatchSize: 3)
+    for i in 0..<7 {
+        processor.ended(record("\(i)"))
+    }
+
+    expect(exporter.spans.count == 6 && processor.queued == 1)
+    processor.flush()
+    expect(exporter.spans.map { $0.name } == ["0", "1", "2", "3", "4", "5", "6"])
+}
+
+@test
+fn aFullQueueDropsAndCounts() {
+    let exporter = InMemorySpanExporter()
+    let processor = BatchSpanProcessor(exporter, maxQueueSize: 2, maxExportBatchSize: 5)
+    expect(processor.maxExportBatchSize == 2)
+    let small = BatchSpanProcessor(exporter, maxQueueSize: 0, maxExportBatchSize: 0)
+    expect(small.maxQueueSize == 1 && small.maxExportBatchSize == 1)
+    let unsampled = SpanRecord {
+        name: "u", context: SpanContext(traceId: TraceId.random(), spanId: SpanId.random(), flags: 0), parentSpanId: none,
+        kind: .Internal, tracer: "t", tracerVersion: "", startTime: 0, endTime: 1, attributes: [], events: [], status: .Unset, duration: 1,
+    }
+    processor.ended(unsampled)
+    expect(processor.queued == 0)
+    let blocked = BatchSpanProcessor(exporter, maxQueueSize: 4, maxExportBatchSize: 3)
+    blocked.ended(record("a"))
+    blocked.ended(record("b"))
+    expect(blocked.queued == 2)
+    blocked.shutdown()
+    expect(exporter.spans.count == 2)
+    blocked.ended(record("late"))
+    blocked.shutdown()
+    expect(blocked.dropped == 1 && blocked.queued == 0)
+}
+
+@test
+fn aBatchProcessorSamplesAsItIsTold() {
+    let exporter = InMemorySpanExporter()
+    let processor = BatchSpanProcessor(exporter, sampler: AlwaysOffSampler(), limits: SpanLimits(attributeCount: 0))
+    let listening = Tracing.addListener(processor)
+    tracer.withSpan("not sampled") { _ in }
+    listening.cancel()
+    listening.cancel()
+    processor.flush()
+    expect(exporter.spans.isEmpty && processor.sampler.description == "AlwaysOffSampler")
+    expect(processor.limits.attributeCount == 0)
+}
+
+@test
+fn spansAreExportedEverySoOften() async {
+    let exporter = InMemorySpanExporter()
+    let processor = BatchSpanProcessor(exporter)
+    processor.ended(record("queued"))
+    let task = processor.exportPeriodically(every: Duration.seconds(3600))
+    task.cancel()
+    await task.value
+    expect(exporter.spans.map { $0.name } == ["queued"])
+}
+
+@test
+fn aViewsBucketsAreTheHistogramsMadeAfter() {
+    Metrics.setBuckets(.Explicit(boundaries: [3.0]), for: "sampler.tests.size")
+    let reader = MetricReader()
+    let size = Meter("sampler-tests").histogram("sampler.tests.size")
+    Metrics.setBuckets(none, for: "sampler.tests.size")
+    let later = Meter("sampler-tests").histogram("sampler.tests.size.other")
+    size.record(1.0)
+    later.record(1.0)
+    let data = reader.collect().filter { $0.name.hasPrefix("sampler.tests.size") }
+    reader.shutdown()
+    for metric in data {
+        if case .Histogram(let h) = metric.points[0].value {
+            expect(metric.name == "sampler.tests.size" ? h.boundaries == [3.0] : h.boundaries.count == 15, metric.name)
+        }
+    }
+}

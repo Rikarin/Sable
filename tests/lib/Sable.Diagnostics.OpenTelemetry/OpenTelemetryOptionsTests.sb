@@ -1,0 +1,88 @@
+module OpenTelemetryOptionsTests
+
+// OpenTelemetryOptions (Sable.Diagnostics.OpenTelemetry), from the
+// environment variables OpenTelemetry's specification names: run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Testing
+import Sable.Time
+
+@test
+fn withNoVariablesTheDefaultsAreOpenTelemetrys() {
+    let options = OpenTelemetryOptions.fromEnvironment([:])
+    expect(!options.disabled && options.traces && options.metrics && options.logs)
+    expect(options.endpoint == "http://localhost:4318")
+    expect(options.headers.isEmpty && options.compression == .None && options.temporality == .Cumulative)
+    expect(options.timeout == Duration.seconds(10))
+    expect(options.sampler.description == "ParentBased{root:AlwaysOnSampler}")
+    expect(options.propagator.fields == ["traceparent", "tracestate"])
+    expect(options.metricInterval == Duration.seconds(60) && options.spanInterval == Duration.seconds(5))
+    expect(options.maxQueueSize == 2048 && options.maxExportBatchSize == 512)
+    expect(options.exporter == none)
+}
+
+@test
+fn everyVariableIsRead() {
+    let options = OpenTelemetryOptions.fromEnvironment([
+        "OTEL_SDK_DISABLED": "TRUE", "OTEL_EXPORTER_OTLP_ENDPOINT": " http://c:4318 ", "OTEL_EXPORTER_OTLP_HEADERS": "api-key=k%201,tenant=t",
+        "OTEL_EXPORTER_OTLP_COMPRESSION": "gzip", "OTEL_EXPORTER_OTLP_TIMEOUT": "2500",
+        "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE": "delta", "OTEL_TRACES_EXPORTER": "none", "OTEL_LOGS_EXPORTER": "None",
+        "OTEL_METRICS_EXPORTER": "otlp", "OTEL_METRIC_EXPORT_INTERVAL": "1000", "OTEL_BSP_SCHEDULE_DELAY": "200",
+        "OTEL_BSP_MAX_QUEUE_SIZE": "100", "OTEL_BSP_MAX_EXPORT_BATCH_SIZE": "10", "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT": "5",
+        "OTEL_SPAN_EVENT_COUNT_LIMIT": "6", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT": "7", "OTEL_PROPAGATORS": "b3multi",
+    ])
+    expect(options.disabled)
+    expect(options.endpoint == "http://c:4318")
+    expect(options.headers["api-key"] == "k 1" && options.headers["tenant"] == "t")
+    expect(options.compression == .Gzip && options.timeout == Duration.milliseconds(2500))
+    expect(options.temporality == .Delta)
+    expect(!options.traces && options.metrics && !options.logs)
+    expect(options.metricInterval == Duration.seconds(1) && options.spanInterval == Duration.milliseconds(200))
+    expect(options.maxQueueSize == 100 && options.maxExportBatchSize == 10)
+    expect(options.spanLimits.attributeCount == 5 && options.spanLimits.eventCount == 6 && options.spanLimits.attributeValueLength == 7)
+    expect(options.propagator.fields == ["x-b3-traceid", "x-b3-spanid", "x-b3-sampled"])
+}
+
+@test
+fn aValueThatIsNotOneIsPassedOver() {
+    let options = OpenTelemetryOptions.fromEnvironment([
+        "OTEL_SDK_DISABLED": "yes", "OTEL_EXPORTER_OTLP_ENDPOINT": "", "OTEL_EXPORTER_OTLP_COMPRESSION": "zstd",
+        "OTEL_EXPORTER_OTLP_TIMEOUT": "soon", "OTEL_BSP_MAX_QUEUE_SIZE": "-1", "OTEL_TRACES_SAMPLER": "sometimes",
+        "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE": "lowmemory",
+    ])
+    expect(!options.disabled && options.endpoint == "http://localhost:4318")
+    expect(options.compression == .None && options.timeout == Duration.seconds(10) && options.maxQueueSize == 2048)
+    expect(options.sampler.description == "ParentBased{root:AlwaysOnSampler}")
+    expect(options.temporality == .Cumulative)
+}
+
+@test(arguments: [
+    ("always_on", "", "AlwaysOnSampler"), ("always_off", "", "AlwaysOffSampler"), ("traceidratio", "0.5", "TraceIdRatioBased{0.5}"),
+    ("traceidratio", "much", "TraceIdRatioBased{1.0}"), ("parentbased_always_on", "", "ParentBased{root:AlwaysOnSampler}"),
+    ("parentbased_always_off", "", "ParentBased{root:AlwaysOffSampler}"),
+    ("parentbased_traceidratio", "0.1", "ParentBased{root:TraceIdRatioBased{0.1}}"),
+])
+fn theSamplerIsTheOneNamed(_ name: String, _ argument: String, _ description: String) {
+    let options = OpenTelemetryOptions.fromEnvironment(["OTEL_TRACES_SAMPLER": name, "OTEL_TRACES_SAMPLER_ARG": argument])
+    expect(options.sampler.description == description, options.sampler.description)
+}
+
+@test(arguments: [
+    ("tracecontext", ["traceparent", "tracestate"]), ("b3", ["b3"]), ("jaeger", ["uber-trace-id"]),
+    ("tracecontext,baggage,b3", ["traceparent", "tracestate", "b3"]), ("none", ["traceparent", "tracestate"]), ("xray", ["traceparent", "tracestate"]),
+])
+fn thePropagatorsAreTheOnesNamed(_ names: String, _ fields: String[>..]) {
+    expect(OpenTelemetryOptions.propagator(names).fields == fields)
+}
+
+@test
+fn aViewIsAdded() {
+    var options = OpenTelemetryOptions(resource: Resource())
+    options.view("http.*", name: "renamed", attributeKeys: ["route"], buckets: .exponential, drop: false)
+    options.view("noise", drop: true)
+    expect(options.views.count == 2)
+    expect(options.views[0].name == "renamed" && options.views[0].attributeKeys! == ["route"] && options.views[0].buckets != none)
+    expect(options.views[1].drop)
+}

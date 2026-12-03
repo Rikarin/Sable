@@ -1,0 +1,310 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO.Compression
+import Sable.Net.Http
+import Sable.Serialize.Protobuf
+import Sable.Time
+
+/// The exporter that sends spans, metrics and log records to an
+/// OpenTelemetry collector by OTLP over HTTP, as protobuf: to /v1/traces,
+/// /v1/metrics and /v1/logs under its endpoint, gzipped where told, with
+/// the headers given, and sent again after a while where the collector
+/// says to (429, 502, 503, 504, or the connection failed). The Collector,
+/// Jaeger, Tempo, Prometheus, the Aspire dashboard and the vendors' agents
+/// take it. .NET's `OtlpExporter` with `OtlpExportProtocol.HttpProtobuf`.
+///
+/// A span exporter for a `BatchSpanProcessor`, a metric exporter for a
+/// `MetricReader`, and a log sink for a `LoggerFactory`: each export only
+/// encodes and queues, and the queue is sent on a task of the exporter's
+/// own. It never waits: what finds the queue full is dropped, and counted
+/// (`dropped`). `forceFlush` waits for what is queued to be sent, and
+/// `shutdown` for that and the task's end.
+///
+/// ```sable
+/// let collector = FakeHttpHandler()
+/// collector.respond(.ok, always: true)
+/// let exporter = OtlpExporter(endpoint: "http://collector:4318", resource: Resource([KeyValue("service.name", "orders")]), pipeline: collector)
+/// let kept = InMemorySpanExporter()
+/// let listening = Tracing.addListener(SimpleSpanProcessor(kept))
+/// Tracer("web").withSpan("GET /orders", kind: .Server) { _ in }
+/// listening.cancel()
+/// exporter.export(kept.spans)
+/// await exporter.shutdown()
+/// assert(collector.requests[0].url.href == "http://collector:4318/v1/traces")
+/// assert(exporter.exported == 1 && exporter.dropped == 0)
+/// ```
+@immutable
+public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
+    /// Where the collector listens, its paths under it: http://localhost:4318
+    /// unless given.
+    public let endpoint: String
+
+    /// The fields every request has: an API key, an authorization.
+    public let headers: HttpHeaders
+    public let compression: OtlpCompression
+
+    /// What every span, metric and record is said to come from.
+    public let resource: Resource
+
+    /// Whether sums and histograms are sent cumulative or as deltas.
+    public let temporality: MetricTemporality
+
+    /// What is made of the metrics before they are sent.
+    public let views: MetricView[>..]
+
+    /// The most log records sent in one request.
+    public let maxLogBatchSize: Int
+
+    let pipeline: any HttpHandler
+    let queue: Channel<OtlpDelivery>
+    let counts: OtlpCounts
+    let worker: Task<Void>
+    let pendingLogs: Mutex<LogRecord[>..]> = Mutex([])
+    let deltas: MetricDeltas
+    let start: Int
+
+    /// An exporter to the collector at the endpoint, sending through the
+    /// pipeline (a connection of its own unless given one: a test gives a
+    /// `FakeHttpHandler`), each request within the timeout, at most
+    /// 'maxQueueSize' requests waiting to be sent; after a failure sent
+    /// again as 'retry' says, by default up to 5 times, 1, 2, 4 and 8
+    /// seconds apart.
+    public init(
+        endpoint: String = "http://localhost:4318", headers: HttpHeaders = HttpHeaders(), compression: OtlpCompression = .None,
+        resource: Resource = Resource.detect(), temporality: MetricTemporality = .Cumulative, views: MetricView[>..] = [],
+        timeout: Duration = Duration.seconds(10), maxQueueSize: Int = 64, maxLogBatchSize: Int = 512,
+        pipeline: any HttpHandler = HttpClientHandler(),
+        retry: @escaping @Sendable (Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy
+    ) {
+        self.endpoint = endpoint.hasSuffix("/") ? endpoint.slice(from: 0, to: endpoint.count - 1) : endpoint
+        self.headers = headers
+        self.compression = compression
+        self.resource = resource
+        self.temporality = temporality
+        self.views = views
+        self.maxLogBatchSize = maxLogBatchSize < 1 ? 1 : maxLogBatchSize
+        start = Runtime.wallClockNanoseconds()
+        deltas = MetricDeltas(start: start)
+        let queue = Channel<OtlpDelivery>(capacity: maxQueueSize < 1 ? 1 : maxQueueSize, fullMode: .DropWrite)
+        let counts = OtlpCounts()
+        let client = HttpClient(RetryHandler(pipeline, policy: retry), timeout: timeout)
+        self.pipeline = pipeline
+        self.queue = queue
+        self.counts = counts
+        worker = Task.detached {
+            for await delivery in queue {
+                match delivery {
+                    case .Send(let url, let body, let items) => {
+                        await OtlpExporter.deliver(client, url, body, items, headers, compression, counts)
+                    }
+                    case .Flush(let done) => {
+                        _ = done.send(true)
+                    }
+                }
+            }
+        }
+    }
+
+    /// How many spans, points and records the collector took.
+    public var exported: Int => counts.exported.load()
+
+    /// How many were dropped, the queue full or the exporter shut down.
+    public var dropped: Int => counts.dropped.load()
+
+    /// How many could not be sent, or the collector refused.
+    public var failed: Int => counts.failed.load()
+
+    /// After the attempt (1 for the first) and what it came to, whether to
+    /// send the request again: OTLP's retryable statuses, and a failed
+    /// connection, up to 5 attempts, waiting twice as long each time.
+    public static fn retryPolicy(_ attempt: Int, _ outcome: Outcome<HttpStatus, HttpError>) -> RetryDecision {
+        if attempt >= 5 {
+            return .Stop
+        }
+
+        let delay = Duration.seconds(1 << (attempt - 1))
+        match outcome {
+            case .Ok(let status) => {
+                let code = status.code
+                return code == 429 || code == 502 || code == 503 || code == 504 ? .RetryAfter(delay) : .Stop
+            }
+            case .Err(let error) => {
+                if case .Io(_) = error {
+                    return .RetryAfter(delay)
+                }
+
+                return .Stop
+            }
+            default => {
+                return .Stop
+            }
+        }
+    }
+
+    public fn export(_ spans: SpanRecord[>..]) {
+        if !spans.isEmpty {
+            enqueue("/v1/traces", Otlp.traces(spans, resource: resource), spans.count)
+        }
+    }
+
+    public fn export(_ metrics: MetricData[>..]) {
+        var data = MetricView.apply(views, to: metrics)
+        var from = start
+        if temporality == .Delta {
+            let changed = deltas.deltas(data)
+            data = changed.0
+            from = changed.1
+        }
+
+        var points = 0
+        for metric in data {
+            points += metric.points.count
+        }
+
+        if points > 0 {
+            enqueue("/v1/metrics", Otlp.metrics(data, resource: resource, start: from, temporality: temporality), points)
+        }
+    }
+
+    public fn write(_ record: LogRecord) {
+        let batch: LogRecord[>..] = pendingLogs.withLock { pending in
+            pending.append(record)
+            if pending.count < maxLogBatchSize {
+                return []
+            }
+
+            let all = pending
+            pending.removeAll()
+            return all
+        }
+
+        sendLogs(batch)
+    }
+
+    /// The log records held for a batch queued now, not waiting for it to
+    /// fill. What is queued is sent as soon as it can be; `forceFlush` waits
+    /// for it.
+    public fn flush() {
+        sendLogs(pendingLogs.withLock { pending in
+            let all = pending
+            pending.removeAll()
+            return all
+        })
+    }
+
+    /// Everything given so far sent, or given up on: whether it was, rather
+    /// than the exporter being shut down first.
+    @discardable
+    public fn forceFlush() async -> Bool {
+        flush()
+        let done = Oneshot<Bool>()
+        if await queue.send(.Flush(done)) != .Sent {
+            return false
+        }
+
+        return (await done.receive()) ?? false
+    }
+
+    /// Everything given so far sent, the exporter's task ended, and its
+    /// connections closed: what is given after is dropped.
+    public fn shutdown() async {
+        _ = await forceFlush()
+        queue.close()
+        await worker.value
+        if let connections = pipeline as? HttpClientHandler {
+            connections.closeConnections()
+        }
+    }
+
+    fn sendLogs(_ records: LogRecord[>..]) {
+        if !records.isEmpty {
+            enqueue("/v1/logs", Otlp.logs(records, resource: resource, observed: Runtime.wallClockNanoseconds()), records.count)
+        }
+    }
+
+    fn enqueue(_ path: String, _ body: U8[>..], _ items: Int) {
+        if queue.trySend(.Send(url: endpoint + path, body: body, items: items)) != .Sent {
+            _ = counts.dropped.add(items)
+        }
+    }
+
+    // The request sent, and what came of it counted.
+    static fn deliver(_ client: HttpClient, _ url: String, _ body: U8[>..], _ items: Int, _ headers: HttpHeaders, _ compression: OtlpCompression, _ counts: OtlpCounts) async {
+        var fields = headers
+        var bytes = body
+        if compression == .Gzip {
+            bytes = Gzip.compress(body)
+            fields.set("Content-Encoding", "gzip")
+        }
+
+        do {
+            let response = try await client.post(url, body: HttpBody(bytes: bytes, contentType: "application/x-protobuf"), headers: fields)
+            let reply = (try? await response.body.bytes(limit: 1 << 20)) ?? []
+            if !response.isSuccess {
+                _ = counts.failed.add(items)
+                return
+            }
+
+            let rejected = OtlpExporter.rejected(reply)
+            _ = counts.failed.add(rejected)
+            _ = counts.exported.add(items - rejected)
+        } catch {
+            _ = counts.failed.add(items)
+        }
+    }
+
+    /// How many of a request's items an Export*ServiceResponse says were
+    /// refused: its partial_success's count; 0 where it has none.
+    ///
+    /// ```sable
+    /// var w = ProtoWriter()
+    /// w.beginLengthDelimited(1)
+    /// w.writeInt64(1, 3)
+    /// w.writeString(2, "too old")
+    /// w.endLengthDelimited()
+    /// assert(OtlpExporter.rejected(w.bytes) == 3)
+    /// assert(OtlpExporter.rejected([]) == 0)
+    /// ```
+    public static fn rejected(_ response: U8[>..]) -> Int {
+        var reader = ProtoReader(response)
+        do {
+            while let tag = try reader.next() {
+                if tag.field == 1 {
+                    var partial = try reader.readMessage()
+                    while let inner = try partial.next() {
+                        if inner.field == 1 {
+                            return try partial.readInt64()
+                        }
+
+                        try partial.skip()
+                    }
+
+                    return 0
+                }
+
+                try reader.skip()
+            }
+        } catch {
+            return 0
+        }
+
+        return 0
+    }
+}
+
+// What the exporter's task is given: a request to send, its URL, its body
+// and how many items it holds; or a flush, told once what came before has
+// been sent.
+union OtlpDelivery: Sendable {
+    Send(url: String, body: U8[>..], items: Int)
+    Flush(Oneshot<Bool>)
+}
+
+@immutable
+final class OtlpCounts: Sendable {
+    let exported: Atomic<Int> = Atomic<Int>(0)
+    let dropped: Atomic<Int> = Atomic<Int>(0)
+    let failed: Atomic<Int> = Atomic<Int>(0)
+}

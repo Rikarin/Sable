@@ -1,0 +1,241 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Net.Http
+import Sable.Time
+
+/// How `OpenTelemetry.configure` sets the SDK up: what the telemetry comes
+/// from, which spans are sampled, where everything is sent and how often,
+/// and which of the three signals are. Read from OpenTelemetry's standard
+/// environment variables (`fromEnvironment`), and then changed in code.
+///
+/// ```sable
+/// var options = OpenTelemetryOptions.fromEnvironment([
+///     "OTEL_SERVICE_NAME": "orders", "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4318",
+///     "OTEL_TRACES_SAMPLER": "parentbased_traceidratio", "OTEL_TRACES_SAMPLER_ARG": "0.25", "OTEL_METRICS_EXPORTER": "none",
+/// ])
+/// assert(options.resource.serviceName == "orders" && options.endpoint == "http://collector:4318")
+/// assert(options.sampler.description == "ParentBased{root:TraceIdRatioBased{0.25}}")
+/// assert(options.traces && !options.metrics && options.logs)
+/// options.view("http.server.request.duration", buckets: .exponential)
+/// assert(options.views.count == 1)
+/// ```
+public struct OpenTelemetryOptions: Sendable {
+    /// Whether the SDK does nothing at all (OTEL_SDK_DISABLED).
+    public var disabled: Bool = false
+
+    /// What the telemetry comes from (OTEL_SERVICE_NAME,
+    /// OTEL_RESOURCE_ATTRIBUTES): `Resource.detect()`'s by default.
+    public var resource: Resource
+
+    /// Which spans are recorded (OTEL_TRACES_SAMPLER and its _ARG).
+    public var sampler: any Sampler = ParentBasedSampler()
+
+    /// How much of a span is kept (OTEL_SPAN_*_LIMIT,
+    /// OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT).
+    public var spanLimits: SpanLimits = SpanLimits()
+
+    /// How a span's context and baggage cross to other services
+    /// (OTEL_PROPAGATORS): W3C's by default.
+    public var propagator: any TextMapPropagator = TraceContextPropagator()
+
+    /// Whether spans, metrics and log records are exported
+    /// (OTEL_TRACES_EXPORTER, OTEL_METRICS_EXPORTER, OTEL_LOGS_EXPORTER:
+    /// "otlp" or "none").
+    public var traces: Bool = true
+    public var metrics: Bool = true
+    public var logs: Bool = true
+
+    /// Where the collector is (OTEL_EXPORTER_OTLP_ENDPOINT), what each
+    /// request has (OTEL_EXPORTER_OTLP_HEADERS), how its body is sent
+    /// (OTEL_EXPORTER_OTLP_COMPRESSION), and how long it may take
+    /// (OTEL_EXPORTER_OTLP_TIMEOUT).
+    public var endpoint: String = "http://localhost:4318"
+    public var headers: HttpHeaders = HttpHeaders()
+    public var compression: OtlpCompression = .None
+    public var timeout: Duration = Duration.seconds(10)
+
+    /// Whether sums and histograms are sent cumulative or as deltas
+    /// (OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE).
+    public var temporality: MetricTemporality = .Cumulative
+
+    /// What is made of the metrics before they are sent.
+    public var views: MetricView[>..] = []
+
+    /// How often metrics are collected and sent (OTEL_METRIC_EXPORT_INTERVAL),
+    /// and queued spans sent (OTEL_BSP_SCHEDULE_DELAY).
+    public var metricInterval: Duration = Duration.seconds(60)
+    public var spanInterval: Duration = Duration.seconds(5)
+
+    /// The most spans queued, and sent at once (OTEL_BSP_MAX_QUEUE_SIZE,
+    /// OTEL_BSP_MAX_EXPORT_BATCH_SIZE).
+    public var maxQueueSize: Int = 2048
+    public var maxExportBatchSize: Int = 512
+
+    /// The exporter everything is sent through, in place of one made of the
+    /// settings above: one of a test's, sending to a `FakeHttpHandler`.
+    public var exporter: OtlpExporter? = none
+
+    /// OpenTelemetry's defaults, the resource detected.
+    public init(resource: Resource = Resource.detect()) {
+        self.resource = resource
+    }
+
+    /// A view of the instrument (a name, or a prefix ending in '*'): its
+    /// metric renamed, its attributes cut to those named, its buckets these,
+    /// or it dropped.
+    public mutating fn view(_ instrument: String, name: String? = none, attributeKeys: String[>..]? = none, buckets: HistogramBuckets? = none, drop: Bool = false) {
+        views.append(MetricView(instrument, name: name, attributeKeys: attributeKeys, buckets: buckets, drop: drop))
+    }
+
+    /// The options OpenTelemetry's environment variables set, the process's
+    /// unless given; a variable whose value is not one is passed over.
+    public static fn fromEnvironment(_ environment: [String: String] = Environment.variables()) -> OpenTelemetryOptions {
+        var options = OpenTelemetryOptions(resource: Resource.detect(environment: environment))
+        let env = environment
+        if let disabled = env["OTEL_SDK_DISABLED"] {
+            options.disabled = disabled.trimmed().lowercased() == "true"
+        }
+
+        if let endpoint = env["OTEL_EXPORTER_OTLP_ENDPOINT"] {
+            if !endpoint.trimmed().isEmpty {
+                options.endpoint = endpoint.trimmed()
+            }
+        }
+
+        if let headers = env["OTEL_EXPORTER_OTLP_HEADERS"] {
+            for header in Resource.parse(headers) {
+                options.headers.add(header.key, header.value.description())
+            }
+        }
+
+        if let compression = OtlpCompression.parse(env["OTEL_EXPORTER_OTLP_COMPRESSION"] ?? "-") {
+            options.compression = compression
+        }
+
+        if let milliseconds = OpenTelemetryOptions.number(env["OTEL_EXPORTER_OTLP_TIMEOUT"]) {
+            options.timeout = Duration.milliseconds(milliseconds)
+        }
+
+        if let temporality = MetricTemporality.parse(env["OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE"] ?? "-") {
+            options.temporality = temporality
+        }
+
+        if let sampler = OpenTelemetryOptions.sampler(env["OTEL_TRACES_SAMPLER"] ?? "", env["OTEL_TRACES_SAMPLER_ARG"]) {
+            options.sampler = sampler
+        }
+
+        if let propagators = env["OTEL_PROPAGATORS"] {
+            options.propagator = OpenTelemetryOptions.propagator(propagators)
+        }
+
+        options.traces = env["OTEL_TRACES_EXPORTER"]?.trimmed().lowercased() != "none"
+        options.metrics = env["OTEL_METRICS_EXPORTER"]?.trimmed().lowercased() != "none"
+        options.logs = env["OTEL_LOGS_EXPORTER"]?.trimmed().lowercased() != "none"
+        if let milliseconds = OpenTelemetryOptions.number(env["OTEL_METRIC_EXPORT_INTERVAL"]) {
+            options.metricInterval = Duration.milliseconds(milliseconds)
+        }
+
+        if let milliseconds = OpenTelemetryOptions.number(env["OTEL_BSP_SCHEDULE_DELAY"]) {
+            options.spanInterval = Duration.milliseconds(milliseconds)
+        }
+
+        if let size = OpenTelemetryOptions.number(env["OTEL_BSP_MAX_QUEUE_SIZE"]) {
+            options.maxQueueSize = size
+        }
+
+        if let size = OpenTelemetryOptions.number(env["OTEL_BSP_MAX_EXPORT_BATCH_SIZE"]) {
+            options.maxExportBatchSize = size
+        }
+
+        if let count = OpenTelemetryOptions.number(env["OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT"]) {
+            options.spanLimits.attributeCount = count
+        }
+
+        if let count = OpenTelemetryOptions.number(env["OTEL_SPAN_EVENT_COUNT_LIMIT"]) {
+            options.spanLimits.eventCount = count
+        }
+
+        if let length = OpenTelemetryOptions.number(env["OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"]) {
+            options.spanLimits.attributeValueLength = length
+        }
+
+        return options
+    }
+
+    /// The sampler OTEL_TRACES_SAMPLER names, the ratio its argument gives
+    /// (1 where none does); none for a name that is none of OpenTelemetry's.
+    public static fn sampler(_ name: String, _ argument: String?) -> (any Sampler)? {
+        var ratio = 1.0
+        if let text = argument {
+            if let value = try? F64.parse(text.trimmed()) {
+                ratio = value
+            }
+        }
+
+        let t = name.trimmed().lowercased()
+        if t == "always_on" {
+            return AlwaysOnSampler()
+        }
+
+        if t == "always_off" {
+            return AlwaysOffSampler()
+        }
+
+        if t == "traceidratio" {
+            return TraceIdRatioSampler(ratio)
+        }
+
+        if t == "parentbased_always_on" {
+            return ParentBasedSampler(root: AlwaysOnSampler())
+        }
+
+        if t == "parentbased_always_off" {
+            return ParentBasedSampler(root: AlwaysOffSampler())
+        }
+
+        if t == "parentbased_traceidratio" {
+            return ParentBasedSampler(root: TraceIdRatioSampler(ratio))
+        }
+
+        return none
+    }
+
+    /// The propagators OTEL_PROPAGATORS names, "tracecontext,b3": W3C's,
+    /// "b3" (one header), "b3multi", "jaeger"; "baggage" is carried by
+    /// `Baggage` itself, and "none" or nothing known is W3C's.
+    public static fn propagator(_ names: String) -> any TextMapPropagator {
+        var all: (any TextMapPropagator)[>..] = []
+        for part in names.split(separator: ',') {
+            let name = part.trimmed().lowercased()
+            if name == "tracecontext" {
+                all.append(TraceContextPropagator())
+            } else if name == "b3" {
+                all.append(B3Propagator())
+            } else if name == "b3multi" {
+                all.append(B3Propagator(singleHeader: false))
+            } else if name == "jaeger" {
+                all.append(JaegerPropagator())
+            }
+        }
+
+        if all.isEmpty {
+            return TraceContextPropagator()
+        }
+
+        return all.count == 1 ? all[0] : CompositePropagator(all)
+    }
+
+    static fn number(_ text: String?) -> Int? {
+        guard let value = text else {
+            return none
+        }
+
+        guard let n = try? Int.parse(value.trimmed()) else {
+            return none
+        }
+
+        return n >= 0 ? n : none
+    }
+}

@@ -323,6 +323,21 @@ public final class WebSocket {
         }
 
         let transport = try await connections.connect(url, connections.proxyFor(url), ["http/1.1"], tunnel: true)
+        do {
+            return try await WebSocket.connect(url, reader: Http1Reader(transport), writer: transport, options: options, ending: { transport.close() })
+        } catch {
+            transport.close()
+            throw error
+        }
+    }
+
+    /// The client's end of a WebSocket over a connection made otherwise —
+    /// a pipe to a server in the same process, as a test server's is: the
+    /// handshake for the URL written to the writer and its answer read off
+    /// the reader. 'ending' is called once the WebSocket is done with them.
+    public static fn connect(
+        _ url: Url, reader: Http1Reader, writer: any AsyncWriter, options: WebSocketOptions = WebSocketOptions(), ending: @escaping () -> () = { }
+    ) async throws(HttpError) -> WebSocket {
         let request = HttpRequest(.get, url)
         let key = Base64.encode(SecureRandom.bytes(16))
         var headers = HttpHeaders()
@@ -340,28 +355,27 @@ public final class WebSocket {
         }
 
         headers.append(contentsOf: options.headers)
-        let reader = Http1Reader(transport)
         do {
-            try await transport.send(Http1.requestHead(Http1RequestHead(.get, request.target, headers: headers)))
-            let head = try await reader.readResponseHead()
-            if head.status != .switchingProtocols {
-                throw HttpError.Status(head.status)
-            }
-
-            if !head.headers.hasToken("websocket", in: "Upgrade") || !head.headers.hasToken("upgrade", in: "Connection") {
-                throw HttpError.WebSocket(.protocolError, "the server did not upgrade to a WebSocket")
-            }
-
-            if head.headers["Sec-WebSocket-Accept"] != WebSocket.acceptKey(key) {
-                throw HttpError.WebSocket(.protocolError, "the server's Sec-WebSocket-Accept is not the key's")
-            }
-
-            let (chosen, deflate, serverReset) = try WebSocket.agreed(head.headers, options)
-            return WebSocket(reader, transport, { transport.close() }, masks: true, subprotocol: chosen, compressed: deflate, resetInflater: serverReset, maxMessageSize: options.maxMessageSize)
+            try await writer.write(Http1.requestHead(Http1RequestHead(.get, request.target, headers: headers)))
         } catch {
-            transport.close()
-            throw error
+            throw HttpError.of(error)
         }
+
+        let head = try await reader.readResponseHead()
+        if head.status != .switchingProtocols {
+            throw HttpError.Status(head.status)
+        }
+
+        if !head.headers.hasToken("websocket", in: "Upgrade") || !head.headers.hasToken("upgrade", in: "Connection") {
+            throw HttpError.WebSocket(.protocolError, "the server did not upgrade to a WebSocket")
+        }
+
+        if head.headers["Sec-WebSocket-Accept"] != WebSocket.acceptKey(key) {
+            throw HttpError.WebSocket(.protocolError, "the server's Sec-WebSocket-Accept is not the key's")
+        }
+
+        let (chosen, deflate, serverReset) = try WebSocket.agreed(head.headers, options)
+        return WebSocket(reader, writer, ending, masks: true, subprotocol: chosen, compressed: deflate, resetInflater: serverReset, maxMessageSize: options.maxMessageSize)
     }
 
     /// What a server agrees to of the offer in a request's fields: the first

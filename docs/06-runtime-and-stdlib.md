@@ -1624,7 +1624,11 @@ Sable.Web           WebApplication and its builder (a host and a server),
                     controllers (@controller, found at compile
                     time): ControllerAction, ActionContext, ActionFilter,
                     ActionResult, AuthorizationPolicies, ResponseFormat
-                    (JSON, XML), ApiVersion and ApiVersioning, conventions
+                    (JSON, XML), ApiVersion and ApiVersioning, conventions;
+                    TestServer and TestApplication (an application tested
+                    in memory through HttpClient, its services and
+                    configuration changed, cookies, WebSockets, or on a
+                    port)
 Sable.Web.Grpc      gRPC services on Sable.Web (below): GrpcService (the
                     protocol `@protobuf(server: true)` generates a service's
                     protocol from), `mapGrpcService`, GrpcMethod of each
@@ -3765,6 +3769,16 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   binding that fails is a 400 (415 for a body of another type) of
   `ProblemDetails`; a handler that throws, a 500 that says nothing of why.
   Each request has a scope of the application's services.
+- **Tests.** A `TestServer` is an `HttpHandler`: `HttpClient` sends through
+  it, and each request goes to the application's pipeline as the server's
+  would, with no socket, its fields (Host, the body's length and type) as
+  a client would send them. `TestApplication.build` makes the application
+  as the program's own `configure` and `routes` do, with the test's
+  configuration over the program's and its changes to the services made
+  last (ASP.NET Core's `WebApplicationFactory`); its client keeps cookies,
+  its WebSockets run over pipes, and `listen()` serves it on a port of
+  loopback too. No fake user is given: authentication is Sable.Web's to
+  come.
 - **Controllers.** ASP.NET Core MVC's, found as the program is compiled
   rather than by reflection: `@controller("api/[controller]")` on a class
   makes it a `Controller` whose `actions()` are its methods with a verb's

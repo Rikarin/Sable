@@ -1,5 +1,7 @@
 module Sable.Net.Quic
 
+import Sable.Concurrency
+
 /// What is written to a stream (or to a level's CRYPTO stream), kept until
 /// the peer acknowledges it: the ranges of offsets still to send, first
 /// sent or sent again for a loss, and those acknowledged, after which their
@@ -316,12 +318,22 @@ struct QuicReceiveBuffer: Sendable {
     }
 }
 
-/// Bytes kept in a ring, never moved: written at an index from the first,
-/// which may be past the last, and let go from the front. Its room is a
-/// power of two, doubled when it must grow, and kept as bytes are let go,
-/// so that a stream's buffer allocates nothing once it has grown.
+/// Bytes kept in blocks of 16 KiB, never moved: written at an index from
+/// the first, which may be past the last, and let go from the front. The
+/// blocks come from a pool of the process's and go back to it as their
+/// bytes are let go, so that streams allocate nothing once the process has
+/// as many blocks as its streams hold at once.
 struct QuicRing: Sendable {
-    var storage: U8[>..] = []
+    static let blockSize: Int = 16384
+
+    /// The blocks let go, for any stream of the process to take: 2 MiB of
+    /// them at most.
+    static let pool: Channel<U8[>..]> = Channel<U8[>..]>(capacity: 128)
+
+    var blocks: U8[>..][>..] = []
+
+    /// The first block in use, and where in it the first byte is.
+    var first: Int = 0
     var head: Int = 0
 
     /// How many bytes it holds from the first: as far as the furthest
@@ -331,23 +343,27 @@ struct QuicRing: Sendable {
     init() { }
 
     /// The bytes written from the index on, the count growing to their end
-    /// if they go past it: those between are as the ring had them.
+    /// if they go past it: those between are as the blocks had them.
     mutating fn write(_ data: U8[:], at index: Int) {
-        let end = index + data.count
-        if end > storage.count {
-            grow(to: end)
-        }
-
         if data.isEmpty {
             return
         }
 
-        let size = storage.count
-        let at = (head + index) & (size - 1)
-        let first = size - at < data.count ? size - at : data.count
-        storage[at..<at + first].copy(from: data[0..<first])
-        if first < data.count {
-            storage[0..<data.count - first].copy(from: data[first..<data.count])
+        let end = index + data.count
+        let size = QuicRing.blockSize
+        while (blocks.count - first) * size < head + end {
+            blocks.append(QuicRing.pool.tryReceive() ?? U8[>..](repeating: 0, count: size))
+        }
+
+        var done = 0
+        var at = head + index
+        while done < data.count {
+            let block = first + at / size
+            let offset = at % size
+            let length = size - offset < data.count - done ? size - offset : data.count - done
+            blocks[block][offset..<offset + length].copy(from: data[done..<done + length])
+            done += length
+            at += length
         }
 
         if end > count {
@@ -357,61 +373,74 @@ struct QuicRing: Sendable {
 
     /// So many bytes from the index appended.
     fn append(at index: Int, count length: Int, to target: inout U8[>..]) {
-        if length <= 0 {
-            return
-        }
-
-        let size = storage.count
-        let at = (head + index) & (size - 1)
-        let first = size - at < length ? size - at : length
-        target.append(contentsOf: storage[at..<at + first])
-        if first < length {
-            target.append(contentsOf: storage[0..<length - first])
+        let size = QuicRing.blockSize
+        var done = 0
+        var at = head + index
+        while done < length {
+            let offset = at % size
+            let part = size - offset < length - done ? size - offset : length - done
+            target.append(contentsOf: blocks[first + at / size][offset..<offset + part])
+            done += part
+            at += part
         }
     }
 
     /// As many bytes as 'target' has, from the index, copied into it.
     fn copy(at index: Int, into target: inout U8[:]) {
+        let size = QuicRing.blockSize
         let length = target.count
-        if length <= 0 {
-            return
-        }
-
-        let size = storage.count
-        let at = (head + index) & (size - 1)
-        let first = size - at < length ? size - at : length
-        target[0..<first].copy(from: storage[at..<at + first])
-        if first < length {
-            target[first..<length].copy(from: storage[0..<length - first])
+        var done = 0
+        var at = head + index
+        while done < length {
+            let offset = at % size
+            let part = size - offset < length - done ? size - offset : length - done
+            target[done..<done + part].copy(from: blocks[first + at / size][offset..<offset + part])
+            done += part
+            at += part
         }
     }
 
-    /// The first so many let go.
+    /// The first so many let go, and the blocks they leave empty given
+    /// back to the pool.
     mutating fn dropFirst(_ length: Int) {
         if length >= count {
+            for index in first..<blocks.count {
+                giveBack(index)
+            }
+
+            blocks.removeAll(keepingCapacity: true)
+            first = 0
             head = 0
             count = 0
             return
         }
 
-        head = (head + length) & (storage.count - 1)
+        head += length
         count -= length
+        while head >= QuicRing.blockSize {
+            giveBack(first)
+            first += 1
+            head -= QuicRing.blockSize
+        }
+
+        if first >= 16 && first * 2 >= blocks.count {
+            let kept = blocks.count - first
+            for i in 0..<kept {
+                blocks[i] = blocks[first + i]
+            }
+
+            blocks.removeLast(first)
+            first = 0
+        }
     }
 
-    /// Room for so many bytes from the first: the ring doubled until it
-    /// has, its bytes put at the start of the new one.
-    mutating fn grow(to needed: Int) {
-        var size = storage.count < 64 ? 64 : storage.count * 2
-        while size < needed {
-            size *= 2
+    /// The block of the index given back to the pool, an empty array in
+    /// its place.
+    mutating fn giveBack(_ index: Int) {
+        let block = blocks[index]
+        blocks[index] = []
+        if block.count == QuicRing.blockSize {
+            _ = QuicRing.pool.trySend(block)
         }
-
-        var larger = U8[>..](repeating: 0, count: size)
-        if count > 0 {
-            copy(at: 0, into: &larger[0..<count])
-        }
-
-        storage = larger
-        head = 0
     }
 }

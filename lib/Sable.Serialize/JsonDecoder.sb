@@ -72,7 +72,7 @@ public final class JsonDecoder: Decoder {
 
     static fn rooted(_ document: JsonDocument, _ options: ParseOptions) -> JsonDecoder {
         if options.rejectUnknownMembers {
-            document.consumed = filled(false, document.kinds.count)
+            document.consumed = filled(false, document.nodeCount)
         }
 
         return JsonDecoder(document, 0, parent: none, key: none, index: -1)
@@ -99,26 +99,26 @@ public final class JsonDecoder: Decoder {
     }
 
     fn requireRead(_ at: Int) throws(SerializeError) {
-        let kind = document.kinds[at]
+        let kind = document.kind(at)
         if kind == jsonArray {
-            var child = document.firsts[at]
+            var child = document.first(at)
             var i = 0
             while child >= 0 {
                 try JsonDecoder(document, child, parent: self, key: none, index: i).requireRead(child)
-                child = document.nexts[child]
+                child = document.next(child)
                 i += 1
             }
         } else if kind == jsonObject {
-            var child = document.firsts[at]
+            var child = document.first(at)
             while child >= 0 {
-                let value = document.nexts[child]
+                let value = document.next(child)
                 let key = document.string(child)
                 if !document.consumed[child] {
                     throw SerializeError.UnknownMember(path: path, name: key)
                 }
 
                 try JsonDecoder(document, value, parent: self, key: key, index: -1).requireRead(value)
-                child = document.nexts[value]
+                child = document.next(value)
             }
         }
     }
@@ -127,7 +127,7 @@ public final class JsonDecoder: Decoder {
 
     public var isMissing: Bool => node < 0
 
-    public var isNull: Bool => node >= 0 && document.kinds[node] == jsonNull
+    public var isNull: Bool => node >= 0 && document.kind(node) == jsonNull
 
     /// What the value is: a JSON number, integer or not, is a Number, an
     /// object a Map.
@@ -137,7 +137,7 @@ public final class JsonDecoder: Decoder {
                 return .Missing
             }
 
-            return match document.kinds[node] {
+            return match document.kind(node) {
                 case 0 => .Null
                 case 1 => .Bool
                 case 2 => .Bool
@@ -157,7 +157,7 @@ public final class JsonDecoder: Decoder {
                 return "nothing"
             }
 
-            return match document.kinds[node] {
+            return match document.kind(node) {
                 case 0 => "null"
                 case 1 => "a Bool"
                 case 2 => "a Bool"
@@ -170,7 +170,7 @@ public final class JsonDecoder: Decoder {
     }
 
     /// How many elements or members the value has; 0 for any other.
-    public var count: Int => node < 0 ? 0 : document.counts[node]
+    public var count: Int => node < 0 ? 0 : document.count(node)
 
     public fn mismatch(_ expected: String) -> SerializeError {
         if node < 0 {
@@ -189,7 +189,7 @@ public final class JsonDecoder: Decoder {
     }
 
     fn expect(_ kind: Int, _ expected: String) throws(SerializeError) {
-        if node < 0 || document.kinds[node] != kind {
+        if node < 0 || document.kind(node) != kind {
             throw mismatch(expected)
         }
     }
@@ -197,7 +197,7 @@ public final class JsonDecoder: Decoder {
     // ---- Values --------------------------------------------------------------
 
     public fn decodeBool() throws(SerializeError) -> Bool {
-        if node >= 0 && document.kinds[node] == jsonFalse {
+        if node >= 0 && document.kind(node) == jsonFalse {
             return false
         }
 
@@ -208,8 +208,8 @@ public final class JsonDecoder: Decoder {
     /// An integer: a number with no fraction or exponent that fits.
     public fn decodeInt() throws(SerializeError) -> Int {
         try expect(jsonNumber, "an integer")
-        let start = document.starts[node]
-        let end = document.ends[node]
+        let start = document.start(node)
+        let end = document.end(node)
         var negative = false
         var i = start
         if document.bytes[i] == 0x2D {
@@ -249,8 +249,8 @@ public final class JsonDecoder: Decoder {
     public fn decodeUInt() throws(SerializeError) -> U64 {
         try expect(jsonNumber, "an unsigned integer")
         var value: U64 = 0
-        var i = document.starts[node]
-        let end = document.ends[node]
+        var i = document.start(node)
+        let end = document.end(node)
         while i < end {
             let byte = Int(document.bytes[i])
             if byte < 0x30 || byte > 0x39 {
@@ -272,7 +272,7 @@ public final class JsonDecoder: Decoder {
     /// A number, finite.
     public fn decodeFloat() throws(SerializeError) -> F64 {
         try expect(jsonNumber, "a number")
-        let value = jsonFloat(document.bytes, document.starts[node], document.ends[node])
+        let value = jsonFloat(document.bytes, document.start(node), document.end(node))
         if !value.isFinite {
             throw invalid("\(document.text(node)) is out of range")
         }
@@ -335,11 +335,11 @@ public final class JsonDecoder: Decoder {
     public fn decodeSequence() throws(SerializeError) -> JsonDecoder[>..] {
         try expect(jsonArray, "an array")
         var all: JsonDecoder[>..] = []
-        var child = document.firsts[node]
+        var child = document.first(node)
         var i = 0
         while child >= 0 {
             all.append(JsonDecoder(document, child, parent: self, key: none, index: i))
-            child = document.nexts[child]
+            child = document.next(child)
             i += 1
         }
 
@@ -347,14 +347,14 @@ public final class JsonDecoder: Decoder {
     }
 
     public fn element(_ index: Int) -> JsonDecoder {
-        if node < 0 || document.kinds[node] != jsonArray {
+        if node < 0 || document.kind(node) != jsonArray {
             return JsonDecoder(document, -1, parent: self, key: none, index: index)
         }
 
-        var child = document.firsts[node]
+        var child = document.first(node)
         var i = 0
         while child >= 0 && i < index {
-            child = document.nexts[child]
+            child = document.next(child)
             i += 1
         }
 
@@ -367,16 +367,16 @@ public final class JsonDecoder: Decoder {
     public fn decodeMap() throws(SerializeError) -> DecodedMember<JsonDecoder>[>..] {
         try expect(jsonObject, "an object")
         var all: DecodedMember<JsonDecoder>[>..] = []
-        var child = document.firsts[node]
+        var child = document.first(node)
         while child >= 0 {
             let key = document.string(child)
-            let value = document.nexts[child]
+            let value = document.next(child)
             if !excludes(key) {
                 document.markRead(child)
                 all.append(DecodedMember { key: key, value: JsonDecoder(document, value, parent: self, key: key, index: -1) })
             }
 
-            child = document.nexts[value]
+            child = document.next(value)
         }
 
         return all
@@ -390,18 +390,18 @@ public final class JsonDecoder: Decoder {
     /// The member's value, or a missing decoder when the object has no
     /// member of that name (or this is not an object).
     public fn field(_ key: String) -> JsonDecoder {
-        if node < 0 || document.kinds[node] != jsonObject || excludes(key) {
+        if node < 0 || document.kind(node) != jsonObject || excludes(key) {
             return JsonDecoder(document, -1, parent: self, key: key, index: -1)
         }
 
-        var child = document.firsts[node]
+        var child = document.first(node)
         while child >= 0 {
             if document.keyEquals(child, key) {
                 document.markRead(child)
-                return JsonDecoder(document, document.nexts[child], parent: self, key: key, index: -1)
+                return JsonDecoder(document, document.next(child), parent: self, key: key, index: -1)
             }
 
-            child = document.nexts[document.nexts[child]]
+            child = document.next(document.next(child))
         }
 
         return JsonDecoder(document, -1, parent: self, key: key, index: -1)
@@ -433,13 +433,13 @@ public final class JsonDecoder: Decoder {
     /// A string for a case that carries nothing, or the one key of an object
     /// whose value is its payload.
     public fn caseName() throws(SerializeError) -> String {
-        if node >= 0 && document.kinds[node] == jsonString {
+        if node >= 0 && document.kind(node) == jsonString {
             return document.string(node)
         }
 
-        if node >= 0 && document.kinds[node] == jsonObject && document.counts[node] == 1 {
-            document.markRead(document.firsts[node])
-            return document.string(document.firsts[node])
+        if node >= 0 && document.kind(node) == jsonObject && document.count(node) == 1 {
+            document.markRead(document.first(node))
+            return document.string(document.first(node))
         }
 
         throw mismatch("a case's name, or an object of one member")
@@ -448,9 +448,9 @@ public final class JsonDecoder: Decoder {
     /// The value of the object's one member; missing for a case written as
     /// a string.
     public fn casePayload() -> JsonDecoder {
-        if node >= 0 && document.kinds[node] == jsonObject && document.counts[node] == 1 {
-            let key = document.firsts[node]
-            return JsonDecoder(document, document.nexts[key], parent: self, key: document.string(key), index: -1)
+        if node >= 0 && document.kind(node) == jsonObject && document.count(node) == 1 {
+            let key = document.first(node)
+            return JsonDecoder(document, document.next(key), parent: self, key: document.string(key), index: -1)
         }
 
         return JsonDecoder(document, -1, parent: self, key: none, index: -1)

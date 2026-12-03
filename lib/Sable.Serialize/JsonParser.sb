@@ -4,13 +4,8 @@ module Sable.Serialize
 // its arrays are its own and not checked for exclusive access as a class's
 // stored properties are at each use.
 struct JsonParser {
-    var kinds: Int[>..] = []
-    var starts: Int[>..] = []
-    var ends: Int[>..] = []
-    var firsts: Int[>..] = []
-    var nexts: Int[>..] = []
-    var counts: Int[>..] = []
-    var escaped: Bool[>..] = []
+    // JsonDocument's nodes, six Ints each.
+    var nodes: Int[>..] = []
 
     // The arrays and objects that are open, and the last node in each (a
     // value, or a key with none yet), the innermost's kept apart: -1 for
@@ -34,6 +29,9 @@ struct JsonParser {
 
     static fn parse(_ reader: JsonReader, _ bytes: U8[:]) throws(SerializeError) -> JsonDocument {
         var parser = JsonParser()
+        // A node for every 8 bytes or so, as JSON tends to have, so that
+        // the array is made once for a small document; a big one grows.
+        parser.nodes.reserveCapacity((bytes.count / 8 + 4).min(other: 1024) * jsonNodeSize)
         var reader = reader
         do {
             while let token = try reader.next() {
@@ -56,16 +54,7 @@ struct JsonParser {
             throw SerializeError.Syntax(reason: "not JSON: \(describeError(error))")
         }
 
-        return JsonDocument(
-            bytes: bytes,
-            kinds: parser.kinds,
-            starts: parser.starts,
-            ends: parser.ends,
-            firsts: parser.firsts,
-            nexts: parser.nexts,
-            counts: parser.counts,
-            escaped: parser.escaped
-        )
+        return JsonDocument(bytes: bytes, nodes: parser.nodes)
     }
 
     mutating fn add(_ token: JsonToken, _ start: Int, _ end: Int, _ isEscaped: Bool) {
@@ -86,25 +75,24 @@ struct JsonParser {
     // object's value counts for nothing.
     @inline(always)
     mutating fn add(_ kind: Int, _ start: Int, _ end: Int, _ isEscaped: Bool, isKey: Bool) {
-        let node = kinds.count
+        let node = nodes.count / jsonNodeSize
         if last >= 0 {
-            nexts[last] = node
+            nodes[last * jsonNodeSize + 4] = node
         } else if parent >= 0 {
-            firsts[parent] = node
+            nodes[parent * jsonNodeSize + 3] = node
         }
 
-        if parent >= 0 && (isKey || kinds[parent] == jsonArray) {
-            counts[parent] += 1
+        if parent >= 0 && (isKey || nodes[parent * jsonNodeSize] == jsonArray) {
+            nodes[parent * jsonNodeSize + 5] += 1
         }
 
         last = node
-        kinds.append(kind)
-        starts.append(start)
-        ends.append(end)
-        firsts.append(-1)
-        nexts.append(-1)
-        counts.append(0)
-        escaped.append(isEscaped)
+        nodes.append(isEscaped ? kind | 8 : kind)
+        nodes.append(start)
+        nodes.append(end)
+        nodes.append(-1)
+        nodes.append(-1)
+        nodes.append(0)
     }
 
     mutating fn begin(_ kind: Int, _ start: Int) {
@@ -115,7 +103,7 @@ struct JsonParser {
     }
 
     mutating fn close(_ end: Int) {
-        ends[parent] = end
+        nodes[parent * jsonNodeSize + 2] = end
         last = parent
         parent = parents.removeLast()
     }

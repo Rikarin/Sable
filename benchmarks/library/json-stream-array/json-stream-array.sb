@@ -1,0 +1,63 @@
+module JsonStreamArrayBench
+
+import Sable.IO
+import Sable.Serialize
+import Sable.Testing
+
+// A top-level array of 20000 records, indented, decoded an element at a
+// time as a reader gives it 64 KiB at a time (Json.elements).
+
+@derive(Serializable)
+struct Item {
+    var id: Int
+    var name: String
+    var price: F64
+    var tags: String[>..]
+    var active: Bool
+}
+
+// The bytes, 64 KiB at most at a time.
+final class Pieces: AsyncReader {
+    let bytes: U8[>..]
+    var at = 0
+
+    init(_ bytes: U8[>..]) {
+        self.bytes = bytes
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        let end = (at + count.min(other: 65536)).min(other: bytes.count)
+        let piece = bytes[at..<end].toArray()
+        at = end
+        return piece
+    }
+}
+
+fn document() -> U8[>..] {
+    var parts: String[>..] = []
+    for i in 0..<20000 {
+        parts.append("  {\n    \"id\": \(i),\n    \"name\": \"item number \(i)\",\n    \"price\": \(i % 1000).25,\n"
+            + "    \"tags\": [\"a\", \"b\\n\"],\n    \"active\": \(i % 3 == 0)\n  }")
+    }
+
+    var bytes: U8[>..] = []
+    bytes.append(utf8: "[\n" + parts.joined(separator: ",\n") + "\n]\n")
+    return bytes
+}
+
+fn run(_ bytes: U8[>..]) async throws(JsonStreamError) -> String {
+    var count = 0
+    var sum = 0
+    for try await item in Json.elements(of: Item.self, reading: Pieces(bytes)) {
+        count += 1
+        sum += item.id + item.name.utf8.count + Int(item.price) + item.tags.count + (item.active ? 1 : 0)
+    }
+
+    return "\(count) \(sum)"
+}
+
+@bench
+fn measure(_ b: Bencher) async {
+    let bytes = document()
+    b.check(await b.iterateAsync { try! await run(bytes) })
+}

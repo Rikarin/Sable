@@ -6078,6 +6078,12 @@ public sealed partial class Binder {
                 continue;
             }
 
+            // '[ShaderStage.Vertex, ShaderStage.Fragment]', bound before the
+            // parameter said it is a '@flags' enum: the flags, together.
+            if (arguments[i] is BoundArray { Elements.IsEmpty: false } flagsArray && Expand(wanted) is NamedTypeSymbol { IsFlags: true } flags) {
+                arguments = arguments.SetItem(i, CombineFlags(flagsArray.Syntax, flagsArray.AsWritten.IsDefaultOrEmpty ? flagsArray.Elements : flagsArray.AsWritten, flags));
+            }
+
             converted.Add(
                 parameter is { IsByReference: true, IsVariadic: false } && wanted is ReferenceTypeSymbol shared
                     ? SharedArgument(arguments[i], shared)
@@ -7049,9 +7055,13 @@ public sealed partial class Binder {
     ///     convert.
     /// </summary>
     ConversionKind? ClassifyByContext(BoundExpression argument, TypeSymbol wanted) =>
-        argument.Syntax is ExpressionSyntax syntax && TakesParameterType(syntax)
+        argument.Syntax is ExpressionSyntax syntax && (TakesParameterType(syntax) || IsFlagsLiteral(syntax, wanted))
             ? ClassifyPart(syntax, wanted)
             : null;
+
+    /// <summary>An array literal where a '@flags' enum is wanted: its flags, together, as <c>[ShaderStage.Vertex, .Fragment]</c>.</summary>
+    bool IsFlagsLiteral(ExpressionSyntax syntax, TypeSymbol wanted) =>
+        Unparenthesised(syntax) is ArrayExpressionSyntax { Elements.Count: > 0 } && Expand(wanted) is NamedTypeSymbol { IsFlags: true };
 
     ConversionKind? ClassifyPart(ExpressionSyntax syntax, TypeSymbol wanted) {
         syntax = Unparenthesised(syntax);
@@ -7064,6 +7074,16 @@ public sealed partial class Binder {
                 return target is TupleTypeSymbol { ElementTypes: var types } && types.Length == tuple.Elements.Count
                     ? Combine(tuple.Elements.Select((e, k) => ClassifyPart(e.Expression, types[k])))
                     : null;
+
+            // Each flag is one of the enum, and the literal the enum: an
+            // element that names another enum's is for another overload. One
+            // that waited with a leading dot among them has not been bound.
+            case ArrayExpressionSyntax { Elements.Count: > 0 } flagsArray when target is NamedTypeSymbol { IsFlags: true } flags:
+                return Combine(flagsArray.Elements.Select(e => IsTypedByContext(e) || GetBound(e) is not null
+                    ? ClassifyPart(e, flags)
+                    : _conversions.Classify(Speculate(e, null).Type, flags, false))) is null
+                    ? null
+                    : ConversionKind.LiteralTyping;
 
             case ArrayExpressionSyntax { Elements.Count: > 0 } array when IsTypedByContext(array):
                 return target is ArrayTypeSymbol { ElementType: var element }
@@ -7485,6 +7505,12 @@ public sealed partial class Binder {
             }
 
             var byContext = ClassifyByContext(arguments[i], wanted);
+            // '[ShaderStage.Vertex, .Fragment]' is the flags of the enum its
+            // elements are of, and of no other.
+            if (byContext is null && arguments[i].Syntax is ExpressionSyntax flagsSyntax && IsFlagsLiteral(flagsSyntax, wanted)) {
+                return Reject($"argument {i + 1} holds flags that are not '{wanted.ToDisplayString()}'");
+            }
+
             var conversion = byContext
                              ?? (KeepsItsElements(arguments[i], wanted)
                                  ? null
@@ -9005,10 +9031,14 @@ public sealed partial class Binder {
     ///     <c>[.Read, .Write]</c> as a <c>@flags</c> enum: its elements
     ///     combined with <c>|</c>; <c>[]</c> is none of them, the integer 0.
     /// </summary>
-    BoundExpression BindFlags(ArrayExpressionSyntax syntax, NamedTypeSymbol flags) {
+    BoundExpression BindFlags(ArrayExpressionSyntax syntax, NamedTypeSymbol flags) =>
+        CombineFlags(syntax, syntax.Elements.Select(e => BindExpression(e, flags)), flags);
+
+    /// <summary>A '@flags' enum's flags, each converted to it as it comes, or'ed together: none of them, its zero.</summary>
+    BoundExpression CombineFlags(SyntaxNode syntax, IEnumerable<BoundExpression> elements, NamedTypeSymbol flags) {
         BoundExpression? combined = null;
-        foreach (var element in syntax.Elements) {
-            var value = Convert(BindExpression(element, flags), flags, element);
+        foreach (var element in elements) {
+            var value = Convert(element, flags, element.Syntax);
             combined = combined is null ? value : new BoundBinaryOperator(syntax, flags, BinaryOperatorKind.Or, combined, value);
         }
 

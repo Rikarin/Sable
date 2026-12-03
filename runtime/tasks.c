@@ -16,10 +16,13 @@
 // Chase–Lev deque, which the worker pushes to and which every worker,
 // itself included, takes from at the far end, so that a worker runs its
 // tasks in the order they became ready and an idle one steals the oldest.
-// A task made ready on a thread that is not a worker — the program's own,
-// or a timer firing — goes to the global injection queue, one per band.
-// A worker looking for work takes the highest band first: its own queue,
-// the injection queue, then the others'. A worker with nothing to do parks
+// A task made ready on the program's own thread goes to a queue of the main
+// thread's, which only the workers take from, half of it at a time; one made ready on another thread that is no worker —
+// a timer firing, the blocking pool — or put behind the rest by
+// Task.yield(), goes to the global injection queue, one per band. A worker
+// looking for work takes the highest band first: its own queue, the
+// injection queue, the main thread's, then the others'. A worker with
+// nothing to do parks
 // on a condition, until a task is queued or the earliest sleeper is due.
 // Tasks never block a worker: they wait by suspending.
 //
@@ -559,6 +562,55 @@ static SableTask *deque_take(Deque *deque) {
     return task;
 }
 
+// Half of the main thread's queue, the oldest, as Go's thieves take: the
+// first to run, the rest into 'into', the thief's own of the band, where any
+// worker may take them; how many in 'stolen'. Its tasks have no owner that
+// would run them, so a task taken at a time would cost a search each for
+// tasks often shorter than one. A worker's queue is not taken from so:
+// the tasks there were made ready by the one it runs, and are run fastest
+// where they are, which half a queue taken away undoes (channel-bounded
+// took 15 % more processor time). At most STEAL_MOST, so that what is
+// copied fits on the stack. The tasks are read before 'top' is claimed past them:
+// while it is not, the owner has not grown past or written over their slots
+// (deque_push grows rather than wrap onto them).
+enum { STEAL_MOST = 32 };
+
+static SableTask *deque_steal_half(Deque *deque, Deque *into, int64_t *stolen) {
+    int64_t top = __atomic_load_n(&deque->top, __ATOMIC_ACQUIRE);
+    if (top >= __atomic_load_n(&deque->bottom, __ATOMIC_RELAXED)) {
+        return NULL;
+    }
+
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    int64_t bottom = __atomic_load_n(&deque->bottom, __ATOMIC_ACQUIRE);
+    int64_t count = bottom - top;
+    if (count <= 0) {
+        return NULL;
+    }
+
+    count = count - count / 2;
+    if (count > STEAL_MOST) {
+        count = STEAL_MOST;
+    }
+
+    SableTask *taken[STEAL_MOST];
+    DequeBuffer *buffer = __atomic_load_n(&deque->buffer, __ATOMIC_ACQUIRE);
+    for (int64_t i = 0; i < count; i++) {
+        taken[i] = __atomic_load_n(&buffer->tasks[(top + i) & (buffer->size - 1)], __ATOMIC_RELAXED);
+    }
+
+    if (!__atomic_compare_exchange_n(&deque->top, &top, top + count, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+        return NULL;
+    }
+
+    for (int64_t i = 1; i < count; i++) {
+        deque_push(into, taken[i]);
+    }
+
+    *stolen = count;
+    return taken[0];
+}
+
 // ---- The pool ----------------------------------------------------------------
 
 typedef struct Worker {
@@ -581,6 +633,32 @@ typedef struct Worker {
 static Worker *workers;
 static int worker_count = -1;        // -1 until the pool is started
 static _Thread_local Worker *current_worker;
+
+// Tasks made ready on the program's own thread while there is a pool: the
+// main thread pushes to these as a worker to its own, by band, and only the
+// workers take from them, half a queue at a time (deque_steal_half), without
+// the injection queue's lock. The main thread runs the main actor's tasks
+// alone, from the main queue (main_push), not these. Each counts as active
+// until a worker takes it, as an injected one does.
+static struct {
+    _Alignas(128) Deque queues[BANDS];
+    _Alignas(128) char after[1];
+} main_spawned;
+
+// How many are queued there, as of a moment ago.
+static int64_t main_spawned_count(void) {
+    int64_t count = 0;
+    for (int band = 0; band < BANDS; band++) {
+        count += deque_count(&main_spawned.queues[band]);
+    }
+
+    return count;
+}
+
+// How many are queued that are no worker's own: injected, or the main thread's.
+static int64_t queued_off_workers(void) {
+    return __atomic_load_n(&hot.injected, __ATOMIC_RELAXED) + main_spawned_count();
+}
 
 static PlatformMutex park_lock;
 static PlatformCondition main_condition;  // the main thread waiting
@@ -775,7 +853,7 @@ static int64_t own_queued(Worker *worker) {
 // a worker has said it parks, and another fence, none is missed.
 static bool any_queued(void) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&hot.injected, __ATOMIC_RELAXED) > 0) {
+    if (queued_off_workers() > 0) {
         return true;
     }
 
@@ -805,7 +883,7 @@ static bool loops_open(void) {
 // does, and then looks.
 static bool must_look(void) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&hot.injected, __ATOMIC_RELAXED) > 0 || loops_open()) {
+    if (queued_off_workers() > 0 || loops_open()) {
         return true;
     }
 
@@ -842,7 +920,7 @@ static bool left_to_others(Worker *self) {
         return false;
     }
 
-    int64_t queued = __atomic_load_n(&hot.injected, __ATOMIC_RELAXED) + (self != NULL ? own_queued(self) : 0);
+    int64_t queued = queued_off_workers() + (self != NULL ? own_queued(self) : 0);
     return (queued <= 1 && self != NULL) || (queued <= QUICK_LEFT && __atomic_load_n(&hot.quick, __ATOMIC_RELAXED) > 0);
 }
 
@@ -1115,8 +1193,16 @@ static void schedule_at(SableTask *task, bool behind, bool counted) {
         return;
     }
 
+    int band = band_of(__atomic_load_n(&task->priority, __ATOMIC_RELAXED));
     if (current_worker != NULL && !behind) {
-        deque_push(&current_worker->queues[band_of(__atomic_load_n(&task->priority, __ATOMIC_RELAXED))], task);
+        deque_push(&current_worker->queues[band], task);
+    } else if (on_main_thread && !behind && worker_count > 0) {
+        // Before it is there: a worker may take it at once.
+        if (!counted) {
+            active_begin();
+        }
+
+        deque_push(&main_spawned.queues[band], task);
     } else {
         inject(task, counted);
     }
@@ -1227,8 +1313,21 @@ static void schedule_held(SableTask *task) {
     schedule_at(task, false, false);
 }
 
-// The highest band's oldest task: a worker's own, then the injected, then
-// another worker's — the injected first every so often, so that a worker
+// The main thread's oldest, and half of the rest (deque_steal_half).
+static SableTask *main_spawned_take(int band, Worker *self) {
+    int64_t stolen = 0;
+    SableTask *task = deque_steal_half(&main_spawned.queues[band], &self->queues[band], &stolen);
+    if (task != NULL) {
+        // The worker goes on in their place, as for the injected.
+        __atomic_fetch_sub(&hot.active, (uint64_t)stolen, __ATOMIC_SEQ_CST);
+    }
+
+    return task;
+}
+
+// The highest band's oldest task: a worker's own, then the injected, the
+// main thread's, then another worker's — the injected and the main
+// thread's first every so often, so that a worker
 // whose own tasks keep it busy does not starve them. With no pool, the
 // injected alone.
 //
@@ -1240,13 +1339,23 @@ static void schedule_held(SableTask *task) {
 static SableTask *find_work(Worker *self, bool patient) {
     bool injected_first = self != NULL && (++self->searches & 15) == 0;
     for (int band = 0; band < BANDS; band++) {
-        SableTask *task = injected_first ? inject_take(band, self) : NULL;
+        SableTask *task = NULL;
+        if (injected_first) {
+            task = inject_take(band, self);
+            if (task == NULL) {
+                task = main_spawned_take(band, self);
+            }
+        }
+
         if (task == NULL && self != NULL) {
             task = deque_take(&self->queues[band]);
         }
 
         if (task == NULL && !injected_first) {
             task = inject_take(band, self);
+            if (task == NULL && self != NULL) {
+                task = main_spawned_take(band, self);
+            }
         }
 
         for (int i = 1; task == NULL && self != NULL && i < worker_count; i++) {
@@ -2815,7 +2924,7 @@ static void worker_main(void *argument) {
         // More is queued: another worker to take it, if none is looking.
         // One that was looking asks of every queue, after it stopped: a task
         // queued while it looked woke no one.
-        if ((searched ? any_queued() : own_queued(self) > 0 || __atomic_load_n(&hot.injected, __ATOMIC_RELAXED) > 0) && !left_to_others(self)) {
+        if ((searched ? any_queued() : own_queued(self) > 0 || queued_off_workers() > 0) && !left_to_others(self)) {
             wake_worker_fenced();
         }
 
@@ -2855,6 +2964,10 @@ static void pool_start(void) {
             for (int band = 0; band < BANDS; band++) {
                 workers[i].queues[band].buffer = deque_buffer(64, NULL);
             }
+        }
+
+        for (int band = 0; band < BANDS; band++) {
+            main_spawned.queues[band].buffer = deque_buffer(64, NULL);
         }
     }
 
@@ -3848,7 +3961,7 @@ int64_t sable_task_statistic(int64_t which) {
         }
         case 4: {
             int count = __atomic_load_n(&worker_count, __ATOMIC_ACQUIRE);
-            int64_t queued = __atomic_load_n(&hot.injected, __ATOMIC_RELAXED);
+            int64_t queued = queued_off_workers();
             for (int i = 0; i < count; i++) {
                 queued += own_queued(&workers[i]);
             }

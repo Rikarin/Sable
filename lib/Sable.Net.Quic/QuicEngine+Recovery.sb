@@ -14,41 +14,45 @@ extension QuicEngine {
 
     /// An ACK of the space's packets.
     mutating fn receiveAck(_ index: Int, _ largest: Int, _ delay: Int, _ ranges: QuicRanges, _ ecn: QuicEcnCounts?, _ now: Instant) throws(QuicError) {
-        var space = spaces[index]
-        if largest >= space.nextPacketNumber {
+        if largest >= spaces[index].nextPacketNumber {
             throw QuicError.Transport(.protocolViolation, reason: "an ACK of a packet never sent", byPeer: false)
         }
 
-        if largest > space.largestAcked {
-            space.largestAcked = largest
+        if largest > spaces[index].largestAcked {
+            spaces[index].largestAcked = largest
         }
 
+        // Those acknowledged taken out, the rest moved down in place.
         var acknowledged: SentPacket[>..] = []
-        var kept: SentPacket[>..] = []
-        for packet in space.sent {
+        let count = spaces[index].sent.count
+        var keep = 0
+        for i in 0..<count {
+            let packet = spaces[index].sent[i]
             if ranges.contains(packet.number) {
                 acknowledged.append(packet)
             } else {
-                kept.append(packet)
+                if keep != i {
+                    spaces[index].sent[keep] = packet
+                }
+
+                keep += 1
             }
         }
 
         if acknowledged.isEmpty {
-            spaces[index] = space
             return
         }
 
-        space.sent = kept
+        spaces[index].sent.removeLast(count - keep)
         let newest = acknowledged[acknowledged.count - 1]
         var anyEliciting = false
         for packet in acknowledged {
             if packet.isAckEliciting {
                 anyEliciting = true
-                space.ackElicitingInFlight -= 1
+                spaces[index].ackElicitingInFlight -= 1
             }
         }
 
-        spaces[index] = space
         if newest.number == largest && anyEliciting {
             let exponent = peerParameters?.ackDelayExponent ?? 3
             let ackDelay = index == 2 ? (delay << exponent) * 1000 : 0
@@ -103,17 +107,14 @@ extension QuicEngine {
             }
             case .Ack(let largest) => {
                 // ACKs of this ACK's packets need not be sent again.
-                var space = spaces[index]
-                if largest + 1 > space.floor {
-                    space.floor = largest + 1
-                    space.received.removeBelow(space.floor)
-                    if space.received.isEmpty {
-                        space.ackPending = false
-                        space.ackDeadline = none
+                if largest + 1 > spaces[index].floor {
+                    spaces[index].floor = largest + 1
+                    spaces[index].received.removeBelow(largest + 1)
+                    if spaces[index].received.isEmpty {
+                        spaces[index].ackPending = false
+                        spaces[index].ackDeadline = none
                     }
                 }
-
-                spaces[index] = space
             }
             default => { }
         }
@@ -198,10 +199,8 @@ extension QuicEngine {
     /// The space's packets that are now lost (RFC 9002 §6.1), and when the
     /// next of those in flight will be, if not acknowledged.
     mutating fn detectLoss(_ index: Int, _ now: Instant) {
-        var space = spaces[index]
-        space.lossTime = none
-        if space.largestAcked < 0 {
-            spaces[index] = space
+        spaces[index].lossTime = none
+        if spaces[index].largestAcked < 0 {
             return
         }
 
@@ -212,30 +211,38 @@ extension QuicEngine {
         }
 
         var lost: SentPacket[>..] = []
-        var kept: SentPacket[>..] = []
-        for packet in space.sent {
-            if packet.number > space.largestAcked {
-                kept.append(packet)
-                continue
+        let count = spaces[index].sent.count
+        let largestAcked = spaces[index].largestAcked
+        var keep = 0
+        for i in 0..<count {
+            let packet = spaces[index].sent[i]
+            var kept = true
+            if packet.number <= largestAcked {
+                let age = (now - packet.time).totalNanoseconds
+                if age >= lossDelay || largestAcked >= packet.number + 3 {
+                    lost.append(packet)
+                    kept = false
+                    if packet.isAckEliciting {
+                        spaces[index].ackElicitingInFlight -= 1
+                    }
+                } else {
+                    let when = packet.time + Duration.nanoseconds(lossDelay)
+                    if spaces[index].lossTime == none || when < spaces[index].lossTime! {
+                        spaces[index].lossTime = when
+                    }
+                }
             }
 
-            let age = (now - packet.time).totalNanoseconds
-            if age >= lossDelay || space.largestAcked >= packet.number + 3 {
-                lost.append(packet)
-                if packet.isAckEliciting {
-                    space.ackElicitingInFlight -= 1
+            if kept {
+                if keep != i {
+                    spaces[index].sent[keep] = packet
                 }
-            } else {
-                kept.append(packet)
-                let when = packet.time + Duration.nanoseconds(lossDelay)
-                if space.lossTime == none || when < space.lossTime! {
-                    space.lossTime = when
-                }
+
+                keep += 1
             }
         }
 
-        space.sent = kept
-        spaces[index] = space
+        spaces[index].sent.removeLast(count - keep)
         if lost.isEmpty {
             return
         }

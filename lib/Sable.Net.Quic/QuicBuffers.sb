@@ -5,8 +5,11 @@ module Sable.Net.Quic
 /// sent or sent again for a loss, and those acknowledged, after which their
 /// bytes are let go.
 struct QuicSendBuffer: Sendable {
-    /// The bytes from offset 'base' on.
+    /// The bytes from offset 'base' on, from index 'head': those before
+    /// it are acknowledged, and let go once they are half the array, by
+    /// moving the rest down, so a byte is moved once at most on average.
     var bytes: U8[>..] = []
+    var head: Int = 0
     var base: Int = 0
 
     /// How many bytes were written in all: the offset the next goes at.
@@ -71,7 +74,7 @@ struct QuicSendBuffer: Sendable {
             }
 
             pending.remove(from: start, to: end)
-            let data = bytes[start - base..<end - base].toArray()
+            let data = bytes[head + start - base..<head + end - base].toArray()
             var fin = false
             if finPending && finalSize! == end && pending.isEmpty {
                 fin = true
@@ -133,18 +136,10 @@ struct QuicSendBuffer: Sendable {
         pending.remove(from: offset, to: offset + count)
         let front = acked.contiguousEnd(from: base)
         if front > base {
-            let drop = front - base
-            if drop == bytes.count {
-                bytes.removeAll(keepingCapacity: true)
-            } else if drop >= 4096 || drop * 2 >= bytes.count {
-                bytes = bytes[drop..<bytes.count].toArray()
-            } else {
-                // Let go later, with more.
-                return
-            }
-
+            head += front - base
             acked.removeBelow(front)
             base = front
+            bytes.letGo(&head)
         }
     }
 }
@@ -204,11 +199,8 @@ struct QuicReceiveBuffer: Sendable {
             bytes.append(repeating: 0, count: need - bytes.count)
         }
 
-        var i = from
-        while i < end {
-            bytes[start + i - readOffset] = data[i - offset]
-            i += 1
-        }
+        let at = start + from - readOffset
+        bytes[at..<at + (end - from)].copy(from: data[from - offset..<end - offset])
 
         received.insert(from: from, to: end)
     }
@@ -234,14 +226,27 @@ struct QuicReceiveBuffer: Sendable {
         start += taken
         readOffset += taken
         received.removeBelow(readOffset)
-        if start == bytes.count {
-            bytes.removeAll(keepingCapacity: true)
-            start = 0
-        } else if start >= 65536 && start * 2 >= bytes.count {
-            bytes = bytes[start..<bytes.count].toArray()
-            start = 0
-        }
+        bytes.letGo(&start)
 
         return data
+    }
+}
+
+extension U8[>..] {
+    /// The bytes before 'head' let go, once they are all of them or half
+    /// and at least 4 KiB: the rest moved down in place, and 'head' then 0.
+    /// The half they are moved to is past those moved, so the move never
+    /// overlaps itself, and over a buffer's life it moves each byte once
+    /// on average.
+    mutating fn letGo(_ head: inout Int) {
+        if head == count {
+            removeAll(keepingCapacity: true)
+            head = 0
+        } else if head >= 4096 && head * 2 >= count {
+            let kept = count - head
+            self[0..<kept].copy(from: self[head..<count])
+            removeLast(head)
+            head = 0
+        }
     }
 }

@@ -1,0 +1,541 @@
+module Sable.Web.Server
+
+import Sable.Concurrency
+import Sable.Hosting
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Time
+
+// The server: listeners accepted from by a task each, and each connection
+// served by a task of its own — HTTP/1.1, or HTTP/2 by ALPN over TLS or by
+// its preface over cleartext. A heartbeat each second of the server's
+// clock closes connections whose time is up, and keeps the Date field
+// every response is given. Shutting down stops accepting, asks each
+// connection to end once its requests are answered (HTTP/2's GOAWAY), and
+// closes what is left when the limits' shutdownTimeout has passed.
+//
+// A protocol is a way of reading requests and writing their responses over
+// a connection; each hands its requests to `respond`. HTTP/3 will be
+// another, over QUIC's streams rather than a socket's (#478).
+
+/// What a connection of the server can be asked.
+protocol ServerConnection {
+    /// Closed at once: requests under way fail.
+    fn close()
+
+    /// Ended once the requests under way are answered: no others are
+    /// taken.
+    fn drain()
+}
+
+/// A connection still in its TLS handshake, or not yet told its protocol.
+final class PendingConnection: ServerConnection {
+    let raw: RawStream
+
+    init(_ raw: RawStream) {
+        self.raw = raw
+    }
+
+    fn close() {
+        raw.close()
+    }
+
+    fn drain() {
+        raw.close()
+    }
+}
+
+/// A connection as the server keeps it.
+struct ConnectionEntry {
+    var connection: any ServerConnection
+    let timer: ConnectionTimer
+}
+
+struct ServerState {
+    var listeners: BoundListener[>..] = []
+    var connections: Dictionary<Int, ConnectionEntry> = Dictionary<Int, ConnectionEntry>()
+    var nextId: Int = 1
+    var stopping: Bool = false
+
+    /// Told once the last connection has ended, while stopping.
+    var drained: Oneshot<Bool>? = none
+
+    /// The `Date` field, as it was at the last heartbeat.
+    var date: String = ""
+}
+
+/// An HTTP server: Kestrel. It listens on its options' endpoints and
+/// answers each request with what its handler returns, over HTTP/1.1
+/// (pipelined requests, chunked bodies, `Expect: 100-continue`, upgrades),
+/// HTTP/2 (HPACK, flow control, streams side by side) and TLS (ALPN, SNI's
+/// certificates, certificates reloaded), with Kestrel's limits.
+///
+/// It is a `HostedService`: added to a host, it starts listening as the
+/// host starts, and when the host stops it answers the requests under way
+/// before it closes. On its own, `start` listens and `run` serves until its
+/// token is cancelled. Its timeouts are measured on the clock it is given:
+/// a test gives it a `TestClock`.
+///
+/// ```sable
+/// let server = HttpServer(options: HttpServerOptions(endpoints: [.loopback(port: 0)])) { request in
+///     HttpResponse(.ok, body: HttpBody(text: "hello from \(request.path)"))
+/// }
+/// try! await server.start(cancellation: CancellationToken.never)
+/// let stop = CancellationTokenSource()
+/// let serving = Task.spawn { try! await server.run(cancellation: stop.token) }
+/// let client = HttpClient()
+/// let text = try! await client.getText("http://127.0.0.1:\(server.ports[0])/there")
+/// stop.cancel()
+/// await serving.value
+/// assert(text == "hello from /there")
+/// ```
+@immutable
+public final class HttpServer: HostedService {
+    public let options: HttpServerOptions
+    let app: any HttpServerHandler
+    let state: Mutex<ServerState> = Mutex(ServerState())
+    let now: () -> Duration
+    let sleep: async (Duration) throws(CancellationError) -> ()
+    let tasks: Mutex<Task<()>[>..]> = Mutex([])
+
+    /// A server of the app, its timeouts measured on the clock.
+    public init<C: Clock>(options: HttpServerOptions, app: any HttpServerHandler, clock: C) {
+        self.options = options
+        self.app = app
+        let origin = clock.now()
+        now = { clock.now().durationSince(origin) }
+        sleep = { duration in try await clock.sleep(for: duration) }
+    }
+
+    /// A server of the handler, on the monotonic clock.
+    public convenience init(options: HttpServerOptions, app: any HttpServerHandler) {
+        self.init(options: options, app: app, clock: MonotonicClock())
+    }
+
+    /// A server whose handler is the closure, on the monotonic clock.
+    public convenience init(options: HttpServerOptions, _ handle: @escaping @Sendable async (HttpServerRequest) throws -> HttpResponse) {
+        self.init(options: options, app: ClosureHandler(handle), clock: MonotonicClock())
+    }
+
+    /// Where it listens, once started: a TCP endpoint's with the port the
+    /// system chose for port 0.
+    public var addresses: EndpointAddress[>..] {
+        get {
+            return state.withLock { all in
+                var found: EndpointAddress[>..] = []
+                for listener in all.listeners {
+                    found.append(listener.address)
+                }
+
+                return found
+            }
+        }
+    }
+
+    /// The ports of its TCP endpoints, once started.
+    public var ports: Int[>..] {
+        get {
+            var found: Int[>..] = []
+            for address in addresses {
+                if case .Tcp(let socket) = address {
+                    found.append(socket.port)
+                }
+            }
+
+            return found
+        }
+    }
+
+    /// How many connections are open.
+    public var connectionCount: Int => state.withLock { $0.connections.count }
+
+    /// Listens on every endpoint: AddressInUse and the like if one cannot
+    /// be listened on, and none is then. Listening twice does nothing.
+    public async fn start(cancellation: CancellationToken) throws {
+        try bind()
+    }
+
+    fn bind() throws(IoError) {
+        if state.withLock({ !$0.listeners.isEmpty }) {
+            return
+        }
+
+        var bound: BoundListener[>..] = []
+        for endpoint in options.endpoints {
+            do {
+                bound.append(try BoundListener.bind(endpoint))
+            } catch {
+                for listener in bound {
+                    listener.close()
+                }
+
+                throw error
+            }
+        }
+
+        let date = HttpServer.httpDate(UtcDateTime.now())
+        state.withLock { all in
+            all.listeners = bound
+            all.date = date
+        }
+    }
+
+    /// Serves until the token is cancelled, then shuts down: listening if
+    /// it was not.
+    public async fn run(cancellation: CancellationToken) throws {
+        try bind()
+        let server = self
+        let listeners = state.withLock { $0.listeners }
+        var started: Task<()>[>..] = []
+        unsafe {
+            for listener in listeners {
+                started.append(Task.detached { await server.accept(from: listener) })
+            }
+
+            started.append(Task.detached { await server.heartbeat() })
+        }
+
+        tasks.withLock { $0.append(contentsOf: started) }
+        _ = await cancellation.cancellationRequested()
+        await shutdown()
+    }
+
+    /// Closes whatever a shutdown left: nothing, when `run` ended.
+    public async fn stop(cancellation: CancellationToken) throws {
+        abort()
+    }
+
+    /// Stops listening and waits for the connections to end, each once its
+    /// requests are answered, as long as the shutdown timeout lets them;
+    /// those left then are closed.
+    public fn shutdown() async {
+        let listeners = state.withLock { all in
+            all.stopping = true
+            return all.listeners
+        }
+
+        for listener in listeners {
+            listener.close()
+        }
+
+        let waiter = Oneshot<Bool>()
+        let live = state.withLock { all in
+            var each: (any ServerConnection)[>..] = []
+            for (_, entry) in all.connections {
+                each.append(entry.connection)
+            }
+
+            if !each.isEmpty {
+                all.drained = waiter
+            }
+
+            return each
+        }
+
+        for connection in live {
+            connection.drain()
+        }
+
+        if !live.isEmpty {
+            let server = self
+            let timeout = options.limits.shutdownTimeout
+            var timer: Task<()>? = none
+            unsafe {
+                timer = Task.detached {
+                    do {
+                        try await server.sleep(timeout)
+                    } catch {
+                        return
+                    }
+
+                    server.abort()
+                }
+            }
+
+            _ = await waiter.receive()
+            timer!.cancel()
+        }
+
+        let running = tasks.withLock { all in
+            let each = all
+            all = []
+            return each
+        }
+
+        for task in running {
+            task.cancel()
+            await task.value
+        }
+    }
+
+    /// Every connection closed at once.
+    fn abort() {
+        let live = state.withLock { all in
+            var each: (any ServerConnection)[>..] = []
+            for (_, entry) in all.connections {
+                each.append(entry.connection)
+            }
+
+            return each
+        }
+
+        for connection in live {
+            connection.close()
+        }
+    }
+
+    /// Connections accepted from the listener and served, until it closes.
+    fn accept(from listener: BoundListener) async {
+        while true {
+            var accepted: (RawStream, SocketAddress?, SocketAddress?)? = none
+            do {
+                accepted = try await listener.accept()
+            } catch {
+                if state.withLock({ $0.stopping }) || Task.isCancelled {
+                    return
+                }
+
+                if case .Disconnected = error {
+                    return
+                }
+
+                continue
+            }
+
+            let (raw, remote, local) = accepted!
+            let server = self
+            let timer = ConnectionTimer(now: { server.now() })
+            let most = options.limits.maxConcurrentConnections
+            let admitted = state.withLock { (all: inout ServerState) -> Int? in
+                if all.stopping {
+                    return none
+                }
+
+                if let limit = most {
+                    if all.connections.count >= limit {
+                        return none
+                    }
+                }
+
+                let id = all.nextId
+                all.nextId += 1
+                all.connections[id] = ConnectionEntry(connection: PendingConnection(raw), timer: timer)
+                return id
+            }
+
+            guard let id = admitted else {
+                raw.close()
+                continue
+            }
+
+            let endpoint = listener.endpoint
+            unsafe {
+                _ = Task.detached {
+                    await server.serve(raw, id, endpoint, timer, ConnectionInfo(id: id, remoteAddress: remote, localAddress: local))
+                    server.ended(id)
+                }
+            }
+        }
+    }
+
+    /// The connection forgotten; the last one while stopping tells the
+    /// shutdown.
+    fn ended(_ id: Int) {
+        let waiter = state.withLock { (all: inout ServerState) -> Oneshot<Bool>? in
+            all.connections[id] = none
+            if all.connections.isEmpty {
+                let told = all.drained
+                all.drained = none
+                return told
+            }
+
+            return none
+        }
+
+        if let told = waiter {
+            _ = told.send(true)
+        }
+    }
+
+    /// The connection's protocol in the place of what it was; false if the
+    /// connection is gone or the server is stopping, and it is drained.
+    fn register(_ id: Int, _ connection: any ServerConnection) -> Bool {
+        let kept = state.withLock { (all: inout ServerState) -> Bool in
+            guard var entry = all.connections[id] else {
+                return false
+            }
+
+            entry.connection = connection
+            all.connections[id] = entry
+            return !all.stopping
+        }
+
+        if !kept {
+            connection.drain()
+        }
+
+        return kept
+    }
+
+    /// The connection served: TLS's handshake, then its protocol.
+    fn serve(_ raw: RawStream, _ id: Int, _ endpoint: ServerEndpoint, _ timer: ConnectionTimer, _ info: ConnectionInfo) async {
+        var connection = info
+        var tls: TlsStream<RawStream>? = none
+        if let certificates = endpoint.certificates {
+            var tlsOptions = certificates.current
+            tlsOptions.applicationProtocols = endpoint.protocols.alpn
+            timer.expire(after: options.limits.requestHeadersTimeout)
+            do {
+                tls = try await TlsStream.accept(raw, options: tlsOptions)
+            } catch {
+                raw.close()
+                return
+            }
+
+            connection.isSecure = true
+            connection.serverName = tls!.serverName
+            connection.applicationProtocol = tls!.applicationProtocol
+        }
+
+        let transport = ServerTransport(raw, tls)
+        var http2 = false
+        if tls != none {
+            http2 = connection.applicationProtocol == "h2" || (!endpoint.protocols.http1 && connection.applicationProtocol == none)
+        } else if endpoint.protocols.http2 {
+            http2 = !endpoint.protocols.http1
+            if endpoint.protocols.http1 {
+                timer.expire(after: options.limits.keepAliveTimeout)
+                http2 = await HttpServer.startsWithPreface(transport)
+            }
+        }
+
+        if http2 {
+            let served = Http2ServerConnection(self, transport, timer, connection)
+            if register(id, served) {
+                await served.run()
+            } else {
+                transport.close()
+            }
+        } else {
+            let served = Http1ServerConnection(self, transport, timer, connection)
+            if register(id, served) {
+                await served.run()
+            } else {
+                transport.close()
+            }
+        }
+    }
+
+    /// Whether what the client sends first is HTTP/2's preface: bytes are
+    /// read until they are, or are not, and given back to be read again.
+    static fn startsWithPreface(_ transport: ServerTransport) async -> Bool {
+        let preface = Http2Frame.clientPreface
+        var seen: U8[>..] = []
+        while seen.count < preface.count {
+            var more: U8[>..] = []
+            do {
+                more = try await transport.read(upTo: preface.count - seen.count)
+            } catch {
+                break
+            }
+
+            if more.isEmpty {
+                break
+            }
+
+            seen.append(contentsOf: more)
+            if seen[0..<seen.count] != preface[0..<seen.count] {
+                break
+            }
+        }
+
+        transport.giveBack(seen)
+        return seen == preface
+    }
+
+    /// The heartbeat: each second, connections whose time is up closed,
+    /// and the Date field kept.
+    fn heartbeat() async {
+        let grace = options.limits.minRequestBodyDataRateGrace
+        while true {
+            do {
+                try await sleep(Duration.seconds(1))
+            } catch {
+                return
+            }
+
+            let date = HttpServer.httpDate(UtcDateTime.now())
+            let at = now()
+            let expired = state.withLock { all in
+                all.date = date
+                var each: (any ServerConnection)[>..] = []
+                for (_, entry) in all.connections {
+                    if entry.timer.isExpired(at: at, grace: grace) {
+                        each.append(entry.connection)
+                    }
+                }
+
+                return each
+            }
+
+            for connection in expired {
+                connection.close()
+            }
+        }
+    }
+
+    /// The `Date` field of a response now.
+    var date: String => state.withLock { $0.date }
+
+    /// Whether the server is shutting down.
+    var isStopping: Bool => state.withLock { $0.stopping }
+
+    /// An instant as a `Date` field writes it (IMF-fixdate, RFC 9110
+    /// §5.6.7).
+    ///
+    /// ```sable
+    /// let at = UtcDateTime.of(year: 1994, month: 11, day: 6, hour: 8, minute: 49, second: 37)!
+    /// assert(HttpServer.httpDate(at) == "Sun, 06 Nov 1994 08:49:37 GMT")
+    /// ```
+    public static fn httpDate(_ instant: UtcDateTime) -> String {
+        return instant.format(pattern: "ddd, dd MMM yyyy HH:mm:ss 'GMT'")
+    }
+
+    /// The fields the server adds to every response: Date and Server, if
+    /// the response has none of its own.
+    fn addServerFields(_ headers: inout HttpHeaders) {
+        if options.addDateHeader && !headers.contains("Date") {
+            headers.add("Date", date)
+        }
+
+        if let name = options.serverHeader {
+            if !headers.contains("Server") {
+                headers.add("Server", name)
+            }
+        }
+    }
+
+    /// The handler's response to the request; a handler that throws is
+    /// answered 500, or 413 if it read the body past its limit. Every
+    /// protocol answers its requests by this.
+    public fn respond(to request: HttpServerRequest) async -> HttpResponse {
+        do {
+            return try await app.handle(request)
+        } catch {
+            if request.isBodyTooLarge {
+                return HttpServer.errorResponse(.contentTooLarge)
+            }
+
+            return HttpServer.errorResponse(.internalServerError)
+        }
+    }
+
+    /// A response of the status and no body.
+    static fn errorResponse(_ status: HttpStatus) -> HttpResponse {
+        var headers = HttpHeaders()
+        headers.add("Content-Length", "0")
+        return HttpResponse(status, headers: headers)
+    }
+}

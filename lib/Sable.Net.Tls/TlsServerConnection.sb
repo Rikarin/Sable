@@ -68,6 +68,11 @@ public struct TlsServerConnection: Sendable {
     /// The name the client asked for (server_name); none if it named none.
     public private(set) var serverName: String? = none
 
+    /// The certificate chain and key of the name the client asked for, the
+    /// options' own if no named one is for it: chosen with the ClientHello.
+    var chain: Certificate[>..] = []
+    var key: PrivateKey? = none
+
     /// A server that answers as the options say, its random and ephemeral
     /// key made afresh.
     public init(options: TlsServerOptions) {
@@ -79,6 +84,8 @@ public struct TlsServerConnection: Sendable {
     /// key of a group not given is made afresh.
     public init(options: TlsServerOptions, random: U8[:], keyShares: TlsKeyShare[:]) {
         self.options = options
+        chain = options.certificateChain
+        key = options.privateKey
         self.random = random.toArray()
         self.keyShares = keyShares.toArray()
     }
@@ -403,11 +410,16 @@ public struct TlsServerConnection: Sendable {
             throw TlsError.Failed(.handshakeFailure, reason: "no cipher suite the client offers is taken")
         }
 
-        guard let scheme = TlsServerConnection.signatureScheme(for: options.privateKey, offered: hello.signatureSchemes) else {
+        if let named = options.certificate(for: hello.serverName) {
+            chain = named.certificateChain
+            key = named.privateKey
+        }
+
+        guard let scheme = TlsServerConnection.signatureScheme(for: key!, offered: hello.signatureSchemes) else {
             throw TlsError.Failed(.handshakeFailure, reason: "the client takes no signature the server's key makes")
         }
 
-        if options.certificateChain.isEmpty {
+        if chain.isEmpty {
             throw TlsError.Failed(.internalError, reason: "a server with no certificate")
         }
 
@@ -602,7 +614,7 @@ public struct TlsServerConnection: Sendable {
             body = beginVector(&flight, 3)
             flight.append(0)
             let entries = beginVector(&flight, 3)
-            for certificate in options.certificateChain {
+            for certificate in chain {
                 appendVector(&flight, certificate.der, 3)
                 appendNumber(&flight, 0, 2)
             }
@@ -612,7 +624,7 @@ public struct TlsServerConnection: Sendable {
             transcript.append(contentsOf: flight[start..<flight.count])
 
             let content = certificateVerifyContent(server: true, transcriptHash: transcriptHash())
-            let signature = TlsServerConnection.sign(content, scheme: scheme, key: options.privateKey)
+            let signature = TlsServerConnection.sign(content, scheme: scheme, key: key!)
             start = flight.count
             flight.append(15)
             body = beginVector(&flight, 3)
@@ -651,8 +663,8 @@ public struct TlsServerConnection: Sendable {
         }
 
         if !isResumed {
-            room += 8 + 8 + TlsServerConnection.signatureRoom(options.privateKey)
-            for certificate in options.certificateChain {
+            room += 8 + 8 + TlsServerConnection.signatureRoom(key!)
+            for certificate in chain {
                 room += certificate.der.count + 5
             }
         }

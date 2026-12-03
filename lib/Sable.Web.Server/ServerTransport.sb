@@ -1,0 +1,186 @@
+module Sable.Web.Server
+
+import Sable.IO
+import Sable.Net
+import Sable.Net.Tls
+
+// What a connection of the server reads and writes: a TCP or Unix socket,
+// TLS over it when its endpoint has certificates, and bytes read ahead of
+// the protocol (the first of a cleartext connection, read to tell HTTP/2's
+// preface from a request of HTTP/1.1) given back first.
+
+/// A socket as it was accepted.
+final class RawStream: AsyncReader, AsyncWriter {
+    let tcp: TcpStream?
+    let unix: UnixStream?
+
+    init(tcp: TcpStream) {
+        self.tcp = tcp
+        unix = none
+    }
+
+    init(unix: UnixStream) {
+        tcp = none
+        self.unix = unix
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if let stream = tcp {
+            return try await stream.read(upTo: count)
+        }
+
+        return try await unix!.read(upTo: count)
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if let stream = tcp {
+            return try await stream.read(into: &bytes)
+        }
+
+        return try await unix!.read(into: &bytes)
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        if let stream = tcp {
+            try await stream.write(bytes)
+        } else {
+            try await unix!.write(bytes)
+        }
+    }
+
+    fn close() {
+        if let stream = tcp {
+            stream.close()
+        } else {
+            unix!.close()
+        }
+    }
+}
+
+/// A connection's stream: TLS over the socket or the socket itself, and
+/// bytes given back.
+final class ServerTransport: AsyncReader, AsyncWriter {
+    let raw: RawStream
+    let tls: TlsStream<RawStream>?
+    var pending: U8[>..] = []
+
+    init(_ raw: RawStream, _ tls: TlsStream<RawStream>?) {
+        self.raw = raw
+        self.tls = tls
+    }
+
+    /// The protocol ALPN chose; none over cleartext, or if none was.
+    var applicationProtocol: String? => if let secure = tls { secure.applicationProtocol } else { none }
+
+    /// The name the client asked TLS for; none over cleartext.
+    var serverName: String? => if let secure = tls { secure.serverName } else { none }
+
+    /// The bytes read first, before any other.
+    fn giveBack(_ bytes: U8[:]) {
+        var all = bytes.toArray()
+        all.append(contentsOf: pending)
+        pending = all
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if !pending.isEmpty {
+            if count >= pending.count {
+                let all = pending
+                pending = []
+                return all
+            }
+
+            let taken = pending[0..<count].toArray()
+            pending = pending[count...].toArray()
+            return taken
+        }
+
+        if let secure = tls {
+            return try await secure.read(upTo: count)
+        }
+
+        return try await raw.read(upTo: count)
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if !pending.isEmpty {
+            let got = try await read(upTo: bytes.count)
+            bytes[0..<got.count] = got
+            return got.count
+        }
+
+        if let secure = tls {
+            return try await secure.read(into: &bytes)
+        }
+
+        return try await raw.read(into: &bytes)
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        if let secure = tls {
+            try await secure.write(bytes)
+        } else {
+            try await raw.write(bytes)
+        }
+    }
+
+    fn close() {
+        raw.close()
+    }
+}
+
+/// A listener of an endpoint, as it was bound.
+final class BoundListener {
+    let endpoint: ServerEndpoint
+    let tcp: TcpListener?
+    let unix: UnixListener?
+
+    init(_ endpoint: ServerEndpoint, tcp: TcpListener?, unix: UnixListener?) {
+        self.endpoint = endpoint
+        self.tcp = tcp
+        self.unix = unix
+    }
+
+    /// The endpoint's listener, bound: Unsupported for HTTP/3, which needs
+    /// QUIC.
+    static fn bind(_ endpoint: ServerEndpoint) throws(IoError) -> BoundListener {
+        if endpoint.protocols.http3 && !endpoint.protocols.http1 && !endpoint.protocols.http2 {
+            throw IoError.Unsupported(what: "HTTP/3, which needs QUIC (#478)")
+        }
+
+        return match endpoint.address {
+            case .Tcp(let address) => BoundListener(endpoint, tcp: try TcpListener.bind(address, backlog: endpoint.backlog, dualStack: endpoint.dualStack), unix: none)
+            case .Unix(let path)   => BoundListener(endpoint, tcp: none, unix: try UnixListener.bind(path, backlog: endpoint.backlog, replacing: true))
+        }
+    }
+
+    /// Where it listens: for TCP, with the port the system chose.
+    var address: EndpointAddress {
+        get {
+            if let listener = tcp {
+                return .Tcp(listener.localAddress)
+            }
+
+            return endpoint.address
+        }
+    }
+
+    /// The next connection's socket.
+    fn accept() async throws(IoError) -> (RawStream, SocketAddress?, SocketAddress?) {
+        if let listener = tcp {
+            let stream = try await listener.accept()
+            _ = try? stream.setNoDelay(true)
+            return (RawStream(tcp: stream), stream.peerAddress, stream.localAddress)
+        }
+
+        return (RawStream(unix: try await unix!.accept()), none, none)
+    }
+
+    fn close() {
+        if let listener = tcp {
+            listener.close()
+        } else {
+            unix!.close()
+        }
+    }
+}

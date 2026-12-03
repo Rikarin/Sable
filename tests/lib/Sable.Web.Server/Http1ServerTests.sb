@@ -1,0 +1,378 @@
+module Http1ServerTests
+
+// HttpServer (Sable.Web.Server) over HTTP/1.1, on loopback, tested with
+// '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web.Server
+
+import ServerSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Sable.Web.Server
+
+@test
+fn aClientsRequestIsAnswered() async throws {
+    let running = await start { request in
+        var response = text("\(request.method) \(request.path) \(request.query) \(request.authority)")
+        response.headers.add("X-Version", "\(request.version)")
+        return response
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.get(running.base + "/items/7?x=1")
+    expect(response.status == .ok && response.version == .Http11)
+    expect(try await response.body.text() == "GET /items/7 x=1 127.0.0.1:\(running.port)")
+    expect(response.headers["x-version"] == "HTTP/1.1")
+    expect(response.headers["Date"] != none && response.headers["Server"] == none)
+    expect(response.headers["Content-Type"] == "text/plain; charset=utf-8")
+    // The connection is kept for the next.
+    _ = try await client.getText(running.base + "/again")
+    expect(running.server.connectionCount == 1)
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn pipelinedRequestsAreAnsweredInOrder() async {
+    let running = await start { request in text(request.path) }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\nGET /three HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    expect(await raw.response()!.1 == "/one")
+    expect(await raw.response()!.1 == "/two")
+    let last = await raw.response()!
+    expect(last.1 == "/three" && last.0.headers["Connection"] == "close")
+    expect(await raw.isClosed())
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aChunkedBodyIsReadWithItsTrailersAndAStreamIsSentInChunks() async {
+    let running = await start { request in
+        let body = try await request.body.text()
+        let pipe = Pipe()
+        let writer = pipe.writer
+        let echoed = "\(body)|\(request.body.trailers["X-Sum"] ?? "")"
+        let response = HttpResponse(.ok, body: HttpBody(stream: pipe.reader))
+        response.body.trailers = HttpHeaders([HttpField("X-Done", "yes")])
+        _ = Task.detached {
+            try! await writer.write(echoed.utf8Bytes())
+            await writer.complete()
+        }
+
+        return response
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Sum: 11\r\n\r\n")
+    let head = try! await raw.reader.readResponseHead()
+    expect(head.headers["Transfer-Encoding"] == "chunked")
+    let body = raw.reader.body(try! Http1.responseFraming(head, method: .post))
+    expect(try! await body.text() == "hello world|11")
+    expect(body.trailers["x-done"] == "yes")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aClientThatExpectsContinueIsToldToGoOn() async {
+    let running = await start { request in text("got \(try await request.body.text())") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("PUT /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n")
+    let interim = try! await raw.reader.readResponseHead()
+    expect(interim.status.code == 100)
+    await raw.send("hello")
+    expect(await raw.response()!.1 == "got hello")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aBodyTheHandlerLeavesIsReadPastForTheNextRequest() async {
+    let running = await start { request in text(request.path) }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("POST /first HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n0123456789GET /second HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await raw.response()!.1 == "/first")
+    expect(await raw.response()!.1 == "/second")
+    raw.close()
+    await running.stop()
+}
+
+@test(arguments: [
+    ("GET / HTTP/1.1\r\n\r\n", 400),
+    ("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", 400),
+    ("GET / HTTP/2.0\r\nHost: a\r\n\r\n", 505),
+    ("GET nowhere HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+    ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n", 400),
+    ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", 501),
+    ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nExpect: something\r\n\r\nx", 417),
+    ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: x\r\n\r\n", 400),
+    ("GET / HTTP/1.1\r\nHost: a\r\nBad Name: b\r\n\r\n", 400),
+    ("GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n", 400),
+])
+fn aMalformedRequestIsRefusedAndTheConnectionClosed(_ request: String, _ code: Int) async {
+    let running = await start { request in text("answered") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send(request)
+    let response = await raw.response()
+    expect(response?.0.status.code == code)
+    expect(response?.0.headers?["Connection"] == "close")
+    expect(await raw.isClosed())
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aHeadOrABodyPastTheLimitsIsRefused() async {
+    var options = HttpServerOptions()
+    options.limits.maxRequestHeadSize = 200
+    options.limits.maxRequestHeaderCount = 3
+    options.limits.maxRequestBodySize = 10
+    let running = await start(options) { request in text("read \((try await request.body.bytes()).count)") }
+    var long = ""
+    for _ in 0..<300 {
+        long += "a"
+    }
+
+    var raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\nX-Long: \(long)\r\n\r\n")
+    expect(await raw.response()?.0.status.code == 431)
+    raw.close()
+    raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n")
+    expect(await raw.response()?.0.status.code == 431)
+    raw.close()
+    raw = await RawClient.connect(running.port)
+    await raw.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\n\r\nhello world")
+    let refused = await raw.response()
+    expect(refused?.0.status.code == 413 && refused?.0.headers?["Connection"] == "close")
+    raw.close()
+    raw = await RawClient.connect(running.port)
+    await raw.send("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n01234567\r\n8\r\n01234567\r\n0\r\n\r\n")
+    expect(await raw.response()?.0.status.code == 413)
+    raw.close()
+    raw = await RawClient.connect(running.port)
+    await raw.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nabcd")
+    expect(await raw.response()?.1 == "read 4")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aHandlerMayRaiseTheLimitOfItsBody() async {
+    var options = HttpServerOptions()
+    options.limits.maxRequestBodySize = 4
+    let running = await start(options) { request in
+        request.maxBodySize = 100
+        return text("read \((try await request.body.bytes()).count)")
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\n\r\nhello world")
+    expect(await raw.response()?.1 == "read 11")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aHeadIsAnsweredWithTheLengthAndNoBody() async {
+    let running = await start { request in text("twelve bytes") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("HEAD / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    let head = await raw.response(method: .head)!
+    expect(head.0.headers["Content-Length"] == "12" && head.1 == "")
+    expect(await raw.response()!.1 == "twelve bytes")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn http10ClosesUnlessItAsksToKeepAlive() async {
+    let running = await start { request in
+        let pipe = Pipe()
+        let writer = pipe.writer
+        _ = Task.detached {
+            try! await writer.write("streamed".utf8Bytes())
+            await writer.complete()
+        }
+
+        return request.path == "/stream" ? HttpResponse(.ok, body: HttpBody(stream: pipe.reader)) : text("fixed")
+    }
+
+    var raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    let kept = await raw.response()!
+    expect(kept.0.headers["Connection"] == "keep-alive" && kept.1 == "fixed")
+    // A body of no length is ended by the connection's end.
+    let streamed = await raw.response()!
+    expect(streamed.0.headers["Connection"] == "close" && streamed.1 == "streamed")
+    raw.close()
+    raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.0\r\n\r\n")
+    expect(await raw.response()!.0.headers["Connection"] == "close")
+    expect(await raw.isClosed())
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aHandlerThatThrowsIsAnswered500AndTheConnectionKept() async {
+    let running = await start { request in
+        if request.path == "/fail" {
+            throw IoError.InvalidData(what: "no")
+        }
+
+        return text("fine")
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET /fail HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await raw.response()!.0.status.code == 500)
+    expect(await raw.response()!.1 == "fine")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn anAbsoluteTargetIsReadForItsPath() async {
+    let running = await start { request in text("\(request.path)|\(request.query)|\(request.target)") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET http://example.com:8080/a/b?c=d HTTP/1.1\r\nHost: example.com:8080\r\n\r\nOPTIONS * HTTP/1.1\r\nHost: a\r\n\r\nGET http://example.com HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    expect(await raw.response()!.1 == "/a/b|c=d|http://example.com:8080/a/b?c=d")
+    expect(await raw.response()!.1 == "*||*")
+    expect(await raw.response()!.1 == "/||http://example.com")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn anUpgradeHandsTheConnectionToAWebSocket() async throws {
+    let running = await start { request in
+        if !request.isUpgradeRequest {
+            return text("not an upgrade", .badRequest)
+        }
+
+        return request.upgrade { connection in
+            guard let socket = try? await WebSocket.accept(connection.head, reader: connection.reader, writer: connection.writer) else {
+                return
+            }
+
+            while true {
+                guard let got = try? await socket.receive(), let message = got else {
+                    return
+                }
+
+                if case .Text(let words) = message {
+                    try? await socket.send(text: "echo: \(words)")
+                }
+            }
+        }
+    }
+
+    let socket = try await WebSocket.connect("ws://127.0.0.1:\(running.port)/chat")
+    try await socket.send(text: "hi")
+    let reply = try await socket.receive()
+    if case .Text(let words) = reply! {
+        expect(words == "echo: hi")
+    } else {
+        fail("no text came back")
+    }
+
+    try await socket.close()
+    await running.stop()
+}
+
+@test
+fn aConnectionIdleForTheKeepAliveIsClosed() async {
+    let clock = TestClock()
+    var options = HttpServerOptions()
+    options.limits.keepAliveTimeout = Duration.seconds(10)
+    let running = await start(options, clock: clock) { request in text("hi") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await raw.response()!.1 == "hi")
+    try! await clock.waitForSleepers()
+    await clock.advance(by: Duration.seconds(11))
+    expect(await raw.isClosed())
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aBodyThatComesTooSlowlyHasItsConnectionClosed() async {
+    let clock = TestClock()
+    var options = HttpServerOptions()
+    options.limits.minRequestBodyDataRate = 100
+    options.limits.minRequestBodyDataRateGrace = Duration.seconds(2)
+    let gate = Gate()
+    let running = await start(options, clock: clock) { request in
+        gate.arrive()
+        return text("read \((try await request.body.bytes()).count)")
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000\r\n\r\nab")
+    await gate.waitedAt()
+    await Task.settle()
+    try! await clock.waitForSleepers()
+    await clock.advance(by: Duration.seconds(5))
+    expect(await raw.isClosed())
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn connectionsPastTheLimitAreClosed() async {
+    var options = HttpServerOptions()
+    options.limits.maxConcurrentConnections = 1
+    let running = await start(options) { request in text("hi") }
+    let first = await RawClient.connect(running.port)
+    await first.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await first.response()!.1 == "hi")
+    let second = await RawClient.connect(running.port)
+    await second.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await second.isClosed())
+    second.close()
+    first.close()
+    await running.stop()
+}
+
+@test
+fn aShutdownAnswersTheRequestUnderWayAndClosesTheIdle() async {
+    let gate = Gate()
+    let running = await start { request in
+        if request.path == "/slow" {
+            await gate.pass()
+        }
+
+        return text("done \(request.path)")
+    }
+
+    let idle = await RawClient.connect(running.port)
+    await idle.send("GET /quick HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await idle.response()!.1 == "done /quick")
+    let busy = await RawClient.connect(running.port)
+    await busy.send("GET /slow HTTP/1.1\r\nHost: a\r\n\r\n")
+    await gate.waitedAt()
+    let stopping = Task.spawn { await running.stop() }
+    expect(await idle.isClosed())
+    gate.open()
+    let answered = await busy.response()!
+    expect(answered.1 == "done /slow" && answered.0.headers["Connection"] == "close")
+    expect(await busy.isClosed())
+    await stopping.value
+    expect(running.server.connectionCount == 0)
+    idle.close()
+    busy.close()
+}
+
+@test
+fn theDateFieldIsAnImfFixdate() {
+    let at = UtcDateTime.of(year: 2026, month: 12, day: 3, hour: 9, minute: 5, second: 7)!
+    expect(HttpServer.httpDate(at) == "Thu, 03 Dec 2026 09:05:07 GMT")
+}

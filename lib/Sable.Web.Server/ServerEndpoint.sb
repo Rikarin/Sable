@@ -1,0 +1,116 @@
+module Sable.Web.Server
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Net
+import Sable.Net.Tls
+
+/// Where an endpoint listens: a TCP address, or a Unix socket's path.
+@derive(Equatable, Debug)
+public union EndpointAddress: Formattable, Sendable {
+    Tcp(SocketAddress)
+    Unix(String)
+
+    public fn format(_ spec: FormatSpec) -> String {
+        return match self {
+            case .Tcp(let address) => "\(address)"
+            case .Unix(let path)   => "unix:\(path)"
+        }
+    }
+}
+
+/// The certificates an endpoint's TLS answers with, which may be swapped
+/// while it runs (a renewed certificate): connections made after `reload`
+/// get the new ones, those made before keep theirs. Names of other
+/// certificates (SNI) are the options' `namedCertificates`.
+///
+/// ```sable
+/// let key = EcdsaPrivateKey<P256>.generate().anyKey
+/// let first = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: key)
+/// let second = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: key)
+/// let certificates = ServerCertificates(TlsServerOptions(certificateChain: [first], privateKey: key))
+/// certificates.reload(TlsServerOptions(certificateChain: [second], privateKey: key))
+/// assert(certificates.current.certificateChain == [second])
+/// ```
+@immutable
+public final class ServerCertificates {
+    let options: Mutex<TlsServerOptions>
+
+    public init(_ options: TlsServerOptions) {
+        self.options = Mutex(options)
+    }
+
+    /// The options a connection made now is answered with.
+    public var current: TlsServerOptions => options.withLock { $0 }
+
+    /// The options swapped for these, for connections made from now on.
+    public fn reload(_ options: TlsServerOptions) {
+        self.options.withLock { $0 = options }
+    }
+}
+
+/// An address a server listens on, the versions of HTTP it speaks there,
+/// and its TLS, if it has any: Kestrel's `ListenOptions`.
+///
+/// ```sable
+/// let endpoint = ServerEndpoint.loopback(port: 0)
+/// assert(endpoint.protocols == .http1AndHttp2 && endpoint.certificates == none)
+/// assert("\(endpoint.address)" == "127.0.0.1:0")
+/// assert("\(ServerEndpoint(unixPath: "/tmp/app.sock").address)" == "unix:/tmp/app.sock")
+/// ```
+public struct ServerEndpoint: Sendable {
+    public var address: EndpointAddress
+
+    /// The versions of HTTP spoken there.
+    public var protocols: HttpProtocols = .http1AndHttp2
+
+    /// TLS's certificates; none for cleartext.
+    public var certificates: ServerCertificates? = none
+
+    /// For an IPv6 address, whether IPv4 clients are taken too.
+    public var dualStack: Bool = false
+
+    /// How many connections may wait to be accepted.
+    public var backlog: Int = 1024
+
+    public init(_ address: SocketAddress, protocols: HttpProtocols = .http1AndHttp2) {
+        self.address = .Tcp(address)
+        self.protocols = protocols
+    }
+
+    public init(unixPath: String, protocols: HttpProtocols = .http1AndHttp2) {
+        self.address = .Unix(unixPath)
+        self.protocols = protocols
+    }
+
+    /// The loopback address of IPv4 at the port, 0 for one the system
+    /// chooses.
+    public static fn loopback(port: Int) -> ServerEndpoint {
+        return ServerEndpoint(SocketAddress(.v4Loopback, port: port))
+    }
+
+    /// Every interface's addresses, of IPv6 and IPv4, at the port.
+    public static fn any(port: Int) -> ServerEndpoint {
+        var endpoint = ServerEndpoint(SocketAddress(.v6Any, port: port))
+        endpoint.dualStack = true
+        return endpoint
+    }
+
+    /// The endpoint with TLS of the options: `https`.
+    public fn tls(_ options: TlsServerOptions) -> ServerEndpoint {
+        var secured = self
+        secured.certificates = ServerCertificates(options)
+        return secured
+    }
+
+    /// The endpoint with TLS of the certificates, which may be reloaded.
+    public fn tls(_ certificates: ServerCertificates) -> ServerEndpoint {
+        var secured = self
+        secured.certificates = certificates
+        return secured
+    }
+
+    /// Whether it is reached over TLS.
+    public var isSecure: Bool => certificates != none
+}

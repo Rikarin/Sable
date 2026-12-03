@@ -1,0 +1,65 @@
+module WebServerBench
+
+import Sable.Concurrency
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Web.Server
+
+// TechEmpower's plaintext and JSON tests against HttpServer over loopback,
+// a server and a client in one process: the client opens a connection and
+// sends so many GETs, sixteen at a time without waiting (pipelined, as
+// TechEmpower's plaintext does), and reads every response. "plaintext" is
+// answered "Hello, World!" as text/plain, "json" {"message":"Hello, World!"}
+// as JSON, made for each request. What it comes to is the bytes of the
+// bodies the client read.
+
+fn answer(_ request: HttpServerRequest) -> HttpResponse {
+    if request.path == "/json" {
+        return HttpResponse(.ok, body: HttpBody(text: "{\"message\":\"Hello, World!\"}", contentType: "application/json"))
+    }
+
+    return HttpResponse(.ok, body: HttpBody(text: "Hello, World!"))
+}
+
+fn run(_ port: Int, _ path: String, _ requests: Int) async -> String {
+    let stream = try! await TcpStream.connect(SocketAddress(.v4Loopback, port: port))
+    let reader = Http1Reader(stream)
+    let one = "GET \(path) HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\n\r\n".utf8Bytes()
+    var batch: U8[>..] = []
+    for _ in 0..<16 {
+        batch.append(contentsOf: one)
+    }
+
+    var total = 0
+    var sent = 0
+    while sent < requests {
+        let count = requests - sent < 16 ? requests - sent : 16
+        try! await stream.write(count == 16 ? batch : batch[0..<one.count * count].toArray())
+        for _ in 0..<count {
+            let head = try! await reader.readResponseHead()
+            total += (try! await reader.body(try! Http1.responseFraming(head, method: .get)).bytes()).count
+        }
+
+        sent += count
+    }
+
+    stream.close()
+    return "\(total)"
+}
+
+@bench(arguments: [("plaintext", 4096), ("json", 4096)])
+fn measure(_ b: Bencher, _ mode: String, _ requests: Int) async {
+    var options = HttpServerOptions(endpoints: [.loopback(port: 0)])
+    options.addDateHeader = true
+    let server = HttpServer(options: options) { request in answer(request) }
+    try! await server.start(cancellation: CancellationToken.never)
+    let stop = CancellationTokenSource()
+    let token = stop.token
+    let serving = Task.spawn { try! await server.run(cancellation: token) }
+    let port = server.ports[0]
+    let path = "/" + mode
+    b.check(await b.iterateAsync { await run(port, path, requests) })
+    stop.cancel()
+    await serving.value
+}

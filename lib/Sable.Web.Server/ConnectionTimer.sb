@@ -1,0 +1,82 @@
+module Sable.Web.Server
+
+import Sable.Concurrency
+import Sable.Time
+
+/// What a connection waits for, and until when: the server's heartbeat
+/// reads it each second and closes the connection whose time is up.
+struct TimerState {
+    /// When the connection is closed unless it is set again: the end of a
+    /// keep-alive, or of a request's head coming.
+    var deadline: Duration? = none
+
+    /// Whether a body is being read, and its rate kept to.
+    var rate: Int? = none
+    var rateSince: Duration = Duration.zero
+    var rateBytes: Int = 0
+}
+
+/// A connection's deadline and the rate its request's body comes at.
+@immutable
+final class ConnectionTimer {
+    let state: Mutex<TimerState> = Mutex(TimerState())
+    let now: () -> Duration
+
+    init(now: @escaping @Sendable () -> Duration) {
+        self.now = now
+    }
+
+    /// Closed after so long from now, unless set again.
+    fn expire(after duration: Duration) {
+        let at = now() + duration
+        state.withLock { $0.deadline = at }
+    }
+
+    /// No deadline.
+    fn clear() {
+        state.withLock { $0.deadline = none }
+    }
+
+    /// A body begins to be read: at no fewer bytes a second than the rate.
+    fn bodyStarted(rate: Int?) {
+        let at = now()
+        state.withLock { all in
+            all.rate = rate
+            all.rateSince = at
+            all.rateBytes = 0
+        }
+    }
+
+    /// So many bytes of the body read; whether it has ended.
+    fn bodyRead(_ count: Int, ended: Bool) {
+        state.withLock { all in
+            all.rateBytes += count
+            if ended {
+                all.rate = none
+            }
+        }
+    }
+
+    /// Whether the connection's time is up at the instant: past its
+    /// deadline, or its body coming slower than its rate once the grace
+    /// has passed.
+    fn isExpired(at instant: Duration, grace: Duration) -> Bool {
+        return state.withLock { all in
+            if let deadline = all.deadline {
+                if instant >= deadline {
+                    return true
+                }
+            }
+
+            if let rate = all.rate {
+                let elapsed = instant - all.rateSince
+                if elapsed > grace {
+                    let seconds = elapsed.totalSeconds
+                    return all.rateBytes < rate * seconds
+                }
+            }
+
+            return false
+        }
+    }
+}

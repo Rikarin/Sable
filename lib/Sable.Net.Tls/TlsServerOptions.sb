@@ -56,9 +56,76 @@ public struct TlsServerOptions: Sendable {
     /// certificates; none is the system's now.
     public var time: UtcDateTime? = none
 
+    /// Certificates of other names (SNI, RFC 6066 §3): a client that asks
+    /// for one of their names is sent the first that has it, and the
+    /// handshake signed by its key; any other is sent `certificateChain`.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let main = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: key)
+    /// let other = try! CertificateBuilder(subject: DistinguishedName([]), host: "api.example").selfSigned(with: key)
+    /// var options = TlsServerOptions(certificateChain: [main], privateKey: key)
+    /// options.namedCertificates = [TlsNamedCertificate(names: ["*.example"], certificateChain: [other], privateKey: key)]
+    /// assert(options.certificate(for: "API.example")!.certificateChain[0] == other)
+    /// assert(options.certificate(for: "a.b.example") == none && options.certificate(for: none) == none)
+    /// ```
+    public var namedCertificates: TlsNamedCertificate[>..] = []
+
     public init(certificateChain: Certificate[:], privateKey: PrivateKey) {
         self.certificateChain = certificateChain.toArray()
         self.privateKey = privateKey
         self.ticketKey = SymmetricKey.random(byteCount: 32)
+    }
+
+    /// The named certificate for the server name a client asked for; none
+    /// if none has it, and the options' own is sent.
+    public fn certificate(for serverName: String?) -> TlsNamedCertificate? {
+        guard let name = serverName else {
+            return none
+        }
+
+        for named in namedCertificates {
+            if named.matches(name) {
+                return named
+            }
+        }
+
+        return none
+    }
+}
+
+/// A certificate chain and its key, sent to clients that ask for one of its
+/// names: a name as it is, or "*." and a suffix for any one label before it,
+/// matched whatever their case.
+@derive(Equatable)
+public struct TlsNamedCertificate: Sendable {
+    public var names: String[>..]
+    public var certificateChain: Certificate[>..]
+    public var privateKey: PrivateKey
+
+    public init(names: String[:], certificateChain: Certificate[:], privateKey: PrivateKey) {
+        self.names = names.toArray()
+        self.certificateChain = certificateChain.toArray()
+        self.privateKey = privateKey
+    }
+
+    /// Whether the server name is one of its names.
+    public fn matches(_ serverName: String) -> Bool {
+        let asked = serverName.asciiLowercased().utf8Bytes()
+        for each in names {
+            let name = each.asciiLowercased().utf8Bytes()
+            if name.count > 2 && name[0] == 0x2A && name[1] == 0x2E {
+                // "*.suffix": one label, of no dot, before ".suffix".
+                let suffix = name.count - 1
+                let label = asked.count - suffix
+                if label > 0 && asked[label...] == name[1...] && !asked[0..<label].contains(0x2E) {
+                    return true
+                }
+            } else if name == asked {
+                return true
+            }
+        }
+
+        return false
     }
 }

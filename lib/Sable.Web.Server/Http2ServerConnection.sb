@@ -1,0 +1,1201 @@
+module Sable.Web.Server
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net.Http
+
+// HTTP/2's side of the server (RFC 9113), with the client's codecs: frames
+// (Http2FrameReader, Http2Frame) and HPACK. A task of the connection reads
+// every frame and keeps every stream's state; each request is answered by a
+// task of its own, so that streams go side by side. Frames are written under
+// a lock, a header block whole and HPACK's table with it. What is sent is
+// bounded by flow control's windows, the client's for the connection and
+// for the stream; what is received is credited back as the handler reads
+// it. Faults of a stream reset it (RST_STREAM); faults of the connection end
+// it (GOAWAY), as §5.4 says, and as h2spec tests.
+
+/// What comes to a request's body.
+union Http2BodyEvent: Sendable {
+    Data(U8[>..], Bool)
+    Trailers(HttpHeaders)
+}
+
+/// A stream as the connection keeps it, from its request's HEADERS until
+/// both ends have closed it.
+struct ServerStream {
+    let events: ThrowingChannel<Http2BodyEvent, HttpError>
+    let abort: CancellationTokenSource
+
+    /// How many more bytes of DATA may be sent on it.
+    var sendWindow: Int
+
+    /// How many more bytes of DATA the client may send on it.
+    var receiveWindow: Int
+
+    /// The length the request declared, and how much of it came.
+    var declared: Int? = none
+    var received: Int = 0
+
+    /// Whether the client has ended its side (END_STREAM).
+    var remoteClosed: Bool = false
+
+    /// Whether the response has been sent whole.
+    var responded: Bool = false
+}
+
+struct Http2ServerState {
+    var streams: Dictionary<Int, ServerStream> = Dictionary<Int, ServerStream>()
+
+    /// The streams closed lately, to tell a frame of a closed stream from
+    /// one of a stream never opened.
+    var closed: Int[>..] = []
+
+    /// The highest stream the client opened.
+    var lastStreamId: Int = 0
+    var sendWindow: Int = 65535
+    var receiveWindow: Int
+    var peer: Http2Settings = Http2Settings()
+
+    /// The last stream taken, once GOAWAY was sent.
+    var goaway: Int? = none
+    var failure: HttpError? = none
+
+    /// Senders waiting for a window.
+    var waiters: Oneshot<Bool>[>..] = []
+    var uncredited: Int = 0
+
+    /// The requests being answered.
+    var active: Int = 0
+    var readerDone: Bool = false
+
+    /// Told once the reading has stopped and no request is being answered.
+    var finished: Oneshot<Bool>? = none
+
+    /// Streams the client reset before their responses, less those
+    /// answered.
+    var resets: Int = 0
+
+    init(receiveWindow: Int) {
+        self.receiveWindow = receiveWindow
+    }
+
+    mutating fn wake() {
+        for waiter in waiters {
+            _ = waiter.send(true)
+        }
+
+        waiters = []
+    }
+
+    mutating fn forget(_ id: Int) {
+        streams[id] = none
+        closed.append(id)
+        if closed.count > 256 {
+            closed = closed[128...].toArray()
+        }
+    }
+}
+
+/// An HTTP/2 connection of the server.
+final class Http2ServerConnection: ServerConnection {
+    let server: HttpServer
+    let transport: ServerTransport
+    let timer: ConnectionTimer
+    let info: ConnectionInfo
+    let frames: Http2FrameReader
+    let writeLock: AsyncMutex = AsyncMutex()
+    var encoder: HpackEncoder = HpackEncoder()
+    var decoder: HpackDecoder
+    let state: Mutex<Http2ServerState>
+    let limits: HttpServerLimits
+
+    init(_ server: HttpServer, _ transport: ServerTransport, _ timer: ConnectionTimer, _ info: ConnectionInfo) {
+        self.server = server
+        self.transport = transport
+        self.timer = timer
+        self.info = info
+        limits = server.options.limits
+        frames = Http2FrameReader(transport)
+        decoder = HpackDecoder(maxHeaderListSize: server.options.limits.maxRequestHeadSize)
+        state = Mutex(Http2ServerState(receiveWindow: server.options.limits.http2ConnectionWindow))
+    }
+
+    fn close() {
+        fail(HttpError.Io(IoError.Cancelled))
+    }
+
+    fn drain() {
+        let connection = self
+        unsafe {
+            _ = Task.detached { await connection.goaway(.noError, "") }
+        }
+    }
+
+    /// Every stream failed and the transport closed.
+    fn fail(_ error: HttpError) {
+        let streams = state.withLock { all in
+            if all.failure == none {
+                all.failure = error
+            }
+
+            let live = all.streams
+            all.streams = Dictionary<Int, ServerStream>()
+            all.wake()
+            return live
+        }
+
+        for (_, stream) in streams {
+            stream.events.close(error: error)
+            stream.abort.cancel()
+        }
+
+        transport.close()
+    }
+
+    /// GOAWAY sent, once: no stream after the last one opened is taken;
+    /// the connection closes once those are answered.
+    fn goaway(_ code: Http2ErrorCode, _ why: String) async {
+        let last = state.withLock { (all: inout Http2ServerState) -> Int? in
+            if all.goaway != none || all.failure != none {
+                return none
+            }
+
+            all.goaway = all.lastStreamId
+            return all.lastStreamId
+        }
+
+        if let id = last {
+            try? await write(Http2Frame.goaway(lastStreamId: id, code, debug: why).encoded())
+            closeIfDone()
+        }
+    }
+
+    /// Closed if it is ending and nothing is left to answer.
+    fn closeIfDone() {
+        if state.withLock({ $0.goaway != none && $0.streams.isEmpty && $0.active == 0 }) {
+            transport.close()
+        }
+    }
+
+    /// The frames' bytes written, under the lock.
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        await writeLock.lock()
+        do {
+            try await transport.write(bytes)
+        } catch {
+            writeLock.unlock()
+            throw error
+        }
+
+        writeLock.unlock()
+    }
+
+    /// The frames read and answered until the connection ends, then the
+    /// requests under way waited for.
+    fn run() async {
+        do {
+            if !(try await frames.readPreface()) {
+                try? await transport.write(Http2Frame.goaway(lastStreamId: 0, .protocolError, debug: "no preface").encoded())
+                transport.close()
+                return
+            }
+        } catch {
+            transport.close()
+            return
+        }
+
+        var settings = Http2Settings()
+        settings.maxConcurrentStreams = limits.maxConcurrentStreams
+        settings.initialWindowSize = limits.http2StreamWindow
+        settings.maxHeaderListSize = limits.maxRequestHeadSize
+        var bytes = settings.frame().encoded()
+        if limits.http2ConnectionWindow > 65535 {
+            bytes.append(contentsOf: Http2Frame.windowUpdate(0, limits.http2ConnectionWindow - 65535).encoded())
+        }
+
+        do {
+            try await send(bytes)
+            try await readFrames()
+            fail(HttpError.Io(IoError.UnexpectedEof))
+        } catch {
+            if case .Protocol(let code, let why) = error {
+                let last = state.withLock { $0.lastStreamId }
+                try? await write(Http2Frame.goaway(lastStreamId: last, code, debug: why).encoded())
+            }
+
+            fail(error)
+        }
+
+        let waiter = Oneshot<Bool>()
+        let waiting = state.withLock { all in
+            all.readerDone = true
+            if all.active == 0 {
+                return false
+            }
+
+            all.finished = waiter
+            return true
+        }
+
+        if waiting {
+            _ = await waiter.receive()
+        }
+    }
+
+    /// Whether a frame carries nothing: many in a row are a flood.
+    static fn isEmpty(_ frame: Http2Frame) -> Bool {
+        return match frame.type.code {
+            case 0  => frame.payload.isEmpty && !frame.has(Http2Frame.endStream)
+            case 1  => false
+            case 9  => frame.payload.isEmpty && !frame.has(Http2Frame.endHeaders)
+            default => true
+        }
+    }
+
+    /// Frames read until the client closes, or a fault of the connection.
+    fn readFrames() async throws(HttpError) {
+        var blockStream = 0
+        var block: U8[>..] = []
+        var blockEnds = false
+        var first = true
+        var flood = 0
+        idle()
+        while true {
+            guard let frame = try await frames.next() else {
+                return
+            }
+
+            if first && (frame.type != .settings || frame.has(Http2Frame.ack)) {
+                throw HttpError.Protocol(.protocolError, "the client's first frame is not SETTINGS")
+            }
+
+            first = false
+            if blockStream != 0 && (frame.type != .continuation || frame.streamId != blockStream) {
+                throw HttpError.Protocol(.protocolError, "a header block is broken off by another frame")
+            }
+
+            flood = Http2ServerConnection.isEmpty(frame) ? flood + 1 : 0
+            if flood > limits.maxControlFrameFlood {
+                throw HttpError.Protocol(.enhanceYourCalm, "too many frames that carry nothing")
+            }
+
+            match frame.type.code {
+                case 0 => {
+                    try await received(data: frame)
+                }
+                case 1 => {
+                    if frame.streamId == 0 || frame.streamId % 2 == 0 {
+                        throw HttpError.Protocol(.protocolError, "HEADERS on stream \(frame.streamId)")
+                    }
+
+                    block = try frame.headerBlock()
+                    blockEnds = frame.has(Http2Frame.endStream)
+                    var dependsOnItself = false
+                    if frame.has(Http2Frame.priority) {
+                        let payload = try frame.unpadded()
+                        dependsOnItself = Http2ServerConnection.dependency(payload) == frame.streamId
+                    }
+
+                    if frame.has(Http2Frame.endHeaders) {
+                        try await receivedHeaders(frame.streamId, block, blockEnds, dependsOnItself)
+                        block = []
+                    } else {
+                        blockStream = frame.streamId
+                    }
+                }
+                case 2 => {
+                    try await received(priority: frame)
+                }
+                case 3 => {
+                    try received(rstStream: frame)
+                }
+                case 4 => {
+                    try await received(settings: frame)
+                }
+                case 5 => {
+                    throw HttpError.Protocol(.protocolError, "a client may not push")
+                }
+                case 6 => {
+                    if frame.streamId != 0 {
+                        throw HttpError.Protocol(.protocolError, "PING on stream \(frame.streamId)")
+                    }
+
+                    if frame.payload.count != 8 {
+                        throw HttpError.Protocol(.frameSizeError, "a PING is not 8 bytes")
+                    }
+
+                    if !frame.has(Http2Frame.ack) {
+                        try await send(Http2Frame(.ping, flags: Http2Frame.ack, payload: frame.payload).encoded())
+                    }
+                }
+                case 7 => {
+                    if frame.streamId != 0 {
+                        throw HttpError.Protocol(.protocolError, "GOAWAY on stream \(frame.streamId)")
+                    }
+                }
+                case 8 => {
+                    try await received(windowUpdate: frame)
+                }
+                case 9 => {
+                    if blockStream == 0 {
+                        throw HttpError.Protocol(.protocolError, "a CONTINUATION frame follows no header block")
+                    }
+
+                    block.append(contentsOf: frame.payload)
+                    if block.count > limits.maxRequestHeadSize * 2 {
+                        throw HttpError.Protocol(.enhanceYourCalm, "a header block of more than \(limits.maxRequestHeadSize * 2) bytes")
+                    }
+
+                    if frame.has(Http2Frame.endHeaders) {
+                        let id = blockStream
+                        blockStream = 0
+                        try await receivedHeaders(id, block, blockEnds, false)
+                        block = []
+                    }
+                }
+                default => { }
+            }
+        }
+    }
+
+    /// The stream a priority's first four bytes depend on.
+    static fn dependency(_ payload: U8[:]) -> Int {
+        if payload.count < 4 {
+            return -1
+        }
+
+        return (Int(payload[0]) << 24 | Int(payload[1]) << 16 | Int(payload[2]) << 8 | Int(payload[3])) & 0x7FFFFFFF
+    }
+
+    /// The bytes written; a failure of the transport ends the connection.
+    fn send(_ bytes: U8[:]) async throws(HttpError) {
+        do {
+            try await write(bytes)
+        } catch {
+            throw HttpError.Io(error)
+        }
+    }
+
+    /// The stream reset: the client told, its request told.
+    fn reset(_ id: Int, _ code: Http2ErrorCode) async throws(HttpError) {
+        let stream = state.withLock { all in
+            let found = all.streams[id]
+            all.forget(id)
+            all.wake()
+            return found
+        }
+
+        if let live = stream {
+            live.events.close(error: HttpError.Protocol(code, "the stream was reset"))
+            live.abort.cancel()
+        }
+
+        try await send(Http2Frame.rstStream(id, code).encoded())
+    }
+
+    fn received(data frame: Http2Frame) async throws(HttpError) {
+        if frame.streamId == 0 {
+            throw HttpError.Protocol(.protocolError, "DATA on stream 0")
+        }
+
+        let length = frame.payload.count
+        let id = frame.streamId
+        let data = try frame.unpadded()
+        let end = frame.has(Http2Frame.endStream)
+        // What becomes of the frame: delivered (none), or the stream reset
+        // with the code; a fault of the connection throws.
+        let outcome = try state.withLock { (all: inout Http2ServerState) throws(HttpError) -> Http2ErrorCode? in
+            all.receiveWindow -= length
+            if all.receiveWindow < 0 {
+                throw HttpError.Protocol(.flowControlError, "DATA past the connection's window")
+            }
+
+            guard var stream = all.streams[id] else {
+                if id > all.lastStreamId {
+                    throw HttpError.Protocol(.protocolError, "DATA on idle stream \(id)")
+                }
+
+                if all.closed.contains(id) {
+                    throw HttpError.Protocol(.streamClosed, "DATA on closed stream \(id)")
+                }
+
+                return Http2ErrorCode.streamClosed
+            }
+
+            if stream.remoteClosed {
+                return Http2ErrorCode.streamClosed
+            }
+
+            stream.receiveWindow -= length
+            if stream.receiveWindow < 0 {
+                return Http2ErrorCode.flowControlError
+            }
+
+            stream.received += data.count
+            if let declared = stream.declared {
+                if stream.received > declared || (end && stream.received != declared) {
+                    return Http2ErrorCode.protocolError
+                }
+            }
+
+            if end {
+                stream.remoteClosed = true
+            }
+
+            all.streams[id] = stream
+            _ = stream.events.trySend(Http2BodyEvent.Data(data, end))
+            if end {
+                stream.events.close()
+            }
+
+            return none
+        }
+
+        if let code = outcome {
+            await credit(none, connectionCount: length, streamCount: 0)
+            try await reset(id, code)
+            return
+        }
+
+        // Padding is credited at once; the data, as it is read.
+        if length > data.count {
+            await credit(none, connectionCount: length - data.count, streamCount: 0)
+        }
+    }
+
+    /// So many bytes read of the stream's body credited back: the windows
+    /// opened again once half of them is used.
+    fn credit(_ id: Int?, connectionCount: Int, streamCount: Int) async {
+        let connectionWindow = limits.http2ConnectionWindow
+        let streamWindow = limits.http2StreamWindow
+        let due = state.withLock { (all: inout Http2ServerState) -> (Int, Int) in
+            all.uncredited += connectionCount
+            var forConnection = 0
+            if all.uncredited >= connectionWindow / 2 {
+                forConnection = all.uncredited
+                all.receiveWindow += forConnection
+                all.uncredited = 0
+            }
+
+            var forStream = 0
+            if let stream = id {
+                if var live = all.streams[stream] {
+                    if streamCount > 0 && !live.remoteClosed && streamWindow - live.receiveWindow >= streamWindow / 2 {
+                        forStream = streamWindow - live.receiveWindow
+                        live.receiveWindow = streamWindow
+                        all.streams[stream] = live
+                    }
+                }
+            }
+
+            return (forConnection, forStream)
+        }
+
+        var bytes: U8[>..] = []
+        if due.0 > 0 {
+            bytes.append(contentsOf: Http2Frame.windowUpdate(0, due.0).encoded())
+        }
+
+        if due.1 > 0 {
+            bytes.append(contentsOf: Http2Frame.windowUpdate(id!, due.1).encoded())
+        }
+
+        if !bytes.isEmpty {
+            try? await write(bytes)
+        }
+    }
+
+    fn receivedHeaders(_ id: Int, _ block: U8[:], _ end: Bool, _ dependsOnItself: Bool) async throws(HttpError) {
+        var fields = HttpHeaders()
+        do {
+            fields = try decoder.decode(block)
+        } catch {
+            throw HttpError.Protocol(.compressionError, "a header block HPACK cannot read")
+        }
+
+        if dependsOnItself {
+            try await reset(id, .protocolError)
+            return
+        }
+
+        let existing = state.withLock { $0.streams[id] }
+        if let stream = existing {
+            try await receivedTrailers(id, stream, fields, end)
+            return
+        }
+
+        let known = state.withLock { (all: inout Http2ServerState) -> Int in
+            if all.closed.contains(id) {
+                return 1
+            }
+
+            if id <= all.lastStreamId {
+                return 2
+            }
+
+            all.lastStreamId = id
+            return 0
+        }
+
+        if known == 1 {
+            throw HttpError.Protocol(.streamClosed, "HEADERS on closed stream \(id)")
+        }
+
+        if known == 2 {
+            throw HttpError.Protocol(.protocolError, "stream \(id) after a higher one")
+        }
+
+        let (going, streamCount) = state.withLock { all in (all.goaway, all.streams.count) }
+        if let last = going {
+            if id > last {
+                return
+            }
+        }
+
+        guard let request = Http2ServerConnection.requestFields(fields) else {
+            try await reset(id, .protocolError)
+            return
+        }
+
+        if streamCount >= limits.maxConcurrentStreams {
+            try await reset(id, .refusedStream)
+            return
+        }
+
+        var declared: Int? = none
+        if let text = fields["content-length"] {
+            guard let length = try? Int.parse(text), length >= 0 else {
+                try await reset(id, .protocolError)
+                return
+            }
+
+            if end && length != 0 {
+                try await reset(id, .protocolError)
+                return
+            }
+
+            declared = length
+        }
+
+        let events = ThrowingChannel<Http2BodyEvent, HttpError>()
+        if end {
+            events.close()
+        }
+
+        let abort = CancellationTokenSource()
+        let streamWindow = limits.http2StreamWindow
+        state.withLock { all in
+            var stream = ServerStream(events: events, abort: abort, sendWindow: all.peer.initialWindowSize, receiveWindow: streamWindow)
+            stream.declared = declared
+            stream.remoteClosed = end
+            all.streams[id] = stream
+            all.active += 1
+        }
+
+        timer.clear()
+        let connection = self
+        unsafe {
+            _ = Task.detached { await connection.answer(id, request, events, abort, declared, end) }
+        }
+    }
+
+    /// Trailer fields of an open stream: they end it.
+    fn receivedTrailers(_ id: Int, _ stream: ServerStream, _ fields: HttpHeaders, _ end: Bool) async throws(HttpError) {
+        if stream.remoteClosed {
+            try await reset(id, .streamClosed)
+            return
+        }
+
+        if !end || Http2ServerConnection.hasPseudo(fields) {
+            try await reset(id, .protocolError)
+            return
+        }
+
+        let short = state.withLock { (all: inout Http2ServerState) -> Bool in
+            guard var live = all.streams[id] else {
+                return false
+            }
+
+            if let declared = live.declared {
+                if declared != live.received {
+                    return true
+                }
+            }
+
+            live.remoteClosed = true
+            all.streams[id] = live
+            return false
+        }
+
+        if short {
+            try await reset(id, .protocolError)
+            return
+        }
+
+        _ = stream.events.trySend(Http2BodyEvent.Trailers(fields))
+        stream.events.close()
+    }
+
+    /// Whether a field's name is a pseudo-field's.
+    static fn hasPseudo(_ fields: HttpHeaders) -> Bool {
+        for field in fields {
+            if field.name.hasPrefix(":") {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a name is of a field a connection has, which HTTP/2 has not.
+    static fn isConnectionField(_ name: String) -> Bool {
+        return name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "transfer-encoding" || name == "upgrade"
+    }
+
+    /// A request's pseudo-fields and fields, if they are well formed
+    /// (§8.3): none if they are not, and the stream is reset.
+    static fn requestFields(_ fields: HttpHeaders) -> Http2RequestFields? {
+        var method: String? = none
+        var scheme: String? = none
+        var authority: String? = none
+        var path: String? = none
+        var regular = HttpHeaders()
+        var pseudoDone = false
+        for field in fields {
+            let name = field.name
+            if name.hasPrefix(":") {
+                if pseudoDone {
+                    return none
+                }
+
+                if name == ":method" && method == none {
+                    method = field.value
+                } else if name == ":scheme" && scheme == none {
+                    scheme = field.value
+                } else if name == ":authority" && authority == none {
+                    authority = field.value
+                } else if name == ":path" && path == none {
+                    path = field.value
+                } else {
+                    return none
+                }
+
+                continue
+            }
+
+            pseudoDone = true
+            for b in name.utf8Bytes() {
+                if b >= 0x41 && b <= 0x5A {
+                    return none
+                }
+            }
+
+            if Http2ServerConnection.isConnectionField(name) || (name == "te" && field.value != "trailers") {
+                return none
+            }
+
+            regular.add(name, field.value)
+        }
+
+        guard let verb = method else {
+            return none
+        }
+
+        if verb == "CONNECT" {
+            if authority == none || scheme != none || path != none {
+                return none
+            }
+        } else if scheme == none || (path ?? "").isEmpty {
+            return none
+        }
+
+        let host = authority ?? regular["host"] ?? ""
+        return Http2RequestFields(method: HttpMethod(verb), scheme: scheme ?? "https", authority: host, path: path ?? host, headers: regular)
+    }
+
+    /// The request answered on its stream, by a task of its own.
+    fn answer(_ id: Int, _ fields: Http2RequestFields, _ events: ThrowingChannel<Http2BodyEvent, HttpError>, _ abort: CancellationTokenSource, _ declared: Int?, _ ended: Bool) async {
+        let bodyState = BodyState(limit: limits.maxRequestBodySize)
+        bodyState.declared = declared
+        let timer = self.timer
+        let rate = limits.minRequestBodyDataRate
+        let length: Int? = ended ? 0 : declared
+        let stream = Http2RequestStream(self, id, events, ended: ended)
+        let body = RequestBodyReader(HttpBody(stream: stream, length: length), bodyState, progress: { count, end in timer.bodyRead(count, ended: end) })
+        body.beforeFirst = { timer.bodyStarted(rate: rate) }
+        let outer = HttpBody(stream: body, length: length, contentType: fields.headers["content-type"])
+        body.outer = outer
+        stream.trailersTo = outer
+        let request = HttpServerRequest(
+            fields.method, target: fields.path, headers: fields.headers, body: outer, bodyState: bodyState, version: .Http2, scheme: fields.scheme,
+            authority: fields.authority, connection: info, aborted: abort.token)
+        let response = await server.respond(to: request)
+        do {
+            if response.status == .switchingProtocols {
+                response.body.close()
+                try await reset(id, .http11Required)
+            } else {
+                try await respond(id, response, head: fields.method == .head)
+            }
+        } catch {
+            response.body.close()
+        }
+
+        timer.bodyRead(0, ended: true)
+        await finish(id)
+    }
+
+    /// The stream's request answered: a body still coming is told to stop
+    /// (§8.1), and the connection told whether anything is left.
+    fn finish(_ id: Int) async {
+        let ending = state.withLock { (all: inout Http2ServerState) -> (Bool, Oneshot<Bool>?) in
+            var unfinished = false
+            if let live = all.streams[id] {
+                unfinished = !live.remoteClosed
+                all.forget(id)
+                if all.resets > 0 {
+                    all.resets -= 1
+                }
+            }
+
+            all.active -= 1
+            all.wake()
+            if all.readerDone && all.active == 0 {
+                let told = all.finished
+                all.finished = none
+                return (unfinished, told)
+            }
+
+            return (unfinished, none)
+        }
+
+        if ending.0 {
+            try? await write(Http2Frame.rstStream(id, .noError).encoded())
+        }
+
+        idle()
+        closeIfDone()
+        if let told = ending.1 {
+            _ = told.send(true)
+        }
+    }
+
+    /// The keep-alive's time started, if no request is under way.
+    fn idle() {
+        if state.withLock({ $0.streams.isEmpty && $0.active == 0 }) {
+            timer.expire(after: limits.keepAliveTimeout)
+        }
+    }
+
+    /// The response sent on the stream: HEADERS, DATA as the windows let
+    /// it go, and trailer fields.
+    fn respond(_ id: Int, _ response: HttpResponse, head: Bool) async throws(HttpError) {
+        let body = response.body
+        var headers = response.headers
+        server.addServerFields(&headers)
+        var fields = HttpHeaders()
+        fields.add(":status", "\(response.status.code)")
+        for field in headers {
+            let name = field.name.asciiLowercased()
+            if Http2ServerConnection.isConnectionField(name) || (name == "content-length" && body.length != none) {
+                continue
+            }
+
+            fields.add(name, field.value)
+        }
+
+        let code = response.status.code
+        let noBody = head || code == 204 || code == 304
+        if let length = body.length {
+            if code != 204 && (code != 304 || length > 0) {
+                fields.add("content-length", "\(length)")
+            }
+        }
+
+        if !headers.contains("Content-Type") && !noBody {
+            if let type = body.contentType {
+                fields.add("content-type", type)
+            }
+        }
+
+        if noBody || body.length == 0 {
+            body.close()
+            let trailers = body.trailers
+            let withTrailers = !trailers.isEmpty && !noBody
+            try await sendHeaders(id, fields, end: !withTrailers)
+            if withTrailers {
+                try await sendHeaders(id, Http2ServerConnection.lowercased(trailers), end: true)
+            }
+
+            markResponded(id)
+            return
+        }
+
+        try await sendHeaders(id, fields, end: false)
+        // A chunk is held back until the next is read, so that the last
+        // carries END_STREAM.
+        var held: U8[>..] = []
+        while true {
+            var step: U8[>..] = []
+            do {
+                step = try await body.read(upTo: 16384)
+            } catch {
+                try await reset(id, .internalError)
+                return
+            }
+
+            if step.isEmpty {
+                let trailers = body.trailers
+                if !(try await sendData(id, held, end: trailers.isEmpty)) {
+                    return
+                }
+
+                if !trailers.isEmpty {
+                    try await sendHeaders(id, Http2ServerConnection.lowercased(trailers), end: true)
+                }
+
+                markResponded(id)
+                return
+            }
+
+            if !held.isEmpty {
+                if !(try await sendData(id, held, end: false)) {
+                    body.close()
+                    return
+                }
+            }
+
+            held = step
+        }
+    }
+
+    static fn lowercased(_ headers: HttpHeaders) -> HttpHeaders {
+        var fields = HttpHeaders()
+        for field in headers {
+            fields.add(field.name.asciiLowercased(), field.value)
+        }
+
+        return fields
+    }
+
+    fn markResponded(_ id: Int) {
+        state.withLock { all in
+            if var live = all.streams[id] {
+                live.responded = true
+                all.streams[id] = live
+            }
+        }
+    }
+
+    /// A header block sent: HEADERS, and CONTINUATION frames past the
+    /// client's largest frame. Nothing is sent on a stream reset meanwhile.
+    fn sendHeaders(_ id: Int, _ fields: HttpHeaders, end: Bool) async throws(HttpError) {
+        let most = state.withLock { $0.peer.maxFrameSize }
+        await writeLock.lock()
+        if state.withLock({ $0.streams[id] == none }) {
+            writeLock.unlock()
+            return
+        }
+
+        let block = encoder.encode(fields)
+        var bytes: U8[>..] = []
+        var at = 0
+        var first = true
+        while first || at < block.count {
+            let stop = block.count - at > most ? at + most : block.count
+            var flags = stop == block.count ? Http2Frame.endHeaders : 0
+            if first && end {
+                flags |= Http2Frame.endStream
+            }
+
+            bytes.append(contentsOf: Http2Frame(first ? .headers : .continuation, flags: flags, streamId: id, payload: block[at..<stop].toArray()).encoded())
+            at = stop
+            first = false
+        }
+
+        do {
+            try await transport.write(bytes)
+        } catch {
+            writeLock.unlock()
+            throw HttpError.Io(error)
+        }
+
+        writeLock.unlock()
+    }
+
+    /// The bytes sent as DATA as the windows let them go, END_STREAM on the
+    /// last if 'end': false if the stream was reset meanwhile.
+    fn sendData(_ id: Int, _ bytes: U8[:], end: Bool) async throws(HttpError) -> Bool {
+        if bytes.isEmpty {
+            if end {
+                try await send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: id).encoded())
+            }
+
+            return true
+        }
+
+        var at = 0
+        while at < bytes.count {
+            let granted = try await reserve(id, bytes.count - at)
+            if granted == 0 {
+                return false
+            }
+
+            let last = at + granted == bytes.count && end
+            try await send(Http2Frame(.data, flags: last ? Http2Frame.endStream : 0, streamId: id, payload: bytes[at..<at + granted].toArray()).encoded())
+            at += granted
+        }
+
+        return true
+    }
+
+    /// Up to so many bytes of window taken from the stream's and the
+    /// connection's, waiting while either is shut; none if the stream is
+    /// gone.
+    fn reserve(_ id: Int, _ wanted: Int) async throws(HttpError) -> Int {
+        while true {
+            let waiter = Oneshot<Bool>()
+            let granted = try state.withLock { (all: inout Http2ServerState) throws(HttpError) -> Int in
+                if let failure = all.failure {
+                    throw failure
+                }
+
+                guard var stream = all.streams[id] else {
+                    return 0
+                }
+
+                var most = wanted < all.peer.maxFrameSize ? wanted : all.peer.maxFrameSize
+                most = most < all.sendWindow ? most : all.sendWindow
+                most = most < stream.sendWindow ? most : stream.sendWindow
+                if most <= 0 {
+                    all.waiters.append(waiter)
+                    return -1
+                }
+
+                all.sendWindow -= most
+                stream.sendWindow -= most
+                all.streams[id] = stream
+                return most
+            }
+
+            if granted >= 0 {
+                return granted
+            }
+
+            _ = await waiter.receive()
+        }
+    }
+
+    fn received(priority frame: Http2Frame) async throws(HttpError) {
+        if frame.streamId == 0 {
+            throw HttpError.Protocol(.protocolError, "PRIORITY on stream 0")
+        }
+
+        if frame.payload.count != 5 {
+            try await reset(frame.streamId, .frameSizeError)
+            return
+        }
+
+        if Http2ServerConnection.dependency(frame.payload) == frame.streamId {
+            try await reset(frame.streamId, .protocolError)
+        }
+    }
+
+    fn received(rstStream frame: Http2Frame) throws(HttpError) {
+        if frame.streamId == 0 {
+            throw HttpError.Protocol(.protocolError, "RST_STREAM on stream 0")
+        }
+
+        if frame.payload.count != 4 {
+            throw HttpError.Protocol(.frameSizeError, "a RST_STREAM is not 4 bytes")
+        }
+
+        let id = frame.streamId
+        let most = limits.maxRapidResets
+        let stream = try state.withLock { (all: inout Http2ServerState) throws(HttpError) -> ServerStream? in
+            guard let found = all.streams[id] else {
+                if id > all.lastStreamId {
+                    throw HttpError.Protocol(.protocolError, "RST_STREAM on idle stream \(id)")
+                }
+
+                return none
+            }
+
+            all.forget(id)
+            all.wake()
+            if !found.responded {
+                all.resets += 1
+                if all.resets > most {
+                    throw HttpError.Protocol(.enhanceYourCalm, "too many streams reset")
+                }
+            }
+
+            return found
+        }
+
+        if let live = stream {
+            live.events.close(error: HttpError.Protocol(frame.errorCode, "the client reset the stream"))
+            live.abort.cancel()
+        }
+    }
+
+    fn received(settings frame: Http2Frame) async throws(HttpError) {
+        if frame.streamId != 0 {
+            throw HttpError.Protocol(.protocolError, "SETTINGS on stream \(frame.streamId)")
+        }
+
+        if frame.has(Http2Frame.ack) {
+            if !frame.payload.isEmpty {
+                throw HttpError.Protocol(.frameSizeError, "a SETTINGS acknowledgement with a payload")
+            }
+
+            return
+        }
+
+        let tableSize = try state.withLock { (all: inout Http2ServerState) throws(HttpError) -> Int in
+            let before = all.peer.initialWindowSize
+            try all.peer.apply(frame.payload)
+            let delta = all.peer.initialWindowSize - before
+            if delta != 0 {
+                for (id, var stream) in all.streams {
+                    stream.sendWindow += delta
+                    if stream.sendWindow > 0x7FFFFFFF {
+                        throw HttpError.Protocol(.flowControlError, "SETTINGS_INITIAL_WINDOW_SIZE takes a window past 2^31-1")
+                    }
+
+                    all.streams[id] = stream
+                }
+            }
+
+            all.wake()
+            return all.peer.headerTableSize
+        }
+
+        await writeLock.lock()
+        encoder.setMaxTableSize(tableSize < 4096 ? tableSize : 4096)
+        do {
+            try await transport.write(Http2Frame(.settings, flags: Http2Frame.ack).encoded())
+        } catch {
+            writeLock.unlock()
+            throw HttpError.Io(error)
+        }
+
+        writeLock.unlock()
+    }
+
+    fn received(windowUpdate frame: Http2Frame) async throws(HttpError) {
+        if frame.payload.count != 4 {
+            throw HttpError.Protocol(.frameSizeError, "a WINDOW_UPDATE is not 4 bytes")
+        }
+
+        let id = frame.streamId
+        let increment = Http2ServerConnection.dependency(frame.payload)
+        if increment == 0 {
+            if id == 0 {
+                throw HttpError.Protocol(.protocolError, "a WINDOW_UPDATE of 0")
+            }
+
+            try await reset(id, .protocolError)
+            return
+        }
+
+        let overflow = try state.withLock { (all: inout Http2ServerState) throws(HttpError) -> Bool in
+            if id == 0 {
+                all.sendWindow += increment
+                if all.sendWindow > 0x7FFFFFFF {
+                    throw HttpError.Protocol(.flowControlError, "the connection's window is past 2^31-1")
+                }
+            } else if var stream = all.streams[id] {
+                stream.sendWindow += increment
+                if stream.sendWindow > 0x7FFFFFFF {
+                    return true
+                }
+
+                all.streams[id] = stream
+            } else if id > all.lastStreamId {
+                throw HttpError.Protocol(.protocolError, "WINDOW_UPDATE on idle stream \(id)")
+            }
+
+            all.wake()
+            return false
+        }
+
+        if overflow {
+            try await reset(id, .flowControlError)
+        }
+    }
+}
+
+/// A request's pseudo-fields and its other fields.
+struct Http2RequestFields {
+    let method: HttpMethod
+    let scheme: String
+    let authority: String
+    let path: String
+    let headers: HttpHeaders
+}
+
+/// A request's body on its stream: DATA as it comes, credited back as it
+/// is read, and trailer fields at its end.
+final class Http2RequestStream: AsyncReader {
+    let connection: Http2ServerConnection
+    let id: Int
+    let events: ThrowingChannel<Http2BodyEvent, HttpError>
+    var pending: U8[>..] = []
+    var at: Int = 0
+    var ended: Bool
+    weak var trailersTo: HttpBody? = none
+
+    init(_ connection: Http2ServerConnection, _ id: Int, _ events: ThrowingChannel<Http2BodyEvent, HttpError>, ended: Bool) {
+        self.connection = connection
+        self.id = id
+        self.events = events
+        self.ended = ended
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if count <= 0 {
+            return []
+        }
+
+        while at == pending.count {
+            if ended {
+                return []
+            }
+
+            var event: Http2BodyEvent? = none
+            do {
+                event = try await events.receive()
+            } catch {
+                ended = true
+                throw error.asIoError
+            }
+
+            guard let got = event else {
+                ended = true
+                return []
+            }
+
+            match got {
+                case .Data(let bytes, let end) => {
+                    pending = bytes
+                    at = 0
+                    ended = end
+                    await connection.credit(id, connectionCount: bytes.count, streamCount: bytes.count)
+                }
+                case .Trailers(let fields) => {
+                    if let body = trailersTo {
+                        body.trailers = fields
+                    }
+
+                    ended = true
+                }
+            }
+        }
+
+        let end = at + count < pending.count ? at + count : pending.count
+        let taken = pending[at..<end].toArray()
+        at = end
+        return taken
+    }
+}

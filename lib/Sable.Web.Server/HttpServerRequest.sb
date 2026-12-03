@@ -1,0 +1,199 @@
+module Sable.Web.Server
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+
+/// A request as the server read it, in whatever version of HTTP it came:
+/// its method, target and header fields, and its body, which comes as it is
+/// read and is not buffered unless asked to be (`body.bytes()`).
+///
+/// ```sable
+/// let request = HttpServerRequest(.get, "/items/7?sort=name&page=2", headers: HttpHeaders([HttpField("Host", "example.com")]))
+/// assert(request.path == "/items/7" && request.query == "sort=name&page=2")
+/// assert(request.queryItems[1].value == "2" && request.authority == "example.com")
+/// assert(request.scheme == "http" && request.version == .Http11)
+/// ```
+public final class HttpServerRequest {
+    public let method: HttpMethod
+
+    /// The request-target as it was sent: "/path?query" mostly.
+    public let target: String
+
+    /// The target's path, as it was sent (not percent-decoded); "*" for
+    /// `OPTIONS *`, the authority for CONNECT.
+    public let path: String
+
+    /// The target's query, without its '?'; empty if it has none.
+    public let query: String
+
+    public let headers: HttpHeaders
+
+    /// The body, read as it comes. Its trailer fields are there once it has
+    /// been read to its end.
+    public let body: HttpBody
+
+    /// The version it came in.
+    public let version: HttpVersion
+
+    /// "https" over TLS, else "http".
+    public let scheme: String
+
+    /// The host and port the client asked for: `Host`, or `:authority`.
+    public let authority: String
+
+    /// The connection it came on.
+    public let connection: ConnectionInfo
+
+    /// Cancelled when the client gives up on the request: its connection
+    /// closed, or its stream reset.
+    public let aborted: CancellationToken
+
+    let bodyState: BodyState
+
+    /// What takes the connection over once the request upgrades it.
+    var upgrader: (async (UpgradedConnection) -> ())? = none
+
+    init(
+        _ method: HttpMethod, target: String, headers: HttpHeaders, body: HttpBody, bodyState: BodyState, version: HttpVersion, scheme: String,
+        authority: String, connection: ConnectionInfo, aborted: CancellationToken
+    ) {
+        self.method = method
+        self.target = target
+        self.headers = headers
+        self.body = body
+        self.bodyState = bodyState
+        self.version = version
+        self.scheme = scheme
+        self.authority = authority
+        self.connection = connection
+        self.aborted = aborted
+        let parts = HttpServerRequest.split(target)
+        path = parts.0
+        query = parts.1
+    }
+
+    /// A request made by hand, as a test of a handler makes one: of no
+    /// connection, and of the body given.
+    public convenience init(_ method: HttpMethod, _ target: String, headers: HttpHeaders = HttpHeaders(), body: HttpBody = HttpBody.empty, version: HttpVersion = .Http11) {
+        self.init(
+            method, target: target, headers: headers, body: body, bodyState: BodyState(limit: none), version: version, scheme: "http",
+            authority: headers["Host"] ?? "", connection: ConnectionInfo(id: 0), aborted: CancellationToken.never)
+    }
+
+    /// The path and the query of a target: an absolute one's after its
+    /// authority.
+    static fn split(_ target: String) -> (String, String) {
+        var bytes = target.utf8Bytes()
+        // absolute-form: scheme "://" authority path.
+        if !bytes.isEmpty && bytes[0] != 0x2F {
+            if let at = HttpServerRequest.find(bytes, "://".utf8Bytes()) {
+                var i = at + 3
+                while i < bytes.count && bytes[i] != 0x2F && bytes[i] != 0x3F {
+                    i += 1
+                }
+
+                var rest: U8[>..] = []
+                if i == bytes.count || bytes[i] == 0x3F {
+                    rest.append(0x2F)
+                }
+
+                rest.append(contentsOf: bytes[i...])
+                bytes = rest
+            }
+        }
+
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x3F {
+                return (String.fromUtf8Lossy(bytes[0..<i]), String.fromUtf8Lossy(bytes[i + 1...]))
+            }
+
+            i += 1
+        }
+
+        return (String.fromUtf8Lossy(bytes), "")
+    }
+
+    static fn find(_ bytes: U8[:], _ what: U8[:]) -> Int? {
+        var i = 0
+        while i + what.count <= bytes.count {
+            if bytes[i..<i + what.count] == what {
+                return i
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    /// The query's items, decoded.
+    public var queryItems: QueryItem[>..] => QueryItem.parse(query)
+
+    /// The most bytes the body may have, the server's limit unless set
+    /// before the body is first read: past it, reading throws and the
+    /// response is 413.
+    public var maxBodySize: Int? {
+        get {
+            return bodyState.limit
+        }
+        set {
+            bodyState.limit = newValue
+        }
+    }
+
+    /// Whether it asks to switch protocols (`Upgrade`, over HTTP/1.1).
+    public var isUpgradeRequest: Bool => version == .Http11 && headers.hasToken("upgrade", in: "Connection") && headers.contains("Upgrade")
+
+    /// The response that hands the connection to `body` once it is
+    /// returned: the server writes nothing, and `body` writes the 101
+    /// itself — `WebSocket.accept` does — and is given what comes after.
+    /// The connection is closed once `body` returns.
+    ///
+    /// ```sable ignore
+    /// fn handle(_ request: HttpServerRequest) async -> HttpResponse {
+    ///     return request.upgrade { connection in
+    ///         guard let socket = try? await WebSocket.accept(connection.head, reader: connection.reader, writer: connection.writer) else {
+    ///             return
+    ///         }
+    ///         while let message = try? await socket.receive() { ... }
+    ///     }
+    /// }
+    /// ```
+    public fn upgrade(_ body: @escaping @Sendable async (UpgradedConnection) -> ()) -> HttpResponse {
+        upgrader = body
+        return HttpResponse(.switchingProtocols)
+    }
+
+    /// Whether reading the body ran past its limit: what reads it answers
+    /// 413.
+    public var isBodyTooLarge: Bool => bodyState.tooLarge
+}
+
+/// A connection taken over by an upgrade: the request's head, what reads
+/// on after it, and what writes.
+public final class UpgradedConnection {
+    /// The request's head, as `WebSocket.accept` takes it.
+    public let head: Http1RequestHead
+
+    /// What the client sends after the head.
+    public let reader: Http1Reader
+
+    public let writer: any AsyncWriter
+
+    let closer: () -> ()
+
+    init(_ head: Http1RequestHead, _ reader: Http1Reader, _ writer: any AsyncWriter, _ closer: @escaping () -> ()) {
+        self.head = head
+        self.reader = reader
+        self.writer = writer
+        self.closer = closer
+    }
+
+    /// The connection closed.
+    public fn close() {
+        closer()
+    }
+}

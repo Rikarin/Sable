@@ -1,0 +1,368 @@
+module Http2ServerTests
+
+// HttpServer (Sable.Web.Server) over HTTP/2, on loopback: its answers to
+// clients, and its answers to the faults h2spec sends, frame by frame.
+// Tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web.Server
+
+import ServerSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Sable.Web.Server
+
+@test
+fn aClientWithPriorKnowledgeIsAnsweredOverHttp2() async throws {
+    let running = await start { request in
+        let body = try await request.body.text()
+        var response = text("\(request.method) \(request.path) \(request.version) \(body)")
+        response.headers.add("X-Authority", request.authority)
+        return response
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.send(priorKnowledge(.get, running.base + "/a?b"))
+    expect(response.version == .Http2)
+    expect(try await response.body.text() == "GET /a HTTP/2 ")
+    expect(response.headers["x-authority"] == "127.0.0.1:\(running.port)")
+    let posted = try await client.send(priorKnowledge(.post, running.base + "/p", body: HttpBody(text: "sent")))
+    expect(try await posted.body.text() == "POST /p HTTP/2 sent")
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn requestsGoSideBySideOnOneConnection() async throws {
+    let gate = Gate()
+    let arrived = Atomic(0)
+    let running = await start { request in
+        // None is answered until all eight have come.
+        if arrived.add(1) == 7 {
+            gate.open()
+        }
+
+        await gate.pass()
+        return text(request.path)
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let answers = await withTaskGroup(of: String.self) { group in
+        for i in 0..<8 {
+            group.spawn {
+                let response = try! await client.send(priorKnowledge(.get, running.base + "/\(i)"))
+                return try! await response.body.text()
+            }
+        }
+
+        var all: String[>..] = []
+        while let one = await group.next() {
+            all.append(one)
+        }
+
+        return all
+    }
+
+    expect(answers.count == 8 && answers.contains("/7"))
+    expect(running.server.connectionCount == 1)
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn largeBodiesGoBothWaysUnderFlowControl() async throws {
+    var options = HttpServerOptions()
+    options.limits.http2StreamWindow = 65535
+    options.limits.http2ConnectionWindow = 65535
+    let running = await start(options) { request in
+        let got = try await request.body.bytes()
+        return HttpResponse(.ok, body: HttpBody(bytes: U8[>..](repeating: 7, count: got.count * 2)))
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let sent = U8[>..](repeating: 1, count: 300000)
+    let response = try await client.send(priorKnowledge(.post, running.base + "/", body: HttpBody(bytes: sent)))
+    let back = try await response.body.bytes()
+    expect(back.count == 600000 && back[599999] == 7)
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn trailersComeAndGoAfterTheBodies() async {
+    let running = await start { request in
+        let body = try await request.body.text()
+        let response = text("\(body)|\(request.body.trailers["x-sum"] ?? "")")
+        response.body.trailers = HttpHeaders([HttpField("X-Done", "yes")])
+        return response
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"], end: false))
+    await raw.send(Http2Frame(.data, streamId: 1, payload: "abc".utf8Bytes()))
+    await raw.send(raw.headers(1, ["x-sum", "3"], end: true))
+    let (fields, text) = (await raw.response(1))!
+    expect(fields[":status"] == "200" && text == "abc|3")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aPingIsAnsweredAndAnUnknownFrameIsPassedOver() async {
+    let running = await start { request in text("ok") }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(Http2Frame(Http2FrameType(code: 0x42), streamId: 0, payload: [1, 2, 3]))
+    await raw.send(Http2Frame(.ping, payload: [1, 2, 3, 4, 5, 6, 7, 8]))
+    let pong = (await raw.next(.ping))!
+    expect(pong.has(Http2Frame.ack) && pong.payload == [1, 2, 3, 4, 5, 6, 7, 8])
+    await raw.send(raw.get(1))
+    expect((await raw.response(1))!.1 == "ok")
+    raw.close()
+    await running.stop()
+}
+
+/// The elements of the first and then of the second.
+fn plus<T>(_ first: T[:], _ second: T[:]) -> T[>..] {
+    var all = first.toArray()
+    all.append(contentsOf: second)
+    return all
+}
+
+/// The frames a test sends after the preface and SETTINGS, by name.
+fn faultyFrames(_ name: String, _ raw: RawHttp2) -> U8[>..] {
+    return match name {
+        case "headers on an even stream"     => raw.get(2).encoded()
+        case "data on an idle stream"        => Http2Frame(.data, streamId: 5, payload: [1]).encoded()
+        case "a ping of seven bytes"         => Http2Frame(.ping, payload: [1, 2, 3, 4, 5, 6, 7]).encoded()
+        case "a window update of 0"          => Http2Frame.windowUpdate(0, 0).encoded()
+        case "a window past 2^31-1"          => Http2Frame(.settings, payload: [0, 4, 0x80, 0, 0, 0]).encoded()
+        case "a continuation of nothing"     => Http2Frame(.continuation, flags: Http2Frame.endHeaders, streamId: 1, payload: [0x82]).encoded()
+        case "a block HPACK cannot read"     => Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: 1, payload: [0xFF, 0xFF, 0xFF]).encoded()
+        case "a push promise"                => Http2Frame(.pushPromise, flags: Http2Frame.endHeaders, streamId: 1, payload: [0, 0, 0, 2, 0x82]).encoded()
+        case "a frame past the most"         => Http2Frame(.data, streamId: 1, payload: U8[>..](repeating: 0, count: 20000)).encoded()
+        case "a settings ack with a body"    => Http2Frame(.settings, flags: Http2Frame.ack, payload: [0, 1, 0, 0, 0, 0]).encoded()
+        case "a settings of a stream"        => Http2Frame(.settings, streamId: 1).encoded()
+        case "a reset of stream 0"           => Http2Frame.rstStream(0, .cancel).encoded()
+        case "a reset of an idle stream"     => Http2Frame.rstStream(9, .cancel).encoded()
+        case "a reset of three bytes"        => Http2Frame(.rstStream, streamId: 1, payload: [0, 0, 0]).encoded()
+        case "a broken off header block"     => plus(Http2Frame(.headers, flags: Http2Frame.endStream, streamId: 1, payload: [0x82]).encoded(), Http2Frame(.ping, payload: [0, 0, 0, 0, 0, 0, 0, 0]).encoded())
+        case "a lower stream after a higher" => plus(raw.get(5).encoded(), raw.get(3).encoded())
+        default                              => []
+    }
+}
+
+@test(arguments: [
+    ("headers on an even stream", 1),
+    ("data on an idle stream", 1),
+    ("a ping of seven bytes", 6),
+    ("a window update of 0", 1),
+    ("a window past 2^31-1", 3),
+    ("a continuation of nothing", 1),
+    ("a block HPACK cannot read", 9),
+    ("a push promise", 1),
+    ("a frame past the most", 6),
+    ("a settings ack with a body", 6),
+    ("a settings of a stream", 1),
+    ("a reset of stream 0", 1),
+    ("a reset of an idle stream", 1),
+    ("a reset of three bytes", 6),
+    ("a broken off header block", 1),
+    ("a lower stream after a higher", 1),
+])
+fn aFaultOfTheConnectionEndsItWithGoaway(_ name: String, _ code: Int) async {
+    let running = await start { request in text("ok") }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(bytes: faultyFrames(name, raw))
+    expect(await raw.goaway() == Http2ErrorCode(code: code), name)
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aClientWhoseFirstFrameIsNotSettingsIsRefused() async {
+    let running = await start { request in text("ok") }
+    let raw = await RawHttp2.connect(running.port, settings: false)
+    await raw.send(Http2Frame(.ping, payload: [0, 0, 0, 0, 0, 0, 0, 0]))
+    expect(await raw.goaway() == .protocolError)
+    raw.close()
+    await running.stop()
+}
+
+@test(arguments: [
+    "an upper-case name",
+    "a field of a connection",
+    "no path",
+    "a te of gzip",
+    "a pseudo-field after the others",
+    "an unknown pseudo-field",
+    "a status in a request",
+    "a length its body breaks",
+    "a priority on itself",
+    "a window update of 0 on the stream",
+])
+fn aFaultOfAStreamResetsIt(_ name: String) async {
+    let running = await start { request in
+        _ = try? await request.body.bytes()
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    let get: String[>..] = [":method", "GET", ":scheme", "http", ":path", "/", ":authority", "a"]
+    match name {
+        case "an upper-case name"              => await raw.send(raw.headers(1, plus(get, ["X-Upper", "1"])))
+        case "a field of a connection"         => await raw.send(raw.headers(1, plus(get, ["connection", "keep-alive"])))
+        case "no path"                         => await raw.send(raw.headers(1, [":method", "GET", ":scheme", "http", ":authority", "a"]))
+        case "a te of gzip"                    => await raw.send(raw.headers(1, plus(get, ["te", "gzip"])))
+        case "a pseudo-field after the others" => await raw.send(raw.headers(1, ["x-a", "1", ":method", "GET", ":scheme", "http", ":path", "/"]))
+        case "an unknown pseudo-field"         => await raw.send(raw.headers(1, plus(get, [":other", "1"])))
+        case "a status in a request"           => await raw.send(raw.headers(1, plus(get, [":status", "200"])))
+        case "a length its body breaks" => {
+            await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", "content-length", "2"], end: false))
+            await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: [1, 2, 3]))
+        }
+        case "a priority on itself" => await raw.send(Http2Frame(.priority, streamId: 1, payload: [0, 0, 0, 1, 16]))
+        case "a window update of 0 on the stream" => {
+            await raw.send(raw.get(1, end: false))
+            await raw.send(Http2Frame.windowUpdate(1, 0))
+        }
+        default => { }
+    }
+
+    let reset = await raw.reset()
+    expect(reset?.0 == 1 && reset?.1 == .protocolError, name)
+    // The connection goes on.
+    await raw.send(raw.get(3))
+    expect((await raw.response(3))?.1 == "ok", name)
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn streamsPastTheLimitAreRefused() async {
+    var options = HttpServerOptions()
+    options.limits.maxConcurrentStreams = 1
+    let gate = Gate()
+    let running = await start(options) { request in
+        await gate.pass()
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1))
+    await gate.waitedAt()
+    await raw.send(raw.get(3))
+    let reset = await raw.reset()
+    expect(reset?.0 == 3 && reset?.1 == .refusedStream)
+    gate.open()
+    expect((await raw.response(1))?.1 == "ok")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn manyStreamsResetBeforeTheirAnswersEndTheConnection() async {
+    var options = HttpServerOptions()
+    options.limits.maxRapidResets = 3
+    let gate = Gate()
+    let running = await start(options) { request in
+        await gate.pass()
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    var id = 1
+    while id <= 9 {
+        await raw.send(raw.get(id))
+        await raw.send(Http2Frame.rstStream(id, .cancel))
+        id += 2
+    }
+
+    expect(await raw.goaway() == .enhanceYourCalm)
+    gate.open()
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aFloodOfEmptyFramesEndsTheConnection() async {
+    var options = HttpServerOptions()
+    options.limits.maxControlFrameFlood = 20
+    let running = await start(options) { request in text("ok") }
+    let raw = await RawHttp2.connect(running.port)
+    var bytes: U8[>..] = []
+    for _ in 0..<30 {
+        bytes.append(contentsOf: Http2Frame(.priority, streamId: 3, payload: [0, 0, 0, 0, 16]).encoded())
+    }
+
+    await raw.send(bytes: bytes)
+    expect(await raw.goaway() == .enhanceYourCalm)
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aShutdownSendsGoawayAndAnswersTheStreamUnderWay() async {
+    let gate = Gate()
+    let running = await start { request in
+        await gate.pass()
+        return text("finished")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1))
+    await gate.waitedAt()
+    let stopping = Task.spawn { await running.stop() }
+    let goaway = (await raw.next(.goaway))!
+    expect(goaway.errorCode == .noError)
+    gate.open()
+    expect((await raw.response(1))?.1 == "finished")
+    await stopping.value
+    raw.close()
+}
+
+@test
+fn anIdleConnectionIsClosedAfterTheKeepAlive() async {
+    let clock = TestClock()
+    var options = HttpServerOptions()
+    options.limits.keepAliveTimeout = Duration.seconds(5)
+    let running = await start(options, clock: clock) { request in text("ok") }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1))
+    expect((await raw.response(1))?.1 == "ok")
+    await Task.settle()
+    try! await clock.waitForSleepers()
+    await clock.advance(by: Duration.seconds(6))
+    expect(await raw.next(.headers) == none)
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn anHttp2OnlyEndpointRefusesHttp1() async {
+    var options = HttpServerOptions()
+    options.endpoints = [ServerEndpoint(SocketAddress(.v4Loopback, port: 0), protocols: .http2Only)]
+    let running = await start(options) { request in text("ok") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await raw.isClosed())
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aConnectNamesItsAuthorityAlone() async {
+    let running = await start { request in text("\(request.method) \(request.path)") }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "CONNECT", ":authority", "example.com:443"]))
+    expect((await raw.response(1))?.1 == "CONNECT example.com:443")
+    await raw.send(raw.headers(3, [":method", "CONNECT", ":authority", "example.com:443", ":path", "/"]))
+    expect((await raw.reset())?.1 == .protocolError)
+    raw.close()
+    await running.stop()
+}

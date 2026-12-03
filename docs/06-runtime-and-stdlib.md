@@ -1530,6 +1530,16 @@ Sable.Resilience    ResiliencePipeline and its builder: retry (backoff,
                     limiter, hedging, fallback, chaos; ResilienceEvent
                     (a listener, span events, metrics); ResilienceHandler
                     and the standard HTTP pipeline
+Sable.Web.Server    HttpServer (Kestrel): endpoints of TCP or Unix sockets
+                    (ServerEndpoint), HTTP/1.1 (pipelining, chunked bodies
+                    and trailers, Expect: 100-continue, upgrades), HTTP/2
+                    (prior knowledge or ALPN; flow control, stream limits,
+                    rapid-reset and flood limits) and TLS (ALPN, SNI's
+                    certificates, ServerCertificates reloaded); bodies
+                    streamed both ways; HttpServerLimits; a HostedService
+                    that drains its connections as the host stops; the
+                    client's codecs (Sable.Net.Http). Not yet: HTTP/3
+                    (QUIC, #478), sendfile, systemd's sockets (below)
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Insecure.Md5 and Sha1; SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
@@ -1607,7 +1617,8 @@ Each module is **core** or an **extension**, as `lib/package.sb` lists them
 (`modules: [.core("Sable.IO"), .extension("Sable.Hosting"), ...]`), the one
 list the compiler reads. The extensions are Sable.DependencyInjection,
 Caching, Hosting, Configuration, Validation, CommandLine, Serialize.Yaml,
-IO.Ports and Math.Tensors. A core module never imports an extension, directly or through
+IO.Ports, Math.Tensors, Drawing, Localization, RateLimiting, Resilience and
+Web.Server. A core module never imports an extension, directly or through
 another (S3239), so a conformance joining the two lives in the extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
 
@@ -3165,6 +3176,64 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   elsewhere, WASI with it, the call says so and the host does nothing. Only
   the path of a program the manager did not start is tested; a service's
   own needs an installed service, which CI does not have.
+
+### The web server
+
+`Sable.Web.Server` is Kestrel over what the library has: `Sable.Net`'s
+sockets, `Sable.Net.Tls`'s server, and the HTTP client's codecs (`Http1`,
+`Http1Reader`, `Http2Frame`, `Http2FrameReader`, HPACK), which it shares
+rather than repeats.
+
+- **Connections.** Each listener is accepted from by a task, and each
+  connection served by one: TLS's handshake first if its endpoint has
+  certificates, then HTTP/2 if ALPN chose `h2`, or, over cleartext, if
+  the client opens with HTTP/2's preface (read and given back), else
+  HTTP/1.1. A connection past `maxConcurrentConnections` is closed as it
+  is accepted. TLS's certificates are read as each connection is made, so
+  `ServerCertificates.reload` reaches new ones; a client that names a
+  server (SNI) is sent the first of `TlsServerOptions.namedCertificates`
+  that has the name.
+- **HTTP/1.1.** A request at a time, read by `Http1Reader`, so that
+  pipelined requests wait in its buffer and are answered in order. The
+  body comes as the handler reads it, within `maxRequestBodySize` (413),
+  with `100 Continue` written before its first read when the client waits
+  for one; what the handler leaves unread is read past before the next
+  request. A response of no known length is chunked (with its body's
+  trailers), or ends the connection for HTTP/1.0. Heads past their limits
+  are 431; `Host` missing or doubled, a `Transfer-Encoding` beside a
+  `Content-Length`, a target of no form RFC 9112 has, a folded field or a
+  byte of no field are 400; a coding other than chunked 501; another
+  `Expect` 417. An upgrade (`request.upgrade`) hands the connection to
+  what the handler gives, which writes its own 101 (`WebSocket.accept`).
+- **HTTP/2.** A task reads every frame and keeps the streams' states; each
+  request is answered by a task of its own, its frames written under a
+  lock with HPACK's table. Flow control both ways: what is sent waits for
+  the client's windows, what is received is credited back as the handler
+  reads it. Faults are answered as RFC 9113 §5.4 says — a stream's by
+  RST_STREAM, the connection's by GOAWAY — for what h2spec sends: frames
+  of the wrong size or stream, idle and closed streams, header blocks
+  broken off, malformed requests (§8.3), windows past 2^31-1. Streams past
+  `maxConcurrentStreams` are refused; a client that resets more than
+  `maxRapidResets` streams before their responses (CVE-2023-44487), or
+  sends `maxControlFrameFlood` frames that carry nothing in a row, is told
+  ENHANCE_YOUR_CALM.
+- **Time.** All the server knows of time is the clock it is given (a test's
+  `TestClock`). A heartbeat each second of it closes connections past their
+  deadline — a keep-alive's wait, a head's coming, a TLS handshake — or
+  whose body comes slower than `minRequestBodyDataRate` once its grace has
+  passed, and keeps the `Date` field.
+- **Shutdown.** As its host stops, the server stops listening, closes idle
+  connections, lets those answering a request finish it (HTTP/1.1 with
+  `Connection: close`, HTTP/2 after GOAWAY), and closes what is left once
+  `shutdownTimeout` has passed.
+- **Protocols to come.** A protocol is a way of reading requests off a
+  connection and writing their responses; each hands its requests to
+  `HttpServer.respond(to:)`. HTTP/3 is another, over QUIC's streams rather
+  than a socket's, and waits for QUIC (#225, #478); an endpoint of HTTP/3
+  alone is Unsupported. Not here either: sendfile (a file's bytes are read
+  and written), systemd's socket activation (a listener of a descriptor it
+  is given), and h2spec itself, a Go program that is not run here; the
+  tests send its cases frame by frame.
 
 ### Command line
 

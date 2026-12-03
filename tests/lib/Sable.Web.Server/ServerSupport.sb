@@ -1,0 +1,345 @@
+module ServerSupport
+
+// What the tests of Sable.Web.Server share: a server on loopback started
+// and stopped around a test, a client that writes raw bytes and reads
+// what comes back, and a test CA with a certificate it issued.
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Time
+import Sable.Web.Server
+
+/// A server serving on loopback until `stop`.
+@immutable
+public final class Running {
+    public let server: HttpServer
+    let source: CancellationTokenSource
+    let task: Task<()>
+
+    init(_ server: HttpServer, _ source: CancellationTokenSource, _ task: Task<()>) {
+        self.server = server
+        self.source = source
+        self.task = task
+    }
+
+    /// The port of its first endpoint.
+    public var port: Int => server.ports[0]
+
+    /// The base of its URLs, over cleartext.
+    public var base: String => "http://127.0.0.1:\(port)"
+
+    /// Shut down: requests under way answered first.
+    public fn stop() async {
+        source.cancel()
+        await task.value
+    }
+}
+
+/// A server of the options (one loopback endpoint if they have none) and
+/// the handler, on the clock, listening and serving.
+public fn start<C: Clock>(_ options: HttpServerOptions = HttpServerOptions(), clock: C, _ handle: @escaping @Sendable async (HttpServerRequest) throws -> HttpResponse) async -> Running {
+    var given = options
+    if given.endpoints.isEmpty {
+        given.endpoints = [ServerEndpoint.loopback(port: 0)]
+    }
+
+    let server = HttpServer(options: given, app: ClosureHandler(handle), clock: clock)
+    try! await server.start(cancellation: CancellationToken.never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    let task = Task.spawn { try! await server.run(cancellation: token) }
+    return Running(server, source, task)
+}
+
+/// A server on the monotonic clock.
+public fn start(_ options: HttpServerOptions = HttpServerOptions(), _ handle: @escaping @Sendable async (HttpServerRequest) throws -> HttpResponse) async -> Running {
+    return await start(options, clock: MonotonicClock(), handle)
+}
+
+/// A handler's response of the text.
+public fn text(_ text: String, _ status: HttpStatus = .ok) -> HttpResponse {
+    return HttpResponse(status, body: HttpBody(text: text))
+}
+
+/// A client of raw bytes: what a test writes is sent as it is, and what
+/// comes back is read as HTTP/1.1's responses.
+public final class RawClient {
+    public let stream: TcpStream
+    public let reader: Http1Reader
+
+    init(_ stream: TcpStream) {
+        self.stream = stream
+        reader = Http1Reader(stream)
+    }
+
+    /// A client connected to the port of loopback.
+    public static fn connect(_ port: Int) async -> RawClient {
+        return RawClient(try! await TcpStream.connect(SocketAddress(.v4Loopback, port: port)))
+    }
+
+    public fn send(_ text: String) async {
+        try! await stream.write(text.utf8Bytes())
+    }
+
+    public fn send(bytes: U8[:]) async {
+        try! await stream.write(bytes)
+    }
+
+    /// The next response's head and its body's text; none if the server
+    /// closed the connection first.
+    public fn response(method: HttpMethod = .get) async -> (Http1ResponseHead, String)? {
+        guard let head = try? await reader.readResponseHead() else {
+            return none
+        }
+
+        guard let framing = try? Http1.responseFraming(head, method: method) else {
+            return none
+        }
+
+        let body = reader.body(framing)
+        let text = (try? await body.text()) ?? "<broken>"
+        return (head, text)
+    }
+
+    /// Whether the server closed the connection: what is read next is its
+    /// end (bytes left over are read past).
+    public fn isClosed() async -> Bool {
+        while true {
+            guard let got = try? await reader.read(upTo: 4096) else {
+                return true
+            }
+
+            if got.isEmpty {
+                return true
+            }
+        }
+    }
+
+    public fn close() {
+        stream.close()
+    }
+}
+
+/// A CA and a server certificate it issued for the host, both good from
+/// 2026 to 2036; clients check them at the middle of December 2026.
+public struct TestPki: Sendable {
+    public let root: Certificate
+    public let rootKey: PrivateKey
+    public let leaf: Certificate
+    public let key: PrivateKey
+
+    public init(host: String = "localhost") {
+        rootKey = EcdsaPrivateKey<P256>.generate().anyKey
+        var authority = CertificateBuilder(subject: DistinguishedName(commonName: "Sable Web Test Root"), isAuthority: true)
+        authority.notBefore = UtcDateTime.of(year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+        authority.notAfter = UtcDateTime.of(year: 2036, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+        root = try! authority.selfSigned(with: rootKey)
+        key = EcdsaPrivateKey<P256>.generate().anyKey
+        leaf = TestPki.issue(host, key, root, rootKey)
+    }
+
+    static fn issue(_ host: String, _ key: PrivateKey, _ root: Certificate, _ rootKey: PrivateKey) -> Certificate {
+        var builder = CertificateBuilder(subject: DistinguishedName(commonName: host), host: host)
+        builder.notBefore = UtcDateTime.of(year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+        builder.notAfter = UtcDateTime.of(year: 2036, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+        builder.purposes = [.serverAuth]
+        return try! builder.issued(to: key.publicKey, by: root, signingKey: rootKey)
+    }
+
+    /// Another certificate of the CA, for the host.
+    public fn certificate(for host: String) -> Certificate {
+        return TestPki.issue(host, key, root, rootKey)
+    }
+
+    /// A server of the certificate.
+    public fn serverOptions() -> TlsServerOptions {
+        return TlsServerOptions(certificateChain: [leaf], privateKey: key)
+    }
+
+    /// A client that trusts the CA and offers the protocols.
+    public fn clientOptions(_ protocols: String[:] = []) -> TlsClientOptions {
+        var options = TlsClientOptions(trust: .Verified(CertificateVerifier(roots: TrustStore([root]))))
+        options.time = UtcDateTime.of(year: 2026, month: 12, day: 15, hour: 0, minute: 0, second: 0)!
+        options.applicationProtocols = protocols.toArray()
+        return options
+    }
+
+    /// A client handler that trusts the CA and takes no proxy.
+    public fn trustingHandler() -> HttpClientHandler {
+        var options = HttpConnectionOptions()
+        options.useEnvironmentProxy = false
+        options.tls = clientOptions()
+        return HttpClientHandler(options: options)
+    }
+}
+
+/// A client handler that takes no proxy from the environment.
+public fn directHandler() -> HttpClientHandler {
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    return HttpClientHandler(options: options)
+}
+
+/// A request of HTTP/2 with prior knowledge, over cleartext.
+public fn priorKnowledge(_ method: HttpMethod, _ url: String, body: HttpBody? = none) -> HttpRequest {
+    var request = HttpRequest(method, try! Url.parse(url), body: body)
+    request.version = .Http2
+    request.versionPolicy = .Exact
+    return request
+}
+
+/// A gate a handler waits at until the test opens it.
+@immutable
+public final class Gate {
+    let promise: Promise<Bool, Never> = Promise<Bool, Never>()
+    let reached: Promise<Bool, Never> = Promise<Bool, Never>()
+
+    public init() { }
+
+    /// Waits until the gate is opened, telling the test it is waited at.
+    public fn pass() async {
+        _ = reached.succeed(true)
+        _ = await promise.value()
+    }
+
+    /// Tells the test the gate was reached, without waiting at it.
+    public fn arrive() {
+        _ = reached.succeed(true)
+    }
+
+    /// Waits until a handler waits at the gate.
+    public fn waitedAt() async {
+        _ = await reached.value()
+    }
+
+    public fn open() {
+        _ = promise.succeed(true)
+    }
+}
+
+/// A client of raw HTTP/2 frames over cleartext: the preface and an empty
+/// SETTINGS sent as it connects.
+public final class RawHttp2 {
+    public let stream: TcpStream
+    public let frames: Http2FrameReader
+    public var encoder: HpackEncoder = HpackEncoder()
+    public var decoder: HpackDecoder = HpackDecoder()
+
+    init(_ stream: TcpStream) {
+        self.stream = stream
+        frames = Http2FrameReader(stream)
+    }
+
+    /// A client connected to the port of loopback; its SETTINGS sent
+    /// unless told not to.
+    public static fn connect(_ port: Int, settings: Bool = true) async -> RawHttp2 {
+        let client = RawHttp2(try! await TcpStream.connect(SocketAddress(.v4Loopback, port: port)))
+        var bytes = Http2Frame.clientPreface
+        if settings {
+            bytes.append(contentsOf: Http2Settings().frame().encoded())
+        }
+
+        try! await client.stream.write(bytes)
+        return client
+    }
+
+    public fn send(_ frame: Http2Frame) async {
+        _ = try? await stream.write(frame.encoded())
+    }
+
+    public fn send(bytes: U8[:]) async {
+        _ = try? await stream.write(bytes)
+    }
+
+    /// A HEADERS frame of the fields, by this client's encoder.
+    public fn headers(_ id: Int, _ pairs: String[:], end: Bool = true) -> Http2Frame {
+        var fields = HttpHeaders()
+        var i = 0
+        while i + 1 < pairs.count {
+            fields.add(pairs[i], pairs[i + 1])
+            i += 2
+        }
+
+        let flags = Http2Frame.endHeaders | (end ? Http2Frame.endStream : 0)
+        return Http2Frame(.headers, flags: flags, streamId: id, payload: encoder.encode(fields))
+    }
+
+    /// A GET's HEADERS of the path.
+    public fn get(_ id: Int, _ path: String = "/", end: Bool = true) -> Http2Frame {
+        return headers(id, [":method", "GET", ":scheme", "http", ":path", path, ":authority", "localhost"], end: end)
+    }
+
+    /// The next frame of the type; none if the connection ended first.
+    public fn next(_ type: Http2FrameType) async -> Http2Frame? {
+        while true {
+            guard let got = try? await frames.next(), let frame = got else {
+                return none
+            }
+
+            if frame.type == type {
+                return frame
+            }
+        }
+    }
+
+    /// The code of the GOAWAY the server ends the connection with; none if
+    /// it closes without one.
+    public fn goaway() async -> Http2ErrorCode? {
+        return (await next(.goaway))?.errorCode
+    }
+
+    /// The code the server resets a stream with; none if the connection
+    /// ended first.
+    public fn reset() async -> (Int, Http2ErrorCode)? {
+        guard let frame = await next(.rstStream) else {
+            return none
+        }
+
+        return (frame.streamId, frame.errorCode)
+    }
+
+    /// A response's fields, and its body's text, on the stream.
+    public fn response(_ id: Int) async -> (HttpHeaders, String)? {
+        var fields: HttpHeaders? = none
+        var body: U8[>..] = []
+        while true {
+            guard let got = try? await frames.next(), let frame = got else {
+                return none
+            }
+
+            if frame.type == .headers {
+                // Every block is decoded, to keep HPACK's table in step.
+                guard let decoded = try? decoder.decode(frame.headerBlock()) else {
+                    return none
+                }
+
+                if fields == none && frame.streamId == id {
+                    fields = decoded
+                }
+            }
+
+            if frame.streamId != id {
+                continue
+            }
+
+            if frame.type == .headers { } else if frame.type == .data {
+                body.append(contentsOf: frame.payload)
+            } else if frame.type == .rstStream {
+                return none
+            }
+
+            if frame.has(Http2Frame.endStream) && (frame.type == .data || frame.type == .headers) {
+                return (fields ?? HttpHeaders(), String.fromUtf8Lossy(body))
+            }
+        }
+    }
+
+    public fn close() {
+        stream.close()
+    }
+}

@@ -1,0 +1,520 @@
+module PipelineMiddlewareTests
+
+// Sable.Web's middleware of how requests are answered: compression and
+// decompression, rate limits and timeouts, the output cache, logging,
+// errors and status pages, sessions, health checks. Time is a TestClock's.
+// Tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web
+
+import Sable.Caching
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Net
+import Sable.Net.Http
+import Sable.RateLimiting
+import Sable.Testing
+import Sable.Time
+import Sable.Web
+import Sable.Web.Server
+
+fn call(_ app: WebApplication, _ method: HttpMethod, _ target: String, _ fields: HttpField[>..] = [], body: HttpBody? = none) async -> HttpResponse {
+    return await app.handle(HttpServerRequest(method, target, headers: HttpHeaders(fields), body: body ?? HttpBody.empty))
+}
+
+fn longText() -> String {
+    return "the same words again and again ".repeated(40)
+}
+
+fn bump(_ count: Mutex<Int>) -> String {
+    let next = count.withLock { (n: inout Int) -> Int in
+        n += 1
+        return n
+    }
+
+    return "\(next)"
+}
+
+fn compressing(_ options: ResponseCompressionOptions = ResponseCompressionOptions()) -> WebApplication {
+    let app = WebApplication()
+    app.use(ResponseCompressionMiddleware(options))
+    app.get("/text") { () in longText() }
+    app.get("/short") { () in "short" }
+    app.get("/png") { () in TypedResults.bytes(longText().utf8Bytes(), contentType: "image/png") }
+    app.get("/tagged") { () -> HttpResponse in
+        var response = TypedResults.text(longText())
+        response.headers.add("ETag", "\"v1\"")
+        return response
+    }
+
+    app.get("/coded") { () -> HttpResponse in
+        var response = TypedResults.text(longText())
+        response.headers.add("Content-Encoding", "identity")
+        return response
+    }
+
+    app.get("/stream") { () in HttpResponse(.ok, body: HttpBody(stream: HttpBody(text: longText()), contentType: "text/plain")) }
+    app.get("/empty") { () in HttpStatus.noContent }
+    return app
+}
+
+@test(arguments: [("br", "br"), ("zstd", "zstd"), ("gzip", "gzip"), ("gzip;q=0.5, zstd", "zstd"), ("*", "br"), ("identity", "")])
+fn responsesAreCompressedInTheCodingTheClientPrefers(_ accept: String, _ coding: String) async throws {
+    let app = compressing()
+    let response = await call(app, .get, "/text", [HttpField("Accept-Encoding", accept)])
+    expect((response.headers["Content-Encoding"] ?? "") == coding && response.headers["Vary"] == "Accept-Encoding")
+    let bytes = try await response.body.bytes()
+    expect(coding.isEmpty || response.headers["Content-Length"] == "\(bytes.count)")
+    expect(String.fromUtf8Lossy(try ContentEncoding.decode(bytes, coding.isEmpty ? "identity" : coding)) == longText())
+}
+
+@test
+fn responsesThatAreNotForCompressionGoAsTheyAre() async throws {
+    let app = compressing()
+    let gzip = HttpField("Accept-Encoding", "gzip")
+    for target in ["/short", "/png", "/coded", "/stream", "/empty"] {
+        expect((await call(app, .get, target, [gzip])).headers["Content-Encoding"] != "gzip")
+    }
+
+    let tagged = await call(app, .get, "/tagged", [gzip])
+    expect(tagged.headers["ETag"] == "W/\"v1\"" && tagged.headers["Content-Encoding"] == "gzip")
+    let secure = await app.handle(HttpServerRequest(.get, "/text", headers: HttpHeaders([gzip])).replacing(scheme: "https"))
+    expect(secure.headers["Content-Encoding"] == none)
+    var options = ResponseCompressionOptions()
+    options.enableForHttps = true
+    options.maximumLength = 100
+    options.mimeTypes = ["text/plain"]
+    let small = compressing(options)
+    expect((await small.handle(HttpServerRequest(.get, "/text", headers: HttpHeaders([gzip])).replacing(scheme: "https"))).headers["Content-Encoding"] == none)
+    expect(!options.compresses("text/html") && options.compresses("TEXT/PLAIN; charset=utf-8"))
+    expect(ContentEncoding.encode([1, 2], "none") == [1, 2] && ContentEncoding.preferred(none, among: ["gzip"]) == none)
+    expect(ContentEncoding.quality(of: "br", in: "gzip;q=0.5;level=1, ;x") == 0)
+    expect(String.fromUtf8Lossy(try ContentEncoding.decode(ContentEncoding.encode("d".utf8Bytes(), "deflate"), "deflate")) == "d")
+    expect(String.fromUtf8Lossy(try ContentEncoding.decode(Gzip.compress("x".utf8Bytes()), "x-gzip")) == "x")
+    _ = expectThrows { _ = try ContentEncoding.decode([1], "compress") }
+}
+
+fn decompressing(_ options: RequestDecompressionOptions = RequestDecompressionOptions()) -> WebApplication {
+    let app = WebApplication()
+    app.use(RequestDecompressionMiddleware(options))
+    app.post("/") { (request: HttpServerRequest) -> String in
+        "\(try await request.body.text()) \(request.headers["Content-Encoding"] ?? "-") \(request.headers["Content-Length"] ?? "-")"
+    }
+
+    return app
+}
+
+@test(arguments: ["br", "zstd", "gzip", "deflate", "x-gzip", "identity"])
+fn requestBodiesAreDecompressed(_ coding: String) async throws {
+    let app = decompressing()
+    let plain = "a request body"
+    let coded = coding == "x-gzip" ? Gzip.compress(plain.utf8Bytes()) : ContentEncoding.encode(plain.utf8Bytes(), coding == "identity" ? "none" : coding)
+    let response = await call(app, .post, "/", [HttpField("Content-Encoding", coding)], body: HttpBody(bytes: coded))
+    let expected = coding == "identity" ? "a request body identity -" : "a request body - 14"
+    expect(try await response.body.text() == expected)
+}
+
+@test
+fn badlyCodedBodiesAreRefused() async throws {
+    let app = decompressing()
+    expect((await call(app, .post, "/", [HttpField("Content-Encoding", "compress")], body: HttpBody(text: "x"))).status == .unsupportedMediaType)
+    expect((await call(app, .post, "/", [HttpField("Content-Encoding", "gzip")], body: HttpBody(text: "not gzip"))).status == .badRequest)
+    expect(try await (await call(app, .post, "/", body: HttpBody(text: "plain"))).body.text() == "plain - -")
+    let bomb = Gzip.compress(U8[>..](repeating: 0, count: 2_000_000))
+    expect((await call(app, .post, "/", [HttpField("Content-Encoding", "gzip")], body: HttpBody(bytes: bomb))).status == .contentTooLarge)
+    var options = RequestDecompressionOptions()
+    options.maximumLength = 30
+    options.encodings = ["gzip"]
+    let tight = decompressing(options)
+    expect((await call(tight, .post, "/", [HttpField("Content-Encoding", "br")], body: HttpBody(text: "x"))).status == .unsupportedMediaType)
+    expect((await call(tight, .post, "/", [HttpField("Content-Encoding", "gzip")], body: HttpBody(bytes: Gzip.compress("this text is longer than thirty bytes".utf8Bytes())))).status == .contentTooLarge)
+    expect((await call(tight, .post, "/", [HttpField("Content-Encoding", "x-gzip")], body: HttpBody(bytes: Gzip.compress("ok".utf8Bytes())))).status == .ok)
+}
+
+@test
+fn rateLimitsHoldRequestsToTheirPolicies() async throws {
+    let clock = TestClock()
+    var options = RateLimiterOptions()
+    options.global = RateLimitPartition.byClientAddress(clock: clock) { _ in
+        FixedWindowRateLimiter(permitLimit: 3, window: Duration.seconds(10), clock: clock)
+    }
+
+    options.policies["key"] = RateLimitPartition.byHeader("X-Api-Key", clock: clock) { _ in
+        TokenBucketRateLimiter(tokenLimit: 1, tokensPerPeriod: 1, replenishmentPeriod: Duration.milliseconds(1500), clock: clock)
+    }
+
+    let app = WebApplication()
+    app.use(RateLimitingMiddleware(options))
+    app.get("/keyed") { () in "keyed" }.requireRateLimiting("key")
+    app.get("/free") { () in "free" }.disableRateLimiting()
+    app.get("/missing") { () in "x" }.requireRateLimiting("nobody")
+    app.get("/plain") { () in "plain" }
+    expect((await call(app, .get, "/keyed", [HttpField("X-Api-Key", "a")])).status == .ok)
+    let second = await call(app, .get, "/keyed", [HttpField("X-Api-Key", "a")])
+    expect(second.status == .tooManyRequests && second.headers["Retry-After"] == "2")
+    expect((await call(app, .get, "/missing")).status == .serviceUnavailable)
+    // The global limit counted three, refused and all.
+    expect((await call(app, .get, "/plain")).status == .tooManyRequests)
+    for _ in 0..<5 {
+        expect((await call(app, .get, "/free")).status == .ok)
+    }
+
+    expect(RateLimitPartition.clientAddress(RequestContext(HttpServerRequest(.get, "/"))) == "")
+}
+
+@test
+fn aConcurrencyLimitCountsRequestsUnderWay() async throws {
+    let clock = TestClock()
+    var options = RateLimiterOptions()
+    options.rejectionStatus = .serviceUnavailable
+    options.policies["one"] = RateLimitPartition.shared(clock: clock) { ConcurrencyLimiter(permitLimit: 1) }
+    let app = WebApplication()
+    app.use(RateLimitingMiddleware(options))
+    let gate = Channel<Int>()
+    app.get("/slow") { () -> String in
+        _ = await gate.receive()
+        return "done"
+    }.requireRateLimiting("one")
+
+    let first = Task.spawn { (await app.handle(HttpServerRequest(.get, "/slow"))).status }
+    await Task.settle()
+    let refused = await call(app, .get, "/slow")
+    expect(refused.status == .serviceUnavailable && refused.headers["Retry-After"] == none)
+    _ = await gate.send(1)
+    expect(await first.value == HttpStatus.ok)
+    _ = await gate.send(2)
+    expect((await call(app, .get, "/slow")).status == .ok)
+}
+
+@test
+fn requestsPastTheirLimitAreAnswered504() async throws {
+    let clock = TestClock()
+    var options = RequestTimeoutOptions()
+    options.defaultTimeout = Duration.seconds(2)
+    let app = WebApplication()
+    app.use(RequestTimeoutMiddleware(options, clock: clock))
+    app.get("/slow") { (context: RequestContext) -> String in
+        try await clock.sleep(for: Duration.seconds(5))
+        return "late"
+    }
+
+    app.get("/longer") { () -> String in
+        try await clock.sleep(for: Duration.seconds(5))
+        return "in time"
+    }.withRequestTimeout(Duration.seconds(10))
+
+    app.get("/never") { () in "unlimited" }.disableRequestTimeout()
+    app.get("/fast") { () in "fast" }
+    let slow = Task.spawn { (await app.handle(HttpServerRequest(.get, "/slow"))).status }
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: Duration.seconds(2))
+    expect(await slow.value == HttpStatus.gatewayTimeout)
+    let longer = Task.spawn { (await app.handle(HttpServerRequest(.get, "/longer"))).status }
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: Duration.seconds(5))
+    expect(await longer.value == HttpStatus.ok)
+    expect((await call(app, .get, "/fast")).status == .ok)
+    expect((await call(app, .get, "/never")).status == .ok)
+    let plain = WebApplication()
+    plain.use(RequestTimeoutMiddleware(RequestTimeoutOptions()))
+    plain.get("/") { () in "x" }
+    expect((await call(plain, .get, "/")).status == .ok)
+    let middleware = RequestTimeoutMiddleware(options, clock: clock)
+    let context = RequestContext(HttpServerRequest(.get, "/"))
+    expect(middleware.timeout(for: context) == Duration.seconds(2))
+}
+
+@test
+fn theOutputCacheKeepsResponsesForTheirPolicy() async throws {
+    let clock = TestClock()
+    var products = OutputCachePolicy(duration: Duration.seconds(30))
+    products.varyByQuery = ["page"]
+    products.varyByHeader = ["Accept-Language"]
+    products.tags = ["products"]
+    let cache = OutputCacheMiddleware(policies: ["default": OutputCachePolicy(), "products": products], clock: clock)
+    let app = WebApplication()
+    app.use(cache)
+    let count = Mutex(0)
+    app.get("/products") { () in bump(count) }.cacheOutput("products")
+    app.get("/cookie") { () -> HttpResponse in
+        var response = TypedResults.text(bump(count))
+        response.headers.add("Set-Cookie", "a=b")
+        return response
+    }.cacheOutput()
+
+    app.get("/private") { () -> HttpResponse in
+        var response = TypedResults.text(bump(count))
+        response.headers.add("Cache-Control", "private")
+        return response
+    }.cacheOutput()
+
+    app.get("/none") { () in bump(count) }
+    app.get("/missing") { () in HttpStatus.notFound }.cacheOutput()
+    app.get("/stream") { () in HttpResponse(.ok, body: HttpBody(stream: HttpBody(text: "s"))) }.cacheOutput()
+    let first = try await (await call(app, .get, "/products?page=1&sort=x")).body.text()
+    let hit = await call(app, .get, "/products?sort=y&page=1")
+    expect(try await hit.body.text() == first && hit.headers["X-Cache"] == "HIT")
+    expect(try await (await call(app, .get, "/products?page=2")).body.text() != first)
+    expect(try await (await call(app, .get, "/products?page=1", [HttpField("Accept-Language", "cs")])).body.text() != first)
+    expect(try await (await app.handle(HttpServerRequest(.head, "/products?page=1"))).body.bytes().isEmpty)
+    expect(try await (await call(app, .get, "/products?page=1", [HttpField("Authorization", "Bearer x")])).body.text() != first)
+    expect(cache.count == 3)
+    cache.evict(tag: "products")
+    expect(cache.count == 0)
+    let again = try await (await call(app, .get, "/products?page=1")).body.text()
+    expect(again != first)
+    await clock.advance(by: Duration.seconds(31))
+    expect(try await (await call(app, .get, "/products?page=1")).body.text() != again)
+    for target in ["/cookie", "/private", "/none"] {
+        let one = try await (await call(app, .get, target)).body.text()
+        expect(try await (await call(app, .get, target)).body.text() != one)
+    }
+
+    _ = await call(app, .get, "/missing")
+    _ = await call(app, .get, "/stream")
+    _ = await call(app, .post, "/products")
+    expect(cache.count == 1)
+}
+
+@test
+fn theOutputCacheHasABasePolicy() async throws {
+    let cache = OutputCacheMiddleware(policies: [:], basePolicy: OutputCachePolicy())
+    let app = WebApplication()
+    app.use(cache)
+    let count = Mutex(0)
+    app.get("/") { () in bump(count) }
+    app.get("/named") { () in "named" }.cacheOutput("absent")
+    expect(try await (await call(app, .get, "/")).body.text() == "1")
+    expect(try await (await call(app, .get, "/")).body.text() == "1")
+    expect(try await (await call(app, .get, "/", [HttpField("Cookie", "a=b")])).body.text() == "2")
+    _ = await call(app, .get, "/named")
+    expect(cache.count == 1)
+}
+
+@test
+fn httpLoggingWritesARecordOfEachRequestRedacted() async throws {
+    let log = Logger("http", sinks: [])
+    log.keepLines()
+    var options = HttpLoggingOptions()
+    options.logQuery = true
+    options.level = .Warning
+    let app = WebApplication()
+    app.use(HttpLoggingMiddleware(log, options: options, clock: TestClock()))
+    app.get("/") { () -> HttpResponse in
+        var response = TypedResults.text("hi")
+        response.headers.add("Set-Cookie", "id=secret")
+        response.headers.add("X-Internal", "hidden")
+        return response
+    }
+
+    app.get("/fail") { () throws -> String in
+        throw BindingError.Missing("thing")
+    }
+
+    _ = await call(app, .get, "/?a=1", [HttpField("User-Agent", "test"), HttpField("Cookie", "id=secret"), HttpField("X-Custom", "c")])
+    let line = log.lines()[0]
+    expect(line.hasPrefix("WARN http: HTTP request method=GET path=\"/?a=1\"") || line.contains("path=/?a=1"))
+    expect(line.contains("request.user-agent=test") && line.contains("request.cookie=[Redacted]") && line.contains("request.x-custom=[Redacted]"))
+    expect(line.contains("response.set-cookie=[Redacted]") && line.contains("response.x-internal=[Redacted]") && line.contains("response.content-type="))
+    expect(!line.contains("secret") && line.contains("status=200") && line.contains("duration=0.0ms"))
+    _ = await call(app, .get, "/fail")
+    expect(log.lines()[1].hasPrefix("ERROR http: HTTP request") && log.lines()[1].contains("error="))
+    options.logHeaders = false
+    let quiet = Logger("http", sinks: [])
+    quiet.keepLines()
+    let plain = WebApplication()
+    plain.use(HttpLoggingMiddleware(quiet, options: options))
+    plain.get("/") { () in "x" }
+    _ = await call(plain, .get, "/", [HttpField("User-Agent", "test")])
+    expect(!quiet.lines()[0].contains("user-agent"))
+}
+
+@test
+fn errorsAreAnsweredAsTheHandlerSays() async throws {
+    let log = Logger("errors", sinks: [])
+    log.keepLines()
+    let app = WebApplication()
+    app.use(ExceptionHandlerMiddleware(log) { context, error in
+        TypedResults.text("sorry: \((error as? BindingError) != none)", status: .serviceUnavailable)
+    })
+
+    app.get("/fail") { () throws -> String in
+        throw BindingError.Missing("thing")
+    }
+
+    app.get("/ok") { () in "ok" }
+    let response = await call(app, .get, "/fail")
+    expect(response.status == .serviceUnavailable && try await response.body.text() == "sorry: true")
+    expect(log.lines()[0].hasPrefix("ERROR errors: a request failed method=GET path=/fail"))
+    expect(try await (await call(app, .get, "/ok")).body.text() == "ok")
+}
+
+@test
+fn theDeveloperPageShowsTheErrorButNotTheSecrets() async throws {
+    let app = WebApplication()
+    app.use(DeveloperExceptionPageMiddleware())
+    app.get("/fail") { () throws -> String in
+        throw BindingError.Invalid("<field>", "x")
+    }
+
+    app.get("/ok") { () in "ok" }
+    let fields: HttpField[>..] = [HttpField("Authorization", "Bearer token"), HttpField("Cookie", "a=b"), HttpField("X-Seen", "seen")]
+    let text = await call(app, .get, "/fail?q=1", fields)
+    let body = try await text.body.text()
+    expect(text.contentType == "text/plain; charset=utf-8" && body.contains("Query: q=1") && body.contains("X-Seen: seen"))
+    expect(!body.contains("Bearer token") && body.contains("Authorization: [Redacted]"))
+    let html = await call(app, .get, "/fail", [HttpField("Accept", "text/html")])
+    let page = try await html.body.text()
+    expect(html.contentType == "text/html; charset=utf-8" && page.contains("&lt;field&gt;") && !page.contains("<field>"))
+    expect(try await (await call(app, .get, "/ok")).body.text() == "ok")
+}
+
+@test
+fn statusCodePagesFillEmptyErrors() async throws {
+    let app = WebApplication()
+    app.use(StatusCodePagesMiddleware())
+    app.get("/gone") { () -> HttpResponse in
+        var response = try HttpStatus.gone.response(in: RequestContext(HttpServerRequest(.get, "/")))
+        response.headers.add("X-Kept", "yes")
+        return response
+    }
+
+    app.get("/own") { () in TypedResults.text("own", status: .conflict) }
+    app.get("/ok") { () in HttpStatus.noContent }
+    let gone = await call(app, .get, "/gone")
+    expect(gone.contentType == "application/problem+json" && gone.headers["X-Kept"] == "yes" && gone.status == .gone)
+    expect(try await (await call(app, .get, "/own")).body.text() == "own")
+    expect((await call(app, .get, "/ok")).contentType == none)
+    expect((await call(app, .get, "/nothing")).contentType == "application/problem+json")
+}
+
+@test
+fn sessionsKeepValuesBetweenRequests() async throws {
+    let clock = TestClock()
+    let store = MemoryDistributedCache(clock: clock)
+    var options = SessionOptions()
+    options.idleTimeout = Duration.minutes(5)
+    let app = WebApplication()
+    app.use(SessionMiddleware(store, options: options))
+    app.get("/set/{name}/{value}") { (context: RequestContext) -> String in
+        context.session![context.route("name")!] = context.route("value")!
+        return context.session!.keys.joined(separator: ",")
+    }
+
+    app.get("/get/{name}") { (context: RequestContext) in context.session![context.route("name")!] ?? "-" }
+    app.get("/renew") { (context: RequestContext) -> String in
+        context.session!.renew()
+        context.session!.renew()
+        return "renewed"
+    }
+
+    app.get("/clear") { (context: RequestContext) -> String in
+        context.session!.clear()
+        return "\(context.session!.isModified)"
+    }
+
+    expect((await call(app, .get, "/get/a")).headers["Set-Cookie"] == none)
+    let first = await call(app, .get, "/set/a/1")
+    let setCookie = first.headers["Set-Cookie"]!
+    expect(setCookie.contains("HttpOnly") && setCookie.contains("SameSite=Lax") && !setCookie.contains("Max-Age"))
+    let cookie = HttpField("Cookie", setCookie.split(';')[0].toString())
+    let second = await call(app, .get, "/set/b/2", [cookie])
+    expect(try await second.body.text() == "a,b" && second.headers["Set-Cookie"] == none)
+    expect(try await (await call(app, .get, "/get/b", [cookie])).body.text() == "2")
+    await clock.advance(by: Duration.minutes(4))
+    expect(try await (await call(app, .get, "/get/a", [cookie])).body.text() == "1")
+    await clock.advance(by: Duration.minutes(4))
+    expect(try await (await call(app, .get, "/get/a", [cookie])).body.text() == "1")
+    let renewed = await call(app, .get, "/renew", [cookie])
+    let newCookie = HttpField("Cookie", renewed.headers["Set-Cookie"]!.split(';')[0].toString())
+    expect(newCookie.value != cookie.value)
+    expect(try await (await call(app, .get, "/get/a", [cookie])).body.text() == "-")
+    expect(try await (await call(app, .get, "/get/a", [newCookie])).body.text() == "1")
+    let cleared = await call(app, .get, "/clear", [newCookie])
+    expect(try await cleared.body.text() == "true" && cleared.headers["Set-Cookie"]!.contains("Max-Age=0"))
+    expect(try await (await call(app, .get, "/get/a", [newCookie])).body.text() == "-")
+    _ = await call(app, .get, "/set/c/3", [newCookie])
+    await clock.advance(by: Duration.minutes(6))
+    expect(try await (await call(app, .get, "/get/c", [newCookie])).body.text() == "-")
+    // An identifier the store does not know is not taken up.
+    let planted = HttpField("Cookie", ".Sable.Session=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    let fixed = await call(app, .get, "/set/d/4", [planted])
+    expect(!fixed.headers["Set-Cookie"]!.contains("AAAAAAAAAAAAAAAAAAAAAAAA"))
+    expect((await call(app, .get, "/clear")).headers["Set-Cookie"] == none)
+    expect(try await (await call(app, .get, "/get/a", [HttpField("Cookie", ".Sable.Session=bad")])).body.text() == "-")
+    expect(RequestContext(HttpServerRequest(.get, "/")).session == none)
+}
+
+struct Failing: HealthCheck {
+    async fn check() throws -> HealthCheckResult {
+        throw BindingError.Missing("a connection")
+    }
+}
+
+@test
+fn healthChecksReportTheWorstOfThem() async throws {
+    let clock = TestClock()
+    let checks = HealthChecks(clock: clock)
+    checks.add("self", tags: ["live"]) { HealthCheckResult.healthy("up") }
+    checks.add(HealthCheckRegistration("database", Failing(), tags: ["ready"], failureStatus: .Degraded))
+    checks.add(HealthCheckRegistration("cache", DistributedCacheHealthCheck(MemoryDistributedCache()), tags: ["ready"]))
+    checks.add("slow", tags: ["slow"], timeout: Duration.seconds(1)) { () -> HealthCheckResult in
+        try await clock.sleep(for: Duration.seconds(5))
+        return HealthCheckResult.healthy()
+    }
+
+    checks.add("quick", tags: ["quick"], timeout: Duration.seconds(1)) { HealthCheckResult.healthy() }
+    expect(checks.all.count == 5)
+    let ready = await checks.report { $0.tags.contains("ready") }
+    expect(ready.status == .Degraded && ready.entries.count == 2)
+    expect(ready.entries[0].name == "database" && ready.entries[0].error == "the request has no a connection" && ready.entries[1].status == "Healthy")
+    expect(ready.json().contains("\"status\":\"Degraded\""))
+    expect((await checks.report { $0.tags.contains("quick") }).status == .Healthy)
+    let slow = Task.spawn { (await checks.report { $0.tags.contains("slow") }).status }
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: Duration.seconds(1))
+    expect(await slow.value == HealthStatus.Unhealthy)
+    expect(HealthCheckResult.unhealthy("x", error: "e").status.name == "Unhealthy" && HealthStatus.Degraded.rank == 1)
+}
+
+@test
+fn healthEndpointsAnswerByStatus() async throws {
+    let checks = HealthChecks()
+    checks.add("self", tags: ["live"]) { HealthCheckResult.healthy() }
+    checks.add("queue", tags: ["ready"]) { HealthCheckResult.degraded("backlog") }
+    checks.add("db", tags: ["db"]) { HealthCheckResult.unhealthy("down") }
+    var detailed = HealthCheckOptions()
+    detailed.detailed = true
+    detailed.degradedStatus = .accepted
+    let app = WebApplication()
+    app.mapHealthChecks("/health", checks)
+    app.mapHealthChecks("/ready", checks, options: detailed) { $0.tags.contains("ready") }
+    app.mapHealthChecks("/live", checks) { $0.tags.contains("live") }
+    let all = await call(app, .get, "/health")
+    expect(all.status == .serviceUnavailable && try await all.body.text() == "Unhealthy")
+    let ready = await call(app, .get, "/ready")
+    expect(ready.status == .accepted && ready.contentType == "application/json")
+    expect((try await ready.body.text()).contains("\"description\":\"backlog\""))
+    expect((await call(app, .get, "/live")).status == .ok)
+}
+
+@test
+fn requestsCanBeReplacedForWhatFollows() async throws {
+    let request = HttpServerRequest(.post, "/a?b", headers: HttpHeaders([HttpField("Host", "h")]), body: HttpBody(text: "old"))
+    let replaced = request.replacing(headers: HttpHeaders([HttpField("X", "1")]), body: HttpBody(text: "new"), authority: "other")
+    expect(replaced.headers["X"] == "1" && try await replaced.body.text() == "new" && replaced.authority == "other" && replaced.target == "/a?b")
+    let context = RequestContext(request)
+    expect(context.endpointMetadata("x") == none)
+}
+
+@test
+fn groupsSayToTheMiddlewareWhatTheirEndpointsDo() async throws {
+    let app = WebApplication()
+    let api = app.group("/api").requireCors("partners").requireRateLimiting("api").withRequestTimeout(Duration.seconds(3)).cacheOutput("short")
+    _ = api.disableAntiforgery()
+    let endpoint = api.get("/x") { () in "x" }
+    let metadata = endpoint.metadata
+    expect(metadata["cors"] == "partners" && metadata["rateLimit"] == "api" && metadata["requestTimeout"] == "3000")
+    expect(metadata["outputCache"] == "short" && metadata["antiforgery"] == "disabled")
+}

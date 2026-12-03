@@ -1,0 +1,142 @@
+module Sable.Web
+
+import Sable.Net.Http
+import Sable.Time
+import Sable.Web.Server
+
+/// The middleware that answers a request over plain HTTP with a redirect
+/// to the same URL over HTTPS: ASP.NET Core's `HttpsRedirectionMiddleware`.
+///
+/// Secure defaults: 307 (Temporary Redirect, which keeps the method and
+/// body, and which no client remembers, so a site can still go back to
+/// HTTP while it is set up); 308 once it is for good. With no port given
+/// the redirect keeps the host and leaves the port to the scheme's
+/// (443). A request over HTTPS goes on; one whose scheme a proxy said
+/// (`ForwardedHeadersMiddleware`, before this) is taken at its word.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.use(HttpsRedirectionMiddleware())
+/// app.get("/") { () in "hello" }
+/// let response = await app.handle(HttpServerRequest(.get, "/a?b=1", headers: HttpHeaders([HttpField("Host", "example.com:8080")])))
+/// assert(response.status == .temporaryRedirect && response.headers["Location"] == "https://example.com/a?b=1")
+/// ```
+@immutable
+public final class HttpsRedirectionMiddleware: Middleware {
+    /// The status of the redirect: 307, or 308 (or 301, 302).
+    public let status: HttpStatus
+
+    /// The port of the HTTPS URL; none for the scheme's own.
+    public let httpsPort: Int?
+
+    public init(status: HttpStatus = .temporaryRedirect, httpsPort: Int? = none) {
+        self.status = status
+        self.httpsPort = httpsPort
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let request = context.request
+        if request.scheme == "https" {
+            return try await next.run(context)
+        }
+
+        var host = HostFilteringOptions.hostOf(request.authority)
+        if host.isEmpty {
+            // Nowhere to send it: answered as it is.
+            return try await next.run(context)
+        }
+
+        if let port = httpsPort {
+            if port != 443 {
+                host = "\(host):\(port)"
+            }
+        }
+
+        var headers = HttpHeaders()
+        headers.add("Location", "https://\(host)\(request.target.hasPrefix("/") ? request.target : request.path + (request.query.isEmpty ? "" : "?" + request.query))")
+        headers.add("Content-Length", "0")
+        return HttpResponse(status, headers: headers)
+    }
+}
+
+/// HTTP Strict Transport Security (RFC 6797): what `Strict-Transport-Security`
+/// tells a browser, that it is to reach the host over HTTPS alone for so
+/// long. ASP.NET Core's `HstsOptions`.
+///
+/// Secure defaults: 30 days, not the subdomains and not preloaded (each of
+/// which is hard to take back once browsers have it), and never for
+/// loopback, where a browser would keep it for every local server.
+///
+/// ```sable
+/// var options = HstsOptions()
+/// assert(options.headerValue == "max-age=2592000")
+/// options.includeSubDomains = true
+/// options.preload = true
+/// assert(options.headerValue == "max-age=2592000; includeSubDomains; preload")
+/// ```
+@derive(Equatable, Debug)
+public struct HstsOptions: Sendable {
+    public var maxAge: Duration = Duration.days(30)
+    public var includeSubDomains: Bool = false
+    public var preload: Bool = false
+
+    /// The hosts it is never sent for: loopback's, unless told otherwise.
+    public var excludedHosts: String[>..] = ["localhost", "127.0.0.1", "[::1]"]
+
+    public init() { }
+
+    /// The header's value.
+    public var headerValue: String {
+        get {
+            var text = "max-age=\(maxAge.totalSeconds)"
+            if includeSubDomains {
+                text += "; includeSubDomains"
+            }
+
+            if preload {
+                text += "; preload"
+            }
+
+            return text
+        }
+    }
+}
+
+/// The middleware that adds `Strict-Transport-Security` to responses over
+/// HTTPS (RFC 6797 §7.2 forbids it over HTTP): ASP.NET Core's
+/// `HstsMiddleware`. Not for development, where `localhost` is excluded
+/// anyway.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.use(HstsMiddleware())
+/// app.get("/") { () in "hello" }
+/// let plain = await app.handle(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Host", "example.com")])))
+/// assert(plain.headers["Strict-Transport-Security"] == none)
+/// ```
+@immutable
+public final class HstsMiddleware: Middleware {
+    public let options: HstsOptions
+
+    public init(_ options: HstsOptions = HstsOptions()) {
+        self.options = options
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        var response = try await next.run(context)
+        let request = context.request
+        if request.scheme != "https" {
+            return response
+        }
+
+        let host = HostFilteringOptions.hostOf(request.authority)
+        for excluded in options.excludedHosts {
+            if excluded.asciiLowercased() == host {
+                return response
+            }
+        }
+
+        response.headers.set("Strict-Transport-Security", options.headerValue)
+        return response
+    }
+}

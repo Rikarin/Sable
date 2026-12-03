@@ -1,0 +1,243 @@
+module StaticFilesTests
+
+// Sable.Web's static files and fingerprinted assets: which paths are
+// served, validators and conditional requests, ranges, pre-compressed
+// files, directories. Over an InMemoryFileSystem, whose files were all
+// written at the Unix epoch. Tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web
+
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+import Sable.Web
+import Sable.Web.Server
+
+fn site() -> InMemoryFileSystem {
+    return InMemoryFileSystem([
+        "www/index.html": "<h1>home</h1>",
+        "www/site.css": "body { color: red }",
+        "www/app.js": "console.log(1)",
+        "www/app.js.br": "br-bytes",
+        "www/app.js.gz": "gz-bytes",
+        "www/data.bin": "binary",
+        "www/.env": "SECRET=1",
+        "www/.git/config": "x",
+        "www/docs/guide.txt": "0123456789",
+        "www/docs/<b>.txt": "escaped",
+        "www/empty/keep.bin": "",
+    ])
+}
+
+fn get(_ app: WebApplication, _ target: String, _ fields: HttpField[>..] = [], method: HttpMethod = .get) async -> HttpResponse {
+    return await app.handle(HttpServerRequest(method, target, headers: HttpHeaders(fields)))
+}
+
+fn files(_ options: StaticFileOptions = StaticFileOptions()) -> WebApplication {
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(site(), root: "www", options: options))
+    app.get("/api") { () in "api" }
+    return app
+}
+
+@test
+fn aFileIsServedWithItsTypeAndValidators() async throws {
+    let app = files()
+    let css = await get(app, "/site.css")
+    expect(css.status == .ok && css.contentType == "text/css; charset=utf-8")
+    expect(css.headers["Last-Modified"] == "Thu, 01 Jan 1970 00:00:00 GMT" && css.headers["Accept-Ranges"] == "bytes")
+    expect(css.headers["ETag"] == "\"13-0\"" && css.headers["Content-Length"] == "19")
+    expect(try await css.body.text() == "body { color: red }")
+    let head = await get(app, "/site.css", method: .head)
+    expect(head.status == .ok && head.headers["Content-Length"] == "19" && try await head.body.bytes().isEmpty)
+    expect(try await (await get(app, "/api")).body.text() == "api")
+}
+
+@test(arguments: [
+    "/.env", "/.git/config", "/%2e%2e/www/site.css", "/../www/site.css", "/a%5cb", "/c%3a", "/x%00", "/bad%zz", "/bad%2", "/data.bin", "/missing.css",
+    "/empty/keep.bin/x",
+])
+fn pathsThatAreNotServedGoOn(_ target: String) async {
+    let app = files()
+    expect((await get(app, target)).status == .notFound)
+}
+
+@test
+fn otherMethodsGoOnToTheApplication() async throws {
+    let app = files()
+    app.post("/site.css") { () in "posted" }
+    expect(try await (await get(app, "/site.css", method: .post)).body.text() == "posted")
+}
+
+@test
+fn unknownTypesAndHiddenFilesAreServedOnlyWhenAsked() async throws {
+    var options = StaticFileOptions()
+    options.serveUnknownFileTypes = true
+    options.serveHiddenFiles = true
+    options.contentTypes["txt"] = "text/x-own"
+    options.cacheControl = "max-age=60"
+    let app = files(options)
+    let binary = await get(app, "/data.bin")
+    expect(binary.status == .ok && binary.contentType == "application/octet-stream" && binary.headers["Cache-Control"] == "max-age=60")
+    expect((await get(app, "/.env")).status == .ok)
+    expect((await get(app, "/docs/guide.txt")).contentType == "text/x-own")
+}
+
+@test
+fn aDirectoryRedirectsToItsSlashAndServesItsDefaultFile() async throws {
+    let app = files()
+    let home = await get(app, "/")
+    expect(home.status == .ok && try await home.body.text() == "<h1>home</h1>")
+    var options = StaticFileOptions()
+    options.requestPath = "/static"
+    let under = files(options)
+    let redirect = await get(under, "/static?v=1")
+    expect(redirect.status == .movedPermanently && redirect.headers["Location"] == "/static/?v=1")
+    expect((await get(under, "/static/")).status == .ok)
+    expect((await get(under, "/static/site.css")).status == .ok)
+    expect((await get(under, "/site.css")).status == .notFound)
+    expect((await get(under, "/staticx/site.css")).status == .notFound)
+    // A directory of no default file, not browsed, goes on.
+    expect((await get(app, "/docs")).status == .notFound)
+    expect((await get(app, "/docs/")).status == .notFound)
+}
+
+@test
+fn aDirectoryIsListedOnlyWhenBrowsingIsOn() async throws {
+    var options = StaticFileOptions()
+    options.directoryBrowsing = true
+    let app = files(options)
+    expect((await get(app, "/docs")).status == .movedPermanently)
+    let listing = await get(app, "/docs/")
+    let page = try await listing.body.text()
+    expect(listing.contentType == "text/html; charset=utf-8")
+    expect(page.contains("guide.txt") && page.contains("&lt;b&gt;.txt") && !page.contains("<b>.txt"))
+    let top = try await (await get(app, "/")).body.text()
+    expect(top == "<h1>home</h1>")
+    options.defaultFiles = []
+    let listed = try await (await get(files(options), "/")).body.text()
+    expect(listed.contains("docs/") && !listed.contains(".env"))
+}
+
+@test
+fn conditionalRequestsAreAnsweredByTheValidators() async throws {
+    let app = files()
+    let etag = (await get(app, "/site.css")).headers["ETag"]!
+    expect((await get(app, "/site.css", [HttpField("If-None-Match", etag)])).status == .notModified)
+    expect((await get(app, "/site.css", [HttpField("If-None-Match", "W/" + etag)])).status == .notModified)
+    expect((await get(app, "/site.css", [HttpField("If-None-Match", "\"other\", *")])).status == .notModified)
+    expect((await get(app, "/site.css", [HttpField("If-None-Match", "\"other\"")])).status == .ok)
+    expect((await get(app, "/site.css", [HttpField("If-Modified-Since", "Thu, 01 Jan 1970 00:00:00 GMT")])).status == .notModified)
+    expect((await get(app, "/site.css", [HttpField("If-Modified-Since", "not a date")])).status == .ok)
+    expect((await get(app, "/site.css", [HttpField("If-Match", "\"other\"")])).status == .preconditionFailed)
+    expect((await get(app, "/site.css", [HttpField("If-Match", "W/" + etag)])).status == .preconditionFailed)
+    expect((await get(app, "/site.css", [HttpField("If-Match", etag)])).status == .ok)
+    expect((await get(app, "/site.css", [HttpField("If-Unmodified-Since", "Thu, 01 Jan 1970 00:00:00 GMT")])).status == .ok)
+    let modified = InMemoryFileSystem(["www/a.txt": "a"], now: { UtcDateTime.fromUnix(86400) })
+    let later = WebApplication()
+    later.use(StaticFileMiddleware(modified, root: "www"))
+    expect((await get(later, "/a.txt", [HttpField("If-Unmodified-Since", "Thu, 01 Jan 1970 00:00:00 GMT")])).status == .preconditionFailed)
+    expect((await get(later, "/a.txt", [HttpField("If-Modified-Since", "Thu, 01 Jan 1970 00:00:00 GMT")])).status == .ok)
+}
+
+@test(arguments: [
+    ("bytes=0-3", 206, "0123", "bytes 0-3/10"), ("bytes=7-", 206, "789", "bytes 7-9/10"), ("bytes=-2", 206, "89", "bytes 8-9/10"),
+    ("bytes=5-100", 206, "56789", "bytes 5-9/10"), ("bytes=10-", 416, "", "bytes */10"), ("bytes=-0", 416, "", "bytes */10"),
+    ("bytes=0-1,4-5", 200, "0123456789", ""), ("items=0-1", 200, "0123456789", ""), ("bytes=x-1", 200, "0123456789", ""),
+    ("bytes=3-1", 200, "0123456789", ""), ("bytes=1", 200, "0123456789", ""), ("bytes=-x", 200, "0123456789", ""), ("bytes=1-x", 200, "0123456789", ""),
+    ("bytes=-5-1", 200, "0123456789", ""),
+])
+fn aRangeServesItsBytes(_ range: String, _ status: Int, _ body: String, _ contentRange: String) async throws {
+    let app = files()
+    let response = await get(app, "/docs/guide.txt", [HttpField("Range", range)])
+    expect(response.status.code == status)
+    expect(try await response.body.text() == body)
+    expect((response.headers["Content-Range"] ?? "") == contentRange)
+}
+
+@test
+fn ifRangeServesTheRangeOnlyOfTheSameFile() async throws {
+    let app = files()
+    let etag = (await get(app, "/docs/guide.txt")).headers["ETag"]!
+    expect((await get(app, "/docs/guide.txt", [HttpField("Range", "bytes=0-1"), HttpField("If-Range", etag)])).status == .partialContent)
+    expect((await get(app, "/docs/guide.txt", [HttpField("Range", "bytes=0-1"), HttpField("If-Range", "\"old\"")])).status == .ok)
+    expect((await get(app, "/docs/guide.txt", [HttpField("Range", "bytes=0-1"), HttpField("If-Range", "Thu, 01 Jan 1970 00:00:00 GMT")])).status == .partialContent)
+    expect((await get(app, "/docs/guide.txt", [HttpField("Range", "bytes=0-1"), HttpField("If-Range", "Fri, 02 Jan 1970 00:00:00 GMT")])).status == .ok)
+    expect((await get(app, "/docs/guide.txt", [HttpField("Range", "bytes=0-1"), HttpField("If-Range", "garbage")])).status == .ok)
+    let head = await get(app, "/docs/guide.txt", [HttpField("Range", "bytes=0-1")], method: .head)
+    expect(head.status == .partialContent && try await head.body.bytes().isEmpty)
+}
+
+@test
+fn aPrecompressedFileIsServedToAClientThatTakesIt() async throws {
+    let app = files()
+    let br = await get(app, "/app.js", [HttpField("Accept-Encoding", "gzip, br")])
+    expect(br.headers["Content-Encoding"] == "br" && br.headers["Vary"] == "Accept-Encoding" && br.contentType == "text/javascript; charset=utf-8")
+    expect(try await br.body.text() == "br-bytes" && br.headers["ETag"]!.hasSuffix("-br\""))
+    let gz = await get(app, "/app.js", [HttpField("Accept-Encoding", "gzip")])
+    expect(gz.headers["Content-Encoding"] == "gzip" && try await gz.body.text() == "gz-bytes")
+    let plain = await get(app, "/app.js")
+    expect(plain.headers["Content-Encoding"] == none && plain.headers["Vary"] == "Accept-Encoding" && try await plain.body.text() == "console.log(1)")
+    var options = StaticFileOptions()
+    options.precompressed = false
+    let off = await get(files(options), "/app.js", [HttpField("Accept-Encoding", "br")])
+    expect(off.headers["Content-Encoding"] == none && off.headers["Vary"] == none)
+}
+
+@test(arguments: [
+    ("a.HTML", "text/html; charset=utf-8"), ("a.mjs", "text/javascript; charset=utf-8"), ("a.map", "application/json"), ("a.webmanifest", "application/manifest+json"),
+    ("a.md", "text/markdown; charset=utf-8"), ("a.csv", "text/csv; charset=utf-8"), ("a.xml", "application/xml"), ("a.svg", "image/svg+xml"),
+    ("a.png", "image/png"), ("a.jpeg", "image/jpeg"), ("a.gif", "image/gif"), ("a.webp", "image/webp"), ("a.avif", "image/avif"),
+    ("a.ico", "image/x-icon"), ("a.woff", "font/woff"), ("a.woff2", "font/woff2"), ("a.ttf", "font/ttf"), ("a.otf", "font/otf"),
+    ("a.wasm", "application/wasm"), ("a.pdf", "application/pdf"), ("a.zip", "application/zip"), ("a.mp4", "video/mp4"), ("a.webm", "video/webm"),
+    ("a.mp3", "audio/mpeg"), ("a.ogg", "audio/ogg"), ("a.wav", "audio/wav"), ("a.json", "application/json"), ("a.htm", "text/html; charset=utf-8"),
+    ("a.jpg", "image/jpeg"), ("a.js", "text/javascript; charset=utf-8"), ("a.txt", "text/plain; charset=utf-8"),
+])
+fn mediaTypesAreKnownByExtension(_ name: String, _ media: String) {
+    expect(MediaTypes.of(name) == media)
+}
+
+@test
+fn assetsAreServedFingerprintedAndCompressed() async throws {
+    let text = "body { margin: 0 } ".repeated(40)
+    let files = InMemoryFileSystem([
+        "www/css/site.css": text, "www/img/logo.png": "png", "www/LICENSE": "free", "www/.hidden/x.css": "x", "www/app.js.gz": "old", "www/tiny.css": "a{}",
+    ])
+    let assets = try StaticAssets.scan(files, root: "www", requestPath: "/assets")
+    expect(assets.count == 3)
+    let url = assets.url("css/site.css")!
+    expect(url.hasPrefix("/assets/css/site.") && url.hasSuffix(".css"))
+    expect(assets.url("/css/site.css") == url && assets.url("LICENSE") == none && assets.url(".hidden/x.css") == none)
+    let asset = assets.asset("css/site.css")!
+    expect(asset.fingerprint.utf8Bytes().count == 10 && asset.contentType == "text/css; charset=utf-8" && asset.path == "css/site.css")
+    let app = WebApplication()
+    app.use(assets)
+    let printed = await get(app, url, [HttpField("Accept-Encoding", "br, gzip")])
+    expect(printed.headers["Cache-Control"] == "max-age=31536000, immutable" && printed.headers["Content-Encoding"] == "br")
+    expect(String.fromUtf8Lossy(try Brotli.decompress(try await printed.body.bytes())) == text)
+    let gzip = await get(app, url, [HttpField("Accept-Encoding", "gzip")])
+    expect(String.fromUtf8Lossy(try Gzip.decompress(try await gzip.body.bytes())) == text)
+    let plain = await get(app, "/assets/css/site.css")
+    expect(plain.headers["Cache-Control"] == "no-cache" && plain.headers["Content-Encoding"] == none && try await plain.body.text() == text)
+    expect((await get(app, "/assets/css/site.css", [HttpField("If-None-Match", plain.headers["ETag"]!)])).status == .notModified)
+    let tiny = await get(app, assets.url("tiny.css")!, [HttpField("Accept-Encoding", "br")])
+    expect(tiny.headers["Content-Encoding"] == none && tiny.headers["Vary"] == none)
+    expect((await get(app, "/assets/img/logo.png")).contentType == "image/png")
+    expect((await get(app, "/assets/missing.css")).status == .notFound)
+    expect((await get(app, "/elsewhere/css/site.css")).status == .notFound)
+    expect((await get(app, url, method: .post)).status == .notFound)
+}
+
+@test
+fn assetsTakeTheOptionsOfWhatIsServed() throws {
+    let files = InMemoryFileSystem(["www/LICENSE": "free", "www/.well-known/a.txt": "a", "www/noext/README": "r"])
+    var options = StaticFileOptions()
+    options.serveUnknownFileTypes = true
+    options.serveHiddenFiles = true
+    let assets = try StaticAssets.scan(files, root: "www", options: options)
+    expect(assets.count == 3)
+    expect(assets.url("LICENSE")!.hasPrefix("/LICENSE.") && assets.url(".well-known/a.txt")!.hasPrefix("/.well-known/a."))
+    expect(assets.asset("noext/README")!.fingerprintedPath.hasPrefix("noext/README."))
+    expect((try? StaticAssets.scan(files, root: "nowhere")) == none)
+}

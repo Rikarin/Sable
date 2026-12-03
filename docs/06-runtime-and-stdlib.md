@@ -1557,7 +1557,7 @@ Sable.Web           WebApplication and its builder (a host and a server),
                     JsonBody, FormData, Body, Service, …), WebResult and
                     TypedResults, Results, ProblemDetails (Sable.Validation's)
                     and content negotiation, MultipartReader (streamed parts,
-                    limits)
+                    limits); the standard middleware (below, "Middleware")
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Insecure.Md5 and Sha1; SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
@@ -3309,6 +3309,42 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   binding that fails is a 400 (415 for a body of another type) of
   `ProblemDetails`; a handler that throws, a 500 that says nothing of why.
   Each request has a scope of the application's services.
+
+### Middleware
+
+`Sable.Web` has ASP.NET Core's standard middleware, each a `Middleware` to
+`app.use`, each with its secure defaults written in its options' comment.
+An endpoint (or a group) says what it wants of them by metadata:
+`requireCors`, `requireRateLimiting`, `disableRateLimiting`,
+`withRequestTimeout`, `cacheOutput`, `requireAntiforgery`,
+`disableAntiforgery`. A middleware that reads the request otherwise hands
+on another (`HttpServerRequest.replacing`, `context.request`).
+
+| Middleware | ASP.NET Core | Secure defaults |
+|---|---|---|
+| `HostFilteringMiddleware` | `UseHostFiltering` | no host until named; no empty `Host`; the refusal says nothing |
+| `ForwardedHeadersMiddleware` | `UseForwardedHeaders` | `X-Forwarded-For`/`-Proto` believed from loopback alone, one proxy deep; `X-Forwarded-Host` off until hosts are named |
+| `HttpsRedirectionMiddleware`, `HstsMiddleware` | `UseHttpsRedirection`, `UseHsts` | 307 (keeps method and body, not remembered); HSTS 30 days, over HTTPS only, not subdomains, not preloaded, never for loopback |
+| `CorsMiddleware` (`CorsPolicy`) | `UseCors` | no origin, simple methods and fields only, no credentials; any origin with credentials refused (`CorsError`); `Vary: Origin` |
+| `StaticFileMiddleware` | `UseStaticFiles`, `UseDefaultFiles`, `UseDirectoryBrowser` | unknown media types, hidden names (".env", ".git") and paths out of the root are not served; no directory listing; `ETag`, `Last-Modified`, 304/412, one byte range (206/416), `.br`/`.gz` beside a file |
+| `StaticAssets` | `MapStaticAssets` | content fingerprints (SHA-256, ten base-36 digits); fingerprinted URLs `immutable` for a year, plain ones `no-cache`; Brotli and gzip made once |
+| `ResponseCompressionMiddleware` | `UseResponseCompression` | br, zstd, gzip; not over HTTPS (BREACH) until enabled; text types only; only bodies of known length, 256 B to 8 MB; a strong `ETag` made weak |
+| `RequestDecompressionMiddleware` | `UseRequestDecompression` | held to the request's limit (else 30 MB) and to 100 times its coded length (413); unknown codings 415 |
+| `RateLimitingMiddleware` (`RateLimiterOptions`, `RateLimitPartition`) | `UseRateLimiter` | 429 with `Retry-After`; a policy named but not there refuses (503) rather than runs unlimited; a lease held while the request is answered |
+| `RequestTimeoutMiddleware` | `UseRequestTimeouts` | none by default; 504, the handler's task and `context.cancellation` cancelled |
+| `OutputCacheMiddleware` | `UseOutputCache` | only what asks; GET/HEAD and 200 only; never with `Authorization` or a cookie, nor a response that sets one, nor `private`/`no-store`; tags evicted together |
+| `HttpLoggingMiddleware` | `UseHttpLogging` | fields not listed logged as "[Redacted]", `Authorization`, `Cookie`, `Set-Cookie` always; no query, no bodies |
+| `ExceptionHandlerMiddleware`, `DeveloperExceptionPageMiddleware`, `StatusCodePagesMiddleware` | `UseExceptionHandler`, `UseDeveloperExceptionPage`, `UseStatusCodePages` | a 500 that says nothing of the error; the developer page (development only) hides `Authorization` and `Cookie`; empty errors get a problem's details |
+| `AntiforgeryMiddleware` (`Antiforgery`) | `UseAntiforgery` | form posts (and `text/plain`, which a cross-site form can send) need the page's token: an HMAC of an `HttpOnly`, `SameSite=Strict` cookie's random token, compared in constant time |
+| `SessionMiddleware` (`Session`) | `UseSession` | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS; 20 idle minutes; an unknown identifier never taken up; `renew()` on sign-in; no cookie until something is set; any `DistributedCache` as the store |
+| `mapHealthChecks` (`HealthChecks`, `DistributedCacheHealthCheck`, `ClosureHealthCheck`) | `MapHealthChecks` | text of the status by default (the JSON report, `detailed`, says more than a stranger should know); 503 when unhealthy; `no-store`; each check within its timeout |
+
+Time is a clock each is given (a test's `TestClock`). Not here: a
+database's own health check (there is no database module: a
+`ClosureHealthCheck` runs its query), `Forwarded` (RFC 7239, only the
+`X-Forwarded-*` fields are read), multipart byte ranges, streaming a large
+file (a file is read whole as it is served), and output-cache stores
+other than memory.
 
 ### Command line
 

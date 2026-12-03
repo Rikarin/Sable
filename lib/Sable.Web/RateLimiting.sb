@@ -1,0 +1,252 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.Net
+import Sable.Net.Http
+import Sable.RateLimiting
+import Sable.Time
+import Sable.Validation
+import Sable.Web.Server
+
+/// The limiter of a policy: requests partitioned (by client address, by
+/// user, by key) and limited per partition.
+public alias RequestRateLimiter = PartitionedRateLimiter<RequestContext, String>
+
+/// Partitions of requests, as rate limits are commonly kept: ASP.NET
+/// Core's `RateLimitPartition`.
+///
+/// ```sable
+/// let clock = TestClock()
+/// let limiter = RateLimitPartition.byClientAddress(clock: clock) { _ in
+///     FixedWindowRateLimiter(permitLimit: 1, window: Duration.seconds(1), clock: clock)
+/// }
+/// let context = RequestContext(HttpServerRequest(.get, "/"))
+/// assert(limiter.tryAcquire(context).isAcquired && !limiter.tryAcquire(context).isAcquired)
+/// ```
+public struct RateLimitPartition {
+    /// A partition for each client address: the connection's, or what a
+    /// trusted proxy said it was (`ForwardedHeadersMiddleware`, before).
+    public static fn byClientAddress<C: Clock>(
+        idleTimeout: Duration = Duration.seconds(10), clock: C, _ limiter: @escaping @Sendable (String) -> (any RateLimiter)
+    ) -> RequestRateLimiter {
+        return RequestRateLimiter(partition: { (context: RequestContext) -> String in RateLimitPartition.clientAddress(context) }, limiter: limiter, idleTimeout: idleTimeout, clock: clock)
+    }
+
+    /// A partition for each value of the request's field ("X-Api-Key");
+    /// requests without it share one, "".
+    public static fn byHeader<C: Clock>(
+        _ name: String, idleTimeout: Duration = Duration.seconds(10), clock: C, _ limiter: @escaping @Sendable (String) -> (any RateLimiter)
+    ) -> RequestRateLimiter {
+        return RequestRateLimiter(partition: { (context: RequestContext) -> String in context.request.headers[name] ?? "" }, limiter: limiter, idleTimeout: idleTimeout, clock: clock)
+    }
+
+    /// One partition for every request: a limit of the whole endpoint.
+    public static fn shared<C: Clock>(clock: C, _ limiter: @escaping @Sendable () -> (any RateLimiter)) -> RequestRateLimiter {
+        return RequestRateLimiter(partition: { (_: RequestContext) -> String in "" }, limiter: { (_: String) in limiter() }, clock: clock)
+    }
+
+    /// The client's address, without its port; "" if it has none.
+    public static fn clientAddress(_ context: RequestContext) -> String {
+        guard let address = context.request.connection.remoteAddress else {
+            return ""
+        }
+
+        return "\(address.ip.canonical)"
+    }
+}
+
+/// The limits of an application's requests: a global limiter every
+/// request is held to, and named policies endpoints are
+/// (`requireRateLimiting`). ASP.NET Core's `RateLimiterOptions`.
+///
+/// Secure defaults: a refused request is answered 429 (Too Many Requests)
+/// with `Retry-After` when the limiter knows when to come back, and its
+/// problem says nothing of the limits; an endpoint that names a policy
+/// there is not is refused too (503), rather than run unlimited.
+public struct RateLimiterOptions: Sendable {
+    /// The limiter of every request, before an endpoint's own; none for
+    /// none.
+    public var global: RequestRateLimiter? = none
+
+    /// The policies endpoints name.
+    public var policies: Dictionary<String, RequestRateLimiter> = Dictionary<String, RequestRateLimiter>()
+
+    /// The status a refused request is answered with.
+    public var rejectionStatus: HttpStatus = .tooManyRequests
+
+    public init() { }
+}
+
+/// The middleware that holds requests to their limits, waiting in a
+/// limiter's queue where it has one: ASP.NET Core's `RateLimitingMiddleware`
+/// (`UseRateLimiter`), over Sable.RateLimiting. A lease is held while the
+/// request is answered, so a concurrency limiter counts requests under way.
+///
+/// ```sable
+/// let clock = TestClock()
+/// var options = RateLimiterOptions()
+/// options.policies["one"] = RateLimitPartition.shared(clock: clock) {
+///     FixedWindowRateLimiter(permitLimit: 1, window: Duration.minutes(1), clock: clock)
+/// }
+/// let app = WebApplication()
+/// app.use(RateLimitingMiddleware(options))
+/// app.get("/once") { () in "ok" }.requireRateLimiting("one")
+/// assert((await app.handle(HttpServerRequest(.get, "/once"))).status == .ok)
+/// let refused = await app.handle(HttpServerRequest(.get, "/once"))
+/// assert(refused.status == .tooManyRequests && refused.headers["Retry-After"] == "60")
+/// ```
+@immutable
+public final class RateLimitingMiddleware: Middleware {
+    public let options: RateLimiterOptions
+
+    public init(_ options: RateLimiterOptions) {
+        self.options = options
+    }
+
+    /// The metadata key that names an endpoint's policy ("disabled" for
+    /// none, not even the global limiter).
+    public static var policyKey: String => "rateLimit"
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let named = context.endpointMetadata(RateLimitingMiddleware.policyKey)
+        if named == "disabled" {
+            return try await next.run(context)
+        }
+
+        var leases: RateLimitLease[>..] = []
+        defer {
+            for lease in leases {
+                lease.release()
+            }
+        }
+
+        if let global = options.global {
+            let lease = try await global.acquire(context, cancellation: context.cancellation)
+            if !lease.isAcquired {
+                return try refuse(context, lease)
+            }
+
+            leases.append(lease)
+        }
+
+        if let name = named {
+            guard let policy = options.policies[name] else {
+                return try ProblemDetails.of(.serviceUnavailable).response(in: context)
+            }
+
+            let lease = try await policy.acquire(context, cancellation: context.cancellation)
+            if !lease.isAcquired {
+                return try refuse(context, lease)
+            }
+
+            leases.append(lease)
+        }
+
+        return try await next.run(context)
+    }
+
+    fn refuse(_ context: RequestContext, _ lease: RateLimitLease) throws -> HttpResponse {
+        var response = try ProblemDetails.of(options.rejectionStatus).response(in: context)
+        if let after = lease.retryAfter {
+            var seconds = after.totalSeconds
+            if Duration.seconds(seconds) < after {
+                seconds += 1
+            }
+
+            response.headers.add("Retry-After", "\(seconds)")
+        }
+
+        return response
+    }
+}
+
+/// How long requests may take, and what one that takes longer is
+/// answered: ASP.NET Core's `RequestTimeoutOptions`.
+///
+/// Secure default: none, as ASP.NET Core's, since a handler that does not
+/// stop when it is cancelled goes on after its answer; give one where
+/// handlers watch `context.cancellation` or `Task.isCancelled`.
+public struct RequestTimeoutOptions: Sendable {
+    /// The limit of a request whose endpoint gives none.
+    public var defaultTimeout: Duration? = none
+
+    /// What a request past its limit is answered.
+    public var timeoutStatus: HttpStatus = .gatewayTimeout
+
+    public init() { }
+}
+
+/// The middleware that answers a request that takes longer than its limit
+/// with 504, cancelling what was answering it (its task, and
+/// `context.cancellation`): ASP.NET Core's `RequestTimeoutsMiddleware`.
+/// An endpoint gives its own limit (`withRequestTimeout`), or none
+/// (`disableRequestTimeout`).
+///
+/// ```sable
+/// let clock = TestClock()
+/// var options = RequestTimeoutOptions()
+/// options.defaultTimeout = Duration.seconds(1)
+/// let app = WebApplication()
+/// app.use(RequestTimeoutMiddleware(options, clock: clock))
+/// app.get("/slow") { (context: RequestContext) -> String in
+///     try await clock.sleep(for: Duration.seconds(5))
+///     return "late"
+/// }
+/// let answer = Task.spawn { (await app.handle(HttpServerRequest(.get, "/slow"))).status }
+/// try! await clock.waitForSleepers(2)
+/// await clock.advance(by: Duration.seconds(1))
+/// assert(await answer.value == HttpStatus.gatewayTimeout)
+/// ```
+@immutable
+public final class RequestTimeoutMiddleware: Middleware {
+    public let options: RequestTimeoutOptions
+    let clock: WebClock
+
+    public init<C: Clock>(_ options: RequestTimeoutOptions, clock: C) {
+        self.options = options
+        self.clock = WebClock(clock)
+    }
+
+    public convenience init(_ options: RequestTimeoutOptions) {
+        self.init(options, clock: MonotonicClock())
+    }
+
+    /// The metadata key of an endpoint's limit, in milliseconds ("disabled"
+    /// for none).
+    public static var timeoutKey: String => "requestTimeout"
+
+    /// The limit of the context's request; none for none.
+    public fn timeout(for context: RequestContext) -> Duration? {
+        if let text = context.endpointMetadata(RequestTimeoutMiddleware.timeoutKey) {
+            if text == "disabled" {
+                return none
+            }
+
+            if let milliseconds = try? Int.parse(text) {
+                return Duration.milliseconds(milliseconds)
+            }
+        }
+
+        return options.defaultTimeout
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        guard let limit = timeout(for: context) else {
+            return try await next.run(context)
+        }
+
+        let source = CancellationTokenSource.linked([context.cancellation])
+        context.cancellation = source.token
+        var answered: HttpResponse? = none
+        unsafe {
+            answered = try await withinTime(limit, clock, { try await next.run(context) })
+        }
+
+        guard let response = answered else {
+            source.cancel()
+            return try ProblemDetails.of(options.timeoutStatus).response(in: context)
+        }
+
+        return response
+    }
+}

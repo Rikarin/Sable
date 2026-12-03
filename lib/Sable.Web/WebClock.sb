@@ -1,0 +1,74 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.Net.Http
+import Sable.Time
+
+/// A clock of any kind, as the middleware that measure or wait keep it:
+/// how long since it was made, and a wait of so long.
+@immutable
+final class WebClock: Sendable {
+    let elapsed: () -> Duration
+    let sleeper: async (Duration) throws -> ()
+
+    init<C: Clock>(_ clock: C) {
+        let start = clock.now()
+        elapsed = { clock.now().durationSince(start) }
+        sleeper = { (span: Duration) in try await clock.sleep(for: span) }
+    }
+
+    /// How long since the clock was made.
+    fn now() -> Duration {
+        return elapsed()
+    }
+
+    /// Waits so long: false if the wait was cancelled.
+    fn sleep(for span: Duration) async -> Bool {
+        do {
+            try await sleeper(span)
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
+/// The response of the body, or none if the clock's time runs out
+/// first, when the body's task is cancelled. The response comes out of
+/// its child through a lock, as the resilience timeout's does: the
+/// child is waited for, so it is never seen by two tasks at once.
+fn withinTime(_ limit: Duration, _ clock: WebClock, _ body: @escaping @Sendable async () throws -> HttpResponse) async throws -> HttpResponse? {
+    let slot = Mutex<Outcome<HttpResponse, any Error>?>(none)
+    var finished = false
+    unsafe {
+        finished = await withTaskGroup(of: Bool.self) { group in
+            group.spawn {
+                var got: Outcome<HttpResponse, any Error> = .Err(CancellationError())
+                do {
+                    got = .Ok(try await body())
+                } catch {
+                    got = .Err(error)
+                }
+
+                slot.withLock { $0 = got }
+                return true
+            }
+
+            group.spawn {
+                _ = await clock.sleep(for: limit)
+                return false
+            }
+
+            let first = await group.next()!
+            group.cancelAll()
+            return first
+        }
+    }
+
+    if !finished {
+        return none
+    }
+
+    let outcome = slot.withLock { $0 }
+    return try outcome!.get()
+}

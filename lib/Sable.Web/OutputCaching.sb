@@ -1,0 +1,201 @@
+module Sable.Web
+
+import Sable.Caching
+import Sable.Concurrency
+import Sable.Net.Http
+import Sable.Time
+import Sable.Web.Server
+
+/// How long an endpoint's responses are kept, and what makes two requests
+/// get different ones: ASP.NET Core's output-cache policy.
+///
+/// ```sable
+/// var policy = OutputCachePolicy(duration: Duration.seconds(30))
+/// policy.varyByQuery = ["page"]
+/// policy.tags = ["products"]
+/// assert(policy.duration == Duration.seconds(30))
+/// ```
+public struct OutputCachePolicy: Sendable {
+    /// How long a response is kept.
+    public var duration: Duration = Duration.minutes(1)
+
+    /// The query items a response differs by; ["*"] for every one (the
+    /// default), none for none.
+    public var varyByQuery: String[>..] = ["*"]
+
+    /// The request fields a response differs by.
+    public var varyByHeader: String[>..] = []
+
+    /// The tags its responses are kept under, which `evict(tag:)` takes
+    /// out together.
+    public var tags: String[>..] = []
+
+    public init(duration: Duration = Duration.minutes(1)) {
+        self.duration = duration
+    }
+}
+
+/// A response as the cache keeps it.
+struct CachedResponse: Sendable {
+    var status: HttpStatus
+    var headers: HttpHeaders
+    var body: U8[>..]
+    var contentType: String?
+}
+
+/// The middleware that keeps the responses of the endpoints that ask for
+/// it (`cacheOutput`) and answers the same requests with them, on the
+/// server's side: ASP.NET Core's `OutputCacheMiddleware`.
+///
+/// Secure defaults, as ASP.NET Core's: only GET and HEAD, only 200, never
+/// a request with `Authorization` or a cookie (whose answer may be the
+/// user's own), never a response that sets a cookie, and nothing kept
+/// unless the endpoint (or `basePolicy`) asks. Kept responses hold their
+/// bodies whole, up to `maximumBodyLength`.
+///
+/// ```sable
+/// let clock = TestClock()
+/// let cache = OutputCacheMiddleware(policies: ["default": OutputCachePolicy(duration: Duration.seconds(10))], clock: clock)
+/// let app = WebApplication()
+/// app.use(cache)
+/// let count = Mutex(0)
+/// app.get("/count") { () in "\(count.withLock { (n: inout Int) -> Int in n += 1; return n })" }.cacheOutput()
+/// assert(try! await (await app.handle(HttpServerRequest(.get, "/count"))).body.text() == "1")
+/// assert(try! await (await app.handle(HttpServerRequest(.get, "/count"))).body.text() == "1")
+/// await clock.advance(by: Duration.seconds(11))
+/// assert(try! await (await app.handle(HttpServerRequest(.get, "/count"))).body.text() == "2")
+/// ```
+@immutable
+public final class OutputCacheMiddleware: Middleware {
+    /// The policies endpoints name.
+    public let policies: Dictionary<String, OutputCachePolicy>
+
+    /// The policy of every endpoint that names none; none keeps nothing of
+    /// them.
+    public let basePolicy: OutputCachePolicy?
+
+    /// The longest body kept.
+    public let maximumBodyLength: Int
+    let entries: MemoryCache<String, CachedResponse>
+    let tagged: Mutex<Dictionary<String, String[>..]>> = Mutex(Dictionary<String, String[>..]>())
+
+    public init<C: Clock>(
+        policies: Dictionary<String, OutputCachePolicy> = ["default": OutputCachePolicy()], basePolicy: OutputCachePolicy? = none, capacity: Int = 10000,
+        maximumBodyLength: Int = 64 * 1024 * 1024, clock: C
+    ) {
+        self.policies = policies
+        self.basePolicy = basePolicy
+        self.maximumBodyLength = maximumBodyLength
+        entries = MemoryCache<String, CachedResponse>(capacity: capacity, clock: clock, name: "output-cache")
+    }
+
+    public convenience init(policies: Dictionary<String, OutputCachePolicy> = ["default": OutputCachePolicy()], basePolicy: OutputCachePolicy? = none) {
+        self.init(policies: policies, basePolicy: basePolicy, clock: MonotonicClock())
+    }
+
+    /// The metadata key that names an endpoint's policy.
+    public static var policyKey: String => "outputCache"
+
+    /// How many responses are kept.
+    public var count: Int => entries.count
+
+    /// Every response kept under the tag taken out.
+    public fn evict(tag: String) {
+        let keys = tagged.withLock { all -> String[>..] in
+            let found = all[tag] ?? []
+            all[tag] = none
+            return found
+        }
+
+        for key in keys {
+            _ = entries.remove(key)
+        }
+    }
+
+    /// The policy of the context's request; none if it is not kept.
+    public fn policy(for context: RequestContext) -> OutputCachePolicy? {
+        let request = context.request
+        if request.method != .get && request.method != .head {
+            return none
+        }
+
+        if request.headers.contains("Authorization") || request.headers.contains("Cookie") {
+            return none
+        }
+
+        if let name = context.endpointMetadata(OutputCacheMiddleware.policyKey) {
+            return policies[name]
+        }
+
+        return basePolicy
+    }
+
+    /// The key of the request under the policy: its host, path, and what
+    /// the policy varies by.
+    static fn key(_ request: HttpServerRequest, _ policy: OutputCachePolicy) -> String {
+        var key = "GET\n\(request.authority.asciiLowercased())\n\(request.path)\n"
+        var items = request.queryItems
+        items.sort { $0.name < $1.name }
+        for item in items {
+            if policy.varyByQuery.contains("*") || policy.varyByQuery.contains(item.name) {
+                key += "q:\(item.name)=\(item.value)\n"
+            }
+        }
+
+        for name in policy.varyByHeader {
+            key += "h:\(name.asciiLowercased())=\(request.headers.combined(for: name) ?? "")\n"
+        }
+
+        return key
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        guard let policy = policy(for: context) else {
+            return try await next.run(context)
+        }
+
+        let request = context.request
+        let key = OutputCacheMiddleware.key(request, policy)
+        if let kept = entries.get(key) {
+            var headers = kept.headers
+            headers.add("X-Cache", "HIT")
+            let bytes: U8[>..] = request.method == .head ? [] : kept.body
+            return HttpResponse(kept.status, headers: headers, body: HttpBody(bytes: bytes, contentType: kept.contentType))
+        }
+
+        var response = try await next.run(context)
+        if response.status != .ok || response.headers.contains("Set-Cookie") || response.headers.hasToken("no-store", in: "Cache-Control")
+            || response.headers.hasToken("private", in: "Cache-Control") || request.method == .head {
+            return response
+        }
+
+        guard let length = response.body.length else {
+            return response
+        }
+
+        if length > maximumBodyLength {
+            return response
+        }
+
+        let bytes = try await response.body.bytes(limit: maximumBodyLength)
+        var headers = response.headers
+        for field in context.responseHeaders {
+            headers.add(field.name, field.value)
+        }
+
+        entries.set(key, CachedResponse(status: response.status, headers: headers, body: bytes, contentType: response.body.contentType), options: CacheEntryOptions(expiresAfter: policy.duration))
+        tagged.withLock { all in
+            for tag in policy.tags {
+                var keys = all[tag] ?? []
+                if !keys.contains(key) {
+                    keys.append(key)
+                }
+
+                all[tag] = keys
+            }
+        }
+
+        response.body = HttpBody(bytes: bytes, contentType: response.body.contentType)
+        return response
+    }
+}

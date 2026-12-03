@@ -1,0 +1,321 @@
+module Sable.Web
+
+import Sable.IO.Compression
+import Sable.Net.Http
+import Sable.Validation
+import Sable.Web.Server
+
+/// Content codings (RFC 9110 §8.4): which of those a request's
+/// `Accept-Encoding` takes is preferred, and what each does to bytes.
+///
+/// ```sable
+/// assert(ContentEncoding.preferred("gzip, br", among: ["br", "gzip"]) == "br")
+/// assert(ContentEncoding.preferred("gzip, br;q=0.9", among: ["br", "gzip"]) == "gzip")
+/// assert(ContentEncoding.preferred("gzip;q=0, *;q=0.5", among: ["gzip", "zstd"]) == "zstd")
+/// assert(ContentEncoding.preferred("identity", among: ["br"]) == none)
+/// assert(try! ContentEncoding.decode(ContentEncoding.encode("hello".utf8Bytes(), "gzip"), "gzip") == "hello".utf8Bytes())
+/// ```
+public struct ContentEncoding {
+    /// The codings the library makes and reads: Brotli, Zstandard, gzip
+    /// and deflate (zlib's format, as RFC 9110 names it).
+    public static var supported: String[>..] => ["br", "zstd", "gzip", "deflate"]
+
+    /// The first of the codings, in the order given (the server's
+    /// preference), of the highest quality the header gives it, above 0;
+    /// none if the header takes none of them, or there is no header.
+    public static fn preferred(_ acceptEncoding: String?, among codings: String[:]) -> String? {
+        guard let header = acceptEncoding else {
+            return none
+        }
+
+        var best: String? = none
+        var bestQuality: F64 = 0
+        for coding in codings {
+            let quality = ContentEncoding.quality(of: coding, in: header)
+            if quality > bestQuality {
+                best = coding
+                bestQuality = quality
+            }
+        }
+
+        return best
+    }
+
+    /// The quality the header gives the coding: its own entry's, else
+    /// "*"'s, else 0.
+    public static fn quality(of coding: String, in header: String) -> F64 {
+        var star: F64? = none
+        for range in header.split(',') {
+            let parts = range.split(';')
+            if parts.isEmpty {
+                continue
+            }
+
+            let name = parts[0].trimmed().toString().asciiLowercased()
+            var quality: F64 = 1
+            var i = 1
+            while i < parts.count {
+                let parameter = parts[i].trimmed().toString()
+                if parameter.hasPrefix("q=") {
+                    quality = (try? F64.parse(String.fromUtf8Lossy(parameter.utf8Bytes()[2...]))) ?? 0
+                }
+
+                i += 1
+            }
+
+            if name == coding {
+                return quality
+            }
+
+            if name == "*" {
+                star = quality
+            }
+        }
+
+        return star ?? 0
+    }
+
+    /// The bytes in the coding, at the levels a server answers with
+    /// (fast, not smallest).
+    public static fn encode(_ bytes: U8[:], _ coding: String) -> U8[>..] {
+        return match coding {
+            case "br"      => Brotli.compress(bytes, quality: 4)
+            case "zstd"    => Zstd.compress(bytes, level: 3, checksum: false)
+            case "gzip"    => Gzip.compress(bytes, level: 4)
+            case "deflate" => Zlib.compress(bytes, level: 4)
+            default        => bytes.toArray()
+        }
+    }
+
+    /// The bytes of the coding decoded, within the limits: `Corrupt` for a
+    /// coding that is not one of these.
+    public static fn decode(_ bytes: U8[:], _ coding: String, limits: DecompressionLimits = DecompressionLimits()) throws(CompressionError) -> U8[>..] {
+        return match coding {
+            case "br"       => try Brotli.decompress(bytes, limits: limits)
+            case "zstd"     => try Zstd.decompress(bytes, limits: limits)
+            case "gzip"     => try Gzip.decompress(bytes, limits: limits)
+            case "x-gzip"   => try Gzip.decompress(bytes, limits: limits)
+            case "deflate"  => try Zlib.decompress(bytes, limits: limits)
+            case "identity" => bytes.toArray()
+            default         => throw CompressionError.Corrupt("the coding '\(coding)' is not one this reads")
+        }
+    }
+}
+
+/// What responses are compressed, and how: ASP.NET Core's
+/// `ResponseCompressionOptions`.
+///
+/// Secure defaults: not over HTTPS (`enableForHttps`), where a response
+/// that reflects a secret beside what an attacker sends gives the secret
+/// away by its length (BREACH); turn it on where no response mixes the
+/// two, or where the secrets are masked per response. Only text media
+/// types, only bodies whose length is known and at most `maximumLength`
+/// (a stream of unknown length, as server-sent events, goes as it is).
+///
+/// ```sable
+/// let options = ResponseCompressionOptions()
+/// assert(options.encodings == ["br", "zstd", "gzip"] && !options.enableForHttps)
+/// assert(options.compresses("text/html; charset=utf-8") && !options.compresses("image/png"))
+/// ```
+public struct ResponseCompressionOptions: Sendable {
+    /// The codings answered with, the most preferred first.
+    public var encodings: String[>..] = ["br", "zstd", "gzip"]
+
+    /// The media types compressed; "type/*" for every one of the type.
+    public var mimeTypes: String[>..] = [
+        "text/*", "application/json", "application/javascript", "application/xml", "application/wasm", "image/svg+xml",
+        "application/problem+json",
+    ]
+
+    /// Whether responses over HTTPS are compressed (see BREACH).
+    public var enableForHttps: Bool = false
+
+    /// The fewest bytes worth compressing.
+    public var minimumLength: Int = 256
+
+    /// The most bytes a body may have and be compressed: it is held whole
+    /// while it is.
+    public var maximumLength: Int = 8 * 1024 * 1024
+
+    public init() { }
+
+    /// Whether a body of the media type is compressed.
+    public fn compresses(_ contentType: String) -> Bool {
+        let parts = contentType.split(';')
+        let media = parts.isEmpty ? "" : parts[0].trimmed().toString().asciiLowercased()
+        for pattern in mimeTypes {
+            let lowered = pattern.asciiLowercased()
+            if lowered == media {
+                return true
+            }
+
+            if lowered.hasSuffix("/*") {
+                let family = String.fromUtf8Lossy(lowered.utf8Bytes()[..<(lowered.utf8Bytes().count - 1)])
+                if media.hasPrefix(family) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+}
+
+/// The middleware that compresses responses in the coding the client
+/// prefers of those the options give: ASP.NET Core's
+/// `ResponseCompressionMiddleware`. A response already coded, partial, of
+/// no body, or marked `Cache-Control: no-transform` goes as it is; one
+/// compressed says `Vary: Accept-Encoding`, and a strong `ETag` it had is
+/// made weak.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.use(ResponseCompressionMiddleware())
+/// app.get("/") { () in "compress me ".repeated(100) }
+/// let response = await app.handle(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Accept-Encoding", "gzip")])))
+/// assert(response.headers["Content-Encoding"] == "gzip" && response.headers["Vary"] == "Accept-Encoding")
+/// let bytes = try! await response.body.bytes()
+/// assert(String.fromUtf8Lossy(try! ContentEncoding.decode(bytes, "gzip")).hasPrefix("compress me"))
+/// ```
+@immutable
+public final class ResponseCompressionMiddleware: Middleware {
+    public let options: ResponseCompressionOptions
+
+    public init(_ options: ResponseCompressionOptions = ResponseCompressionOptions()) {
+        self.options = options
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let request = context.request
+        var response = try await next.run(context)
+        if request.scheme == "https" && !options.enableForHttps {
+            return response
+        }
+
+        let media = response.headers["Content-Type"] ?? response.body.contentType ?? ""
+        if !options.compresses(media) || response.headers.contains("Content-Encoding") || response.headers.contains("Content-Range")
+            || response.status.code < 200 || response.status == .noContent || response.status == .notModified
+            || response.headers.hasToken("no-transform", in: "Cache-Control") {
+            return response
+        }
+
+        guard let length = response.body.length else {
+            return response
+        }
+
+        if length < options.minimumLength || length > options.maximumLength {
+            return response
+        }
+
+        response.headers.add("Vary", "Accept-Encoding")
+        guard let coding = ContentEncoding.preferred(request.headers.combined(for: "Accept-Encoding"), among: options.encodings) else {
+            return response
+        }
+
+        let bytes = try await response.body.bytes(limit: options.maximumLength)
+        let coded = ContentEncoding.encode(bytes, coding)
+        response.body = HttpBody(bytes: coded, contentType: response.body.contentType)
+        response.headers.set("Content-Encoding", coding)
+        _ = response.headers.remove("Content-Length")
+        response.headers.add("Content-Length", "\(coded.count)")
+        if let tag = response.headers["ETag"] {
+            if !tag.hasPrefix("W/") {
+                response.headers.set("ETag", "W/" + tag)
+            }
+        }
+
+        return response
+    }
+}
+
+/// What request bodies are decompressed: ASP.NET Core's
+/// `RequestDecompressionOptions`.
+///
+/// Secure defaults: a decompressed body is held to the request's own limit
+/// (`maxBodySize`, else `maximumLength`, 30 MB as the server's is), and to
+/// 100 times its compressed length, so a small "zip bomb" is refused (413)
+/// before it fills memory.
+public struct RequestDecompressionOptions: Sendable {
+    /// The codings read.
+    public var encodings: String[>..] = ["br", "zstd", "gzip", "deflate"]
+
+    /// The most bytes a decompressed body may have, where the request
+    /// gives no limit of its own.
+    public var maximumLength: Int = 30 * 1024 * 1024
+
+    /// The most a body may grow by, decompressed.
+    public var maximumRatio: Int = 100
+
+    public init() { }
+}
+
+/// The middleware that decompresses a request body of a `Content-Encoding`
+/// it reads, and hands on the request with the plain body and without
+/// the field: ASP.NET Core's `RequestDecompressionMiddleware`. A coding it
+/// does not read is 415; a body that is not of its coding 400; one past
+/// the limits 413.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.use(RequestDecompressionMiddleware())
+/// app.post("/") { (body: Body) in body.text }
+/// let coded = ContentEncoding.encode("plain text".utf8Bytes(), "gzip")
+/// let request = HttpServerRequest(.post, "/", headers: HttpHeaders([HttpField("Content-Encoding", "gzip")]), body: HttpBody(bytes: coded))
+/// assert(try! await (await app.handle(request)).body.text() == "plain text")
+/// ```
+@immutable
+public final class RequestDecompressionMiddleware: Middleware {
+    public let options: RequestDecompressionOptions
+
+    public init(_ options: RequestDecompressionOptions = RequestDecompressionOptions()) {
+        self.options = options
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let request = context.request
+        guard let field = request.headers["Content-Encoding"] else {
+            return try await next.run(context)
+        }
+
+        let coding = field.trimmed().toString().asciiLowercased()
+        if coding == "identity" {
+            return try await next.run(context)
+        }
+
+        if !options.encodings.contains(coding) && !(coding == "x-gzip" && options.encodings.contains("gzip")) {
+            return try ProblemDetails.of(.unsupportedMediaType, detail: "the coding '\(coding)' is not read").response(in: context)
+        }
+
+        let limit = request.maxBodySize ?? options.maximumLength
+        var coded: U8[>..] = []
+        do {
+            coded = try await request.body.bytes(limit: limit)
+        } catch {
+            return try ProblemDetails.of(.contentTooLarge).response(in: context)
+        }
+
+        let ratioLimit = coded.count > Int.max / options.maximumRatio ? Int.max : (coded.count * options.maximumRatio > 64 * 1024 ? coded.count * options.maximumRatio : 64 * 1024)
+        var plain: U8[>..] = []
+        do {
+            plain = try ContentEncoding.decode(coded, coding, limits: DecompressionLimits(maximumLength: limit < ratioLimit ? limit : ratioLimit))
+        } catch {
+            let tooLarge = match error {
+                case .LimitExceeded => true
+                default             => false
+            }
+
+            if tooLarge {
+                return try ProblemDetails.of(.contentTooLarge).response(in: context)
+            }
+
+            return try ProblemDetails.of(.badRequest, detail: "the body is not \(coding)").response(in: context)
+        }
+
+        var headers = request.headers
+        _ = headers.remove("Content-Encoding")
+        _ = headers.remove("Content-Length")
+        headers.add("Content-Length", "\(plain.count)")
+        context.request = request.replacing(headers: headers, body: HttpBody(bytes: plain, contentType: request.body.contentType))
+        return try await next.run(context)
+    }
+}

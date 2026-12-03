@@ -1,0 +1,274 @@
+module Sable.Web
+
+import Sable.Net.Http
+import Sable.Time
+import Sable.Web.Server
+
+/// Which other origins a browser may let read the responses, with what
+/// methods, request fields and credentials (the Fetch standard's CORS
+/// protocol): ASP.NET Core's `CorsPolicy`.
+///
+/// Secure defaults: no origin, only the methods and fields a simple
+/// request has anyway, no credentials, no exposed fields, and no caching
+/// of the preflight's answer. `allowAnyOrigin` with `allowCredentials` is
+/// refused (`validate`), as browsers would refuse it: name the origins.
+///
+/// ```sable
+/// var policy = CorsPolicy()
+/// policy.origins = ["https://app.example"]
+/// policy.methods = [.get, .post]
+/// assert(policy.allows(origin: "https://app.example") && !policy.allows(origin: "https://evil.example"))
+/// assert(policy.validate() == none)
+/// policy.allowAnyOrigin = true
+/// policy.allowCredentials = true
+/// assert(policy.validate() != none)
+/// ```
+public struct CorsPolicy: Sendable {
+    /// The origins allowed, as browsers send them: "https://app.example",
+    /// or "https://*.example" for its subdomains.
+    public var origins: String[>..] = []
+
+    /// Any origin is allowed: for a public API of no credentials.
+    public var allowAnyOrigin: Bool = false
+
+    /// The methods a preflight allows; none allows the simple ones (GET,
+    /// HEAD, POST) alone.
+    public var methods: HttpMethod[>..] = []
+    public var allowAnyMethod: Bool = false
+
+    /// The request fields a preflight allows, beyond the simple ones.
+    public var headers: String[>..] = []
+    public var allowAnyHeader: Bool = false
+
+    /// The response fields a script may read, beyond the simple ones.
+    public var exposedHeaders: String[>..] = []
+
+    /// Whether the browser sends cookies and the script reads what comes
+    /// back of them.
+    public var allowCredentials: Bool = false
+
+    /// How long a browser may keep a preflight's answer; none for not at
+    /// all.
+    public var preflightMaxAge: Duration? = none
+
+    public init() { }
+
+    /// What is wrong with the policy; none if nothing is.
+    public fn validate() -> String? {
+        if allowCredentials && (allowAnyOrigin || origins.contains("*")) {
+            return "a policy that allows credentials must name its origins"
+        }
+
+        return none
+    }
+
+    /// Whether a request from the origin is allowed.
+    public fn allows(origin: String) -> Bool {
+        if allowAnyOrigin {
+            return true
+        }
+
+        let lowered = origin.asciiLowercased()
+        for allowed in origins {
+            let pattern = allowed.asciiLowercased()
+            if pattern == lowered {
+                return true
+            }
+
+            // "https://*.example": the scheme the same, the host under it.
+            if let star = pattern.firstIndex(of: '*') {
+                let head = pattern[..<star].toString()
+                let tail = pattern[pattern.index(after: star)...].toString()
+                if tail.hasPrefix(".") && lowered.hasPrefix(head) && lowered.hasSuffix(tail)
+                    && lowered.utf8Bytes().count > head.utf8Bytes().count + tail.utf8Bytes().count {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a preflight may allow the method.
+    public fn allows(method: String) -> Bool {
+        if allowAnyMethod || method == "GET" || method == "HEAD" || method == "POST" {
+            return true
+        }
+
+        for allowed in methods {
+            if allowed.name == method {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a preflight may allow the request field.
+    public fn allows(header name: String) -> Bool {
+        if allowAnyHeader || CorsPolicy.isSimpleHeader(name) {
+            return true
+        }
+
+        for allowed in headers {
+            if HttpHeaders.sameName(allowed, name) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The request fields any request may have (Fetch's CORS-safelisted
+    /// request-header names).
+    static fn isSimpleHeader(_ name: String) -> Bool {
+        let lowered = name.asciiLowercased()
+        return lowered == "accept" || lowered == "accept-language" || lowered == "content-language" || lowered == "content-type"
+    }
+}
+
+/// The middleware that answers browsers' CORS preflights and marks the
+/// responses another origin may read: ASP.NET Core's `CorsMiddleware`. The
+/// policy is the endpoint's (`requireCors`, metadata "cors"), else the
+/// default; a request of an origin the policy does not allow is answered
+/// as it would be, without the fields that let a script read it.
+///
+/// ```sable
+/// var policy = CorsPolicy()
+/// policy.origins = ["https://app.example"]
+/// let app = WebApplication()
+/// app.use(try! CorsMiddleware(defaultPolicy: policy))
+/// app.get("/data") { () in "data" }
+/// let read = await app.handle(HttpServerRequest(.get, "/data", headers: HttpHeaders([HttpField("Origin", "https://app.example")])))
+/// assert(read.headers["Access-Control-Allow-Origin"] == "https://app.example" && read.headers["Vary"] == "Origin")
+/// let other = await app.handle(HttpServerRequest(.get, "/data", headers: HttpHeaders([HttpField("Origin", "https://evil.example")])))
+/// assert(other.headers["Access-Control-Allow-Origin"] == none)
+/// ```
+@immutable
+public final class CorsMiddleware: Middleware {
+    /// The policy of an endpoint that names none; none for no CORS there.
+    public let defaultPolicy: CorsPolicy?
+
+    /// The policies endpoints name.
+    public let policies: Dictionary<String, CorsPolicy>
+
+    /// A middleware of the policies: `InvalidPolicy` if one is not one.
+    public init(defaultPolicy: CorsPolicy? = none, policies: Dictionary<String, CorsPolicy> = Dictionary<String, CorsPolicy>()) throws(CorsError) {
+        if let policy = defaultPolicy {
+            if let why = policy.validate() {
+                throw CorsError.InvalidPolicy("default", why)
+            }
+        }
+
+        for (name, policy) in policies {
+            if let why = policy.validate() {
+                throw CorsError.InvalidPolicy(name, why)
+            }
+        }
+
+        self.defaultPolicy = defaultPolicy
+        self.policies = policies
+    }
+
+    /// The metadata key that names an endpoint's policy.
+    public static var policyKey: String => "cors"
+
+    /// The policy of the context's endpoint.
+    public fn policy(for context: RequestContext) -> CorsPolicy? {
+        if let name = context.endpointMetadata(CorsMiddleware.policyKey) {
+            return policies[name]
+        }
+
+        return defaultPolicy
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let request = context.request
+        guard let origin = request.headers["Origin"] else {
+            return try await next.run(context)
+        }
+
+        let wanted = request.headers["Access-Control-Request-Method"]
+        let isPreflight = request.method == .options && wanted != none
+        guard let policy = policy(for: context) else {
+            return try await next.run(context)
+        }
+
+        if isPreflight {
+            return preflight(policy, origin, wanted!, request.headers)
+        }
+
+        var response = try await next.run(context)
+        response.headers.add("Vary", "Origin")
+        if !policy.allows(origin: origin) {
+            return response
+        }
+
+        CorsMiddleware.allowOrigin(policy, origin, &response.headers)
+        if !policy.exposedHeaders.isEmpty {
+            response.headers.set("Access-Control-Expose-Headers", policy.exposedHeaders.joined(separator: ", "))
+        }
+
+        return response
+    }
+
+    /// The answer to a preflight: 204, with what is allowed, or without
+    /// (which the browser takes as no).
+    fn preflight(_ policy: CorsPolicy, _ origin: String, _ method: String, _ headers: HttpHeaders) -> HttpResponse {
+        var response = HttpResponse(.noContent)
+        response.headers.add("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+        if !policy.allows(origin: origin) || !policy.allows(method: method) {
+            return response
+        }
+
+        var asked: String[>..] = []
+        if let text = headers.combined(for: "Access-Control-Request-Headers") {
+            for part in text.split(',') {
+                let name = part.trimmed().toString()
+                if name.isEmpty {
+                    continue
+                }
+
+                if !policy.allows(header: name) {
+                    return response
+                }
+
+                asked.append(name)
+            }
+        }
+
+        CorsMiddleware.allowOrigin(policy, origin, &response.headers)
+        response.headers.add("Access-Control-Allow-Methods", method)
+        if !asked.isEmpty {
+            response.headers.add("Access-Control-Allow-Headers", asked.joined(separator: ", "))
+        }
+
+        if let age = policy.preflightMaxAge {
+            response.headers.add("Access-Control-Max-Age", "\(age.totalSeconds)")
+        }
+
+        return response
+    }
+
+    static fn allowOrigin(_ policy: CorsPolicy, _ origin: String, _ headers: inout HttpHeaders) {
+        // "*" only where no credentials are sent; otherwise the origin
+        // itself, which "Vary: Origin" keeps caches from sharing.
+        headers.set("Access-Control-Allow-Origin", policy.allowAnyOrigin && !policy.allowCredentials ? "*" : origin)
+        if policy.allowCredentials {
+            headers.set("Access-Control-Allow-Credentials", "true")
+        }
+    }
+}
+
+/// Why a CORS middleware could not be made.
+@derive(Equatable, Debug)
+public union CorsError: Error {
+    /// The policy of the name is not one: why.
+    InvalidPolicy(String, String)
+
+    public fn description() -> String {
+        return match self {
+            case .InvalidPolicy(let name, let why) => "the CORS policy '\(name)' is not valid: \(why)"
+        }
+    }
+}

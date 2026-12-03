@@ -1,0 +1,281 @@
+module SecurityMiddlewareTests
+
+// Sable.Web's middleware of what a request may be: host filtering, HTTPS
+// redirection and HSTS, forwarded headers, CORS, antiforgery. Tested
+// with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web
+
+import Sable.Crypto
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+import Sable.Web
+import Sable.Web.Server
+
+fn send(_ app: WebApplication, _ method: HttpMethod, _ target: String, _ fields: HttpField[>..] = [], body: String? = none) async -> HttpResponse {
+    if let text = body {
+        return await app.handle(HttpServerRequest(method, target, headers: HttpHeaders(fields), body: HttpBody(text: text)))
+    }
+
+    return await app.handle(HttpServerRequest(method, target, headers: HttpHeaders(fields)))
+}
+
+fn hello(_ middleware: any Middleware) -> WebApplication {
+    let app = WebApplication()
+    app.use(middleware)
+    app.get("/") { (context: RequestContext) in "\(context.request.scheme)://\(context.request.authority)" }
+    return app
+}
+
+@test(arguments: [
+    ("example.com", true), ("EXAMPLE.com:8080", true), ("api.example.org", true), ("a.b.example.org", true), ("example.org", false),
+    ("example.com.evil", false), ("[::1]:5000", true), ("[::1", false), ("", false), ("other", false),
+])
+fn hostsAreAllowedByName(_ host: String, _ allowed: Bool) {
+    let options = HostFilteringOptions(allowedHosts: ["example.com", "*.example.org", "[::1]"])
+    expect(options.allows(host) == allowed)
+}
+
+@test
+fn aRequestForAnotherHostIsRefused() async throws {
+    var options = HostFilteringOptions(allowedHosts: ["example.com"])
+    let app = hello(HostFilteringMiddleware(options))
+    expect((await send(app, .get, "/", [HttpField("Host", "example.com")])).status == .ok)
+    let refused = await send(app, .get, "/", [HttpField("Host", "evil.example")])
+    expect(refused.status == .badRequest && !(try await refused.body.text()).contains("evil"))
+    expect((await send(app, .get, "/")).status == .badRequest)
+    options.allowEmptyHosts = true
+    options.includeFailureMessage = true
+    let anyone = hello(HostFilteringMiddleware(options))
+    expect((await send(anyone, .get, "/")).status == .ok)
+    expect((try await (await send(anyone, .get, "/", [HttpField("Host", "evil.example")])).body.text()).contains("evil.example"))
+    expect(HostFilteringOptions(allowedHosts: ["*"]).allows("anything"))
+}
+
+@test
+fn plainRequestsAreRedirectedToHttps() async throws {
+    let app = hello(HttpsRedirectionMiddleware())
+    let moved = await send(app, .post, "/a/b?c=1", [HttpField("Host", "example.com")])
+    expect(moved.status == .temporaryRedirect && moved.headers["Location"] == "https://example.com/a/b?c=1")
+    let ported = hello(HttpsRedirectionMiddleware(status: .permanentRedirect, httpsPort: 8443))
+    let other = await send(ported, .get, "/", [HttpField("Host", "example.com:8080")])
+    expect(other.status == .permanentRedirect && other.headers["Location"] == "https://example.com:8443/")
+    let standard = hello(HttpsRedirectionMiddleware(httpsPort: 443))
+    expect((await send(standard, .get, "/x", [HttpField("Host", "example.com")])).headers["Location"] == "https://example.com/x")
+    // No host: nowhere to send it.
+    expect((await send(app, .get, "/")).status == .ok)
+    let absolute = await app.handle(HttpServerRequest(.get, "http://example.com/abs?q", headers: HttpHeaders([HttpField("Host", "example.com")])))
+    expect(absolute.headers["Location"] == "https://example.com/abs?q")
+}
+
+@test
+fn hstsIsSentOverHttpsAloneAndNotToLoopback() async throws {
+    let app = WebApplication()
+    app.use(ForwardedHeadersMiddleware())
+    var options = HstsOptions()
+    options.maxAge = Duration.days(365)
+    options.includeSubDomains = true
+    app.use(HstsMiddleware(options))
+    app.get("/") { () in "ok" }
+    let secure = await send(app, .get, "/", [HttpField("Host", "example.com"), HttpField("X-Forwarded-Proto", "https")])
+    expect(secure.headers["Strict-Transport-Security"] == "max-age=31536000; includeSubDomains")
+    let local = await send(app, .get, "/", [HttpField("Host", "localhost:5001"), HttpField("X-Forwarded-Proto", "https")])
+    expect(local.headers["Strict-Transport-Security"] == none)
+    expect((await send(app, .get, "/", [HttpField("Host", "example.com")])).headers["Strict-Transport-Security"] == none)
+    let redirect = hello(HttpsRedirectionMiddleware())
+    let https = await redirect.handle(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Host", "example.com")])).replacing(scheme: "https"))
+    expect(https.status == .ok)
+}
+
+@test
+fn forwardedHeadersAreBelievedFromKnownProxiesAlone() async throws {
+    let app = WebApplication()
+    app.use(ForwardedHeadersMiddleware())
+    app.get("/") { (context: RequestContext) in
+        "\(context.request.scheme) \(context.request.connection.remoteAddress.map { "\($0)" } ?? "none") \(context.item("Sable.Web.OriginalScheme", as: String.self) ?? "-")"
+    }
+
+    let forwarded = await send(app, .get, "/", [HttpField("X-Forwarded-For", "198.51.100.1, 203.0.113.9:4711"), HttpField("X-Forwarded-Proto", "https")])
+    expect(try await forwarded.body.text() == "https 203.0.113.9:4711 http")
+    let v6 = await send(app, .get, "/", [HttpField("X-Forwarded-For", "2001:db8::1")])
+    expect(try await v6.body.text() == "http [2001:db8::1]:0 http")
+    let bad = await send(app, .get, "/", [HttpField("X-Forwarded-For", "not an address")])
+    expect(try await bad.body.text() == "http none -")
+    let badProto = await send(app, .get, "/", [HttpField("X-Forwarded-Proto", "gopher")])
+    expect(try await badProto.body.text() == "http none -")
+    // From an address that is no proxy's, nothing is believed.
+    let stranger = HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("X-Forwarded-Proto", "https")]))
+    var connection = stranger.connection
+    connection.remoteAddress = SocketAddress(IpAddress(203, 0, 113, 50), port: 9)
+    let direct = await app.handle(stranger.replacing(connection: connection))
+    expect(try await direct.body.text() == "http 203.0.113.50:9 -")
+}
+
+@test
+fn forwardedHeadersFollowTheChainOfKnownProxies() async throws {
+    var options = ForwardedHeadersOptions()
+    options.forwardLimit = none
+    options.knownNetworks = [try IpNetwork.parse("10.0.0.0/8")]
+    options.forwardHost = true
+    options.allowedHosts = ["example.com"]
+    let middleware = ForwardedHeadersMiddleware(options)
+    let context = RequestContext(HttpServerRequest(.get, "/", headers: HttpHeaders([
+        HttpField("X-Forwarded-For", "203.0.113.9, 10.0.0.2"), HttpField("X-Forwarded-Host", "example.com"), HttpField("Host", "internal"),
+    ])))
+    middleware.apply(context)
+    expect("\(context.request.connection.remoteAddress!)" == "203.0.113.9:0" && context.request.authority == "example.com")
+    expect(context.item("Sable.Web.OriginalHost", as: String.self) == "internal")
+    let spoofed = RequestContext(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("X-Forwarded-Host", "evil.example")])))
+    middleware.apply(spoofed)
+    expect(spoofed.request.authority == "")
+    let limited = RequestContext(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("X-Forwarded-For", "203.0.113.9, 10.0.0.2")])))
+    ForwardedHeadersMiddleware().apply(limited)
+    expect("\(limited.request.connection.remoteAddress!)" == "10.0.0.2:0")
+    expect(options.trusts(try IpAddress.parse("::ffff:10.1.2.3")) && !options.trusts(IpAddress(11, 0, 0, 1)))
+}
+
+fn corsApp() throws -> WebApplication {
+    var anyone = CorsPolicy()
+    anyone.allowAnyOrigin = true
+    anyone.exposedHeaders = ["X-Total"]
+    var partners = CorsPolicy()
+    partners.origins = ["https://partner.example", "https://*.trusted.example"]
+    partners.methods = [.put, .delete]
+    partners.headers = ["X-Requested-With"]
+    partners.allowCredentials = true
+    partners.preflightMaxAge = Duration.minutes(10)
+    let app = WebApplication()
+    app.use(try CorsMiddleware(defaultPolicy: anyone, policies: ["partners": partners]))
+    app.get("/public") { () in "public" }
+    app.map([.put, .options], "/orders") { () in "orders" }.requireCors("partners")
+    app.get("/unknown") { () in "x" }.requireCors("nobody")
+    return app
+}
+
+@test
+fn corsMarksResponsesTheOriginMayRead() async throws {
+    let app = try corsApp()
+    let anyone = await send(app, .get, "/public", [HttpField("Origin", "https://any.example")])
+    expect(anyone.headers["Access-Control-Allow-Origin"] == "*" && anyone.headers["Access-Control-Expose-Headers"] == "X-Total")
+    expect((await send(app, .get, "/public")).headers["Access-Control-Allow-Origin"] == none)
+    let partner = await send(app, .put, "/orders", [HttpField("Origin", "https://a.trusted.example")])
+    expect(partner.headers["Access-Control-Allow-Origin"] == "https://a.trusted.example" && partner.headers["Access-Control-Allow-Credentials"] == "true")
+    expect(partner.headers["Vary"] == "Origin")
+    let stranger = await send(app, .put, "/orders", [HttpField("Origin", "https://trusted.example")])
+    expect(stranger.status == .ok && stranger.headers["Access-Control-Allow-Origin"] == none)
+    expect((await send(app, .get, "/unknown", [HttpField("Origin", "https://a.example")])).headers["Access-Control-Allow-Origin"] == none)
+}
+
+@test
+fn corsAnswersPreflights() async throws {
+    let app = try corsApp()
+    let asked = await send(app, .options, "/orders", [
+        HttpField("Origin", "https://partner.example"), HttpField("Access-Control-Request-Method", "DELETE"),
+        HttpField("Access-Control-Request-Headers", "x-requested-with, content-type"),
+    ])
+    expect(asked.status == .noContent && asked.headers["Access-Control-Allow-Origin"] == "https://partner.example")
+    expect(asked.headers["Access-Control-Allow-Methods"] == "DELETE" && asked.headers["Access-Control-Allow-Headers"] == "x-requested-with, content-type")
+    expect(asked.headers["Access-Control-Max-Age"] == "600")
+    let method = await send(app, .options, "/orders", [HttpField("Origin", "https://partner.example"), HttpField("Access-Control-Request-Method", "PATCH")])
+    expect(method.status == .noContent && method.headers["Access-Control-Allow-Origin"] == none)
+    let header = await send(app, .options, "/orders", [
+        HttpField("Origin", "https://partner.example"), HttpField("Access-Control-Request-Method", "PUT"), HttpField("Access-Control-Request-Headers", "X-Secret"),
+    ])
+    expect(header.headers["Access-Control-Allow-Origin"] == none)
+    let simple = await send(app, .options, "/orders", [HttpField("Origin", "https://partner.example"), HttpField("Access-Control-Request-Method", "GET")])
+    expect(simple.headers["Access-Control-Allow-Methods"] == "GET" && simple.headers["Access-Control-Allow-Headers"] == none)
+    // An OPTIONS that is no preflight is the endpoint's.
+    expect(try await (await send(app, .options, "/orders", [HttpField("Origin", "https://partner.example")])).body.text() == "orders")
+}
+
+@test
+fn corsRefusesAPolicyOfAnyOriginAndCredentials() async throws {
+    var bad = CorsPolicy()
+    bad.allowAnyOrigin = true
+    bad.allowCredentials = true
+    expectThrows(CorsError.InvalidPolicy("default", "a policy that allows credentials must name its origins")) { _ = try CorsMiddleware(defaultPolicy: bad) }
+    _ = expectThrows { _ = try CorsMiddleware(policies: ["bad": bad]) }
+    expect(CorsError.InvalidPolicy("p", "why").description() == "the CORS policy 'p' is not valid: why")
+    var loose = CorsPolicy()
+    loose.allowAnyMethod = true
+    loose.allowAnyHeader = true
+    expect(loose.allows(method: "PATCH") && loose.allows(header: "X-Anything") && !loose.allows(origin: "https://a.example"))
+    let without = try CorsMiddleware()
+    let app = WebApplication()
+    app.use(without)
+    app.get("/") { () in "x" }
+    expect((await send(app, .get, "/", [HttpField("Origin", "https://a.example")])).headers["Vary"] == none)
+}
+
+@test
+fn cookiesSayWhatTheyAre() {
+    var cookie = CookieOptions(name: "c")
+    cookie.domain = "example.com"
+    cookie.maxAge = Duration.hours(1)
+    cookie.httpOnly = false
+    cookie.sameSite = "None"
+    expect(cookie.setCookie("v", secure: false) == "c=v; Path=/; Domain=example.com; Max-Age=3600; Secure; SameSite=None")
+    cookie.sameSite = "Strict"
+    cookie.secure = false
+    expect(cookie.expired(secure: true) == "c=; Path=/; Domain=example.com; Max-Age=0; SameSite=Strict")
+}
+
+fn formApp(_ antiforgery: Antiforgery) -> WebApplication {
+    let app = WebApplication()
+    app.use(AntiforgeryMiddleware(antiforgery))
+    app.get("/form") { (context: RequestContext) -> String in
+        let tokens = antiforgery.tokens(for: context)
+        _ = antiforgery.tokens(for: context)
+        return tokens.requestToken
+    }
+
+    app.post("/form") { (form: FormData) in "got \(form["text"] ?? "")" }
+    app.post("/json") { () in "json" }
+    app.post("/strict") { () in "strict" }.requireAntiforgery()
+    app.post("/api") { () in "api" }.disableAntiforgery()
+    return app
+}
+
+@test
+fn formPostsNeedTheirPagesToken() async throws {
+    let antiforgery = Antiforgery(key: SymmetricKey.random(byteCount: 32))
+    let app = formApp(antiforgery)
+    let page = await send(app, .get, "/form")
+    let setCookie = page.headers["Set-Cookie"]!
+    expect(setCookie.contains("HttpOnly") && setCookie.contains("SameSite=Strict") && !setCookie.contains("Secure"))
+    expect(page.headers.values(for: "Set-Cookie").count == 1)
+    let cookie = setCookie.split(';')[0].toString()
+    let token = try await page.body.text()
+    let form = HttpField("Content-Type", "application/x-www-form-urlencoded")
+    let posted = await send(app, .post, "/form", [form, HttpField("Cookie", cookie)], body: "text=hi&__RequestVerificationToken=\(token)")
+    expect(posted.status == .ok && try await posted.body.text() == "got hi")
+    expect((await send(app, .post, "/form", [form, HttpField("Cookie", cookie)], body: "text=hi")).status == .badRequest)
+    expect((await send(app, .post, "/form", [form], body: "text=hi&__RequestVerificationToken=\(token)")).status == .badRequest)
+    expect((await send(app, .post, "/form", [form, HttpField("Cookie", ".Sable.Antiforgery=short")], body: "__RequestVerificationToken=\(token)")).status == .badRequest)
+    let plain = HttpField("Content-Type", "text/plain")
+    expect((await send(app, .post, "/form", [plain, HttpField("Cookie", cookie)], body: "x")).status == .badRequest)
+    expect((await send(app, .post, "/json", [HttpField("Content-Type", "application/json")], body: "{}")).status == .ok)
+    expect((await send(app, .post, "/strict", [HttpField("Content-Type", "application/json")], body: "{}")).status == .badRequest)
+    expect((await send(app, .post, "/strict", [HttpField("Cookie", cookie), HttpField("RequestVerificationToken", token)])).status == .ok)
+    expect((await send(app, .post, "/api", [form], body: "a=1")).status == .ok)
+    // The page asked again with its cookie keeps it.
+    let again = await send(app, .get, "/form", [HttpField("Cookie", cookie)])
+    expect(again.headers["Set-Cookie"] == none && try await again.body.text() == token)
+    // Another key's token is not this one's.
+    let other = formApp(Antiforgery())
+    expect((await send(other, .post, "/strict", [HttpField("Cookie", cookie), HttpField("RequestVerificationToken", token)])).status == .badRequest)
+}
+
+@test
+fn antiforgeryCookiesAreSecureOverHttps() async throws {
+    let antiforgery = Antiforgery()
+    let context = RequestContext(HttpServerRequest(.get, "/").replacing(scheme: "https"))
+    let tokens = antiforgery.tokens(for: context)
+    expect(context.responseHeaders["Set-Cookie"]!.contains("; Secure") && tokens.formFieldName == "__RequestVerificationToken")
+    expect(tokens.headerName == "RequestVerificationToken" && antiforgery.cookie.name == ".Sable.Antiforgery")
+    let broken = RequestContext(HttpServerRequest(.post, "/", headers: HttpHeaders([
+        HttpField("Cookie", ".Sable.Antiforgery=\(context.item("Sable.Web.AntiforgeryCookie", as: String.self)!)"), HttpField("Content-Type", "multipart/form-data"),
+    ]), body: HttpBody(text: "not multipart")))
+    expect((try? await antiforgery.isValid(broken)) != true)
+}

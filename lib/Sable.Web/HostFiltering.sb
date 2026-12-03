@@ -1,0 +1,115 @@
+module Sable.Web
+
+import Sable.Net.Http
+import Sable.Validation
+import Sable.Web.Server
+
+/// The hosts an application answers for: ASP.NET Core's
+/// `HostFilteringOptions`. A host is a name ("example.com", compared
+/// without case), a name under a domain ("*.example.com", not the domain
+/// itself), or "*" (any, which turns the filter off: never in production
+/// behind a proxy that passes `Host` on unchecked).
+///
+/// Secure defaults: no host is allowed until some are named, a request
+/// with no `Host` is refused, and the refusal says nothing of what is
+/// allowed.
+///
+/// ```sable
+/// let options = HostFilteringOptions(allowedHosts: ["example.com", "*.example.org"])
+/// assert(options.allows("Example.COM:8443") && options.allows("api.example.org"))
+/// assert(!options.allows("example.org") && !options.allows("evil.example.com.attacker"))
+/// assert(!options.allows(""))
+/// ```
+@derive(Equatable, Debug)
+public struct HostFilteringOptions: Sendable {
+    /// The hosts allowed; none allows nothing.
+    public var allowedHosts: String[>..]
+
+    /// Whether a request with no `Host` (HTTP/1.0) is answered.
+    public var allowEmptyHosts: Bool = false
+
+    /// Whether a refused request is told what was refused, in its
+    /// problem's detail; never in production.
+    public var includeFailureMessage: Bool = false
+
+    public init(allowedHosts: String[>..] = []) {
+        self.allowedHosts = allowedHosts
+    }
+
+    /// Whether a request whose `Host` (or `:authority`) is the text is
+    /// answered: its port is not compared.
+    public fn allows(_ authority: String) -> Bool {
+        let host = HostFilteringOptions.hostOf(authority)
+        if host.isEmpty {
+            return allowEmptyHosts
+        }
+
+        for allowed in allowedHosts {
+            let pattern = allowed.asciiLowercased()
+            if pattern == "*" || pattern == host {
+                return true
+            }
+
+            if pattern.hasPrefix("*.") {
+                let domain = String.fromUtf8Lossy(pattern.utf8Bytes()[1...])
+                if host.hasSuffix(domain) && host.utf8Bytes().count > domain.utf8Bytes().count {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// The host of an authority, lowercased: "[::1]:80" is "[::1]".
+    static fn hostOf(_ authority: String) -> String {
+        let bytes = authority.trimmed().toString().asciiLowercased().utf8Bytes()
+        if !bytes.isEmpty && bytes[0] == 0x5B {
+            var i = 0
+            while i < bytes.count && bytes[i] != 0x5D {
+                i += 1
+            }
+
+            return String.fromUtf8Lossy(bytes[0..<(i + 1 < bytes.count ? i + 1 : bytes.count)])
+        }
+
+        var i = 0
+        while i < bytes.count && bytes[i] != 0x3A {
+            i += 1
+        }
+
+        return String.fromUtf8Lossy(bytes[0..<i])
+    }
+}
+
+/// The middleware that answers only requests for the hosts it allows,
+/// others 400: ASP.NET Core's `HostFilteringMiddleware`. It is a guard
+/// against a `Host` that makes links, redirects or cache keys to someone
+/// else's site. Put it first.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.use(HostFilteringMiddleware(HostFilteringOptions(allowedHosts: ["example.com"])))
+/// app.get("/") { () in "hello" }
+/// let good = await app.handle(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Host", "example.com")])))
+/// let bad = await app.handle(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Host", "attacker.example")])))
+/// assert(good.status == .ok && bad.status == .badRequest)
+/// ```
+@immutable
+public final class HostFilteringMiddleware: Middleware {
+    public let options: HostFilteringOptions
+
+    public init(_ options: HostFilteringOptions) {
+        self.options = options
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let authority = context.request.authority
+        if options.allows(authority) {
+            return try await next.run(context)
+        }
+
+        let detail: String? = options.includeFailureMessage ? "the host '\(authority)' is not allowed" : none
+        return try ProblemDetails.of(.badRequest, detail: detail).response(in: context)
+    }
+}

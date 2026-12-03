@@ -873,6 +873,17 @@ public sealed class SilParser {
             return new OpaqueType(parameter);
         }
 
+        // '@flags("ShaderStage", U32)': a '@flags' enum, as its metadata knows it.
+        if (Current is { Kind: TokenKind.Global, Text: "flags" }) {
+            Next();
+            Expect("(");
+            var flagsName = Expect(TokenKind.String, "a '@flags' enum's name").Text;
+            Expect(",");
+            var raw = ParseTypeBody();
+            Expect(")");
+            return new FlagsType(flagsName, raw);
+        }
+
         if (Current is { Kind: TokenKind.Global, Text: "thick" }) {
             Next();
             return ParseTypeBody() is FunctionType signature

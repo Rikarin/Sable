@@ -173,7 +173,7 @@ sealed class Specialiser(SilModule module, bool forSize) {
         for (var i = 0; i < roles.Length; i++) {
             switch (roles[i]) {
                 case Role.Metadata:
-                    if (KnownMetadata(arguments[i]) is not { } type) {
+                    if (KnownType(arguments[i]) is not { } type) {
                         return null;
                     }
 
@@ -194,11 +194,17 @@ sealed class Specialiser(SilModule module, bool forSize) {
         return new(generic, roles, types, tables, key.Append('>').ToString());
     }
 
-    /// <summary>The type a metadata value is known to be, here: a constant, or one made from constants.</summary>
-    internal SilType? KnownMetadata(SilValue value) =>
+    /// <summary>
+    ///     The type a metadata value is known to be, here, as a value of it is
+    ///     held: a <c>@flags</c> enum's, its integer (<see cref="FlagsType.Stored" />).
+    /// </summary>
+    internal SilType? KnownMetadata(SilValue value) => KnownType(value) is { } type ? FlagsType.Stored(type) : null;
+
+    /// <summary>The type a metadata value is known to be, here — a constant, or one made from constants — a <c>@flags</c> enum's its own.</summary>
+    internal SilType? KnownType(SilValue value) =>
         value switch {
             MetadataInst { Described: var described } when !SilType.MentionsOpaque(described) => described,
-            BuiltinInst { Name: "metadata_array", Operands: [var element] } => KnownMetadata(element) is { } known ? new ArrayType(known) : null,
+            BuiltinInst { Name: "metadata_array", Operands: [var element] } => KnownType(element) is { } known ? new ArrayType(known) : null,
             BuiltinInst { Name: var name, Operands: [var table] } when name.StartsWith("witness_associated:", StringComparison.Ordinal)
                 => KnownTable(table) is { } known && int.Parse(name["witness_associated:".Length..], System.Globalization.CultureInfo.InvariantCulture) is var index
                                                   && index < known.AssociatedTypes.Count
@@ -214,7 +220,7 @@ sealed class Specialiser(SilModule module, bool forSize) {
         }
 
         if (name.StartsWith("witness_table_known:", StringComparison.Ordinal) || name.StartsWith("witness_table:", StringComparison.Ordinal)) {
-            return KnownMetadata(operand) is { } type ? module.FindWitnessTable(type, name[(name.IndexOf(':') + 1)..]) : null;
+            return KnownType(operand) is { } type ? module.FindWitnessTable(type, name[(name.IndexOf(':') + 1)..]) : null;
         }
 
         if (name.StartsWith("witness_base:", StringComparison.Ordinal) && KnownTable(operand) is { } refining) {
@@ -1445,7 +1451,7 @@ sealed partial class SpecialisedCopy(Specialiser specialiser, Specialiser.Plan p
 
         // 'T.self == Int.self', of a T known here.
         if (callee is FunctionRefInst { Function: "Sable.Core.Type.==" } && arguments is [var left, var right]
-            && specialiser.KnownMetadata(left) is { } leftType && specialiser.KnownMetadata(right) is { } rightType) {
+            && specialiser.KnownType(left) is { } leftType && specialiser.KnownType(right) is { } rightType) {
             Map(call, Emit(new IntegerLiteralInst(SilType.Bool, leftType == rightType ? 1 : 0), call));
             return;
         }
@@ -1549,11 +1555,14 @@ sealed partial class SpecialisedCopy(Specialiser specialiser, Specialiser.Plan p
     /// </summary>
     void Boxing(BuiltinInst builtin, Dictionary<string, (SilType Type, string Function)> made, bool takes) {
         var value = Value(builtin.Operands[0]);
-        if (!made.TryGetValue(value.Type.ToString(), out var helper)) {
-            throw new Refused($"{builtin.Name} of {value.Type}, which has no function to do it");
+
+        // A '@flags' enum's value is its integer: its metadata says which it is.
+        var type = builtin.Operands.Count > 1 && specialiser.KnownType(Value(builtin.Operands[1])) is FlagsType flags && flags.Raw == value.Type ? flags : value.Type;
+        if (!made.TryGetValue(type.ToString(), out var helper)) {
+            throw new Refused($"{builtin.Name} of {type}, which has no function to do it");
         }
 
-        var copy = CopyOf(helper.Function, [value, Emit(new MetadataInst(value.Type), builtin)], false, out var passed, out _);
+        var copy = CopyOf(helper.Function, [value, Emit(new MetadataInst(type), builtin)], false, out var passed, out _);
         var apply = Emit(new ApplyInst(Emit(new FunctionRefInst(copy.Name, copy.Type), builtin), copy.Type.Result, [..passed]), builtin);
         if (takes && !value.Type.IsTrivial) {
             Emit(new DestroyValueInst(value), builtin);
@@ -1638,7 +1647,7 @@ sealed partial class SpecialisedCopy(Specialiser specialiser, Specialiser.Plan p
                 Map(builtin, Emit(new MetadataInst(new ArrayType(element)), builtin));
                 return;
 
-            case "metadata_equal" when specialiser.KnownMetadata(operands[0]) is { } a && specialiser.KnownMetadata(operands[1]) is { } b:
+            case "metadata_equal" when specialiser.KnownType(operands[0]) is { } a && specialiser.KnownType(operands[1]) is { } b:
                 Map(builtin, Emit(new IntegerLiteralInst(SilType.Bool, a == b ? 1 : 0), builtin));
                 return;
 
@@ -1754,7 +1763,7 @@ sealed partial class SpecialisedCopy(Specialiser specialiser, Specialiser.Plan p
         }
 
         return type switch {
-            OpaqueType opaque => Associated(opaque.Name) ?? throw new Refused($"no type for {opaque}"),
+            OpaqueType opaque => FlagsType.Stored(Associated(opaque.Name) ?? throw new Refused($"no type for {opaque}")),
             ArrayType array => new ArrayType(Substitute(array.Element)),
             SliceType slice => new SliceType(Substitute(slice.Element)),
             AddressType address => SilType.Address(Substitute(address.Pointee)),
@@ -1804,7 +1813,7 @@ sealed partial class SpecialisedCopy(Specialiser specialiser, Specialiser.Plan p
     /// </summary>
     SilType SubstituteNominal(NominalType nominal) {
         var name = OpaqueInName().Replace(nominal.Name,
-            match => Associated(match.Groups[1].Value) is { } type ? SilGen.Sanitise(type.ToString()) : throw new Refused($"no type for {match.Value} in {nominal}"));
+            match => Associated(match.Groups[1].Value) is { } type ? SilGen.Sanitise(FlagsType.Stored(type).ToString()) : throw new Refused($"no type for {match.Value} in {nominal}"));
         if (_substituted.TryGetValue(name, out var made)) {
             return made;
         }

@@ -160,6 +160,15 @@ public sealed class TypeMetadata {
     public static TypeMetadata Of(SilType type) => (TypeLayout.PointerBytes == 4 ? Cache32 : Cache).GetValue(type, Describe);
 
     static TypeMetadata Describe(SilType type) {
+        // A '@flags' enum: laid out, copied and kept as its integer, but named, and so told apart, as itself.
+        if (type is FlagsType flagsEnum) {
+            var raw = Of(flagsEnum.Raw);
+            return new TypeMetadata(type) {
+                Kind = raw.Kind, Name = flagsEnum.Name, Size = raw.Size, Alignment = raw.Alignment, Stride = raw.Stride,
+                Flags = raw.Flags, Witnesses = raw.Witnesses, AllFields = raw.AllFields, Arguments = raw.Arguments,
+            };
+        }
+
         var kind = KindOf(type);
         var noncopyable = type is NominalType { IsNoncopyable: true };
         var deinit = type is StructType { Deinit: not null } || type is ClassType classType && Deinits(classType);

@@ -277,6 +277,34 @@ public sealed class ScalarType(string name, bool trivial = true) : SilType {
 }
 
 /// <summary>
+///     <c>@flags("ShaderStage", U32)</c>: a <c>@flags</c> enum, as its
+///     metadata and its witness tables know it (#506). Its values are the
+///     integer it is (<see cref="Stored" />), but its metadata, its tables and
+///     its describer are its own, so that code given one writes it out as the
+///     enum does, and code given the integer as a number. The type of a
+///     metadata and a table's conformer, never of a value.
+/// </summary>
+public sealed class FlagsType(string name, SilType raw) : SilType {
+    /// <summary>The enum's name, as a value's type names it.</summary>
+    public string Name { get; } = name;
+
+    /// <summary>The integer its values are.</summary>
+    public SilType Raw { get; } = raw;
+
+    public override bool IsTrivial => true;
+    public override string ToString() => $"@flags(\"{Name}\", {Raw})";
+
+    /// <summary>What a value of the type is held as: a <c>@flags</c> enum's integer, an array of them an array of it; any other type itself.</summary>
+    public static SilType Stored(SilType type) =>
+        type switch {
+            FlagsType flags => flags.Raw,
+            ArrayType { Element: FlagsType flags } => new ArrayType(flags.Raw),
+            SliceType { Element: FlagsType flags } => new SliceType(flags.Raw),
+            _ => type,
+        };
+}
+
+/// <summary>
 ///     <c>[T]</c>: a growable array with value semantics — a reference to a
 ///     counted buffer, copied on write when shared. The empty array is no
 ///     buffer at all.
@@ -2156,7 +2184,12 @@ public sealed class SilModule {
     ///     declarations alone, so every unit of a program writes the same.
     /// </summary>
     public List<(string Protocol, SilWitnessTable? Witnesses)> ConformancesOf(SilType type) {
-        var declared = type is NominalType nominal ? nominal.Conformances : PrimitiveConformances.GetValueOrDefault(type.ToString()) ?? [];
+        // A '@flags' enum's: the tables made for it, which are its own, not its integer's.
+        var declared = type switch {
+            NominalType nominal => nominal.Conformances,
+            FlagsType => [.._witnessTableList.Where(t => t.Conformer == type && !t.IsTemplate).Select(static t => t.Protocol)],
+            _ => PrimitiveConformances.GetValueOrDefault(type.ToString()) ?? [],
+        };
         return [..declared.Distinct(StringComparer.Ordinal).Select(p => (p, FindWitnessTable(type, p)))];
     }
 

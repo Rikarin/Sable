@@ -76,11 +76,11 @@ public sealed partial class SilGen {
             }
 
             if (describes) {
-                Describer(conformer, value, at);
+                Describer(conformer, MetadataType(conformer, value), at);
             }
 
             if (boxes) {
-                Boxer(value);
+                Boxer(MetadataType(conformer, value));
             }
         }
     }
@@ -91,16 +91,18 @@ public sealed partial class SilGen {
     ///     metadata that copies it into the box an existential keeps a value of
     ///     its type in (<see cref="ExistentialBox" />). Made where the type is
     ///     known, for each type an opened call may erase a result of, and
-    ///     registered with the runtime as a describer is.
+    ///     registered with the runtime as a describer is, by the type of the
+    ///     metadata it is found by — a <c>@flags</c> enum's its own.
     /// </summary>
-    internal void Boxer(SilType value) {
-        if (SilType.MentionsOpaque(value) || _module.Boxers.ContainsKey(value.ToString())) {
+    internal void Boxer(SilType described) {
+        if (SilType.MentionsOpaque(described) || _module.Boxers.ContainsKey(described.ToString())) {
             return;
         }
 
+        var value = FlagsType.Stored(described);
         var root = ExistentialBoxRoot();
         var box = ExistentialBox(value);
-        var name = $"$boxer${Sanitise(value.ToString())}";
+        var name = $"$boxer${Sanitise(described.ToString())}";
         var opaque = new OpaqueType("E");
         var function = new SilFunction(name, new FunctionType([opaque, SilType.Metadata], root));
         function.ParameterNames.AddRange(["$value", "$metadata.E"]);
@@ -115,7 +117,7 @@ public sealed partial class SilGen {
         block.Append(new DestroyValueInst(made));
         block.Append(new ReturnInst(own));
         _module.Add(function);
-        _module.Boxers[value.ToString()] = (value, name);
+        _module.Boxers[described.ToString()] = (described, name);
     }
 
     /// <summary>

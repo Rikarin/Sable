@@ -849,10 +849,10 @@ public sealed partial class SilGen {
             }
 
             if (DescribesValues(symbol)) {
-                Describer(given, lowered, at, DebugDescribesValues(symbol));
+                Describer(given, MetadataType(given, lowered), at, DebugDescribesValues(symbol));
             }
 
-            hidden.Add(lowered);
+            hidden.Add(MetadataType(given, lowered));
         }
 
         if (UnspecialisedInstance(symbol, shape, at) is not var (generic, genericType)) {
@@ -2699,7 +2699,7 @@ public sealed partial class SilGen {
             foreach (var each in closure) {
                 foreach (var associated in each.AssociatedTypes) {
                     if ((described || debugDescribed) && AssociatedBinding(concrete, associated) is { } read && Lower(read) is { } lowered && !SilType.MentionsOpaque(lowered)) {
-                        Describer(read, lowered, at, debugDescribed);
+                        Describer(read, MetadataType(read, lowered), at, debugDescribed);
                     }
 
                     if (AssociatedBinding(concrete, associated) is not { } bound || bound is not (NamedTypeSymbol or ArrayTypeSymbol or OptionalTypeSymbol)) {
@@ -2743,9 +2743,10 @@ public sealed partial class SilGen {
         foreach (var associated in protocol.OriginalDefinition.AssociatedTypes) {
             // Each in its place, which unspecialised code reads it from: one
             // the conformance does not bind, or binds to Never, as '()'.
-            var lowered = AssociatedBinding(concrete, associated) is { } bound ? Lower(bound) : null;
+            var bound = AssociatedBinding(concrete, associated);
+            var lowered = bound is not null ? Lower(bound) : null;
             var index = table.AssociatedTypes.Count;
-            table.AssociatedTypes.Add((associated.Name, lowered ?? SilType.Unit));
+            table.AssociatedTypes.Add((associated.Name, lowered is null ? SilType.Unit : MetadataType(bound!, lowered)));
             if (lowered is null) {
                 continue;
             }
@@ -2782,7 +2783,7 @@ public sealed partial class SilGen {
         var requirement = (FunctionSymbol)member;
         // By its place in the table: operators sanitise alike (+ and - both to $).
         var index = GenericRequirements(protocol).FindIndex(r => ReferenceEquals(r.Member, requirement));
-        var name = template?.Name ?? $"$generic$witness${Sanitise(value.ToString())}${Sanitise(TableName(concrete, protocol))}${index}${(requirement.Name.All(char.IsLetterOrDigit) ? requirement.Name : "op")}";
+        var name = template?.Name ?? $"$generic$witness${InstanceArgument(concrete, value)}${Sanitise(TableName(concrete, protocol))}${index}${(requirement.Name.All(char.IsLetterOrDigit) ? requirement.Name : "op")}";
 
         // A template's witness is compiled once for the generic type: given its arguments' metadata and tables, as hidden parameters.
         if (template is { } compiledOnce && _module.Find(name) is null) {
@@ -2938,7 +2939,7 @@ public sealed partial class SilGen {
     /// </summary>
     string? GenericGetter(TypeSymbol concrete, SilType value, NamedTypeSymbol protocol, FieldSymbol field, FunctionType type, SyntaxNode at, (string Name, GenericShape Shape)? template = null, NamedTypeSymbol? definition = null) {
         var index = GenericRequirements(protocol).FindIndex(r => ReferenceEquals(r.Member, field));
-        var name = template?.Name ?? $"$generic$witness${Sanitise(value.ToString())}${Sanitise(TableName(concrete, protocol))}${index}${field.Name}";
+        var name = template?.Name ?? $"$generic$witness${InstanceArgument(concrete, value)}${Sanitise(TableName(concrete, protocol))}${index}${field.Name}";
         if (_module.Find(name) is not null) {
             return name;
         }
@@ -3325,7 +3326,9 @@ public sealed partial class SilGen {
     ///     interpolation in code that knows the type would
     ///     (<c>generic_describe</c>): a function given the value and its
     ///     metadata. Made the first time code that knows the type hands its
-    ///     metadata to unspecialised code.
+    ///     metadata to unspecialised code: <paramref name="value" /> is the
+    ///     type of that metadata, which the describer is found by — a
+    ///     <c>@flags</c> enum's its own (<see cref="MetadataType" />).
     /// </summary>
     internal void Describer(TypeSymbol type, SilType value, SyntaxNode at, bool debug = false) {
         if (PrintSymbol() is not { } print || print.DeclaringSyntax.FirstOrDefault() is not { } syntax || SourceOf(syntax) is not { } source) {
@@ -3719,7 +3722,7 @@ public sealed partial class SilGen {
                 generator.Given(local, lowered, declared);
             }
 
-            return Emit(new MetadataInst(lowered));
+            return Emit(new MetadataInst(generator.MetadataType(type, lowered)));
         }
 
         /// <summary>The type parameter of this function a requirement's call is on, as Self, or an associated type read through one; null for a call on anything else.</summary>
@@ -4699,7 +4702,7 @@ public sealed partial class SilGen {
                 }
 
                 if (!IsOpaqueHere(given) && LowerType(given) is { } lowered && !SilType.MentionsOpaque(lowered) && (callee is null || generator.DescribesValues(callee))) {
-                    generator.Describer(given, lowered, at, callee is null || generator.DebugDescribesValues(callee));
+                    generator.Describer(given, generator.MetadataType(given, lowered), at, callee is null || generator.DebugDescribesValues(callee));
                 }
 
                 // An existential a callee is given the type of, 'resolve((any P).self)', may be cast to there.

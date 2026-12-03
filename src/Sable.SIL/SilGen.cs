@@ -1609,7 +1609,7 @@ public sealed partial class SilGen {
                 return null;
             }
 
-            arguments.Add(Sanitise(lowered.ToString()));
+            arguments.Add(InstanceArgument(argument, lowered));
         }
 
         var name = $"{baseName}$of${string.Join("$", arguments)}";
@@ -4567,7 +4567,7 @@ public sealed partial class SilGen {
             // The existential of Q a box of the type is: the box, the type's
             // metadata, and its tables — constants where the type is known.
             SilValue Witnessed(SilBlock at, SilValue own) {
-                var metadata = at.Append(new MetadataInst(value));
+                var metadata = at.Append(new MetadataInst(MetadataType(candidate, value)));
                 var tables = LayoutProtocols(layout!).Select(p => at.Append(new BuiltinInst($"witness_table_known:{TableName(candidate, p)}", SilType.WitnessTable, metadata)));
                 return at.Append(new StructInst(layout!, [own, metadata, ..tables]));
             }
@@ -4753,6 +4753,44 @@ public sealed partial class SilGen {
         };
     }
 
+    /// <summary>
+    ///     The type a metadata of the type is of: a <c>@flags</c> enum's its own
+    ///     (<see cref="FlagsType" />), though its values are its integer, so
+    ///     that unspecialised code given it does not write it out as a number,
+    ///     nor a number as one of its cases (#506); any other type's, the type
+    ///     it lowers to.
+    /// </summary>
+    internal SilType MetadataType(TypeSymbol type, SilType lowered) =>
+        (type, lowered) switch {
+            (NamedTypeSymbol { TypeKind: TypeKind.Enum, IsFlags: true } flags, _) => new FlagsType(TypeName(flags), lowered),
+
+            // An array of them, whose tables are of its elements' too.
+            (ArrayTypeSymbol { ElementType: var element }, ArrayType array) when MetadataType(element, array.Element) is FlagsType of => new ArrayType(of),
+            (ArrayTypeSymbol { ElementType: var element }, SliceType slice) when MetadataType(element, slice.Element) is FlagsType of => new SliceType(of),
+            _ => lowered,
+        };
+
+    /// <summary>
+    ///     A type argument as an instance's name says it: the type it lowers to,
+    ///     but a <c>@flags</c> enum, or a type with one in it, as itself — so
+    ///     that <c>show&lt;ShaderStage&gt;</c> is not <c>show&lt;U32&gt;</c>,
+    ///     whose values are the same integers but are written out otherwise (#506).
+    /// </summary>
+    string InstanceArgument(TypeSymbol argument, SilType lowered) {
+        var text = MetadataType(argument, lowered).ToString();
+        return Sanitise(argument is not NamedTypeSymbol { IsFlags: true } && MentionsFlags(argument) ? $"{text}$flags${argument.ToDisplayString()}" : text);
+    }
+
+    /// <summary>Whether a <c>@flags</c> enum is the type, or among its arguments, its element or what it wraps.</summary>
+    static bool MentionsFlags(TypeSymbol type) =>
+        type switch {
+            NamedTypeSymbol { TypeKind: TypeKind.Enum, IsFlags: true } => true,
+            NamedTypeSymbol named => named.TypeArguments.Any(MentionsFlags),
+            ArrayTypeSymbol array => MentionsFlags(array.ElementType),
+            OptionalTypeSymbol optional => MentionsFlags(optional.UnderlyingType),
+            _ => false,
+        };
+
     /// <summary><c>M.Point</c>; a constructed type adds its arguments: <c>M.Box$of$Int</c>.</summary>
     string TypeName(NamedTypeSymbol type) {
         var name = QualifiedName(type);
@@ -4760,8 +4798,8 @@ public sealed partial class SilGen {
             return name;
         }
 
-        var arguments = type.TypeArguments.Select(a => Lower(a)?.ToString() ?? a.ToDisplayString());
-        return $"{name}$of${string.Join("$", arguments.Select(Sanitise))}";
+        var arguments = type.TypeArguments.Select(a => Lower(a) is { } lowered ? InstanceArgument(a, lowered) : Sanitise(a.ToDisplayString()));
+        return $"{name}$of${string.Join("$", arguments)}";
     }
 
     /// <summary>
@@ -13048,7 +13086,7 @@ public sealed partial class SilGen {
         ///     here, where the type is known. Takes <paramref name="held" />.
         /// </summary>
         SilValue? Existential(StructType layout, TypeSymbol concrete, SilType value, SilValue held, BoundNode at) {
-            var metadata = Emit(new MetadataInst(value));
+            var metadata = Emit(new MetadataInst(generator.MetadataType(concrete, value)));
             var tables = new List<SilValue>();
             foreach (var protocol in generator.LayoutProtocols(layout)) {
                 var table = generator.WitnessTable(concrete, value, protocol, at.Syntax);

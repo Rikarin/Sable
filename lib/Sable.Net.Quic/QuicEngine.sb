@@ -101,7 +101,20 @@ public struct QuicEngine: Sendable {
 
     /// The Source Connection ID of the server's Retry, if there was one.
     var retrySource: U8[>..]? = none
-    var retryToken: U8[>..] = []
+
+    /// The token a client's Initial packets carry: a Retry's, or one a
+    /// server gave before in NEW_TOKEN.
+    var initialToken: U8[>..] = []
+
+    /// Where a client keeps the tokens NEW_TOKEN gives, and the server they
+    /// are of, "host:port".
+    var tokenCache: QuicTokenCache? = none
+    var tokenServer: String = ""
+
+    /// Whether a server gives its client a token for next time, and owes
+    /// it.
+    var issuesTokens: Bool = false
+    var newTokenPending: Bool = false
 
     /// The Source Connection ID of the peer's first packet.
     var initialPeerSource: U8[>..]? = none
@@ -223,6 +236,12 @@ public struct QuicEngine: Sendable {
         localIds = [LocalConnectionId(sequence: 0, id: source, token: SecureRandom.bytes(16))]
         nextLocalSequence = 1
         peerIds = [PeerConnectionId(sequence: 0, id: destination, token: none)]
+        tokenCache = options.tokenCache
+        tokenServer = host + ":" + "\(address.port)"
+        if let cache = tokenCache, let token = cache.take(server: tokenServer) {
+            initialToken = token
+        }
+
         spaces[0].readKeys = QuicPacketKeys.initial(connectionId: destination, client: false)
         spaces[0].writeKeys = QuicPacketKeys.initial(connectionId: destination, client: true)
         do {
@@ -236,8 +255,11 @@ public struct QuicEngine: Sendable {
     /// none if it begins none, an Initial packet of version 1 at least 1200
     /// bytes long. The datagram is received. Its Destination Connection ID
     /// is the one the Initial keys are of; a listener that sent a Retry
-    /// says which the client used first, and what the Retry's source was.
-    public static fn accepting(_ datagram: U8[:], from address: SocketAddress, options: QuicListenerOptions, now: Instant, originalDestination: U8[>..]? = none, retrySource: U8[>..]? = none, resetKey: SymmetricKey? = none) -> QuicEngine? {
+    /// says which the client used first, and what the Retry's source was,
+    /// or that a token of NEW_TOKEN's validated the client's address. With
+    /// the listener's key, stateless reset tokens are made of it, and so are
+    /// the tokens the client is given for next time.
+    public static fn accepting(_ datagram: U8[:], from address: SocketAddress, options: QuicListenerOptions, now: Instant, originalDestination: U8[>..]? = none, retrySource: U8[>..]? = none, resetKey: SymmetricKey? = none, addressValidated: Bool = false) -> QuicEngine? {
         guard let header = QuicPacketHeader.parse(datagram, at: 0, idLength: QuicEngine.idLength) else {
             return none
         }
@@ -246,12 +268,12 @@ public struct QuicEngine: Sendable {
             return none
         }
 
-        var engine = QuicEngine(server: options, address: address, destination: header.destination, originalDestination: originalDestination ?? header.destination, retrySource: retrySource, resetKey: resetKey, now: now)
+        var engine = QuicEngine(server: options, address: address, destination: header.destination, originalDestination: originalDestination ?? header.destination, retrySource: retrySource, resetKey: resetKey, validated: addressValidated, now: now)
         engine.receive(datagram, from: address, now: now)
         return engine
     }
 
-    init(server options: QuicListenerOptions, address: SocketAddress, destination: U8[:], originalDestination: U8[:], retrySource: U8[>..]?, resetKey: SymmetricKey?, now: Instant) {
+    init(server options: QuicListenerOptions, address: SocketAddress, destination: U8[:], originalDestination: U8[:], retrySource: U8[>..]?, resetKey: SymmetricKey?, validated: Bool, now: Instant) {
         let source = SecureRandom.bytes(QuicEngine.idLength)
         let token = QuicEngine.resetToken(source, key: resetKey)
         var parameters = QuicEngine.parameters(options.connection, source: source)
@@ -262,8 +284,10 @@ public struct QuicEngine: Sendable {
         self.init(isClient: false, remote: address, options: options.connection, resetKey: resetKey, tls: .Server(tls), originalDestination: originalDestination, now: now)
         self.retrySource = retrySource
         // A client that came back with a Retry's token has its address
-        // validated (RFC 9000 §8.1.2).
-        addressValidated = retrySource != none
+        // validated (RFC 9000 §8.1.2), as has one with a token of
+        // NEW_TOKEN's.
+        addressValidated = retrySource != none || validated
+        issuesTokens = resetKey != none && options.issuesTokens
         localIds = [LocalConnectionId(sequence: 0, id: source, token: token)]
         nextLocalSequence = 1
         spaces[0].readKeys = QuicPacketKeys.initial(connectionId: destination, client: true)

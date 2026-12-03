@@ -5,6 +5,7 @@ module QuicSupport
 // against each other with a clock of the test's own, losing the datagrams
 // a test asks to lose.
 
+import Sable.Concurrency
 import Sable.Crypto
 import Sable.Crypto.X509
 import Sable.Net
@@ -214,15 +215,16 @@ public fn same(_ error: QuicError?, _ expected: QuicError) -> Bool {
 
 /// A client's Initial packet to the Destination Connection ID, from the
 /// source, its payload the frames after as much PADDING as makes the
-/// datagram 1200 bytes: protected as RFC 9001 says, as a client's first
-/// datagram is.
-public fn initialDatagram(destination: U8[>..], source: U8[>..], frames: U8[>..], number: Int = 0) -> U8[>..] {
+/// datagram 1200 bytes, the token in its header: protected as RFC 9001
+/// says, as a client's first datagram is.
+public fn initialDatagram(destination: U8[>..], source: U8[>..], frames: U8[>..], number: Int = 0, token: U8[>..] = []) -> U8[>..] {
     let keys = QuicPacketKeys.initial(connectionId: destination, client: true)
     var header: U8[>..] = [0xC3, 0, 0, 0, 1, U8(destination.count)]
     header.append(contentsOf: destination)
     header.append(U8(source.count))
     header.append(contentsOf: source)
-    header.append(0)
+    QuicVarint.append(token.count, to: &header)
+    header.append(contentsOf: token)
     let room = 1200 - header.count - 2 - 4 - 16
     var payload: U8[>..] = []
     if room > frames.count {
@@ -242,4 +244,23 @@ public fn joined(_ a: U8[>..], _ b: U8[>..]) -> U8[>..] {
     var all = a
     all.append(contentsOf: b)
     return all
+}
+
+/// A datagram sent from a socket of the test's to the listener, and the
+/// answer, if one comes within a second, a few times over.
+public fn ask(_ listener: QuicListener, _ bytes: U8[>..]) async throws -> U8[>..]? {
+    let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    defer {
+        socket.close()
+    }
+
+    for _ in 0..<5 {
+        try await socket.send(bytes, to: listener.localAddress)
+        let answer = await Task.limited(nanoseconds: Duration.seconds(1).totalNanoseconds) { try! await socket.receive(upTo: 2048) }
+        if let datagram = answer {
+            return datagram.bytes
+        }
+    }
+
+    return none
 }

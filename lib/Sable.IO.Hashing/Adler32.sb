@@ -2,7 +2,7 @@ module Sable.IO.Hashing
 
 /// Adler-32, zlib's checksum (RFC 1950): two sums of the bytes modulo 65521,
 /// the second of the first's running values. Thirty-two bytes a step, in
-/// vectors.
+/// vectors, with AVX2 where the processor has it.
 ///
 /// ```sable
 /// assert(Adler32.hash("Wikipedia".utf8Bytes()) == 0x11E60398)
@@ -50,42 +50,8 @@ public struct Adler32: NonCryptographicHash {
     /// The bytes at an address, after those already given: for the library's
     /// codecs, which work in memory of their own.
     package unsafe mutating fn update(at address: Int, count: Int) {
-        var a = low
-        var b = high
-        var at = address
-        var left = count
-        while left > 0 {
-            // As many as cannot overflow: 5552 is the most, a multiple of 16.
-            let run = left < 5536 ? left : 5536
-            left = left &- run
-            let whole = run & ~31
-            if whole > 0 {
-                let (sum, weighted) = adlerBlocks(at, whole)
-                b = b &+ (whole unchecked as U32) &* a &+ weighted
-                a = a &+ sum
-                at = at &+ whole
-            }
-
-            var rest = run &- whole
-            if rest >= 16 {
-                let (sum, weighted) = adlerSixteen(at)
-                b = b &+ 16 &* a &+ weighted
-                a = a &+ sum
-                at = at &+ 16
-                rest = rest &- 16
-            }
-
-            while rest > 0 {
-                a = a &+ (load8(at) unchecked as U32)
-                b = b &+ a
-                at = at &+ 1
-                rest = rest &- 1
-            }
-
-            a = a % 65521
-            b = b % 65521
-        }
-
+        // A few bytes are summed where they are: choosing costs more than AVX2 saves.
+        let (a, b) = count < 128 ? adlerSums(low, high, address, count) : adlerUpdate(low, high, address, count)
         low = a
         high = b
     }
@@ -98,6 +64,53 @@ public struct Adler32: NonCryptographicHash {
     /// The checksum as four bytes, the most significant first, as zlib
     /// stores it.
     public fn hashBytes() -> U8[>..] => value.bigEndianBytes()
+}
+
+/// The two sums after the bytes at an address, compiled for AVX2 as well,
+/// where a step's 32 sixteen-bit lanes are two registers rather than four.
+@vectorised
+unsafe fn adlerUpdate(_ low: U32, _ high: U32, _ address: Int, _ count: Int) -> (U32, U32) => adlerSums(low, high, address, count)
+
+/// The two sums after the bytes at an address.
+@inline(always)
+unsafe fn adlerSums(_ low: U32, _ high: U32, _ address: Int, _ count: Int) -> (U32, U32) {
+    var a = low
+    var b = high
+    var at = address
+    var left = count
+    while left > 0 {
+        // As many as cannot overflow: 5552 is the most, a multiple of 16.
+        let run = left < 5536 ? left : 5536
+        left = left &- run
+        let whole = run & ~31
+        if whole > 0 {
+            let (sum, weighted) = adlerBlocks(at, whole)
+            b = b &+ (whole unchecked as U32) &* a &+ weighted
+            a = a &+ sum
+            at = at &+ whole
+        }
+
+        var rest = run &- whole
+        if rest >= 16 {
+            let (sum, weighted) = adlerSixteen(at)
+            b = b &+ 16 &* a &+ weighted
+            a = a &+ sum
+            at = at &+ 16
+            rest = rest &- 16
+        }
+
+        while rest > 0 {
+            a = a &+ (load8(at) unchecked as U32)
+            b = b &+ a
+            at = at &+ 1
+            rest = rest &- 1
+        }
+
+        a = a % 65521
+        b = b % 65521
+    }
+
+    return (a, b)
 }
 
 /// Of the bytes at an address, a multiple of 32 and at most 5536 of them: the

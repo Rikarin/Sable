@@ -1948,7 +1948,8 @@ function marked `@vectorised` for AVX2 as well
 (`src/Sable.CodeGen/LlvmEmitter.Vectorised.cs`): its name is then a function
 that calls the one this processor can run, which the runtime has asked it
 once (`sable_processor_known`). Array searches, sums and extremes are, a bit
-set's count and `softmax`. SSE2 has no byte shuffle, and the runtime's C is
+set's count, `softmax`, Adler-32, and XXH3's and XXH128's inputs of over 240
+bytes. SSE2 has no byte shuffle, and the runtime's C is
 dispatched too where that is what the work is: Base64 and Hex in blocks (`runtime/codecs.c`: SSSE3
 or AVX2, or NEON's table lookups) and the check that UTF-8 is well-formed
 (SSSE3), each asked for as the program runs. So are the kernels of

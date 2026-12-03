@@ -315,6 +315,31 @@ public sealed class AsyncTests {
     }
 
     /// <summary>
+    ///     The same chain in LLVM IR: its start makes its frame on the task's
+    ///     slab (sable_frame_alloc), and neither the start nor the resume
+    ///     function, the state machine each await returns to, calls the heap
+    ///     allocator (#276).
+    /// </summary>
+    [Fact]
+    public void AnAwaitsFrameIsOnTheSlabInTheIr() {
+        var ir = TypeMetadataTests.Ir(AwaitChain(10));
+        static string Definition(string ir, string name) {
+            var define = Regex.Match(ir, $"^define [^\\n]*@\"?(sable\\.)?{Regex.Escape(name)}\"?\\(", RegexOptions.Multiline);
+            Assert.True(define.Success, $"no definition of {name}");
+            return ir[define.Index..ir.IndexOf("\n}\n", define.Index, StringComparison.Ordinal)];
+        }
+
+        var start = Definition(ir, "Test.chain");
+        var resume = Definition(ir, AsyncLowering.ResumeName("Test.chain"));
+        Assert.Contains("@sable_frame_alloc(", start);
+        foreach (var function in new[] { start, resume }) {
+            Assert.DoesNotContain("@sable_alloc(", function);
+            Assert.DoesNotContain("@malloc(", function);
+            Assert.DoesNotContain("@calloc(", function);
+        }
+    }
+
+    /// <summary>
     ///     A sleeping task is its frames and a timer: a hundred thousand of
     ///     them, each sleeping a second, take about a second and little memory
     ///     each — a thread each would be 800 GB of stacks (#185, #276).

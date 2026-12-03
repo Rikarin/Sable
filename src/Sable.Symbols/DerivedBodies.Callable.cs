@@ -180,6 +180,7 @@ internal sealed partial class DerivedBodies {
                 TypeValue(callableProperty && !member.Setter ? of : core.Void),
                 Literal((long)propertyFlags),
                 Literal(member.Refusal ?? ""),
+                ..MemberAttributes(property),
             ]);
         }
 
@@ -200,7 +201,26 @@ internal sealed partial class DerivedBodies {
             TypeValue(isInitializer ? self : callable ? function.ReturnType : core.Void),
             Literal((long)flags),
             Literal(member.Refusal ?? ""),
+            ..MemberAttributes(function),
         ]);
+    }
+
+    /// <summary>
+    ///     The attributes written on a member, as <c>TypeInfo</c> has a type's:
+    ///     their names as written, and the program's own as values, each made
+    ///     again by its initialiser whenever the members are described.
+    /// </summary>
+    BoundExpression[] MemberAttributes(Symbol member) {
+        var names = new BoundArray(_at, new ArrayTypeSymbol(core.String, ArrayKind.Grow),
+            [..member.Attributes.Where(static a => !a.FromExtension).Select(a => Literal(a.Written))]);
+        if (core.Attribute is not { } protocol) {
+            return [names];
+        }
+
+        var existential = new ExistentialTypeSymbol(protocol);
+        var values = new BoundArray(_at, new ArrayTypeSymbol(existential, ArrayKind.Grow),
+            [..compilation.UserAttributesOf(member).Select(a => (BoundExpression)new BoundConversion(a.Value.Syntax, existential, a.Value, ConversionKind.Existential))]);
+        return [names, values];
     }
 
     /// <summary>A member as it would be declared: 'mutating fn move(by dx: Int) throws'.</summary>

@@ -392,6 +392,88 @@ public sealed class CallableTests {
         Assert.Equal(PropertiesExpected, AssertAgree(Properties).Stdout);
     }
 
+    /// <summary>
+    ///     The attributes written on a member are read as the type's are
+    ///     (#524): a stored field's in its <c>FieldInfo</c>, a member's in its
+    ///     <c>CallableMember</c>, a property's getter and setter each carrying
+    ///     the property's; a generic type's instances share them.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AMembersAttributesAreReadAsValues(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        Assert.Equal("""
+            ["reflectable(callable)"]
+            field intensity: F64 ["Range(0, 10)", "Category(\"Look\")"] 10.0 Look
+            field cached: Int [] -1.0 -
+            member intensity Getter ["Range(0, 10)", "Category(\"Look\")"] 10.0 Look
+            member intensity Setter ["Range(0, 10)", "Category(\"Look\")"] 10.0 Look
+            member toggle Method ["Category(\"Act\")"] -1.0 Act
+            member init Initializer [] -1.0 -
+            box item Getter ["Category(\"Held\")"]
+            box item Setter ["Category(\"Held\")"]
+            box item Getter ["Category(\"Held\")"]
+
+            """, AssertAgree("""
+            module MemberAttributes
+
+            struct Range: Attribute {
+                let low: F64
+                let high: F64
+
+                init(_ low: F64, _ high: F64) {
+                    self.low = low
+                    self.high = high
+                }
+            }
+
+            struct Category: Attribute {
+                let name: String
+                init(_ name: String) { self.name = name }
+            }
+
+            @reflectable(callable)
+            final class Light {
+                @Range(0, 10)
+                @Category("Look")
+                public var intensity: F64 = 1
+
+                var cached: Int = 0
+
+                @Category("Act")
+                public fn toggle() { }
+
+                public init() { }
+            }
+
+            @reflectable(callable)
+            struct Box<T> {
+                @Category("Held")
+                public var item: T
+
+                public init(_ item: T) { self.item = item }
+            }
+
+            fn main() {
+                print(TypeInfo.of(Light.self).attributeNames)
+                for field in TypeInfo.of(Light.self).fields {
+                    print("field \(field.name): \(field.typeName) \(field.attributeNames) \(field.attribute(of: Range.self)?.high ?? -1) \(field.attribute(of: Category.self)?.name ?? "-")")
+                }
+
+                for member in type(of: Light() as any Any).callableMembers {
+                    print("member \(member.name) \(member.kind) \(member.attributeNames) \(member.attribute(of: Range.self)?.high ?? -1) \(member.attribute(of: Category.self)?.name ?? "-")")
+                }
+
+                for member in Box<Int>.callableMembers() where member.kind != .Initializer {
+                    print("box \(member.name) \(member.kind) \(member.attributeNames)")
+                }
+
+                print("box \(Box<String>.callable("item")!.name) \(Box<String>.callable("item")!.kind) \(Box<String>.callable("item")!.attributeNames)")
+            }
+            """).Stdout);
+    }
+
     /// <summary>A program none of whose types asks holds none of it: nothing registered, no descriptor, no member kept for it.</summary>
     [Fact]
     public void AProgramThatDoesNotAskHoldsNoneOfIt() {

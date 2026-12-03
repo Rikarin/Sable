@@ -780,13 +780,29 @@ public sealed partial class SilGen {
 
         SilValue Flag(bool value) => s.Emit(new IntegerLiteralInst(SilType.Bool, value ? 1 : 0));
 
+        // What a field's attributes are made by, as the type's are.
+        var fieldValuesIndex = fieldInfo.FieldIndex("attributeValues");
+        var fieldValuesType = fieldValuesIndex >= 0 ? fieldInfo.Fields[fieldValuesIndex].Type : null;
+        var missing = false;
         values["fields"] = Records(fieldInfo, StoredParts(type).Select(p => new Dictionary<string, Func<SilValue>> {
             // A property kept in 'field' is the property, as its users see it.
             ["name"] = () => s.Text(p.Field.DisplayName),
             ["typeName"] = () => s.Text(p.Type.ToDisplayString()),
             ["isMutable"] = () => Flag(p.Field.BackedProperty is { } property ? property.HasSetter : p.Field.IsMutable),
             ["isPublic"] = () => Flag((p.Field.BackedProperty ?? p.Field).DeclaredAccessibility == Accessibility.Public),
+            ["attributeNames"] = () => s.Strings((p.Field.BackedProperty ?? p.Field).Attributes.Where(static a => !a.FromExtension).Select(static a => a.Written)),
+            ["attributeValues"] = () => {
+                if (fieldValuesType is null || AttributeValuesBuilder(p.Field.BackedProperty ?? p.Field, fieldValuesType) is not { } builder) {
+                    missing = true;
+                    return Zero(s, fieldValuesType ?? SilType.Unit);
+                }
+
+                return s.Emit(new ApplyInst(s.Emit(new FunctionRefInst(builder, new FunctionType([], fieldValuesType))), fieldValuesType, []));
+            },
         }));
+        if (missing) {
+            return null;
+        }
 
         var members = TypeSubstitution.For(type);
         var methods = type.OriginalDefinition.Members.OfType<FunctionSymbol>()
@@ -842,19 +858,21 @@ public sealed partial class SilGen {
     }
 
     /// <summary>
-    ///     The function that makes a type's own attributes' values, as
+    ///     The function that makes a type's or a field's own attributes' values, as
     ///     <c>(any Attribute)[&gt;..]</c>: each attribute's initialiser called
     ///     with its arguments, constants all, lowered as the binder bound them.
     /// </summary>
-    string? AttributeValuesBuilder(NamedTypeSymbol type, SilType arrayType) {
-        var name = $"$reflect.attributes${Sanitise(type.ToDisplayString())}";
+    string? AttributeValuesBuilder(Symbol owner, SilType arrayType) {
+        var definition = owner is NamedTypeSymbol type ? type.OriginalDefinition : owner;
+        var shown = owner is NamedTypeSymbol named ? named.ToDisplayString() : $"{(owner.ContainingSymbol as NamedTypeSymbol)?.OriginalDefinition.ToDisplayString()}.{owner.Name}";
+        var name = $"$reflect.attributes${Sanitise(shown)}";
         if (_module.Find(name) is not null) {
             return name;
         }
 
         var function = new SilFunction(name, new FunctionType([], arrayType));
-        var attributes = _compilation.UserAttributesOf(type.OriginalDefinition);
-        if (attributes.Count == 0 || Core.Attribute is not { } protocol || type.OriginalDefinition.DeclaringSyntax is not [var declaration, ..]) {
+        var attributes = _compilation.UserAttributesOf(definition);
+        if (attributes.Count == 0 || Core.Attribute is not { } protocol || definition.DeclaringSyntax is not [var declaration, ..]) {
             var s = new Synthesis(function);
             s.Emit(new ReturnInst(s.Emit(new BuiltinInst("array_empty", arrayType))));
             _module.Add(function);
@@ -873,7 +891,7 @@ public sealed partial class SilGen {
         var existential = new ExistentialTypeSymbol(protocol);
         var array = new BoundArray(declaration, new ArrayTypeSymbol(existential, ArrayKind.Grow),
             [..attributes.Select(a => (BoundExpression)new BoundConversion(a.Value.Syntax, existential, a.Value, ConversionKind.Existential))]);
-        var symbol = FunctionSymbol.Synthesized(name, type.OriginalDefinition);
+        var symbol = FunctionSymbol.Synthesized(name, definition is NamedTypeSymbol ? definition : definition.ContainingSymbol!);
         new FunctionLowering(this, symbol, function, tree.Text, TypeSubstitution.Empty).Lower(new BoundBlock(declaration, [], [new BoundReturn(declaration, array)]));
         function.RemoveUnreachableBlocks();
         _module.Add(function);

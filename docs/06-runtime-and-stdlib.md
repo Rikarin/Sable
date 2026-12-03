@@ -961,7 +961,18 @@ for type in plugins.callableSubtypes() {
 // Attribute reading
 for route in t.attributes(of: Route.self) { }  // Route: a struct conforming to Attribute
 let route = t.attribute(of: Route.self)?.path   // the first, its arguments as its fields
+let range = t.field(named: "volume")?.attribute(of: Range.self)                 // a field's
+let shown = Document.callable("title")!.attribute(of: Category.self)?.name      // a member's
 ```
+
+What carries attributes is `Attributed`: a type's `TypeInfo`, a stored
+field's `FieldInfo` and a member's `CallableMember` each have their
+`attributeNames` as written and the program's own `attributeValues`, and
+`attributes(of:)`, `attribute(of:)` and `hasAttribute(_:)` over them. A
+property's getter and setter both carry the property's. The values are made
+again, by each attribute's initialiser, whenever they are asked for: a
+`TypeInfo`'s once for the type and once for each field, a type's members'
+each time they are described.
 
 ### Calling by reflection
 

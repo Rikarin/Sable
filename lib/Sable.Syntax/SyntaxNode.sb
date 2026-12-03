@@ -3,9 +3,12 @@ module Sable.Syntax
 import Sable.Text
 
 /// A node of a syntax tree in its place: a GreenNode with its position in the
-/// text and its parent. Red nodes are made as the tree is walked, one for
-/// each step down, and none is kept: two made for the same place are `==`,
-/// not the same object. A language's typed nodes (from `@syntax`) wrap one.
+/// text and its parent. The red nodes are made as the tree is walked, each the
+/// first time it is asked for, and kept by its parent, as Roslyn's are: going
+/// to a child again finds the one made before. A SyntaxNode is a handle on one
+/// that keeps its tree's root, and so the whole of what was made of the tree,
+/// alive; the red nodes hold their parents unowned, so there is no cycle. A
+/// language's typed nodes (from `@syntax`) wrap one.
 ///
 /// ```sable
 /// let x = GreenNode.token(1, "x", trailing: [GreenNode.trivia(9, " ")])
@@ -17,34 +20,56 @@ import Sable.Text
 /// assert(root.childNode(0)!.span == TextSpan(start: 0, length: 5))
 /// assert(root.descendantTokens().map({ $0.text }) == ["x", "+", "y", ";"])
 /// ```
-@immutable
-public final class SyntaxNode: Sendable, Equatable, Hashable, Debug {
-    /// What it is, without its place.
-    public let green: GreenNode
-
-    /// Where it starts in the text, its leading trivia counted.
-    public let position: Int
-
-    /// The node it is in, or none for the root.
-    public let parent: SyntaxNode?
-
-    /// Which of its parent's slots it is in.
-    public let indexInParent: Int
+public struct SyntaxNode: Sendable, Equatable, Hashable, Debug {
+    // The root of its tree, which keeps what was made of the tree, and the
+    // node, which that keeps.
+    let tree: RedNode
+    unowned(unsafe) let red: RedNode
 
     /// The root of a tree: the green node at position 0.
     public init(_ green: GreenNode) {
         precondition(green.isNode, "a SyntaxNode is of a node; a token is a SyntaxToken")
-        self.green = green
-        self.position = 0
-        self.parent = none
-        self.indexInParent = 0
+        let root = RedNode(green, position: 0, parent: none, index: 0)
+        self.tree = root
+        self.red = root
     }
 
+    // The node in a slot of the parent, as the parent keeps it; with no
+    // parent, the root of a tree of its own there.
     init(_ green: GreenNode, position: Int, parent: SyntaxNode?, index: Int) {
-        self.green = green
-        self.position = position
-        self.parent = parent
-        self.indexInParent = index
+        if let up = parent {
+            self.tree = up.tree
+            self.red = up.red.child(index, green, position)
+        } else {
+            let root = RedNode(green, position: position, parent: none, index: index)
+            self.tree = root
+            self.red = root
+        }
+    }
+
+    init(tree: RedNode, red: RedNode) {
+        self.tree = tree
+        self.red = red
+    }
+
+    /// What it is, without its place.
+    public var green: GreenNode => red.green
+
+    /// Where it starts in the text, its leading trivia counted.
+    public var position: Int => red.position
+
+    /// Which of its parent's slots it is in.
+    public var indexInParent: Int => red.index
+
+    /// The node it is in, or none for the root.
+    public var parent: SyntaxNode? {
+        get {
+            guard let up = red.parent else {
+                return none
+            }
+
+            return SyntaxNode(tree: tree, red: up)
+        }
     }
 
     public operator == (lhs: SyntaxNode, rhs: SyntaxNode) -> Bool {
@@ -359,7 +384,7 @@ public final class SyntaxNode: Sendable, Equatable, Hashable, Debug {
         }
 
         if !innermost {
-            while !(node === self) {
+            while !(node.red === red) {
                 guard let up = node.parent else {
                     break
                 }

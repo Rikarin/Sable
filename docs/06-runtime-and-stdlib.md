@@ -2348,7 +2348,8 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   made of, with no position and no parent, so that trees can share it. Every
   byte of the text is in one token or piece of trivia, and the root's
   `fullText` is the text. A `SyntaxNode` is a green node in its place, made
-  as the tree is walked and not kept; two for one place are `==`.
+  the first time the tree is walked there and kept; two for one place are
+  `==`.
 - **Errors are in the tree.** A parser puts a missing token (no text, no
   width) where it expected one, and a `SyntaxDiagnostic` on the token or node
   it is about, relative to it. A node knows whether anything in it has
@@ -2392,9 +2393,10 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   structured trivia; `token(at:insideTrivia:)`, `trivia(at:)`,
   `node(covering:innermost:)` (by width) and `firstAncestor` find by place. A
   node of `GreenNode.indexedSlots` slots or more keeps its slots' offsets, so
-  a long list is indexed in constant time. Red nodes are still made per step,
-  not kept by their parent: a cache needs a parent that holds its children
-  without the cycle ARC would leak.
+  a long list is indexed in constant time. Red nodes are made once and kept,
+  as Roslyn's are: a parent keeps its children in `OnceSlots`, each holds its
+  parent `unowned(unsafe)`, and a `SyntaxNode` is a handle that keeps the
+  root, so there is no cycle.
 - **Changing trees.** A `SyntaxRewriter` makes a tree again, the nodes on a
   path to a change only; `@syntax` writes `<Language>Rewriter`, a `visit` per
   kind giving the green node to put in its place (none takes it out of a

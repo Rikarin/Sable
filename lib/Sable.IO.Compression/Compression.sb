@@ -1,0 +1,140 @@
+module Sable.IO.Compression
+
+/// Every format of this module, chosen by name or by how the bytes begin.
+///
+/// ```sable
+/// let packed = Compression.compress("hello".utf8Bytes(), format: .Bzip2)
+/// assert(Compression.detect(packed) == .Bzip2)
+/// assert(try! Compression.decompress(packed) == "hello".utf8Bytes())
+/// ```
+public struct Compression {
+    /// The format that bytes are in, by how they begin: a few of their first
+    /// bytes, 13 where they may be `.lzma`. None where they begin as no
+    /// format does, and for brotli, which begins with nothing of its own.
+    /// Others' magic is looked for before zlib's, which is two bytes whose
+    /// number divides by 31 and says deflate: text may begin so too.
+    public static fn detect(_ header: U8[:]) -> CompressionFormat? {
+        if Compression.begins(header, [0x1F, 0x8B]) {
+            return .Gzip
+        }
+
+        if Compression.begins(header, [0x28, 0xB5, 0x2F, 0xFD]) {
+            return .Zstd
+        }
+
+        if Compression.begins(header, [0x04, 0x22, 0x4D, 0x18]) {
+            return .Lz4
+        }
+
+        if Compression.begins(header, [0xFF, 0x06, 0x00, 0x00, 0x73, 0x4E, 0x61, 0x50, 0x70, 0x59]) {
+            return .Snappy
+        }
+
+        if Compression.begins(header, [0x42, 0x5A, 0x68]) && header.count >= 4 && header[3] >= 0x31 && header[3] <= 0x39 {
+            return .Bzip2
+        }
+
+        if Compression.begins(header, [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) {
+            return .Xz
+        }
+
+        if Compression.begins(header, [0x4C, 0x5A, 0x49, 0x50]) {
+            return .Lzip
+        }
+
+        if Compression.isLzma(header) {
+            return .Lzma
+        }
+
+        if header.count >= 2 && (header[0] & 0x0F) == 8 && (header[0] >> 4) <= 7 && (Int(header[0]) * 256 + Int(header[1])) % 31 == 0 {
+            return .Zlib
+        }
+
+        return none
+    }
+
+    static fn begins(_ header: U8[:], _ magic: U8[:]) -> Bool {
+        if header.count < magic.count {
+            return false
+        }
+
+        var i = 0
+        while i < magic.count {
+            if header[i] != magic[i] {
+                return false
+            }
+
+            i += 1
+        }
+
+        return true
+    }
+
+    /// An `.lzma` header as xz takes one for it: properties there are, a
+    /// dictionary of 2ⁿ or 2ⁿ + 2ⁿ⁻¹ bytes, and a length unknown or under
+    /// 256 GiB.
+    static fn isLzma(_ header: U8[:]) -> Bool {
+        if header.count < 13 || header[0] > 224 {
+            return false
+        }
+
+        let dictionary = header.readU32(at: 1, endian: .Little)
+        if dictionary < 4096 {
+            return false
+        }
+
+        var top: U32 = 1
+        while top <= dictionary >> 1 {
+            top = top << 1
+        }
+
+        if dictionary != top && dictionary != top + (top >> 1) {
+            return false
+        }
+
+        let length = header.readU64(at: 5, endian: .Little)
+        return length == U64.max || length < (1 << 38)
+    }
+
+    /// The bytes decompressed from the format they begin as: `.Corrupt`
+    /// where that is none (see `detect`).
+    public static fn decompress(_ source: U8[:], limits: DecompressionLimits = DecompressionLimits()) throws(CompressionError) -> U8[>..] {
+        guard let format = Compression.detect(source[..<(source.count < 16 ? source.count : 16)]) else {
+            throw .Corrupt("bytes of no format known by how they begin")
+        }
+
+        return try Compression.decompress(source, format: format, limits: limits)
+    }
+
+    /// The bytes decompressed from a format.
+    public static fn decompress(_ source: U8[:], format: CompressionFormat, limits: DecompressionLimits = DecompressionLimits()) throws(CompressionError) -> U8[>..] {
+        return match format {
+            case .Gzip   => try Gzip.decompress(source, limits: limits)
+            case .Zlib   => try Zlib.decompress(source, limits: limits)
+            case .Zstd   => try Zstd.decompress(source, limits: limits)
+            case .Brotli => try Brotli.decompress(source, limits: limits)
+            case .Lz4    => try Lz4.decompress(source, limits: limits)
+            case .Snappy => try Snappy.decompress(source, framed: true, limits: limits)
+            case .Bzip2  => try Bzip2.decompress(source, limits: limits)
+            case .Xz     => try Xz.decompress(source, limits: limits)
+            case .Lzma   => try Lzma.decompress(source, limits: limits)
+            case .Lzip   => try Lzma.decompress(source, format: .Lzip, limits: limits)
+        }
+    }
+
+    /// The bytes compressed in a format, at its own default level.
+    public static fn compress(_ source: U8[:], format: CompressionFormat) -> U8[>..] {
+        return match format {
+            case .Gzip   => Gzip.compress(source)
+            case .Zlib   => Zlib.compress(source)
+            case .Zstd   => Zstd.compress(source)
+            case .Brotli => Brotli.compress(source)
+            case .Lz4    => Lz4.compress(source)
+            case .Snappy => Snappy.compress(source, framed: true)
+            case .Bzip2  => Bzip2.compress(source)
+            case .Xz     => Xz.compress(source)
+            case .Lzma   => Lzma.compress(source)
+            case .Lzip   => Lzma.compress(source, format: .Lzip)
+        }
+    }
+}

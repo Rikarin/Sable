@@ -1297,9 +1297,11 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     on a Clock; getBytes/getText/getJson, postJson) over
                     an HttpHandler: HttpClientHandler, which keeps each
                     origin's connections (keep-alive, a kept one found
-                    closed replaced), speaks HTTP/1.1 and HTTP/2 (ALPN over
+                    closed replaced), speaks HTTP/1.1, HTTP/2 (ALPN over
                     TLS, prior knowledge over cleartext; streams side by
-                    side, flow control), follows redirects, decompresses
+                    side, flow control) and HTTP/3 over Sable.Net.Quic (to
+                    https origins, asked for or offered by Alt-Svc; QPACK
+                    with the static table alone), follows redirects, decompresses
                     gzip, deflate, Brotli and zstd, keeps cookies
                     (CookieJar) and goes through proxies (HttpProxy, the
                     environment's https_proxy and no_proxy, CONNECT
@@ -1308,10 +1310,12 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     HttpRequest HttpResponse HttpError; the codecs, for a
                     server too: Http1 and Http1Reader (heads, chunked
                     bodies with trailers), Http2Frame Http2FrameReader
-                    Http2Settings, HpackEncoder HpackDecoder (RFC 7541).
+                    Http2Settings, HpackEncoder HpackDecoder (RFC 7541),
+                    Http3Frame Http3FrameReader Http3Settings
+                    Http3ErrorCode, QpackEncoder QpackDecoder (RFC 9204).
                     WebSocket (RFC 6455), client and server, with
-                    permessage-deflate (RFC 7692). Not yet: HTTP/3, which
-                    waits for QUIC (#225, #478)
+                    permessage-deflate (RFC 7692). Not yet: QPACK's dynamic
+                    table, HTTP/3 server push, WebSocket over HTTP/3
 Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     QuicConnection with QuicStream (an AsyncReader and an
                     AsyncWriter; streams both ways or one, side by side,

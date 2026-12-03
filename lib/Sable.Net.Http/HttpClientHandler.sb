@@ -11,8 +11,10 @@ import Sable.Time
 /// The handler that sends requests over connections of its own: .NET's
 /// `SocketsHttpHandler`. It keeps the connections of each origin for the
 /// requests after (a connection pool, with keep-alive), speaks HTTP/1.1,
-/// and HTTP/2 where TLS's ALPN chooses it or the request asks for it
-/// exactly; follows redirects, decompresses bodies, keeps cookies and goes
+/// HTTP/2 where TLS's ALPN chooses it or the request asks for it
+/// exactly, and HTTP/3 over QUIC to https origins where the request asks
+/// for it or the origin's `Alt-Svc` offers it to a request that may go
+/// higher; follows redirects, decompresses bodies, keeps cookies and goes
 /// through a proxy as its options say. It is shared by the tasks that use
 /// it, and its connections with them.
 ///
@@ -74,6 +76,17 @@ public final class HttpClientHandler: HttpHandler {
             }
 
             var response = try await sendOnce(outgoing)
+            if response.version != .Http3 && options.allowHttp3 && outgoing.isSecure {
+                if let field = response.headers["Alt-Svc"] {
+                    let key = HttpClientHandler.originKey(outgoing.url, proxyFor(outgoing.url))
+                    if field.trimmed().toString() == "clear" {
+                        pool.noteHttp3(key, port: none)
+                    } else if let port = HttpClientHandler.http3Alternative(field) {
+                        pool.noteHttp3(key, port: port)
+                    }
+                }
+            }
+
             if let jar = options.cookies {
                 for line in response.headers.values(for: "Set-Cookie") {
                     jar.store(line, from: current.url)
@@ -108,6 +121,39 @@ public final class HttpClientHandler: HttpHandler {
 
             return response
         }
+    }
+
+    /// The port an Alt-Svc field (RFC 7838 §3) offers HTTP/3 on at the
+    /// origin's own host; none if it offers none there.
+    static fn http3Alternative(_ field: String) -> Int? {
+        for part in field.split(",") {
+            let entry = part.trimmed().toString()
+            guard let (id, rest) = entry.splitOnce("=") else {
+                continue
+            }
+
+            if id.trimmed().toString() != "h3" {
+                continue
+            }
+
+            var value = rest.trimmed().toString()
+            if let (first, _) = value.splitOnce(";") {
+                value = first.trimmed().toString()
+            }
+
+            if !value.hasPrefix("\":") || !value.hasSuffix("\"") || value.utf8Count < 4 {
+                continue
+            }
+
+            let bytes = value.utf8Bytes()
+            if let port = try? Int.parse(String.fromUtf8Lossy(bytes[2..<bytes.count - 1])) {
+                if port > 0 && port < 65536 {
+                    return port
+                }
+            }
+        }
+
+        return none
     }
 
     /// Why the URL cannot be requested, thrown; nothing if it can.
@@ -244,6 +290,35 @@ public final class HttpClientHandler: HttpHandler {
     fn sendOnce(_ request: HttpRequest, attempt: Int = 1) async throws(HttpError) -> HttpResponse {
         let proxy = proxyFor(request.url)
         let key = HttpClientHandler.originKey(request.url, proxy)
+        // HTTP/3 where the request asks for it: over QUIC, which no proxy
+        // carries, and under TLS, so for https alone.
+        // HTTP/3 also where the origin's Alt-Svc offered it and the request
+        // may go higher than it asks.
+        let needsHttp3 = request.version >= .Http3 && request.versionPolicy != .OrLower
+        let mayBeHttp3 = options.allowHttp3 && request.isSecure && proxy == none
+        if needsHttp3 && !mayBeHttp3 {
+            throw HttpError.VersionUnavailable(.Http3)
+        }
+
+        if mayBeHttp3 {
+            var port: Int? = none
+            if request.version >= .Http3 {
+                port = request.url.effectivePort ?? 443
+            } else if request.versionPolicy == .OrHigher {
+                port = pool.http3Port(key)
+            }
+
+            if let at = port {
+                if let connection = try await http3(request.url, key, port: at, mustUse: needsHttp3) {
+                    if let response = try await sendHttp3(connection, request, last: attempt >= 3) {
+                        return response
+                    }
+
+                    return try await sendOnce(request, attempt: attempt + 1)
+                }
+            }
+        }
+
         let wantsHttp2 = request.version >= .Http2 && options.allowHttp2
         if request.version >= .Http2 && request.versionPolicy != .OrLower && !options.allowHttp2 {
             throw HttpError.VersionUnavailable(.Http2)
@@ -321,6 +396,57 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         return response
+    }
+
+    /// The origin's HTTP/3 connection, opened if there is none, one at a
+    /// time; none where it cannot be made and the request may go over TCP.
+    fn http3(_ url: Url, _ key: String, port: Int, mustUse: Bool) async throws(HttpError) -> Http3ClientConnection? {
+        if let shared = pool.http3(key) {
+            return shared
+        }
+
+        let opening = pool.openingLock(key + " h3")
+        await opening.lock()
+        if let shared = pool.http3(key) {
+            opening.unlock()
+            return shared
+        }
+
+        do {
+            let connection = try await Http3ClientConnection.connect(host: HttpClientHandler.bare(url.hostname), port: port, options: options)
+            pool.adoptHttp3(key, connection)
+            opening.unlock()
+            return connection
+        } catch {
+            opening.unlock()
+            if mustUse {
+                throw error
+            }
+
+            // What Alt-Svc offered is not taken up again.
+            pool.noteHttp3(key, port: none)
+            return none
+        }
+    }
+
+    /// The response to the request over the shared HTTP/3 connection; none
+    /// where the server refused it unanswered (H3_REQUEST_REJECTED), so that
+    /// it is sent again on another — unless this was the last chance.
+    fn sendHttp3(_ connection: Http3ClientConnection, _ request: HttpRequest, last: Bool) async throws(HttpError) -> HttpResponse? {
+        do {
+            return try await connection.send(request)
+        } catch {
+            let replayable = request.body == none || request.body!.isReplayable
+            if !last && replayable {
+                if case .Http3(let code, _) = error {
+                    if code == .requestRejected {
+                        return none
+                    }
+                }
+            }
+
+            throw error
+        }
     }
 
     /// The response to the request over the shared HTTP/2 connection; none

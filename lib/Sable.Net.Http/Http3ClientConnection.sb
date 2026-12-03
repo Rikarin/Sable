@@ -1,0 +1,490 @@
+module Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Net.Tls
+import Sable.Time
+
+// An HTTP/3 connection of a client (RFC 9114): each request is a
+// bidirectional QUIC stream of its own — HEADERS, DATA, the end of the
+// stream — and its response comes back on it, so that requests go side by
+// side and a loss holds up only the stream it is of. Each end opens a
+// control stream and sends its SETTINGS first on it; the server's GOAWAY
+// comes on its own. QPACK is used with its static table alone, so neither
+// end needs QPACK's own streams (RFC 9204 §4.2).
+
+/// What the connection's tasks share.
+struct Http3State {
+    /// The first request stream the server will not answer, once it sent
+    /// GOAWAY.
+    var goaway: Int? = none
+
+    /// The server's settings, once they have come.
+    var peer: Http3Settings? = none
+
+    /// Why the connection ended, once it has.
+    var failure: HttpError? = none
+}
+
+/// An HTTP/3 connection of a client, shared by the requests to its origin.
+@immutable
+final class Http3ClientConnection {
+    let quic: QuicConnection
+    let control: QuicStream
+    let encoder: QpackEncoder = QpackEncoder()
+    let decoder: QpackDecoder
+    let state: Mutex<Http3State> = Mutex(Http3State())
+
+    init(_ quic: QuicConnection, control: QuicStream, maxFieldSectionSize: Int) {
+        self.quic = quic
+        self.control = control
+        decoder = QpackDecoder(maxFieldSectionSize: maxFieldSectionSize)
+    }
+
+    /// A connection to the host at the port over QUIC, "h3" agreed, its
+    /// control stream opened with its settings, and the task that takes
+    /// the server's streams started.
+    static fn connect(host: String, port: Int, options: HttpConnectionOptions) async throws(HttpError) -> Http3ClientConnection {
+        var quicOptions = QuicClientOptions(tls: options.tls)
+        quicOptions.tls.applicationProtocols = ["h3"]
+        quicOptions.connection.maxInboundBidirectionalStreams = 0
+        quicOptions.connection.defaultStreamErrorCode = Http3ErrorCode.requestCancelled.code
+        var quic: QuicConnection? = none
+        do {
+            quic = try await QuicConnection.connect(host: host, port: port, options: quicOptions)
+        } catch {
+            throw HttpError.of(error)
+        }
+
+        let connection = quic!
+        var settings = Http3Settings()
+        settings.maxFieldSectionSize = options.maxResponseHeadersLength
+        var control: QuicStream? = none
+        do {
+            control = try await connection.openStream(bidirectional: false)
+            var bytes: U8[>..] = []
+            QuicVarint.append(Http3Frame.controlStream, to: &bytes)
+            bytes.append(contentsOf: settings.frame().encoded())
+            try await control!.write(bytes)
+        } catch {
+            await connection.close(errorCode: Http3ErrorCode.internalError.code)
+            throw HttpError.Io(IoError.Disconnected)
+        }
+
+        let client = Http3ClientConnection(connection, control: control!, maxFieldSectionSize: options.maxResponseHeadersLength)
+        unsafe {
+            _ = Task.detached { await client.acceptStreams() }
+        }
+
+        return client
+    }
+
+    /// Whether a new request may be sent on it.
+    var isUsable: Bool => !quic.isClosed && state.withLock { $0.failure == none && $0.goaway == none }
+
+    /// The connection ended, the server told.
+    fn close() async {
+        await quic.close(errorCode: Http3ErrorCode.noError.code)
+    }
+
+    /// The connection closed from where no task may wait: by a task of
+    /// its own.
+    static fn closeLater(_ connection: Http3ClientConnection) {
+        unsafe {
+            _ = Task.detached { await connection.close() }
+        }
+    }
+
+    /// The connection ended for a fault of the server's: it is told why.
+    fn fail(_ code: Http3ErrorCode, _ why: String) async {
+        state.withLock { all in
+            if all.failure == none {
+                all.failure = HttpError.Http3(code, why)
+            }
+        }
+
+        await quic.close(errorCode: code.code, reason: why)
+    }
+
+    // ---- The server's streams ---------------------------------------------------
+
+    /// The server's unidirectional streams taken as they come, each read as
+    /// its type says, until the connection ends. It opens no
+    /// bidirectional one: it may not (RFC 9114 §6.1).
+    fn acceptStreams() async {
+        while true {
+            var stream: QuicStream? = none
+            do {
+                stream = try await quic.acceptStream()
+            } catch {
+                state.withLock { all in
+                    if all.failure == none {
+                        all.failure = HttpError.of(error)
+                    }
+                }
+
+                return
+            }
+
+            let taken = stream!
+            unsafe {
+                _ = Task.detached { await self.serve(taken) }
+            }
+        }
+    }
+
+    /// A stream of the server's read as its type says: the control stream,
+    /// QPACK's (with no dynamic table, passed over), and any other let go.
+    fn serve(_ stream: QuicStream) async {
+        let reader = Http3FrameReader(stream)
+        var type: Int? = none
+        do {
+            type = try await reader.varint(atStart: true)
+        } catch {
+            return
+        }
+
+        guard let kind = type else {
+            return
+        }
+
+        if kind == Http3Frame.controlStream {
+            await readControl(reader)
+            return
+        }
+
+        if kind == Http3Frame.qpackEncoderStream || kind == Http3Frame.qpackDecoderStream {
+            // A peer told that this end keeps no dynamic table has nothing
+            // to say on these but that its capacity is 0: they are read
+            // and let be.
+            while true {
+                do {
+                    if (try await stream.read(upTo: 4096)).isEmpty {
+                        return
+                    }
+                } catch {
+                    return
+                }
+            }
+        }
+
+        // A push this end never allowed, or a stream of an extension.
+        stream.abortRead(errorCode: kind == Http3Frame.pushStream ? Http3ErrorCode.idError.code : Http3ErrorCode.streamCreationError.code)
+    }
+
+    /// The server's control stream: SETTINGS first, then GOAWAY and the
+    /// frames of extensions, until the connection ends. Its end is the
+    /// connection's (H3_CLOSED_CRITICAL_STREAM).
+    fn readControl(_ reader: Http3FrameReader) async {
+        var first = true
+        while true {
+            var frame: Http3Frame? = none
+            do {
+                frame = try await reader.next()
+            } catch {
+                if case .Http3(let code, let why) = error {
+                    await fail(code, why)
+                }
+
+                return
+            }
+
+            guard let got = frame else {
+                await fail(.closedCriticalStream, "the server's control stream ended")
+                return
+            }
+
+            if first {
+                first = false
+                if got.type != Http3Frame.settings {
+                    await fail(.missingSettings, "the server's control stream began with frame \(got.type)")
+                    return
+                }
+
+                do {
+                    let settings = try Http3Settings.parse(got.payload)
+                    state.withLock { $0.peer = settings }
+                } catch {
+                    if case .Http3(let code, let why) = error {
+                        await fail(code, why)
+                    }
+
+                    return
+                }
+
+                continue
+            }
+
+            if got.type == Http3Frame.settings || got.type == Http3Frame.data || got.type == Http3Frame.headers || got.type == Http3Frame.pushPromise {
+                await fail(.frameUnexpected, "frame \(got.type) on the control stream")
+                return
+            }
+
+            if got.type == Http3Frame.goaway {
+                var at = 0
+                guard let id = QuicVarint.read(got.payload, at: &at) else {
+                    await fail(.frameError, "a GOAWAY frame is cut short")
+                    return
+                }
+
+                state.withLock { all in
+                    if all.goaway == none || id < all.goaway! {
+                        all.goaway = id
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Requests ---------------------------------------------------------------
+
+    /// The response to the request, once its head has come.
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        if let failure = state.withLock({ $0.failure }) {
+            throw failure
+        }
+
+        var stream: QuicStream? = none
+        do {
+            stream = try await quic.openStream(bidirectional: true)
+        } catch {
+            throw HttpError.Http3(.requestRejected, "the connection ended before the request was sent: \(error.description())")
+        }
+
+        let requestStream = stream!
+        if let last = state.withLock({ $0.goaway }), requestStream.id >= last {
+            requestStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+            throw HttpError.Http3(.requestRejected, "the server is ending the connection")
+        }
+
+        let fields = Http2ClientConnection.requestFields(request)
+        var head: U8[>..] = []
+        let section = encoder.encode(fields)
+        Http3Frame.appendHead(&head, Http3Frame.headers, section.count)
+        head.append(contentsOf: section)
+        do {
+            try await requestStream.write(head)
+            if let body = request.body {
+                try await sendBody(requestStream, body)
+            }
+
+            requestStream.finishWriting()
+        } catch let error as HttpError {
+            requestStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+            throw error
+        } catch let error as IoError {
+            throw streamError(requestStream, error)
+        } catch {
+            throw HttpError.Io(IoError.Failed(path: "\(error)"))
+        }
+
+        // The response's head: informational ones are passed over.
+        let reader = Http3FrameReader(requestStream)
+        reader.maxFrameSize = decoder.maxFieldSectionSize
+        while true {
+            var frame: Http3Frame? = none
+            do {
+                frame = try await reader.next()
+            } catch {
+                throw failed(requestStream, error)
+            }
+
+            guard let got = frame else {
+                throw HttpError.Http3(.requestIncomplete, "the stream ended before a response came")
+            }
+
+            if got.type == Http3Frame.data {
+                requestStream.abortRead(errorCode: Http3ErrorCode.frameUnexpected.code)
+                throw HttpError.InvalidResponse("DATA came before the response's header fields")
+            }
+
+            if !Http3Frame.isAllowedOnRequest(got.type) {
+                await fail(.frameUnexpected, "frame \(got.type) on a request's stream")
+                throw HttpError.Http3(.frameUnexpected, "frame \(got.type) on a request's stream")
+            }
+
+            if got.type != Http3Frame.headers {
+                continue
+            }
+
+            var headers = HttpHeaders()
+            do {
+                headers = try decoder.decode(got.payload)
+            } catch {
+                if case .Http3(let code, let why) = error {
+                    await fail(code, why)
+                }
+
+                throw error
+            }
+
+            let code = try? Int.parse(headers[":status"] ?? "")
+            guard let status = code else {
+                requestStream.abortRead(errorCode: Http3ErrorCode.messageError.code)
+                throw HttpError.InvalidResponse("a response has no :status")
+            }
+
+            if status >= 100 && status < 200 {
+                continue
+            }
+
+            var kept = HttpHeaders()
+            for field in headers {
+                if !field.name.hasPrefix(":") {
+                    kept.add(field.name, field.value)
+                }
+            }
+
+            var length: Int? = none
+            if let text = kept["content-length"] {
+                length = try? Int.parse(text)
+            }
+
+            if request.method == .head || status == 204 || status == 304 {
+                length = 0
+            }
+
+            let body = Http3BodyStream(self, requestStream, reader)
+            let responseBody = HttpBody(source: .Stream(body), length: length, contentType: kept["content-type"], trailerBox: body.trailers)
+            responseBody.onEnd = {
+                if !body.ended {
+                    body.ended = true
+                    requestStream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
+                }
+            }
+
+            var response = HttpResponse(HttpStatus(code: status), headers: kept, body: responseBody)
+            response.version = .Http3
+            return response
+        }
+    }
+
+    /// The body sent as DATA frames, a frame a chunk.
+    fn sendBody(_ stream: QuicStream, _ body: HttpBody) async throws {
+        while true {
+            var chunk: U8[>..] = []
+            do {
+                chunk = try await body.read(upTo: 65536)
+            } catch {
+                throw HttpError.of(error)
+            }
+
+            if chunk.isEmpty {
+                return
+            }
+
+            var frame: U8[>..] = []
+            Http3Frame.appendHead(&frame, Http3Frame.data, chunk.count)
+            frame.append(contentsOf: chunk)
+            try await stream.write(frame)
+        }
+    }
+
+    /// What a failed read or write of a request's stream says: the
+    /// server's reset, with its code, or the connection's end.
+    fn streamError(_ stream: QuicStream, _ error: IoError) -> HttpError {
+        if let quicError = stream.error {
+            return HttpError.of(quicError)
+        }
+
+        if let failure = state.withLock({ $0.failure }) {
+            return failure
+        }
+
+        if let ended = quic.error {
+            return HttpError.of(ended)
+        }
+
+        return HttpError.of(error)
+    }
+
+    /// What a failed read of a response's frames says.
+    fn failed(_ stream: QuicStream, _ error: HttpError) -> HttpError {
+        if case .Io(let failure) = error {
+            return streamError(stream, failure)
+        }
+
+        return error
+    }
+}
+
+/// A response's body as its stream's DATA frames bring it; HEADERS after
+/// them are its trailers, frames of extensions are passed over.
+final class Http3BodyStream: AsyncReader {
+    let connection: Http3ClientConnection
+    let stream: QuicStream
+    let reader: Http3FrameReader
+    let trailers: TrailerBox = TrailerBox()
+    var ended: Bool = false
+
+    /// Whether the current frame is DATA, whose payload is being read.
+    var inData: Bool = false
+
+    init(_ connection: Http3ClientConnection, _ stream: QuicStream, _ reader: Http3FrameReader) {
+        self.connection = connection
+        self.stream = stream
+        self.reader = reader
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if count <= 0 || ended {
+            return []
+        }
+
+        do {
+            while true {
+                if inData {
+                    let part = try await reader.readPayload(upTo: count)
+                    if !part.isEmpty {
+                        return part
+                    }
+
+                    if reader.remaining > 0 {
+                        throw HttpError.Http3(.frameError, "a DATA frame is cut short")
+                    }
+
+                    inData = false
+                }
+
+                guard let (type, length) = try await reader.nextHead() else {
+                    ended = true
+                    return []
+                }
+
+                if type == Http3Frame.data {
+                    inData = true
+                    continue
+                }
+
+                if type == Http3Frame.headers {
+                    if length > reader.maxFrameSize {
+                        throw HttpError.Http3(.excessiveLoad, "trailers of \(length) bytes")
+                    }
+
+                    var section: U8[>..] = []
+                    while section.count < length {
+                        let part = try await reader.readPayload(upTo: length - section.count)
+                        if part.isEmpty {
+                            throw HttpError.Http3(.frameError, "a HEADERS frame is cut short")
+                        }
+
+                        section.append(contentsOf: part)
+                    }
+
+                    trailers.headers = try connection.decoder.decode(section)
+                    ended = true
+                    return []
+                }
+
+                if !Http3Frame.isAllowedOnRequest(type) {
+                    throw HttpError.Http3(.frameUnexpected, "frame \(type) on a request's stream")
+                }
+            }
+        } catch {
+            ended = true
+            throw connection.failed(stream, error).asIoError
+        }
+    }
+}

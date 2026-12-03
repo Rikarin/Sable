@@ -1,0 +1,234 @@
+module Sable.Net.Http
+
+import Sable.Text
+
+// QPACK (RFC 9204): HTTP/3's header fields compressed. Fields are taken
+// from the static table, or sent as literals, Huffman-coded where that is
+// shorter (HPACK's code). This end keeps no dynamic table: it says so in
+// SETTINGS_QPACK_MAX_TABLE_CAPACITY 0, so the peer's field sections refer
+// to none, and its own refer to none of the peer's, so that no stream
+// waits on another and neither encoder nor decoder stream is needed.
+
+/// Why a field section cannot be decoded: QPACK_DECOMPRESSION_FAILED.
+fn qpackError(_ why: String) -> HttpError {
+    return HttpError.Http3(.qpackDecompressionFailed, why)
+}
+
+/// QPACK's encoder of field sections, with the static table alone: each
+/// field indexed where the table has it whole, its name referred to where
+/// the table has that, else a literal. Names are sent as they are: HTTP/3's
+/// must be in lower case.
+///
+/// ```sable
+/// let encoder = QpackEncoder()
+/// var fields = HttpHeaders()
+/// fields.add(":method", "GET")
+/// fields.add(":path", "/index.html")
+/// let section = encoder.encode(fields)
+/// // RFC 9204 B.1's :path, after :method GET, the table's entry 17.
+/// assert(section[0..<3].toArray() == [0x00, 0x00, 0xD1])
+/// assert(try! QpackDecoder().decode(section) == fields)
+/// ```
+public struct QpackEncoder: Sendable {
+    public init() { }
+
+    /// The fields as a field section: its prefix, which refers to no
+    /// dynamic table, then a line each.
+    public fn encode(_ fields: HttpHeaders) -> U8[>..] {
+        var sink: U8[>..] = [0x00, 0x00]
+        for field in fields {
+            encodeField(&sink, field)
+        }
+
+        return sink
+    }
+
+    fn encodeField(_ sink: inout U8[>..], _ field: HttpField) {
+        var nameIndex = -1
+        for i in 0..<qpackStaticNames.count {
+            if qpackStaticNames[i] == field.name {
+                if qpackStaticValues[i] == field.value {
+                    // Indexed field line, of the static table.
+                    hpackAppendInteger(&sink, i, bits: 6, first: 0xC0)
+                    return
+                }
+
+                if nameIndex < 0 {
+                    nameIndex = i
+                }
+            }
+        }
+
+        // What a proxy must not compress, marked so (the N bit).
+        let sensitive = field.name == "authorization" || field.name == "cookie" || field.name == "set-cookie" || field.name == "proxy-authorization"
+        if nameIndex >= 0 {
+            // Literal field line with a name reference, of the static table.
+            hpackAppendInteger(&sink, nameIndex, bits: 4, first: sensitive ? 0x70 : 0x50)
+        } else {
+            // Literal field line with a literal name: its length has a
+            // 3-bit prefix, after the Huffman bit.
+            let name = field.name.utf8Bytes()
+            let coded = Hpack.huffmanLength(name)
+            let first: U8 = sensitive ? 0x30 : 0x20
+            if coded < name.count {
+                hpackAppendInteger(&sink, coded, bits: 3, first: first | 0x08)
+                sink.append(contentsOf: Hpack.huffmanEncode(name))
+            } else {
+                hpackAppendInteger(&sink, name.count, bits: 3, first: first)
+                sink.append(contentsOf: name)
+            }
+        }
+
+        let value = field.value.utf8Bytes()
+        let coded = Hpack.huffmanLength(value)
+        if coded < value.count {
+            hpackAppendInteger(&sink, coded, bits: 7, first: 0x80)
+            sink.append(contentsOf: Hpack.huffmanEncode(value))
+        } else {
+            hpackAppendInteger(&sink, value.count, bits: 7, first: 0x00)
+            sink.append(contentsOf: value)
+        }
+    }
+}
+
+/// QPACK's decoder of field sections, with no dynamic table: a section
+/// that refers to one, or breaks QPACK, throws QPACK_DECOMPRESSION_FAILED,
+/// which ends the connection.
+///
+/// ```sable
+/// // RFC 9204 B.1: :path /index.html, its name the static table's 1.
+/// let section: U8[>..] = [0x00, 0x00, 0x51, 0x0B, 0x2F, 0x69, 0x6E, 0x64, 0x65, 0x78, 0x2E, 0x68, 0x74, 0x6D, 0x6C]
+/// let fields = try! QpackDecoder().decode(section)
+/// assert(fields[":path"] == "/index.html" && fields.count == 1)
+/// ```
+public struct QpackDecoder: Sendable {
+    let tree: Int[>..]
+
+    /// The most bytes a section's fields may come to, counted as RFC 9114
+    /// §4.2.2 does: what this end's SETTINGS_MAX_FIELD_SECTION_SIZE says.
+    public var maxFieldSectionSize: Int
+
+    public init(maxFieldSectionSize: Int = 262144) {
+        tree = hpackHuffmanTree()
+        self.maxFieldSectionSize = maxFieldSectionSize
+    }
+
+    /// The fields of the section, in order.
+    public fn decode(_ section: U8[:]) throws(HttpError) -> HttpHeaders {
+        var at = 0
+        if section.count < 2 {
+            throw qpackError("a field section is cut short")
+        }
+
+        let requiredInsertCount = try integer(section, &at, 8)
+        if requiredInsertCount != 0 {
+            throw qpackError("a field section refers to a dynamic table, which this end does not keep")
+        }
+
+        if at >= section.count {
+            throw qpackError("a field section is cut short")
+        }
+
+        _ = try integer(section, &at, 7)
+        var fields = HttpHeaders()
+        var size = 0
+        while at < section.count {
+            let b = section[at]
+            var name = ""
+            var value = ""
+            if (b & 0x80) != 0 {
+                if (b & 0x40) == 0 {
+                    throw qpackError("a field refers to the dynamic table")
+                }
+
+                let index = try integer(section, &at, 6)
+                if index >= qpackStaticNames.count {
+                    throw qpackError("index \(index) is not in the static table")
+                }
+
+                name = qpackStaticNames[index]
+                value = qpackStaticValues[index]
+            } else if (b & 0x40) != 0 {
+                if (b & 0x10) == 0 {
+                    throw qpackError("a field's name refers to the dynamic table")
+                }
+
+                let index = try integer(section, &at, 4)
+                if index >= qpackStaticNames.count {
+                    throw qpackError("index \(index) is not in the static table")
+                }
+
+                name = qpackStaticNames[index]
+                value = try string(section, &at, 7)
+            } else if (b & 0x20) != 0 {
+                name = try string(section, &at, 3)
+                value = try string(section, &at, 7)
+            } else {
+                throw qpackError("a field refers to the dynamic table after the base")
+            }
+
+            fields.add(name, value)
+            size += name.utf8Count + value.utf8Count + 32
+            if size > maxFieldSectionSize {
+                throw HttpError.Http3(.excessiveLoad, "the header fields are longer than \(maxFieldSectionSize) bytes")
+            }
+        }
+
+        return fields
+    }
+
+    /// An integer of the prefix of so many bits (RFC 7541 §5.1).
+    fn integer(_ section: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) -> Int {
+        let limit = (1 << bits) - 1
+        var value = Int(section[at]) & limit
+        at += 1
+        if value < limit {
+            return value
+        }
+
+        var shift = 0
+        while true {
+            if at >= section.count {
+                throw qpackError("an integer is cut short")
+            }
+
+            let b = Int(section[at])
+            at += 1
+            if shift > 49 {
+                throw qpackError("an integer is too large")
+            }
+
+            value += (b & 127) << shift
+            shift += 7
+            if (b & 128) == 0 {
+                return value
+            }
+        }
+    }
+
+    /// A string whose length has a prefix of so many bits, the Huffman bit
+    /// just above them.
+    fn string(_ section: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) -> String {
+        if at >= section.count {
+            throw qpackError("a string is cut short")
+        }
+
+        let huffman = (Int(section[at]) & (1 << bits)) != 0
+        let length = try integer(section, &at, bits)
+        if length > section.count - at {
+            throw qpackError("a string is cut short")
+        }
+
+        let raw = section[at..<at + length]
+        at += length
+        if huffman {
+            do {
+                return String.fromUtf8Lossy(try Hpack.huffmanDecode(raw, tree))
+            } catch {
+                throw qpackError("a Huffman-coded string is not one")
+            }
+        }
+
+        return String.fromUtf8Lossy(raw)
+    }
+}

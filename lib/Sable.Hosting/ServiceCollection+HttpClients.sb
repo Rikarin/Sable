@@ -1,0 +1,232 @@
+module Sable.Hosting
+
+import Sable.Configuration
+import Sable.DependencyInjection
+import Sable.Net
+import Sable.Net.Http
+import Sable.Time
+
+/// What `addHttpClient` said of a named client, applied to the factory as
+/// it is made.
+@immutable
+final class HttpClientRegistration: Sendable {
+    let name: String
+    let configure: (inout HttpClientOptions) -> Void
+
+    init(_ name: String, _ configure: @escaping @Sendable (inout HttpClientOptions) -> Void) {
+        self.name = name
+        self.configure = configure
+    }
+}
+
+/// What makes the container's `HttpClientFactory`: on the clock
+/// `addHttpClientFactory` gave, or the monotonic one.
+@immutable
+final class HttpClientFactoryMaker: Sendable {
+    let make: () -> HttpClientFactory
+
+    init(_ make: @escaping @Sendable () -> HttpClientFactory) {
+        self.make = make
+    }
+}
+
+extension ServiceCollection {
+    /// A named client, configured by the body and then by the section
+    /// `HttpClients:<name>` of the container's `Configuration`, if it has
+    /// one (`BaseAddress`, `Timeout` and `HandlerLifetime` as durations —
+    /// "100s", "2m" — or "none", `MaxResponseContentBufferSize`, and
+    /// `DefaultHeaders:<field>`): .NET's `AddHttpClient`. It registers the
+    /// container's `HttpClientFactory` (once), and an `HttpClient` of the
+    /// name, transient, keyed by it (unkeyed for ""). Configured twice, a
+    /// name has both bodies, in order.
+    ///
+    /// ```sable
+    /// let fake = FakeHttpHandler()
+    /// fake.respond(.ok, text: "hello", always: true)
+    /// var configuration = ConfigurationBuilder()
+    /// configuration.addValues(["HttpClients:github:BaseAddress": "https://api.github.com/", "HttpClients:github:DefaultHeaders:User-Agent": "sable-app"])
+    /// var services = ServiceCollection()
+    /// services.addSingleton(Configuration.self, value: try! await configuration.build())
+    /// services.addHttpClient("github") { options in
+    ///     options.primaryHandler { fake }
+    /// }
+    /// let provider = try! await services.buildAsync()
+    /// let client = try! provider.resolve(HttpClient.self, key: "github")
+    /// assert(try! await client.getText("zen") == "hello")
+    /// assert(fake.requests[0].url.href == "https://api.github.com/zen" && fake.requests[0].headers["User-Agent"] == "sable-app")
+    /// ```
+    public mutating fn addHttpClient(_ name: String = "", _ configure: @escaping @Sendable (inout HttpClientOptions) -> Void) {
+        add(ServiceDescriptor.of(HttpClientRegistration.self, none, HttpClientRegistration(name, configure)))
+        _ = tryAdd(ServiceDescriptor.of(HttpClientFactoryMaker.self, none, HttpClientFactoryMaker({ HttpClientFactory() })))
+        _ = tryAdd(
+            ServiceDescriptor.of(
+                HttpClientFactory.self, .Singleton, none,
+                from: [
+                    ServiceDependency(HttpClientFactoryMaker.self), ServiceDependency(HttpClientRegistration.self, kind: .All),
+                    ServiceDependency(Configuration.self, kind: .Optional),
+                ]
+            ) { services in
+                try ServiceCollection.makeHttpClientFactory(services)
+            })
+
+        let key: String? = name.isEmpty ? none : name
+        _ = tryAdd(
+            ServiceDescriptor.of(HttpClient.self, .Transient, key, from: [ServiceDependency(HttpClientFactory.self)]) { services in
+                (try services.resolve(HttpClientFactory.self)).client(name)
+            })
+    }
+
+    /// A named client, as `addHttpClient(_:_:)` registers one, configured
+    /// by the container's `Configuration` alone.
+    public mutating fn addHttpClient(_ name: String = "") {
+        addHttpClient(name) { _options in }
+    }
+
+    /// The container's `HttpClientFactory` on the clock: its handlers'
+    /// lifetimes and its clients' timeouts.
+    public mutating fn addHttpClientFactory<C: Clock & Sendable>(clock: C) {
+        replace(ServiceDescriptor.of(HttpClientFactoryMaker.self, none, HttpClientFactoryMaker({ HttpClientFactory(clock: clock) })))
+    }
+
+    /// A typed client: a service of the type, transient, made of the named
+    /// client by the closure (and of what else the scope gives). .NET's
+    /// `AddHttpClient<TClient>`. The named client is registered if it is
+    /// not yet.
+    ///
+    /// ```sable
+    /// struct Weather {
+    ///     let client: HttpClient
+    ///     fn today() async throws -> String {
+    ///         return try await client.getText("today")
+    ///     }
+    /// }
+    ///
+    /// let fake = FakeHttpHandler()
+    /// fake.respond(.ok, text: "sunny")
+    /// var services = ServiceCollection()
+    /// services.addHttpClient("weather") { options in
+    ///     options.baseAddress = try! Url.parse("https://weather.example.com/")
+    ///     options.primaryHandler { fake }
+    /// }
+    /// services.addTypedClient(Weather.self, named: "weather") { client, _ in Weather(client: client) }
+    /// let provider = try! await services.buildAsync()
+    /// assert(try! await provider.resolve(Weather.self).today() == "sunny")
+    /// ```
+    public mutating fn addTypedClient<T>(_ type: T.Type, named name: String = "", _ make: @escaping @Sendable (HttpClient, ServiceScope) throws -> T) {
+        if !contains(HttpClientRegistration.self) {
+            addHttpClient(name)
+        }
+
+        let key: String? = name.isEmpty ? none : name
+        addTransient(type) { services in
+            try make(try services.resolve(HttpClient.self, key: key), services)
+        }
+    }
+
+    static fn makeHttpClientFactory(_ services: ServiceScope) throws -> HttpClientFactory {
+        let factory = (try services.resolve(HttpClientFactoryMaker.self)).make()
+        let configuration = try services.find(Configuration.self)
+        var named: String[>..] = []
+        for registration in try services.resolveAll(HttpClientRegistration.self) {
+            factory.configure(registration.name, registration.configure)
+            if !named.contains(registration.name) {
+                named.append(registration.name)
+            }
+        }
+
+        if let found = configuration {
+            for name in named {
+                let section = found.section("HttpClients:\(name)")
+                if section.exists {
+                    let read = try ConfiguredHttpClient(section, name)
+                    factory.configure(name) { options in read.apply(to: &options) }
+                }
+            }
+        }
+
+        return factory
+    }
+}
+
+/// A duration a section gives: one, or "none" for no limit.
+union ConfiguredDuration: Sendable {
+    Limit(Duration)
+    Unlimited
+}
+
+/// What the section `HttpClients:<name>` says of a client.
+struct ConfiguredHttpClient: Sendable {
+    var baseAddress: Url? = none
+    var timeout: ConfiguredDuration? = none
+    var handlerLifetime: ConfiguredDuration? = none
+    var maxResponseContentBufferSize: Int? = none
+    var defaultHeaders: HttpField[>..] = []
+
+    /// What the section says; `ConfigurationError.Malformed` where a value
+    /// is not one.
+    init(_ section: ConfigurationSection, _ name: String) throws(ConfigurationError) {
+        if let text = section.value("BaseAddress") {
+            do {
+                baseAddress = try Url.parse(text)
+            } catch {
+                throw ConfigurationError.Malformed(source: "HttpClients:\(name):BaseAddress", reason: "not a URL: \(text)")
+            }
+        }
+
+        timeout = try ConfiguredHttpClient.duration(section, "Timeout", name)
+        handlerLifetime = try ConfiguredHttpClient.duration(section, "HandlerLifetime", name)
+        if let text = section.value("MaxResponseContentBufferSize") {
+            do {
+                maxResponseContentBufferSize = try Int.parse(text)
+            } catch {
+                throw ConfigurationError.Malformed(source: "HttpClients:\(name):MaxResponseContentBufferSize", reason: "not a count: \(text)")
+            }
+        }
+
+        for child in section.section("DefaultHeaders").children {
+            if let value = child.value {
+                defaultHeaders.append(HttpField(child.key, value))
+            }
+        }
+    }
+
+    static fn duration(_ section: ConfigurationSection, _ key: String, _ name: String) throws(ConfigurationError) -> ConfiguredDuration? {
+        guard let text = section.value(key) else {
+            return none
+        }
+
+        let lowered = text.asciiLowercased()
+        if lowered == "none" || lowered == "infinite" {
+            return .Unlimited
+        }
+
+        do {
+            return .Limit(try Duration.parse(text))
+        } catch {
+            throw ConfigurationError.Malformed(source: "HttpClients:\(name):\(key)", reason: "not a duration: \(text)")
+        }
+    }
+
+    /// The options changed as the section says.
+    fn apply(to options: inout HttpClientOptions) {
+        if let found = baseAddress {
+            options.baseAddress = found
+        }
+
+        if let found = timeout {
+            options.timeout = if case .Limit(let span) = found { span } else { none }
+        }
+
+        if let found = handlerLifetime {
+            options.handlerLifetime = if case .Limit(let span) = found { span } else { none }
+        }
+
+        if let found = maxResponseContentBufferSize {
+            options.maxResponseContentBufferSize = found
+        }
+
+        for field in defaultHeaders {
+            options.defaultHeaders[field.name] = field.value
+        }
+    }
+}

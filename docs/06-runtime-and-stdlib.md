@@ -1305,7 +1305,13 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     gzip, deflate, Brotli and zstd, keeps cookies
                     (CookieJar) and goes through proxies (HttpProxy, the
                     environment's https_proxy and no_proxy, CONNECT
-                    tunnels); RetryHandler; FakeHttpHandler for tests
+                    tunnels); RetryHandler; HttpClientFactory (named
+                    clients, their handler steps, handlers made again
+                    after a lifetime; "HTTP client factory", below) and
+                    its handlers: BearerTokenHandler (a token refreshed
+                    on 401), BasicAuthHandler, HttpLoggingHandler
+                    (redacted fields), TracingHandler (traceparent),
+                    HeaderPropagationHandler; FakeHttpHandler for tests
                     (below). HttpMethod HttpStatus HttpHeaders HttpBody
                     HttpRequest HttpResponse HttpError; the codecs, for a
                     server too: Http1 and Http1Reader (heads, chunked
@@ -3167,8 +3173,51 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   import an extension.
 - **What is not here**: strategies of the program's own, an action of its
   own for each hedged attempt, `Retry-After` as an HTTP date, and
-  registering pipelines by key in a container (with the HTTP client
-  factory, #247).
+  registering pipelines by key in a container (a named HTTP client has its
+  own: `addResilience`, `addStandardResilience`).
+
+### HTTP client factory
+
+`HttpClientFactory` (Sable.Net.Http) is .NET's `IHttpClientFactory`:
+clients by name, each configured once (`configure(name) { options in … }`:
+base address, default fields, timeout, the steps of its handlers, its
+primary handler and `handlerLifetime`), and made cheaply where needed
+(`client(name)`).
+
+- **Steps.** `HttpHandlerLayer`s, outermost first, each made of the handler
+  after it, as a `DelegatingHandler` is given its inner one:
+  `BearerTokenHandler` (an `AccessTokenSource`; asked again with the token
+  a 401 refused, and the request sent once more where its body can be;
+  `RefreshingTokenSource` keeps a token until a little before it expires,
+  and `clientCredentials` fetches one by OAuth's client credentials
+  grant), `BasicAuthHandler`, `HttpLoggingHandler` (`addLogging`: the
+  server's `HttpLoggingOptions`, so fields not listed and credentials are
+  "[Redacted]", no query), `TracingHandler` (`traceparent` of
+  `Tracing.currentContext`), `HeaderPropagationHandler` (the fields
+  Sable.Web's `HeaderPropagationMiddleware` bound), and Sable.Resilience's
+  `addResilience`/`addStandardResilience`, whose pipeline (and circuit
+  breaker) is made once and outlives the handlers. Decompression and the
+  redirect policy are `HttpClientHandler`'s own options
+  (`primaryHandler { HttpClientHandler(options: …) }`).
+- **Rotation.** A name's handlers are shared by its clients for
+  `handlerLifetime` (two minutes), then made again, so a name resolved
+  anew reaches a changed address; those let go are kept while a request is
+  under way through them and then dropped, an `HttpClientHandler`'s
+  connections closed. The lifetime is on the factory's clock.
+- **Containers.** It needs none. Sable.Hosting's `addHttpClient(name) { … }`
+  registers the container's factory and a keyed `HttpClient`, the body
+  applied first and then the configuration's `HttpClients:<name>`
+  (`BaseAddress`, `Timeout`, `HandlerLifetime` — "100s", "none" —,
+  `MaxResponseContentBufferSize`, `DefaultHeaders:<field>`; a value that
+  is not one stops the factory being made); `addTypedClient(T.self,
+  named:) { client, scope in … }` a typed client; `addHttpClientFactory(clock:)`
+  its clock.
+- **Tests.** `FakeHttpHandler` as the primary handler, matching requests
+  by method and URL or by any test (`respond(when:)`).
+- **Not here**: a hook into `HttpClientHandler`'s name resolution (a
+  handler made again resolves names again, which is what rotation is
+  for), a span of its own for each request (only the context is sent on),
+  and pipelines registered by key.
 
 ### Hosting
 
@@ -3334,6 +3383,7 @@ on another (`HttpServerRequest.replacing`, `context.request`).
 | `RequestTimeoutMiddleware` | `UseRequestTimeouts` | none by default; 504, the handler's task and `context.cancellation` cancelled |
 | `OutputCacheMiddleware` | `UseOutputCache` | only what asks; GET/HEAD and 200 only; never with `Authorization` or a cookie, nor a response that sets one, nor `private`/`no-store`; tags evicted together |
 | `HttpLoggingMiddleware` | `UseHttpLogging` | fields not listed logged as "[Redacted]", `Authorization`, `Cookie`, `Set-Cookie` always; no query, no bodies |
+| `HeaderPropagationMiddleware` | `UseHeaderPropagation` | only the fields named go on to the clients a request calls (`HeaderPropagationHandler`) |
 | `ExceptionHandlerMiddleware`, `DeveloperExceptionPageMiddleware`, `StatusCodePagesMiddleware` | `UseExceptionHandler`, `UseDeveloperExceptionPage`, `UseStatusCodePages` | a 500 that says nothing of the error; the developer page (development only) hides `Authorization` and `Cookie`; empty errors get a problem's details |
 | `AntiforgeryMiddleware` (`Antiforgery`) | `UseAntiforgery` | form posts (and `text/plain`, which a cross-site form can send) need the page's token: an HMAC of an `HttpOnly`, `SameSite=Strict` cookie's random token, compared in constant time |
 | `SessionMiddleware` (`Session`) | `UseSession` | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS; 20 idle minutes; an unknown identifier never taken up; `renew()` on sign-in; no cookie until something is set; any `DistributedCache` as the store |

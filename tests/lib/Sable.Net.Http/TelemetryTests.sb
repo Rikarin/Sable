@@ -1,0 +1,131 @@
+module TelemetryTests
+
+// What an HttpClient records of its requests where something listens
+// (Instrumentation): a client span, its context and the baggage sent in the
+// request's headers, and http.client.request.duration. Requests go to a
+// FakeHttpHandler, each test to a host of its own, since another test's
+// requests may be listened to as well.
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+
+fn attribute(_ span: SpanRecord, _ key: String) -> AttributeValue? {
+    for each in span.attributes {
+        if each.key == key {
+            return each.value
+        }
+    }
+
+    return none
+}
+
+fn spans(_ exporter: InMemorySpanExporter, host: String) -> SpanRecord[>..] {
+    return exporter.spans.filter { $0.tracer == "Sable.Net.Http" && attribute($0, "server.address") == .Text(host) }
+}
+
+@test
+fn theRequestCarriesTheSpansContextAndTheBaggage() async throws {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let fake = FakeHttpHandler()
+    fake.respond(.created, text: "made")
+    let client = HttpClient(fake)
+    let response = try await Baggage().setting("tenant", "acme").withValue { () throws -> HttpResponse in
+        try await client.post("http://carries.telemetry/items?x=1", body: HttpBody(text: "one"))
+    }
+
+    listening.cancel()
+    expect(response.status == .created)
+    let found = spans(exporter, host: "carries.telemetry")
+    require(found.count == 1)
+    let span = found[0]
+    expect(span.name == "POST" && span.kind == .Client && span.status == .Unset)
+    expect(attribute(span, "url.full") == .Text("http://carries.telemetry/items?x=1") && attribute(span, "server.port") == .Integer(80))
+    expect(attribute(span, "http.response.status_code") == .Integer(201) && attribute(span, "network.protocol.version") == .Text("1.1"))
+    let sent = fake.requests[0].headers
+    expect(sent["traceparent"] == span.context.traceparent)
+    expect(sent["baggage"]?.contains("tenant=acme") ?? false)
+}
+
+@test
+fn aMethodOfItsOwnIsOtherAndAnErrorStatusAnError() async throws {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let reader = MetricReader()
+    let fake = FakeHttpHandler()
+    fake.respond { _ in
+        var response = HttpResponse(.notFound)
+        response.version = .Http2
+        return response
+    }
+
+    let response = try await HttpClient(fake).send(HttpRequest(HttpMethod("PURGE"), try Url.parse("https://other.telemetry:8443/x")))
+    let data = reader.collect()
+    reader.shutdown()
+    listening.cancel()
+    expect(response.status == .notFound)
+    let found = spans(exporter, host: "other.telemetry")
+    require(found.count == 1)
+    expect(found[0].name == "HTTP" && attribute(found[0], "http.request.method") == .Text("_OTHER"))
+    expect(attribute(found[0], "error.type") == .Text("404") && found[0].status != .Unset)
+    expect(attribute(found[0], "network.protocol.version") == .Text("2") && attribute(found[0], "server.port") == .Integer(8443))
+    let durations = data.filter { $0.name == "http.client.request.duration" }
+    require(durations.count == 1)
+    let point = durations[0].point([
+        KeyValue("http.request.method", "_OTHER"), KeyValue("server.address", "other.telemetry"), KeyValue("server.port", 8443),
+        KeyValue("url.scheme", "https"), KeyValue("http.response.status_code", 404), KeyValue("network.protocol.version", "2"),
+        KeyValue("error.type", "404"),
+    ])
+    expect(point != none)
+    let active = data.filter { $0.name == "http.client.active_requests" }
+    require(active.count == 1)
+    expect(active[0].point([
+        KeyValue("http.request.method", "_OTHER"), KeyValue("server.address", "other.telemetry"), KeyValue("server.port", 8443),
+        KeyValue("url.scheme", "https"),
+    ])?.number == 0.0)
+}
+
+@test(arguments: [
+    (HttpError.InvalidUrl("x"), "invalid_url", "a"),
+    (HttpError.InvalidRequest("x"), "invalid_request", "b"),
+    (HttpError.Io(IoError.Cancelled), "connection_error", "c"),
+    (HttpError.InvalidResponse("x"), "invalid_response", "d"),
+    (HttpError.Cancelled, "cancelled", "e"),
+    (HttpError.TooManyRedirects(5), "too_many_redirects", "f"),
+    (HttpError.ContentTooLarge(10), "content_too_large", "g"),
+    (HttpError.Status(.notFound), "status", "h"),
+    (HttpError.Decode("x"), "decode_error", "i"),
+    (HttpError.VersionUnavailable(.Http3), "version_unavailable", "j"),
+])
+fn aFailedRequestHasItsErrorType(_ error: HttpError, _ type: String, _ host: String) async {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let reader = MetricReader()
+    let fake = FakeHttpHandler()
+    fake.fail(with: error)
+    var thrown = false
+    do {
+        _ = try await HttpClient(fake).get("http://\(host).failed.telemetry/")
+    } catch {
+        thrown = true
+    }
+
+    let data = reader.collect()
+    reader.shutdown()
+    listening.cancel()
+    expect(thrown)
+    let found = spans(exporter, host: host + ".failed.telemetry")
+    require(found.count == 1)
+    expect(attribute(found[0], "error.type") == .Text(type) && found[0].status != .Unset)
+    let durations = data.filter { $0.name == "http.client.request.duration" }
+    require(durations.count == 1)
+    let point = durations[0].point([
+        KeyValue("http.request.method", "GET"), KeyValue("server.address", host + ".failed.telemetry"), KeyValue("server.port", 80),
+        KeyValue("url.scheme", "http"), KeyValue("error.type", type),
+    ])
+    expect(point != none)
+}

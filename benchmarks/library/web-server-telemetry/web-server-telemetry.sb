@@ -1,0 +1,82 @@
+module WebServerTelemetryBench
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Web.Server
+
+// What instrumentation costs a server: web-server's plaintext test, its
+// requests on loopback sixteen at a time, pipelined, "off" with nothing
+// listening, "traced" with what OpenTelemetry's SDK sets up listening — a
+// batch processor sampling every request's server span, and a reader
+// collecting http.server.request.duration and .active_requests. The spans
+// are batched as the SDK's are, and given to an exporter that keeps none:
+// what is measured is the server's, not a collector's. What it comes to is
+// the bytes of the bodies the client read.
+
+@immutable
+final class Discarding: SpanExporter {
+    fn export(_ spans: SpanRecord[>..]) { }
+
+    fn flush() { }
+}
+
+fn answer(_ request: HttpServerRequest) -> HttpResponse {
+    return HttpResponse(.ok, body: HttpBody(text: "Hello, World!"))
+}
+
+fn run(_ port: Int, _ requests: Int) async -> String {
+    let stream = try! await TcpStream.connect(SocketAddress(.v4Loopback, port: port))
+    let reader = Http1Reader(stream)
+    let one = "GET /plaintext HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\n\r\n".utf8Bytes()
+    var batch: U8[>..] = []
+    for _ in 0..<16 {
+        batch.append(contentsOf: one)
+    }
+
+    var total = 0
+    var sent = 0
+    while sent < requests {
+        let count = requests - sent < 16 ? requests - sent : 16
+        try! await stream.write(count == 16 ? batch : batch[0..<one.count * count].toArray())
+        for _ in 0..<count {
+            let head = try! await reader.readResponseHead()
+            total += (try! await reader.body(try! Http1.responseFraming(head, method: .get)).bytes()).count
+        }
+
+        sent += count
+    }
+
+    stream.close()
+    return "\(total)"
+}
+
+@bench(arguments: [("off", 4096), ("traced", 4096)])
+fn measure(_ b: Bencher, _ mode: String, _ requests: Int) async {
+    var processor: BatchSpanProcessor? = none
+    var listening: ListenerRegistration? = none
+    var metrics: MetricReader? = none
+    if mode == "traced" {
+        let batching = BatchSpanProcessor(Discarding())
+        processor = batching
+        listening = Tracing.addListener(batching)
+        metrics = MetricReader()
+    }
+
+    var options = HttpServerOptions(endpoints: [.loopback(port: 0)])
+    options.addDateHeader = true
+    let server = HttpServer(options: options) { request in answer(request) }
+    try! await server.start(cancellation: CancellationToken.never)
+    let stop = CancellationTokenSource()
+    let token = stop.token
+    let serving = Task.spawn { try! await server.run(cancellation: token) }
+    let port = server.ports[0]
+    b.check(await b.iterateAsync { await run(port, requests) })
+    stop.cancel()
+    await serving.value
+    listening?.cancel()
+    processor?.shutdown()
+    metrics?.shutdown()
+}

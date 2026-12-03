@@ -4,16 +4,20 @@ import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO.Compression
 import Sable.Net.Http
+import Sable.Serialize
 import Sable.Serialize.Protobuf
 import Sable.Time
 
 /// The exporter that sends spans, metrics and log records to an
-/// OpenTelemetry collector by OTLP over HTTP, as protobuf: to /v1/traces,
+/// OpenTelemetry collector by OTLP over HTTP, as protobuf or as JSON
+/// (`OtlpProtocol`): to /v1/traces,
 /// /v1/metrics and /v1/logs under its endpoint, gzipped where told, with
 /// the headers given, and sent again after a while where the collector
 /// says to (429, 502, 503, 504, or the connection failed). The Collector,
 /// Jaeger, Tempo, Prometheus, the Aspire dashboard and the vendors' agents
 /// take it. .NET's `OtlpExporter` with `OtlpExportProtocol.HttpProtobuf`.
+/// Its requests are not themselves traced: its task runs
+/// `Instrumentation.suppressed`.
 ///
 /// A span exporter for a `BatchSpanProcessor`, a metric exporter for a
 /// `MetricReader`, and a log sink for a `LoggerFactory`: each export only
@@ -45,6 +49,9 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     public let headers: HttpHeaders
     public let compression: OtlpCompression
 
+    /// Protobuf or JSON.
+    public let exportProtocol: OtlpProtocol
+
     /// What every span, metric and record is said to come from.
     public let resource: Resource
 
@@ -73,7 +80,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// seconds apart.
     public init(
         endpoint: String = "http://localhost:4318", headers: HttpHeaders = HttpHeaders(), compression: OtlpCompression = .None,
-        resource: Resource = Resource.detect(), temporality: MetricTemporality = .Cumulative, views: MetricView[>..] = [],
+        exportProtocol: OtlpProtocol = .HttpProtobuf, resource: Resource = Resource.detect(), temporality: MetricTemporality = .Cumulative, views: MetricView[>..] = [],
         timeout: Duration = Duration.seconds(10), maxQueueSize: Int = 64, maxLogBatchSize: Int = 512,
         pipeline: any HttpHandler = HttpClientHandler(),
         retry: @escaping @Sendable (Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy
@@ -81,6 +88,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         self.endpoint = endpoint.hasSuffix("/") ? endpoint.slice(from: 0, to: endpoint.count - 1) : endpoint
         self.headers = headers
         self.compression = compression
+        self.exportProtocol = exportProtocol
         self.resource = resource
         self.temporality = temporality
         self.views = views
@@ -94,13 +102,15 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         self.queue = queue
         self.counts = counts
         worker = Task.detached {
-            for await delivery in queue {
-                match delivery {
-                    case .Send(let url, let body, let items) => {
-                        await OtlpExporter.deliver(client, url, body, items, headers, compression, counts)
-                    }
-                    case .Flush(let done) => {
-                        _ = done.send(true)
+            await Instrumentation.suppressed {
+                for await delivery in queue {
+                    match delivery {
+                        case .Send(let url, let body, let items) => {
+                            await OtlpExporter.deliver(client, url, body, items, headers, compression, exportProtocol, counts)
+                        }
+                        case .Flush(let done) => {
+                            _ = done.send(true)
+                        }
                     }
                 }
             }
@@ -145,7 +155,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
     public fn export(_ spans: SpanRecord[>..]) {
         if !spans.isEmpty {
-            enqueue("/v1/traces", Otlp.traces(spans, resource: resource), spans.count)
+            enqueue("/v1/traces", Otlp.traces(spans, resource: resource), "ExportTraceServiceRequest", spans.count)
         }
     }
 
@@ -164,7 +174,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         }
 
         if points > 0 {
-            enqueue("/v1/metrics", Otlp.metrics(data, resource: resource, start: from, temporality: temporality), points)
+            enqueue("/v1/metrics", Otlp.metrics(data, resource: resource, start: from, temporality: temporality), "ExportMetricsServiceRequest", points)
         }
     }
 
@@ -220,18 +230,22 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
     fn sendLogs(_ records: LogRecord[>..]) {
         if !records.isEmpty {
-            enqueue("/v1/logs", Otlp.logs(records, resource: resource, observed: Runtime.wallClockNanoseconds()), records.count)
+            enqueue("/v1/logs", Otlp.logs(records, resource: resource, observed: Runtime.wallClockNanoseconds()), "ExportLogsServiceRequest", records.count)
         }
     }
 
-    fn enqueue(_ path: String, _ body: U8[>..], _ items: Int) {
-        if queue.trySend(.Send(url: endpoint + path, body: body, items: items)) != .Sent {
+    fn enqueue(_ path: String, _ body: U8[>..], _ message: String, _ items: Int) {
+        let encoded = exportProtocol == .HttpJson ? OtlpJson.transcode(body, message).utf8.toArray() : body
+        if queue.trySend(.Send(url: endpoint + path, body: encoded, items: items)) != .Sent {
             _ = counts.dropped.add(items)
         }
     }
 
     // The request sent, and what came of it counted.
-    static fn deliver(_ client: HttpClient, _ url: String, _ body: U8[>..], _ items: Int, _ headers: HttpHeaders, _ compression: OtlpCompression, _ counts: OtlpCounts) async {
+    static fn deliver(
+        _ client: HttpClient, _ url: String, _ body: U8[>..], _ items: Int, _ headers: HttpHeaders, _ compression: OtlpCompression,
+        _ exportProtocol: OtlpProtocol, _ counts: OtlpCounts
+    ) async {
         var fields = headers
         var bytes = body
         if compression == .Gzip {
@@ -240,14 +254,14 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         }
 
         do {
-            let response = try await client.post(url, body: HttpBody(bytes: bytes, contentType: "application/x-protobuf"), headers: fields)
+            let response = try await client.post(url, body: HttpBody(bytes: bytes, contentType: exportProtocol.contentType), headers: fields)
             let reply = (try? await response.body.bytes(limit: 1 << 20)) ?? []
             if !response.isSuccess {
                 _ = counts.failed.add(items)
                 return
             }
 
-            let rejected = OtlpExporter.rejected(reply)
+            let rejected = OtlpExporter.rejected(reply, as: exportProtocol)
             _ = counts.failed.add(rejected)
             _ = counts.exported.add(items - rejected)
         } catch {
@@ -256,7 +270,8 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     }
 
     /// How many of a request's items an Export*ServiceResponse says were
-    /// refused: its partial_success's count; 0 where it has none.
+    /// refused: its partial_success's count; 0 where it has none. In JSON,
+    /// the count of its "partialSuccess".
     ///
     /// ```sable
     /// var w = ProtoWriter()
@@ -266,8 +281,13 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// w.endLengthDelimited()
     /// assert(OtlpExporter.rejected(w.bytes) == 3)
     /// assert(OtlpExporter.rejected([]) == 0)
+    /// assert(OtlpExporter.rejected("{\"partialSuccess\":{\"rejectedSpans\":\"2\"}}".utf8.toArray(), as: .HttpJson) == 2)
     /// ```
-    public static fn rejected(_ response: U8[>..]) -> Int {
+    public static fn rejected(_ response: U8[>..], as exportProtocol: OtlpProtocol = .HttpProtobuf) -> Int {
+        if exportProtocol == .HttpJson {
+            return OtlpExporter.rejected(json: response)
+        }
+
         var reader = ProtoReader(response)
         do {
             while let tag = try reader.next() {
@@ -288,6 +308,30 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
             }
         } catch {
             return 0
+        }
+
+        return 0
+    }
+}
+
+extension OtlpExporter {
+    static fn rejected(json: U8[>..]) -> Int {
+        guard let reply = try? Sable.Serialize.parse(bytes: json) else {
+            return 0
+        }
+
+        guard let partial = Sable.Serialize.field(reply, "partialSuccess") else {
+            return 0
+        }
+
+        for member in membersOf(partial) {
+            if member.key.hasPrefix("rejected") {
+                if let text = asText(member.value) {
+                    return (try? Int.parse(text)) ?? 0
+                }
+
+                return Int(asNumber(member.value) ?? 0.0)
+            }
         }
 
         return 0

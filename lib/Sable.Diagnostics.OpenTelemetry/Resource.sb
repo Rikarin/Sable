@@ -3,6 +3,7 @@ module Sable.Diagnostics.OpenTelemetry
 import Sable.Diagnostics
 import Sable.IO
 import Sable.Process
+import Sable.Serialize
 
 /// What makes the telemetry: the service, its version, the process, the
 /// host, the container, as attributes by OpenTelemetry's semantic
@@ -112,6 +113,7 @@ public struct Resource: Sendable {
         }
         #endif
         resource = resource.merging(Resource.kubernetes(environment))
+        resource = resource.merging(Resource.cloud(environment: environment) { path in try? File.read(path) })
         if let text = environment["OTEL_RESOURCE_ATTRIBUTES"] {
             resource = resource.merging(Resource.parse(text))
         }
@@ -174,6 +176,145 @@ public struct Resource: Sendable {
         }
 
         return none
+    }
+
+    /// What the cloud the process runs in says of it, in its environment
+    /// variables and files, the network not asked: AWS Lambda, ECS and
+    /// Elastic Beanstalk, Azure App Service, Functions and Container Apps,
+    /// Google Cloud Run, Cloud Functions and App Engine, Heroku, and a
+    /// Kubernetes pod's namespace from its service account. Nothing where
+    /// none of them is. A machine's own metadata (EC2, Azure VMs, Compute
+    /// Engine) is only to be had from its metadata service, which is not
+    /// asked. 'read' gives a file's text, or none. OpenTelemetry's
+    /// resource detectors for each, by the semantic conventions.
+    ///
+    /// ```sable
+    /// let lambda = Resource(Resource.cloud(environment: [
+    ///     "AWS_LAMBDA_FUNCTION_NAME": "checkout", "AWS_REGION": "eu-west-1", "AWS_LAMBDA_FUNCTION_VERSION": "$LATEST",
+    /// ]) { _ in none })
+    /// assert(lambda["cloud.platform"] == .Text("aws_lambda") && lambda["faas.name"] == .Text("checkout"))
+    /// let run = Resource(Resource.cloud(environment: ["K_SERVICE": "orders", "K_REVISION": "orders-00007"]) { _ in none })
+    /// assert(run["cloud.provider"] == .Text("gcp") && run["faas.version"] == .Text("orders-00007"))
+    /// assert(Resource.cloud(environment: [:]) { _ in none }.isEmpty)
+    /// ```
+    public static fn cloud(environment env: [String: String], read: (String) -> String?) -> KeyValue[>..] {
+        var all: KeyValue[>..] = []
+        if let name = env["AWS_LAMBDA_FUNCTION_NAME"] {
+            all.append(KeyValue("cloud.provider", "aws"))
+            all.append(KeyValue("cloud.platform", "aws_lambda"))
+            Resource.add(&all, "cloud.region", env["AWS_REGION"])
+            all.append(KeyValue("faas.name", name))
+            Resource.add(&all, "faas.version", env["AWS_LAMBDA_FUNCTION_VERSION"])
+            Resource.add(&all, "faas.instance", env["AWS_LAMBDA_LOG_STREAM_NAME"])
+            if let megabytes = try? Int.parse(env["AWS_LAMBDA_FUNCTION_MEMORY_SIZE"] ?? "-") {
+                all.append(KeyValue("faas.max_memory", megabytes * 1_048_576))
+            }
+
+            Resource.add(&all, "aws.log.group.names", env["AWS_LAMBDA_LOG_GROUP_NAME"])
+        } else if env["ECS_CONTAINER_METADATA_URI_V4"] != none || env["ECS_CONTAINER_METADATA_URI"] != none {
+            all.append(KeyValue("cloud.provider", "aws"))
+            all.append(KeyValue("cloud.platform", "aws_ecs"))
+            Resource.add(&all, "cloud.region", env["AWS_REGION"])
+        } else if let config = read("/var/elasticbeanstalk/xray/environment.conf") {
+            all.append(KeyValue("cloud.provider", "aws"))
+            all.append(KeyValue("cloud.platform", "aws_elastic_beanstalk"))
+            if let conf = try? Sable.Serialize.parse(bytes: config.utf8.toArray()) {
+                Resource.add(&all, "service.instance.id", Resource.text(conf, "deployment_id"))
+                Resource.add(&all, "service.version", Resource.text(conf, "version_label"))
+                Resource.add(&all, "deployment.environment.name", Resource.text(conf, "environment_name"))
+            }
+        } else if let app = env["CONTAINER_APP_NAME"] {
+            all.append(KeyValue("cloud.provider", "azure"))
+            all.append(KeyValue("cloud.platform", "azure.container_apps"))
+            all.append(KeyValue("service.name", app))
+            Resource.add(&all, "service.version", env["CONTAINER_APP_REVISION"])
+            Resource.add(&all, "service.instance.id", env["CONTAINER_APP_REPLICA_NAME"])
+        } else if let site = env["WEBSITE_SITE_NAME"] {
+            all.append(KeyValue("cloud.provider", "azure"))
+            Resource.add(&all, "cloud.region", env["REGION_NAME"])
+            if env["FUNCTIONS_WORKER_RUNTIME"] != none {
+                all.append(KeyValue("cloud.platform", "azure.functions"))
+                all.append(KeyValue("faas.name", site))
+                Resource.add(&all, "faas.instance", env["WEBSITE_INSTANCE_ID"])
+                if let megabytes = try? Int.parse(env["WEBSITE_MEMORY_LIMIT_MB"] ?? "-") {
+                    all.append(KeyValue("faas.max_memory", megabytes * 1_048_576))
+                }
+            } else {
+                all.append(KeyValue("cloud.platform", "azure.app_service"))
+                all.append(KeyValue("service.name", site))
+                Resource.add(&all, "service.instance.id", env["WEBSITE_INSTANCE_ID"])
+                Resource.add(&all, "host.id", env["WEBSITE_HOSTNAME"])
+                Resource.add(&all, "deployment.environment.name", env["WEBSITE_SLOT_NAME"])
+                Resource.add(&all, "azure.app.service.stamp", env["WEBSITE_HOME_STAMPNAME"])
+            }
+
+            if let owner = env["WEBSITE_OWNER_NAME"] {
+                if let group = env["WEBSITE_RESOURCE_GROUP"] {
+                    let subscription = owner.split(separator: '+')[0]
+                    all.append(KeyValue("cloud.resource_id", "/subscriptions/\(subscription)/resourceGroups/\(group)/providers/Microsoft.Web/sites/\(site)"))
+                }
+            }
+        } else if env["FUNCTION_TARGET"] != none {
+            all.append(KeyValue("cloud.provider", "gcp"))
+            all.append(KeyValue("cloud.platform", "gcp_cloud_functions"))
+            Resource.add(&all, "faas.name", env["K_SERVICE"] ?? env["FUNCTION_NAME"])
+            Resource.add(&all, "faas.version", env["K_REVISION"])
+        } else if let service = env["K_SERVICE"] {
+            all.append(KeyValue("cloud.provider", "gcp"))
+            all.append(KeyValue("cloud.platform", "gcp_cloud_run"))
+            all.append(KeyValue("faas.name", service))
+            Resource.add(&all, "faas.version", env["K_REVISION"])
+        } else if let job = env["CLOUD_RUN_JOB"] {
+            all.append(KeyValue("cloud.provider", "gcp"))
+            all.append(KeyValue("cloud.platform", "gcp_cloud_run"))
+            all.append(KeyValue("faas.name", job))
+            Resource.add(&all, "gcp.cloud_run.job.execution", env["CLOUD_RUN_EXECUTION"])
+            if let index = try? Int.parse(env["CLOUD_RUN_TASK_INDEX"] ?? "-") {
+                all.append(KeyValue("gcp.cloud_run.job.task_index", index))
+            }
+        } else if let service = env["GAE_SERVICE"] {
+            all.append(KeyValue("cloud.provider", "gcp"))
+            all.append(KeyValue("cloud.platform", "gcp_app_engine"))
+            all.append(KeyValue("faas.name", service))
+            Resource.add(&all, "faas.version", env["GAE_VERSION"])
+            Resource.add(&all, "faas.instance", env["GAE_INSTANCE"])
+        } else if let app = env["HEROKU_APP_ID"] {
+            all.append(KeyValue("cloud.provider", "heroku"))
+            all.append(KeyValue("heroku.app.id", app))
+            Resource.add(&all, "service.name", env["HEROKU_APP_NAME"])
+            Resource.add(&all, "service.version", env["HEROKU_RELEASE_VERSION"])
+            Resource.add(&all, "service.instance.id", env["HEROKU_DYNO_ID"])
+            Resource.add(&all, "heroku.release.commit", env["HEROKU_SLUG_COMMIT"])
+            Resource.add(&all, "heroku.release.creation_timestamp", env["HEROKU_RELEASE_CREATED_AT"])
+        }
+
+        if env["KUBERNETES_SERVICE_HOST"] != none && env["POD_NAMESPACE"] == none {
+            if let namespace = read("/var/run/secrets/kubernetes.io/serviceaccount/namespace") {
+                if !namespace.trimmed().isEmpty {
+                    all.append(KeyValue("k8s.namespace.name", namespace.trimmed()))
+                }
+            }
+        }
+
+        return all
+    }
+
+    // The attribute, where there is a value.
+    static fn add(_ all: inout KeyValue[>..], _ key: String, _ value: String?) {
+        if let text = value {
+            if !text.isEmpty {
+                all.append(KeyValue(key, text))
+            }
+        }
+    }
+
+    // A JSON object's text member.
+    static fn text(_ object: JsonValue, _ key: String) -> String? {
+        guard let value = Sable.Serialize.field(object, key) else {
+            return none
+        }
+
+        return asText(value)
     }
 
     // Kubernetes' attributes, from what its downward API is told to set.

@@ -1,0 +1,151 @@
+module ExemplarTests
+
+// Exemplars, their filter, and what the library's instrumentation shares
+// (Sable.Diagnostics), tested with '@test'. Each test that sets the filter,
+// the propagator or a listener sets it back before it ends.
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Testing
+
+let meter = Meter("exemplar-tests")
+let tracer = Tracer("exemplar-tests")
+
+fn point(_ name: String, _ reader: MetricReader) -> MetricPoint {
+    return reader.collect().filter { $0.name == name }[0].points[0]
+}
+
+@test(arguments: [(" Always_On ", ExemplarFilter.AlwaysOn), ("always_off", ExemplarFilter.AlwaysOff), ("trace_based", ExemplarFilter.TraceBased)])
+fn theFilterIsTheOneTheEnvironmentNames(_ name: String, _ filter: ExemplarFilter) {
+    expect(ExemplarFilter.parse(name) == filter)
+}
+
+@test
+fn aFilterNamedWronglyIsNone() {
+    expect(ExemplarFilter.parse("sometimes") == none)
+}
+
+@test
+fn aHistogramKeepsTheLastMeasurementOfEachBucket() {
+    Metrics.setExemplarFilter(.AlwaysOn)
+    expect(Metrics.exemplarFilter == .AlwaysOn)
+    let reader = MetricReader()
+    let histogram = meter.histogram("exemplar.bucketed", buckets: .Explicit(boundaries: [1.0, 10.0]))
+    histogram.record(0.5)
+    histogram.record(0.7)
+    histogram.record(20.0)
+    let kept = point("exemplar.bucketed", reader).exemplars
+    expect(kept.map { $0.value } == [0.7, 20.0])
+    expect(kept[0].context == none && kept[0].time > 0 && kept[0].filteredAttributes.isEmpty)
+    reader.shutdown()
+    Metrics.setExemplarFilter(.AlwaysOff)
+}
+
+@test
+fn aCounterAndAnExponentialHistogramKeepTheirLastMeasurement() {
+    Metrics.setExemplarFilter(.AlwaysOn)
+    let reader = MetricReader()
+    let counter = meter.counter("exemplar.counted")
+    counter.add(1)
+    counter.add(4)
+    let spread = meter.histogram("exemplar.spread", buckets: .exponential)
+    spread.record(2.0)
+    spread.record(3.0)
+    let ups = meter.upDownCounter("exemplar.ups", of: F64.self)
+    ups.add(-1.5)
+    expect(point("exemplar.counted", reader).exemplars.map { $0.value } == [4.0])
+    expect(point("exemplar.spread", reader).exemplars.map { $0.value } == [3.0])
+    expect(point("exemplar.ups", reader).exemplars.map { $0.value } == [-1.5])
+    reader.shutdown()
+    Metrics.setExemplarFilter(.AlwaysOff)
+}
+
+@test
+fn underAlwaysOffNothingIsKept() {
+    Metrics.setExemplarFilter(.AlwaysOff)
+    expect(Metrics.exemplarFilter == .AlwaysOff)
+    let reader = MetricReader()
+    let counter = meter.counter("exemplar.off")
+    counter.add(1)
+    expect(point("exemplar.off", reader).exemplars.isEmpty)
+    reader.shutdown()
+}
+
+@test
+fn underTraceBasedOnlyASampledSpansMeasurementsAreKept() {
+    Metrics.setExemplarFilter(.TraceBased)
+    expect(Metrics.exemplarFilter == .TraceBased)
+    let listening = Tracing.addListener(SimpleSpanProcessor(InMemorySpanExporter()))
+    let reader = MetricReader()
+    let counter = meter.counter("exemplar.traced")
+    counter.add(1, [KeyValue("outside", true)])
+    expect(point("exemplar.traced", reader).exemplars.isEmpty)
+    let unsampled = SpanContext(traceId: TraceId.random(), spanId: SpanId.random(), flags: 0, isRemote: true)
+    Tracing.withContext(unsampled) {
+        tracer.withSpan("not sampled") { _ in counter.add(5) }
+    }
+
+    var sampled: SpanContext? = none
+    tracer.withSpan("sampled") { span in
+        counter.add(2)
+        sampled = span.context
+    }
+
+    let kept = reader.collect().filter { $0.name == "exemplar.traced" }[0].point()!.exemplars
+    expect(kept.count == 1 && kept[0].value == 2.0)
+    expect(kept[0].context == sampled)
+    listening.cancel()
+    reader.shutdown()
+    Metrics.setExemplarFilter(.AlwaysOff)
+}
+
+@test
+fn suppressedInstrumentationIsSuppressedInItsTasksToo() async {
+    expect(!Instrumentation.isSuppressed)
+    let inner = await Instrumentation.suppressed { () -> Bool in
+        let child = Task.spawn { Instrumentation.isSuppressed }
+        return await child.value
+    }
+
+    expect(inner)
+    expect(Instrumentation.suppressed { Instrumentation.isSuppressed })
+    expect(!Instrumentation.isSuppressed)
+}
+
+@test
+fn nothingIsRecordedWhereInstrumentationIsSuppressed() {
+    let reader = MetricReader()
+    expect(Instrumentation.isRecording)
+    expect(!Instrumentation.suppressed { Instrumentation.isRecording })
+    reader.shutdown()
+}
+
+@test
+fn aSpanListenerAloneIsRecording() {
+    let listening = Tracing.addListener(SimpleSpanProcessor(InMemorySpanExporter()))
+    expect(Instrumentation.isRecording)
+    expect(!Instrumentation.suppressed { Instrumentation.isRecording })
+    listening.cancel()
+}
+
+@test
+fn thePropagatorIsW3CsUntilAnotherIsSet() {
+    let context = SpanContext(traceId: TraceId(high: 1, low: 2), spanId: SpanId(value: 3))
+    var headers: [String: String] = [:]
+    Instrumentation.setPropagator(B3Propagator(singleHeader: true))
+    Instrumentation.propagator.inject(context) { name, value in headers[name] = value }
+    expect(headers["b3"] != none)
+    Instrumentation.setPropagator(none)
+    headers = [:]
+    Instrumentation.propagator.inject(context) { name, value in headers[name] = value }
+    expect(headers["traceparent"] == context.traceparent)
+}
+
+@test
+fn theDurationBucketsAreTheConventions() {
+    if case .Explicit(let bounds) = Instrumentation.durationBuckets {
+        expect(bounds.first == 0.005 && bounds.last == 10.0 && bounds.count == 14)
+    } else {
+        expect(false)
+    }
+}

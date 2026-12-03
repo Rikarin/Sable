@@ -1,0 +1,309 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Diagnostics
+import Sable.Serialize
+import Sable.Serialize.Protobuf
+
+/// The OTLP messages as OTLP/JSON: what `Otlp` makes, in protobuf's JSON
+/// mapping as OTLP has it — fields by their lowerCamelCase names, trace and
+/// span ids in hex, 64-bit integers as strings, enums as their numbers.
+/// What `OtlpExporter` posts under `.HttpJson`; what a collector's
+/// file exporter writes, and what is easiest to read in a test.
+///
+/// ```sable
+/// let context = SpanContext.parse(traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")!
+/// let span = SpanRecord {
+///     name: "GET /orders", context: context, parentSpanId: none, kind: .Server, tracer: "web", tracerVersion: "",
+///     startTime: 1, endTime: 2, attributes: [KeyValue("http.response.status_code", 200)], events: [], status: .Unset, duration: 1,
+/// }
+/// let json = OtlpJson.traces([span], resource: Resource([KeyValue("service.name", "orders")]))
+/// assert(json.contains("\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\""))
+/// assert(json.contains("\"startTimeUnixNano\":\"1\""))
+/// assert(json.contains("{\"key\":\"http.response.status_code\",\"value\":{\"intValue\":\"200\"}}"))
+/// ```
+public struct OtlpJson {
+    /// The spans as an ExportTraceServiceRequest.
+    public static fn traces(_ spans: SpanRecord[:], resource: Resource) -> String {
+        return OtlpJson.transcode(Otlp.traces(spans, resource: resource), "ExportTraceServiceRequest")
+    }
+
+    /// The metrics as an ExportMetricsServiceRequest (`Otlp.metrics`).
+    public static fn metrics(_ metrics: MetricData[:], resource: Resource, start: Int, temporality: MetricTemporality = .Cumulative) -> String {
+        return OtlpJson.transcode(Otlp.metrics(metrics, resource: resource, start: start, temporality: temporality), "ExportMetricsServiceRequest")
+    }
+
+    /// The records as an ExportLogsServiceRequest (`Otlp.logs`).
+    public static fn logs(_ records: LogRecord[:], resource: Resource, observed: Int) -> String {
+        return OtlpJson.transcode(Otlp.logs(records, resource: resource, observed: observed), "ExportLogsServiceRequest")
+    }
+
+    /// A message of the type, in protobuf, as OTLP/JSON: the request types
+    /// above, "ExportTraceServiceResponse" and the others' responses, and
+    /// every message they hold. Fields the type does not have are left out.
+    ///
+    /// ```sable
+    /// var w = ProtoWriter()
+    /// w.beginLengthDelimited(1)
+    /// w.writeInt64(1, 2)
+    /// w.writeString(2, "too late")
+    /// w.endLengthDelimited()
+    /// let json = OtlpJson.transcode(w.bytes, "ExportTraceServiceResponse")
+    /// assert(json == "{\"partialSuccess\":{\"rejectedSpans\":\"2\",\"errorMessage\":\"too late\"}}")
+    /// ```
+    public static fn transcode(_ protobuf: U8[>..], _ message: String) -> String {
+        return (try? OtlpJson.message(protobuf, message)) ?? "{}"
+    }
+
+    // The message's fields in the order its type declares them, each a
+    // value or, repeated, an array.
+    static fn message(_ bytes: U8[>..], _ type: String) throws(ProtoError) -> String {
+        let fields = OtlpJson.fields(type)
+        var found: (String[>..])[>..] = []
+        for _ in fields {
+            found.append([])
+        }
+
+        var reader = ProtoReader(bytes)
+        while let tag = try reader.next() {
+            var at = -1
+            for (i, field) in fields.enumerated() {
+                if field.number == tag.field {
+                    at = i
+                }
+            }
+
+            if at < 0 {
+                try reader.skip()
+                continue
+            }
+
+            found[at].append(try OtlpJson.value(&reader, fields[at].type))
+        }
+
+        var w = JsonWriter()
+        w.writeBeginObject()
+        for (i, field) in fields.enumerated() {
+            let values = found[i]
+            if values.isEmpty {
+                continue
+            }
+
+            w.writeKey(field.name)
+            if field.repeated {
+                w.writeBeginArray()
+                for value in values {
+                    w.writeRaw(value)
+                }
+
+                w.writeEndArray()
+            } else {
+                w.writeRaw(values[values.count - 1])
+            }
+        }
+
+        w.writeEndObject()
+        return w.toString()
+    }
+
+    // One value of the type, as JSON.
+    static fn value(_ reader: inout ProtoReader, _ type: String) throws(ProtoError) -> String {
+        var w = JsonWriter()
+        match type {
+            case "string"   => w.writeString(try reader.readString())
+            case "bool"     => w.writeBool(try reader.readBool())
+            case "int32"    => w.writeInt(Int(try reader.readInt32()))
+            case "uint32"   => w.writeInt(Int(try reader.readUInt32()))
+            case "sint32"   => w.writeInt(Int(try reader.readSInt32()))
+            case "fixed32"  => w.writeInt(Int(try reader.readFixed32()))
+            case "int64"    => w.writeString("\(try reader.readInt64())")
+            case "fixed64"  => w.writeString("\(try reader.readFixed64())")
+            case "sfixed64" => w.writeString("\(try reader.readSFixed64())")
+            case "double"   => OtlpJson.double(&w, try reader.readDouble())
+            case "id"       => w.writeString(OtlpJson.hex(try reader.readBytes()))
+            case "bytes"    => w.writeBase64(try reader.readBytes())
+            case "fixed64s" => {
+                var packed = ProtoReader(try reader.readBytes())
+                w.writeBeginArray()
+                while !packed.isAtEnd {
+                    w.writeString("\(try packed.readRawFixed64())")
+                }
+
+                w.writeEndArray()
+            }
+            case "doubles" => {
+                var packed = ProtoReader(try reader.readBytes())
+                w.writeBeginArray()
+                while !packed.isAtEnd {
+                    OtlpJson.double(&w, F64.fromBits(try packed.readRawFixed64()))
+                }
+
+                w.writeEndArray()
+            }
+            case "uint64s" => {
+                var packed = ProtoReader(try reader.readBytes())
+                w.writeBeginArray()
+                while !packed.isAtEnd {
+                    w.writeString("\(try packed.readRawVarint())")
+                }
+
+                w.writeEndArray()
+            }
+            default => {
+                return try OtlpJson.message(try reader.readBytes(), type)
+            }
+        }
+
+        return w.toString()
+    }
+
+    // A double; NaN and the infinities, which JSON has no numbers for, as
+    // protobuf's JSON mapping writes them.
+    static fn double(_ w: inout JsonWriter, _ value: F64) {
+        if value.isNaN {
+            w.writeString("NaN")
+        } else if value.isInfinite {
+            w.writeString(value > 0.0 ? "Infinity" : "-Infinity")
+        } else {
+            try! w.writeFloat(value)
+        }
+    }
+
+    static fn hex(_ bytes: U8[>..]) -> String {
+        let digits: U8[>..] = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66]
+        var text: U8[>..] = []
+        for b in bytes {
+            text.append(digits[Int(b >> 4)])
+            text.append(digits[Int(b & 15)])
+        }
+
+        return String.fromUtf8Lossy(text)
+    }
+
+    // Each message's fields: its number, its JSON name, its type (a scalar's
+    // name above, or a message's), and whether it repeats. As
+    // opentelemetry-proto 1.x declares them.
+    static fn fields(_ type: String) -> OtlpJsonField[>..] {
+        return match type {
+            case "ExportTraceServiceRequest"    => [OtlpJsonField(1, "resourceSpans", "ResourceSpans", true)]
+            case "ExportMetricsServiceRequest"  => [OtlpJsonField(1, "resourceMetrics", "ResourceMetrics", true)]
+            case "ExportLogsServiceRequest"     => [OtlpJsonField(1, "resourceLogs", "ResourceLogs", true)]
+            case "ExportTraceServiceResponse"   => [OtlpJsonField(1, "partialSuccess", "ExportTracePartialSuccess")]
+            case "ExportMetricsServiceResponse" => [OtlpJsonField(1, "partialSuccess", "ExportMetricsPartialSuccess")]
+            case "ExportLogsServiceResponse"    => [OtlpJsonField(1, "partialSuccess", "ExportLogsPartialSuccess")]
+            case "ExportTracePartialSuccess"    => [OtlpJsonField(1, "rejectedSpans", "int64"), OtlpJsonField(2, "errorMessage", "string")]
+            case "ExportMetricsPartialSuccess"  => [OtlpJsonField(1, "rejectedDataPoints", "int64"), OtlpJsonField(2, "errorMessage", "string")]
+            case "ExportLogsPartialSuccess"     => [OtlpJsonField(1, "rejectedLogRecords", "int64"), OtlpJsonField(2, "errorMessage", "string")]
+            case "Resource"                     => [OtlpJsonField(1, "attributes", "KeyValue", true), OtlpJsonField(2, "droppedAttributesCount", "uint32")]
+            case "InstrumentationScope" => [
+                OtlpJsonField(1, "name", "string"), OtlpJsonField(2, "version", "string"), OtlpJsonField(3, "attributes", "KeyValue", true),
+                OtlpJsonField(4, "droppedAttributesCount", "uint32"),
+            ]
+            case "KeyValue" => [OtlpJsonField(1, "key", "string"), OtlpJsonField(2, "value", "AnyValue")]
+            case "AnyValue" => [
+                OtlpJsonField(1, "stringValue", "string"), OtlpJsonField(2, "boolValue", "bool"), OtlpJsonField(3, "intValue", "int64"),
+                OtlpJsonField(4, "doubleValue", "double"), OtlpJsonField(5, "arrayValue", "ArrayValue"),
+                OtlpJsonField(6, "kvlistValue", "KeyValueList"), OtlpJsonField(7, "bytesValue", "bytes"),
+            ]
+            case "ArrayValue"   => [OtlpJsonField(1, "values", "AnyValue", true)]
+            case "KeyValueList" => [OtlpJsonField(1, "values", "KeyValue", true)]
+            case "ResourceSpans" => [
+                OtlpJsonField(1, "resource", "Resource"), OtlpJsonField(2, "scopeSpans", "ScopeSpans", true), OtlpJsonField(3, "schemaUrl", "string"),
+            ]
+            case "ScopeSpans" => [
+                OtlpJsonField(1, "scope", "InstrumentationScope"), OtlpJsonField(2, "spans", "Span", true), OtlpJsonField(3, "schemaUrl", "string"),
+            ]
+            case "Span" => [
+                OtlpJsonField(1, "traceId", "id"), OtlpJsonField(2, "spanId", "id"), OtlpJsonField(3, "traceState", "string"),
+                OtlpJsonField(4, "parentSpanId", "id"), OtlpJsonField(16, "flags", "fixed32"), OtlpJsonField(5, "name", "string"),
+                OtlpJsonField(6, "kind", "int32"), OtlpJsonField(7, "startTimeUnixNano", "fixed64"), OtlpJsonField(8, "endTimeUnixNano", "fixed64"),
+                OtlpJsonField(9, "attributes", "KeyValue", true), OtlpJsonField(10, "droppedAttributesCount", "uint32"),
+                OtlpJsonField(11, "events", "Event", true), OtlpJsonField(12, "droppedEventsCount", "uint32"), OtlpJsonField(13, "links", "Link", true),
+                OtlpJsonField(14, "droppedLinksCount", "uint32"), OtlpJsonField(15, "status", "Status"),
+            ]
+            case "Event" => [
+                OtlpJsonField(1, "timeUnixNano", "fixed64"), OtlpJsonField(2, "name", "string"), OtlpJsonField(3, "attributes", "KeyValue", true),
+                OtlpJsonField(4, "droppedAttributesCount", "uint32"),
+            ]
+            case "Link" => [
+                OtlpJsonField(1, "traceId", "id"), OtlpJsonField(2, "spanId", "id"), OtlpJsonField(3, "traceState", "string"),
+                OtlpJsonField(4, "attributes", "KeyValue", true), OtlpJsonField(5, "droppedAttributesCount", "uint32"), OtlpJsonField(6, "flags", "fixed32"),
+            ]
+            case "Status" => [OtlpJsonField(2, "message", "string"), OtlpJsonField(3, "code", "int32")]
+            case "ResourceMetrics" => [
+                OtlpJsonField(1, "resource", "Resource"), OtlpJsonField(2, "scopeMetrics", "ScopeMetrics", true), OtlpJsonField(3, "schemaUrl", "string"),
+            ]
+            case "ScopeMetrics" => [
+                OtlpJsonField(1, "scope", "InstrumentationScope"), OtlpJsonField(2, "metrics", "Metric", true), OtlpJsonField(3, "schemaUrl", "string"),
+            ]
+            case "Metric" => [
+                OtlpJsonField(1, "name", "string"), OtlpJsonField(2, "description", "string"), OtlpJsonField(3, "unit", "string"),
+                OtlpJsonField(5, "gauge", "Gauge"), OtlpJsonField(7, "sum", "Sum"), OtlpJsonField(9, "histogram", "Histogram"),
+                OtlpJsonField(10, "exponentialHistogram", "ExponentialHistogram"), OtlpJsonField(12, "metadata", "KeyValue", true),
+            ]
+            case "Gauge" => [OtlpJsonField(1, "dataPoints", "NumberDataPoint", true)]
+            case "Sum" => [
+                OtlpJsonField(1, "dataPoints", "NumberDataPoint", true), OtlpJsonField(2, "aggregationTemporality", "int32"),
+                OtlpJsonField(3, "isMonotonic", "bool"),
+            ]
+            case "Histogram" => [OtlpJsonField(1, "dataPoints", "HistogramDataPoint", true), OtlpJsonField(2, "aggregationTemporality", "int32")]
+            case "ExponentialHistogram" => [
+                OtlpJsonField(1, "dataPoints", "ExponentialHistogramDataPoint", true), OtlpJsonField(2, "aggregationTemporality", "int32"),
+            ]
+            case "NumberDataPoint" => [
+                OtlpJsonField(7, "attributes", "KeyValue", true), OtlpJsonField(2, "startTimeUnixNano", "fixed64"),
+                OtlpJsonField(3, "timeUnixNano", "fixed64"), OtlpJsonField(4, "asDouble", "double"), OtlpJsonField(6, "asInt", "sfixed64"),
+                OtlpJsonField(5, "exemplars", "Exemplar", true), OtlpJsonField(8, "flags", "uint32"),
+            ]
+            case "HistogramDataPoint" => [
+                OtlpJsonField(9, "attributes", "KeyValue", true), OtlpJsonField(2, "startTimeUnixNano", "fixed64"),
+                OtlpJsonField(3, "timeUnixNano", "fixed64"), OtlpJsonField(4, "count", "fixed64"), OtlpJsonField(5, "sum", "double"),
+                OtlpJsonField(6, "bucketCounts", "fixed64s"), OtlpJsonField(7, "explicitBounds", "doubles"),
+                OtlpJsonField(8, "exemplars", "Exemplar", true), OtlpJsonField(10, "flags", "uint32"), OtlpJsonField(11, "min", "double"),
+                OtlpJsonField(12, "max", "double"),
+            ]
+            case "ExponentialHistogramDataPoint" => [
+                OtlpJsonField(1, "attributes", "KeyValue", true), OtlpJsonField(2, "startTimeUnixNano", "fixed64"),
+                OtlpJsonField(3, "timeUnixNano", "fixed64"), OtlpJsonField(4, "count", "fixed64"), OtlpJsonField(5, "sum", "double"),
+                OtlpJsonField(6, "scale", "sint32"), OtlpJsonField(7, "zeroCount", "fixed64"), OtlpJsonField(8, "positive", "Buckets"),
+                OtlpJsonField(9, "negative", "Buckets"), OtlpJsonField(10, "flags", "uint32"), OtlpJsonField(11, "exemplars", "Exemplar", true),
+                OtlpJsonField(12, "min", "double"), OtlpJsonField(13, "max", "double"), OtlpJsonField(14, "zeroThreshold", "double"),
+            ]
+            case "Buckets" => [OtlpJsonField(1, "offset", "sint32"), OtlpJsonField(2, "bucketCounts", "uint64s")]
+            case "Exemplar" => [
+                OtlpJsonField(7, "filteredAttributes", "KeyValue", true), OtlpJsonField(2, "timeUnixNano", "fixed64"),
+                OtlpJsonField(3, "asDouble", "double"), OtlpJsonField(6, "asInt", "sfixed64"), OtlpJsonField(4, "spanId", "id"),
+                OtlpJsonField(5, "traceId", "id"),
+            ]
+            case "ResourceLogs" => [
+                OtlpJsonField(1, "resource", "Resource"), OtlpJsonField(2, "scopeLogs", "ScopeLogs", true), OtlpJsonField(3, "schemaUrl", "string"),
+            ]
+            case "ScopeLogs" => [
+                OtlpJsonField(1, "scope", "InstrumentationScope"), OtlpJsonField(2, "logRecords", "LogRecord", true),
+                OtlpJsonField(3, "schemaUrl", "string"),
+            ]
+            case "LogRecord" => [
+                OtlpJsonField(1, "timeUnixNano", "fixed64"), OtlpJsonField(11, "observedTimeUnixNano", "fixed64"),
+                OtlpJsonField(2, "severityNumber", "int32"), OtlpJsonField(3, "severityText", "string"), OtlpJsonField(5, "body", "AnyValue"),
+                OtlpJsonField(6, "attributes", "KeyValue", true), OtlpJsonField(7, "droppedAttributesCount", "uint32"),
+                OtlpJsonField(8, "flags", "fixed32"), OtlpJsonField(9, "traceId", "id"), OtlpJsonField(10, "spanId", "id"),
+                OtlpJsonField(12, "eventName", "string"),
+            ]
+            default => []
+        }
+    }
+}
+
+// A field of an OTLP message, for its JSON.
+struct OtlpJsonField {
+    let number: Int
+    let name: String
+    let type: String
+    let repeated: Bool
+
+    init(_ number: Int, _ name: String, _ type: String, _ repeated: Bool = false) {
+        self.number = number
+        self.name = name
+        self.type = type
+        self.repeated = repeated
+    }
+}

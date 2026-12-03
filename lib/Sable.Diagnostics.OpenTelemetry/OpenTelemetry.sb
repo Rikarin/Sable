@@ -8,7 +8,9 @@ import Sable.Net.Http
 /// collected every so often, log records batched, all sent to a collector
 /// by OTLP — with one call, from OpenTelemetry's environment variables and
 /// what the closure changes. `shutdown` sends what is left; until then the
-/// program's tracers, meters and loggers (given `logSink`) are exported.
+/// program's tracers, meters and loggers (given `logSink`) are exported,
+/// with what the library records of itself: HTTP clients' and servers'
+/// requests, sockets, and the runtime's memory and tasks.
 /// .NET's `services.AddOpenTelemetry().WithTracing().WithMetrics()
 /// .WithLogging().UseOtlpExporter()`.
 ///
@@ -47,6 +49,10 @@ public final class OpenTelemetry {
     let tasks: Task<Void>[>..]
     let isOpen: Atomic<Bool> = Atomic<Bool>(true)
 
+    // Whether the runtime's meter has been made: once in a process, as the
+    // meters live as long as it.
+    static let observingRuntime: Atomic<Bool> = Atomic<Bool>(false)
+
     /// The SDK set up from the environment's variables and then the
     /// closure.
     public static fn configure(_ configure: (inout OpenTelemetryOptions) -> Void = { _ in }) -> OpenTelemetry {
@@ -68,10 +74,11 @@ public final class OpenTelemetry {
         }
 
         let exporter = options.exporter ?? OtlpExporter(
-            endpoint: options.endpoint, headers: options.headers, compression: options.compression, resource: options.resource,
-            temporality: options.temporality, views: options.views, timeout: options.timeout,
+            endpoint: options.endpoint, headers: options.headers, compression: options.compression, exportProtocol: options.exportProtocol,
+            resource: options.resource, temporality: options.temporality, views: options.views, timeout: options.timeout,
         )
         self.exporter = exporter
+        Instrumentation.setPropagator(options.propagator)
         for view in options.views {
             if let buckets = view.buckets {
                 if !view.instrument.hasSuffix("*") {
@@ -95,6 +102,11 @@ public final class OpenTelemetry {
         }
 
         if options.metrics {
+            Metrics.setExemplarFilter(options.exemplarFilter)
+            if options.runtimeMetrics && !OpenTelemetry.observingRuntime.exchange(true) {
+                RuntimeMetrics.observe(on: Meter("Sable.Runtime", version: OpenTelemetry.version))
+            }
+
             let reader = MetricReader()
             metricReader = reader
             tasks.append(reader.exportPeriodically(to: exporter, every: options.metricInterval))
@@ -159,6 +171,10 @@ public final class OpenTelemetry {
         spanProcessor?.shutdown()
         metricReader?.shutdown()
         await exporter?.shutdown()
+        if exporter != none {
+            Instrumentation.setPropagator(none)
+            Metrics.setExemplarFilter(.AlwaysOff)
+        }
     }
 }
 

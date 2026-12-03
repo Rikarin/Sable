@@ -1615,21 +1615,24 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     InMemorySpanExporter; metrics: Meter,
                     Counter UpDownCounter Histogram (explicit or exponential
                     buckets, a view's by `Metrics.setBuckets`) Gauge and
-                    observable ones, MetricReader MetricExporter MetricData;
-                    ConsoleExporter (below);
+                    observable ones, MetricReader MetricExporter MetricData,
+                    Exemplar and ExemplarFilter; Instrumentation (what the
+                    library records of itself, its propagator,
+                    suppression); ConsoleExporter (below);
                     Severity (a validation's failure, a compiler's
                     diagnostic)
 Sable.Diagnostics.OpenTelemetry
                     OpenTelemetry's SDK over Sable.Diagnostics (below):
                     OpenTelemetry.configure and OpenTelemetryOptions (the
                     OTEL_* variables), Resource (detected: service,
-                    process, host, OS, container, Kubernetes), OtlpExporter
-                    (OTLP/HTTP protobuf of spans, metrics and logs, gzip,
+                    process, host, OS, container, Kubernetes, the clouds
+                    from their environments), OtlpExporter (OTLP/HTTP
+                    protobuf or JSON of spans, metrics and logs, gzip,
                     headers, retries; a span and metric exporter and a log
-                    sink), Otlp (the messages), MetricView,
-                    MetricTemporality (cumulative or delta),
+                    sink), Otlp and OtlpJson (the messages), OtlpProtocol,
+                    MetricView, MetricTemporality (cumulative or delta),
                     OtlpCompression, PrometheusText (the text format and
-                    OpenMetrics')
+                    OpenMetrics'; Sable.Web's scraping endpoint)
 Sable.Testing       @test @bench; assert, assertEqual and the like; expect and
                     require, which show their expression's parts; requireAll;
                     expectEquivalent (deep, by path), expectAll,
@@ -2738,19 +2741,101 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   bounded queues; what finds one full is dropped and counted (`dropped`). The
   exporter encodes on the caller and sends on a task of its own, retrying
   429, 502, 503, 504 and failed connections with backoff.
-- **OTLP over HTTP, as protobuf**, written by hand from opentelemetry-proto 1.x
-  with `Sable.Serialize.Protobuf` (`Otlp`). Log records carry their span's
-  `trace_id` and `span_id` as the record's trace context.
+- **OTLP over HTTP, as protobuf or JSON**, written by hand from
+  opentelemetry-proto 1.x with `Sable.Serialize.Protobuf` (`Otlp`); the JSON
+  (`OtlpJson`, `OTEL_EXPORTER_OTLP_PROTOCOL=http/json`) is the protobuf read
+  by a table of the messages' fields, so there is one encoder. Log records
+  carry their span's `trace_id` and `span_id` as the record's trace context.
 - **Metrics** go cumulative, or as deltas of counters and histograms
   (`MetricTemporality.Delta`; up-down counters stay cumulative). A
   `MetricView` renames, drops, or keeps only some attributes (merging the
   points that become one); its buckets apply to histograms made after it.
+  **Exemplars** (`Metrics.setExemplarFilter`, `OTEL_METRICS_EXEMPLAR_FILTER`,
+  trace-based by default under the SDK) keep the last measurement of each
+  bucket of an explicit histogram, and the last of any other point, with the
+  span it was made in; a view's dropped attributes stay on them.
   `PrometheusText` writes metrics in Prometheus' text format or
-  OpenMetrics', for a scrape of `/metrics`.
-- **Not yet:** OTLP over gRPC (#113) and as JSON, exemplars, the cloud
-  providers' metadata detectors, a Prometheus endpoint (it needs the HTTP
-  server, #88), and instrumentation built into the HTTP client and server,
-  databases and the runtime's metrics.
+  OpenMetrics', and `mapPrometheusScrapingEndpoint()` (Sable.Web) answers a
+  scrape with it.
+- **The library instruments itself** (`Instrumentation`), recording only
+  where a listener or a reader is, and never inside
+  `Instrumentation.suppressed`, which the exporter's own requests are: an
+  `HttpClient` request is a client span whose context (and the current
+  baggage) goes in the request's headers by the configured propagator, and
+  `http.client.request.duration` and `.active_requests`; an `HttpServer`
+  request is a server span, the child of the context it carries, named for
+  its route once a router has set `request.route` ("GET /orders/{id}"), and
+  `http.server.request.duration` and `.active_requests`, by OpenTelemetry's
+  HTTP conventions; a TCP connection is a "socket connect" span, a name
+  looked up a "DNS lookup" span and `dns.lookup.duration`, and connections
+  made and accepted are counted; the runtime's memory and tasks are the
+  meter "Sable.Runtime" (`RuntimeMetrics`). Each meter is made the first
+  time it is needed.
+- **Resource detectors** read the process, the host, the container's id
+  (cgroup), Kubernetes' downward API and its service account's namespace,
+  and, from their environment variables and files, AWS Lambda, ECS and
+  Elastic Beanstalk, Azure App Service, Functions and Container Apps, Google
+  Cloud Run (services and jobs), Cloud Functions and App Engine, and Heroku
+  (`Resource.cloud`). What only a metadata service knows — EC2, Azure VMs,
+  Compute Engine, GKE's cluster — is not asked for.
+- **Tested against a collector**: the tests' own, on loopback, is sent
+  spans, metrics and records of fixed ids and times, as protobuf and as
+  JSON, and both must be the snapshots in
+  `tests/lib/Sable.Diagnostics.OpenTelemetry/__snapshots__/`.
+- **What it costs** (`benchmarks/library/web-server-telemetry`, 4096
+  pipelined plaintext requests on loopback, every one a sampled server span
+  batched as the SDK does, and both its metrics): on Windows, 57 ms
+  untraced and 72 ms traced (cycles 188 M and 334 M, with the batch
+  processor's thread), 34 more allocations and 2.7 KiB a request; Kestrel
+  with an `ActivityListener` and a `MeterListener` takes 422 ms and 672 ms
+  of processor time, 1.3 KB more a request. Untraced, a request pays one
+  load of each of two flags.
+- **Not yet:** OTLP over gRPC (#113).
+
+#### Compliance
+
+Against OpenTelemetry's specification compliance matrix, for the SDK's
+parts; "No" is not done, and "—" does not apply.
+
+| Area | Feature | Sable |
+|---|---|---|
+| Traces | Tracers by name and version; spans' attributes, events, status, kind | Yes |
+| Traces | Span links | No |
+| Traces | Samplers: AlwaysOn, AlwaysOff, TraceIdRatioBased, ParentBased (each parent kind its own) | Yes |
+| Traces | Jaeger's remote sampler | No |
+| Traces | Span limits: attribute count, value length, event count, event attributes | Yes |
+| Traces | Simple and batching processors; force flush, shutdown | Yes |
+| Traces | Custom id generator | No |
+| Propagation | W3C Trace Context and Baggage | Yes |
+| Propagation | B3 (one header, several), Jaeger, composite; `OTEL_PROPAGATORS` | Yes |
+| Propagation | OT Trace | No |
+| Metrics | Counter, UpDownCounter, Histogram, Gauge, and the observable three | Yes |
+| Metrics | Explicit-bucket and exponential histograms | Yes |
+| Metrics | Views: rename, description, attribute keys, buckets, drop, wildcards | Yes |
+| Metrics | Cumulative and delta temporality | Yes |
+| Metrics | Cardinality limit (2000, then `otel.metric.overflow`) | Yes |
+| Metrics | Exemplars: AlwaysOn, AlwaysOff, TraceBased filters; bucket-aligned reservoir | Yes |
+| Metrics | Exemplars: a simple fixed-size reservoir of more than one | No |
+| Metrics | Manual, periodic and pull (Prometheus) readers | Yes |
+| Metrics | Prometheus: text format, OpenMetrics, scraping endpoint | Yes |
+| Metrics | Prometheus: exemplars in OpenMetrics, `target_info` | No |
+| Logs | Records with trace context, severity, batching | Yes |
+| Logs | Log record limits, event names | No |
+| Resource | SDK, service, process, host, OS, container, Kubernetes, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SERVICE_NAME` | Yes |
+| Resource | Cloud detectors from environment and files | Yes |
+| Resource | Cloud detectors that ask a metadata service | No |
+| OTLP | HTTP/protobuf, HTTP/JSON | Yes |
+| OTLP | gRPC | No (#113) |
+| OTLP | Headers, gzip, timeout, retry with backoff, partial success | Yes |
+| OTLP | Per-signal endpoints (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, ...) | No |
+| OTLP | TLS client certificates (`OTEL_EXPORTER_OTLP_CERTIFICATE`, ...) | No |
+| SDK | `OTEL_SDK_DISABLED`; `OTEL_*_EXPORTER` otlp or none | Yes |
+| SDK | Console exporter | Yes (`ConsoleExporter`) |
+| Instrumentation | HTTP client and server, by the semantic conventions | Yes |
+| Instrumentation | Sockets and DNS; the runtime's memory and tasks | Yes |
+| Instrumentation | Databases | — (the library has no database client) |
+| Instrumentation | Suppression of the SDK's own requests | Yes |
+
 ### Runtime diagnostics
 
 What .NET's `EventSource`, `dotnet-counters`, `dotnet-trace` and

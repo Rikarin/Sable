@@ -1,0 +1,190 @@
+module OtlpJsonTests
+
+// OtlpJson, OtlpProtocol, the cloud's resource detectors and the exporter's
+// JSON (Sable.Diagnostics.OpenTelemetry). Run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+
+import OtelSupport
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Net.Http
+import Sable.Serialize.Protobuf
+import Sable.Testing
+
+let resource = Resource([KeyValue("service.name", "orders")])
+
+fn gauge(_ value: F64) -> MetricData {
+    return MetricData {
+        meter: "m", meterVersion: "", name: "g", unit: "", description: "", kind: .Gauge, isInteger: false,
+        points: [MetricPoint { attributes: [], value: .Gauge(value) }], time: 9,
+    }
+}
+
+@test(arguments: [(F64.nan, "\"NaN\""), (F64.infinity, "\"Infinity\""), (-F64.infinity, "\"-Infinity\""), (1.5, "1.5")])
+fn aDoubleIsANumberOrItsName(_ value: F64, _ written: String) {
+    let json = OtlpJson.metrics([gauge(value)], resource: resource, start: 1)
+    expect(json.contains("\"asDouble\":" + written))
+}
+
+@test
+fn anIntegerOfSixtyFourBitsIsAString() {
+    let metric = MetricData {
+        meter: "m", meterVersion: "", name: "c", unit: "", description: "", kind: .Counter, isInteger: true,
+        points: [MetricPoint { attributes: [KeyValue("big", 9_007_199_254_740_993)], value: .Sum(-2.0) }], time: 9,
+    }
+    let json = OtlpJson.metrics([metric], resource: resource, start: 1)
+    expect(json.contains("\"asInt\":\"-2\""))
+    expect(json.contains("\"intValue\":\"9007199254740993\""))
+    expect(json.contains("\"aggregationTemporality\":2,\"isMonotonic\":true"))
+}
+
+@test
+fn logsHaveTheirSeverityAsANumberAndTheirIdsInHex() {
+    let record = LogRecord(level: .Warning, name: "l", message: "m", fields: [field("span_id", "00f067aa0ba902b7")])
+    let json = OtlpJson.logs([record], resource: resource, observed: 7)
+    expect(json.contains("\"severityNumber\":13,\"severityText\":\"WARN\""))
+    expect(json.contains("\"spanId\":\"00f067aa0ba902b7\""))
+    expect(json.contains("\"body\":{\"stringValue\":\"m\"}"))
+}
+
+@test
+fn bytesAndListsAreAsProtobufsJsonHasThem() {
+    var w = ProtoWriter()
+    w.beginLengthDelimited(5)
+    w.beginLengthDelimited(5)
+    w.beginLengthDelimited(1)
+    w.writeBytes(7, [1, 2, 255])
+    w.endLengthDelimited()
+    w.endLengthDelimited()
+    w.beginLengthDelimited(6)
+    w.beginLengthDelimited(1)
+    w.writeString(1, "k")
+    w.endLengthDelimited()
+    w.endLengthDelimited()
+    w.endLengthDelimited()
+    w.writeInt64(99, 1)
+    let json = OtlpJson.transcode(w.bytes, "LogRecord")
+    expect(json == "{\"body\":{\"arrayValue\":{\"values\":[{\"bytesValue\":\"AQL/\"}]},\"kvlistValue\":{\"values\":[{\"key\":\"k\"}]}}}")
+}
+
+@test
+fn whatIsNotProtobufIsAnEmptyObject() {
+    expect(OtlpJson.transcode([0xFF], "Span") == "{}")
+    expect(OtlpJson.transcode([], "NoSuchMessage") == "{}")
+}
+
+@test
+fn exemplarsGoWithTheirPoints() {
+    let context = SpanContext(traceId: TraceId(high: 1, low: 2), spanId: SpanId(value: 3))
+    let exemplar = Exemplar(value: 4.0, time: 5, context: context, filteredAttributes: [KeyValue("user", "7")])
+    let metric = MetricData {
+        meter: "m", meterVersion: "", name: "c", unit: "", description: "", kind: .Counter, isInteger: true,
+        points: [MetricPoint { attributes: [], value: .Sum(4.0), exemplars: [exemplar, Exemplar(value: 1.0, time: 6, context: none)] }], time: 9,
+    }
+    let json = OtlpJson.metrics([metric], resource: resource, start: 1)
+    expect(json.contains(
+        "\"exemplars\":[{\"filteredAttributes\":[{\"key\":\"user\",\"value\":{\"stringValue\":\"7\"}}],\"timeUnixNano\":\"5\",\"asInt\":\"4\",\"spanId\":\"0000000000000003\",\"traceId\":\"00000000000000010000000000000002\"},{\"timeUnixNano\":\"6\",\"asInt\":\"1\"}]"
+    ))
+}
+
+@test(arguments: [(" HTTP/JSON ", OtlpProtocol.HttpJson), ("http/protobuf", OtlpProtocol.HttpProtobuf)])
+fn theProtocolIsTheOneTheEnvironmentNames(_ name: String, _ chosen: OtlpProtocol) {
+    expect(OtlpProtocol.parse(name) == chosen)
+}
+
+@test
+fn theExporterSendsJsonAndReadsAJsonReply() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, text: "{\"partialSuccess\":{\"rejectedSpans\":1,\"errorMessage\":\"old\"}}")
+    fake.respond(.ok, text: "not json")
+    let exporter = OtlpExporter(exportProtocol: .HttpJson, resource: resource, pipeline: fake)
+    expect(exporter.exportProtocol == .HttpJson)
+    let span = SpanRecord {
+        name: "a", context: SpanContext(traceId: TraceId.random(), spanId: SpanId.random()), parentSpanId: none, kind: .Internal,
+        tracer: "t", tracerVersion: "", startTime: 1, endTime: 2, attributes: [], events: [], status: .Unset, duration: 1,
+    }
+    exporter.export([span, span])
+    exporter.export([span])
+    await exporter.shutdown()
+    let request = fake.requests[0]
+    expect(request.body!.contentType == "application/json")
+    expect((try await request.body!.text()).hasPrefix("{\"resourceSpans\":[{\"resource\":"))
+    expect(exporter.exported == 2 && exporter.failed == 1)
+}
+
+@test(arguments: [
+    ("{\"partialSuccess\":{}}", 0), ("{\"partialSuccess\":{\"rejectedLogRecords\":\"3\"}}", 3), ("{}", 0), ("[", 0),
+    ("{\"partialSuccess\":{\"rejectedDataPoints\":\"x\"}}", 0),
+])
+fn aJsonReplyIsReadForWhatWasRejected(_ reply: String, _ rejected: Int) {
+    expect(OtlpExporter.rejected(reply.utf8.toArray(), as: .HttpJson) == rejected)
+}
+
+@test
+fn theOptionsReadTheProtocolAndTheExemplarFilter() {
+    let options = OpenTelemetryOptions.fromEnvironment(["OTEL_EXPORTER_OTLP_PROTOCOL": "http/json", "OTEL_METRICS_EXEMPLAR_FILTER": "always_off"])
+    expect(options.exportProtocol == .HttpJson && options.exemplarFilter == .AlwaysOff && options.runtimeMetrics)
+    let defaults = OpenTelemetryOptions.fromEnvironment(["OTEL_EXPORTER_OTLP_PROTOCOL": "grpc"])
+    expect(defaults.exportProtocol == .HttpProtobuf && defaults.exemplarFilter == .TraceBased)
+}
+
+// ---- The cloud's resource detectors -----------------------------------------
+
+fn cloud(_ environment: [String: String], files: [String: String] = [:]) -> Resource {
+    return Resource(Resource.cloud(environment: environment) { path in files[path] })
+}
+
+@test
+fn aLambdaFunctionIsItsNameVersionAndMemory() {
+    let r = cloud([
+        "AWS_LAMBDA_FUNCTION_NAME": "checkout", "AWS_REGION": "eu-west-1", "AWS_LAMBDA_FUNCTION_VERSION": "7",
+        "AWS_LAMBDA_FUNCTION_MEMORY_SIZE": "128", "AWS_LAMBDA_LOG_STREAM_NAME": "2024/01/01/[7]abc", "AWS_LAMBDA_LOG_GROUP_NAME": "/aws/lambda/checkout",
+    ])
+    expect(r["cloud.provider"] == .Text("aws") && r["cloud.platform"] == .Text("aws_lambda") && r["cloud.region"] == .Text("eu-west-1"))
+    expect(r["faas.version"] == .Text("7") && r["faas.max_memory"] == .Integer(134_217_728))
+    expect(r["faas.instance"] == .Text("2024/01/01/[7]abc") && r["aws.log.group.names"] == .Text("/aws/lambda/checkout"))
+}
+
+@test
+fn anEcsTaskAndABeanstalkEnvironmentAreAws() {
+    expect(cloud(["ECS_CONTAINER_METADATA_URI_V4": "http://169.254.170.2/v4/x"])["cloud.platform"] == .Text("aws_ecs"))
+    let conf = "{\"deployment_id\": 23, \"version_label\": \"v9\", \"environment_name\": \"prod\"}"
+    let r = cloud([:], files: ["/var/elasticbeanstalk/xray/environment.conf": conf])
+    expect(r["cloud.platform"] == .Text("aws_elastic_beanstalk") && r["service.version"] == .Text("v9"))
+    expect(r["deployment.environment.name"] == .Text("prod") && r["service.instance.id"] == none)
+    expect(cloud([:], files: ["/var/elasticbeanstalk/xray/environment.conf": "{"])["cloud.provider"] == .Text("aws"))
+}
+
+@test
+fn anAppServiceSiteIsItsResource() {
+    let r = cloud([
+        "WEBSITE_SITE_NAME": "shop", "REGION_NAME": "West Europe", "WEBSITE_INSTANCE_ID": "i1", "WEBSITE_HOSTNAME": "shop.azurewebsites.net",
+        "WEBSITE_SLOT_NAME": "production", "WEBSITE_HOME_STAMPNAME": "waws-1", "WEBSITE_OWNER_NAME": "sub-1+rg-WestEuropewebspace",
+        "WEBSITE_RESOURCE_GROUP": "rg",
+    ])
+    expect(r["cloud.platform"] == .Text("azure.app_service") && r["service.name"] == .Text("shop") && r["host.id"] == .Text("shop.azurewebsites.net"))
+    expect(r["cloud.resource_id"] == .Text("/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.Web/sites/shop"))
+    let f = cloud(["WEBSITE_SITE_NAME": "fn", "FUNCTIONS_WORKER_RUNTIME": "custom", "WEBSITE_MEMORY_LIMIT_MB": "1"])
+    expect(f["cloud.platform"] == .Text("azure.functions") && f["faas.name"] == .Text("fn") && f["faas.max_memory"] == .Integer(1_048_576))
+    let app = cloud(["CONTAINER_APP_NAME": "api", "CONTAINER_APP_REVISION": "api--r1", "CONTAINER_APP_REPLICA_NAME": "api--r1-x"])
+    expect(app["cloud.platform"] == .Text("azure.container_apps") && app["service.instance.id"] == .Text("api--r1-x"))
+}
+
+@test
+fn googlesRunFunctionsAndAppEngineAreGcp() {
+    let function = cloud(["FUNCTION_TARGET": "hello", "K_SERVICE": "hello-fn", "K_REVISION": "3"])
+    expect(function["cloud.platform"] == .Text("gcp_cloud_functions") && function["faas.name"] == .Text("hello-fn"))
+    let job = cloud(["CLOUD_RUN_JOB": "nightly", "CLOUD_RUN_EXECUTION": "nightly-x", "CLOUD_RUN_TASK_INDEX": "2"])
+    expect(job["cloud.platform"] == .Text("gcp_cloud_run") && job["gcp.cloud_run.job.task_index"] == .Integer(2))
+    let engine = cloud(["GAE_SERVICE": "default", "GAE_VERSION": "v1", "GAE_INSTANCE": "aef-1"])
+    expect(engine["cloud.platform"] == .Text("gcp_app_engine") && engine["faas.instance"] == .Text("aef-1"))
+}
+
+@test
+fn aHerokuDynoAndAPodsNamespaceAreRead() {
+    let r = cloud(["HEROKU_APP_ID": "a1", "HEROKU_APP_NAME": "shop", "HEROKU_RELEASE_VERSION": "v42", "HEROKU_DYNO_ID": "d1"])
+    expect(r["cloud.provider"] == .Text("heroku") && r["service.version"] == .Text("v42") && r["service.instance.id"] == .Text("d1"))
+    let pod = cloud(["KUBERNETES_SERVICE_HOST": "10.0.0.1"], files: ["/var/run/secrets/kubernetes.io/serviceaccount/namespace": "shop\n"])
+    expect(pod["k8s.namespace.name"] == .Text("shop"))
+    expect(cloud(["KUBERNETES_SERVICE_HOST": "10.0.0.1", "POD_NAMESPACE": "x"], files: ["/var/run/secrets/kubernetes.io/serviceaccount/namespace": "y"]).attributes.isEmpty)
+}

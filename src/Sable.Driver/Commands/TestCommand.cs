@@ -30,7 +30,8 @@ public sealed class TestCommand : HarnessCommand {
                              @test(arguments:) test is named Module.function(arguments)
           --filter <expr>    run the tests it selects: 'tag:fast & !name:*Slow*', 'file:Parser | parse' —
                              tag:, name: and file: terms, with & | ! ( ) between them, '*' for any text
-          --doc              also run the ```sable examples in doc comments, as tests
+          --doc              also run the ```sable examples in doc comments, as tests: the package's
+                             own, not its dependencies' (which testing each of them runs)
           --bless            write the snapshots the tests compare with (as SABLE_UPDATE_SNAPSHOTS=1 does),
                              and each generator snapshot case's expected/ (docs/08 §8.8), from what they are now
           --list             list the tests instead of running them

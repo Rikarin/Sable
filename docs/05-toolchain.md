@@ -565,7 +565,8 @@ instead:
 - `sable test` tests every member in turn, each with its own harness, and
   ends with a line per member: what passed and failed, or that it has
   nothing to test (no library and no `tests/`). It exits 1 if any member's
-  tests failed. `--coverage` counts each member's own files, says each member's share as it goes, and
+  tests failed. `--doc` runs each member's own doc examples, not its
+  dependencies'; `--coverage` counts each member's own files, says each member's share as it goes, and
   writes one LCOV (and Cobertura) file of the whole, as `--junit`, `--trx`
   and `--json <path>` write one file of every member's tests.
 - `sable bench` and `sable fuzz` are of one package: at the root of several

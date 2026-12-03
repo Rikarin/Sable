@@ -287,4 +287,65 @@ public sealed class PackageTestCommandTests {
         Assert.Equal(1, bench.ExitCode);
         Assert.Contains("several packages (a, b, c): say which with -p", bench.Errors, StringComparison.Ordinal);
     }
+
+    /// <summary>
+    ///     <c>sable test --doc</c> runs the package's own doc examples, not its
+    ///     dependencies': theirs are run by testing them, from their own
+    ///     directory, where those that read their own files find them (#500).
+    /// </summary>
+    [Fact]
+    public void DocExamplesAreThePackagesOwnNotItsDependencies() {
+        if (!CanBuild) {
+            return;
+        }
+
+        using var fixture = new PackageFixture();
+        var lib = fixture.Package("base", "base", "0.1.0", "",
+            ("src/lib.sb", """
+                module Base
+
+                import Sable.IO
+
+                /// ```sable
+                /// assert(twice(2) == 4)
+                /// ```
+                public fn twice(_ n: Int) -> Int {
+                    return n * 2
+                }
+
+                /// Reads a file of its own repository, as a dependency's example may.
+                ///
+                /// ```sable
+                /// assert(File.exists("fixtures/base.txt"))
+                /// ```
+                public fn fixture() -> Bool {
+                    return File.exists("fixtures/base.txt")
+                }
+                """),
+            ("fixtures/base.txt", "base"));
+        var app = fixture.Package("app", "app", "0.1.0", "[dependencies]\nbase = { path = \"../base\" }\n",
+            ("src/lib.sb", """
+                module App
+
+                import Base
+
+                /// ```sable
+                /// assert(quadruple(1) == 4)
+                /// ```
+                public fn quadruple(_ n: Int) -> Int {
+                    return twice(twice(n))
+                }
+                """));
+
+        var run = Sable(fixture, app, "test", "--doc");
+        Assert.True(run.ExitCode == 0, run.Output + run.Errors);
+        Assert.Contains("App.doc_quadruple_1 ... ok", run.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("Base.doc_", run.Output, StringComparison.Ordinal);
+
+        // Tested itself, the dependency runs them, from its own directory.
+        var own = Sable(fixture, lib, "test", "--doc");
+        Assert.True(own.ExitCode == 0, own.Output + own.Errors);
+        Assert.Contains("Base.doc_twice_1 ... ok", own.Output, StringComparison.Ordinal);
+        Assert.Contains("Base.doc_fixture_1 ... ok", own.Output, StringComparison.Ordinal);
+    }
 }

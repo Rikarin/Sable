@@ -354,8 +354,8 @@ public abstract class HarnessCommand : Command {
     /// <summary>What a harness is built from (<see cref="Program(Options)" />).</summary>
     /// <param name="Own">
     ///     The names of the files that are the package's own, its tests' among
-    ///     them: those whose coverage is counted, not its dependencies'. Every
-    ///     file, for files named.
+    ///     them: those whose doc examples '--doc' runs and whose coverage is
+    ///     counted, not its dependencies'. Every file, for files named.
     /// </param>
     protected sealed record HarnessProgram(
         IReadOnlyList<SyntaxTree> Trees,
@@ -506,7 +506,8 @@ public abstract class HarnessCommand : Command {
             MeasureCoverage ? CoveredLibrary : null,
             options.OptLevel,
             !KeepsHarness,
-            options.Target
+            options.Target,
+            own is null ? null : own.Contains
         );
         Built = result;
         Native = options.Native;

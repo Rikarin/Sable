@@ -590,20 +590,44 @@ fn invocation(_ declaration: Declaration, _ method: Member, _ routeNames: String
     let effects = (method.isThrowing ? "try " : "") + (method.isAsync ? "await " : "")
     let call = "\(effects)made.\(method.name)(\(arguments.joined(separator: ", ")))"
     let returned = method.returned ?? TypeRef { kind: "tuple", name: "", moduleName: "", text: "Void" }
+    var answer = ""
     if returned.text == "Void" || returned.text == "()" || returned.text.isEmpty {
-        body.appendLine("            return try await actionContext.execute {")
-        body.appendLine("                \(call)")
-        body.appendLine("                return try actionContext.noContent()")
-        body.appendLine("            }")
+        answer = "try actionContext.noContent()"
     } else if returned.conforms(to: "WebResult") {
-        body.appendLine("            return try await actionContext.execute { try actionContext.result(\(call)) }")
+        answer = "try actionContext.result(\(call))"
     } else if returned.conforms(to: "Serializable") || returned.kind == "array" || returned.kind == "dictionary" || returned.kind == "optional" {
-        body.appendLine("            return try await actionContext.execute { try actionContext.value(\(call)) }")
+        answer = "try actionContext.value(\(call))"
     } else {
         output.error("'\(method.name)' returns '\(returned.text)', which is no response: an action returns a 'WebResult' (an 'ActionResult', a problem, a status), a 'Serializable' value, or nothing", at: method.location)
         return none
     }
 
+    let isVoid = answer == "try actionContext.noContent()"
+    // An action of no filters, whose arguments are valid, called directly;
+    // else its stages written out, no closure made: the filters'
+    // `executing`, the action, their `executed`, and their `failed` for
+    // what it throws.
+    body.appendLine("            if actionContext.runsAlone {")
+    if isVoid {
+        body.appendLine("                \(call)")
+    }
+
+    body.appendLine("                return \(answer)")
+    body.appendLine("            }")
+    body.appendLine("")
+    body.appendLine("            do {")
+    body.appendLine("                if let answered = try await actionContext.executing() {")
+    body.appendLine("                    return try await actionContext.executed(answered)")
+    body.appendLine("                }")
+    body.appendLine("")
+    if isVoid {
+        body.appendLine("                \(call)")
+    }
+
+    body.appendLine("                return try await actionContext.executed(\(answer))")
+    body.appendLine("            } catch {")
+    body.appendLine("                return try await actionContext.failed(error)")
+    body.appendLine("            }")
     return (body.build(), !takesValidation.isEmpty)
 }
 

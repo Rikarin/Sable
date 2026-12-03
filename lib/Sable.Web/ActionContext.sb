@@ -67,13 +67,13 @@ public enum ResponseFormat {
 /// The request as a controller's action sees it: its context, the action,
 /// what validating its arguments found, and the version asked for. The code
 /// `@controller` writes binds the action's parameters through it; filters
-/// are given it.
-public final class ActionContext {
+/// are given it. A value: made for each request with nothing allocated.
+public struct ActionContext {
     /// The request's context.
     public let context: RequestContext
 
     /// The action it is for, conventions applied.
-    public let action: ControllerAction
+    public var action: ControllerAction => mapped.action
 
     /// The version the request asked for; none for an action of no
     /// versions.
@@ -83,23 +83,28 @@ public final class ActionContext {
     public var validation: ValidationResult = ValidationResult()
 
     /// The formats its value may be written in, in order.
-    public let formats: ResponseFormat[>..]
+    public var formats: ResponseFormat[>..] => mapped.action.writing
 
-    /// The formats its body may be read in.
-    let inputs: ResponseFormat[>..]
+    /// The action as it was mapped, held once for every request: a copy of
+    /// the context copies no more than a reference of it.
+    let mapped: MappedAction
 
-    public convenience init(_ context: RequestContext, _ action: ControllerAction, version: ApiVersion? = none, formats: ResponseFormat[:] = [.Json]) {
+    /// How many filters' `executing` ran without answering: those whose
+    /// `executed` runs.
+    var reached = 0
+
+    public init(_ context: RequestContext, _ action: ControllerAction, version: ApiVersion? = none, formats: ResponseFormat[:] = [.Json]) {
         let all = formats.toArray()
-        self.init(context, action, version, ActionContext.writing(action, all), ActionContext.reading(action, all))
+        var chosen = action
+        chosen.writing = ActionContext.writing(action, all)
+        chosen.reading = ActionContext.reading(action, all)
+        self.init(context, MappedAction(chosen), version)
     }
 
-    /// Of the formats `mapActions` chose for the action as it was mapped.
-    init(_ context: RequestContext, _ action: ControllerAction, _ version: ApiVersion?, _ formats: ResponseFormat[>..], _ inputs: ResponseFormat[>..]) {
+    init(_ context: RequestContext, _ mapped: MappedAction, _ version: ApiVersion?) {
         self.context = context
-        self.action = action
+        self.mapped = mapped
         self.version = version
-        self.formats = formats
-        self.inputs = inputs
     }
 
     /// The formats the action writes in, of the application's: those it
@@ -132,14 +137,17 @@ public final class ActionContext {
         return reading
     }
 
-    /// The formats of the action the request is for, which it leaves among
-    /// the request's items: not itself, which holds the request's context.
-    static var formatsKey: String => "Sable.Web.ResponseFormats"
-
     /// The formats of the request's action; JSON outside an action.
     static fn formats(of context: RequestContext) -> ResponseFormat[>..] {
-        return context.item(ActionContext.formatsKey, as: ResponseFormat[>..].self) ?? [.Json]
+        if let formats = context.responseFormats {
+            return formats
+        }
+
+        return ActionContext.json
     }
+
+    /// JSON alone, made once.
+    static let json: ResponseFormat[>..] = [.Json]
 
     /// The route's value of the name, as the type: none if it has none.
     public fn route<T: Parsable>(_ name: String, as type: T.Type) throws(BindingError) -> T? {
@@ -195,7 +203,7 @@ public final class ActionContext {
         let contentType = (context.header("Content-Type") ?? "").asciiLowercased()
         let media = contentType.split(';')
         let base = media.isEmpty ? "" : media[0].trimmed().toString()
-        guard let format = inputs.first(where: { $0.reads(base) }) else {
+        guard let format = mapped.action.reading.first(where: { $0.reads(base) }) else {
             throw BindingError.UnsupportedMediaType(contentType)
         }
 
@@ -223,7 +231,7 @@ public final class ActionContext {
     }
 
     /// What the value's rules say of it, added to `validation`.
-    public fn validate<T: Validatable>(_ value: T) async {
+    public mutating fn validate<T: Validatable>(_ value: T) async {
         validation.append(await value.validate())
     }
 
@@ -242,48 +250,71 @@ public final class ActionContext {
         return try HttpStatus.noContent.response(in: context)
     }
 
-    /// The action run, through the filters' `executing`, `executed` and
-    /// `failed`; answered 400 with the problem's details first if its
-    /// arguments are not valid and it does not take what validating them
-    /// found.
+    /// Whether the action has no stages to run: no filters, and arguments
+    /// that are valid or that it takes what validating them found. The code
+    /// `@controller` writes then calls it alone.
+    public var runsAlone: Bool => mapped.action.filters.isEmpty && !(mapped.action.answersInvalid && validation.hasErrors)
+
+    /// The first of the action's stages: 400 with the problem's details if
+    /// its arguments are not valid and it does not take what validating
+    /// them found, else the filters' `executing` in order until one
+    /// answers. The answer, which `executed` is then given; none if the
+    /// action is to run.
+    public mutating fn executing() async throws -> HttpResponse? {
+        reached = 0
+        if mapped.action.answersInvalid && validation.hasErrors {
+            return try validation.problemDetails(instance: context.request.path).response(in: context)
+        }
+
+        while reached < mapped.action.filters.count {
+            if let early = try await mapped.action.filters[reached].executing(self) {
+                return early
+            }
+
+            reached += 1
+        }
+
+        return none
+    }
+
+    /// The response, through the `executed` of the filters whose
+    /// `executing` ran, the last first.
+    public fn executed(_ response: HttpResponse) async throws -> HttpResponse {
+        var answered = response
+        var i = reached - 1
+        while i >= 0 {
+            answered = try await mapped.action.filters[i].executed(self, answered)
+            i -= 1
+        }
+
+        return answered
+    }
+
+    /// What the first filter whose `failed` handles the error answers; the
+    /// error thrown again if none does.
+    public fn failed(_ error: any Error) async throws -> HttpResponse {
+        for filter in mapped.action.filters {
+            if let handled = try await filter.failed(self, error) {
+                return handled
+            }
+        }
+
+        throw error
+    }
+
+    /// The action run through its stages, `executing`, `executed` and, if
+    /// it throws, `failed`: what the code `@controller` writes does, for an
+    /// action written by hand.
     public fn execute(_ run: async () throws -> HttpResponse) async throws -> HttpResponse {
-        let filters = action.filters
+        var staged = self
         do {
-            var response = HttpResponse(.internalServerError)
-            var reached = 0
-            if action.answersInvalid && validation.hasErrors {
-                response = try validation.problemDetails(instance: context.request.path).response(in: context)
-            } else {
-                var answered = false
-                while reached < filters.count && !answered {
-                    if let early = try await filters[reached].executing(self) {
-                        response = early
-                        answered = true
-                    } else {
-                        reached += 1
-                    }
-                }
-
-                if !answered {
-                    response = try await run()
-                }
+            if let answered = try await staged.executing() {
+                return try await staged.executed(answered)
             }
 
-            var i = reached - 1
-            while i >= 0 {
-                response = try await filters[i].executed(self, response)
-                i -= 1
-            }
-
-            return response
+            return try await staged.executed(try await run())
         } catch {
-            for filter in filters {
-                if let handled = try await filter.failed(self, error) {
-                    return handled
-                }
-            }
-
-            throw error
+            return try await staged.failed(error)
         }
     }
 }

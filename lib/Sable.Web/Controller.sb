@@ -64,7 +64,7 @@ public protocol Controller {
 
 /// What runs an action once it has its context: the code `@controller`
 /// wrote, binding its arguments and calling it.
-public alias ActionDelegate = async (ActionContext) throws -> HttpResponse
+public alias ActionDelegate = async (inout ActionContext) throws -> HttpResponse
 
 /// One action of a controller: its route, what is said of it, and what
 /// runs it. Conventions (`ControllerOptions.conventions`) may change any of
@@ -208,6 +208,16 @@ final class ActionBody {
     }
 }
 
+/// An action as `mapActions` mapped it, which every request for it shares.
+@immutable
+final class MappedAction {
+    let action: ControllerAction
+
+    init(_ action: ControllerAction) {
+        self.action = action
+    }
+}
+
 /// Why controllers' actions could not be mapped.
 @derive(Equatable, Debug)
 public union ControllerError: Error {
@@ -246,7 +256,7 @@ extension RouteBuilder {
     public fn mapActions(_ actions: ControllerAction[:], _ options: ControllerOptions = ControllerOptions()) throws(ControllerError) -> Endpoint[>..] {
         // By route and methods, in the order first seen.
         var keys: String[>..] = []
-        var groups: Dictionary<String, ControllerAction[>..]> = Dictionary<String, ControllerAction[>..]>()
+        var groups: Dictionary<String, MappedAction[>..]> = Dictionary<String, MappedAction[>..]>()
         for each in actions {
             var action = each
             var filters = options.filters
@@ -270,15 +280,16 @@ extension RouteBuilder {
                 groups[key] = []
             }
 
-            groups[key]!.append(action)
+            groups[key]!.append(MappedAction(action))
         }
 
         var endpoints: Endpoint[>..] = []
         for key in keys {
             let group = groups[key]!
             try ControllerDispatch.check(group)
-            let endpoint = addEndpoint(group[0].methods, group[0].pattern, { context in try await ControllerDispatch.run(context, group, options) })
-            for action in group {
+            let endpoint = addEndpoint(group[0].action.methods, group[0].action.pattern, { context in try await ControllerDispatch.run(context, group, options) })
+            for mapped in group {
+                let action = mapped.action
                 if let name = action.routeName {
                     endpoint.named(name)
                 }
@@ -288,7 +299,7 @@ extension RouteBuilder {
                 }
             }
 
-            endpoint.with("controller", group[0].controller).with("action", group[0].name)
+            endpoint.with("controller", group[0].action.controller).with("action", group[0].action.name)
             endpoints.append(endpoint)
         }
 
@@ -311,13 +322,14 @@ struct ControllerDispatch {
 
     /// `Ambiguous` unless the actions are one, or each of versions no other
     /// has.
-    static fn check(_ group: ControllerAction[>..]) throws(ControllerError) {
+    static fn check(_ group: MappedAction[>..]) throws(ControllerError) {
         if group.count == 1 {
             return
         }
 
         var seen: ApiVersion[>..] = []
-        for action in group {
+        for mapped in group {
+            let action = mapped.action
             if action.versions.isEmpty {
                 throw ControllerError.Ambiguous(action.pattern)
             }
@@ -334,13 +346,13 @@ struct ControllerDispatch {
 
     /// The request answered by the action of the version it asks for,
     /// once it is authorized.
-    static fn run(_ context: RequestContext, _ group: ControllerAction[>..], _ options: ControllerOptions) async throws -> HttpResponse {
+    static fn run(_ context: RequestContext, _ group: MappedAction[>..], _ options: ControllerOptions) async throws -> HttpResponse {
         var chosen = group[0]
         var version: ApiVersion? = none
-        if !chosen.versions.isEmpty {
+        if !chosen.action.versions.isEmpty {
             var supported: ApiVersion[>..] = []
-            for action in group {
-                supported.append(contentsOf: action.versions)
+            for mapped in group {
+                supported.append(contentsOf: mapped.action.versions)
             }
 
             supported.sort()
@@ -369,7 +381,7 @@ struct ControllerDispatch {
                 return try ProblemDetails.of(.badRequest, detail: "an API version is required: one of \(ControllerDispatch.list(supported))").response(in: context)
             }
 
-            guard let found = group.first(where: { $0.versions.contains(wanted) }) else {
+            guard let found = group.first(where: { $0.action.versions.contains(wanted) }) else {
                 return try ProblemDetails.of(.badRequest, detail: "the API version '\(wanted)' is not supported: one of \(ControllerDispatch.list(supported))").response(in: context)
             }
 
@@ -377,37 +389,37 @@ struct ControllerDispatch {
             version = wanted
         }
 
-        let action = ActionContext(context, chosen, version, chosen.writing, chosen.reading)
+        var action = ActionContext(context, chosen, version)
         // What an `ActionResult` writes in: JSON unless it is said.
-        if chosen.writing.count != 1 || chosen.writing[0] != .Json {
-            context.setItem(ActionContext.formatsKey, chosen.writing)
+        if chosen.action.writing.count != 1 || chosen.action.writing[0] != .Json {
+            context.responseFormats = chosen.action.writing
         }
 
-        if !chosen.consumes.isEmpty {
+        if !chosen.action.consumes.isEmpty {
             if let contentType = context.header("Content-Type") {
                 let media = contentType.split(';')
                 let base = media.isEmpty ? "" : media[0].trimmed().toString().asciiLowercased()
-                if !chosen.consumes.contains(base) {
+                if !chosen.action.consumes.contains(base) {
                     return try ProblemDetails.of(.unsupportedMediaType, detail: "a body of '\(contentType)' is not read here").response(in: context)
                 }
             }
         }
 
-        if !chosen.allowsAnonymous {
-            for policy in chosen.policies {
+        if !chosen.action.allowsAnonymous {
+            for policy in chosen.action.policies {
                 if !(try await options.policies.allows(policy, context)) {
                     return try ProblemDetails.of(.forbidden).response(in: context)
                 }
             }
 
-            for filter in chosen.filters {
+            for filter in chosen.action.filters {
                 if let answered = try await filter.authorize(action) {
                     return answered
                 }
             }
         }
 
-        return try await chosen.invoke.body(action)
+        return try await chosen.action.invoke.body(&action)
     }
 
     static fn list(_ versions: ApiVersion[>..]) -> String {

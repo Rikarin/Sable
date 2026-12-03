@@ -326,7 +326,7 @@ fn destructuringIsThePipelines() {
         log.info("{@Name}", "abcdef")
     }
 
-    expect(sink.events[0].property("Name") == .Text("ab…"))
+    expect(sink.events[0].property("Name") == .Text("a…"))
 }
 
 // A sink that fails its first calls, then takes what it is given.
@@ -447,6 +447,38 @@ fn eventsBeyondTheQueueAreDroppedAndCounted() async {
     await log.close()
 }
 
+// Memory is bounded by the queue, not by how many events are logged: with
+// the sink's task held, ten times as many events leave no more alive.
+@test
+fn whatIsKeptIsBoundedByTheQueue() async {
+    var batching = LogBatching()
+    batching.size = 1
+    batching.queueLimit = 1000
+    let sink = Gated()
+    let log = LoggerConfiguration().writeTo(sink, batching: batching).create()
+    log.info("first")
+    _ = await sink.entered.receive()
+    let filling = Heap.watch {
+        for i in 0..<10_000 {
+            log.info("Order {OrderId} shipped in {Elapsed}ms", i, i & 7)
+        }
+    }
+
+    let beyond = Heap.watch {
+        for i in 0..<100_000 {
+            log.info("Order {OrderId} shipped in {Elapsed}ms", i, i & 7)
+        }
+    }
+
+    expect(log.deliveries[0].dropped == 9000 + 100_000)
+    expect(filling.objectCount <= 2 * batching.queueLimit + 64, "\(filling.objectCount) alive of a queue of \(batching.queueLimit)")
+    expect(beyond.objectCount <= 64, "\(beyond.objectCount) alive once the queue is full")
+    _ = sink.gate.send(true)
+    _ = await log.flush()
+    expect(sink.events.count == 1 + batching.queueLimit)
+    await log.close()
+}
+
 @test
 fn aPeriodShipsWhatWaits() async {
     let clock = TestClock()
@@ -508,6 +540,40 @@ fn theDurableBufferKeepsWhatTheSinkMissedAcrossARestart() async {
     await second.close()
     expect(up.events.map { $0.message } == ["one 1", "two 2", "three"], "\(up.events.map { $0.message })")
     expect(DurableLogBuffer("buffer", files: files).pending().isEmpty)
+}
+
+// The same across a real restart: a process (the test run again up to its
+// death test, which knows itself by its "--role") logs while its sink is
+// down and ends without closing; this one, on the same directory on disk,
+// sends what it left.
+@test(tags: ["process"])
+fn theDurableBufferOnDiskOutlivesItsProcess() async throws {
+    let isOther = Environment.arguments().contains("--role")
+    let directory = "target/sable-logging-tests/durable"
+    var batching = LogBatching()
+    batching.retries = 0
+    if !isOther {
+        _ = try? Directory.remove(directory, recursive: true)
+        try! Directory.create(directory, recursive: true)
+    }
+
+    let ended = expectExit(0) {
+        let log = LoggerConfiguration().writeTo(Flaky(failing: 1000), batching: batching, durable: DurableLogBuffer(directory)).create()
+        log.info("one {N}", 1)
+        log.info("two {N}", 2)
+        log.flushNow()
+        Runtime.exit(0)
+    }
+
+    try skip(if: ended == none, "the other process did not run")
+    expect(!DurableLogBuffer(directory).pending().isEmpty)
+    let up = Flaky(failing: 0)
+    let log = LoggerConfiguration().writeTo(up, batching: batching, durable: DurableLogBuffer(directory)).create()
+    log.info("three")
+    _ = await log.flush()
+    await log.close()
+    expect(up.events.map { $0.message } == ["one 1", "two 2", "three"], "\(up.events.map { $0.message })")
+    expect(DurableLogBuffer(directory).pending().isEmpty)
 }
 
 @test

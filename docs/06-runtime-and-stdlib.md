@@ -3142,7 +3142,7 @@ parts; "No" is not done, and "—" does not apply.
 - **Message templates.** `log.info("Order {OrderId} shipped in {Elapsed}ms",
   id, ms)` keeps the template and its values as properties; `{@Order}`
   destructures a `Serializable` value into a structure, `{$X}` stringifies,
-  `{X:000}` and `{X,8}` format and align. A template is parsed once and
+  `{X:03}` (Sable's format specs, not .NET's) and `{X,8}` format and align; `{1} {0}`, holes all numbers, take values by position. A template is parsed once and
   cached by its text. Below the pipeline's level a call costs a load and a
   compare (`benchmarks/library/log-pipeline-disabled`: 2M calls in 1.3 ms
   on Windows, nothing allocated).
@@ -3156,7 +3156,8 @@ parts; "No" is not done, and "—" does not apply.
   sends it batches (a size and a period), retries with backoff, and counts
   what it emitted, dropped and failed (`deliveries`). A `DurableLogBuffer`
   keeps batches in files until the sink takes them, so a restart while the
-  sink is down loses nothing. `flush()` and `close()` wait for the sinks.
+  sink is down loses nothing (a test ends a process with its sink down
+  and sends what it left from another). `flush()` and `close()` wait for the sinks.
 - **Rolling files** by interval and size, keeping the newest `retain`;
   processes sharing one file append whole batches.
 - **Configured from a file**: `LoggerConfiguration.from(section)` reads
@@ -3174,7 +3175,14 @@ parts; "No" is not done, and "—" does not apply.
   stage under a lock; a template's parts are one shared object, and a
   message is written into the batch's text by index, so that the logging
   thread and the sink's task touch few counts in common. Memory is bounded
-  by the queue limit.
+  by the queue limit: with a sink's task held, ten times as many events
+  as its queue holds leave no more objects alive (`PipelineTests`, by
+  `Heap.watch`).
+- **Golden tests** (`GoldenTests`, snapshots) write templates (holes,
+  formats, alignment, escapes, too few and too many values), destructuring
+  (structures, unions, maps, sequences, the policy's limits and masks) and
+  enrichers (context, properties, sources, one of a program's own) as CLEF
+  and through output templates.
 - **CLEF** is held to the format's rules by a test (`ClefSpecTests`: one
   object a line, `@t`, the levels, `@r`'s renderings, escaped names); Seq
   and `clef-tool` themselves were not run.

@@ -1610,7 +1610,12 @@ loop versioning, simplification again (#179, #228).
   read as it is (#477); where nothing inlines (-O1, -Oz), a call of a
   function that only views what it is lent, the getter `utf8`, is made
   where it is called (`ExpandViews`), so the copy is the caller's to
-  borrow. An element switched on
+  borrow. Part of an element is read where the element is, a call in
+  between notwithstanding: an entry of an inline array in it
+  (`results[i].ring[k]`), the borrow of the array carried past the read;
+  and an element that holds an inline array, passed to a call that could
+  change the array (`size(tree.styles[i])`), is passed in place, the array
+  held for the call, one retain, rather than copied whole (#486). An element switched on
   is read in place when the array's borrow outlives the switch, a load switched on is borrowed
   when the case it does not destroy in only traps (`!`), and a copy loaded
   out of a slot destroyed after it is put away whole — into an enum, an

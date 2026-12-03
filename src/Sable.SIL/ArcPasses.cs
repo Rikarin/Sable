@@ -692,7 +692,8 @@ public sealed class ForwardCopies : ISilPass {
                     }
 
                     if (block.Instructions[i] is BuiltinInst { Name: "array_get" } read && !read.Type.IsTrivial) {
-                        if (TryBorrowedElement(block, i, read, uses) || TryBorrowedElementAcrossSwitch(function, block, i, read, uses)) {
+                        if (TryBorrowedElement(block, i, read, uses) || TryBorrowedElementAcrossSwitch(function, block, i, read, uses)
+                            || TryElementOfHeldArray(function, block, i, read, uses)) {
                             changed = true;
                             break;
                         }
@@ -791,7 +792,7 @@ public sealed class ForwardCopies : ISilPass {
         for (var k = index + 1; k < end; k++) {
             var instruction = block.Instructions[k];
             if (root is not null && (Uses.Consumes(instruction, root) || instruction is EndBorrowInst { Borrowed: var ended } && ReferenceEquals(ended, root))) {
-                if (sunk is null && Sinkable(instruction, root, block, k, end)) {
+                if (sunk is null && Sinkable(instruction, root, block, k, end, copy)) {
                     sunk = instruction;
                     continue;
                 }
@@ -826,21 +827,27 @@ public sealed class ForwardCopies : ISilPass {
     ///     copy; the rest of the value, freed later, is freed past nothing
     ///     that could see it — every instruction between neither calls,
     ///     writes, releases, nor publishes anything to another task (a
-    ///     <c>share</c> is a builtin with an effect).
+    ///     <c>share</c> is a builtin with an effect). Reading an element of
+    ///     the copy — <c>results[i].ring[k]</c>, an inline array in an
+    ///     element (#486) — reads only what the copy is of, then in place.
     /// </summary>
-    static bool Sinkable(SilInstruction end, SilValue root, SilBlock block, int at, int until) {
+    static bool Sinkable(SilInstruction end, SilValue root, SilBlock block, int at, int until, CopyValueInst copy) {
         if (end is not (DestroyValueInst or EndBorrowInst) || !ReferenceEquals(end.Operands[0], root)) {
             return false;
         }
 
         for (var k = at + 1; k < until; k++) {
-            if (!Inert(block.Instructions[k], root)) {
+            if (!Inert(block.Instructions[k], root) && !ReadsElementOf(block.Instructions[k], copy)) {
                 return false;
             }
         }
 
         return true;
     }
+
+    /// <summary>An element of an array, or its count, read out of <paramref name="array" />: a load, and a retain of what is loaded.</summary>
+    static bool ReadsElementOf(SilInstruction instruction, SilValue array) =>
+        instruction is BuiltinInst { Name: "array_get" or "array_get_borrowed" or "array_count", Operands: [var read, ..] } && ReferenceEquals(read, array);
 
     /// <summary>An instruction with no effect anything else could observe, and that does not end <paramref name="root" />'s borrow.</summary>
     internal static bool Inert(SilInstruction instruction, SilValue? root = null) =>
@@ -862,31 +869,11 @@ public sealed class ForwardCopies : ISilPass {
     ///     a copy's source must.
     /// </summary>
     static bool TryBorrowedElement(SilBlock block, int index, BuiltinInst read, Uses uses) {
-        DestroyValueInst? destroy = null;
-        foreach (var user in uses.Of(read)) {
-            if (user.Block != block) {
-                return false;
-            }
-
-            if (user is DestroyValueInst found && destroy is null) {
-                destroy = found;
-                continue;
-            }
-
-            if (user.IsTerminator || Uses.Consumes(user, read)) {
-                return false;
-            }
-        }
-
-        if (destroy is null) {
+        if (OnlyLookedAt(block, read, uses) is not { } destroy) {
             return false;
         }
 
         var end = block.Instructions.IndexOf(destroy);
-        if (uses.Of(read).Any(u => block.Instructions.IndexOf(u) > end)) {
-            return false;
-        }
-
         var source = read.Operands[0];
         var root = Root(source);
         if (root is null && !IsParameterBorrow(source)) {
@@ -925,6 +912,74 @@ public sealed class ForwardCopies : ISilPass {
         block.Instructions.Remove(destroy);
         return true;
     }
+
+    /// <summary>
+    ///     The one destroy of a value used in its block alone, and only looked
+    ///     at there before the destroy: nothing consumes it or branches with it.
+    /// </summary>
+    static DestroyValueInst? OnlyLookedAt(SilBlock block, SilValue value, Uses uses) {
+        DestroyValueInst? destroy = null;
+        foreach (var user in uses.Of(value)) {
+            if (user.Block != block) {
+                return null;
+            }
+
+            if (user is DestroyValueInst found && destroy is null) {
+                destroy = found;
+                continue;
+            }
+
+            if (user.IsTerminator || Uses.Consumes(user, value)) {
+                return null;
+            }
+        }
+
+        if (destroy is null) {
+            return null;
+        }
+
+        var end = block.Instructions.IndexOf(destroy);
+        return uses.Of(value).Any(u => block.Instructions.IndexOf(u) > end) ? null : destroy;
+    }
+
+    /// <summary>
+    ///     An element held in memory — a struct that holds an inline array —
+    ///     read out of an array borrowed from storage, only looked at, then
+    ///     destroyed, where something between could change the storage: a
+    ///     call it is passed to, <c>Resolve.size(tree.styles[i])</c> (#486).
+    ///     Copying it is copying every byte, and its references; the array is
+    ///     held instead, one retain, and the element read where it is. A
+    ///     write to the array while it is held copies the buffer first, as a
+    ///     write to a shared buffer does, so the element stays as it was read.
+    ///     A small element of plain data is cheaper copied, and stays so.
+    /// </summary>
+    static bool TryElementOfHeldArray(SilFunction function, SilBlock block, int index, BuiltinInst read, Uses uses) {
+        if (read.Operands[0] is not LoadBorrowInst lent || function.Type.IsAsync || !SilType.IsInMemory(read.Type)
+            || SilType.IsBitwise(read.Type) && TypeLayout.Size(read.Type) <= CopiedWhole
+            || OnlyLookedAt(block, read, uses) is not { } destroy) {
+            return false;
+        }
+
+        var held = new LoadInst(lent.Address, LoadKind.Copy) { Block = block, Location = lent.Location };
+        block.Instructions.Insert(index, held);
+        read.SetOperand(0, held);
+        read.Rename("array_get_borrowed");
+        block.Instructions[block.Instructions.IndexOf(destroy)] = new DestroyValueInst(held) { Block = block, Location = destroy.Location };
+
+        // The borrow that only this read used goes.
+        if (uses.Of(lent).All(u => u == read || u is EndBorrowInst)) {
+            foreach (var user in uses.Of(lent).Where(static u => u is EndBorrowInst).ToList()) {
+                user.Block!.Instructions.Remove(user);
+            }
+
+            lent.Block!.Instructions.Remove(lent);
+        }
+
+        return true;
+    }
+
+    /// <summary>The size up to which an element of plain data is copied rather than read where it is: the cost of holding its array.</summary>
+    const int CopiedWhole = 64;
 
     /// <summary>
     ///     Anything that could change the array an element is read from in

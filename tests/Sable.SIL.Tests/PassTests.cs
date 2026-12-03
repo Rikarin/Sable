@@ -2139,6 +2139,101 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     <c>results[i].ring[k]</c>: an entry of an inline array in an
+    ///     element is read where the array holds it, its borrow carried past
+    ///     the read, not the whole inline array copied out first (#486).
+    /// </summary>
+    [Fact]
+    public void AnEntryOfAnInlineArrayInAnElementIsReadWhereItIs() {
+        var module = SilParser.Parse(
+            """
+            sil_struct Entry { width: $F32, a: $Int, b: $Int, c: $Int }
+            sil_struct Result { count: $Int, ring: $@fixed_array(Entry, 8) }
+            sil_class Tree { results: $[Result] }
+            sil @note : $(Tree) -> () {
+            bb0(%0 : $Tree):
+              %1 = tuple $() ()
+              return %1
+            }
+            sil @f : $(Tree, Int, Int) -> F32 {
+            bb0(%0 : $Tree, %1 : $Int, %2 : $Int):
+              %3 = ref_element_addr %0, #results
+              %4 = load_borrow %3
+              %5 = builtin "array_get_borrowed"(%4, %1) : $Result
+              %6 = struct_extract %5, #ring
+              %7 = copy_value %6
+              end_borrow %4
+              %8 = builtin "array_get"(%7, %2) : $Entry
+              destroy_value %7
+              %9 = struct_extract %8, #width
+              %10 = function_ref @note : $(Tree) -> ()
+              apply %10(%0) : $()
+              return %9
+            }
+            """
+        );
+
+        SilPassManager.Run(module, [new ForwardCopies()]);
+        var body = Instructions(module.Find("f")!);
+        Assert.DoesNotContain(body, static i => i is CopyValueInst or DestroyValueInst);
+        var read = body.OfType<BuiltinInst>().Single(static b => b.Name == "array_get");
+        Assert.IsType<StructExtractInst>(read.Operands[0]);
+        Assert.True(body.IndexOf(read) < body.FindIndex(static i => i is EndBorrowInst), SilPrinter.Print(module));
+    }
+
+    /// <summary>
+    ///     An element that holds an inline array, read out of an object's
+    ///     array to be passed to a call that could change the array, holds
+    ///     the array for the call (one retain) and is passed where it is, not
+    ///     copied whole (#486). A small one of plain data is still copied:
+    ///     that is cheaper than the retain and release.
+    /// </summary>
+    [Theory]
+    [InlineData("$@fixed_array(F32, 9), b: $@fixed_array(F32, 9), w: $Int", true)]
+    [InlineData("$@fixed_array(F32, 9), tag: $Tree", true)]
+    [InlineData("$@fixed_array(F32, 2), w: $Int", false)]
+    public void AnElementPassedToACallIsPassedWhereItIsWhileItsArrayIsHeld(string fields, bool inPlace) {
+        var module = SilParser.Parse(
+            $$"""
+            sil_struct Style { a: {{fields}} }
+            sil_class Tree { styles: $[Style] }
+            sil @size : $(Style, Tree) -> F32 {
+            bb0(%0 : $Style, %1 : $Tree):
+              %2 = float_literal $F32, 1
+              return %2
+            }
+            sil @f : $(Tree, Int) -> F32 {
+            bb0(%0 : $Tree, %1 : $Int):
+              %2 = ref_element_addr %0, #styles
+              %3 = load_borrow %2
+              %4 = builtin "array_get"(%3, %1) : $Style
+              end_borrow %3
+              %5 = function_ref @size : $(Style, Tree) -> F32
+              %6 = apply %5(%4, %0) : $F32
+              destroy_value %4
+              return %6
+            }
+            """
+        );
+
+        SilPassManager.Run(module, [new ForwardCopies()]);
+        var body = Instructions(module.Find("f")!);
+        var read = body.OfType<BuiltinInst>().Single(static b => b.Name.StartsWith("array_get", StringComparison.Ordinal));
+        if (!inPlace) {
+            Assert.Equal("array_get", read.Name);
+            return;
+        }
+
+        Assert.Equal("array_get_borrowed", read.Name);
+        var held = Assert.IsType<LoadInst>(read.Operands[0]);
+        Assert.Equal(LoadKind.Copy, held.Kind);
+        Assert.DoesNotContain(body, static i => i is LoadBorrowInst or EndBorrowInst);
+        var destroy = Assert.Single(body.OfType<DestroyValueInst>());
+        Assert.Same(held, destroy.Value);
+        Assert.True(body.IndexOf(destroy) > body.FindIndex(static i => i is ApplyInst), SilPrinter.Print(module));
+    }
+
+    /// <summary>
     ///     A <c>let</c> in a loop that borrows what stays put is held in an
     ///     unmanaged slot, stored each turn and never destroyed: the slot owns
     ///     nothing, so the store of the next turn, <c>[init]</c> as the slot

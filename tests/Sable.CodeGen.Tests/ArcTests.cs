@@ -473,6 +473,98 @@ public sealed class ArcTests {
         }
     }
 
+    /// <summary>
+    ///     Part of an object's array element, read in an optimised build,
+    ///     copies nothing whole (#486): an entry of an inline array in the
+    ///     element is read where it is, a call between notwithstanding, and an
+    ///     element that holds an inline array, passed to a call that is not
+    ///     inlined, is passed where the array holds it, the array held for
+    ///     the call. A callee that writes the array, or empties it, writes a
+    ///     copy of the buffer: what it was given stays as it was read.
+    /// </summary>
+    [Fact]
+    public void PartOfAnObjectsArrayElementIsReadWithoutCopyingTheElement() {
+        var source = Program(
+            """
+            struct Entry {
+                var width: F32 = 0
+                var height: F32 = 0
+                var a: Int = 0
+                var b: Int = 0
+            }
+
+            struct Result {
+                var count: Int = 0
+                var ring: Entry[8] = [Entry(), Entry(), Entry(), Entry(), Entry(), Entry(), Entry(), Entry()]
+            }
+
+            struct Style {
+                var margins: F32[9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+                var paddings: F32[9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+            }
+
+            final class Tree {
+                var results: Result[>..] = []
+                var styles: Style[>..] = []
+                var notes = 0
+            }
+
+            @inline(never) fn note(_ tree: Tree, _ k: Int) {
+                tree.notes += k
+            }
+
+            @inline(never) fn size(_ style: Style, _ which: Int, _ tree: Tree) -> F32 {
+                tree.styles[0].margins[which] = 7
+                tree.styles = []
+                return style.margins[which] + style.paddings[which]
+            }
+
+            struct Pass {
+                let tree: Tree
+
+                fn scanRing(_ i: Int, _ width: F32) -> Int {
+                    var k = 0
+                    while k < tree.results[i].count {
+                        if tree.results[i].ring[k].width == width {
+                            return k
+                        }
+                        note(tree, k)
+                        k += 1
+                    }
+                    return -1
+                }
+
+                fn passElement(_ i: Int) -> F32 {
+                    return size(tree.styles[i], 1, tree)
+                }
+            }
+            """,
+            """
+                let tree = Tree()
+                var result = Result()
+                result.count = 4
+                result.ring[3].width = 2.5
+                tree.results.append(result)
+                var style = Style()
+                style.margins[1] = 3
+                style.paddings[1] = 0.5
+                tree.styles.append(style)
+                let pass = Pass(tree: tree)
+                print("\(pass.scanRing(0, 2.5)) \(tree.notes) \(pass.passElement(0)) \(tree.styles.count)")
+            """
+        );
+        Assert.Equal("3 3 3.5 0\n", AssertAgree(source).Stdout);
+
+        var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).Sil!);
+        string Of(string function) => sil.Split($"sil @Test.{function} ")[1].Split("\n}")[0];
+        var scan = Of("Pass.scanRing");
+        Assert.DoesNotContain("copy_value", scan, StringComparison.Ordinal);
+        Assert.DoesNotContain("destroy_value", scan, StringComparison.Ordinal);
+        var passed = Of("Pass.passElement");
+        Assert.Contains("builtin \"array_get_borrowed\"", passed, StringComparison.Ordinal);
+        Assert.DoesNotContain("builtin \"array_get\"", passed, StringComparison.Ordinal);
+    }
+
     /// <summary>A loop's writes, checked for sharing once before it: a copy made then, as each write would have.</summary>
     [Fact]
     public void AnArraySharedBeforeALoopIsCopiedNotWrittenThrough() {

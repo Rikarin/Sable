@@ -1,0 +1,117 @@
+module Sable.Interop
+
+/// An Objective-C class being defined at run time (`objc_allocateClassPair`):
+/// its methods, protocols and instance variables added, then `register`ed,
+/// after which it is a class as any other and its objects can be made. One
+/// let go of unregistered is disposed of.
+///
+/// A method's implementation is a C function, `cFunction` of a Sable one,
+/// given the receiver (`ObjCObject`) and the selector (`ObjCSelector`)
+/// first, then the message's arguments, of C's types: structs by value too,
+/// as `NSRect` is. Its `types` say so to the runtime (`ObjCType.method`).
+/// It reaches the Sable object it stands for through `ObjCRuntime.attached`.
+///
+/// ```sable
+/// struct Size {
+///     var width: F64
+///     var height: F64
+/// }
+///
+/// fn doubled(_ me: ObjCObject, _ command: ObjCSelector, _ size: Size) -> Size {
+///     return Size(width: size.width * 2.0, height: size.height * 2.0)
+/// }
+///
+/// #if os(macos) || os(ios)
+/// unsafe {
+///     let objc = try! ObjCRuntime.load()
+///     let definition = try! objc.defineClass("DocResizer", superclass: objc.classNamed("NSObject")!)
+///     let size = ObjCType.Structure(name: "CGSize", fields: [.F64, .F64])
+///     try! definition.addMethod(objc.selector("doubled:"), cFunction(doubled), types: ObjCType.method(returning: size, size))
+///     let resizer = definition.register()
+///
+///     let send: (ObjCObject, ObjCSelector, Size) -> Size = objc.messageSender()
+///     let made = send(resizer.object, objc.selector("doubled:"), Size(width: 1.5, height: 2.0))
+///     assert(made.width == 3.0 && made.height == 4.0)
+/// }
+/// #endif
+/// ```
+public final class ObjCClassDefinition {
+    let functions: ObjCFunctions
+    let raw: RawPtr<Opaque>
+    var registered: Bool
+
+    /// The class's name.
+    public let name: String
+
+    init(functions: ObjCFunctions, raw: RawPtr<Opaque>, name: String) {
+        self.functions = functions
+        self.raw = raw
+        self.name = name
+        registered = false
+    }
+
+    deinit {
+        if !registered {
+            functions.disposeClassPair(raw)
+        }
+    }
+
+    /// An instance method, of the selector, which 'implementation' is; an
+    /// error if the class has one of the selector of its own already. A
+    /// superclass's of the selector is overridden.
+    public fn addMethod<F: CSignature>(_ selector: ObjCSelector, _ implementation: CFunction<F>, types: String) throws(ObjCError) {
+        try addMethod(raw, selector, implementation.pointer, types)
+    }
+
+    /// A class method (`+`), of the selector, which 'implementation' is: it
+    /// is given the class as its receiver.
+    public fn addClassMethod<F: CSignature>(_ selector: ObjCSelector, _ implementation: CFunction<F>, types: String) throws(ObjCError) {
+        try addMethod(functions.objectClass(raw), selector, implementation.pointer, types)
+    }
+
+    fn addMethod(_ to: RawPtr<Opaque>, _ selector: ObjCSelector, _ implementation: RawPtr<Opaque>, _ types: String) throws(ObjCError) {
+        precondition(!registered, "a method added to a class once it is registered goes through class_addMethod, not its definition")
+        let added = types.withCString { (text: CStr) -> U8 in functions.addMethod(to, selector.raw, implementation, text.pointer) }
+        if added == 0 {
+            unsafe {
+                throw ObjCError.MethodNotAdded(selector: CStr(pointer: functions.selectorName(selector.raw)).string)
+            }
+        }
+    }
+
+    /// The protocol, which the class says it conforms to: its methods are
+    /// added as any other.
+    public fn addProtocol(_ objcProtocol: ObjCProtocol) throws(ObjCError) {
+        if functions.addProtocol(raw, objcProtocol.raw) == 0 {
+            unsafe {
+                throw ObjCError.ProtocolNotAdded(name: CStr(pointer: functions.protocolName(objcProtocol.raw)).string)
+            }
+        }
+    }
+
+    /// An instance variable of `size` bytes aligned to `alignment`, a power
+    /// of two, of the type `types` says (`ObjCType.encoding`); an error if
+    /// the class has one of the name. What a Sable value is kept in is
+    /// there already (`ObjCRuntime.attach`).
+    public fn addIvar(_ name: String, size: Int, alignment: Int, types: String) throws(ObjCError) {
+        precondition(alignment > 0 && (alignment & (alignment - 1)) == 0, "an instance variable's alignment is a power of two")
+        let added = name.withCString { (ivar: CStr) -> U8 in
+            return types.withCString { (text: CStr) -> U8 in
+                functions.addIvar(raw, ivar.pointer, CSize(size), U8.truncating(alignment.trailingZeroCount), text.pointer)
+            }
+        }
+
+        if registered || added == 0 {
+            throw ObjCError.IvarNotAdded(name: name)
+        }
+    }
+
+    /// The class, registered: its objects can be made from now on, and
+    /// nothing more added through this.
+    public fn register() -> ObjCClass {
+        precondition(!registered, "a class is registered once")
+        functions.registerClassPair(raw)
+        registered = true
+        return ObjCClass(raw: raw)
+    }
+}

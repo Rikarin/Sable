@@ -341,7 +341,63 @@ that an umbrella of nothing but includes (SDL's `SDL.h`) binds its library;
 module's own. A header two modules both include (`khrplatform.h`) is
 bound by the one that binds from its directory, the other mapping its
 typedefs to what they name. What cannot cross (`va_list`, a block, a macro of a type Sable
-has no constant of) is listed in a comment. `sable bindgen --cpp` binds C++ headers
+has no constant of) is listed in a comment.
+
+A class AppKit or Foundation calls back — an `NSView` that is an
+`NSTextInputClient`, an accessibility element — is defined at run time,
+from Sable, through `Sable.Interop`'s `ObjCRuntime`: libobjc loaded as the
+program runs (so a program that never asks links nothing more, and the code
+compiles everywhere), `defineClass` (`objc_allocateClassPair`), then
+`addMethod` (`class_addMethod`), `addClassMethod`, `addProtocol`, `addIvar`
+and `register`. A method's implementation is `cFunction` of a Sable function
+given the receiver and the selector first, of C's types, structs by value as
+the ABI has them (`NSRect` in four float registers on arm64, in memory on
+x86-64); its `types` are `ObjCType.method`'s encoding. Each object of a class
+Sable defines has a place for a Sable value (`attach`, `attached`), which is
+how a method reaches the Sable object it stands for, and which the class's own
+`dealloc` releases before the superclass's runs. Elsewhere than on Apple's
+systems `ObjCRuntime.load()` throws, saying so, and the library's tests of it
+are skipped with the reason:
+
+```sable
+import Sable.Interop
+
+final class Field {
+    var text: String = ""
+}
+
+// - (void)insertText:(id)string replacementRange:(NSRange)range, as
+// NSTextInputClient's: the Field the view stands for is attached to it.
+fn insertText(_ me: ObjCObject, _ command: ObjCSelector, _ string: ObjCObject, _ range: Range) {
+    unsafe {
+        let objc = try! ObjCRuntime.load()
+        let field = objc.attached(to: me, as: Field.self)!
+        let utf8: (ObjCObject, ObjCSelector) -> RawPtr<CChar> = objc.messageSender()
+        field.text += CStr.viewing(utf8(string, objc.selector("UTF8String"))).string
+    }
+}
+
+struct Range {
+    var location: U64
+    var length: U64
+}
+
+fn makeTextView() throws -> ObjCClass {
+    unsafe {
+        let objc = try ObjCRuntime.load()
+        _ = try DynamicLibrary.open("/System/Library/Frameworks/AppKit.framework/AppKit")
+        let definition = try objc.defineClass("SableTextView", superclass: objc.classNamed("NSView")!)
+        let range = ObjCType.Structure(name: "_NSRange", fields: [.U64, .U64])
+        try definition.addMethod(objc.selector("insertText:replacementRange:"), cFunction(insertText),
+            types: ObjCType.method(returning: .Void, .Object, range))
+        try definition.addProtocol(objc.protocolNamed("NSTextInputClient")!)
+        return definition.register()
+    }
+}
+```
+
+Its objects are made by `alloc` and `init…` sent as any other's, a `Field`
+attached to each. `sable bindgen --cpp` binds C++ headers
 the same way, through a C++ shim it writes beside the module (docs/06,
 "Calling C++"). `sable toolchain` installs
 toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded

@@ -944,6 +944,69 @@ public sealed class InteropTests {
         Assert.Contains("S3236", string.Join("\n", result.Errors), StringComparison.Ordinal);
     }
 
+    /// <summary>
+    ///     An Objective-C class defined at run time (Sable.Interop's ObjCRuntime, #501), compiled for
+    ///     macOS from any machine: the methods' implementations are C entries of the C ABI — NSRect a
+    ///     homogeneous aggregate of four doubles on arm64, in memory on x86-64, where it is sent through
+    ///     objc_msgSend_stret, which arm64 has none of — and libobjc is loaded only on Apple's systems.
+    ///     That AppKit's and Foundation's calls reach them is tests/lib/Sable.Interop/ObjCRuntimeTests.sb's,
+    ///     on macOS.
+    /// </summary>
+    [Theory]
+    [InlineData("arm64-apple-macosx13.0")]
+    [InlineData("x86_64-apple-macosx13.0")]
+    [InlineData("x86_64-unknown-linux-gnu")]
+    public void AnObjectiveCClassIsDefinedWithSableMethodsOfCsTypes(string triple) {
+        const string source = """
+                              module P
+
+                              import Sable.Interop
+
+                              struct Rect {
+                                  var x: F64
+                                  var y: F64
+                                  var width: F64
+                                  var height: F64
+                              }
+
+                              fn inset(_ me: ObjCObject, _ command: ObjCSelector, _ rect: Rect, _ amount: F64) -> Rect {
+                                  return Rect(x: rect.x + amount, y: rect.y + amount, width: rect.width - amount, height: rect.height - amount)
+                              }
+
+                              fn main() {
+                                  unsafe {
+                                      do {
+                                          let objc = try ObjCRuntime.load()
+                                          let definition = try! objc.defineClass("Insetter", superclass: objc.classNamed("NSObject")!)
+                                          let rect = ObjCType.Structure(name: "CGRect", fields: [.F64, .F64, .F64, .F64])
+                                          try! definition.addMethod(objc.selector("inset:by:"), cFunction(inset), types: ObjCType.method(returning: rect, rect, .F64))
+                                          let insetter = definition.register()
+                                          let send: (ObjCObject, ObjCSelector, Rect, F64) -> Rect = objc.structureMessageSender()
+                                          print(send(insetter.object, objc.selector("inset:by:"), Rect(x: 0.0, y: 0.0, width: 4.0, height: 4.0), 1.0).width)
+                                      } catch {
+                                          print(error.description())
+                                      }
+                                  }
+                              }
+                              """;
+        var target = NativeTarget.Of(triple);
+        var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "main.sb"), Pipeline.ParseOptionsFor(false, target))], target: target);
+        Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+        var ir = result.LlvmIr!;
+        var entry = ir.Split('\n').Single(static l => l.StartsWith("define internal", StringComparison.Ordinal) && l.Contains("c_entry.P.inset", StringComparison.Ordinal));
+        if (target.Arch == "arm64") {
+            Assert.StartsWith("define internal [4 x double] ", entry, StringComparison.Ordinal);
+            Assert.Contains("(ptr %c0, ptr %c1, [4 x double] %c2, double %c3)", entry, StringComparison.Ordinal);
+        } else {
+            Assert.StartsWith("define internal void ", entry, StringComparison.Ordinal);
+            Assert.Contains("ptr byval(", entry, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(target.Os == "macos", ir.Contains("libobjc.A.dylib", StringComparison.Ordinal));
+        Assert.Equal(target.Os == "macos", ir.Contains("objc_allocateClassPair", StringComparison.Ordinal));
+        Assert.Equal(target.Os == "macos" && target.Arch == "x86_64", ir.Contains("objc_msgSend_stret", StringComparison.Ordinal));
+    }
+
     static bool Rosetta() {
         try {
             using var process = Process.Start(new ProcessStartInfo("/usr/bin/arch", ["-x86_64", "/usr/bin/true"]) { RedirectStandardError = true })!;

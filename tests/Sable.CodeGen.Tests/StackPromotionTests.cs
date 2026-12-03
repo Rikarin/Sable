@@ -186,6 +186,57 @@ public sealed class StackPromotionTests {
                 )
             ).Stdout
         );
+
+    /// <summary>
+    ///     An inline value in the frame that nothing copies is its block's only
+    ///     reference all its life, in the frame or, once it outgrew it, on the
+    ///     heap: each write reaches its bytes with no read of the header to
+    ///     know it is unique, and no call to make it so (#188).
+    /// </summary>
+    [Fact]
+    public void AnInlineValueInTheFrameIsWrittenWithNoTestOfItsHeader() {
+        var source = Program(
+            """
+            @inline_layout
+            struct Tally {
+                var id: U32
+                var seen: U16[>..]
+                var last: U16
+            }
+
+            fn tally(_ t: Tally) -> Int {
+                var sum = Int(t.id) + Int(t.last)
+                for s in t.seen {
+                    sum = sum + Int(s)
+                }
+                return sum
+            }
+
+            fn count(_ n: Int) -> Int {
+                var t = Tally { id: 7, seen: [], last: 0 }
+                for i in 0..<n {
+                    t.seen.append(U16(i))
+                    t.last = U16(i)
+                    t.id = t.id + 1
+                }
+                return tally(t) + t.seen.count
+            }
+            """,
+            """
+                print(count(3))
+                print(count(300))
+            """
+        );
+        Assert.Equal("18\n45756\n", AssertAgree(source, stepLimit: 50_000_000).Stdout);
+
+        var ir = Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).LlvmIr!;
+        var start = ir.IndexOf("@\"sable.Test.count\"(", StringComparison.Ordinal);
+        Assert.True(start >= 0, "count is emitted");
+        var body = ir[start..ir.IndexOf("\n}", start, StringComparison.Ordinal)];
+        Assert.Contains("@sable_inline_new_stack(", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("@sable_inline_unique(", body, StringComparison.Ordinal);
+    }
+
     /// <summary>
     ///     An object in the frame that nothing copies is never counted: its
     ///     one reference ends in a destroy that runs its deinit where it is,

@@ -858,7 +858,11 @@ over it, handed to a callee or the runtime, of elements of a size known
 only at run time, or built with debug information keeps its header, which
 the runtime's operations read for the count, the capacity, the elements'
 address and whether they are still in the frame. Inline blocks
-keep theirs: every operation on one is the runtime's. The JSON program loses
+keep theirs, which the runtime's operations on one read. But a block that
+nothing copies, kept in a slot destroyed uncounted, is its only reference
+all its life, in the frame or on the heap once it outgrew it, and never
+immortal: each write reaches its bytes with no test of the header for
+uniqueness and no call to make it unique (orders 5% faster, 9% fewer cycles). The JSON program loses
 187 allocations; the order record of §3.8 loses all of them. A loop of
 100,000 turns that calls a closure capturing its counter, makes an object,
 and reads an array literal made 500,001 allocations and makes 1. Orders' four
@@ -1660,7 +1664,7 @@ releases is not a `let` the loop borrows (the general case of docs/02
 §2.2's release hoisting and sinking); updating an entry in place rather
 than copying it out and back (words' remaining 400,000); the header of an
 array in the frame that is grown, sliced or lent, and of an inline block in
-the frame, which the runtime's operations on them read; a copy of an upcast of an object made
+the frame, which the runtime's operations on them read (a block nothing copies is no longer tested for uniqueness, §3.7); a copy of an upcast of an object made
 in the function (shapes' boxes); and devirtualising a speculative call by
 profile rather than by class shape.
 

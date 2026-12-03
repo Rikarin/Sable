@@ -2391,6 +2391,22 @@ public sealed partial class LlvmEmitter {
 
         HeaderlessArrays? _frameArrays;
 
+        /// <summary>
+        ///     The slots destroyed uncounted (PromoteToStack): each holds only
+        ///     objects made here that nothing copies. An inline block in one is
+        ///     its only reference all its life — made in the frame, or on the
+        ///     heap when it outgrew the frame or did not fit — and never
+        ///     immortal: unique, with no header read to know it.
+        /// </summary>
+        HashSet<SilValue> SoleBlockSlots => _soleBlockSlots ??= function.Blocks
+            .SelectMany(static b => b.Instructions)
+            .OfType<DestroyAddrInst>()
+            .Where(static d => d is { Uncounted: true, Address: AllocStackInst { Unmanaged: false, ElementType: StructType } })
+            .Select(static d => d.Address)
+            .ToHashSet<SilValue>(ReferenceEqualityComparer.Instance);
+
+        HashSet<SilValue>? _soleBlockSlots;
+
         /// <summary>The headerless array literal a value is, or a slot holds: its elements alone, as many as its operands.</summary>
         BuiltinInst? FrameArray(SilValue value) => FrameArrays.Holders.GetValueOrDefault(value);
 
@@ -7981,6 +7997,14 @@ public sealed partial class LlvmEmitter {
                 case "inline_base":
                     Line($"{Result()} = getelementptr inbounds i8, ptr {operands[0]}, i64 {BytesOffset}");
                     return;
+
+                // The only reference all its life (SoleBlockSlots): its bytes, its header unread.
+                case "inline_unique" when SoleBlockSlots.Contains(builtin.Operands[0]): {
+                    var block = Fresh();
+                    Line($"{block} = load ptr, ptr {operands[0]}");
+                    Line($"{Result()} = getelementptr inbounds i8, ptr {block}, i64 {BytesOffset}");
+                    return;
+                }
 
                 // Already the only reference, and not immortal: its bytes, with no call.
                 case "inline_unique": {

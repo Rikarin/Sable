@@ -7310,6 +7310,18 @@ public sealed partial class LlvmEmitter {
                     return;
                 }
 
+                // Set once, in place: shared first if the buffer is, as a store into it would be.
+                case "array_init_once": {
+                    var elementType = ((ArrayType)builtin.Operands[0].Type).Element;
+                    var at = InlineElement(operands[0], operands[1], elementType);
+                    if (!elementType.IsTrivial) {
+                        ShareInto(operands[0], () => Share(elementType, operands[2]), mayBeNull: true);
+                    }
+
+                    StoreElement(elementType, operands[2], at);
+                    return;
+                }
+
                 case "array_append": {
                     var arrayType = (ArrayType)((AddressType)builtin.Operands[0].Type).Pointee;
                     void Place(string at) {

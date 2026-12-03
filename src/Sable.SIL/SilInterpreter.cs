@@ -2383,6 +2383,17 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                 Unique(builtin.Operands[0], (IReference)operands[0]!).Elements.Add(operands[1]);
                 return null;
 
+            case "array_init_once": {
+                var (once, onceStart, onceCount) = ElementsOf(operands[0]);
+                var place = (long)operands[1]!;
+                if (once is null || place < 0 || place >= onceCount) {
+                    throw new SilTrap("array index out of range");
+                }
+
+                once.Elements[onceStart + (int)place] = operands[2];
+                return null;
+            }
+
             case "array_make_unique":
                 if (((IReference)operands[0]!).Peek() is HeapArray) {
                     Unique(builtin.Operands[0], (IReference)operands[0]!);

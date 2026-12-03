@@ -13852,6 +13852,23 @@ public sealed partial class SilGen {
                 return view;
             }
 
+            // An element of an array that holds none set once, in place: what
+            // a cache of places made one at a time writes (OnceSlots).
+            if (name == "initializeElement" && call.Arguments is [var cache, var position, var element]) {
+                if (Borrow(cache) is not { } array) {
+                    return null;
+                }
+
+                if (Expression(position) is not { } index || Expression(element) is not { } made) {
+                    End(array);
+                    return null;
+                }
+
+                Emit(new BuiltinInst("array_init_once", SilType.Unit, array, index, Owned(made)));
+                End(array);
+                return UnitValue.Instance;
+            }
+
             var builtin = name switch {
                 "load" => "raw_load",
                 "loadUnaligned" => "raw_load_unaligned",

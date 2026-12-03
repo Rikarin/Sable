@@ -1,0 +1,193 @@
+module Sable.Serialize
+
+import Sable.IO
+
+/// The elements of a JSON array read from a source, as `Json.elements`
+/// gives them: an AsyncSequence, each element decoded as soon as it ends,
+/// so an array of any length is read holding one element at a time — .NET's
+/// `JsonSerializer.DeserializeAsyncEnumerable`.
+public struct JsonArraySequence<T: Serializable, R: AsyncReader>: AsyncSequence {
+    public alias Element = T
+    public alias Failure = JsonStreamError
+
+    let source: R
+    let options: ParseOptions
+
+    init(source: R, options: ParseOptions) {
+        self.source = source
+        self.options = options
+    }
+
+    /// An iterator before the array's first element.
+    public fn makeAsyncIterator() -> JsonArrayIterator<T, R> {
+        return JsonArrayIterator<T, R>(source: source, options: options)
+    }
+}
+
+/// Goes through a JSON array's elements as they are read.
+public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator {
+    public alias Element = T
+    public alias Failure = JsonStreamError
+
+    let source: R
+    let options: ParseOptions
+    var buffer: U8[>..] = []
+    var at = 0
+    var ended = false
+
+    // 0 before the '[', 1 before the first element or the ']', 2 before an
+    // element after a ',', 3 after an element, 4 after the ']'.
+    var state = 0
+    var index = 0
+
+    // Within the element being scanned: where it starts, how deep in it,
+    // whether in a string and just after a backslash in one.
+    var elementStart = -1
+    var depth = 0
+    var inString = false
+    var escaped = false
+    var dropped = 0
+
+    init(source: R, options: ParseOptions) {
+        self.source = source
+        self.options = options
+    }
+
+    fn syntax(_ reason: String) -> JsonStreamError {
+        return JsonStreamError.Value(at: "byte \(dropped + at)", error: SerializeError.Syntax(reason: reason))
+    }
+
+    /// The next element, reading as much as that takes; none after the ']'.
+    public mutating fn next() async throws(JsonStreamError) -> T? {
+        while true {
+            if let value = try step() {
+                return value
+            }
+
+            if state == 4 && ended && at == buffer.count {
+                return none
+            }
+
+            if ended {
+                throw syntax(state == 4 ? "text after the array" : "the text ends inside the array")
+            }
+
+            // What is behind the element being scanned, or behind 'at', goes.
+            let keep = elementStart >= 0 ? elementStart : at
+            if keep > 0 {
+                buffer = buffer[keep..<buffer.count].toArray()
+                dropped += keep
+                at -= keep
+                if elementStart >= 0 {
+                    elementStart = 0
+                }
+            }
+
+            let chunk = try await readChunk(source)
+            if chunk.isEmpty {
+                ended = true
+            } else {
+                buffer.append(contentsOf: chunk)
+            }
+        }
+    }
+
+    // An element, if one ends in the bytes there are; none when more are needed.
+    mutating fn step() throws(JsonStreamError) -> T? {
+        while at < buffer.count {
+            if elementStart >= 0 {
+                if let end = scanElement() {
+                    let start = elementStart
+                    elementStart = -1
+                    state = 3
+                    index += 1
+                    do {
+                        return try Json.decode(T.self, fromBytes: buffer[start..<end], options: options)
+                    } catch {
+                        throw JsonStreamError.Value(at: "$[\(index - 1)]", error: error)
+                    }
+                }
+
+                return none
+            }
+
+            let b = buffer[at]
+            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                at += 1
+            } else if state == 0 {
+                if b != 0x5B {
+                    throw syntax("found something other than an array")
+                }
+
+                at += 1
+                state = 1
+            } else if state == 1 && b == 0x5D || state == 3 && b == 0x5D {
+                at += 1
+                state = 4
+            } else if state == 3 {
+                if b != 0x2C {
+                    throw syntax("',' or ']' was expected")
+                }
+
+                at += 1
+                state = 2
+            } else if state == 4 {
+                throw syntax("text after the array")
+            } else {
+                if b == 0x5D || b == 0x2C {
+                    throw syntax("a value was expected")
+                }
+
+                elementStart = at
+                depth = 0
+                inString = false
+                escaped = false
+            }
+        }
+
+        return none
+    }
+
+    // Where the element being scanned ends, if it does in the bytes there
+    // are: at the ',' or ']' after it, or its last byte's end.
+    mutating fn scanElement() -> Int? {
+        while at < buffer.count {
+            let b = buffer[at]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if b == 0x5C {
+                    escaped = true
+                } else if b == 0x22 {
+                    inString = false
+                }
+            } else if b == 0x22 {
+                inString = true
+            } else if b == 0x5B || b == 0x7B {
+                depth += 1
+            } else if b == 0x5D || b == 0x7D {
+                if depth == 0 {
+                    return trimmedEnd()
+                }
+
+                depth -= 1
+            } else if b == 0x2C && depth == 0 {
+                return trimmedEnd()
+            }
+
+            at += 1
+        }
+
+        // A number or a literal at the very end ends with the text: the ']' is missing anyway.
+        return none
+    }
+
+    fn trimmedEnd() -> Int {
+        var end = at
+        while end > elementStart && (buffer[end - 1] == 0x20 || buffer[end - 1] == 0x09 || buffer[end - 1] == 0x0A || buffer[end - 1] == 0x0D) {
+            end -= 1
+        }
+
+        return end
+    }
+}

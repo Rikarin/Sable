@@ -1,0 +1,99 @@
+module Sable.Serialize
+
+import Sable.IO
+
+/// The values of JSON Lines read from a source, as `JsonLines.values`
+/// gives them: an AsyncSequence, each value decoded as its line ends.
+public struct JsonLinesSequence<T: Serializable, R: AsyncReader>: AsyncSequence {
+    public alias Element = T
+    public alias Failure = JsonStreamError
+
+    let source: R
+    let options: ParseOptions
+
+    init(source: R, options: ParseOptions) {
+        self.source = source
+        self.options = options
+    }
+
+    /// An iterator at the source's first line.
+    public fn makeAsyncIterator() -> JsonLinesIterator<T, R> {
+        return JsonLinesIterator<T, R>(source: source, options: options)
+    }
+}
+
+/// Goes through JSON Lines as they are read: the bytes of the line it is
+/// in held, those of the lines before it let go.
+public struct JsonLinesIterator<T: Serializable, R: AsyncReader>: AsyncIterator {
+    public alias Element = T
+    public alias Failure = JsonStreamError
+
+    let source: R
+    let options: ParseOptions
+    var buffer: U8[>..] = []
+
+    // Where the line begins, and how far a line feed has been looked for.
+    var start = 0
+    var scanned = 0
+    var line = 0
+    var ended = false
+
+    init(source: R, options: ParseOptions) {
+        self.source = source
+        self.options = options
+    }
+
+    /// The next line's value, reading as much as that takes; none at the end.
+    public mutating fn next() async throws(JsonStreamError) -> T? {
+        while true {
+            while scanned < buffer.count {
+                if buffer[scanned] != 0x0A {
+                    scanned += 1
+                    continue
+                }
+
+                let from = start
+                let end = scanned
+                scanned += 1
+                start = scanned
+                line += 1
+                if let value = try jsonLine(T.self, buffer, from, end, line, options) {
+                    return value
+                }
+            }
+
+            if ended {
+                if start < buffer.count {
+                    let from = start
+                    start = buffer.count
+                    line += 1
+                    return try jsonLine(T.self, buffer, from, buffer.count, line, options)
+                }
+
+                return none
+            }
+
+            if start > 0 {
+                buffer = buffer[start..<buffer.count].toArray()
+                scanned -= start
+                start = 0
+            }
+
+            let chunk = try await readChunk(source)
+            if chunk.isEmpty {
+                ended = true
+            } else {
+                buffer.append(contentsOf: chunk)
+            }
+        }
+    }
+}
+
+// A chunk of what the source reads, its failure the stream's.
+fn readChunk<R: AsyncReader>(_ source: R) async throws(JsonStreamError) -> U8[>..] {
+    do {
+        return try await source.read(upTo: 65536)
+    } catch {
+        throw JsonStreamError.Read(error: error)
+    }
+}

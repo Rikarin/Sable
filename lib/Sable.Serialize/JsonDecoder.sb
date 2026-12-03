@@ -62,12 +62,55 @@ public final class JsonDecoder: Decoder {
     /// A decoder of the JSON document the text is; SerializeError.Syntax
     /// when it is not one.
     public static fn parse(_ text: String, options: ParseOptions = strict()) throws(SerializeError) -> JsonDecoder {
-        return JsonDecoder(try JsonParser.parse(text, options), 0, parent: none, key: none, index: -1)
+        return rooted(try JsonParser.parse(text, options), options)
     }
 
     /// A decoder of the JSON document the UTF-8 bytes are.
     public static fn parse(bytes: U8[:], options: ParseOptions = strict()) throws(SerializeError) -> JsonDecoder {
-        return JsonDecoder(try JsonParser.parse(bytes, options), 0, parent: none, key: none, index: -1)
+        return rooted(try JsonParser.parse(bytes, options), options)
+    }
+
+    static fn rooted(_ document: JsonDocument, _ options: ParseOptions) -> JsonDecoder {
+        if options.rejectUnknownMembers {
+            document.consumed = filled(false, document.kinds.count)
+        }
+
+        return JsonDecoder(document, 0, parent: none, key: none, index: -1)
+    }
+
+    /// Throws `UnknownMember` for the first member of an object in the
+    /// value that nothing has read, where the options it was parsed with
+    /// refuse one (`rejectUnknownMembers`): what `Json.decode` asks once the
+    /// type is decoded. A member's own value is not looked into.
+    public fn requireEveryMemberRead() throws(SerializeError) {
+        if !document.consumed.isEmpty && node >= 0 {
+            try requireRead(node)
+        }
+    }
+
+    fn requireRead(_ at: Int) throws(SerializeError) {
+        let kind = document.kinds[at]
+        if kind == jsonArray {
+            var child = document.firsts[at]
+            var i = 0
+            while child >= 0 {
+                try JsonDecoder(document, child, parent: self, key: none, index: i).requireRead(child)
+                child = document.nexts[child]
+                i += 1
+            }
+        } else if kind == jsonObject {
+            var child = document.firsts[at]
+            while child >= 0 {
+                let value = document.nexts[child]
+                let key = document.string(child)
+                if !document.consumed[child] {
+                    throw SerializeError.UnknownMember(path: path, name: key)
+                }
+
+                try JsonDecoder(document, value, parent: self, key: key, index: -1).requireRead(value)
+                child = document.nexts[value]
+            }
+        }
     }
 
     // ---- What it holds -------------------------------------------------------
@@ -319,6 +362,7 @@ public final class JsonDecoder: Decoder {
             let key = document.string(child)
             let value = document.nexts[child]
             if !excludes(key) {
+                document.markRead(child)
                 all.append(DecodedMember { key: key, value: JsonDecoder(document, value, parent: self, key: key, index: -1) })
             }
 
@@ -343,6 +387,7 @@ public final class JsonDecoder: Decoder {
         var child = document.firsts[node]
         while child >= 0 {
             if document.keyEquals(child, key) {
+                document.markRead(child)
                 return JsonDecoder(document, document.nexts[child], parent: self, key: key, index: -1)
             }
 
@@ -383,6 +428,7 @@ public final class JsonDecoder: Decoder {
         }
 
         if node >= 0 && document.kinds[node] == jsonObject && document.counts[node] == 1 {
+            document.markRead(document.firsts[node])
             return document.string(document.firsts[node])
         }
 

@@ -16,6 +16,8 @@ python3 -I tools/conformance/protobuf/run.py data/protobuf
 python3 -I tools/conformance/yaml/run.py data/yaml-test-suite
 python3 -I tools/conformance/xml/run.py data/xmlconf
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
+python3 -I tools/conformance/jsonpath/run.py data/jsonpath-compliance-test-suite
+python3 -I -X utf8 tools/conformance/jsonschema/run.py data/JSON-Schema-Test-Suite [--optional]
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
 python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif --jpeg data/libjpeg-turbo --webp data/libwebp-test-data --tiff data/libtiff/test/images
 python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check]
@@ -400,6 +402,25 @@ which must agree, and what is accepted is written, printed and read again.
 8259 leaves open: any number of its grammar is a token, though an F64 is not
 made of one past them all; a lone surrogate's escape, ill-formed UTF-8, UTF-16
 and a byte order mark are refused; arrays and objects nest 512 deep.
+
+## jsonpath: the JSONPath Compliance Test Suite
+
+https://github.com/jsonpath-standard/jsonpath-compliance-test-suite at
+`e066b042b4ac29fc2677179781b5c07d9aa13da9`, BSD-2-Clause; `cts.json` of it.
+Each selector must be refused where the suite says it is invalid, and
+otherwise select the suite's values (one of its orders, where RFC 9535 leaves
+an object's members unordered) with their normalized paths. All 738 pass.
+
+## jsonschema: the JSON Schema Test Suite
+
+https://github.com/json-schema-org/JSON-Schema-Test-Suite, the release
+`23.1.0` (`archive/refs/tags/23.1.0.zip`, SHA-256 `71b397a1…e3adf61ba`), MIT;
+`tests/draft2020-12` and `remotes` of it, the remotes given to the schema as
+the documents of `http://localhost:1234/`. All 1,189 of the required tests
+pass; the 21 that refer to the draft's own meta-schema, which the suite does
+not have, are skipped. With `--optional` the optional tests run too: 1,572 of
+1,800 pass, most of the rest asserting `format`s, which the draft leaves an
+annotation by default and `JsonSchema` does not check.
 
 ## net: IANA's registries
 

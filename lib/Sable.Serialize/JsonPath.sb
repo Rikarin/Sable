@@ -1,0 +1,1231 @@
+module Sable.Serialize
+
+import Sable.Text
+
+// JSONPath (RFC 9535): a query, parsed once, that selects nodes of a
+// JsonValue — by name, index, slice, wildcard and filter, as children or as
+// descendants — with the standard functions length, count, match, search and
+// value, match and search over I-Regexp (RFC 9485). The JSONPath Compliance
+// Test Suite is run by tools/conformance/jsonpath.
+
+/// A JSONPath query (RFC 9535), parsed and checked once, to run against
+/// any number of documents: .NET's `JsonPath` of JsonEverything, Rust's
+/// `serde_json_path`. `query` gives the values selected, `locate` each
+/// with its normalized path; a query that can select at most one node
+/// (`$.a[0]`) is singular, and `first` reads it.
+///
+/// ```sable
+/// let store = try! parse("{\"book\": [{\"title\": \"A\", \"price\": 8}, {\"title\": \"B\", \"price\": 23}]}")
+/// let cheap = try! JsonPath("$.book[?@.price < 10].title")
+/// assert(render(array(cheap.query(store))) == "[\"A\"]")
+/// let all = try! JsonPath("$..price")
+/// assert(all.locate(store).map((n) => n.path) == ["$['book'][0]['price']", "$['book'][1]['price']"])
+/// assert(try! JsonPath("$.book[-1].title").first(store).flatMap(asText) == "B")
+/// ```
+public struct JsonPath {
+    /// The query, as written.
+    public let text: String
+
+    let root: PathQuery
+
+    /// The query the text is, or why it is none.
+    public init(_ text: String) throws(JsonPathError) {
+        let parser = PathParser(text)
+        self.text = text
+        self.root = try parser.parseWhole()
+    }
+
+    /// Whether the query selects at most one node, whatever the document:
+    /// it names members and indexes and nothing else.
+    public var isSingular: Bool => root.isSingular
+
+    /// The values the query selects from the document, in the order RFC 9535
+    /// gives them.
+    public fn query(_ document: JsonValue) -> JsonValue[>..] {
+        var found: JsonValue[>..] = []
+        for node in select(root, document, document, withPaths: false) {
+            found.append(node.value)
+        }
+
+        return found
+    }
+
+    /// The nodes the query selects, each with its normalized path.
+    public fn locate(_ document: JsonValue) -> JsonPathNode[>..] {
+        var found: JsonPathNode[>..] = []
+        for node in select(root, document, document, withPaths: true) {
+            found.append(JsonPathNode { path: node.path, value: node.value })
+        }
+
+        return found
+    }
+
+    /// The first value the query selects, or none.
+    public fn first(_ document: JsonValue) -> JsonValue? {
+        let found = select(root, document, document, withPaths: false)
+        return found.isEmpty ? none : found[0].value
+    }
+}
+
+// ---- The query as parsed -------------------------------------------------------
+
+// Selector kinds.
+const selectName = 0
+const selectWildcard = 1
+const selectIndex = 2
+const selectSlice = 3
+const selectFilter = 4
+
+struct PathSelector {
+    let kind: Int
+    let name: String
+    let index: Int
+    let start: Int?
+    let end: Int?
+    let step: Int?
+    let filter: PathFilter?
+}
+
+struct PathSegment {
+    let descendant: Bool
+    let selectors: PathSelector[>..]
+}
+
+struct PathQuery {
+    // '$' rather than '@'.
+    let absolute: Bool
+    let segments: PathSegment[>..]
+
+    init(absolute: Bool, segments: PathSegment[>..]) {
+        self.absolute = absolute
+        self.segments = segments
+    }
+
+    var isSingular: Bool {
+        get {
+            for segment in segments {
+                if segment.descendant || segment.selectors.count != 1 {
+                    return false
+                }
+
+                let kind = segment.selectors[0].kind
+                if kind != selectName && kind != selectIndex {
+                    return false
+                }
+            }
+
+            return true
+        }
+    }
+}
+
+// What a function's parameter takes and what it gives (RFC 9535 §2.4.1).
+const typeValue = 0
+const typeLogical = 1
+const typeNodes = 2
+
+// Operand kinds.
+const operandLiteral = 0
+const operandQuery = 1
+const operandCall = 2
+
+// An operand of a comparison or an argument of a function.
+struct PathOperand {
+    let kind: Int
+    let literal: JsonValue
+    let query: PathQuery?
+    let call: PathCall?
+}
+
+// The standard functions.
+const functionLength = 0
+const functionCount = 1
+const functionMatch = 2
+const functionSearch = 3
+const functionValue = 4
+
+struct PathCall {
+    let function: Int
+    let arguments: PathOperand[>..]
+
+    // The pattern of match or search, made once when it is a literal; none
+    // when that is not a regular expression.
+    let regex: Regex?
+    let literalPattern: Bool
+
+    init(function: Int, arguments: PathOperand[>..], regex: Regex?, literalPattern: Bool) {
+        self.function = function
+        self.arguments = arguments
+        self.regex = regex
+        self.literalPattern = literalPattern
+    }
+
+    var resultType: Int => function == functionMatch || function == functionSearch ? typeLogical : typeValue
+}
+
+// Filter kinds.
+const filterOr = 0
+const filterAnd = 1
+const filterNot = 2
+const filterCompare = 3
+const filterExists = 4
+const filterTest = 5
+
+// Comparison operators.
+const compareEqual = 0
+const compareNotEqual = 1
+const compareLess = 2
+const compareLessOrEqual = 3
+const compareGreater = 4
+const compareGreaterOrEqual = 5
+
+struct PathFilter {
+    let kind: Int
+    let operands: PathFilter[>..]
+    let comparison: Int
+    let left: PathOperand?
+    let right: PathOperand?
+
+    init(kind: Int, operands: PathFilter[>..], comparison: Int = 0, left: PathOperand? = none, right: PathOperand? = none) {
+        self.kind = kind
+        self.operands = operands
+        self.comparison = comparison
+        self.left = left
+        self.right = right
+    }
+}
+
+// ---- Parsing ---------------------------------------------------------------------
+
+final class PathParser {
+    var codes: Int[>..] = []
+    var at = 0
+
+    init(_ text: String) {
+        for c in text {
+            codes.append(c.codePoint)
+        }
+    }
+
+    fn fail(_ reason: String) -> JsonPathError {
+        return JsonPathError(at: at, reason)
+    }
+
+    fn peek(_ ahead: Int = 0) -> Int {
+        return at + ahead < codes.count ? codes[at + ahead] : -1
+    }
+
+    fn isBlank(_ code: Int) -> Bool {
+        return code == 0x20 || code == 0x09 || code == 0x0A || code == 0x0D
+    }
+
+    fn skipBlank() {
+        while at < codes.count && isBlank(codes[at]) {
+            at += 1
+        }
+    }
+
+    fn expect(_ code: Int, _ what: String) throws(JsonPathError) {
+        if peek() != code {
+            throw wanted(what)
+        }
+
+        at += 1
+    }
+
+    fn wanted(_ what: String) -> JsonPathError {
+        if at >= codes.count {
+            return fail("the query ends where \(what) was expected")
+        }
+
+        return fail("found \(describeCode(codes[at])) where \(what) was expected")
+    }
+
+    fn parseWhole() throws(JsonPathError) -> PathQuery {
+        if peek() != 0x24 {
+            throw wanted("'$'")
+        }
+
+        let query = try parseQuery()
+        if at < codes.count {
+            throw fail("found \(describeCode(codes[at])) after the query")
+        }
+
+        return query
+    }
+
+    // '$' or '@', then its segments.
+    fn parseQuery() throws(JsonPathError) -> PathQuery {
+        let absolute = peek() == 0x24
+        at += 1
+        var segments: PathSegment[>..] = []
+        while true {
+            let before = at
+            skipBlank()
+            let next = peek()
+            if next == 0x2E || next == 0x5B {
+                segments.append(try parseSegment())
+            } else {
+                at = before
+                return PathQuery(absolute: absolute, segments: segments)
+            }
+        }
+    }
+
+    fn parseSegment() throws(JsonPathError) -> PathSegment {
+        if peek() == 0x5B {
+            return PathSegment { descendant: false, selectors: try parseBracketed() }
+        }
+
+        at += 1
+        var descendant = false
+        if peek() == 0x2E {
+            descendant = true
+            at += 1
+            if peek() == 0x5B {
+                return PathSegment { descendant: true, selectors: try parseBracketed() }
+            }
+        }
+
+        if peek() == 0x2A {
+            at += 1
+            return PathSegment { descendant: descendant, selectors: [wildcard()] }
+        }
+
+        if !isNameFirst(peek()) {
+            throw wanted(descendant ? "a name, '*' or '['" : "a name or '*'")
+        }
+
+        let start = at
+        while at < codes.count && (isNameFirst(codes[at]) || isDigitCode(codes[at])) {
+            at += 1
+        }
+
+        return PathSegment { descendant: descendant, selectors: [nameSelector(stringOfCodes(codes, start, at))] }
+    }
+
+    fn parseBracketed() throws(JsonPathError) -> PathSelector[>..] {
+        at += 1
+        var selectors: PathSelector[>..] = []
+        while true {
+            skipBlank()
+            selectors.append(try parseSelector())
+            skipBlank()
+            if peek() == 0x5D {
+                at += 1
+                return selectors
+            }
+
+            try expect(0x2C, "',' or ']'")
+        }
+    }
+
+    fn parseSelector() throws(JsonPathError) -> PathSelector {
+        let next = peek()
+        if next == 0x27 || next == 0x22 {
+            return nameSelector(try parseString())
+        }
+
+        if next == 0x2A {
+            at += 1
+            return wildcard()
+        }
+
+        if next == 0x3F {
+            at += 1
+            skipBlank()
+            let filter = try parseOr()
+            return PathSelector { kind: selectFilter, name: "", index: 0, start: none, end: none, step: none, filter: filter }
+        }
+
+        // An index, or a slice: [start] ':' [end] [':' [step]].
+        var start: Int? = none
+        if next == 0x2D || isDigitCode(next) {
+            start = try parseInteger()
+        }
+
+        let before = at
+        skipBlank()
+        if peek() != 0x3A {
+            at = before
+            guard let index = start else {
+                throw wanted("a selector")
+            }
+
+            return PathSelector { kind: selectIndex, name: "", index: index, start: none, end: none, step: none, filter: none }
+        }
+
+        at += 1
+        skipBlank()
+        var end: Int? = none
+        if peek() == 0x2D || isDigitCode(peek()) {
+            end = try parseInteger()
+            skipBlank()
+        }
+
+        var step: Int? = none
+        if peek() == 0x3A {
+            at += 1
+            skipBlank()
+            if peek() == 0x2D || isDigitCode(peek()) {
+                step = try parseInteger()
+            }
+        }
+
+        return PathSelector { kind: selectSlice, name: "", index: 0, start: start, end: end, step: step, filter: none }
+    }
+
+    // An integer of I-JSON's exact range, as an index or a slice's bound is.
+    fn parseInteger() throws(JsonPathError) -> Int {
+        let start = at
+        var negative = false
+        if peek() == 0x2D {
+            negative = true
+            at += 1
+        }
+
+        if !isDigitCode(peek()) {
+            throw wanted("a digit")
+        }
+
+        if peek() == 0x30 && (negative || isDigitCode(peek(1))) {
+            at = start
+            throw fail(negative ? "-0 is not an integer here" : "an integer has no leading zero")
+        }
+
+        var value = 0
+        while isDigitCode(peek()) {
+            if value > 900719925474099 {
+                at = start
+                throw fail("the integer is out of range")
+            }
+
+            value = value * 10 + peek() - 0x30
+            at += 1
+        }
+
+        if value > 9007199254740991 {
+            at = start
+            throw fail("the integer is out of range")
+        }
+
+        return negative ? -value : value
+    }
+
+    // A string literal, in single or double quotes.
+    fn parseString() throws(JsonPathError) -> String {
+        let quote = peek()
+        at += 1
+        var scalars: Int[>..] = []
+        while true {
+            let c = peek()
+            if c < 0 {
+                throw fail("the query ends inside a string")
+            }
+
+            if c == quote {
+                at += 1
+                return stringOfScalars(scalars)
+            }
+
+            if c < 0x20 {
+                throw fail("\(describeCode(c)) must be escaped in a string")
+            }
+
+            if c != 0x5C {
+                scalars.append(c)
+                at += 1
+                continue
+            }
+
+            at += 1
+            let escape = peek()
+            if escape == 0x62 {
+                scalars.append(0x08)
+            } else if escape == 0x66 {
+                scalars.append(0x0C)
+            } else if escape == 0x6E {
+                scalars.append(0x0A)
+            } else if escape == 0x72 {
+                scalars.append(0x0D)
+            } else if escape == 0x74 {
+                scalars.append(0x09)
+            } else if escape == 0x2F || escape == 0x5C || escape == quote {
+                scalars.append(escape)
+            } else if escape == 0x75 {
+                at += 1
+                let unit = try parseHex4()
+                if unit >= 0xDC00 && unit <= 0xDFFF {
+                    throw fail("a low surrogate alone")
+                }
+
+                if unit >= 0xD800 && unit <= 0xDBFF {
+                    if peek() != 0x5C || peek(1) != 0x75 {
+                        throw fail("a high surrogate alone")
+                    }
+
+                    at += 2
+                    let low = try parseHex4()
+                    if low < 0xDC00 || low > 0xDFFF {
+                        throw fail("a high surrogate alone")
+                    }
+
+                    scalars.append(0x10000 + (unit - 0xD800) * 1024 + (low - 0xDC00))
+                } else {
+                    scalars.append(unit)
+                }
+
+                continue
+            } else {
+                throw wanted("an escape")
+            }
+
+            at += 1
+        }
+    }
+
+    fn parseHex4() throws(JsonPathError) -> Int {
+        var value = 0
+        for _ in 0..<4 {
+            let c = peek()
+            var digit = -1
+            if c >= 0x30 && c <= 0x39 {
+                digit = c - 0x30
+            } else if c >= 0x61 && c <= 0x66 {
+                digit = c - 0x57
+            } else if c >= 0x41 && c <= 0x46 {
+                digit = c - 0x37
+            }
+
+            if digit < 0 {
+                throw wanted("a hex digit")
+            }
+
+            value = value * 16 + digit
+            at += 1
+        }
+
+        return value
+    }
+
+    // ---- Filters -----------------------------------------------------------
+
+    fn parseOr() throws(JsonPathError) -> PathFilter {
+        var operands: PathFilter[>..] = [try parseAnd()]
+        while true {
+            let before = at
+            skipBlank()
+            if peek() == 0x7C && peek(1) == 0x7C {
+                at += 2
+                skipBlank()
+                operands.append(try parseAnd())
+            } else {
+                at = before
+                return operands.count == 1 ? operands[0] : PathFilter(kind: filterOr, operands: operands)
+            }
+        }
+    }
+
+    fn parseAnd() throws(JsonPathError) -> PathFilter {
+        var operands: PathFilter[>..] = [try parseBasic()]
+        while true {
+            let before = at
+            skipBlank()
+            if peek() == 0x26 && peek(1) == 0x26 {
+                at += 2
+                skipBlank()
+                operands.append(try parseBasic())
+            } else {
+                at = before
+                return operands.count == 1 ? operands[0] : PathFilter(kind: filterAnd, operands: operands)
+            }
+        }
+    }
+
+    fn parseBasic() throws(JsonPathError) -> PathFilter {
+        if peek() == 0x21 {
+            at += 1
+            skipBlank()
+            if peek() == 0x28 {
+                return PathFilter(kind: filterNot, operands: [try parseParenthesized()])
+            }
+
+            let start = at
+            let operand = try parseOperand()
+            return PathFilter(kind: filterNot, operands: [try test(operand, start)])
+        }
+
+        if peek() == 0x28 {
+            return try parseParenthesized()
+        }
+
+        let start = at
+        let left = try parseOperand()
+        let before = at
+        skipBlank()
+        guard let comparison = parseComparison() else {
+            at = before
+            return try test(left, start)
+        }
+
+        skipBlank()
+        let rightStart = at
+        let right = try parseOperand()
+        try comparable(left, start)
+        try comparable(right, rightStart)
+        return PathFilter(kind: filterCompare, operands: [], comparison: comparison, left: left, right: right)
+    }
+
+    fn parseParenthesized() throws(JsonPathError) -> PathFilter {
+        at += 1
+        skipBlank()
+        let inner = try parseOr()
+        skipBlank()
+        try expect(0x29, "')'")
+        return inner
+    }
+
+    fn parseComparison() -> Int? {
+        let c = peek()
+        let after = peek(1)
+        if c == 0x3D && after == 0x3D {
+            at += 2
+            return compareEqual
+        }
+
+        if c == 0x21 && after == 0x3D {
+            at += 2
+            return compareNotEqual
+        }
+
+        if c == 0x3C {
+            at += after == 0x3D ? 2 : 1
+            return after == 0x3D ? compareLessOrEqual : compareLess
+        }
+
+        if c == 0x3E {
+            at += after == 0x3D ? 2 : 1
+            return after == 0x3D ? compareGreaterOrEqual : compareGreater
+        }
+
+        return none
+    }
+
+    // An operand alone, as a test: a query, or a function that gives a
+    // logical value.
+    fn test(_ operand: PathOperand, _ start: Int) throws(JsonPathError) -> PathFilter {
+        if operand.kind == operandQuery {
+            return PathFilter(kind: filterExists, operands: [], left: operand)
+        }
+
+        if operand.kind == operandCall && operand.call!.resultType == typeLogical {
+            return PathFilter(kind: filterTest, operands: [], left: operand)
+        }
+
+        at = start
+        throw fail(operand.kind == operandLiteral ? "a literal is not a test" : "the function's value is not a test")
+    }
+
+    // An operand compared: a literal, a singular query, or a function that
+    // gives a value.
+    fn comparable(_ operand: PathOperand, _ start: Int) throws(JsonPathError) {
+        if operand.kind == operandQuery && !operand.query!.isSingular {
+            at = start
+            throw fail("a query compared must be singular")
+        }
+
+        if operand.kind == operandCall && operand.call!.resultType != typeValue {
+            at = start
+            throw fail("the function's value cannot be compared")
+        }
+    }
+
+    fn parseOperand() throws(JsonPathError) -> PathOperand {
+        let c = peek()
+        if c == 0x24 || c == 0x40 {
+            return PathOperand { kind: operandQuery, literal: JsonValue.Null, query: try parseQuery(), call: none }
+        }
+
+        if c == 0x27 || c == 0x22 {
+            return literal(JsonValue.Text(value: try parseString()))
+        }
+
+        if c == 0x2D || isDigitCode(c) {
+            return literal(JsonValue.Number(value: try parseNumber()))
+        }
+
+        if c >= 0x61 && c <= 0x7A {
+            let start = at
+            while at < codes.count && (codes[at] >= 0x61 && codes[at] <= 0x7A || codes[at] == 0x5F || isDigitCode(codes[at])) {
+                at += 1
+            }
+
+            let word = stringOfCodes(codes, start, at)
+            if peek() == 0x28 {
+                return PathOperand { kind: operandCall, literal: JsonValue.Null, query: none, call: try parseCall(word, start) }
+            }
+
+            if word == "true" {
+                return literal(JsonValue.Bool(value: true))
+            }
+
+            if word == "false" {
+                return literal(JsonValue.Bool(value: false))
+            }
+
+            if word == "null" {
+                return literal(JsonValue.Null)
+            }
+
+            at = start
+            throw fail("'\(word)' is not a literal or a function")
+        }
+
+        throw wanted("a query, a literal or a function")
+    }
+
+    fn literal(_ value: JsonValue) -> PathOperand {
+        return PathOperand { kind: operandLiteral, literal: value, query: none, call: none }
+    }
+
+    // A number literal: an integer, or "-0", with a fraction and an exponent.
+    fn parseNumber() throws(JsonPathError) -> F64 {
+        let start = at
+        if peek() == 0x2D {
+            at += 1
+        }
+
+        if !isDigitCode(peek()) {
+            throw wanted("a digit")
+        }
+
+        if peek() == 0x30 && isDigitCode(peek(1)) {
+            throw fail("a number has no leading zero")
+        }
+
+        while isDigitCode(peek()) {
+            at += 1
+        }
+
+        if peek() == 0x2E {
+            at += 1
+            if !isDigitCode(peek()) {
+                throw wanted("a digit")
+            }
+
+            while isDigitCode(peek()) {
+                at += 1
+            }
+        }
+
+        if peek() == 0x65 || peek() == 0x45 {
+            at += 1
+            if peek() == 0x2B || peek() == 0x2D {
+                at += 1
+            }
+
+            if !isDigitCode(peek()) {
+                throw wanted("a digit")
+            }
+
+            while isDigitCode(peek()) {
+                at += 1
+            }
+        }
+
+        guard let value = stringOfCodes(codes, start, at).toF64() else {
+            at = start
+            throw fail("not a number")
+        }
+
+        return value
+    }
+
+    fn parseCall(_ name: String, _ start: Int) throws(JsonPathError) -> PathCall {
+        var function = -1
+        var parameters: Int[>..] = []
+        if name == "length" {
+            function = functionLength
+            parameters = [typeValue]
+        } else if name == "count" {
+            function = functionCount
+            parameters = [typeNodes]
+        } else if name == "match" {
+            function = functionMatch
+            parameters = [typeValue, typeValue]
+        } else if name == "search" {
+            function = functionSearch
+            parameters = [typeValue, typeValue]
+        } else if name == "value" {
+            function = functionValue
+            parameters = [typeNodes]
+        } else {
+            at = start
+            throw fail("'\(name)' is not a function")
+        }
+
+        at += 1
+        skipBlank()
+        var arguments: PathOperand[>..] = []
+        if peek() != 0x29 {
+            while true {
+                let argumentStart = at
+                let argument = try parseOperand()
+                let parameter = arguments.count < parameters.count ? parameters[arguments.count] : typeValue
+                try argumentFits(argument, parameter, argumentStart)
+                arguments.append(argument)
+                skipBlank()
+                if peek() != 0x2C {
+                    break
+                }
+
+                at += 1
+                skipBlank()
+            }
+        }
+
+        try expect(0x29, "',' or ')'")
+        if arguments.count != parameters.count {
+            at = start
+            throw fail("\(name) takes \(parameters.count) argument\(parameters.count == 1 ? "" : "s")")
+        }
+
+        var regex: Regex? = none
+        var literalPattern = false
+        if function == functionMatch || function == functionSearch {
+            let pattern = arguments[1]
+            if pattern.kind == operandLiteral {
+                literalPattern = true
+                if let text = asText(pattern.literal) {
+                    regex = iRegexp(text, whole: function == functionMatch)
+                }
+            }
+        }
+
+        return PathCall(function: function, arguments: arguments, regex: regex, literalPattern: literalPattern)
+    }
+
+    // Whether the argument is of the type the parameter takes (§2.4.3).
+    fn argumentFits(_ argument: PathOperand, _ parameter: Int, _ start: Int) throws(JsonPathError) {
+        var fits = false
+        if parameter == typeValue {
+            fits = argument.kind == operandLiteral
+                || argument.kind == operandQuery && argument.query!.isSingular
+                || argument.kind == operandCall && argument.call!.resultType == typeValue
+        } else if parameter == typeNodes {
+            fits = argument.kind == operandQuery
+        }
+
+        if !fits {
+            at = start
+            throw fail(parameter == typeValue ? "the argument must be a value" : "the argument must be a query")
+        }
+    }
+}
+
+fn wildcard() -> PathSelector {
+    return PathSelector { kind: selectWildcard, name: "", index: 0, start: none, end: none, step: none, filter: none }
+}
+
+fn nameSelector(_ name: String) -> PathSelector {
+    return PathSelector { kind: selectName, name: name, index: 0, start: none, end: none, step: none, filter: none }
+}
+
+fn isDigitCode(_ code: Int) -> Bool {
+    return code >= 0x30 && code <= 0x39
+}
+
+fn isNameFirst(_ code: Int) -> Bool {
+    return code >= 0x41 && code <= 0x5A || code >= 0x61 && code <= 0x7A || code == 0x5F || code >= 0x80 && code <= 0xD7FF || code >= 0xE000 && code <= 0x10FFFF
+}
+
+fn stringOfCodes(_ codes: Int[>..], _ start: Int, _ end: Int) -> String {
+    var bytes: U8[>..] = []
+    for i in start..<end {
+        Char.fromCodePoint(codes[i])!.encodeUtf8(into: &bytes)
+    }
+
+    unsafe {
+        return String.fromUtf8Unchecked(bytes)
+    }
+}
+
+fn stringOfScalars(_ scalars: Int[>..]) -> String {
+    return stringOfCodes(scalars, 0, scalars.count)
+}
+
+fn describeCode(_ code: Int) -> String {
+    if code < 0x20 || code == 0x7F {
+        return "U+\(hex4(code))"
+    }
+
+    return "'" + String.fromChar(Char.fromCodePoint(code)!) + "'"
+}
+
+// An I-Regexp (RFC 9485) as the library's regex: '.' outside a class is any
+// scalar but a line feed or a carriage return. None for a pattern that is
+// not one.
+fn iRegexp(_ pattern: String, whole: Bool) -> Regex? {
+    var written = whole ? "\\A(?:" : "(?:"
+    var inClass = false
+    var escaped = false
+    for c in pattern {
+        if escaped {
+            written = written + String.fromChar(c)
+            escaped = false
+        } else if c == '\\' {
+            written = written + "\\"
+            escaped = true
+        } else if inClass {
+            if c == ']' {
+                inClass = false
+            }
+
+            written = written + String.fromChar(c)
+        } else if c == '[' {
+            inClass = true
+            written = written + "["
+        } else if c == '.' {
+            written = written + "[^\\n\\r]"
+        } else {
+            written = written + String.fromChar(c)
+        }
+    }
+
+    written = written + (whole ? ")\\z" : ")")
+    return try? Regex(written)
+}
+
+// ---- Selecting -------------------------------------------------------------------
+
+struct SelectedNode {
+    let value: JsonValue
+    let path: String
+}
+
+fn select(_ query: PathQuery, _ start: JsonValue, _ root: JsonValue, withPaths: Bool) -> SelectedNode[>..] {
+    var nodes: SelectedNode[>..] = [SelectedNode { value: start, path: "$" }]
+    for segment in query.segments {
+        var next: SelectedNode[>..] = []
+        for node in nodes {
+            if segment.descendant {
+                descend(node, segment.selectors, root, withPaths, &next)
+            } else {
+                apply(segment.selectors, node, root, withPaths, &next)
+            }
+        }
+
+        nodes = next
+        if nodes.isEmpty {
+            break
+        }
+    }
+
+    return nodes
+}
+
+// The selectors applied to the node, then to each of its descendants in
+// document order.
+fn descend(_ node: SelectedNode, _ selectors: PathSelector[>..], _ root: JsonValue, _ withPaths: Bool, _ into: inout SelectedNode[>..]) {
+    apply(selectors, node, root, withPaths, &into)
+    match node.value {
+        case .Array(let items) => {
+            for i in 0..<items.count {
+                descend(SelectedNode { value: items[i], path: withPaths ? node.path + "[\(i)]" : "" }, selectors, root, withPaths, &into)
+            }
+        }
+        case .Object(let members) => {
+            for m in members {
+                descend(SelectedNode { value: m.value, path: withPaths ? node.path + pathName(m.key) : "" }, selectors, root, withPaths, &into)
+            }
+        }
+        default => { }
+    }
+}
+
+fn apply(_ selectors: PathSelector[>..], _ node: SelectedNode, _ root: JsonValue, _ withPaths: Bool, _ into: inout SelectedNode[>..]) {
+    for selector in selectors {
+        applyOne(selector, node, root, withPaths, &into)
+    }
+}
+
+fn applyOne(_ selector: PathSelector, _ node: SelectedNode, _ root: JsonValue, _ withPaths: Bool, _ into: inout SelectedNode[>..]) {
+    match node.value {
+        case .Object(let members) => {
+            if selector.kind == selectName {
+                for m in members {
+                    if m.key == selector.name {
+                        into.append(SelectedNode { value: m.value, path: withPaths ? node.path + pathName(m.key) : "" })
+                        return
+                    }
+                }
+            } else if selector.kind == selectWildcard || selector.kind == selectFilter {
+                for m in members {
+                    if selector.kind == selectWildcard || holds(selector.filter!, m.value, root) {
+                        into.append(SelectedNode { value: m.value, path: withPaths ? node.path + pathName(m.key) : "" })
+                    }
+                }
+            }
+        }
+        case .Array(let items) => {
+            let count = items.count
+            if selector.kind == selectIndex {
+                let i = selector.index < 0 ? count + selector.index : selector.index
+                if i >= 0 && i < count {
+                    into.append(SelectedNode { value: items[i], path: withPaths ? node.path + "[\(i)]" : "" })
+                }
+            } else if selector.kind == selectWildcard || selector.kind == selectFilter {
+                for i in 0..<count {
+                    if selector.kind == selectWildcard || holds(selector.filter!, items[i], root) {
+                        into.append(SelectedNode { value: items[i], path: withPaths ? node.path + "[\(i)]" : "" })
+                    }
+                }
+            } else if selector.kind == selectSlice {
+                for i in sliceIndexes(selector.start, selector.end, selector.step, count) {
+                    into.append(SelectedNode { value: items[i], path: withPaths ? node.path + "[\(i)]" : "" })
+                }
+            }
+        }
+        default => { }
+    }
+}
+
+// The indexes a slice selects of an array of that many elements (§2.3.4.2.2).
+fn sliceIndexes(_ start: Int?, _ end: Int?, _ step: Int?, _ count: Int) -> Int[>..] {
+    let by = step ?? 1
+    var indexes: Int[>..] = []
+    if by == 0 {
+        return indexes
+    }
+
+    if by > 0 {
+        let first = clamp(normalizeIndex(start ?? 0, count), 0, count)
+        let last = clamp(normalizeIndex(end ?? count, count), 0, count)
+        var i = first
+        while i < last {
+            indexes.append(i)
+            i += by
+        }
+    } else {
+        let upper = clamp(normalizeIndex(start ?? count - 1, count), -1, count - 1)
+        let lower = clamp(normalizeIndex(end ?? -count - 1, count), -1, count - 1)
+        var i = upper
+        while lower < i {
+            indexes.append(i)
+            i += by
+        }
+    }
+
+    return indexes
+}
+
+fn normalizeIndex(_ index: Int, _ count: Int) -> Int {
+    return index >= 0 ? index : count + index
+}
+
+fn clamp(_ value: Int, _ low: Int, _ high: Int) -> Int {
+    return value < low ? low : value > high ? high : value
+}
+
+// A member's step of a normalized path: ['name'], escaped as §2.7 says.
+fn pathName(_ name: String) -> String {
+    var bytes: U8[>..] = [0x5B, 0x27]
+    for c in name {
+        let code = c.codePoint
+        if code == 0x27 || code == 0x5C {
+            bytes.append(0x5C)
+            bytes.append(U8(code))
+        } else if code == 0x08 {
+            bytes.append(contentsOf: [0x5C, 0x62])
+        } else if code == 0x0C {
+            bytes.append(contentsOf: [0x5C, 0x66])
+        } else if code == 0x0A {
+            bytes.append(contentsOf: [0x5C, 0x6E])
+        } else if code == 0x0D {
+            bytes.append(contentsOf: [0x5C, 0x72])
+        } else if code == 0x09 {
+            bytes.append(contentsOf: [0x5C, 0x74])
+        } else if code < 0x20 {
+            bytes.append(utf8: "\\u" + hex4(code))
+        } else {
+            c.encodeUtf8(into: &bytes)
+        }
+    }
+
+    bytes.append(contentsOf: [0x27, 0x5D])
+    unsafe {
+        return String.fromUtf8Unchecked(bytes)
+    }
+}
+
+// ---- Filters ---------------------------------------------------------------------
+
+// Whether the filter holds of the current node.
+fn holds(_ filter: PathFilter, _ current: JsonValue, _ root: JsonValue) -> Bool {
+    let kind = filter.kind
+    if kind == filterOr {
+        for operand in filter.operands {
+            if holds(operand, current, root) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    if kind == filterAnd {
+        for operand in filter.operands {
+            if !holds(operand, current, root) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    if kind == filterNot {
+        return !holds(filter.operands[0], current, root)
+    }
+
+    if kind == filterExists {
+        return !nodesOf(filter.left!.query!, current, root).isEmpty
+    }
+
+    if kind == filterTest {
+        return logical(filter.left!.call!, current, root)
+    }
+
+    let left = valueOf(filter.left!, current, root)
+    let right = valueOf(filter.right!, current, root)
+    return compare(filter.comparison, left, right)
+}
+
+fn nodesOf(_ query: PathQuery, _ current: JsonValue, _ root: JsonValue) -> SelectedNode[>..] {
+    return select(query, query.absolute ? root : current, root, withPaths: false)
+}
+
+// An operand's value, or none for Nothing.
+fn valueOf(_ operand: PathOperand, _ current: JsonValue, _ root: JsonValue) -> JsonValue? {
+    if operand.kind == operandLiteral {
+        return operand.literal
+    }
+
+    if operand.kind == operandQuery {
+        let nodes = nodesOf(operand.query!, current, root)
+        return nodes.count == 1 ? nodes[0].value : none
+    }
+
+    let call = operand.call!
+    let function = call.function
+    if function == functionLength {
+        guard let argument = valueOf(call.arguments[0], current, root) else {
+            return none
+        }
+
+        return match argument {
+            case .Text(let t)         => JsonValue.Number(value: t.count as F64)
+            case .Array(let items)    => JsonValue.Number(value: items.count as F64)
+            case .Object(let members) => JsonValue.Number(value: members.count as F64)
+            default                   => none
+        }
+    }
+
+    if function == functionCount {
+        return JsonValue.Number(value: nodesOf(call.arguments[0].query!, current, root).count as F64)
+    }
+
+    if function == functionValue {
+        let nodes = nodesOf(call.arguments[0].query!, current, root)
+        return nodes.count == 1 ? nodes[0].value : none
+    }
+
+    return JsonValue.Bool(value: logical(call, current, root))
+}
+
+// What match or search gives.
+fn logical(_ call: PathCall, _ current: JsonValue, _ root: JsonValue) -> Bool {
+    guard let subject = valueOf(call.arguments[0], current, root).flatMap(asText) else {
+        return false
+    }
+
+    var regex = call.regex
+    if !call.literalPattern {
+        guard let pattern = valueOf(call.arguments[1], current, root).flatMap(asText) else {
+            return false
+        }
+
+        regex = iRegexp(pattern, whole: call.function == functionMatch)
+    }
+
+    guard let compiled = regex else {
+        return false
+    }
+
+    return compiled.isMatch(subject)
+}
+
+fn compare(_ comparison: Int, _ left: JsonValue?, _ right: JsonValue?) -> Bool {
+    if comparison == compareEqual {
+        return equalOrNothing(left, right)
+    }
+
+    if comparison == compareNotEqual {
+        return !equalOrNothing(left, right)
+    }
+
+    if comparison == compareLess {
+        return less(left, right)
+    }
+
+    if comparison == compareLessOrEqual {
+        return less(left, right) || equalOrNothing(left, right)
+    }
+
+    if comparison == compareGreater {
+        return less(right, left)
+    }
+
+    return less(right, left) || equalOrNothing(left, right)
+}
+
+fn equalOrNothing(_ left: JsonValue?, _ right: JsonValue?) -> Bool {
+    guard let a = left else {
+        return right == none
+    }
+
+    guard let b = right else {
+        return false
+    }
+
+    return same(a, b)
+}
+
+fn less(_ left: JsonValue?, _ right: JsonValue?) -> Bool {
+    guard let a = left, let b = right else {
+        return false
+    }
+
+    if let x = asNumber(a), let y = asNumber(b) {
+        return x < y
+    }
+
+    if let x = asText(a), let y = asText(b) {
+        return scalarsLess(x, y)
+    }
+
+    return false
+}
+
+// Whether one string is before the other by Unicode scalar: by UTF-8 byte.
+fn scalarsLess(_ a: String, _ b: String) -> Bool {
+    let x = a.utf8
+    let y = b.utf8
+    let n = x.count < y.count ? x.count : y.count
+    for i in 0..<n {
+        if x[i] != y[i] {
+            return x[i] < y[i]
+        }
+    }
+
+    return x.count < y.count
+}

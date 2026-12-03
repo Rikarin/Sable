@@ -23,6 +23,9 @@ public enum DerivedMember {
     /// <summary><c>static decode(from:)</c>, field by field from a Decoder: <c>Serializable</c>.</summary>
     Decode,
 
+    /// <summary><c>static describe(to:)</c>, what <c>encode</c> writes said of the type to a Describer: <c>Serializable</c>.</summary>
+    Describe,
+
     /// <summary><c>static arbitrary(from:)</c>, field by field from choices: Sable.Testing's <c>Arbitrary</c>.</summary>
     Arbitrary,
 
@@ -102,6 +105,7 @@ public sealed partial class Compilation {
         ("Debug", DerivedMember.Debug),
         ("Serializable", DerivedMember.Encode),
         ("Serializable", DerivedMember.Decode),
+        ("Serializable", DerivedMember.Describe),
         ("Arbitrary", DerivedMember.Arbitrary),
         ("Validatable", DerivedMember.Rules),
         ("BitPackable", DerivedMember.Pack),
@@ -439,8 +443,12 @@ public sealed partial class Compilation {
                 break;
             }
 
-            var serialize = member is DerivedMember.Encode or DerivedMember.Decode;
+            var serialize = member is DerivedMember.Encode or DerivedMember.Decode or DerivedMember.Describe;
             if (serialize && (SerializeType("Encoder") is null || SerializeType("Decoder") is null || SerializeType("SerializeError") is null)) {
+                continue;
+            }
+
+            if (member == DerivedMember.Describe && SerializeType("Describer") is null) {
                 continue;
             }
 
@@ -532,6 +540,7 @@ public sealed partial class Compilation {
             DerivedMember.Hash => "hash",
             DerivedMember.Encode => "encode",
             DerivedMember.Decode => "decode",
+            DerivedMember.Describe => "describe",
             DerivedMember.Arbitrary => "arbitrary",
             DerivedMember.Rules => "rules",
             DerivedMember.DescribeCallables => "describeCallables",
@@ -556,7 +565,7 @@ public sealed partial class Compilation {
             type.DeclaredAccessibility,
             isOperator ? FunctionKind.Operator : FunctionKind.Ordinary
         ) {
-            IsStatic = isOperator || member is DerivedMember.Decode or DerivedMember.Arbitrary or DerivedMember.Rules or DerivedMember.Unpack or DerivedMember.UnpackAgainst,
+            IsStatic = isOperator || member is DerivedMember.Decode or DerivedMember.Describe or DerivedMember.Arbitrary or DerivedMember.Rules or DerivedMember.Unpack or DerivedMember.UnpackAgainst,
         };
 
         // 'pack(into writer: inout BitWriter)', 'static unpack(from reader:
@@ -598,6 +607,16 @@ public sealed partial class Compilation {
         if (member == DerivedMember.Rules) {
             var rules = ValidationType("Rules")!;
             function.Parameters = [new ParameterSymbol("r", "_", function, null, 0) { TypeResolver = () => rules.Construct([self]), Modifier = ParameterModifier.InOut }];
+            function.ReturnTypeResolver = () => Core.Void;
+            type.AddMember(function);
+            return function;
+        }
+
+        // 'static describe<S: Describer>(to describer: S)'.
+        if (member == DerivedMember.Describe) {
+            var describer = new TypeParameterSymbol("S", function, null, 0) { Constraints = [SerializeType("Describer")!] };
+            function.TypeParameters = [describer];
+            function.Parameters = [new ParameterSymbol("describer", "to", function, null, 0) { TypeResolver = () => describer }];
             function.ReturnTypeResolver = () => Core.Void;
             type.AddMember(function);
             return function;

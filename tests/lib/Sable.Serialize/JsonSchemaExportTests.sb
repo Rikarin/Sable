@@ -1,0 +1,287 @@
+module JsonSchemaExportTests
+
+// JsonSchema.of (Sable.Serialize): the schema of what a Serializable type
+// writes, made from its derived describe(to:), and checked against what
+// Json.encode writes of its values.
+
+import Sable.Collections
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+// The schema without its '$schema', as one line.
+fn schemaText<T: Serializable>(_ type: T.Type) -> String {
+    var members: Member[>..] = []
+    for m in membersOf(JsonSchema.of(T.self).schema) {
+        if m.key != "$schema" {
+            members.append(m)
+        }
+    }
+
+    return render(object(members))
+}
+
+// Whether what the value encodes as is valid against its type's schema.
+fn holds<T: Serializable>(_ value: T) -> Bool {
+    let schema = JsonSchema.of(T.self)
+    let violations = schema.validate(try! parse(try! Json.encode(value)))
+    for violation in violations {
+        print(violation.description())
+    }
+
+    return violations.isEmpty
+}
+
+@derive(Serializable)
+@serialize(renameAll: .SnakeCase)
+struct Account {
+    var userName: String
+
+    @serialize(skip)
+    var cache: Int = 0
+
+    @serialize(defaulted)
+    var retries: Int = 3
+
+    var nickname: String?
+    var tags: Set<String>
+    var limits: [String: U8]
+    var created: UtcDateTime
+    var id: UUID
+}
+
+@test
+fn aStructIsItsFieldsUnderTheirKeys() {
+    assertEqual(schemaText(Account.self), ##"{"$ref":"#/$defs/Account","$defs":{"Account":{"type":"object","properties":{"user_name":{"type":"string"},"retries":{"type":"integer"},"nickname":{"anyOf":[{"type":"string"},{"type":"null"}]},"tags":{"type":"array","items":{"type":"string"},"uniqueItems":true},"limits":{"type":"object","additionalProperties":{"type":"integer","minimum":0,"maximum":255}},"created":{"type":"string","format":"date-time"},"id":{"type":"string","format":"uuid"}},"required":["user_name","tags","limits","created","id"]}}}"##)
+    var tags = Set<String>()
+    tags.insert("x")
+    let account = Account { userName: "a", nickname: none, tags: tags, limits: ["l": 7], created: UtcDateTime.unixEpoch, id: UUID.nil }
+    expect(holds(account))
+}
+
+@derive(Serializable)
+enum Color {
+    Red
+    Green
+}
+
+@derive(Serializable)
+union Shape {
+    Circle(radius: F64)
+    Square(F64)
+    Segment(Int, Int)
+    Empty
+}
+
+@derive(Serializable)
+@serialize(tag: "kind")
+union Event {
+    Start(at: Int)
+    Stop
+}
+
+@derive(Serializable)
+@serialize(tag: "t", content: "c")
+union Message {
+    Text(String)
+    Ping
+}
+
+@derive(Serializable)
+@serialize(untagged)
+union Loose {
+    Number(Int)
+    Words(String[>..])
+    Nothing
+}
+
+@test
+fn anEnumIsItsNames() {
+    assertEqual(schemaText(Color.self), ##"{"type":"string","enum":["Red","Green"]}"##)
+    expect(holds(Color.Green))
+}
+
+@test
+fn aUnionIsOneOfItsCasesAsTheyAreTagged() {
+    assertEqual(schemaText(Shape.self), ##"{"$ref":"#/$defs/Shape","$defs":{"Shape":{"oneOf":[{"type":"object","properties":{"Circle":{"type":"object","properties":{"radius":{"type":"number"}},"required":["radius"]}},"required":["Circle"],"additionalProperties":false},{"type":"object","properties":{"Square":{"type":"number"}},"required":["Square"],"additionalProperties":false},{"type":"object","properties":{"Segment":{"type":"array","prefixItems":[{"type":"integer"},{"type":"integer"}],"items":false,"minItems":2}},"required":["Segment"],"additionalProperties":false},{"const":"Empty"}]}}}"##)
+    for shape in [Shape.Circle(radius: 1.5), Shape.Square(2.0), Shape.Segment(1, 2), Shape.Empty] {
+        expect(holds(shape))
+    }
+
+    assertEqual(schemaText(Event.self), ##"{"$ref":"#/$defs/Event","$defs":{"Event":{"oneOf":[{"allOf":[{"type":"object","properties":{"kind":{"const":"Start"}},"required":["kind"]},{"type":"object","properties":{"at":{"type":"integer"}},"required":["at"]}]},{"type":"object","properties":{"kind":{"const":"Stop"}},"required":["kind"]}]}}}"##)
+    expect(holds(Event.Start(at: 3)))
+    expect(holds(Event.Stop))
+    assertEqual(schemaText(Message.self), ##"{"$ref":"#/$defs/Message","$defs":{"Message":{"oneOf":[{"type":"object","properties":{"t":{"const":"Text"},"c":{"type":"string"}},"required":["t","c"]},{"type":"object","properties":{"t":{"const":"Ping"}},"required":["t"]}]}}}"##)
+    expect(holds(Message.Text("hi")))
+    expect(holds(Message.Ping))
+    assertEqual(schemaText(Loose.self), ##"{"$ref":"#/$defs/Loose","$defs":{"Loose":{"anyOf":[{"type":"integer"},{"type":"array","items":{"type":"string"}},{"type":"null"}]}}}"##)
+    expect(holds(Loose.Words(["a"])))
+    expect(holds(Loose.Nothing))
+}
+
+@derive(Serializable)
+struct Tree {
+    var value: Int
+    var children: Tree[>..]
+}
+
+@derive(Serializable)
+union Expression {
+    Literal(Int)
+    Sum(Expression[>..])
+}
+
+@test
+fn aTypeThatHoldsItselfRefersToItsDefinition() {
+    assertEqual(schemaText(Tree.self), ##"{"$ref":"#/$defs/Tree","$defs":{"Tree":{"type":"object","properties":{"value":{"type":"integer"},"children":{"type":"array","items":{"$ref":"#/$defs/Tree"}}},"required":["value","children"]}}}"##)
+    let tree = Tree { value: 1, children: [Tree { value: 2, children: [] }] }
+    expect(holds(tree))
+    let schema = JsonSchema.of(Tree.self)
+    expect(!schema.isValid(try! parse(##"{"value": 1, "children": [{"value": "2", "children": []}]}"##)))
+    expect(holds(Expression.Sum([Expression.Literal(1), Expression.Sum([])])))
+}
+
+@derive(Serializable)
+struct Box<T> {
+    var item: T
+}
+
+@derive(Serializable)
+struct Point {
+    var x: Int
+    var y: Int
+}
+
+@derive(Serializable)
+struct Labelled {
+    var label: String
+
+    @serialize(flatten)
+    var at: Point
+}
+
+@derive(Serializable)
+struct Pair {
+    var first: Point
+    var second: Point
+    var small: I8
+}
+
+@test
+fn aGenericTypeIsWrittenOutWhereItIs() {
+    assertEqual(schemaText(Box<Box<Int>>.self), ##"{"type":"object","properties":{"item":{"type":"object","properties":{"item":{"type":"integer"}},"required":["item"]}},"required":["item"]}"##)
+    expect(holds(Box<Box<Int>> { item: Box<Int> { item: 1 } }))
+    expect(holds(Box<String?> { item: none }))
+    assertEqual(schemaText(Node<Int>.self), ##"{"type":"object","properties":{"value":{"type":"integer"},"next":{"anyOf":[{"type":"array","items":{"type":"object","properties":{"value":{"type":"integer"},"next":{"anyOf":[{"type":"array","items":{"type":"object","properties":{"value":{"type":"integer"},"next":{"anyOf":[{"type":"array","items":{}},{"type":"null"}]}},"required":["value"]}},{"type":"null"}]}},"required":["value"]}},{"type":"null"}]}},"required":["value"]}"##)
+    expect(holds(Node<Int> { value: 1, next: [Node<Int> { value: 2, next: [Node<Int> { value: 3, next: [Node<Int> { value: 4, next: none }] }] }] }))
+}
+
+@derive(Serializable)
+struct Node<T> {
+    var value: T
+    var next: Node<T>[>..]?
+}
+
+@test
+fn aTypeUsedTwiceIsDefinedOnce() {
+    assertEqual(schemaText(Pair.self), ##"{"$ref":"#/$defs/Pair","$defs":{"Point":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]},"Pair":{"type":"object","properties":{"first":{"$ref":"#/$defs/Point"},"second":{"$ref":"#/$defs/Point"},"small":{"type":"integer","minimum":-128,"maximum":127}},"required":["first","second","small"]}}}"##)
+    expect(holds(Pair { first: Point { x: 1, y: 2 }, second: Point { x: 3, y: 4 }, small: -5 }))
+    expect(!JsonSchema.of(Pair.self).isValid(try! parse(##"{"first": {"x": 1, "y": 2}, "second": {"x": 1, "y": 2}, "small": 200}"##)))
+}
+
+@test
+fn aFlattenedStructIsAmongTheFields() {
+    assertEqual(schemaText(Labelled.self), ##"{"$ref":"#/$defs/Labelled","$defs":{"Point":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]},"Labelled":{"allOf":[{"type":"object","properties":{"label":{"type":"string"}},"required":["label"]},{"$ref":"#/$defs/Point"}]}}}"##)
+    expect(holds(Labelled { label: "a", at: Point { x: 1, y: 2 } }))
+}
+
+@test
+fn primitivesSayWhatTheyAre() {
+    assertEqual(schemaText(Bool.self), ##"{"type":"boolean"}"##)
+    assertEqual(schemaText(U64.self), ##"{"type":"integer","minimum":0}"##)
+    assertEqual(schemaText(I16.self), ##"{"type":"integer","minimum":-32768,"maximum":32767}"##)
+    assertEqual(schemaText(U32.self), ##"{"type":"integer","minimum":0,"maximum":4294967295}"##)
+    assertEqual(schemaText(F32.self), ##"{"type":"number"}"##)
+    assertEqual(schemaText(Char.self), ##"{"type":"string","minLength":1,"maxLength":1}"##)
+    assertEqual(schemaText(Duration.self), ##"{"type":"integer"}"##)
+    assertEqual(schemaText(JsonValue.self), "{}")
+    assertEqual(schemaText(ImmutableList<Int>.self), ##"{"type":"array","items":{"type":"integer"}}"##)
+    assertEqual(schemaText(ImmutableDictionary<String, Bool>.self), ##"{"type":"object","additionalProperties":{"type":"boolean"}}"##)
+    let unique = ##"{"type":"array","items":{"type":"integer"},"uniqueItems":true}"##
+    assertEqual(schemaText(ImmutableSet<Int>.self), unique)
+    assertEqual(schemaText(ImmutableSortedSet<Int>.self), unique)
+    assertEqual(schemaText(FrozenSet<Int>.self), unique)
+    let map = ##"{"type":"object","additionalProperties":{"type":"integer"}}"##
+    assertEqual(schemaText(ImmutableSortedDictionary<String, Int>.self), map)
+    assertEqual(schemaText(FrozenDictionary<String, Int>.self), map)
+    expect(holds(Duration.seconds(2)))
+}
+
+// A describer that writes what it is told, to see the calls themselves.
+final class Transcript: Describer {
+    var said: String[>..] = []
+    fn describeAny() { said.append("any") }
+    fn describeNull() { said.append("null") }
+    fn describeBool() { said.append("bool") }
+    fn describeInt(bits: Int) { said.append("int\(bits)") }
+    fn describeUInt(bits: Int) { said.append("uint\(bits)") }
+    fn describeFloat() { said.append("float") }
+    fn describeString(format: String?) { said.append("string \(format ?? "-")") }
+    fn describeBytes() { said.append("bytes") }
+    fn beginOptional() { said.append("optional(") }
+    fn endOptional() { said.append(")") }
+    fn beginSequence(unique: Bool) { said.append("sequence \(unique)(") }
+    fn endSequence() { said.append(")") }
+    fn beginMap() { said.append("map(") }
+    fn endMap() { said.append(")") }
+
+    fn beginStruct(_ name: String?, generic: Bool) -> Bool {
+        said.append("struct \(name ?? "-") \(generic)(")
+        return true
+    }
+
+    fn describeField(_ key: String, isRequired: Bool) { said.append("\(key) \(isRequired)") }
+    fn flattenNext() { said.append("flatten") }
+    fn endStruct() { said.append(")") }
+    fn describeEnum(_ name: String, cases: String[>..]) { said.append("enum \(name) \(cases.joined(separator: "|"))") }
+
+    fn beginUnion(_ name: String, generic: Bool, tag: String?, content: String?, untagged: Bool) -> Bool {
+        said.append("union \(name) \(tag ?? "-") \(content ?? "-") \(untagged)(")
+        return true
+    }
+
+    fn describeUnitCase(_ name: String) { said.append("unit \(name)") }
+    fn beginCase(_ name: String) { said.append("case \(name)(") }
+    fn endCase() { said.append(")") }
+    fn endUnion() { said.append(")") }
+    fn beginTuple(count: Int) { said.append("tuple \(count)(") }
+    fn endTuple() { said.append(")") }
+}
+
+@test
+fn theDescriberIsToldWhatEncodeWrites() {
+    let transcript = Transcript()
+    Shape.describe(to: transcript)
+    Message.describe(to: transcript)
+    Box<U8[>..]>.describe(to: transcript)
+    assertEqual(transcript.said.joined(separator: " "), "union Shape - - false( case Circle( struct - false( radius true float ) ) case Square( float ) case Segment( tuple 2( int64 int64 ) ) unit Empty ) union Message t c false( case Text( string - ) unit Ping ) struct Box true( item true sequence false( uint8 ) )")
+}
+
+// A conformance written by hand describes anything.
+struct Opaque: Serializable {
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.encodeBytes([1])
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Opaque {
+        return Opaque()
+    }
+}
+
+@test
+fn aConformanceWrittenByHandDescribesAnything() {
+    assertEqual(schemaText(Opaque.self), "{}")
+    let transcript = Transcript()
+    Opaque.describe(to: transcript)
+    assertEqual(transcript.said, ["any"])
+}

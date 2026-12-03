@@ -1,0 +1,1112 @@
+module Sable.Serialize
+
+import Sable.Text
+
+/// A JSON Schema (draft 2020-12), ready to validate documents: .NET's
+/// `JsonSchema` of JsonEverything, Rust's `jsonschema`. Every keyword of the
+/// core, applicator, unevaluated and validation vocabularies is applied —
+/// `$ref` and `$dynamicRef` by URI, JSON pointer and anchor, through `$id`s
+/// and the other documents given — and `format` and the content keywords
+/// are annotations, as the draft has them by default. A violation names
+/// where in the document it is and which keyword of the schema it breaks,
+/// each as a JSON pointer. The JSON Schema Test Suite is run by
+/// tools/conformance/jsonschema; `JsonSchema.of` makes the schema of a
+/// Serializable type.
+///
+/// ```sable
+/// let schema = try! JsonSchema(try! parse(#"{"type": "object", "properties": {"age": {"type": "integer", "minimum": 0}}, "required": ["name"]}"#))
+/// assert(schema.isValid(try! parse(#"{"name": "Ann", "age": 3}"#)))
+/// let violations = schema.validate(try! parse(#"{"age": -1}"#))
+/// assert(violations.map((v) => v.description()) == [
+///     "/age: -1 is less than the minimum, 0 (/properties/age/minimum)",
+///     ": 'name' is required (/required)",
+/// ])
+/// ```
+public final class JsonSchema {
+    /// The schema, as given.
+    public let schema: JsonValue
+
+    let registry: SchemaRegistry
+
+    // Whether the validation vocabulary is in use: unless the meta-schema
+    // the schema names has a '$vocabulary' without it.
+    let validates: Bool
+
+    /// The schema, with the other documents its `$ref`s may name, each
+    /// under its URI. `JsonSchemaError` when the schema is neither an
+    /// object nor a boolean.
+    public init(_ schema: JsonValue, documents: [String: JsonValue] = [:]) throws(JsonSchemaError) {
+        match schema {
+            case .Object(_) => { }
+            case .Bool(_)   => { }
+            default => {
+                throw JsonSchemaError(reason: "a schema is an object or a boolean, not \(kindOf(schema))")
+            }
+        }
+
+        self.schema = schema
+        registry = SchemaRegistry()
+        _ = registry.add(schema, uri: schemaRootUri)
+        for (uri, document) in documents {
+            _ = registry.add(document, uri: uri)
+        }
+
+        var validates = true
+        if let meta = field(schema, "$schema").flatMap(asText) {
+            if let vocabularies = registry.find(meta, schemaRootUri).flatMap((m) => field(m.schema, "$vocabulary")) {
+                validates = field(vocabularies, "https://json-schema.org/draft/2020-12/vocab/validation") != none
+            }
+        }
+
+        self.validates = validates
+    }
+
+    /// The schema of what the type writes as JSON, as `Json.encode` writes
+    /// it: its fields under their keys, those it reads a default for not
+    /// required, its cases tagged as it says. A named struct or union is a
+    /// definition of `$defs`, so that one that holds itself is a schema
+    /// that does.
+    ///
+    /// ```sable
+    /// @derive(Serializable)
+    /// struct Point {
+    ///     var x: Int
+    ///     var label: String?
+    /// }
+    /// let schema = JsonSchema.of(Point.self)
+    /// assert(render(schema.schema) == ##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"#/$defs/Point","$defs":{"Point":{"type":"object","properties":{"x":{"type":"integer"},"label":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["x"]}}}"##)
+    /// assert(schema.isValid(try! parse(#"{"x": 1}"#)))
+    /// assert(!schema.isValid(try! parse(#"{"x": "1"}"#)))
+    /// ```
+    public static fn of<T: Serializable>(_ type: T.Type) -> JsonSchema {
+        let describer = JsonSchemaDescriber()
+        T.describe(to: describer)
+        return try! JsonSchema(describer.document())
+    }
+
+    /// Whether the document is valid against the schema.
+    public fn isValid(_ instance: JsonValue) -> Bool {
+        let evaluator = SchemaEvaluator(registry, collect: false, validates: validates)
+        return evaluator.evaluate(schema, schemaRootUri, instance, "", "").valid
+    }
+
+    /// Why the document is not valid against the schema, a violation each;
+    /// none when it is.
+    public fn validate(_ instance: JsonValue) -> JsonSchemaViolation[>..] {
+        let evaluator = SchemaEvaluator(registry, collect: true, validates: validates)
+        _ = evaluator.evaluate(schema, schemaRootUri, instance, "", "")
+        return evaluator.violations
+    }
+}
+
+// The URI of a schema given without an '$id'.
+const schemaRootUri = "sable:/schema.json"
+
+// A schema and the base URI its own '$id' is resolved against: its
+// parent's, or the URI it was given under.
+struct SchemaTarget {
+    let schema: JsonValue
+    let base: String
+}
+
+// Each resource by its URI, with its anchors, made from the schemas given.
+final class SchemaRegistry {
+    var resources: [String: SchemaTarget] = [:]
+    var anchors: [String: SchemaTarget] = [:]
+    var dynamicAnchors: [String: Bool] = [:]
+
+    // The document added, under its URI (or its own '$id'): the URI it is under.
+    fn add(_ document: JsonValue, uri: String) -> String {
+        let base = withoutFragment(resolveUri(uri, field(document, "$id").flatMap(asText) ?? ""))
+        resources[base] = SchemaTarget { schema: document, base: uri }
+        if base != uri {
+            resources[withoutFragment(uri)] = SchemaTarget { schema: document, base: uri }
+        }
+
+        scan(document, base)
+        return base
+    }
+
+    // The schema's resources and anchors, and its subschemas', by the keywords that hold subschemas.
+    fn scan(_ schema: JsonValue, _ outer: String) {
+        if !isObject(schema) {
+            return
+        }
+
+        var base = outer
+        if let id = field(schema, "$id").flatMap(asText) {
+            base = withoutFragment(resolveUri(outer, id))
+            if resources[base] == none {
+                resources[base] = SchemaTarget { schema: schema, base: outer }
+            }
+        }
+
+        if let anchor = field(schema, "$anchor").flatMap(asText) {
+            anchors[base + "#" + anchor] = SchemaTarget { schema: schema, base: outer }
+        }
+
+        if let anchor = field(schema, "$dynamicAnchor").flatMap(asText) {
+            anchors[base + "#" + anchor] = SchemaTarget { schema: schema, base: outer }
+            dynamicAnchors[base + "#" + anchor] = true
+        }
+
+        for m in membersOf(schema) {
+            if isSubschemaKeyword(m.key) {
+                scan(m.value, base)
+            } else if isSubschemaArrayKeyword(m.key) {
+                for item in itemsOf(m.value) {
+                    scan(item, base)
+                }
+            } else if isSubschemaMapKeyword(m.key) {
+                for entry in membersOf(m.value) {
+                    scan(entry.value, base)
+                }
+            }
+        }
+    }
+
+    // The schema a reference names, resolved against the base.
+    fn find(_ reference: String, _ base: String) -> SchemaTarget? {
+        let absolute = resolveUri(base, reference)
+        let (resource, fragment) = splitFragment(absolute)
+        if fragment.isEmpty || fragment.at(0) == '/' {
+            guard let found = resources[resource] else {
+                return none
+            }
+
+            if fragment.isEmpty {
+                return found
+            }
+
+            guard let tokens = try? pointerTokens(percentDecoded(fragment)) else {
+                return none
+            }
+
+            // Down the pointer, the base changing at each '$id' passed.
+            var current = found.schema
+            var at = found.base
+            for token in tokens {
+                guard let next = step(current, token) else {
+                    return none
+                }
+
+                if let id = field(current, "$id").flatMap(asText) {
+                    at = withoutFragment(resolveUri(at, id))
+                }
+
+                current = next
+            }
+
+            return SchemaTarget { schema: current, base: at }
+        }
+
+        return anchors[resource + "#" + fragment]
+    }
+}
+
+fn isValidationKeyword(_ key: String) -> Bool {
+    return key == "type" || key == "enum" || key == "const" || key == "multipleOf" || key == "maximum" || key == "exclusiveMaximum"
+        || key == "minimum" || key == "exclusiveMinimum" || key == "maxLength" || key == "minLength" || key == "pattern"
+        || key == "maxItems" || key == "minItems" || key == "uniqueItems" || key == "maxProperties" || key == "minProperties"
+        || key == "required" || key == "dependentRequired"
+}
+
+fn isSubschemaKeyword(_ key: String) -> Bool {
+    return key == "additionalProperties" || key == "propertyNames" || key == "items" || key == "contains" || key == "not"
+        || key == "if" || key == "then" || key == "else" || key == "unevaluatedItems" || key == "unevaluatedProperties"
+}
+
+fn isSubschemaArrayKeyword(_ key: String) -> Bool {
+    return key == "allOf" || key == "anyOf" || key == "oneOf" || key == "prefixItems"
+}
+
+fn isSubschemaMapKeyword(_ key: String) -> Bool {
+    return key == "$defs" || key == "properties" || key == "patternProperties" || key == "dependentSchemas"
+}
+
+// What a schema found of the instance besides whether it is valid: which
+// of an object's members and an array's elements its keywords evaluated,
+// for unevaluatedProperties and unevaluatedItems.
+struct SchemaOutcome {
+    var valid: Bool
+    var members: Bool[>..]
+    var items: Bool[>..]
+}
+
+fn mergeEvaluated(_ into: inout Bool[>..], _ from: Bool[>..]) {
+    if into.count < from.count {
+        while into.count < from.count {
+            into.append(false)
+        }
+    }
+
+    for i in 0..<from.count {
+        if from[i] {
+            into[i] = true
+        }
+    }
+}
+
+final class SchemaEvaluator {
+    let registry: SchemaRegistry
+    let collect: Bool
+    let validates: Bool
+    var violations: JsonSchemaViolation[>..] = []
+
+    // While above 0, a subschema is tried, and what it finds is not reported.
+    var quiet = 0
+    var depth = 0
+
+    // The resources entered, outermost first: where '$dynamicRef' looks.
+    var scope: String[>..] = []
+    var regexes: [String: Regex] = [:]
+
+    init(_ registry: SchemaRegistry, collect: Bool, validates: Bool) {
+        self.registry = registry
+        self.collect = collect
+        self.validates = validates
+    }
+
+    var reporting: Bool => collect && quiet == 0
+
+    fn report(_ instancePath: String, _ keywordPath: String, _ message: String) {
+        if reporting {
+            violations.append(JsonSchemaViolation(instanceLocation: instancePath, keywordLocation: keywordPath, message: message))
+        }
+    }
+
+    // Whether evaluation may stop at the first failure.
+    var stopsEarly: Bool => !reporting
+
+    // The schema applied to the instance quietly: whether it holds, and what it evaluated.
+    fn attempt(_ schema: JsonValue, _ base: String, _ instance: JsonValue, _ instancePath: String, _ keywordPath: String) -> SchemaOutcome {
+        quiet += 1
+        let outcome = evaluate(schema, base, instance, instancePath, keywordPath)
+        quiet -= 1
+        return outcome
+    }
+
+    fn evaluate(_ schema: JsonValue, _ outer: String, _ instance: JsonValue, _ instancePath: String, _ keywordPath: String) -> SchemaOutcome {
+        var outcome = SchemaOutcome { valid: true, members: [], items: [] }
+        let members = match schema {
+            case .Bool(let b) => {
+                if !b {
+                    outcome.valid = false
+                    report(instancePath, keywordPath, "no value is valid here")
+                }
+
+                return outcome
+            }
+            case .Object(let members) => members
+            default => {
+                return outcome
+            }
+        }
+
+        if depth > 256 {
+            outcome.valid = false
+            report(instancePath, keywordPath, "the schema refers to itself without end")
+            return outcome
+        }
+
+        var base = outer
+        if let id = field(schema, "$id").flatMap(asText) {
+            base = withoutFragment(resolveUri(outer, id))
+        }
+
+        let entered = scope.isEmpty || scope[scope.count - 1] != base
+        if entered {
+            scope.append(base)
+        }
+
+        depth += 1
+        var unevaluatedProperties: JsonValue? = none
+        var unevaluatedItems: JsonValue? = none
+        for m in members {
+            if m.key == "unevaluatedProperties" {
+                unevaluatedProperties = m.value
+            } else if m.key == "unevaluatedItems" {
+                unevaluatedItems = m.value
+            } else {
+                keyword(m.key, m.value, schema, base, instance, instancePath, keywordPath, &outcome)
+            }
+
+            if !outcome.valid && stopsEarly {
+                break
+            }
+        }
+
+        if let rest = unevaluatedItems {
+            if outcome.valid || !stopsEarly {
+                applyUnevaluatedItems(rest, base, instance, instancePath, keywordPath + "/unevaluatedItems", &outcome)
+            }
+        }
+
+        if let rest = unevaluatedProperties {
+            if outcome.valid || !stopsEarly {
+                applyUnevaluatedProperties(rest, base, instance, instancePath, keywordPath + "/unevaluatedProperties", &outcome)
+            }
+        }
+
+        depth -= 1
+        if entered {
+            scope.removeLast()
+        }
+
+        if !outcome.valid {
+            outcome.members = []
+            outcome.items = []
+        }
+
+        return outcome
+    }
+
+    fn fail(_ outcome: inout SchemaOutcome, _ instancePath: String, _ keywordPath: String, _ message: String) {
+        outcome.valid = false
+        report(instancePath, keywordPath, message)
+    }
+
+    // A subschema's outcome taken into this schema's: its failure, and what it evaluated.
+    fn absorb(_ outcome: inout SchemaOutcome, _ sub: SchemaOutcome) {
+        if !sub.valid {
+            outcome.valid = false
+            return
+        }
+
+        mergeEvaluated(&outcome.members, sub.members)
+        mergeEvaluated(&outcome.items, sub.items)
+    }
+
+    fn keyword(_ key: String, _ value: JsonValue, _ schema: JsonValue, _ base: String, _ instance: JsonValue, _ instancePath: String, _ schemaPath: String, _ outcome: inout SchemaOutcome) {
+        let at = schemaPath + "/" + escapePointerToken(key)
+        if key == "$ref" {
+            guard let reference = asText(value) else {
+                return
+            }
+
+            guard let target = registry.find(reference, base) else {
+                fail(&outcome, instancePath, at, "'\(reference)' refers to no schema")
+                return
+            }
+
+            absorb(&outcome, evaluate(target.schema, target.base, instance, instancePath, at))
+        } else if key == "$dynamicRef" {
+            guard let reference = asText(value) else {
+                return
+            }
+
+            guard let target = dynamicTarget(reference, base) else {
+                fail(&outcome, instancePath, at, "'\(reference)' refers to no schema")
+                return
+            }
+
+            absorb(&outcome, evaluate(target.schema, target.base, instance, instancePath, at))
+        } else if key == "allOf" {
+            let all = itemsOf(value)
+            for i in 0..<all.count {
+                absorb(&outcome, evaluate(all[i], base, instance, instancePath, at + "/\(i)"))
+                if !outcome.valid && stopsEarly {
+                    return
+                }
+            }
+        } else if key == "anyOf" {
+            let all = itemsOf(value)
+            var anyMatched = false
+            for i in 0..<all.count {
+                let sub = attempt(all[i], base, instance, instancePath, at + "/\(i)")
+                if sub.valid {
+                    anyMatched = true
+                    absorb(&outcome, sub)
+                }
+            }
+
+            if !anyMatched {
+                fail(&outcome, instancePath, at, "matches none of the schemas")
+            }
+        } else if key == "oneOf" {
+            let all = itemsOf(value)
+            var matched: Int[>..] = []
+            var evaluated = SchemaOutcome { valid: true, members: [], items: [] }
+            for i in 0..<all.count {
+                let sub = attempt(all[i], base, instance, instancePath, at + "/\(i)")
+                if sub.valid {
+                    matched.append(i)
+                    absorb(&evaluated, sub)
+                }
+            }
+
+            if matched.count == 1 {
+                absorb(&outcome, evaluated)
+            } else if matched.isEmpty {
+                fail(&outcome, instancePath, at, "matches none of the schemas")
+            } else {
+                fail(&outcome, instancePath, at, "matches more than one schema: \(matched[0]) and \(matched[1])")
+            }
+        } else if key == "not" {
+            if attempt(value, base, instance, instancePath, at).valid {
+                fail(&outcome, instancePath, at, "matches the schema it must not")
+            }
+        } else if key == "if" {
+            let condition = attempt(value, base, instance, instancePath, at)
+            if condition.valid {
+                absorb(&outcome, condition)
+                if let then = field(schema, "then") {
+                    absorb(&outcome, evaluate(then, base, instance, instancePath, schemaPath + "/then"))
+                }
+            } else if let otherwise = field(schema, "else") {
+                absorb(&outcome, evaluate(otherwise, base, instance, instancePath, schemaPath + "/else"))
+            }
+        } else if key == "dependentSchemas" {
+            for m in membersOf(value) {
+                if field(instance, m.key) != none && isObject(instance) {
+                    absorb(&outcome, evaluate(m.value, base, instance, instancePath, at + "/" + escapePointerToken(m.key)))
+                }
+            }
+        } else if !validates && isValidationKeyword(key) {
+            return
+        } else if key == "type" {
+            var allowed = false
+            match value {
+                case .Text(let name) => {
+                    allowed = isOfType(instance, name)
+                }
+                case .Array(let names) => {
+                    for name in names {
+                        allowed = allowed || isOfType(instance, asText(name) ?? "")
+                    }
+                }
+                default => {
+                    allowed = true
+                }
+            }
+
+            if !allowed {
+                fail(&outcome, instancePath, at, "\(kindOf(instance)) is not of the type \(render(value))")
+            }
+        } else if key == "enum" {
+            var found = false
+            for item in itemsOf(value) {
+                found = found || same(item, instance)
+            }
+
+            if !found {
+                fail(&outcome, instancePath, at, "\(shown(instance)) is not one of \(render(value))")
+            }
+        } else if key == "const" {
+            if !same(value, instance) {
+                fail(&outcome, instancePath, at, "\(shown(instance)) is not \(render(value))")
+            }
+        } else {
+            numberKeyword(key, value, instance, instancePath, at, &outcome)
+            stringKeyword(key, value, instance, instancePath, at, &outcome)
+            arrayKeyword(key, value, schema, base, instance, instancePath, schemaPath, at, &outcome)
+            objectKeyword(key, value, schema, base, instance, instancePath, at, &outcome)
+        }
+    }
+
+    // The schema a '$dynamicRef' names: its '$ref' target, unless that is a
+    // '$dynamicAnchor', when the outermost resource in scope with an anchor
+    // of the name is meant.
+    fn dynamicTarget(_ reference: String, _ base: String) -> SchemaTarget? {
+        guard let initial = registry.find(reference, base) else {
+            return none
+        }
+
+        let (resource, fragment) = splitFragment(resolveUri(base, reference))
+        if fragment.isEmpty || fragment.at(0) == '/' || registry.dynamicAnchors[resource + "#" + fragment] == none {
+            return initial
+        }
+
+        for outer in scope {
+            if registry.dynamicAnchors[outer + "#" + fragment] != none {
+                return registry.anchors[outer + "#" + fragment]
+            }
+        }
+
+        return initial
+    }
+
+    fn numberKeyword(_ key: String, _ value: JsonValue, _ instance: JsonValue, _ instancePath: String, _ at: String, _ outcome: inout SchemaOutcome) {
+        guard let limit = asNumber(value), let n = asNumber(instance) else {
+            return
+        }
+
+        if key == "minimum" && n < limit {
+            fail(&outcome, instancePath, at, "\(formatNumber(n)) is less than the minimum, \(formatNumber(limit))")
+        } else if key == "maximum" && n > limit {
+            fail(&outcome, instancePath, at, "\(formatNumber(n)) is more than the maximum, \(formatNumber(limit))")
+        } else if key == "exclusiveMinimum" && n <= limit {
+            fail(&outcome, instancePath, at, "\(formatNumber(n)) is not more than \(formatNumber(limit))")
+        } else if key == "exclusiveMaximum" && n >= limit {
+            fail(&outcome, instancePath, at, "\(formatNumber(n)) is not less than \(formatNumber(limit))")
+        } else if key == "multipleOf" && limit > 0.0 && !isMultiple(n, of: limit) {
+            fail(&outcome, instancePath, at, "\(formatNumber(n)) is not a multiple of \(formatNumber(limit))")
+        }
+    }
+
+    fn stringKeyword(_ key: String, _ value: JsonValue, _ instance: JsonValue, _ instancePath: String, _ at: String, _ outcome: inout SchemaOutcome) {
+        guard let s = asText(instance) else {
+            return
+        }
+
+        if key == "minLength" || key == "maxLength" {
+            guard let limit = asNumber(value) else {
+                return
+            }
+
+            let length = s.count as F64
+            if key == "minLength" && length < limit {
+                fail(&outcome, instancePath, at, "\(shown(instance)) is shorter than \(formatNumber(limit))")
+            } else if key == "maxLength" && length > limit {
+                fail(&outcome, instancePath, at, "\(shown(instance)) is longer than \(formatNumber(limit))")
+            }
+        } else if key == "pattern" {
+            guard let pattern = asText(value) else {
+                return
+            }
+
+            if let regex = regexOf(pattern) {
+                if !regex.isMatch(s) {
+                    fail(&outcome, instancePath, at, "\(shown(instance)) does not match '\(pattern)'")
+                }
+            }
+        }
+    }
+
+    fn regexOf(_ pattern: String) -> Regex? {
+        if let made = regexes[pattern] {
+            return made
+        }
+
+        guard let made = try? Regex(pattern) else {
+            return none
+        }
+
+        regexes[pattern] = made
+        return made
+    }
+
+    fn arrayKeyword(_ key: String, _ value: JsonValue, _ schema: JsonValue, _ base: String, _ instance: JsonValue, _ instancePath: String, _ schemaPath: String, _ at: String, _ outcome: inout SchemaOutcome) {
+        let items = match instance {
+            case .Array(let items) => items
+            default => {
+                return
+            }
+        }
+
+        let count = items.count
+        if key == "minItems" || key == "maxItems" {
+            guard let limit = asNumber(value) else {
+                return
+            }
+
+            if key == "minItems" && (count as F64) < limit {
+                fail(&outcome, instancePath, at, "has \(count) items, fewer than \(formatNumber(limit))")
+            } else if key == "maxItems" && (count as F64) > limit {
+                fail(&outcome, instancePath, at, "has \(count) items, more than \(formatNumber(limit))")
+            }
+        } else if key == "uniqueItems" {
+            if asBool(value) ?? false {
+                for i in 0..<count {
+                    for j in (i + 1)..<count {
+                        if same(items[i], items[j]) {
+                            fail(&outcome, instancePath, at, "items \(i) and \(j) are the same")
+                            return
+                        }
+                    }
+                }
+            }
+        } else if key == "prefixItems" {
+            let leading = itemsOf(value)
+            var evaluated = filled(false, count)
+            for i in 0..<(leading.count < count ? leading.count : count) {
+                let sub = evaluate(leading[i], base, items[i], instancePath + "/\(i)", at + "/\(i)")
+                if !sub.valid {
+                    outcome.valid = false
+                    if stopsEarly {
+                        return
+                    }
+                }
+
+                evaluated[i] = true
+            }
+
+            mergeEvaluated(&outcome.items, evaluated)
+        } else if key == "items" {
+            let start = itemsOf(field(schema, "prefixItems") ?? JsonValue.Null).count
+            var evaluated = filled(false, count)
+            var i = start
+            while i < count {
+                let sub = evaluate(value, base, items[i], instancePath + "/\(i)", at)
+                if !sub.valid {
+                    outcome.valid = false
+                    if stopsEarly {
+                        return
+                    }
+                }
+
+                evaluated[i] = true
+                i += 1
+            }
+
+            mergeEvaluated(&outcome.items, evaluated)
+        } else if key == "contains" {
+            var evaluated = filled(false, count)
+            var matches = 0
+            for i in 0..<count {
+                if attempt(value, base, items[i], instancePath + "/\(i)", at).valid {
+                    evaluated[i] = true
+                    matches += 1
+                }
+            }
+
+            let least = asNumber(field(schema, "minContains") ?? JsonValue.Null) ?? 1.0
+            if (matches as F64) < least {
+                fail(&outcome, instancePath, at, matches == 0 ? "has no item that matches" : "has \(matches) items that match, fewer than \(formatNumber(least))")
+            } else if let most = asNumber(field(schema, "maxContains") ?? JsonValue.Null) {
+                if (matches as F64) > most {
+                    fail(&outcome, instancePath, schemaPath + "/maxContains", "has \(matches) items that match, more than \(formatNumber(most))")
+                }
+            }
+
+            mergeEvaluated(&outcome.items, evaluated)
+        }
+    }
+
+    fn applyUnevaluatedItems(_ rest: JsonValue, _ base: String, _ instance: JsonValue, _ instancePath: String, _ at: String, _ outcome: inout SchemaOutcome) {
+        let items = itemsOf(instance)
+        if !isArray(instance) {
+            return
+        }
+
+        var evaluated = outcome.items
+        mergeEvaluated(&evaluated, filled(false, items.count))
+        for i in 0..<items.count {
+            if !evaluated[i] {
+                let sub = evaluate(rest, base, items[i], instancePath + "/\(i)", at)
+                if !sub.valid {
+                    outcome.valid = false
+                    if stopsEarly {
+                        return
+                    }
+                }
+
+                evaluated[i] = true
+            }
+        }
+
+        outcome.items = evaluated
+    }
+
+    fn objectKeyword(_ key: String, _ value: JsonValue, _ schema: JsonValue, _ base: String, _ instance: JsonValue, _ instancePath: String, _ at: String, _ outcome: inout SchemaOutcome) {
+        let members = match instance {
+            case .Object(let members) => members
+            default => {
+                return
+            }
+        }
+
+        let count = members.count
+        if key == "required" {
+            for name in itemsOf(value) {
+                if let key = asText(name) {
+                    if field(instance, key) == none {
+                        fail(&outcome, instancePath, at, "'\(key)' is required")
+                        if stopsEarly {
+                            return
+                        }
+                    }
+                }
+            }
+        } else if key == "dependentRequired" {
+            for m in membersOf(value) {
+                if field(instance, m.key) != none {
+                    for name in itemsOf(m.value) {
+                        if let needed = asText(name) {
+                            if field(instance, needed) == none {
+                                fail(&outcome, instancePath, at + "/" + escapePointerToken(m.key), "'\(needed)' is required when '\(m.key)' is there")
+                            }
+                        }
+                    }
+                }
+            }
+        } else if key == "minProperties" || key == "maxProperties" {
+            guard let limit = asNumber(value) else {
+                return
+            }
+
+            if key == "minProperties" && (count as F64) < limit {
+                fail(&outcome, instancePath, at, "has \(count) members, fewer than \(formatNumber(limit))")
+            } else if key == "maxProperties" && (count as F64) > limit {
+                fail(&outcome, instancePath, at, "has \(count) members, more than \(formatNumber(limit))")
+            }
+        } else if key == "properties" {
+            var evaluated = filled(false, count)
+            for i in 0..<count {
+                if let sub = field(value, members[i].key) {
+                    let result = evaluate(sub, base, members[i].value, instancePath + "/" + escapePointerToken(members[i].key), at + "/" + escapePointerToken(members[i].key))
+                    if !result.valid {
+                        outcome.valid = false
+                        if stopsEarly {
+                            return
+                        }
+                    }
+
+                    evaluated[i] = true
+                }
+            }
+
+            mergeEvaluated(&outcome.members, evaluated)
+        } else if key == "patternProperties" {
+            var evaluated = filled(false, count)
+            for pattern in membersOf(value) {
+                guard let regex = regexOf(pattern.key) else {
+                    continue
+                }
+
+                for i in 0..<count {
+                    if regex.isMatch(members[i].key) {
+                        let result = evaluate(pattern.value, base, members[i].value, instancePath + "/" + escapePointerToken(members[i].key), at + "/" + escapePointerToken(pattern.key))
+                        if !result.valid {
+                            outcome.valid = false
+                            if stopsEarly {
+                                return
+                            }
+                        }
+
+                        evaluated[i] = true
+                    }
+                }
+            }
+
+            mergeEvaluated(&outcome.members, evaluated)
+        } else if key == "additionalProperties" {
+            let declared = field(schema, "properties") ?? JsonValue.Null
+            let patterns = membersOf(field(schema, "patternProperties") ?? JsonValue.Null)
+            var evaluated = filled(false, count)
+            for i in 0..<count {
+                let name = members[i].key
+                if field(declared, name) != none {
+                    continue
+                }
+
+                var matched = false
+                for pattern in patterns {
+                    if let regex = regexOf(pattern.key) {
+                        matched = matched || regex.isMatch(name)
+                    }
+                }
+
+                if matched {
+                    continue
+                }
+
+                let result = evaluate(value, base, members[i].value, instancePath + "/" + escapePointerToken(name), at)
+                if !result.valid {
+                    outcome.valid = false
+                    if stopsEarly {
+                        return
+                    }
+                }
+
+                evaluated[i] = true
+            }
+
+            mergeEvaluated(&outcome.members, evaluated)
+        } else if key == "propertyNames" {
+            for m in members {
+                let result = evaluate(value, base, JsonValue.Text(value: m.key), instancePath, at)
+                if !result.valid {
+                    outcome.valid = false
+                    if stopsEarly {
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    fn applyUnevaluatedProperties(_ rest: JsonValue, _ base: String, _ instance: JsonValue, _ instancePath: String, _ at: String, _ outcome: inout SchemaOutcome) {
+        if !isObject(instance) {
+            return
+        }
+
+        let members = membersOf(instance)
+        var evaluated = outcome.members
+        mergeEvaluated(&evaluated, filled(false, members.count))
+        for i in 0..<members.count {
+            if !evaluated[i] {
+                let result = evaluate(rest, base, members[i].value, instancePath + "/" + escapePointerToken(members[i].key), at)
+                if !result.valid {
+                    outcome.valid = false
+                    if stopsEarly {
+                        return
+                    }
+                }
+
+                evaluated[i] = true
+            }
+        }
+
+        outcome.members = evaluated
+    }
+}
+
+fn filled(_ value: Bool, _ count: Int) -> Bool[>..] {
+    var all: Bool[>..] = []
+    for _ in 0..<count {
+        all.append(value)
+    }
+
+    return all
+}
+
+fn isObject(_ value: JsonValue) -> Bool {
+    return match value {
+        case .Object(_) => true
+        default         => false
+    }
+}
+
+fn isArray(_ value: JsonValue) -> Bool {
+    return match value {
+        case .Array(_) => true
+        default        => false
+    }
+}
+
+// Whether the value is of the JSON Schema type: an integer is a number
+// with no fraction.
+fn isOfType(_ value: JsonValue, _ name: String) -> Bool {
+    if name == "integer" {
+        if let n = asNumber(value) {
+            return n.isFinite && n == n.rounded(.TowardZero)
+        }
+
+        return false
+    }
+
+    if name == "number" {
+        return kindOf(value) == "number"
+    }
+
+    return kindOf(value) == name
+}
+
+// Whether the number is a whole multiple of the other, to the precision an F64 has.
+fn isMultiple(_ n: F64, of divisor: F64) -> Bool {
+    let quotient = n / divisor
+    if !quotient.isFinite {
+        return false
+    }
+
+    let whole = quotient.rounded(.ToNearestOrEven)
+    return (quotient - whole).abs() <= 1e-9 * (whole.abs() > 1.0 ? whole.abs() : 1.0)
+}
+
+// The value as a violation shows it: in full when short.
+fn shown(_ value: JsonValue) -> String {
+    let text = render(value)
+    return text.count > 40 ? kindOf(value) : text
+}
+
+// ---- URIs ------------------------------------------------------------------------
+
+// The URI without its fragment.
+fn withoutFragment(_ uri: String) -> String {
+    return splitFragment(uri).0
+}
+
+fn splitFragment(_ uri: String) -> (String, String) {
+    guard let hash = uri.indexOf('#') else {
+        return (uri, "")
+    }
+
+    return (uri.slice(from: 0, to: hash), uri.slice(from: hash + 1, to: uri.count))
+}
+
+// %XX in a fragment as the byte it stands for.
+fn percentDecoded(_ text: String) -> String {
+    if !text.contains('%') {
+        return text
+    }
+
+    var bytes: U8[>..] = []
+    let utf8 = text.utf8
+    var i = 0
+    while i < utf8.count {
+        if utf8[i] == 0x25 && i + 2 < utf8.count {
+            let high = hexValue(Char.fromCodePoint(Int(utf8[i + 1]))!)
+            let low = hexValue(Char.fromCodePoint(Int(utf8[i + 2]))!)
+            if let h = high, let l = low {
+                bytes.append(U8(h * 16 + l))
+                i += 3
+                continue
+            }
+        }
+
+        bytes.append(utf8[i])
+        i += 1
+    }
+
+    return bytes.toString()
+}
+
+// A URI's parts (RFC 3986 §3): scheme, authority, path, query, fragment;
+// none for a part that is not there.
+struct UriParts {
+    var scheme: String?
+    var authority: String?
+    var path: String
+    var query: String?
+    var fragment: String?
+}
+
+fn uriParts(_ uri: String) -> UriParts {
+    var rest = uri
+    var parts = UriParts { scheme: none, authority: none, path: "", query: none, fragment: none }
+    if let hash = rest.indexOf('#') {
+        parts.fragment = rest.slice(from: hash + 1, to: rest.count)
+        rest = rest.slice(from: 0, to: hash)
+    }
+
+    if let question = rest.indexOf('?') {
+        parts.query = rest.slice(from: question + 1, to: rest.count)
+        rest = rest.slice(from: 0, to: question)
+    }
+
+    if let colon = rest.indexOf(':') {
+        var scheme = colon > 0
+        for i in 0..<colon {
+            let c = rest.at(i)
+            scheme = scheme && (c.isAsciiLetter || i > 0 && (c.isDigit || c == '+' || c == '-' || c == '.'))
+        }
+
+        if scheme {
+            parts.scheme = rest.slice(from: 0, to: colon)
+            rest = rest.slice(from: colon + 1, to: rest.count)
+        }
+    }
+
+    if rest.hasPrefix("//") {
+        rest = rest.slice(from: 2, to: rest.count)
+        if let slash = rest.indexOf('/') {
+            parts.authority = rest.slice(from: 0, to: slash)
+            rest = rest.slice(from: slash, to: rest.count)
+        } else {
+            parts.authority = rest
+            rest = ""
+        }
+    }
+
+    parts.path = rest
+    return parts
+}
+
+fn uriText(_ parts: UriParts) -> String {
+    var text = ""
+    if let scheme = parts.scheme {
+        text = scheme + ":"
+    }
+
+    if let authority = parts.authority {
+        text = text + "//" + authority
+    }
+
+    text = text + parts.path
+    if let query = parts.query {
+        text = text + "?" + query
+    }
+
+    if let fragment = parts.fragment {
+        text = text + "#" + fragment
+    }
+
+    return text
+}
+
+// The reference resolved against the base (RFC 3986 §5.2).
+fn resolveUri(_ base: String, _ reference: String) -> String {
+    let r = uriParts(reference)
+    let b = uriParts(base)
+    var t = UriParts { scheme: none, authority: none, path: "", query: none, fragment: r.fragment }
+    if r.scheme != none {
+        t.scheme = r.scheme
+        t.authority = r.authority
+        t.path = removeDotSegments(r.path)
+        t.query = r.query
+    } else {
+        t.scheme = b.scheme
+        if r.authority != none {
+            t.authority = r.authority
+            t.path = removeDotSegments(r.path)
+            t.query = r.query
+        } else {
+            t.authority = b.authority
+            if r.path.isEmpty {
+                t.path = b.path
+                t.query = r.query ?? b.query
+            } else {
+                if r.path.hasPrefix("/") {
+                    t.path = removeDotSegments(r.path)
+                } else if b.authority != none && b.path.isEmpty {
+                    t.path = removeDotSegments("/" + r.path)
+                } else {
+                    let cut = lastSlash(b.path)
+                    t.path = removeDotSegments((cut >= 0 ? b.path.slice(from: 0, to: cut + 1) : "") + r.path)
+                }
+
+                t.query = r.query
+            }
+        }
+    }
+
+    return uriText(t)
+}
+
+fn lastSlash(_ path: String) -> Int {
+    var i = path.count - 1
+    while i >= 0 {
+        if path.at(i) == '/' {
+            return i
+        }
+
+        i -= 1
+    }
+
+    return -1
+}
+
+fn removeDotSegments(_ path: String) -> String {
+    if !path.contains('.') {
+        return path
+    }
+
+    let segments = path.split(separator: '/')
+    var kept: String[>..] = []
+    for i in 0..<segments.count {
+        let segment = segments[i]
+        if segment == "." {
+            if i == segments.count - 1 {
+                kept.append("")
+            }
+        } else if segment == ".." {
+            if kept.count > 1 || kept.count == 1 && !kept[0].isEmpty {
+                kept.removeLast()
+            }
+
+            if i == segments.count - 1 {
+                kept.append("")
+            }
+        } else {
+            kept.append(segment)
+        }
+    }
+
+    var joined = kept.joined(separator: "/")
+    if path.hasPrefix("/") && !joined.hasPrefix("/") {
+        joined = "/" + joined
+    }
+
+    return joined
+}

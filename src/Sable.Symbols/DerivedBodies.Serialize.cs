@@ -315,6 +315,105 @@ internal sealed partial class DerivedBodies {
         return statements;
     }
 
+    // ---- Describing ----------------------------------------------------------
+
+    NamedTypeSymbol Describer => compilation.SerializeType("Describer")!;
+
+    BoundExpression DescriberParameter() => new BoundParameterAccess(_at, _function.Parameters[0], Format);
+
+    /// <summary>A call of the Describer's, as a statement.</summary>
+    BoundStatement Say(string member, params BoundExpression[] arguments) => Statement(Call(DescriberParameter(), Describer, member, arguments));
+
+    /// <summary><c>T.describe(to: describer)</c>, through the requirement.</summary>
+    BoundStatement DescribeType(TypeSymbol type) =>
+        Statement(CallRequirement(new BoundTypeExpression(_at, type), "describe", DescriberParameter(), core.Void));
+
+    BoundExpression OptionalString(string? text) {
+        var optional = new OptionalTypeSymbol(core.String);
+        return text is null ? new BoundLiteral(_at, optional, null) : new BoundConversion(_at, optional, Literal(text), ConversionKind.OptionalWrap);
+    }
+
+    /// <summary>
+    ///     <c>describe(to:)</c>: what <c>encode</c> writes, said of the type
+    ///     rather than of a value — an enum its names, a struct its fields
+    ///     (each required unless it is read with a default: an optional, or
+    ///     one <c>defaulted</c>), a union its cases as they are tagged. A
+    ///     struct or a union the describer already has is not described again.
+    /// </summary>
+    List<BoundStatement> Describe(NamedTypeSymbol type, NamedTypeSymbol self) {
+        var options = SerializeOptions.Of(type);
+        var substitution = TypeSubstitution.For(self);
+        var generic = Literal(type.IsGenericDefinition);
+        if (type.TypeKind == TypeKind.Enum) {
+            var names = type.Members.OfType<EnumCaseSymbol>().Select(c => Literal(options.MemberOf(c, c.Name).Key)).ToImmutableArray();
+            return [Say("describeEnum", Literal(type.Name), new BoundArray(_at, new ArrayTypeSymbol(core.String, ArrayKind.Grow), names))];
+        }
+
+        var body = new List<BoundStatement>();
+        BoundExpression begin;
+        if (type.TypeKind == TypeKind.Union) {
+            begin = Call(DescriberParameter(), Describer, "beginUnion", Literal(type.Name), generic, OptionalString(options.Tag), OptionalString(options.Content), Literal(options.Untagged));
+            foreach (var unionCase in Cases(type)) {
+                var name = options.MemberOf(unionCase, unionCase.Name).Key;
+                if (!unionCase.HasPayload) {
+                    body.Add(Say("describeUnitCase", Literal(name)));
+                    continue;
+                }
+
+                body.Add(Say("beginCase", Literal(name)));
+                body.AddRange(DescribePayload(unionCase, substitution));
+                body.Add(Say("endCase"));
+            }
+
+            body.Add(Say("endUnion"));
+        } else {
+            begin = Call(DescriberParameter(), Describer, "beginStruct", OptionalString(type.Name), generic);
+            foreach (var field in DerivedConformance.StoredFields(type)) {
+                var member = options.MemberOf(field, field.Name);
+                if (member.Skip) {
+                    continue;
+                }
+
+                var fieldType = substitution.Apply(field.Type);
+                body.Add(member.Flatten ? Say("flattenNext") : Say("describeField", Literal(member.Key), Literal(!member.Default && fieldType is not OptionalTypeSymbol)));
+                body.Add(DescribeType(fieldType));
+            }
+
+            body.Add(Say("endStruct"));
+        }
+
+        return [new BoundIf(_at, begin, new BoundBlock(_at, [], [..body]), null)];
+    }
+
+    /// <summary>A case's payload: its one value, a struct of its labelled values, or a tuple of several.</summary>
+    IEnumerable<BoundStatement> DescribePayload(UnionCaseSymbol unionCase, TypeSubstitution substitution) {
+        if (unionCase.Payload.Length == 1 && unionCase.Payload[0].Label is null) {
+            yield return DescribeType(substitution.Apply(unionCase.Payload[0].Type));
+            yield break;
+        }
+
+        var labelled = unionCase.Payload.All(static p => p.Label is not null);
+        if (labelled) {
+            // A struct of no name is always described.
+            yield return Statement(Call(DescriberParameter(), Describer, "beginStruct", OptionalString(null), Literal(false)));
+            foreach (var part in unionCase.Payload) {
+                var partType = substitution.Apply(part.Type);
+                yield return Say("describeField", Literal(part.Label!), Literal(partType is not OptionalTypeSymbol));
+                yield return DescribeType(partType);
+            }
+
+            yield return Say("endStruct");
+            yield break;
+        }
+
+        yield return Say("beginTuple", Literal((long)unionCase.Payload.Length));
+        foreach (var part in unionCase.Payload) {
+            yield return DescribeType(substitution.Apply(part.Type));
+        }
+
+        yield return Say("endTuple");
+    }
+
     /// <summary>A field's initial value, as its declaration gives it; an optional's, none.</summary>
     BoundExpression? Initial(FieldSymbol field, TypeSymbol type) =>
         field.HasInitializer ? compilation.BindFieldDefault(field, type)

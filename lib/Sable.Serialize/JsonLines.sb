@@ -1,0 +1,129 @@
+module Sable.Serialize
+
+import Sable.IO
+
+/// JSON Lines (NDJSON): a JSON value a line, each line ended by a line
+/// feed — logs, exports, a stream of events. Read whole from text, or a
+/// value at a time from a stream as an AsyncSequence (`values`), and
+/// written a value at a time (`write`). A blank line is no value, and a
+/// carriage return before the line feed is no part of one.
+///
+/// ```sable
+/// let rows: Int[>..][>..] = [[1, 2], [3]]
+/// let text = try! JsonLines.encode(rows)
+/// assert(text == "[1,2]\n[3]\n")
+/// assert(try! JsonLines.decode(Int[>..].self, from: text + "\r\n") == [[1, 2], [3]])
+/// ```
+public struct JsonLines {
+    /// Each value as compact JSON, each on a line of its own.
+    public static fn encode<T: Serializable>(_ values: T[:]) throws(SerializeError) -> String {
+        var lines: String[>..] = []
+        for value in values {
+            lines.append(try Json.encode(value))
+            lines.append("\n")
+        }
+
+        return lines.joined(separator: "")
+    }
+
+    /// The value of each line that is not blank; a value that is not of
+    /// the type is `.Value` at its line.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try JsonLines.decode(Int.self, from: "1\n\n\"two\"\n")
+    /// } catch {
+    ///     assert(error.description() == "line 3: $: expected an integer, found a string")
+    /// }
+    /// ```
+    public static fn decode<T: Serializable>(_ type: T.Type, from text: String, options: ParseOptions = strict()) throws(JsonStreamError) -> T[>..] {
+        var values: T[>..] = []
+        var bytes: U8[>..] = []
+        bytes.append(utf8: text)
+        var start = 0
+        var line = 0
+        while start < bytes.count {
+            var end = start
+            while end < bytes.count && bytes[end] != 0x0A {
+                end += 1
+            }
+
+            line += 1
+            if let value = try jsonLine(T.self, bytes, start, end, line, options) {
+                values.append(value)
+            }
+
+            start = end + 1
+        }
+
+        return values
+    }
+
+    /// The value of each line of what the source reads, decoded as the
+    /// line ends: what `for try await` goes through, holding no more than
+    /// a line of the source at a time.
+    ///
+    /// ```sable
+    /// struct Event: Serializable {
+    ///     var name: String
+    ///     fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+    ///         try encoder.encodeString(name)
+    ///     }
+    ///     static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Event {
+    ///         return Event { name: try decoder.decodeString() }
+    ///     }
+    /// }
+    /// fn names<R: AsyncReader>(_ source: R) async throws(JsonStreamError) -> String[>..] {
+    ///     var all: String[>..] = []
+    ///     for try await event in JsonLines.values(of: Event.self, reading: source) {
+    ///         all.append(event.name)
+    ///     }
+    ///     return all
+    /// }
+    /// ```
+    public static fn values<T: Serializable, R: AsyncReader>(of type: T.Type, reading source: R, options: ParseOptions = strict()) -> JsonLinesSequence<T, R> {
+        return JsonLinesSequence<T, R>(source: source, options: options)
+    }
+
+    /// The value written to the writer as a line of compact JSON.
+    public static fn write<T: Serializable, W: AsyncWriter>(_ value: T, to writer: W) async throws(JsonStreamError) {
+        var bytes: U8[>..] = []
+        do {
+            bytes = try Json.encodeBytes(value)
+        } catch {
+            throw JsonStreamError.Value(at: "the value", error: error)
+        }
+
+        bytes.append(0x0A)
+        do {
+            try await writer.write(bytes)
+        } catch {
+            throw JsonStreamError.Write(error: error)
+        }
+    }
+}
+
+// The value of the line from one offset up to the line feed at the other,
+// or none when the line is blank.
+fn jsonLine<T: Serializable>(_ type: T.Type, _ bytes: U8[:], _ start: Int, _ to: Int, _ line: Int, _ options: ParseOptions) throws(JsonStreamError) -> T? {
+    var end = to
+    if end > start && bytes[end - 1] == 0x0D {
+        end -= 1
+    }
+
+    var blank = true
+    for i in start..<end {
+        let b = bytes[i]
+        blank = blank && (b == 0x20 || b == 0x09 || b == 0x0D)
+    }
+
+    if blank {
+        return none
+    }
+
+    do {
+        return try Json.decode(T.self, fromBytes: bytes[start..<end], options: options)
+    } catch {
+        throw JsonStreamError.Value(at: "line \(line)", error: error)
+    }
+}

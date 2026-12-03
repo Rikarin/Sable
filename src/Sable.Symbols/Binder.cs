@@ -10080,6 +10080,12 @@ public sealed partial class Binder {
     BoundExpression BindConditionalExpression(ConditionalExpressionSyntax syntax, TypeSymbol? expectedType = null) {
         var condition = Convert(BindExpression(syntax.Condition, Core.Bool), Core.Bool, syntax.Condition);
 
+        // 'c ? x : none' where a Stroke is wanted is a Stroke?, which the
+        // context then finds is not one; 'none' alone would be no optional.
+        if (expectedType is { IsError: false } and not OptionalTypeSymbol && (MayBeNone(syntax.WhenTrue) || MayBeNone(syntax.WhenFalse))) {
+            expectedType = Optional(expectedType);
+        }
+
         // 'c ? 5 : none' is an Int?: 'none' is no particular optional until
         // the other branch, or the context, says which.
         BoundExpression whenTrue, whenFalse;
@@ -10087,14 +10093,18 @@ public sealed partial class Binder {
             // 'c ? .Red : colour': the leading dot's owner is the other branch's type.
             whenFalse = BindExpression(syntax.WhenFalse);
             whenTrue = BindExpression(syntax.WhenTrue, whenFalse.Type);
-        } else if (IsNoneLiteral(syntax.WhenTrue) && !IsNoneLiteral(syntax.WhenFalse)) {
+        } else if (IsNoneLiteral(syntax.WhenTrue) && !IsNoneLiteral(syntax.WhenFalse)
+                   || MayBeNone(syntax.WhenTrue) && !MayBeNone(syntax.WhenFalse)) {
+            // 'c ? none : x', and 'c ? (d ? none : y) : x': the other branch says what it is optional of.
             whenFalse = BindExpression(syntax.WhenFalse, expectedType);
             whenTrue = BindExpression(syntax.WhenTrue, expectedType ?? Optional(whenFalse.Type));
         } else {
+            // 'c ? x : (d ? y : none)': the nested conditional is an optional
+            // of the first branch's type, as 'none' is.
             whenTrue = BindExpression(syntax.WhenTrue, expectedType);
             whenFalse = BindExpression(
                 syntax.WhenFalse,
-                expectedType ?? (IsNoneLiteral(syntax.WhenFalse) ? Optional(whenTrue.Type) : whenTrue.Type)
+                expectedType ?? (MayBeNone(syntax.WhenFalse) ? Optional(whenTrue.Type) : whenTrue.Type)
             );
         }
 
@@ -10121,8 +10131,37 @@ public sealed partial class Binder {
             }
         }
 
+        // Nothing said what a 'none' is optional of: say so here, not leave a
+        // '??' for a later stage to stop at. A branch in error has said why.
+        if (IsUntypedOptional(type)) {
+            if (!condition.HasError && !whenTrue.HasError && !whenFalse.HasError) {
+                _diagnostics.Error(
+                    ErrorCode.ERR_CannotInferType,
+                    syntax.Span,
+                    "the conditional's type cannot be found: 'none' alone does not say what it is optional of"
+                );
+            }
+
+            return new BoundError(syntax, condition, whenTrue, whenFalse);
+        }
+
         return new BoundConditional(syntax, type, condition, whenTrue, whenFalse);
     }
+
+    /// <summary>An optional of a type nothing has given: a 'none' with no context.</summary>
+    static bool IsUntypedOptional(TypeSymbol type) =>
+        type is OptionalTypeSymbol { UnderlyingType.IsError: true };
+
+    /// <summary>
+    ///     A 'none', or a conditional with one among its branches at any
+    ///     depth: an optional of whatever its other branches are.
+    /// </summary>
+    static bool MayBeNone(ExpressionSyntax expression) =>
+        Unparenthesised(expression) switch {
+            LiteralExpressionSyntax { Token.Kind: SyntaxKind.NoneKeyword } => true,
+            ConditionalExpressionSyntax conditional => MayBeNone(conditional.WhenTrue) || MayBeNone(conditional.WhenFalse),
+            _ => false,
+        };
 
     /// <summary>
     ///     An array literal in an arm, converted to the array type the context
@@ -10374,9 +10413,9 @@ public sealed partial class Binder {
         }
 
         // The right side of '??' is typed by the left's unwrapped type, or,
-        // 'a ?? none', the left's own.
+        // 'a ?? none' and 'a ?? (c ? b : none)', the left's own.
         TypeSymbol? expected = syntax.OperatorToken.Kind == SyntaxKind.QuestionQuestionToken
-            ? IsNoneLiteral(syntax.Right) && left.Type is OptionalTypeSymbol ? left.Type : (left.Type as OptionalTypeSymbol)?.UnderlyingType
+            ? MayBeNone(syntax.Right) && left.Type is OptionalTypeSymbol ? left.Type : (left.Type as OptionalTypeSymbol)?.UnderlyingType
             : left.Type;
 
         // The right side of 'a && b' is evaluated only when 'a' holds, and

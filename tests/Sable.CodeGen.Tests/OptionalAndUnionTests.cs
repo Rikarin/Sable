@@ -837,4 +837,71 @@ public sealed class OptionalAndUnionTests {
                 pet.keep(Dog("rex"))
                 print("\(box.read()!) \(text.read() ?? "-") \(pet.read()?.name ?? "-")")
             """)).Stdout);
+
+    const string Strokes = """
+        struct Stroke {
+            var width: F32
+        }
+
+        fn record(_ label: String, stroke: Stroke?) {
+            print("\(label): \(stroke == none ? "none" : "\(stroke!.width)")")
+        }
+        """;
+
+    /// <summary>
+    ///     #520: a conditional with a 'none' among its branches, nested in
+    ///     another, written in parentheses or not, takes the optional the
+    ///     parameter asks for — the 'none' on either side, at any depth —
+    ///     and so does one bound alone, after '??' and under a declared type.
+    /// </summary>
+    [Fact]
+    public void ANestedConditionalWithANoneBranchIsAnOptional() =>
+        Assert.Equal(
+            """
+            issue: 1.0
+            unparenthesised: 1.0
+            none first: 1.0
+            none outer: none
+            deeper: 3.0
+            deepest none: none
+            both nested: 1.0
+            bound: 1.0
+            coalesced: 1.0
+            declared: 4.0
+
+            """,
+            AssertAgree(Program(Strokes, """
+                let selected = false
+                let hasBorder = true
+                let border = Stroke(width: 1)
+                record("issue", stroke: selected ? Stroke(width: 2) : (hasBorder ? border : none))
+                record("unparenthesised", stroke: selected ? Stroke(width: 2) : hasBorder ? border : none)
+                record("none first", stroke: selected ? Stroke(width: 2) : (!hasBorder ? none : border))
+                record("none outer", stroke: selected ? (hasBorder ? none : border) : (hasBorder ? none : border))
+                record("deeper", stroke: selected ? border : (hasBorder ? (selected ? none : Stroke(width: 3)) : none))
+                record("deepest none", stroke: selected ? border : (!hasBorder ? border : (selected ? border : none)))
+                record("both nested", stroke: !selected ? (hasBorder ? border : none) : (hasBorder ? none : border))
+                let bound = selected ? Stroke(width: 2) : (hasBorder ? border : none)
+                record("bound", stroke: bound)
+                let missing: Stroke? = none
+                record("coalesced", stroke: missing ?? (hasBorder ? border : none))
+                let declared: Stroke? = selected ? none : (hasBorder ? Stroke(width: 4) : none)
+                record("declared", stroke: declared)
+            """)).Stdout);
+
+    /// <summary>
+    ///     #520: where nothing says what a conditional's 'none' is optional
+    ///     of, or the context wants no optional, the binder says so at the
+    ///     expression; SIL lowering never meets a conditional of no type.
+    /// </summary>
+    [Theory]
+    [InlineData("    let s = hasBorder ? none : none", "the conditional's type cannot be found: 'none' alone does not say what it is optional of")]
+    [InlineData("    let s = hasBorder ? none : (hasBorder ? none : none)", "the conditional's type cannot be found: 'none' alone does not say what it is optional of")]
+    [InlineData("    let s: Stroke = hasBorder ? Stroke(width: 1) : none", "expected 'Stroke' but found 'Stroke?'")]
+    [InlineData("    let s: Stroke = hasBorder ? Stroke(width: 1) : (hasBorder ? none : Stroke(width: 2))", "expected 'Stroke' but found 'Stroke?'")]
+    public void AConditionalOfNoTypeIsReportedByTheBinder(string body, string message) {
+        var result = Pipeline.Compile(new SourceText(Program(Strokes, "    let hasBorder = true\n" + body + "\n    _ = s"), "test.sb"));
+        Assert.Contains(result.Errors, e => e.Contains(message, StringComparison.Ordinal));
+        Assert.DoesNotContain(result.Errors, e => e.Contains("S7000", StringComparison.Ordinal));
+    }
 }

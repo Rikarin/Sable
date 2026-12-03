@@ -13,8 +13,11 @@ Python's zlib and Sable's deflate read each other, by every strategy, window and
 level. The corpus files, if any are given, are compressed at each level and read
 by the gzip, zstd, brotli, lz4, xz, bzip2 and lzip commands, where there are
 such, and what those make is read here; and 7-Zip's archives of them, by each
-method, are opened and extracted."""
+method, are opened and extracted. Snappy, framed and raw, and snzip read what
+each other write, of sizes about its blocks and the corpus files (on Windows,
+snzip in WSL)."""
 
+import os
 import pathlib
 import shutil
 import subprocess
@@ -68,6 +71,85 @@ def samples():
         "mixed": text[:50_000] + bytes(noise[:50_000]) + bytes(60_000) + text[20_000:90_000],
         "far": (text[:32_768] + bytes(noise[:40])) * 4,
     }
+
+
+def snzip():
+    """How snzip is run: a function of its switches and the files it reads
+    and writes, true where it succeeded; None if there is no snzip. It is
+    $SNZIP (its words), or the snzip command, or, on Windows, snzip in WSL
+    (on its path or in ~/.local/bin), given its files' WSL paths: wsl.exe
+    loses the end of standard input now and then, which leaves snzip
+    waiting."""
+    def run(command, switches, source, target):
+        with open(source, "rb") as given, open(target, "wb") as made:
+            try:
+                done = subprocess.run([*command, *switches], stdin=given, stdout=made, stderr=subprocess.DEVNULL, timeout=120)
+            except subprocess.TimeoutExpired:
+                return False
+        return done.returncode == 0
+
+    if "SNZIP" in os.environ:
+        return lambda switches, source, target: run(os.environ["SNZIP"].split(), switches, source, target)
+    if shutil.which("snzip"):
+        return lambda switches, source, target: run(["snzip"], switches, source, target)
+    if shutil.which("wsl.exe") is None:
+        return None
+    script = 'PATH="$HOME/.local/bin:$PATH"; i=$(wslpath "$1"); o=$(wslpath "$2"); shift 2; exec snzip "$@" < "$i" > "$o"'
+    found = subprocess.run(["wsl.exe", "-e", "sh", "-c", 'PATH="$HOME/.local/bin:$PATH" exec snzip -h'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if b"framing2" not in found.stdout:
+        return None
+
+    def in_wsl(switches, source, target):
+        try:
+            done = subprocess.run(["wsl.exe", "-e", "sh", "-c", script, "snzip", str(source), str(target), *switches],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        except subprocess.TimeoutExpired:
+            return False
+        return done.returncode == 0
+    return in_wsl
+
+
+def snappy_samples():
+    """What snzip is checked with: nothing, one byte, sizes either side of
+    Snappy's 64 KiB block and snzip's 32 KiB legacy one, what does not
+    compress, and much."""
+    made = samples()
+    text, noise = made["text"], made["noise"]
+    sizes = {}
+    for size in (32_767, 32_768, 32_769, 65_535, 65_536, 65_537, 131_071, 131_072, 131_073, 196_609):
+        sizes[f"text {size}"] = (text * (size // len(text) + 1))[:size]
+        sizes[f"noise {size}"] = (noise * (size // len(noise) + 1))[:size]
+    large = (made["mixed"] + made["far"]) * 40
+    return {**made, **sizes, "large": large[:20_000_000]}
+
+
+def check_snzip(question, scratch, tally, corpus):
+    """Snappy against snzip both ways, for each format Sable has: framing2
+    (snzip's default, the stream format) and raw; and the formats snzip has
+    that Sable has not, skipped."""
+    command = snzip()
+    if command is None:
+        tally.skip("snzip", "no such command")
+        return
+    for name in ("framing", "hadoop-snappy", "snappy-java", "snappy-in-java", "comment-43", "iwa", "snzip"):
+        tally.skip(f"snzip {name}", "not a format of Sable's")
+    made = scratch / "made"
+    back = scratch / "back"
+    inputs = [*snappy_samples().items(), *((path, pathlib.Path(path).read_bytes()) for path in corpus)]
+    plain = scratch / "plain"
+    for format, codec in (("framing2", "snappy"), ("raw", "snappy-raw")):
+        for name, content in inputs:
+            plain.write_bytes(content)
+            reply = question("compress", codec, plain, made, 0)
+            read = reply.isdigit() and command(["-dc", "-t", format], made, back)
+            tally.check(f"snzip {format} reads", read and back.read_bytes() == content, f"{name}: {reply}, snzip {'read it' if read else 'failed'}")
+            # snzip's blocks of each size; raw is one block, of the size given.
+            for switches in ([], ["-b", "1000"], ["-b", "4096"], ["-b", "65536"]) if format == "framing2" else ([],):
+                sized = ["-s", str(len(content))] if format == "raw" else []
+                written = command(["-c", "-t", format, *sized, *switches], plain, made)
+                reply = question("decompress", codec, made, back) if written else "snzip failed"
+                tally.check(f"snzip {format} writes", reply.isdigit() and back.read_bytes() == content, f"{name} {' '.join(switches)}: {reply}")
 
 
 def main():
@@ -169,6 +251,8 @@ def main():
                 for level in range(10):
                     reply = question("compress", codec, plain, made, level)
                     tally.check(f"{codec} to zlib", reply.isdigit() and zlib.decompress(made.read_bytes(), window) == content, f"{name} at {level}: {reply}")
+
+        check_snzip(question, scratch, tally, sys.argv[2:])
 
         # The commands.
         for path in sys.argv[2:]:

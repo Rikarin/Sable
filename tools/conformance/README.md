@@ -105,7 +105,7 @@ profile it is of: `rfc5280`, `crl`, `pathlen` and `pathological` by
 `online`, whose certificates are made by neither's rules, by `.Compatible`;
 `--profile` runs all by one.
 
-## compression: brotli's, zstd's, xz's, bzip2's and snappy's own, zlib, and 7-Zip
+## compression: brotli's, zstd's, xz's, bzip2's and snappy's own, zlib, 7-Zip and snzip
 
 `data/compression/zstd/`, the archive of https://github.com/facebook/zstd v1.5.7
 unpacked (`v1.5.7.tar.gz`, SHA-256 `37d72845…012ee3`): its golden frames, files
@@ -123,6 +123,19 @@ another. Corpus files (Silesia's, say) are compressed at every level and read by
 the `gzip`, `zstd`, `brotli`, `lz4`, `xz`, `bzip2` and `lzip` commands that are
 there, and theirs here; and 7-Zip's `7z` archives them by each method and
 filter, which are opened and extracted here.
+
+Snappy is checked against snzip (https://github.com/kubo/snzip, 1.0.5 built
+from source), in both of the formats Sable has, framing2 (the stream format,
+snzip's default) and raw: what Sable writes is read by `snzip -d`, and what
+snzip writes, in blocks of 1000, 4096 and 65536 bytes too, is read here. The
+data is made by the script: nothing, one byte, text and noise of sizes either
+side of 32 KiB, 64 KiB and 128 KiB, and 20 MB of both, and the corpus files.
+The command is `snzip` where it is on the path, or `$SNZIP` (its words, split
+at spaces); on Windows, where snzip builds only in WSL, `snzip` on WSL's path
+or in its `~/.local/bin`, run through `wsl.exe` on standard input and output.
+snzip's other formats (the first draft of framing, hadoop-snappy, snappy-java,
+snappy-in-java, comment-43, iwa and its own) are not Sable's, and are counted
+as skipped.
 
 `throughput.py` times the same codecs against those commands, which are the C
 libraries (liblz4, zlib, libzstd, brotli, liblzma, libbzip2): each corpus file

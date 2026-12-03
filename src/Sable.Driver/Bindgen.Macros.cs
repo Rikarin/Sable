@@ -1,0 +1,245 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+
+namespace Sable.Driver;
+
+/// <summary>The constants of a header's <c>#define</c>s: those written as a literal, and those clang works out.</summary>
+public static partial class Bindgen {
+    /// <summary>An object-like macro a bound header defines: its name, and its body without comments.</summary>
+    sealed record Macro(string Name, string Body);
+
+    /// <summary>
+    ///     What clang makes of a macro's body: its type, its value's bits where
+    ///     that is an integer constant (or an address), and, for a float,
+    ///     1 where it is NaN and ±2 where it is infinite.
+    /// </summary>
+    sealed record Probed(JsonObject Type, ulong? Bits, int Float);
+
+    [GeneratedRegex(@"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?![\w(])((?:[^\n\\]|\\\r?\n|\\[^\n])*)", RegexOptions.Multiline)]
+    private static partial Regex Define();
+
+    [GeneratedRegex(@"^\(?(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\)?$")]
+    private static partial Regex IntegerLiteral();
+
+    [GeneratedRegex(@"^(?:""(?:[^""\\\n]|\\.)*""\s*)+$")]
+    private static partial Regex StringLiterals();
+
+    /// <summary>The object-like macros <paramref name="sources" /> define, in order: a function-like one is no constant.</summary>
+    static List<Macro> Macros(IEnumerable<Source> sources) {
+        var macros = new List<Macro>();
+        foreach (var source in sources) {
+            foreach (Match define in Define().Matches(source.Text)) {
+                var body = WithoutComments(Regex.Replace(define.Groups[2].Value, @"\\\r?\n", " ")).Trim();
+                if (body.Length > 0) {
+                    macros.Add(new(define.Groups[1].Value, body));
+                }
+            }
+        }
+
+        return macros;
+    }
+
+    /// <summary>C's text without its comments, those in a string or a character left as they are.</summary>
+    static string WithoutComments(string text) {
+        var builder = new StringBuilder(text.Length);
+        for (var i = 0; i < text.Length; i++) {
+            if (text[i] is '"' or '\'') {
+                var quote = text[i];
+                var end = i + 1;
+                while (end < text.Length && text[end] != quote) {
+                    end += text[end] == '\\' ? 2 : 1;
+                }
+
+                end = Math.Min(end, text.Length - 1);
+                builder.Append(text, i, end - i + 1);
+                i = end;
+            } else if (text[i] == '/' && i + 1 < text.Length && text[i + 1] == '/') {
+                break;
+            } else if (text[i] == '/' && i + 1 < text.Length && text[i + 1] == '*') {
+                var close = text.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                builder.Append(' ');
+                if (close < 0) {
+                    break;
+                }
+
+                i = close + 1;
+            } else {
+                builder.Append(text[i]);
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>A macro's body that is a string, or several, as Sable writes it; null for one that is not, or holds what Sable's cannot.</summary>
+    static string? SableString(string body) {
+        if (!StringLiterals().IsMatch(body)) {
+            return null;
+        }
+
+        var text = new StringBuilder("\"");
+        foreach (Match literal in Regex.Matches(body, @"""((?:[^""\\\n]|\\.)*)""")) {
+            var c = literal.Groups[1].Value;
+            for (var i = 0; i < c.Length; i++) {
+                if (c[i] != '\\') {
+                    text.Append(c[i]);
+                    continue;
+                }
+
+                var escape = c[++i];
+                switch (escape) {
+                    case 'n' or 't' or 'r' or '\\' or '"':
+                        text.Append('\\').Append(escape);
+                        break;
+                    case '\'':
+                        text.Append('\'');
+                        break;
+                    case 'x' or >= '0' and <= '7': {
+                        // A byte of ASCII, '\x41' or '\101'; another is a byte of UTF-8 alone, which no String holds.
+                        var digits = escape == 'x' ? new string(c[(i + 1)..].TakeWhile(char.IsAsciiHexDigit).ToArray()) : new string(c[i..].TakeWhile(static d => d is >= '0' and <= '7').Take(3).ToArray());
+                        var value = escape == 'x' ? int.Parse(digits.Length == 0 ? "-" : digits, NumberStyles.HexNumber, CultureInfo.InvariantCulture) : Convert.ToInt32(digits, 8);
+                        if (value >= 0x80) {
+                            return null;
+                        }
+
+                        text.Append(CultureInfo.InvariantCulture, $"\\u{{{value:X}}}");
+                        i += escape == 'x' ? digits.Length : digits.Length - 1;
+                        break;
+                    }
+                    default:
+                        return null;
+                }
+            }
+        }
+
+        return text.Append('"').ToString();
+    }
+
+    /// <summary>
+    ///     Whether a macro's body may be an expression, for clang to work out:
+    ///     not a statement, an attribute, a storage class or what would end the
+    ///     declaration it is put in.
+    /// </summary>
+    static bool MayBeExpression(string body) {
+        if (body.IndexOfAny([';', '{', '}', '#']) >= 0 || body.Contains("__attribute__", StringComparison.Ordinal) || body.Contains("__declspec", StringComparison.Ordinal)) {
+            return false;
+        }
+
+        var depth = 0;
+        foreach (var c in body) {
+            depth += c switch { '(' or '[' => 1, ')' or ']' => -1, _ => 0 };
+            if (depth < 0) {
+                return false;
+            }
+        }
+
+        var first = Regex.Match(body, @"^[A-Za-z_]\w*").Value;
+        return depth == 0 && first is not ("extern" or "static" or "inline" or "__inline" or "__inline__" or "typedef" or "struct" or "union" or "enum"
+            or "const" or "volatile" or "register" or "_Pragma" or "__pragma" or "__extension__" or "_Noreturn" or "_Alignas" or "alignas" or "_Static_assert" or "static_assert");
+    }
+
+    /// <summary>
+    ///     What clang makes of each macro that is neither a literal nor a
+    ///     string: each is put in a declaration of its own, its type the
+    ///     macro's, and in an enum, the halves of its bits; one that is no
+    ///     constant has no value, and one that is no expression is not there.
+    /// </summary>
+    static Dictionary<string, Probed> Probe(List<Macro> macros, string unit, IReadOnlyList<string> arguments) {
+        var probed = new Dictionary<string, Probed>(StringComparer.Ordinal);
+        var candidates = macros.Where(static m => !IntegerLiteral().IsMatch(m.Body) && !StringLiterals().IsMatch(m.Body) && MayBeExpression(m.Body))
+            .DistinctBy(static m => m.Name).ToList();
+        if (candidates.Count == 0) {
+            return probed;
+        }
+
+        var directory = Directory.CreateTempSubdirectory("sable-bindgen-");
+        try {
+            var probe = new StringBuilder();
+            probe.Append(CultureInfo.InvariantCulture, $"#include \"{Path.GetFullPath(unit).Replace('\\', '/')}\"\n");
+            for (var i = 0; i < candidates.Count; i++) {
+                var name = candidates[i].Name;
+                var floating = $"_Generic(({name}), float: ({name}), double: ({name}), long double: ({name}), default: 0.0)";
+                probe.Append(CultureInfo.InvariantCulture, $"static __auto_type __sable_probe_{i} = ({name}); ");
+                probe.Append(CultureInfo.InvariantCulture, $"enum {{ __sable_probe_{i}_h = (int)(((unsigned long long)({name})) >> 32), __sable_probe_{i}_l = (int)(((unsigned long long)({name})) & 0xFFFFFFFFu), ");
+                probe.Append(CultureInfo.InvariantCulture, $"__sable_probe_{i}_f = __builtin_isinf_sign({floating}) * 2 + __builtin_isnan({floating}) }};\n");
+            }
+
+            var file = Path.Combine(directory.FullName, "probe.c");
+            File.WriteAllText(file, probe.ToString());
+
+            // Errors are expected: they are the macros that are no constants.
+            var (output, _, _) = Clang([..arguments, "-Xclang", "-ast-dump=json", "-Xclang", "-ast-dump-filter=__sable_probe_", "-fsyntax-only", "-ferror-limit=0", "-Wno-everything", file]);
+            var declarations = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
+            var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(output), new JsonReaderOptions { AllowMultipleValues = true, MaxDepth = 4096 });
+            while (reader.Read()) {
+                if (JsonNode.Parse(ref reader) is JsonObject node && node["name"]?.GetValue<string>() is { } named) {
+                    declarations[named] = node;
+                }
+            }
+
+            for (var i = 0; i < candidates.Count; i++) {
+                if (declarations.GetValueOrDefault($"__sable_probe_{i}") is not { } declaration || declaration["isInvalid"] is not null
+                    || declaration["type"] is not JsonObject type || type["qualType"]?.GetValue<string>() is null or "__auto_type") {
+                    continue;
+                }
+
+                string? Value(string part) => declarations.GetValueOrDefault($"__sable_probe_{i}_{part}") is { } constant ? FirstValue(constant) : null;
+                var (high, low) = (Value("h"), Value("l"));
+                ulong? bits = high is null || low is null
+                    ? null
+                    : ((ulong)(uint)int.Parse(high, CultureInfo.InvariantCulture) << 32) | (uint)int.Parse(low, CultureInfo.InvariantCulture);
+                probed[candidates[i].Name] = new(type, bits, Value("f") is { } floating ? int.Parse(floating, CultureInfo.InvariantCulture) : 0);
+            }
+        } finally {
+            directory.Delete(true);
+        }
+
+        return probed;
+    }
+
+    /// <summary>C's integer types, as clang spells them: whether each is signed.</summary>
+    static bool? Signed(string spelled) => spelled switch {
+        "char" or "signed char" or "short" or "int" or "long" or "long long" => true,
+        "unsigned char" or "unsigned short" or "unsigned int" or "unsigned long" or "unsigned long long" or "_Bool" or "bool" => false,
+        _ when spelled.StartsWith("enum ", StringComparison.Ordinal) => true,
+        _ => null,
+    };
+
+    /// <summary>
+    ///     The constant of a macro clang worked out: its Sable type and value;
+    ///     a reason where it is a constant Sable cannot have; null where it is
+    ///     no constant at all (a function, a type).
+    /// </summary>
+    static (string Type, string Value)? MacroConstant(Probed probed, out string? reason) {
+        reason = null;
+        var spelled = Strip(probed.Type["desugaredQualType"]?.GetValue<string>() ?? probed.Type["qualType"]!.GetValue<string>());
+        if (Signed(spelled) is not { } signed) {
+            if (spelled.Contains('(')) {
+                return null; // a function
+            }
+
+            reason = $"its value is {(spelled.EndsWith(']') ? "an array" : $"a '{spelled}'")}";
+            return null;
+        }
+
+        if (probed.Bits is not { } bits) {
+            reason = "its value is not a constant";
+            return null;
+        }
+
+        // An integer is Int, as a literal's is, where it fits; past that, unsigned long long's own type.
+        if (signed || bits <= long.MaxValue) {
+            return ("Int", ((long)bits).ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (spelled == "unsigned long long") {
+            return ("CUnsignedLongLong", bits.ToString(CultureInfo.InvariantCulture));
+        }
+
+        reason = $"its value, {bits}, is past Int's, and '{spelled}' is as wide as each platform makes it";
+        return null;
+    }
+}

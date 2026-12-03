@@ -6,7 +6,8 @@ public sealed class BindgenCommand : Command {
     public override string Summary => "generate Sable declarations (@extern functions, structs, constants) from a C header";
 
     public override string Usage => """
-        usage: sable bindgen [--objc] <header.h>... [-o <file.sb>] [--module <name>] [-- <clang arguments>]
+        usage: sable bindgen [--objc] <header.h>... [-o <file.sb>] [--module <name>] [--bind-from <dir>]...
+                             [--dynamic <Table>] [--internal] [-- <clang arguments>]
                sable bindgen --cpp <header>... [-o <file.sb>] [--shim <file.cpp>] [--module <name>]
                              [--bind <name,...>] [-- <clang arguments>]
 
@@ -14,6 +15,11 @@ public sealed class BindgenCommand : Command {
           --module <name>    the module they are in (default: from the last header's name: my_lib.h is MyLib)
           --objc             the headers are Objective-C's (Metal, AppKit, UIKit): their classes and
                              protocols are bound too, each message a method that sends it
+          --bind-from <dir>  bind too what the headers include from there: an umbrella header's
+                             (SDL3/SDL.h, with --bind-from <include>/SDL3)
+          --dynamic <Table>  for a library opened as the program runs: no @extern function, but a
+                             struct Table of every function, made from a DynamicLibrary
+          --internal         the declarations are the module's own, not public
           what follows '--' is passed to clang as it reads the header: -I <dir>, -D <name>=<value>
 
         C's types are Sable.Interop's: CInt, CLong, RawPtr, CFunction. A function that takes a
@@ -21,7 +27,8 @@ public sealed class BindgenCommand : Command {
         its storage with a property for each member; bit-fields are the units C packs them in,
         with a property each. An enum named ...FlagBits... is a @flags enum, and its ...Flags
         typedef an alias of it; another enum is a struct of its integer. A typedef of a pointer
-        to a struct the header never defines is a handle of its own. A struct starting with
+        to a struct the header never defines is a handle of its own. A #define is a constant: of
+        an integer literal, of a string, or of what clang works out of it (SDL_UINT64_C(0x20)). A struct starting with
         sType and pNext is Chainable. Each ...Get<Handle>ProcAddr(handle, name) has a
         <Handle>Dispatch table of the functions it loads. A typedef T of a pointer to a table of
         functions each given 'T *' first (JNI's JNIEnv) makes 'T *' a type T with a method of
@@ -44,6 +51,9 @@ public sealed class BindgenCommand : Command {
         string? shim = null;
         var cpp = false;
         var objc = false;
+        var internalOnly = false;
+        string? dynamic = null;
+        var bindFrom = new List<string>();
         var headers = new List<string>();
         var bind = new List<string>();
         var clang = new List<string>();
@@ -57,6 +67,9 @@ public sealed class BindgenCommand : Command {
                 case "--module" when i + 1 < arguments.Count: module = arguments[++i]; break;
                 case "--cpp": cpp = true; break;
                 case "--objc": objc = true; break;
+                case "--internal": internalOnly = true; break;
+                case "--dynamic" when i + 1 < arguments.Count: dynamic = arguments[++i]; break;
+                case "--bind-from" when i + 1 < arguments.Count: bindFrom.Add(arguments[++i]); break;
                 case "--shim" when i + 1 < arguments.Count: shim = arguments[++i]; break;
                 case "--bind" when i + 1 < arguments.Count: bind.AddRange(arguments[++i].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)); break;
                 default:
@@ -71,7 +84,7 @@ public sealed class BindgenCommand : Command {
         }
 
         if (cpp) {
-            return headers.Count == 0 || objc ? BadUsage() : RunCpp(headers, output, shim, module, bind, clang);
+            return headers.Count == 0 || objc || internalOnly || dynamic is not null || bindFrom.Count > 0 ? BadUsage() : RunCpp(headers, output, shim, module, bind, clang);
         }
 
         if (header is null || shim is not null || bind.Count > 0) {
@@ -80,7 +93,7 @@ public sealed class BindgenCommand : Command {
 
         string text;
         try {
-            text = Bindgen.Generate(headers, module ?? Bindgen.ModuleNameFor(headers[^1]), clang, objc);
+            text = Bindgen.Generate(headers, module ?? Bindgen.ModuleNameFor(headers[^1]), clang, objc, new() { BindFrom = bindFrom, Dynamic = dynamic, Internal = internalOnly });
         } catch (BindgenException e) {
             Console.Error.WriteLine($"error: {e.Message}");
             return 1;

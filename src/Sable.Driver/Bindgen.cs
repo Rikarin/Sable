@@ -11,6 +11,25 @@ namespace Sable.Driver;
 /// <summary>A C header that could not be read: clang's errors, or no clang.</summary>
 public sealed class BindgenException(string message) : Exception(message);
 
+/// <summary>How <see cref="Bindgen" /> binds, beyond the headers: <c>sable bindgen</c>'s flags.</summary>
+public sealed record BindgenOptions {
+    /// <summary>
+    ///     Directories whose headers are bound too where the headers given
+    ///     include them (<c>--bind-from</c>): an umbrella's, SDL's <c>SDL.h</c>.
+    /// </summary>
+    public IReadOnlyList<string> BindFrom { get; init; } = [];
+
+    /// <summary>
+    ///     The name of a table of every function, looked up in a library opened
+    ///     as the program runs (<c>--dynamic</c>), in place of <c>@extern</c>
+    ///     functions linked with it.
+    /// </summary>
+    public string? Dynamic { get; init; }
+
+    /// <summary>The declarations are the module's own, not public (<c>--internal</c>).</summary>
+    public bool Internal { get; init; }
+}
+
 /// <summary>
 ///     <c>sable bindgen</c> (docs/05 §5.1): Sable declarations for what a C
 ///     header declares — <c>@extern("c")</c> functions, structs, unions,
@@ -22,7 +41,8 @@ public sealed class BindgenException(string message) : Exception(message);
 ///         The header is read by clang itself (<c>-ast-dump=json</c>), so what
 ///         is bound is what C sees after the preprocessor and every typedef,
 ///         not a guess from the text. Only the header's own declarations are
-///         bound, not those of the headers it includes.
+///         bound, not those of the headers it includes, but for those in a
+///         directory named to bind from.
 ///     </para>
 ///     <para>
 ///         What crosses to C is what the compiler can pass (SYNTAX.md §24):
@@ -82,6 +102,16 @@ public sealed class BindgenException(string message) : Exception(message);
 ///         <c>(*env)-&gt;FindClass(env, name)</c>.
 ///     </para>
 ///     <para>
+///         A <c>#define</c> is a constant: of an integer literal, of a string,
+///         of another constant's name, or of what clang works out of an
+///         expression, each macro put in a declaration of its own
+///         (<c>SDL_UINT64_C(0x20)</c>). <see cref="BindgenOptions" /> binds
+///         too what the headers include from a directory (an umbrella's), a
+///         library opened as the program runs as a table of its functions
+///         made from a <c>DynamicLibrary</c>, and the declarations as the
+///         module's own.
+///     </para>
+///     <para>
 ///         Several headers are bound as one module, their types shared: the
 ///         NDK's <c>android/native_window_jni.h</c> with <c>jni.h</c>. With
 ///         <c>objc</c> they are Objective-C's: each class and protocol is a
@@ -110,7 +140,8 @@ public static partial class Bindgen {
     ///     the NDK's <c>android/native_window_jni.h</c>, which uses them).
     /// </summary>
     /// <param name="objc">The headers are Objective-C's: their classes and protocols are bound too.</param>
-    public static string Generate(IReadOnlyList<string> headers, string module, IReadOnlyList<string> clangArguments, bool objc) {
+    public static string Generate(IReadOnlyList<string> headers, string module, IReadOnlyList<string> clangArguments, bool objc, BindgenOptions? options = null) {
+        options ??= new();
         foreach (var header in headers) {
             if (!File.Exists(header)) {
                 throw new BindgenException($"no such file '{header}'");
@@ -126,39 +157,95 @@ public static partial class Bindgen {
                 File.WriteAllText(unit, string.Concat(headers.Select(static h => $"#include \"{Path.GetFullPath(h).Replace('\\', '/')}\"\n")));
             }
 
-            List<string> arguments = ["-Xclang", "-ast-dump=json", "-fsyntax-only", "-x", objc ? "objective-c" : "c"];
+            List<string> language = ["-x", objc ? "objective-c" : "c"];
 
             // Objective-C is Apple's: clang reads it for Windows' target as for
             // none (clang 23 crashes dumping it), and the headers are Apple's.
             if (objc && !OperatingSystem.IsMacOS() && !clangArguments.Any(static a => a.StartsWith("--target", StringComparison.Ordinal) || a == "-target")) {
-                arguments.Add("--target=arm64-apple-macosx14");
+                language.Add("--target=arm64-apple-macosx14");
             }
 
-            var start = new ProcessStartInfo(NativeBuild.CompilerPath) { RedirectStandardOutput = true, RedirectStandardError = true };
-            foreach (var argument in (string[])[..arguments, ..clangArguments, unit]) {
-                start.ArgumentList.Add(argument);
-            }
-
-            NativeBuild.LogCommand(start.FileName, [..start.ArgumentList]);
-            string json;
-            try {
-                using var process = Process.Start(start) ?? throw new BindgenException($"could not run '{NativeBuild.CompilerPath}'");
-                var errors = process.StandardError.ReadToEndAsync();
-                json = process.StandardOutput.ReadToEnd();
-                process.WaitForExit();
-                if (process.ExitCode != 0) {
-                    throw new BindgenException($"clang could not read '{string.Join("', '", headers)}':\n{errors.Result.TrimEnd()}");
-                }
-            } catch (System.ComponentModel.Win32Exception) {
-                throw new BindgenException($"cannot run '{NativeBuild.CompilerPath}', which reads the header; set CC to a clang");
+            // Which headers it includes, in order, where some of theirs are bound too ('-H').
+            var (json, errors, exitCode) = Clang(["-Xclang", "-ast-dump=json", "-fsyntax-only", ..options.BindFrom.Count > 0 ? ["-H"] : (string[])[], ..language, ..clangArguments, unit]);
+            if (exitCode != 0) {
+                throw new BindgenException($"clang could not read '{string.Join("', '", headers)}':\n{string.Join("\n", errors.Split('\n').Where(static l => !l.StartsWith('.'))).TrimEnd()}");
             }
 
             var root = JsonNode.Parse(json, documentOptions: new() { MaxDepth = 4096 })!.AsObject();
             var sources = headers.Select(static h => new Source(Path.GetFullPath(h), File.ReadAllText(h))).ToList();
-            return FromAst(root, sources, umbrella is not null, string.Join(", ", headers.Select(Path.GetFileName)), module);
+            foreach (var included in Included(errors, options.BindFrom)) {
+                if (!sources.Exists(s => SamePath(s.Path, included))) {
+                    sources.Add(new Source(included, File.ReadAllText(included)));
+                }
+            }
+
+            // The macros of what the headers include before their own.
+            var macros = Macros([..sources.Skip(headers.Count), ..sources.Take(headers.Count)]);
+            var probed = Probe(macros, unit, [..language, ..clangArguments]);
+            return FromAst(root, sources, umbrella is not null, string.Join(", ", headers.Select(Path.GetFileName)), module, macros, probed, options);
         } finally {
             umbrella?.Delete(true);
         }
+    }
+
+    /// <summary>What clang writes, and its errors, given <paramref name="arguments" />.</summary>
+    static (string Output, string Errors, int ExitCode) Clang(IEnumerable<string> arguments) {
+        var start = new ProcessStartInfo(NativeBuild.CompilerPath) { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var argument in arguments) {
+            start.ArgumentList.Add(argument);
+        }
+
+        NativeBuild.LogCommand(start.FileName, [..start.ArgumentList]);
+        try {
+            using var process = Process.Start(start) ?? throw new BindgenException($"could not run '{NativeBuild.CompilerPath}'");
+            var errors = process.StandardError.ReadToEndAsync();
+            var output = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            return (output, errors.Result, process.ExitCode);
+        } catch (System.ComponentModel.Win32Exception) {
+            throw new BindgenException($"cannot run '{NativeBuild.CompilerPath}', which reads the header; set CC to a clang");
+        }
+    }
+
+    static bool SamePath(string a, string b) =>
+        string.Equals(a, b, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    /// <summary>
+    ///     The headers clang's <c>-H</c> says were included that are in one of
+    ///     <paramref name="directories" />, each after those it includes, as
+    ///     clang finishes reading them: a macro naming another's is after it.
+    /// </summary>
+    static List<string> Included(string listing, IReadOnlyList<string> directories) {
+        var roots = directories.Select(static d => Path.TrimEndingDirectorySeparator(Path.GetFullPath(d)) + Path.DirectorySeparatorChar).ToList();
+        var found = new List<string>();
+        var open = new Stack<(int Depth, string Path)>();
+
+        void Finish(string path) {
+            if (roots.Exists(r => path.StartsWith(r, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                && !found.Exists(f => SamePath(f, path)) && File.Exists(path)) {
+                found.Add(path);
+            }
+        }
+
+        foreach (var line in listing.Split('\n')) {
+            var trimmed = line.TrimEnd('\r');
+            var dots = trimmed.TakeWhile(static c => c == '.').Count();
+            if (dots == 0 || dots >= trimmed.Length || trimmed[dots] != ' ') {
+                continue;
+            }
+
+            while (open.Count > 0 && open.Peek().Depth >= dots) {
+                Finish(open.Pop().Path);
+            }
+
+            open.Push((dots, FullPath(trimmed[(dots + 1)..].Replace(@"\\", @"\", StringComparison.Ordinal))));
+        }
+
+        while (open.Count > 0) {
+            Finish(open.Pop().Path);
+        }
+
+        return found;
     }
 
     /// <summary>A header bound: its full path and its text.</summary>
@@ -180,8 +267,11 @@ public static partial class Bindgen {
         return name.Length == 0 || !char.IsAsciiLetter(name[0]) ? "C" + name : name;
     }
 
-    [GeneratedRegex(@"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+\(?(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\)?[ \t]*(?://.*|/\*.*\*/)?$", RegexOptions.Multiline)]
-    private static partial Regex IntegerMacro();
+    [GeneratedRegex(@"^\(?([A-Za-z_]\w*)\)?$")]
+    private static partial Regex OtherName();
+
+    [GeneratedRegex(@"^public ", RegexOptions.Multiline)]
+    private static partial Regex TopLevelPublic();
 
     /// <summary>A handle C passes to its functions to say which object: <c>VK_DEFINE_HANDLE(VkDevice)</c>.</summary>
     [GeneratedRegex(@"\b[A-Z][A-Z0-9]*_DEFINE_HANDLE\((\w+)\)")]
@@ -265,7 +355,7 @@ public static partial class Bindgen {
     /// <summary>A function bound: for the dispatch tables.</summary>
     sealed record BoundFunction(string Name, string SableName, List<(string Name, string Type)> Parameters, string? Result, string? FirstType);
 
-    static string FromAst(JsonObject root, List<Source> sources, bool several, string headerName, string module) {
+    static string FromAst(JsonObject root, List<Source> sources, bool several, string headerName, string module, List<Macro> macros, Dictionary<string, Probed> probed, BindgenOptions options) {
         var context = new Context();
         var headerText = string.Join("\n", sources.Select(static s => s.Text));
         var all = root["inner"]?.AsArray().OfType<JsonObject>().ToList() ?? [];
@@ -477,8 +567,13 @@ public static partial class Bindgen {
             }
         } while (changed);
 
+        // Which types pointers name is known once which structs are bound is: what is mapped from
+        // here on, interfaces' and function pointers' typedefs too, names them.
+        context.Opaque.Clear();
+
         // The enums, whose constants chained structs' 'sType' defaults are.
         var constants = new StringBuilder();
+        var constantTypes = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < own.Count; i++) {
             var node = own[i];
             if (Kind(node) != "EnumDecl") {
@@ -503,6 +598,7 @@ public static partial class Bindgen {
             if (!context.Enums.TryGetValue(id, out var name)) {
                 foreach (var (constant, value) in values.Where(v => bound.Add(v.Name))) {
                     constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(constant)}: CInt = {value}\n");
+                    constantTypes[constant] = "CInt";
                 }
 
                 continue;
@@ -595,8 +691,6 @@ public static partial class Bindgen {
             }
         }
 
-        // Which types pointers name is known once which structs are bound is.
-        context.Opaque.Clear();
         var chained = false;
 
         // WebGPU's chains: a header of two fields, the next header and an enum saying what follows it
@@ -719,17 +813,41 @@ public static partial class Bindgen {
             }
         }
 
-        // The constants: those of anonymous enums, then the header's integer #defines.
-        foreach (Match macro in IntegerMacro().Matches(headerText)) {
-            var name = macro.Groups[1].Value;
-            var text = macro.Groups[2].Value;
-            var negative = text.StartsWith('-');
-            var digits = negative ? text[1..] : text;
-            var parsed = digits.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
-                ? long.TryParse(digits[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var hex) ? hex : (long?)null
-                : long.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var decimalValue) ? decimalValue : null;
-            if (parsed is { } value && bound.Add(name)) {
-                constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(name)}: Int = {(negative ? -value : value)}\n");
+        // The constants: those of anonymous enums, then the header's #defines: a literal integer, a
+        // string, and what clang works out of the others ('SDL_UINT64_C(0x20)').
+        foreach (var macro in macros) {
+            if (bound.Contains(macro.Name)) {
+                continue;
+            }
+
+            if (IntegerLiteral().Match(macro.Body) is { Success: true } literal) {
+                var text = literal.Groups[1].Value;
+                var negative = text.StartsWith('-');
+                var digits = negative ? text[1..] : text;
+                var parsed = digits.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                    ? long.TryParse(digits[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var hex) ? hex : (long?)null
+                    : long.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var decimalValue) ? decimalValue : null;
+                if (parsed is { } value && bound.Add(macro.Name)) {
+                    constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(macro.Name)}: Int = {(negative ? -value : value)}\n");
+                    constantTypes[macro.Name] = "Int";
+                }
+            } else if (SableString(macro.Body) is { } text) {
+                bound.Add(macro.Name);
+                constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(macro.Name)}: String = {text}\n");
+                constantTypes[macro.Name] = "String";
+            } else if (OtherName().Match(macro.Body) is { Success: true } other && constantTypes.TryGetValue(other.Groups[1].Value, out var otherType)) {
+                // Another name of a constant bound before it.
+                bound.Add(macro.Name);
+                constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(macro.Name)}: {otherType} = {Identifier(other.Groups[1].Value)}\n");
+                constantTypes[macro.Name] = otherType;
+            } else if (probed.TryGetValue(macro.Name, out var value)) {
+                bound.Add(macro.Name);
+                if (MacroConstant(value, out var reason) is var (type, expression)) {
+                    constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(macro.Name)}: {type} = {expression}\n");
+                    constantTypes[macro.Name] = type;
+                } else if (reason is not null) {
+                    skipped.Add($"macro {macro.Name}: {reason}");
+                }
             }
         }
 
@@ -797,13 +915,26 @@ public static partial class Bindgen {
                 continue;
             }
 
+            // A library opened as the program runs has no function to link with: each is its table's.
             var sableName = Identifier(name);
-            body.Append('\n');
-            body.Append(sableName == name ? "@extern(\"c\")\n" : $"@extern(\"c\", \"{name}\")\n");
-            body.Append(CultureInfo.InvariantCulture, $"public {(pointers ? "unsafe " : "")}fn {sableName}({declaration}){(result is null ? "" : $" -> {result}")}\n");
+            if (options.Dynamic is not null && variadic) {
+                skipped.Add($"fn {name}: it takes variable arguments (...), which a function looked up as the program runs cannot");
+                continue;
+            }
+
+            if (options.Dynamic is null) {
+                body.Append('\n');
+                body.Append(sableName == name ? "@extern(\"c\")\n" : $"@extern(\"c\", \"{name}\")\n");
+                body.Append(CultureInfo.InvariantCulture, $"public {(pointers ? "unsafe " : "")}fn {sableName}({declaration}){(result is null ? "" : $" -> {result}")}\n");
+            }
+
             if (!variadic) {
                 functions.Add(new(name, sableName, list, result, list.Count > 0 ? list[0].Type : null));
             }
+        }
+
+        if (options.Dynamic is { } libraryTable) {
+            Library(body, Identifier(libraryTable), functions);
         }
 
         Dispatch(body, functions, handles.Where(dispatchable.Contains).Select(Identifier).ToList());
@@ -822,7 +953,8 @@ public static partial class Bindgen {
             }
         }
 
-        return output.ToString();
+        // The module's own: each declaration, which alone starts a line, without 'public'.
+        return options.Internal ? TopLevelPublic().Replace(output.ToString(), "") : output.ToString();
     }
 
     /// <summary>
@@ -1094,6 +1226,37 @@ public static partial class Bindgen {
     }
 
     /// <summary>
+    ///     A library's table (<c>--dynamic</c>): each of its functions, looked up
+    ///     by name in a <c>DynamicLibrary</c>, which it keeps open, as the table
+    ///     is made; a method of each calls it.
+    /// </summary>
+    static void Library(StringBuilder body, string table, List<BoundFunction> functions) {
+        body.Append(CultureInfo.InvariantCulture, $"\n/// The library's functions, as a library opened as the program runs has them, each made a\n/// function value once: none where it has none. A method of each calls it.\npublic struct {table} {{\n");
+        foreach (var function in functions) {
+            body.Append(CultureInfo.InvariantCulture, $"    public var PFN_{function.Name}: ({FunctionType(function)})?\n");
+        }
+
+        body.Append("\n    /// Each function 'library' has, which keeps it open while the table is.\n    public unsafe init(_ library: DynamicLibrary) {\n");
+        foreach (var function in functions) {
+            body.Append(CultureInfo.InvariantCulture, $"        PFN_{function.Name} = library.symbol(\"{function.Name}\")\n");
+        }
+
+        body.Append("    }\n");
+        Methods(body, functions);
+        body.Append("}\n");
+    }
+
+    /// <summary>A table's method of each function: it calls the function the table found, which must be there.</summary>
+    static void Methods(StringBuilder body, List<BoundFunction> functions) {
+        foreach (var function in functions) {
+            var parameters = string.Join(", ", function.Parameters.Select(static p => $"_ {p.Name}: {p.Type}"));
+            var arguments = string.Join(", ", function.Parameters.Select(static p => p.Name));
+            body.Append(CultureInfo.InvariantCulture, $"\n    public unsafe fn {function.SableName}({parameters}){(function.Result is null ? "" : $" -> {function.Result}")} {{\n");
+            body.Append(CultureInfo.InvariantCulture, $"        {(function.Result is null ? "" : "return ")}PFN_{function.Name}!({arguments})\n    }}\n");
+        }
+    }
+
+    /// <summary>
     ///     The dispatch tables: for each loader <c>…Get&lt;H&gt;ProcAddr(H, name)</c>,
     ///     a struct <c>&lt;H&gt;Dispatch</c> of the functions of H, loaded as it is made.
     /// </summary>
@@ -1151,13 +1314,7 @@ public static partial class Bindgen {
                     }
 
                 """);
-            foreach (var function in members) {
-                var parameters = string.Join(", ", function.Parameters.Select(static p => $"_ {p.Name}: {p.Type}"));
-                var arguments = string.Join(", ", function.Parameters.Select(static p => p.Name));
-                body.Append(CultureInfo.InvariantCulture, $"\n    public unsafe fn {function.SableName}({parameters}){(function.Result is null ? "" : $" -> {function.Result}")} {{\n");
-                body.Append(CultureInfo.InvariantCulture, $"        {(function.Result is null ? "" : "return ")}PFN_{function.Name}!({arguments})\n    }}\n");
-            }
-
+            Methods(body, members);
             body.Append("}\n");
         }
     }

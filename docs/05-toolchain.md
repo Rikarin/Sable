@@ -323,8 +323,16 @@ UIKit): each class and protocol is a struct of an object's pointer with a
 method of each message it takes, its superclasses', protocols' and
 categories' too, labelled by the selector (`add:to:` is `add(_:to:)`) and sent
 through `objc_msgSend` declared of the message's C type (`objc_msgSend_stret`
-on x86-64 for a struct returned in memory). What cannot cross (`va_list`, a
-block) is listed in a comment. `sable bindgen --cpp` binds C++ headers
+on x86-64 for a struct returned in memory). A `#define` is a constant: of an
+integer literal, of a string, of another constant's name, or of what clang
+works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`).
+`--bind-from <dir>` binds too what the headers include from a directory, so
+that an umbrella of nothing but includes (SDL's `SDL.h`) binds its library;
+`--dynamic <Table>`, for a library opened as the program runs, writes no
+`@extern` function but a struct `Table` of every function, looked up in a
+`DynamicLibrary` as it is made; `--internal` makes the declarations the
+module's own. What cannot cross (`va_list`, a block, a macro of a type Sable
+has no constant of) is listed in a comment. `sable bindgen --cpp` binds C++ headers
 the same way, through a C++ shim it writes beside the module (docs/06,
 "Calling C++"). `sable toolchain` installs
 toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded

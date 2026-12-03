@@ -325,7 +325,7 @@ public abstract class HarnessCommand : Command {
     ///     again for each, as here.
     /// </summary>
     static int ExecuteOnDevice(NativeTarget target, string executable, IReadOnlyList<string> arguments) {
-        var oneProcess = target.Platform is NativePlatform.IOS or NativePlatform.Wasi;
+        var oneProcess = target.Platform is NativePlatform.IOS or NativePlatform.Wasi or NativePlatform.Browser;
         IReadOnlyList<string> passed = oneProcess && !arguments.Contains("--in-process") ? [..arguments, "--in-process"] : arguments;
         if (DeviceRun.Run(target, executable, passed, null, capture: false, out var error) is not { } outcome) {
             Console.Error.WriteLine($"sable: {error}");

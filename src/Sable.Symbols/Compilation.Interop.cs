@@ -22,6 +22,18 @@ namespace Sable.Symbols;
 ///         the same fields (LlvmEmitter's C calling convention). A string, a class, an
 ///         optional or a closure is not, and is S3224.
 ///     </para>
+///     <para>
+///         On WebAssembly the module's host is the other side as well:
+///         <c>@extern("js", "env.requestFrame")</c> declares a function the
+///         host gives the module, an import from its module <c>env</c> by the
+///         name <c>requestFrame</c> (<c>env</c> when only the name is
+///         written), which the program calls as it calls C's. Its symbol is
+///         the two, <c>env.requestFrame</c>, which no C name can be.
+///         <c>@export("js", "frame")</c> is <c>@export("c", "frame")</c>
+///         said of the page: on WebAssembly every <c>@export</c> function is
+///         an export of the module, which the host calls by its name. What
+///         crosses is what crosses to C. Either is for WebAssembly alone.
+///     </para>
 /// </remarks>
 public sealed partial class Compilation {
     /// <summary>Reads the function's <c>@extern</c> and <c>@export</c>, reporting what is wrong with them (S3223).</summary>
@@ -126,19 +138,57 @@ public sealed partial class Compilation {
                 return null;
         }
 
-        if (language is not null && language != "c") {
+        if (language is not null && language != "c" && language != "js") {
             ReportDeclaration(ErrorCode.ERR_MalformedForeign, attribute.Span,
-                $"Sable calls and is called by C alone: \"{language}\" is not a language it knows (SYNTAX.md §24)");
+                $"Sable calls and is called by C, and on WebAssembly by JavaScript: \"{language}\" is not a language it knows (SYNTAX.md §24)");
             return null;
         }
 
         name ??= functionName;
+        if (language == "js") {
+            return JavaScriptNameOf(attribute, exporting, name);
+        }
+
         if (!IsCIdentifier(name)) {
             ReportDeclaration(ErrorCode.ERR_MalformedForeign, attribute.Span, $"'{name}' is not a name C can give a function or a variable");
             return null;
         }
 
         return name;
+    }
+
+    /// <summary>
+    ///     What <c>@extern("js")</c> and <c>@export("js")</c> name: an import's
+    ///     module and name, <c>env.requestFrame</c> (<c>env</c> when the module
+    ///     is not written), or an export's name. Null, having reported why,
+    ///     when the target is not WebAssembly, whose host alone has them.
+    /// </summary>
+    string? JavaScriptNameOf(AttributeSyntax attribute, bool exporting, string name) {
+        var target = SyntaxTrees is [{ } first, ..] ? first.Options : ParseOptions.Default;
+        if (target.TargetArch != "wasm32") {
+            ReportDeclaration(ErrorCode.ERR_MalformedForeign, attribute.Span,
+                $"JavaScript calls and is called by a WebAssembly module: build for wasm32-browser, or put it under '#if arch(wasm32)' (this is for {target.TargetOs} on {target.TargetArch})");
+            return null;
+        }
+
+        if (exporting) {
+            if (!IsCIdentifier(name)) {
+                ReportDeclaration(ErrorCode.ERR_MalformedForeign, attribute.Span, $"'{name}' is not a name a module can export a function by");
+                return null;
+            }
+
+            return name;
+        }
+
+        var dot = name.IndexOf('.');
+        var (module, import) = dot < 0 ? ("env", name) : (name[..dot], name[(dot + 1)..]);
+        if (!IsCIdentifier(module) || !IsCIdentifier(import)) {
+            ReportDeclaration(ErrorCode.ERR_MalformedForeign, attribute.Span,
+                $"'{name}' is not an import: it is the module and the name, '@extern(\"js\", \"env.requestFrame\")', or the name alone, from 'env'");
+            return null;
+        }
+
+        return $"{module}.{import}";
     }
 
     static bool IsCIdentifier(string name) =>
@@ -165,6 +215,7 @@ public sealed partial class Compilation {
             // 'args: CVarArg...': C's '...', after at least one fixed parameter.
             if (parameter.IsVariadic) {
                 var why = function.ForeignName is null ? "C calls an '@export' function with its parameters fixed"
+                    : function.ForeignName.Contains('.') ? "a WebAssembly import has its parameters fixed"
                     : !IsCVarArgs(parameter.Type) ? "the variadic arguments C takes are 'CVarArg...'"
                     : ReferenceEquals(parameter, function.Parameters[0]) ? "C's '...' follows at least one fixed parameter"
                     : null;

@@ -56,7 +56,8 @@ public sealed class TestCommand : HarnessCommand {
           --target <triple>  build the files' harness for a phone and run it there: arm64-apple-ios-simulator
                              on a booted simulator, in one process (as --in-process), aarch64-linux-android
                              on the device or emulator adb lists; or for WASI (wasm32-wasi,
-                             wasm32-wasip1-threads, wasm32-wasip2), run by wasmtime in one process
+                             wasm32-wasip1-threads, wasm32-wasip2), run by wasmtime in one process; or
+                             for the browser (wasm32-browser), run by Node in a page's stead, in one process
           --vectorize-report say, for each loop of the optimised harness (the library's too), whether LLVM
                              vectorised it, and if not, why not, as 'sable build --vectorize-report' does; run nothing
           --coverage         count the lines and branches of the package's code the tests run: a

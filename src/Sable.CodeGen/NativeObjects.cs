@@ -160,6 +160,10 @@ public static class NativeObjects {
                 File.Move(temporary, outputPath, overwrite: true);
             }
 
+            if (asProgram) {
+                NativeBuild.ShipBrowserLoader(outputPath, target);
+            }
+
             return new(true, output);
         } finally {
             if (temporary != outputPath) {

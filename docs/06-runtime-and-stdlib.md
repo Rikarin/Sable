@@ -19,12 +19,17 @@ Sable.Runtime/
 ├── actor.c         serial executors, actor mailboxes
 ├── reflect.c       the reflection API's native half
 ├── backtrace.c     symbolication
-└── platform/       darwin.c linux.c windows.c wasm.c
+├── platform/       darwin.c linux.c windows.c wasi.c
+└── browser/        sable.mjs: the page's side of a module built for the browser
 ```
 
 That tree is the shape aimed at; the runtime as built is `runtime/`, one
 translation unit (`sable_runtime.c` includes its parts in a fixed order), and
-its profiles are made of the parts it has:
+its profiles are made of the parts it has. WebAssembly's platform layer is
+WASI's (`platform_wasi.c`), for wasmtime and for the browser alike: a page
+answers WASI's imports with `runtime/browser/sable.mjs`, the one part of the
+runtime that is not C, written beside every module built for it (docs/05
+§5.2.16, and "Calling JavaScript" below).
 
 | Profile | Contents |
 |---|---|
@@ -4281,6 +4286,105 @@ and `Command` passes them on as they are.
 Not here: C functions with `va_list`; unions, bit-fields and arrays inside
 structs passed by value; blocks; `long double`. The interpreter calls no C
 (S7000 at compile time, a trap when run).
+
+### Calling JavaScript
+
+A program built for the browser (`wasm32-browser`, docs/05 §5.2.16) is a
+WebAssembly module whose host is the page: it calls the page's functions and
+is called back, through the same C calling convention, with nothing of
+`Sable.Interop` needed. `examples/browser-canvas`, whole but for its
+comments:
+
+```sable
+module Examples.BrowserCanvas
+
+@extern("js", "env.requestFrame")
+fn requestFrame()
+
+@extern("js", "env.present")
+unsafe fn present(_ pixels: RawPtr<U8>, _ count: I32, _ width: I32)
+
+let width = 64
+let height = 48
+var pixels: U8[>..] = U8[>..](repeating: 0, count: width * height * 4)
+var frames = 0
+
+fn paint() {
+    for y in 0..<height {
+        for x in 0..<width {
+            let at = (y * width + x) * 4
+            pixels[at] = U8.truncating((x + frames) * 4)
+            pixels[at + 1] = U8.truncating(y * 5)
+            pixels[at + 2] = U8.truncating((x + y) * 2 + frames)
+            pixels[at + 3] = 255
+        }
+    }
+
+    pixels.withPointer { start in
+        unsafe {
+            present(start, I32(pixels.count), I32(width))
+        }
+    }
+
+    frames += 1
+}
+
+@export("js", "frame")
+public fn frame(_ milliseconds: F64) {
+    paint()
+    requestFrame()
+}
+
+fn main() {
+    paint()
+    requestFrame()
+}
+```
+
+and its page, `index.html`, imports the loader the build wrote beside the
+module, gives the two functions, and starts it:
+
+```js
+import { load } from "./sable.mjs";
+
+const context = document.getElementById("canvas").getContext("2d");
+const program = await load("canvas.wasm", {
+    imports: program => ({
+        env: {
+            requestFrame: () => requestAnimationFrame(time => program.exports.frame(time)),
+            present: (pixels, count, width) => {
+                const bytes = program.bytes(pixels, count);
+                const clamped = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.length);
+                context.putImageData(new ImageData(clamped, width), 0, 0);
+            },
+        },
+    }),
+});
+program.main();
+```
+
+What holds it together:
+
+- **An address is the page's to read.** A `RawPtr` crosses as the i32 it is
+  on wasm32, an offset into the module's exported memory; `program.bytes`,
+  `floats`, `ints` and `string` read there without a copy, for as long as
+  the call lasts — the array may move once the program changes it, and the
+  memory's buffer is replaced when it grows, so a view is made afresh each
+  call, not kept. `withPointer` lends the address, as to C.
+- **The program outlives `main`.** Its globals are made by `main` and never
+  destroyed; each export the page calls enters as a C caller does
+  (`sable_foreign_enter`), on the one thread there is.
+- **What crosses is C's.** Integers, floats, `Bool` and pointers; an `Int`
+  or an `I64` is a BigInt in JavaScript, an `I32` a number. A string or an
+  object goes as bytes and an address, or as a handle the page keeps a
+  table of.
+- **Every `@export` is the module's.** On wasm32, `@export("c")` is exported
+  too: the module's host is what calls it.
+
+`BrowserTests` builds the example and runs it under Node with a stand-in for
+`requestAnimationFrame`; `InteropTests` (Sable.Symbols) checks the names.
+A binding of the DOM, WebGPU or Web Audio is a library of `@extern("js")`
+functions and the imports its loader gives (SableLang/Platform#13, #14, #16).
 
 ### Calling C++
 

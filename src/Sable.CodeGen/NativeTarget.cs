@@ -143,6 +143,7 @@ public sealed record NativeTarget {
     public static NativePlatform FamilyOf(NativePlatform platform) => platform switch {
         NativePlatform.IOS => NativePlatform.MacOS,
         NativePlatform.Android => NativePlatform.Linux,
+        NativePlatform.Browser => NativePlatform.Wasi,
         _ => platform,
     };
 
@@ -150,9 +151,10 @@ public sealed record NativeTarget {
     ///     Whether a program for it is run by something else than this
     ///     machine's system (<see cref="DeviceRun" />): iOS's (installed in a
     ///     booted simulator with <c>simctl</c>), Android's (pushed to a device
-    ///     or an emulator with <c>adb</c>) and WASI's (a module wasmtime runs).
+    ///     or an emulator with <c>adb</c>), WASI's (a module wasmtime runs)
+    ///     and the browser's (a module Node runs, standing in for the page).
     /// </summary>
-    public bool RunsOnDevice => Platform is NativePlatform.IOS or NativePlatform.Android or NativePlatform.Wasi;
+    public bool RunsOnDevice => Platform is NativePlatform.IOS or NativePlatform.Android or NativePlatform.Wasi or NativePlatform.Browser;
 
     /// <summary>The architecture, as <c>#if arch(...)</c> names it: <c>arm64</c>, <c>x86_64</c> or <c>wasm32</c>.</summary>
     public string Arch { get; }
@@ -176,7 +178,7 @@ public sealed record NativeTarget {
     ///     imports, as an engine with threads (<c>wasmtime run -W threads=y
     ///     -S threads=y</c>) gives each thread's instance.
     /// </summary>
-    public bool HasThreads => Platform != NativePlatform.Wasi || Given.ToLowerInvariant().Split('-').Skip(1).Contains("threads");
+    public bool HasThreads => Family != NativePlatform.Wasi || Platform == NativePlatform.Wasi && Given.ToLowerInvariant().Split('-').Skip(1).Contains("threads");
 
     /// <summary>
     ///     Whether the runtime can be built for it, and so an executable
@@ -185,7 +187,8 @@ public sealed record NativeTarget {
     ///     and WASI's on WebAssembly, with one thread unless it has
     ///     <see cref="HasThreads" />, no processes, and sockets only for
     ///     <c>wasm32-wasip2</c>, a component, whose wasi-libc has
-    ///     wasi:sockets' TCP (runtime/platform_wasi.c).
+    ///     wasi:sockets' TCP (runtime/platform_wasi.c). The browser's is
+    ///     WASI's too, with what the page's loader answers.
     /// </summary>
     /// <remarks>
     ///     iOS's and Android's are POSIX's, with what their systems keep from
@@ -193,7 +196,7 @@ public sealed record NativeTarget {
     ///     reported unsupported, as WASI reports what it has not.
     /// </remarks>
     public bool HasRuntime => Platform is NativePlatform.MacOS or NativePlatform.Linux or NativePlatform.Windows or NativePlatform.Wasi
-        or NativePlatform.IOS or NativePlatform.Android;
+        or NativePlatform.IOS or NativePlatform.Android or NativePlatform.Browser;
 
     /// <summary>
     ///     Where a sysroot for this target is kept for Sable to find:
@@ -235,7 +238,7 @@ public sealed record NativeTarget {
             yield break;
         }
 
-        if (Platform != NativePlatform.Wasi) {
+        if (Family != NativePlatform.Wasi) {
             yield break;
         }
 
@@ -327,7 +330,7 @@ public sealed record NativeTarget {
     /// <summary>What an executable's file name ends with on the target.</summary>
     public string ExecutableSuffix => Platform switch {
         NativePlatform.Windows => ".exe",
-        NativePlatform.Wasi => ".wasm",
+        NativePlatform.Wasi or NativePlatform.Browser => ".wasm",
         _ => "",
     };
 
@@ -354,12 +357,13 @@ public sealed record NativeTarget {
     /// </summary>
     /// <remarks>
     ///     On macOS the triple says the oldest version to build for, so it is
-    ///     given for the host too. WASI with threads is <c>-pthread</c>, which
+    ///     given for the host too. The browser's module is WASI's to clang
+    ///     (<see cref="BrowserClangTriple" />). WASI with threads is <c>-pthread</c>, which
     ///     a newer clang implies by the triple: atomics and bulk memory in
     ///     what it compiles, and a shared memory where it links.
     /// </remarks>
     public IReadOnlyList<string> ClangFlags => [
-        ..IsHost && Platform != NativePlatform.MacOS ? [] : new[] { "--target=" + Triple },
+        ..IsHost && Platform != NativePlatform.MacOS ? [] : new[] { "--target=" + (Platform == NativePlatform.Browser ? BrowserClangTriple : Triple) },
         ..Platform == NativePlatform.Windows ? new[] { "-fms-runtime-lib=dll" } : [],
         ..Platform == NativePlatform.Wasi && HasThreads ? new[] { "-pthread" } : [],
     ];
@@ -429,7 +433,8 @@ public sealed record NativeTarget {
 
         var rest = parts.Skip(1).ToArray();
         NativePlatform? platform =
-            rest.Any(static p => p.StartsWith("ios", StringComparison.Ordinal)) ? NativePlatform.IOS
+            rest.Contains("browser") ? NativePlatform.Browser
+            : rest.Any(static p => p.StartsWith("ios", StringComparison.Ordinal)) ? NativePlatform.IOS
             : rest.Any(static p => p.StartsWith("darwin", StringComparison.Ordinal) || p.StartsWith("macos", StringComparison.Ordinal)) ? NativePlatform.MacOS
             : rest.Any(static p => p.StartsWith("android", StringComparison.Ordinal)) ? NativePlatform.Android
             : rest.Contains("linux") ? NativePlatform.Linux
@@ -437,7 +442,7 @@ public sealed record NativeTarget {
             : rest.Any(static p => p.StartsWith("wasi", StringComparison.Ordinal)) || arch == "wasm32" ? NativePlatform.Wasi
             : null;
         if (platform is null) {
-            error = $"the target '{triple}' has an operating system the compiler does not build for: it knows darwin (macOS), ios, linux, android, windows and wasi";
+            error = $"the target '{triple}' has an operating system the compiler does not build for: it knows darwin (macOS), ios, linux, android, windows, wasi and browser";
             return null;
         }
 
@@ -446,8 +451,8 @@ public sealed record NativeTarget {
             return null;
         }
 
-        if (arch == "wasm32" != (platform == NativePlatform.Wasi)) {
-            error = $"the target '{triple}' pairs {arch} with {OsName(platform.Value)}: WebAssembly is built for WASI, and WASI only for WebAssembly";
+        if (arch == "wasm32" != (FamilyOf(platform.Value) == NativePlatform.Wasi)) {
+            error = $"the target '{triple}' pairs {arch} with {OsName(platform.Value)}: WebAssembly is built for WASI or a browser, and those only for WebAssembly";
             return null;
         }
 
@@ -459,6 +464,13 @@ public sealed record NativeTarget {
         return new NativeTarget(triple.Trim(), arch, platform.Value, isHost) { IsSimulator = simulator }.WithMinimumOs(named) with { NamesMinimumOs = named is not null };
     }
 
+    /// <summary>
+    ///     What clang builds the browser's module as: WASI's preview 1, whose
+    ///     wasi-libc the runtime is compiled with; the page's loader answers
+    ///     its imports (<c>wasi_snapshot_preview1</c>).
+    /// </summary>
+    public const string BrowserClangTriple = "wasm32-wasip1";
+
     /// <summary>The target a triple names, or the host for null.</summary>
     public static NativeTarget Of(string? triple) =>
         triple is null ? Host
@@ -469,6 +481,7 @@ public sealed record NativeTarget {
         NativePlatform.Linux => "linux",
         NativePlatform.Windows => "windows",
         NativePlatform.Wasi => "wasi",
+        NativePlatform.Browser => "browser",
         NativePlatform.IOS => "ios",
         NativePlatform.Android => "android",
         _ => "unknown",

@@ -16,6 +16,13 @@ public enum NativePlatform {
 
     /// <summary>Android: Linux with Bionic for its C library, built with the NDK's sysroot and linked by lld.</summary>
     Android,
+
+    /// <summary>
+    ///     A web page (<c>wasm32-browser</c>): WASI's module built as a
+    ///     reactor, which the page starts and calls back into, its system
+    ///     calls answered by the page's loader (<c>runtime/browser/sable.mjs</c>).
+    /// </summary>
+    Browser,
 }
 
 /// <summary>
@@ -334,6 +341,10 @@ public static partial class NativeBuild {
             var (exitCode, output) = Run(CompilerPath, arguments);
             if (exitCode == 0 && options.DebugInfo) {
                 ShipLldbPlugin(outputPath);
+            }
+
+            if (exitCode == 0) {
+                ShipBrowserLoader(outputPath, target);
             }
 
             return Explained(new(exitCode == 0, output), options);
@@ -700,7 +711,7 @@ public static partial class NativeBuild {
     /// <summary>Why a build for <paramref name="target" /> found no C library, and where one is looked for.</summary>
     public static string NoSysroot(NativeTarget target, string? sysroot) {
         var where = sysroot is null ? "on this machine" : $"in the sysroot {sysroot}";
-        var kind = target.Platform switch {
+        var kind = target.Family switch {
             NativePlatform.Wasi => " For WASI it is wasi-libc's sysroot, such as wasi-sdk's share/wasi-sysroot, which is also found through WASI_SYSROOT or WASI_SDK_PATH.",
             NativePlatform.Linux => " For Linux it is a root of the target system with its /usr/include and /usr/lib, such as one debootstrap makes, or a cross toolchain's; 'sable target add <triple>' provides one for x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu.",
             NativePlatform.MacOS => " For macOS it is an SDK, such as Xcode's MacOSX.sdk.",
@@ -715,7 +726,7 @@ public static partial class NativeBuild {
 
     /// <summary>Why a build for <paramref name="target" /> could not be linked: clang has no linker for it.</summary>
     public static string NoLinker(NativeTarget target) {
-        var linker = target.Platform switch {
+        var linker = target.Family switch {
             NativePlatform.Wasi => "wasm-ld",
             NativePlatform.Windows => "lld-link",
             NativePlatform.MacOS => "ld64.lld",
@@ -738,12 +749,14 @@ public static partial class NativeBuild {
     ///     threads: the module's memory, shared (as <c>-pthread</c> links it),
     ///     imported, so that the engine gives each thread's instance the same
     ///     one (wasi-threads), and exported; 4 GiB, as far as wasm32 addresses
-    ///     go, the most a shared memory, which must say, may grow to.
+    ///     go, the most a shared memory, which must say, may grow to. The
+    ///     browser's: a reactor (<see cref="BrowserLinkFlags" />).
     /// </remarks>
     public static IReadOnlyList<string> CrossLinkFlags(NativeTarget target, NativeOptions options) =>
         target.Platform == NativePlatform.Android && SysrootFor(options) is { } sysroot && NativeTarget.AndroidToolchain(sysroot) is { } ndk
             ? ["-fuse-ld=lld", "--ld-path=" + ndk.Linker]
             : target.Platform == NativePlatform.Wasi && target.HasThreads ? WasiThreadsLinkFlags
+            : target.Platform == NativePlatform.Browser ? BrowserLinkFlags
             : !target.IsHost && target.Family == NativePlatform.Linux ? ["-fuse-ld=lld"]
             : target.Platform == NativePlatform.Windows && Host != NativePlatform.Windows && WindowsBuiltins(target, SysrootFor(options)) is { } builtins ? [builtins]
             : [];
@@ -771,6 +784,53 @@ public static partial class NativeBuild {
     }
 
     static readonly string[] WasiThreadsLinkFlags = ["-Wl,--import-memory", "-Wl,--export-memory", "-Wl,--max-memory=4294967296"];
+
+    /// <summary>
+    ///     The browser's module is a reactor, not a command: wasi-libc's
+    ///     <c>crt1-reactor.o</c>, whose <c>_initialize</c> runs the
+    ///     constructors (the runtime's start among them) and returns, where a
+    ///     command's <c>_start</c> would run <c>main</c> and exit. The page
+    ///     calls <c>main</c> (LlvmEmitter's MainShim) and then the module's
+    ///     exports, as long as it likes: nothing ends the instance. Its memory
+    ///     is exported, as wasm-ld does by default, so that the page reads
+    ///     what the program gives it.
+    /// </summary>
+    static readonly string[] BrowserLinkFlags = ["-mexec-model=reactor"];
+
+    /// <summary>
+    ///     The page's side of a browser module (docs/05 §5.2.16): an ES
+    ///     module that instantiates it, answers its WASI imports — the
+    ///     standard streams to the console, the clocks, random bytes, and no
+    ///     files — with the page's own imports beside them, and starts it.
+    ///     Carried inside this assembly and written beside every module built
+    ///     for the browser, as <see cref="BrowserLoaderName" />.
+    /// </summary>
+    public static string BrowserLoader => Resource("Sable.CodeGen.browser/sable.mjs");
+
+    /// <summary>
+    ///     What runs a browser module under Node, which stands in for the
+    ///     page in <c>sable run</c> and <c>sable test</c> (DeviceRun): it
+    ///     loads it with <see cref="BrowserLoader" />, gives it its arguments
+    ///     and the variables, and exits with what <c>main</c> returns.
+    /// </summary>
+    public static string BrowserRunner => Resource("Sable.CodeGen.browser/run.mjs");
+
+    /// <summary>The loader's file name, beside the module.</summary>
+    public const string BrowserLoaderName = "sable.mjs";
+
+    /// <summary>For a browser module, its loader written beside it (<see cref="BrowserLoader" />).</summary>
+    public static void ShipBrowserLoader(string module, NativeTarget target) {
+        if (target.Platform == NativePlatform.Browser && Path.GetDirectoryName(Path.GetFullPath(module)) is { } directory) {
+            File.WriteAllText(Path.Combine(directory, BrowserLoaderName), BrowserLoader);
+        }
+    }
+
+    static string Resource(string name) {
+        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(name)
+            ?? throw new InvalidOperationException($"{name} is missing from Sable.CodeGen");
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
 
     /// <summary>Whether the link for <paramref name="target" /> takes LLVM bitcode: this machine's answer, or lld's for another's Linux.</summary>
     public static bool LinksBitcodeFor(NativeTarget target) =>

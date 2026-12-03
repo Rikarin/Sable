@@ -969,6 +969,8 @@ directories named) run the program where it runs (`DeviceRun`):
   and name lookups (`-S inherit-network=y,allow-ip-name-lookup=y`), and
   threads on a shared memory for `wasm32-wasip1-threads`; a module starts no
   other program, so a harness runs its tests in its one process.
+- The browser: the module is run by Node, which stands in for the page
+  (§5.2.16), and its tests in its one process too.
 
 The app's entry is `main`, which runs and returns: enough for a program
 and its tests. Not done yet: `UIApplication`'s lifecycle on iOS
@@ -1126,6 +1128,95 @@ only when the cache key changes; it cross-builds examples 01 and 02, and
 `windows-cross-run` runs them on the Windows runner. `TargetTests` checks
 clang's link command against a sysroot of empty directories, which needs
 no download.
+
+### 5.2.16 The browser: a module the page calls back into
+
+`sable build --target wasm32-browser` (or `wasm32-unknown-browser`) builds
+for a web page (#515). A WASI program is a command: wasmtime runs `_start`,
+which runs `main` and exits. A page cannot wait in `main` — it would never
+get its thread back — so a browser's program starts, returns, and is called
+again by the page: on each `requestAnimationFrame`, input event or timer.
+
+*The module* is WASI's, preview 1, built as a reactor: the same runtime and
+wasi-libc as `wasm32-wasi`, compiled with clang's `--target=wasm32-wasip1`,
+and linked with `-mexec-model=reactor`, whose `_initialize` runs the
+constructors (the runtime's start among them) and returns. Its exports are
+its memory, `_initialize`, `main` — which reads the arguments the page
+gives, runs the program's `main`, and returns its status — and each
+`@export` function. After `main` the instance stays, with its globals:
+`main` gives them their values and, unlike a command's, does not destroy
+them, since the page's calls after it use them. The tasks `main` started
+run to their end before it returns, as everywhere. One thread: no
+`Thread`, and the executor runs everything on it.
+
+*The language* (SYNTAX.md §24, "JavaScript"): `@extern("js",
+"env.requestFrame") fn requestFrame()` declares a function the page gives,
+which the program calls as it calls C's — an import from the module's
+import `env` by the name `requestFrame` (`env` when only the name is
+written), lowered to LLVM's `wasm-import-module` and `wasm-import-name`,
+for which wasm-ld needs no definition. `@export("js", "frame") public fn
+frame(_ milliseconds: F64)` is a function the page calls: on WebAssembly
+every `@export` is an export of the module by its name (`wasm-export-name`,
+and `llvm.compiler.used`, without which link-time optimisation drops it
+before wasm-ld sees it is exported). What crosses is what crosses to C —
+integers, floats, `Bool`, a `RawPtr` (an address in the module's memory,
+which the page reads there) — and an `Int` or an `I64` is a BigInt in
+JavaScript. Both are for wasm32 alone: elsewhere they are S3223.
+`#if os(browser)` and `Platform.operatingSystem == .Browser` tell the
+browser's program apart; `#if arch(wasm32)` holds for WASI's too.
+
+*The page's side* is `runtime/browser/sable.mjs`, an ES module the build
+writes beside the module and the compiler carries: no package, and nothing
+of npm's. `load(source, options)` fetches and instantiates the module with
+the page's imports (`options.imports`, or a function given the program, for
+imports that read its memory), answers its WASI imports as a page can, and
+calls `_initialize`; `program.main()` runs `main` and gives its status;
+`program.exports` are the module's exports, and `program.bytes(address,
+count)`, `floats`, `ints` and `string` read what the program gives by
+address, a view made afresh each time, as the memory's buffer is replaced
+when it grows. What WASI asks it answers so: the standard output and error
+to the console a line at a time (or to `options.stdout` and `stderr`), the
+clocks from `Date` and `performance`, random bytes from `crypto`, the
+arguments and variables the page gives, a sleep spun through (a page has
+nothing to block on), and no files, directories, sockets or processes,
+which the program sees as unsupported, as WASI reports what it has not.
+
+```js
+import { load } from "./sable.mjs";
+
+const program = await load("canvas.wasm", {
+    imports: program => ({
+        env: {
+            requestFrame: () => requestAnimationFrame(t => program.exports.frame(t)),
+            present: (pixels, count, width) => draw(program.bytes(pixels, count), width),
+        },
+    }),
+});
+program.main();
+```
+
+`examples/browser-canvas` is that program: it paints a canvas's pixels in
+its memory, gives the page where they are, and asks for the next frame.
+
+*Running it here.* `sable run` and `sable test --target wasm32-browser`
+run the module under Node (`NODE`, or on the path), which stands in for
+the page: `run.mjs`, carried beside the loader, loads it with the loader,
+gives it the arguments and `--env` variables, and exits with what `main`
+returns; the harness runs its tests in the one process, as for WASI. A
+JavaScript function no page is there to give stops the program when it is
+called, naming it. In CI the WASI job installs Node, runs `BrowserTests` —
+the example built, and called back a frame at a time from a stand-in for
+`requestAnimationFrame`, the pixels read where the program says they are —
+and Sable.Math's fixed-point tests under Node.
+
+*Not done yet.* A module with threads (wasm32-wasip1-threads' shared memory
+and a page's workers, which need cross-origin isolation); WASI's files over
+a page's storage; a binding of the DOM, WebGPU or Web Audio, which are
+libraries of `@extern("js")` functions and a loader's imports, not the
+compiler's (SableLang/Platform#13, #14, #16); a `wasm32-unknown-unknown`
+module without wasi-libc, whose runtime would need a C library of its own;
+and a JavaScript string or object crossing, which would need the
+component model or a loader that copies.
 
 ### Deliberate departures from Cargo
 

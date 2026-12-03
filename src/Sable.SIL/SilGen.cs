@@ -262,6 +262,13 @@ public sealed partial class SilGen {
 
     bool _lazyGlobals;
 
+    /// <summary>
+    ///     Whether the program outlives its entry point: a browser's module,
+    ///     which the page calls back into after <c>main</c> has returned
+    ///     (docs/05 §5.2.16), so its globals are set up and never destroyed.
+    /// </summary>
+    bool OutlivesMain => _compilation.SyntaxTrees is [{ Options.TargetOs: "browser" }, ..];
+
     /// <summary>The prefix of a global's own initialiser, in a module lowered for a session.</summary>
     internal const string GlobalInitPrefix = "$global.init.";
 
@@ -5215,7 +5222,7 @@ public sealed partial class SilGen {
                     Emit(new BuiltinInst("task_drain", SilType.Unit));
                 }
 
-                if (ReferenceEquals(symbol, generator._entrySymbol) && generator._globalFields.Count > 0 && !IsGlobalInit(function.Name) && !generator._lazyGlobals && !generator._patch) {
+                if (ReferenceEquals(symbol, generator._entrySymbol) && generator._globalFields.Count > 0 && !IsGlobalInit(function.Name) && !generator._lazyGlobals && !generator._patch && !generator.OutlivesMain) {
                     var unit = new FunctionType([], SilType.Unit);
                     Emit(new ApplyInst(Emit(new FunctionRefInst(GlobalsDeinit, unit)), SilType.Unit));
                 }

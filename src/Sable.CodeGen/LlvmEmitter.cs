@@ -206,7 +206,7 @@ public sealed partial class LlvmEmitter {
         }
 
         if (module.EntryPoint is { } entry && module.Find(entry) is { } main) {
-            functions.Append(MainShim(main, keepEntry: _debug is not null, wasm: _arch == "wasm32"));
+            functions.Append(MainShim(main, keepEntry: _debug is not null, wasm: _arch == "wasm32", browser: _target.Platform == NativePlatform.Browser));
         }
 
         // What runs as the image is loaded: a library's start, and the witness tables a unit registers.
@@ -1101,7 +1101,15 @@ public sealed partial class LlvmEmitter {
     ///     <c>__main_argc_argv</c>; from IR nothing renames it, and a
     ///     <c>main</c> of that shape is left undefined.
     /// </param>
-    static string MainShim(SilFunction entry, bool keepEntry, bool wasm = false) {
+    /// <param name="browser">
+    ///     For the browser, whose module is a reactor (NativeBuild's
+    ///     BrowserLinkFlags): nothing calls <c>main</c> as it starts, so it is
+    ///     exported as <c>main</c> too, which takes the arguments the loader
+    ///     gives (wasi-libc's <c>__main_void</c>, as a command's start does)
+    ///     and returns the program's status. The instance stays: the page
+    ///     calls its exports after.
+    /// </param>
+    static string MainShim(SilFunction entry, bool keepEntry, bool wasm = false, bool browser = false) {
         var call = $"@{Global(entry.Name)}()" + (keepEntry ? " noinline" : "");
         var name = wasm ? "__main_argc_argv" : "main";
         // By the type the function has: a throwing one's pair comes back, where
@@ -1114,7 +1122,10 @@ public sealed partial class LlvmEmitter {
             (false, null) => $"  call {type} {call}\n  ret i32 0\n",
             _ => $"  %p = call {type} {call}\n  ret i32 0\n",
         };
-        return $"define i32 @{name}(i32 %argc, ptr %argv) {{\n  call void @sable_set_arguments(i32 %argc, ptr %argv)\n{body}}}\n";
+        var shim = $"define i32 @{name}(i32 %argc, ptr %argv) {{\n  call void @sable_set_arguments(i32 %argc, ptr %argv)\n{body}}}\n";
+        return browser
+            ? shim + "\ndeclare i32 @__main_void()\n\ndefine i32 @\"sable.browser.main\"() \"wasm-export-name\"=\"main\" {\n  %r = call i32 @__main_void()\n  ret i32 %r\n}\n"
+            : shim;
     }
 
     /// <summary>
@@ -6813,7 +6824,7 @@ public sealed partial class LlvmEmitter {
                 case "debugger_break": {
                     var attached = Fresh();
                     Line($"{attached} = call zeroext i1 @sable_debugger_attached()");
-                    if (module._target.Platform == NativePlatform.Wasi) {
+                    if (module._target.Family == NativePlatform.Wasi) {
                         return;
                     }
 

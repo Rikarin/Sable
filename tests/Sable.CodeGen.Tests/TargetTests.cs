@@ -48,6 +48,8 @@ public sealed class TargetTests {
     [InlineData("wasm32-unknown-wasip1", "wasm32", "wasi", 32, ".wasm")]
     [InlineData("wasm32-wasip1-threads", "wasm32", "wasi", 32, ".wasm")]
     [InlineData("wasm32-wasip2", "wasm32", "wasi", 32, ".wasm")]
+    [InlineData("wasm32-browser", "wasm32", "browser", 32, ".wasm")]
+    [InlineData("wasm32-unknown-browser", "wasm32", "browser", 32, ".wasm")]
     public void ATripleNamesItsArchitectureAndSystem(string triple, string arch, string os, int pointerBits, string suffix) {
         var target = NativeTarget.Parse(triple, out var error);
         Assert.True(target is not null, error);
@@ -63,6 +65,7 @@ public sealed class TargetTests {
     [InlineData("sparc-sun-solaris", "architecture")]
     [InlineData("x86_64-unknown-freebsd", "operating system")]
     [InlineData("wasm32-unknown-linux", "WebAssembly")]
+    [InlineData("x86_64-unknown-browser", "WebAssembly")]
     public void ATripleTheCompilerCannotBuildForIsRefused(string triple, string why) {
         Assert.Null(NativeTarget.Parse(triple, out var error));
         Assert.Contains(why, error, StringComparison.Ordinal);

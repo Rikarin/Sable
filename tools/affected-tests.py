@@ -104,6 +104,8 @@ PATH_CLASSES = [
     ("spec/SYNTAX.md", [("Syntax", "SyntaxSpecTests")]),
     ("src/Sable.Syntax/Syntax.xml", [("Syntax", "GeneratedCodeTests"), ("Syntax", "SyntaxSpecTests")]),
     ("examples/ssg", [("CodeGen", "StaticSiteTests")]),
+    ("examples/browser-canvas", [("CodeGen", "BrowserTests")]),
+    ("runtime/browser/", [("CodeGen", "BrowserTests")]),
     ("examples/", [("CodeGen", "ExampleProgramTests")]),
     ("benchmarks/", [("CodeGen", "BenchRunnerTests")]),
     ("tools/ci/codegen-", [("CodeGen", "ShardTests")]),

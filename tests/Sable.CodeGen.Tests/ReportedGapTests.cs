@@ -1203,4 +1203,42 @@ public sealed class ReportedGapTests {
                 _ = Holder<Orders>(root)
             }
             """).Stdout);
+
+    /// <summary>
+    ///     A module's global made from a class one of whose methods reaches a
+    ///     constant, as a test module's global reached JsonScan's
+    ///     powersOfTen through a decoder: computing the constant lowers every
+    ///     method of the class (its vtable may call any), and the constant
+    ///     read there was taken for one defined in terms of itself (#512).
+    /// </summary>
+    [Fact]
+    public void AGlobalOfAClassWhoseMethodReadsAConstant() =>
+        Assert.Equal(
+            "0.03 300.0\n",
+            Programs.AssertAgree("""
+            module Wind
+
+            const powersOfTen: F64[4] = [1.0, 1e1, 1e2, 1e3]
+
+            fn scaled(_ digits: Int, _ exponent: Int) -> F64 => F64(digits) / powersOfTen[exponent]
+
+            class Chart {
+                let columns: Int[>..]
+
+                init(columns: Int[>..]) {
+                    self.columns = columns
+                }
+
+                fn value(at exponent: Int) -> F64 => scaled(columns.count, exponent)
+
+                fn magnitude(at exponent: Int) -> F64 => F64(columns.count) * powersOfTen[exponent]
+            }
+
+            let wind = Chart(columns: [1, 2, 3])
+
+            @main
+            fn main() {
+                print("\(wind.value(at: 2)) \(wind.magnitude(at: 2))")
+            }
+            """).Stdout);
 }

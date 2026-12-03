@@ -189,6 +189,32 @@ public sealed class CompileTimeLoweringTests {
     }
 
     [Fact]
+    public void AGlobalOfAClassWhoseMethodReadsAConstantIsNoCycle() {
+        // #512: a module's global made from a class, one of whose methods
+        // reaches a constant (as JsonScan's powersOfTen is reached from a
+        // decoder): computing the constant lowers every method of the
+        // class, as its vtable may call any; the read there is no cycle.
+        var module = Lower(
+            """
+            const powersOfTen: F64[4] = [1.0, 1e1, 1e2, 1e3]
+
+            fn scaled(_ digits: Int, _ exponent: Int) -> F64 => F64(digits) / powersOfTen[exponent]
+
+            class Chart {
+                let columns: Int[>..]
+                init(columns: Int[>..]) { self.columns = columns }
+                fn value(at exponent: Int) -> F64 => scaled(columns.count, exponent)
+            }
+
+            let wind = Chart(columns: [1, 2, 3])
+            fn read() -> F64 => wind.value(at: 1)
+            """
+        );
+
+        Assert.NotNull(module.Find("M.scaled"));
+    }
+
+    [Fact]
     public void ALoopThatNeverEndsStopsAtTheStepLimit() =>
         Assert.Contains("steps", Reports(ErrorCode.ERR_ConstantEvaluationFailed,
             """

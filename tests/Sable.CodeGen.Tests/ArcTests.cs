@@ -474,6 +474,124 @@ public sealed class ArcTests {
     }
 
     /// <summary>
+    ///     <c>let h = tree.items[i]</c> with a call before its last use (#526):
+    ///     held where the array holds it while the callee writes no object
+    ///     or only another field, copied where it may write the field. The
+    ///     copy of a struct of several references, and its destroy, test each
+    ///     for empty or immortal before the witness is called: a style of
+    ///     empty lists and literal names is copied without one, and what one
+    ///     holds is still counted, released and its deinit run as before —
+    ///     in a struct held in memory (an inline array beside) and in one
+    ///     that is not.
+    /// </summary>
+    [Fact]
+    public void AnElementIsBorrowedAcrossACallThatCannotWriteItsArrayAndCopiedCheaplyWhereOneCan() {
+        var source = Program(
+            """
+            final class Tag {
+                let n: Int
+                init(_ n: Int) { self.n = n }
+                deinit { print("gone \(n)") }
+            }
+
+            struct Style {
+                var widths: F32[4] = [0, 0, 0, 0]
+                var name: String = "plain"
+                var tracks: Int[>..] = []
+                var areas: String[>..] = []
+                var tag: Tag? = none
+            }
+
+            struct Flat {
+                var name: String = "flat"
+                var tracks: Int[>..] = []
+                var areas: String[>..] = []
+                var tag: Tag? = none
+            }
+
+            final class Tree {
+                var styles: Style[>..] = []
+                var flats: Flat[>..] = []
+                var sizes: F32[>..] = []
+            }
+
+            @inline(never)
+            fn measure(_ tree: Tree, _ i: Int) -> F32 {
+                tree.sizes.append(F32(i))
+                return F32(tree.styles.count)
+            }
+
+            @inline(never)
+            fn restyle(_ tree: Tree, _ i: Int) -> F32 {
+                tree.styles[i] = Style()
+                tree.flats[i] = Flat()
+                return 0
+            }
+
+            @inline(never)
+            fn measured(_ tree: Tree, _ i: Int) -> String {
+                let style = tree.styles[i]
+                let size = measure(tree, i)
+                return "\(style.name) \(style.tracks.count) \(size)"
+            }
+
+            @inline(never)
+            fn restyled(_ tree: Tree, _ i: Int) -> String {
+                let style = tree.styles[i]
+                let flat = tree.flats[i]
+                _ = restyle(tree, i)
+                var tag = 0
+                if let t = style.tag {
+                    tag = t.n
+                }
+                if let t = flat.tag {
+                    tag += t.n
+                }
+                return "\(style.name) \(style.tracks.count) \(style.areas.count) \(flat.name) \(flat.areas.count) \(tag)"
+            }
+            """,
+            """
+                let tree = Tree()
+                tree.styles.append(Style())
+                tree.flats.append(Flat())
+                var named = Style()
+                named.name = "named \(tree.styles.count)"
+                named.tracks = [1, 2]
+                named.areas = ["a"]
+                named.tag = Tag(7)
+                tree.styles.append(named)
+                var flat = Flat()
+                flat.areas = ["x", "y"]
+                flat.tag = Tag(8)
+                tree.flats.append(flat)
+                named = Style()
+                flat = Flat()
+                print(measured(tree, 0))
+                print(measured(tree, 1))
+                print(restyled(tree, 0))
+                print(restyled(tree, 1))
+                print("\(tree.sizes.count) \(tree.styles[1].name)")
+            """
+        );
+        Assert.Equal(
+            "plain 0 2.0\nnamed 1 2 2.0\nplain 0 0 flat 0 0\ngone 8\ngone 7\nnamed 1 2 1 flat 2 15\n2 plain\n",
+            AssertAgree(source).Stdout
+        );
+
+        var compiled = Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true);
+        var sil = SilPrinter.Print(compiled.Sil!);
+        string Of(string function) => sil.Split($"sil @Test.{function} ")[1].Split("\n}")[0];
+        Assert.Contains("alloc_stack [unmanaged] $Test.Style, var \"style\"", Of("measured"), StringComparison.Ordinal);
+        Assert.DoesNotContain("builtin \"array_get\"", Of("measured"), StringComparison.Ordinal);
+        Assert.Contains("builtin \"array_get\"", Of("restyled"), StringComparison.Ordinal);
+
+        var ir = compiled.LlvmIr!;
+        var restyled = ir[ir.IndexOf("@\"sable.Test.restyled\"(", StringComparison.Ordinal)..];
+        restyled = restyled[..restyled.IndexOf("\n}\n", StringComparison.Ordinal)];
+        Assert.Contains("call i1 @sable.quiet(", restyled, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     ///     Part of an object's array element, read in an optimised build,
     ///     copies nothing whole (#486): an entry of an inline array in the
     ///     element is read where it is, a call between notwithstanding, and an

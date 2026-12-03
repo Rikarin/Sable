@@ -20,9 +20,10 @@ namespace Sable.SIL;
 ///         path to the slot's destroys, a loop's turn however many blocks
 ///         long: for a stack slot or an inout parameter, nothing is given its
 ///         address but to read it; for a field of an object a parameter
-///         lends, nothing calls out, writes outside the function's own slots,
-///         or releases what could run a deinit — the rule
-///         <see cref="BorrowLoads" /> holds a borrow to. A copy that publishes
+///         lends, nothing writes outside the function's own slots or releases
+///         what could run a deinit — the rule <see cref="BorrowLoads" /> holds
+///         a borrow to — and nothing it calls may write that field
+///         (<see cref="ObjectWrites" />, #526). A copy that publishes
 ///         to another task is a copy made from the binding, not the binding's
 ///         own, and is untouched.
 ///     </para>
@@ -41,6 +42,36 @@ namespace Sable.SIL;
 /// </remarks>
 public sealed class BorrowLets : ISilPass {
     public string Name => "borrow-lets";
+
+    /// <summary>
+    ///     Runs the pass over a module, with the fields each of its functions
+    ///     may write (<see cref="ObjectWrites" />) summarised as they are now,
+    ///     once one is asked for: a call that writes none of the field a
+    ///     binding is borrowed from leaves the borrow alone (#526). A run only
+    ///     turns copies into borrows, which writes less, so the summary holds
+    ///     while it lasts.
+    /// </summary>
+    public void Run(SilModule module) {
+        var (outerModule, outerWrites) = (_summarised, _objectWrites);
+        (_summarised, _objectWrites) = (module, null);
+        try {
+            foreach (var function in module.Functions) {
+                Run(function);
+            }
+        } finally {
+            (_summarised, _objectWrites) = (outerModule, outerWrites);
+        }
+    }
+
+    // The module this thread's run of the pass is over, and what its functions may write, once asked;
+    // outside a run, every call may write any field.
+    [ThreadStatic] static SilModule? _summarised;
+    [ThreadStatic] static ObjectWrites? _objectWrites;
+
+    static ObjectWrites? WritesOf(SilModule? module) =>
+        module is null || !ReferenceEquals(module, _summarised)
+            ? null
+            : _objectWrites ??= ObjectWrites.Summarise(module, BorrowFields.Summarise(module));
 
     public void Run(SilFunction function) {
         if (function.Blocks.Count == 0) {
@@ -292,13 +323,19 @@ public sealed class BorrowLets : ISilPass {
 
         // A branch changes nothing; a call that can throw is a call. In a
         // slot or an inout parameter, what is given another field alone —
-        // 'at += 1' beside 'self.text' — cannot change this one (#477).
+        // 'at += 1' beside 'self.text' — cannot change this one (#477). In an
+        // object's field, what writes only other fields — a call of a
+        // function that writes no object, or none of this field (#526).
+        var field = exclusive is null ? ObjectWrites.FieldOf(address) : null;
+        bool Spared(SilInstruction instruction) =>
+            field is { } named && instruction is ApplyInst or TryApplyInst or StoreInst or LoadInst or BuiltinInst
+            && WritesOf(function.Module) is { } writes && writes.Spares(instruction, named);
         bool Changes(SilInstruction instruction) =>
             instruction switch {
                 DestroyAddrInst { Address: var destroyed } when ReferenceEquals(destroyed, slot) => false,
-                TryApplyInst => true,
+                TryApplyInst => !Spared(instruction),
                 { IsTerminator: true } => false,
-                _ => BorrowLoads.MayWrite(instruction, exclusive, null) && (exclusive is null || !Apart(instruction, address, exclusive)),
+                _ => BorrowLoads.MayWrite(instruction, exclusive, null) && (exclusive is null ? !Spared(instruction) : !Apart(instruction, address, exclusive)),
             };
 
         var block = store.Block;

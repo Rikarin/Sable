@@ -2234,6 +2234,156 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     <c>let h = tree.items[i]</c> with calls before its last use (#526):
+    ///     held where the array holds it, as with no call, while what is
+    ///     called writes no object, only reads the array, or writes another
+    ///     field. Copied, and destroyed, where a callee may write the field —
+    ///     itself, or through the class that declares it — and the copy is
+    ///     what is read after. An element of plain data is read as it was,
+    ///     with nothing to copy or destroy.
+    /// </summary>
+    [Fact]
+    public void AnElementBoundByLetStaysBorrowedAcrossACallThatCannotWriteItsArray() {
+        var module = Lowered(
+            """
+            struct Heavy {
+                var a: F32 = 0
+                var b: F32 = 0
+                var list: Int[>..] = []
+            }
+
+            struct Plain {
+                var a: F32 = 0
+                var b: F32 = 0
+            }
+
+            final class Tree {
+                var items: Heavy[>..] = []
+                var plains: Plain[>..] = []
+            }
+
+            open class Base {
+                var items: Heavy[>..] = []
+                init() {}
+            }
+
+            final class Derived: Base {}
+
+            @inline(never)
+            fn opaque(_ x: F32) -> F32 { return x + 1 }
+
+            @inline(never)
+            fn localArray(_ items: Heavy[>..], _ i: Int) -> F32 {
+                let h = items[i]
+                let x = opaque(h.a)
+                return x + opaque(h.b)
+            }
+
+            @inline(never)
+            fn objectArray(_ tree: Tree, _ i: Int) -> F32 {
+                let h = tree.items[i]
+                let x = opaque(h.a)
+                return x + opaque(h.b)
+            }
+
+            @inline(never)
+            fn objectArrayNoCall(_ tree: Tree, _ i: Int) -> F32 {
+                let h = tree.items[i]
+                return h.a + h.b
+            }
+
+            @inline(never)
+            fn objectPlain(_ tree: Tree, _ i: Int) -> F32 {
+                let h = tree.plains[i]
+                let x = opaque(h.a)
+                return x + opaque(h.b)
+            }
+
+            @inline(never)
+            fn counted(_ tree: Tree) -> F32 { return F32(tree.items.count) }
+
+            @inline(never)
+            fn grow(_ tree: Tree) -> F32 {
+                tree.plains.append(Plain(a: 5, b: 6))
+                return 0
+            }
+
+            @inline(never)
+            fn replace(_ tree: Tree, _ i: Int) -> F32 {
+                tree.items[i] = Heavy(a: 100, b: 200, list: [])
+                return 0
+            }
+
+            @inline(never)
+            fn clear(_ base: Base) -> F32 {
+                base.items = []
+                return 0
+            }
+
+            @inline(never)
+            fn readsItems(_ tree: Tree, _ i: Int) -> F32 {
+                let h = tree.items[i]
+                let x = counted(tree)
+                return x + h.a + F32(h.list.count)
+            }
+
+            @inline(never)
+            fn writesOther(_ tree: Tree, _ i: Int) -> F32 {
+                let h = tree.items[i]
+                let x = grow(tree)
+                return x + h.a + F32(h.list.count)
+            }
+
+            @inline(never)
+            fn writesItems(_ tree: Tree, _ i: Int) -> F32 {
+                let h = tree.items[i]
+                let x = replace(tree, i)
+                return x + h.a + F32(h.list.count)
+            }
+
+            @inline(never)
+            fn writesInherited(_ derived: Derived, _ i: Int) -> F32 {
+                let h = derived.items[i]
+                let x = clear(derived)
+                return x + h.a + F32(h.list.count)
+            }
+
+            fn probe() -> F32 {
+                let t = Tree()
+                t.items.append(Heavy(a: 1, b: 2, list: [7, 8]))
+                t.plains.append(Plain(a: 3, b: 4))
+                let d = Derived()
+                d.items.append(Heavy(a: 10, b: 20, list: [9]))
+                let issue = localArray(t.items, 0) + objectArray(t, 0) + objectArrayNoCall(t, 0) + objectPlain(t, 0)
+                let calls = readsItems(t, 0) + writesOther(t, 0) + writesItems(t, 0) + writesInherited(d, 0)
+                return issue * 1000 + calls
+            }
+            """
+        );
+        SilPassManager.Run(module, SilPassManager.Optimising);
+        // Issue: 5 + 5 + 3 + 9; calls: 4 + 3 + 3 + 11.
+        Assert.Equal(22021f, new SilInterpreter(module).Run("M.probe"));
+
+        foreach (var name in new[] { "localArray", "objectArray", "objectArrayNoCall", "readsItems", "writesOther" }) {
+            var body = Instructions(module.Find($"M.{name}")!);
+            var slot = Assert.Single(body.OfType<AllocStackInst>(), static s => s.VariableName == "h");
+            Assert.True(slot.Unmanaged, $"{name}: {SilPrinter.Print(module.Find($"M.{name}")!)}");
+            Assert.Contains(body, static i => i is BuiltinInst { Name: "array_get_borrowed" });
+            Assert.DoesNotContain(body, static i => i is BuiltinInst { Name: "array_get" } or DestroyAddrInst or CopyValueInst);
+        }
+
+        // Plain data: read as a value, with nothing to copy or destroy.
+        var plain = Instructions(module.Find("M.objectPlain")!);
+        Assert.DoesNotContain(plain, static i => i is AllocStackInst or CopyValueInst or DestroyValueInst or DestroyAddrInst);
+
+        foreach (var name in new[] { "writesItems", "writesInherited" }) {
+            var body = Instructions(module.Find($"M.{name}")!);
+            Assert.Contains(body, static i => i is BuiltinInst { Name: "array_get" });
+            Assert.Contains(body, static i => i is DestroyAddrInst or DestroyValueInst);
+        }
+    }
+
+    /// <summary>
     ///     A <c>let</c> in a loop that borrows what stays put is held in an
     ///     unmanaged slot, stored each turn and never destroyed: the slot owns
     ///     nothing, so the store of the next turn, <c>[init]</c> as the slot

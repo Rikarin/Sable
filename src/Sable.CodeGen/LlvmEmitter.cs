@@ -476,6 +476,20 @@ public sealed partial class LlvmEmitter {
                   ret void
                 {"}"}
 
+                define internal i1 @sable.quiet(ptr %object) alwaysinline nounwind {"{"}
+                entry:
+                  %none = icmp eq ptr %object, null
+                  br i1 %none, label %quiet, label %present
+                present:
+                  %flagsField = getelementptr inbounds {"{"} ptr, i32, i32 {"}"}, ptr %object, i32 0, i32 2
+                  %flags = load atomic i32, ptr %flagsField unordered, align 4, !tbaa {TbaaCount}
+                  %immortalBit = and i32 %flags, 1
+                  %immortal = icmp ne i32 %immortalBit, 0
+                  ret i1 %immortal
+                quiet:
+                  ret i1 true
+                {"}"}
+
                 define internal void @sable.share(ptr %object) alwaysinline nounwind {"{"}
                 entry:
                   %none = icmp eq ptr %object, null
@@ -1550,6 +1564,59 @@ public sealed partial class LlvmEmitter {
 
         output.Append(indent).Append($"call void {Witness(type, what)}({Type(type)} {value}){dbg}\n");
     }
+
+    /// <summary>
+    ///     Where the references a value holds are, when each is one a retain
+    ///     or release counts (<see cref="Ownership(StringBuilder, string, Witnessing, SilType, string, string)" />'s
+    ///     <c>sable.retain</c>) and there are no more than a few: the indices
+    ///     of each, part within part, as <c>extractvalue</c> and
+    ///     <c>getelementptr</c> take them. Null for a value that holds
+    ///     another kind — a weak reference, an enum's payload, an inline
+    ///     array of references, a struct with a deinit — or too many.
+    /// </summary>
+    List<int[]>? CountedReferences(SilType type) {
+        if (_countedReferences.TryGetValue(type, out var known)) {
+            return known;
+        }
+
+        var found = new List<int[]>();
+        bool Walk(SilType part, List<int> path) {
+            if (SilType.IsBitwise(part)) {
+                return true;
+            }
+
+            if (part is ScalarType or ClassType or ArrayType or StructType { IsInline: true } || part is EnumType nullable && IsNullable(nullable)) {
+                found.Add([..path]);
+                return found.Count <= 16;
+            }
+
+            (IReadOnlyList<SilType> Parts, IReadOnlyList<int> Slots)? parts = part switch {
+                StructType { Deinit: null, IsNoncopyable: false } structType => ([..StructParts(structType)], LayoutOf(structType).Slots),
+                TupleType tuple => (tuple.Elements, LayoutOf(tuple).Slots),
+                _ => null,
+            };
+            if (parts is not var (elements, slots)) {
+                return false;
+            }
+
+            for (var i = 0; i < elements.Count; i++) {
+                path.Add(slots[i]);
+                var fits = Walk(elements[i], path);
+                path.RemoveAt(path.Count - 1);
+                if (!fits) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        var result = type is StructType { IsInline: false } or TupleType && Walk(type, []) ? found : null;
+        _countedReferences[type] = result;
+        return result;
+    }
+
+    readonly Dictionary<SilType, List<int[]>?> _countedReferences = [];
 
     /// <summary>
     ///     The function that copies, destroys or visits what a value held in
@@ -3725,7 +3792,53 @@ public sealed partial class LlvmEmitter {
         }
 
         /// <summary>A retain (copy) or release (destroy) of a value, as its type needs.</summary>
-        void Own(bool copy, SilType type, string value) => module.Ownership(_out, "  ", copy, type, value, _dbg);
+        /// <remarks>
+        ///     A struct of several references, copied or destroyed by a call
+        ///     of its witness, calls it only when one of them is counted:
+        ///     each is tested first, here, for empty or immortal, which a
+        ///     retain or release would leave as it is (#526). A large struct
+        ///     whose fields are mostly empty arrays is then copied for the
+        ///     price of a test a field.
+        /// </remarks>
+        void Own(bool copy, SilType type, string value) {
+            var inMemory = SilType.IsInMemory(type);
+            if (value == "null" || module.CountedReferences(type) is not { Count: > 0 } references || !inMemory && references.Count < 3) {
+                module.Ownership(_out, "  ", copy, type, value, _dbg);
+                return;
+            }
+
+            var llvmType = Type(type);
+            string? counted = null;
+            foreach (var path in references) {
+                var indices = string.Join(", ", path);
+                var reference = Fresh();
+                if (inMemory) {
+                    var at = Fresh();
+                    Line($"{at} = getelementptr inbounds {llvmType}, ptr {value}, i32 0, {string.Join(", ", path.Select(static i => $"i32 {i}"))}");
+                    Line($"{reference} = load ptr, ptr {at}");
+                } else {
+                    Line($"{reference} = extractvalue {llvmType} {value}, {indices}");
+                }
+
+                var quiet = Fresh();
+                Line($"{quiet} = call i1 @sable.quiet(ptr {reference})");
+                if (counted is null) {
+                    counted = quiet;
+                } else {
+                    var both = Fresh();
+                    Line($"{both} = and i1 {counted}, {quiet}");
+                    counted = both;
+                }
+            }
+
+            var witness = NewLabel("own");
+            var done = NewLabel("owned");
+            Line($"br i1 {counted}, label %{done}, label %{witness}");
+            Continue(witness);
+            module.Ownership(_out, "  ", copy, type, value, _dbg);
+            Line($"br label %{done}");
+            Continue(done);
+        }
 
         /// <summary>Starts a new LLVM block inside the current SIL block: after a check, the code that runs when it passes.</summary>
         void Continue(string label) {

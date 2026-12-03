@@ -314,7 +314,7 @@ public sealed class BorrowFields : ISilPass {
         return returning;
     }
 
-    static bool LocalSlot(SilValue address) =>
+    internal static bool LocalSlot(SilValue address) =>
         address switch {
             AllocStackInst => true,
             StructElementAddrInst element => LocalSlot(element.Address),

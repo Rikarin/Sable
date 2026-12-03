@@ -1599,9 +1599,13 @@ loop versioning, simplification again (#179, #228).
   every path from its store to its destroys, a loop's turn however many
   blocks long — borrows it, so the retain at the top of each turn and the
   release at the bottom pair across the turn and go (`BorrowLets`; never
-  past a call, a write outside the function's slots, or a release that
-  could run a deinit, and a copy made from the binding to publish to
-  another task is its own). The same holds an array's element bound by
+  past a write outside the function's slots or a release that could run a
+  deinit, and a copy made from the binding to publish to another task is
+  its own). Of an object's field, a call is such a write only where its
+  callee may write that field: `ObjectWrites` summarises, per function
+  and over its calls, the fields of objects it may write, each named by
+  the class that declares it — or anything, for a release that could run
+  a deinit or a call of what is not known (#526). The same holds an array's element bound by
   `let p = items[i]` — a struct of any number of references, only read
   through its fields — where the array was: no copy and no destroy, as
   `for p in items` holds one, when the array is lent or its storage stays

@@ -622,6 +622,7 @@ public sealed partial class LlvmEmitter {
                                 declare void @sable_trap_uncaught(ptr, ptr) noreturn cold
                                 declare void @sable_trap_hook_set(ptr, ptr)
                                 declare void @sable_trap_hook_take(ptr, ptr, ptr)
+                                declare void @sable_trap_expected()
                                 declare zeroext i1 @sable_debugger_attached()
                                 declare void @sable_watchdog(i64, i64, ptr)
                                 declare void @llvm.debugtrap()
@@ -6717,6 +6718,10 @@ public sealed partial class LlvmEmitter {
                     Line($"{Result()} = load {{ ptr, ptr }}, ptr {slot}");
                     return;
                 }
+
+                case "trap_expected":
+                    Line("call void @sable_trap_expected()");
+                    return;
 
                 case "watchdog":
                     Line($"call void @sable_watchdog(i64 {operands[0]}, i64 {operands[1]}, ptr {operands[2]})");

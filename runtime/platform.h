@@ -99,6 +99,11 @@ static bool line_sections(LineSections *sections);
 // a shell, on every platform.
 _Noreturn static void stop_trapped(void);
 
+// Has a trap from now on, and whatever else ends the process, not be told
+// to the system as a crash — no crash report, core or error-reporting
+// dialog — as a test that expects one asks (Runtime.expectTrap).
+static void expect_trap(void);
+
 // Whether a debugger is attached to the process now (Debugger.isAttached):
 // what Debugger.break() asks before it stops for one.
 bool sable_debugger_attached(void);

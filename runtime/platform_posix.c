@@ -41,6 +41,7 @@
 #include <netpacket/packet.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #else
 #if !SABLE_IOS
@@ -464,8 +465,36 @@ static bool program_symbol(const void *at, const char **symbol, const void **sta
 
 #endif
 
+// Whether the program expects to trap (expect_trap): its trap is then no
+// crash to tell the system of.
+static bool trap_expected;
+
+// abort() has the system hear of the crash: macOS's ReportCrash writes a
+// report, and shows a dialog where the process has a window; Linux's
+// systemd-coredump or apport keeps a core. A trap the program expects ends
+// it with the same status, 134, and nothing told. stderr is unbuffered.
 _Noreturn static void stop_trapped(void) {
+    if (__atomic_load_n(&trap_expected, __ATOMIC_ACQUIRE)) {
+        _exit(134);
+    }
+
     abort();
+}
+
+// What the process ends in from now on, a trap or any other signal, is not
+// told to the system's crash reporter: on macOS no exception port hears of
+// it, on Linux nothing may dump its core.
+static void expect_trap(void) {
+    __atomic_store_n(&trap_expected, true, __ATOMIC_RELEASE);
+#if defined(__APPLE__)
+    exception_mask_t crashes = EXC_MASK_CRASH;
+#if defined(EXC_MASK_CORPSE_NOTIFY)
+    crashes |= EXC_MASK_CORPSE_NOTIFY;
+#endif
+    task_set_exception_ports(mach_task_self(), crashes, MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
+#else
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
 }
 
 // ---- The debugger --------------------------------------------------------
@@ -668,7 +697,7 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
         ssize_t written = write(STDERR_FILENO, message, sizeof message - 1);
         (void)written;
         signal(SIGABRT, SIG_DFL);
-        abort();
+        stop_trapped();
     }
 
     // Not an overflow: what the signal does without a handler, as the

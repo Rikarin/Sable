@@ -76,6 +76,10 @@ _Noreturn static void stop_trapped(void) {
     __builtin_trap();
 }
 
+// There is no crash reporter to keep quiet: the engine says the trap.
+static void expect_trap(void) {
+}
+
 static void platform_start(void) {
 }
 

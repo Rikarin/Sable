@@ -3519,6 +3519,8 @@ public static class SilBuiltins {
         var trapHook = new ThickFunctionType(new FunctionType([SilType.String, SilType.String, new ArrayType(SilType.String)], SilType.Unit));
         Add("trap_hook_set", SilType.Unit, trapHook);
         Add("trap_hook_take", trapHook, trapHook);
+        // That a trap is expected from now on: no crash for the system to report.
+        Add("trap_expected", SilType.Unit);
         // Whether a debugger is attached; and stopping for it, if one is.
         Add("debugger_attached", SilType.Bool);
         Add("debugger_break", SilType.Unit);

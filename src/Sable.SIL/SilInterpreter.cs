@@ -1948,6 +1948,10 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
             case "debugger_break":
                 return null;
 
+            // An interpreted program's trap is the interpreter's to say, never a crash.
+            case "trap_expected":
+                return null;
+
             // An interpreted program is not stopped at a time limit: its caller may be.
             case "watchdog":
                 return null;

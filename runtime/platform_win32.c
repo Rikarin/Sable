@@ -261,6 +261,24 @@ _Noreturn static void stop_trapped(void) {
     _exit(134);
 }
 
+// An exception nothing handles, in a program that expects to trap: ended
+// with the exception's code, as Windows would end it, but before Windows
+// Error Reporting is asked to report it or show its dialog.
+static LONG WINAPI end_unreported(EXCEPTION_POINTERS *exception) {
+    TerminateProcess(GetCurrentProcess(), (UINT)exception->ExceptionRecord->ExceptionCode);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// What the process ends in from now on is not told to Windows Error
+// Reporting: a trap is not anyway (stop_trapped); an exception nothing
+// handles, an abort() and an error the system would ask about are not
+// either, nor shown in a dialog.
+static void expect_trap(void) {
+    SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    SetUnhandledExceptionFilter(end_unreported);
+}
+
 // ---- Stack overflow ------------------------------------------------------
 
 // Recursion that runs off the end of a thread's stack raises

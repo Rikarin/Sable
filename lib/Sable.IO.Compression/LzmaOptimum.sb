@@ -1,0 +1,451 @@
+module Sable.IO.Compression
+
+/// How many places ahead the cheapest ways are found, at most.
+let lzmaOptimumPlaces = 4096
+
+/// What a bit costs, in sixteenths of a bit, by its probability: liblzma's
+/// `lzma_rc_prices`, of a probability's top seven bits.
+fn lzmaBitPrices() -> Int[>..] {
+    var prices = Int[>..](repeating: 0, count: 128)
+    var i = 8
+    while i < 2048 {
+        var w = i
+        var bits = 0
+        var j = 0
+        while j < 4 {
+            w = w * w
+            bits = bits << 1
+            while w >= 1 << 16 {
+                w = w >> 1
+                bits += 1
+            }
+
+            j += 1
+        }
+
+        prices[i >> 4] = (11 << 4) - 15 - bits
+        i += 16
+    }
+
+    return prices
+}
+
+/// The symbols of the cheapest way through the bytes ahead (liblzma's normal
+/// mode, the LZMA SDK's `GetOptimum`): for each place ahead, the cheapest
+/// price of reaching it by a literal, a rep or a match from a place before,
+/// each priced by the probabilities as they are; then the way back from the
+/// last.
+extension LzmaEncoderCore {
+    /// What a bit of a probability costs.
+    @inline(always)
+    unsafe fn price(_ slot: Int, _ bit: Int) -> Int {
+        let probability = load16(slot) unchecked as Int
+        return bitPrices[(bit == 0 ? probability : 2048 &- probability) >> 4]
+    }
+
+    /// What a value of so many bits by a tree from 'base' costs.
+    unsafe fn treePrice(_ base: Int, _ bits: Int, _ value: Int) -> Int {
+        var total = 0
+        var m = 1
+        var i = bits
+        while i > 0 {
+            i = i &- 1
+            let b = (value >> i) & 1
+            total = total &+ self.price(base &+ 2 &* m, b)
+            m = m << 1 | b
+        }
+
+        return total
+    }
+
+    /// The same, the least significant bit first.
+    unsafe fn reversePrice(_ base: Int, _ bits: Int, _ value: Int) -> Int {
+        var total = 0
+        var m = 1
+        var v = value
+        var i = 0
+        while i < bits {
+            let b = v & 1
+            v = v >> 1
+            total = total &+ self.price(base &+ 2 &* m, b)
+            m = m << 1 | b
+            i = i &+ 1
+        }
+
+        return total
+    }
+
+    /// The prices of every length, for each place's state, by a length coder.
+    unsafe fn lengthPrices(_ coder: Int, into table: inout Int[>..]) {
+        let choice0 = self.price(coder &+ 2 &* lzmaChoice, 0)
+        let choice1 = self.price(coder &+ 2 &* lzmaChoice, 1)
+        let mid = choice1 &+ self.price(coder &+ 2 &* lzmaChoice2, 0)
+        let high = choice1 &+ self.price(coder &+ 2 &* lzmaChoice2, 1)
+        var posState = 0
+        while posState < 4 {
+            var value = 0
+            while value < 272 {
+                var cost = 0
+                if value < 8 {
+                    cost = choice0 &+ self.treePrice(coder &+ 2 &* (lzmaLow &+ 8 &* posState), 3, value)
+                } else if value < 16 {
+                    cost = mid &+ self.treePrice(coder &+ 2 &* (lzmaMid &+ 8 &* posState), 3, value &- 8)
+                } else {
+                    cost = high &+ self.treePrice(coder &+ 2 &* lzmaHigh, 8, value &- 16)
+                }
+
+                table[posState &* 272 &+ value] = cost
+                value = value &+ 1
+            }
+
+            posState = posState &+ 1
+        }
+    }
+
+    /// The prices of the distances' slots and of those below 128, for each
+    /// length's state, and of the four bits each larger one ends with.
+    unsafe fn distancePrices() {
+        let p = probabilities.address
+        var lengthState = 0
+        while lengthState < 4 {
+            var slot = 0
+            while slot < 64 {
+                var cost = self.treePrice(p &+ 2 &* (lzmaSlots &+ 64 &* lengthState), 6, slot)
+                if slot >= 14 {
+                    cost = cost &+ (((slot >> 1) &- 1 &- 4) << 4)
+                }
+
+                slotPrices[lengthState &* 64 &+ slot] = cost
+                slot = slot &+ 1
+            }
+
+            var distance = 0
+            while distance < 128 {
+                if distance < 4 {
+                    fullDistancePrices[lengthState &* 128 &+ distance] = slotPrices[lengthState &* 64 &+ distance]
+                } else {
+                    let top = 63 &- (distance unchecked as U64).leadingZeroCount
+                    let slot = 2 &* top &+ ((distance >> (top &- 1)) & 1)
+                    let direct = (slot >> 1) &- 1
+                    let base = (2 | (slot & 1)) << direct
+                    fullDistancePrices[lengthState &* 128 &+ distance] = slotPrices[lengthState &* 64 &+ slot] &+ self.reversePrice(p &+ 2 &* (lzmaSpecial &+ base &- slot), direct, distance &- base)
+                }
+
+                distance = distance &+ 1
+            }
+
+            lengthState = lengthState &+ 1
+        }
+
+        var i = 0
+        while i < 16 {
+            alignPrices[i] = self.reversePrice(p &+ 2 &* lzmaAlign, 4, i)
+            i = i &+ 1
+        }
+    }
+
+    /// What a match from 'distance' + 1 back, of a length, costs past its
+    /// length.
+    @inline(always)
+    fn distancePrice(_ distance: Int, _ length: Int) -> Int {
+        let lengthState = length &- 2 < 3 ? length &- 2 : 3
+        if distance < 128 {
+            return fullDistancePrices[lengthState &* 128 &+ distance]
+        }
+
+        let top = 63 &- (distance unchecked as U64).leadingZeroCount
+        let slot = 2 &* top &+ ((distance >> (top &- 1)) & 1)
+        return slotPrices[lengthState &* 64 &+ slot] &+ alignPrices[distance & 15]
+    }
+
+    /// What a rep of the index costs past its length, in a state.
+    @inline(always)
+    unsafe fn repPrice(_ index: Int, _ state: Int, _ posState: Int) -> Int {
+        let p = probabilities.address
+        if index == 0 {
+            return self.price(p &+ 2 &* (lzmaIsRepG0 &+ state), 0) &+ self.price(p &+ 2 &* (lzmaIsRep0Long &+ 16 &* state &+ posState), 1)
+        }
+
+        var cost = self.price(p &+ 2 &* (lzmaIsRepG0 &+ state), 1)
+        if index == 1 {
+            cost = cost &+ self.price(p &+ 2 &* (lzmaIsRepG1 &+ state), 0)
+        } else {
+            cost = cost &+ self.price(p &+ 2 &* (lzmaIsRepG1 &+ state), 1) &+ self.price(p &+ 2 &* (lzmaIsRepG2 &+ state), index &- 2)
+        }
+
+        return cost
+    }
+
+    /// What the byte at a place costs as a literal, in a state, after the
+    /// byte before it, with the byte rep0 back where the state is a match's.
+    unsafe fn literalPrice(_ at: Int, _ state: Int, _ rep: Int) -> Int {
+        let p = probabilities.address
+        let base = buffer.address &- origin
+        let previous = at > start ? load8(base &+ at &- 1) : 0
+        let literals = p &+ 2 &* (lzmaLiterals &+ 0x300 &* ((((at &- start) & ((1 << lp) &- 1)) << lc) &+ (previous >> (8 &- lc))))
+        let byte = load8(base &+ at)
+        if state < 7 {
+            return self.treePrice(literals, 8, byte)
+        }
+
+        var matchByte = load8(base &+ at &- rep &- 1)
+        var total = 0
+        var symbol = 1
+        var i = 7
+        var matched = true
+        while i >= 0 {
+            let b = (byte >> i) & 1
+            if matched {
+                let matchBit = (matchByte >> 7) & 1
+                matchByte = matchByte << 1
+                total = total &+ self.price(literals &+ 2 &* (((1 &+ matchBit) << 8) &+ symbol), b)
+                matched = matchBit == b
+            } else {
+                total = total &+ self.price(literals &+ 2 &* symbol, b)
+            }
+
+            symbol = symbol << 1 | b
+            i = i &- 1
+        }
+
+        return total
+    }
+
+    /// The way to 'node' from the one before, if it is cheaper than the way
+    /// it has: by the symbol 'back' (a literal, a rep or a match, as `encode`
+    /// has them) of a length.
+    @inline(always)
+    fn reach(_ node: Int, _ cost: Int, from previous: Int, _ back: Int) {
+        if cost < optPrice[node] {
+            optPrice[node] = cost
+            optPrevious[node] = previous
+            optBack[node] = back
+        }
+    }
+
+    /// The state and the reps at a node, from those of the node before it
+    /// and the symbol that reaches it.
+    fn arrive(_ node: Int) {
+        let previous = optPrevious[node]
+        let back = optBack[node]
+        let state = optState[previous]
+        let r = previous &* 4
+        let n = node &* 4
+        if back < 0 {
+            optState[node] = state < 4 ? 0 : (state < 10 ? state &- 3 : state &- 6)
+            optReps[n] = optReps[r]
+            optReps[n &+ 1] = optReps[r &+ 1]
+            optReps[n &+ 2] = optReps[r &+ 2]
+            optReps[n &+ 3] = optReps[r &+ 3]
+        } else if back < 4 {
+            optState[node] = node &- previous == 1 ? (state < 7 ? 9 : 11) : (state < 7 ? 8 : 11)
+            optReps[n] = optReps[r &+ back]
+            var i = 0
+            var j = 1
+            while i < 4 {
+                if i != back {
+                    optReps[n &+ j] = optReps[r &+ i]
+                    j = j &+ 1
+                }
+
+                i = i &+ 1
+            }
+        } else {
+            optState[node] = state < 7 ? 7 : 10
+            optReps[n] = back &- 4
+            optReps[n &+ 1] = optReps[r]
+            optReps[n &+ 2] = optReps[r &+ 1]
+            optReps[n &+ 3] = optReps[r &+ 2]
+        }
+    }
+
+    /// The symbols of the cheapest way from the next byte, into 'pathBack'
+    /// and 'pathLength', last first: how many.
+    unsafe fn optimum() -> Int {
+        let p = probabilities.address
+        let base = buffer.address &- origin
+        let pbMask = (1 << pb) &- 1
+        let at = position
+        if symbolsSincePrices >= 128 {
+            self.lengthPrices(p &+ 2 &* lzmaLength, into: &matchLengthPrices)
+            self.lengthPrices(p &+ 2 &* lzmaRepLength, into: &repLengthPrices)
+            symbolsSincePrices = 0
+        }
+
+        if matchesSincePrices >= 64 {
+            self.distancePrices()
+            matchesSincePrices = 0
+        }
+
+        optState[0] = state
+        optReps[0] = rep0
+        optReps[1] = rep1
+        optReps[2] = rep2
+        optReps[3] = rep3
+        optPrice[0] = 0
+        var end = 1
+        optPrice[1] = Int.max
+        var cur = 0
+        while cur < end {
+            let here = at &+ cur
+            if cur > 0 {
+                self.arrive(cur)
+            }
+
+            let avail = filled &- here < lzmaMaxMatch ? filled &- here : lzmaMaxMatch
+            let s = optState[cur]
+            let posState = (here &- start) & pbMask
+            let curPrice = optPrice[cur]
+            let r0 = optReps[cur &* 4]
+            let count = self.matches(at: here, matches.address)
+            let longest = count > 0 ? load32(matches.address &+ 8 &* (count &- 1)) unchecked as Int : 0
+            if cur > 0 && longest >= nice {
+                // A long match is the next path's first symbol.
+                break
+            }
+
+            // A literal, or a rep of one byte.
+            let isMatch0 = self.price(p &+ 2 &* (lzmaIsMatch &+ 16 &* s &+ posState), 0)
+            let isMatch1 = self.price(p &+ 2 &* (lzmaIsMatch &+ 16 &* s &+ posState), 1)
+            let isRep1 = self.price(p &+ 2 &* (lzmaIsRep &+ s), 1)
+            let isRep0 = self.price(p &+ 2 &* (lzmaIsRep &+ s), 0)
+            if end < cur &+ 1 {
+                end = cur &+ 1
+                optPrice[end] = Int.max
+            }
+
+            if avail >= 1 {
+                self.reach(cur &+ 1, curPrice &+ isMatch0 &+ self.literalPrice(here, s, r0), from: cur, -1)
+                if r0 &+ 1 <= here &- start && load8(base &+ here) == load8(base &+ here &- r0 &- 1) {
+                    let short = curPrice &+ isMatch1 &+ isRep1 &+ self.price(p &+ 2 &* (lzmaIsRepG0 &+ s), 0) &+ self.price(p &+ 2 &* (lzmaIsRep0Long &+ 16 &* s &+ posState), 0)
+                    self.reach(cur &+ 1, short, from: cur, 0)
+                }
+            }
+
+            let room = lzmaOptimumPlaces &- 1 &- cur
+            let most = avail < room ? avail : room
+            if most >= 2 {
+                // The reps, each of every length it has.
+                var i = 0
+                var rep0Length = 0
+                while i < 4 {
+                    let distance = optReps[cur &* 4 &+ i] &+ 1
+                    if distance <= here &- start && load16(base &+ here) == load16(base &+ here &- distance) {
+                        let length = matchLength(base &+ here, base &+ here &- distance, from: 2, most: most)
+                        if cur == 0 && length >= nice {
+                            pathBack[0] = i
+                            pathLength[0] = length
+                            return 1
+                        }
+
+                        if i == 0 {
+                            rep0Length = length
+                        }
+
+                        while end < cur &+ length {
+                            end = end &+ 1
+                            optPrice[end] = Int.max
+                        }
+
+                        let repCost = curPrice &+ isMatch1 &+ isRep1 &+ self.repPrice(i, s, posState)
+                        var l = 2
+                        while l <= length {
+                            self.reach(cur &+ l, repCost &+ repLengthPrices[posState &* 272 &+ l &- 2], from: cur, i)
+                            l = l &+ 1
+                        }
+                    }
+
+                    i = i &+ 1
+                }
+
+                // The matches, each length by the nearest that has it.
+                if count > 0 {
+                    if cur == 0 && longest >= nice {
+                        pathBack[0] = (load32(matches.address &+ 8 &* (count &- 1) &+ 4) unchecked as Int) &+ 4
+                        pathLength[0] = longest
+                        return 1
+                    }
+
+                    let top = longest < most ? longest : most
+                    while end < cur &+ top {
+                        end = end &+ 1
+                        optPrice[end] = Int.max
+                    }
+
+                    let matchCost = curPrice &+ isMatch1 &+ isRep0
+                    var l = rep0Length >= 2 ? rep0Length &+ 1 : 2
+                    var k = 0
+                    while l <= top {
+                        while (load32(matches.address &+ 8 &* k) unchecked as Int) < l {
+                            k = k &+ 1
+                        }
+
+                        let distance = load32(matches.address &+ 8 &* k &+ 4) unchecked as Int
+                        self.reach(cur &+ l, matchCost &+ matchLengthPrices[posState &* 272 &+ l &- 2] &+ self.distancePrice(distance, l), from: cur, distance &+ 4)
+                        l = l &+ 1
+                    }
+                }
+            }
+
+            cur = cur &+ 1
+        }
+
+        // The way back from the last node reached.
+        var node = cur
+        var symbols = 0
+        while node > 0 {
+            let previous = optPrevious[node]
+            pathBack[symbols] = optBack[node]
+            pathLength[symbols] = node &- previous
+            symbols = symbols &+ 1
+            node = previous
+        }
+
+        return symbols
+    }
+
+    /// Symbols encoded by the cheapest ways, from the next byte while it is
+    /// before 'stop' and the range coder has written fewer than 'most' bytes
+    /// from 'from'. What is left of a way when it stops is found again.
+    unsafe fn encodeOptimal(until stop: Int, most: Int, from: Int) {
+        let base = buffer.address &- origin
+        let pbMask = (1 << pb) &- 1
+        while position < stop && rc.pending(from: from) < most {
+            let at = position
+            let posState = (at &- start) & pbMask
+            if at == start || filled &- at < 2 {
+                if hashed == at {
+                    self.skip(1)
+                }
+
+                self.literal(base &+ at, posState)
+                position = at &+ 1
+                continue
+            }
+
+            var symbols = self.optimum()
+            while symbols > 0 && position < stop && rc.pending(from: from) < most {
+                symbols = symbols &- 1
+                let back = pathBack[symbols]
+                let length = pathLength[symbols]
+                let here = position
+                let state = (here &- start) & pbMask
+                if back < 0 {
+                    self.literal(base &+ here, state)
+                } else if back < 4 {
+                    self.rep(back, length, state)
+                    symbolsSincePrices = symbolsSincePrices &+ 1
+                } else {
+                    self.match(back &- 4, length, state)
+                    symbolsSincePrices = symbolsSincePrices &+ 1
+                    matchesSincePrices = matchesSincePrices &+ 1
+                }
+
+                position = here &+ length
+                if hashed < position {
+                    self.skip(position &- hashed)
+                }
+            }
+        }
+    }
+}

@@ -112,7 +112,7 @@ extension QuicEngine {
         return newStream(id)
     }
 
-    mutating fn receiveStream(_ id: Int, _ offset: Int, _ data: U8[>..], _ fin: Bool) throws(QuicError) {
+    mutating fn receiveStream(_ id: Int, _ offset: Int, _ data: U8[:], _ fin: Bool) throws(QuicError) {
         if isLocal(id) && !isBidirectional(id) {
             throw QuicError.Transport(.streamStateError, reason: "STREAM of a stream this end sends on alone", byPeer: false)
         }
@@ -360,12 +360,32 @@ extension QuicEngine {
     /// none has come yet, or the stream has ended (`isFinished` says
     /// which). QuicError.StreamAborted if the peer reset it.
     public mutating fn read(_ id: Int, upTo count: Int) throws(QuicError) -> U8[>..] {
+        var data: U8[>..] = []
+        _ = try read(id) { buffer in
+            data = buffer.read(upTo: count)
+            return data.count
+        }
+
+        return data
+    }
+
+    /// As many bytes of what came on the stream as the slice holds, in
+    /// order, put in it from its start: how many, none if none has come
+    /// yet, or the stream has ended, as `read(_:upTo:)`. No array is made
+    /// for them.
+    public mutating fn read(_ id: Int, into bytes: inout U8[:]) throws(QuicError) -> Int {
+        return try read(id) { buffer in buffer.read(into: &bytes) }
+    }
+
+    /// The stream's received bytes read by 'take', which says how many it
+    /// read, and the flow control credited for them.
+    mutating fn read(_ id: Int, _ take: (inout QuicReceiveBuffer) -> Int) throws(QuicError) -> Int {
         if isLocal(id) && !isBidirectional(id) {
             throw QuicError.Closed
         }
 
         guard var stream = streams.remove(id) else {
-            return []
+            return 0
         }
 
         if stream.receive == none {
@@ -382,18 +402,19 @@ extension QuicEngine {
         // Taken out, so that it is not copied to change it.
         var buffer = stream.receive!
         stream.receive = none
-        let data = buffer.read(upTo: count)
+        let taken = take(&buffer)
+        let finished = buffer.isFinished
         stream.receive = buffer
-        if !data.isEmpty {
-            credit(&stream, data.count)
+        if taken > 0 {
+            credit(&stream, taken)
         }
 
-        if buffer.isFinished && data.isEmpty {
+        if finished && taken == 0 {
             stream.receiveObserved = true
         }
 
         putBack(id, stream)
-        return data
+        return taken
     }
 
     /// Whether the stream's end has been read, or it is gone: a read gives

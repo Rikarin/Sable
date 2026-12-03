@@ -3,21 +3,28 @@ module Sable.Net.Quic
 import Sable.Crypto
 import Sable.Time
 
-/// A packet put together, not yet protected.
+/// A packet put together at the end of a datagram, not yet protected:
+/// its header at 'start', its payload after it, and 16 bytes after that
+/// for the AEAD's tag.
 struct PlainPacket {
     let space: Int
-    var header: U8[>..]
+    let start: Int
+    let headerCount: Int
 
-    /// Where a long header's Length is, two bytes; -1 for a short header.
+    /// Where a long header's Length is in the datagram, two bytes; -1 for
+    /// a short header.
     let lengthAt: Int
     let numberLength: Int
     let number: Int
-    var payload: U8[>..]
+    var payloadCount: Int
     let frames: SentFrame[>..]
     let isAckEliciting: Bool
 
     /// Whether it is a 0-RTT packet, under the keys of early data.
     let isEarly: Bool
+
+    /// The bytes it takes, protected.
+    var size: Int => headerCount + payloadCount + 16
 }
 
 extension QuicEngine {
@@ -27,10 +34,24 @@ extension QuicEngine {
     /// client's address is not yet validated, three times what came, let
     /// them. Call it until it gives none.
     public mutating fn poll(now: Instant) -> U8[>..]? {
+        var datagram: U8[>..] = []
+        if poll(now: now, appendingTo: &datagram) == none {
+            return none
+        }
+
+        return datagram
+    }
+
+    /// The next datagram as `poll(now:)` makes it, appended to the bytes,
+    /// so that a buffer kept for them, of one datagram or of several that
+    /// go together, is written into in place: how many bytes it is, or
+    /// none if there is nothing to send now.
+    public mutating fn poll(now: Instant, appendingTo datagram: inout U8[>..]) -> Int? {
         if phase == .Closed || phase == .Draining {
             return none
         }
 
+        let start = datagram.count
         if phase == .Closing {
             if !closePending {
                 return none
@@ -39,11 +60,12 @@ extension QuicEngine {
             closePending = false
             closesSent += 1
             packetsWhileClosing = 0
-            return closeDatagram()
+            closeDatagram(&datagram)
+            return datagram.count - start
         }
 
-        if let probe = mtuProbeDatagram(now) {
-            return probe
+        if mtuProbeDatagram(now, &datagram) {
+            return datagram.count - start
         }
 
         var room = maxDatagramSize
@@ -58,22 +80,30 @@ extension QuicEngine {
             }
         }
 
-        var packets: PlainPacket[>..] = []
-        var used = 0
+        // Room for the datagram, doubled when it grows: datagrams appended
+        // one after another are not copied each time.
+        let needed = start + (room > QuicEngine.datagramSize ? room : QuicEngine.datagramSize)
+        if datagram.capacity < needed {
+            datagram.reserveCapacity(needed > 2 * datagram.capacity ? needed : 2 * datagram.capacity)
+        }
+
+        var packets = builtPackets
+        builtPackets = []
+        packets.removeAll(keepingCapacity: true)
         for index in 0..<3 {
-            if let packet = buildPacket(index, room: room - used, now) {
-                used += packet.header.count + packet.payload.count + 16
+            if let packet = buildPacket(index, room: room - (datagram.count - start), now, &datagram) {
                 packets.append(packet)
             }
         }
 
         if packets.isEmpty {
+            builtPackets = packets
             return none
         }
 
         // A datagram of an Initial packet is padded to 1200 bytes: the
         // client's always, the server's if it elicits an ACK (RFC 9000
-        // §14.1).
+        // §14.1). The padding goes in the last packet, before its tag.
         var pad = false
         for packet in packets {
             if packet.space == 0 && (isClient || packet.isAckEliciting) {
@@ -81,22 +111,26 @@ extension QuicEngine {
             }
         }
 
+        let used = datagram.count - start
         if pad && used < QuicEngine.datagramSize && room >= QuicEngine.datagramSize {
-            packets[packets.count - 1].payload.append(repeating: 0, count: QuicEngine.datagramSize - used)
+            let more = QuicEngine.datagramSize - used
+            datagram.removeLast(16)
+            datagram.append(repeating: 0, count: more + 16)
+            packets[packets.count - 1].payloadCount += more
         }
 
-        var datagram: U8[>..] = []
-        datagram.reserveCapacity(used > QuicEngine.datagramSize ? used : QuicEngine.datagramSize)
         var sentHandshake = false
         for packet in packets {
-            let size = protect(packet, into: &datagram)
-            record(packet, size: size, padded: pad, now)
+            protect(packet, in: &datagram)
+            record(packet, padded: pad, now)
             if packet.space == 1 {
                 sentHandshake = true
             }
         }
 
-        bytesSent += datagram.count
+        packets.removeAll(keepingCapacity: true)
+        builtPackets = packets
+        bytesSent += datagram.count - start
         if isClient && sentHandshake && !spaces[0].isDiscarded {
             // A client's Initial keys go once it sends a Handshake packet
             // (RFC 9001 §4.9.1).
@@ -104,31 +138,40 @@ extension QuicEngine {
         }
 
         setLossTimer(now)
-        return datagram
+        return datagram.count - start
     }
 
-    /// The packet protected and appended: how many bytes it took.
-    mutating fn protect(_ packet: PlainPacket, into datagram: inout U8[>..]) -> Int {
-        var header = packet.header
-        var payload = packet.payload
-        // Enough after the number for a sample of the header protection.
-        if packet.numberLength + payload.count < 4 {
-            payload.append(repeating: 0, count: 4 - packet.numberLength - payload.count)
-        }
-
+    /// The packet, put together in the datagram, protected where it is:
+    /// its Length filled in, its payload sealed and its header masked.
+    mutating fn protect(_ packet: PlainPacket, in datagram: inout U8[>..]) {
         if packet.lengthAt >= 0 {
-            let length = packet.numberLength + payload.count + 16
-            header[packet.lengthAt] = U8(0x40 | length >> 8)
-            header[packet.lengthAt + 1] = U8(length & 0xFF)
+            let length = packet.numberLength + packet.payloadCount + 16
+            datagram[packet.lengthAt] = U8(0x40 | length >> 8)
+            datagram[packet.lengthAt + 1] = U8(length & 0xFF)
         }
 
         let keys = packet.isEarly ? earlyKeys! : spaces[packet.space].writeKeys!
-        return keys.protect(header: header, numberLength: packet.numberLength, packetNumber: packet.number, payload: payload, appendingTo: &datagram)
+        keys.seal(&datagram, at: packet.start, headerCount: packet.headerCount, numberLength: packet.numberLength, packetNumber: packet.number, payloadCount: packet.payloadCount, &sealScratch)
+    }
+
+    /// A packet's payload ended, from 'payloadStart' to the datagram's end:
+    /// enough after its number for a sample of the header's protection,
+    /// and room for its tag; how long it is.
+    static fn endPayload(_ datagram: inout U8[>..], _ payloadStart: Int, _ numberLength: Int) -> Int {
+        let count = datagram.count - payloadStart
+        if numberLength + count < 4 {
+            datagram.append(repeating: 0, count: 4 - numberLength - count)
+        }
+
+        let payloadCount = datagram.count - payloadStart
+        datagram.append(repeating: 0, count: 16)
+        return payloadCount
     }
 
     /// A packet sent: kept in flight, if it counts, till it is
     /// acknowledged or lost.
-    mutating fn record(_ packet: PlainPacket, size: Int, padded: Bool, _ now: Instant) {
+    mutating fn record(_ packet: PlainPacket, padded: Bool, _ now: Instant) {
+        let size = packet.size
         let inFlight = packet.isAckEliciting || padded
         spaces[packet.space].nextPacketNumber += 1
         if packet.isAckEliciting || inFlight {
@@ -167,16 +210,15 @@ extension QuicEngine {
         }
     }
 
-    /// The header of a packet of the space, its Length left to fill:
-    /// (header, where the Length is).
-    fn packetHeader(_ index: Int, _ number: Int, _ numberLength: Int, early: Bool = false) -> (U8[>..], Int) {
+    /// The header of a packet of the space appended, its Length left to
+    /// fill: where the Length is, or -1 for a short header.
+    fn appendHeader(_ index: Int, _ number: Int, _ numberLength: Int, early: Bool = false, _ header: inout U8[>..]) -> Int {
         let destination = destinationId
-        var header: U8[>..] = []
         if index == 2 && !early {
             header.append(U8(0x40 | (keyPhase ? 0x04 : 0) | (numberLength - 1)))
             header.append(contentsOf: destination)
             appendNumber(&header, number, numberLength)
-            return (header, -1)
+            return -1
         }
 
         let type = index == 0 ? 0 : index == 1 ? 2 : QuicPacketHeader.zeroRtt
@@ -187,20 +229,24 @@ extension QuicEngine {
         header.append(U8(localIds[0].id.count))
         header.append(contentsOf: localIds[0].id)
         if index == 0 {
-            let token = isClient ? initialToken : []
-            appendVarint(&header, token.count)
-            header.append(contentsOf: token)
+            if isClient {
+                appendVarint(&header, initialToken.count)
+                header.append(contentsOf: initialToken)
+            } else {
+                header.append(0)
+            }
         }
 
         let lengthAt = header.count
         header.append(contentsOf: [0x40, 0])
         appendNumber(&header, number, numberLength)
-        return (header, lengthAt)
+        return lengthAt
     }
 
     /// The next packet of the space, in so many bytes at most, if it has
-    /// anything to send.
-    mutating fn buildPacket(_ index: Int, room: Int, _ now: Instant) -> PlainPacket? {
+    /// anything to send: put together at the end of the datagram, which
+    /// is left as it was if not.
+    mutating fn buildPacket(_ index: Int, room: Int, _ now: Instant, _ datagram: inout U8[>..]) -> PlainPacket? {
         // 1-RTT packets go once the handshake has keys for them and, for a
         // client, once it is complete; till then, a client's 0-RTT packets,
         // if it offered early data and has its session's limits.
@@ -213,47 +259,48 @@ extension QuicEngine {
             return none
         }
 
+        let start = datagram.count
         let number = spaces[index].nextPacketNumber
         let numberLength = QuicPacketHeader.numberLength(number, largestAcked: spaces[index].largestAcked)
-        let (header, lengthAt) = packetHeader(index, number, numberLength, early: early)
-        var left = room - header.count - 16
-        if left < 24 {
-            return none
-        }
-
+        let lengthAt = appendHeader(index, number, numberLength, early: early, &datagram)
+        let headerCount = datagram.count - start
+        var left = room - headerCount - 16
         let isProbe = spaces[index].probes > 0
-        let canSend = isProbe || congestion.canSend(header.count + 16 + 64)
+        let canSend = isProbe || congestion.canSend(headerCount + 16 + 64)
         let ackDue = spaces[index].ackPending && spaces[index].ackDeadline != none && !(now < spaces[index].ackDeadline!)
-        let wantsToSend = canSend && hasSomethingToSend(index)
-        if !ackDue && !wantsToSend && !isProbe {
+        let wantsToSend = left >= 24 && canSend && hasSomethingToSend(index)
+        if left < 24 || (!ackDue && !wantsToSend && !isProbe) {
+            datagram.removeLast(datagram.count - start)
             return none
         }
 
-        var payload: U8[>..] = []
-        payload.reserveCapacity(left)
-        var frames: SentFrame[>..] = []
+        let payloadStart = datagram.count
+        var frames = spareFrames.isEmpty ? SentFrame[>..]() : spareFrames.removeLast()
+        frames.removeAll(keepingCapacity: true)
         var eliciting = false
         if spaces[index].ackPending && !early && (ackDue || wantsToSend || isProbe) {
-            let before = payload.count
-            appendAck(index, &payload, now)
+            let before = datagram.count
+            appendAck(index, &datagram, now)
             frames.append(SentFrame.Ack(spaces[index].largestReceived))
-            left -= payload.count - before
+            left -= datagram.count - before
         }
 
         if canSend {
-            eliciting = fill(index, &payload, &frames, left: left, now)
+            eliciting = fill(index, &datagram, &frames, left: left, now)
         }
 
         if isProbe && !eliciting {
-            payload.append(0x01)
+            datagram.append(0x01)
             eliciting = true
         }
 
-        if payload.isEmpty {
+        if datagram.count == payloadStart {
+            datagram.removeLast(datagram.count - start)
             return none
         }
 
-        return PlainPacket(space: index, header: header, lengthAt: lengthAt, numberLength: numberLength, number: number, payload: payload, frames: frames, isAckEliciting: eliciting, isEarly: early)
+        let payloadCount = QuicEngine.endPayload(&datagram, payloadStart, numberLength)
+        return PlainPacket(space: index, start: start, headerCount: headerCount, lengthAt: lengthAt, numberLength: numberLength, number: number, payloadCount: payloadCount, frames: frames, isAckEliciting: eliciting, isEarly: early)
     }
 
     /// The space's ACK frame, of every packet received from its floor on.
@@ -322,7 +369,10 @@ extension QuicEngine {
                 break
             }
 
-            QuicFrame.Crypto(offset: offset, spaces[index].cryptoOut.bytes(at: offset, count: count).toArray()).encode(into: &payload)
+            payload.append(0x06)
+            appendVarint(&payload, offset)
+            appendVarint(&payload, count)
+            spaces[index].cryptoOut.append(at: offset, count: count, to: &payload)
             frames.append(SentFrame.Crypto(offset, count))
             eliciting = true
         }
@@ -471,7 +521,13 @@ extension QuicEngine {
     /// STREAM frames of the streams with data to send, those of the highest
     /// priority first, and of the lowest number among them.
     mutating fn fillStreams(_ payload: inout U8[>..], _ frames: inout SentFrame[>..], _ limit: Int) -> Bool {
-        var ready: (Int, Int)[>..] = []
+        var ready = readyStreams
+        readyStreams = []
+        ready.removeAll(keepingCapacity: true)
+        defer {
+            readyStreams = ready
+        }
+
         for (id, stream) in streams {
             if stream.resetCode == none, let buffer = stream.send {
                 if buffer.hasPending {
@@ -505,7 +561,7 @@ extension QuicEngine {
                 }
 
                 QuicFrame.appendStreamHead(&payload, id, offset, count, fin)
-                payload.append(contentsOf: stream.send!.bytes(at: offset, count: count))
+                stream.send!.append(at: offset, count: count, to: &payload)
                 frames.append(SentFrame.Stream(id, offset, count, fin))
                 let end = offset + count
                 if end > stream.sentHighest {
@@ -526,49 +582,52 @@ extension QuicEngine {
         return eliciting
     }
 
-    /// The datagram that closes the connection: CONNECTION_CLOSE in a
-    /// packet of each space there are keys for, an application's code
+    /// The datagram that closes the connection, appended: CONNECTION_CLOSE
+    /// in a packet of each space there are keys for, an application's code
     /// given as APPLICATION_ERROR before 1-RTT (RFC 9000 §10.2.3).
-    mutating fn closeDatagram() -> U8[>..]? {
+    mutating fn closeDatagram(_ datagram: inout U8[>..]) {
         guard let frame = closeFrame else {
-            return none
+            return
         }
 
+        let first = datagram.count
         var packets: PlainPacket[>..] = []
-        var used = 0
         for index in 0..<3 {
             if spaces[index].isDiscarded || spaces[index].writeKeys == none {
                 continue
             }
 
-            var payload: U8[>..] = []
-            if index < 2, case .ConnectionClose(_, _, _, let application) = frame, application {
-                QuicFrame.ConnectionClose(QuicTransportError.applicationError.code, frameType: 0, reason: "", application: false).encode(into: &payload)
-            } else {
-                frame.encode(into: &payload)
-            }
-
             let number = spaces[index].nextPacketNumber
             spaces[index].nextPacketNumber += 1
-            let (header, lengthAt) = packetHeader(index, number, 4)
-            used += header.count + payload.count + 16
-            packets.append(PlainPacket(space: index, header: header, lengthAt: lengthAt, numberLength: 4, number: number, payload: payload, frames: [], isAckEliciting: false, isEarly: false))
+            let start = datagram.count
+            let lengthAt = appendHeader(index, number, 4, &datagram)
+            let headerCount = datagram.count - start
+            if index < 2, case .ConnectionClose(_, _, _, let application) = frame, application {
+                QuicFrame.ConnectionClose(QuicTransportError.applicationError.code, frameType: 0, reason: "", application: false).encode(into: &datagram)
+            } else {
+                frame.encode(into: &datagram)
+            }
+
+            let payloadCount = QuicEngine.endPayload(&datagram, start + headerCount, 4)
+            packets.append(PlainPacket(space: index, start: start, headerCount: headerCount, lengthAt: lengthAt, numberLength: 4, number: number, payloadCount: payloadCount, frames: [], isAckEliciting: false, isEarly: false))
         }
 
         if packets.isEmpty {
-            return none
+            return
         }
 
+        let used = datagram.count - first
         if isClient && packets[0].space == 0 && used < QuicEngine.datagramSize {
-            packets[packets.count - 1].payload.append(repeating: 0, count: QuicEngine.datagramSize - used)
+            let more = QuicEngine.datagramSize - used
+            datagram.removeLast(16)
+            datagram.append(repeating: 0, count: more + 16)
+            packets[packets.count - 1].payloadCount += more
         }
 
-        var datagram: U8[>..] = []
         for packet in packets {
-            _ = protect(packet, into: &datagram)
+            protect(packet, in: &datagram)
         }
 
-        bytesSent += datagram.count
-        return datagram
+        bytesSent += datagram.count - first
     }
 }

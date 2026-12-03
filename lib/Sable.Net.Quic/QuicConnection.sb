@@ -18,7 +18,10 @@ import Sable.Time
 
 /// What comes to a connection's task.
 union QuicInbound: Sendable {
-    Datagram(U8[>..], SocketAddress, EcnCodepoint)
+    /// Bytes that came, the first so many of a buffer: a datagram, or
+    /// several of one size but for the last, as the system gave them
+    /// together (`ReceivedDatagram.segmentSize`).
+    Datagram(U8[>..], Int, SocketAddress, EcnCodepoint, segmentSize: Int?)
     Wake
 }
 
@@ -89,6 +92,7 @@ public final class QuicConnection {
     let ownsSocket: Bool
     let shared: Mutex<QuicShared>
     let inbox: Channel<QuicInbound> = Channel<QuicInbound>()
+
     let listener: QuicListener?
     let options: QuicConnectionOptions
 
@@ -109,6 +113,41 @@ public final class QuicConnection {
         self.listener = listener
         self.options = options
         self.ecnMark = ecnMark
+    }
+
+    /// How many bytes a datagram is received into: the most one can have,
+    /// or several coalesced.
+    static let receiveSize = 65535
+
+    /// How many bytes the buffers a datagram is handed over in have: more
+    /// than one sent under `QuicConnectionOptions.maxUdpPayloadSize`
+    /// commonly has. Bytes that need more have a buffer of their own.
+    static let handedSize = 2048
+
+    /// The buffers datagrams are handed to a connection's task in, each
+    /// handed back once the task has taken its bytes: as many kept as tasks
+    /// may be behind their sockets, for every connection of the process.
+    static let handedBuffers: Channel<U8[>..]> = Channel<U8[>..]>(capacity: 256)
+
+    /// The buffers sockets are read into, each its reading task's while it
+    /// reads, for every connection and listener of the process.
+    static let receiveBuffers: Channel<U8[>..]> = Channel<U8[>..]>(capacity: 16)
+
+    /// A buffer to read a socket into: one handed back, or a new one.
+    static fn receiveBuffer() -> U8[>..] {
+        return QuicConnection.receiveBuffers.tryReceive() ?? U8[>..](repeating: 0, count: QuicConnection.receiveSize)
+    }
+
+    /// The bytes received, copied into a buffer to be handed over: one
+    /// handed back, or a new one.
+    static fn handed(_ bytes: U8[:]) -> U8[>..] {
+        if bytes.count > QuicConnection.handedSize {
+            return bytes.toArray()
+        }
+
+        var buffer = QuicConnection.handedBuffers.tryReceive() ?? U8[>..](repeating: 0, count: QuicConnection.handedSize)
+        buffer[0..<bytes.count].copy(from: bytes)
+        return buffer
     }
 
     /// A connection to the host — a name or a numeric address — and port,
@@ -392,22 +431,23 @@ public final class QuicConnection {
     /// throws the connection's error once it is closing.
     fn waitUntil<T>(_ check: (inout QuicEngine) throws(QuicError) -> T?) async throws(QuicError) -> T {
         while true {
-            let waiter = Oneshot<Bool>()
-            let outcome = shared.withLock { (state: inout QuicShared) -> Outcome<T?, QuicError> in
+            // The waiter is made only when there is something to wait for.
+            let (outcome, waiting) = shared.withLock { (state: inout QuicShared) -> (Outcome<T?, QuicError>, Oneshot<Bool>?) in
                 do {
                     if let value = try check(&state.engine) {
-                        return .Ok(value)
+                        return (.Ok(value), none)
                     }
                 } catch {
-                    return .Err(error)
+                    return (.Err(error), none)
                 }
 
                 if state.engine.isClosing {
-                    return .Err(state.engine.error ?? QuicError.Closed)
+                    return (.Err(state.engine.error ?? QuicError.Closed), none)
                 }
 
+                let waiter = Oneshot<Bool>()
                 state.waiters.append(waiter)
-                return .Ok(none)
+                return (.Ok(none), waiter)
             }
 
             match outcome {
@@ -425,39 +465,40 @@ public final class QuicConnection {
                 throw QuicError.Io(IoError.Cancelled)
             }
 
-            _ = await waiter.receive()
+            if let waiter = waiting {
+                _ = await waiter.receive()
+            }
         }
     }
 
-    /// A datagram of the peer's, from the listener.
-    fn deliver(_ bytes: U8[>..], from address: SocketAddress, ecn: EcnCodepoint) -> Bool {
-        return inbox.trySend(.Datagram(bytes, address, ecn)) == .Sent
+    /// A datagram of the peer's, or several of the segment size that came
+    /// together, the first so many bytes of the buffer, handed to the
+    /// connection's task: false once it has ended.
+    fn deliver(_ buffer: U8[>..], count: Int, from address: SocketAddress, ecn: EcnCodepoint, segmentSize: Int? = none) -> Bool {
+        return inbox.trySend(.Datagram(buffer, count, address, ecn, segmentSize: segmentSize)) == .Sent
     }
 
     // ---- The connection's tasks ----------------------------------------------------
 
-    /// A socket of the client's read, each datagram handed to the connection's
-    /// task, until it closes.
+    /// A socket of the client's read into one buffer, each datagram handed
+    /// to the engine, until it closes or the connection ends.
     fn receive(from socket: UdpSocket) async {
+        var buffer = QuicConnection.receiveBuffer()
+        defer {
+            _ = QuicConnection.receiveBuffers.trySend(buffer)
+        }
+
         while true {
-            var datagram: Datagram? = none
+            var got: ReceivedDatagram? = none
             do {
-                datagram = try await socket.receive(upTo: 65535)
+                got = try await socket.receive(into: &buffer)
             } catch {
                 return
             }
 
-            let got = datagram!
-            if got.segmentSize == none {
-                if inbox.trySend(.Datagram(got.bytes, got.source, got.ecn)) != .Sent {
-                    return
-                }
-            } else {
-                for segment in got.segments {
-                    if inbox.trySend(.Datagram(segment.toArray(), got.source, got.ecn)) != .Sent {
-                        return
-                    }
-                }
+            let count = got!.count
+            if !deliver(QuicConnection.handed(buffer[0..<count]), count: count, from: got!.source, ecn: got!.ecn, segmentSize: got!.segmentSize) {
+                return
             }
         }
     }
@@ -466,23 +507,32 @@ public final class QuicConnection {
     /// comes, or its next timer, waited for, until the connection is
     /// closed.
     fn drive() async {
+        // The datagrams the engine has to send, one after another, and the
+        // size of each: the task's own, kept from one turn to the next, so
+        // that sending allocates nothing. (Handed out of the lock, a field's
+        // would be shared when it is next emptied, and copied.)
+        var outgoing: U8[>..] = []
+        var sizes: Int[>..] = []
+        // The buffers whose datagrams were taken, to be handed back.
+        var spent: U8[>..][>..] = []
         while true {
             let now = Instant.now()
-            let (datagrams, address, deadline, closed, ecn) = shared.withLock { (state: inout QuicShared) -> (U8[>..][>..], SocketAddress, Instant?, Bool, EcnCodepoint) in
-                var sent: U8[>..][>..] = []
-                while let datagram = state.engine.poll(now: now) {
-                    sent.append(datagram)
+            outgoing.removeAll(keepingCapacity: true)
+            sizes.removeAll(keepingCapacity: true)
+            let (address, deadline, closed, ecn) = shared.withLock { (state: inout QuicShared) -> (SocketAddress, Instant?, Bool, EcnCodepoint) in
+                while let size = state.engine.poll(now: now, appendingTo: &outgoing) {
+                    sizes.append(size)
                 }
 
                 state.wake()
-                return (sent, state.engine.remoteAddress, state.engine.nextTimeout, state.engine.isClosed, state.engine.ecnCodepoint)
+                return (state.engine.remoteAddress, state.engine.nextTimeout, state.engine.isClosed, state.engine.ecnCodepoint)
             }
 
-            if !datagrams.isEmpty && !mark(ecn) {
+            if !sizes.isEmpty && !mark(ecn) {
                 shared.withLock { $0.engine.ecnUnavailable() }
             }
 
-            await send(datagrams, to: address)
+            await send(outgoing[0..<outgoing.count], sizes[0..<sizes.count], to: address)
 
             if let listener = listener {
                 listener.update(self)
@@ -510,55 +560,69 @@ public final class QuicConnection {
             let later = Instant.now()
             shared.withLock { state in
                 if let first = item {
-                    QuicConnection.take(first, &state.engine, later)
+                    QuicConnection.take(first, &state.engine, later, &spent)
                 }
 
                 while let more = inbox.tryReceive() {
-                    QuicConnection.take(more, &state.engine, later)
+                    QuicConnection.take(more, &state.engine, later, &spent)
                 }
 
                 if let at = state.engine.nextTimeout, !(later < at) {
                     state.engine.handleTimeout(now: later)
                 }
             }
+
+            item = none
+            while !spent.isEmpty {
+                _ = QuicConnection.handedBuffers.trySend(spent.removeLast())
+            }
         }
     }
 
-    /// The datagrams sent, each run of those of one size (the last of a run
-    /// may be shorter) as one buffer the system breaks up, where it can. A
+    /// A datagram taken by the engine, its buffer kept to be handed back if
+    /// it is one of those kept.
+    static fn take(_ item: QuicInbound, _ engine: inout QuicEngine, _ now: Instant, _ spent: inout U8[>..][>..]) {
+        if case .Datagram(let buffer, let count, let source, let ecn, let segmentSize) = item {
+            let size = segmentSize ?? count
+            var at = 0
+            while at < count {
+                let end = count - at < size ? count : at + size
+                engine.receive(buffer[at..<end], from: source, now: now, ecn: ecn)
+                at = end
+            }
+
+            if buffer.count == QuicConnection.handedSize {
+                spent.append(buffer)
+            }
+        }
+    }
+
+    /// The datagrams sent, one after another in the bytes, each of its
+    /// size: each run of those of one size (the last of a run may be
+    /// shorter) as one buffer the system breaks up, where it can. A
     /// datagram that cannot go is as one lost.
-    fn send(_ datagrams: U8[>..][>..], to address: SocketAddress) async {
+    fn send(_ bytes: U8[:], _ sizes: Int[:], to address: SocketAddress) async {
         var i = 0
-        while i < datagrams.count {
-            let size = datagrams[i].count
+        var at = 0
+        while i < sizes.count {
+            let size = sizes[i]
             var end = i + 1
             var total = size
-            while end < datagrams.count && end - i < 64 && total + datagrams[end].count <= 65000 && datagrams[end - 1].count == size && datagrams[end].count <= size {
-                total += datagrams[end].count
+            while end < sizes.count && end - i < 64 && total + sizes[end] <= 65000 && sizes[end - 1] == size && sizes[end] <= size {
+                total += sizes[end]
                 end += 1
             }
 
             do {
                 if end == i + 1 {
-                    try await socket.send(datagrams[i], to: address)
+                    try await socket.send(bytes[at..<at + size], to: address)
                 } else {
-                    var run: U8[>..] = []
-                    run.reserveCapacity(total)
-                    for k in i..<end {
-                        run.append(contentsOf: datagrams[k])
-                    }
-
-                    try await socket.send(run, to: address, segmentSize: size)
+                    try await socket.send(bytes[at..<at + total], to: address, segmentSize: size)
                 }
             } catch { }
 
             i = end
-        }
-    }
-
-    static fn take(_ item: QuicInbound, _ engine: inout QuicEngine, _ now: Instant) {
-        if case .Datagram(let bytes, let source, let ecn) = item {
-            engine.receive(bytes, from: source, now: now, ecn: ecn)
+            at += total
         }
     }
 
@@ -609,6 +673,31 @@ public final class QuicConnection {
             }
 
             return try engine.read(id, upTo: count)
+        }
+    }
+
+    /// As many bytes as have come as the slice holds, put in it from its
+    /// start, waiting till some have, or the stream has ended: how many.
+    fn read(_ id: Int, into bytes: inout U8[:]) async throws(QuicError) -> Int {
+        while true {
+            let outcome = shared.withLock { (state: inout QuicShared) -> Outcome<Int, QuicError>? in
+                if !state.engine.isReadable(id) {
+                    return none
+                }
+
+                do {
+                    return .Ok(try state.engine.read(id, into: &bytes))
+                } catch {
+                    return .Err(error)
+                }
+            }
+
+            if let read = outcome {
+                kick()
+                return try read.get()
+            }
+
+            _ = try await waitUntil { (engine: inout QuicEngine) throws(QuicError) -> Bool? in engine.isReadable(id) ? true : none }
         }
     }
 

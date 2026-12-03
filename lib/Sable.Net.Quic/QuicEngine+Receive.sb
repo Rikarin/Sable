@@ -130,10 +130,11 @@ extension QuicEngine {
         }
 
         let packet = datagram[start..<header.end]
-        guard let (plainHeader, numberLength) = keys.unmaskHeader(packet, numberAt: header.numberAt - start) else {
+        guard let numberLength = keys.unmaskHeader(packet, numberAt: header.numberAt - start, &openScratch) else {
             return false
         }
 
+        let plainHeader = openScratch.header
         var truncated = 0
         for i in 0..<numberLength {
             truncated = truncated << 8 | Int(plainHeader[plainHeader.count - numberLength + i])
@@ -141,30 +142,32 @@ extension QuicEngine {
 
         let number = QuicPacketHeader.decodeNumber(truncated, length: numberLength, largest: spaces[space].largestReceived)
         let body = packet[plainHeader.count..<packet.count]
-        var opened: U8[>..]? = none
+        var isOpen = false
         var updatesKeys = false
         if space == 2 && !early && ((plainHeader[0] & 0x04) != 0) != keyPhase {
             // The other phase: the next keys, or the last ones for a packet
             // that came late, or that the peer sent before it saw this
             // end's update.
             if number < keyPhaseStart || !keyUpdateAnswered, let previous = previousReadKeys {
-                opened = previous.open(header: plainHeader, packetNumber: number, payload: body)
+                isOpen = previous.open(header: plainHeader, packetNumber: number, payload: body, into: &opened, &openScratch)
             } else {
                 if nextReadKeys == none {
                     nextReadKeys = keys.next()
                 }
 
-                opened = nextReadKeys!.open(header: plainHeader, packetNumber: number, payload: body)
-                updatesKeys = opened != none
+                let next = nextReadKeys!
+                isOpen = next.open(header: plainHeader, packetNumber: number, payload: body, into: &opened, &openScratch)
+                updatesKeys = isOpen
             }
         } else {
-            opened = keys.open(header: plainHeader, packetNumber: number, payload: body)
+            isOpen = keys.open(header: plainHeader, packetNumber: number, payload: body, into: &opened, &openScratch)
         }
 
-        guard let payload = opened else {
+        if !isOpen {
             return false
         }
 
+        let payload = opened
         // A packet opened: its reserved bits must be zero.
         if (plainHeader[0] & (header.isLong ? 0x0C : 0x18)) != 0 {
             throw QuicError.Transport(.protocolViolation, reason: "a packet with reserved bits set", byPeer: false)
@@ -185,13 +188,13 @@ extension QuicEngine {
             // The server's first packet: its Source Connection ID is the
             // one sent to from now on.
             hasHeardFromServer = true
-            peerIds[0].id = header.source
-            initialPeerSource = header.source
+            peerIds[0].id = header.source.toArray()
+            initialPeerSource = header.source.toArray()
         }
 
         if !isClient && initialPeerSource == none && header.kind == QuicPacketHeader.initial {
-            initialPeerSource = header.source
-            peerIds = [PeerConnectionId(sequence: 0, id: header.source, token: none)]
+            initialPeerSource = header.source.toArray()
+            peerIds = [PeerConnectionId(sequence: 0, id: header.source.toArray(), token: none)]
         }
 
         if !isClient && space == 1 && !addressValidated {
@@ -202,7 +205,14 @@ extension QuicEngine {
             discardSpace(0, now)
         }
 
-        let frames = try QuicFrame.parse(payload)
+        var frames = receivedFrames
+        receivedFrames = []
+        defer {
+            frames.removeAll(keepingCapacity: true)
+            receivedFrames = frames
+        }
+
+        try QuicFrame.parse(payload, into: &frames)
         if let trace = qlog {
             trace.event(now, "transport:packet_received", "{\"header\":\(QuicQlogTrace.header(space, early: early, number)),\"raw\":{\"length\":\(packet.count)},\"frames\":\(QuicQlogTrace.frames(frames))}")
         }
@@ -342,9 +352,9 @@ extension QuicEngine {
             return
         }
 
-        retrySource = header.source
+        retrySource = header.source.toArray()
         initialToken = datagram[header.numberAt..<tagAt].toArray()
-        peerIds[0].id = header.source
+        peerIds[0].id = header.source.toArray()
         spaces[0].readKeys = QuicPacketKeys.initial(connectionId: header.source, client: false)
         spaces[0].writeKeys = QuicPacketKeys.initial(connectionId: header.source, client: true)
         // Everything sent in Initial packets is sent again.

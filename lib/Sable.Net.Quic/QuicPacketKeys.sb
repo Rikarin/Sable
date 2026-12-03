@@ -97,10 +97,32 @@ public struct QuicPacketKeys: Sendable {
         }
     }
 
-    /// The nonce of the packet number: the IV, its number in the last
-    /// bytes exclusive or.
-    fn nonce(_ packetNumber: Int) -> U8[>..] {
-        var nonce = iv
+    /// The five bytes of mask of the sample, in the first five of the
+    /// scratch's block.
+    fn headerMask(sample: U8[:], into block: inout U8[>..]) {
+        match header {
+            case .Aes(let cipher) => {
+                if block.count != 16 {
+                    block = U8[>..](repeating: 0, count: 16)
+                }
+
+                block[0..<16].copy(from: sample[0..<16])
+                try! cipher.encrypt(inPlace: &block)
+            }
+            case .ChaCha(_) => {
+                block = headerMask(sample: sample)
+            }
+        }
+    }
+
+    /// The nonce of the packet number in the scratch: the IV, its number in
+    /// the last bytes exclusive or.
+    fn nonce(_ packetNumber: Int, into nonce: inout U8[>..]) {
+        if nonce.count != 12 {
+            nonce = U8[>..](repeating: 0, count: 12)
+        }
+
+        nonce[0..<12].copy(from: iv[0..<12])
         var number = packetNumber
         var i = 11
         while i >= 4 {
@@ -108,8 +130,6 @@ public struct QuicPacketKeys: Sendable {
             number = number >> 8
             i -= 1
         }
-
-        return nonce
     }
 
     /// A whole packet: the header, its packet number in the last
@@ -117,67 +137,118 @@ public struct QuicPacketKeys: Sendable {
     /// it, then the header masked.
     public fn protect(header: U8[:], numberLength: Int, packetNumber: Int, payload: U8[:]) -> U8[>..] {
         var packet: U8[>..] = []
-        _ = protect(header: header, numberLength: numberLength, packetNumber: packetNumber, payload: payload, appendingTo: &packet)
+        packet.reserveCapacity(header.count + payload.count + 16)
+        packet.append(contentsOf: header)
+        packet.append(contentsOf: payload)
+        packet.append(repeating: 0, count: 16)
+        var scratch = QuicSealScratch()
+        seal(&packet, at: 0, headerCount: header.count, numberLength: numberLength, packetNumber: packetNumber, payloadCount: payload.count, &scratch)
         return packet
     }
 
-    /// The packet protected as `protect` makes it, appended to the bytes
-    /// (a datagram's, after the packets before it): how many it took.
-    fn protect(header: U8[:], numberLength: Int, packetNumber: Int, payload: U8[:], appendingTo packet: inout U8[>..]) -> Int {
-        let start = packet.count
-        packet.reserveCapacity(start + header.count + payload.count + 16)
-        packet.append(contentsOf: header)
-        packet.append(contentsOf: payload)
-        var tag: U8[>..] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        aead.seal(inPlace: &packet[start + header.count..<packet.count], nonce: nonce(packetNumber), associatedData: header, tag: &tag)
-        packet.append(contentsOf: tag)
-        let numberAt = start + header.count - numberLength
-        let mask = headerMask(sample: packet[numberAt + 4..<numberAt + 20])
-        packet[start] = packet[start] ^ (mask[0] & ((packet[start] & 0x80) != 0 ? 0x0F : 0x1F))
-        for i in 0..<numberLength {
-            packet[numberAt + i] = packet[numberAt + i] ^ mask[1 + i]
+    /// A packet of the datagram protected where it is: its header at
+    /// 'start', its payload after it, sealed, its tag written into the 16
+    /// bytes after that, then the header masked. What it works in is the
+    /// scratch's, kept from packet to packet so that none allocates.
+    fn seal(_ datagram: inout U8[>..], at start: Int, headerCount: Int, numberLength: Int, packetNumber: Int, payloadCount: Int, _ scratch: inout QuicSealScratch) {
+        scratch.header.removeAll(keepingCapacity: true)
+        scratch.header.append(contentsOf: datagram[start..<start + headerCount])
+        nonce(packetNumber, into: &scratch.nonce)
+        var tag = scratch.tag
+        scratch.tag = []
+        if tag.count != 16 {
+            tag = U8[>..](repeating: 0, count: 16)
         }
 
-        return packet.count - start
+        let textAt = start + headerCount
+        aead.seal(inPlace: &datagram[textAt..<textAt + payloadCount], nonce: scratch.nonce, associatedData: scratch.header, tag: &tag)
+        datagram[textAt + payloadCount..<textAt + payloadCount + 16].copy(from: tag)
+        scratch.tag = tag
+        let numberAt = textAt - numberLength
+        headerMask(sample: datagram[numberAt + 4..<numberAt + 20], into: &scratch.block)
+        let mask = scratch.block
+        datagram[start] = datagram[start] ^ (mask[0] & ((datagram[start] & 0x80) != 0 ? 0x0F : 0x1F))
+        for i in 0..<numberLength {
+            datagram[numberAt + i] = datagram[numberAt + i] ^ mask[1 + i]
+        }
     }
 
     /// The header of a protected packet unmasked, its packet number at
     /// 'numberAt': the header with its number, and how long that is; none
     /// if there is too little after it to sample.
     public fn unmaskHeader(_ packet: U8[:], numberAt: Int) -> (U8[>..], Int)? {
+        var scratch = QuicSealScratch()
+        guard let length = unmaskHeader(packet, numberAt: numberAt, &scratch) else {
+            return none
+        }
+
+        return (scratch.header, length)
+    }
+
+    /// The header unmasked into the scratch's: how long its number is.
+    fn unmaskHeader(_ packet: U8[:], numberAt: Int, _ scratch: inout QuicSealScratch) -> Int? {
         if packet.count < numberAt + 20 {
             return none
         }
 
-        let mask = headerMask(sample: packet[numberAt + 4..<numberAt + 20])
+        headerMask(sample: packet[numberAt + 4..<numberAt + 20], into: &scratch.block)
+        let mask = scratch.block
         var first = packet[0]
         first = first ^ (mask[0] & ((first & 0x80) != 0 ? 0x0F : 0x1F))
         let length = Int(first & 0x03) + 1
-        var header = packet[0..<numberAt + length].toArray()
-        header[0] = first
+        scratch.header.removeAll(keepingCapacity: true)
+        scratch.header.append(contentsOf: packet[0..<numberAt + length])
+        scratch.header[0] = first
         for i in 0..<length {
-            header[numberAt + i] = header[numberAt + i] ^ mask[1 + i]
+            scratch.header[numberAt + i] = scratch.header[numberAt + i] ^ mask[1 + i]
         }
 
-        return (header, length)
+        return length
     }
 
     /// The payload of the packet opened: the sealed bytes after the
     /// unmasked header; none if they are not what was sealed.
     public fn open(header: U8[:], packetNumber: Int, payload: U8[:]) -> U8[>..]? {
-        if payload.count < 16 {
-            return none
-        }
-
-        var plain = U8[>..](repeating: 0, count: payload.count - 16)
-        do {
-            try aead.open(payload[0..<payload.count - 16], into: &plain, nonce: nonce(packetNumber), tag: payload[payload.count - 16..<payload.count], associatedData: header)
-        } catch {
-            return none
-        }
-
-        return plain
+        var plain: U8[>..] = []
+        var scratch = QuicSealScratch()
+        return open(header: header, packetNumber: packetNumber, payload: payload, into: &plain, &scratch) ? plain : none
     }
+
+    /// The payload opened into 'plain', which is as long as it then: false
+    /// if the bytes are not what was sealed.
+    fn open(header: U8[:], packetNumber: Int, payload: U8[:], into plain: inout U8[>..], _ scratch: inout QuicSealScratch) -> Bool {
+        if payload.count < 16 {
+            return false
+        }
+
+        let count = payload.count - 16
+        if plain.count > count {
+            plain.removeLast(plain.count - count)
+        } else if plain.count < count {
+            plain.append(repeating: 0, count: count - plain.count)
+        }
+
+        nonce(packetNumber, into: &scratch.nonce)
+        do {
+            try aead.open(payload[0..<count], into: &plain, nonce: scratch.nonce, tag: payload[count..<payload.count], associatedData: header)
+        } catch {
+            return false
+        }
+
+        return true
+    }
+}
+
+/// What sealing and opening packets work in, kept from one to the next so
+/// that they allocate nothing: the header as associated data, the nonce,
+/// the tag and a block of the header's mask.
+struct QuicSealScratch: Sendable {
+    var header: U8[>..] = []
+    var nonce: U8[>..] = []
+    var tag: U8[>..] = []
+    var block: U8[>..] = []
+
+    init() { }
 }
 
 /// The AEAD of a suite.

@@ -25,14 +25,20 @@ extension QuicEngine {
         // Those acknowledged taken out: none is past the largest.
         let head = spaces[index].sentHead
         let end = spaces[index].sentEnd(after: largest)
-        var which: Bool[>..] = []
-        which.reserveCapacity(end - head)
+        var which = sentWhich
+        var acknowledged = sentTaken
+        sentWhich = []
+        sentTaken = []
+        which.removeAll(keepingCapacity: true)
+        acknowledged.removeAll(keepingCapacity: true)
         for i in head..<end {
             which.append(ranges.contains(spaces[index].sent[i].number))
         }
 
-        let acknowledged = spaces[index].takeSent(before: end, which)
+        spaces[index].takeSent(before: end, which, into: &acknowledged)
+        sentWhich = which
         if acknowledged.isEmpty {
+            sentTaken = acknowledged
             return
         }
 
@@ -62,6 +68,17 @@ extension QuicEngine {
         }
 
         ecnAcknowledged(index, acknowledged, ecn, now)
+        // Their frames' arrays kept for packets sent later, which find them
+        // theirs alone once these are let go.
+        for packet in acknowledged {
+            if spareFrames.count < 1024 && packet.frames.capacity > 0 {
+                spareFrames.append(packet.frames)
+            }
+        }
+
+        acknowledged.removeAll(keepingCapacity: true)
+        sentTaken = acknowledged
+
         if let trace = qlog {
             trace.event(now, "recovery:metrics_updated", "{\"congestion_window\":\(congestion.window),\"bytes_in_flight\":\(congestion.bytesInFlight),\"smoothed_rtt\":\(QuicQlogTrace.milliseconds(rtt.smoothed)),\"latest_rtt\":\(QuicQlogTrace.milliseconds(rtt.latest)),\"min_rtt\":\(QuicQlogTrace.milliseconds(rtt.minimum))}")
         }
@@ -209,13 +226,16 @@ extension QuicEngine {
         let largestAcked = spaces[index].largestAcked
         let head = spaces[index].sentHead
         let end = spaces[index].sentEnd(after: largestAcked)
-        var which: Bool[>..] = []
-        which.reserveCapacity(end - head)
+        var which = sentWhich
+        sentWhich = []
+        which.removeAll(keepingCapacity: true)
+        var anyLost = false
         for i in head..<end {
             let packet = spaces[index].sent[i]
             let age = (now - packet.time).totalNanoseconds
             if age >= lossDelay || largestAcked >= packet.number + 3 {
                 which.append(true)
+                anyLost = true
                 if packet.isAckEliciting {
                     spaces[index].ackElicitingInFlight -= 1
                 }
@@ -228,10 +248,14 @@ extension QuicEngine {
             }
         }
 
-        let lost = spaces[index].takeSent(before: end, which)
-        if lost.isEmpty {
+        if !anyLost {
+            sentWhich = which
             return
         }
+
+        var lost: SentPacket[>..] = []
+        spaces[index].takeSent(before: end, which, into: &lost)
+        sentWhich = which
 
         var newestLost: Instant? = none
         var oldestLost: Instant? = none

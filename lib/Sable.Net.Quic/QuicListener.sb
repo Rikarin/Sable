@@ -126,23 +126,66 @@ public final class QuicListener {
     /// The socket read, each datagram handed to its connection or answered,
     /// until it closes.
     fn receive() async {
+        // A datagram of a connection's, short headers all of its id, is
+        // handed over as it came, in a buffer kept for that.
+        var buffer = QuicConnection.receiveBuffer()
+        defer {
+            _ = QuicConnection.receiveBuffers.trySend(buffer)
+        }
+
+        var id = U8[>..](repeating: 0, count: QuicEngine.idLength)
         while true {
-            var datagram: Datagram? = none
+            var received: ReceivedDatagram? = none
             do {
-                datagram = try await socket.receive(upTo: 65535)
+                received = try await socket.receive(into: &buffer)
             } catch {
                 return
             }
 
-            let got = datagram!
-            if got.segmentSize == none {
-                await route(got.bytes, from: got.source, ecn: got.ecn)
-            } else {
-                for segment in got.segments {
-                    await route(segment.toArray(), from: got.source, ecn: got.ecn)
+            let got = received!
+            let size = got.segmentSize ?? got.count
+            if got.count > QuicEngine.idLength {
+                id.copy(from: buffer[1..<1 + QuicEngine.idLength])
+                let found = routes.withLock { $0.connections[id] }
+                if let connection = QuicListener.sameConnection(buffer[0..<got.count], size, found) {
+                    _ = connection.deliver(QuicConnection.handed(buffer[0..<got.count]), count: got.count, from: got.source, ecn: got.ecn, segmentSize: got.segmentSize)
+                    continue
                 }
             }
+
+            var at = 0
+            while at < got.count {
+                let end = got.count - at < size ? got.count : at + size
+                await route(buffer[at..<end].toArray(), from: got.source, ecn: got.ecn)
+                at = end
+            }
         }
+    }
+
+    /// The connection, if every datagram of those that came together in the
+    /// bytes, of the segment size, has a short header of its id.
+    static fn sameConnection(_ bytes: U8[:], _ size: Int, _ found: QuicConnection?) -> QuicConnection? {
+        guard let connection = found else {
+            return none
+        }
+
+        let length = QuicEngine.idLength
+        var at = 0
+        while at < bytes.count {
+            if bytes.count - at < 1 + length || (bytes[at] & 0x80) != 0 {
+                return none
+            }
+
+            for i in 1...length {
+                if bytes[at + i] != bytes[i] {
+                    return none
+                }
+            }
+
+            at += size
+        }
+
+        return connection
     }
 
     fn route(_ bytes: U8[>..], from source: SocketAddress, ecn: EcnCodepoint) async {
@@ -150,9 +193,9 @@ public final class QuicListener {
             return
         }
 
-        let found = routes.withLock { $0.connections[header.destination] }
+        let found = routes.withLock { $0.connections[header.destination.toArray()] }
         if let connection = found {
-            _ = connection.deliver(bytes, from: source, ecn: ecn)
+            _ = connection.deliver(bytes, count: bytes.count, from: source, ecn: ecn)
             return
         }
 
@@ -206,7 +249,7 @@ public final class QuicListener {
             }
 
             originalDestination = original
-            retrySource = header.destination
+            retrySource = header.destination.toArray()
         }
 
         let admitted = routes.withLock { state in

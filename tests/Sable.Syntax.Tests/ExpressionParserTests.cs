@@ -150,20 +150,13 @@ public sealed class ExpressionParserTests {
             Parse("relocate(from: a, to: &b, out c)")
         );
 
-    [Fact]
-    public void MovePrefixKeywordShadowsACallToAFunctionNamedMove() {
-        // 'move' is a prefix operator, so 'move(x)' is a move of a parenthesised
-        // expression, not a call.
-        Assert.Equal(
-            "(PrefixUnary move (Parenthesized (IdentifierName x)))",
-            Parse("move(x)")
-        );
-    }
-
-    // #448: a labelled tuple, or one of several elements, moved and dropped
-    // is never meant; written against the 'move', it is a call to a function
-    // named so. Spaced, it is still the operator on a tuple.
+    // #448, #511: written against the 'move', a group is a call to a
+    // function named so; the binder makes 'move(x)' the operator only where
+    // none is in scope. Spaced, or with no parentheses, it is the operator.
     [Theory]
+    [InlineData("move(x)", "(Invocation (IdentifierName move) (ArgumentList (Argument (IdentifierName x))))")]
+    [InlineData("move (x)", "(PrefixUnary move (Parenthesized (IdentifierName x)))")]
+    [InlineData("move x", "(PrefixUnary move (IdentifierName x))")]
     [InlineData("move(child, to: i)", "(Invocation (IdentifierName move) (ArgumentList (Argument (IdentifierName child)) (Argument to (IdentifierName i))))")]
     [InlineData("move(a, b)", "(Invocation (IdentifierName move) (ArgumentList (Argument (IdentifierName a)) (Argument (IdentifierName b))))")]
     [InlineData("move()", "(Invocation (IdentifierName move) (ArgumentList))")]

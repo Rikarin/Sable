@@ -5108,6 +5108,10 @@ public sealed partial class Binder {
             return owned;
         }
 
+        if (MoveWrittenAsCall(syntax) is { } moved) {
+            return moved;
+        }
+
         // A call that may pass an '@autoclosure' parameter binds its
         // arguments as a question first: which overload, and so which of
         // them are closure bodies, is not known until they are bound. Each
@@ -5164,6 +5168,30 @@ public sealed partial class Binder {
 
         var dereferenced = new BoundConversion(syntax, referenced, receiver, ConversionKind.Dereference);
         return new BoundConversion(syntax, referenced, dereferenced, ConversionKind.Identity);
+    }
+
+    /// <summary>
+    ///     <c>move(x)</c> where nothing named <c>move</c> is in scope: the
+    ///     operator on <c>x</c>, as <c>move x</c> is. Where a function or a
+    ///     method named <c>move</c> is, it is a call to it, bound as any other
+    ///     (#511). Null for any other call.
+    /// </summary>
+    BoundExpression? MoveWrittenAsCall(InvocationExpressionSyntax syntax) {
+        if (syntax is not {
+                Expression: IdentifierNameSyntax { Identifier.Kind: SyntaxKind.MoveKeyword } callee,
+                TrailingClosure: null,
+                LabeledClosures.Count: 0,
+                ArgumentList.Arguments: { Count: 1 } arguments
+            }
+            || arguments[0] is not { NameToken.IsNone: true, ModifierToken.IsNone: true } argument
+            || Speculate(callee, null) is not BoundError) {
+            return null;
+        }
+
+        var operand = BindExpression(argument.Expression);
+        return operand.HasError
+            ? new BoundError(syntax, operand)
+            : new BoundUnaryOperator(syntax, operand.Type, UnaryOperatorKind.Move, operand);
     }
 
     /// <summary>The expressions a call passes, as written: in parentheses, then its trailing closures.</summary>

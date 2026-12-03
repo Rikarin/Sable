@@ -352,10 +352,7 @@ internal sealed class Parser {
         CompoundType,
 
         /// <summary>Whether a <c>where</c> item is a constraint, <see cref="ParseWhereItem" />; errors do not matter.</summary>
-        WhereConstraint,
-
-        /// <summary>Whether a <c>move(</c> is a call, <see cref="IsMoveCall" />; errors do not matter.</summary>
-        MoveCall
+        WhereConstraint
     }
 
     /// <summary>What an answer depends on besides the tokens and the nesting limit.</summary>
@@ -783,9 +780,11 @@ internal sealed class Parser {
             return new TryExpressionGreen(tryKeyword, marker, operand, catchKeyword, catchBody);
         }
 
-        // 'move(child, to: i)' calls a function named 'move': a labelled
-        // tuple, or one of several elements, moved and dropped is never what
-        // is meant. 'move(x)' and 'move (a, b)' are still the operator.
+        // 'move(child, to: i)' and 'move(x)' call a function named 'move':
+        // a tuple moved and dropped is never what is meant, and a method
+        // named 'move' is called bare as any other is. Where none is in
+        // scope, the binder makes 'move(x)' the operator; 'move (a, b)' and
+        // 'move x' are always the operator.
         if (IsMoveCall()) {
             return ParsePostfix(new IdentifierNameGreen(EatToken()));
         }
@@ -799,22 +798,16 @@ internal sealed class Parser {
     }
 
     /// <summary>
-    ///     True at a <c>move</c> written against a <c>(</c> whose group is a
-    ///     tuple rather than a parenthesised expression: <c>move()</c>,
-    ///     <c>move(a, b)</c>, <c>move(x, to: i)</c>. That is a call.
+    ///     True at a <c>move</c> written against a <c>(</c>: <c>move()</c>,
+    ///     <c>move(x)</c>, <c>move(x, to: i)</c>. That is a call, which the
+    ///     binder takes as the operator on its one argument only where no
+    ///     function named <c>move</c> is in scope (#511).
     /// </summary>
     bool IsMoveCall() =>
         At(SyntaxKind.MoveKeyword)
         && Peek(1).Kind == SyntaxKind.OpenParenToken
         && Current.TrailingTriviaWidth == 0
-        && Peek(1).LeadingTriviaWidth == 0
-        && Lookahead(
-            LookaheadKind.MoveCall,
-            static parser => {
-                parser.EatToken();
-                return parser.ParseParenthesizedOrTuple().Kind == SyntaxKind.TupleExpression;
-            }
-        );
+        && Peek(1).LeadingTriviaWidth == 0;
 
     static bool IsPrefixOperator(SyntaxKind kind) =>
         kind switch {

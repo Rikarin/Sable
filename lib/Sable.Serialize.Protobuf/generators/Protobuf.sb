@@ -12,6 +12,8 @@ import Sable.Text
 // file's imports are read from the package's inputs, as the importing file's
 // directory or the inputs' root names them ('[generators] inputs =
 // ["protos"]' in the manifest); their types are generated with the file's.
+// A file's name, in the descriptors reflection serves, is its path from
+// `root:` ("protos", as protoc's --proto_path), or from the package.
 //
 // Messages are structs; a message field through which a message holds
 // itself is kept in an array behind its optional property. proto2's groups
@@ -39,7 +41,7 @@ fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Out
 
     var files: ProtoFileSyntax[>..] = []
     if let source = declaration.trigger.string(named: "source") {
-        if !read(source, "source", pkg, declaration, &files, &output) {
+        if !read(source, "source", "\(declaration.name).proto", pkg, declaration, &files, &output) {
             return
         }
     } else if let path = declaration.trigger.string(named: "file") {
@@ -48,7 +50,18 @@ fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Out
             return
         }
 
-        if !read(input.text, input.path, pkg, declaration, &files, &output) {
+        var name = path
+        if let root = declaration.trigger.string(named: "root") {
+            let under = root.hasSuffix("/") ? root : root + "/"
+            if !path.hasPrefix(under) {
+                output.error("the file '\(path)' is not under its root, '\(root)'", at: declaration.location)
+                return
+            }
+
+            name = String.fromUtf8Lossy(path.utf8Bytes()[under.utf8Bytes().count...])
+        }
+
+        if !read(input.text, input.path, name, pkg, declaration, &files, &output) {
             return
         }
     } else {
@@ -99,7 +112,7 @@ fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Out
 }
 
 /// The file and those it imports, each once, read into `files`.
-fn read(_ text: String, _ path: String, _ pkg: Package, _ declaration: Declaration, _ files: inout ProtoFileSyntax[>..], _ output: inout Output) -> Bool {
+fn read(_ text: String, _ path: String, _ name: String, _ pkg: Package, _ declaration: Declaration, _ files: inout ProtoFileSyntax[>..], _ output: inout Output) -> Bool {
     for file in files {
         if file.path == path {
             return true
@@ -120,11 +133,12 @@ fn read(_ text: String, _ path: String, _ pkg: Package, _ declaration: Declarati
     }
 
     var file = parser.file
+    file.name = name
     file.isLibrary = protoLibraryFiles.contains(path)
     files.append(file)
     for imported in parser.file.imports {
         if let text = protoWellKnownFile(imported) {
-            if !read(text, imported, pkg, declaration, &files, &output) {
+            if !read(text, imported, imported, pkg, declaration, &files, &output) {
                 return false
             }
 
@@ -141,7 +155,7 @@ fn read(_ text: String, _ path: String, _ pkg: Package, _ declaration: Declarati
             return false
         }
 
-        if !read(input.text, input.path, pkg, declaration, &files, &output) {
+        if !read(input.text, input.path, imported, pkg, declaration, &files, &output) {
             return false
         }
     }
@@ -423,6 +437,7 @@ struct ProtoTypes {
                 continue
             }
 
+            file.extensions[i].extendeeFull = extendee.fullName
             if extendee.sable.isEmpty {
                 // A custom option: what it says is not generated.
                 continue
@@ -438,7 +453,6 @@ struct ProtoTypes {
                 continue
             }
 
-            file.extensions[i].extendeeFull = extendee.fullName
             file.extensions[i].extendeeSable = extendee.sable
         }
 
@@ -646,6 +660,19 @@ fn messagesFile(_ files: ProtoFileSyntax[>..], _ types: ProtoTypes, _ access: St
 
     t.appendLine("        return registry")
     t.appendLine("    }")
+    t.appendLine()
+    t.appendLine("    /// The `.proto` files read, as protoc describes them: what server reflection")
+    t.appendLine("    /// answers.")
+    t.appendLine("    \(access)static fn protoFiles() -> ProtoFileDescriptor[>..] {")
+    t.appendLine("        return [")
+    for file in files {
+        if file.name != "google/protobuf/descriptor.proto" {
+            writeBytes(t, fileDescriptor(file), "            ")
+        }
+    }
+
+    t.appendLine("        ]")
+    t.appendLine("    }")
     t.appendLine("}")
     for file in files {
         for ext in file.extensions {
@@ -777,6 +804,7 @@ fn writeMessage(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ indent: Strin
     writeSerialize(t, message, i + "    ", access)
     t.appendLine()
     writeMerge(t, message, i + "    ", access)
+
     for oneof in message.oneofs {
         t.appendLine()
         t.appendLine("\(i)    /// The oneof `\(oneof)`: which of its fields is set.")
@@ -1336,6 +1364,10 @@ fn serverFile(_ files: ProtoFileSyntax[>..], _ types: ProtoTypes, _ access: Stri
             t.appendLine("extension \(protocolName) {")
             t.appendLine("    \(access)static var grpcServiceName: String => \(literal(service.fullName))")
             t.appendLine()
+            t.appendLine("    \(access)fn grpcFiles() -> ProtoFileDescriptor[>..] {")
+            t.appendLine("        return \(types.namespace).protoFiles()")
+            t.appendLine("    }")
+            t.appendLine()
             t.appendLine("    \(access)fn grpcMethods() -> GrpcMethod[>..] {")
             t.appendLine("        let service = self")
             t.appendLine("        unsafe {")
@@ -1364,4 +1396,296 @@ fn serverFile(_ files: ProtoFileSyntax[>..], _ types: ProtoTypes, _ access: Stri
     }
 
     return t.build()
+}
+
+// ---- Descriptors -----------------------------------------------------------------
+
+/// Bytes of protobuf's wire format, as a descriptor (descriptor.proto's
+/// FileDescriptorProto and what it holds) is written.
+struct DescriptorBytes {
+    var bytes: U8[>..] = []
+
+    mutating fn varint(_ value: Int) {
+        var rest = U64.truncating(value)
+        while rest >= 0x80 {
+            bytes.append(U8.truncating(rest) | 0x80)
+            rest >>= 7
+        }
+
+        bytes.append(U8.truncating(rest))
+    }
+
+    mutating fn int(_ field: Int, _ value: Int) {
+        varint(field << 3)
+        varint(value)
+    }
+
+    mutating fn string(_ field: Int, _ value: String) {
+        message(field, value.utf8Bytes())
+    }
+
+    mutating fn message(_ field: Int, _ value: U8[>..]) {
+        varint(field << 3 | 2)
+        varint(value.count)
+        bytes.append(contentsOf: value)
+    }
+}
+
+/// descriptor.proto's FieldDescriptorProto.Type of a scalar.
+fn descriptorType(_ name: String) -> Int {
+    return match name {
+        case "double"   => 1
+        case "float"    => 2
+        case "int64"    => 3
+        case "uint64"   => 4
+        case "int32"    => 5
+        case "fixed64"  => 6
+        case "fixed32"  => 7
+        case "bool"     => 8
+        case "string"   => 9
+        case "bytes"    => 12
+        case "uint32"   => 13
+        case "sfixed32" => 15
+        case "sfixed64" => 16
+        case "sint32"   => 17
+        case _          => 18
+    }
+}
+
+/// The file as protoc describes it: a FileDescriptorProto.
+fn fileDescriptor(_ file: ProtoFileSyntax) -> U8[>..] {
+    var d = DescriptorBytes()
+    d.string(1, file.name)
+    if !file.protoPackage.isEmpty {
+        d.string(2, file.protoPackage)
+    }
+
+    for imported in file.imports {
+        d.string(3, imported)
+    }
+
+    for message in file.messages {
+        d.message(4, messageDescriptor(message, file))
+    }
+
+    for enumeration in file.enums {
+        d.message(5, enumDescriptor(enumeration))
+    }
+
+    for service in file.services {
+        var s = DescriptorBytes()
+        s.string(1, service.name)
+        for method in service.methods {
+            var m = DescriptorBytes()
+            m.string(1, method.name)
+            m.string(2, "." + method.inputFull)
+            m.string(3, "." + method.outputFull)
+            if method.clientStreaming {
+                m.int(5, 1)
+            }
+
+            if method.serverStreaming {
+                m.int(6, 1)
+            }
+
+            s.message(2, m.bytes)
+        }
+
+        d.message(6, s.bytes)
+    }
+
+    for ext in file.extensions {
+        if ext.scopeName.isEmpty {
+            d.message(7, fieldDescriptorProto(ext.field, none, file, ext.extendeeFull, -1))
+        }
+    }
+
+    if file.syntax == "proto3" {
+        d.string(12, "proto3")
+    } else if file.syntax == "editions" {
+        d.string(12, "editions")
+        d.int(14, file.edition == "2023" ? 1000 : 1001)
+    }
+
+    return d.bytes
+}
+
+fn messageDescriptor(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) -> U8[>..] {
+    var d = DescriptorBytes()
+    d.string(1, message.name)
+    var synthetic = message.oneofs.count
+    var syntheticNames: String[>..] = []
+    for field in message.fields {
+        var index = -1
+        if !field.oneof.isEmpty {
+            for k in 0..<message.oneofs.count {
+                if message.oneofs[k] == field.oneof {
+                    index = k
+                }
+            }
+        } else if file.syntax == "proto3" && field.label == "optional" {
+            index = synthetic
+            synthetic += 1
+            syntheticNames.append("_" + field.name)
+        }
+
+        d.message(2, fieldDescriptorProto(field, message, file, "", index))
+    }
+
+    for inner in message.messages {
+        d.message(3, messageDescriptor(inner, file))
+    }
+
+    for field in message.fields {
+        if field.type == "map" {
+            var entry = DescriptorBytes()
+            entry.string(1, upperCamel(field.name) + "Entry")
+            var key = ProtoFieldSyntax(name: "key", number: 1, label: "", type: field.keyType)
+            key.presence = "explicit"
+            var value = ProtoFieldSyntax(name: "value", number: 2, label: "", type: field.valueType)
+            value.presence = "explicit"
+            value.kind = field.kind
+            value.fullType = field.fullType
+            entry.message(2, fieldDescriptorProto(key, none, file, "", -1))
+            entry.message(2, fieldDescriptorProto(value, none, file, "", -1))
+            var options = DescriptorBytes()
+            options.int(7, 1)
+            entry.message(7, options.bytes)
+            d.message(3, entry.bytes)
+        }
+    }
+
+    for enumeration in message.enums {
+        d.message(4, enumDescriptor(enumeration))
+    }
+
+    for (first, last) in message.extensionRanges {
+        var range = DescriptorBytes()
+        range.int(1, first)
+        range.int(2, last + 1)
+        d.message(5, range.bytes)
+    }
+
+    for ext in file.extensions {
+        if ext.scope == message.fullName && !ext.scopeName.isEmpty {
+            d.message(6, fieldDescriptorProto(ext.field, none, file, ext.extendeeFull, -1))
+        }
+    }
+
+    for oneof in message.oneofs {
+        var o = DescriptorBytes()
+        o.string(1, oneof)
+        d.message(8, o.bytes)
+    }
+
+    for name in syntheticNames {
+        var o = DescriptorBytes()
+        o.string(1, name)
+        d.message(8, o.bytes)
+    }
+
+    return d.bytes
+}
+
+/// A field as protoc describes it: a FieldDescriptorProto, of an extension
+/// if it extends a message, in a oneof if its index is not -1.
+fn fieldDescriptorProto(_ field: ProtoFieldSyntax, _ message: ProtoMessageSyntax?, _ file: ProtoFileSyntax, _ extendee: String, _ oneof: Int) -> U8[>..] {
+    var d = DescriptorBytes()
+    d.string(1, field.name)
+    if !extendee.isEmpty {
+        d.string(2, "." + extendee)
+    }
+
+    d.int(3, field.number)
+    let label = field.label == "repeated" ? 3 : (field.presence == "required" && file.syntax == "proto2" ? 2 : 1)
+    d.int(4, label)
+    let isMap = field.type == "map"
+    if isMap {
+        d.int(5, 11)
+        d.string(6, "." + mapEntryName(message!, field))
+    } else if field.kind == "enum" {
+        d.int(5, 14)
+        d.string(6, "." + field.fullType)
+    } else if field.kind == "message" {
+        d.int(5, field.delimited && file.syntax == "proto2" ? 10 : 11)
+        d.string(6, "." + field.fullType)
+    } else {
+        d.int(5, descriptorType(field.type))
+    }
+
+    if oneof >= 0 {
+        d.int(9, oneof)
+    }
+
+    d.string(10, field.json.isEmpty ? lowerCamel(field.name) : field.json)
+    var options = DescriptorBytes()
+    let packable = field.label == "repeated" && !isMap && field.kind != "message" && (field.kind == "enum" || descriptorType(field.type) != 9 && descriptorType(field.type) != 12)
+    if file.syntax == "editions" {
+        var features = DescriptorBytes()
+        if field.label != "repeated" && field.oneof.isEmpty && field.kind != "message" && field.presence != "explicit" {
+            features.int(1, field.presence == "implicit" ? 2 : 3)
+        }
+
+        if packable && !field.packedWanted {
+            features.int(3, 2)
+        }
+
+        if field.kind == "message" && field.delimited && !isMap {
+            features.int(5, 2)
+        }
+
+        if !features.bytes.isEmpty {
+            options.message(21, features.bytes)
+        }
+    } else if packable && file.syntax == "proto2" && field.packedWanted {
+        options.int(2, 1)
+    } else if packable && file.syntax == "proto3" && !field.packedWanted {
+        options.int(2, 0)
+    }
+
+    if !options.bytes.isEmpty {
+        d.message(8, options.bytes)
+    }
+
+    if file.syntax == "proto3" && field.label == "optional" {
+        d.int(17, 1)
+    }
+
+    return d.bytes
+}
+
+fn enumDescriptor(_ enumeration: ProtoEnumSyntax) -> U8[>..] {
+    var d = DescriptorBytes()
+    d.string(1, enumeration.name)
+    for (name, number) in enumeration.values {
+        var v = DescriptorBytes()
+        v.string(1, name)
+        v.int(2, number)
+        d.message(2, v.bytes)
+    }
+
+    return d.bytes
+}
+
+/// The bytes as a `ProtoFileDescriptor`'s, sixteen to a line.
+fn writeBytes(_ t: TextBuilder, _ bytes: U8[>..], _ indent: String) {
+    let digits = "0123456789abcdef".utf8Bytes()
+    t.appendLine("\(indent)ProtoFileDescriptor([")
+    var at = 0
+    while at < bytes.count {
+        var line: U8[>..] = []
+        let end = at + 16 < bytes.count ? at + 16 : bytes.count
+        for k in at..<end {
+            if k > at {
+                line.append(0x20)
+            }
+
+            line.append(contentsOf: [0x30, 0x78, digits[Int(bytes[k] >> 4)], digits[Int(bytes[k] & 15)], 0x2C])
+        }
+
+        t.appendLine("\(indent)    " + String.fromUtf8Lossy(line))
+        at = end
+    }
+
+    t.appendLine("\(indent)]),")
 }

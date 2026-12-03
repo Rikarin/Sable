@@ -1,0 +1,212 @@
+module Sable.Net.Grpc
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+
+// Name resolution and load balancing (gRPC's naming.md and
+// load-balancing.md): a channel's host resolved to its addresses, and each
+// call sent to one of them, as the policy picks.
+
+/// How a channel picks the server each call goes to, among the addresses
+/// its host resolves to.
+///
+/// ```sable
+/// assert(GrpcLoadBalancing.named("round_robin") == .RoundRobin)
+/// assert(GrpcLoadBalancing.PickFirst.name == "pick_first")
+/// ```
+@derive(Equatable)
+public enum GrpcLoadBalancing: Sendable {
+    /// The first address that connects, for every call, until it fails;
+    /// then the next. gRPC's default.
+    PickFirst
+
+    /// Each address in turn, a call each, past those that do not connect.
+    RoundRobin
+
+    /// The name a service config gives it.
+    public var name: String => self == .PickFirst ? "pick_first" : "round_robin"
+
+    /// The policy of the name; none for one this does not know.
+    public static fn named(_ name: String) -> GrpcLoadBalancing? {
+        return match name {
+            case "pick_first"  => .PickFirst
+            case "round_robin" => .RoundRobin
+            case _             => none
+        }
+    }
+}
+
+/// What a channel's host is resolved by, to the addresses its calls may go
+/// to.
+public protocol GrpcResolver: Sendable {
+    /// The addresses of the host, at the port: unavailable when there are
+    /// none.
+    fn resolve(host: String, port: Int) async throws(GrpcStatus) -> SocketAddress[>..]
+}
+
+/// The system's resolver (`Dns`), each time it is asked: what a `dns:`
+/// target names.
+///
+/// ```sable
+/// fn local() async throws(GrpcStatus) -> Bool {
+///     let addresses = try await GrpcDnsResolver().resolve(host: "localhost", port: 50051)
+///     return addresses[0].port == 50051
+/// }
+/// ```
+public struct GrpcDnsResolver: GrpcResolver {
+    public init() { }
+
+    public fn resolve(host: String, port: Int) async throws(GrpcStatus) -> SocketAddress[>..] {
+        do {
+            let addresses = try await Dns.resolve(host)
+            return addresses.map({ SocketAddress($0, port: port) })
+        } catch {
+            throw GrpcStatus(.unavailable, "'\(host)' cannot be resolved: \(error.description())")
+        }
+    }
+}
+
+/// The addresses given, whatever the host: what an `ipv4:` or `ipv6:`
+/// target lists.
+///
+/// ```sable
+/// let one = SocketAddress(IpAddress.v4Loopback, port: 1)
+/// let resolver = GrpcStaticResolver([one])
+/// assert(resolver.addresses == [one])
+/// ```
+public struct GrpcStaticResolver: GrpcResolver {
+    public let addresses: SocketAddress[>..]
+
+    public init(_ addresses: SocketAddress[>..]) {
+        self.addresses = addresses
+    }
+
+    public fn resolve(host: String, port: Int) async throws(GrpcStatus) -> SocketAddress[>..] {
+        if addresses.isEmpty {
+            throw GrpcStatus(.unavailable, "the target has no address")
+        }
+
+        return addresses
+    }
+}
+
+/// What a balancer knows: the addresses, once resolved, the connections to
+/// each, and which it picks next.
+struct GrpcBalancerState {
+    var addresses: SocketAddress[>..] = []
+    var handlers: Dictionary<SocketAddress, HttpClientHandler> = Dictionary<SocketAddress, HttpClientHandler>()
+    var next: Int = 0
+}
+
+/// A channel's sender when it balances: each request sent to an address of
+/// the host, as the policy picks, over connections of its own to each.
+/// An address that cannot be connected to is passed over for the next;
+/// once none can, the host is resolved again for the next call.
+@immutable
+final class GrpcBalancer: HttpHandler {
+    let options: HttpConnectionOptions
+    let resolver: any GrpcResolver
+    let policy: GrpcLoadBalancing
+    let state: Mutex<GrpcBalancerState> = Mutex(GrpcBalancerState())
+
+    init(_ options: HttpConnectionOptions, _ resolver: any GrpcResolver, _ policy: GrpcLoadBalancing) {
+        self.options = options
+        self.resolver = resolver
+        self.policy = policy
+    }
+
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        var addresses = state.withLock { $0.addresses }
+        if addresses.isEmpty {
+            do {
+                addresses = try await resolver.resolve(host: request.url.hostname, port: request.url.effectivePort ?? 80)
+            } catch {
+                throw HttpError.Io(.HostNotFound(host: request.url.hostname))
+            }
+
+            state.withLock { $0.addresses = addresses }
+        }
+
+        let roundRobin = policy == .RoundRobin
+        let first = state.withLock { (all: inout GrpcBalancerState) -> Int in
+            let at = all.next % addresses.count
+            if roundRobin {
+                all.next = at + 1
+            }
+
+            return at
+        }
+
+        var last: HttpError? = none
+        for step in 0..<addresses.count {
+            let at = (first + step) % addresses.count
+            let address = addresses[at]
+            let connection = handlerFor(address)
+            do {
+                let response = try await connection.send(request)
+                if !roundRobin {
+                    state.withLock { $0.next = at }
+                }
+
+                return response
+            } catch {
+                if !GrpcBalancer.unconnected(error) {
+                    throw error
+                }
+
+                last = error
+            }
+        }
+
+        // None connected: the host is asked again next time.
+        state.withLock { $0.addresses = [] }
+        throw last!
+    }
+
+    /// The connections to the address, made the first time.
+    fn handlerFor(_ address: SocketAddress) -> HttpClientHandler {
+        let options = self.options
+        return state.withLock { (all: inout GrpcBalancerState) -> HttpClientHandler in
+            if let kept = all.handlers[address] {
+                return kept
+            }
+
+            var own = options
+            own.connectTo = address
+            let made = HttpClientHandler(options: own)
+            all.handlers[address] = made
+            return made
+        }
+    }
+
+    /// Whether the error says the address could not be connected to, so
+    /// that the request was not sent and another may be tried.
+    static fn unconnected(_ error: HttpError) -> Bool {
+        guard case .Io(let io) = error else {
+            return false
+        }
+
+        return match io {
+            case .ConnectionRefused(_) => true
+            case .Unreachable(_)       => true
+            case _                     => false
+        }
+    }
+
+    fn closeConnections() {
+        let handlers = state.withLock { (all: inout GrpcBalancerState) -> HttpClientHandler[>..] in
+            var each: HttpClientHandler[>..] = []
+            for (_, connection) in all.handlers {
+                each.append(connection)
+            }
+
+            return each
+        }
+
+        for connection in handlers {
+            connection.closeConnections()
+        }
+    }
+}

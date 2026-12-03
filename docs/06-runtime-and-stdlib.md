@@ -1356,8 +1356,17 @@ Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     (`grpc-message` percent-encoded, rich details), the
                     framing (GrpcFrame, GrpcFrameReader) and the health
                     check's messages; the clients `@protobuf` generates
-                    call it. Not yet: gRPC-Web, reflection, retries by
-                    service config, load balancing, name resolution
+                    call it. gRPC-Web, binary and text (GrpcWebMode, over
+                    HTTP/1.1 too); GrpcServiceConfig (each method's
+                    timeout and GrpcRetryPolicy, GrpcRetryThrottling, the
+                    load balancing), retries before the server answers
+                    (`grpc-previous-rpc-attempts`, pushback); targets
+                    "dns:///host:port", "ipv4:a,b" and "ipv6:", a
+                    GrpcResolver (GrpcDnsResolver, GrpcStaticResolver) and
+                    GrpcLoadBalancing (PickFirst, RoundRobin); the
+                    reflection service's messages (GrpcReflection) and the
+                    descriptors of gRPC's own files. Not yet: hedging,
+                    xDS, a client of reflection
 Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     QuicConnection with QuicStream (an AsyncReader and an
                     AsyncWriter; streams both ways or one, side by side,
@@ -1639,9 +1648,13 @@ Sable.Web.Grpc      gRPC services on Sable.Web (below): GrpcService (the
                     kind, GrpcContext (metadata, the response's headers
                     and trailers, deadline, cancellation),
                     GrpcRequests and GrpcResponseWriter,
-                    GrpcServerInterceptor, GrpcServiceOptions, and
-                    GrpcHealthService (grpc.health.v1's Check and Watch).
-                    Not yet: reflection, gRPC-Web
+                    GrpcServerInterceptor, GrpcServiceOptions,
+                    GrpcHealthService (grpc.health.v1's Check and Watch),
+                    GrpcReflectionService (grpc.reflection.v1 and v1alpha:
+                    services, files by name, symbol or extension, with
+                    what they import, from `grpcFiles()`), and gRPC-Web
+                    calls answered in their mode. Not yet: descriptor.proto
+                    served by reflection
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Insecure.Md5 and Sha1; SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
@@ -3844,7 +3857,12 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   the first message, or with the status alone if there is none
   (trailers-only). A request body of a stream has no minimum data rate
   (`HttpServerRequest.minBodyDataRate`). The client is Sable.Net.Grpc's,
-  and the generated `<Service>Client` calls it.
+  and the generated `<Service>Client` calls it. A call whose content type
+  is `application/grpc-web` or `-web-text` is answered as gRPC-Web, its
+  trailers the last frame of its body. `GrpcReflectionService([services])`
+  describes the services it is given, and itself, to grpcurl and its
+  like: '@protobuf' gives each generated service the descriptors of its
+  `.proto` files (named from `root:`, as protoc's `--proto_path`).
 
 ### Middleware
 

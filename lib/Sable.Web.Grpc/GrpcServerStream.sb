@@ -4,6 +4,7 @@ import Sable.Concurrency
 import Sable.IO
 import Sable.Net.Grpc
 import Sable.Net.Http
+import Sable.Text
 
 struct GrpcServerStreamState {
     var started: Bool = false
@@ -18,15 +19,22 @@ final class GrpcServerStream {
     let writer: PipeWriter
     let body: HttpBody
     let compressed: Bool
+    let web: GrpcWebMode?
     let ready: Oneshot<Bool> = Oneshot<Bool>()
     let state: Mutex<GrpcServerStreamState> = Mutex(GrpcServerStreamState())
     let writing: AsyncMutex = AsyncMutex()
 
-    init(_ frames: GrpcFrameReader, _ writer: PipeWriter, _ body: HttpBody, compressed: Bool) {
+    init(_ frames: GrpcFrameReader, _ writer: PipeWriter, _ body: HttpBody, compressed: Bool, web: GrpcWebMode? = none) {
         self.frames = frames
         self.writer = writer
         self.body = body
         self.compressed = compressed
+        self.web = web
+    }
+
+    /// A frame as the call's mode sends it: gRPC-Web's text in base64.
+    fn encoded(_ frame: U8[>..]) -> U8[>..] {
+        return web == .Text ? Base64.encode(frame).utf8Bytes() : frame
     }
 
     fn receive() async throws(GrpcStatus) -> U8[>..]? {
@@ -48,7 +56,7 @@ final class GrpcServerStream {
             _ = ready.send(true)
         }
 
-        let frame = GrpcFrame.encode(message, compressed: compressed)
+        let frame = encoded(GrpcFrame.encode(message, compressed: compressed))
         await writing.lock()
         do {
             try await writer.write(frame)
@@ -79,8 +87,17 @@ final class GrpcServerStream {
             fields.set(field.name, field.value)
         }
 
-        body.trailers = fields
         await writing.lock()
+        if web != none {
+            do {
+                try await writer.write(encoded(GrpcFrame.encodeTrailers(fields)))
+            } catch {
+                // The client has gone.
+            }
+        } else {
+            body.trailers = fields
+        }
+
         await writer.complete()
         writing.unlock()
     }

@@ -5,7 +5,8 @@ import Sable.IO.Compression
 import Sable.Net.Http
 
 /// The messages of a gRPC stream, read from its body: each frame's bytes,
-/// decompressed if its flag says so, until the body ends.
+/// decompressed if its flag says so, until the body ends, or until
+/// gRPC-Web's frame of trailers, which are then `trailers`.
 ///
 /// ```sable
 /// var bytes = GrpcFrame.encode([1, 2])
@@ -27,6 +28,10 @@ public struct GrpcFrameReader {
     /// What a compressed message is compressed with: "gzip", or none if
     /// the stream said none (and a compressed message is an error).
     public let encoding: String?
+
+    /// The trailer fields of a gRPC-Web stream, once its last frame has
+    /// been read.
+    public var trailers: HttpHeaders? = none
 
     public init(_ source: any AsyncReader, maxMessageSize: Int = 4 << 20, encoding: String? = none) {
         self.source = source
@@ -60,6 +65,11 @@ public struct GrpcFrameReader {
             return message
         }
 
+        if (flag & 0x80) != 0 {
+            trailers = GrpcFrameReader.parseTrailers(message)
+            return none
+        }
+
         if flag != 1 {
             throw GrpcStatus(.internalError, "a message's flag is \(flag)")
         }
@@ -77,6 +87,37 @@ public struct GrpcFrameReader {
         } catch {
             throw GrpcStatus(.internalError, "a compressed message cannot be read: \(error.description())")
         }
+    }
+
+    /// Header lines ("name: value", each ended by CR LF) as fields; a line
+    /// with no colon is passed over.
+    static fn parseTrailers(_ bytes: U8[>..]) -> HttpHeaders {
+        var fields = HttpHeaders()
+        var start = 0
+        for i in 0...bytes.count {
+            if i < bytes.count && bytes[i] != 0x0A {
+                continue
+            }
+
+            let line = bytes[start..<i]
+            start = i + 1
+            var colon = line.startIndex
+            while colon < line.endIndex && line[colon] != 0x3A {
+                colon += 1
+            }
+
+            if colon == line.endIndex {
+                continue
+            }
+
+            let name = String.fromUtf8Lossy(line[line.startIndex..<colon]).trimmed().lowercased()
+            let value = String.fromUtf8Lossy(line[colon + 1..<line.endIndex]).trimmed()
+            if !name.isEmpty {
+                fields.add(name, value)
+            }
+        }
+
+        return fields
     }
 
     /// At least so many bytes buffered past `at`; false if the body ended

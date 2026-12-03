@@ -1,5 +1,6 @@
 module Sable.Net.Grpc
 
+import Sable.Concurrency
 import Sable.Net
 import Sable.Net.Http
 
@@ -8,10 +9,20 @@ import Sable.Net.Http
 /// or over a handler of the program's own (a `FakeHttpHandler`, one that
 /// retries).
 ///
+/// A target as gRPC names one is taken too: "dns:///host:port" (or
+/// "dns:host:port"), its host resolved by the system's resolver, and
+/// "ipv4:a:port,b:port" or "ipv6:[a]:port,[b]:port", its addresses those
+/// listed; calls of either are balanced among the addresses, `PickFirst`
+/// unless the options or the service config say otherwise. An address
+/// is balanced too where they say how.
+///
 /// ```sable
 /// let channel = try! GrpcChannel("http://127.0.0.1:50051")
 /// assert(channel.address.port == 50051)
 /// channel.close()
+/// let both = try! GrpcChannel("ipv4:127.0.0.1:50051,127.0.0.1:50052")
+/// assert(both.address.port == 50051)
+/// both.close()
 /// ```
 @immutable
 public final class GrpcChannel {
@@ -26,13 +37,34 @@ public final class GrpcChannel {
     /// The connections the channel opened itself, which `close` closes.
     let owned: HttpClientHandler?
 
+    /// What balances its calls, if it does, which `close` closes.
+    let balancer: GrpcBalancer?
+
+    /// The tokens retries are throttled by, as the service config's
+    /// `retryThrottling` says.
+    let tokens: Mutex<F64> = Mutex(0.0)
+
     /// A channel of its own connections, as the options say.
     public init(_ address: String, options: GrpcChannelOptions = GrpcChannelOptions()) throws(GrpcStatus) {
-        let connections = HttpClientHandler(options: options.connection)
-        self.address = try GrpcChannel.parse(address)
-        sender = connections
+        let (url, listed) = try GrpcChannel.target(address)
+        self.address = url
         self.options = options
-        owned = connections
+        let policy = options.loadBalancing ?? options.serviceConfig?.loadBalancing
+        let target = !(address.hasPrefix("http://") || address.hasPrefix("https://"))
+        if target || policy != none || options.resolver != none {
+            let resolver: any GrpcResolver = listed != none ? GrpcStaticResolver(listed!) : options.resolver ?? GrpcDnsResolver()
+            let balancing = GrpcBalancer(options.connection, resolver, policy ?? .PickFirst)
+            sender = balancing
+            balancer = balancing
+            owned = none
+        } else {
+            let connections = HttpClientHandler(options: options.connection)
+            sender = connections
+            owned = connections
+            balancer = none
+        }
+
+        tokens.withLock { $0 = F64(options.serviceConfig?.retryThrottling?.maxTokens ?? 0) }
     }
 
     /// A channel whose requests the sender (any handler) sends.
@@ -41,6 +73,8 @@ public final class GrpcChannel {
         self.sender = sender
         self.options = options
         owned = none
+        balancer = none
+        tokens.withLock { $0 = F64(options.serviceConfig?.retryThrottling?.maxTokens ?? 0) }
     }
 
     static fn parse(_ address: String) throws(GrpcStatus) -> Url {
@@ -58,6 +92,67 @@ public final class GrpcChannel {
         return url!
     }
 
+    /// A call's outcome counted against the throttling: whether one that
+    /// failed may be tried again (while more than half the tokens are left).
+    fn throttle(failed: Bool) -> Bool {
+        guard let throttling = options.serviceConfig?.retryThrottling else {
+            return true
+        }
+
+        let most = F64(throttling.maxTokens)
+        return tokens.withLock { (left: inout F64) -> Bool in
+            if failed {
+                left = left - 1.0 < 0.0 ? 0.0 : left - 1.0
+            } else {
+                left = left + throttling.tokenRatio > most ? most : left + throttling.tokenRatio
+            }
+
+            return left > most / 2.0
+        }
+    }
+
+    /// The address of the target: a URL as it is, or a gRPC target's
+    /// as HTTP's, with the addresses it lists, if it lists them.
+    static fn target(_ text: String) throws(GrpcStatus) -> (Url, SocketAddress[>..]?) {
+        if text.hasPrefix("dns:") {
+            var rest = String.fromUtf8Lossy(text.utf8Bytes()[4...])
+            if rest.hasPrefix("//") {
+                // An authority, the DNS server to ask, is not asked: the
+                // system's resolver is.
+                let after = rest.utf8Bytes()[2...].toArray()
+                var slash = 0
+                while slash < after.count && after[slash] != 0x2F {
+                    slash += 1
+                }
+
+                rest = slash < after.count ? String.fromUtf8Lossy(after[slash + 1...]) : ""
+            }
+
+            return (try parse("http://" + rest), none)
+        }
+
+        if text.hasPrefix("ipv4:") || text.hasPrefix("ipv6:") {
+            var addresses: SocketAddress[>..] = []
+            for part in String.fromUtf8Lossy(text.utf8Bytes()[5...]).split(",", omittingEmpty: true) {
+                do {
+                    addresses.append(try SocketAddress.parse(part))
+                } catch {
+                    throw GrpcStatus(.invalidArgument, "'\(part)' is not an address and port")
+                }
+            }
+
+            if addresses.isEmpty {
+                throw GrpcStatus(.invalidArgument, "the target '\(text)' lists no address")
+            }
+
+            let first = addresses[0]
+            let host = first.ip.isV6 ? "[\(first.ip)]" : "\(first.ip)"
+            return (try parse("http://\(host):\(first.port)"), addresses)
+        }
+
+        return (try parse(text), none)
+    }
+
     /// The URL a method's calls are sent to.
     fn url(_ method: String) throws(GrpcStatus) -> Url {
         do {
@@ -70,5 +165,6 @@ public final class GrpcChannel {
     /// The connections the channel opened closed; calls still going fail.
     public fn close() {
         owned?.closeConnections()
+        balancer?.closeConnections()
     }
 }

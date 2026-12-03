@@ -1,0 +1,367 @@
+module GrpcChannelTests
+
+// Sable.Net.Grpc's channel against servers of Sable.Web.Grpc on loopback,
+// and the fake handler: gRPC-Web's frames and text, name resolution and
+// load balancing, and the reflection messages. Run with
+//     tools/stdlib-coverage.sh Sable.Net.Grpc
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Grpc
+import Sable.Net.Http
+import Sable.Serialize.Protobuf
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Sable.Web
+import Sable.Web.Grpc
+import Sable.Web.Server
+
+/// A server on loopback until `stop`.
+@immutable
+final class Served {
+    let server: HttpServer
+    let source: CancellationTokenSource
+    let task: Task<()>
+
+    init(_ server: HttpServer, _ source: CancellationTokenSource, _ task: Task<()>) {
+        self.server = server
+        self.source = source
+        self.task = task
+    }
+
+    fn stop() async {
+        source.cancel()
+        await task.value
+    }
+}
+
+/// A service that answers with its server's name.
+struct Named: GrpcService {
+    let name: String
+
+    fn grpcMethods() -> GrpcMethod[>..] {
+        let name = self.name
+        return [GrpcMethod.unary("/demo.Named/Who", { (request: GrpcHealthCheckRequest, context: GrpcContext) throws -> GrpcHealthCheckRequest in
+            return GrpcHealthCheckRequest(service: name)
+        })]
+    }
+}
+
+fn serve(named: String) async -> Served {
+    let app = WebApplication()
+    app.mapGrpcService(Named(name: named))
+    var serverOptions = HttpServerOptions()
+    serverOptions.endpoints = [ServerEndpoint.loopback(port: 0)]
+    let server = HttpServer(options: serverOptions, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
+    try! await server.start(cancellation: CancellationToken.never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    let task = Task.spawn { try! await server.run(cancellation: token) }
+    return Served(server, source, task)
+}
+
+// ---- gRPC-Web --------------------------------------------------------------------
+
+/// A response as a gRPC-Web server sends it: the messages and the trailers,
+/// as the last frame, in the mode's bytes.
+fn webAnswer(_ mode: GrpcWebMode, _ status: Int, _ responses: GrpcHealthCheckResponse[>..]) -> (HttpHeaders, U8[>..]) {
+    var bytes: U8[>..] = []
+    for response in responses {
+        bytes.append(contentsOf: GrpcFrame.encode(response.serializedBytes()))
+    }
+
+    var trailers = HttpHeaders()
+    trailers.add("grpc-status", "\(status)")
+    trailers.add("grpc-message", "said%20so")
+    bytes.append(contentsOf: GrpcFrame.encodeTrailers(trailers))
+    var headers = HttpHeaders()
+    headers.add("content-type", mode.contentType)
+    if mode == .Text {
+        bytes = Base64.encode(bytes).utf8Bytes()
+    }
+
+    return (headers, bytes)
+}
+
+@test(arguments: [GrpcWebMode.Binary, GrpcWebMode.Text])
+fn aGrpcWebCallSendsItsModeAndReadsTheTrailersFrame(_ mode: GrpcWebMode) async throws {
+    let fake = FakeHttpHandler()
+    let (headers, bytes) = webAnswer(mode, 0, [GrpcHealthCheckResponse(status: .Serving)])
+    fake.respond(.ok, headers: headers, bytes: bytes)
+    let (failing, failed) = webAnswer(mode, 5, [])
+    fake.respond(.ok, headers: failing, bytes: failed)
+    var options = GrpcChannelOptions()
+    options.web = mode
+    let channel = try GrpcChannel("http://127.0.0.1:1", over: fake, options: options)
+    let method = "/grpc.health.v1.Health/Check"
+    let response = try await GrpcCall<GrpcHealthCheckRequest, GrpcHealthCheckResponse>.unary(channel, method, GrpcHealthCheckRequest(service: "web"))
+    expect(response.status == .Serving)
+    let sent = fake.requests[0]
+    expect(sent.headers["x-grpc-web"] == "1")
+    var body = try await sent.body!.bytes()
+    if mode == .Text {
+        body = try Base64.decode(String.fromUtf8Lossy(body))
+    }
+
+    var frames = GrpcFrameReader(HttpBody(bytes: body))
+    expect(try GrpcHealthCheckRequest.parse((try await frames.next())!).service == "web")
+    let thrown = await expectThrows(GrpcStatus.self) {
+        _ = try await GrpcCall<GrpcHealthCheckRequest, GrpcHealthCheckResponse>.unary(channel, method, GrpcHealthCheckRequest())
+    }
+
+    expect(thrown?.code == .notFound && thrown?.message == "said so")
+}
+
+@test
+fn grpcWebModesAreTheirContentTypes() {
+    expect(GrpcWebMode.of(GrpcWebMode.Binary.contentType) == .Binary)
+    expect(GrpcWebMode.of("application/grpc-web-text+proto") == .Text)
+    expect(GrpcWebMode.of("text/plain") == none)
+}
+
+/// A reader of the chunks given, one a read.
+final class Chunks: AsyncReader {
+    var chunks: U8[>..][>..]
+
+    init(_ chunks: String[>..]) {
+        self.chunks = chunks.map({ $0.utf8Bytes() })
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if chunks.isEmpty {
+            return []
+        }
+
+        return chunks.remove(at: 0)
+    }
+}
+
+fn readAll(_ reader: GrpcWebTextReader) async throws(IoError) -> U8[>..] {
+    var all: U8[>..] = []
+    while true {
+        let chunk = try await reader.read(upTo: 64)
+        if chunk.isEmpty {
+            return all
+        }
+
+        all.append(contentsOf: chunk)
+    }
+}
+
+@test
+fn gRPCWebTextIsDecodedAcrossChunksAndPadding() async throws {
+    expect(try await readAll(GrpcWebTextReader(Chunks(["AQ", "=", "=Ag", "M=", ""]))) == [1, 2, 3])
+    expect(try await readAll(GrpcWebTextReader(Chunks(["AQID"]))) == [1, 2, 3])
+    _ = await expectThrows(IoError.self) { _ = try await readAll(GrpcWebTextReader(Chunks(["A!=="]))) }
+}
+
+@test
+fn gRPCWebTrailersAreTheLastFrame() async throws {
+    var fields = HttpHeaders()
+    fields.add("Grpc-Status", "5")
+    fields.add("grpc-message", "gone")
+    var bytes = GrpcFrame.encode([1])
+    bytes.append(contentsOf: GrpcFrame.encodeTrailers(fields))
+    var frames = GrpcFrameReader(HttpBody(bytes: bytes))
+    expect(try await frames.next()! == [1])
+    expect(try await frames.next() == none)
+    expect(frames.trailers!["grpc-status"] == "5" && frames.trailers!["grpc-message"] == "gone")
+    // A line with no colon, and one with spaces, as a server may send.
+    var odd: U8[>..] = [0x80, 0, 0, 0, 15]
+    odd.append(contentsOf: "junk\r\n x : y \r\n".utf8Bytes())
+    var other = GrpcFrameReader(HttpBody(bytes: odd))
+    expect(try await other.next() == none)
+    expect(other.trailers!.count == 1 && other.trailers!["x"] == "y")
+}
+
+// ---- Name resolution and load balancing ---------------------------------------------
+
+alias Who = GrpcCall<GrpcHealthCheckRequest, GrpcHealthCheckRequest>
+
+/// A port of the loopback nothing listens on.
+fn closedPort() -> Int {
+    let listener = try! TcpListener.bind(SocketAddress(IpAddress.v4Loopback, port: 0))
+    let port = listener.port
+    listener.close()
+    return port
+}
+
+fn who(_ channel: GrpcChannel) async throws(GrpcStatus) -> String {
+    return try await Who.unary(channel, "/demo.Named/Who", GrpcHealthCheckRequest()).service
+}
+
+fn balanced(_ target: String, _ policy: GrpcLoadBalancing? = none) -> GrpcChannel {
+    var options = GrpcChannelOptions()
+    options.connection.useEnvironmentProxy = false
+    options.loadBalancing = policy
+    return try! GrpcChannel(target, options: options)
+}
+
+@test
+fn roundRobinSendsEachCallToTheNextServer() async throws {
+    let a = await serve(named: "a")
+    let b = await serve(named: "b")
+    let channel = balanced("ipv4:127.0.0.1:\(a.server.ports[0]),127.0.0.1:\(closedPort()),127.0.0.1:\(b.server.ports[0])", .RoundRobin)
+    var answers: String[>..] = []
+    for _ in 0..<4 {
+        answers.append(try await who(channel))
+    }
+
+    // The closed port is passed over for the one after it.
+    expect(answers == ["a", "b", "b", "a"])
+    channel.close()
+    await a.stop()
+    await b.stop()
+}
+
+@test
+fn pickFirstKeepsToTheFirstThatConnects() async throws {
+    let a = await serve(named: "a")
+    let b = await serve(named: "b")
+    let channel = balanced("ipv4:127.0.0.1:\(closedPort()),127.0.0.1:\(a.server.ports[0]),127.0.0.1:\(b.server.ports[0])")
+    expect(try await who(channel) == "a" && try await who(channel) == "a")
+    channel.close()
+    await a.stop()
+    await b.stop()
+}
+
+@test
+fn aDnsTargetIsResolvedAndAServiceConfigCanBalanceIt() async throws {
+    let a = await serve(named: "a")
+    var options = GrpcChannelOptions()
+    options.connection.useEnvironmentProxy = false
+    options.serviceConfig = try GrpcServiceConfig.parse("{\"loadBalancingConfig\": [{\"weighted\": {}}, {\"round_robin\": {}}]}")
+    expect(options.serviceConfig!.loadBalancing == .RoundRobin)
+    for target in ["dns:///localhost:\(a.server.ports[0])", "dns://8.8.8.8/localhost:\(a.server.ports[0])", "dns:127.0.0.1:\(a.server.ports[0])"] {
+        let channel = try GrpcChannel(target, options: options)
+        expect(channel.address.port == a.server.ports[0])
+        expect(try await who(channel) == "a")
+        channel.close()
+    }
+
+    await a.stop()
+}
+
+@test
+fn aTargetNoneAnswersFailsUnavailable() async {
+    let channel = balanced("ipv4:127.0.0.1:\(closedPort())")
+    var code: GrpcStatusCode? = none
+    do {
+        _ = try await who(channel)
+    } catch {
+        code = error.code
+    }
+
+    expect(code == .unavailable)
+    channel.close()
+}
+
+@test(arguments: ["ipv4:", "ipv4:nothing", "ipv6:1.2.3.4"])
+fn aTargetNotAsGrpcSaysIsRefused(_ target: String) {
+    var code: GrpcStatusCode? = none
+    do {
+        _ = try GrpcChannel(target)
+    } catch {
+        code = error.code
+    }
+
+    expect(code == .invalidArgument)
+}
+
+@test
+fn policiesAndResolversAreNamed() async throws {
+    expect(GrpcLoadBalancing.named("pick_first") == .PickFirst && GrpcLoadBalancing.named("grpclb") == none)
+    expect(GrpcLoadBalancing.RoundRobin.name == "round_robin")
+    let one = SocketAddress(IpAddress.v4Loopback, port: 7)
+    expect(try await GrpcStaticResolver([one]).resolve(host: "x", port: 1) == [one])
+    await expectThrows(GrpcStatus(.unavailable, "the target has no address")) { _ = try await GrpcStaticResolver([]).resolve(host: "x", port: 1) }
+    expect(try await GrpcDnsResolver().resolve(host: "127.0.0.1", port: 9) == [SocketAddress(IpAddress.v4Loopback, port: 9)])
+}
+
+// ---- Reflection's messages -------------------------------------------------------
+
+@test
+fn reflectionsMessagesAreReadAsTheyAreWritten() throws {
+    var asked = GrpcReflection.ExtensionRequest()
+    asked.containingType = "demo.Base"
+    asked.extensionNumber = 100
+    var asks: GrpcReflection.ServerReflectionRequest.MessageRequest[>..] = [
+        .FileByFilename("demo.proto"), .FileContainingSymbol("demo.Calculator"), .FileContainingExtension(asked),
+        .AllExtensionNumbersOfType("demo.Base"), .ListServices("*"),
+    ]
+    for ask in asks {
+        var request = GrpcReflection.ServerReflectionRequest()
+        request.host = "localhost"
+        request.messageRequest = ask
+        expect(try GrpcReflection.ServerReflectionRequest.parse(request.serializedBytes()) == request)
+        expect(try GrpcReflection.ServerReflectionRequest.parse(json: try request.jsonString()) == request)
+    }
+
+    var files = GrpcReflection.FileDescriptorResponse()
+    files.fileDescriptorProto = [[1, 2], [3]]
+    var numbers = GrpcReflection.ExtensionNumberResponse()
+    numbers.baseTypeName = "demo.Base"
+    numbers.extensionNumber = [100, 101]
+    var service = GrpcReflection.ServiceResponse()
+    service.name = "demo.Calculator"
+    var services = GrpcReflection.ListServiceResponse()
+    services.service = [service, GrpcReflection.ServiceResponse()]
+    var error = GrpcReflection.ErrorResponse()
+    error.errorCode = 5
+    error.errorMessage = "not found"
+    var original = GrpcReflection.ServerReflectionRequest()
+    original.messageRequest = .ListServices("")
+    let answers: GrpcReflection.ServerReflectionResponse.MessageResponse[>..] = [
+        .FileDescriptorResponse(files), .AllExtensionNumbersResponse(numbers), .ListServicesResponse(services), .ErrorResponse(error),
+    ]
+    for answer in answers {
+        var response = GrpcReflection.ServerReflectionResponse()
+        response.validHost = "localhost"
+        response.originalRequest = original
+        response.messageResponse = answer
+        expect(try GrpcReflection.ServerReflectionResponse.parse(response.serializedBytes()) == response)
+        expect(try GrpcReflection.ServerReflectionResponse.parse(json: try response.jsonString()) == response)
+    }
+
+    // A field it has not is kept; one of the wrong wire type is an error.
+    let kept = try GrpcReflection.ErrorResponse.parse([0x08, 0x05, 0xF8, 0x01, 0x01])
+    expect(kept.errorCode == 5 && kept.unknownFields == [0xF8, 0x01, 0x01])
+    _ = expectThrows(ProtoError.self) { _ = try GrpcReflection.ErrorResponse.parse([0x0D, 0, 0, 0]) }
+}
+
+@test
+fn theLibrarysOwnFilesAreDescribed() throws {
+    let files = GrpcReflection.protoFiles()
+    expect(files.contains(where: { $0.name == "grpc/reflection/v1/reflection.proto" }))
+    expect(GrpcHealthCheckRequest.protoFiles().contains(where: { $0.name == "grpc/health/v1/health.proto" }))
+}
+
+/// Fields 1 to 7, each fixed32, which none of the reflection's fields is:
+/// read past, and kept.
+fn keptAsUnknown<M: ProtoCodable>(_ type: M.Type) -> Bool {
+    var bytes: U8[>..] = []
+    for field in 1...7 {
+        bytes.append(U8(field << 3 | 5))
+        bytes.append(contentsOf: [1, 2, 3, 4])
+    }
+
+    guard let read = try? M.parse(bytes) else {
+        return false
+    }
+
+    return read.unknownFields == bytes && read.serializedBytes() == bytes
+}
+
+@test
+fn reflectionsMessagesKeepFieldsOfAnotherWireType() {
+    expect(keptAsUnknown(GrpcReflection.ServerReflectionRequest.self))
+    expect(keptAsUnknown(GrpcReflection.ExtensionRequest.self))
+    expect(keptAsUnknown(GrpcReflection.ServerReflectionResponse.self))
+    expect(keptAsUnknown(GrpcReflection.FileDescriptorResponse.self))
+    expect(keptAsUnknown(GrpcReflection.ExtensionNumberResponse.self))
+    expect(keptAsUnknown(GrpcReflection.ListServiceResponse.self))
+    expect(keptAsUnknown(GrpcReflection.ServiceResponse.self))
+    expect(keptAsUnknown(GrpcReflection.ErrorResponse.self))
+}

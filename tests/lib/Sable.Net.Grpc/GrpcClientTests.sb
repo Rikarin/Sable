@@ -462,3 +462,179 @@ fn responsesComeUntilTheCallEnds() async throws {
     expect(seen == [.Serving, .NotServing])
     expect(thrown!.code == .internalError)
 }
+
+// MARK: Service configs and retries
+
+@test
+fn aServiceConfigIsRead() throws {
+    let config = try GrpcServiceConfig.parse("""
+        {
+          "methodConfig": [
+            {"name": [{"service": "grpc.health.v1.Health", "method": "Check"}], "timeout": "1.5s"},
+            {"name": [{"service": "grpc.health.v1.Health"}], "timeout": "2s",
+             "retryPolicy": {"maxAttempts": 9, "initialBackoff": "0.01s", "maxBackoff": "0.1s",
+               "backoffMultiplier": 1.5, "retryableStatusCodes": ["UNAVAILABLE", 10]}},
+            {"name": [{}], "timeout": "3s"}
+          ],
+          "retryThrottling": {"maxTokens": 10, "tokenRatio": 0.1},
+          "loadBalancingConfig": [{"round_robin": {}}]
+        }
+        """)
+    expect(config.method("/grpc.health.v1.Health/Check")!.timeout == .milliseconds(1500))
+    let watch = config.method("/grpc.health.v1.Health/Watch")!
+    expect(watch.timeout == .seconds(2))
+    let policy = watch.retryPolicy!
+    expect(policy.maxAttempts == 5 && policy.retryableStatusCodes == [.unavailable, .aborted])
+    expect(policy.backoff(after: 1) == .milliseconds(10) && policy.backoff(after: 2) == .milliseconds(15) && policy.backoff(after: 20) == .milliseconds(100))
+    expect(policy.retries(.unavailable) && !policy.retries(.notFound))
+    expect(config.method("/other.Service/Do")!.timeout == .seconds(3))
+    expect(config.retryThrottling == GrpcRetryThrottling(maxTokens: 10, tokenRatio: 0.1))
+    expect(GrpcServiceConfig().method("/a.B/C") == none)
+}
+
+@test(arguments: [
+    "[]", "{", "{\"retryThrottling\": {\"maxTokens\": 0, \"tokenRatio\": 1}}",
+    "{\"methodConfig\": [{\"name\": [{\"method\": \"M\"}]}]}",
+    "{\"methodConfig\": [{\"timeout\": 5}]}",
+    "{\"methodConfig\": [{\"timeout\": \"5\"}]}",
+    "{\"methodConfig\": [{\"retryPolicy\": {\"maxAttempts\": 1}}]}",
+    "{\"methodConfig\": [{\"retryPolicy\": {\"maxAttempts\": 2, \"initialBackoff\": \"0s\", \"maxBackoff\": \"1s\", \"backoffMultiplier\": 2, \"retryableStatusCodes\": [\"UNAVAILABLE\"]}}]}",
+    "{\"methodConfig\": [{\"retryPolicy\": {\"maxAttempts\": 2, \"initialBackoff\": \"1s\", \"maxBackoff\": \"1s\", \"backoffMultiplier\": 2, \"retryableStatusCodes\": []}}]}",
+    "{\"methodConfig\": [{\"retryPolicy\": {\"maxAttempts\": 2, \"initialBackoff\": \"1s\", \"maxBackoff\": \"1s\", \"backoffMultiplier\": 2, \"retryableStatusCodes\": [\"NOPE\"]}}]}",
+])
+fn aServiceConfigNotAsGrpcSaysIsRefused(_ json: String) {
+    var code: GrpcStatusCode? = none
+    do {
+        _ = try GrpcServiceConfig.parse(json)
+    } catch {
+        code = error.code
+    }
+
+    expect(code == .invalidArgument)
+}
+
+@test
+fn statusCodesAreNamed() {
+    expect(GrpcStatusCode.named("UNAVAILABLE") == .unavailable && GrpcStatusCode.named("OK") == .ok)
+    expect(GrpcStatusCode.named("unavailable") == none)
+}
+
+/// A channel whose health checks are retried as the policy says, over the fake.
+fn retrying(_ fake: FakeHttpHandler, attempts: Int = 3, codes: String = "\"UNAVAILABLE\"", throttling: String = "", timeout: String = "") -> GrpcChannel {
+    var options = GrpcChannelOptions()
+    let json = "{\(throttling)\"methodConfig\": [{\"name\": [{\"service\": \"grpc.health.v1.Health\"}], \(timeout)"
+        + "\"retryPolicy\": {\"maxAttempts\": \(attempts), \"initialBackoff\": \"0.001s\", \"maxBackoff\": \"0.002s\", "
+        + "\"backoffMultiplier\": 2, \"retryableStatusCodes\": [\(codes)]}}]}"
+    options.serviceConfig = try! GrpcServiceConfig.parse(json)
+    return try! GrpcChannel("http://127.0.0.1:1", over: fake, options: options)
+}
+
+/// Has the fake answer the next call: a serving health check, and status 0
+/// in its trailers.
+fn serving(_ fake: FakeHttpHandler) {
+    fake.respond({ _ in
+        let body = HttpBody(bytes: framed([GrpcHealthCheckResponse(status: .Serving)]))
+        body.trailers = grpcFields(0)
+        return HttpResponse(.ok, headers: grpcFields(), body: body)
+    })
+}
+
+fn pushback(_ code: Int, _ millis: String) -> HttpHeaders {
+    var headers = grpcFields(code)
+    headers.add("grpc-retry-pushback-ms", millis)
+    return headers
+}
+
+@test
+fn aCallThatFailsBeforeAnAnswerIsTriedAgain() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, headers: grpcFields(14))
+    fake.respond(.serviceUnavailable, text: "down")
+    serving(fake)
+    let channel = retrying(fake)
+    let response = try await Health.unary(channel, method, GrpcHealthCheckRequest(service: "demo"))
+    expect(response.status == .Serving)
+    let sent = fake.requests
+    expect(sent.count == 3)
+    expect(sent[0].headers["grpc-previous-rpc-attempts"] == none)
+    expect(sent[1].headers["grpc-previous-rpc-attempts"] == "1" && sent[2].headers["grpc-previous-rpc-attempts"] == "2")
+    var frames = GrpcFrameReader(HttpBody(bytes: try await sent[2].body!.bytes()))
+    expect(try GrpcHealthCheckRequest.parse((try await frames.next())!).service == "demo")
+}
+
+@test
+fn aStreamIsTriedAgainUntilItIsAnswered() async throws {
+    let fake = FakeHttpHandler()
+    fake.fail(with: .Io(.ConnectionRefused(address: "127.0.0.1:1")))
+    fake.respond(.ok, headers: grpcFields(), bytes: framed([GrpcHealthCheckResponse(status: .Serving)]))
+    let call = try await Health.serverStreaming(retrying(fake), method, GrpcHealthCheckRequest())
+    expect(try await call.receive()!.status == .Serving)
+    expect(fake.requests.count == 2)
+}
+
+@test
+fn aCallIsNotTriedAgainPastWhatThePolicySays() async {
+    // A code it does not retry.
+    let other = FakeHttpHandler()
+    other.respond(.ok, headers: grpcFields(5))
+    expect(await unaryFailure(other, retrying(other).options)!.code == .notFound)
+    expect(other.requests.count == 1)
+
+    // All its attempts failed.
+    let down = FakeHttpHandler()
+    for _ in 0..<3 {
+        down.respond(.ok, headers: grpcFields(14))
+    }
+
+    expect(await unaryFailure(down, retrying(down, attempts: 2).options)!.code == .unavailable)
+    expect(down.requests.count == 2)
+
+    // Answered: what fails after the head is the call's.
+    let answered = FakeHttpHandler()
+    answered.respond(.ok, headers: grpcFields())
+    answered.respond(.ok, headers: grpcFields(0))
+    expect(await unaryFailure(answered, retrying(answered, codes: "\"INTERNAL\"").options)!.code == .internalError)
+    expect(answered.requests.count == 1)
+}
+
+@test
+fn theServerSaysWhetherAndWhenToTryAgain() async throws {
+    let refused = FakeHttpHandler()
+    refused.respond(.ok, headers: pushback(14, "-1"))
+    refused.respond(.ok, headers: grpcFields(0))
+    expect(await unaryFailure(refused, retrying(refused).options)!.code == .unavailable)
+    expect(refused.requests.count == 1)
+
+    let later = FakeHttpHandler()
+    later.respond(.ok, headers: pushback(14, "1"))
+    serving(later)
+    expect(try await Health.unary(retrying(later), method, GrpcHealthCheckRequest()).status == .Serving)
+    expect(later.requests.count == 2)
+}
+
+@test
+fn failuresUseUpTheChannelsRetries() async {
+    // Two tokens: a failure leaves one, which is not more than half.
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, headers: grpcFields(14))
+    fake.respond(.ok, headers: grpcFields(0))
+    let channel = retrying(fake, throttling: "\"retryThrottling\": {\"maxTokens\": 2, \"tokenRatio\": 1}, ")
+    var code: GrpcStatusCode? = none
+    do {
+        _ = try await Health.unary(channel, method, GrpcHealthCheckRequest())
+    } catch {
+        code = error.code
+    }
+
+    expect(code == .unavailable && fake.requests.count == 1)
+}
+
+@test
+fn aMethodsTimeoutIsItsCallsDeadline() async throws {
+    let fake = FakeHttpHandler()
+    serving(fake)
+    _ = try await Health.unary(retrying(fake, timeout: "\"timeout\": \"20s\", "), method, GrpcHealthCheckRequest())
+    let field = fake.requests[0].headers["grpc-timeout"]!
+    // What is left of the deadline when the attempt starts: at most 20s.
+    expect(field.hasSuffix("m") && field.count == 6)
+}

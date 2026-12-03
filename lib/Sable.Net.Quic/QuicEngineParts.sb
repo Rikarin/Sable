@@ -159,8 +159,11 @@ struct PacketSpace: Sendable {
     var cryptoOut: QuicSendBuffer = QuicSendBuffer()
     var cryptoIn: QuicReceiveBuffer = QuicReceiveBuffer()
 
-    /// The packets sent and not yet acknowledged or lost, in order.
+    /// The packets sent and not yet acknowledged or lost, in order, from
+    /// index 'sentHead' on: those before it are gone, and let go once they
+    /// are half of it, as a send buffer's bytes are.
     var sent: SentPacket[>..] = []
+    var sentHead: Int = 0
     var lossTime: Instant? = none
     var lastAckElicitingSent: Instant? = none
     var ackElicitingInFlight: Int = 0
@@ -171,6 +174,74 @@ struct PacketSpace: Sendable {
     var probes: Int = 0
 
     init() { }
+
+    /// The packets in flight, the oldest first.
+    var inFlight: SentPacket[:] {
+        get { return sent[sentHead..<sent.count] }
+    }
+
+    /// The first index from 'sentHead' on of a packet numbered over the
+    /// number: those before it are all an ACK of it, or a loss up to it,
+    /// can touch.
+    fn sentEnd(after number: Int) -> Int {
+        var low = sentHead
+        var high = sent.count
+        while low < high {
+            let middle = (low + high) / 2
+            if sent[middle].number <= number {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low
+    }
+
+    /// Those of the packets from 'sentHead' up to 'end' that 'which' says
+    /// (one for each), taken out, the oldest first: the rest are moved up
+    /// to 'end', in order, so those after it stay as they are.
+    mutating fn takeSent(before end: Int, _ which: Bool[:]) -> SentPacket[>..] {
+        var taken: SentPacket[>..] = []
+        var write = end - 1
+        var read = end - 1
+        while read >= sentHead {
+            if which[read - sentHead] {
+                taken.append(sent[read])
+            } else {
+                if write != read {
+                    sent[write] = sent[read]
+                }
+
+                write -= 1
+            }
+
+            read -= 1
+        }
+
+        taken.reverse()
+        sentHead = write + 1
+        if sentHead == sent.count {
+            sent.removeAll(keepingCapacity: true)
+            sentHead = 0
+        } else if sentHead >= 64 && sentHead * 2 >= sent.count {
+            let kept = sent.count - sentHead
+            for i in 0..<kept {
+                sent[i] = sent[sentHead + i]
+            }
+
+            sent.removeLast(sentHead)
+            sentHead = 0
+        }
+
+        return taken
+    }
+
+    /// Every packet in flight forgotten.
+    mutating fn clearSent() {
+        sent = []
+        sentHead = 0
+    }
 }
 
 /// A packet sent and not yet acknowledged or lost.

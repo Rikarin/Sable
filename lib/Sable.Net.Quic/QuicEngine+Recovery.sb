@@ -22,28 +22,20 @@ extension QuicEngine {
             spaces[index].largestAcked = largest
         }
 
-        // Those acknowledged taken out, the rest moved down in place.
-        var acknowledged: SentPacket[>..] = []
-        let count = spaces[index].sent.count
-        var keep = 0
-        for i in 0..<count {
-            let packet = spaces[index].sent[i]
-            if ranges.contains(packet.number) {
-                acknowledged.append(packet)
-            } else {
-                if keep != i {
-                    spaces[index].sent[keep] = packet
-                }
-
-                keep += 1
-            }
+        // Those acknowledged taken out: none is past the largest.
+        let head = spaces[index].sentHead
+        let end = spaces[index].sentEnd(after: largest)
+        var which: Bool[>..] = []
+        which.reserveCapacity(end - head)
+        for i in head..<end {
+            which.append(ranges.contains(spaces[index].sent[i].number))
         }
 
+        let acknowledged = spaces[index].takeSent(before: end, which)
         if acknowledged.isEmpty {
             return
         }
 
-        spaces[index].sent.removeLast(count - keep)
         let newest = acknowledged[acknowledged.count - 1]
         var anyEliciting = false
         for packet in acknowledged {
@@ -210,39 +202,30 @@ extension QuicEngine {
             lossDelay = 1_000_000
         }
 
-        var lost: SentPacket[>..] = []
-        let count = spaces[index].sent.count
+        // Only those up to the largest acknowledged can be lost.
         let largestAcked = spaces[index].largestAcked
-        var keep = 0
-        for i in 0..<count {
+        let head = spaces[index].sentHead
+        let end = spaces[index].sentEnd(after: largestAcked)
+        var which: Bool[>..] = []
+        which.reserveCapacity(end - head)
+        for i in head..<end {
             let packet = spaces[index].sent[i]
-            var kept = true
-            if packet.number <= largestAcked {
-                let age = (now - packet.time).totalNanoseconds
-                if age >= lossDelay || largestAcked >= packet.number + 3 {
-                    lost.append(packet)
-                    kept = false
-                    if packet.isAckEliciting {
-                        spaces[index].ackElicitingInFlight -= 1
-                    }
-                } else {
-                    let when = packet.time + Duration.nanoseconds(lossDelay)
-                    if spaces[index].lossTime == none || when < spaces[index].lossTime! {
-                        spaces[index].lossTime = when
-                    }
+            let age = (now - packet.time).totalNanoseconds
+            if age >= lossDelay || largestAcked >= packet.number + 3 {
+                which.append(true)
+                if packet.isAckEliciting {
+                    spaces[index].ackElicitingInFlight -= 1
                 }
-            }
-
-            if kept {
-                if keep != i {
-                    spaces[index].sent[keep] = packet
+            } else {
+                which.append(false)
+                let when = packet.time + Duration.nanoseconds(lossDelay)
+                if spaces[index].lossTime == none || when < spaces[index].lossTime! {
+                    spaces[index].lossTime = when
                 }
-
-                keep += 1
             }
         }
 
-        spaces[index].sent.removeLast(count - keep)
+        let lost = spaces[index].takeSent(before: end, which)
         if lost.isEmpty {
             return
         }
@@ -402,7 +385,7 @@ extension QuicEngine {
     /// space, or what the oldest packet in flight of the application's
     /// carried.
     mutating fn requeueForProbe(_ index: Int) {
-        let sent = spaces[index].sent
+        let sent = spaces[index].inFlight.toArray()
         if index < 2 {
             for packet in sent {
                 for frame in packet.frames {

@@ -105,29 +105,31 @@ public sealed class AsyncTests {
         );
 
     /// <summary>
-    ///     A sleeping task is off the run queue: two tasks sleeping at once take
-    ///     as long as the longer, not the sum, and wake in the order of their
-    ///     deadlines (#185).
+    ///     A sleeping task is off the run queue: two tasks sleeping a second
+    ///     at once take about a second, not two, and wake in the order of
+    ///     their deadlines (#185, #276). Real time, so a timing test: what
+    ///     sleeps on a TestClock is tested without it (TestClockTests).
     /// </summary>
     [Fact]
+    [Trait("Category", "Timing")]
     public void SleepingTasksSleepTogether() =>
         Assert.Equal(
             "short\nlong\n3\ntrue\n",
             AssertAgree(AsyncProgram("import Sable.Time", """
                     let start = Instant.now()
                     let long = Task.spawn {
-                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
                         print("long")
                         return 1
                     }
                     let short = Task.spawn {
-                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        try? await Task.sleep(nanoseconds: 900_000_000)
                         print("short")
                         return 2
                     }
                     print(await long.value + await short.value)
                     let took = start.elapsed
-                    print(took >= Duration.milliseconds(400) && took < Duration.milliseconds(650))
+                    print(took >= Duration.seconds(1) && took < Duration.milliseconds(1500))
                 """)).Stdout
         );
 

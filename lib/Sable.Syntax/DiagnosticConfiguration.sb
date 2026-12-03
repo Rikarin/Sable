@@ -1,0 +1,145 @@
+module Sable.Syntax
+
+import Sable.Diagnostics
+import Sable.IO
+
+/// A span of a file in which diagnostics of a code are not reported, as
+/// `#pragma warning disable` and `restore` make one: what a language's
+/// parser finds in its pragmas, for a DiagnosticConfiguration to apply.
+///
+/// ```sable
+/// let unused = DiagnosticDescriptor("RVN3001", "Unused", "'{0}' is never used", "Lint", .Warning)
+/// let text = SourceText("val a = 1\nval b = 2\n")
+/// let suppression = DiagnosticSuppression("RVN3001", "A.rvn", TextSpan(start: 0, length: 10))
+/// assert(suppression.suppresses(Diagnostic(unused, SourceLocation("A.rvn", TextSpan(start: 4, length: 1), text), ["a"])))
+/// assert(!suppression.suppresses(Diagnostic(unused, SourceLocation("A.rvn", TextSpan(start: 14, length: 1), text), ["b"])))
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct DiagnosticSuppression: Sendable {
+    /// The code it suppresses: `RVN3001`.
+    public let code: String
+
+    /// The file it is in, as its diagnostics' locations name it.
+    public let path: String
+
+    /// Where in the file.
+    public let span: TextSpan
+
+    public init(_ code: String, _ path: String, _ span: TextSpan) {
+        self.code = code
+        self.path = path
+        self.span = span
+    }
+
+    /// Whether it hides a diagnostic: one of its code, in its file, that
+    /// starts in its span, and whose kind is not an error (`isConfigurable`).
+    public fn suppresses(_ diagnostic: Diagnostic) -> Bool {
+        let location = diagnostic.location
+        return diagnostic.code == code && diagnostic.descriptor.isConfigurable && location.path == path && span.contains(location.span.start)
+    }
+}
+
+/// How the diagnostics of a compilation are reported, file by file, as an
+/// `.editorconfig` and pragmas say: a code made an error, a warning or
+/// info, or hidden, in the files a pattern matches, the last rule that
+/// matches a diagnostic winning; and the suppressions found in the files.
+/// A diagnostic whose kind is an error is reported as it is.
+///
+/// ```sable
+/// let unused = DiagnosticDescriptor("RVN3001", "Unused", "'{0}' is never used", "Lint", .Warning)
+/// let text = SourceText("val a = 1\n")
+/// let diagnostic = Diagnostic(unused, SourceLocation("src/A.rvn", TextSpan(start: 4, length: 1), text), ["a"])
+/// var configuration = DiagnosticConfiguration()
+/// configuration.setSeverity(.Error, of: "RVN3001")
+/// assert(configuration.apply([diagnostic])[0].isError)
+/// configuration.hide("RVN3001", in: try! Glob("src/*.rvn"))
+/// assert(configuration.apply([diagnostic]).isEmpty)
+/// ```
+public struct DiagnosticConfiguration {
+    var rules: DiagnosticRule[>..] = []
+
+    /// The suppressions it applies, from every file.
+    public var suppressions: DiagnosticSuppression[>..] = []
+
+    /// One that changes nothing.
+    public init() { }
+
+    /// Makes a code that bad in the files the pattern matches, or in every
+    /// file.
+    public mutating fn setSeverity(_ severity: Severity, of code: String, in files: Glob? = none) {
+        rules.append(DiagnosticRule(code: code, files: files, severity: severity))
+    }
+
+    /// Hides a code in the files the pattern matches, or in every file:
+    /// `none` in an `.editorconfig`.
+    public mutating fn hide(_ code: String, in files: Glob? = none) {
+        rules.append(DiagnosticRule(code: code, files: files, severity: none))
+    }
+
+    /// Adds a suppression.
+    public mutating fn suppress(_ suppression: DiagnosticSuppression) {
+        suppressions.append(suppression)
+    }
+
+    /// A diagnostic as it is reported: none when it is suppressed or
+    /// hidden, otherwise as bad as the last rule for its code and file says.
+    public fn configured(_ diagnostic: Diagnostic) -> Diagnostic? {
+        if !diagnostic.descriptor.isConfigurable {
+            return diagnostic
+        }
+
+        for suppression in suppressions {
+            if suppression.suppresses(diagnostic) {
+                return none
+            }
+        }
+
+        var index = rules.count - 1
+        while index >= 0 {
+            let rule = rules[index]
+            if rule.applies(to: diagnostic) {
+                guard let severity = rule.severity else {
+                    return none
+                }
+
+                return severity == diagnostic.severity ? diagnostic : diagnostic.withSeverity(severity)
+            }
+
+            index -= 1
+        }
+
+        return diagnostic
+    }
+
+    /// The diagnostics as they are reported, in order: a bag's
+    /// (`toArray()`) or a tree's.
+    public fn apply(_ diagnostics: Diagnostic[:]) -> Diagnostic[>..] {
+        var reported: Diagnostic[>..] = []
+        for diagnostic in diagnostics {
+            if let kept = configured(diagnostic) {
+                reported.append(kept)
+            }
+        }
+
+        return reported
+    }
+}
+
+// A code's severity, or hidden (none), in the files a pattern matches.
+struct DiagnosticRule {
+    let code: String
+    let files: Glob?
+    let severity: Severity?
+
+    fn applies(to diagnostic: Diagnostic) -> Bool {
+        if diagnostic.code != code {
+            return false
+        }
+
+        guard let files = files else {
+            return true
+        }
+
+        return files.matches(diagnostic.location.path)
+    }
+}

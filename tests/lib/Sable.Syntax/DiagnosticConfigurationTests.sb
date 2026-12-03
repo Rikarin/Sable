@@ -1,0 +1,142 @@
+module DiagnosticConfigurationTests
+
+// Diagnostics configured file by file and suppressed over spans, and the
+// other places a diagnostic is about.
+
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Syntax
+import Sable.Testing
+
+let unused = DiagnosticDescriptor("T3001", "Unused", "'{0}' is never used", "Lint", .Warning)
+let style = DiagnosticDescriptor("T3002", "Style", "write it so", "Lint", .Info)
+let undefined = DiagnosticDescriptor("T2010", "Undefined name", "The name '{0}' does not exist", "Binding", .Error)
+
+let text = SourceText("val a = 1\nval b = 2\nval c = 3\n")
+
+fn located(_ descriptor: DiagnosticDescriptor, _ path: String, _ start: Int) -> Diagnostic {
+    return Diagnostic(descriptor, SourceLocation(path, TextSpan(start: start, length: 1), text), ["x"])
+}
+
+fn glob(_ pattern: String) -> Glob {
+    return try! Glob(pattern)
+}
+
+@test
+fn aDiagnosticNamesTheOtherPlacesItIsAbout() {
+    let first = SourceLocation("a.t", TextSpan(start: 4, length: 1), text)
+    let second = SourceLocation("b.t", TextSpan(start: 0, length: 3), text)
+    let diagnostic = Diagnostic(undefined, SourceLocation("a.t", TextSpan(start: 14, length: 1), text), ["a"], additionalLocations: [first, second])
+    expect(diagnostic.additionalLocations.map({ "\($0)" }) == ["a.t(1,5)", "b.t(1,1)"])
+    expect(located(unused, "a.t", 0).additionalLocations.isEmpty)
+    // Kept when it is made as bad as another.
+    let warning = diagnostic.withSeverity(.Warning)
+    expect(warning.severity == .Warning && !warning.isError)
+    expect(warning.additionalLocations.count == 2 && warning.arguments == ["a"])
+    expect(warning.descriptor === undefined && warning.location.span == diagnostic.location.span)
+}
+
+@test(arguments: [
+    (Severity.Error, false),
+    (Severity.Warning, true),
+    (Severity.Info, true),
+])
+fn onlyAnErrorsKindCannotBeConfigured(_ severity: Severity, _ configurable: Bool) {
+    expect(DiagnosticDescriptor("X1", "x", "x", "x", severity).isConfigurable == configurable)
+}
+
+@test(arguments: [
+    ("T3001", "a.t", 4, true),
+    ("T3001", "a.t", 9, true),
+    ("T3001", "a.t", 10, false),
+    ("T3001", "a.t", 0, true),
+    ("T3001", "b.t", 4, false),
+    ("T3002", "a.t", 4, false),
+])
+fn aSuppressionHidesItsCodeInItsSpanOfItsFile(_ code: String, _ path: String, _ start: Int, _ suppressed: Bool) {
+    let suppression = DiagnosticSuppression(code, "a.t", TextSpan(start: 0, length: 10))
+    expect(suppression.suppresses(located(unused, path, start)) == suppressed)
+}
+
+@test
+fn aSuppressionNeverHidesAnErrorsKind() {
+    let suppression = DiagnosticSuppression("T2010", "a.t", TextSpan(start: 0, length: 30))
+    expect(!suppression.suppresses(located(undefined, "a.t", 4)))
+    // Not even a warning's kind made an error is hidden less.
+    expect(DiagnosticSuppression("T3001", "a.t", TextSpan(start: 0, length: 30)).suppresses(located(unused, "a.t", 4).withSeverity(.Error)))
+    expect(suppression == DiagnosticSuppression("T2010", "a.t", TextSpan(start: 0, length: 30)))
+    expect("\(suppression:?)".contains("T2010"))
+}
+
+@test
+fn anEmptyConfigurationChangesNothing() {
+    let configuration = DiagnosticConfiguration()
+    let diagnostic = located(unused, "a.t", 4)
+    expect(configuration.configured(diagnostic) === diagnostic)
+    expect(configuration.apply([diagnostic, located(undefined, "a.t", 0)]).count == 2)
+    expect(configuration.suppressions.isEmpty)
+    expect(configuration.apply([]).isEmpty)
+}
+
+@test
+fn theLastRuleForACodeAndAFileWins() {
+    var configuration = DiagnosticConfiguration()
+    configuration.setSeverity(.Error, of: "T3001")
+    configuration.setSeverity(.Info, of: "T3001", in: glob("tests/**"))
+    configuration.hide("T3001", in: glob("**/*.g.t"))
+    configuration.setSeverity(.Warning, of: "T3002", in: glob("src/*.t"))
+    expect(require(configuration.configured(located(unused, "src/a.t", 4))).severity == .Error)
+    expect(require(configuration.configured(located(unused, "tests/x/a.t", 4))).severity == .Info)
+    expect(configuration.configured(located(unused, "src/view.g.t", 4)) == none)
+    expect(configuration.configured(located(unused, "tests/view.g.t", 4)) == none)
+    // Another code's rules are not its own.
+    expect(require(configuration.configured(located(style, "src/a.t", 4))).severity == .Warning)
+    expect(require(configuration.configured(located(style, "lib/a.t", 4))).severity == .Info)
+    // A severity it has already is kept as it is.
+    let warning = located(style, "src/a.t", 0).withSeverity(.Warning)
+    expect(configuration.configured(warning) === warning)
+}
+
+@test
+fn anErrorsKindIsReportedAsItIs() {
+    var configuration = DiagnosticConfiguration()
+    configuration.hide("T2010")
+    configuration.setSeverity(.Info, of: "T2010")
+    configuration.suppress(DiagnosticSuppression("T2010", "a.t", TextSpan(start: 0, length: 30)))
+    let error = located(undefined, "a.t", 4)
+    expect(configuration.configured(error) === error)
+}
+
+@test
+fn aSuppressionWinsOverTheRules() {
+    var configuration = DiagnosticConfiguration()
+    configuration.setSeverity(.Error, of: "T3001")
+    configuration.suppress(DiagnosticSuppression("T3001", "a.t", TextSpan(start: 10, length: 10)))
+    expect(configuration.suppressions.count == 1)
+    expect(configuration.configured(located(unused, "a.t", 14)) == none)
+    expect(require(configuration.configured(located(unused, "a.t", 4))).isError)
+    expect(require(configuration.configured(located(unused, "b.t", 14))).isError)
+}
+
+@test
+fn aBagsAndATreesDiagnosticsAreConfiguredInOrder() {
+    var configuration = DiagnosticConfiguration()
+    configuration.hide("T3002")
+    configuration.setSeverity(.Error, of: "T3001", in: glob("*.t"))
+    configuration.suppress(DiagnosticSuppression("T3001", "a.t", TextSpan(start: 20, length: 10)))
+    let bag = DiagnosticBag()
+    bag.add(located(unused, "a.t", 4))
+    bag.add(located(style, "a.t", 5))
+    bag.add(located(undefined, "a.t", 6))
+    bag.add(located(unused, "a.t", 24))
+    bag.add(located(unused, "b.u", 24))
+    let reported = configuration.apply(bag.toArray())
+    expect(reported.map({ "\($0.severity.name) \($0.code) \($0.location)" }) == ["error T3001 a.t(1,5)", "error T2010 a.t(1,7)", "warning T3001 b.u(3,5)"])
+    // A tree's, from its parser.
+    let expected = DiagnosticDescriptor("T1001", "Expected", "expected {0}", "Syntax", .Warning)
+    let missing = GreenNode.missing(3, diagnostics: [SyntaxDiagnostic(expected, TextSpan(start: 0, length: 0), ["';'"])])
+    let tree = SyntaxTree("ab", GreenNode.node(20, [GreenNode.token(1, "ab"), missing]), path: "x.t")
+    expect(configuration.apply(tree.diagnostics).count == 1)
+    configuration.hide("T1001", in: glob("x.t"))
+    expect(configuration.apply(tree.diagnostics).isEmpty)
+}

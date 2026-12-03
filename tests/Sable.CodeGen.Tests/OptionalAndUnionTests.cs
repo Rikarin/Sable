@@ -744,6 +744,78 @@ public sealed class OptionalAndUnionTests {
         Assert.Contains("cast to 'String?' failed", run.Stderr, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    ///     #521: 'as?' to an optional, of an optional, gives an optional of
+    ///     it: of an '(any Any)?', none of none is some of none (none is an
+    ///     'Int?'), and what it holds is cast with 'as?', so that an
+    ///     optional held is some of it, a number is some of some, and
+    ///     anything else none. Of an 'Int?' it is some of the optional
+    ///     itself. Bound to a 'let' and passed straight on, in the
+    ///     interpreter and natively, in both generics modes.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AConditionalCastToAnOptionalIsAnOptionalOfIt(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        var run = AssertAgree(Program("""
+            fn convert(_ n: Int) -> (any Any)? {
+                if n == 0 {
+                    return none
+                }
+                if n == 1 {
+                    let empty: Int? = none
+                    let value: any Any = empty
+                    return value
+                }
+                if n == 2 {
+                    let value: any Any = "two"
+                    return value
+                }
+                let value: any Any = 42
+                return value
+            }
+
+            fn show(_ x: Int??) -> String {
+                if let held = x {
+                    if let value = held {
+                        return "some(some(\(value)))"
+                    }
+                    return "some(none)"
+                }
+                return "none"
+            }
+            """, """
+                let none0 = convert(0) as? Int?
+                print(show(none0))
+                print(show(convert(1) as? Int?))
+                print(show(convert(2) as? Int?))
+                let held = convert(3) as? Int?
+                print(show(held))
+                let five: Int? = 5
+                let empty: Int? = none
+                print(show(five as? Int?))
+                print(show(empty as? Int?))
+                let nested: Int?? = empty
+                print(show(nested as? Int?))
+                print((convert(3) as? Int?)!! + 1)
+            """));
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal(
+            """
+            some(none)
+            some(none)
+            none
+            some(some(42))
+            some(some(5))
+            some(none)
+            some(none)
+            43
+
+            """,
+            run.Stdout);
+    }
+
     const string BoxOfAny = """
         final class Box<T> {
             var stored: any Any

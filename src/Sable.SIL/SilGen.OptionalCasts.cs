@@ -21,16 +21,19 @@ public sealed partial class SilGen {
     sealed partial class FunctionLowering {
         /// <summary>
         ///     <c>e is IoError</c>, <c>e as? IoError</c> and <c>e as! IoError</c>
-        ///     of an optional: asked of the value it holds, and of none, no. One
-        ///     to another optional is of the optional itself; but 'as!' to an
-        ///     optional of another type (<c>v as! Int?</c> of an
-        ///     <c>(any Any)?</c>, #475) is none of none, and of what it holds,
-        ///     what that is cast to.
+        ///     of an optional: asked of the value it holds, and of none, no.
+        ///     'as!' to the optional itself is it; but 'as!' to an optional of
+        ///     another type (<c>v as! Int?</c> of an <c>(any Any)?</c>, #475)
+        ///     is none of none, and of what it holds, what that is cast to.
+        ///     'as?' to an optional (<c>v as? Date?</c>, a <c>Date??</c>,
+        ///     #521) is some of the optional itself where it is that type;
+        ///     otherwise some of none of none, which is a <c>Date?</c>, and of
+        ///     what it holds, what that is cast to.
         /// </summary>
         internal static bool IsOptionalCast(BoundConversion conversion) =>
             conversion is { ConversionKind: ConversionKind.Explicit, Operand.Type: OptionalTypeSymbol from, Syntax: CastExpressionSyntax { QuestionOrBangToken: { IsNone: false } mark } }
             && (mark.Kind == SyntaxKind.QuestionToken
-                ? conversion.Type is OptionalTypeSymbol { UnderlyingType: not OptionalTypeSymbol }
+                ? conversion.Type is OptionalTypeSymbol
                 : !from.UnderlyingType.Equals(conversion.Type) && !from.Equals(conversion.Type));
 
         static bool IsForced(BoundConversion conversion) => conversion.Syntax is CastExpressionSyntax { QuestionOrBangToken.Kind: SyntaxKind.BangToken };
@@ -53,6 +56,19 @@ public sealed partial class SilGen {
                 return Expression(HeldMatch(at, conversion.Operand, local, conversion.Type,
                     new BoundConversion(at, conversion.Type, read, ConversionKind.Explicit),
                     new BoundConversion(at, conversion.Type, none, ConversionKind.Explicit)));
+            }
+
+            if (result.UnderlyingType is OptionalTypeSymbol asked) {
+                // 'as?' to an optional: the optional itself, where it is one
+                // of those; otherwise none is a none of it, and what it holds
+                // is cast with 'as?' to it.
+                if (conversion.Operand.Type.Equals(asked)) {
+                    return Expression(new BoundConversion(at, result, conversion.Operand, ConversionKind.OptionalWrap));
+                }
+
+                return Expression(HeldMatch(at, conversion.Operand, local, result,
+                    new BoundConversion(at, result, read, ConversionKind.Explicit),
+                    new BoundConversion(at, result, new BoundLiteral(at, asked, null), ConversionKind.OptionalWrap)));
             }
 
             var kind = held.Equals(result.UnderlyingType) ? ConversionKind.OptionalWrap : ConversionKind.Explicit;

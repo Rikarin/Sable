@@ -82,6 +82,34 @@ public sealed class TestFeatureTests {
         "    expectation failed: v == 2 (test.sb:7)\n",
         "    expectation failed: maybe(0): there is no value (test.sb:11)\n");
 
+    /// <summary>
+    ///     #521: 'as?' to an optional of an '(any Any)?', a nested optional,
+    ///     given to 'require' and 'expect', which capture it: 'require' takes
+    ///     off the outer optional and gives the inner one.
+    /// </summary>
+    [Fact]
+    public void ACastToANestedOptionalIsCaptured() => Passes(
+        """
+        struct Day { var n: Int }
+        fn convert(_ text: String) -> (any Any)? {
+            if text.isEmpty {
+                return none
+            }
+            let value: any Any = Day(n: 9)
+            return value
+        }
+        @test
+        fn captures() {
+            let got = require(convert("x") as? Day?)
+            expect(got?.n == 9)
+            let empty = require(convert("") as? Day?)
+            expect(empty == none)
+            expect(convert("x") as? Day? != none)
+            expect((convert("x") as? Day?)!!.n == 9)
+            expect(convert("x") as? Int? == none)
+        }
+        """);
+
     /// <summary>The parts are worked out once, in order, as without the capture; what is not evaluated is not told.</summary>
     [Fact]
     public void TheCaptureChangesNothing() => Passes(

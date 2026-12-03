@@ -392,6 +392,24 @@ agree on it: the namespace axis by count or by name, not by order, and
 finds elements by `xml:id`). There is no official XPath 1.0 test suite
 apart from XSLT's.
 
+## xmlserializer: System.Xml.Serialization
+
+No data to download: `xmlserializer/reference.cs` writes 14 values with
+.NET's `XmlSerializer`, as one line and indented, as the table
+`tests/lib/Sable.Serialize.Xml/XmlSerializerReference.sb`, which
+`XmlSerializerConformanceTests.sb` compares `Xml.encode` and `Xml.decode`
+with: Sable reads both texts as the value and writes the value as the same
+document. Each C# class is the twin of a Sable type, with the attributes
+that ask for `Xml`'s mapping (`[XmlAttribute]` for `@name`, `[XmlText]`
+for `#text`, `item` and `entry` elements, a choice element for a union's
+case): every integer width at its limits, floats with `INF` and exponents,
+escaped and non-ASCII text, empty elements, nested sequences, a
+map, a date and a UUID; Sable writes a float as .NET's `XmlConvert` does
+(`3`, `1E-07`). Its head says how to make it again. Not compared, as the
+two map them differently: a union with a tag (`xsi:type` in .NET), and
+`byte[]`, base64 in .NET, where Sable's `U8[>..]` is a sequence of numbers
+(`List<byte>` stands in for it).
+
 ## json: JSONTestSuite
 
 https://github.com/nst/JSONTestSuite at

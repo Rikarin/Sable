@@ -497,6 +497,17 @@ public sealed class DependencyInjectionTests {
     }
 
     [Fact]
+    public void ATypeCalledInjectableTypesIsReportedAtItsOwnDeclaration() {
+        // The scanned table of a module's '@injectable' types is a generated 'InjectableTypes': a type of the
+        // same name is told so where it is declared, not left to break the module somewhere else.
+        using var fixture = new PackageFixture();
+        Assert.Equal(1, Check(App.Replace("struct Coin { }", "struct Coin { }\nstruct InjectableTypes { }", StringComparison.Ordinal), Payments, out var errors, fixture));
+        Assert.Contains("error[S2000]: a generator declares 'InjectableTypes' in this scope too", errors);
+        Assert.Contains("so this needs another name", errors);
+        Assert.Contains("--> src/main.sb:7:8", errors);
+    }
+
+    [Fact]
     public void WhatAPackageKeepsToItselfIsNotIncluded() {
         using var fixture = new PackageFixture();
         var payments = Payments.Replace("public protocol Gateway", "protocol Gateway", StringComparison.Ordinal);

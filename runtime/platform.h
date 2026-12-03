@@ -599,6 +599,16 @@ static bool file_sync(PlatformFile file, FileError *error);
 static bool file_set_length(PlatformFile file, int64_t length, FileError *error);
 static bool file_metadata(PlatformFile file, FileMetadata *metadata, FileError *error);
 static bool file_close(PlatformFile file, FileError *error);
+// The file's bytes from the offset, up to 'count', sent on the connection
+// without passing through the program (sendfile): how many; or
+// IO_WOULD_BLOCK, IO_FAILED — NET_ERROR_UNSUPPORTED where the system has
+// no such call, or takes no such file or socket, and the caller copies.
+static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_t offset, int64_t count);
+// A listening stream socket the process was given open (systemd's socket
+// activation, from descriptor 3), nonblocking and closed on exec from now
+// on; IO_FAILED with NET_ERROR_INVALID if it is not one,
+// NET_ERROR_UNSUPPORTED where sockets are not handed down so.
+static PlatformSocket socket_adopt(int64_t descriptor);
 // A descriptor of the C library's closed, or made another of; -1 for failure.
 static bool descriptor_close(int descriptor, FileError *error);
 static int descriptor_duplicate(int descriptor, FileError *error);

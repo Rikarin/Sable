@@ -445,6 +445,49 @@ bool sable_net_membership(int64_t handle, bool join, int64_t family, int64_t hig
     return done;
 }
 
+// The file's bytes from the offset, up to 'count', sent on the connection
+// by the system (sendfile): how many; or 0, with net_status saying whether
+// it would block or failed — NET_ERROR_UNSUPPORTED where the system cannot,
+// and the library copies the bytes itself.
+int64_t sable_net_send_file(int64_t handle, int64_t file, int64_t offset, int64_t count) {
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 1, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    if (count <= 0) {
+        io_end(source);
+        net_last_status = NET_DONE;
+        return 0;
+    }
+
+    if (source->kind != SOURCE_SOCKET) {
+        io_end(source);
+        net_last_status = NET_FAILED;
+        net_last_failure.kind = NET_ERROR_UNSUPPORTED;
+        net_last_failure.code = 0;
+        return 0;
+    }
+
+    int64_t sent = socket_send_file(at, (PlatformFile)file, offset, count);
+    if (sent == IO_WOULD_BLOCK) {
+        io_would_block(source, 1, ticks);
+    }
+
+    io_end(source);
+    return net_result(sent) < 0 ? 0 : sent;
+}
+
+// A listening socket the process was given open, as systemd's socket
+// activation gives one, watched from now on: its handle; or 0, with
+// net_error saying why (NET_ERROR_INVALID: not a listening stream socket).
+int64_t sable_net_adopt(int64_t descriptor) {
+    return net_open(socket_adopt(descriptor), REACTOR_READABLE | REACTOR_WRITABLE);
+}
+
 // No more written: the other end reads to its end. Or no more read.
 void sable_net_shutdown(int64_t handle, bool writing) {
     PlatformSocket at;

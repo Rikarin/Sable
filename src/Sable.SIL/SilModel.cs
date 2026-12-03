@@ -3694,6 +3694,9 @@ public static class SilBuiltins {
         Add("net_option", SilType.Int, SilType.Int, SilType.Int);
         Add("net_membership", SilType.Bool, SilType.Int, SilType.Bool, SilType.Int, SilType.Int, SilType.Int, SilType.Int);
         Add("net_shutdown", SilType.Unit, SilType.Int, SilType.Bool);
+        // A file's bytes sent by the system (sendfile), and a listening socket the process was given.
+        Add("net_send_file", SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int);
+        Add("net_adopt", SilType.Int, SilType.Int);
         Add("net_close", SilType.Unit, SilType.Int);
 
         // An address is its family (4, 6; 1, a Unix domain socket's), its

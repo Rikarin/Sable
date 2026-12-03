@@ -1594,16 +1594,18 @@ Sable.Resilience    ResiliencePipeline and its builder: retry (backoff,
                     limiter, hedging, fallback, chaos; ResilienceEvent
                     (a listener, span events, metrics); ResilienceHandler
                     and the standard HTTP pipeline
-Sable.Web.Server    HttpServer (Kestrel): endpoints of TCP or Unix sockets
-                    (ServerEndpoint), HTTP/1.1 (pipelining, chunked bodies
-                    and trailers, Expect: 100-continue, upgrades), HTTP/2
-                    (prior knowledge or ALPN; flow control, stream limits,
-                    rapid-reset and flood limits) and TLS (ALPN, SNI's
-                    certificates, ServerCertificates reloaded); bodies
-                    streamed both ways; HttpServerLimits; a HostedService
-                    that drains its connections as the host stops; the
-                    client's codecs (Sable.Net.Http). Not yet: HTTP/3
-                    (QUIC, #478), sendfile, systemd's sockets (below)
+Sable.Web.Server    HttpServer (Kestrel): endpoints of TCP or Unix sockets,
+                    or of sockets systemd gave (ServerEndpoint), HTTP/1.1
+                    (pipelining, chunked bodies and trailers, Expect:
+                    100-continue, upgrades), HTTP/2 (prior knowledge or
+                    ALPN; flow control, stream limits, rapid-reset and
+                    flood limits), HTTP/3 over Sable.Net.Quic (offered by
+                    Alt-Svc) and TLS (ALPN, SNI's certificates,
+                    ServerCertificates reloaded); bodies streamed both
+                    ways, a file's sent by the system (sendfile);
+                    HttpServerLimits; a HostedService that drains its
+                    connections as the host stops; the client's codecs
+                    (Sable.Net.Http)
 Sable.Web           WebApplication and its builder (a host and a server),
                     Router (a trie of RouteTemplates: constraints, optional
                     and catch-all parameters, names and URLs, ambiguity
@@ -3729,14 +3731,26 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   connections, lets those answering a request finish it (HTTP/1.1 with
   `Connection: close`, HTTP/2 after GOAWAY), and closes what is left once
   `shutdownTimeout` has passed.
-- **Protocols to come.** A protocol is a way of reading requests off a
-  connection and writing their responses; each hands its requests to
-  `HttpServer.respond(to:)`. HTTP/3 is another, over QUIC's streams rather
-  than a socket's, and waits for QUIC (#225, #478); an endpoint of HTTP/3
-  alone is Unsupported. Not here either: sendfile (a file's bytes are read
-  and written), systemd's socket activation (a listener of a descriptor it
-  is given), and h2spec itself, a Go program that is not run here; the
-  tests send its cases frame by frame.
+- **HTTP/3.** A protocol is a way of reading requests off a connection and
+  writing their responses; each hands its requests to
+  `HttpServer.respond(to:)`. HTTP/3 reads them off QUIC's streams
+  (Sable.Net.Quic), a request a bidirectional stream, with the client's
+  codecs (Http3Frame, QPACK of the static table: no dynamic table is
+  offered). An endpoint of HTTP/3 needs certificates, and listens on the UDP
+  port of its TCP one, which its TCP connections offer by `Alt-Svc`. As the
+  server stops, GOAWAY refuses later requests; QUIC's listener is closed
+  last, as its connections share its socket.
+- **Files and descriptors.** A body of a file (`HttpBody(file:)`,
+  `HttpBody.file(path)`) goes by `TcpStream.sendFile` over plain TCP:
+  sendfile on Linux and macOS, the bytes read and written where the system
+  has none (Windows, WASI) and over TLS, HTTP/2 and HTTP/3. An endpoint of a
+  descriptor (`ServerEndpoint(descriptor:)`, `systemdSockets()` from
+  `LISTEN_FDS`) adopts a listening socket systemd opened
+  (`TcpListener.adopting`); Windows and WASI hand none down so.
+- **Conformance.** h2spec and HTTP/1.1 suites are programs of their own that
+  are not run here; the tests send their cases frame by frame and byte by
+  byte. `benchmarks/library/web-server` is TechEmpower's plaintext and JSON
+  against Kestrel.
 - **Applications.** A request is routed first, so that middleware sees its
   endpoint (`context.endpoint`), then goes through the middleware in the
   order they were added, each calling `next`; the last runs the endpoint —

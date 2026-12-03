@@ -109,6 +109,9 @@ final class Http2ServerConnection: ServerConnection {
     let state: Mutex<Http2ServerState>
     let limits: HttpServerLimits
 
+    /// The Alt-Svc its responses offer HTTP/3 by, if its endpoint has it.
+    var altSvc: String? = none
+
     init(_ server: HttpServer, _ transport: ServerTransport, _ timer: ConnectionTimer, _ info: ConnectionInfo) {
         self.server = server
         self.transport = transport
@@ -222,6 +225,11 @@ final class Http2ServerConnection: ServerConnection {
             if case .Protocol(let code, let why) = error {
                 let last = state.withLock { $0.lastStreamId }
                 try? await write(Http2Frame.goaway(lastStreamId: last, code, debug: why).encoded())
+                // Closed with the client's frames unread, the socket would be
+                // reset, and the GOAWAY lost with what the client had not
+                // read: they are read past first, for a while.
+                timer.expire(after: ServerTransport.lingerTimeout)
+                await transport.readPastBeforeClosing()
             }
 
             fail(error)
@@ -813,7 +821,7 @@ final class Http2ServerConnection: ServerConnection {
     fn respond(_ id: Int, _ response: HttpResponse, head: Bool) async throws(HttpError) {
         let body = response.body
         var headers = response.headers
-        server.addServerFields(&headers)
+        server.addServerFields(&headers, altSvc: altSvc)
         var fields = HttpHeaders()
         fields.add(":status", "\(response.status.code)")
         for field in headers {

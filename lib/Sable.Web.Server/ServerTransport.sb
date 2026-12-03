@@ -2,7 +2,9 @@ module Sable.Web.Server
 
 import Sable.IO
 import Sable.Net
+import Sable.Net.Quic
 import Sable.Net.Tls
+import Sable.Time
 
 // What a connection of the server reads and writes: a TCP or Unix socket,
 // TLS over it when its endpoint has certificates, and bytes read ahead of
@@ -55,6 +57,15 @@ final class RawStream: AsyncReader, AsyncWriter {
             unix!.close()
         }
     }
+
+    /// Nothing more written: the other end reads the end. Reading goes on.
+    fn finishWriting() {
+        if let stream = tcp {
+            stream.finishWriting()
+        } else {
+            unix!.finishWriting()
+        }
+    }
 }
 
 /// A connection's stream: TLS over the socket or the socket itself, and
@@ -74,6 +85,10 @@ final class ServerTransport: AsyncReader, AsyncWriter {
 
     /// The name the client asked TLS for; none over cleartext.
     var serverName: String? => if let secure = tls { secure.serverName } else { none }
+
+    /// The TCP connection under it, if nothing is between: what a file's
+    /// bytes can be sent on by the system.
+    var plainTcp: TcpStream? => tls == none ? raw.tcp : none
 
     /// The bytes read first, before any other.
     fn giveBack(_ bytes: U8[:]) {
@@ -127,41 +142,186 @@ final class ServerTransport: AsyncReader, AsyncWriter {
     fn close() {
         raw.close()
     }
+
+    /// How long a connection ended for a fault waits for the client to
+    /// close, its bytes read past (nginx's lingering_timeout).
+    static var lingerTimeout: Duration => Duration.seconds(5)
+
+    /// The end sent (TLS's close_notify, then TCP's), and what the client
+    /// still sends read past, up to 64 KiB, until it closes or the read
+    /// fails (the connection's timer closing it): a socket closed with
+    /// bytes unread is reset, and what was written last may be lost before
+    /// the client reads it.
+    fn readPastBeforeClosing() async {
+        if let secure = tls {
+            try? await secure.close()
+        }
+
+        raw.finishWriting()
+        var left = 65536
+        while left > 0 {
+            guard let bytes = try? await raw.read(upTo: left) else {
+                return
+            }
+
+            if bytes.isEmpty {
+                return
+            }
+
+            left -= bytes.count
+        }
+    }
 }
 
-/// A listener of an endpoint, as it was bound.
+/// A listener of an endpoint, as it was bound: TCP or a Unix socket, and
+/// QUIC beside TCP, on its port, for HTTP/3.
 final class BoundListener {
     let endpoint: ServerEndpoint
     let tcp: TcpListener?
     let unix: UnixListener?
+    let quic: QuicListener?
 
-    init(_ endpoint: ServerEndpoint, tcp: TcpListener?, unix: UnixListener?) {
+    init(_ endpoint: ServerEndpoint, tcp: TcpListener?, unix: UnixListener?, quic: QuicListener?) {
         self.endpoint = endpoint
         self.tcp = tcp
         self.unix = unix
+        self.quic = quic
     }
 
-    /// The endpoint's listener, bound: Unsupported for HTTP/3, which needs
-    /// QUIC.
+    /// The endpoint's listeners, bound. HTTP/3 needs TLS's certificates
+    /// (InvalidInput without them) and a TCP address; it listens on the
+    /// UDP port of the TCP listener's, the one the system chose for port 0.
     static fn bind(_ endpoint: ServerEndpoint) throws(IoError) -> BoundListener {
-        if endpoint.protocols.http3 && !endpoint.protocols.http1 && !endpoint.protocols.http2 {
-            throw IoError.Unsupported(what: "HTTP/3, which needs QUIC (#478)")
+        let protocols = endpoint.protocols
+        if case .Unix(let path) = endpoint.address {
+            if !protocols.http1 && !protocols.http2 {
+                throw IoError.Unsupported(what: "HTTP/3 over a Unix socket")
+            }
+
+            return BoundListener(endpoint, tcp: none, unix: try UnixListener.bind(path, backlog: endpoint.backlog, replacing: true), quic: none)
         }
 
-        return match endpoint.address {
-            case .Tcp(let address) => BoundListener(endpoint, tcp: try TcpListener.bind(address, backlog: endpoint.backlog, dualStack: endpoint.dualStack), unix: none)
-            case .Unix(let path)   => BoundListener(endpoint, tcp: none, unix: try UnixListener.bind(path, backlog: endpoint.backlog, replacing: true))
+        if case .Descriptor(let number) = endpoint.address {
+            if !protocols.http1 && !protocols.http2 {
+                throw IoError.Unsupported(what: "HTTP/3 over a socket given by descriptor")
+            }
+
+            return BoundListener(endpoint, tcp: try TcpListener.adopting(descriptor: number), unix: none, quic: none)
+        }
+
+        guard case .Tcp(let address) = endpoint.address else {
+            throw IoError.InvalidInput(path: "\(endpoint.address)")
+        }
+
+        var certificates: ServerCertificates? = none
+        if protocols.http3 {
+            guard let given = endpoint.certificates else {
+                throw IoError.InvalidInput(path: "HTTP/3 at \(address) needs TLS's certificates")
+            }
+
+            certificates = given
+        }
+
+        // HTTP/3 listens on the UDP port of TCP's. Where the system chooses
+        // the port, one free for TCP may be another socket's for UDP, or
+        // one the system keeps (Windows' excluded ranges, which ports given
+        // one after the other can fall in a run of): another is chosen, a
+        // bounded number of times, every other time by UDP and taken by TCP.
+        let attempts = address.port == 0 && (protocols.http1 || protocols.http2) && protocols.http3 ? 16 : 1
+        var attempt = 0
+        while true {
+            attempt += 1
+            var quic: QuicListener? = none
+            var at = address
+            if attempt % 2 == 0 {
+                if let given = certificates {
+                    do {
+                        let listener = try BoundListener.bindQuic(at, given, endpoint)
+                        quic = listener
+                        at = SocketAddress(address.ip, port: listener.localAddress.port)
+                    } catch {
+                        if attempt < attempts {
+                            continue
+                        }
+
+                        throw IoError.AddressInUse(address: "\(at) (UDP): \(error.description())")
+                    }
+                }
+            }
+
+            var tcp: TcpListener? = none
+            if protocols.http1 || protocols.http2 {
+                do {
+                    let listener = try TcpListener.bind(at, backlog: endpoint.backlog, dualStack: endpoint.dualStack)
+                    tcp = listener
+                    at = SocketAddress(address.ip, port: listener.port)
+                } catch {
+                    quic?.close()
+                    if quic != none && attempt < attempts {
+                        continue
+                    }
+
+                    throw error
+                }
+            }
+
+            if quic == none {
+                if let given = certificates {
+                    do {
+                        quic = try BoundListener.bindQuic(at, given, endpoint)
+                    } catch {
+                        tcp?.close()
+                        if attempt < attempts {
+                            continue
+                        }
+
+                        throw IoError.AddressInUse(address: "\(at) (UDP): \(error.description())")
+                    }
+                }
+            }
+
+            return BoundListener(endpoint, tcp: tcp, unix: none, quic: quic)
         }
     }
 
-    /// Where it listens: for TCP, with the port the system chose.
+    /// QUIC's listener at the address, of HTTP/3's ALPN.
+    static fn bindQuic(_ address: SocketAddress, _ certificates: ServerCertificates, _ endpoint: ServerEndpoint) throws(QuicError) -> QuicListener {
+        var tls = certificates.current
+        tls.applicationProtocols = ["h3"]
+        var options = QuicListenerOptions(tls: tls)
+        options.backlog = endpoint.backlog
+        return try QuicListener.bind(address, options: options)
+    }
+
+    /// Where it listens: for TCP, with the port the system chose; for
+    /// HTTP/3 alone, QUIC's address.
     var address: EndpointAddress {
         get {
             if let listener = tcp {
                 return .Tcp(listener.localAddress)
             }
 
+            if let listener = quic {
+                return .Tcp(listener.localAddress)
+            }
+
             return endpoint.address
+        }
+    }
+
+    /// The `Alt-Svc` field its TCP connections' responses offer HTTP/3 by
+    /// (RFC 7838, RFC 9114 §3.1.1); none without QUIC.
+    var altSvc: String? {
+        get {
+            if tcp == none {
+                return none
+            }
+
+            guard let listener = quic else {
+                return none
+            }
+
+            return "h3=\":\(listener.localAddress.port)\"; ma=86400"
         }
     }
 
@@ -176,11 +336,22 @@ final class BoundListener {
         return (RawStream(unix: try await unix!.accept()), none, none)
     }
 
-    fn close() {
+    /// TCP's or the Unix socket's listener closed: QUIC's goes on, for its
+    /// connections, which share its socket.
+    fn closeStreams() {
         if let listener = tcp {
             listener.close()
-        } else {
-            unix!.close()
+        }
+
+        if let listener = unix {
+            listener.close()
+        }
+    }
+
+    fn close() {
+        closeStreams()
+        if let listener = quic {
+            listener.close()
         }
     }
 }

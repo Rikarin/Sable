@@ -970,6 +970,8 @@ public sealed partial class LlvmEmitter {
                                 declare i64 @sable_net_option(i64, i64)
                                 declare zeroext i1 @sable_net_membership(i64, i1 zeroext, i64, i64, i64, i64)
                                 declare void @sable_net_shutdown(i64, i1 zeroext)
+                                declare i64 @sable_net_send_file(i64, i64, i64, i64)
+                                declare i64 @sable_net_adopt(i64)
                                 declare void @sable_net_close(i64)
                                 declare i64 @sable_net_listen(i64, i64, i64, i64, i64, ptr, i64, i64)
                                 declare i64 @sable_net_connect(i64, i64, i64, i64, i64, ptr)

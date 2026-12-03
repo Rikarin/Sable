@@ -1189,6 +1189,20 @@ static int host_resolve(const char *host, int family, PlatformAddress **addresse
 }
 #endif
 
+// WASI has no sendfile, and hands no socket down by descriptor.
+static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_t offset, int64_t count) {
+    (void)socket;
+    (void)file;
+    (void)offset;
+    (void)count;
+    return socket_unsupported();
+}
+
+static PlatformSocket socket_adopt(int64_t descriptor) {
+    (void)descriptor;
+    return socket_unsupported();
+}
+
 static int interfaces_list(PlatformInterface **interfaces) {
     *interfaces = NULL;
     return socket_unsupported();

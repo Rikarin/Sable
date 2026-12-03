@@ -1,0 +1,370 @@
+module Http3ServerTests
+
+// HttpServer (Sable.Web.Server) over HTTP/3, on loopback's UDP: requests
+// answered on QUIC's streams, and Alt-Svc offered from TCP. Tested with
+// '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web.Server
+
+import ServerSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Quic
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Web.Server
+
+fn http3Options(_ pki: TestPki, _ protocols: HttpProtocols = .all) -> HttpServerOptions {
+    return HttpServerOptions(endpoints: [ServerEndpoint(SocketAddress(.v4Loopback, port: 0), protocols: protocols).tls(pki.serverOptions())])
+}
+
+/// A request of HTTP/3 alone.
+fn http3Request(_ method: HttpMethod, _ url: String, body: HttpBody? = none) -> HttpRequest {
+    var request = HttpRequest(method, try! Url.parse(url), body: body)
+    request.version = .Http3
+    request.versionPolicy = .Exact
+    return request
+}
+
+@test
+fn aRequestIsAnsweredOverHttp3() async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        let body = try await request.body.text()
+        let response = text("\(request.method) \(request.path) \(request.version) \(request.connection.applicationProtocol ?? "") \(body)")
+        response.body.trailers = HttpHeaders([HttpField("X-Done", "\(body.utf8Count)")])
+        return response
+    }
+
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let response = try await client.send(http3Request(.post, "https://localhost:\(running.port)/a?b", body: HttpBody(text: "sent")))
+    expect(response.version == .Http3)
+    expect(try await response.body.text() == "POST /a HTTP/3 h3 sent")
+    expect(response.body.trailers["x-done"] == "4")
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn requestsGoSideBySideOverHttp3() async throws {
+    let pki = TestPki()
+    let gate = Gate()
+    let arrived = Atomic(0)
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        if arrived.add(1) == 5 {
+            gate.open()
+        }
+
+        await gate.pass()
+        return HttpResponse(.ok, body: HttpBody(bytes: U8[>..](repeating: 1, count: 100000)))
+    }
+
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(running.port)/"
+    let total = await withTaskGroup(of: Int.self) { group in
+        for _ in 0..<6 {
+            group.spawn { (try? await client.send(http3Request(.get, url)).body.bytes().count) ?? -1 }
+        }
+
+        var all = 0
+        while let one = await group.next() {
+            all += one
+        }
+
+        return all
+    }
+
+    expect(total == 600000)
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn tcpOffersHttp3ByAltSvcAndTheClientTakesItUp() async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki)) { request in text("\(request.version)") }
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let first = try await client.get("https://localhost:\(running.port)/")
+    expect(first.headers["Alt-Svc"] == "h3=\":\(running.port)\"; ma=86400")
+    expect(try await first.body.text() == "HTTP/2")
+    var request = HttpRequest(.get, try Url.parse("https://localhost:\(running.port)/"))
+    request.versionPolicy = .OrHigher
+    let second = try await client.send(request)
+    expect(try await second.body.text() == "HTTP/3")
+    connections.closeConnections()
+    await running.stop()
+}
+
+/// The text of the response to the request; "failed" if none came.
+fn textOf(_ client: HttpClient, _ request: HttpRequest) async -> String {
+    do {
+        let response = try await client.send(request)
+        return try await response.body.text()
+    } catch {
+        return "failed: \(error.description())"
+    }
+}
+
+@test
+fn aShutdownAnswersTheHttp3RequestUnderWay() async throws {
+    let pki = TestPki()
+    let gate = Gate()
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        await gate.pass()
+        return text("finished")
+    }
+
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(running.port)/"
+    let asked = Task.spawn { await textOf(client, http3Request(.get, url)) }
+    await gate.waitedAt()
+    let stopping = Task.spawn { await running.stop() }
+    gate.open()
+    expect(await asked.value == "finished")
+    await stopping.value
+    connections.closeConnections()
+}
+
+@test
+fn http3NeedsCertificates() async {
+    let endpoint = ServerEndpoint(SocketAddress(.v4Loopback, port: 0), protocols: .all)
+    let server = HttpServer(options: HttpServerOptions(endpoints: [endpoint])) { _ in text("") }
+    expect((try? await server.start(cancellation: CancellationToken.never)) == none)
+    let unix = ServerEndpoint(unixPath: "x.sock", protocols: .http3Only)
+    expect((try? await HttpServer(options: HttpServerOptions(endpoints: [unix])) { _ in text("") }.start(cancellation: CancellationToken.never)) == none)
+}
+
+/// A raw client of QUIC: its connection, and its control stream with
+/// SETTINGS sent unless told otherwise.
+fn rawHttp3(_ port: Int, _ pki: TestPki) async throws -> QuicConnection {
+    var options = QuicClientOptions(tls: pki.clientOptions(["h3"]))
+    options.connection.maxInboundUnidirectionalStreams = 10
+    return try await QuicConnection.connect(to: SocketAddress(.v4Loopback, port: port), host: "localhost", options: options)
+}
+
+@test
+fn aMalformedRequestIsResetAndAControlStreamWithoutSettingsEndsTheConnection() async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, .http3Only)) { _ in text("ok") }
+    let quic = try await rawHttp3(running.port, pki)
+    let request = try await quic.openStream(bidirectional: true)
+    var fields = HttpHeaders()
+    fields.add(":method", "GET")
+    fields.add(":path", "/")
+    var encoder = QpackEncoder()
+    try await request.write(Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded())
+    request.finishWriting()
+    expect((try? await request.readAll()) == none)
+    _ = try await openControl(quic, Http3Frame(Http3Frame.goaway, payload: [0]).encoded())
+    expect(await isEnded(quic))
+    await quic.close(errorCode: 0)
+    await running.stop()
+}
+
+/// A raw client's control stream, its type and the frames given written.
+/// Writing is not checked: a server that ends the connection over the
+/// frames may end it before they are acknowledged.
+fn openControl(_ quic: QuicConnection, _ frames: U8[:], type: Int = 0x00) async throws -> QuicStream {
+    let stream = try await quic.openStream(bidirectional: false)
+    var bytes: U8[>..] = []
+    QuicVarint.append(type, to: &bytes)
+    bytes.append(contentsOf: frames)
+    _ = try? await stream.write(bytes)
+    _ = try? await stream.flush()
+    return stream
+}
+
+/// Whether the server ends the connection: the streams it opens (its
+/// control stream first) are taken until taking one fails.
+fn isEnded(_ quic: QuicConnection) async -> Bool {
+    for _ in 0..<10 {
+        if (try? await quic.acceptStream()) == none {
+            return true
+        }
+    }
+
+    return false
+}
+
+@test(arguments: ["no settings", "a push stream", "data on control", "settings twice"])
+fn aFaultOfAControlStreamEndsTheConnection(_ name: String) async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, .http3Only)) { _ in text("ok") }
+    let quic = try await rawHttp3(running.port, pki)
+    let settings = Http3Settings().frame().encoded()
+    var data = settings
+    data.append(contentsOf: Http3Frame(Http3Frame.data, payload: [1]).encoded())
+    var twice = settings
+    twice.append(contentsOf: settings)
+    match name {
+        case "no settings"     => _ = try await openControl(quic, Http3Frame(0x21, payload: [1]).encoded())
+        case "a push stream"   => _ = try await openControl(quic, [0], type: 0x01)
+        case "data on control" => _ = try await openControl(quic, data)
+        case "settings twice"  => _ = try await openControl(quic, twice)
+        default                => { }
+    }
+
+    expect(await isEnded(quic), name)
+    await quic.close(errorCode: 0)
+    await running.stop()
+}
+
+@test
+fn qpackAndUnknownStreamsAreReadPastAndRequestsGoOn() async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        if request.path == "/empty" {
+            return HttpResponse(.noContent)
+        }
+
+        return text("body of \(request.path)")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    _ = try await openControl(quic, Http3Settings().frame().encoded())
+    _ = try await openControl(quic, [], type: 0x02)
+    _ = try await openControl(quic, [], type: 0x03)
+    _ = try await openControl(quic, [9, 9], type: 0x2F)
+    var encoder = QpackEncoder()
+    for (method, path) in [("GET", "/a"), ("HEAD", "/b"), ("GET", "/empty")] {
+        let stream = try await quic.openStream(bidirectional: true)
+        var fields = HttpHeaders()
+        fields.add(":method", method)
+        fields.add(":scheme", "https")
+        fields.add(":authority", "localhost")
+        fields.add(":path", path)
+        var bytes = Http3Frame(0x21, payload: [7]).encoded()
+        bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded())
+        try await stream.write(bytes)
+        stream.finishWriting()
+        let reader = Http3FrameReader(stream)
+        var decoder = QpackDecoder()
+        let head = try decoder.decode((try await reader.next())!.payload)
+        var body: U8[>..] = []
+        while let frame = try await reader.next() {
+            if frame.type == Http3Frame.data {
+                body.append(contentsOf: frame.payload)
+            }
+        }
+
+        if path == "/a" {
+            expect(head[":status"] == "200" && String.fromUtf8Lossy(body) == "body of /a")
+        } else if path == "/b" {
+            expect(head["content-length"] == "10" && body.isEmpty)
+        } else {
+            expect(head[":status"] == "204" && body.isEmpty)
+        }
+    }
+
+    await quic.close(errorCode: 0)
+    await running.stop()
+}
+
+@test(arguments: ["data first", "a broken section", "a section too long"])
+fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String) async throws {
+    let pki = TestPki()
+    var options = http3Options(pki, .http3Only)
+    options.limits.maxRequestHeadSize = 100
+    let running = await start(options) { _ in text("ok") }
+    let quic = try await rawHttp3(running.port, pki)
+    _ = try await openControl(quic, Http3Settings().frame().encoded())
+    let stream = try await quic.openStream(bidirectional: true)
+    let bytes = match name {
+        case "data first"       => Http3Frame(Http3Frame.data, payload: [1]).encoded()
+        case "a broken section" => Http3Frame(Http3Frame.headers, payload: [0xFF, 0xFF, 0xFF]).encoded()
+        default                 => Http3Frame(Http3Frame.headers, payload: U8[>..](repeating: 0x20, count: 300)).encoded()
+    }
+
+    // The server may end the connection before a long frame is all sent.
+    _ = try? await stream.write(bytes)
+    stream.finishWriting()
+    expect(await isEnded(quic), name)
+    await quic.close(errorCode: 0)
+    await running.stop()
+}
+
+/// A request's frames after its HEADERS, as a raw client sends them.
+fn bodyFrames(_ name: String) -> U8[>..] {
+    var bytes: U8[>..] = []
+    match name {
+        case "trailers" => {
+            bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: []).encoded())
+            bytes.append(contentsOf: Http3Frame(0x21, payload: [7]).encoded())
+            bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: "ab".utf8Bytes()).encoded())
+            bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: "cd".utf8Bytes()).encoded())
+            var trailers = HttpHeaders()
+            trailers.add("x-sum", "4")
+            var encoder = QpackEncoder()
+            bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: encoder.encode(trailers)).encoded())
+        }
+        case "cut short" => {
+            QuicVarint.append(Http3Frame.data, to: &bytes)
+            QuicVarint.append(10, to: &bytes)
+            bytes.append(contentsOf: [1, 2])
+        }
+        case "broken trailers" => {
+            bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: "ab".utf8Bytes()).encoded())
+            bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: [0xFF, 0xFF, 0xFF]).encoded())
+        }
+        default => {
+            bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: "ab".utf8Bytes()).encoded())
+            QuicVarint.append(Http3Frame.headers, to: &bytes)
+            QuicVarint.append(10, to: &bytes)
+            bytes.append(contentsOf: [1])
+        }
+    }
+
+    return bytes
+}
+
+@test(arguments: [("trailers", "abcd|4"), ("cut short", "broken|"), ("broken trailers", "broken|"), ("trailers cut short", "broken|")])
+fn aRequestsBodyIsReadFromItsFrames(_ name: String, _ expected: String) async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        let body = try? await request.body.text()
+        return text("\(body ?? "broken")|\(request.body.trailers["x-sum"] ?? "")")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    _ = try await openControl(quic, Http3Settings().frame().encoded())
+    let stream = try await quic.openStream(bidirectional: true)
+    var fields = HttpHeaders()
+    fields.add(":method", "POST")
+    fields.add(":scheme", "https")
+    fields.add(":authority", "localhost")
+    fields.add(":path", "/")
+    var encoder = QpackEncoder()
+    var bytes = Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded()
+    bytes.append(contentsOf: bodyFrames(name))
+    try await stream.write(bytes)
+    stream.finishWriting()
+    let reader = Http3FrameReader(stream)
+    _ = try await reader.next()
+    var body: U8[>..] = []
+    while let frame = try await reader.next() {
+        if frame.type == Http3Frame.data {
+            body.append(contentsOf: frame.payload)
+        }
+    }
+
+    expect(String.fromUtf8Lossy(body) == expected, name)
+    await quic.close(errorCode: 0)
+    await running.stop()
+}
+
+@test
+fn aRequestsUnreadBodyIsLetGo() async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, .http3Only)) { request in text("not read") }
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let response = try await client.send(http3Request(.post, "https://localhost:\(running.port)/", body: HttpBody(bytes: U8[>..](repeating: 1, count: 200000))))
+    expect(try await response.body.text() == "not read")
+    connections.closeConnections()
+    await running.stop()
+}

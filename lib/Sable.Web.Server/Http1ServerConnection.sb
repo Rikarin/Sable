@@ -33,6 +33,9 @@ final class Http1ServerConnection: ServerConnection {
     let flags: Mutex<Http1Flags> = Mutex(Http1Flags())
     let aborted: CancellationTokenSource = CancellationTokenSource()
 
+    /// The Alt-Svc its responses offer HTTP/3 by, if its endpoint has it.
+    var altSvc: String? = none
+
     init(_ server: HttpServer, _ transport: ServerTransport, _ timer: ConnectionTimer, _ info: ConnectionInfo) {
         self.server = server
         self.transport = transport
@@ -70,18 +73,16 @@ final class Http1ServerConnection: ServerConnection {
                 }
 
                 timer.expire(after: limits.keepAliveTimeout)
-                var first: U8[>..] = []
+                var more = false
                 do {
-                    first = try await transport.read(upTo: 16384)
+                    more = try await reader.awaitBytes()
                 } catch {
                     break
                 }
 
-                if first.isEmpty {
+                if !more {
                     break
                 }
-
-                transport.giveBack(first)
             }
 
             let draining = flags.withLock { all in
@@ -129,17 +130,21 @@ final class Http1ServerConnection: ServerConnection {
             return .requestHeaderFieldsTooLarge
         }
 
-        let hosts = head.headers.values(for: "Host")
-        if hosts.count > 1 || (head.version == .Http11 && hosts.isEmpty) {
-            return .badRequest
-        }
-
+        var hosts = 0
         for field in head.headers {
-            for b in field.value.utf8Bytes() {
+            if HttpHeaders.sameName(field.name, "Host") {
+                hosts += 1
+            }
+
+            for b in field.value.utf8 {
                 if b == 0 || b == 13 || b == 10 {
                     return .badRequest
                 }
             }
+        }
+
+        if hosts > 1 || (head.version == .Http11 && hosts == 0) {
+            return .badRequest
         }
 
         if !Http1ServerConnection.isTarget(head.target, head.method) {
@@ -171,18 +176,25 @@ final class Http1ServerConnection: ServerConnection {
     /// absolute, authority for CONNECT, or "*" for OPTIONS; of no control
     /// byte.
     static fn isTarget(_ target: String, _ method: HttpMethod) -> Bool {
-        let bytes = target.utf8Bytes()
-        if bytes.isEmpty {
+        if target.isEmpty {
             return false
         }
 
-        for b in bytes {
+        var first: U8 = 0
+        var at = 0
+        for b in target.utf8 {
             if b <= 0x20 || b == 0x7F {
                 return false
             }
+
+            if at == 0 {
+                first = b
+            }
+
+            at += 1
         }
 
-        if bytes[0] == 0x2F {
+        if first == 0x2F {
             return true
         }
 
@@ -203,8 +215,12 @@ final class Http1ServerConnection: ServerConnection {
         var headers = HttpHeaders()
         headers.add("Content-Length", "0")
         headers.add("Connection", "close")
-        server.addServerFields(&headers)
+        server.addServerFields(&headers, altSvc: altSvc)
         try? await transport.write(Http1.responseHead(Http1ResponseHead(status, headers: headers)))
+        // Read past what the client still sends, so that closing with it
+        // unread does not reset the connection before the answer is read.
+        timer.expire(after: ServerTransport.lingerTimeout)
+        await transport.readPastBeforeClosing()
     }
 
     /// The request answered: whether the connection is kept for another.
@@ -224,6 +240,12 @@ final class Http1ServerConnection: ServerConnection {
             state.declared = length
         }
 
+        if framing == .None {
+            // No body: nothing to read it through.
+            end.finished = true
+            return await answer(head, body: HttpBody.empty, state, end, expects: false, closing: closing)
+        }
+
         let inner = reader.body(framing, contentType: head.headers["Content-Type"], onEnd: { finished in
             end.ended = true
             end.finished = finished
@@ -231,7 +253,7 @@ final class Http1ServerConnection: ServerConnection {
 
         let timer = self.timer
         let body = RequestBodyReader(inner, state, progress: { count, ended in timer.bodyRead(count, ended: ended) })
-        let expects = head.version == .Http11 && head.headers.contains("Expect") && framing != .None
+        let expects = head.version == .Http11 && head.headers.contains("Expect")
         let transport = self.transport
         body.beforeFirst = {
             timer.bodyStarted(rate: state.rate)
@@ -241,13 +263,14 @@ final class Http1ServerConnection: ServerConnection {
             }
         }
 
-        var length = state.declared
-        if framing == .None {
-            length = 0
-        }
-
-        let outer = HttpBody(stream: body, length: length, contentType: head.headers["Content-Type"])
+        let outer = HttpBody(stream: body, length: state.declared, contentType: head.headers["Content-Type"])
         body.outer = outer
+        return await answer(head, body: outer, state, end, expects: expects, closing: closing)
+    }
+
+    /// The request of the body answered: whether the connection is kept.
+    fn answer(_ head: Http1RequestHead, body outer: HttpBody, _ state: BodyState, _ end: BodyEnd, expects: Bool, closing: Bool) async -> Bool {
+        let transport = self.transport
         let request = HttpServerRequest(
             head.method, target: head.target, headers: head.headers, body: outer, bodyState: state, version: head.version,
             scheme: info.isSecure ? "https" : "http", authority: head.headers["Host"] ?? "", connection: info, aborted: aborted.token)
@@ -268,7 +291,7 @@ final class Http1ServerConnection: ServerConnection {
         // A body left unread is read past, unless the client was never told
         // to send it, or it ran past its limit.
         var keep = Http1.keepsAlive(head.version, head.headers) && !closing && !server.isStopping
-        let unread = framing != .None && !end.finished
+        let unread = !end.finished
         if unread && (state.tooLarge || (expects && !end.continueSent)) {
             keep = false
         }
@@ -282,7 +305,7 @@ final class Http1ServerConnection: ServerConnection {
 
         if keep && unread && !end.finished {
             do {
-                try await inner.discard()
+                try await outer.discard()
             } catch {
                 return false
             }
@@ -295,6 +318,7 @@ final class Http1ServerConnection: ServerConnection {
     /// The response written: whether the connection may be kept after it.
     fn write(_ response: HttpResponse, _ request: Http1RequestHead, keep: Bool) async throws(IoError) -> Bool {
         var headers = response.headers
+        headers.fields.reserveCapacity(headers.count + 4)
         let status = response.status
         let body = response.body
         let code = status.code
@@ -330,12 +354,35 @@ final class Http1ServerConnection: ServerConnection {
             headers.add("Connection", "keep-alive")
         }
 
-        server.addServerFields(&headers)
-        var bytes = Http1.responseHead(Http1ResponseHead(status, headers: headers))
+        server.addServerFields(&headers, altSvc: altSvc)
+        var bytes: U8[>..] = []
+        if let length = body.length {
+            if length <= 65536 && !noBody {
+                bytes.reserveCapacity(length + 256)
+            }
+        }
+
+        Http1.appendResponseHead(Http1ResponseHead(status, headers: headers), to: &bytes)
         if noBody {
             body.close()
             try await transport.write(bytes)
             return !close
+        }
+
+        // A file's bytes go by the system (sendfile) over plain TCP.
+        if !chunked {
+            if let (file, offset, count) = body.fileRegion {
+                if let tcp = transport.plainTcp {
+                    try await transport.write(bytes)
+                    let sent = try await tcp.sendFile(file, offset: offset, count: count)
+                    body.close()
+                    if sent < count {
+                        throw IoError.UnexpectedEof
+                    }
+
+                    return !close
+                }
+            }
         }
 
         if let length = body.length {

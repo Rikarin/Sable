@@ -50,6 +50,7 @@ public sealed partial class SilInterpreter {
     static readonly HashSet<string> _handleless = [
         "net_error", "net_error_code", "net_address", "net_path", "net_listen", "net_connect", "net_datagram", "net_resolve", "net_resolve_event",
         "net_resolved", "net_resolved_take", "net_resolve_end", "net_interfaces", "net_interface_name", "net_interface", "net_interface_index",
+        "net_adopt",
     ];
 
     /// <summary>A call that failed: it would block, or why it did.</summary>
@@ -389,6 +390,14 @@ public sealed partial class SilInterpreter {
 
                     return true;
                 });
+
+            // The interpreter's sockets are .NET's: neither a file's bytes sent
+            // by the system nor a descriptor the process was given, so the
+            // library copies the bytes itself, and adopting is Unsupported.
+            case "net_send_file":
+            case "net_adopt":
+                FailedAs(10);
+                return 0L;
 
             case "net_shutdown":
                 WithSocket(operands, false, socket => {

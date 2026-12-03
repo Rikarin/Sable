@@ -1,0 +1,107 @@
+module SendFileTests
+
+// TcpStream.sendFile and TcpListener.adopting (Sable.Net): a file's bytes
+// sent by the system where it can, and a listening socket the process was
+// given by its descriptor, as systemd gives them. Run with
+//     tools/stdlib-coverage.sh Sable.Net
+
+import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+import Sable.Net
+import Sable.Testing
+
+/// A file of so many bytes, each its offset's low byte, at a path of its
+/// own; removed by the caller.
+fn makeFile(_ count: Int) -> String {
+    let path = "\(Environment.temporaryDirectory.appending("sable-sendfile-\(Int.random(in: 0..<1 << 32))"))"
+    var bytes: U8[>..] = []
+    for i in 0..<count {
+        bytes.append(U8.truncating(i))
+    }
+
+    try! File.writeBytes(path, bytes)
+    return path
+}
+
+@test(arguments: [(0, 300000), (1000, 5000), (299000, 5000), (0, 0)])
+fn aFilesBytesAreSentFromTheirOffset(_ offset: Int, _ count: Int) async throws {
+    let path = makeFile(300000)
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let reader = Task.spawn { () -> U8[>..] in
+        let connection = try! await listener.accept()
+        let all = (try? await connection.readAll()) ?? []
+        connection.close()
+        return all
+    }
+
+    let stream = try await TcpStream.connect(SocketAddress(.v4Loopback, port: listener.port))
+    let file = try File.open(path)
+    let sent = try await stream.sendFile(file, offset: offset, count: count)
+    stream.close()
+    let got = await reader.value
+    let available = 300000 - offset < count ? 300000 - offset : count
+    expect(sent == available && got.count == available)
+    if available > 0 {
+        expect(got[0] == U8.truncating(offset) && got[available - 1] == U8.truncating(offset + available - 1))
+    }
+
+    file.close()
+    listener.close()
+    try File.remove(path)
+}
+
+@test
+fn aClosedFileCannotBeSent() async throws {
+    let path = makeFile(10)
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let accepted = Task.spawn { try? await listener.accept() }
+    let stream = try await TcpStream.connect(SocketAddress(.v4Loopback, port: listener.port))
+    let file = try File.open(path)
+    file.close()
+    await expectThrows { _ = try await stream.sendFile(file, offset: 0, count: 10) }
+    stream.close()
+    _ = await accepted.value
+    listener.close()
+    try File.remove(path)
+}
+
+@test
+fn aListeningDescriptorIsAdopted() async throws {
+    if Platform.os == "windows" || Platform.os == "wasi" {
+        // These systems hand no socket down by descriptor.
+        expect(expectThrows(IoError.self) { _ = try TcpListener.adopting(descriptor: 3) } != none)
+        return
+    }
+
+    // A socket of the C library's, listening: unbound, it is given a port
+    // of the system's choosing.
+    var descriptor: Int = -1
+    unsafe {
+        let socket: (CInt, CInt, CInt) -> CInt = try! DynamicLibrary.program.function("socket")
+        let listen: (CInt, CInt) -> CInt = try! DynamicLibrary.program.function("listen")
+        let fd = socket(2, 1, 0)
+        require(fd >= 0 && listen(fd, 16) == 0)
+        descriptor = Int(fd)
+    }
+
+    let listener = try TcpListener.adopting(descriptor: descriptor)
+    expect(listener.port != 0)
+    let accepted = Task.spawn { () -> U8[>..] in
+        let connection = try! await listener.accept()
+        return (try? await connection.readAll()) ?? []
+    }
+
+    let stream = try await TcpStream.connect(SocketAddress(.v4Loopback, port: listener.port))
+    try await stream.write([1, 2, 3])
+    stream.close()
+    expect(await accepted.value == [1, 2, 3])
+    listener.close()
+}
+
+@test
+fn aDescriptorThatIsNoListenerIsRefused() {
+    // 0, standard input, is no listening socket anywhere.
+    expect((try? TcpListener.adopting(descriptor: 0)) == none)
+    expect((try? TcpListener.adopting(descriptor: -1)) == none)
+}

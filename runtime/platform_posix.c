@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #if defined(__linux__)
+#include <sys/sendfile.h>
 #include <link.h>
 #include <linux/perf_event.h>
 #include <netpacket/packet.h>
@@ -1946,6 +1947,116 @@ static bool socket_prepare(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
     return true;
+}
+
+static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_t offset, int64_t count) {
+#if defined(__linux__)
+    // sendfile has no MSG_NOSIGNAL: SIGPIPE is blocked on the thread for
+    // the call, and one it raised taken, as pipe_write does.
+    sigset_t broken, before, pending;
+    sigemptyset(&broken);
+    sigaddset(&broken, SIGPIPE);
+    sigpending(&pending);
+    bool was_pending = sigismember(&pending, SIGPIPE) == 1;
+    pthread_sigmask(SIG_BLOCK, &broken, &before);
+    int64_t result;
+    for (;;) {
+        off_t at = (off_t)offset;
+        ssize_t sent = sendfile((int)socket, (int)file, &at, (size_t)count);
+        if (sent >= 0) {
+            result = sent;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EINVAL || errno == ENOSYS || errno == EOVERFLOW) {
+            result = socket_fail_as(NET_ERROR_UNSUPPORTED);
+        } else {
+            result = socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+        }
+
+        break;
+    }
+
+    int error = errno;
+    if (result == IO_FAILED && error == EPIPE && !was_pending) {
+        struct timespec none = { 0, 0 };
+        while (sigtimedwait(&broken, NULL, &none) < 0 && errno == EINTR) {
+        }
+    }
+
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    errno = error;
+    return result;
+#elif defined(__APPLE__)
+    // The socket has SO_NOSIGPIPE (socket_prepare).
+    for (;;) {
+        off_t length = (off_t)count;
+        int result = sendfile((int)file, (int)socket, (off_t)offset, &length, NULL, 0);
+        if (result == 0 || length > 0) {
+            return (int64_t)length;
+        }
+
+        if (errno == EINTR) {
+            continue;
+        }
+
+        if (errno == ENOTSOCK || errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP) {
+            return socket_fail_as(NET_ERROR_UNSUPPORTED);
+        }
+
+        return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+    }
+#else
+    (void)socket;
+    (void)file;
+    (void)offset;
+    (void)count;
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+#endif
+}
+
+// Whether a stream socket listens. macOS does not answer SO_ACCEPTCONN
+// (ENOPROTOOPT): there, one with a port of its own and no peer is taken as
+// listening, which a socket handed down to listen on is.
+static bool socket_listens(int fd) {
+    int listening = 0;
+    socklen_t size = sizeof listening;
+    if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &size) == 0) {
+        return listening != 0;
+    }
+
+    if (errno != ENOPROTOOPT) {
+        return false;
+    }
+
+    struct sockaddr_storage local;
+    struct sockaddr_storage peer;
+    socklen_t localSize = sizeof local;
+    socklen_t peerSize = sizeof peer;
+    if (getsockname(fd, (struct sockaddr *)&local, &localSize) != 0
+        || getpeername(fd, (struct sockaddr *)&peer, &peerSize) == 0 || errno != ENOTCONN) {
+        return false;
+    }
+
+    if (local.ss_family == AF_INET) {
+        return ((struct sockaddr_in *)&local)->sin_port != 0;
+    }
+
+    return local.ss_family == AF_INET6 && ((struct sockaddr_in6 *)&local)->sin6_port != 0;
+}
+
+static PlatformSocket socket_adopt(int64_t descriptor) {
+    int fd = (int)descriptor;
+    int type = 0;
+    socklen_t typeSize = sizeof type;
+    if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeSize) != 0 || type != SOCK_STREAM || !socket_listens(fd)) {
+        return socket_fail_as(NET_ERROR_INVALID);
+    }
+
+    if (!socket_prepare(fd)) {
+        return socket_fail();
+    }
+
+    return fd;
 }
 
 #ifdef MSG_NOSIGNAL

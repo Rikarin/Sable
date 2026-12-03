@@ -1128,6 +1128,22 @@ static bool socket_bind(SOCKET handle, const PlatformAddress *address, int flags
     return bind(handle, (struct sockaddr *)&at, length) == 0;
 }
 
+// TransmitFile works through an overlapped socket, which the reactor's
+// sockets are not: the caller copies the file's bytes itself.
+static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_t offset, int64_t count) {
+    (void)socket;
+    (void)file;
+    (void)offset;
+    (void)count;
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+}
+
+// Windows hands no listening socket down by descriptor.
+static PlatformSocket socket_adopt(int64_t descriptor) {
+    (void)descriptor;
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+}
+
 static PlatformSocket socket_listen(const PlatformAddress *address, int backlog, int flags) {
     SOCKET handle = socket_open(address, SOCK_STREAM);
     if (handle == INVALID_SOCKET) {

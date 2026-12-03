@@ -6,6 +6,7 @@ import Sable.Hosting
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
+import Sable.Net.Quic
 import Sable.Net.Tls
 import Sable.Time
 
@@ -18,8 +19,8 @@ import Sable.Time
 // closes what is left when the limits' shutdownTimeout has passed.
 //
 // A protocol is a way of reading requests and writing their responses over
-// a connection; each hands its requests to `respond`. HTTP/3 will be
-// another, over QUIC's streams rather than a socket's (#478).
+// a connection; each hands its requests to `respond`. HTTP/3 is another,
+// over QUIC's streams rather than a socket's (Http3ServerConnection).
 
 /// What a connection of the server can be asked.
 protocol ServerConnection {
@@ -48,6 +49,26 @@ final class PendingConnection: ServerConnection {
     }
 }
 
+/// A QUIC connection not yet told it is HTTP/3's.
+final class PendingQuic: ServerConnection {
+    let quic: QuicConnection
+
+    init(_ quic: QuicConnection) {
+        self.quic = quic
+    }
+
+    fn close() {
+        let connection = quic
+        unsafe {
+            _ = Task.detached { await connection.close(errorCode: Http3ErrorCode.noError.code) }
+        }
+    }
+
+    fn drain() {
+        close()
+    }
+}
+
 /// A connection as the server keeps it.
 struct ConnectionEntry {
     var connection: any ServerConnection
@@ -70,8 +91,9 @@ struct ServerState {
 /// An HTTP server: Kestrel. It listens on its options' endpoints and
 /// answers each request with what its handler returns, over HTTP/1.1
 /// (pipelined requests, chunked bodies, `Expect: 100-continue`, upgrades),
-/// HTTP/2 (HPACK, flow control, streams side by side) and TLS (ALPN, SNI's
-/// certificates, certificates reloaded), with Kestrel's limits.
+/// HTTP/2 (HPACK, flow control, streams side by side), HTTP/3 (over QUIC,
+/// offered by Alt-Svc) and TLS (ALPN, SNI's certificates, certificates
+/// reloaded), with Kestrel's limits.
 ///
 /// It is a `HostedService`: added to a host, it starts listening as the
 /// host starts, and when the host stops it answers the requests under way
@@ -192,7 +214,13 @@ public final class HttpServer: HostedService {
         var started: Task<()>[>..] = []
         unsafe {
             for listener in listeners {
-                started.append(Task.detached { await server.accept(from: listener) })
+                if listener.tcp != none || listener.unix != none {
+                    started.append(Task.detached { await server.accept(from: listener) })
+                }
+
+                if let quic = listener.quic {
+                    started.append(Task.detached { await server.acceptQuic(from: quic, listener.endpoint) })
+                }
             }
 
             started.append(Task.detached { await server.heartbeat() })
@@ -217,8 +245,9 @@ public final class HttpServer: HostedService {
             return all.listeners
         }
 
+        // QUIC's listener is closed last: its connections share its socket.
         for listener in listeners {
-            listener.close()
+            listener.closeStreams()
         }
 
         let waiter = Oneshot<Bool>()
@@ -257,6 +286,10 @@ public final class HttpServer: HostedService {
 
             _ = await waiter.receive()
             timer!.cancel()
+        }
+
+        for listener in listeners {
+            listener.close()
         }
 
         let running = tasks.withLock { all in
@@ -308,36 +341,83 @@ public final class HttpServer: HostedService {
             let (raw, remote, local) = accepted!
             let server = self
             let timer = ConnectionTimer(now: { server.now() })
-            let most = options.limits.maxConcurrentConnections
-            let admitted = state.withLock { (all: inout ServerState) -> Int? in
-                if all.stopping {
-                    return none
-                }
-
-                if let limit = most {
-                    if all.connections.count >= limit {
-                        return none
-                    }
-                }
-
-                let id = all.nextId
-                all.nextId += 1
-                all.connections[id] = ConnectionEntry(connection: PendingConnection(raw), timer: timer)
-                return id
-            }
-
-            guard let id = admitted else {
+            guard let id = admit(PendingConnection(raw), timer) else {
                 raw.close()
                 continue
             }
 
             let endpoint = listener.endpoint
+            let altSvc = listener.altSvc
             unsafe {
                 _ = Task.detached {
-                    await server.serve(raw, id, endpoint, timer, ConnectionInfo(id: id, remoteAddress: remote, localAddress: local))
+                    await server.serve(raw, id, endpoint, altSvc, timer, ConnectionInfo(id: id, remoteAddress: remote, localAddress: local))
                     server.ended(id)
                 }
             }
+        }
+    }
+
+    /// QUIC's connections accepted and served over HTTP/3, until the
+    /// listener closes.
+    fn acceptQuic(from listener: QuicListener, _ endpoint: ServerEndpoint) async {
+        while true {
+            var accepted: QuicConnection? = none
+            do {
+                accepted = try await listener.accept()
+            } catch {
+                return
+            }
+
+            let quic = accepted!
+            let server = self
+            let timer = ConnectionTimer(now: { server.now() })
+            guard let id = admit(PendingQuic(quic), timer) else {
+                let refused = quic
+                unsafe {
+                    _ = Task.detached { await refused.close(errorCode: Http3ErrorCode.excessiveLoad.code, reason: "the server has too many connections") }
+                }
+
+                continue
+            }
+
+            var info = ConnectionInfo(id: id, remoteAddress: quic.remoteAddress, localAddress: quic.localAddress)
+            info.isSecure = true
+            info.serverName = quic.serverName
+            info.applicationProtocol = quic.applicationProtocol
+            unsafe {
+                _ = Task.detached {
+                    let served = Http3ServerConnection(server, quic, timer, info)
+                    if server.register(id, served) {
+                        await served.run()
+                    } else {
+                        await served.end(.noError, "the server is stopping")
+                    }
+
+                    server.ended(id)
+                }
+            }
+        }
+    }
+
+    /// A connection's entry made, unless the server is stopping or has as
+    /// many as it takes: its number.
+    fn admit(_ connection: any ServerConnection, _ timer: ConnectionTimer) -> Int? {
+        let most = options.limits.maxConcurrentConnections
+        return state.withLock { (all: inout ServerState) -> Int? in
+            if all.stopping {
+                return none
+            }
+
+            if let limit = most {
+                if all.connections.count >= limit {
+                    return none
+                }
+            }
+
+            let id = all.nextId
+            all.nextId += 1
+            all.connections[id] = ConnectionEntry(connection: connection, timer: timer)
+            return id
         }
     }
 
@@ -381,7 +461,7 @@ public final class HttpServer: HostedService {
     }
 
     /// The connection served: TLS's handshake, then its protocol.
-    fn serve(_ raw: RawStream, _ id: Int, _ endpoint: ServerEndpoint, _ timer: ConnectionTimer, _ info: ConnectionInfo) async {
+    fn serve(_ raw: RawStream, _ id: Int, _ endpoint: ServerEndpoint, _ altSvc: String?, _ timer: ConnectionTimer, _ info: ConnectionInfo) async {
         var connection = info
         var tls: TlsStream<RawStream>? = none
         if let certificates = endpoint.certificates {
@@ -414,6 +494,7 @@ public final class HttpServer: HostedService {
 
         if http2 {
             let served = Http2ServerConnection(self, transport, timer, connection)
+            served.altSvc = altSvc
             if register(id, served) {
                 await served.run()
             } else {
@@ -421,6 +502,7 @@ public final class HttpServer: HostedService {
             }
         } else {
             let served = Http1ServerConnection(self, transport, timer, connection)
+            served.altSvc = altSvc
             if register(id, served) {
                 await served.run()
             } else {
@@ -505,8 +587,14 @@ public final class HttpServer: HostedService {
     }
 
     /// The fields the server adds to every response: Date and Server, if
-    /// the response has none of its own.
-    fn addServerFields(_ headers: inout HttpHeaders) {
+    /// the response has none of its own, and the endpoint's Alt-Svc.
+    fn addServerFields(_ headers: inout HttpHeaders, altSvc: String?) {
+        if let offer = altSvc {
+            if !headers.contains("Alt-Svc") {
+                headers.add("Alt-Svc", offer)
+            }
+        }
+
         if options.addDateHeader && !headers.contains("Date") {
             headers.add("Date", date)
         }

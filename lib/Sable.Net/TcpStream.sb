@@ -113,6 +113,60 @@ public final class TcpStream: AsyncReader, AsyncWriter {
         try await writeTo(handle, bytes)
     }
 
+    /// So many of the file's bytes from the offset written, as `write`
+    /// writes them: by the system, without passing through the program, where
+    /// it can (sendfile on Linux and macOS); else read and written. How many
+    /// were, fewer at the file's end.
+    ///
+    /// ```sable
+    /// fn send(_ connection: TcpStream, _ path: String) async throws(IoError) -> Int {
+    ///     let file = try File.open(path)
+    ///     return try await connection.sendFile(file, offset: 0, count: try file.metadata().size)
+    /// }
+    /// ```
+    public fn sendFile(_ file: FileHandle, offset: Int, count: Int) async throws(IoError) -> Int {
+        var sent = 0
+        var system = true
+        while sent < count {
+            if system {
+                var raw = 0
+                unsafe {
+                    raw = try file.systemHandle()
+                }
+
+                let got = Runtime.sendFile(handle, raw, offset + sent, count - sent)
+                let status = Runtime.socketStatus()
+                if status == 0 {
+                    if got == 0 {
+                        return sent
+                    }
+
+                    sent += got
+                    continue
+                }
+
+                if status == 2 && Runtime.socketError() == 10 {
+                    system = false
+                    continue
+                }
+
+                try await waitForSocket(handle, writable: true)
+                continue
+            }
+
+            let most = count - sent < 65536 ? count - sent : 65536
+            let bytes = try file.read(at: offset + sent, upTo: most)
+            if bytes.isEmpty {
+                return sent
+            }
+
+            try await writeTo(handle, bytes)
+            sent += bytes.count
+        }
+
+        return sent
+    }
+
     /// Nothing more is written: the other end reads to its end. Reading
     /// goes on.
     public fn finishWriting() {

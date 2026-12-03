@@ -115,9 +115,12 @@ public struct WebSocketOptions: Sendable {
     public var connection: HttpConnectionOptions = HttpConnectionOptions()
 
     /// The HTTP version the handshake goes over: HTTP/1.1, the default, an
-    /// Upgrade of a connection of its own; HTTP/3, an extended CONNECT
+    /// Upgrade of a connection of its own; HTTP/2, an extended CONNECT
+    /// (RFC 8441) on a stream of an HTTP/2 connection of its own, of TLS's
+    /// h2 for wss and of prior knowledge for ws; HTTP/3, an extended CONNECT
     /// (RFC 9220) on a stream of the origin's HTTP/3 connection, for wss
-    /// alone, where the server's settings allow it.
+    /// alone. Either extended CONNECT needs the server's settings to allow
+    /// it.
     public var version: HttpVersion = .Http11
 
     public init() { }
@@ -325,6 +328,10 @@ public final class WebSocket {
             return try await connectHttp3(url, connections, options)
         }
 
+        if options.version == .Http2 {
+            return try await connectHttp2(url, connections, options)
+        }
+
         if options.version != .Http11 {
             throw HttpError.VersionUnavailable(options.version)
         }
@@ -443,6 +450,69 @@ public final class WebSocket {
         }
 
         return (chosen, deflate, serverReset)
+    }
+
+    /// A WebSocket over HTTP/2 (RFC 8441): an extended CONNECT of
+    /// `:protocol` websocket on a stream of a connection of its own — of
+    /// TLS's h2 for wss, of prior knowledge for ws — which the server
+    /// answers with 200, and no keys; the stream's DATA then carries the
+    /// WebSocket's frames.
+    static fn connectHttp2(_ url: Url, _ connections: HttpClientHandler, _ options: WebSocketOptions) async throws(HttpError) -> WebSocket {
+        if !options.connection.allowHttp2 {
+            throw HttpError.VersionUnavailable(.Http2)
+        }
+
+        var parsed: Url? = none
+        do {
+            parsed = try Url.parse((url.scheme == "wss" ? "https" : "http") + String(url.href.dropFirst(url.scheme.count)))
+        } catch {
+            throw HttpError.InvalidUrl(error.description())
+        }
+
+        let http = parsed!
+        let transport = try await connections.connect(url, connections.proxyFor(url), ["h2"], tunnel: true)
+        if url.scheme == "wss" && transport.applicationProtocol != "h2" {
+            transport.close()
+            throw HttpError.VersionUnavailable(.Http2)
+        }
+
+        let connection = try await Http2ClientConnection.start(transport)
+        var headers = HttpHeaders()
+        headers.add("Sec-WebSocket-Version", "13")
+        if !options.subprotocols.isEmpty {
+            headers.add("Sec-WebSocket-Protocol", options.subprotocols.joined(separator: ", "))
+        }
+
+        if options.compression {
+            headers.add("Sec-WebSocket-Extensions", "permessage-deflate; client_no_context_takeover")
+        }
+
+        headers.append(contentsOf: options.headers)
+        var answered: (HttpStatus, HttpHeaders, Http2Tunnel?)? = none
+        do {
+            answered = try await connection.connectTunnel(http, protocol: "websocket", headers: headers)
+        } catch {
+            connection.close()
+            throw error
+        }
+
+        let (status, answer, opened) = answered!
+        guard let tunnel = opened else {
+            connection.close()
+            throw HttpError.Status(status)
+        }
+
+        do {
+            let (chosen, deflate, serverReset) = try WebSocket.agreed(answer, options)
+            return WebSocket(Http1Reader(tunnel), tunnel, {
+                tunnel.close()
+                connection.close()
+            }, masks: true, subprotocol: chosen, compressed: deflate, resetInflater: serverReset, maxMessageSize: options.maxMessageSize)
+        } catch {
+            tunnel.close()
+            connection.close()
+            throw error
+        }
     }
 
     /// A WebSocket over HTTP/3 (RFC 9220): an extended CONNECT of

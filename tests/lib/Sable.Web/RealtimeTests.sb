@@ -382,3 +382,42 @@ fn anEventStreamIsReadInPiecesOfAnySize() async throws {
     expect(try await response.body.read(into: &piece) == 0)
     expect(try await response.body.read(upTo: 8) == [])
 }
+
+/// Sable.Net.Http's own WebSocket over HTTP/2 (RFC 8441): an extended
+/// CONNECT on a connection of prior knowledge, its subprotocol agreed, and
+/// a message larger than a stream's first window each way.
+@test
+fn aWebSocketOfTheClientGoesOverHttp2() async throws {
+    var server = WebSocketOptions()
+    server.subprotocols = ["chat"]
+    let served = await serve(echoApp(server))
+    var options = direct()
+    options.version = .Http2
+    options.subprotocols = ["x", "chat"]
+    let socket = try await WebSocket.connect(served.url("ws", "/echo/h2"), options: options)
+    expect(socket.subprotocol == "chat")
+    expect(try await socket.receive() == .Text("room h2"))
+    try await socket.send(text: "over h2")
+    expect(try await socket.receive() == .Text("over h2"))
+    var large = U8[>..](repeating: 0, count: 1_000_000)
+    for i in 0..<large.count {
+        large[i] = U8(i % 253)
+    }
+
+    try await socket.send(binary: large)
+    expect(try await socket.receive() == .Binary(large))
+    try await socket.close()
+    expect(socket.closeStatus == .normalClosure)
+    await served.stop()
+}
+
+@test
+fn aWebSocketOverHttp2ThatTheServerRefusesThrowsItsStatus() async throws {
+    let served = await serve(echoApp())
+    var options = direct()
+    options.version = .Http2
+    await expectThrows(saying: "the response was 404 Not Found") { _ = try await WebSocket.connect(served.url("ws", "/nowhere"), options: options) }
+    options.connection.allowHttp2 = false
+    await expectThrows { _ = try await WebSocket.connect(served.url("ws", "/echo/x"), options: options) }
+    await served.stop()
+}

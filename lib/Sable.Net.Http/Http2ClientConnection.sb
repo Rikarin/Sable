@@ -2,6 +2,7 @@ module Sable.Net.Http
 
 import Sable.Concurrency
 import Sable.IO
+import Sable.Net
 
 // An HTTP/2 connection of a client (RFC 9113): requests go out side by side
 // as streams, and a task of the connection's own reads every frame that
@@ -49,6 +50,9 @@ struct Http2State {
 
     /// Bytes of DATA read and not yet credited to the connection's window.
     var uncredited: Int = 0
+
+    /// Whether the server's first SETTINGS has come.
+    var hasPeerSettings: Bool = false
 
     /// Wakes every waiter.
     mutating fn wake() {
@@ -229,6 +233,117 @@ final class Http2ClientConnection {
 
     /// The response to the request, once its head has come.
     fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        var hasBody = false
+        if let body = request.body {
+            hasBody = body.length != 0
+        }
+
+        let (streamId, events) = try await open(Http2ClientConnection.requestFields(request), ending: !hasBody)
+        if hasBody && request.body!.length == none {
+            // A body of no length is sent as it comes, while the response
+            // is read: the two ends talk at once (gRPC's streams).
+            let body = request.body!
+            let connection = self
+            unsafe {
+                _ = Task.detached {
+                    do {
+                        try await connection.sendBody(streamId, body)
+                    } catch {
+                        await connection.reset(streamId, .cancel)
+                    }
+                }
+            }
+        } else if hasBody {
+            do {
+                try await sendBody(streamId, request.body!)
+            } catch {
+                await reset(streamId, .cancel)
+                throw error
+            }
+        }
+
+        let (status, kept, end) = try await head(streamId, events)
+        var length: Int? = none
+        if let text = kept["content-length"] {
+            length = try? Int.parse(text)
+        }
+
+        let stream = Http2BodyStream(self, streamId, events, ended: end)
+        let responseBody = HttpBody(source: .Stream(stream), length: end ? 0 : length, contentType: kept["content-type"], trailerBox: stream.trailers)
+        let connection = self
+        responseBody.onEnd = {
+            if !stream.ended {
+                stream.ended = true
+                unsafe {
+                    _ = Task.detached { await connection.reset(streamId, .cancel) }
+                }
+            }
+        }
+
+        var response = HttpResponse(HttpStatus(code: status), headers: kept, body: responseBody)
+        response.version = .Http2
+        return response
+    }
+
+    /// A tunnel of the protocol to the URL's resource (RFC 8441's extended
+    /// CONNECT): a stream of `:method` CONNECT and `:protocol` the protocol,
+    /// once the server's settings say it takes them, and the server's
+    /// answer to it. Where that is 2xx, the stream's DATA carries the
+    /// tunnel's bytes each way; else the stream is reset.
+    fn connectTunnel(_ url: Url, protocol name: String, headers: HttpHeaders) async throws(HttpError) -> (HttpStatus, HttpHeaders, Http2Tunnel?) {
+        while true {
+            let waiter = Oneshot<Bool>()
+            let (known, takes) = try state.withLock { (all: inout Http2State) throws(HttpError) -> (Bool, Bool) in
+                if let failure = all.failure {
+                    throw failure
+                }
+
+                if !all.hasPeerSettings {
+                    all.waiters.append(waiter)
+                }
+
+                return (all.hasPeerSettings, all.peer.enableConnectProtocol)
+            }
+
+            if known {
+                if !takes {
+                    throw HttpError.InvalidRequest("the server does not take extended CONNECT (SETTINGS_ENABLE_CONNECT_PROTOCOL)")
+                }
+
+                break
+            }
+
+            _ = await waiter.receive()
+        }
+
+        var fields = HttpHeaders()
+        let target = HttpRequest(.get, url)
+        fields.add(":method", "CONNECT")
+        fields.add(":protocol", name)
+        fields.add(":scheme", target.isSecure ? "https" : "http")
+        fields.add(":authority", target.authority)
+        fields.add(":path", target.target)
+        for field in headers {
+            fields.add(field.name.asciiLowercased(), field.value)
+        }
+
+        let (streamId, events) = try await open(fields, ending: false)
+        let (status, kept, end) = try await head(streamId, events)
+        if status < 200 || status >= 300 || end {
+            if !end {
+                await reset(streamId, .cancel)
+            }
+
+            return (HttpStatus(code: status), kept, none)
+        }
+
+        return (HttpStatus(code: status), kept, Http2Tunnel(self, Http2BodyStream(self, streamId, events, ended: false)))
+    }
+
+    /// A stream started with the header fields, once the server's settings
+    /// leave room for it, ending it with them where asked: its id, and the
+    /// channel of what comes on it.
+    fn open(_ fields: HttpHeaders, ending: Bool) async throws(HttpError) -> (Int, ThrowingChannel<StreamEvent, HttpError>) {
         // Room for another stream, as the server's settings allow.
         while true {
             let waiter = Oneshot<Bool>()
@@ -258,12 +373,6 @@ final class Http2ClientConnection {
             _ = await waiter.receive()
         }
 
-        var hasBody = false
-        if let body = request.body {
-            hasBody = body.length != 0
-        }
-
-        let fields = Http2ClientConnection.requestFields(request)
         let events = ThrowingChannel<StreamEvent, HttpError>()
         var streamId = 0
         await writeLock.lock()
@@ -287,7 +396,7 @@ final class Http2ClientConnection {
             while first || at < block.count {
                 let end = block.count - at > most ? at + most : block.count
                 var flags = end == block.count ? Http2Frame.endHeaders : 0
-                if first && !hasBody {
+                if first && ending {
                     flags |= Http2Frame.endStream
                 }
 
@@ -309,39 +418,15 @@ final class Http2ClientConnection {
         }
 
         writeLock.unlock()
-        if hasBody && request.body!.length == none {
-            // A body of no length is sent as it comes, while the response
-            // is read: the two ends talk at once (gRPC's streams).
-            let body = request.body!
-            let connection = self
-            unsafe {
-                _ = Task.detached {
-                    do {
-                        try await connection.sendBody(streamId, body)
-                    } catch {
-                        await connection.reset(streamId, .cancel)
-                    }
-                }
-            }
-        } else if hasBody {
-            do {
-                try await sendBody(streamId, request.body!)
-            } catch {
-                await reset(streamId, .cancel)
-                throw error
-            }
-        }
+        return (streamId, events)
+    }
 
-        // The response's head: informational ones are passed over.
+    /// The final head that comes on the stream, informational ones passed
+    /// over: its status, its fields but the pseudo-fields, and whether it
+    /// ended the stream.
+    fn head(_ streamId: Int, _ events: ThrowingChannel<StreamEvent, HttpError>) async throws(HttpError) -> (Int, HttpHeaders, Bool) {
         while true {
-            var event: StreamEvent? = none
-            do {
-                event = try await events.receive()
-            } catch {
-                throw error
-            }
-
-            guard let got = event else {
+            guard let got = try await events.receive() else {
                 throw HttpError.Protocol(.cancel, "the stream ended before a response came")
             }
 
@@ -364,26 +449,7 @@ final class Http2ClientConnection {
                         }
                     }
 
-                    var length: Int? = none
-                    if let text = kept["content-length"] {
-                        length = try? Int.parse(text)
-                    }
-
-                    let stream = Http2BodyStream(self, streamId, events, ended: end)
-                    let responseBody = HttpBody(source: .Stream(stream), length: end ? 0 : length, contentType: kept["content-type"], trailerBox: stream.trailers)
-                    let connection = self
-                    responseBody.onEnd = {
-                        if !stream.ended {
-                            stream.ended = true
-                            unsafe {
-                                _ = Task.detached { await connection.reset(streamId, .cancel) }
-                            }
-                        }
-                    }
-
-                    var response = HttpResponse(HttpStatus(code: status), headers: kept, body: responseBody)
-                    response.version = .Http2
-                    return response
+                    return (status, kept, end)
                 }
                 case .Data(_, _) => {
                     await reset(streamId, .protocolError)
@@ -631,6 +697,7 @@ final class Http2ClientConnection {
             }
 
             applied = all.peer
+            all.hasPeerSettings = true
             all.wake()
             return all.peer.headerTableSize
         }
@@ -770,5 +837,70 @@ final class Http2BodyStream: AsyncReader {
         let taken = pending[at..<end].toArray()
         at = end
         return taken
+    }
+}
+
+/// The bytes of a tunnel of extended CONNECT (RFC 8441), each way as its
+/// stream's DATA: read as they come, written as the windows let them go,
+/// and ended with END_STREAM.
+final class Http2Tunnel: AsyncReader, AsyncWriter {
+    let connection: Http2ClientConnection
+    let body: Http2BodyStream
+    var finished: Bool = false
+
+    init(_ connection: Http2ClientConnection, _ body: Http2BodyStream) {
+        self.connection = connection
+        self.body = body
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        return try await body.read(upTo: count)
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        var at = 0
+        while at < bytes.count {
+            var granted = 0
+            do {
+                granted = try await connection.reserve(body.streamId, bytes.count - at)
+                if granted > 0 {
+                    var frame: U8[>..] = []
+                    Http2Frame.appendHead(&frame, .data, 0, body.streamId, granted)
+                    frame.append(contentsOf: bytes[at..<at + granted])
+                    try await connection.write(frame)
+                }
+            } catch {
+                throw error.asIoError
+            }
+
+            // The server ended the stream.
+            if granted == 0 {
+                throw IoError.Disconnected
+            }
+
+            at += granted
+        }
+    }
+
+    /// Nothing more written, and nothing more read.
+    fn close() {
+        let connection = self.connection
+        let id = body.streamId
+        let reading = !body.ended
+        body.ended = true
+        if finished {
+            return
+        }
+
+        finished = true
+        unsafe {
+            _ = Task.detached {
+                if reading {
+                    await connection.reset(id, .cancel)
+                } else {
+                    try? await connection.write(Http2Frame(.data, flags: Http2Frame.endStream, streamId: id).encoded())
+                }
+            }
+        }
     }
 }

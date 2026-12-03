@@ -292,6 +292,8 @@ public enum ErrorCode {
     ERR_InvalidAutoclosure = 3515,
     ERR_AutoclosureForwarded = 3516,
     ERR_InvalidExpressionCapture = 3517,
+    // A closure made by a statement and dropped, never run (#518).
+    ERR_ClosureDropped = 3518,
 
     // ---- Format specs in interpolation (S3660-S3669) -------------------------
     ERR_FormatSpecMalformed = 3660,

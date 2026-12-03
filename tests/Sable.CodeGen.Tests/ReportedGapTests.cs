@@ -1241,4 +1241,34 @@ public sealed class ReportedGapTests {
                 print("\(wind.value(at: 2)) \(wind.magnitude(at: 2))")
             }
             """).Stdout);
+
+    /// <summary>
+    ///     An arrow closure passed bare, or a brace closure with 'in', runs
+    ///     where a closure of parameters is wanted; braces around an arrow
+    ///     closure, which made a closure that made it and dropped it, are
+    ///     S3518 (tests/negative/22-closures.sb), and a brace closure with no
+    ///     header still ignores what it is given (#518).
+    /// </summary>
+    [Fact]
+    public void AnArrowClosurePassedAsAnArgumentRuns() =>
+        Assert.Equal(
+            "7\n8\nignored\n14\ndone\n",
+            Programs.AssertAgree("""
+            module Gaps.Closure
+
+            fn observe(_ f: (Int) -> Void) {
+                f(7)
+            }
+
+            fn twice(_ f: (Int) -> Int) -> Int => f(7)
+
+            @main
+            fn main() {
+                observe((x: Int) -> Void => print(x))
+                observe({ (x: Int) -> Void in print(x + 1) })
+                observe({ print("ignored") })
+                print(twice({ $0 * 2 }))
+                print("done")
+            }
+            """).Stdout);
 }

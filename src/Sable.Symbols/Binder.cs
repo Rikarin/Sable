@@ -1301,7 +1301,7 @@ public sealed partial class Binder {
             LocalDeclarationStatementSyntax declaration => BindLocalDeclaration(declaration),
             ExpressionStatementSyntax expression => Record(
                 expression,
-                new BoundExpressionStatement(expression, BindExpression(expression.Expression))
+                new BoundExpressionStatement(expression, Dropped(expression.Expression, BindExpression(expression.Expression)))
             ),
             IfStatementSyntax ifStatement => BindIf(ifStatement),
             WhileStatementSyntax whileStatement => BindWhile(whileStatement),
@@ -8565,6 +8565,30 @@ public sealed partial class Binder {
     // Closures
     // -----------------------------------------------------------------------
 
+    /// <summary>
+    ///     A value a statement drops: a closure made there and dropped is
+    ///     never run, which nothing could mean (#518). Braces around an arrow
+    ///     closure, <c>{ (x: Int) -> Void => print(x) }</c>, make a closure
+    ///     of none that makes it, so it is reported, as is an arrow closure
+    ///     written alone as a statement.
+    /// </summary>
+    BoundExpression Dropped(ExpressionSyntax syntax, BoundExpression value) {
+        var closure = Unparenthesised(syntax);
+        if (closure is not (ClosureExpressionSyntax or BraceClosureExpressionSyntax) || value is BoundError) {
+            return value;
+        }
+
+        var braced = closure is ClosureExpressionSyntax && syntax.Parent is ExpressionStatementSyntax { Parent: BraceClosureExpressionSyntax { Header: null, Statements.Count: 1 } };
+        _diagnostics.Error(
+            ErrorCode.ERR_ClosureDropped,
+            closure.Span,
+            braced
+                ? "the braces around this closure make a closure of their own, which makes it and drops it, so it never runs; write it without the braces, or as '{ (x: T) -> U in ... }'"
+                : "this closure is made and dropped, so it never runs; call it, or keep it"
+        );
+        return value;
+    }
+
     BoundExpression BindBraceClosure(
         BraceClosureExpressionSyntax syntax,
         TypeSymbol? expectedType
@@ -8816,7 +8840,7 @@ public sealed partial class Binder {
                     [],
                     [
                         _returnType.Equals(Core.Void)
-                            ? new BoundExpressionStatement(expression, value)
+                            ? new BoundExpressionStatement(expression, Dropped(expression, value))
                             : new BoundReturn(expression, value)
                     ]
                 );
@@ -8849,7 +8873,7 @@ public sealed partial class Binder {
                         [],
                         [
                             _returnType.Equals(Core.Void)
-                                ? new BoundExpressionStatement(only, value)
+                                ? new BoundExpressionStatement(only, Dropped(only.Expression, value))
                                 : new BoundReturn(only, value)
                         ]
                     );

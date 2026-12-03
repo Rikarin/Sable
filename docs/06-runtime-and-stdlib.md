@@ -1517,7 +1517,8 @@ Sable.DependencyInjection
                     transient; keyed, open generics; checked as it is built),
                     ServiceProvider, ServiceScope; Autofac's decorators,
                     @interceptable proxies, Owned, Factory, KeyedServices,
-                    Meta, tagged scopes and scopes of their own registrations
+                    Meta, tagged scopes and scopes of their own registrations,
+                    addAll(conformingTo:) over a module's InjectableTypes
 Sable.Caching       MemoryCache (capacity, LRU or W-TinyLFU, expirations,
                     getOrCreate made once, statistics, metrics),
                     DistributedCache, MemoryDistributedCache, HybridCache
@@ -2992,7 +2993,7 @@ the collection's, as it runs. From Autofac's idioms:
 | `BeginLifetimeScope()` in a scope | `scope.withScope { inner in … }`; `inner.parent` is the scope |
 | `BeginLifetimeScope(b => b.Register…)` | `withScope(adding: { $0.addScoped(…) }) { scope in … }`: its own are checked with the provider's and given after them where all are asked for, the last otherwise; its singletons are its own, disposed as it ends. What the provider registered is made of the provider's registrations |
 | `BeginLifetimeScope("request")`, `InstancePerMatchingLifetimeScope("request")` | `withScope(tag: "request")` and `addScoped(T.self, tag: "request")` (a descriptor's `tagged`): one for the scope of the tag, shared by those begun in it; made where there is none, `ServiceError.NoTaggedScope` |
-| `RegisterAssemblyTypes(…).AsImplementedInterfaces()` | not yet (#82): a package's `@injectable(.Scoped, as: P.self)` types are registered by its `Services` |
+| `RegisterAssemblyTypes(…).AssignableTo<P>().As<P>()` | `services.addAll(conformingTo: (any P).self, in: InjectableTypes.self, lifetime: .Scoped)`: each `@injectable` type of the module that is a `P`, its own lifetime aside. `InjectableTypes` is written in each module that has them, as it is compiled, with what each is (itself, its classes, `any P` of its protocols but Sable.Core's); `Payments.InjectableTypes.self` is another package's. Generic and waiting ones are not in it |
 
 Over the fifty-service graph of `benchmarks/library/dependency-container`, the
 container takes 0.5 to 0.7 of .NET's time, and `dependency-injection`'s

@@ -325,7 +325,10 @@ public sealed class DependencyInjectionTests {
     public void TheEditorHasWhatIsWrittenForAFileInNoPackage() {
         var tree = SyntaxTree.Parse(new SourceText("module App\n\nimport Sable.DependencyInjection\n\n@injectable\nstruct S { }\n\n@container\nstruct C { @singleton fn a(b: Int) -> String { return \"\" } }\n", "app.sb"));
         var generated = LibraryGenerators.ForEditor([tree]);
-        Assert.Contains("extension S: Injectable", Assert.Single(generated.Trees).Text.Text);
+        // Its factory, and the module's table of what it can make.
+        Assert.Collection(generated.Trees.Select(static t => t.Text.Text).Order(StringComparer.Ordinal),
+            static table => Assert.Contains("InjectableType(S.self, as: [S.self], sendable: true)", table),
+            static factory => Assert.Contains("extension S: Injectable", factory));
         var (diagnostic, at) = Assert.Single(generated.Diagnostics);
         Assert.Same(tree, at);
         Assert.Contains("String → Int: nothing provides Int", diagnostic.Message);
@@ -419,6 +422,37 @@ public sealed class DependencyInjectionTests {
 
         if (PackageBuilder.Build(fixture.Load("app"), fixture.Environment, new()) is [var binary]) {
             Assert.Equal(("cards at the vault, ledger of App.Coin\ncards at the vault, ledger of App.Coin\n", 0), PackageFixture.Execute(binary.Path));
+        }
+    }
+
+    /// <summary>
+    ///     Each module with '@injectable' types has their table, written as it
+    ///     is compiled: another package's is scanned for what conforms, its
+    ///     types kept to itself among them (#82).
+    /// </summary>
+    [Fact]
+    public void AnotherPackagesInjectableTypesAreScanned() {
+        using var fixture = new PackageFixture();
+        var app = App.Replace("""
+                var services = ServiceCollection()
+                services.add(AppServices.self)
+            """, """
+                var scanned = ServiceCollection()
+                scanned.addSingleton((any Bank).self) { _scope in Vault() }
+                print(scanned.addAll(conformingTo: (any Gateway).self, in: Payments.InjectableTypes.self, lifetime: .Singleton))
+                print(try! (try! scanned.build()).resolve((any Gateway).self).name())
+                var services = ServiceCollection()
+                services.add(AppServices.self)
+            """, StringComparison.Ordinal);
+        Assert.NotEqual(App, app);
+        Assert.True(Check(app, Payments, out var errors, fixture) == 0, errors);
+        var table = File.ReadAllText(Path.Combine(fixture.Load("app").TargetDirectory, "generated", "payments", "container", "Payments_InjectableTypes.sb"));
+        Assert.Contains("InjectableType(CardGateway.self, as: [CardGateway.self, (any Gateway).self], sendable: true)", table);
+        Assert.Contains("InjectableType(Keeper.self, as: [Keeper.self], sendable: true)", table);
+        Assert.DoesNotContain("Ledger", table);
+
+        if (PackageBuilder.Build(fixture.Load("app"), fixture.Environment, new()) is [var binary]) {
+            Assert.Equal(("cards at the vault, ledger of App.Coin\n1\ncards at the vault\ncards at the vault, ledger of App.Coin\n", 0), PackageFixture.Execute(binary.Path));
         }
     }
 

@@ -25,6 +25,8 @@ fn container(_ pkg: Package, into output: inout Output) {
         writeContainer(declaration, own, pkg, &output)
     }
 
+    writeScanned(pkg, &output)
+
     if !pkg.name.isEmpty && !own.isEmpty {
         let moduleName = fragmentModule(pkg, "")
         guard let taken = containers.first(where: { $0.qualifiedName == "Services" && $0.moduleName == moduleName }) else {
@@ -242,4 +244,67 @@ fn register(_ declaration: Declaration, _ fragment: String, _ graph: inout Graph
 
 fn fragmentFunction(_ declaration: Declaration) -> String {
     return "make" + declaration.qualifiedName.replacing(".", with: "")
+}
+
+// ---- Each module's table of types ----------------------------------------
+
+// Whether 'ServiceCollection.addAll(conformingTo:in:)' can register it: one
+// of this package's '@injectable' types, made as it is asked for.
+fn isScanned(_ declaration: Declaration) -> Bool {
+    guard declaration.packageName.isEmpty, declaration.attribute(named: "injectable") != none, declaration.typeParameters.isEmpty, declaration.type != none else {
+        return false
+    }
+
+    guard declaration.keyword == "class" || declaration.keyword == "struct" || declaration.keyword == "actor", let making = injected(declaration) else {
+        return false
+    }
+
+    return !making.isAsync && lifetimeProblem(declaration) == none && making.parameters.allSatisfy { need(of: $0).1 == none }
+}
+
+// 'InjectableTypes', in each module of the package with '@injectable' types:
+// those types, each with what it is.
+fn writeScanned(_ pkg: Package, _ output: inout Output) {
+    var modules: String[>..] = []
+    for each in pkg.declarations {
+        if isScanned(each) && !modules.contains(each.moduleName) {
+            modules.append(each.moduleName)
+        }
+    }
+
+    for moduleName in modules {
+        writeScanned(pkg, moduleName, &output)
+    }
+}
+
+fn writeScanned(_ pkg: Package, _ moduleName: String, _ output: inout Output) {
+    var types = TypeWriter(in: moduleName)
+    types.add("Sable.DependencyInjection")
+    let body = TextBuilder()
+    body.appendLine("/// The '@injectable' types of this module, for 'ServiceCollection.addAll(conformingTo:in:)'.")
+    body.appendLine("public struct InjectableTypes: ScannedTypes {")
+    body.appendLine("    public static fn types() -> InjectableType[>..] {")
+    body.appendLine("        return [")
+    for each in pkg.declarations {
+        if !isScanned(each) || each.moduleName != moduleName {
+            continue
+        }
+
+        let itself = types.qualifier(each.moduleName) + each.qualifiedName
+        var services: String[>..] = ["\(itself).self"]
+        for supertype in each.supertypes {
+            let named = supertype.kind == "protocol" || supertype.kind == "class"
+            if named && supertype.moduleName != "Sable.Core" && (supertype.isPublic || supertype.moduleName == moduleName) {
+                services.append(types.name(supertype) + ".self")
+            }
+        }
+
+        let sendable = each.keyword == "actor" || isShared(each.type!)
+        body.appendLine("            InjectableType(\(itself).self, as: [\(services.joined(separator: ", "))], sendable: \(sendable)),")
+    }
+
+    body.appendLine("        ]")
+    body.appendLine("    }")
+    body.appendLine("}")
+    output.add(file: moduleName.replacing(".", with: "_") + "_InjectableTypes.sb", types.importLines() + "\n" + body.build(), inModule: moduleName)
 }

@@ -1,0 +1,88 @@
+module ScanTests
+
+import Sable.DependencyInjection
+import Sable.Testing
+
+import InjectionSupport
+
+protocol Handler {
+    fn handle() -> String
+}
+
+protocol Command: Handler { }
+
+open class Base {
+    init() { }
+}
+
+@injectable
+struct Ping: Handler {
+    fn handle() -> String { return "pong" }
+}
+
+@injectable
+struct Echo: Command, Sendable {
+    let clock: any Clock
+    fn handle() -> String { return "echo at \(clock.now())" }
+}
+
+@injectable
+final class Derived: Base, Handler {
+    override init() { super.init() }
+    fn handle() -> String { return "derived" }
+}
+
+// Not '@injectable': not in the table.
+struct Unlisted: Handler {
+    fn handle() -> String { return "unlisted" }
+}
+
+// Generic: registered as each type it is asked for as, not scanned.
+@injectable
+struct Boxed<T>: Handler {
+    fn handle() -> String { return "boxed" }
+}
+
+fn handled(_ services: ServiceCollection) -> String {
+    let provider = try! services.build()
+    return try! provider.resolveAll((any Handler).self).map { $0.handle() }.joined(separator: ", ")
+}
+
+@test
+fn everyInjectableTypeThatConformsIsRegistered() {
+    var services = ServiceCollection()
+    services.addSingleton((any Clock).self, value: FixedClock())
+    assertEqual(services.addAll(conformingTo: (any Handler).self, in: InjectableTypes.self), 3)
+    assertEqual(handled(services), "pong, echo at 12, derived")
+}
+
+@test
+fn whatARefinedProtocolOrAClassIsCountsToo() {
+    var services = ServiceCollection()
+    services.addSingleton((any Clock).self, value: FixedClock())
+    assertEqual(services.addAll(conformingTo: (any Command).self, in: InjectableTypes.self, lifetime: .Singleton), 1)
+    assertEqual(services.addAll(conformingTo: Base.self, in: InjectableTypes.self, lifetime: .Scoped), 1)
+    let provider = try! services.build()
+    expect(try! provider.resolve((any Command).self).handle() == "echo at 12")
+    provider.withScope { scope in
+        expect(try! scope.resolve(Base.self) === (try! scope.resolve(Base.self)))
+    }
+
+    assertEqual(services.descriptors.map { $0.lifetime }.toArray(), [ServiceLifetime.Singleton, .Singleton, .Scoped])
+}
+
+@test
+fn theTableSaysWhatEachTypeIs() {
+    let types = InjectableTypes.types()
+    assertEqual(types.map { $0.type.name }.toArray(), ["ScanTests.Ping", "ScanTests.Echo", "ScanTests.Derived"])
+    expect(types[0].isSendable && types[1].isSendable && !types[2].isSendable)
+    expect(types[1].isA((any Command).self) && types[1].isA((any Handler).self) && !types[0].isA((any Command).self))
+    assertEqual(types[1].dependencies.count, 1)
+}
+
+@test
+fn nothingConformsNothingIsAdded() {
+    var services = ServiceCollection()
+    assertEqual(services.addAll(conformingTo: (any Clock).self, in: InjectableTypes.self), 0)
+    expect(services.descriptors.isEmpty)
+}

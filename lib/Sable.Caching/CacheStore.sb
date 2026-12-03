@@ -6,25 +6,17 @@ import Sable.Time
 // What a MemoryCache holds, under its lock: each entry in a slot, linked in
 // one of two lists from the most lately used to the least — the window, of
 // W-TinyLFU's new entries, and the main one, of the rest and of all an LRU
-// cache has. Times are how long after the cache was made.
+// cache has. Times are how long after the cache was made. An entry's fields
+// are together, so that what a call reads and writes of it is a cache line
+// or two, where the threads that share the cache pass each between them.
 struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     var index: [Key: Int] = [:]
-    var keys: Key?[>..] = []
-    var values: Value?[>..] = []
-    var hashes: Int[>..] = []
-    var prev: Int[>..] = []
-    var next: Int[>..] = []
-    var lists: Int[>..] = []
-    var sizes: Int[>..] = []
-
-    // When it goes, whatever is read; for how long unread; when last read.
-    var deadlines: Duration[>..] = []
-    var slidings: Duration[>..] = []
-    var touched: Duration[>..] = []
+    var slots: CacheSlot<Key, Value>[>..] = []
     var free: Int[>..] = []
-    var heads: Int[>..] = [-1, -1]
-    var tails: Int[>..] = [-1, -1]
-    var used: Int[>..] = [0, 0]
+
+    // Each list's front and back, and the sizes in it, together: the
+    // window's, then the main one's.
+    var ends: Int[>..] = [-1, -1, -1, -1, 0, 0]
     var statistics: CacheStatistics = CacheStatistics()
     var sketch: FrequencySketch? = none
 
@@ -57,6 +49,10 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         windowCapacity = window
     }
 
+    fn head(_ list: Int) -> Int { return ends[list] }
+    fn tail(_ list: Int) -> Int { return ends[2 + list] }
+    fn used(_ list: Int) -> Int { return ends[4 + list] }
+
     // The slot of the key's entry, unless it has expired, when it goes.
     mutating fn find(_ key: Key, _ now: Duration) -> Int? {
         guard let slot = index[key] else {
@@ -72,11 +68,17 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     }
 
     fn isExpired(_ slot: Int, _ now: Duration) -> Bool {
-        if deadlines[slot] <= now {
+        let entry = slots[slot]
+        if entry.deadline <= now {
             return true
         }
 
-        return slidings[slot] != Duration.max && touched[slot] + slidings[slot] <= now
+        return entry.sliding != Duration.max && entry.touched + entry.sliding <= now
+    }
+
+    // The value at the slot: a copy, which its entry keeps too.
+    fn value(_ slot: Int) -> Value? {
+        return slots[slot].value
     }
 
     mutating fn get(_ key: Key, _ now: Duration) -> Value? {
@@ -86,15 +88,20 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         guard let slot = found else {
-            statistics.misses += 1
             return none
         }
 
-        statistics.hits += 1
-        touched[slot] = now
-        unlink(slot)
-        link(slot, lists[slot])
-        return values[slot]
+        if slots[slot].sliding != Duration.max {
+            slots[slot].touched = now
+        }
+
+        // To the front, unless it is there.
+        if head(slots[slot].list) != slot {
+            unlink(slot)
+            link(slot, slots[slot].list)
+        }
+
+        return slots[slot].value
     }
 
     mutating fn set(_ key: Key, _ value: Value, _ options: CacheEntryOptions, _ now: Duration) {
@@ -115,89 +122,93 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         let sliding = options.sliding ?? Duration.max
         if let slot = index[key] {
             if records {
-                note(key, values[slot]!, isExpired(slot, now) ? .Expired : .Replaced)
+                note(key, slots[slot].value!, isExpired(slot, now) ? .Expired : .Replaced)
             }
 
             unlink(slot)
-            values[slot] = value
-            deadlines[slot] = deadline
-            slidings[slot] = sliding
-            touched[slot] = now
-            sizes[slot] = options.size
-            link(slot, lists[slot])
+            slots[slot].value = value
+            slots[slot].deadline = deadline
+            slots[slot].sliding = sliding
+            slots[slot].touched = now
+            slots[slot].size = options.size
+            link(slot, slots[slot].list)
         } else {
-            let slot = allocate()
+            let hash = key.hashValue
+            let entry = CacheSlot<Key, Value> {
+                key: key,
+                value: value,
+                hash: hash,
+                prev: -1,
+                next: -1,
+                list: 1,
+                size: options.size,
+                deadline: deadline,
+                sliding: sliding,
+                touched: now
+            }
+            var slot = 0
+            if !free.isEmpty {
+                slot = free.removeLast()
+                slots[slot] = entry
+            } else {
+                slot = slots.count
+                slots.append(entry)
+            }
+
             index[key] = slot
-            keys[slot] = key
-            values[slot] = value
-            hashes[slot] = key.hashValue
-            deadlines[slot] = deadline
-            slidings[slot] = sliding
-            touched[slot] = now
-            sizes[slot] = options.size
             link(slot, sketch == none ? 1 : 0)
             statistics.count += 1
+            if sketch != none {
+                sketch!.increment(hash)
+            }
+
+            enforce()
+            return
         }
 
         if sketch != none {
-            sketch!.increment(hashes[index[key]!])
+            sketch!.increment(slots[index[key]!].hash)
         }
 
         enforce()
     }
 
-    mutating fn allocate() -> Int {
-        if !free.isEmpty {
-            return free.removeLast()
-        }
-
-        keys.append(none)
-        values.append(none)
-        hashes.append(0)
-        prev.append(-1)
-        next.append(-1)
-        lists.append(1)
-        sizes.append(0)
-        deadlines.append(Duration.max)
-        slidings.append(Duration.max)
-        touched.append(Duration.zero)
-        return keys.count - 1
-    }
-
     // At the front of the list, as the most lately used.
     mutating fn link(_ slot: Int, _ list: Int) {
-        lists[slot] = list
-        prev[slot] = -1
-        next[slot] = heads[list]
-        if heads[list] >= 0 {
-            prev[heads[list]] = slot
+        let first = ends[list]
+        slots[slot].list = list
+        slots[slot].prev = -1
+        slots[slot].next = first
+        if first >= 0 {
+            slots[first].prev = slot
         } else {
-            tails[list] = slot
+            ends[2 + list] = slot
         }
 
-        heads[list] = slot
-        used[list] += sizes[slot]
-        statistics.size += sizes[slot]
+        ends[list] = slot
+        let size = slots[slot].size
+        ends[4 + list] += size
+        statistics.size += size
     }
 
     mutating fn unlink(_ slot: Int) {
-        let list = lists[slot]
-        if prev[slot] >= 0 {
-            next[prev[slot]] = next[slot]
+        let entry = slots[slot]
+        if entry.prev >= 0 {
+            slots[entry.prev].next = entry.next
         } else {
-            heads[list] = next[slot]
+            ends[entry.list] = entry.next
         }
 
-        if next[slot] >= 0 {
-            prev[next[slot]] = prev[slot]
+        if entry.next >= 0 {
+            slots[entry.next].prev = entry.prev
         } else {
-            tails[list] = prev[slot]
+            ends[2 + entry.list] = entry.prev
         }
 
-        prev[slot] = -1
-        next[slot] = -1
-        used[list] -= sizes[slot]
-        statistics.size -= sizes[slot]
+        slots[slot].prev = -1
+        slots[slot].next = -1
+        ends[4 + entry.list] -= entry.size
+        statistics.size -= entry.size
     }
 
     // Takes the entry out, and says why.
@@ -209,14 +220,14 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // What is unlinked already, let go of.
     mutating fn forget(_ slot: Int, _ reason: EvictionReason) {
         changed = true
-        let key = keys[slot]!
+        let key = slots[slot].key!
         if records {
-            note(key, values[slot]!, reason)
+            note(key, slots[slot].value!, reason)
         }
 
         _ = index.remove(key)
-        keys[slot] = none
-        values[slot] = none
+        slots[slot].key = none
+        slots[slot].value = none
         free.append(slot)
         statistics.count -= 1
         if reason == .Expired || reason == .Capacity {
@@ -229,7 +240,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             return none
         }
 
-        let value = values[slot]
+        let value = slots[slot].value
         drop(slot, .Removed)
         return value
     }
@@ -241,16 +252,16 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         if eviction == .Lru {
-            while used[1] > capacity && tails[1] >= 0 {
-                drop(tails[1], .Capacity)
+            while used(1) > capacity && tail(1) >= 0 {
+                drop(tail(1), .Capacity)
             }
 
             return
         }
 
         let main = capacity - windowCapacity
-        while used[0] > windowCapacity && tails[0] >= 0 {
-            let candidate = tails[0]
+        while used(0) > windowCapacity && tail(0) >= 0 {
+            let candidate = tail(0)
             unlink(candidate)
             admit(candidate, main)
         }
@@ -259,15 +270,15 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // A window's entry into the main list, if it is asked for more often
     // than each it would crowd out.
     mutating fn admit(_ candidate: Int, _ main: Int) {
-        if sizes[candidate] > main {
+        if slots[candidate].size > main {
             forget(candidate, .Capacity)
             return
         }
 
-        let wanted = sketch!.frequency(hashes[candidate])
-        while used[1] + sizes[candidate] > main {
-            let victim = tails[1]
-            if wanted <= sketch!.frequency(hashes[victim]) {
+        let wanted = sketch!.frequency(slots[candidate].hash)
+        while used(1) + slots[candidate].size > main {
+            let victim = tail(1)
+            if wanted <= sketch!.frequency(slots[victim].hash) {
                 forget(candidate, .Capacity)
                 return
             }
@@ -280,8 +291,8 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
 
     mutating fn removeExpired(_ now: Duration) -> Int {
         var removed = 0
-        for slot in 0..<keys.count {
-            if keys[slot] != none && isExpired(slot, now) {
+        for slot in 0..<slots.count {
+            if slots[slot].key != none && isExpired(slot, now) {
                 drop(slot, .Expired)
                 removed += 1
             }
@@ -291,12 +302,28 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     }
 
     mutating fn clear() {
-        for slot in 0..<keys.count {
-            if keys[slot] != none {
+        for slot in 0..<slots.count {
+            if slots[slot].key != none {
                 drop(slot, .Removed)
             }
         }
     }
+}
+
+// An entry of a CacheStore: none for its key, in a slot that is free.
+struct CacheSlot<Key, Value> {
+    var key: Key?
+    var value: Value?
+    var hash: Int
+    var prev: Int
+    var next: Int
+    var list: Int
+    var size: Int
+
+    // When it goes, whatever is read; for how long unread; when last read.
+    var deadline: Duration
+    var sliding: Duration
+    var touched: Duration
 }
 
 // An entry that left, and why.
@@ -322,5 +349,15 @@ extension CacheStore {
         let all = gone
         gone = []
         return all
+    }
+}
+
+// A MemoryCache's part: its store, in an object of its own, which the
+// lock's room holds, so that the store is changed where it is.
+final class CacheShard<Key: Hashable & Sendable, Value: Sendable> {
+    var store: CacheStore<Key, Value>
+
+    init(_ store: CacheStore<Key, Value>) {
+        self.store = store
     }
 }

@@ -42,10 +42,10 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     public let name: String
 
     // Its parts, a power of two of them, each with a share of the keys: a
-    // lock, and the store it guards in raw memory, as ConcurrentDictionary
-    // has them, so that no object is retained to reach one.
+    // lock, and in the room before it, on its cache line, the part's store
+    // and its hits and misses, as ConcurrentDictionary has its shards, so
+    // that no object is retained to reach one.
     let locks: RawPtr<Int>
-    let stores: RawPtr<CacheStore<Key, Value>>
     let mask: Int
 
     // Whether any entry has had an expiration: until then, no clock is read.
@@ -86,14 +86,16 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
 
         unsafe {
             locks = RawPtr<Int>.allocate(count: parts)
-            stores = RawPtr<CacheStore<Key, Value>>.allocate(count: parts)
             for i in 0..<parts {
                 let share = capacity.map { $0 / parts + (i < $0 % parts ? 1 : 0) }
                 var store = CacheStore<Key, Value>(capacity: share, eviction: eviction)
                 store.records = onEvicted != none || meter != none
-                Runtime.share(store)
-                locks.initialize(to: Runtime.lockNew(), at: i)
-                stores.initialize(to: move store, at: i)
+                let part = CacheShard(move store)
+                Runtime.share(part)
+                let lock = Runtime.lockNew()
+                locks.initialize(to: lock, at: i)
+                MemoryCache.shard(lock).initialize(to: move part)
+                MemoryCache.counts(lock).initialize(repeating: 0, count: 2)
             }
         }
 
@@ -121,11 +123,11 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     deinit {
         unsafe {
             for i in 0...mask {
-                stores.advanced(by: i).deinitialize()
-                Runtime.lockFree(locks.load(at: i))
+                let lock = locks.load(at: i)
+                MemoryCache.shard(lock).deinitialize()
+                Runtime.lockFree(lock)
             }
 
-            stores.deallocate()
             locks.deallocate()
         }
     }
@@ -134,9 +136,25 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// keeps a sliding expiration from coming.
     public fn get(_ key: Key) -> Value? {
         let time = self.time()
-        let (found, gone) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) -> (Value?, Evicted<Key, Value>[>..]) in
-            let found = held.get(key, time)
-            return (found, held.taken())
+        var found: Value? = none
+        var gone: Evicted<Key, Value>[>..] = []
+        unsafe {
+            let lock = locks.load(at: shard(key))
+            Runtime.lockAcquire(lock)
+            let part = MemoryCache.shard(lock).move()
+            found = part.store.get(key, time)
+            // Hits, then misses, on the lock's line, which taking it wrote.
+            let counts = MemoryCache.counts(lock)
+            let at = found == none ? 1 : 0
+            counts.store(counts.load(at: at) + 1, at: at)
+            if part.store.changed {
+                part.store.changed = false
+                Runtime.share(part.store)
+            }
+
+            gone = part.store.taken()
+            MemoryCache.shard(lock).initialize(to: move part)
+            Runtime.lockRelease(lock)
         }
 
         if let requests = requests {
@@ -215,7 +233,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         let time = self.time()
         let (found, flight, isOwn) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) -> (Value?, Promise<Value, any Error>, Bool) in
             if let slot = held.find(key, time) {
-                return (held.values[slot], Promise<Value, any Error>(), false)
+                return (held.value(slot), Promise<Value, any Error>(), false)
             }
 
             if let flight = held.flights[key] {
@@ -268,9 +286,20 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         get {
             var all = CacheStatistics()
             for i in 0...mask {
-                let part = withShard(i) { $0.statistics }
-                all.hits += part.hits
-                all.misses += part.misses
+                var lock = 0
+                unsafe {
+                    lock = locks.load(at: i)
+                }
+
+                let (part, hits, misses) = withShard(i) { (held: inout CacheStore<Key, Value>) -> (CacheStatistics, Int, Int) in
+                    unsafe {
+                        let counts = MemoryCache.counts(lock)
+                        return (held.statistics, counts.load(at: 0), counts.load(at: 1))
+                    }
+                }
+
+                all.hits += hits
+                all.misses += misses
                 all.evictions += part.evictions
                 all.count += part.count
                 all.size += part.size
@@ -316,21 +345,33 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         return mask == 0 ? 0 : (key.hashValue >> 40) & mask
     }
 
-    // The closure's result for a part's store, its lock held. Moved out and
-    // back in, so that it is the only reference to its arrays and changes
-    // them in place; shared again only where it may hold something new.
+    // The part a lock guards, in the room before it, on its cache line.
+    static fn shard(_ lock: Int) -> RawPtr<CacheShard<Key, Value>> {
+        return RawPtr<CacheShard<Key, Value>>(address: lock - Runtime.lockRoom)
+    }
+
+    // The hits and the misses of the part a lock guards, after it in the
+    // room before the lock.
+    static fn counts(_ lock: Int) -> RawPtr<Int> {
+        return RawPtr<Int>(address: lock - Runtime.lockRoom + 8)
+    }
+
+    // The closure's result for a part's store, its lock held. The part is
+    // moved out of the lock's room and back, which retains nothing, and its
+    // store changed where it is; shared again only where it may hold
+    // something new.
     fn withShard<R>(_ i: Int, _ body: (inout CacheStore<Key, Value>) -> R) -> R {
         unsafe {
             let lock = locks.load(at: i)
             Runtime.lockAcquire(lock)
-            var store = stores.move(at: i)
-            let result = body(&store)
-            if store.changed {
-                store.changed = false
-                Runtime.share(store)
+            let part = MemoryCache.shard(lock).move()
+            let result = body(&part.store)
+            if part.store.changed {
+                part.store.changed = false
+                Runtime.share(part.store)
             }
 
-            stores.initialize(to: move store, at: i)
+            MemoryCache.shard(lock).initialize(to: move part)
             Runtime.lockRelease(lock)
             return result
         }

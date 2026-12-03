@@ -3016,7 +3016,10 @@ collection 2.3 times it: .NET compiles a graph's code as it runs.
   entries in a test. `statistics` are .NET's `MemoryCacheStatistics`; with a
   `Meter`, `cache.requests` (hit, miss) and `cache.evictions` are counted.
   A large cache is in parts, each of a share of the keys and the capacity,
-  a lock and its store in raw memory as `ConcurrentDictionary` has them.
+  with a lock. In the room on the lock's cache line are the part's store,
+  an object moved out and back with no retain, and its hits and misses; an
+  entry's fields are together. So a call writes what it must and little
+  else, where other cores read it next.
 - **`DistributedCache`** is bytes by string keys, with the same options:
   `MemoryDistributedCache` in the process, a network backend a package of
   its own.
@@ -3028,8 +3031,10 @@ collection 2.3 times it: .NET compiles a graph's code as it runs.
 - **`ServiceCollection`**: `addDistributedMemoryCache`, `addHybridCache`.
 
 Over `benchmarks/library/memory-cache` (four tasks, a million reads of
-8192 keys from a cache of 4096), it takes twice .NET's processor time, and a
-fiftieth of its memory.
+8192 keys from a cache of 4096), it takes 1.25 times .NET's processor time,
+and a fiftieth of its memory. Four threads take each call 2.5 times as long
+as one does, the cache lines of the parts passing between their cores;
+.NET's reads take no lock.
 
 ### Validation
 

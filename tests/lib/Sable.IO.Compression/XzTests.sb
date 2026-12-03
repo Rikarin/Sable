@@ -1,0 +1,258 @@
+module XzTests
+
+// xz: streams the xz command wrote, ours of every kind of bytes at every
+// level, with each check and filter, streams one after another, what is
+// damaged, and what limits stop.
+
+import CompressionData
+import Sable.IO
+import Sable.IO.Compression
+import Sable.IO.Hashing
+import Sable.Testing
+
+let line = "Sable and xz, xz and Sable, and what a block of it has in it."
+
+/// What xz 5.8.2 wrote: the line at -9; at -0 with SHA-256; and ten "abc"s
+/// after the x86 filter and delta of 3, with CRC-32.
+let goldenLine = "fd377a585a000004e6d6b44604c03b3d21011c0000000000000000002d57c567e0003c00335d0029984846ed8f5932741e467e1bd13cfef24c5418c387aca312a94ee6f8000813d71d7e05bab1f8d459163ec3f00b95b0ed5d6a000085b52da38a4d16f30001573da932148d1fb6f37d010000000004595a"
+let goldenSha256 = "fd377a585a00000ae1fb0ca103c03c3d21010c0000000000dbd43ae4e0003c00345d0029984846ed8f5932741e467e1bd13cfef24c5418c387aca312a94ee6f8000813d71d7e05a30e12bdb03a7f111765de9e66ab898000a8f7753e9ac2d73d3f5f3ce4e26d39ab7e59016790e3404cc2289a3b1415939600016c3d91dda6b1189b4b9a01000000000a595a"
+let goldenFilters = "fd377a585a0000016922de3604c2121e040003010221010c00000000e0f04407e0001d000a5d003098889087db8db0000000000081fcb14800012a1e6044e2b59042990d010000000001595a"
+
+/// What xz writes of nothing.
+let goldenEmpty = "fd377a585a000004e6d6b446000000001cdf44211fb6f37d010000000004595a"
+
+@test
+fn streamsOfTheXzCommandAreDecompressed() throws {
+    expect((try Xz.decompress(hex(goldenLine))) == line.utf8Bytes())
+    expect((try Xz.decompress(hex(goldenSha256))) == line.utf8Bytes())
+    expect((try Xz.decompress(hex(goldenFilters))) == "abcabcabcabcabcabcabcabcabcabc".utf8Bytes())
+    expect((try Xz.decompress(hex(goldenEmpty))).isEmpty)
+    // Streams one after another, with padding between them.
+    let two = join(join(hex(goldenLine), [0, 0, 0, 0]), hex(goldenFilters))
+    expect((try Xz.decompress(two)).count == line.utf8Bytes().count + 30)
+    // Nothing of ours is xz's.
+    expect(Xz.compress([]) == hex(goldenEmpty))
+}
+
+@test(arguments: [0, 1, 3, 6, 9])
+fn everyLevelRoundTrips(_ level: Int) throws {
+    var kind = 0
+    while kind < 8 {
+        for length in sampleLengths {
+            let bytes = sample(kind, length, seed: U64(level + 10))
+            assert((try Xz.decompress(Xz.compress(bytes, level: level))) == bytes, "level \(level), kind \(kind), \(length) bytes")
+        }
+
+        kind += 1
+    }
+}
+
+@test(arguments: [XzCheck.None, .Crc32, .Crc64, .Sha256])
+fn everyCheckRoundTripsAndIsChecked(_ check: XzCheck) throws {
+    let bytes = sample(4, 5000)
+    var packed = Xz.compress(bytes, level: 1, check: check)
+    expect((try Xz.decompress(packed)) == bytes)
+    if check != .None {
+        // The last byte of the block's check, before the index.
+        let at = packed.count - 12 - 12 - 1
+        packed[at] = packed[at] ^ 1
+        expectThrows(CompressionError.Corrupt("a block's check is wrong")) { _ = try Xz.decompress(packed) }
+    }
+}
+
+@test(arguments: [0, 1, 2, 3, 4, 5])
+fn everyFilterRoundTrips(_ choice: Int) throws {
+    let filters: XzFilter[>..] = match choice {
+        case 0 => [.X86]
+        case 1 => [.Arm]
+        case 2 => [.Arm64]
+        case 3 => [.Delta(distance: 1)]
+        case 4 => [.Delta(distance: 256), .X86]
+        case _ => [.X86, .Arm, .Delta(distance: 7)]
+    }
+
+    for kind in [0, 3, 6, 7] {
+        for length in [0, 1, 4, 5, 6, 17, 1000, 70_000] {
+            let bytes = sample(kind, length, seed: U64(choice))
+            expect((try Xz.decompress(Xz.compress(bytes, level: 0, filters: filters))) == bytes, "filters \(choice), kind \(kind), \(length) bytes")
+        }
+    }
+}
+
+@test
+fn branchesAreMadeAbsolute() throws {
+    // Calls from many places to one: the same bytes once the filter has made
+    // their targets absolute.
+    var code: U8[>..] = []
+    while code.count < 16000 {
+        let relative = 0x1000 - (code.count + 5)
+        code.append(0xE8)
+        code.append(contentsOf: (relative unchecked as U32).littleEndianBytes())
+        code.append(contentsOf: [0x90, 0x90, 0x90])
+    }
+
+    let filtered = Xz.compress(code, filters: [.X86])
+    expect((try Xz.decompress(filtered)) == code)
+    expect(filtered.count * 4 < Xz.compress(code).count)
+}
+
+@test
+fn runsAndRepetitionAreSmall() throws {
+    expect(Xz.compress(U8[>..](repeating: 7, count: 1_000_000)).count < 300)
+    let words = sample(4, 200_000)
+    expect(Xz.compress(words).count < Gzip.compress(words).count)
+    // What does not compress is stored.
+    let noise = sample(7, 100_000)
+    expect(Xz.compress(noise).count < 100_200)
+}
+
+@test(arguments: seeds, tags: ["slow"], timeout: .minutes(1))
+fn piecesOfAnySizeRoundTrip(_ seed: Int) throws {
+    let bytes = sample(seed % 8, 50_000 + seed * 3000, seed: U64(seed))
+    let filters: XzFilter[>..] = seed % 3 == 0 ? [.X86] : []
+    var encoder = XzEncoder(level: seed % 4, filters: filters)
+    let packed = compressInPieces(&encoder, bytes, seed: U64(seed), flushing: seed % 2 == 0)
+    var decoder = XzDecoder()
+    expect(try decompressInPieces(&decoder, packed, seed: U64(seed)) == bytes)
+    expect(decoder.isFinished)
+}
+
+@test
+fn whatIsFlushedCanBeDecompressed() throws {
+    let encoder = XzEncoder(level: 1)
+    let decoder = XzDecoder()
+    var bytes = ByteBuffer()
+    var total = 0
+    var round = 0
+    while round < 5 {
+        let piece = sample(4, 100 + round * 37, seed: U64(round))
+        var packed = ByteBuffer()
+        encoder.compress(piece, into: &packed)
+        encoder.flush(into: &packed)
+        let step = try decoder.decompress(packed.bytes, into: &bytes)
+        total += piece.count
+        expect(step.consumed == packed.count && bytes.count == total, "round \(round)")
+        round += 1
+    }
+}
+
+@test
+fn largeStreamsSlideTheirWindow() throws {
+    // More than the 256 KiB dictionary and the 4 MiB after it of level 0.
+    let bytes = join(sample(4, 3_000_000, seed: 5), sample(0, 2_000_000, seed: 6))
+    var encoder = XzEncoder(level: 0)
+    let packed = compressInPieces(&encoder, bytes, seed: 9, flushing: false)
+    expect((try Xz.decompress(packed)) == bytes)
+}
+
+@test
+fn whatIsWrongIsSaid() {
+    expectThrows(CompressionError.Corrupt("no xz stream")) { _ = try Xz.decompress([0xFD, 0x37, 0x7B]) }
+    var header = hex(goldenLine)
+    header[8] = header[8] ^ 1
+    expectThrows(CompressionError.Corrupt("the stream header's CRC is wrong")) { _ = try Xz.decompress(header) }
+    var flags = hex(goldenEmpty)
+    flags[7] = 0x10
+    expectThrows(CompressionError.Corrupt("the stream header's CRC is wrong")) { _ = try Xz.decompress(flags) }
+    var block = hex(goldenLine)
+    block[13] = block[13] ^ 1
+    expectThrows(CompressionError.Corrupt("a block header's CRC is wrong")) { _ = try Xz.decompress(block) }
+    var data = hex(goldenLine)
+    data[30] = data[30] ^ 0x40
+    _ = expectThrows(CompressionError.self) { _ = try Xz.decompress(data) }
+    var footer = hex(goldenEmpty)
+    footer[footer.count - 1] = 0
+    expectThrows(CompressionError.Corrupt("no xz footer where it should be")) { _ = try Xz.decompress(footer) }
+    var index = hex(goldenLine)
+    index[index.count - 12 - 7] = 2
+    expectThrows(CompressionError.Corrupt("an index of another number of blocks than there are")) { _ = try Xz.decompress(index) }
+    // A filter Sable does not have: PowerPC's, its header's CRC made right.
+    var powerPc = hex(goldenFilters)
+    powerPc[16] = 0x05
+    let crc = Crc32.hash(powerPc[12..<28])
+    let crcBytes = crc.littleEndianBytes()
+    var i = 0
+    while i < 4 {
+        powerPc[28 + i] = crcBytes[i]
+        i += 1
+    }
+
+    expectThrows(CompressionError.Corrupt("a filter Sable does not have, of ID 5")) { _ = try Xz.decompress(powerPc) }
+    expectThrows(CompressionError.Corrupt("bytes follow the end of the stream")) { _ = try Xz.decompress(join(hex(goldenEmpty), [1, 2, 3, 4])) }
+    expectThrows(CompressionError.Truncated) { _ = try Xz.decompress(join(hex(goldenEmpty), [0, 0])) }
+    expectThrows(CompressionError.Truncated) { _ = try Xz.decompress([]) }
+}
+
+@test
+fn aStreamCutShortIsTruncated() {
+    let packed = Xz.compress(sample(7, 5000))
+    var length = 0
+    while length < packed.count {
+        expectThrows(CompressionError.Truncated, "\(length) bytes") { _ = try Xz.decompress(packed[..<length]) }
+        length += 1 + length / 50
+    }
+}
+
+@test(tags: ["slow"], timeout: .minutes(3))
+fn damageIsNeverMoreThanAnError() {
+    var seed: U64 = 1
+    var failed = 0
+    while seed <= 600 {
+        let bytes = sample(Int(seed) % 8, 200 + Int(seed) % 3000, seed: seed)
+        let filters: XzFilter[>..] = seed % 4 == 0 ? [.Delta(distance: 2), .X86] : []
+        let packed = Xz.compress(bytes, level: Int(seed) % 4, filters: filters)
+        do {
+            _ = try Xz.decompress(damaged(packed, seed: seed), limits: DecompressionLimits(maximumLength: 1 << 22))
+        } catch {
+            failed += 1
+        }
+
+        seed += 1
+    }
+
+    expect(failed > 550)
+}
+
+@test
+fn limitsAreKept() throws {
+    let bomb = Xz.compress(U8[>..](repeating: 0, count: 5_000_000))
+    expect(bomb.count < 1000)
+    expectThrows(CompressionError.LimitExceeded) { _ = try Xz.decompress(bomb, limits: DecompressionLimits(maximumLength: 4_999_999)) }
+    expectThrows(CompressionError.LimitExceeded) { _ = try Xz.decompress(bomb, limits: DecompressionLimits(maximumRatio: 1000)) }
+    // A dictionary larger than the decoder allows.
+    let decoder = XzDecoder(limits: DecompressionLimits(), maximumWindow: 4096)
+    var bytes = ByteBuffer()
+    expectThrows(CompressionError.WindowTooLarge(bytes: 1 << 26)) { _ = try decoder.decompress(hex(goldenLine), into: &bytes) }
+}
+
+@test(arguments: [0, 6, 9], tags: ["slow"], timeout: .minutes(5))
+fn xzReadsAndWritesOurs(_ level: Int) async throws {
+    let there = await has("xz")
+    try skip(if: !there, "there is no xz command")
+    for kind in [0, 3, 4, 7] {
+        let bytes = sample(kind, 300_000, seed: U64(level))
+        let read = await run("xz", ["-dc"], input: Xz.compress(bytes, level: level, filters: kind == 3 ? [.X86] : []))
+        expect(read == bytes, "xz reads level \(level), kind \(kind)")
+        let options: String[>..] = kind == 3 ? ["-c", "-\(level)", "--arm64", "--lzma2=preset=\(level)"] : ["-c", "-\(level)", "--check=sha256"]
+        if let packed = await run("xz", options, input: bytes) {
+            expect((try Xz.decompress(packed)) == bytes, "xz's level \(level), kind \(kind)")
+            var decoder = XzDecoder()
+            expect((try decompressInPieces(&decoder, packed, seed: 1)) == bytes)
+        }
+
+        // Blocks of 100 KB, as xz -T writes them.
+        if let blocks = await run("xz", ["-c", "-1", "-T2", "--block-size=100000"], input: bytes) {
+            expect((try Xz.decompress(blocks)) == bytes, "xz's blocks, kind \(kind)")
+        }
+    }
+}
+
+@test
+fn theStreamsToo() throws {
+    let bytes = sample(4, 300_000)
+    let writer = XzWriter(MemoryStream(), encoder: XzEncoder(level: 2))
+    try writer.write(bytes)
+    try writer.finish()
+    var reader = XzReader(MemoryStream(writer.inner.bytes))
+    expect((try reader.readToEnd()) == bytes)
+}

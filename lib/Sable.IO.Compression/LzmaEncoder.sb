@@ -1,0 +1,216 @@
+module Sable.IO.Compression
+
+import Sable.IO.Hashing
+
+/// Bytes compressed to LZMA as they come, in `.lzma` or lzip's `.lz`: one
+/// stream ending with its end marker, its length not known in its header, as
+/// `xz --format=lzma` and `lzip` write. For lzip a flush ends the member there
+/// and begins another; `.lzma` can be flushed only by finishing it, and a
+/// flush writes all but the few bytes its range coder holds.
+///
+/// ```sable
+/// let encoder = LzmaEncoder(format: .Lzip, level: 1)
+/// var packed = ByteBuffer()
+/// encoder.compress([1, 2, 3], into: &packed)
+/// encoder.finish(into: &packed)
+/// assert(try! Lzma.decompress(packed.bytes, format: .Lzip) == [1, 2, 3])
+/// ```
+public final class LzmaEncoder: Compressor {
+    public let format: LzmaFormat
+    let level: LzmaLevel
+    let dictionary: Int
+    let expected: Int
+    var core: LzmaEncoderCore?
+    let room: Block
+    var crc: Crc32
+    var length: Int
+
+    /// How many bytes have been written, and where the member began in
+    /// them; what an output's count is less, in this call.
+    var written: Int
+    var shift: Int
+    var memberStart: Int
+    var hasBegun: Bool
+    var isFinished: Bool
+
+    /// `.lzma` at level 6.
+    public convenience init() {
+        self.init(format: .Alone, level: 6)
+    }
+
+    /// Of a format, at a level from 0 to 9, as `XzEncoder`'s are.
+    public convenience init(format: LzmaFormat, level: Int = 6) {
+        self.init(format: format, level: level, expected: -1)
+    }
+
+    /// The same, for about 'expected' bytes where that is known.
+    init(format: LzmaFormat, level: Int, expected: Int) {
+        self.format = format
+        self.level = LzmaLevel(level)
+        var size = self.level.dictionary
+        if expected >= 0 {
+            var fits = 4096
+            while fits < expected && fits < size {
+                fits = fits * 2
+            }
+
+            size = fits
+        }
+
+        dictionary = size
+        self.expected = expected
+        core = none
+        room = Block(count: 65536 + 1024)
+        crc = Crc32()
+        length = 0
+        written = 0
+        shift = 0
+        memberStart = 0
+        hasBegun = false
+        isFinished = false
+    }
+
+    /// lzip's dictionary byte: the least size it can say of no fewer bytes.
+    static fn lzipByte(_ dictionary: Int) -> Int {
+        var power = 12
+        while (1 << power) < dictionary {
+            power += 1
+        }
+
+        // A sixteenth of the power taken off as many times as it may be.
+        var fraction = 7
+        while fraction > 0 && (1 << power) - fraction * ((1 << power) / 16) < dictionary {
+            fraction -= 1
+        }
+
+        return fraction << 5 | power
+    }
+
+    /// The header, and the stream begun.
+    fn begin(into output: inout ByteBuffer) {
+        hasBegun = true
+        let core = LzmaEncoderCore(level: level, dictionary: dictionary, expected: expected)
+        unsafe {
+            core.rc = LzmaRangeEncoder(at: room.address)
+        }
+
+        self.core = core
+        crc = Crc32()
+        length = 0
+        memberStart = output.count + shift
+        if format == .Alone {
+            output.writeU8(U8(core.properties))
+            output.write(bytes: U32(dictionary).littleEndianBytes())
+            output.write(bytes: U64.max.littleEndianBytes())
+        } else {
+            output.write(bytes: [0x4C, 0x5A, 0x49, 0x50, 0x01, U8(LzmaEncoder.lzipByte(dictionary))])
+        }
+    }
+
+    public fn compress(_ source: U8[:], into output: inout ByteBuffer) {
+        precondition(!isFinished, "compressing after the end of the stream")
+        if source.count == 0 {
+            return
+        }
+
+        shift = written - output.count
+        if core == none {
+            self.begin(into: &output)
+        }
+
+        if format == .Lzip {
+            crc.update(source)
+        }
+
+        length += source.count
+        let core = self.core!
+        var index = 0
+        while index < source.count {
+            var free = core.makeRoom()
+            if free == 0 {
+                self.encode(until: core.filled - lzmaMaxMatch, into: &output)
+                free = core.makeRoom()
+            }
+
+            let n = source.count - index < free ? source.count - index : free
+            unsafe {
+                NativeMemory.copy(from: source[index..<index + n], to: RawPtr<U8>(address: core.givenAddress))
+            }
+
+            core.given += n
+            core.filled = core.given
+            index += n
+        }
+
+        if core.filled - core.position >= (1 << 20) + lzmaMaxMatch {
+            self.encode(until: core.filled - lzmaMaxMatch, into: &output)
+        }
+
+        written = output.count + shift
+    }
+
+    /// Symbols encoded up to 'stop', what the range coder has written given
+    /// out as it goes.
+    fn encode(until stop: Int, into output: inout ByteBuffer) {
+        let core = self.core!
+        unsafe {
+            while core.position < stop {
+                core.encode(until: stop, most: 65536, from: room.address)
+                self.drain(into: &output)
+            }
+        }
+    }
+
+    unsafe fn drain(into output: inout ByteBuffer) {
+        let core = self.core!
+        output.append(from: RawPtr<U8>(address: room.address), byteCount: core.rc.written - room.address)
+        core.rc.written = room.address
+    }
+
+    public fn flush(into output: inout ByteBuffer) {
+        precondition(!isFinished, "flushing after the end of the stream")
+        if let core = self.core {
+            shift = written - output.count
+            self.encode(until: core.filled, into: &output)
+            if format == .Lzip {
+                self.end(into: &output)
+            }
+
+            written = output.count + shift
+        }
+    }
+
+    /// The stream ended: its end marker, the range coder flushed, and lzip's
+    /// trailer.
+    fn end(into output: inout ByteBuffer) {
+        let core = self.core!
+        self.encode(until: core.filled, into: &output)
+        unsafe {
+            core.endMarker()
+            core.rc.flush()
+            self.drain(into: &output)
+        }
+
+        if format == .Lzip {
+            output.write(bytes: crc.value.littleEndianBytes())
+            output.write(bytes: U64(length).littleEndianBytes())
+            output.write(bytes: U64(output.count + shift - memberStart + 8).littleEndianBytes())
+        }
+
+        self.core = none
+    }
+
+    public fn finish(into output: inout ByteBuffer) {
+        precondition(!isFinished, "the stream is finished already")
+        shift = written - output.count
+        if !hasBegun {
+            self.begin(into: &output)
+        }
+
+        if core != none {
+            self.end(into: &output)
+        }
+
+        isFinished = true
+    }
+}

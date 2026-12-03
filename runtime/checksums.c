@@ -27,6 +27,7 @@ enum {
     CRC_32C = 1,         // Castagnoli's, reflected
     CRC_64_NVME = 2,     // NVM Express's, reflected
     CRC_64_ECMA = 3,     // ECMA-182's, not reflected
+    CRC_64_XZ = 4,       // ECMA-182's, reflected, as xz has it
 };
 
 // For each kind, what a lane's low half and its high half are multiplied by to
@@ -34,11 +35,12 @@ enum {
 // the polynomial, bit-reversed into 64 bits, for a reflected CRC, whose first
 // bytes are the low half; x^512, x^576, x^128 and x^192, aligned to the top,
 // for ECMA-182's, whose first bytes are the high half.
-static const uint64_t crc_constants[4][4] = {
+static const uint64_t crc_constants[5][4] = {
     { 0x653d982200000000, 0xcad38e8f00000000, 0x65673b4600000000, 0x9ba54c6f00000000 },
     { 0x1c19243b00000000, 0x75bba45b00000000, 0x3743f7bd00000000, 0x3171d43000000000 },
     { 0x0c32cdb31e18a84a, 0x62242240ace5045a, 0xeadc41fd2ba3d420, 0x21e9761e252621ac },
     { 0x5f6843ca540df020, 0xddf4b6981205b83f, 0x05f5c3c7eb52fab6, 0x4eb938a7d257740e },
+    { 0x6ae3efbb9dd441f3, 0x081f6054a7842df4, 0xe05dd497ca393ae4, 0xdabe95afc7875f40 },
 };
 
 // For each kind, its Barrett reduction's: what a lane's low half and its high
@@ -46,11 +48,12 @@ static const uint64_t crc_constants[4][4] = {
 // P, P less x^n and x^(64+n) / P less x^64 (of a CRC of n bits), bit-reversed
 // into 64 bits for a reflected CRC, and a reflected CRC-32's shifted 31 bits
 // down, so that its register is a half of the lane of its own.
-static const uint64_t crc_barrett[4][4] = {
+static const uint64_t crc_barrett[5][4] = {
     { 0x00000000ccaa009e, 0x00000001db710640, 0x5a72d812fb808b20, 0x00000001db710640 },
     { 0x000000014cd00bd6, 0x0000000105ec76f0, 0xa434f61c6f5389f8, 0x0000000105ec76f0 },
     { 0x10f4bb0f129310d6, 0x9a6c9329ac4bc9b5, 0x13f67d194d77cfbb, 0x9a6c9329ac4bc9b5 },
     { 0x42f0e1eba9ea3693, 0x05f5c3c7eb52fab6, 0x578d29d06cc4f872, 0x42f0e1eba9ea3693 },
+    { 0x6d5f4ad7e3c3afa0, 0xc96c5795d7870f42, 0x4e1f23360b94b1ea, 0xc96c5795d7870f42 },
 };
 
 #if defined(__aarch64__) && !defined(__wasi__)
@@ -259,11 +262,11 @@ SABLE_TARGET_PMULL static inline bool crc_by_instruction(int64_t kind, uint64_t 
 
 // Each kind's tables for eight bytes at a time, made when it is first folded:
 // table[k][i] is what byte i does to the CRC with k bytes after it.
-static uint64_t crc_tables[4][8][256];
-static int crc_tables_made[4];
+static uint64_t crc_tables[5][8][256];
+static int crc_tables_made[5];
 
 static void crc_make_tables(int64_t kind) {
-    static const uint64_t polynomials[4] = { 0xEDB88320, 0x82F63B78, 0x9A6C9329AC4BC9B5, 0x42F0E1EBA9EA3693 };
+    static const uint64_t polynomials[5] = { 0xEDB88320, 0x82F63B78, 0x9A6C9329AC4BC9B5, 0x42F0E1EBA9EA3693, 0xC96C5795D7870F42 };
     uint64_t polynomial = polynomials[kind];
     uint64_t (*table)[256] = crc_tables[kind];
     for (int i = 0; i < 256; i++) {
@@ -389,10 +392,11 @@ SABLE_TARGET_PMULL static uint64_t crc_reduce(int64_t kind, crc_lane x) {
     }
 
     // The low half of (s << 1) mu is that of s mu, shifted a bit up.
-    crc_lane s = kind == CRC_64_NVME ? crc_shifted(t) : t;
+    bool wide = kind == CRC_64_NVME || kind == CRC_64_XZ;
+    crc_lane s = wide ? crc_shifted(t) : t;
     crc_lane q = crc_xor(s, crc_times(crc_shifted(s), k[2]));
     uint64_t low = crc_halves(crc_xor(t, crc_times(q, k[3])), &high);
-    return kind == CRC_64_NVME ? high << 1 | low >> 63 : high & 0xFFFFFFFF;
+    return wide ? high << 1 | low >> 63 : high & 0xFFFFFFFF;
 }
 
 #endif

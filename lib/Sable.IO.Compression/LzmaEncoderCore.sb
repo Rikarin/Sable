@@ -1,0 +1,746 @@
+module Sable.IO.Compression
+
+/// LZMA's range encoder: the low end of its interval and its width, the byte
+/// held back (with the 0xFF bytes after it) while a carry may still change it,
+/// and where the next byte is stored.
+struct LzmaRangeEncoder {
+    var low: U64
+    var range: U32
+    var cache: Int
+    var cacheSize: Int
+    var written: Int
+
+    init(at start: Int) {
+        low = 0
+        range = 0xFFFF_FFFF
+        cache = 0
+        cacheSize = 1
+        written = start
+    }
+
+    /// The most bytes there will be once it is flushed, from 'start'.
+    fn pending(from start: Int) -> Int {
+        return written &- start &+ cacheSize &+ 5
+    }
+
+    @inline(always)
+    unsafe mutating fn shiftLow() {
+        if (low & 0xFFFF_FFFF) < 0xFF00_0000 || (low >> 32) != 0 {
+            let carry = (low >> 32) unchecked as Int
+            var held = cache
+            while true {
+                store8((held &+ carry) & 0xFF, written)
+                written = written &+ 1
+                held = 0xFF
+                cacheSize = cacheSize &- 1
+                if cacheSize == 0 {
+                    break
+                }
+            }
+
+            cache = ((low >> 24) & 0xFF) unchecked as Int
+        }
+
+        cacheSize = cacheSize &+ 1
+        low = (low & 0x00FF_FFFF) << 8
+    }
+
+    /// One bit by the probability at 'slot', which learns from it.
+    @inline(always)
+    unsafe mutating fn bit(_ slot: Int, _ bit: Int) {
+        let probability = load16(slot) unchecked as U32
+        let bound = (range >> 11) &* probability
+        if bit == 0 {
+            range = bound
+            store16((probability &+ ((2048 &- probability) >> 5)) unchecked as Int, slot)
+        } else {
+            low = low &+ (bound unchecked as U64)
+            range = range &- bound
+            store16((probability &- (probability >> 5)) unchecked as Int, slot)
+        }
+
+        while range < 0x0100_0000 {
+            range = range << 8
+            self.shiftLow()
+        }
+    }
+
+    /// So many bits of a value, the most significant first, each as likely
+    /// as not.
+    unsafe mutating fn direct(_ value: Int, _ count: Int) {
+        var i = count
+        while i > 0 {
+            i = i &- 1
+            range = range >> 1
+            if ((value >> i) & 1) != 0 {
+                low = low &+ (range unchecked as U64)
+            }
+
+            if range < 0x0100_0000 {
+                range = range << 8
+                self.shiftLow()
+            }
+        }
+    }
+
+    /// A value of so many bits by a tree of probabilities from 'base'.
+    @inline(always)
+    unsafe mutating fn tree(_ base: Int, _ bits: Int, _ value: Int) {
+        var m = 1
+        var i = bits
+        while i > 0 {
+            i = i &- 1
+            let b = (value >> i) & 1
+            self.bit(base &+ 2 &* m, b)
+            m = m << 1 | b
+        }
+    }
+
+    /// The same, the least significant bit first.
+    @inline(always)
+    unsafe mutating fn reverse(_ base: Int, _ bits: Int, _ value: Int) {
+        var m = 1
+        var v = value
+        var i = 0
+        while i < bits {
+            let b = v & 1
+            v = v >> 1
+            self.bit(base &+ 2 &* m, b)
+            m = m << 1 | b
+            i = i &+ 1
+        }
+    }
+
+    /// A length less 2 by the coder at 'coder'.
+    @inline(always)
+    unsafe mutating fn length(_ coder: Int, _ value: Int, _ posState: Int) {
+        if value < 8 {
+            self.bit(coder &+ 2 &* lzmaChoice, 0)
+            self.tree(coder &+ 2 &* (lzmaLow &+ 8 &* posState), 3, value)
+        } else if value < 16 {
+            self.bit(coder &+ 2 &* lzmaChoice, 1)
+            self.bit(coder &+ 2 &* lzmaChoice2, 0)
+            self.tree(coder &+ 2 &* (lzmaMid &+ 8 &* posState), 3, value &- 8)
+        } else {
+            self.bit(coder &+ 2 &* lzmaChoice, 1)
+            self.bit(coder &+ 2 &* lzmaChoice2, 1)
+            self.tree(coder &+ 2 &* lzmaHigh, 8, value &- 16)
+        }
+    }
+
+    /// Every byte held written.
+    unsafe mutating fn flush() {
+        var i = 0
+        while i < 5 {
+            self.shiftLow()
+            i = i &+ 1
+        }
+    }
+}
+
+/// How an LZMA encoder of a level searches: its dictionary, the length past
+/// which a match is taken as it is, and how many places it looks at.
+struct LzmaLevel {
+    let dictionary: Int
+    let nice: Int
+    let depth: Int
+
+    init(_ level: Int) {
+        precondition(level >= 0 && level <= 9, "an LZMA level of \(level)")
+        let powers = [18, 20, 21, 22, 22, 23, 23, 24, 25, 26]
+        let depths = [4, 8, 24, 48, 96, 128, 192, 256, 384, 512]
+        dictionary = 1 << powers[level]
+        nice = level <= 1 ? 128 : 273
+        depth = depths[level]
+    }
+}
+
+/// An LZMA encoder: the bytes it has been given (the last 'dictionary' of
+/// them before what it has not encoded), hash chains of where each 3 and 4
+/// bytes were last, and the coder's probabilities and state. liblzma's fast
+/// mode: the longest match found, a rep where it is nearly as long, a literal
+/// where the next byte has a better match.
+final class LzmaEncoderCore {
+    let lc: Int
+    let lp: Int
+    let pb: Int
+    let probabilities: Block
+    var state: Int
+    var rep0: Int
+    var rep1: Int
+    var rep2: Int
+    var rep3: Int
+    var rc: LzmaRangeEncoder
+
+    let dictionary: Int
+    let nice: Int
+    let depth: Int
+
+    /// The bytes, from the absolute position 'origin' on; where the
+    /// dictionary began, the next to encode, the end of those that may be,
+    /// and the end of those given.
+    var buffer: Block
+    var size: Int
+    let largest: Int
+    var origin: Int
+    var start: Int
+    var position: Int
+    var filled: Int
+    var given: Int
+
+    /// Where each hash of 3 and of 4 bytes was last, and before each place
+    /// the last with its hash of 4: as places from 'origin', plus one.
+    let head3: Block
+    let head4: Block
+    let bits3: Int
+    let bits4: Int
+    var chain: Block
+    var chainMask: Int
+    var hashed: Int
+
+    /// The matches found at a place, and those found ahead of it.
+    let matches: Block
+    var matchCount: Int
+    let ahead: Block
+    var aheadCount: Int
+    var hasAhead: Bool
+
+    /// Of a level, with a dictionary of so many bytes, for about 'expected'
+    /// bytes where that is known.
+    init(level: LzmaLevel, dictionary: Int, expected: Int = -1) {
+        lc = 3
+        lp = 0
+        pb = 2
+        probabilities = Block(count: 2 * (lzmaLiterals + (0x300 << 3)))
+        state = 0
+        rep0 = 0
+        rep1 = 0
+        rep2 = 0
+        rep3 = 0
+        rc = LzmaRangeEncoder(at: 0)
+        self.dictionary = dictionary
+        nice = level.nice
+        depth = level.depth
+        largest = dictionary + (4 << 20)
+        let first = expected >= 0 && expected < (1 << 20) ? expected + 4096 : (1 << 20)
+        size = largest < first ? largest : first
+        buffer = Block(count: size + 64)
+        origin = 0
+        start = 0
+        position = 0
+        filled = 0
+        given = 0
+        var bits = 12
+        while bits < 20 && (4 << bits) < dictionary {
+            bits += 1
+        }
+
+        bits4 = bits
+        bits3 = bits < 16 ? bits : 16
+        head3 = Block(count: 4 << bits3, zeroed: true)
+        head4 = Block(count: 4 << bits, zeroed: true)
+        let chainSize = LzmaEncoderCore.power(dictionary < size ? dictionary : size)
+        chain = Block(count: 4 * chainSize)
+        chainMask = chainSize - 1
+        hashed = 0
+        matches = Block(count: 8 * 280)
+        matchCount = 0
+        ahead = Block(count: 8 * 280)
+        aheadCount = 0
+        hasAhead = false
+        self.resetState()
+    }
+
+    /// The least power of two no less than a count.
+    static fn power(_ count: Int) -> Int {
+        var p = 4096
+        while p < count {
+            p = p * 2
+        }
+
+        return p
+    }
+
+    /// Every probability a half, the state and the reps none.
+    fn resetState() {
+        unsafe {
+            let p = probabilities.address
+            var i = 0
+            let count = lzmaLiterals + (0x300 << (lc + lp))
+            while i < count {
+                store16(1024, p &+ 2 &* i)
+                i = i &+ 1
+            }
+        }
+
+        state = 0
+        rep0 = 0
+        rep1 = 0
+        rep2 = 0
+        rep3 = 0
+    }
+
+    /// A new dictionary from the next byte on: nothing before it matched.
+    fn resetDictionary() {
+        start = position
+        hasAhead = false
+    }
+
+    /// The properties byte of its lc, lp and pb.
+    var properties: Int => (pb * 5 + lp) * 9 + lc
+
+    /// Where the bytes given end, as an address, and how much room there is
+    /// after them.
+    var givenAddress: Int => buffer.address + (given - origin)
+
+    /// Room made for at least one byte more, by letting go of what is past
+    /// the dictionary, or by more memory: how many bytes there is room for.
+    fn makeRoom() -> Int {
+        if given - origin < size {
+            return size - (given - origin)
+        }
+
+        // What must be kept: the dictionary before the next byte to encode,
+        // and everything after it.
+        var keep = position - dictionary
+        if keep < start {
+            keep = start
+        }
+
+        if keep < origin {
+            keep = origin
+        }
+
+        if size < largest && (keep - origin) < size / 4 {
+            self.grow()
+            return size - (given - origin)
+        }
+
+        let shift = keep - origin
+        unsafe {
+            copyBytes(from: buffer.address + shift, to: buffer.address, given - keep)
+            LzmaEncoderCore.lower(head3, 1 << bits3, shift)
+            LzmaEncoderCore.lower(head4, 1 << bits4, shift)
+            LzmaEncoderCore.lower(chain, chainMask + 1, shift)
+        }
+
+        origin = keep
+        return size - (given - origin)
+    }
+
+    /// More memory, twice as much as there was or as much as there can be.
+    fn grow() {
+        let larger = size * 2 < largest ? size * 2 : largest
+        let moved = Block(count: larger + 64)
+        unsafe {
+            copyBytes(from: buffer.address, to: moved.address, given - origin)
+        }
+
+        buffer = moved
+        size = larger
+        let chainSize = LzmaEncoderCore.power(dictionary < size ? dictionary : size)
+        if chainSize != chainMask + 1 {
+            // The places hashed already, each where the larger chain has it.
+            let longer = Block(count: 4 * chainSize)
+            let newMask = chainSize - 1
+            var at = hashed - (chainMask + 1)
+            if at < origin {
+                at = origin
+            }
+
+            unsafe {
+                while at < hashed {
+                    store32(load32(chain.address + 4 * (at & chainMask)), longer.address + 4 * (at & newMask))
+                    at += 1
+                }
+            }
+
+            chain = longer
+            chainMask = newMask
+        }
+    }
+
+    /// Every place in a table moved so many back, those before none.
+    unsafe static fn lower(_ table: Block, _ count: Int, _ shift: Int) {
+        let s = shift unchecked as U32
+        let p = table.address
+        var i = 0
+        while i < count {
+            let value = load32(p &+ 4 &* i)
+            store32(value > s ? value &- s : 0, p &+ 4 &* i)
+            i = i &+ 1
+        }
+    }
+
+    /// The hashes of the 3 and the 4 bytes at an address.
+    @inline(always)
+    unsafe fn hash3(_ p: Int) -> Int {
+        return (((load32(p) & 0x00FF_FFFF) &* 0x1E35_A7BD) >> (32 &- (bits3 unchecked as U32))) unchecked as Int
+    }
+
+    @inline(always)
+    unsafe fn hash4(_ p: Int) -> Int {
+        return ((load32(p) &* 0x9E37_79B1) >> (32 &- (bits4 unchecked as U32))) unchecked as Int
+    }
+
+    /// The matches at the next place to hash, into 'list': how many, each
+    /// longer than the one before; the place hashed.
+    unsafe fn find(_ list: Int) -> Int {
+        let at = hashed
+        hashed = at &+ 1
+        let avail = filled &- at < lzmaMaxMatch ? filled &- at : lzmaMaxMatch
+        if avail < 4 || filled &- at < 4 {
+            return 0
+        }
+
+        let base = buffer.address &- origin
+        let p = base &+ at
+        let here = (at &- origin &+ 1) unchecked as U32
+        let slot3 = head3.address &+ 4 &* self.hash3(p)
+        let slot4 = head4.address &+ 4 &* self.hash4(p)
+        let candidate3 = load32(slot3) unchecked as Int
+        var candidate = load32(slot4) unchecked as Int
+        store32(here, slot3)
+        store32(here, slot4)
+        store32(candidate unchecked as U32, chain.address &+ 4 &* (at & chainMask))
+
+        let reach = dictionary < chainMask ? dictionary : chainMask
+        let lowest = at &- reach > start ? at &- reach : start
+        var count = 0
+        var best = 2
+        if candidate3 > 0 {
+            let c = candidate3 &- 1 &+ origin
+            if c >= lowest && c < at {
+                let length = matchLength(p, base &+ c, from: 0, most: avail)
+                if length >= 3 {
+                    store32(length unchecked as U32, list)
+                    store32((at &- c &- 1) unchecked as U32, list &+ 4)
+                    count = 1
+                    best = length
+                }
+            }
+        }
+
+        var steps = depth
+        while candidate > 0 && steps > 0 && best < avail {
+            let c = candidate &- 1 &+ origin
+            if c < lowest || c >= at {
+                break
+            }
+
+            let q = base &+ c
+            if load8(q &+ best) == load8(p &+ best) {
+                let length = matchLength(p, q, from: 0, most: avail)
+                if length > best {
+                    store32(length unchecked as U32, list &+ 8 &* count)
+                    store32((at &- c &- 1) unchecked as U32, list &+ 8 &* count &+ 4)
+                    count = count &+ 1
+                    best = length
+                    if length >= nice {
+                        break
+                    }
+                }
+            }
+
+            let next = load32(chain.address &+ 4 &* (c & chainMask)) unchecked as Int
+            if next &- 1 &+ origin >= c {
+                break
+            }
+
+            candidate = next
+            steps = steps &- 1
+        }
+
+        return count
+    }
+
+    /// The next places hashed without a search.
+    unsafe fn skip(_ count: Int) {
+        let base = buffer.address &- origin
+        var i = 0
+        while i < count {
+            let at = hashed
+            hashed = at &+ 1
+            if filled &- at >= 4 {
+                let p = base &+ at
+                let here = (at &- origin &+ 1) unchecked as U32
+                let slot3 = head3.address &+ 4 &* self.hash3(p)
+                let slot4 = head4.address &+ 4 &* self.hash4(p)
+                store32(load32(slot4), chain.address &+ 4 &* (at & chainMask))
+                store32(here, slot3)
+                store32(here, slot4)
+            }
+
+            i = i &+ 1
+        }
+    }
+
+    /// Symbols encoded from the next byte while it is before 'stop' and the
+    /// range coder has written fewer than 'most' bytes from 'from'.
+    unsafe fn encode(until stop: Int, most: Int, from: Int) {
+        let p = probabilities.address
+        let base = buffer.address &- origin
+        let pbMask = (1 << pb) &- 1
+        while position < stop && rc.pending(from: from) < most {
+            let at = position
+            let posState = (at &- start) & pbMask
+            let avail = filled &- at < lzmaMaxMatch ? filled &- at : lzmaMaxMatch
+
+            // The first byte of a dictionary, a literal.
+            if at == start {
+                if hashed == at {
+                    self.skip(1)
+                }
+
+                self.literal(base &+ at, posState)
+                position = at &+ 1
+                continue
+            }
+
+            // What is found here, unless it was found ahead.
+            var count = 0
+            if hasAhead {
+                copyBytes(from: ahead.address, to: matches.address, 8 &* aheadCount)
+                count = aheadCount
+                hasAhead = false
+            } else {
+                count = self.find(matches.address)
+            }
+
+            var length = 1
+            var back = -1
+            if avail >= 2 {
+                // The longest of the reps.
+                let q = base &+ at
+                var repLength = 0
+                var repIndex = 0
+                var i = 0
+                var chosen = false
+                while i < 4 {
+                    let distance = (i == 0 ? rep0 : (i == 1 ? rep1 : (i == 2 ? rep2 : rep3))) &+ 1
+                    if distance <= at &- start && load16(q) == load16(q &- distance) {
+                        let n = matchLength(q, q &- distance, from: 2, most: avail)
+                        if n >= nice {
+                            back = i
+                            length = n
+                            chosen = true
+                            break
+                        }
+
+                        if n > repLength {
+                            repLength = n
+                            repIndex = i
+                        }
+                    }
+
+                    i = i &+ 1
+                }
+
+                if !chosen {
+                    var mainLength = count > 0 ? load32(matches.address &+ 8 &* (count &- 1)) unchecked as Int : 0
+                    var mainBack = 0
+                    if mainLength >= nice {
+                        back = (load32(matches.address &+ 8 &* (count &- 1) &+ 4) unchecked as Int) &+ 4
+                        length = mainLength
+                    } else {
+                        if mainLength >= 2 {
+                            mainBack = load32(matches.address &+ 8 &* (count &- 1) &+ 4) unchecked as Int
+                            while count > 1 && mainLength == (load32(matches.address &+ 8 &* (count &- 2)) unchecked as Int) &+ 1 {
+                                let shorter = load32(matches.address &+ 8 &* (count &- 2) &+ 4) unchecked as Int
+                                if !((mainBack >> 7) > shorter) {
+                                    break
+                                }
+
+                                count = count &- 1
+                                mainLength = load32(matches.address &+ 8 &* (count &- 1)) unchecked as Int
+                                mainBack = shorter
+                            }
+
+                            if mainLength == 2 && mainBack >= 0x80 {
+                                mainLength = 1
+                            }
+                        }
+
+                        if repLength >= 2 && (repLength &+ 1 >= mainLength || repLength &+ 2 >= mainLength && mainBack > (1 << 9) || repLength &+ 3 >= mainLength && mainBack > (1 << 15)) {
+                            back = repIndex
+                            length = repLength
+                        } else if mainLength >= 2 && avail > 2 {
+                            // A literal where the next byte's match is better.
+                            aheadCount = self.find(ahead.address)
+                            hasAhead = true
+                            var isBetter = false
+                            if aheadCount > 0 {
+                                let nextLength = load32(ahead.address &+ 8 &* (aheadCount &- 1)) unchecked as Int
+                                let nextBack = load32(ahead.address &+ 8 &* (aheadCount &- 1) &+ 4) unchecked as Int
+                                isBetter = nextLength >= mainLength && nextBack < mainBack
+                                    || nextLength == mainLength &+ 1 && !((nextBack >> 7) > mainBack)
+                                    || nextLength > mainLength &+ 1
+                                    || nextLength &+ 1 >= mainLength && mainLength >= 3 && (mainBack >> 7) > nextBack
+                            }
+
+                            if !isBetter {
+                                let limit = mainLength &- 1 > 2 ? mainLength &- 1 : 2
+                                let r = q &+ 1
+                                var k = 0
+                                while k < 4 && !isBetter {
+                                    let distance = (k == 0 ? rep0 : (k == 1 ? rep1 : (k == 2 ? rep2 : rep3))) &+ 1
+                                    if distance <= at &+ 1 &- start && matchLength(r, r &- distance, from: 0, most: limit) == limit {
+                                        isBetter = true
+                                    }
+
+                                    k = k &+ 1
+                                }
+                            }
+
+                            if !isBetter {
+                                back = mainBack &+ 4
+                                length = mainLength
+                            }
+                        }
+                    }
+                }
+            }
+
+            // The symbol, and the places it covers hashed.
+            if back < 0 {
+                self.literal(base &+ at, posState)
+            } else if back < 4 {
+                self.rep(back, length, posState)
+            } else {
+                self.match(back &- 4, length, posState)
+            }
+
+            if length > 1 {
+                if hasAhead {
+                    hasAhead = false
+                    self.skip(length &- 2)
+                } else {
+                    self.skip(length &- 1)
+                }
+            }
+
+            position = at &+ length
+        }
+    }
+
+    /// The byte at an address as a literal.
+    unsafe fn literal(_ address: Int, _ posState: Int) {
+        let p = probabilities.address
+        rc.bit(p &+ 2 &* (lzmaIsMatch &+ 16 &* state &+ posState), 0)
+        let at = address &- buffer.address &+ origin
+        let previous = at > start ? load8(address &- 1) : 0
+        let literals = p &+ 2 &* (lzmaLiterals &+ 0x300 &* ((((at &- start) & ((1 << lp) &- 1)) << lc) &+ (previous >> (8 &- lc))))
+        let byte = load8(address)
+        var symbol = 1
+        if state >= 7 {
+            var matchByte = load8(address &- rep0 &- 1)
+            var i = 7
+            var matched = true
+            while i >= 0 {
+                let b = (byte >> i) & 1
+                if matched {
+                    let matchBit = (matchByte >> 7) & 1
+                    matchByte = matchByte << 1
+                    rc.bit(literals &+ 2 &* (((1 &+ matchBit) << 8) &+ symbol), b)
+                    matched = matchBit == b
+                } else {
+                    rc.bit(literals &+ 2 &* symbol, b)
+                }
+
+                symbol = symbol << 1 | b
+                i = i &- 1
+            }
+        } else {
+            rc.tree(literals, 8, byte)
+        }
+
+        state = state < 4 ? 0 : (state < 10 ? state &- 3 : state &- 6)
+    }
+
+    /// A match of a length from 'distance' + 1 back.
+    unsafe fn match(_ distance: Int, _ length: Int, _ posState: Int) {
+        let p = probabilities.address
+        rc.bit(p &+ 2 &* (lzmaIsMatch &+ 16 &* state &+ posState), 1)
+        rc.bit(p &+ 2 &* (lzmaIsRep &+ state), 0)
+        rc.length(p &+ 2 &* lzmaLength, length &- 2, posState)
+        self.distance(distance, length)
+        rep3 = rep2
+        rep2 = rep1
+        rep1 = rep0
+        rep0 = distance
+        state = state < 7 ? 7 : 10
+    }
+
+    /// The distance of a match: its slot, then the bits below.
+    unsafe fn distance(_ distance: Int, _ length: Int) {
+        let p = probabilities.address
+        let lengthState = length &- 2 < 3 ? length &- 2 : 3
+        var slot = distance
+        if distance >= 4 {
+            let top = 63 &- (distance unchecked as U64).leadingZeroCount
+            slot = 2 &* top &+ ((distance >> (top &- 1)) & 1)
+        }
+
+        rc.tree(p &+ 2 &* (lzmaSlots &+ 64 &* lengthState), 6, slot)
+        if slot >= 4 {
+            let direct = (slot >> 1) &- 1
+            let base = (2 | (slot & 1)) << direct
+            let reduced = distance &- base
+            if slot < 14 {
+                rc.reverse(p &+ 2 &* (lzmaSpecial &+ base &- slot), direct, reduced)
+            } else {
+                rc.direct(reduced >> 4, direct &- 4)
+                rc.reverse(p &+ 2 &* lzmaAlign, 4, reduced & 15)
+            }
+        }
+    }
+
+    /// A match of a length from one of the reps.
+    unsafe fn rep(_ index: Int, _ length: Int, _ posState: Int) {
+        let p = probabilities.address
+        rc.bit(p &+ 2 &* (lzmaIsMatch &+ 16 &* state &+ posState), 1)
+        rc.bit(p &+ 2 &* (lzmaIsRep &+ state), 1)
+        if index == 0 {
+            rc.bit(p &+ 2 &* (lzmaIsRepG0 &+ state), 0)
+            rc.bit(p &+ 2 &* (lzmaIsRep0Long &+ 16 &* state &+ posState), length == 1 ? 0 : 1)
+        } else {
+            rc.bit(p &+ 2 &* (lzmaIsRepG0 &+ state), 1)
+            var distance = rep1
+            if index == 1 {
+                rc.bit(p &+ 2 &* (lzmaIsRepG1 &+ state), 0)
+            } else {
+                rc.bit(p &+ 2 &* (lzmaIsRepG1 &+ state), 1)
+                if index == 2 {
+                    rc.bit(p &+ 2 &* (lzmaIsRepG2 &+ state), 0)
+                    distance = rep2
+                } else {
+                    rc.bit(p &+ 2 &* (lzmaIsRepG2 &+ state), 1)
+                    distance = rep3
+                    rep3 = rep2
+                }
+
+                rep2 = rep1
+            }
+
+            rep1 = rep0
+            rep0 = distance
+        }
+
+        if length == 1 {
+            state = state < 7 ? 9 : 11
+        } else {
+            rc.length(p &+ 2 &* lzmaRepLength, length &- 2, posState)
+            state = state < 7 ? 8 : 11
+        }
+    }
+
+    /// The end marker: a match from 2^32 back.
+    unsafe fn endMarker() {
+        let posState = (position &- start) & ((1 << pb) &- 1)
+        let p = probabilities.address
+        rc.bit(p &+ 2 &* (lzmaIsMatch &+ 16 &* state &+ posState), 1)
+        rc.bit(p &+ 2 &* (lzmaIsRep &+ state), 0)
+        rc.length(p &+ 2 &* lzmaLength, 0, posState)
+        self.distance(0xFFFF_FFFF, 2)
+    }
+}

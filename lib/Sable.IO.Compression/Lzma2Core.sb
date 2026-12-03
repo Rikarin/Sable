@@ -1,0 +1,232 @@
+module Sable.IO.Compression
+
+/// LZMA2: LZMA in chunks of no more than 2 MiB of output and 64 KiB of
+/// input, each saying whether it starts a new dictionary, new state or new
+/// properties, and chunks of bytes stored as they are, which xz and 7-Zip
+/// write. Decoded a whole chunk at a time.
+final class Lzma2Chunks {
+    let lzma: LzmaState
+
+    /// Whether the next chunk must start a dictionary, and give properties.
+    var needsDictionaryReset: Bool
+    var needsProperties: Bool
+
+    /// Whether the end of the chunks has been read.
+    var isDone: Bool
+
+    init() {
+        lzma = LzmaState()
+        needsDictionaryReset = true
+        needsProperties = true
+        isDone = false
+    }
+
+    /// The most bytes a chunk is, with its header.
+    static var largestChunk: Int => 6 + 65536
+
+    /// Another series of chunks begun.
+    fn reset() {
+        needsDictionaryReset = true
+        needsProperties = true
+        isDone = false
+    }
+
+    /// The dictionary size an LZMA2 properties byte gives: none above 40.
+    static fn dictionarySize(_ byte: Int) -> Int {
+        if byte == 40 {
+            return 0xFFFF_FFFF
+        }
+
+        return (2 | (byte & 1)) << (byte / 2 + 11)
+    }
+
+    /// One chunk decoded from the input into the window, which has nothing
+    /// pending: false where the input does not hold all of it.
+    fn step(_ input: inout InputBuffer, _ window: inout OutputWindow) throws(CompressionError) -> Bool {
+        if input.count < 1 {
+            return false
+        }
+
+        unsafe {
+            let p = input.position
+            let control = load8(p)
+            if control == 0 {
+                input.position = p + 1
+                isDone = true
+                return true
+            }
+
+            if control < 0x80 && control > 2 {
+                throw .Corrupt("an LZMA2 chunk of no known kind")
+            }
+
+            let header = control < 0x80 ? 3 : (control >= 0xC0 ? 6 : 5)
+            if input.count < header {
+                return false
+            }
+
+            if control == 1 || control >= 0xE0 {
+                needsDictionaryReset = false
+                needsProperties = true
+            } else if needsDictionaryReset {
+                throw .Corrupt("an LZMA2 chunk where a dictionary should begin")
+            }
+
+            if control < 0x80 {
+                let size = (load8(p + 1) << 8 | load8(p + 2)) + 1
+                if input.count < 3 + size {
+                    return false
+                }
+
+                if control == 1 {
+                    self.resetDictionary(&window)
+                }
+
+                window.makeRoom(for: size)
+                copyBytes(from: p + 3, to: window.end, size)
+                window.end += size
+                lzma.position += size
+                input.position = p + 3 + size
+                return true
+            }
+
+            let unpacked = ((control & 0x1F) << 16 | load8(p + 1) << 8 | load8(p + 2)) + 1
+            let packed = (load8(p + 3) << 8 | load8(p + 4)) + 1
+            if input.count < header + packed {
+                return false
+            }
+
+            if control >= 0xC0 {
+                let properties = load8(p + 5)
+                if !lzma.setProperties(properties) || lzma.lc + lzma.lp > 4 {
+                    throw .Corrupt("LZMA2 properties of no known kind")
+                }
+
+                needsProperties = false
+            } else if needsProperties {
+                throw .Corrupt("an LZMA2 chunk before its properties")
+            }
+
+            if control >= 0xE0 {
+                self.resetDictionary(&window)
+            }
+
+            if control >= 0xA0 {
+                lzma.resetState()
+            }
+
+            let start = p + header
+            let end = start + packed
+            if packed < 5 || !lzma.startRange(start) {
+                throw .Corrupt("an LZMA2 chunk whose range coder does not begin")
+            }
+
+            var at = start + 5
+            window.makeRoom(for: unpacked)
+            lzma.isShort = false
+            let written = try lzma.decode(&at, end, isLast: true, window: &window, most: unpacked, isExact: true, allowsEnd: false)
+            if lzma.isShort || written != unpacked || at != end || lzma.code != 0 {
+                throw .Corrupt("an LZMA2 chunk of another length than it says")
+            }
+
+            input.position = end
+        }
+
+        return true
+    }
+
+    fn resetDictionary(_ window: inout OutputWindow) {
+        window.forget()
+        lzma.position = 0
+    }
+}
+
+/// LZMA2's chunks written from an LZMA encoder: a chunk ends before 2 MiB of
+/// bytes or 64 KiB of what they compress to, and is stored as it is where it
+/// does not compress.
+final class Lzma2Writer {
+    let core: LzmaEncoderCore
+    let chunk: Block
+    var needsDictionaryReset: Bool
+    var needsProperties: Bool
+    var needsStateReset: Bool
+
+    init(_ core: LzmaEncoderCore) {
+        self.core = core
+        chunk = Block(count: 65536 + 1024)
+        needsDictionaryReset = true
+        needsProperties = true
+        needsStateReset = true
+    }
+
+    /// The core's bytes up to 'stop' written as chunks.
+    fn write(until stop: Int, into output: inout ByteBuffer) {
+        unsafe {
+            while core.position < stop {
+                let begin = core.position
+                if needsDictionaryReset {
+                    core.resetDictionary()
+                }
+
+                if needsStateReset || needsProperties {
+                    core.resetState()
+                }
+
+                let most = begin + (1 << 21) - lzmaMaxMatch
+                core.rc = LzmaRangeEncoder(at: chunk.address)
+                core.encode(until: stop < most ? stop : most, most: 65536 - 320, from: chunk.address)
+                core.rc.flush()
+                let packed = core.rc.written - chunk.address
+                let unpacked = core.position - begin
+                if packed >= unpacked {
+                    self.store(begin, unpacked, into: &output)
+                    continue
+                }
+
+                var control = 0x80 | (unpacked - 1) >> 16
+                if needsDictionaryReset {
+                    control = control | 0x60
+                } else if needsProperties {
+                    control = control | 0x40
+                } else if needsStateReset {
+                    control = control | 0x20
+                }
+
+                output.writeU8(U8(control))
+                output.writeU8(U8((unpacked - 1) >> 8 & 0xFF))
+                output.writeU8(U8((unpacked - 1) & 0xFF))
+                output.writeU8(U8((packed - 1) >> 8))
+                output.writeU8(U8((packed - 1) & 0xFF))
+                if control >= 0xC0 {
+                    output.writeU8(U8(core.properties))
+                }
+
+                output.append(from: RawPtr<U8>(address: chunk.address), byteCount: packed)
+                needsDictionaryReset = false
+                needsProperties = false
+                needsStateReset = false
+            }
+        }
+    }
+
+    /// Bytes of the core's written as they are, in chunks of 64 KiB.
+    unsafe fn store(_ begin: Int, _ count: Int, into output: inout ByteBuffer) {
+        var at = begin
+        let end = begin + count
+        while at < end {
+            let n = end - at < 65536 ? end - at : 65536
+            output.writeU8(needsDictionaryReset ? 1 : 2)
+            output.writeU8(U8((n - 1) >> 8))
+            output.writeU8(U8((n - 1) & 0xFF))
+            output.append(from: RawPtr<U8>(address: core.buffer.address + (at - core.origin)), byteCount: n)
+            if needsDictionaryReset {
+                needsProperties = true
+            }
+
+            needsDictionaryReset = false
+            at += n
+        }
+
+        needsStateReset = true
+    }
+}

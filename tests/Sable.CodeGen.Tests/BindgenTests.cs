@@ -381,4 +381,93 @@ public sealed class BindgenTests {
                                """;
         Assert.Equal("42 true 1\ntrue true true\n", RunWithLibrary(fixture, program, "egl", glBound, eglBound));
     }
+
+    [Fact]
+    public void OpenXrsChainsFlagsAndLoader() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        // openxr.h trimmed: 'type' and 'next' chains, flags of an XrFlags64 typedef, a loader writing through a pointer.
+        using var fixture = new PackageFixture();
+        var bound = Bind(fixture, "xr", """
+                                        #include <stdint.h>
+                                        #define XR_DEFINE_HANDLE(object) typedef struct object##_T* object;
+                                        typedef uint64_t XrFlags64;
+                                        XR_DEFINE_HANDLE(XrInstance)
+                                        typedef enum XrResult { XR_SUCCESS = 0, XR_ERROR_FUNCTION_UNSUPPORTED = -7, XR_RESULT_MAX_ENUM = 0x7FFFFFFF } XrResult;
+                                        typedef enum XrStructureType {
+                                            XR_TYPE_UNKNOWN = 0, XR_TYPE_API_LAYER_PROPERTIES = 1, XR_TYPE_INSTANCE_CREATE_INFO = 3,
+                                            XR_TYPE_SESSION_CREATE_INFO = 8, XR_TYPE_VIEW_STATE = 11, XR_STRUCTURE_TYPE_MAX_ENUM = 0x7FFFFFFF
+                                        } XrStructureType;
+                                        typedef XrFlags64 XrViewStateFlags;
+                                        static const XrViewStateFlags XR_VIEW_STATE_ORIENTATION_VALID_BIT = 0x00000001;
+                                        static const XrViewStateFlags XR_VIEW_STATE_POSITION_VALID_BIT = 0x00000002;
+                                        typedef XrFlags64 XrInstanceCreateFlags;
+                                        typedef struct XrInstanceCreateInfo { XrStructureType type; const void* next; XrInstanceCreateFlags createFlags; uint32_t count; } XrInstanceCreateInfo;
+                                        typedef struct XrSessionCreateInfo { XrStructureType type; const void* next; uint64_t systemId; } XrSessionCreateInfo;
+                                        typedef struct XrViewState { XrStructureType type; void* next; XrViewStateFlags viewStateFlags; } XrViewState;
+                                        typedef struct XrEventDataBaseHeader { XrStructureType type; const void* next; } XrEventDataBaseHeader;
+                                        typedef struct XrNotChained { int type; const void* next; } XrNotChained;
+                                        typedef void (*PFN_xrVoidFunction)(void);
+                                        XrResult xrGetInstanceProcAddr(XrInstance instance, const char* name, PFN_xrVoidFunction* function);
+                                        XrResult xrCreateInstance(const XrInstanceCreateInfo* createInfo, XrInstance* instance);
+                                        uint64_t xrInspect(XrInstance instance, const XrInstanceCreateInfo* info);
+                                        uint64_t xrFlagsValue(XrViewStateFlags flags);
+                                        """);
+        Assert.Contains("public struct XrInstanceCreateInfo: Chainable {\n    public var type: XrStructureType = .XR_TYPE_INSTANCE_CREATE_INFO\n    public var next: RawPtr<Opaque> = RawPtr<Opaque>.null\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct XrViewState: Chainable {\n    public var type: XrStructureType = .XR_TYPE_VIEW_STATE\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct XrEventDataBaseHeader: Chainable {\n    public var type: XrStructureType = XrStructureType(rawValue: 0)\n", bound, StringComparison.Ordinal);
+        Assert.Contains("        self.next = next.cast(to: Opaque.self)\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct XrNotChained {\n", bound, StringComparison.Ordinal);
+        Assert.Contains("@flags\npublic enum XrViewStateFlags: U64 {\n    XR_VIEW_STATE_ORIENTATION_VALID_BIT = 1\n    XR_VIEW_STATE_POSITION_VALID_BIT = 2\n}", bound, StringComparison.Ordinal);
+        Assert.Contains("public var viewStateFlags: XrViewStateFlags = []", bound, StringComparison.Ordinal);
+        Assert.Contains("public unsafe fn xrGetInstanceProcAddr(_ instance: XrInstance, _ name: RawPtr<CChar>, _ function: RawPtr<PFN_xrVoidFunction>) -> XrResult", bound, StringComparison.Ordinal);
+        Assert.Contains("    public unsafe init(_ handle: XrInstance, _ loader: (XrInstance, RawPtr<CChar>, RawPtr<PFN_xrVoidFunction>) -> XrResult) {\n", bound, StringComparison.Ordinal);
+
+        fixture.Write("xr.c", """
+                              #include <string.h>
+                              #include "xr.h"
+                              static struct XrInstance_T { int unused; } the_instance;
+                              uint64_t xrInspect(XrInstance instance, const XrInstanceCreateInfo* info) {
+                                  const XrSessionCreateInfo *next = (const XrSessionCreateInfo *)info->next;
+                                  return (instance == &the_instance) * 100000 + info->type * 1000 + (next ? next->type * 10 + next->systemId * 100 : 0) + info->count;
+                              }
+                              XrResult xrGetInstanceProcAddr(XrInstance instance, const char* name, PFN_xrVoidFunction* function) {
+                                  *function = instance == &the_instance && strcmp(name, "xrInspect") == 0 ? (PFN_xrVoidFunction)xrInspect : 0;
+                                  return *function ? XR_SUCCESS : XR_ERROR_FUNCTION_UNSUPPORTED;
+                              }
+                              XrResult xrCreateInstance(const XrInstanceCreateInfo* createInfo, XrInstance* instance) {
+                                  *instance = createInfo->type == XR_TYPE_INSTANCE_CREATE_INFO ? &the_instance : 0;
+                                  return XR_SUCCESS;
+                              }
+                              uint64_t xrFlagsValue(XrViewStateFlags flags) { return flags; }
+                              """);
+        const string program = """
+                               module Main
+
+                               import Sable.Interop
+                               import Xr
+
+                               fn main() {
+                                   var session = XrSessionCreateInfo(systemId: 5)
+                                   let inspected = Memory.withPointer(to: &session) { (second: RawPtr<XrSessionCreateInfo>) -> U64 in
+                                       var info = XrInstanceCreateInfo(count: 2)
+                                       info.chain(second)
+                                       return Memory.withPointer(to: &info) { (first: RawPtr<XrInstanceCreateInfo>) -> U64 in
+                                           unsafe {
+                                               var instance = XrInstance.null
+                                               _ = Memory.withPointer(to: &instance) { (p: RawPtr<XrInstance>) -> XrResult in unsafe { return xrCreateInstance(first, p) } }
+                                               let table = XrInstanceDispatch(instance, xrGetInstanceProcAddr)
+                                               print("\(instance.isNull) \(table.PFN_xrCreateInstance == none)")
+                                               return table.xrInspect(instance, first)
+                                           }
+                                       }
+                                   }
+                                   print(inspected)
+                                   print(xrFlagsValue([.XR_VIEW_STATE_ORIENTATION_VALID_BIT, .XR_VIEW_STATE_POSITION_VALID_BIT]))
+                               }
+                               """;
+        Assert.Equal("false true\n103582\n3\n", CliTests.RunWithC(fixture, program, bound, "xr"));
+    }
 }

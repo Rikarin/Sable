@@ -31,7 +31,8 @@ public sealed class BindgenCommand : Command {
         to a struct the header never defines is a handle of its own. A #define is a constant: of
         an integer literal, of a string, or of what clang works out of it (SDL_UINT64_C(0x20)),
         a cast of the type cast to (EGL_CAST(EGLDisplay, 0) is a null RawPtr<Opaque>). A struct starting with
-        sType and pNext is Chainable. Each ...Get<Handle>ProcAddr(handle, name) has a
+        sType and pNext (or OpenXR's type and next) is Chainable. Each
+        ...Get<Handle>ProcAddr(handle, name), or (handle, name, &function), has a
         <Handle>Dispatch table of the functions it loads. A typedef T of a pointer to a table of
         functions each given 'T *' first (JNI's JNIEnv) makes 'T *' a type T with a method of
         each: env.FindClass(name). Several headers are bound together, as one module, their

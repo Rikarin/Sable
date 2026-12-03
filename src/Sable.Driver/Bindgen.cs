@@ -75,7 +75,8 @@ public sealed record BindgenOptions {
 ///         the header never defines (Vulkan's <c>VK_DEFINE_HANDLE</c>) is a
 ///         handle: a struct of the pointer, a type of its own; a typedef of a
 ///         handle (JNI's <c>typedef jobject jclass</c>) an alias of it. A
-///         struct that starts with <c>sType</c> and <c>pNext</c> is
+///         struct that starts with <c>sType</c> and <c>pNext</c> (OpenXR's
+///         <c>type</c>, of an enum, and <c>next</c>) is
 ///         <c>Chainable</c>: its <c>sType</c> is the constant its name says,
 ///         and <c>chain</c> puts another chainable struct after it. So is
 ///         one that starts with a chain's header — a struct of a pointer to
@@ -87,7 +88,9 @@ public sealed record BindgenOptions {
 ///     <para>
 ///         A function <c>…Get&lt;Handle&gt;ProcAddr(handle, name)</c> loads
 ///         the functions of that handle: a struct <c>&lt;Handle&gt;Dispatch</c>
-///         holds them, loaded as it is made, with a method calling each. A
+///         holds them, loaded as it is made, with a method calling each; a
+///         loader may give the function through a pointer, returning a result
+///         (<c>xrGetInstanceProcAddr(instance, name, &amp;function)</c>). A
 ///         function is the table's of the handle it is given first, or of the
 ///         handle declared before it that has a loader (a queue's is the
 ///         device's); one given none of the header's handles is the first
@@ -727,11 +730,14 @@ public static partial class Bindgen {
             }
 
             var fields = node["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl").ToList() ?? [];
-            var sType = fields is [{ } first, { } second, ..] && first["name"]?.GetValue<string>() == "sType" && second["name"]?.GetValue<string>() == "pNext"
-                ? StructureType(name, MapField(first, context, unbindable).Sable!, context)
+            // Vulkan's chain starts with 'sType' and 'pNext'; OpenXR's with 'type', of an enum, and 'next'.
+            var (typeField, nextField) = fields is [{ } first, { } second, ..] ? (first["name"]?.GetValue<string>(), second["name"]?.GetValue<string>()) : (null, null);
+            var openXr = typeField == "type" && nextField == "next" && fields[0]["isBitfield"] is null
+                         && context.Kinds.GetValueOrDefault(MapField(fields[0], context, unbindable).Sable!) == Declared.Enum && MapField(fields[1], context, unbindable).Sable == "RawPtr<Opaque>";
+            var sType = (typeField == "sType" && nextField == "pNext") || openXr
+                ? StructureType(name, MapField(fields[0], context, unbindable).Sable!, context)
                 : null;
-            var pNext = fields is [{ } f0, { } f1, ..] && f0["name"]?.GetValue<string>() == "sType" && f1["name"]?.GetValue<string>() == "pNext"
-                        && MapField(f1, context, unbindable).Sable == "RawPtr<Opaque>";
+            var pNext = ((typeField == "sType" && nextField == "pNext") || openXr) && MapField(fields[1], context, unbindable).Sable == "RawPtr<Opaque>";
             var chainable = pNext;
 
             // WebGPU's: held by a chain when it starts with a header, starting one when it points at one.
@@ -776,11 +782,11 @@ public static partial class Bindgen {
 
             body.Append(accessors);
             if (pNext) {
-                body.Append("""
+                body.Append(CultureInfo.InvariantCulture, $$"""
 
-                        /// Puts 'next' after this struct in its chain, in place of what 'pNext' pointed at.
+                        /// Puts 'next' after this struct in its chain, in place of what '{{nextField}}' pointed at.
                         public mutating fn chain<T: Chainable>(_ next: RawPtr<T>) {
-                            pNext = next.cast(to: Opaque.self)
+                            self.{{nextField}} = next.cast(to: Opaque.self)
                         }
 
                     """);
@@ -801,7 +807,7 @@ public static partial class Bindgen {
         }
 
         if (chained) {
-            body.Append("\n/// A struct that starts with 'sType' and 'pNext', or with a chained struct's header: one a chain of them can hold.\npublic protocol Chainable { }\n");
+            body.Append("\n/// A struct that starts with 'sType' and 'pNext' (or 'type' and 'next'), or with a chained struct's header: one a chain of them can hold.\npublic protocol Chainable { }\n");
         }
 
         // A struct's other name: 'typedef struct point Point'.
@@ -938,7 +944,7 @@ public static partial class Bindgen {
             Library(body, Identifier(libraryTable), functions);
         }
 
-        Dispatch(body, functions, handles.Where(dispatchable.Contains).Select(Identifier).ToList());
+        Dispatch(body, functions, handles.Where(dispatchable.Contains).Select(Identifier).ToList(), context);
 
         // What is only pointed at: nothing is known of it here.
         var boundStructs = structs.Where(n => !unbindable.ContainsKey(n["id"]!.GetValue<string>())).Select(n => context.Structs[n["id"]!.GetValue<string>()]);
@@ -1094,7 +1100,27 @@ public static partial class Bindgen {
             }
         }
 
-        return null;
+        // The prefix most of the cases share, and the struct's name after the enum's prefix:
+        // OpenXR's 'XR_TYPE_INSTANCE_CREATE_INFO' for 'XrInstanceCreateInfo' of 'XrStructureType'.
+        var common = CommonPrefix(cases);
+        var after = structure[shared..].ToLowerInvariant();
+        return common.Length == 0 || after.Length == 0
+            ? null
+            : cases.FirstOrDefault(c => c.StartsWith(common, StringComparison.Ordinal) && c[common.Length..].Replace("_", "", StringComparison.Ordinal).ToLowerInvariant() == after);
+    }
+
+    /// <summary>The longest prefix, to an underscore, that most of an enum's cases start with: <c>XR_TYPE_</c>.</summary>
+    static string CommonPrefix(List<string> cases) {
+        var prefix = "";
+        for (var length = 1;; length++) {
+            var most = cases.Select(c => c.Split('_') is var words && words.Length > length ? string.Concat(words.Take(length).Select(static w => w + "_")) : null)
+                .Where(static p => p is not null).GroupBy(static p => p, StringComparer.Ordinal).MaxBy(static g => g.Count());
+            if (most is null || most.Count() * 2 <= cases.Count) {
+                return prefix;
+            }
+
+            prefix = most.Key!;
+        }
     }
 
     /// <summary>The value a field of the type starts as: zero, null, none.</summary>
@@ -1282,9 +1308,18 @@ public static partial class Bindgen {
     /// <summary>
     ///     The dispatch tables: for each loader <c>…Get&lt;H&gt;ProcAddr(H, name)</c>,
     ///     a struct <c>&lt;H&gt;Dispatch</c> of the functions of H, loaded as it is made.
+    ///     A loader may give the function through a pointer, returning a result
+    ///     (OpenXR's <c>xrGetInstanceProcAddr(instance, name, &amp;function)</c>).
     /// </summary>
-    static void Dispatch(StringBuilder body, List<BoundFunction> functions, List<string> handles) {
-        var loaders = functions.Where(f => Loader().IsMatch(f.Name) && f.Parameters.Count == 2 && f.Parameters[1].Type == "RawPtr<CChar>"
+    static void Dispatch(StringBuilder body, List<BoundFunction> functions, List<string> handles, Context context) {
+        // The function's pointer type a loader writes, where it gives it through its third parameter.
+        string? Written(BoundFunction f) =>
+            f.Parameters is [_, _, (_, { } third)] && third.StartsWith("RawPtr<", StringComparison.Ordinal) && third[7..^1] is var written
+            && (written.StartsWith("CFunction<", StringComparison.Ordinal) || (context.Named.GetValueOrDefault(written).Pointer && context.Kinds.GetValueOrDefault(written) != Declared.Handle))
+                ? written
+                : null;
+
+        var loaders = functions.Where(f => Loader().IsMatch(f.Name) && (f.Parameters.Count == 2 || Written(f) is not null) && f.Parameters[1].Type == "RawPtr<CChar>"
                                            && handles.Contains(f.Parameters[0].Type) && f.Result is not null)
             .OrderBy(f => handles.IndexOf(f.Parameters[0].Type)).ToList();
         if (loaders.Count == 0) {
@@ -1306,7 +1341,8 @@ public static partial class Bindgen {
             var handle = loader.Parameters[0].Type;
             var table = $"{handle}Dispatch";
             var members = functions.Where(f => !ReferenceEquals(f, loader) && LoaderOf(f) == loader).ToList();
-            var load = $"({handle}, RawPtr<CChar>) -> {loader.Result}";
+            var written = Written(loader);
+            var load = written is null ? $"({handle}, RawPtr<CChar>) -> {loader.Result}" : $"({handle}, RawPtr<CChar>, RawPtr<{written}>) -> {loader.Result}";
             body.Append(CultureInfo.InvariantCulture, $"\n/// The functions of '{handle}'{(ReferenceEquals(loader, loaders[0]) ? ", and of no handle," : "")} as '{loader.Name}' finds them, each made a\n/// function value once: none where it found none. A method of each calls it.\n");
             body.Append(CultureInfo.InvariantCulture, $"public struct {table} {{\n");
             foreach (var function in members) {
@@ -1327,7 +1363,7 @@ public static partial class Bindgen {
                     }
 
                     unsafe static fn find<F: CSignature>(_ loader: {{load}}, _ handle: {{handle}}, _ name: String) -> F? {
-                        let found = name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return loader(handle, text.pointer).pointer } }
+                        let found = {{(written is null ? "name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return loader(handle, text.pointer).pointer } }" : FoundThrough(written))}}
                         if found.isNull {
                             return none
                         }
@@ -1341,6 +1377,19 @@ public static partial class Bindgen {
             body.Append("}\n");
         }
     }
+
+    /// <summary>What a loader that gives the function through a pointer of the type <paramref name="written" /> found: the result is not needed, a null function says it.</summary>
+    static string FoundThrough(string written) => $$"""
+        name.withCString { (text: CStr) -> RawPtr<Opaque> in
+                    var function = {{written}}.null
+                    return Memory.withPointer(to: &function) { (place: RawPtr<{{written}}>) -> RawPtr<Opaque> in
+                        unsafe {
+                            _ = loader(handle, text.pointer, place)
+                            return place.load().pointer
+                        }
+                    }
+                }
+        """;
 
     /// <summary>
     ///     An interface, JNI's <c>JNIEnv *</c>: a struct of the pointer to the
@@ -1890,9 +1939,10 @@ public static partial class Bindgen {
             return To("Opaque");
         }
 
-        // A pointer to a function, by the name of the function's type.
-        if (context.Typedefs.TryGetValue(pointee, out var typedef)
-            && FunctionType().Match(Strip(typedef["type"]!["qualType"]!.GetValue<string>())) is { Success: true } function) {
+        // A pointer to a function, by the name of the function's type: not one of a function's
+        // pointer's ('PFN_xrVoidFunction *'), which is a pointer to that pointer.
+        if (context.Typedefs.TryGetValue(pointee, out var typedef) && Strip(typedef["type"]!["qualType"]!.GetValue<string>()) is var functionType
+            && !functionType.Contains("(*", StringComparison.Ordinal) && FunctionType().Match(functionType) is { Success: true } function) {
             return Function(function.Groups[1].Value, function.Groups[2].Value, context, unbindable, depth);
         }
 

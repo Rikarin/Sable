@@ -312,9 +312,10 @@ property for each member, and bit-fields the units C packs them in, each by
 value. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
 `static const` values of a `…Flags` typedef), a typedef of a pointer to a
 struct C never defines a handle type of its own (and a typedef of one an
-alias), structs chained by `sType`/`pNext` or by WebGPU's `nextInChain`
-`Chainable`, and each `…Get<Handle>ProcAddr` loads a table of that handle's
-functions. An interface table, JNI's — a typedef `T` of a pointer to a struct
+alias), structs chained by `sType`/`pNext`, OpenXR's `type`/`next` or
+WebGPU's `nextInChain` `Chainable`, and each `…Get<Handle>ProcAddr` loads a
+table of that handle's functions, whether it returns the function or gives
+it through a pointer (OpenXR's `xrGetInstanceProcAddr`). An interface table, JNI's — a typedef `T` of a pointer to a struct
 of functions each given `T *` first — makes `T *` a type `T` with a method of
 each function (`env.FindClass(name)`). Several headers are bound together as
 one module, their types shared (`jni.h` with the NDK's

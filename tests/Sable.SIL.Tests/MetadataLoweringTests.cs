@@ -336,4 +336,46 @@ public sealed class MetadataLoweringTests {
             Assert.Equal(TypeMetadata.Of(type).Name, TypeMetadata.Of(read).Name);
         }
     }
+
+    /// <summary>
+    ///     A by-value existential parameter the body stores through, or calls
+    ///     a mutating requirement on, is copied into a slot of its own at the
+    ///     entry (#485): the setter and the requirement take its box where it
+    ///     is, and the copy is destroyed with the slot.
+    /// </summary>
+    [Fact]
+    public void AnExistentialParameterTheBodyChangesLivesInASlot() {
+        var module = Lower("""
+                           protocol Named {
+                               var name: String { get set }
+                               mutating fn bump()
+                           }
+
+                           class Ref: Named {
+                               var name: String = "a"
+                               init() {}
+                               fn bump() { name = name + "!" }
+                           }
+
+                           fn rename(_ value: any Named) {
+                               value.name = "x"
+                               value.bump()
+                           }
+
+                           fn read(_ value: any Named) -> String => value.name
+
+                           fn main() {
+                               let r = Ref()
+                               rename(r)
+                               print(read(r))
+                           }
+                           """);
+        Assert.Contains(module.Find("M.rename")!.Blocks[0].Instructions, static i => i is AllocStackInst { VariableName: "value" });
+        Assert.DoesNotContain(module.Find("M.read")!.Blocks[0].Instructions, static i => i is AllocStackInst);
+
+        var interpreter = new SilInterpreter(module);
+        interpreter.Run("M.main");
+        Assert.Equal("x!\n", interpreter.Output.ToString());
+        Assert.Equal(0, interpreter.LiveObjects);
+    }
 }

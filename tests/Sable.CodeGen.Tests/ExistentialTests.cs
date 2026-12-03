@@ -420,6 +420,55 @@ public sealed class ExistentialTests {
         );
 
     /// <summary>
+    ///     A by-value existential parameter changed through its slots
+    ///     (#485): the parameter is copied into a slot of its own, as a
+    ///     'let' local of that type is, so a class's object is changed
+    ///     where the caller sees it and a struct's copy only in the callee.
+    /// </summary>
+    [Fact]
+    public void AnExistentialParameterIsChangedThroughItsSlots() =>
+        Prints(
+            "x!\nx!\n1\nx?\nv\n",
+            """
+            protocol Named {
+                var name: String { get set }
+                mutating fn bump()
+            }
+
+            class Ref: Named {
+                var name: String = "a"
+                init() {}
+                fn bump() { name = name + "!" }
+            }
+
+            struct Val: Named {
+                var name: String = "v"
+                mutating fn bump() { name = name + "?" }
+            }
+
+            fn rename(_ value: any Named) {
+                value.name = "x"
+                value.bump()
+                print(value.name)
+            }
+
+            fn append(_ value: any Named, _ suffix: String) {
+                value.name += suffix
+            }
+            """,
+            """
+                let r = Ref()
+                rename(r)
+                print(r.name)
+                append(r, "1")
+                print(r.name == "x!1" ? 1 : 0)
+                let v = Val()
+                rename(v)
+                print(v.name)
+            """
+        );
+
+    /// <summary>
     ///     'as?', 'as!', 'is' and a type pattern on an existential: to a
     ///     concrete type, a class through its superclass's box, and another
     ///     protocol, which the box's type may or may not conform to.

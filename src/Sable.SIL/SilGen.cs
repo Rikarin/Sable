@@ -5032,6 +5032,21 @@ public sealed partial class SilGen {
                     _spilled[symbol.Parameters[i]] = slot;
                     _spilledArguments.Add(argument);
                     _parameters.Remove(symbol.Parameters[i]);
+                } else if (!IsByAddress(symbol.Parameters[i]) && Sub(symbol.Parameters[i].Type) is ExistentialTypeSymbol
+                           && argument.Type is not AddressType && ChangesParameter(body, symbol.Parameters[i])) {
+                    // An existential the body changes — 'value.name = "x"',
+                    // 'value.bump()' — lives in a slot of its own, as a 'let'
+                    // local of that type does: a setter or a mutating
+                    // requirement takes its box where it is (#485).
+                    var owned = function.Type.IsOwned(_entry.Arguments.IndexOf(argument));
+                    var slot = NewSlot(argument.Type, symbol.Parameters[i].Name);
+                    Emit(new StoreInst(owned || argument.Type.IsTrivial ? argument : Emit(new CopyValueInst(argument)), slot, StoreKind.Init));
+                    _spilled[symbol.Parameters[i]] = slot;
+                    if (owned) {
+                        _spilledArguments.Add(argument);
+                    }
+
+                    _parameters.Remove(symbol.Parameters[i]);
                 }
             }
 
@@ -6991,6 +7006,33 @@ public sealed partial class SilGen {
         static bool MovesParameter(BoundNode node, ParameterSymbol parameter) =>
             node is BoundUnaryOperator { OperatorKind: UnaryOperatorKind.Move, Operand: BoundParameterAccess moved } && moved.Parameter == parameter
             || node.Children.Any(child => MovesParameter(child, parameter));
+
+        /// <summary>
+        ///     True when the code stores to part of the parameter, calls a
+        ///     mutating method on it or passes part of it inout:
+        ///     'value.name = "x"', 'value.bump()', 'grow(&amp;value.size)'.
+        /// </summary>
+        static bool ChangesParameter(BoundNode node, ParameterSymbol parameter) {
+            return node switch {
+                BoundAssignment assignment when PartOf(assignment.Target) => true,
+                BoundCall { Function.IsMutating: true, Receiver: { } receiver } when PartOf(receiver) => true,
+                BoundFunctionGroup { Receiver: { } receiver } group when group.Candidates.Any(c => c.IsMutating) && PartOf(receiver) => true,
+                BoundUnaryOperator { OperatorKind: UnaryOperatorKind.AddressOf, Operand: var operand } when PartOf(operand) => true,
+                _ => node.Children.Any(child => child is not null && ChangesParameter(child, parameter)),
+            };
+
+            bool PartOf(BoundExpression expression) =>
+                expression switch {
+                    BoundParameterAccess access => access.Parameter == parameter,
+                    // An existential counts as a reference, but its box is changed where it is.
+                    BoundFieldAccess { Receiver: { } receiver } when !receiver.Type.IsReferenceType || receiver.Type is ExistentialTypeSymbol => PartOf(receiver),
+                    BoundIndexAccess index when !index.Receiver.Type.IsReferenceType => PartOf(index.Receiver),
+                    BoundTupleElementAccess element => PartOf(element.Receiver),
+                    BoundConversion { ConversionKind: ConversionKind.Identity } conversion => PartOf(conversion.Operand),
+                    BoundConversion { IsForceUnwrap: true } unwrap => PartOf(unwrap.Operand),
+                    _ => false,
+                };
+        }
 
         /// <summary>True when the code moves the local's value out: 'move x'.</summary>
         static bool Moves(BoundNode node, LocalSymbol local) =>

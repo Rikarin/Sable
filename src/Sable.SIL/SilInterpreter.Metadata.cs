@@ -686,6 +686,13 @@ public sealed partial class SilInterpreter {
                     Retain(held, value);
                     place.Set(value);
                     result = true;
+                } else if (to.Described.Kind == MetadataKind.Optional && to.Type is EnumType optional
+                           && optional.CaseIndex("Some") is var some and >= 0 && optional.Cases[some].Payload is { } payload
+                           && IsSubtype(MetadataOf(dynamic), MetadataOf(payload))) {
+                    // To an optional, 'as! T' with T an Int?, of a box holding no Int? but an Int: that Int, as some (#509).
+                    Retain(held, value);
+                    place.Set(new EnumValue(some, value));
+                    result = true;
                 }
 
                 return true;

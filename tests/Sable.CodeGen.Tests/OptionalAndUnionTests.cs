@@ -891,24 +891,44 @@ public sealed class OptionalAndUnionTests {
     }
 
     /// <summary>
-    ///     #509, specialised: a generic class's 'any Any' given the value
-    ///     itself, not an optional of it, read back 'as! T' with T an
-    ///     optional, is that value, as some. Unspecialised code asks the
-    ///     runtime, which cannot yet make an optional of a type it is given.
+    ///     #509: a generic class's 'any Any' given the value itself, not an
+    ///     optional of it, read back 'as! T' with T an optional, is that
+    ///     value, as some: of an object (a nullable optional), a Bool (one
+    ///     with a niche), a struct (a tagged one) and an Int. Unspecialised
+    ///     code asks the runtime, which makes the optional from its wrapped
+    ///     type as the compiler lays it out. Something else is still none,
+    ///     or a trap.
     /// </summary>
-    [Fact]
-    public void AValueKeptInAnAnyIsReadBackAsAnOptional() =>
-        Assert.Equal(
-            "7 b rex\n",
-            AssertAgree(Program(BoxOfAny, """
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AValueKeptInAnAnyIsReadBackAsAnOptional(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        var run = AssertAgree(Program(BoxOfAny + """
+
+            struct Pair {
+                var a: Int
+                var b: String
+            }
+            """, """
                 let box = Box<Int?>(5)
                 box.keep(7)
                 let text = Box<String?>(none)
                 text.keep("b")
                 let pet = Box<Animal?>(none)
                 pet.keep(Dog("rex"))
-                print("\(box.read()!) \(text.read() ?? "-") \(pet.read()?.name ?? "-")")
-            """)).Stdout);
+                let flag = Box<Bool?>(none)
+                flag.keep(true)
+                let pair = Box<Pair?>(none)
+                pair.keep(Pair(a: 1, b: "two"))
+                print("\(box.read()!) \(text.read() ?? "-") \(pet.read()?.name ?? "-") \(flag.read()!) \(pair.read()?.b ?? "-")")
+                box.keep("no")
+                _ = box.read()
+            """));
+        Assert.NotEqual(0, run.ExitCode);
+        Assert.Equal("7 b rex true two\n", run.Stdout);
+        Assert.Contains("failed", run.Stderr, StringComparison.Ordinal);
+    }
 
     const string Strokes = """
         struct Stroke {

@@ -3874,6 +3874,8 @@ public static class SilBuiltins {
         Add("epoch_pin", SilType.Unit);
         Add("epoch_unpin", SilType.Unit);
         Add("epoch_retire", SilType.Unit, SilType.Int);
+        // The global epoch, moved on first if every pinned thread has pinned in it.
+        Add("epoch_advance", SilType.Int);
 
         // Threads (runtime/parallel.c), by handle — made with a name, a stack's
         // size and a priority, named, joined, parked — blocking on a task;
@@ -3883,6 +3885,7 @@ public static class SilBuiltins {
         Add("thread_release", SilType.Unit, SilType.Int);
         Add("thread_current", SilType.Int);
         Add("thread_id", SilType.Int, SilType.Int);
+        Add("thread_index", SilType.Int);
         Add("thread_name", SilType.String, SilType.Int);
         Add("thread_join", SilType.Bool, SilType.Int, SilType.Int);
         Add("thread_ended", SilType.Bool, SilType.Int);

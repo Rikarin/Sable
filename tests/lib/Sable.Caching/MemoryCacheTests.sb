@@ -106,7 +106,7 @@ fn theCachesOwnEntryOptionsAreTheDefault() {
     assertEqual(cache.count, 2)
     assertEqual(cache.size, 4)
     assertEqual(cache.entryOptions.size, 2)
-    expect(cache.eviction == .Lru && cache.name == "")
+    expect(cache.eviction == .WTinyLfu && cache.name == "")
 }
 
 @test
@@ -156,7 +156,7 @@ fn aScanDoesNotCrowdOutWhatIsAskedForOftenUnderWTinyLfu() {
     expect(cache.size <= 100)
 
     // Under LRU, the scan crowds them all out.
-    let lru = watched(Departures(), capacity: 100)
+    let lru = watched(Departures(), capacity: 100, eviction: .Lru)
     for key in 0..<50 {
         lru.set("hot\(key)", key)
         _ = lru.get("hot\(key)")
@@ -167,6 +167,34 @@ fn aScanDoesNotCrowdOutWhatIsAskedForOftenUnderWTinyLfu() {
     }
 
     expect(!lru.contains("hot0"))
+}
+
+@test
+fn aFullWTinyLfuCacheKeepsOutAKeyAskedForLessOftenUntilItIsAskedForMore() {
+    let departures = Departures()
+    let cache = watched(departures, capacity: 2, eviction: .WTinyLfu)
+    cache.set("a", 1)
+    cache.set("b", 2)
+    for _ in 0..<200 {
+        _ = cache.get("a")
+        _ = cache.get("b")
+    }
+
+    cache.set("c", 3)
+    expect(!cache.contains("c"))
+    expect(cache.contains("a") && cache.contains("b"))
+    expect(departures.all.contains("c=3 Capacity"))
+    var round = 0
+    while !cache.contains("c") && round < 2000 {
+        if cache.get("c") == none {
+            cache.set("c", 3)
+        }
+
+        round += 1
+    }
+
+    expect(cache.contains("c"))
+    expect(cache.count == 2)
 }
 
 @test
@@ -286,4 +314,80 @@ fn aMeterCountsRequestsAndEvictions() {
     assertEqual(requests[0].point([KeyValue("cache.request.type", "miss"), KeyValue("cache.name", "small")])!.number, 1.0)
     assertEqual(evictions[0].point([KeyValue("cache.name", "small")])!.number, 1.0)
     reader.shutdown()
+}
+
+// A value that says which key it was set for, on the heap, so that a reader
+// that copied out a value a writer had let go of would find it torn.
+@immutable
+final class Stamped {
+    let key: Int
+    let round: Int
+    let text: String
+
+    init(_ key: Int, _ round: Int) {
+        self.key = key
+        self.round = round
+        text = "key \(key), round \(round), and enough more to be on the heap"
+    }
+
+    var isWhole: Bool => text == "key \(key), round \(round), and enough more to be on the heap"
+}
+
+@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu])
+async fn readersRacingWritersAndEvictionReadOnlyWhatWasSetForTheirKey(_ eviction: CacheEviction) {
+    // Readers take no lock: while they read, writers replace, remove and
+    // clear entries, and evict them for room, and a cache of no capacity
+    // grows its table. Whatever the order, each value read was set for its
+    // key, whole, and the counts add up.
+    let capacities: Int?[>..] = [48, none]
+    for capacity in capacities {
+        let cache = MemoryCache<Int, Stamped>(capacity: capacity, eviction: eviction)
+        let wrong = Atomic(0)
+        let reads = Atomic(0)
+        await withTaskGroup(of: Int.self) { group in
+            for worker in 0..<6 {
+                group.spawn {
+                    var x = worker * 7919 + 1
+                    for round in 0..<4000 {
+                        x = (x * 1103515245 + 12345) % 2147483648
+                        let key = x % 300
+                        if worker < 4 {
+                            _ = reads.add(1)
+                            if let found = cache.get(key) {
+                                if found.key != key || !found.isWhole {
+                                    _ = wrong.add(1)
+                                }
+                            } else {
+                                cache.set(key, Stamped(key, round))
+                            }
+                        } else if worker == 4 {
+                            cache.set(key, Stamped(key, round))
+                        } else if round % 500 == 499 {
+                            cache.clear()
+                        } else {
+                            _ = cache.remove(key)
+                        }
+                    }
+
+                    return 0
+                }
+            }
+
+            await group.waitForAll()
+        }
+
+        assertEqual(wrong.load(), 0)
+        let statistics = cache.statistics
+        assertEqual(statistics.hits + statistics.misses, reads.load())
+        expect(statistics.size <= (capacity ?? Int.max))
+        var held = 0
+        for key in 0..<300 {
+            if let found = cache.get(key) {
+                expect(found.key == key && found.isWhole)
+                held += 1
+            }
+        }
+
+        assertEqual(held, cache.count)
+    }
 }

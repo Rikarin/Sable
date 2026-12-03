@@ -243,6 +243,13 @@ int64_t sable_thread_current(void) {
     return (intptr_t)os_thread_current();
 }
 
+// How many of the runtime's threads were made before the calling one: a
+// number of its own, small, for what threads count apart (MemoryCache's
+// hits and misses), with no reference to release.
+int64_t sable_thread_index(void) {
+    return current_thread()->index;
+}
+
 int64_t sable_thread_id(int64_t thread) {
     return ((OsThread *)(intptr_t)thread)->id;
 }

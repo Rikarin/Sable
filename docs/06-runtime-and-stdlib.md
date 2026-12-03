@@ -3367,21 +3367,32 @@ collection 2.3 times it: .NET compiles a graph's code as it runs.
 
 - **`MemoryCache<Key, Value>`** keeps values by key, for a time
   (`CacheEntryOptions`: `expiresAfter`, `sliding`, `size`), and as many as
-  its `capacity` holds, their sizes together. A full cache lets go of the
-  entry used least lately (`.Lru`), or, by `.WTinyLfu`, admits a new entry
-  past a small window only if a count-min sketch says it is asked for more
-  often than the one it would crowd out, so that a scan does not empty it.
+  its `capacity` holds, their sizes together. By `.WTinyLfu`, the default
+  as in Caffeine, a full cache lets a new key in only if a count-min sketch
+  says it is asked for more often than the one it would crowd out
+  (Ristretto's door; .NET's keeps out whatever does not fit), and then past
+  a small window by the same test, so that a scan does not empty it; the
+  sketch counts one read or write in sixteen. By `.Lru`, it lets go of the
+  entry used least lately.
   `onEvicted` is told of each entry that leaves and why (`EvictionReason`),
   outside the lock. `getOrCreate(key) { … }` makes what is missing once,
   however many tasks ask at a time: they wait for one `Promise`, and what it
   throws they all throw. Time is a `Clock`'s, so a `TestClock` expires
   entries in a test. `statistics` are .NET's `MemoryCacheStatistics`; with a
   `Meter`, `cache.requests` (hit, miss) and `cache.evictions` are counted.
-  A large cache is in parts, each of a share of the keys and the capacity,
-  with a lock. In the room on the lock's cache line are the part's store,
-  an object moved out and back with no retain, and its hits and misses; an
-  entry's fields are together. So a call writes what it must and little
-  else, where other cores read it next.
+  A read takes no lock, as .NET's does: an entry is a node of raw memory
+  whose key and value do not change once it is in its part's table, an
+  open-addressed one of the nodes' addresses. A reader pins its thread
+  (`Runtime.epochPin`), finds the node, copies the value out and marks the
+  node as read; LRU is CLOCK's, the entry set least lately going unless it
+  was read since. Writers set, remove and evict under the part's lock (a
+  large cache is in parts, each of a share of the keys and the capacity),
+  put a new node in the old one's place, and keep what they took out until
+  the runtime's epoch has moved on twice (`Runtime.epochAdvance`), when no
+  reader can still be copying from it, and then reuse it for a new entry.
+  A write touches the entries it sets and evicts, a slot of the table and
+  of the ring, and its part's words on one cache line; reads count their
+  hits and misses on their thread's line (`Runtime.threadIndex`).
 - **`DistributedCache`** is bytes by string keys, with the same options:
   `MemoryDistributedCache` in the process, a network backend a package of
   its own.
@@ -3393,10 +3404,12 @@ collection 2.3 times it: .NET compiles a graph's code as it runs.
 - **`ServiceCollection`**: `addDistributedMemoryCache`, `addHybridCache`.
 
 Over `benchmarks/library/memory-cache` (four tasks, a million reads of
-8192 keys from a cache of 4096), it takes 1.25 times .NET's processor time,
-and a fiftieth of its memory. Four threads take each call 2.5 times as long
-as one does, the cache lines of the parts passing between their cores;
-.NET's reads take no lock.
+8192 keys from a cache of 4096), W-TinyLFU finds half its reads, as .NET's
+cache does, and keeps out the rest at the door without a lock's worth of
+writes. That benchmark's keys come round in a cycle twice the cache's
+size, which an LRU cache keeps none of: under `.Lru` each read misses and
+each set evicts, and it takes 1.3 times .NET's processor time. Reads alone
+scale: four tasks read a million entries in 11 ms.
 
 ### Validation
 

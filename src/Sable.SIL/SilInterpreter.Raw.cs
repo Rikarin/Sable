@@ -420,6 +420,9 @@ public sealed partial class SilInterpreter {
     /// <summary>Blocks retired, and freed of them (Runtime.memoryStatistic 10 and 11).</summary>
     long _blocksRetired, _blocksReclaimed;
 
+    /// <summary>The global epoch, as Runtime.epochAdvance moves it on.</summary>
+    long _epoch;
+
     /// <summary>
     ///     An epoch, interpreted: one thread runs every task, so a block
     ///     retired while it is pinned is freed as it unpins, when no pinned
@@ -457,6 +460,14 @@ public sealed partial class SilInterpreter {
                 }
 
                 return null;
+
+            case "epoch_advance":
+                // No thread but this one can be pinned: unpinned, it moves on.
+                if (_epochDepth == 0) {
+                    _epoch++;
+                }
+
+                return _epoch;
 
             default:
                 throw new InvalidOperationException($"unknown builtin {builtin.Name}");

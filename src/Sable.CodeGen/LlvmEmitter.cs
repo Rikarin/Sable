@@ -871,6 +871,7 @@ public sealed partial class LlvmEmitter {
                                 declare void @sable_thread_release(i64)
                                 declare i64 @sable_thread_current()
                                 declare i64 @sable_thread_id(i64)
+                                declare i64 @sable_thread_index()
                                 declare ptr @sable_thread_name(i64)
                                 declare zeroext i1 @sable_thread_join(i64, i64)
                                 declare zeroext i1 @sable_thread_ended(i64)
@@ -942,6 +943,7 @@ public sealed partial class LlvmEmitter {
                                 declare void @sable_epoch_pin()
                                 declare void @sable_epoch_unpin()
                                 declare void @sable_epoch_retire(ptr)
+                                declare i64 @sable_epoch_advance()
                                 declare void @sable_waitlist_free(ptr)
                                 declare void @sable_waitlist_wake(ptr)
                                 declare void @sable_waitlist_wake_one(ptr)
@@ -5781,6 +5783,10 @@ public sealed partial class LlvmEmitter {
 
                 case "epoch_retire":
                     Line($"call void @sable_epoch_retire(ptr {RawAddress(operands[0])})");
+                    return;
+
+                case "epoch_advance":
+                    Line($"{Result()} = call i64 @sable_epoch_advance()");
                     return;
 
                 case "rwlock_read": {

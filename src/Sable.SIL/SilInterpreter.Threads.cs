@@ -99,6 +99,9 @@ public sealed partial class SilInterpreter {
             case "thread_id":
                 return operands[0];
 
+            case "thread_index":
+                return CurrentThread.Id;
+
             case "thread_name":
                 return Allocate(new HeapString(_threads[(long)operands[0]!].Name));
 

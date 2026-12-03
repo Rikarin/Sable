@@ -1,0 +1,180 @@
+module Sable.Audio
+
+import Sable.Crypto
+
+/// What a FLAC stream says of itself in its STREAMINFO block (RFC 9639
+/// §8.2): FlacFile's `streamInfo`, read before any frame is decoded.
+///
+/// ```sable
+/// fn describe(_ info: FlacStreamInfo) -> String {
+///     let length = info.totalFrames == 0 ? "of unknown length" : "of \(info.totalFrames) frames"
+///     return "\(info.channels) channels of \(info.bitsPerSample) bits at \(info.sampleRate), \(length)"
+/// }
+/// ```
+public struct FlacStreamInfo {
+    /// The fewest and most samples a block of the stream has, each channel.
+    public let minimumBlockSize: Int
+    public let maximumBlockSize: Int
+
+    /// The fewest and most bytes a frame has; 0 where the encoder did not
+    /// say.
+    public let minimumFrameSize: Int
+    public let maximumFrameSize: Int
+
+    /// Frames a second.
+    public let sampleRate: Int
+
+    /// From 1 to 8.
+    public let channels: Int
+
+    /// From 4 to 32.
+    public let bitsPerSample: Int
+
+    /// How many frames of samples there are in all; 0 where it is not known.
+    public let totalFrames: Int
+
+    /// The MD5 of the samples, little-endian in whole bytes, interleaved;
+    /// all zeros where the encoder did not work it out.
+    public let md5: U8[>..]
+}
+
+/// A FLAC file (RFC 9639): its STREAMINFO read, and its frames decoded,
+/// every one checked by its CRCs and the whole by the MD5 the encoder
+/// wrote. Every subframe (constant, verbatim, fixed and LPC), every
+/// channel decorrelation, wasted bits, fixed and variable block sizes and
+/// up to 32 bits a sample; the metadata blocks other than STREAMINFO are
+/// passed over. Ogg FLAC is not read.
+///
+/// ```sable
+/// // A stream of one block of sixteen 16-bit samples, all 1000: STREAMINFO
+/// // (its MD5 left out), then a frame of one constant subframe.
+/// let bytes: U8[>..] = [
+///     0x66, 0x4C, 0x61, 0x43, 0x80, 0x00, 0x00, 0x22, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+///     0x01, 0xF4, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+///     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xF8, 0x64, 0x08, 0x00, 0x0F, 0xCE, 0x00, 0x03, 0xE8, 0x06, 0xF5,
+/// ]
+/// let file = try! FlacFile(parsing: bytes)
+/// assert(file.streamInfo.sampleRate == 8000 && file.streamInfo.bitsPerSample == 16)
+/// let samples = try! file.decode()
+/// assert(samples.frameCount == 16 && samples.samples.allSatisfy { $0 == 1000 })
+/// ```
+public struct FlacFile {
+    /// What the stream says of itself.
+    public let streamInfo: FlacStreamInfo
+
+    // The bytes, and where the first frame starts.
+    let bytes: U8[:]
+    let firstFrame: Int
+
+    /// The stream in the bytes: its marker and metadata read.
+    public init(parsing bytes: U8[:]) throws(AudioError) {
+        if bytes.count < 8 {
+            throw AudioError.Truncated
+        }
+
+        if !(bytes[0] == 0x66 && bytes[1] == 0x4C && bytes[2] == 0x61 && bytes[3] == 0x43) {
+            throw AudioError.Corrupt("no fLaC marker")
+        }
+
+        // STREAMINFO first, then any other blocks, the last marked so.
+        if (bytes[4] & 0x7F) != 0 {
+            throw AudioError.Corrupt("the first metadata block is not STREAMINFO")
+        }
+
+        var at = 4
+        var last = false
+        var found: FlacStreamInfo? = none
+        while !last {
+            if at + 4 > bytes.count {
+                throw AudioError.Truncated
+            }
+
+            last = (bytes[at] & 0x80) != 0
+            let kind = Int(bytes[at] & 0x7F)
+            let length = Int(bytes[at + 1]) << 16 | Int(bytes[at + 2]) << 8 | Int(bytes[at + 3])
+            let body = at + 4
+            if body + length > bytes.count {
+                throw AudioError.Truncated
+            }
+
+            if at == 4 {
+                found = try FlacFile.streamInfo(bytes[body..<body + length])
+            } else if kind == 0 {
+                throw AudioError.Corrupt("a second STREAMINFO block")
+            } else if kind == 127 {
+                throw AudioError.Corrupt("a metadata block of the forbidden type 127")
+            }
+
+            at = body + length
+        }
+
+        streamInfo = found!
+        self.bytes = bytes
+        firstFrame = at
+    }
+
+    static fn streamInfo(_ b: U8[:]) throws(AudioError) -> FlacStreamInfo {
+        if b.count != 34 {
+            throw AudioError.Corrupt("a STREAMINFO block of \(b.count) bytes")
+        }
+
+        let packed = b.readU64(at: 10, endian: .Big)
+        let info = FlacStreamInfo(
+            minimumBlockSize: Int(b.readU16(at: 0, endian: .Big)),
+            maximumBlockSize: Int(b.readU16(at: 2, endian: .Big)),
+            minimumFrameSize: Int(b[4]) << 16 | Int(b[5]) << 8 | Int(b[6]),
+            maximumFrameSize: Int(b[7]) << 16 | Int(b[8]) << 8 | Int(b[9]),
+            sampleRate: Int(packed >> 44),
+            channels: Int((packed >> 41) & 7) + 1,
+            bitsPerSample: Int((packed >> 36) & 31) + 1,
+            totalFrames: Int(packed & 0xF_FFFF_FFFF),
+            md5: b[18..<34].toArray(),
+        )
+        if info.maximumBlockSize < 16 || info.minimumBlockSize < 16 || info.minimumBlockSize > info.maximumBlockSize {
+            throw AudioError.Corrupt("blocks of \(info.minimumBlockSize) to \(info.maximumBlockSize) samples")
+        }
+
+        if info.sampleRate == 0 || info.bitsPerSample < 4 {
+            throw AudioError.Corrupt("\(info.bitsPerSample) bits a sample at \(info.sampleRate) frames a second")
+        }
+
+        return info
+    }
+
+    /// Every sample, exactly. A frame whose CRC is wrong, a stream whose
+    /// samples are not those its MD5 is of, or one whose frames disagree
+    /// with its STREAMINFO, throws AudioError.Corrupt.
+    public fn decode() throws(AudioError) -> SampleBuffer {
+        var decoder = FlacDecoder(streamInfo)
+        var target: I32[>..] = []
+        if streamInfo.totalFrames > 0 {
+            target.reserveCapacity(streamInfo.totalFrames * streamInfo.channels)
+        }
+
+        var md5 = Insecure.Md5()
+        let checked = streamInfo.md5.contains { $0 != 0 }
+        var at = firstFrame
+        while at < bytes.count {
+            if streamInfo.totalFrames > 0 && target.count == streamInfo.totalFrames * streamInfo.channels {
+                break
+            }
+
+            let start = target.count
+            at = try decoder.frame(bytes, at: at, into: &target)
+            if checked {
+                decoder.hash(target[start..<target.count], into: &md5)
+            }
+        }
+
+        let frames = target.count / streamInfo.channels
+        if streamInfo.totalFrames > 0 && frames != streamInfo.totalFrames {
+            throw AudioError.Corrupt("\(frames) frames of samples where STREAMINFO says \(streamInfo.totalFrames)")
+        }
+
+        if checked && md5.finalize().bytes != streamInfo.md5 {
+            throw AudioError.Corrupt("the samples are not those the stream's MD5 is of")
+        }
+
+        return SampleBuffer(samples: target, channels: streamInfo.channels, sampleRate: streamInfo.sampleRate, bitsPerSample: streamInfo.bitsPerSample)
+    }
+}

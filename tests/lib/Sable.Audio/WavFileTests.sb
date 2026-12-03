@@ -1,0 +1,123 @@
+module WavFileTests
+
+// WavFile (Sable.Audio): every sample format written and read back, the
+// chunks a file may have besides, files written as they were recorded, and
+// what is not a WAV file refused for what is wrong.
+
+import Sable.Audio
+import Sable.Testing
+
+fn ramp(_ depth: Int, channels: Int, frames: Int) -> SampleBuffer {
+    let most = (Int(1) << (depth - 1)) - 1
+    var target: I32[>..] = []
+    for i in 0..<frames * channels {
+        target.append(I32((i * 7919 + i * i) % (2 * most + 2) - most - 1))
+    }
+
+    return SampleBuffer(samples: target, channels: channels, sampleRate: 22050, bitsPerSample: depth)
+}
+
+@test(arguments: [8, 16, 24, 32])
+fn integerSamplesComeBackExactly(_ depth: Int) {
+    for channels in [1, 2, 6] {
+        let buffer = ramp(depth, channels: channels, frames: 33)
+        let bytes = WavFile.encode(buffer)
+        let file = try! WavFile(parsing: bytes)
+        expect(!file.isFloat && file.bitsPerSample == depth && file.channels == channels && file.sampleRate == 22050)
+        assertEqual(file.frameCount, 33)
+        expect(try! file.samples() == buffer)
+        // 6 channels are WAVE_FORMAT_EXTENSIBLE's: a fmt chunk of 40 bytes.
+        assertEqual(bytes.count, (channels > 2 ? 68 : 44) + 33 * channels * depth / 8 + (33 * channels * depth / 8) % 2)
+    }
+}
+
+@test
+fn samplesOfOddBitsAreWrittenInWholeBytes() {
+    let twelve = SampleBuffer(samples: [-2048, 2047, 5], channels: 1, sampleRate: 8000, bitsPerSample: 12)
+    let file = try! WavFile(parsing: WavFile.encode(twelve))
+    assertEqual(file.bitsPerSample, 16)
+    expect(try! file.samples().samples == [-2048, 2047, 5])
+}
+
+@test
+fn floatsComeBack() {
+    let buffer = AudioBuffer(samples: [0, 0.5, -1, 1, 0.25, -0.125], channels: 3, sampleRate: 48000)
+    let file = try! WavFile(parsing: WavFile.encode(buffer))
+    expect(file.isFloat && file.bitsPerSample == 32)
+    expect(file.floats() == buffer)
+    expectThrows(AudioError.Unsupported("a float WAV has no integer samples: floats() reads it")) { _ = try file.samples() }
+}
+
+@test
+fn integersAreReadAsFloats() {
+    let file = try! WavFile(parsing: WavFile.encode(SampleBuffer(samples: [-128, 0, 64, 127], channels: 1, sampleRate: 8000, bitsPerSample: 8)))
+    expect(file.floats().samples == [-1, 0, 0.5, 127.0 / 128.0])
+}
+
+// A file as another program might write it: a fmt chunk of the format and
+// size given, chunks before and after it, and the data.
+fn file(tag: U16, channels: U16, bits: U16, fmtBytes: Int = 16, subformat: U16 = 0, data: U8[>..], dataSize: Int? = none) -> U8[>..] {
+    var target: U8[>..] = [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]
+    // A LIST chunk of an odd size, padded.
+    target.append(contentsOf: [0x4C, 0x49, 0x53, 0x54, 3, 0, 0, 0, 1, 2, 3, 0])
+    target.append(contentsOf: [0x66, 0x6D, 0x74, 0x20, U8(fmtBytes), 0, 0, 0])
+    let align = Int(channels) * Int(bits) / 8
+    var fmt: U8[>..] = [U8(tag & 0xFF), U8(tag >> 8), U8(channels), 0, 0x40, 0x1F, 0, 0]
+    fmt.append(contentsOf: [U8((8000 * align) & 0xFF), U8(((8000 * align) >> 8) & 0xFF), U8((8000 * align) >> 16), 0, U8(align), 0, U8(bits), 0])
+    while fmt.count < fmtBytes {
+        fmt.append(0)
+    }
+
+    if fmtBytes >= 40 {
+        fmt[24] = U8(subformat)
+    }
+
+    target.append(contentsOf: fmt)
+    let size = dataSize ?? data.count
+    target.append(contentsOf: [0x64, 0x61, 0x74, 0x61, U8(size & 0xFF), U8((size >> 8) & 0xFF), U8((size >> 16) & 0xFF), U8((size >> 24) & 0xFF)])
+    target.append(contentsOf: data)
+    return target
+}
+
+@test
+fn chunksBesidesAndAnExtensibleFormatAreRead() {
+    let plain = try! WavFile(parsing: file(tag: 1, channels: 1, bits: 16, data: [0x01, 0x00, 0xFF, 0xFF]))
+    expect(try! plain.samples().samples == [1, -1])
+    assertEqual(plain.sampleRate, 8000)
+    let extensible = try! WavFile(parsing: file(tag: 0xFFFE, channels: 1, bits: 32, fmtBytes: 40, subformat: 3, data: [0x00, 0x00, 0x80, 0x3F]))
+    expect(extensible.isFloat && extensible.floats().samples == [1])
+    let doubles = try! WavFile(parsing: file(tag: 3, channels: 1, bits: 64, fmtBytes: 18, data: [0, 0, 0, 0, 0, 0, 0xE0, 0xBF]))
+    expect(doubles.floats().samples == [-0.5])
+}
+
+@test
+fn aDataChunkLongerThanTheFileIsWhatFollows() {
+    // Two whole frames of 24-bit stereo and part of a third.
+    let bytes = file(tag: 1, channels: 2, bits: 24, data: [1, 0, 0, 2, 0, 0, 3, 0, 0, 0xFF, 0xFF, 0xFF, 9, 9], dataSize: 0x7FFF_FFFF)
+    let wav = try! WavFile(parsing: bytes)
+    assertEqual(wav.frameCount, 2)
+    expect(try! wav.samples().samples == [1, 2, 3, -1])
+}
+
+@test
+fn whatIsNotAWavFileIsRefused() {
+    expectThrows(AudioError.Truncated) { _ = try WavFile(parsing: [0x52, 0x49, 0x46, 0x46]) }
+    expectThrows(AudioError.Corrupt("no RIFF header")) { _ = try WavFile(parsing: U8[>..](repeating: 0, count: 12)) }
+    expectThrows(AudioError.Corrupt("a RIFF file that is not WAVE")) { _ = try WavFile(parsing: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x41, 0x56, 0x49, 0x20]) }
+    expectThrows(AudioError.Corrupt("no fmt chunk")) { _ = try WavFile(parsing: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]) }
+    let good = file(tag: 1, channels: 1, bits: 16, data: [0, 0])
+    expectThrows(AudioError.Corrupt("no data chunk")) { _ = try WavFile(parsing: good[0..<48]) }
+    expectThrows(AudioError.Truncated) { _ = try WavFile(parsing: good[0..<40]) }
+    expectThrows(AudioError.Corrupt("a data chunk before the fmt chunk")) {
+        _ = try WavFile(parsing: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x41, 0x56, 0x45, 0x64, 0x61, 0x74, 0x61, 0, 0, 0, 0])
+    }
+    expectThrows(AudioError.Corrupt("a fmt chunk of 14 bytes")) { _ = try WavFile(parsing: file(tag: 1, channels: 1, bits: 16, fmtBytes: 14, data: [])) }
+    expectThrows(AudioError.Corrupt("an extensible fmt chunk of 18 bytes")) { _ = try WavFile(parsing: file(tag: 0xFFFE, channels: 1, bits: 16, fmtBytes: 18, data: [])) }
+    expectThrows(AudioError.Unsupported("WAV format 2: only integer PCM (1) and IEEE float (3) are decoded")) { _ = try WavFile(parsing: file(tag: 2, channels: 1, bits: 4, data: [])) }
+    expectThrows(AudioError.Unsupported("12-bit integer samples")) { _ = try WavFile(parsing: file(tag: 1, channels: 1, bits: 12, data: [])) }
+    expectThrows(AudioError.Unsupported("16-bit float samples")) { _ = try WavFile(parsing: file(tag: 3, channels: 1, bits: 16, data: [])) }
+    expectThrows(AudioError.Corrupt("0 channels at 8000 frames a second")) { _ = try WavFile(parsing: file(tag: 1, channels: 0, bits: 16, data: [])) }
+    var badAlign = file(tag: 1, channels: 2, bits: 16, data: [])
+    badAlign[44] = 2
+    expectThrows(AudioError.Corrupt("frames of 2 bytes for 2 channels of 16 bits")) { _ = try WavFile(parsing: badAlign) }
+}

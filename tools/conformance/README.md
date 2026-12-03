@@ -27,6 +27,7 @@ python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
+python3 -I tools/conformance/audio/run.py data/flac-test-files/subset
 ```
 
 A script builds the Sable program beside it (`answer.sb`, `stream.sb`), which
@@ -476,3 +477,17 @@ clang++ -O2 -std=c++14 -w -Iinclude -Itools src/*.cpp src/RNGs/*.cpp src/RNGs/ot
 On ARM it includes an x86 header for `__rdtsc`, which only names a seed here:
 give it an `x86intrin.h` with a function of that name in a directory of its own,
 first among the `-I`s.
+
+## audio: the IETF CELLAR FLAC decoder testbench
+
+`data/flac-test-files/`, https://github.com/ietf-wg-cellar/flac-test-files: the
+FLAC decoder testbench of the working group that wrote RFC 9639 (CC0). Its
+`subset/` directory has a file for each block size, predictor, residual
+coding, channel layout, sample size, rate and metadata block the format's
+subset allows. Each is decoded, every frame's CRCs and the samples' MD5
+checked against STREAMINFO's by the decoder; the answer gives the samples'
+MD5 again, worked out apart from it, the rate, channels, bits a sample and
+frames, and whether the samples come back the same through a WAV file, all
+held to the STREAMINFO the script reads itself. The files of the subset over
+5 MB were not tried when the suite was written, nor the `uncommon/` and
+`faulty/` directories.

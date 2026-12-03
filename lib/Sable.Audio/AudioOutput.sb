@@ -1,0 +1,119 @@
+module Sable.Audio
+
+/// The system's default output device, played to as a stream of float
+/// frames: WASAPI on Windows, Audio Queue Services on macOS and iOS, ALSA
+/// on Linux (libasound, loaded as the program runs). Under WASI, on
+/// Android, and in the interpreter there is none: opening one throws
+/// AudioError.Unsupported.
+///
+/// `write` queues frames in a ring the device's own thread reads from,
+/// waiting while the ring is full; that thread neither allocates nor
+/// locks, and plays silence when the ring runs dry. The system converts
+/// the rate and channels to the device's where they differ. Samples past
+/// -1 and 1 are clipped.
+///
+/// ```sable
+/// do {
+///     let output = try AudioOutput(sampleRate: 48000, channels: 2)
+///     output.write(AudioBuffer(silence: 480, channels: 2, sampleRate: 48000).samples)
+///     output.drain()
+///     output.close()
+/// } catch {
+///     // No device here, or no audio at all.
+/// }
+/// ```
+public final class AudioOutput {
+    /// Frames a second.
+    public let sampleRate: Int
+
+    /// How many channels each frame has.
+    public let channels: Int
+
+    // The runtime's output; 0 once closed.
+    var handle: Int
+
+    /// Opens the default output for frames of so many channels at a rate,
+    /// with room in the ring for `bufferFrames` of them (a fifth of a second
+    /// unless told).
+    public init(sampleRate: Int = 48000, channels: Int = 2, bufferFrames: Int = 0) throws(AudioError) {
+        precondition(sampleRate > 0 && channels > 0 && channels <= 8, "AudioOutput: \(channels) channels at \(sampleRate)")
+        precondition(bufferFrames >= 0, "AudioOutput: room for \(bufferFrames) frames")
+        let opened = audioOutputOpen(sampleRate, channels, bufferFrames > 0 ? bufferFrames : sampleRate / 5)
+        if opened == -1 {
+            throw AudioError.Unsupported("this system has no audio output this library drives")
+        } else if opened == -2 {
+            throw AudioError.NoDevice
+        } else if opened <= 0 {
+            throw AudioError.DeviceFailed("the system's status \(audioLastStatus())")
+        }
+
+        self.sampleRate = sampleRate
+        self.channels = channels
+        handle = opened
+    }
+
+    deinit {
+        close()
+    }
+
+    /// Queues the frames to be played, waiting while there is no room for
+    /// them. Their count is a multiple of the channels'.
+    public fn write(_ samples: F32[:]) {
+        precondition(handle != 0, "AudioOutput.write: the output is closed")
+        precondition(samples.count % channels == 0, "AudioOutput.write: \(samples.count) samples are not frames of \(channels)")
+        if samples.count == 0 {
+            return
+        }
+
+        let output = handle
+        let frames = samples.count / channels
+        samples.withPointer { (at: RawPtr<F32>) in
+            audioOutputWrite(output, at.address, frames)
+        }
+    }
+
+    /// How many frames are queued and not yet handed to the device.
+    public var queuedFrames: Int => handle == 0 ? 0 : audioOutputQueued(handle)
+
+    /// How many frames have been handed to the device, silence for a ring
+    /// run dry not among them.
+    public var playedFrames: Int => handle == 0 ? 0 : audioOutputPlayed(handle)
+
+    /// Waits until every frame queued has been handed to the device, or
+    /// the device has stopped.
+    public fn drain() {
+        if handle != 0 {
+            audioOutputDrain(handle)
+        }
+    }
+
+    /// Stops the device, dropping what is queued. Closing again does
+    /// nothing.
+    public fn close() {
+        if handle != 0 {
+            audioOutputClose(handle)
+            handle = 0
+        }
+    }
+}
+
+@builtin("audio_output_open")
+fn audioOutputOpen(_ rate: Int, _ channels: Int, _ frames: Int) -> Int
+
+@builtin("audio_last_status")
+fn audioLastStatus() -> Int
+
+@builtin("audio_output_write")
+fn audioOutputWrite(_ output: Int, _ samples: Int, _ frames: Int)
+
+@builtin("audio_output_queued")
+fn audioOutputQueued(_ output: Int) -> Int
+
+@builtin("audio_output_played")
+fn audioOutputPlayed(_ output: Int) -> Int
+
+@builtin("audio_output_drain")
+fn audioOutputDrain(_ output: Int)
+
+@builtin("audio_output_close")
+fn audioOutputClose(_ output: Int)

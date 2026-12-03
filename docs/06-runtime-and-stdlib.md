@@ -1166,6 +1166,10 @@ Sable.Collections.Archetypes
                     ColumnLayout (columns of run-time types in 16 KB
                     blocks), ColumnBlock (typed columns, versions, rows
                     moved between layouts), ColumnStore, CommandBuffer
+Sable.Audio         audio (below): WavFile, FlacFile (RFC 9639, checked
+                    by its CRCs and MD5), SampleBuffer AudioBuffer,
+                    resampling, AudioMixer, AudioOutput (WASAPI, Audio
+                    Queue Services, ALSA)
 Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     (UTF-8 sixteen bytes a step) and transcoded a chunk at
                     a time (OperationStatus, Utf8Decoder, Utf16Decoder);
@@ -2027,6 +2031,55 @@ module has the bytes.
 - **As fast as Vixen's.** `benchmarks/library/archetype-iterate` moves a
   million entities' positions by their velocities, `(inout Position,
   Velocity)`, in the time of Vixen's span loop over its chunks in .NET.
+
+### Audio
+
+`Sable.Audio` (issue #323) decodes lossless audio, mixes and resamples it,
+and plays it to the system's default device. It is an extension module, not
+a package: everything in it is the standard library's own, Sable and the
+runtime's C, with no codec library bound.
+
+- **Decided: lossless here, the lossy codecs later.** The issue's owner
+  meant audio for a package binding libvorbis and libopus from C; the
+  library binds no third-party code, so this module has what needs none —
+  WAV and FLAC, the mixer, resampling and the device — and Vorbis, Opus and
+  MP3 are not decoded. Vorbis and Opus, written in Sable or bound in a
+  package of their own, are what is left of the issue; so is capture.
+- **WAV.** `WavFile(parsing:)` reads RIFF WAVE: integer PCM of 8, 16, 24 and
+  32 bits and IEEE floats of 32 and 64, plain or WAVE_FORMAT_EXTENSIBLE,
+  other chunks passed over, a `data` chunk longer than the file (as a
+  recorder leaves it) cut to what is there. `samples()` gives the integers
+  exactly, `floats()` any of them as floats; `WavFile.encode` writes either.
+- **FLAC.** `FlacFile(parsing:)` reads STREAMINFO and `decode()` every frame:
+  constant, verbatim, fixed and LPC subframes, Rice and Rice2 partitions with
+  escapes, the three stereo decorrelations, wasted bits, fixed and variable
+  block sizes, up to 8 channels and 32 bits a sample. Every frame's CRC-8
+  and CRC-16 are checked, and the samples' MD5 against STREAMINFO's, so a
+  stream that decodes is bit-exact. The IETF CELLAR testbench's subset (54
+  files, tools/conformance/audio) all decode with their MD5s matching.
+  Ogg FLAC is not read; nothing is encoded but WAV.
+- **Buffers.** `SampleBuffer` is integer PCM as a lossless file holds it,
+  `AudioBuffer` floats from -1 to 1, both interleaved; `toFloats()` and
+  `toSamples(bitsPerSample:)` convert, rounding to even and holding to the
+  range. `AudioBuffer.tone` makes a sine.
+- **Resampling.** `resampled(to:quality:)` filters by a Blackman-windowed
+  sinc cut off at the lower rate's Nyquist frequency, `quality` zero
+  crossings each side (16 by default), from a table interpolated linearly.
+- **Mixing.** `AudioMixer` adds voices — a sound at a gain, panned by equal
+  power from mono into stereo, looped or not — into a block of frames. Its
+  voices are made up front and `render` allocates nothing, so an audio
+  callback may call it; a voice's id is its slot and generation, so a
+  stopped voice's id never names the next. Same-channel voices are added
+  eight samples a step, `benchmarks/library/audio-mix` in under half .NET's
+  time for the same loop.
+- **Output.** `AudioOutput` opens the default device for float frames and
+  `write` queues them in a ring that the device's side reads without
+  allocating or locking, playing silence when it runs dry: runtime/audio.c,
+  on WASAPI (Windows, ole32 loaded as the program runs, rate and channels
+  converted by the system), Audio Queue Services (macOS and iOS,
+  AudioToolbox loaded) and ALSA (Linux, libasound.so.2 loaded). WASI,
+  Android and the interpreter have none: `AudioError.Unsupported`. A device
+  test skips where the runner has no device.
 
 ### SIMD
 

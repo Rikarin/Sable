@@ -1,0 +1,250 @@
+module Sable.Audio
+
+/// A WAV file (RIFF WAVE): its format and the bytes of its samples, read
+/// in place. Integer PCM of 8, 16, 24 or 32 bits and IEEE floats of 32 or
+/// 64, plain or as WAVE_FORMAT_EXTENSIBLE writes them; chunks other than
+/// `fmt ` and `data` are passed over. `samples()` gives the integers
+/// exactly, `floats()` any of them as floats; `encode` writes one.
+///
+/// ```sable
+/// let tone = SampleBuffer(samples: [0, 1000, -1000, 32767], channels: 2, sampleRate: 44100, bitsPerSample: 16)
+/// let bytes = WavFile.encode(tone)
+/// assert(bytes.count == 44 + 8)
+/// let file = try! WavFile(parsing: bytes)
+/// assert(file.channels == 2 && file.sampleRate == 44100 && !file.isFloat)
+/// assert(try! file.samples() == tone)
+/// ```
+public struct WavFile {
+    /// How many channels each frame has.
+    public let channels: Int
+
+    /// Frames a second.
+    public let sampleRate: Int
+
+    /// The bits each sample takes in the file: 8, 16, 24 or 32 for
+    /// integers, 32 or 64 for floats.
+    public let bitsPerSample: Int
+
+    /// Whether the samples are IEEE floats rather than integers.
+    public let isFloat: Bool
+
+    /// The bytes of the samples, the `data` chunk's, in whole frames.
+    public let data: U8[:]
+
+    /// The file in the bytes: its `fmt ` chunk read and its `data` found.
+    /// A `data` chunk that says it is longer than what follows (as a
+    /// recorder writing as it goes may leave it) is what follows, in whole
+    /// frames.
+    public init(parsing bytes: U8[:]) throws(AudioError) {
+        if bytes.count < 12 {
+            throw AudioError.Truncated
+        }
+
+        if !(bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46) {
+            throw AudioError.Corrupt("no RIFF header")
+        }
+
+        if !(bytes[8] == 0x57 && bytes[9] == 0x41 && bytes[10] == 0x56 && bytes[11] == 0x45) {
+            throw AudioError.Corrupt("a RIFF file that is not WAVE")
+        }
+
+        var format: (tag: Int, channels: Int, rate: Int, align: Int, bits: Int)? = none
+        var at = 12
+        while at + 8 <= bytes.count {
+            let id = bytes.readU32(at: at, endian: .Big)
+            let size = Int(bytes.readU32(at: at + 4, endian: .Little))
+            let body = at + 8
+            if id == 0x666D_7420 {
+                // "fmt "
+                if size < 16 || body + size > bytes.count {
+                    throw size < 16 ? AudioError.Corrupt("a fmt chunk of \(size) bytes") : AudioError.Truncated
+                }
+
+                var tag = Int(bytes.readU16(at: body, endian: .Little))
+                if tag == 0xFFFE {
+                    if size < 40 {
+                        throw AudioError.Corrupt("an extensible fmt chunk of \(size) bytes")
+                    }
+
+                    // The subformat's GUID begins with the plain tag.
+                    tag = Int(bytes.readU16(at: body + 24, endian: .Little))
+                }
+
+                format = (
+                    tag: tag,
+                    channels: Int(bytes.readU16(at: body + 2, endian: .Little)),
+                    rate: Int(bytes.readU32(at: body + 4, endian: .Little)),
+                    align: Int(bytes.readU16(at: body + 12, endian: .Little)),
+                    bits: Int(bytes.readU16(at: body + 14, endian: .Little)),
+                )
+            } else if id == 0x6461_7461 {
+                // "data"
+                guard let f = format else {
+                    throw AudioError.Corrupt("a data chunk before the fmt chunk")
+                }
+
+                let (bits, float) = try WavFile.check(f.tag, f.channels, f.rate, f.align, f.bits)
+                let available = (bytes.count - body).min(other: size)
+                let whole = available - available % f.align
+                channels = f.channels
+                sampleRate = f.rate
+                bitsPerSample = bits
+                isFloat = float
+                data = bytes[body..<body + whole]
+                return
+            }
+
+            at = body + size + (size & 1)
+        }
+
+        throw format == none ? AudioError.Corrupt("no fmt chunk") : AudioError.Corrupt("no data chunk")
+    }
+
+    // The format's bits and whether it is float, or why it is not one read.
+    static fn check(_ tag: Int, _ channels: Int, _ rate: Int, _ align: Int, _ bits: Int) throws(AudioError) -> (Int, Bool) {
+        if tag != 1 && tag != 3 {
+            throw AudioError.Unsupported("WAV format \(tag): only integer PCM (1) and IEEE float (3) are decoded")
+        }
+
+        if channels == 0 || rate == 0 {
+            throw AudioError.Corrupt("\(channels) channels at \(rate) frames a second")
+        }
+
+        let float = tag == 3
+        let fits = float ? bits == 32 || bits == 64 : bits == 8 || bits == 16 || bits == 24 || bits == 32
+        if !fits {
+            throw AudioError.Unsupported("\(bits)-bit \(float ? "float" : "integer") samples")
+        }
+
+        if align != channels * bits / 8 {
+            throw AudioError.Corrupt("frames of \(align) bytes for \(channels) channels of \(bits) bits")
+        }
+
+        return (bits, float)
+    }
+
+    /// How many frames there are.
+    public var frameCount: Int => data.count / (channels * bitsPerSample / 8)
+
+    /// The integer samples, exactly; 8-bit samples, which a WAV keeps
+    /// unsigned, made signed. A float file has none: AudioError.Unsupported.
+    public fn samples() throws(AudioError) -> SampleBuffer {
+        if isFloat {
+            throw AudioError.Unsupported("a float WAV has no integer samples: floats() reads it")
+        }
+
+        let width = bitsPerSample / 8
+        let count = data.count / width
+        var target = I32[>..](repeating: 0, count: count)
+        if width == 1 {
+            for i in 0..<count {
+                target[i] = I32(data[i]) - 128
+            }
+        } else if width == 2 {
+            for i in 0..<count {
+                target[i] = I32(data.readI16(at: i * 2, endian: .Little))
+            }
+        } else if width == 3 {
+            for i in 0..<count {
+                let at = i * 3
+                let raw = U32(data[at]) | U32(data[at + 1]) << 8 | U32(data[at + 2]) << 16
+                target[i] = ((raw << 8) unchecked as I32) >> 8
+            }
+        } else {
+            for i in 0..<count {
+                target[i] = data.readI32(at: i * 4, endian: .Little)
+            }
+        }
+
+        return SampleBuffer(samples: target, channels: channels, sampleRate: sampleRate, bitsPerSample: bitsPerSample)
+    }
+
+    /// The samples as floats from -1 to 1: a float file's as they are
+    /// (a 64-bit one rounded to F32), an integer file's as
+    /// SampleBuffer.toFloats makes them.
+    public fn floats() -> AudioBuffer {
+        if !isFloat {
+            return try! samples().toFloats()
+        }
+
+        let width = bitsPerSample / 8
+        let count = data.count / width
+        var target = F32[>..](repeating: 0, count: count)
+        for i in 0..<count {
+            target[i] = width == 4 ? data.readF32(at: i * 4, endian: .Little) : F32(data.readF64(at: i * 8, endian: .Little))
+        }
+
+        return AudioBuffer(samples: target, channels: channels, sampleRate: sampleRate)
+    }
+
+    /// A WAV file of the integer samples: PCM of 8, 16, 24 or 32 bits,
+    /// the buffer's bits rounded up to one of them (the samples kept as
+    /// they are, in the low bits), WAVE_FORMAT_EXTENSIBLE past two channels.
+    public static fn encode(_ buffer: SampleBuffer) -> U8[>..] {
+        let bits = (buffer.bitsPerSample + 7) / 8 * 8
+        let width = bits / 8
+        var target = WavFile.header(tag: 1, channels: buffer.channels, rate: buffer.sampleRate, bits: bits, dataBytes: buffer.samples.count * width)
+        for sample in buffer.samples {
+            if width == 1 {
+                target.writeU8(U8(sample + 128))
+            } else if width == 2 {
+                target.writeI16(I16(sample))
+            } else if width == 3 {
+                let raw = (sample unchecked as U32)
+                target.writeU8(U8.truncating(raw))
+                target.writeU8(U8.truncating(raw >> 8))
+                target.writeU8(U8.truncating(raw >> 16))
+            } else {
+                target.writeI32(sample)
+            }
+        }
+
+        // A chunk of an odd count of bytes is padded to an even one.
+        if (target.count & 1) == 1 {
+            target.writeU8(0)
+        }
+
+        return target.takeBytes()
+    }
+
+    /// A WAV file of the floats, as 32-bit IEEE floats.
+    public static fn encode(_ buffer: AudioBuffer) -> U8[>..] {
+        var target = WavFile.header(tag: 3, channels: buffer.channels, rate: buffer.sampleRate, bits: 32, dataBytes: buffer.samples.count * 4)
+        for sample in buffer.samples {
+            target.writeF32(sample)
+        }
+
+        return target.takeBytes()
+    }
+
+    // RIFF, fmt and the data chunk's header, for so many bytes of samples.
+    static fn header(tag: Int, channels: Int, rate: Int, bits: Int, dataBytes: Int) -> ByteBuffer {
+        let extensible = channels > 2
+        let fmtBytes = extensible ? 40 : 16
+        var target = ByteBuffer()
+        target.reserveCapacity(20 + fmtBytes + 8 + dataBytes)
+        target.write(bytes: [0x52, 0x49, 0x46, 0x46])
+        target.writeU32(U32(4 + 8 + fmtBytes + 8 + dataBytes + (dataBytes & 1)))
+        target.write(bytes: [0x57, 0x41, 0x56, 0x45, 0x66, 0x6D, 0x74, 0x20])
+        target.writeU32(U32(fmtBytes))
+        target.writeU16(extensible ? 0xFFFE : U16(tag))
+        target.writeU16(U16(channels))
+        target.writeU32(U32(rate))
+        target.writeU32(U32(rate * channels * bits / 8))
+        target.writeU16(U16(channels * bits / 8))
+        target.writeU16(U16(bits))
+        if extensible {
+            target.writeU16(22)
+            target.writeU16(U16(bits))
+            // No speaker given for any channel.
+            target.writeU32(0)
+            // KSDATAFORMAT_SUBTYPE_PCM or _IEEE_FLOAT.
+            target.writeU16(U16(tag))
+            target.write(bytes: [0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71])
+        }
+
+        target.write(bytes: [0x64, 0x61, 0x74, 0x61])
+        target.writeU32(U32(dataBytes))
+        return target
+    }
+}

@@ -1,0 +1,101 @@
+module Sable.Audio
+
+// A cursor over a FLAC frame's bits, the most significant of each byte
+// first (RFC 9639 §9): values of up to 57 bits, unary counts and Rice codes.
+// A read past the bytes throws AudioError.Truncated.
+struct FlacBits {
+    let bytes: U8[:]
+
+    // How many bits have been read.
+    var at: Int
+
+    init(_ bytes: U8[:], at byte: Int) {
+        self.bytes = bytes
+        at = byte * 8
+    }
+
+    // The byte the next bit is in: where the frame continues once aligned.
+    var byte: Int => at >> 3
+
+    // The 64 bits from the next on, the first the highest; zeros past the end.
+    @inline(always)
+    fn peek() -> U64 {
+        let first = at >> 3
+        if first + 8 <= bytes.count {
+            return bytes.readU64(at: first, endian: .Big) << U64(at & 7)
+        }
+
+        var word: U64 = 0
+        for i in 0..<8 {
+            word = word << 8 | (first + i < bytes.count ? U64(bytes[first + i]) : 0)
+        }
+
+        return word << U64(at & 7)
+    }
+
+    // `count` bits, 0 to 57, unsigned.
+    @inline(always)
+    mutating fn read(_ count: Int) throws(AudioError) -> U64 {
+        if count == 0 {
+            return 0
+        }
+
+        if at + count > bytes.count * 8 {
+            throw AudioError.Truncated
+        }
+
+        let value = peek() >> U64(64 - count)
+        at += count
+        return value
+    }
+
+    // `count` bits, 1 to 57, as a two's complement number.
+    @inline(always)
+    mutating fn readSigned(_ count: Int) throws(AudioError) -> I64 {
+        if count == 0 {
+            return 0
+        }
+
+        let raw = try read(count)
+        let shift = U64(64 - count)
+        return ((raw << shift) unchecked as I64) >> I64(shift)
+    }
+
+    // How many zeros come before the next one, which is read too.
+    @inline(always)
+    mutating fn unary() throws(AudioError) -> Int {
+        var zeros = 0
+        while true {
+            let word = peek()
+            if word != 0 {
+                // The one is among the bytes: peek pads with zeros.
+                let run = word.leadingZeroCount
+                at += run + 1
+                return zeros + run
+            }
+
+            // 57 bits are whole in any word read: take them and look on.
+            if at + 57 > bytes.count * 8 {
+                throw AudioError.Truncated
+            }
+
+            zeros += 57
+            at += 57
+        }
+    }
+
+    // A Rice code of parameter k, folded to its signed value.
+    @inline(always)
+    mutating fn rice(_ k: Int) throws(AudioError) -> I64 {
+        // A run of zeros too long for a sample's residual wraps: what it
+        // makes is caught by the frame's CRC or the sample's range.
+        let high = try unary()
+        let folded = U64(high) << U64(k) | (try read(k))
+        return ((folded >> 1) unchecked as I64) ^ -((folded & 1) unchecked as I64)
+    }
+
+    // On to the next byte's first bit.
+    mutating fn align() {
+        at = (at + 7) & ~7
+    }
+}

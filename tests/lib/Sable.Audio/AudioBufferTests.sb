@@ -1,0 +1,133 @@
+module AudioBufferTests
+
+// AudioBuffer and SampleBuffer (Sable.Audio): integers to floats and back,
+// tones, and resampling held to what the same tone made at the other rate
+// is, with what is past the lower rate's Nyquist frequency taken out.
+
+import Sable.Audio
+import Sable.Math
+import Sable.Testing
+
+@test
+fn floatsAndIntegersConvertBothWays() {
+    let ints = SampleBuffer(samples: [-32768, -1, 0, 1, 32767], channels: 1, sampleRate: 8000, bitsPerSample: 16)
+    let floats = ints.toFloats()
+    expect(floats.samples[0] == -1 && floats.samples[2] == 0)
+    expect(floats.toSamples(bitsPerSample: 16) == ints)
+    // Past the range is held to it; NaN is silence.
+    let wild = AudioBuffer(samples: [2, -2, F32.nan, 0.5], channels: 2, sampleRate: 8000)
+    expect(wild.toSamples(bitsPerSample: 8).samples == [127, -128, 0, 64])
+    expect(wild.toSamples(bitsPerSample: 32).samples == [2147483647, -2147483648, 0, 1073741824])
+    assertEqual(ints.sample(4, channel: 0), 32767)
+}
+
+@test
+fn anyIntegersSurviveTheFloats() {
+    forAll { (values: I16[>..]) in
+        var samples: I32[>..] = []
+        for v in values {
+            samples.append(I32(v))
+        }
+
+        let ints = SampleBuffer(samples: samples, channels: 1, sampleRate: 44100, bitsPerSample: 16)
+        expect(ints.toFloats().toSamples(bitsPerSample: 16) == ints)
+    }
+}
+
+@test
+fn aToneIsASine() {
+    let tone = AudioBuffer.tone(frequency: 100, seconds: 0.5, sampleRate: 8000, channels: 2, amplitude: 0.25)
+    assertEqual(tone.frameCount, 4000)
+    assertEqual(tone.seconds, 0.5)
+    for frame in [0, 7, 20, 1999] {
+        let expected = 0.25 * F32(F64.sin(2 * F64.pi * 100 * F64(frame) / 8000))
+        expect(tone.samples[frame * 2] == expected && tone.samples[frame * 2 + 1] == expected)
+    }
+
+    let silence = AudioBuffer(silence: 10, channels: 3, sampleRate: 100)
+    expect(silence.samples.count == 30 && silence.frameCount == 10)
+}
+
+// The most a buffer differs from another, frame by frame, past the edges.
+fn largestDifference(_ a: AudioBuffer, _ b: AudioBuffer, skipping edge: Int) -> F32 {
+    var most: F32 = 0
+    for i in edge * a.channels..<(a.samples.count - edge * a.channels) {
+        most = most.max(other: (a.samples[i] - b.samples[i]).abs())
+    }
+
+    return most
+}
+
+fn rms(_ a: AudioBuffer, skipping edge: Int) -> F64 {
+    var sum: F64 = 0
+    for i in edge..<(a.samples.count - edge) {
+        sum += F64(a.samples[i]) * F64(a.samples[i])
+    }
+
+    return (sum / F64(a.samples.count - 2 * edge)).squareRoot()
+}
+
+@test(arguments: [(48000, 44100), (44100, 48000), (8000, 22050), (96000, 16000)])
+fn aToneResampledIsTheToneAtTheOtherRate(_ rates: (Int, Int)) {
+    let (from, to) = rates
+    let a = AudioBuffer.tone(frequency: 440, seconds: 0.2, sampleRate: from, channels: 2)
+    let b = a.resampled(to: to)
+    let direct = AudioBuffer.tone(frequency: 440, seconds: 0.2, sampleRate: to, channels: 2)
+    assertEqual(b.frameCount, direct.frameCount)
+    let error = largestDifference(b, direct, skipping: to / 50)
+    expect(error < 0.002, "\(from) to \(to): \(error)")
+}
+
+@test
+fn whatIsPastTheLowerNyquistIsTakenOut() {
+    // 20 kHz is past 8 kHz's Nyquist frequency; 1 kHz is well below it.
+    let high = AudioBuffer.tone(frequency: 20000, seconds: 0.1, sampleRate: 48000).resampled(to: 16000)
+    let low = AudioBuffer.tone(frequency: 1000, seconds: 0.1, sampleRate: 48000).resampled(to: 16000)
+    expect(rms(high, skipping: 200) < 0.001, "\(rms(high, skipping: 200))")
+    expect((rms(low, skipping: 200) - 0.5 / F64(2).squareRoot()).abs() < 0.002)
+    // The quality trades the transition band for work.
+    let rough = AudioBuffer.tone(frequency: 1000, seconds: 0.1, sampleRate: 48000).resampled(to: 16000, quality: 2)
+    expect(rough.frameCount == 1600)
+}
+
+@test
+fn theSameRateIsTheSameBuffer() {
+    let a = AudioBuffer(samples: [0.1, 0.2], channels: 1, sampleRate: 1000)
+    expect(a.resampled(to: 1000) == a)
+}
+
+@test(traps: "SampleBuffer: 3 samples are not frames of 2")
+fn samplesNotInWholeFramesTrap() {
+    _ = SampleBuffer(samples: [1, 2, 3], channels: 2, sampleRate: 8000, bitsPerSample: 16)
+}
+
+@test(traps: "AudioBuffer: 3 samples are not frames of 2")
+fn floatsNotInWholeFramesTrap() {
+    _ = AudioBuffer(samples: [1, 2, 3], channels: 2, sampleRate: 8000)
+}
+
+@test(traps: "SampleBuffer.sample: channel 2 of 2")
+fn aChannelPastTheLastTraps() {
+    _ = SampleBuffer(samples: [1, 2], channels: 2, sampleRate: 8000, bitsPerSample: 16).sample(0, channel: 2)
+}
+
+@test(traps: "SampleBuffer: 33 bits a sample")
+fn moreThan32BitsTrap() {
+    _ = SampleBuffer(samples: [], channels: 1, sampleRate: 8000, bitsPerSample: 33)
+}
+
+@test(traps: "SampleBuffer.sample: channel -1 of 1")
+fn aNegativeChannelTraps() {
+    _ = SampleBuffer(samples: [1], channels: 1, sampleRate: 8000, bitsPerSample: 16).sample(0, channel: -1)
+}
+
+@test(arguments: [
+    (AudioError.Corrupt("no RIFF header"), "the audio is corrupt: no RIFF header"),
+    (AudioError.Truncated, "the audio ends before the stream in it does"),
+    (AudioError.Unsupported("12-bit float samples"), "unsupported: 12-bit float samples"),
+    (AudioError.NoDevice, "there is no audio device to play to"),
+    (AudioError.DeviceFailed("the system's status 5"), "the audio device would not open: the system's status 5"),
+])
+fn anErrorSaysWhatWentWrong(_ error: (AudioError, String)) {
+    assertEqual(error.0.description(), error.1)
+}

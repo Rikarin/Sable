@@ -108,6 +108,14 @@ public sealed partial class SilInterpreter {
             case "diagnostics_tracing":
                 return false;
 
+            // No audio device is driven interpreted: an output opened is
+            // unsupported, as under WASI.
+            case "audio_output_open":
+                return -1L;
+
+            case "audio_last_status":
+                return 0L;
+
             case "os_version_at_least": {
                 var asked = new Version((int)(long)operands[0]!, (int)(long)operands[1]!, (int)(long)operands[2]!);
                 var running = Environment.OSVersion.Version;

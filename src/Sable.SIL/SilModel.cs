@@ -2465,6 +2465,14 @@ public static class SilBuiltins {
         ["ipc_serial_discard"] = "i:ibb",
         ["ipc_serial_queued"] = "i:ib",
         ["ipc_serial_names"] = "i:pi",
+        // Sable.Audio: the system's default output.
+        ["audio_output_open"] = "i:iii",
+        ["audio_last_status"] = "i:",
+        ["audio_output_write"] = "v:ipi",
+        ["audio_output_queued"] = "i:i",
+        ["audio_output_played"] = "i:i",
+        ["audio_output_drain"] = "v:i",
+        ["audio_output_close"] = "v:i",
         // Sable.Net: raw sockets and ICMP, the system's ping, changes to its
         // interfaces, its connections and its protocols' counters.
         ["net_raw"] = "i:iib",

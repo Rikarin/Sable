@@ -1086,6 +1086,8 @@ public sealed partial class LlvmEmitter {
                                 declare zeroext i1 @sable_string_buffer_valid(ptr, i64)
                                 declare void @llvm.dbg.declare(metadata, metadata, metadata)
                                 declare void @llvm.dbg.value(metadata, metadata, metadata)
+                                declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+                                declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
 
                                 """;
 
@@ -2329,6 +2331,12 @@ public sealed partial class LlvmEmitter {
         /// <summary>Scratch slots, allocated once in the entry block so that a loop does not grow the stack.</summary>
         readonly StringBuilder _entryAllocas = new();
 
+        /// <summary>The slots whose lifetimes are marked where they are used (LlvmLifetimes).</summary>
+        readonly List<string> _lifetimeSlots = [];
+
+        /// <summary>Of those, the ones that start empty, and the line that empties each.</summary>
+        readonly Dictionary<string, string> _clearedSlots = new(StringComparer.Ordinal);
+
         string? _accessState;
 
         /// <summary>The instruction after the one being written, in its block, or null after the last.</summary>
@@ -3495,10 +3503,11 @@ public sealed partial class LlvmEmitter {
                 }
             }
 
+            var body = new StringBuilder();
             foreach (var block in function.Blocks) {
-                text.Append(_labels[block]).Append(":\n");
+                body.Append(_labels[block]).Append(":\n");
                 if (block == function.Entry) {
-                    text.Append(_entryAllocas);
+                    body.Append(_entryAllocas);
                 }
 
                 foreach (var argument in block.Arguments) {
@@ -3507,15 +3516,16 @@ public sealed partial class LlvmEmitter {
                         continue;
                     }
 
-                    text.Append("  ").Append(_names[argument]).Append(" = phi ").Append(Type(argument.Type)).Append(' ')
+                    body.Append("  ").Append(_names[argument]).Append(" = phi ").Append(Type(argument.Type)).Append(' ')
                         .Append(string.Join(", ", incoming.Select(static i => $"[ {i.Value}, %{i.From} ]")))
                         .Append('\n');
                 }
 
-                text.Append(_bodies[block]);
+                body.Append(_bodies[block]);
             }
 
-            text.Append(_extra);
+            body.Append(_extra);
+            text.Append(LlvmLifetimes.Mark(body.ToString(), _lifetimeSlots, _clearedSlots));
             text.Append("}\n");
             return text.ToString();
         }
@@ -4008,13 +4018,18 @@ public sealed partial class LlvmEmitter {
                     // Storage for something with references starts empty: all
                     // zeros. One that holds without owning is never destroyed,
                     // so what it held before it is written is never read.
-                    if (!alloc.ElementType.IsTrivial && !alloc.Unmanaged) {
-                        if (SilType.IsBitwise(alloc.ElementType)) {
-                            // Bits alone: nothing in it is ever destroyed.
-                        } else if (SilType.IsInMemory(alloc.ElementType)) {
-                            Line($"call void @llvm.memset.p0.i64(ptr {name}, i8 0, i64 {OpaqueSize(alloc.ElementType)}, i1 false)");
+                    // Bits alone need nothing: nothing in them is ever
+                    // destroyed. A slot of the entry block is cleared where
+                    // its lifetime starts (LlvmLifetimes).
+                    _lifetimeSlots.Add(name);
+                    if (!alloc.ElementType.IsTrivial && !alloc.Unmanaged && !SilType.IsBitwise(alloc.ElementType)) {
+                        var clear = SilType.IsInMemory(alloc.ElementType)
+                            ? $"call void @llvm.memset.p0.i64(ptr {name}, i8 0, i64 {OpaqueSize(alloc.ElementType)}, i1 false)"
+                            : $"store {Type(alloc.ElementType)} zeroinitializer, ptr {name}";
+                        if (alloc.Block == function.Entry) {
+                            _clearedSlots[name] = clear;
                         } else {
-                            Line($"store {Type(alloc.ElementType)} zeroinitializer, ptr {name}");
+                            Line(clear);
                         }
                     }
 
@@ -5269,6 +5284,7 @@ public sealed partial class LlvmEmitter {
             var slot = Fresh();
             var value = Fresh();
             _entryAllocas.Append($"  {slot} = alloca {Type(pointee)}, align {Align(pointee)}\n");
+            _lifetimeSlots.Add(slot);
             Line($"{value} = load {Type(pointee)}, ptr {Name(argument)}{access}");
             Line($"store {Type(pointee)} {value}, ptr {slot}, align {Align(pointee)}");
             _writeBacks.Add($"{Type(pointee)}|{slot}|{Name(argument)}|{access}|{Align(pointee)}");

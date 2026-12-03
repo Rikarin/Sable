@@ -1518,8 +1518,9 @@ Sable.Localization  Fluent resources (FluentResource), ResourceBundle (one
                     locale's, plural and select by Sable.Globalization),
                     Localizer (fallback chains; embedded or loaded from a
                     directory), LocalizedString, RequestLocalization
-                    (query, cookie, Accept-Language); @localizable, typed
-                    accessors checked as the program is compiled
+                    (query, cookie, Accept-Language) and its middleware for
+                    Sable.Web, RequestLocalizationMiddleware; @localizable,
+                    typed accessors checked as the program is compiled
 Sable.RateLimiting  RateLimiter: ConcurrencyLimiter, TokenBucketRateLimiter,
                     FixedWindowRateLimiter, SlidingWindowRateLimiter
                     (queues oldest or newest first, cancellation, a
@@ -3051,9 +3052,15 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   what its locale lacks, a function other than `NUMBER` and a file that is
   not Fluent are the generator's errors. The generator reads Fluent with a
   scanner of its own, as a generator imports no other module (docs/08 §8.5).
-- **What is not here**: the HTTP middleware (there is no HTTP server yet;
-  `RequestLocalization` decides from the values a request has), Fluent's
-  isolation marks around placeables, and `DATETIME`.
+- **Requests.** `RequestLocalizationMiddleware` is ASP.NET Core's
+  middleware for a Sable.Web application: it reads the query's `culture`,
+  the `.AspNetCore.Culture` cookie and `Accept-Language` (each may be
+  renamed or turned off in its options), asks `RequestLocalization`, and
+  leaves the locale and the localizer in the request's context
+  (`context.locale`, `context.localize(key)`); the response says the locale
+  in `Content-Language` unless it says one of its own.
+- **What is not here**: Fluent's isolation marks around placeables, and
+  `DATETIME`.
 
 ### Rate limiting
 

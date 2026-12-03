@@ -1,0 +1,119 @@
+module Sable.Localization
+
+import Sable.Globalization
+import Sable.Net.Http
+import Sable.Web
+import Sable.Web.Server
+
+/// Where a request's locale is read from, and what is said of it.
+///
+/// ```sable
+/// var options = RequestLocalizationOptions()
+/// options.queryKey = "lang"
+/// assert(options.cookieName == ".AspNetCore.Culture" && options.addContentLanguage)
+/// ```
+@derive(Equatable, Debug)
+public struct RequestLocalizationOptions: Sendable {
+    /// The query's item that names a locale; none reads no query.
+    public var queryKey: String? = "culture"
+
+    /// The cookie that names a locale (`RequestLocalization.cookieValue`);
+    /// none reads no cookie.
+    public var cookieName: String? = ".AspNetCore.Culture"
+
+    /// Whether `Accept-Language` is read.
+    public var useAcceptLanguage: Bool = true
+
+    /// Whether the response says its locale in `Content-Language`, unless
+    /// it says one of its own.
+    public var addContentLanguage: Bool = true
+
+    public init() { }
+}
+
+/// The middleware that answers each request in its locale: ASP.NET Core's
+/// `RequestLocalizationMiddleware`. It reads the query, the cookie and the
+/// `Accept-Language` header, as its options say, asks
+/// `RequestLocalization.resolve`, and leaves the locale (and the
+/// localizer, if it has one) in the request's context for what follows
+/// (`context.locale`, `context.localizer`); the response says the locale
+/// in `Content-Language`.
+///
+/// ```sable
+/// let localizer = try! Localizer.embedded(defaultLocale: "en", [("en", "hello = Hello"), ("sk", "hello = Ahoj")])
+/// let app = WebApplication()
+/// app.use(RequestLocalizationMiddleware(localizer))
+/// app.get("/") { (context: RequestContext) in context.localize("hello") ?? "" }
+/// let response = await app.handle(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Accept-Language", "sk-SK, en;q=0.5")])))
+/// assert(try! await response.body.text() == "Ahoj" && response.headers["Content-Language"] == "sk")
+/// ```
+@immutable
+public final class RequestLocalizationMiddleware: Middleware {
+    public let localization: RequestLocalization
+    public let localizer: Localizer?
+    public let options: RequestLocalizationOptions
+
+    public init(_ localization: RequestLocalization, localizer: Localizer? = none, options: RequestLocalizationOptions = RequestLocalizationOptions()) {
+        self.localization = localization
+        self.localizer = localizer
+        self.options = options
+    }
+
+    /// The middleware of the localizer's locales, its default the default.
+    public convenience init(_ localizer: Localizer, options: RequestLocalizationOptions = RequestLocalizationOptions()) {
+        self.init(RequestLocalization(localizer), localizer: localizer, options: options)
+    }
+
+    /// The locale the request is answered in.
+    public fn locale(of context: RequestContext) -> Locale {
+        var query: String? = none
+        if let key = options.queryKey {
+            query = context.query(key)
+        }
+
+        var cookie: String? = none
+        if let name = options.cookieName {
+            cookie = context.cookie(name)
+        }
+
+        let header = options.useAcceptLanguage ? context.request.headers.combined(for: "Accept-Language") : none
+        return localization.resolve(query: query, cookie: cookie, acceptLanguage: header)
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let locale = locale(of: context)
+        context.setItem(RequestContext.localeKey, locale)
+        if let messages = localizer {
+            context.setItem(RequestContext.localizerKey, messages)
+        }
+
+        var response = try await next.run(context)
+        if options.addContentLanguage && !response.headers.contains("Content-Language") {
+            response.headers.add("Content-Language", locale.tag)
+        }
+
+        return response
+    }
+}
+
+extension RequestContext {
+    static var localeKey: String => "Sable.Localization.Locale"
+    static var localizerKey: String => "Sable.Localization.Localizer"
+
+    /// The locale the request is answered in, once a
+    /// `RequestLocalizationMiddleware` has decided it.
+    public var locale: Locale? => item(RequestContext.localeKey, as: Locale.self)
+
+    /// The localizer of the middleware that decided the request's locale.
+    public var localizer: Localizer? => item(RequestContext.localizerKey, as: Localizer.self)
+
+    /// The message of the key in the request's locale, with the arguments;
+    /// none if no middleware gave the request a locale and a localizer.
+    public fn localize(_ key: String, _ arguments: [String: MessageArgument] = [:]) -> String? {
+        guard let messages = localizer, let at = locale else {
+            return none
+        }
+
+        return messages.format(key, arguments, locale: at)
+    }
+}

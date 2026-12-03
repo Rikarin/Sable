@@ -381,9 +381,16 @@ def main():
     parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="how many harnesses to build at once")
     parser.add_argument("--markdown", type=pathlib.Path, metavar="FILE")
     parser.add_argument("--require", default="", metavar="LANGUAGES")
+    parser.add_argument("--shard", default="1/1", metavar="I/N", help="every Nth benchmark from the Ith: one of N runners' share")
     parser.add_argument("names", nargs="*")
     arguments = parser.parse_args()
     required = [x for x in arguments.require.split(",") if x]
+    try:
+        shard, shards = (int(x) for x in arguments.shard.split("/"))
+    except ValueError:
+        parser.error(f"--shard: '{arguments.shard}' is not I/N")
+    if not 1 <= shard <= shards:
+        parser.error(f"--shard: {shard} is not one of 1 to {shards}")
     if unknown := [x for x in required if x not in LANGUAGES]:
         parser.error(f"--require: no language {', '.join(unknown)} (there are {', '.join(LANGUAGES)})")
 
@@ -406,6 +413,8 @@ def main():
             if not any(name in (f.name, f"{f.parent.name}/{f.name}") for f in folders):
                 parser.error(f"no benchmark '{name}'")
         folders = chosen
+    # Every Nth, not a run of N: neighbours are often of one kind and cost.
+    folders = folders[shard - 1 :: shards]
 
     failures = []
     with tempfile.TemporaryDirectory(prefix="sable-compare-") as scratch:
@@ -462,7 +471,8 @@ def main():
         "A dash is a benchmark with no port in that language."
     )
     print("; ".join(about) + f"\n{notes}")
-    page = ["## Sable against .NET, Rust, C and Go", "", "; ".join(about), "", notes]
+    heading = "## Sable against .NET, Rust, C and Go" + (f" ({shard} of {shards})" if shards > 1 else "")
+    page = [heading, "", "; ".join(about), "", notes]
 
     for group, title in SETS.items():
         if chosen := [b for b in benchmarks if b.group == group]:

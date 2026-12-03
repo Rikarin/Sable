@@ -32,7 +32,9 @@ A folder for each benchmark, with the Sable program and its ports side by side:
 
 `tools/bench/compare.py` runs `library/` and `programs/` in every language and
 prints the tables; CI's *Benchmarks* runs have them as their summary and their
-artifact, `benchmarks.md`. Sable's side alone is `sable bench`:
+artifact, `benchmarks.md`. CI splits them over four runners (`--shard 1/4` to
+`4/4`, every fourth benchmark each), so a row's times are of one runner:
+compare within a row, not between shards. Sable's side alone is `sable bench`:
 
 ```bash
 tools/bench/compare.py

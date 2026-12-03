@@ -399,20 +399,49 @@ final class Http1ServerConnection: ServerConnection {
         }
 
         try await transport.write(bytes)
+        if chunked {
+            try await writeChunks(body)
+            try await transport.write(Http1ServerConnection.lastChunk(body.trailers))
+            return !close
+        }
+
         while true {
             let step = try await body.read(upTo: 65536)
             if step.isEmpty {
                 break
             }
 
-            try await transport.write(chunked ? Http1.chunk(step) : step)
-        }
-
-        if chunked {
-            try await transport.write(Http1ServerConnection.lastChunk(body.trailers))
+            try await transport.write(step)
         }
 
         return !close
+    }
+
+    /// The body written in chunks: each read into the one buffer after the
+    /// room for its size, which is written before it, and its CRLF after.
+    fn writeChunks(_ body: HttpBody) async throws(IoError) {
+        var buffer = U8[>..](repeating: 0, count: 10 + 65536 + 2)
+        buffer[8] = 13
+        buffer[9] = 10
+        while true {
+            let got = try await body.read(into: &buffer[10..<10 + 65536])
+            if got == 0 {
+                return
+            }
+
+            var start = 8
+            var size = got
+            while size > 0 {
+                start -= 1
+                let digit = size & 15
+                buffer[start] = U8(digit < 10 ? 48 + digit : 87 + digit)
+                size >>= 4
+            }
+
+            buffer[10 + got] = 13
+            buffer[11 + got] = 10
+            try await transport.write(buffer[start..<12 + got])
+        }
     }
 
     /// The last chunk, of no bytes, and the trailer fields after it.

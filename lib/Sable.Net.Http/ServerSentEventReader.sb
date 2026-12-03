@@ -30,8 +30,14 @@ public final class ServerSentEventReader: AsyncSequence {
     public alias Iter = ServerSentEventIterator
 
     let source: any AsyncReader
+
+    /// What has been read: the bytes not yet taken from 'at' to 'end'.
     var buffer: U8[>..] = []
     var at: Int = 0
+    var end: Int = 0
+
+    /// The data of the event being read, its lines joined by LF.
+    var data: U8[>..] = []
     var ended: Bool = false
     var started: Bool = false
 
@@ -61,11 +67,12 @@ public final class ServerSentEventReader: AsyncSequence {
         return ServerSentEventIterator(self)
     }
 
-    /// The next line, without its end; none once the stream has ended.
-    fn line(_ taken: inout Int) async throws(HttpError) -> String? {
+    /// Where the next line is in the buffer, without its end; none once
+    /// the stream has ended.
+    fn line(_ taken: inout Int) async throws(HttpError) -> Range<Int>? {
         while true {
             var i = at
-            while i < buffer.count {
+            while i < end {
                 let b = buffer[i]
                 if b == 10 && afterCr && i == at {
                     afterCr = false
@@ -77,7 +84,7 @@ public final class ServerSentEventReader: AsyncSequence {
 
                 if b == 10 || b == 13 {
                     afterCr = b == 13
-                    let line = String.fromUtf8Lossy(buffer[at..<i])
+                    let line = at..<i
                     taken += i + 1 - at
                     at = i + 1
                     return line
@@ -86,7 +93,7 @@ public final class ServerSentEventReader: AsyncSequence {
                 i += 1
             }
 
-            if taken + buffer.count - at > limit {
+            if taken + end - at > limit {
                 throw HttpError.ContentTooLarge(limit)
             }
 
@@ -94,37 +101,60 @@ public final class ServerSentEventReader: AsyncSequence {
                 return none
             }
 
-            if at > 0 {
-                buffer = buffer[at...].toArray()
-                at = 0
+            // What is left of a line moved to the start, and the buffer
+            // grown when that line fills it.
+            let kept = end - at
+            for j in 0..<kept {
+                buffer[j] = buffer[at + j]
             }
 
-            var more: U8[>..] = []
+            at = 0
+            end = kept
+            if end == buffer.count {
+                buffer.append(repeating: 0, count: buffer.isEmpty ? 16384 : buffer.count)
+            }
+
+            var got = 0
             do {
-                more = try await source.read(upTo: 16384)
+                got = try await source.read(into: &buffer[end..<buffer.count])
             } catch {
                 throw HttpError.of(error)
             }
 
-            if more.isEmpty {
+            if got == 0 {
                 ended = true
                 continue
             }
 
+            end += got
             if !started {
                 started = true
-                if more.count >= 3 && more[0] == 0xEF && more[1] == 0xBB && more[2] == 0xBF {
-                    more = more[3...].toArray()
+                if end >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF {
+                    at = 3
                 }
             }
-
-            buffer.append(contentsOf: more)
         }
+    }
+
+    /// Whether the bytes of the range are the name's.
+    fn named(_ range: Range<Int>, _ name: String) -> Bool {
+        if range.count != name.utf8Count {
+            return false
+        }
+
+        let letters = name.utf8
+        for i in 0..<range.count {
+            if buffer[range.lowerBound + i] != letters[i] {
+                return false
+            }
+        }
+
+        return true
     }
 
     /// The next event dispatched; none once the stream has ended.
     fn next() async throws(HttpError) -> ServerSentEvent? {
-        var data = ""
+        data.removeAll(keepingCapacity: true)
         var hasData = false
         var event = "message"
         var retryHere: Duration? = none
@@ -138,45 +168,47 @@ public final class ServerSentEventReader: AsyncSequence {
                     continue
                 }
 
-                var dispatched = ServerSentEvent(data, event: event.isEmpty ? "message" : event, id: lastEventId)
+                var dispatched = ServerSentEvent(String.fromUtf8Lossy(data), event: event.isEmpty ? "message" : event, id: lastEventId)
                 dispatched.retry = retryHere
                 return dispatched
             }
 
-            if line.hasPrefix(":") {
+            if buffer[line.lowerBound] == 58 {
                 continue
             }
 
-            var name = line
-            var value = ""
-            if let colon = line.firstIndex(of: ":") {
-                name = line[..<colon].toString()
-                value = line[line.index(after: colon)...].toString()
-                if value.hasPrefix(" ") {
-                    value = value.trimmingPrefix(" ")
-                }
+            // The field's name up to its colon, and its value after it and
+            // a space; a line of no colon is a name alone.
+            var colon = line.lowerBound
+            while colon < line.upperBound && buffer[colon] != 58 {
+                colon += 1
             }
 
-            match name {
-                case "event" => {
-                    event = value
+            var from = colon < line.upperBound ? colon + 1 : colon
+            if from < line.upperBound && buffer[from] == 32 {
+                from += 1
+            }
+
+            let name = line.lowerBound..<colon
+            let value = from..<line.upperBound
+            if named(name, "data") {
+                if hasData {
+                    data.append(10)
                 }
-                case "data" => {
-                    data = hasData ? data + "\n" + value : value
-                    hasData = true
+
+                data.append(contentsOf: buffer[value])
+                hasData = true
+            } else if named(name, "event") {
+                event = String.fromUtf8Lossy(buffer[value])
+            } else if named(name, "id") {
+                if !buffer[value].contains(0) {
+                    lastEventId = value.isEmpty ? none : String.fromUtf8Lossy(buffer[value])
                 }
-                case "id" => {
-                    if !value.utf8Bytes().contains(0) {
-                        lastEventId = value.isEmpty ? none : value
-                    }
+            } else if named(name, "retry") {
+                if let ms = ServerSentEventReader.digits(buffer[value]) {
+                    retry = Duration.milliseconds(ms)
+                    retryHere = retry
                 }
-                case "retry" => {
-                    if let ms = ServerSentEventReader.digits(value) {
-                        retry = Duration.milliseconds(ms)
-                        retryHere = retry
-                    }
-                }
-                default => { }
             }
         }
 
@@ -184,8 +216,7 @@ public final class ServerSentEventReader: AsyncSequence {
     }
 
     /// The value as a number of ASCII digits alone.
-    static fn digits(_ value: String) -> Int? {
-        let bytes = value.utf8Bytes()
+    static fn digits(_ bytes: U8[:]) -> Int? {
         if bytes.isEmpty || bytes.count > 15 {
             return none
         }

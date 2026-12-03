@@ -1,0 +1,398 @@
+module Sable.Net.Quic
+
+import Sable.Time
+
+// Loss detection and recovery as RFC 9002's Appendix A writes it: packets
+// acknowledged are let go and sample the round trip; those that an ACK of
+// three later ones, or of one sent long enough after, passes over are
+// lost, and what they carried is sent again; and when nothing is
+// acknowledged for a probe timeout, probes are sent.
+
+extension QuicEngine {
+    /// The peer's maximum delay of its ACKs, in nanoseconds.
+    var peerMaxAckDelay: Int => (peerParameters?.maxAckDelay ?? 25) * 1_000_000
+
+    /// An ACK of the space's packets.
+    mutating fn receiveAck(_ index: Int, _ largest: Int, _ delay: Int, _ ranges: QuicRanges, _ now: Instant) throws(QuicError) {
+        var space = spaces[index]
+        if largest >= space.nextPacketNumber {
+            throw QuicError.Transport(.protocolViolation, reason: "an ACK of a packet never sent", byPeer: false)
+        }
+
+        if largest > space.largestAcked {
+            space.largestAcked = largest
+        }
+
+        var acknowledged: SentPacket[>..] = []
+        var kept: SentPacket[>..] = []
+        for packet in space.sent {
+            if ranges.contains(packet.number) {
+                acknowledged.append(packet)
+            } else {
+                kept.append(packet)
+            }
+        }
+
+        if acknowledged.isEmpty {
+            spaces[index] = space
+            return
+        }
+
+        space.sent = kept
+        let newest = acknowledged[acknowledged.count - 1]
+        var anyEliciting = false
+        for packet in acknowledged {
+            if packet.isAckEliciting {
+                anyEliciting = true
+                space.ackElicitingInFlight -= 1
+            }
+        }
+
+        spaces[index] = space
+        if newest.number == largest && anyEliciting {
+            let exponent = peerParameters?.ackDelayExponent ?? 3
+            let ackDelay = index == 2 ? (delay << exponent) * 1000 : 0
+            rtt.update(sample: (now - newest.time).totalNanoseconds, ackDelay: ackDelay, maxAckDelay: peerMaxAckDelay, handshakeConfirmed: handshakeConfirmed)
+        }
+
+        for packet in acknowledged {
+            for frame in packet.frames {
+                frameAcknowledged(frame, index)
+            }
+
+            if packet.isInFlight {
+                congestion.acknowledged(packet.size, sent: packet.time, now: now, rtt: rtt)
+            }
+        }
+
+        detectLoss(index, now)
+        // A client is not sure the server has its address till the
+        // handshake is confirmed (RFC 9002 §6.2.2.1).
+        if !isClient || handshakeConfirmed || index == 1 {
+            ptoCount = 0
+        }
+
+        setLossTimer(now)
+    }
+
+    /// What an acknowledged packet carried, let go.
+    mutating fn frameAcknowledged(_ frame: SentFrame, _ index: Int) {
+        match frame {
+            case .Crypto(let offset, let count) => {
+                spaces[index].cryptoOut.acknowledged(offset: offset, count: count, fin: false)
+            }
+            case .Stream(let id, let offset, let count, let fin) => {
+                if var stream = streams.remove(id) {
+                    if stream.send != none {
+                        stream.send!.acknowledged(offset: offset, count: count, fin: fin)
+                    }
+
+                    putBack(id, stream)
+                }
+            }
+            case .ResetStream(let id) => {
+                if var stream = streams.remove(id) {
+                    stream.resetAcked = true
+                    putBack(id, stream)
+                }
+            }
+            case .Ack(let largest) => {
+                // ACKs of this ACK's packets need not be sent again.
+                var space = spaces[index]
+                if largest + 1 > space.floor {
+                    space.floor = largest + 1
+                    space.received.removeBelow(space.floor)
+                    if space.received.isEmpty {
+                        space.ackPending = false
+                        space.ackDeadline = none
+                    }
+                }
+
+                spaces[index] = space
+            }
+            default => { }
+        }
+    }
+
+    /// What a lost packet carried, queued to send again where it is still
+    /// wanted.
+    mutating fn frameLost(_ frame: SentFrame, _ index: Int) {
+        match frame {
+            case .Crypto(let offset, let count) => {
+                spaces[index].cryptoOut.lost(offset: offset, count: count, fin: false)
+            }
+            case .Stream(let id, let offset, let count, let fin) => {
+                if var stream = streams.remove(id) {
+                    if stream.send != none && stream.resetCode == none {
+                        stream.send!.lost(offset: offset, count: count, fin: fin)
+                    }
+
+                    streams[id] = stream
+                }
+            }
+            case .ResetStream(let id) => {
+                if var stream = streams.remove(id) {
+                    stream.resetPending = true
+                    streams[id] = stream
+                }
+            }
+            case .StopSending(let id) => {
+                if var stream = streams.remove(id) {
+                    if stream.receive != none && stream.receive!.finalSize == none && stream.peerResetCode == none {
+                        stream.stopSendingPending = true
+                    }
+
+                    streams[id] = stream
+                }
+            }
+            case .MaxData => {
+                receiveLimitPending = true
+            }
+            case .MaxStreamData(let id) => {
+                if var stream = streams.remove(id) {
+                    if stream.receive != none && stream.receive!.finalSize == none {
+                        stream.receiveLimitPending = true
+                    }
+
+                    streams[id] = stream
+                }
+            }
+            case .MaxStreams(let bidirectional) => {
+                if bidirectional {
+                    maxBidiPending = true
+                } else {
+                    maxUniPending = true
+                }
+            }
+            case .NewConnectionId(let sequence) => {
+                for each in localIds {
+                    if each.sequence == sequence {
+                        newIdPending.append(sequence)
+                    }
+                }
+            }
+            case .RetireConnectionId(let sequence) => {
+                retirePending.append(sequence)
+            }
+            case .HandshakeDone => {
+                handshakeDonePending = true
+            }
+            case .DataBlocked => {
+                dataBlockedAt = -1
+            }
+            default => { }
+        }
+    }
+
+    /// The space's packets that are now lost (RFC 9002 §6.1), and when the
+    /// next of those in flight will be, if not acknowledged.
+    mutating fn detectLoss(_ index: Int, _ now: Instant) {
+        var space = spaces[index]
+        space.lossTime = none
+        if space.largestAcked < 0 {
+            spaces[index] = space
+            return
+        }
+
+        let latest = rtt.latest > rtt.smoothed ? rtt.latest : rtt.smoothed
+        var lossDelay = latest * 9 / 8
+        if lossDelay < 1_000_000 {
+            lossDelay = 1_000_000
+        }
+
+        var lost: SentPacket[>..] = []
+        var kept: SentPacket[>..] = []
+        for packet in space.sent {
+            if packet.number > space.largestAcked {
+                kept.append(packet)
+                continue
+            }
+
+            let age = (now - packet.time).totalNanoseconds
+            if age >= lossDelay || space.largestAcked >= packet.number + 3 {
+                lost.append(packet)
+                if packet.isAckEliciting {
+                    space.ackElicitingInFlight -= 1
+                }
+            } else {
+                kept.append(packet)
+                let when = packet.time + Duration.nanoseconds(lossDelay)
+                if space.lossTime == none || when < space.lossTime! {
+                    space.lossTime = when
+                }
+            }
+        }
+
+        space.sent = kept
+        spaces[index] = space
+        if lost.isEmpty {
+            return
+        }
+
+        var newestLost: Instant? = none
+        var oldestLost: Instant? = none
+        for packet in lost {
+            packetsLost += 1
+            for frame in packet.frames {
+                frameLost(frame, index)
+            }
+
+            if packet.isInFlight {
+                congestion.removed(packet.size)
+                if newestLost == none || newestLost < packet.time {
+                    newestLost = packet.time
+                }
+
+                if oldestLost == none || packet.time < oldestLost {
+                    oldestLost = packet.time
+                }
+            }
+        }
+
+        if let newest = newestLost {
+            congestion.congestionEvent(sent: newest, now: now)
+            // Persistent congestion (RFC 9002 §7.6), judged the simple way:
+            // losses that span its whole duration, with an RTT sample.
+            let duration = (rtt.probeBase + peerMaxAckDelay) * 3
+            if rtt.hasSample && (newest - oldestLost!).totalNanoseconds > duration {
+                congestion.persistentCongestion()
+            }
+        }
+    }
+
+    /// Whether any space has ack-eliciting packets in flight.
+    var hasElicitingInFlight: Bool {
+        get {
+            for space in spaces {
+                if space.ackElicitingInFlight > 0 && !space.isDiscarded {
+                    return true
+                }
+            }
+
+            return false
+        }
+    }
+
+    /// The probe timeout and the space it is of (RFC 9002 §A.8), if one is
+    /// due.
+    fn probeTimeout(_ now: Instant) -> (Instant, Int)? {
+        let backoff = 1 << (ptoCount < 16 ? ptoCount : 16)
+        var duration = rtt.probeBase * backoff
+        if !hasElicitingInFlight {
+            // The client's anti-deadlock probe: the server may be blocked
+            // by its amplification limit.
+            if isClient && !handshakeConfirmed {
+                let space = spaces[1].writeKeys != none && !spaces[1].isDiscarded ? 1 : 0
+                return (now + Duration.nanoseconds(duration), space)
+            }
+
+            return none
+        }
+
+        var best: (Instant, Int)? = none
+        for index in 0..<3 {
+            let space = spaces[index]
+            if space.ackElicitingInFlight <= 0 || space.isDiscarded {
+                continue
+            }
+
+            if index == 2 {
+                if !handshakeConfirmed {
+                    return best
+                }
+
+                duration += peerMaxAckDelay * backoff
+            }
+
+            let at = space.lastAckElicitingSent! + Duration.nanoseconds(duration)
+            if best == none || at < best.0 {
+                best = (at, index)
+            }
+        }
+
+        return best
+    }
+
+    /// The loss detection timer set again (RFC 9002 §A.8): the earliest
+    /// time a packet will be lost, or the probe timeout.
+    mutating fn setLossTimer(_ now: Instant) {
+        var earliest: Instant? = none
+        for space in spaces {
+            if !space.isDiscarded {
+                QuicEngine.earliest(&earliest, space.lossTime)
+            }
+        }
+
+        if earliest != none {
+            lossTimer = earliest
+            return
+        }
+
+        // A server at its amplification limit can send nothing, so arms
+        // nothing.
+        if !isClient && !addressValidated && bytesSent >= 3 * bytesReceived {
+            lossTimer = none
+            return
+        }
+
+        if let (at, _) = probeTimeout(now) {
+            lossTimer = at
+        } else {
+            lossTimer = none
+        }
+    }
+
+    /// The loss detection timer has gone off (RFC 9002 §A.9).
+    mutating fn lossTimeout(_ now: Instant) {
+        var earliest: (Instant, Int)? = none
+        for index in 0..<3 {
+            if let at = spaces[index].lossTime, !spaces[index].isDiscarded {
+                if earliest == none || at < earliest.0 {
+                    earliest = (at, index)
+                }
+            }
+        }
+
+        if let (_, index) = earliest {
+            detectLoss(index, now)
+            setLossTimer(now)
+            return
+        }
+
+        if let (_, index) = probeTimeout(now) {
+            spaces[index].probes = 2
+            requeueForProbe(index)
+        }
+
+        ptoCount += 1
+        setLossTimer(now)
+    }
+
+    /// What a probe carries: the CRYPTO data in flight of a handshake
+    /// space, or what the oldest packet in flight of the application's
+    /// carried.
+    mutating fn requeueForProbe(_ index: Int) {
+        let sent = spaces[index].sent
+        if index < 2 {
+            for packet in sent {
+                for frame in packet.frames {
+                    if case .Crypto(let offset, let count) = frame {
+                        spaces[index].cryptoOut.lost(offset: offset, count: count, fin: false)
+                    }
+                }
+            }
+
+            return
+        }
+
+        for packet in sent {
+            if packet.isAckEliciting {
+                for frame in packet.frames {
+                    frameLost(frame, index)
+                }
+
+                return
+            }
+        }
+    }
+}

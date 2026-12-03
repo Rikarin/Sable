@@ -1,0 +1,218 @@
+module Sable.Net.Quic
+
+import Sable.Time
+
+/// The round trip time as RFC 9002 §5 estimates it, in nanoseconds: the
+/// latest sample, the least seen, and the smoothed one and its variation.
+struct QuicRtt: Sendable {
+    var latest: Int = 0
+    var minimum: Int = 0
+    var smoothed: Int = 333_000_000
+    var variation: Int = 166_500_000
+    var hasSample: Bool = false
+
+    init() { }
+
+    /// A sample of an ACK: the time from the largest packet's sending to
+    /// the ACK, and the delay the peer says it added, which is taken off
+    /// as far as the minimum allows, and no more than its maximum once the
+    /// handshake is confirmed.
+    mutating fn update(sample: Int, ackDelay: Int, maxAckDelay: Int, handshakeConfirmed: Bool) {
+        latest = sample
+        if !hasSample {
+            hasSample = true
+            minimum = sample
+            smoothed = sample
+            variation = sample / 2
+            return
+        }
+
+        if sample < minimum {
+            minimum = sample
+        }
+
+        var delay = ackDelay
+        if handshakeConfirmed && delay > maxAckDelay {
+            delay = maxAckDelay
+        }
+
+        var adjusted = sample
+        if adjusted >= minimum + delay {
+            adjusted -= delay
+        }
+
+        let difference = smoothed > adjusted ? smoothed - adjusted : adjusted - smoothed
+        variation = (3 * variation + difference) / 4
+        smoothed = (7 * smoothed + adjusted) / 8
+    }
+
+    /// The probe timeout's base: the smoothed time and four variations,
+    /// a millisecond at least.
+    var probeBase: Int => smoothed + (4 * variation > 1_000_000 ? 4 * variation : 1_000_000)
+}
+
+/// The congestion window (RFC 9002 §7, and RFC 9438 for CUBIC): how many
+/// bytes may be in flight, grown as packets are acknowledged and cut when
+/// they are lost.
+struct QuicCongestion: Sendable {
+    let algorithm: QuicCongestionControl
+    let datagramSize: Int
+    var window: Int
+    var threshold: Int = Int.max
+    var bytesInFlight: Int = 0
+
+    /// When the recovery period began, if one has: packets sent before it
+    /// neither grow the window nor cut it again.
+    var recoveryStart: Instant? = none
+
+    /// Bytes acknowledged in congestion avoidance not yet a datagram's
+    /// worth of growth (NewReno).
+    var acknowledgedBytes: Int = 0
+
+    /// CUBIC's: the window before the last cut, in bytes, when the epoch of
+    /// growth began, and the window then.
+    var windowMax: Int = 0
+    var epochStart: Instant? = none
+    var windowAtEpoch: Int = 0
+    var renoWindow: Int = 0
+
+    init(_ algorithm: QuicCongestionControl, datagramSize: Int) {
+        self.algorithm = algorithm
+        self.datagramSize = datagramSize
+        let tenDatagrams = 10 * datagramSize
+        let atMost = 14720 > 2 * datagramSize ? 14720 : 2 * datagramSize
+        window = tenDatagrams < atMost ? tenDatagrams : atMost
+    }
+
+    var minimumWindow: Int => 2 * datagramSize
+
+    /// Whether a packet of so many bytes may be sent now.
+    fn canSend(_ size: Int) -> Bool {
+        return bytesInFlight + size <= window
+    }
+
+    fn inRecovery(_ sent: Instant) -> Bool {
+        if let start = recoveryStart {
+            return !(start < sent)
+        }
+
+        return false
+    }
+
+    mutating fn sent(_ size: Int) {
+        bytesInFlight += size
+    }
+
+    /// A packet in flight that is gone from the count without being
+    /// acknowledged or lost: its keys were discarded.
+    mutating fn removed(_ size: Int) {
+        bytesInFlight = bytesInFlight > size ? bytesInFlight - size : 0
+    }
+
+    /// A packet in flight acknowledged: the window grows, unless the
+    /// packet was sent before the recovery began.
+    mutating fn acknowledged(_ size: Int, sent: Instant, now: Instant, rtt: QuicRtt) {
+        removed(size)
+        if inRecovery(sent) {
+            return
+        }
+
+        if window < threshold {
+            window += size
+            return
+        }
+
+        if algorithm == .Cubic {
+            cubicGrowth(size, now: now, rtt: rtt)
+            return
+        }
+
+        acknowledgedBytes += size
+        if acknowledgedBytes >= window {
+            acknowledgedBytes -= window
+            window += datagramSize
+        }
+    }
+
+    /// CUBIC's growth in congestion avoidance (RFC 9438 §4): toward
+    /// W_cubic(t) = C(t - K)^3 + W_max, in datagrams, t one round trip
+    /// ahead, and no slower than Reno's.
+    mutating fn cubicGrowth(_ size: Int, now: Instant, rtt: QuicRtt) {
+        if epochStart == none {
+            epochStart = now
+            windowAtEpoch = window
+            renoWindow = window
+            if windowMax < window {
+                windowMax = window
+            }
+        }
+
+        let mss = F64(datagramSize)
+        let wMax = F64(windowMax) / mss
+        let cwndEpoch = F64(windowAtEpoch) / mss
+        // K = cbrt((W_max - cwnd_epoch) / C), C = 0.4.
+        let k = QuicCongestion.cubeRoot((wMax - cwndEpoch) / 0.4)
+        let t = F64((now - epochStart!).totalNanoseconds + rtt.smoothed) / 1e9
+        let target = (0.4 * (t - k) * (t - k) * (t - k) + wMax) * mss
+        // Reno's estimate, alpha 3(1 - beta)/(1 + beta) with beta 0.7.
+        renoWindow += Int(0.529 * mss * F64(size) / F64(renoWindow))
+        var goal = Int(target)
+        if goal < renoWindow {
+            goal = renoWindow
+        }
+
+        // At most half the window again in a round trip (RFC 9438 §4.2).
+        if goal > window + window / 2 {
+            goal = window + window / 2
+        }
+
+        if goal > window {
+            let step = (goal - window) * size / window
+            window += step > 0 ? step : 1
+        }
+    }
+
+    static fn cubeRoot(_ x: F64) -> F64 {
+        if x == 0.0 {
+            return 0.0
+        }
+
+        let negative = x < 0.0
+        let value = negative ? -x : x
+        var guess = value > 1.0 ? value / 3.0 : 1.0
+        for _ in 0..<60 {
+            guess = (2.0 * guess + value / (guess * guess)) / 3.0
+        }
+
+        return negative ? -guess : guess
+    }
+
+    /// A packet sent at that time was lost, or marked congestion: the
+    /// window is cut, once for each round trip.
+    mutating fn congestionEvent(sent: Instant, now: Instant) {
+        if inRecovery(sent) {
+            return
+        }
+
+        recoveryStart = now
+        if algorithm == .Cubic {
+            windowMax = window
+            epochStart = none
+            threshold = window * 7 / 10
+        } else {
+            threshold = window / 2
+        }
+
+        window = threshold > minimumWindow ? threshold : minimumWindow
+        acknowledgedBytes = 0
+    }
+
+    /// Packets were lost for so long that the path is taken to be
+    /// congested (RFC 9002 §7.6): the window falls to its least.
+    mutating fn persistentCongestion() {
+        window = minimumWindow
+        recoveryStart = none
+        epochStart = none
+        acknowledgedBytes = 0
+    }
+}

@@ -1312,6 +1312,17 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     WebSocket (RFC 6455), client and server, with
                     permessage-deflate (RFC 7692). Not yet: HTTP/3, which
                     waits for QUIC (#225, #478)
+Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
+                    QuicConnection with QuicStream (an AsyncReader and an
+                    AsyncWriter; streams both ways or one, side by side,
+                    aborted with a code, by priority) and unreliable
+                    datagrams (RFC 9221); the handshake is Sable.Net.Tls's,
+                    carried in CRYPTO frames; flow control, loss recovery,
+                    NewReno or CUBIC; Retry, stateless reset, Version
+                    Negotiation, key update, a peer that moves followed once
+                    its path answers. QuicEngine is the same with no I/O,
+                    driven by hand with a clock of its own. Not yet: 0-RTT,
+                    path MTU discovery, ECN, GSO
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
                     dictionaries, Duration, UtcDateTime and JsonValue;

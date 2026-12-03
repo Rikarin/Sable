@@ -88,11 +88,33 @@ public struct TlsClientConnection: Sendable {
     /// of the options' first group, the others named as groups it takes,
     /// and a session of the host from the options' cache, if it has one.
     public init(host: String, options: TlsClientOptions = TlsClientOptions()) {
+        self.init(host: host, options: options, quic: none)
+    }
+
+    /// A client whose handshake QUIC carries (RFC 9001): its messages are
+    /// taken at their levels with `takeHandshakeData`, and given at theirs
+    /// to `receive(_:at:)`; the secrets of each level are taken with
+    /// `takeSecrets`, and no record is sealed. The transport parameters
+    /// are sent in quic_transport_parameters, and the server's are
+    /// `peerTransportParameters`. An application protocol must be offered
+    /// and chosen.
+    ///
+    /// ```sable
+    /// var client = TlsClientConnection(host: "example.com", options: TlsClientOptions(), quicTransportParameters: [4, 1, 0])
+    /// let hello = client.takeHandshakeData()
+    /// assert(hello.count == 1 && hello[0].level == .Initial && hello[0].bytes[0] == 1)
+    /// assert(client.takeOutgoing().isEmpty)
+    /// ```
+    public init(host: String, options: TlsClientOptions, quicTransportParameters: U8[:]) {
+        self.init(host: host, options: options, quic: TlsQuic(localParameters: quicTransportParameters))
+    }
+
+    init(host: String, options: TlsClientOptions, quic: TlsQuic?) {
         let shares: TlsKeyShare[>..] = [TlsKeyShare.generate(TlsClientConnection.groups(options)[0])]
         let time = options.time ?? UtcDateTime.now()
         let session = options.sessionCache?.take(host: host, at: time)
-        let hello = TlsClientConnection.clientHello(host: host, options: options, keyShares: shares, session: session, at: time)
-        self.init(host: host, options: options, clientHello: hello, keyShares: shares, session: session)
+        let hello = TlsClientConnection.clientHello(host: host, options: options, keyShares: shares, session: session, at: time, quicParameters: quic?.localParameters)
+        self.init(host: host, options: options, clientHello: hello, keyShares: shares, session: session, quic: quic)
     }
 
     /// A client that sends a ClientHello of the caller's own — a handshake
@@ -101,6 +123,10 @@ public struct TlsClientConnection: Sendable {
     /// is replayed. What the server answers is held to the options, not to
     /// the hello.
     public init(host: String, options: TlsClientOptions, clientHello: U8[:], keyShares: TlsKeyShare[:], session: TlsSession? = none) {
+        self.init(host: host, options: options, clientHello: clientHello, keyShares: keyShares, session: session, quic: none)
+    }
+
+    init(host: String, options: TlsClientOptions, clientHello: U8[:], keyShares: TlsKeyShare[:], session: TlsSession?, quic: TlsQuic?) {
         self.host = host
         self.options = options
         self.offeredSession = session
@@ -110,7 +136,54 @@ public struct TlsClientConnection: Sendable {
         let at = 4 + 2 + 32
         let length = clientHello.count > at ? Int(clientHello[at]) : 0
         self.sessionId = clientHello.count > at + length ? clientHello[at + 1..<at + 1 + length].toArray() : []
-        appendRecord(&records.outgoing, 22, clientHello, legacyVersion: true)
+        if quic != none {
+            records.quic = quic
+            records.quic!.send(clientHello)
+        } else {
+            appendRecord(&records.outgoing, 22, clientHello, legacyVersion: true)
+        }
+    }
+
+    /// The handshake's bytes to send at each level, taken: none are left.
+    /// Only a client whose handshake QUIC carries has any.
+    public mutating fn takeHandshakeData() -> TlsHandshakeData[>..] {
+        if records.quic == none {
+            return []
+        }
+
+        let taken = records.quic!.outgoing
+        records.quic!.outgoing = []
+        return taken
+    }
+
+    /// The traffic secrets made since they were last taken, each of its
+    /// level and direction, in the order they were made.
+    public mutating fn takeSecrets() -> TlsLevelSecret[>..] {
+        if records.quic == none {
+            return []
+        }
+
+        let taken = records.quic!.secrets
+        records.quic!.secrets = []
+        return taken
+    }
+
+    /// The server's transport parameters, once its EncryptedExtensions has
+    /// come; none for a handshake QUIC does not carry.
+    public var peerTransportParameters: U8[>..]? => records.quic?.peerParameters
+
+    /// The level this end reads the handshake at: the one whose bytes
+    /// `receive(_:at:)` takes next.
+    public var readLevel: TlsEncryptionLevel => records.quic?.peerLevel ?? TlsEncryptionLevel.Initial
+
+    /// The handshake's bytes that came from the server at a level, from
+    /// CRYPTO frames, in order: as many messages as they complete are read,
+    /// and what to answer is queued at its level. Bytes of a level other
+    /// than `readLevel` are unexpected. A fault throws, and its alert is
+    /// QUIC's CRYPTO_ERROR to close with.
+    public mutating fn receive(_ bytes: U8[:], at level: TlsEncryptionLevel) throws(TlsError) {
+        try receiveQuic(&records, bytes, at: level)
+        try receive([])
     }
 
     /// Whether the handshake is over and application data may flow.
@@ -499,7 +572,9 @@ public struct TlsClientConnection: Sendable {
         while !extensions.isAtEnd {
             let type = try extensions.number(2)
             var data = try extensions.reader(2, "an EncryptedExtensions extension")
-            if type == 16 {
+            if type == 57 && records.quic != none {
+                records.quic!.peerParameters = try data.take(data.remaining)
+            } else if type == 16 {
                 var names = try data.reader(2, "application_layer_protocol_negotiation")
                 let name = try names.vector(1)
                 try names.finish()
@@ -519,6 +594,17 @@ public struct TlsClientConnection: Sendable {
             }
 
             try data.finish()
+        }
+
+        // RFC 9001 §8.1–8.2.
+        if records.quic != none {
+            if applicationProtocol == none {
+                throw TlsError.Failed(.noApplicationProtocol, reason: "a server that chose no application protocol")
+            }
+
+            if records.quic!.peerParameters == none {
+                throw TlsError.Failed(.missingExtension, reason: "a server that sent no QUIC transport parameters")
+            }
         }
     }
 
@@ -681,7 +767,7 @@ public struct TlsClientConnection: Sendable {
     /// The groups the options offer: X25519 alone where they name none.
     static fn groups(_ options: TlsClientOptions) -> TlsGroup[>..] => options.groups.isEmpty ? [.X25519] : options.groups
 
-    static fn clientHello(host: String, options: TlsClientOptions, keyShares: TlsKeyShare[:], session: TlsSession?, at time: UtcDateTime) -> U8[>..] {
+    static fn clientHello(host: String, options: TlsClientOptions, keyShares: TlsKeyShare[:], session: TlsSession?, at time: UtcDateTime, quicParameters: U8[>..]? = none) -> U8[>..] {
         var body: U8[>..] = [3, 3]
         body.append(contentsOf: SecureRandom.bytes(32))
         body.append(0)
@@ -729,6 +815,10 @@ public struct TlsClientConnection: Sendable {
             var list: U8[>..] = []
             appendVector(&list, names, 2)
             appendExtension(&extensions, 16, list)
+        }
+
+        if let parameters = quicParameters {
+            appendExtension(&extensions, 57, parameters)
         }
 
         if let session {

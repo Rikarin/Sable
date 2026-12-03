@@ -33,6 +33,9 @@ struct TlsRecords: Sendable {
     var isPeerClosed = false
     var isClosedForWriting = false
 
+    /// The handshake carried by QUIC, if it is: no records then.
+    var quic: TlsQuic? = none
+
     init() { }
 
     mutating fn takeOutgoing() -> U8[>..] {
@@ -97,6 +100,12 @@ struct TlsRecords: Sendable {
     mutating fn useKeys(own: SymmetricKey, peer: SymmetricKey) {
         ownSecret = own
         peerSecret = peer
+        if quic != none {
+            quic!.useOwn(own)
+            quic!.usePeer(peer)
+            return
+        }
+
         reader = TlsRecordCipher(suite!, trafficSecret: peer)
         writer = TlsRecordCipher(suite!, trafficSecret: own)
     }
@@ -104,12 +113,22 @@ struct TlsRecords: Sendable {
     /// Records written from now on are sealed under this end's secret.
     mutating fn useOwnKey(_ own: SymmetricKey) {
         ownSecret = own
+        if quic != none {
+            quic!.useOwn(own)
+            return
+        }
+
         writer = TlsRecordCipher(suite!, trafficSecret: own)
     }
 
     /// Records read from now on are opened under the peer's secret.
     mutating fn usePeerKey(_ peer: SymmetricKey) {
         peerSecret = peer
+        if quic != none {
+            quic!.usePeer(peer)
+            return
+        }
+
         reader = TlsRecordCipher(suite!, trafficSecret: peer)
     }
 
@@ -305,7 +324,8 @@ struct TlsRecords: Sendable {
 
     /// A KeyUpdate after the handshake; any other message is unexpected.
     mutating fn readPostHandshake(_ type: Int, _ body: inout TlsReader) throws(TlsError) {
-        if type != 24 {
+        // QUIC has keys updated by its own packets (RFC 9001 §6).
+        if type != 24 || quic != none {
             throw TlsError.Failed(.unexpectedMessage, reason: "a handshake message of type \(type) after the handshake")
         }
 
@@ -325,6 +345,11 @@ struct TlsRecords: Sendable {
     /// A handshake message sent: sealed if there are keys, plain if not, in
     /// as many records as its length takes.
     mutating fn send(_ message: U8[:]) throws(TlsError) {
+        if quic != none {
+            quic!.send(message)
+            return
+        }
+
         var at = 0
         while at < message.count {
             let end = message.count - at > TlsRecordCipher.maximumContentByteCount ? at + TlsRecordCipher.maximumContentByteCount : message.count
@@ -340,7 +365,7 @@ struct TlsRecords: Sendable {
 
     /// Application data sealed into records to send.
     mutating fn write(_ bytes: U8[:]) throws(TlsError) {
-        if !isConnected || isClosedForWriting || isFailed {
+        if !isConnected || isClosedForWriting || isFailed || quic != none {
             throw TlsError.Closed
         }
 
@@ -353,7 +378,7 @@ struct TlsRecords: Sendable {
     }
 
     mutating fn close() {
-        if !isClosedForWriting {
+        if !isClosedForWriting && quic == none {
             sendAlert(.closeNotify)
             isClosedForWriting = true
         }
@@ -367,7 +392,7 @@ struct TlsRecords: Sendable {
             return
         }
 
-        if let alert = error.alert {
+        if let alert = error.alert, quic == none {
             sendAlert(alert)
         }
 
@@ -386,6 +411,27 @@ struct TlsRecords: Sendable {
             appendRecord(&outgoing, 21, body)
         }
     }
+}
+
+/// The handshake's bytes that came at a level, carried by QUIC: as many
+/// messages as they complete read by 'readMessage', the level the one this
+/// end reads at, and none left over across a change of keys.
+fn receiveQuic(_ records: inout TlsRecords, _ bytes: U8[:], at level: TlsEncryptionLevel) throws(TlsError) {
+    guard let quic = records.quic else {
+        throw TlsError.Failed(.internalError, reason: "handshake data given at a level to a connection of records")
+    }
+
+    if records.isFailed {
+        throw TlsError.Closed
+    }
+
+    if level != quic.peerLevel {
+        let error = TlsError.Failed(.unexpectedMessage, reason: "handshake data at the \(level) level, where the \(quic.peerLevel) one is read")
+        records.fail(error)
+        throw error
+    }
+
+    records.handshakeBytes.append(contentsOf: bytes)
 }
 
 /// The content signed by a CertificateVerify (RFC 8446 §4.4.3): of the

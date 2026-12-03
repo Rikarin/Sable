@@ -1,0 +1,328 @@
+module Sable.Net.Quic
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Time
+
+// A listener reads the one UDP socket its connections share, and hands
+// each datagram to the connection whose id it carries; a connection tells
+// it which ids are its own at each turn. An Initial packet of no connection
+// begins one, once the client's address is validated if the options ask
+// (a Retry with a token, RFC 9000 §8.1.2). A short header packet of no
+// connection is answered with a stateless reset (§10.3), its token made
+// from the id under the listener's key; a long one of a version that is
+// not 1, with Version Negotiation (§6).
+
+/// What the listener's tasks share.
+struct QuicRoutes {
+    var connections: Dictionary<U8[>..], QuicConnection> = Dictionary<U8[>..], QuicConnection>()
+    var pending: Int = 0
+    var isClosed: Bool = false
+}
+
+/// A server's end of QUIC: connections accepted from clients on a UDP
+/// address, each once its handshake is done. The HTTP/3 server, or any
+/// protocol of its own, takes each connection's streams with
+/// `QuicConnection.acceptStream()`. System.Net.Quic's QuicListener.
+///
+/// ```sable
+/// let identity = EcdsaPrivateKey<P256>.generate().anyKey
+/// let certificate = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: identity)
+/// var serverOptions = QuicListenerOptions(tls: TlsServerOptions(certificateChain: [certificate], privateKey: identity))
+/// serverOptions.tls.applicationProtocols = ["hq-interop"]
+/// serverOptions.validatesAddress = true
+/// let listener = try! QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: serverOptions)
+/// assert(listener.localAddress.port != 0)
+/// let server = Task.spawn {
+///     let connection = try! await listener.accept()
+///     return connection.serverName
+/// }
+///
+/// var options = QuicClientOptions(tls: TlsClientOptions(trust: .Pinned([certificate])))
+/// options.tls.applicationProtocols = ["hq-interop"]
+/// let connection = try! await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: options)
+/// assert(connection.applicationProtocol == "hq-interop")
+/// assert(await server.value == "localhost")
+/// await connection.close(errorCode: 0)
+/// listener.close()
+/// ```
+@immutable
+public final class QuicListener {
+    let socket: UdpSocket
+    let options: QuicListenerOptions
+    let routes: Mutex<QuicRoutes> = Mutex(QuicRoutes())
+    let accepted: ThrowingChannel<QuicConnection, QuicError> = ThrowingChannel<QuicConnection, QuicError>()
+
+    /// The key stateless reset tokens and Retry tokens are made under.
+    let key: SymmetricKey = SymmetricKey.random(byteCount: 32)
+
+    /// The address it listens on: with port 0 asked for, the port the
+    /// system chose.
+    public let localAddress: SocketAddress
+
+    init(_ socket: UdpSocket, _ options: QuicListenerOptions) {
+        self.socket = socket
+        self.options = options
+        localAddress = socket.localAddress
+    }
+
+    /// A listener on the address, reading at once.
+    public static fn bind(_ address: SocketAddress, options: QuicListenerOptions) throws(QuicError) -> QuicListener {
+        var socket: UdpSocket? = none
+        do {
+            socket = try UdpSocket.bind(address)
+        } catch {
+            throw QuicError.Io(error)
+        }
+
+        let listener = QuicListener(socket!, options)
+        unsafe {
+            _ = Task.detached { await listener.receive() }
+        }
+
+        return listener
+    }
+
+    /// The next connection a client made, once its handshake is done.
+    /// QuicError.Closed once the listener is closed.
+    public fn accept() async throws(QuicError) -> QuicConnection {
+        guard let connection = try await accepted.receive() else {
+            throw QuicError.Closed
+        }
+
+        routes.withLock { $0.pending -= 1 }
+        return connection
+    }
+
+    /// No more connections are accepted, and the socket closes: those
+    /// accepted, which share it, end too.
+    public fn close() {
+        let all = routes.withLock { state in
+            state.isClosed = true
+            let all = state.connections
+            state.connections = Dictionary<U8[>..], QuicConnection>()
+            return all
+        }
+
+        accepted.close()
+        socket.close()
+        for (_, connection) in all {
+            connection.abandon()
+        }
+    }
+
+    // ---- Routing --------------------------------------------------------------------
+
+    /// The socket read, each datagram handed to its connection or answered,
+    /// until it closes.
+    fn receive() async {
+        while true {
+            var datagram: Datagram? = none
+            do {
+                datagram = try await socket.receive(upTo: 65535)
+            } catch {
+                return
+            }
+
+            await route(datagram!.bytes, from: datagram!.source)
+        }
+    }
+
+    fn route(_ bytes: U8[>..], from source: SocketAddress) async {
+        guard let header = QuicPacketHeader.parse(bytes, at: 0, idLength: QuicEngine.idLength) else {
+            return
+        }
+
+        let found = routes.withLock { $0.connections[header.destination] }
+        if let connection = found {
+            _ = connection.deliver(bytes, from: source)
+            return
+        }
+
+        if header.kind == QuicPacketHeader.short {
+            // A connection this listener lost, or never had: a stateless
+            // reset, as the id's token says.
+            let token = QuicEngine.resetToken(header.destination, key: key)
+            if let reset = QuicPacketHeader.statelessReset(token: token, answering: bytes.count) {
+                await send(reset, to: source)
+            }
+
+            return
+        }
+
+        if header.kind == QuicPacketHeader.versionNegotiation {
+            return
+        }
+
+        if header.version != 1 {
+            if bytes.count >= 1200 {
+                await send(QuicPacketHeader.versionNegotiation(destination: header.source, source: header.destination), to: source)
+            }
+
+            return
+        }
+
+        if header.kind != QuicPacketHeader.initial || bytes.count < 1200 {
+            return
+        }
+
+        var originalDestination: U8[>..]? = none
+        var retrySource: U8[>..]? = none
+        if options.validatesAddress {
+            if header.token.isEmpty {
+                let id = SecureRandom.bytes(QuicEngine.idLength)
+                let token = retryToken(original: header.destination, retrySource: id, address: source)
+                await send(QuicPacketHeader.retry(destination: header.source, source: id, token: token, originalDestination: header.destination), to: source)
+                return
+            }
+
+            guard let original = checkRetryToken(header.token, retrySource: header.destination, address: source) else {
+                // A token not of this listener's: dropped (§8.1.3 lets an
+                // INVALID_TOKEN close be sent; silence does as well).
+                return
+            }
+
+            originalDestination = original
+            retrySource = header.destination
+        }
+
+        let admitted = routes.withLock { state in
+            if state.isClosed || state.pending >= options.backlog {
+                return false
+            }
+
+            state.pending += 1
+            return true
+        }
+
+        if !admitted {
+            return
+        }
+
+        guard let engine = QuicEngine.accepting(bytes, from: source, options: options, now: Instant.now(), originalDestination: originalDestination, retrySource: retrySource, resetKey: key) else {
+            routes.withLock { $0.pending -= 1 }
+            return
+        }
+
+        let connection = QuicConnection(engine, socket: socket, ownsSocket: false, listener: self, options: options.connection)
+        update(connection)
+        connection.start(receiving: false)
+    }
+
+    fn send(_ bytes: U8[>..], to address: SocketAddress) async {
+        do {
+            try await socket.send(bytes, to: address)
+        } catch {
+            // As if lost.
+        }
+    }
+
+    /// The ids the connection routes by now, and, the first time it is
+    /// established, the connection handed to `accept`.
+    fn update(_ connection: QuicConnection) {
+        let (ids, old, announce, failed) = connection.shared.withLock { (state: inout QuicShared) -> (U8[>..][>..], U8[>..][>..], Bool, Bool) in
+            let ids = state.engine.localConnectionIds
+            let old = state.routed
+            state.routed = ids
+            var announce = false
+            // One closed as soon as its handshake was done is accepted
+            // still, to find it closed.
+            if state.engine.tls.isHandshakeComplete && !state.isAnnounced {
+                state.isAnnounced = true
+                announce = true
+            }
+
+            let failed = state.engine.isClosing && !state.isAnnounced
+            if failed {
+                // A handshake that failed is never accepted.
+                state.isAnnounced = true
+            }
+
+            return (ids, old, announce, failed)
+        }
+
+        routes.withLock { state in
+            for id in old {
+                if !ids.contains(id) {
+                    _ = state.connections.remove(id)
+                }
+            }
+
+            if !state.isClosed {
+                for id in ids {
+                    state.connections[id] = connection
+                }
+            }
+
+            if failed {
+                state.pending -= 1
+            }
+        }
+
+        if announce {
+            if accepted.trySend(connection) != .Sent {
+                connection.abandon()
+            }
+        }
+    }
+
+    /// The connection ended: its ids route nothing.
+    fn forget(_ connection: QuicConnection) {
+        let ids = connection.shared.withLock { state in
+            let ids = state.routed
+            state.routed = []
+            return ids
+        }
+
+        routes.withLock { state in
+            for id in ids {
+                _ = state.connections.remove(id)
+            }
+        }
+    }
+
+    // ---- Retry tokens -----------------------------------------------------------------
+
+    /// A Retry's token: the client's first Destination Connection ID, and
+    /// an HMAC of it, the Retry's id and the client's address.
+    fn retryToken(original: U8[:], retrySource: U8[:], address: SocketAddress) -> U8[>..] {
+        var token: U8[>..] = [U8(original.count)]
+        token.append(contentsOf: original)
+        token.append(contentsOf: retryTag(original: original, retrySource: retrySource, address: address))
+        return token
+    }
+
+    /// The first Destination Connection ID the token carries, if it is one
+    /// of this listener's for the address and the Retry's id.
+    fn checkRetryToken(_ token: U8[:], retrySource: U8[:], address: SocketAddress) -> U8[>..]? {
+        if token.isEmpty {
+            return none
+        }
+
+        let length = Int(token[0])
+        if token.count != 1 + length + 32 {
+            return none
+        }
+
+        let original = token[1..<1 + length]
+        let tag = retryTag(original: original, retrySource: retrySource, address: address)
+        if !sameBytes(token[1 + length..<token.count], tag[0..<tag.count]) {
+            return none
+        }
+
+        return original.toArray()
+    }
+
+    fn retryTag(original: U8[:], retrySource: U8[:], address: SocketAddress) -> U8[>..] {
+        var message: U8[>..] = [U8(original.count)]
+        message.append(contentsOf: original)
+        message.append(U8(retrySource.count))
+        message.append(contentsOf: retrySource)
+        message.append(contentsOf: "\(address)".utf8Bytes())
+        return Hmac<Sha256>.authenticationCode(for: message, using: key).bytes
+    }
+}

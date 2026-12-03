@@ -1,0 +1,520 @@
+module Sable.Net.Quic
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Time
+
+/// One end of a QUIC connection (RFC 9000, 9001, 9002), with no I/O of its
+/// own: the datagrams that come from the peer go in through `receive`, those
+/// to send come out of `poll`, and the time goes in with each, and through
+/// `handleTimeout` when `nextTimeout` has passed. `QuicConnection` drives
+/// one over a UDP socket; a test, or another transport, drives it by hand,
+/// with a clock of its own.
+///
+/// The handshake is TLS 1.3's (`TlsClientConnection`, `TlsServerConnection`)
+/// carried in CRYPTO frames. Streams are numbered as RFC 9000 §2.1 says;
+/// what is written to one is sent as flow control and the congestion
+/// window let it, and sent again if it is lost; what comes is put in order
+/// and read. Packets lost are found as RFC 9002 says, by the
+/// acknowledgements and by the probe timeout. A peer that moves to another
+/// address is followed once its path is validated; keys are updated when
+/// the peer updates them.
+///
+/// ```sable
+/// let key = EcdsaPrivateKey<P256>.generate().anyKey
+/// let certificate = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: key)
+/// var serverOptions = QuicListenerOptions(tls: TlsServerOptions(certificateChain: [certificate], privateKey: key))
+/// serverOptions.tls.applicationProtocols = ["hq-interop"]
+/// var clientOptions = QuicClientOptions(tls: TlsClientOptions(trust: .Pinned([certificate])))
+/// clientOptions.tls.applicationProtocols = ["hq-interop"]
+/// let clientAddress = SocketAddress(.v4Loopback, port: 50000)
+/// let serverAddress = SocketAddress(.v4Loopback, port: 4433)
+/// let now = Instant.origin
+/// var client = QuicEngine(host: "localhost", address: serverAddress, options: clientOptions, now: now)
+/// let first = client.poll(now: now)!
+/// var server = QuicEngine.accepting(first, from: clientAddress, options: serverOptions, now: now)!
+/// // The datagrams passed back and forth until neither end has more.
+/// var quiet = false
+/// while !quiet {
+///     quiet = true
+///     while let datagram = client.poll(now: now) {
+///         server.receive(datagram, from: clientAddress, now: now)
+///         quiet = false
+///     }
+///
+///     while let datagram = server.poll(now: now) {
+///         client.receive(datagram, from: serverAddress, now: now)
+///         quiet = false
+///     }
+/// }
+///
+/// assert(client.isEstablished && server.isEstablished)
+/// assert(client.applicationProtocol == "hq-interop")
+/// ```
+public struct QuicEngine: Sendable {
+    /// Whether this is the client's end.
+    public let isClient: Bool
+
+    /// Where the peer is: where datagrams go.
+    public private(set) var remoteAddress: SocketAddress
+
+    let options: QuicConnectionOptions
+    let resetKey: SymmetricKey?
+    var tls: QuicTls
+    var spaces: PacketSpace[>..] = [PacketSpace(), PacketSpace(), PacketSpace()]
+    var phase: QuicPhase = .Handshaking
+
+    /// Why the connection ended, once it has.
+    public private(set) var error: QuicError? = none
+
+    // ---- Keys of 1-RTT packets, and their updates ------------------------------
+
+    var keyPhase: Bool = false
+    var nextReadKeys: QuicPacketKeys? = none
+    var previousReadKeys: QuicPacketKeys? = none
+
+    /// Whether the peer has answered this end's last key update, by a
+    /// packet of the new phase: until it has, keys are not updated again.
+    var keyUpdateAnswered: Bool = true
+
+    /// How many 1-RTT packets were sealed with the current keys.
+    var packetsInPhase: Int = 0
+
+    /// The first packet number received in the current key phase.
+    var keyPhaseStart: Int = 0
+
+    // ---- Connection ids -------------------------------------------------------
+
+    var localIds: LocalConnectionId[>..] = []
+    var nextLocalSequence: Int = 0
+    var newIdPending: Int[>..] = []
+    var peerIds: PeerConnectionId[>..] = []
+    var peerIdInUse: Int = 0
+    var retirePending: Int[>..] = []
+    var peerRetiredBelow: Int = 0
+
+    /// The client's first Destination Connection ID, which the Initial
+    /// keys are of until a Retry.
+    var originalDestination: U8[>..]
+
+    /// The Source Connection ID of the server's Retry, if there was one.
+    var retrySource: U8[>..]? = none
+    var retryToken: U8[>..] = []
+
+    /// The Source Connection ID of the peer's first packet.
+    var initialPeerSource: U8[>..]? = none
+
+    /// Whether the client has had a packet of the server's.
+    var hasHeardFromServer: Bool = false
+
+    // ---- The handshake and the peer's parameters -------------------------------
+
+    var peerParameters: QuicTransportParameters? = none
+    var handshakeConfirmed: Bool = false
+    var handshakeDonePending: Bool = false
+
+    /// Whether the peer's address is validated; until it is, a server
+    /// sends three times what it received at most.
+    var addressValidated: Bool
+    var bytesReceived: Int = 0
+    var bytesSent: Int = 0
+
+    // ---- Closing -------------------------------------------------------------
+
+    var closeFrame: QuicFrame? = none
+    var closePending: Bool = false
+    var closeDeadline: Instant? = none
+    var closesSent: Int = 0
+    var packetsWhileClosing: Int = 0
+
+    // ---- Recovery --------------------------------------------------------------
+
+    var rtt: QuicRtt = QuicRtt()
+    var congestion: QuicCongestion
+    var ptoCount: Int = 0
+    var lossTimer: Instant? = none
+
+    // ---- Idleness ---------------------------------------------------------------
+
+    var idleTimeout: Int
+    var lastActivity: Instant
+    var elicitingSentSinceReceive: Bool = false
+
+    // ---- Flow control ------------------------------------------------------------
+
+    var sendLimit: Int = 0
+    var sentTotal: Int = 0
+    var dataBlockedPending: Bool = false
+    var dataBlockedAt: Int = -1
+    var receiveLimit: Int
+    var receivedTotal: Int = 0
+    var consumedTotal: Int = 0
+    var receiveLimitPending: Bool = false
+
+    // ---- Streams ------------------------------------------------------------------
+
+    var streams: Dictionary<Int, QuicStreamRecord> = Dictionary<Int, QuicStreamRecord>()
+
+    /// How many of each kind this end opened, and may open.
+    var openedBidi: Int = 0
+    var openedUni: Int = 0
+    var peerMaxBidi: Int = 0
+    var peerMaxUni: Int = 0
+
+    /// How many of each kind the peer opened, may open, and closed.
+    var peerOpenedBidi: Int = 0
+    var peerOpenedUni: Int = 0
+    var localMaxBidi: Int
+    var localMaxUni: Int
+    var maxBidiPending: Bool = false
+    var maxUniPending: Bool = false
+
+    /// The peer's streams not yet accepted.
+    var incoming: Int[>..] = []
+
+    // ---- Datagrams and paths -----------------------------------------------------
+
+    var datagramsOut: U8[>..][>..] = []
+    var datagramsIn: U8[>..][>..] = []
+    var pathResponses: U8[>..][>..] = []
+    var pathChallenge: U8[>..]? = none
+    var pathChallengePending: Bool = false
+    var pathDeadline: Instant? = none
+    var previousAddress: SocketAddress? = none
+
+    /// How many packets were sent, received, and lost.
+    public private(set) var packetsSent: Int = 0
+    public private(set) var packetsReceived: Int = 0
+    public private(set) var packetsLost: Int = 0
+
+    /// The largest UDP payload sent.
+    static var datagramSize: Int => 1200
+
+    /// The length of the connection ids this end issues.
+    static var idLength: Int => 8
+
+    init(isClient: Bool, remote: SocketAddress, options: QuicConnectionOptions, resetKey: SymmetricKey?, tls: QuicTls, originalDestination: U8[:], now: Instant) {
+        self.isClient = isClient
+        self.remoteAddress = remote
+        self.options = options
+        self.resetKey = resetKey
+        self.tls = tls
+        self.originalDestination = originalDestination.toArray()
+        self.addressValidated = isClient
+        self.congestion = QuicCongestion(options.congestionControl, datagramSize: QuicEngine.datagramSize)
+        self.idleTimeout = options.idleTimeout.totalNanoseconds
+        self.lastActivity = now
+        self.receiveLimit = options.connectionReceiveWindow
+        self.localMaxBidi = options.maxInboundBidirectionalStreams
+        self.localMaxUni = options.maxInboundUnidirectionalStreams
+    }
+
+    /// A client's end of a connection to the host at the address, its first
+    /// Initial packet ready to be polled. The host is the name its
+    /// certificate must have.
+    public init(host: String, address: SocketAddress, options: QuicClientOptions, now: Instant) {
+        let source = SecureRandom.bytes(QuicEngine.idLength)
+        let destination = SecureRandom.bytes(QuicEngine.idLength)
+        let parameters = QuicEngine.parameters(options.connection, source: source)
+        let tls = TlsClientConnection(host: host, options: options.tls, quicTransportParameters: parameters.encoded())
+        self.init(isClient: true, remote: address, options: options.connection, resetKey: none, tls: .Client(tls), originalDestination: destination, now: now)
+        localIds = [LocalConnectionId(sequence: 0, id: source, token: SecureRandom.bytes(16))]
+        nextLocalSequence = 1
+        peerIds = [PeerConnectionId(sequence: 0, id: destination, token: none)]
+        spaces[0].readKeys = QuicPacketKeys.initial(connectionId: destination, client: false)
+        spaces[0].writeKeys = QuicPacketKeys.initial(connectionId: destination, client: true)
+        do {
+            try pumpTls(now)
+        } catch {
+            fail(error, now)
+        }
+    }
+
+    /// A server's end of the connection a client's first datagram begins:
+    /// none if it begins none, an Initial packet of version 1 at least 1200
+    /// bytes long. The datagram is received. Its Destination Connection ID
+    /// is the one the Initial keys are of; a listener that sent a Retry
+    /// says which the client used first, and what the Retry's source was.
+    public static fn accepting(_ datagram: U8[:], from address: SocketAddress, options: QuicListenerOptions, now: Instant, originalDestination: U8[>..]? = none, retrySource: U8[>..]? = none, resetKey: SymmetricKey? = none) -> QuicEngine? {
+        guard let header = QuicPacketHeader.parse(datagram, at: 0, idLength: QuicEngine.idLength) else {
+            return none
+        }
+
+        if header.kind != QuicPacketHeader.initial || header.version != 1 || datagram.count < 1200 || header.destination.count < 8 {
+            return none
+        }
+
+        var engine = QuicEngine(server: options, address: address, destination: header.destination, originalDestination: originalDestination ?? header.destination, retrySource: retrySource, resetKey: resetKey, now: now)
+        engine.receive(datagram, from: address, now: now)
+        return engine
+    }
+
+    init(server options: QuicListenerOptions, address: SocketAddress, destination: U8[:], originalDestination: U8[:], retrySource: U8[>..]?, resetKey: SymmetricKey?, now: Instant) {
+        let source = SecureRandom.bytes(QuicEngine.idLength)
+        let token = QuicEngine.resetToken(source, key: resetKey)
+        var parameters = QuicEngine.parameters(options.connection, source: source)
+        parameters.originalDestinationConnectionId = originalDestination.toArray()
+        parameters.retrySourceConnectionId = retrySource
+        parameters.statelessResetToken = token
+        let tls = TlsServerConnection(options: options.tls, quicTransportParameters: parameters.encoded())
+        self.init(isClient: false, remote: address, options: options.connection, resetKey: resetKey, tls: .Server(tls), originalDestination: originalDestination, now: now)
+        self.retrySource = retrySource
+        // A client that came back with a Retry's token has its address
+        // validated (RFC 9000 §8.1.2).
+        addressValidated = retrySource != none
+        localIds = [LocalConnectionId(sequence: 0, id: source, token: token)]
+        nextLocalSequence = 1
+        spaces[0].readKeys = QuicPacketKeys.initial(connectionId: destination, client: true)
+        spaces[0].writeKeys = QuicPacketKeys.initial(connectionId: destination, client: false)
+        // The id the client chose first, until it has this end's.
+        originalDestinationAlias = destination.toArray()
+    }
+
+    /// The Destination Connection ID of the client's Initial packets,
+    /// which a server takes as its own until the client uses one of its.
+    var originalDestinationAlias: U8[>..]? = none
+
+    /// The transport parameters of this end's options and Source
+    /// Connection ID.
+    static fn parameters(_ options: QuicConnectionOptions, source: U8[:]) -> QuicTransportParameters {
+        var parameters = QuicTransportParameters()
+        parameters.maxIdleTimeout = options.idleTimeout.totalMilliseconds
+        parameters.initialMaxData = options.connectionReceiveWindow
+        parameters.initialMaxStreamDataBidiLocal = options.streamReceiveWindow
+        parameters.initialMaxStreamDataBidiRemote = options.streamReceiveWindow
+        parameters.initialMaxStreamDataUni = options.streamReceiveWindow
+        parameters.initialMaxStreamsBidi = options.maxInboundBidirectionalStreams
+        parameters.initialMaxStreamsUni = options.maxInboundUnidirectionalStreams
+        parameters.activeConnectionIdLimit = 4
+        parameters.initialSourceConnectionId = source.toArray()
+        parameters.maxDatagramFrameSize = options.maxDatagramFrameSize
+        return parameters
+    }
+
+    /// The stateless reset token of a connection id: an HMAC of it under
+    /// the key, so that a listener that has lost the connection can make
+    /// it again, or random bytes with no key.
+    static fn resetToken(_ id: U8[:], key: SymmetricKey?) -> U8[>..] {
+        guard let secret = key else {
+            return SecureRandom.bytes(16)
+        }
+
+        var code = Hmac<Sha256>.authenticationCode(for: id, using: secret).bytes
+        code.removeLast(16)
+        return code
+    }
+
+    // ---- What it is -------------------------------------------------------------
+
+    /// Whether the handshake is over: streams may be opened and used.
+    public var isEstablished: Bool => phase == .Established
+
+    /// Whether the connection has ended: nothing more is sent or received.
+    public var isClosed: Bool => phase == .Closed
+
+    /// Whether the connection is closing or has ended: nothing new may be
+    /// sent on it.
+    public var isClosing: Bool => phase == .Closing || phase == .Draining || phase == .Closed
+
+    /// The application protocol the handshake chose.
+    public var applicationProtocol: String? => tls.applicationProtocol
+
+    /// The TLS suite the packets are protected with, once chosen.
+    public var cipherSuite: TlsCipherSuite? => tls.cipherSuite
+
+    /// The peer's certificates as it sent them, its own first.
+    public var peerCertificates: Certificate[>..] => tls.peerCertificates
+
+    /// Whether the handshake resumed a session of a ticket.
+    public var isResumed: Bool => tls.isResumed
+
+    /// The name the client asked for; on a client, the host.
+    public var serverName: String? => tls.serverName
+
+    /// The connection ids this end issued and the peer may use: those a
+    /// listener routes the connection's datagrams by. A server's also has
+    /// the id the client chose first, until the handshake is over.
+    public var localConnectionIds: U8[>..][>..] {
+        get {
+            var ids: U8[>..][>..] = []
+            for each in localIds {
+                ids.append(each.id)
+            }
+
+            if let first = originalDestinationAlias {
+                ids.append(first)
+            }
+
+            return ids
+        }
+    }
+
+    /// The smoothed round trip time.
+    public var smoothedRtt: Duration => Duration.nanoseconds(rtt.smoothed)
+
+    /// The congestion window, in bytes.
+    public var congestionWindow: Int => congestion.window
+
+    /// The largest DATAGRAM payload the peer takes, once the handshake has
+    /// said; none if it takes none, or this end does not.
+    public var maxDatagramPayload: Int? {
+        get {
+            guard let parameters = peerParameters, let most = parameters.maxDatagramFrameSize, options.maxDatagramFrameSize != none else {
+                return none
+            }
+
+            let fits = QuicEngine.datagramSize - 1 - 20 - 4 - 16 - 3
+            return most - 3 < fits ? most - 3 : fits
+        }
+    }
+
+    /// The time `handleTimeout` should be called at, if any.
+    public var nextTimeout: Instant? {
+        get {
+            if phase == .Closed {
+                return none
+            }
+
+            var earliest: Instant? = none
+            QuicEngine.earliest(&earliest, closeDeadline)
+            if phase == .Closing || phase == .Draining {
+                return earliest
+            }
+
+            QuicEngine.earliest(&earliest, lossTimer)
+            QuicEngine.earliest(&earliest, idleDeadline)
+            QuicEngine.earliest(&earliest, pathDeadline)
+            for space in spaces {
+                if space.ackPending && !space.isDiscarded {
+                    QuicEngine.earliest(&earliest, space.ackDeadline)
+                }
+            }
+
+            return earliest
+        }
+    }
+
+    static fn earliest(_ earliest: inout Instant?, _ candidate: Instant?) {
+        if let time = candidate {
+            if earliest == none || time < earliest {
+                earliest = time
+            }
+        }
+    }
+
+    /// When the connection times out for idleness, if it can.
+    var idleDeadline: Instant? {
+        get {
+            var timeout = idleTimeout
+            if let parameters = peerParameters, parameters.maxIdleTimeout > 0 {
+                let peer = parameters.maxIdleTimeout * 1_000_000
+                if timeout == 0 || peer < timeout {
+                    timeout = peer
+                }
+            }
+
+            if timeout == 0 {
+                return none
+            }
+
+            let least = 3 * rtt.probeBase
+            return lastActivity + Duration.nanoseconds(timeout > least ? timeout : least)
+        }
+    }
+
+    /// What is done when the time has come: a probe, a loss found, an
+    /// acknowledgement owed, a path given up, or the connection ended.
+    public mutating fn handleTimeout(now: Instant) {
+        if phase == .Closed {
+            return
+        }
+
+        if let deadline = closeDeadline, !(now < deadline) {
+            phase = .Closed
+            return
+        }
+
+        if phase == .Closing || phase == .Draining {
+            return
+        }
+
+        if let deadline = idleDeadline, !(now < deadline) {
+            error = QuicError.IdleTimeout
+            phase = .Closed
+            return
+        }
+
+        if let deadline = pathDeadline, !(now < deadline) {
+            pathFailed()
+        }
+
+        if let deadline = lossTimer, !(now < deadline) {
+            lossTimeout(now)
+        }
+    }
+
+    // ---- Closing ------------------------------------------------------------------
+
+    /// The connection closed by the application with a code of its
+    /// protocol: CONNECTION_CLOSE sent, and the connection ended after
+    /// three probe timeouts. Streams and datagrams stop at once.
+    public mutating fn close(errorCode: Int, reason: String = "", now: Instant) {
+        if isClosing {
+            return
+        }
+
+        startClosing(QuicFrame.ConnectionClose(errorCode, frameType: 0, reason: reason, application: true), QuicError.Application(errorCode, reason: reason, byPeer: false), now)
+    }
+
+    /// The connection closed for an error this end found, the peer told
+    /// with CONNECTION_CLOSE; or, before there were keys to say so with,
+    /// ended at once.
+    mutating fn fail(_ failure: QuicError, _ now: Instant) {
+        if isClosing {
+            return
+        }
+
+        var frame = QuicFrame.ConnectionClose(QuicTransportError.internalError.code, frameType: 0, reason: "", application: false)
+        match failure {
+            case .Transport(let code, let reason, _) => {
+                frame = QuicFrame.ConnectionClose(code.code, frameType: 0, reason: reason, application: false)
+            }
+            case .HandshakeFailed(let tlsError) => {
+                let alert = tlsError.alert ?? TlsAlert.internalError
+                frame = QuicFrame.ConnectionClose(QuicTransportError.crypto(alert).code, frameType: 0, reason: "", application: false)
+            }
+            case .Application(let code, let reason, _) => {
+                frame = QuicFrame.ConnectionClose(code, frameType: 0, reason: reason, application: true)
+            }
+            default => { }
+        }
+
+        startClosing(frame, failure, now)
+    }
+
+    mutating fn startClosing(_ frame: QuicFrame, _ failure: QuicError, _ now: Instant) {
+        error = failure
+        closeFrame = frame
+        closePending = true
+        phase = .Closing
+        closeDeadline = now + Duration.nanoseconds(3 * rtt.probeBase)
+        datagramsOut = []
+    }
+
+    /// Closed by the peer: nothing more is sent, and the connection ends
+    /// after three probe timeouts.
+    mutating fn drain(_ failure: QuicError, _ now: Instant) {
+        if phase == .Draining || phase == .Closed {
+            return
+        }
+
+        if error == none {
+            error = failure
+        }
+
+        phase = .Draining
+        closeDeadline = now + Duration.nanoseconds(3 * rtt.probeBase)
+    }
+}

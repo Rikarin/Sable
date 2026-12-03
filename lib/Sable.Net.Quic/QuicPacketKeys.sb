@@ -1,0 +1,215 @@
+module Sable.Net.Quic
+
+import Sable.Crypto
+import Sable.Net.Tls
+
+/// The protection of one direction's packets at one encryption level
+/// (RFC 9001 §5): the AEAD key and IV that seal each packet's payload, its
+/// number in the nonce and its header as associated data, and the key that
+/// masks the header's first byte and packet number with a sample of the
+/// sealed payload. Each is derived from a traffic secret of the TLS
+/// handshake, or, for Initial packets, from the client's first Destination
+/// Connection ID.
+///
+/// ```sable
+/// // RFC 9001 A.1: the client's Initial keys of the connection id 8394c8f03e515708.
+/// let keys = QuicPacketKeys.initial(connectionId: [0x83, 0x94, 0xC8, 0xF0, 0x3E, 0x51, 0x57, 0x08], client: true)
+/// assert(keys.iv == [0xFA, 0x04, 0x4B, 0x2F, 0x42, 0xA3, 0xFD, 0x3B, 0x46, 0xFB, 0x25, 0x5C])
+/// let mask = keys.headerMask(sample: [0xD1, 0xB1, 0xC9, 0x8D, 0xD7, 0x68, 0x9F, 0xB8, 0xEC, 0x11, 0xD2, 0x42, 0xB1, 0x23, 0xDC, 0x9B])
+/// assert(mask == [0x43, 0x7B, 0x9A, 0xEC, 0x36])
+/// ```
+public struct QuicPacketKeys: Sendable {
+    /// The suite the keys are of.
+    public let suite: TlsCipherSuite
+
+    /// The traffic secret they come from, which the next keys of a key
+    /// update are derived from.
+    let secret: SymmetricKey
+
+    /// The IV a packet's nonce is made of.
+    public let iv: U8[>..]
+
+    let aead: PacketAead
+    let header: HeaderProtection
+
+    /// The keys of a traffic secret of the suite.
+    public init(_ suite: TlsCipherSuite, secret: SymmetricKey) {
+        let key = TlsKeySchedule.expandLabel(suite, secret, "quic key", context: [], byteCount: suite.keyByteCount)
+        let headerKey = TlsKeySchedule.expandLabel(suite, secret, "quic hp", context: [], byteCount: suite.keyByteCount)
+        self.init(suite, secret: secret, key: key, header: QuicPacketKeys.headerProtection(suite, headerKey))
+    }
+
+    init(_ suite: TlsCipherSuite, secret: SymmetricKey, key: SymmetricKey, header: HeaderProtection) {
+        self.suite = suite
+        self.secret = secret
+        self.iv = TlsKeySchedule.expandLabel(suite, secret, "quic iv", context: [], byteCount: 12).bytes()
+        self.aead = match suite {
+            case .ChaCha20Poly1305Sha256 => PacketAead.ChaCha(try! ChaCha20Poly1305(key: key))
+            default                      => PacketAead.Gcm(try! AesGcm(key: key))
+        }
+
+        self.header = header
+    }
+
+    static fn headerProtection(_ suite: TlsCipherSuite, _ key: SymmetricKey) -> HeaderProtection {
+        return match suite {
+            case .ChaCha20Poly1305Sha256 => HeaderProtection.ChaCha(try! Hazmat.ChaCha20(key: key))
+            default                      => HeaderProtection.Aes(try! Hazmat.AesEcb(key: key))
+        }
+    }
+
+    /// QUIC version 1's salt of the Initial secret (RFC 9001 §5.2).
+    static var initialSalt: U8[>..] => [
+        0x38, 0x76, 0x2C, 0xF7, 0xF5, 0x59, 0x34, 0xB3, 0x4D, 0x17,
+        0x9A, 0xE6, 0xA4, 0xC8, 0x0C, 0xAD, 0xCC, 0xBB, 0x7F, 0x0A,
+    ]
+
+    /// The keys of the client's Initial packets, or of the server's, of the
+    /// client's first Destination Connection ID (RFC 9001 §5.2).
+    public static fn initial(connectionId: U8[:], client: Bool) -> QuicPacketKeys {
+        let initial = Hkdf<Sha256>.extract(SymmetricKey(connectionId), salt: QuicPacketKeys.initialSalt)
+        let secret = TlsKeySchedule.expandLabel(.Aes128GcmSha256, initial, client ? "client in" : "server in", context: [], byteCount: 32)
+        return QuicPacketKeys(.Aes128GcmSha256, secret: secret)
+    }
+
+    /// The keys of the next key phase (RFC 9001 §6.1): a secret of "quic
+    /// ku", and the same header protection.
+    public fn next() -> QuicPacketKeys {
+        let secret = TlsKeySchedule.expandLabel(suite, self.secret, "quic ku", context: [], byteCount: suite.hashAlgorithm.digestByteCount)
+        let key = TlsKeySchedule.expandLabel(suite, secret, "quic key", context: [], byteCount: suite.keyByteCount)
+        return QuicPacketKeys(suite, secret: secret, key: key, header: header)
+    }
+
+    /// The five bytes of mask of the sample, 16 bytes of the sealed
+    /// payload (RFC 9001 §5.4).
+    public fn headerMask(sample: U8[:]) -> U8[>..] {
+        match header {
+            case .Aes(let cipher) => {
+                var block = sample[0..<16].toArray()
+                try! cipher.encrypt(inPlace: &block)
+                block.removeLast(11)
+                return block
+            }
+            case .ChaCha(let cipher) => {
+                let counter = U32(sample[0]) | U32(sample[1]) << 8 | U32(sample[2]) << 16 | U32(sample[3]) << 24
+                return try! cipher.apply([0, 0, 0, 0, 0], nonce: sample[4..<16], counter: counter)
+            }
+        }
+    }
+
+    /// The nonce of the packet number: the IV, its number in the last
+    /// bytes exclusive or.
+    fn nonce(_ packetNumber: Int) -> U8[>..] {
+        var nonce = iv
+        var number = packetNumber
+        var i = 11
+        while i >= 4 {
+            nonce[i] = nonce[i] ^ U8(number & 0xFF)
+            number = number >> 8
+            i -= 1
+        }
+
+        return nonce
+    }
+
+    /// A whole packet: the header, its packet number in the last
+    /// 'numberLength' bytes and not yet masked, and the payload sealed after
+    /// it, then the header masked.
+    public fn protect(header: U8[:], numberLength: Int, packetNumber: Int, payload: U8[:]) -> U8[>..] {
+        var packet: U8[>..] = []
+        packet.reserveCapacity(header.count + payload.count + 16)
+        packet.append(contentsOf: header)
+        packet.append(contentsOf: payload)
+        var tag: U8[>..] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        aead.seal(inPlace: &packet[header.count..<packet.count], nonce: nonce(packetNumber), associatedData: header, tag: &tag)
+        packet.append(contentsOf: tag)
+        let numberAt = header.count - numberLength
+        let mask = headerMask(sample: packet[numberAt + 4..<numberAt + 20])
+        packet[0] = packet[0] ^ (mask[0] & ((packet[0] & 0x80) != 0 ? 0x0F : 0x1F))
+        for i in 0..<numberLength {
+            packet[numberAt + i] = packet[numberAt + i] ^ mask[1 + i]
+        }
+
+        return packet
+    }
+
+    /// The header of a protected packet unmasked, its packet number at
+    /// 'numberAt': the header with its number, and how long that is; none
+    /// if there is too little after it to sample.
+    public fn unmaskHeader(_ packet: U8[:], numberAt: Int) -> (U8[>..], Int)? {
+        if packet.count < numberAt + 20 {
+            return none
+        }
+
+        let mask = headerMask(sample: packet[numberAt + 4..<numberAt + 20])
+        var first = packet[0]
+        first = first ^ (mask[0] & ((first & 0x80) != 0 ? 0x0F : 0x1F))
+        let length = Int(first & 0x03) + 1
+        var header = packet[0..<numberAt + length].toArray()
+        header[0] = first
+        for i in 0..<length {
+            header[numberAt + i] = header[numberAt + i] ^ mask[1 + i]
+        }
+
+        return (header, length)
+    }
+
+    /// The payload of the packet opened: the sealed bytes after the
+    /// unmasked header; none if they are not what was sealed.
+    public fn open(header: U8[:], packetNumber: Int, payload: U8[:]) -> U8[>..]? {
+        if payload.count < 16 {
+            return none
+        }
+
+        var plain = U8[>..](repeating: 0, count: payload.count - 16)
+        do {
+            try aead.open(payload[0..<payload.count - 16], into: &plain, nonce: nonce(packetNumber), tag: payload[payload.count - 16..<payload.count], associatedData: header)
+        } catch {
+            return none
+        }
+
+        return plain
+    }
+}
+
+/// The AEAD of a suite.
+union PacketAead: Sendable {
+    Gcm(AesGcm)
+    ChaCha(ChaCha20Poly1305)
+
+    fn seal(inPlace text: inout U8[:], nonce: U8[:], associatedData: U8[:], tag: inout U8[:]) {
+        match self {
+            case .Gcm(let cipher)    => try! cipher.seal(inPlace: &text, nonce: nonce, associatedData: associatedData, tag: &tag)
+            case .ChaCha(let cipher) => try! cipher.seal(inPlace: &text, nonce: nonce, associatedData: associatedData, tag: &tag)
+        }
+    }
+
+    fn open(_ text: U8[:], into plaintext: inout U8[:], nonce: U8[:], tag: U8[:], associatedData: U8[:]) throws(CryptoError) {
+        match self {
+            case .Gcm(let cipher)    => try cipher.open(text, into: &plaintext, nonce: nonce, associatedData: associatedData, tag: tag)
+            case .ChaCha(let cipher) => try cipher.open(text, into: &plaintext, nonce: nonce, associatedData: associatedData, tag: tag)
+        }
+    }
+}
+
+/// The cipher of a suite's header protection.
+union HeaderProtection: Sendable {
+    Aes(Hazmat.AesEcb)
+    ChaCha(Hazmat.ChaCha20)
+}
+
+/// The integrity tag of a Retry packet (RFC 9001 §5.8): AES-128-GCM under
+/// version 1's fixed key and nonce, of nothing, with the client's original
+/// Destination Connection ID and the Retry packet before its tag as the
+/// associated data.
+fn retryIntegrityTag(originalConnectionId: U8[:], retry: U8[:]) -> U8[>..] {
+    let key = SymmetricKey([0xBE, 0x0C, 0x69, 0x0B, 0x9F, 0x66, 0x57, 0x5A, 0x1D, 0x76, 0x6B, 0x54, 0xE3, 0x68, 0xC8, 0x4E])
+    let nonce: U8[>..] = [0x46, 0x15, 0x99, 0xD3, 0x5D, 0x63, 0x2B, 0xF2, 0x23, 0x98, 0x19, 0xD9]
+    var pseudo: U8[>..] = [U8(originalConnectionId.count)]
+    pseudo.append(contentsOf: originalConnectionId)
+    pseudo.append(contentsOf: retry)
+    var tag: U8[>..] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var empty: U8[>..] = []
+    try! (try! AesGcm(key: key)).seal(inPlace: &empty, nonce: nonce, associatedData: pseudo, tag: &tag)
+    return tag
+}

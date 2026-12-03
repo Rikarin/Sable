@@ -1,0 +1,245 @@
+module QuicSupport
+
+// What the tests of Sable.Net.Quic share: a self-signed certificate, the
+// options of both ends, and a client and a server engine driven by hand
+// against each other with a clock of the test's own, losing the datagrams
+// a test asks to lose.
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Net.Tls
+import Sable.Time
+
+/// A key and a certificate of it for "localhost".
+public struct QuicTestIdentity {
+    public let key: PrivateKey
+    public let certificate: Certificate
+
+    public init() {
+        key = EcdsaPrivateKey<P256>.generate().anyKey
+        certificate = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: key)
+    }
+
+    /// A server's options, offering the protocols.
+    public fn serverOptions(_ protocols: String[>..] = ["test"]) -> QuicListenerOptions {
+        var options = QuicListenerOptions(tls: TlsServerOptions(certificateChain: [certificate], privateKey: key))
+        options.tls.applicationProtocols = protocols
+        return options
+    }
+
+    /// A client's options that trust the certificate, asking for the
+    /// protocols.
+    public fn clientOptions(_ protocols: String[>..] = ["test"]) -> QuicClientOptions {
+        var options = QuicClientOptions(tls: TlsClientOptions(trust: .Pinned([certificate])))
+        options.tls.applicationProtocols = protocols
+        return options
+    }
+}
+
+public let clientAddress = SocketAddress(.v4Loopback, port: 50000)
+public let serverAddress = SocketAddress(.v4Loopback, port: 4433)
+
+/// A client and a server engine and the time they share. Datagrams go
+/// straight from one to the other, in order, but for those `lose` asks to
+/// drop: it is given whether the client sent it and how many that end sent
+/// before.
+public struct QuicPair {
+    public var client: QuicEngine
+    public var server: QuicEngine
+    public var now: Instant
+    public var clientSent: Int = 0
+    public var serverSent: Int = 0
+    public var dropped: Int = 0
+    public var lose: (Bool, Int) -> Bool
+
+    /// How long a round of datagrams both ways takes: the round trip.
+    public var step: Duration = Duration.milliseconds(1)
+
+    /// Where the client's datagrams come from, as the server sees them.
+    public var clientFrom: SocketAddress = clientAddress
+
+    /// The client's first datagram, and the server that accepts it, its
+    /// stateless reset tokens made under the key if one is given.
+    public init(clientOptions: QuicClientOptions, serverOptions: QuicListenerOptions, resetKey: SymmetricKey? = none, lose: @escaping (Bool, Int) -> Bool = { _, _ in false }) {
+        now = Instant.origin
+        client = QuicEngine(host: "localhost", address: serverAddress, options: clientOptions, now: now)
+        let first = client.poll(now: now)!
+        clientSent = 1
+        server = QuicEngine.accepting(first, from: clientAddress, options: serverOptions, now: now, resetKey: resetKey)!
+        self.lose = lose
+    }
+
+    /// Both ends of the identity's, handshaken.
+    public init(_ identity: QuicTestIdentity) {
+        self.init(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions())
+        exchange()
+    }
+
+    /// Datagrams passed both ways until neither end has more to send now:
+    /// whether any was.
+    public mutating fn exchange() -> Bool {
+        var moved = false
+        var quiet = false
+        while !quiet {
+            quiet = true
+            while let datagram = client.poll(now: now) {
+                quiet = false
+                clientSent += 1
+                if lose(true, clientSent - 1) {
+                    dropped += 1
+                } else {
+                    server.receive(datagram, from: clientFrom, now: now)
+                }
+            }
+
+            while let datagram = server.poll(now: now) {
+                quiet = false
+                serverSent += 1
+                if lose(false, serverSent - 1) {
+                    dropped += 1
+                } else {
+                    client.receive(datagram, from: serverAddress, now: now)
+                }
+            }
+
+            moved = moved || !quiet
+            if !quiet {
+                // Each round trip takes a step of the clock.
+                now = now + step
+                fire()
+            }
+        }
+
+        return moved
+    }
+
+    /// The clock moved on by so much, past whatever timers it passes.
+    public mutating fn advance(_ duration: Duration) {
+        let end = now + duration
+        while true {
+            let next = QuicPair.earliest(client.nextTimeout, server.nextTimeout)
+            if next == none || end < next {
+                break
+            }
+
+            if now < next {
+                now = next
+            }
+
+            client.handleTimeout(now: now)
+            server.handleTimeout(now: now)
+            exchange()
+        }
+
+        now = end
+        exchange()
+    }
+
+    /// Exchanges, and the clock moved to the next timer when they go
+    /// quiet, until the condition holds or so many turns have passed:
+    /// whether it holds.
+    public mutating fn run(turns: Int = 2000, until done: (inout QuicPair) -> Bool) -> Bool {
+        for _ in 0..<turns {
+            exchange()
+            if done(&self) {
+                return true
+            }
+
+            // What the condition wrote goes before the clock jumps.
+            if exchange() {
+                continue
+            }
+
+            guard let next = QuicPair.earliest(client.nextTimeout, server.nextTimeout) else {
+                return done(&self)
+            }
+
+            if now < next {
+                now = next
+            }
+
+            client.handleTimeout(now: now)
+            server.handleTimeout(now: now)
+        }
+
+        return done(&self)
+    }
+
+    /// The timers of both ends that are due, gone off.
+    public mutating fn fire() {
+        if let at = client.nextTimeout, !(now < at) {
+            client.handleTimeout(now: now)
+        }
+
+        if let at = server.nextTimeout, !(now < at) {
+            server.handleTimeout(now: now)
+        }
+    }
+
+    static fn earliest(_ a: Instant?, _ b: Instant?) -> Instant? {
+        if a == none {
+            return b
+        }
+
+        if b == none || a < b {
+            return a
+        }
+
+        return b
+    }
+}
+
+/// Bytes of a pattern, so many: each the low byte of its index times 7.
+public fn pattern(_ count: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    bytes.reserveCapacity(count)
+    for index in 0..<count {
+        bytes.append(U8.truncating(index * 7))
+    }
+
+    return bytes
+}
+
+/// Whether the error is the one expected, as their descriptions say: a
+/// QuicError carries TLS and I/O errors that are not Equatable.
+public fn same(_ error: QuicError?, _ expected: QuicError) -> Bool {
+    guard let error = error else {
+        return false
+    }
+
+    return error.description() == expected.description() && error.code == expected.code
+}
+
+/// A client's Initial packet to the Destination Connection ID, from the
+/// source, its payload the frames after as much PADDING as makes the
+/// datagram 1200 bytes: protected as RFC 9001 says, as a client's first
+/// datagram is.
+public fn initialDatagram(destination: U8[>..], source: U8[>..], frames: U8[>..], number: Int = 0) -> U8[>..] {
+    let keys = QuicPacketKeys.initial(connectionId: destination, client: true)
+    var header: U8[>..] = [0xC3, 0, 0, 0, 1, U8(destination.count)]
+    header.append(contentsOf: destination)
+    header.append(U8(source.count))
+    header.append(contentsOf: source)
+    header.append(0)
+    let room = 1200 - header.count - 2 - 4 - 16
+    var payload: U8[>..] = []
+    if room > frames.count {
+        payload.append(repeating: 0, count: room - frames.count)
+    }
+
+    payload.append(contentsOf: frames)
+    let length = 4 + payload.count + 16
+    header.append(U8(0x40 | length >> 8))
+    header.append(U8(length & 0xFF))
+    header.append(contentsOf: [U8(number >> 24 & 0xFF), U8(number >> 16 & 0xFF), U8(number >> 8 & 0xFF), U8(number & 0xFF)])
+    return keys.protect(header: header, numberLength: 4, packetNumber: number, payload: payload)
+}
+
+/// The bytes of both, one after the other.
+public fn joined(_ a: U8[>..], _ b: U8[>..]) -> U8[>..] {
+    var all = a
+    all.append(contentsOf: b)
+    return all
+}

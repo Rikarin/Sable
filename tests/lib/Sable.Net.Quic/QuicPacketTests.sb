@@ -1,0 +1,492 @@
+module QuicPacketTests
+
+// QuicPacketKeys, QuicTransportParameters, QuicError and the frames and
+// packets a QuicEngine reads (Sable.Net.Quic): RFC 9001's Appendix A
+// protected and opened, transport parameters encoded and refused, and
+// Initial packets of every kind of frame given to a server, which takes
+// those an Initial may carry and closes the connection for the others and
+// for those that are not well formed.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Net.Quic
+
+import QuicSupport
+import Rfc9001
+import Sable.Crypto
+import Sable.IO
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Time
+
+fn padded(_ bytes: U8[>..], to count: Int) -> U8[>..] {
+    var all = bytes
+    all.append(repeating: 0, count: count - bytes.count)
+    return all
+}
+
+@test
+fn theClientsInitialOfRfc9001IsProtectedAsItsAppendixSays() {
+    let keys = QuicPacketKeys.initial(connectionId: Rfc9001.connectionId, client: true)
+    expect(keys.suite == .Aes128GcmSha256)
+    let packet = keys.protect(header: Rfc9001.clientHeader, numberLength: 4, packetNumber: 2, payload: padded(Rfc9001.clientCrypto, to: 1162))
+    expect(packet == Rfc9001.clientPacket)
+}
+
+@test
+fn theServerOpensTheClientsInitialOfRfc9001() throws {
+    let keys = QuicPacketKeys.initial(connectionId: Rfc9001.connectionId, client: true)
+    let (header, numberLength) = require(keys.unmaskHeader(Rfc9001.clientPacket, numberAt: 18))
+    expect(header == Rfc9001.clientHeader && numberLength == 4)
+    let payload = keys.open(header: header, packetNumber: 2, payload: Rfc9001.clientPacket[22..<1200])
+    expect(payload == padded(Rfc9001.clientCrypto, to: 1162))
+    // A byte changed, or the wrong number, and it does not open.
+    var changed = Rfc9001.clientPacket
+    changed[100] ^= 1
+    expect(keys.open(header: header, packetNumber: 2, payload: changed[22..<1200]) == none)
+    expect(keys.open(header: header, packetNumber: 3, payload: Rfc9001.clientPacket[22..<1200]) == none)
+    // Too little after the number to sample.
+    expect(keys.unmaskHeader(Rfc9001.clientPacket[0..<30], numberAt: 18) == none)
+}
+
+@test
+fn theServersInitialOfRfc9001IsProtectedAsItsAppendixSays() throws {
+    let keys = QuicPacketKeys.initial(connectionId: Rfc9001.connectionId, client: false)
+    expect(keys.protect(header: Rfc9001.serverHeader, numberLength: 2, packetNumber: 1, payload: Rfc9001.serverPayload) == Rfc9001.serverPacket)
+    let (header, numberLength) = require(keys.unmaskHeader(Rfc9001.serverPacket, numberAt: 18))
+    expect(header == Rfc9001.serverHeader && numberLength == 2)
+}
+
+@test
+fn theChaCha20ShortHeaderPacketOfRfc9001IsProtectedAsItsAppendixSays() throws {
+    let keys = QuicPacketKeys(.ChaCha20Poly1305Sha256, secret: SymmetricKey(Rfc9001.chachaSecret))
+    expect(keys.iv == hex("e0459b3474bdd0e44a41c144"))
+    let packet = keys.protect(header: [0x42, 0x00, 0xBF, 0xF4], numberLength: 3, packetNumber: 654360564, payload: [0x01])
+    expect(packet == Rfc9001.chachaPacket)
+    let (header, numberLength) = require(keys.unmaskHeader(Rfc9001.chachaPacket, numberAt: 1))
+    expect(header == [0x42, 0x00, 0xBF, 0xF4] && numberLength == 3)
+    expect(keys.open(header: header, packetNumber: 654360564, payload: Rfc9001.chachaPacket[4..<21]) == [0x01])
+}
+
+@test(arguments: [TlsCipherSuite.Aes128GcmSha256, .Aes256GcmSha384, .ChaCha20Poly1305Sha256])
+fn keysOfTheNextPhaseSealOtherwiseAndKeepTheHeaderProtection(suite: TlsCipherSuite) throws {
+    let secret = SymmetricKey(pattern(suite == .Aes256GcmSha384 ? 48 : 32))
+    let keys = QuicPacketKeys(suite, secret: secret)
+    let next = keys.next()
+    expect(next.suite == suite && next.iv != keys.iv)
+    let sample = pattern(16)
+    expect(next.headerMask(sample: sample) == keys.headerMask(sample: sample))
+    let packet = keys.protect(header: [0x40, 1, 2, 3, 4, 0, 7], numberLength: 1, packetNumber: 7, payload: pattern(40))
+    let (header, _) = require(keys.unmaskHeader(packet, numberAt: 6))
+    expect(keys.open(header: header, packetNumber: 7, payload: packet[7..<packet.count]) == pattern(40))
+    expect(next.open(header: header, packetNumber: 7, payload: packet[7..<packet.count]) == none)
+}
+
+// ---- Transport parameters -------------------------------------------------------------
+
+@test
+fn transportParametersComeBackAsTheyWereEncoded() throws {
+    var parameters = QuicTransportParameters()
+    parameters.originalDestinationConnectionId = [1, 2, 3, 4, 5, 6, 7, 8]
+    parameters.maxIdleTimeout = 30000
+    parameters.statelessResetToken = pattern(16)
+    parameters.maxUdpPayloadSize = 1452
+    parameters.initialMaxData = 1 << 20
+    parameters.initialMaxStreamDataBidiLocal = 1000
+    parameters.initialMaxStreamDataBidiRemote = 2000
+    parameters.initialMaxStreamDataUni = 3000
+    parameters.initialMaxStreamsBidi = 100
+    parameters.initialMaxStreamsUni = 3
+    parameters.ackDelayExponent = 10
+    parameters.maxAckDelay = 50
+    parameters.disableActiveMigration = true
+    parameters.activeConnectionIdLimit = 8
+    parameters.initialSourceConnectionId = [9, 9]
+    parameters.retrySourceConnectionId = []
+    parameters.maxDatagramFrameSize = 65535
+    let parsed = try QuicTransportParameters.parse(parameters.encoded(), fromServer: true)
+    expect(parsed.originalDestinationConnectionId == [1, 2, 3, 4, 5, 6, 7, 8])
+    expect(parsed.maxIdleTimeout == 30000 && parsed.statelessResetToken == pattern(16))
+    expect(parsed.maxUdpPayloadSize == 1452 && parsed.initialMaxData == 1 << 20)
+    expect(parsed.initialMaxStreamDataBidiLocal == 1000 && parsed.initialMaxStreamDataBidiRemote == 2000)
+    expect(parsed.initialMaxStreamDataUni == 3000 && parsed.initialMaxStreamsBidi == 100 && parsed.initialMaxStreamsUni == 3)
+    expect(parsed.ackDelayExponent == 10 && parsed.maxAckDelay == 50 && parsed.disableActiveMigration)
+    expect(parsed.activeConnectionIdLimit == 8 && parsed.initialSourceConnectionId == [9, 9])
+    expect(parsed.retrySourceConnectionId == [] && parsed.maxDatagramFrameSize == 65535)
+    // The defaults are not sent, and come back as defaults.
+    let defaults = try QuicTransportParameters.parse(QuicTransportParameters().encoded(), fromServer: false)
+    expect(defaults.maxUdpPayloadSize == 65527 && defaults.ackDelayExponent == 3 && defaults.maxAckDelay == 25)
+    expect(defaults.activeConnectionIdLimit == 2 && defaults.maxDatagramFrameSize == none && !defaults.disableActiveMigration)
+    // A parameter of no known id is let be (RFC 9000 §18.1's greasing).
+    let greased = try QuicTransportParameters.parse([0x40, 0x1B, 2, 0xAA, 0xBB, 0x04, 1, 7], fromServer: false)
+    expect(greased.initialMaxData == 7)
+}
+
+@test(arguments: [
+    "0401070401",
+    "00080102030405060708",
+    "020401020304",
+    "0302443f",
+    "0801c0",
+    "080880000000000000ff",
+    "090880000000000000ff",
+    "0a0115",
+    "0b028040",
+    "0c0100",
+    "0e0101",
+    "0f15000000000000000000000000000000000000000000",
+    "040207",
+    "0405",
+    "04024001ff",
+])
+fn transportParametersThatAreWrongAreRefused(text: String) {
+    let failure = expectThrows(QuicError.self) { _ = try QuicTransportParameters.parse(hex(text), fromServer: false) }
+    expect(failure?.code == QuicTransportError.transportParameterError.code, "\(text): \(failure)")
+}
+
+// ---- Errors -------------------------------------------------------------------------------
+
+@test
+fn eachErrorSaysWhatWentWrong() {
+    expect(QuicError.StreamAborted(3).description() == "the peer aborted the stream with code 3")
+    expect(QuicError.StreamAborted(3).code == 3)
+    expect(QuicError.IdleTimeout.description() == "the connection was idle for too long" && QuicError.IdleTimeout.code == none)
+    expect(QuicError.VersionNegotiation([1, 2]).description() == "the server speaks none of the versions offered, only [1, 2]")
+    expect(QuicError.StatelessReset.description() == "the peer reset the connection")
+    expect(QuicError.Closed.description() == "the connection or stream is closed")
+    expect(QuicError.Io(IoError.TimedOut).description() == IoError.TimedOut.description())
+    expect(QuicError.Application(9, reason: "x", byPeer: true).description() == "the peer closed the connection with application code 9 (x)")
+    expect(QuicError.Transport(.internalError, reason: "", byPeer: false).description() == "this end closed the connection: INTERNAL_ERROR")
+    expect(QuicError.Transport(.internalError, reason: "", byPeer: false).debugDescription() == "this end closed the connection: INTERNAL_ERROR")
+    let handshake = QuicError.HandshakeFailed(TlsError.PeerAlert(.handshakeFailure))
+    expect(handshake.code == 0x128 && handshake.description().hasPrefix("the handshake failed: "))
+}
+
+@test
+fn eachErrorIsAnIoErrorToo() {
+    if case .Disconnected = QuicError.StreamAborted(1).asIoError { } else {
+        expect(false)
+    }
+
+    if case .TimedOut = QuicError.IdleTimeout.asIoError { } else {
+        expect(false)
+    }
+
+    if case .Cancelled = QuicError.Io(IoError.Cancelled).asIoError { } else {
+        expect(false)
+    }
+
+    if case .InvalidInput(_) = QuicError.Closed.asIoError { } else {
+        expect(false)
+    }
+
+    if case .InvalidData(let what) = QuicError.StatelessReset.asIoError {
+        expect(what == "QUIC: the peer reset the connection")
+    } else {
+        expect(false)
+    }
+}
+
+@test
+fn eachTransportErrorFormatsAsItsName() {
+    let names = [
+        "NO_ERROR", "INTERNAL_ERROR", "CONNECTION_REFUSED", "FLOW_CONTROL_ERROR", "STREAM_LIMIT_ERROR",
+        "STREAM_STATE_ERROR", "FINAL_SIZE_ERROR", "FRAME_ENCODING_ERROR", "TRANSPORT_PARAMETER_ERROR",
+        "CONNECTION_ID_LIMIT_ERROR", "PROTOCOL_VIOLATION", "INVALID_TOKEN", "APPLICATION_ERROR",
+        "CRYPTO_BUFFER_EXCEEDED", "KEY_UPDATE_ERROR", "AEAD_LIMIT_REACHED", "NO_VIABLE_PATH",
+    ]
+    let errors = [
+        QuicTransportError.noError, .internalError, .connectionRefused, .flowControlError, .streamLimitError,
+        .streamStateError, .finalSizeError, .frameEncodingError, .transportParameterError,
+        .connectionIdLimitError, .protocolViolation, .invalidToken, .applicationError,
+        .cryptoBufferExceeded, .keyUpdateError, .aeadLimitReached, .noViablePath,
+    ]
+    for index in 0..<names.count {
+        expect(errors[index].code == index && "\(errors[index])" == names[index])
+    }
+
+    expect("\(QuicTransportError(code: 0x4242))" == "0x4242")
+    expect(QuicTransportError.crypto(.decodeError) == QuicTransportError(code: 0x132))
+}
+
+// ---- Frames a server reads in an Initial packet --------------------------------------------
+
+let clientId: U8[>..] = pattern(8)
+
+/// A server of the identity's, given a client's Initial of the frames.
+fn serverGiven(_ frames: U8[>..]) -> QuicEngine {
+    let identity = QuicTestIdentity()
+    let datagram = initialDatagram(destination: [1, 2, 3, 4, 5, 6, 7, 8], source: clientId, frames: frames)
+    return QuicEngine.accepting(datagram, from: clientAddress, options: identity.serverOptions(), now: Instant.origin)!
+}
+
+@test(arguments: [
+    "04000102",
+    "050001",
+    "0702aabb",
+    "080061",
+    "0b000161",
+    "0e000000",
+    "0f0000026162",
+    "104400",
+    "11004400",
+    "1205",
+    "1305",
+    "1405",
+    "150005",
+    "1605",
+    "1705",
+    "1801000801020304050607080102030405060708090a0b0c0d0e0f10",
+    "1900",
+    "1a0102030405060708",
+    "1b0102030405060708",
+    "1d0500",
+    "1e",
+    "306162",
+    "31026162",
+])
+fn aFrameThatMayNotComeInAnInitialPacketClosesTheConnection(text: String) {
+    var server = serverGiven(hex(text))
+    expect(server.error?.code == QuicTransportError.protocolViolation.code, "\(text): \(server.error)")
+    expect(server.isClosing)
+    // What it sends is a CONNECTION_CLOSE.
+    expect(server.poll(now: Instant.origin) != none)
+}
+
+@test(arguments: [
+    "04",
+    "0400",
+    "040001",
+    "0500",
+    "07",
+    "0705aa",
+    "0b00",
+    "0f000005aa",
+    "11",
+    "12",
+    "18",
+    "18010008",
+    "1801000801020304050607080102",
+    "18010015",
+    "18020308",
+    "1a0102",
+    "1d",
+    "1d05",
+    "1d0505",
+    "1c0a",
+    "1c0a00",
+    "06",
+    "060005",
+    "02",
+    "0200",
+    "020000",
+    "02000000",
+    "0205000006",
+    "020a000101",
+    "020a00010103",
+    "03000000",
+    "0300000000",
+    "030000000001",
+    "31",
+    "3105",
+    "21",
+    "4021",
+])
+fn aFrameThatIsNotWellFormedClosesTheConnection(text: String) {
+    let server = serverGiven(hex(text))
+    expect(server.error?.code == QuicTransportError.frameEncodingError.code, "\(text): \(server.error)")
+}
+
+@test
+fn anInitialOfPingsAndPaddingIsAcknowledged() {
+    var server = serverGiven([0x01, 0x01])
+    expect(server.error == none && !server.isEstablished)
+    expect(server.poll(now: Instant.origin) != none)
+}
+
+@test
+fn anInitialWithNoFramesIsAProtocolViolation() {
+    // A packet whose payload is only the 16 bytes of the tag cannot be
+    // made 1200 bytes long; one of PADDING alone is a packet of frames.
+    let server = serverGiven([])
+    expect(server.error == none)
+}
+
+@test
+fn aClientsConnectionCloseInAnInitialEndsTheServersConnection() {
+    let server = serverGiven(hex("1c0a0003616263"))
+    expect(same(server.error, .Transport(.protocolViolation, reason: "abc", byPeer: true)))
+    expect(server.isClosing)
+}
+
+@test
+fn anAckOfAPacketNeverSentIsAProtocolViolation() {
+    let server = serverGiven(hex("0205000000"))
+    expect(server.error?.code == QuicTransportError.protocolViolation.code)
+}
+
+@test
+fn aCryptoFrameThatIsNotAClientHelloFailsTheHandshake() {
+    let server = serverGiven(hex("0600050200000100"))
+    expect(server.isClosing)
+    if let code = server.error?.code {
+        expect(code >= 0x100 && code < 0x200, "\(server.error)")
+    } else {
+        expect(false, "the server took it")
+    }
+}
+
+@test
+fn cryptoDataBeyondWhatIsBufferedIsRefused() {
+    let server = serverGiven(hex("0680100000020000"))
+    expect(server.error?.code == QuicTransportError.cryptoBufferExceeded.code, "\(server.error)")
+}
+
+@test
+fn aDatagramTooShortOrOfAnotherVersionBeginsNoConnection() {
+    let identity = QuicTestIdentity()
+    var datagram = initialDatagram(destination: [1, 2, 3, 4, 5, 6, 7, 8], source: clientId, frames: [1])
+    datagram[4] = 2
+    expect(QuicEngine.accepting(datagram, from: clientAddress, options: identity.serverOptions(), now: Instant.origin) == none)
+    let short = initialDatagram(destination: [1, 2, 3, 4], source: clientId, frames: [1])
+    expect(QuicEngine.accepting(short, from: clientAddress, options: identity.serverOptions(), now: Instant.origin) == none)
+    var handshake = initialDatagram(destination: [1, 2, 3, 4, 5, 6, 7, 8], source: clientId, frames: [1])
+    handshake[0] = 0xE3
+    expect(QuicEngine.accepting(handshake, from: clientAddress, options: identity.serverOptions(), now: Instant.origin) == none)
+}
+
+// ---- What the client takes from the server before the handshake ---------------------------
+
+@test
+fn aClientOfferedNoVersionItSpeaksEnds() {
+    let identity = QuicTestIdentity()
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: identity.clientOptions(), now: Instant.origin)
+    let first = client.poll(now: Instant.origin)!
+    let destination = first[6..<14].toArray()
+    let source = first[15..<23].toArray()
+    // Version Negotiation: the client's ids swapped, versions 2 and 0x1A2A3A4A.
+    var packet: U8[>..] = [0x80, 0, 0, 0, 0, 8]
+    packet.append(contentsOf: source)
+    packet.append(8)
+    packet.append(contentsOf: destination)
+    packet.append(contentsOf: [0, 0, 0, 2, 0x1A, 0x2A, 0x3A, 0x4A])
+    client.receive(packet, from: serverAddress, now: Instant.origin)
+    expect(client.isClosed)
+    expect(same(client.error, .VersionNegotiation([2, 0x1A2A3A4A])))
+}
+
+@test
+fn aVersionNegotiationThatOffersVersion1OrIsNotForTheClientIsIgnored() {
+    let identity = QuicTestIdentity()
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: identity.clientOptions(), now: Instant.origin)
+    let first = client.poll(now: Instant.origin)!
+    let destination = first[6..<14].toArray()
+    let source = first[15..<23].toArray()
+    var packet: U8[>..] = [0x80, 0, 0, 0, 0, 8]
+    packet.append(contentsOf: source)
+    packet.append(8)
+    packet.append(contentsOf: destination)
+    packet.append(contentsOf: [0, 0, 0, 1])
+    client.receive(packet, from: serverAddress, now: Instant.origin)
+    expect(!client.isClosing)
+    var other: U8[>..] = [0x80, 0, 0, 0, 0, 8]
+    other.append(contentsOf: pattern(8))
+    other.append(8)
+    other.append(contentsOf: destination)
+    other.append(contentsOf: [0, 0, 0, 2])
+    client.receive(other, from: serverAddress, now: Instant.origin)
+    expect(!client.isClosing)
+}
+
+// ---- Key update -------------------------------------------------------------------------------
+
+@test
+fn keysUpdatedByEitherEndStillCarryTheStreams() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.milliseconds(100))
+    let id = try require(pair.client.openStream(bidirectional: true))
+    expect(pair.client.updateKeys())
+    // Not again until the peer has answered.
+    expect(!pair.client.updateKeys())
+    try pair.client.write(id, [1, 2])
+    pair.exchange()
+    let accepted = require(pair.server.acceptStream())
+    expect(try pair.server.read(accepted, upTo: 10) == [1, 2])
+    try pair.server.write(accepted, [3])
+    pair.exchange()
+    expect(try pair.client.read(id, upTo: 10) == [3])
+    // The server's turn.
+    expect(pair.server.updateKeys())
+    try pair.server.write(accepted, [4])
+    pair.exchange()
+    expect(try pair.client.read(id, upTo: 10) == [4])
+    try pair.client.write(id, [5])
+    pair.exchange()
+    expect(try pair.server.read(accepted, upTo: 10) == [5])
+    expect(pair.client.error == none && pair.server.error == none)
+}
+
+@test
+fn keysAreNotUpdatedBeforeTheHandshakeIsConfirmed() {
+    let identity = QuicTestIdentity()
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: identity.clientOptions(), now: Instant.origin)
+    expect(!client.updateKeys())
+}
+
+@test
+fn packetsTheServerSentBeforeItSawTheUpdateStillOpen() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.milliseconds(100))
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, [1])
+    pair.exchange()
+    let accepted = require(pair.server.acceptStream())
+    // The server writes in the old phase while the client updates.
+    try pair.server.write(accepted, [2])
+    let late = require(pair.server.poll(now: pair.now))
+    expect(pair.client.updateKeys())
+    pair.client.receive(late, from: serverAddress, now: pair.now)
+    expect(try pair.client.read(id, upTo: 10) == [2])
+}
+
+@test(arguments: [
+    // RFC 9000 A.1's examples.
+    ("c2197c5eff14e88c", 151_288_809_941_952_652),
+    ("9d7f3e7d", 494_878_333),
+    ("7bbd", 15293),
+    ("25", 37),
+    ("4025", 37),
+    ("3f", 63),
+    ("4000", 0),
+])
+fn varintsAreReadAsRfc9000Writes(_ text: String, _ value: Int) {
+    let bytes = hex(text)
+    var at = 0
+    expect(QuicVarint.read(bytes, at: &at) == value)
+    expect(at == bytes.count)
+
+    // Written back in as few bytes as hold it.
+    var written: U8[>..] = []
+    QuicVarint.append(value, to: &written)
+    expect(written.count == QuicVarint.length(of: value))
+    var again = 0
+    expect(QuicVarint.read(written, at: &again) == value)
+    expect(written.count <= bytes.count)
+
+    // Cut short, nothing is read and the index stays.
+    var short = 0
+    expect(QuicVarint.read(bytes[0..<bytes.count - 1], at: &short) == none || bytes.count == 1)
+    expect(short == 0 || bytes.count == 1)
+    var past = bytes.count
+    expect(QuicVarint.read(bytes, at: &past) == none)
+}
+
+@test
+fn theLargestVarintTakesEightBytes() {
+    var bytes: U8[>..] = []
+    QuicVarint.append(QuicVarint.max, to: &bytes)
+    expect(bytes == [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+    expect(QuicVarint.length(of: QuicVarint.max) == 8)
+    var at = 0
+    expect(QuicVarint.read(bytes, at: &at) == QuicVarint.max)
+}

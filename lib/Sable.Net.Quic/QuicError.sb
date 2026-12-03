@@ -1,0 +1,176 @@
+module Sable.Net.Quic
+
+import Sable.IO
+import Sable.Net.Tls
+
+/// Why a QUIC connection, or a stream of it, ended. A connection closed
+/// with a code says whose code it was: the transport's (RFC 9000 §20.1),
+/// or the application protocol's, which QUIC carries and does not read.
+///
+/// ```sable
+/// let error = QuicError.Transport(QuicTransportError.flowControlError, reason: "too much", byPeer: true)
+/// assert(error.code == 3)
+/// assert(error.description() == "the peer closed the connection: FLOW_CONTROL_ERROR (too much)")
+/// assert(QuicError.Application(0x100, reason: "", byPeer: false).description() == "the connection was closed with application code 256")
+/// ```
+public union QuicError: Error {
+    /// The connection was closed for a transport error, by this end or by
+    /// the peer, with a reason that is for logs.
+    Transport(QuicTransportError, reason: String, byPeer: Bool)
+
+    /// The application of one end closed the connection with a code of its
+    /// protocol.
+    Application(Int, reason: String, byPeer: Bool)
+
+    /// The peer stopped the stream with a code of the application's: it
+    /// reset what it was sending (RESET_STREAM), or asked this end to stop
+    /// sending (STOP_SENDING).
+    StreamAborted(Int)
+
+    /// The TLS handshake failed; the connection was closed with its alert.
+    HandshakeFailed(TlsError)
+
+    /// Nothing came from the peer for as long as the idle timeout.
+    IdleTimeout
+
+    /// The server speaks none of the versions offered; those it speaks.
+    VersionNegotiation(Int[>..])
+
+    /// The peer sent a stateless reset: it has lost the connection's state.
+    StatelessReset
+
+    /// The socket under the connection failed.
+    Io(IoError)
+
+    /// The connection or stream was closed by this end already, or the
+    /// operation is not one it can do: writing to a stream it only reads.
+    Closed
+
+    /// The code the connection or stream was closed with, if any.
+    public var code: Int? => match self {
+        case .Transport(let error, _, _)   => error.code
+        case .Application(let code, _, _)  => code
+        case .StreamAborted(let code)      => code
+        case .HandshakeFailed(let failure) => failure.alert != none ? 0x100 + failure.alert!.code : none
+        default                            => none
+    }
+
+    /// What went wrong.
+    public fn description() -> String {
+        return match self {
+            case .Transport(let error, let reason, let byPeer)  => "\(byPeer ? "the peer" : "this end") closed the connection: \(error)\(reason.isEmpty ? "" : " (\(reason))")"
+            case .Application(let code, let reason, let byPeer) => "\(byPeer ? "the peer" : "the connection was") closed\(byPeer ? " the connection" : "") with application code \(code)\(reason.isEmpty ? "" : " (\(reason))")"
+            case .StreamAborted(let code)                       => "the peer aborted the stream with code \(code)"
+            case .HandshakeFailed(let failure)                  => "the handshake failed: \(failure.description())"
+            case .IdleTimeout                                   => "the connection was idle for too long"
+            case .VersionNegotiation(let versions)              => "the server speaks none of the versions offered, only \(versions)"
+            case .StatelessReset                                => "the peer reset the connection"
+            case .Io(let error)                                 => error.description()
+            case .Closed                                        => "the connection or stream is closed"
+        }
+    }
+
+    public fn debugDescription() -> String {
+        return description()
+    }
+
+    /// An I/O error that says this one: Disconnected for a stream the peer
+    /// aborted, TimedOut for the idle timeout, the I/O error itself, or
+    /// InvalidData of the reason.
+    public var asIoError: IoError => match self {
+        case .Io(let error)    => error
+        case .Closed           => IoError.InvalidInput(path: "a closed QUIC stream")
+        case .StreamAborted(_) => IoError.Disconnected
+        case .IdleTimeout      => IoError.TimedOut
+        default                => IoError.InvalidData(what: "QUIC: \(description())")
+    }
+}
+
+/// A transport error code of QUIC (RFC 9000 §20.1), which CONNECTION_CLOSE
+/// of type 0x1c carries; 0x0100 to 0x01ff are TLS's alerts, as
+/// CRYPTO_ERROR.
+///
+/// ```sable
+/// assert(QuicTransportError.protocolViolation.code == 0xA)
+/// assert("\(QuicTransportError(code: 0x128))" == "CRYPTO_ERROR(handshake_failure)")
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct QuicTransportError: Formattable, Sendable {
+    /// Its number on the wire.
+    public let code: Int
+
+    public init(code: Int) {
+        self.code = code
+    }
+
+    /// The connection closed with no error.
+    public static var noError: QuicTransportError => QuicTransportError(code: 0x0)
+
+    /// This end failed in a way of its own.
+    public static var internalError: QuicTransportError => QuicTransportError(code: 0x1)
+
+    /// The server refused the connection.
+    public static var connectionRefused: QuicTransportError => QuicTransportError(code: 0x2)
+
+    /// More data was sent than the flow control limits allow.
+    public static var flowControlError: QuicTransportError => QuicTransportError(code: 0x3)
+
+    /// A stream was opened beyond the limit on streams.
+    public static var streamLimitError: QuicTransportError => QuicTransportError(code: 0x4)
+
+    /// A frame of a stream in a state where it may not come.
+    public static var streamStateError: QuicTransportError => QuicTransportError(code: 0x5)
+
+    /// A stream's final size changed, or data went past it.
+    public static var finalSizeError: QuicTransportError => QuicTransportError(code: 0x6)
+
+    /// A frame that could not be read.
+    public static var frameEncodingError: QuicTransportError => QuicTransportError(code: 0x7)
+
+    /// Transport parameters that could not be read, or that are wrong.
+    public static var transportParameterError: QuicTransportError => QuicTransportError(code: 0x8)
+
+    /// More connection ids than the limit.
+    public static var connectionIdLimitError: QuicTransportError => QuicTransportError(code: 0x9)
+
+    /// Something else the protocol does not allow.
+    public static var protocolViolation: QuicTransportError => QuicTransportError(code: 0xA)
+
+    /// A NEW_TOKEN's token that the server did not make.
+    public static var invalidToken: QuicTransportError => QuicTransportError(code: 0xB)
+
+    /// The application failed, before it could give a code of its own.
+    public static var applicationError: QuicTransportError => QuicTransportError(code: 0xC)
+
+    /// More CRYPTO data was held than this end keeps.
+    public static var cryptoBufferExceeded: QuicTransportError => QuicTransportError(code: 0xD)
+
+    /// A key update that was wrong.
+    public static var keyUpdateError: QuicTransportError => QuicTransportError(code: 0xE)
+
+    /// Too many packets failed to open under one key.
+    public static var aeadLimitReached: QuicTransportError => QuicTransportError(code: 0xF)
+
+    /// No path worked.
+    public static var noViablePath: QuicTransportError => QuicTransportError(code: 0x10)
+
+    /// The TLS alert, as CRYPTO_ERROR.
+    public static fn crypto(_ alert: TlsAlert) -> QuicTransportError {
+        return QuicTransportError(code: 0x100 + alert.code)
+    }
+
+    /// Its name in RFC 9000.
+    public fn format(_ spec: FormatSpec) -> String {
+        if code >= 0x100 && code <= 0x1FF {
+            return "CRYPTO_ERROR(\(TlsAlert(code: code - 0x100)))"
+        }
+
+        let names: String[>..] = [
+            "NO_ERROR", "INTERNAL_ERROR", "CONNECTION_REFUSED", "FLOW_CONTROL_ERROR", "STREAM_LIMIT_ERROR",
+            "STREAM_STATE_ERROR", "FINAL_SIZE_ERROR", "FRAME_ENCODING_ERROR", "TRANSPORT_PARAMETER_ERROR",
+            "CONNECTION_ID_LIMIT_ERROR", "PROTOCOL_VIOLATION", "INVALID_TOKEN", "APPLICATION_ERROR",
+            "CRYPTO_BUFFER_EXCEEDED", "KEY_UPDATE_ERROR", "AEAD_LIMIT_REACHED", "NO_VIABLE_PATH",
+        ]
+        return code >= 0 && code < names.count ? names[code] : "0x\(code:x)"
+    }
+}

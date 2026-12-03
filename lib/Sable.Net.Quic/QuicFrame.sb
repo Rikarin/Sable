@@ -1,0 +1,338 @@
+module Sable.Net.Quic
+
+/// A frame of a QUIC packet's payload (RFC 9000 §19, and RFC 9221's
+/// DATAGRAM).
+union QuicFrame: Sendable {
+    Padding
+    Ping
+    Ack(largest: Int, delay: Int, ranges: QuicRanges)
+    ResetStream(Int, code: Int, finalSize: Int)
+    StopSending(Int, code: Int)
+    Crypto(offset: Int, U8[>..])
+    NewToken(U8[>..])
+    Stream(Int, offset: Int, U8[>..], fin: Bool)
+    MaxData(Int)
+    MaxStreamData(Int, Int)
+    MaxStreams(bidirectional: Bool, Int)
+    DataBlocked(Int)
+    StreamDataBlocked(Int, Int)
+    StreamsBlocked(bidirectional: Bool, Int)
+    NewConnectionId(sequence: Int, retirePriorTo: Int, U8[>..], token: U8[>..])
+    RetireConnectionId(Int)
+    PathChallenge(U8[>..])
+    PathResponse(U8[>..])
+    ConnectionClose(Int, frameType: Int, reason: String, application: Bool)
+    HandshakeDone
+    Datagram(U8[>..])
+
+    /// Whether a packet of it must be acknowledged (RFC 9002 §2).
+    var isAckEliciting: Bool => match self {
+        case .Padding                     => false
+        case .Ack(_, _, _)                => false
+        case .ConnectionClose(_, _, _, _) => false
+        default                           => true
+    }
+
+    /// Whether it may come in an Initial or a Handshake packet (RFC 9000
+    /// §12.4).
+    var isAllowedBeforeOneRtt: Bool => match self {
+        case .Padding                                   => true
+        case .Ping                                      => true
+        case .Ack(_, _, _)                              => true
+        case .Crypto(_, _)                              => true
+        case .ConnectionClose(_, _, _, let application) => !application
+        default                                         => false
+    }
+
+    static fn error(_ reason: String) -> QuicError {
+        return QuicError.Transport(.frameEncodingError, reason: reason, byPeer: false)
+    }
+
+    /// The frames of a payload, in order; FRAME_ENCODING_ERROR for one that
+    /// cannot be read, and PROTOCOL_VIOLATION for none.
+    static fn parse(_ payload: U8[>..]) throws(QuicError) -> QuicFrame[>..] {
+        var reader = QuicReader(sharing: payload, from: 0, to: payload.count)
+        var frames: QuicFrame[>..] = []
+        if payload.isEmpty {
+            throw QuicError.Transport(.protocolViolation, reason: "a packet with no frames", byPeer: false)
+        }
+
+        while !reader.isAtEnd {
+            let type = try reader.varint()
+            match type {
+                case 0x00 => {
+                    // A run of padding is one frame.
+                    while !reader.isAtEnd && reader.bytes[reader.at] == 0 {
+                        reader.at += 1
+                    }
+
+                    frames.append(QuicFrame.Padding)
+                }
+                case 0x01 => frames.append(QuicFrame.Ping)
+                case 0x02, 0x03 => {
+                    let largest = try reader.varint()
+                    let delay = try reader.varint()
+                    let count = try reader.varint()
+                    var length = try reader.varint()
+                    if length > largest {
+                        throw QuicFrame.error("an ACK range below packet 0")
+                    }
+
+                    var ranges = QuicRanges()
+                    var high = largest
+                    ranges.insert(from: high - length, to: high + 1)
+                    var low = high - length
+                    for _ in 0..<count {
+                        let gap = try reader.varint()
+                        length = try reader.varint()
+                        if gap + 2 + length > low {
+                            throw QuicFrame.error("an ACK range below packet 0")
+                        }
+
+                        high = low - gap - 2
+                        low = high - length
+                        ranges.insert(from: low, to: high + 1)
+                    }
+
+                    if type == 0x03 {
+                        _ = try reader.varint()
+                        _ = try reader.varint()
+                        _ = try reader.varint()
+                    }
+
+                    frames.append(QuicFrame.Ack(largest: largest, delay: delay, ranges: ranges))
+                }
+                case 0x04 => {
+                    let id = try reader.varint()
+                    let code = try reader.varint()
+                    frames.append(QuicFrame.ResetStream(id, code: code, finalSize: try reader.varint()))
+                }
+                case 0x05 => {
+                    let id = try reader.varint()
+                    frames.append(QuicFrame.StopSending(id, code: try reader.varint()))
+                }
+                case 0x06 => {
+                    let offset = try reader.varint()
+                    let length = try reader.varint()
+                    if offset + length > maximumVarint {
+                        throw QuicFrame.error("CRYPTO data past 2^62")
+                    }
+
+                    frames.append(QuicFrame.Crypto(offset: offset, try reader.take(length)))
+                }
+                case 0x07 => {
+                    let length = try reader.varint()
+                    if length == 0 {
+                        throw QuicFrame.error("an empty NEW_TOKEN")
+                    }
+
+                    frames.append(QuicFrame.NewToken(try reader.take(length)))
+                }
+                case 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F => {
+                    let id = try reader.varint()
+                    let offset = (type & 0x04) != 0 ? try reader.varint() : 0
+                    let length = (type & 0x02) != 0 ? try reader.varint() : reader.remaining
+                    if offset + length > maximumVarint {
+                        throw QuicFrame.error("STREAM data past 2^62")
+                    }
+
+                    frames.append(QuicFrame.Stream(id, offset: offset, try reader.take(length), fin: (type & 0x01) != 0))
+                }
+                case 0x10 => frames.append(QuicFrame.MaxData(try reader.varint()))
+                case 0x11 => {
+                    let id = try reader.varint()
+                    frames.append(QuicFrame.MaxStreamData(id, try reader.varint()))
+                }
+                case 0x12, 0x13 => {
+                    let most = try reader.varint()
+                    if most > 1 << 60 {
+                        throw QuicFrame.error("MAX_STREAMS of more than 2^60")
+                    }
+
+                    frames.append(QuicFrame.MaxStreams(bidirectional: type == 0x12, most))
+                }
+                case 0x14 => frames.append(QuicFrame.DataBlocked(try reader.varint()))
+                case 0x15 => {
+                    let id = try reader.varint()
+                    frames.append(QuicFrame.StreamDataBlocked(id, try reader.varint()))
+                }
+                case 0x16, 0x17 => {
+                    let most = try reader.varint()
+                    if most > 1 << 60 {
+                        throw QuicFrame.error("STREAMS_BLOCKED of more than 2^60")
+                    }
+
+                    frames.append(QuicFrame.StreamsBlocked(bidirectional: type == 0x16, most))
+                }
+                case 0x18 => {
+                    let sequence = try reader.varint()
+                    let retire = try reader.varint()
+                    let length = try reader.byte()
+                    if length < 1 || length > 20 || retire > sequence {
+                        throw QuicFrame.error("a NEW_CONNECTION_ID that is not one")
+                    }
+
+                    let id = try reader.take(length)
+                    frames.append(QuicFrame.NewConnectionId(sequence: sequence, retirePriorTo: retire, id, token: try reader.take(16)))
+                }
+                case 0x19 => frames.append(QuicFrame.RetireConnectionId(try reader.varint()))
+                case 0x1A => frames.append(QuicFrame.PathChallenge(try reader.take(8)))
+                case 0x1B => frames.append(QuicFrame.PathResponse(try reader.take(8)))
+                case 0x1C, 0x1D => {
+                    let code = try reader.varint()
+                    let frameType = type == 0x1C ? try reader.varint() : 0
+                    let length = try reader.varint()
+                    let reason = try reader.take(length)
+                    frames.append(QuicFrame.ConnectionClose(code, frameType: frameType, reason: Runtime.decodeUtf8(bytes: reason) ?? "", application: type == 0x1D))
+                }
+                case 0x1E => frames.append(QuicFrame.HandshakeDone)
+                case 0x30, 0x31 => {
+                    let length = type == 0x31 ? try reader.varint() : reader.remaining
+                    frames.append(QuicFrame.Datagram(try reader.take(length)))
+                }
+                default => throw QuicFrame.error("a frame of unknown type \(type)")
+            }
+        }
+
+        return frames
+    }
+
+    /// The frame appended as it goes on the wire; a STREAM or DATAGRAM
+    /// frame with its length.
+    fn encode(into bytes: inout U8[>..]) {
+        match self {
+            case .Padding => bytes.append(0)
+            case .Ping    => bytes.append(1)
+            case .Ack(let largest, let delay, let ranges) => {
+                QuicFrame.encodeAck(&bytes, largest, delay, ranges)
+            }
+            case .ResetStream(let id, let code, let finalSize) => {
+                bytes.append(0x04)
+                appendVarint(&bytes, id)
+                appendVarint(&bytes, code)
+                appendVarint(&bytes, finalSize)
+            }
+            case .StopSending(let id, let code) => {
+                bytes.append(0x05)
+                appendVarint(&bytes, id)
+                appendVarint(&bytes, code)
+            }
+            case .Crypto(let offset, let data) => {
+                bytes.append(0x06)
+                appendVarint(&bytes, offset)
+                appendVarint(&bytes, data.count)
+                bytes.append(contentsOf: data)
+            }
+            case .NewToken(let token) => {
+                bytes.append(0x07)
+                appendVarint(&bytes, token.count)
+                bytes.append(contentsOf: token)
+            }
+            case .Stream(let id, let offset, let data, let fin) => {
+                QuicFrame.appendStreamHead(&bytes, id, offset, data.count, fin)
+                bytes.append(contentsOf: data)
+            }
+            case .MaxData(let most) => {
+                bytes.append(0x10)
+                appendVarint(&bytes, most)
+            }
+            case .MaxStreamData(let id, let most) => {
+                bytes.append(0x11)
+                appendVarint(&bytes, id)
+                appendVarint(&bytes, most)
+            }
+            case .MaxStreams(let bidirectional, let most) => {
+                bytes.append(bidirectional ? 0x12 : 0x13)
+                appendVarint(&bytes, most)
+            }
+            case .DataBlocked(let at) => {
+                bytes.append(0x14)
+                appendVarint(&bytes, at)
+            }
+            case .StreamDataBlocked(let id, let at) => {
+                bytes.append(0x15)
+                appendVarint(&bytes, id)
+                appendVarint(&bytes, at)
+            }
+            case .StreamsBlocked(let bidirectional, let most) => {
+                bytes.append(bidirectional ? 0x16 : 0x17)
+                appendVarint(&bytes, most)
+            }
+            case .NewConnectionId(let sequence, let retire, let id, let token) => {
+                bytes.append(0x18)
+                appendVarint(&bytes, sequence)
+                appendVarint(&bytes, retire)
+                bytes.append(U8(id.count))
+                bytes.append(contentsOf: id)
+                bytes.append(contentsOf: token)
+            }
+            case .RetireConnectionId(let sequence) => {
+                bytes.append(0x19)
+                appendVarint(&bytes, sequence)
+            }
+            case .PathChallenge(let data) => {
+                bytes.append(0x1A)
+                bytes.append(contentsOf: data)
+            }
+            case .PathResponse(let data) => {
+                bytes.append(0x1B)
+                bytes.append(contentsOf: data)
+            }
+            case .ConnectionClose(let code, let frameType, let reason, let application) => {
+                bytes.append(application ? 0x1D : 0x1C)
+                appendVarint(&bytes, code)
+                if !application {
+                    appendVarint(&bytes, frameType)
+                }
+
+                let text = reason.utf8Bytes()
+                appendVarint(&bytes, text.count)
+                bytes.append(contentsOf: text)
+            }
+            case .HandshakeDone => bytes.append(0x1E)
+            case .Datagram(let data) => {
+                bytes.append(0x31)
+                appendVarint(&bytes, data.count)
+                bytes.append(contentsOf: data)
+            }
+        }
+    }
+
+    /// A STREAM frame's head, with its offset if it has one, and its length.
+    static fn appendStreamHead(_ bytes: inout U8[>..], _ id: Int, _ offset: Int, _ count: Int, _ fin: Bool) {
+        bytes.append(U8(0x08 | (offset > 0 ? 0x04 : 0) | 0x02 | (fin ? 0x01 : 0)))
+        appendVarint(&bytes, id)
+        if offset > 0 {
+            appendVarint(&bytes, offset)
+        }
+
+        appendVarint(&bytes, count)
+    }
+
+    /// How long a STREAM frame's head is.
+    static fn streamHeadLength(_ id: Int, _ offset: Int, _ count: Int) -> Int {
+        return 1 + varintLength(id) + (offset > 0 ? varintLength(offset) : 0) + varintLength(count)
+    }
+
+    /// An ACK of the ranges, the highest first, as many as 'most' of them.
+    static fn encodeAck(_ bytes: inout U8[>..], _ largest: Int, _ delay: Int, _ ranges: QuicRanges, most: Int = 64) {
+        bytes.append(0x02)
+        appendVarint(&bytes, largest)
+        appendVarint(&bytes, delay)
+        let count = ranges.count < most ? ranges.count : most
+        appendVarint(&bytes, count - 1)
+        var i = ranges.count - 1
+        let (start, end) = ranges.range(at: i)
+        appendVarint(&bytes, end - 1 - start)
+        var smallest = start
+        var written = 1
+        while written < count {
+            i -= 1
+            let (lower, upper) = ranges.range(at: i)
+            appendVarint(&bytes, smallest - (upper - 1) - 2)
+            appendVarint(&bytes, upper - 1 - lower)
+            smallest = lower
+            written += 1
+        }
+    }
+}

@@ -1,0 +1,247 @@
+module Sable.Net.Quic
+
+/// What is written to a stream (or to a level's CRYPTO stream), kept until
+/// the peer acknowledges it: the ranges of offsets still to send, first
+/// sent or sent again for a loss, and those acknowledged, after which their
+/// bytes are let go.
+struct QuicSendBuffer: Sendable {
+    /// The bytes from offset 'base' on.
+    var bytes: U8[>..] = []
+    var base: Int = 0
+
+    /// How many bytes were written in all: the offset the next goes at.
+    var written: Int = 0
+
+    var pending: QuicRanges = QuicRanges()
+    var acked: QuicRanges = QuicRanges()
+
+    /// The final size, once the stream is finished.
+    var finalSize: Int? = none
+    var finPending: Bool = false
+    var finAcked: Bool = false
+
+    init() { }
+
+    /// The bytes added at the end.
+    mutating fn write(_ data: U8[:]) {
+        if data.isEmpty {
+            return
+        }
+
+        bytes.append(contentsOf: data)
+        pending.insert(from: written, to: written + data.count)
+        written += data.count
+    }
+
+    /// The stream finished: its final size is what was written.
+    mutating fn finish() {
+        if finalSize == none {
+            finalSize = written
+            finPending = true
+        }
+    }
+
+    /// How many bytes are written and not yet acknowledged.
+    var unacknowledged: Int => written - base
+
+    /// Whether there is anything to send.
+    var hasPending: Bool => !pending.isEmpty || finPending
+
+    /// Whether everything written, and the end, has been acknowledged.
+    var isAllAcked: Bool => finalSize != none && finAcked && base == finalSize!
+
+    /// The next bytes to send: from the first offset pending, as many as
+    /// 'most', none at or past 'limit' (flow control's); and whether they
+    /// end the stream. None if there is nothing to send, or nothing
+    /// flow control lets go.
+    mutating fn take(most: Int, limit: Int) -> (Int, U8[>..], Bool)? {
+        if let start = pending.first {
+            let (_, rangeEnd) = pending.range(at: 0)
+            var end = rangeEnd
+            if end > start + most {
+                end = start + most
+            }
+
+            if end > limit {
+                end = limit
+            }
+
+            if end <= start {
+                return none
+            }
+
+            pending.remove(from: start, to: end)
+            let data = bytes[start - base..<end - base].toArray()
+            var fin = false
+            if finPending && finalSize! == end && pending.isEmpty {
+                fin = true
+                finPending = false
+            }
+
+            return (start, data, fin)
+        }
+
+        if finPending && most >= 0 {
+            finPending = false
+            return (finalSize!, [], true)
+        }
+
+        return none
+    }
+
+    /// Bytes sent and lost: to be sent again, but for any acknowledged
+    /// since.
+    mutating fn lost(offset: Int, count: Int, fin: Bool) {
+        var at = offset
+        let end = offset + count
+        if end > base {
+            if at < base {
+                at = base
+            }
+
+            pending.insert(from: at, to: end)
+            // What was acknowledged from another copy is not sent again.
+            var i = 0
+            while i < acked.count {
+                let (s, e) = acked.range(at: i)
+                if s < end && e > at {
+                    pending.remove(from: s, to: e)
+                }
+
+                i += 1
+            }
+        }
+
+        if fin && !finAcked {
+            finPending = true
+        }
+    }
+
+    /// Bytes sent and acknowledged: those at the front let go.
+    mutating fn acknowledged(offset: Int, count: Int, fin: Bool) {
+        if fin {
+            finAcked = true
+        }
+
+        if count == 0 {
+            return
+        }
+
+        acked.insert(from: offset, to: offset + count)
+        // Bytes queued again as lost that another copy brought are not
+        // sent again.
+        pending.remove(from: offset, to: offset + count)
+        let front = acked.contiguousEnd(from: base)
+        if front > base {
+            let drop = front - base
+            if drop == bytes.count {
+                bytes.removeAll(keepingCapacity: true)
+            } else if drop >= 4096 || drop * 2 >= bytes.count {
+                bytes = bytes[drop..<bytes.count].toArray()
+            } else {
+                // Let go later, with more.
+                return
+            }
+
+            acked.removeBelow(front)
+            base = front
+        }
+    }
+}
+
+/// What came of a stream (or a level's CRYPTO stream), put back in order:
+/// the bytes from the offset read up to on, those not yet come zeros, and
+/// the ranges that have come.
+struct QuicReceiveBuffer: Sendable {
+    var bytes: U8[>..] = []
+
+    /// The index in 'bytes' of the offset read up to.
+    var start: Int = 0
+    var readOffset: Int = 0
+    var received: QuicRanges = QuicRanges()
+
+    /// One more than the highest offset that has come.
+    var highest: Int = 0
+
+    /// The final size, once the end has come.
+    var finalSize: Int? = none
+
+    init() { }
+
+    /// The data that came at the offset, kept; FINAL_SIZE_ERROR if it
+    /// goes past the final size, or ends the stream elsewhere.
+    mutating fn insert(offset: Int, _ data: U8[:], fin: Bool) throws(QuicError) {
+        let end = offset + data.count
+        if let size = finalSize {
+            if end > size || (fin && end != size) {
+                throw QuicError.Transport(.finalSizeError, reason: "data past the stream's final size", byPeer: false)
+            }
+        }
+
+        if fin {
+            if end < highest {
+                throw QuicError.Transport(.finalSizeError, reason: "a final size under data that came", byPeer: false)
+            }
+
+            finalSize = end
+        }
+
+        if end > highest {
+            highest = end
+        }
+
+        if end <= readOffset {
+            return
+        }
+
+        var from = offset
+        if from < readOffset {
+            from = readOffset
+        }
+
+        let need = start + (end - readOffset)
+        if bytes.count < need {
+            bytes.append(repeating: 0, count: need - bytes.count)
+        }
+
+        var i = from
+        while i < end {
+            bytes[start + i - readOffset] = data[i - offset]
+            i += 1
+        }
+
+        received.insert(from: from, to: end)
+    }
+
+    /// How many bytes can be read now, in order.
+    var readable: Int => received.contiguousEnd(from: readOffset) - readOffset
+
+    /// Whether every byte up to the final size has been read.
+    var isFinished: Bool => finalSize != none && readOffset == finalSize!
+
+    /// Up to so many bytes, in order, as many as have come.
+    mutating fn read(upTo count: Int) -> U8[>..] {
+        var taken = readable
+        if taken > count {
+            taken = count
+        }
+
+        if taken <= 0 {
+            return []
+        }
+
+        let data = bytes[start..<start + taken].toArray()
+        start += taken
+        readOffset += taken
+        received.removeBelow(readOffset)
+        if start == bytes.count {
+            bytes.removeAll(keepingCapacity: true)
+            start = 0
+        } else if start >= 65536 && start * 2 >= bytes.count {
+            bytes = bytes[start..<bytes.count].toArray()
+            start = 0
+        }
+
+        return data
+    }
+}

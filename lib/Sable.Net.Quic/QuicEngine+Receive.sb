@@ -1,0 +1,709 @@
+module Sable.Net.Quic
+
+import Sable.Crypto
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Time
+
+extension QuicEngine {
+    /// A datagram from the peer, at the address: each packet coalesced in it
+    /// opened and its frames read. Packets that cannot be opened are
+    /// dropped, as RFC 9000 says; a fault of the peer's closes the
+    /// connection, and `error` says why.
+    public mutating fn receive(_ datagram: U8[:], from address: SocketAddress, now: Instant) {
+        if phase == .Closed || phase == .Draining {
+            return
+        }
+
+        bytesReceived += datagram.count
+        var at = 0
+        var openedAny = false
+        while at < datagram.count {
+            guard let header = QuicPacketHeader.parse(datagram, at: at, idLength: QuicEngine.idLength) else {
+                break
+            }
+
+            do {
+                if try receivePacket(datagram, at, header, from: address, now) {
+                    openedAny = true
+                }
+            } catch {
+                fail(error, now)
+                return
+            }
+
+            if !header.isLong || header.kind == QuicPacketHeader.retry || header.kind == QuicPacketHeader.versionNegotiation || header.version != 1 {
+                break
+            }
+
+            at = header.end
+        }
+
+        if !openedAny && datagram.count >= 21 {
+            checkStatelessReset(datagram, now)
+        }
+    }
+
+    /// Whether the datagram ends in a stateless reset token of the peer's
+    /// (RFC 9000 §10.3.1): the connection is then over.
+    mutating fn checkStatelessReset(_ datagram: U8[:], _ now: Instant) {
+        if (datagram[0] & 0x80) != 0 {
+            return
+        }
+
+        let tail = datagram[datagram.count - 16..<datagram.count]
+        for each in peerIds {
+            if let token = each.token, sameBytes(token, tail) {
+                error = QuicError.StatelessReset
+                phase = .Draining
+                closeDeadline = now + Duration.nanoseconds(3 * rtt.probeBase)
+                return
+            }
+        }
+    }
+
+    /// Whether a connection id is one of this end's.
+    fn isOwn(_ id: U8[:]) -> Bool {
+        for each in localIds {
+            if sameBytes(each.id, id) {
+                return true
+            }
+        }
+
+        if let first = originalDestinationAlias {
+            return sameBytes(first, id)
+        }
+
+        return false
+    }
+
+    /// One packet of the datagram, from 'start' to its end: whether it was
+    /// opened.
+    mutating fn receivePacket(_ datagram: U8[:], _ start: Int, _ header: QuicPacketHeader, from address: SocketAddress, _ now: Instant) throws(QuicError) -> Bool {
+        if phase == .Closing {
+            // Each packet answered with CONNECTION_CLOSE again, but fewer as
+            // more come (RFC 9000 §10.2.1).
+            packetsWhileClosing += 1
+            if packetsWhileClosing >= 1 << closesSent {
+                closePending = true
+            }
+
+            return false
+        }
+
+        if header.kind == QuicPacketHeader.versionNegotiation {
+            try receiveVersionNegotiation(datagram, header)
+            return false
+        }
+
+        if header.version != 1 || header.kind == QuicPacketHeader.zeroRtt {
+            return false
+        }
+
+        if header.kind == QuicPacketHeader.retry {
+            receiveRetry(datagram, start, header, now)
+            return false
+        }
+
+        if !isOwn(header.destination) {
+            return false
+        }
+
+        let space = header.kind == QuicPacketHeader.initial ? 0 : header.kind == QuicPacketHeader.handshake ? 1 : 2
+        if spaces[space].isDiscarded {
+            return false
+        }
+
+        guard let keys = spaces[space].readKeys else {
+            return false
+        }
+
+        let packet = datagram[start..<header.end]
+        guard let (plainHeader, numberLength) = keys.unmaskHeader(packet, numberAt: header.numberAt - start) else {
+            return false
+        }
+
+        var truncated = 0
+        for i in 0..<numberLength {
+            truncated = truncated << 8 | Int(plainHeader[plainHeader.count - numberLength + i])
+        }
+
+        let number = QuicPacketHeader.decodeNumber(truncated, length: numberLength, largest: spaces[space].largestReceived)
+        let body = packet[plainHeader.count..<packet.count]
+        var opened: U8[>..]? = none
+        var updatesKeys = false
+        if space == 2 && ((plainHeader[0] & 0x04) != 0) != keyPhase {
+            // The other phase: the next keys, or the last ones for a packet
+            // that came late, or that the peer sent before it saw this
+            // end's update.
+            if number < keyPhaseStart || !keyUpdateAnswered, let previous = previousReadKeys {
+                opened = previous.open(header: plainHeader, packetNumber: number, payload: body)
+            } else {
+                if nextReadKeys == none {
+                    nextReadKeys = keys.next()
+                }
+
+                opened = nextReadKeys!.open(header: plainHeader, packetNumber: number, payload: body)
+                updatesKeys = opened != none
+            }
+        } else {
+            opened = keys.open(header: plainHeader, packetNumber: number, payload: body)
+        }
+
+        guard let payload = opened else {
+            return false
+        }
+
+        // A packet opened: its reserved bits must be zero.
+        if (plainHeader[0] & (header.isLong ? 0x0C : 0x18)) != 0 {
+            throw QuicError.Transport(.protocolViolation, reason: "a packet with reserved bits set", byPeer: false)
+        }
+
+        if number < spaces[space].floor || spaces[space].received.contains(number) {
+            return true
+        }
+
+        if updatesKeys {
+            updateKeys(firstNumber: number)
+        } else if space == 2 && number >= keyPhaseStart {
+            keyUpdateAnswered = true
+        }
+
+        packetsReceived += 1
+        if isClient && header.isLong && !hasHeardFromServer {
+            // The server's first packet: its Source Connection ID is the
+            // one sent to from now on.
+            hasHeardFromServer = true
+            peerIds[0].id = header.source
+            initialPeerSource = header.source
+        }
+
+        if !isClient && initialPeerSource == none && header.kind == QuicPacketHeader.initial {
+            initialPeerSource = header.source
+            peerIds = [PeerConnectionId(sequence: 0, id: header.source, token: none)]
+        }
+
+        if !isClient && space == 1 && !addressValidated {
+            addressValidated = true
+        }
+
+        if !isClient && space == 1 && !spaces[0].isDiscarded {
+            discardSpace(0, now)
+        }
+
+        let frames = try QuicFrame.parse(payload)
+        var eliciting = false
+        var probing = true
+        for frame in frames {
+            if space != 2 && !frame.isAllowedBeforeOneRtt {
+                throw QuicError.Transport(.protocolViolation, reason: "a frame that may not come before 1-RTT", byPeer: false)
+            }
+
+            if frame.isAckEliciting {
+                eliciting = true
+            }
+
+            match frame {
+                case .PathChallenge(_)            => { }
+                case .PathResponse(_)             => { }
+                case .NewConnectionId(_, _, _, _) => { }
+                case .Padding                     => { }
+                default => {
+                    probing = false
+                }
+            }
+
+            try receiveFrame(frame, space, now)
+            if phase == .Draining || phase == .Closed {
+                return true
+            }
+        }
+
+        var record = spaces[space]
+        record.received.insert(number)
+        if number > record.largestReceived {
+            record.largestReceived = number
+            record.largestReceivedAt = now
+        }
+
+        if eliciting {
+            record.ackPending = true
+            record.elicitingSinceAck += 1
+            if space != 2 || record.elicitingSinceAck >= 2 || numberGap(record, number) {
+                record.ackDeadline = now
+            } else if record.ackDeadline == none {
+                record.ackDeadline = now + Duration.milliseconds(25)
+            }
+        }
+
+        spaces[space] = record
+        lastActivity = now
+        elicitingSentSinceReceive = false
+        if space == 2 && !isClient && !probing && address != remoteAddress && number == spaces[2].largestReceived {
+            migrate(to: address, now)
+        }
+
+        return true
+    }
+
+    /// Whether a packet came out of order: the one acknowledged at once
+    /// (RFC 9000 §13.2.1).
+    fn numberGap(_ space: PacketSpace, _ number: Int) -> Bool {
+        return number != space.largestReceived + 1 && space.largestReceived >= 0 && number > space.largestReceived
+    }
+
+    /// The peer updated its keys (RFC 9001 §6.2): this end's are updated
+    /// too, and the phase turns.
+    mutating fn updateKeys(firstNumber: Int) {
+        previousReadKeys = spaces[2].readKeys
+        spaces[2].readKeys = nextReadKeys
+        nextReadKeys = none
+        spaces[2].writeKeys = spaces[2].writeKeys!.next()
+        keyPhase = !keyPhase
+        keyPhaseStart = firstNumber
+        keyUpdateAnswered = true
+        packetsInPhase = 0
+    }
+
+    /// The 1-RTT keys updated by this end (RFC 9001 §6.1), as it does
+    /// itself before a key has sealed too many packets: whether they were.
+    /// They are not until the handshake is confirmed, nor again until the
+    /// peer has answered the last update.
+    public mutating fn updateKeys() -> Bool {
+        if !handshakeConfirmed || !keyUpdateAnswered || isClosing {
+            return false
+        }
+
+        guard let read = spaces[2].readKeys, let write = spaces[2].writeKeys else {
+            return false
+        }
+
+        previousReadKeys = read
+        spaces[2].readKeys = nextReadKeys ?? read.next()
+        nextReadKeys = none
+        spaces[2].writeKeys = write.next()
+        keyPhase = !keyPhase
+        keyPhaseStart = spaces[2].largestReceived + 1
+        keyUpdateAnswered = false
+        packetsInPhase = 0
+        return true
+    }
+
+    mutating fn receiveVersionNegotiation(_ datagram: U8[:], _ header: QuicPacketHeader) throws(QuicError) {
+        if !isClient || hasHeardFromServer || !sameBytes(header.destination, localIds[0].id) {
+            return
+        }
+
+        var versions: Int[>..] = []
+        var at = header.numberAt
+        while at + 4 <= datagram.count {
+            versions.append(Int(datagram[at]) << 24 | Int(datagram[at + 1]) << 16 | Int(datagram[at + 2]) << 8 | Int(datagram[at + 3]))
+            at += 4
+        }
+
+        // One that lists the version offered is ignored (RFC 9000 §6.2).
+        if versions.contains(1) {
+            return
+        }
+
+        error = QuicError.VersionNegotiation(versions)
+        phase = .Closed
+    }
+
+    /// A Retry (RFC 9000 §17.2.5): its tag checked, the client's Initial
+    /// keys made again of the server's new id, and its first flight sent
+    /// again with the token.
+    mutating fn receiveRetry(_ datagram: U8[:], _ start: Int, _ header: QuicPacketHeader, _ now: Instant) {
+        if !isClient || hasHeardFromServer || retrySource != none || header.end - header.numberAt < 17 {
+            return
+        }
+
+        let tagAt = header.end - 16
+        let wanted = retryIntegrityTag(originalConnectionId: originalDestination, retry: datagram[start..<tagAt])
+        if !sameBytes(wanted, datagram[tagAt..<header.end]) || header.source.isEmpty {
+            return
+        }
+
+        retrySource = header.source
+        retryToken = datagram[header.numberAt..<tagAt].toArray()
+        peerIds[0].id = header.source
+        spaces[0].readKeys = QuicPacketKeys.initial(connectionId: header.source, client: false)
+        spaces[0].writeKeys = QuicPacketKeys.initial(connectionId: header.source, client: true)
+        // Everything sent in Initial packets is sent again.
+        var space = spaces[0]
+        for packet in space.sent {
+            if packet.isInFlight {
+                congestion.removed(packet.size)
+            }
+
+            for frame in packet.frames {
+                if case .Crypto(let offset, let count) = frame {
+                    space.cryptoOut.lost(offset: offset, count: count, fin: false)
+                }
+            }
+        }
+
+        space.sent = []
+        space.ackElicitingInFlight = 0
+        space.lossTime = none
+        spaces[0] = space
+        setLossTimer(now)
+    }
+
+    /// A frame of a packet of the space.
+    mutating fn receiveFrame(_ frame: QuicFrame, _ space: Int, _ now: Instant) throws(QuicError) {
+        match frame {
+            case .Padding => { }
+            case .Ping    => { }
+            case .Ack(let largest, let delay, let ranges) => {
+                try receiveAck(space, largest, delay, ranges, now)
+            }
+            case .Crypto(let offset, let data) => {
+                try receiveCrypto(space, offset, data, now)
+            }
+            case .NewToken(_) => {
+                if !isClient {
+                    throw QuicError.Transport(.protocolViolation, reason: "a client sent NEW_TOKEN", byPeer: false)
+                }
+            }
+            case .Stream(let id, let offset, let data, let fin) => {
+                try receiveStream(id, offset, data, fin)
+            }
+            case .ResetStream(let id, let code, let finalSize) => {
+                try receiveReset(id, code, finalSize)
+            }
+            case .StopSending(let id, let code) => {
+                try receiveStopSending(id, code)
+            }
+            case .MaxData(let most) => {
+                if most > sendLimit {
+                    sendLimit = most
+                }
+            }
+            case .MaxStreamData(let id, let most) => {
+                try receiveMaxStreamData(id, most)
+            }
+            case .MaxStreams(let bidirectional, let most) => {
+                if bidirectional && most > peerMaxBidi {
+                    peerMaxBidi = most
+                } else if !bidirectional && most > peerMaxUni {
+                    peerMaxUni = most
+                }
+            }
+            case .DataBlocked(_) => { }
+            case .StreamDataBlocked(let id, _) => {
+                if isLocal(id) && !isBidirectional(id) {
+                    throw QuicError.Transport(.streamStateError, reason: "STREAM_DATA_BLOCKED of a stream this end sends on alone", byPeer: false)
+                }
+            }
+            case .StreamsBlocked(_, _) => { }
+            case .NewConnectionId(let sequence, let retirePriorTo, let id, let token) => {
+                try receiveNewConnectionId(sequence, retirePriorTo, id, token)
+            }
+            case .RetireConnectionId(let sequence) => {
+                try receiveRetireConnectionId(sequence)
+            }
+            case .PathChallenge(let data) => {
+                if pathResponses.count < 4 {
+                    pathResponses.append(data)
+                }
+            }
+            case .PathResponse(let data) => {
+                if let challenge = pathChallenge, sameBytes(challenge, data) {
+                    pathChallenge = none
+                    pathDeadline = none
+                    previousAddress = none
+                    addressValidated = true
+                }
+            }
+            case .ConnectionClose(let code, _, let reason, let application) => {
+                if application {
+                    drain(QuicError.Application(code, reason: reason, byPeer: true), now)
+                } else {
+                    drain(QuicError.Transport(QuicTransportError(code: code), reason: reason, byPeer: true), now)
+                }
+            }
+            case .HandshakeDone => {
+                if !isClient {
+                    throw QuicError.Transport(.protocolViolation, reason: "a client sent HANDSHAKE_DONE", byPeer: false)
+                }
+
+                confirmHandshake(now)
+            }
+            case .Datagram(let data) => {
+                guard let most = options.maxDatagramFrameSize else {
+                    throw QuicError.Transport(.protocolViolation, reason: "a DATAGRAM this end does not take", byPeer: false)
+                }
+
+                if data.count + 3 > most {
+                    throw QuicError.Transport(.protocolViolation, reason: "a DATAGRAM larger than allowed", byPeer: false)
+                }
+
+                if datagramsIn.count >= 128 {
+                    _ = datagramsIn.remove(at: 0)
+                }
+
+                datagramsIn.append(data)
+            }
+        }
+    }
+
+    /// CRYPTO data of a space, given to TLS in order.
+    mutating fn receiveCrypto(_ space: Int, _ offset: Int, _ data: U8[:], _ now: Instant) throws(QuicError) {
+        var buffer = spaces[space].cryptoIn
+        if offset + data.count - buffer.readOffset > 65536 {
+            throw QuicError.Transport(.cryptoBufferExceeded, reason: "more than 64 KiB of CRYPTO data ahead", byPeer: false)
+        }
+
+        try buffer.insert(offset: offset, data, fin: false)
+        let ready = buffer.read(upTo: Int.max)
+        spaces[space].cryptoIn = buffer
+        if ready.isEmpty {
+            return
+        }
+
+        let level = space == 0 ? TlsEncryptionLevel.Initial : space == 1 ? TlsEncryptionLevel.Handshake : TlsEncryptionLevel.Application
+        do {
+            try tls.receive(ready, at: level)
+        } catch {
+            throw QuicError.HandshakeFailed(error)
+        }
+
+        try pumpTls(now)
+    }
+
+    /// What TLS has made since: its messages queued in their levels' CRYPTO
+    /// streams, its secrets made keys, the peer's transport parameters
+    /// taken, and the handshake finished.
+    mutating fn pumpTls(_ now: Instant) throws(QuicError) {
+        for data in tls.takeHandshakeData() {
+            let space = data.level == .Initial ? 0 : data.level == .Handshake ? 1 : 2
+            spaces[space].cryptoOut.write(data.bytes)
+        }
+
+        for secret in tls.takeSecrets() {
+            let space = secret.level == .Handshake ? 1 : 2
+            let keys = QuicPacketKeys(tls.cipherSuite!, secret: secret.secret)
+            if secret.isOwn {
+                spaces[space].writeKeys = keys
+            } else {
+                spaces[space].readKeys = keys
+            }
+        }
+
+        if peerParameters == none, let bytes = tls.peerTransportParameters {
+            try takePeerParameters(bytes)
+        }
+
+        if phase == .Handshaking && tls.isHandshakeComplete {
+            phase = .Established
+            originalDestinationAlias = isClient ? originalDestinationAlias : none
+            if !isClient {
+                // The server's handshake is confirmed once complete (RFC
+                // 9001 §4.1.2), and the client is told.
+                handshakeDonePending = true
+                confirmHandshake(now)
+            }
+
+            issueConnectionIds()
+        }
+    }
+
+    /// The peer's transport parameters checked against what this end
+    /// knows of the handshake (RFC 9000 §7.3), and their limits taken.
+    mutating fn takePeerParameters(_ bytes: U8[:]) throws(QuicError) {
+        let parameters = try QuicTransportParameters.parse(bytes, fromServer: isClient)
+        if !QuicEngine.same(parameters.initialSourceConnectionId, initialPeerSource) {
+            throw QuicTransportParameters.error("initial_source_connection_id is not the peer's first Source Connection ID")
+        }
+
+        if isClient {
+            if !QuicEngine.same(parameters.originalDestinationConnectionId, originalDestination) {
+                throw QuicTransportParameters.error("original_destination_connection_id is not the one sent first")
+            }
+
+            if !QuicEngine.same(parameters.retrySourceConnectionId, retrySource) {
+                throw QuicTransportParameters.error("retry_source_connection_id is not the Retry's")
+            }
+
+            peerIds[0].token = parameters.statelessResetToken
+        }
+
+        peerParameters = parameters
+        sendLimit = parameters.initialMaxData
+        peerMaxBidi = parameters.initialMaxStreamsBidi
+        peerMaxUni = parameters.initialMaxStreamsUni
+    }
+
+    static fn same(_ a: U8[>..]?, _ b: U8[>..]?) -> Bool {
+        if a == none || b == none {
+            return a == none && b == none
+        }
+
+        return sameBytes(a, b)
+    }
+
+    /// The handshake confirmed (RFC 9001 §4.1.2): the Handshake keys are
+    /// discarded.
+    mutating fn confirmHandshake(_ now: Instant) {
+        if handshakeConfirmed {
+            return
+        }
+
+        handshakeConfirmed = true
+        if !spaces[0].isDiscarded {
+            discardSpace(0, now)
+        }
+
+        discardSpace(1, now)
+    }
+
+    /// A space's keys discarded, and its packets in flight forgotten.
+    mutating fn discardSpace(_ index: Int, _ now: Instant) {
+        var space = spaces[index]
+        if space.isDiscarded {
+            return
+        }
+
+        for packet in space.sent {
+            if packet.isInFlight {
+                congestion.removed(packet.size)
+            }
+        }
+
+        space.sent = []
+        space.ackElicitingInFlight = 0
+        space.lossTime = none
+        space.readKeys = none
+        space.writeKeys = none
+        space.ackPending = false
+        space.isDiscarded = true
+        spaces[index] = space
+        ptoCount = 0
+        setLossTimer(now)
+    }
+
+    // ---- Connection ids ---------------------------------------------------------
+
+    /// New connection ids issued to the peer, as many as it keeps.
+    mutating fn issueConnectionIds() {
+        var limit = peerParameters?.activeConnectionIdLimit ?? 2
+        if limit > 4 {
+            limit = 4
+        }
+
+        while localIds.count < limit {
+            let id = SecureRandom.bytes(QuicEngine.idLength)
+            localIds.append(LocalConnectionId(sequence: nextLocalSequence, id: id, token: QuicEngine.resetToken(id, key: resetKey)))
+            newIdPending.append(nextLocalSequence)
+            nextLocalSequence += 1
+        }
+    }
+
+    mutating fn receiveNewConnectionId(_ sequence: Int, _ retirePriorTo: Int, _ id: U8[>..], _ token: U8[>..]) throws(QuicError) {
+        if sequence < peerRetiredBelow {
+            retirePending.append(sequence)
+            return
+        }
+
+        for each in peerIds {
+            if each.sequence == sequence {
+                return
+            }
+        }
+
+        peerIds.append(PeerConnectionId(sequence: sequence, id: id, token: token))
+        if retirePriorTo > peerRetiredBelow {
+            peerRetiredBelow = retirePriorTo
+            var kept: PeerConnectionId[>..] = []
+            for each in peerIds {
+                if each.sequence < retirePriorTo {
+                    retirePending.append(each.sequence)
+                } else {
+                    kept.append(each)
+                }
+            }
+
+            peerIds = kept
+        }
+
+        if peerIds.count > 4 {
+            throw QuicError.Transport(.connectionIdLimitError, reason: "more connection ids than active_connection_id_limit", byPeer: false)
+        }
+
+        var inUse = false
+        for each in peerIds {
+            if each.sequence == peerIdInUse {
+                inUse = true
+            }
+        }
+
+        if !inUse {
+            peerIdInUse = peerIds[0].sequence
+        }
+    }
+
+    mutating fn receiveRetireConnectionId(_ sequence: Int) throws(QuicError) {
+        if sequence >= nextLocalSequence {
+            throw QuicError.Transport(.protocolViolation, reason: "RETIRE_CONNECTION_ID of an id never issued", byPeer: false)
+        }
+
+        var kept: LocalConnectionId[>..] = []
+        for each in localIds {
+            if each.sequence != sequence {
+                kept.append(each)
+            }
+        }
+
+        if kept.count != localIds.count {
+            localIds = kept
+            issueConnectionIds()
+        }
+    }
+
+    /// The Destination Connection ID datagrams go with.
+    var destinationId: U8[>..] {
+        get {
+            for each in peerIds {
+                if each.sequence == peerIdInUse {
+                    return each.id
+                }
+            }
+
+            return peerIds.isEmpty ? [] : peerIds[0].id
+        }
+    }
+
+    // ---- Paths --------------------------------------------------------------------
+
+    /// The peer has moved (RFC 9000 §9): datagrams go to the new address,
+    /// which is challenged, and the congestion state begins again unless
+    /// only the port changed.
+    mutating fn migrate(to address: SocketAddress, _ now: Instant) {
+        if pathChallenge == none {
+            previousAddress = remoteAddress
+        }
+
+        let sameHost = address.ip == remoteAddress.ip
+        remoteAddress = address
+        pathChallenge = SecureRandom.bytes(8)
+        pathChallengePending = true
+        pathDeadline = now + Duration.nanoseconds(3 * rtt.probeBase)
+        if !sameHost {
+            congestion = QuicCongestion(options.congestionControl, datagramSize: QuicEngine.datagramSize)
+            rtt = QuicRtt()
+        }
+    }
+
+    /// The new path did not answer: datagrams go back to the old one.
+    mutating fn pathFailed() {
+        if let address = previousAddress {
+            remoteAddress = address
+        }
+
+        previousAddress = none
+        pathChallenge = none
+        pathChallengePending = false
+        pathDeadline = none
+    }
+}

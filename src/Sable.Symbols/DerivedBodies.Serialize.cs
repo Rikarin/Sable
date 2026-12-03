@@ -307,8 +307,15 @@ internal sealed partial class DerivedBodies {
                 continue;
             }
 
+            // What a case that fails read is not read: exact() still
+            // refuses a member only it took.
+            var mark = new LocalSymbol("$mark", _function, null, false) { TypeResolver = () => core.Int };
+            var rollBack = Statement(Call(DecoderParameter(), Decoder, "rollBack", Local(mark)));
             var caught = new LocalSymbol("$error", _function, null, false) { TypeResolver = () => error };
-            statements.Add(new BoundDo(_at, body, [new BoundCatch(_at, null, null, new BoundBlock(_at, [], []), caught)]));
+            statements.Add(new BoundBlock(_at, [mark], [
+                new BoundLocalDeclaration(_at, mark, Call(DecoderParameter(), Decoder, "checkpoint")),
+                new BoundDo(_at, body, [new BoundCatch(_at, null, null, new BoundBlock(_at, [], [rollBack]), caught)]),
+            ]));
         }
 
         statements.Add(new BoundThrow(_at, Call(DecoderParameter(), Decoder, "mismatch", Literal($"a case of {type.Name}"))));

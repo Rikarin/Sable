@@ -429,6 +429,25 @@ public static class IncrementalBuild {
             Parsed += all.Count;
         }
 
+        readonly System.Collections.Concurrent.ConcurrentDictionary<SyntaxTree, SyntaxTree?> _written = new();
+
+        /// <summary>
+        ///     A file parsed from its interface, its bodies blanked, parsed
+        ///     again from its source; null for one parsed from its source.
+        ///     What ordering the globals reads (SilUnit.Source).
+        /// </summary>
+        public SyntaxTree? Written(SyntaxTree tree) =>
+            _written.GetOrAdd(tree, t => {
+                for (var i = 0; i < plans.Count; i++) {
+                    if (_fromInterface[i] && Array.IndexOf(Trees[i], t) is >= 0 and var j) {
+                        Interlocked.Increment(ref Parsed);
+                        return SyntaxTree.Parse(new SourceText(texts[i][j], plans[i].Files[j].Name), options(plans[i].Files[j]));
+                    }
+                }
+
+                return null;
+            });
+
         /// <summary>A unit's trees parsed from its source, as they are or parsed now.</summary>
         public IReadOnlyList<SyntaxTree> Full(int unit) {
             if (_fromInterface[unit]) {
@@ -537,6 +556,13 @@ public static class IncrementalBuild {
         public string ObjectPath { get; set; } = "";
         public string AbiPath { get; set; } = "";
         public bool Cached { get; set; }
+
+        /// <summary>
+        ///     For the unit that sets up the globals, beside its object: the
+        ///     other units' files whose bodies ordering its globals read, each
+        ///     with its hash then (SilUnit.ReadForOrder, #522).
+        /// </summary>
+        public string ReadsPath => Path.ChangeExtension(ObjectPath, ".reads");
 
         /// <summary>For a library's unit, where its object, archive and records are.</summary>
         public LibraryUnit? Library { get; set; }
@@ -687,6 +713,21 @@ public static class IncrementalBuild {
             }
         }
 
+        // The unit that sets up the globals orders them by what the bodies of
+        // other units' functions read (#522), which their interfaces leave
+        // out: it is compiled again when a file it read has changed.
+        var fileHash = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 0; i < own.Count; i++) {
+            for (var j = 0; j < plans[i].Files.Count; j++) {
+                fileHash[$"{own[i].Name}\t{plans[i].Files[j].Name}"] = fileHashes[i][j];
+            }
+        }
+
+        if (own[0] is { IsLibrary: false, Cached: true } entryUnit && File.Exists(entryUnit.ReadsPath)
+            && File.ReadAllLines(entryUnit.ReadsPath).Any(line => line.LastIndexOf('\t') is var tab and > 0 && fileHash.GetValueOrDefault(line[..tab]) != line[(tab + 1)..])) {
+            entryUnit.Cached = false;
+        }
+
         var stale = units.Where(static u => !u.Cached).ToList();
         timings?.Count("units reused", units.Count - stale.Count);
         timings?.Count("units compiled", stale.Count);
@@ -717,97 +758,125 @@ public static class IncrementalBuild {
         // '-j' bounds how many clang processes run at once.
         var throttle = new SemaphoreSlim(GlobalOptions.Current.Parallelism);
         List<string> warnings = [];
-        if (stale.Count > 0) {
-            Compilation compilation;
-            List<string> errors;
-            using (BuildTimings.Of(timings, "bind")) {
-                using (BuildTimings.Of(timings, "bind: declare")) {
-                    compilation = Compilation.Create([..program, ..library], libraries: symbols);
+        try {
+            if (stale.Count > 0) {
+                Compilation compilation;
+                List<string> errors;
+                using (BuildTimings.Of(timings, "bind")) {
+                    using (BuildTimings.Of(timings, "bind: declare")) {
+                        compilation = Compilation.Create([..program, ..library], libraries: symbols);
+                    }
+
+                    using (BuildTimings.Of(timings, "bind: signatures")) {
+                        compilation.GetDiagnostics();
+                    }
+
+                    var checking = stale.SelectMany(static u => u.Trees).ToHashSet();
+                    errors = Diagnostics(compilation, program, checking, DiagnosticSeverity.Error);
+
+                    // The program's own: the standard library's are not the program's to act on.
+                    checking.IntersectWith(program);
+                    warnings = Diagnostics(compilation, program, checking, DiagnosticSeverity.Warning);
                 }
 
-                using (BuildTimings.Of(timings, "bind: signatures")) {
-                    compilation.GetDiagnostics();
+                if (errors.Count > 0) {
+                    return BuildOutcome.Failed(errors) with { Warnings = warnings };
                 }
 
-                var checking = stale.SelectMany(static u => u.Trees).ToHashSet();
-                errors = Diagnostics(compilation, program, checking, DiagnosticSeverity.Error);
+                var index = timings is null ? SilProgram.Index(compilation) : timings.Measure("index", () => SilProgram.Index(compilation));
+                // A library's files are named the same in every program, and
+                // their text goes in its debug information: the standard
+                // library's, and the dependencies' compiled now.
+                var libraries = units.Where(static u => u.IsLibrary).SelectMany(static u => u.Trees).ToList();
+                var embedded = Pipeline.EmbeddedSources(libraries, program.Except(libraries));
 
-                // The program's own: the standard library's are not the program's to act on.
-                checking.IntersectWith(program);
-                warnings = Diagnostics(compilation, program, checking, DiagnosticSeverity.Warning);
-            }
-
-            if (errors.Count > 0) {
-                return BuildOutcome.Failed(errors) with { Warnings = warnings };
-            }
-
-            var index = timings is null ? SilProgram.Index(compilation) : timings.Measure("index", () => SilProgram.Index(compilation));
-            // A library's files are named the same in every program, and
-            // their text goes in its debug information: the standard
-            // library's, and the dependencies' compiled now.
-            var libraries = units.Where(static u => u.IsLibrary).SelectMany(static u => u.Trees).ToList();
-            var embedded = Pipeline.EmbeddedSources(libraries, program.Except(libraries));
-
-            // The libraries first — the standard library, then each
-            // dependency after those it depends on, which come after it — so
-            // that each unit after calls their generic code compiled once in
-            // their archives rather than lowering it again (#297 stage 7). A
-            // kept library's is read from its interface.
-            var compiled = new Dictionary<Unit, LibraryInterface>();
-            if (SilGen.Generics == GenericsMode.Unspecialised) {
-                using var _ = BuildTimings.Of(timings, "library generics");
-                foreach (var unit in units.Where(static u => u.IsLibrary && u.Cached)) {
-                    if (CompiledInterfaceOf(unit) is { } found) {
-                        compiled[unit] = found;
+                // The libraries first — the standard library, then each
+                // dependency after those it depends on, which come after it — so
+                // that each unit after calls their generic code compiled once in
+                // their archives rather than lowering it again (#297 stage 7). A
+                // kept library's is read from its interface.
+                var compiled = new Dictionary<Unit, LibraryInterface>();
+                if (SilGen.Generics == GenericsMode.Unspecialised) {
+                    using var _ = BuildTimings.Of(timings, "library generics");
+                    foreach (var unit in units.Where(static u => u.IsLibrary && u.Cached)) {
+                        if (CompiledInterfaceOf(unit) is { } found) {
+                            compiled[unit] = found;
+                        }
                     }
                 }
-            }
 
-            stale = [..stale.Where(static u => u.IsLibrary).Reverse(), ..stale.Where(static u => !u.IsLibrary)];
-            foreach (var unit in stale) {
-                var leads = settings.Library is not null && ReferenceEquals(unit, own[0]);
-                IReadOnlyList<LibraryInterface> before = [..compiled.Where(c => !ReferenceEquals(c.Key, unit)).Select(static c => c.Value)];
-                // A patch sets up no global: the program's are live.
-                var lowered = Lower(compilation, index, unit.Trees, unit.IsLibrary, leads && !settings.HotPatch, unit.IsLibrary ? settings.ForLibrary : settings, embedded, timings, before,
-                    pluginUnit: settings.Plugin && !(settings.HotPatch && unit.IsLibrary) ? unit.Name : null, hot: unit.IsLibrary ? null : settings.HotManifest, patch: settings.HotPatch && !unit.IsLibrary);
+                stale = [..stale.Where(static u => u.IsLibrary).Reverse(), ..stale.Where(static u => !u.IsLibrary)];
+                foreach (var unit in stale) {
+                    var leads = settings.Library is not null && ReferenceEquals(unit, own[0]);
+                    IReadOnlyList<LibraryInterface> before = [..compiled.Where(c => !ReferenceEquals(c.Key, unit)).Select(static c => c.Value)];
+                    // A patch sets up no global: the program's are live.
+                    var entry = ReferenceEquals(unit, own[0]);
+                    var lowered = Lower(compilation, index, unit.Trees, unit.IsLibrary, leads && !settings.HotPatch, unit.IsLibrary ? settings.ForLibrary : settings, embedded, timings, before,
+                        pluginUnit: settings.Plugin && !(settings.HotPatch && unit.IsLibrary) ? unit.Name : null, hot: unit.IsLibrary ? null : settings.HotManifest, patch: settings.HotPatch && !unit.IsLibrary,
+                        written: entry ? sources.Written : null);
 
-                if (lowered.Alone) {
-                    // A unit sees less than the whole program: what it reports,
-                    // the whole program's compilation says authoritatively.
-                    return FallBack($"unit '{unit.Name}' could not be lowered on its own", string.Join("\n", lowered.Errors));
-                }
+                    if (lowered.Alone) {
+                        // A unit sees less than the whole program: what it reports,
+                        // the whole program's compilation says authoritatively.
+                        return FallBack($"unit '{unit.Name}' could not be lowered on its own", string.Join("\n", lowered.Errors));
+                    }
 
-                if (lowered.Errors.Count > 0) {
-                    return BuildOutcome.Failed(lowered.Errors);
-                }
+                    if (lowered.Errors.Count > 0) {
+                        return BuildOutcome.Failed(lowered.Errors);
+                    }
 
-                var (ir, abi) = (lowered.Ir!, lowered.Abi);
-                var built = unit.Library is null ? null : InterfaceOf(compilation, unit.LibraryName, unit.Trees, lowered, settings, program[0].Options);
-                if (built is { Generics.Count: > 0 }) {
-                    compiled[unit] = built;
-                }
-
-                var face = InterfaceFiles(unit.Library, built, ReferenceEquals(unit, standard) ? library : null, program[0].Options,
-                    unit.Library is not null && !ReferenceEquals(unit, standard) ? (compilation, unit.Trees) : null);
-                compiling.Add((unit, Task.Run(async () => {
-                    await throttle.WaitAsync();
-                    try {
-                        var started = System.Diagnostics.Stopwatch.GetTimestamp();
-                        NativeBuildResult result;
-                        if (unit.Library is { } library) {
-                            result = library.Write(abi, temporary => NativeObjects.CompileIr(ir, temporary, settings.ForLibrary.Native), settings.Native.TargetOrHost,
-                                face);
-                        } else {
-                            File.WriteAllText(unit.AbiPath, abi);
-                            result = NativeObjects.CompileIr(ir, unit.ObjectPath, settings.Native);
+                    var (ir, abi) = (lowered.Ir!, lowered.Abi);
+                    if (entry && !unit.IsLibrary) {
+                        var owner = new Dictionary<SyntaxTree, string>();
+                        foreach (var other in own) {
+                            foreach (var tree in other.Trees) {
+                                owner[tree] = other.Name;
+                            }
                         }
 
-                        timings?.Add("clang (units, summed)", System.Diagnostics.Stopwatch.GetElapsedTime(started));
-                        return result;
-                    } finally {
-                        throttle.Release();
+                        File.WriteAllLines(unit.ReadsPath, lowered.ReadForOrder
+                            .Select(t => owner.TryGetValue(t, out var name) && fileHash.TryGetValue($"{name}\t{t.Text.FileName}", out var hash) ? $"{name}\t{t.Text.FileName}\t{hash}" : null)
+                            .OfType<string>().Order(StringComparer.Ordinal));
                     }
-                })));
+
+                    var built = unit.Library is null ? null : InterfaceOf(compilation, unit.LibraryName, unit.Trees, lowered, settings, program[0].Options);
+                    if (built is { Generics.Count: > 0 }) {
+                        compiled[unit] = built;
+                    }
+
+                    var face = InterfaceFiles(unit.Library, built, ReferenceEquals(unit, standard) ? library : null, program[0].Options,
+                        unit.Library is not null && !ReferenceEquals(unit, standard) ? (compilation, unit.Trees) : null);
+                    compiling.Add((unit, Task.Run(async () => {
+                        await throttle.WaitAsync();
+                        try {
+                            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                            NativeBuildResult result;
+                            if (unit.Library is { } library) {
+                                result = library.Write(abi, temporary => NativeObjects.CompileIr(ir, temporary, settings.ForLibrary.Native), settings.Native.TargetOrHost,
+                                    face);
+                            } else {
+                                File.WriteAllText(unit.AbiPath, abi);
+                                result = NativeObjects.CompileIr(ir, unit.ObjectPath, settings.Native);
+                            }
+
+                            timings?.Add("clang (units, summed)", System.Diagnostics.Stopwatch.GetElapsedTime(started));
+                            return result;
+                        } finally {
+                            throttle.Release();
+                        }
+                    })));
+                }
+            }
+        } finally {
+            // A unit that fails to lower returns while the units before it
+            // are still compiling: none outlives the build, still writing
+            // into its directories or the shared cache.
+            foreach (var task in compiling.Select(static c => (Task)c.Task).Append(runtimeTask)) {
+                try {
+                    task.Wait();
+                } catch (AggregateException) {
+                    // Its own result reports it, where it is read.
+                }
             }
         }
 
@@ -989,6 +1058,9 @@ public static class IncrementalBuild {
 
         /// <summary>What lowering said of the unit: among it, a library's generic code compiled once.</summary>
         public SilUnitInfo? Unit { get; init; }
+
+        /// <summary>The other units' files whose bodies ordering the globals read (SilUnit.ReadForOrder).</summary>
+        public IReadOnlyCollection<SyntaxTree> ReadForOrder { get; init; } = [];
     }
 
     /// <summary>
@@ -1113,16 +1185,18 @@ public static class IncrementalBuild {
     static LoweredUnit Lower(
         Compilation compilation, SilProgram index, IReadOnlyList<SyntaxTree> trees, bool library, bool leads, BuildSettings settings,
         IReadOnlyDictionary<string, string> embedded, BuildTimings? timings, IReadOnlyList<LibraryInterface>? libraries = null, string? pluginUnit = null,
-        string? hot = null, bool patch = false
+        string? hot = null, bool patch = false, Func<SyntaxTree, SyntaxTree?>? written = null
     ) {
         var owned = trees.ToHashSet();
         SilModule module;
         IReadOnlyList<Diagnostic> lowering;
         string? sil;
+        SilUnit unit;
         using (BuildTimings.Of(timings, "sil")) {
-            var unit = new SilUnit(owned.Contains) {
+            unit = new SilUnit(owned.Contains) {
                 CompilesGenerics = library,
                 Libraries = [..(libraries ?? []).Select(static l => l.CompiledGenerics())],
+                Source = written,
             };
             using var optimised = SilGen.UseOptimised(settings.OptimisedProgram);
             (module, lowering) = SilGen.LowerUnit(compilation, unit, index, denyReflection: settings.DenyReflection, library: leads, patch: patch);
@@ -1185,7 +1259,7 @@ public static class IncrementalBuild {
                 : LlvmEmitter.Emit(module, settings.Native.TargetOrHost);
         }
 
-        return new(ir, string.Join("\n", module.Unit!.Abi.Select(static p => $"{p.Key}\t{p.Value}")), []) { Sil = sil, Unit = module.Unit };
+        return new(ir, string.Join("\n", module.Unit!.Abi.Select(static p => $"{p.Key}\t{p.Value}")), []) { Sil = sil, Unit = module.Unit, ReadForOrder = unit.ReadForOrder };
     }
 
     /// <summary>Whether a unit's SIL passes run: as a whole program's do, in every build but an unoptimised one with debug information.</summary>
@@ -1290,6 +1364,7 @@ public static class IncrementalBuild {
 
         foreach (var marker in markers.OrderBy(static m => m.LastWriteTimeUtc).Take(markers.Length - limit)) {
             File.Delete(Path.ChangeExtension(marker.FullName, ".o"));
+            File.Delete(Path.ChangeExtension(marker.FullName, ".reads"));
             marker.Delete();
         }
     }

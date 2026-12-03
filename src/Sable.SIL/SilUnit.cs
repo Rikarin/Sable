@@ -43,6 +43,22 @@ public sealed record SilUnit(Func<SyntaxTree, bool> Owns) {
     ///     every unit linked with it.
     /// </summary>
     public bool CompilesGenerics { get; init; }
+
+    /// <summary>
+    ///     For the unit that sets up the globals: another unit's file as it is
+    ///     written, where the compilation has it from that unit's interface,
+    ///     its bodies blanked; null where it has the file as written. Ordering
+    ///     the globals reads the bodies of the functions their initial values
+    ///     call, whichever unit has them (SilGen.Globals.cs, #522).
+    /// </summary>
+    public Func<SyntaxTree, SyntaxTree?>? Source { get; init; }
+
+    /// <summary>
+    ///     The other units' files whose bodies ordering the globals read: the
+    ///     order, and so this unit's object, holds only while they are as
+    ///     they were.
+    /// </summary>
+    public HashSet<SyntaxTree> ReadForOrder { get; } = [];
 }
 
 /// <summary>

@@ -1101,6 +1101,140 @@ public sealed class IncrementalTests {
     }
 
     /// <summary>
+    ///     A static whose initial value calls another unit's function is set
+    ///     after the static that function reads, whichever module the program
+    ///     imports first — though the unit that sets the globals up has the
+    ///     other units from their interfaces, their bodies blanked: it reads
+    ///     the bodies its globals' order needs as written, and is compiled
+    ///     again when a file it read changes, though its interface does not
+    ///     (#522).
+    /// </summary>
+    [Theory]
+    [InlineData("import Lib.Alpha")]
+    [InlineData("import Lib.Alpha\nimport Lib.Zed")]
+    public void AStaticIsSetAfterWhatAnotherUnitsFunctionItCallsReads(string imports) {
+        if (!CanBuild) {
+            return;
+        }
+
+        var directory = Directory.CreateTempSubdirectory("sable-order-").FullName;
+        try {
+            SourceFile Write(string name, string text) {
+                var path = Path.Combine(directory, name);
+                File.WriteAllText(path, text);
+                return new(path, name, []);
+            }
+
+            List<UnitPlan> units = [
+                new("main", [Write("main.sb", $"module App\n\n{imports}\n\nfn main() {{\n    print(Wider.light.names)\n    print(Wider.light(with: [\"mine\"]).names)\n}}\n")]),
+                new("alpha", [Write("alpha.sb", """
+                    module Lib.Alpha
+
+                    import Lib.Zed
+
+                    public enum Wider {
+                        public static let light: Box = Wider.light(with: ["more"])
+
+                        public static fn light(with more: String[:]) -> Box {
+                            var all = Palette.light.names
+                            for name in more {
+                                all.append(name)
+                            }
+
+                            return Box(all)
+                        }
+                    }
+                    """)]),
+                new("zed", [Write("zed.sb", """
+                    module Lib.Zed
+
+                    public final class Box {
+                        public let names: String[>..]
+
+                        public init(_ names: String[>..]) {
+                            self.names = names
+                        }
+                    }
+
+                    public enum Palette {
+                        public static let light: Box = Box(["light"])
+                    }
+                    """)]),
+            ];
+
+            var settings = new BuildSettings("dev", false, directory, true);
+            var executable = Path.Combine(directory, "separate");
+            string Built(int compiled) {
+                var built = IncrementalBuild.Build(units, settings, executable, Path.Combine(directory, "cache"), cache: new BuildCache(Path.Combine(directory, "shared")));
+                Assert.True(built.Succeeded, string.Join("\n", built.Errors));
+                Assert.True(built.FellBack is null, built.FellBack);
+                Assert.Equal(("incremental", compiled), (built.Kind, built.Compiled));
+                var (output, exitCode) = PackageFixture.Execute(executable);
+                Assert.Equal(0, exitCode);
+                return output;
+            }
+
+            void Edit(string name, string old, string replacement) {
+                var path = Path.Combine(directory, name);
+                var text = File.ReadAllText(path);
+                Assert.Contains(old, text);
+                File.WriteAllText(path, text.Replace(old, replacement, StringComparison.Ordinal));
+            }
+
+            const string Light = "[\"light\", \"more\"]\n[\"light\", \"mine\"]\n";
+            Assert.Equal(Light, Built(units.Count + 1));
+
+            // Only the program's unit compiled: the libraries' from their interfaces.
+            File.AppendAllText(units[0].Files[0].Path, "\n// changed\n");
+            Assert.Equal(Light, Built(1));
+
+            // A body the order read, changed: its unit, and the one setting the globals up.
+            Edit("alpha.sb", "var all = Palette.light.names", "var all: String[>..] = [\"plain\"]");
+            Assert.Equal("[\"plain\", \"more\"]\n[\"plain\", \"mine\"]\n", Built(2));
+            // Reverted, the library's unit is the one built before; the
+            // program's is compiled again, or its globals would keep the
+            // order the edit allowed.
+            Edit("alpha.sb", "var all: String[>..] = [\"plain\"]", "var all = Palette.light.names");
+            Assert.Equal(Light, Built(1));
+
+            var whole = IncrementalBuild.Build(units, settings with { Whole = true }, Path.Combine(directory, "whole"), Path.Combine(directory, "cache"), cache: new BuildCache(Path.Combine(directory, "shared")));
+            Assert.True(whole.Succeeded, string.Join("\n", whole.Errors));
+            Assert.Equal((Light, 0), PackageFixture.Execute(Path.Combine(directory, "whole")));
+        } finally {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    /// <summary>Statics of two units that need each other through the functions they call fail the build (S3411), rather than the program as it starts (#522).</summary>
+    [Fact]
+    public void StaticsOfTwoUnitsThatNeedEachOtherThroughCallsFailTheBuild() {
+        if (!CanBuild) {
+            return;
+        }
+
+        var directory = Directory.CreateTempSubdirectory("sable-order-").FullName;
+        try {
+            SourceFile Write(string name, string text) {
+                var path = Path.Combine(directory, name);
+                File.WriteAllText(path, text);
+                return new(path, name, []);
+            }
+
+            List<UnitPlan> units = [
+                new("main", [Write("main.sb", "module App\n\nimport Lib.Ring\n\nfn main() {\n    print(Ring.first)\n}\n")]),
+                new("ring", [Write("ring.sb", "module Lib.Ring\n\nimport Lib.Other\n\npublic enum Ring {\n    public static let first: Int = Ring.next()\n\n    static fn next() -> Int {\n        return Other.value + 1\n    }\n}\n")]),
+                new("other", [Write("other.sb", "module Lib.Other\n\nimport Lib.Ring\n\npublic enum Other {\n    public static let value: Int = Other.read()\n\n    static fn read() -> Int {\n        return Ring.first * 2\n    }\n}\n")]),
+            ];
+
+            var built = IncrementalBuild.Build(units, new BuildSettings("dev", false, directory, true), Path.Combine(directory, "separate"), Path.Combine(directory, "cache"), cache: new BuildCache(Path.Combine(directory, "shared")));
+            Assert.False(built.Succeeded);
+            Assert.Contains(built.Errors, static e => e.Contains("S3411", StringComparison.Ordinal) && e.Contains("through 'next()'", StringComparison.Ordinal) && e.Contains("through 'read()'", StringComparison.Ordinal));
+        } finally {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    /// <summary>
     ///     A separate build's link takes what the whole program's build does on
     ///     each platform: on Linux, <c>--gc-sections</c>, libm for the
     ///     <c>fmod</c> a float's remainder calls, and <c>-pthread</c> for the

@@ -1347,7 +1347,13 @@ and binds a unit whose object it keeps from that source rather than from
 the unit's own: the compiled units are type-checked and lowered against the
 others' interfaces. A unit found to need compiling is parsed from its
 source; so is the whole program, when a build falls back to compiling it
-whole. What the `.sbi` does not hold yet, of what is planned above: escape
+whole. The unit holding the entry point, which sets up every global, orders
+them by what their initial values read through the functions they call
+(S3411): it reads those functions' bodies in other units from their files as
+written, bound as the declarations the interfaces gave, and notes the files
+it read beside its object (`<key>.reads`, each with its hash); it is compiled
+again when one of them changes, though no interface has (#522). What the
+`.sbi` does not hold yet, of what is planned above: escape
 summaries (a unit assumes the worst of another's functions, docs/02 §2.2),
 and declarations as symbols rather than source — binding them is still the
 front end's work on each build, over the interfaces' shorter text.

@@ -1,0 +1,238 @@
+module ClefSpecTests
+
+// What ClefFormatter writes, held to the Compact Log Event Format's rules
+// (clef-json.org), as Seq and clef-tool read it: neither is run here, so
+// each line is checked against the format itself.
+//
+// - an event is one JSON object, on one line;
+// - "@t", its time, is there, ISO 8601;
+// - "@m" (the message) and "@mt" (the template) are text; "@l" is a level
+//   name, and none is Information; "@x" is text; "@i" is text or a number;
+// - "@r" is an array of texts, one for each hole of "@mt" with a format,
+//   in their order;
+// - "@tr" and "@sp" are a trace's 32 and a span's 16 hex digits;
+// - any other name that begins with '@' begins with "@@", the property's
+//   own '@' doubled; no name is there twice.
+
+import Sable.Diagnostics
+import Sable.Logging
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+let reserved: String[>..] = ["@t", "@m", "@mt", "@l", "@x", "@i", "@r", "@tr", "@sp"]
+let levels: String[>..] = ["Verbose", "Debug", "Information", "Warning", "Error", "Fatal"]
+
+fn isHex(_ text: String, _ count: Int) -> Bool {
+    if text.count != count {
+        return false
+    }
+
+    for c in text {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+            return false
+        }
+    }
+
+    return true
+}
+
+// The holes of a template with a format, in order, as CLEF counts them.
+fn formattedHoles(_ template: String) -> Int {
+    var count = 0
+    for hole in MessageTemplate.parse(template).holes {
+        if !hole.format.isEmpty {
+            count += 1
+        }
+    }
+
+    return count
+}
+
+// What the line breaks of the format's rules; none if it keeps them all.
+fn violations(_ line: String) -> String[>..] {
+    var found: String[>..] = []
+    if line.contains("\n") || line.contains("\r") {
+        found.append("more than one line")
+    }
+
+    guard let json = try? Sable.Serialize.parse(line) else {
+        return ["not JSON"]
+    }
+
+    guard case .Object(let members) = json else {
+        return ["not an object"]
+    }
+
+    var seen: String[>..] = []
+    var template: String? = none
+    var renderings = -1
+    for member in members {
+        let key = member.key
+        if seen.contains(key) {
+            found.append("\(key) twice")
+        }
+
+        seen.append(key)
+        var text: String? = none
+        if case .Text(let t) = member.value {
+            text = t
+        }
+
+        match key {
+            case "@t" => {
+                if text == none || (try? UtcDateTime.parse(text)) == none {
+                    found.append("@t is not an ISO 8601 time")
+                }
+            }
+            case "@m", "@x" => {
+                if text == none {
+                    found.append("\(key) is not text")
+                }
+            }
+            case "@mt" => {
+                template = text
+                if text == none {
+                    found.append("@mt is not text")
+                }
+            }
+            case "@l" => {
+                if text == none || !levels.contains(text) {
+                    found.append("@l is not a level")
+                } else if text == "Information" {
+                    found.append("@l is Information, which is left out")
+                }
+            }
+            case "@i" => {
+                match member.value {
+                    case .Text(_), .Number(_) => { }
+                    default                   => found.append("@i is neither text nor a number")
+                }
+            }
+            case "@r" => {
+                if case .Array(let items) = member.value {
+                    renderings = items.count
+                    for item in items {
+                        if case .Text(_) = item { } else {
+                            found.append("@r holds what is not text")
+                        }
+                    }
+                } else {
+                    found.append("@r is not an array")
+                }
+            }
+            case "@tr" => {
+                if text == none || !isHex(text, 32) {
+                    found.append("@tr is not 32 hex digits")
+                }
+            }
+            case "@sp" => {
+                if text == none || !isHex(text, 16) {
+                    found.append("@sp is not 16 hex digits")
+                }
+            }
+            default => {
+                if key.hasPrefix("@") && !key.hasPrefix("@@") {
+                    found.append("\(key) is neither CLEF's nor escaped")
+                }
+            }
+        }
+    }
+
+    if !seen.contains("@t") {
+        found.append("no @t")
+    }
+
+    if !seen.contains("@m") && !seen.contains("@mt") {
+        found.append("neither @m nor @mt")
+    }
+
+    if let text = template {
+        let wanted = formattedHoles(text)
+        if wanted > 0 && renderings != wanted {
+            found.append("@r has \(renderings) renderings for \(wanted) formatted holes")
+        }
+
+        if wanted == 0 && renderings >= 0 {
+            found.append("@r where no hole has a format")
+        }
+    }
+
+    return found
+}
+
+fn event(_ level: Level, _ template: String, _ properties: LogProperty[>..]) -> LogEvent {
+    return LogEvent(level: level, template: template, properties: properties, timestamp: UtcDateTime.fromUnix(1_700_000_000))
+}
+
+fn events() -> LogEvent[>..] {
+    var all: LogEvent[>..] = []
+    for level in [Level.Trace, .Debug, .Info, .Warning, .Error, .Critical] {
+        all.append(event(level, "Plain", []))
+    }
+
+    all.append(event(.Info, "Placed {OrderId} for {Total:.2} by {User,-8}", [
+        LogProperty("OrderId", .Int(42)), LogProperty("Total", .Float(9.5)), LogProperty("User", .Text("ann")),
+    ]))
+    all.append(event(.Warning, "{A:000} then {B:.1} and {A}", [LogProperty("A", .Int(7)), LogProperty("B", .Float(0.25))]))
+    all.append(event(.Info, "Quotes \"{Q}\" and\nlines\tand ünïcødé 😀", [LogProperty("Q", .Text("a\"b\\c\nd"))]))
+    all.append(event(.Info, "{Order}", [
+        LogProperty("Order", .Structure(type: "Order", properties: [LogProperty("Lines", .Sequence([.Int(1), .Null, .Bool(false)]))])),
+        LogProperty("Map", .Dictionary([LogEntry(.Text("k"), .Float(1e300))])),
+    ]))
+    all.append(event(.Info, "Escapes", [LogProperty("@t", .Text("not a time")), LogProperty("@x", .Int(1)), LogProperty("@@two", .Bool(true))]))
+    all.append(event(.Info, "{Missing:x8} is not there", []))
+    var failed = event(.Error, "Failed {Id}", [LogProperty("Id", .Int(1))])
+    failed.error = LogError(message: "boom\n  at somewhere")
+    failed.traceId = TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")
+    failed.spanId = SpanId.parse(hex: "00f067aa0ba902b7")
+    all.append(failed)
+    all.append(event(.Info, "", []))
+    return all
+}
+
+@test
+fn everyLineKeepsTheFormatsRules() {
+    for each in events() {
+        let line = ClefFormatter().format(each)
+        let found = violations(line)
+        expect(found.isEmpty, "\(found): \(line)")
+    }
+}
+
+@test
+fn aLineIsReadBackAsItWasWritten() {
+    for each in events() {
+        guard let back = ClefFormatter.parse(ClefFormatter().format(each)) else {
+            expect(false, "not read back: \(each.template.text)")
+            continue
+        }
+
+        expect(back.timestamp == each.timestamp && back.level == each.level, each.template.text)
+        expect(back.template.text == each.template.text && back.message == each.message, each.template.text)
+        // A dictionary is a JSON object as a structure is: read back, it
+        // is one, and written again, the same line.
+        expect(ClefFormatter().format(back) == ClefFormatter().format(each), each.template.text)
+        expect(back.traceId == each.traceId && back.spanId == each.spanId)
+    }
+}
+
+// The validator itself: each rule, broken once.
+@test(arguments: [
+    ("{\"@m\":\"x\"}", "no @t"),
+    ("{\"@t\":\"yesterday\",\"@m\":\"x\"}", "@t is not an ISO 8601 time"),
+    ("{\"@t\":\"2023-11-14T22:13:20Z\"}", "neither @m nor @mt"),
+    ("{\"@t\":\"2023-11-14T22:13:20Z\",\"@m\":\"x\",\"@l\":\"Information\"}", "@l is Information, which is left out"),
+    ("{\"@t\":\"2023-11-14T22:13:20Z\",\"@m\":\"x\",\"@l\":\"Loud\"}", "@l is not a level"),
+    ("{\"@t\":\"2023-11-14T22:13:20Z\",\"@mt\":\"{A:x}\"}", "@r has -1 renderings for 1 formatted holes"),
+    ("{\"@t\":\"2023-11-14T22:13:20Z\",\"@mt\":\"{A}\",\"@r\":[\"1\"]}", "@r where no hole has a format"),
+    ("{\"@t\":\"2023-11-14T22:13:20Z\",\"@m\":\"x\",\"@tr\":\"abc\"}", "@tr is not 32 hex digits"),
+    ("{\"@t\":\"2023-11-14T22:13:20Z\",\"@m\":\"x\",\"@sp\":\"ABCDEF0123456789\"}", "@sp is not 16 hex digits"),
+    ("{\"@t\":\"2023-11-14T22:13:20Z\",\"@m\":\"x\",\"@odd\":1}", "@odd is neither CLEF's nor escaped"),
+    ("{\"@t\":\"2023-11-14T22:13:20Z\",\"@m\":\"x\",\"A\":1,\"A\":2}", "A twice"),
+    ("[1]", "not an object"),
+])
+fn theValidatorFindsEachBrokenRule(_ line: String, _ rule: String) {
+    let found = violations(line)
+    expect(found.contains(rule), "\(found)")
+}

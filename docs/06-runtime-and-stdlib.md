@@ -3028,13 +3028,20 @@ parts; "No" is not done, and "—" does not apply.
   its configuration, follows `MinimumLevel` on reload, and closes it once
   stopped; `RequestLoggingMiddleware` logs one event a request.
 - **What it costs** (`benchmarks/library/log-pipeline-file`, 100,000 events
-  of two values through a batched file sink): 181 ms on a loaded Windows
-  machine, about 550,000 events a second, 21 allocations an event, memory
-  bounded by the queue. #285's target is a million a second: not met yet.
+  of two values through a batched file sink): 86 ms on a loaded 24-core
+  Windows machine, over a million events a second, one allocation an event
+  (the event itself; the batch's text and arrays besides). A sink's task is
+  woken by a batch's worth of events, not by each, and takes them from a
+  stage under a lock; a template's parts are one shared object, and a
+  message is written into the batch's text by index, so that the logging
+  thread and the sink's task touch few counts in common. Memory is bounded
+  by the queue limit.
+- **CLEF** is held to the format's rules by a test (`ClefSpecTests`: one
+  object a line, `@t`, the levels, `@r`'s renderings, escaped names); Seq
+  and `clef-tool` themselves were not run.
 - **Not yet:** `@sensitive` fields masked in destructuring (masking is by
   name), syslog over TLS, templates checked as the program is compiled
-  (#77), level overrides followed on reload, and a check of the CLEF output
-  by Seq's own tools.
+  (#77), and level overrides followed on reload.
 
 ### Runtime diagnostics
 

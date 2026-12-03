@@ -125,6 +125,9 @@ public final class FileEventSink: LogEventSink {
     let stem: String
     let ext: String
 
+    // Whether the directory is known to be there.
+    let madeDirectory: Atomic<Bool> = Atomic<Bool>(false)
+
     public init(
         _ path: String, rolling: RollingInterval = .Infinite, sizeLimit: Int? = 1_073_741_824, retain: Int? = 31,
         formatter: any LogEventFormatter = OutputTemplateFormatter("{Timestamp} [{Level:u3}] {Message:lj}{NewLine}{Exception}"),
@@ -149,21 +152,39 @@ public final class FileEventSink: LogEventSink {
     }
 
     public fn emit(_ batch: LogEvent[>..]) async throws(LogSinkError) {
-        // The events of each period of the interval, to its file.
-        var i = 0
-        while i < batch.count {
-            let key = rolling.key(batch[i].timestamp)
-            let text = TextBuilder()
-            while i < batch.count && rolling.key(batch[i].timestamp) == key {
-                text.append(formatter.format(batch[i]))
-                i += 1
+        // The events of each period of the interval, to its file: the
+        // key worked out once a second of the events' times.
+        let text = TextBuilder(capacity: batch.count * 96)
+        var key: String? = none
+        var second = Int.min
+        var current = ""
+        for i in 0..<batch.count {
+            if rolling != .Infinite && batch[i].timestamp.secondsSinceEpoch != second {
+                second = batch[i].timestamp.secondsSinceEpoch
+                current = rolling.key(batch[i].timestamp)
             }
 
-            do {
-                try write(key, text.build())
-            } catch {
-                throw LogSinkError("\(path): \(error.description())")
+            if let last = key {
+                if last != current {
+                    try written(last, text.build())
+                    text.clear()
+                }
             }
+
+            key = current
+            formatter.write(batch[i], into: text)
+        }
+
+        if let last = key {
+            try written(last, text.build())
+        }
+    }
+
+    fn written(_ key: String, _ text: String) throws(LogSinkError) {
+        do {
+            try write(key, text)
+        } catch {
+            throw LogSinkError("\(path): \(error.description())")
         }
     }
 
@@ -184,8 +205,12 @@ public final class FileEventSink: LogEventSink {
     }
 
     fn write(_ key: String, _ text: String) throws(IoError) {
-        if !directory.isEmpty && !files.directoryExists(directory) {
-            try files.createDirectory(directory, recursive: true)
+        if !directory.isEmpty && !madeDirectory.load() {
+            if !files.directoryExists(directory) {
+                try files.createDirectory(directory, recursive: true)
+            }
+
+            madeDirectory.store(true)
         }
 
         let bytes = text.utf8.toArray()
@@ -196,18 +221,25 @@ public final class FileEventSink: LogEventSink {
         }
 
         var target = name(key, sequence)
-        if let limit = sizeLimit {
-            if files.exists(target) {
-                let size = try files.metadata(target).size
-                if size > 0 && size + bytes.count > limit {
-                    sequence += 1
-                    target = name(key, sequence)
-                }
+        // What is there, if anything: one call for both.
+        let size = try? files.metadata(target).size
+        var isNew = size == none
+        if let limit = sizeLimit, let had = size {
+            if had > 0 && had + bytes.count > limit {
+                sequence += 1
+                target = name(key, sequence)
+                isNew = true
             }
         }
 
-        let isNew = !files.exists(target)
-        try files.appendBytes(target, bytes)
+        do {
+            try files.appendBytes(target, bytes)
+        } catch {
+            // The directory may have been taken away since.
+            madeDirectory.store(false)
+            throw error
+        }
+
         if isNew {
             prune()
         }

@@ -98,7 +98,8 @@ public struct LogBatching: Sendable {
 
 // What a sink's task is given.
 union LogDeliveryItem: Sendable {
-    Event(LogEvent)
+    // Events were staged where none were.
+    Wake
     Tick
     Flush(Oneshot<Bool>)
 }
@@ -118,6 +119,9 @@ public final class LogDelivery: Sendable {
     public let sink: any LogEventSink
     public let batching: LogBatching
     public let minimumLevel: LevelSwitch?
+
+    // The events not yet taken by the task, and the queue that wakes it.
+    let staged: Mutex<LogEvent[>..]>
     let queue: Channel<LogDeliveryItem>
     let counts: LogDeliveryCounts
     let worker: Task<Void>
@@ -127,10 +131,14 @@ public final class LogDelivery: Sendable {
         self.sink = sink
         self.batching = batching
         self.minimumLevel = minimumLevel
-        // An event that finds it full is dropped (`offer` does not wait);
-        // a flush waits for room.
-        let queue = Channel<LogDeliveryItem>(capacity: batching.queueLimit < 1 ? 1 : batching.queueLimit, fullMode: .Wait)
+        // Events are staged, and the task woken by the first of them: so
+        // that under load it takes them by the hundred, and an event costs
+        // an append, not a send. One that finds the queue limit reached is
+        // dropped (`offer` does not wait); a flush waits for room.
+        let staged: Mutex<LogEvent[>..]> = Mutex([])
+        let queue = Channel<LogDeliveryItem>(capacity: 16, fullMode: .Wait)
         let counts = LogDeliveryCounts()
+        self.staged = staged
         self.queue = queue
         self.counts = counts
         let size = batching.size < 1 ? 1 : batching.size
@@ -144,10 +152,24 @@ public final class LogDelivery: Sendable {
                 }
 
                 for await item in queue {
-                    match item {
-                        case .Event(let event) => {
+                    // What was staged, in batches of the size.
+                    let taken = LogDelivery.take(staged)
+
+                    if batch.isEmpty && taken.count < size {
+                        batch = taken
+                    } else {
+                        for event in taken {
                             batch.append(event)
-                            if batch.count >= size || (!waits && queue.isEmpty) {
+                            if batch.count >= size {
+                                await LogDelivery.ship(batch, sink, batching, durable, counts, sleep)
+                                batch = []
+                            }
+                        }
+                    }
+
+                    match item {
+                        case .Wake => {
+                            if !waits && !batch.isEmpty {
                                 await LogDelivery.ship(batch, sink, batching, durable, counts, sleep)
                                 batch = []
                             }
@@ -171,6 +193,7 @@ public final class LogDelivery: Sendable {
                     }
                 }
 
+                batch.append(contentsOf: LogDelivery.take(staged))
                 if !batch.isEmpty {
                     await LogDelivery.ship(batch, sink, batching, durable, counts, sleep)
                 }
@@ -204,6 +227,15 @@ public final class LogDelivery: Sendable {
     public var dropped: Int => counts.dropped.load()
     public var failed: Int => counts.failed.load()
 
+    // What was staged, the stage left empty.
+    static fn take(_ staged: Mutex<LogEvent[>..]>) -> LogEvent[>..] {
+        return staged.withLock { all in
+            let taken = all
+            all = []
+            return taken
+        }
+    }
+
     // The event queued, or counted as dropped.
     fn offer(_ event: LogEvent) {
         if let level = minimumLevel {
@@ -212,7 +244,32 @@ public final class LogDelivery: Sendable {
             }
         }
 
-        if queue.trySend(.Event(event)) != .Sent {
+        let limit = batching.queueLimit < 1 ? 1 : batching.queueLimit
+        // Sent each period, the task is woken by a batch's worth; sent as
+        // they come, by the first event it has not taken.
+        let wakeAt = batching.period == none || batching.size < 1 ? 1 : batching.size
+        let closed = queue.isClosed
+        // 1 staged and the task to be woken, 0 staged, -1 dropped.
+        let outcome = staged.withLock { all in
+            if closed || all.count >= limit {
+                return -1
+            }
+
+            if all.isEmpty {
+                // Room for the batch the task will take.
+                all.reserveCapacity(wakeAt)
+            }
+
+            all.append(event)
+            return all.count % wakeAt == 0 || all.count == 1 && wakeAt == 1 ? 1 : 0
+        }
+
+        if outcome == 1 {
+            // A full queue holds wakes already.
+            _ = queue.trySend(.Wake)
+        }
+
+        if outcome < 0 {
             if counts.dropped.add(1) == 0 {
                 SelfLog.write("a sink's queue is full (\(batching.queueLimit)): events are dropped")
             }

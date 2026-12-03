@@ -1,5 +1,6 @@
 module Sable.Logging
 
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Serialize
 import Sable.Text
@@ -8,6 +9,30 @@ import Sable.Time
 /// What makes a line of an event: Serilog's `ITextFormatter`.
 public protocol LogEventFormatter: Sendable {
     fn format(_ event: LogEvent) -> String
+
+    /// The line, written to the buffer: what a sink of many lines calls,
+    /// so that they are made in one text.
+    fn write(_ event: LogEvent, into buffer: TextBuilder)
+}
+
+extension LogEventFormatter {
+    /// `format`'s line, appended.
+    public fn write(_ event: LogEvent, into buffer: TextBuilder) {
+        buffer.append(format(event))
+    }
+}
+
+// The parts of an output template, read once: what each is, and its
+// text's, hole's or level names' index.
+@derive(Equatable)
+enum OutputKind: Sendable {
+    Text
+    Timestamp
+    Level
+    Message
+    NewLine
+    Exception
+    Other
 }
 
 /// A line by an output template, Serilog's: holes for the event's own
@@ -30,29 +55,165 @@ public protocol LogEventFormatter: Sendable {
 public struct OutputTemplateFormatter: LogEventFormatter {
     public let template: MessageTemplate
     public let theme: ConsoleTheme
+    let kinds: OutputKind[>..]
+    let indexes: Int[>..]
+    let texts: String[>..]
+    let holes: TemplateHole[>..]
+
+    // Six a level hole: its names, by rank.
+    let levelNames: String[>..]
+
+    // The last second an RFC 3339 timestamp was written of, and its text
+    // to the second: what the events of that second share.
+    let stamp: Mutex<TimestampPrefix> = Mutex(TimestampPrefix())
 
     /// Serilog's console default.
     public static let defaultTemplate: String = "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj}{NewLine}{Exception}"
 
     public init(_ template: String = OutputTemplateFormatter.defaultTemplate, theme: ConsoleTheme = .None) {
-        self.template = MessageTemplate(template)
+        let parsed = MessageTemplate(template)
+        self.template = parsed
         self.theme = theme
-    }
-
-    public fn format(_ event: LogEvent) -> String {
-        let buffer = TextBuilder()
-        for token in template.tokens {
+        var kinds: OutputKind[>..] = []
+        var indexes: Int[>..] = []
+        var texts: String[>..] = []
+        var holes: TemplateHole[>..] = []
+        var levelNames: String[>..] = []
+        for token in parsed.tokens {
             match token {
                 case .Text(let text) => {
-                    buffer.append(text)
+                    kinds.append(.Text)
+                    indexes.append(texts.count)
+                    texts.append(text)
                 }
                 case .Hole(let hole) => {
-                    buffer.append(part(hole, event))
+                    let kind = OutputTemplateFormatter.kind(hole.name)
+                    kinds.append(kind)
+                    if kind == .Level {
+                        indexes.append(levelNames.count)
+                        for level in [Level.Trace, .Debug, .Info, .Warning, .Error, .Critical] {
+                            levelNames.append(theme.level(level, hole.aligned(LogEvent.levelName(level, format: hole.format))))
+                        }
+                    } else {
+                        indexes.append(holes.count)
+                        holes.append(hole)
+                    }
                 }
             }
         }
 
+        self.kinds = kinds
+        self.indexes = indexes
+        self.texts = texts
+        self.holes = holes
+        self.levelNames = levelNames
+    }
+
+    static fn kind(_ name: String) -> OutputKind {
+        return match name {
+            case "Timestamp" => .Timestamp
+            case "Level"     => .Level
+            case "Message"   => .Message
+            case "NewLine"   => .NewLine
+            case "Exception" => .Exception
+            default          => .Other
+        }
+    }
+
+    public fn format(_ event: LogEvent) -> String {
+        let buffer = TextBuilder()
+        write(event, into: buffer)
         return buffer.build()
+    }
+
+    public fn write(_ event: LogEvent, into buffer: TextBuilder) {
+        // By index, so that nothing is copied.
+        for p in 0..<kinds.count {
+            let at = indexes[p]
+            match kinds[p] {
+                case .Text => {
+                    buffer.append(texts[at])
+                }
+                case .Timestamp => {
+                    if holes[at].format.isEmpty && holes[at].alignment == none {
+                        writeTimestamp(event.timestamp, into: buffer)
+                    } else {
+                        let text = holes[at].format.isEmpty ? event.timestamp.toString() : event.timestamp.format(pattern: holes[at].format)
+                        buffer.append(holes[at].aligned(text))
+                    }
+                }
+                case .Level => {
+                    buffer.append(levelNames[at + rank(event.level)])
+                }
+                case .Message => {
+                    if theme == .None && holes[at].alignment == none {
+                        event.template.write(event.properties, format: holes[at].format, into: buffer)
+                    } else {
+                        buffer.append(holes[at].aligned(message(event, holes[at].format)))
+                    }
+                }
+                case .NewLine => {
+                    buffer.append('\n')
+                }
+                case .Exception => {
+                    if let error = event.error {
+                        buffer.append(theme.error(error.description()))
+                        buffer.append('\n')
+                    }
+                }
+                case .Other => {
+                    buffer.append(part(holes[at], event))
+                }
+            }
+        }
+    }
+
+    // `toString()`'s text, its seconds made once a second.
+    fn writeTimestamp(_ time: UtcDateTime, into buffer: TextBuilder) {
+        let second = time.secondsSinceEpoch
+        let head = stamp.withLock { kept in
+            if kept.second != second || kept.text.isEmpty {
+                let whole = time.toString()
+                // "yyyy-MM-ddTHH:mm:ss", the fraction and 'Z' after; a
+                // year of more digits is not cut.
+                kept.text = whole.utf8Count >= 20 && whole.utf8Count <= 30 && whole.at(4) == '-' ? whole.slice(from: 0, to: 19) : ""
+                kept.second = second
+            }
+
+            return kept.text
+        }
+
+        if head.isEmpty {
+            buffer.append(time.toString())
+            return
+        }
+
+        buffer.append(head)
+        // The fraction, its zeros after the last other digit left off.
+        var digits = time.nanosecond
+        if digits > 0 {
+            buffer.append('.')
+            var count = 9
+            while digits % 10 == 0 {
+                digits /= 10
+                count -= 1
+            }
+
+            var least = 1
+            for _ in 1..<count {
+                least *= 10
+            }
+
+            // The zeros a number does not write.
+            while digits < least {
+                buffer.append('0')
+                least /= 10
+            }
+
+            buffer.append(digits)
+        }
+
+        buffer.append('Z')
     }
 
     fn part(_ hole: TemplateHole, _ event: LogEvent) -> String {
@@ -209,12 +370,16 @@ public struct ClefFormatter: LogEventFormatter {
             writer.writeString(error.description())
         }
 
-        // The values of holes with a format, as they were written.
+        // The values of holes with a format, as they were written: one for
+        // each such hole, as it was written in the template where its
+        // property is missing (Serilog's).
         var renderings: LogProperty[>..] = []
         for hole in event.template.holes {
             if !hole.format.isEmpty {
                 if let value = event.property(hole.name) {
-                    renderings.append(LogProperty(hole.name, .Text(value.render(format: hole.format))))
+                    renderings.append(LogProperty(hole.name, .Text(hole.aligned(value.render(format: hole.format)))))
+                } else {
+                    renderings.append(LogProperty(hole.name, .Text(hole.raw)))
                 }
             }
         }
@@ -512,4 +677,9 @@ public struct JsonEventFormatter: LogEventFormatter {
 
         writer.writeEndObject()
     }
+}
+
+struct TimestampPrefix {
+    var second: Int = Int.min
+    var text: String = ""
 }

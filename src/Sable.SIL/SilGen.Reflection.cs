@@ -981,6 +981,11 @@ public sealed partial class SilGen {
                 return Missing(call, $"the builtin '{owner}.{call.Function.Name}'");
             }
 
+            // An existential's answers are what it holds, where that reflects itself.
+            if (type is ExistentialTypeSymbol && argument is not (BoundTypeExpression or BoundMetatype) && Held(call, argument, type) is { } held) {
+                return held;
+            }
+
             // Questions about the type alone are answered here and now.
             switch (call.Function.Name) {
                 case "typeName":
@@ -1036,6 +1041,28 @@ public sealed partial class SilGen {
             var result = Emit(new ApplyInst(Emit(new FunctionRefInst(reflector, signature)), signature.Result, arguments));
             End(value);
             return result;
+        }
+
+        /// <summary>
+        ///     <c>Reflect.caseName(x)</c> of an existential: <c>Reflect.heldCaseName(x)</c>,
+        ///     which asks what <c>x</c> holds for its mirror, if it is <c>Reflectable</c>,
+        ///     and otherwise answers as of the existential; the existential's name is
+        ///     given to the questions that write it.
+        /// </summary>
+        SilValue? Held(BoundCall call, BoundExpression argument, TypeSymbol type) {
+            var name = "held" + char.ToUpperInvariant(call.Function.Name[0]) + call.Function.Name[1..];
+            if (OwnerOf(call.Function) is not { } reflect
+                || reflect.GetMembers(name).OfType<FunctionSymbol>().FirstOrDefault(static f => f.IsStatic && f.Parameters.Length is 1 or 2) is not { } helper
+                || helper.Parameters[0].Type is not ExistentialTypeSymbol anyAny) {
+                return null;
+            }
+
+            var at = call.Syntax;
+            BoundExpression subject = type.Equals(anyAny) ? argument : new BoundConversion(at, anyAny, argument, ConversionKind.Existential);
+            var arguments = helper.Parameters.Length == 2
+                ? [subject, new BoundLiteral(at, helper.Parameters[1].Type, type.ToDisplayString())]
+                : new[] { subject };
+            return Expression(new BoundCall(at, new BoundTypeExpression(at, reflect), helper, [..arguments], helper.ReturnType));
         }
 
         /// <summary>An argument only its type is wanted of: a type names nothing to run; a value is run and let go.</summary>

@@ -3,7 +3,8 @@ namespace Sable.Symbols;
 /// <summary>
 ///     What <c>@reflectable(callable)</c> makes (docs/06 §6.3): Sable.Core's
 ///     <c>Callable</c>, whose <c>describeCallables()</c> gives each public
-///     initialiser, method and operator the type declares, and whose
+///     initialiser, method and operator the type declares (and an enum's
+///     cases), and whose
 ///     <c>callMember</c> and <c>callMemberAsync</c> call the one of an index:
 ///     a match on it, each arm taking the arguments out of their boxes as the
 ///     types the member has and calling it as code written out would. A
@@ -18,6 +19,7 @@ internal sealed partial class DerivedBodies {
     readonly record struct CallableMember(Symbol Member, bool Waits, string? Refusal, bool Setter = false) {
         public FunctionSymbol? Function => Member as FunctionSymbol;
         public FieldSymbol? Property => Member as FieldSymbol;
+        public EnumCaseSymbol? Case => Member as EnumCaseSymbol;
     }
 
     NamedTypeSymbol CallableHelpers => compilation.GetModule("Sable.Core")!.GetType("CallableMember")!;
@@ -47,8 +49,8 @@ internal sealed partial class DerivedBodies {
 
     /// <summary>
     ///     The public initialisers, methods, operators and instance properties
-    ///     a type and its extensions declare, in the order declared: a
-    ///     property's getter, then its setter where that is public too.
+    ///     a type and its extensions declare, and an enum's cases, in the order
+    ///     declared: a property's getter, then its setter where that is public too.
     /// </summary>
     List<CallableMember> CallableMembers(NamedTypeSymbol type, NamedTypeSymbol self) {
         var found = new List<CallableMember>();
@@ -58,6 +60,11 @@ internal sealed partial class DerivedBodies {
                     && f.DeclaredAccessibility == Accessibility.Public
                     && compilation.GetDerivation(f) is not { Member: DerivedMember.DescribeCallables or DerivedMember.CallMember or DerivedMember.CallMemberAsync }:
                     found.Add(new(f, f.IsAsync || Isolated(f, type), Refusal(f, type, self)));
+                    break;
+
+                // An enum's case, made by calling it: what a list of them offers to choose from.
+                case EnumCaseSymbol enumCase when type.TypeKind == TypeKind.Enum:
+                    found.Add(new(enumCase, false, null));
                     break;
 
                 case FieldSymbol { IsStatic: false, IsConstant: false, BackedProperty: null, DeclaredAccessibility: Accessibility.Public } property:
@@ -167,6 +174,19 @@ internal sealed partial class DerivedBodies {
         var members = TypeSubstitution.For(self);
         BoundExpression TypeValue(TypeSymbol type) => new BoundConversion(_at, core.Type, new BoundMetatype(_at, members.Apply(type)), ConversionKind.Identity);
 
+        if (member.Case is { } enumCase) {
+            return Helper("described", [], [
+                Literal(enumCase.Name),
+                Literal($"case {enumCase.Name}"),
+                new BoundArray(_at, new ArrayTypeSymbol(core.String, ArrayKind.Grow), []),
+                new BoundArray(_at, new ArrayTypeSymbol(core.Type, ArrayKind.Grow), []),
+                TypeValue(self),
+                Literal(1L | 256L),
+                Literal(""),
+                ..MemberAttributes(enumCase),
+            ]);
+        }
+
         if (member.Property is { } property) {
             // 'var count: Int { get }', and its setter 'var count: Int { set }', given 'newValue'.
             var of = members.Apply(property.Type);
@@ -250,6 +270,10 @@ internal sealed partial class DerivedBodies {
     BoundBlock CallArm(CallableMember member, NamedTypeSymbol self) {
         if (member.Property is { } property) {
             return PropertyArm(member, property, self);
+        }
+
+        if (member.Case is { } enumCase) {
+            return new BoundBlock(_at, [], [new BoundReturn(_at, Helper("boxed", [self], [new BoundLiteral(_at, self, enumCase.Name)]))]);
         }
 
         var function = member.Function!;

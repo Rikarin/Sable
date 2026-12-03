@@ -938,6 +938,8 @@ for field in m.fields {
     print("\(field.name): \(field.typeName) = \(field.description)")
 }
 let x = m.field(named: "x")?.value as? Int   // each part also as itself, in an 'any Any'
+let held: any Any = value
+Mirror(of: held).caseName                    // of what it holds, if that is Reflectable
 
 
 // Requires @reflectable
@@ -951,6 +953,7 @@ let doc = try Document.callable("init")!.call("Untitled")
 let result = try type(of: doc).callable("render")!.call(on: doc)
 var boxed: any Any = doc
 _ = try Document.callable("title", kind: .Setter)!.call(mutating: &boxed, "Draft")  // a public property
+let slow = try Mode.callable("Slow")!.call()      // an enum's case, made in a box
 
 // The types that ask for it and conform to a protocol — the plugin story
 let plugins: Type = (any Plugin).self
@@ -995,6 +998,23 @@ given `newValue`), mutating for a value, not for an object;
 setter. An actor's `var` is read on the actor, so its getter waits, and is
 not written from outside (refused); a property isolated to the main actor
 is refused both ways. Static properties are not among them.
+
+Each case of a `@reflectable(callable)` enum is a member too
+(`CallableKind.Case`, `case Slow`), with no parameters and the enum as its
+result: `call()` makes the case, in a box, which a reflected setter can be
+given. A case is found by name, or by index as the one
+`Type.fieldName(at:)` names (a case's index is its field's). A union's
+cases are not members.
+
+What a getter gives is an `any Any`, and `Reflect` and `Mirror` of an
+existential tell of what it holds, where that is a value of a `Reflectable`
+type: `Reflectable.mirror()`, a requirement every such type has from its
+extension, is the value's own `Mirror` (as `Mirror<any Any>`), which the
+compiler asks for when a `Reflect` member is given an existential
+(`Reflect.heldCaseName` and the others). Any other value is the existential
+as before: `existential`, `<any Any>`. Only an existential given directly is
+looked into; one that is a part of a value is still written `<any Any>`, so
+that a cycle through existentials ends.
 
 *What it costs* (#75; Windows x64, `sable build`, a struct of two public
 `var`s, an initialiser and a method): 25,600 bytes as a plain type, as

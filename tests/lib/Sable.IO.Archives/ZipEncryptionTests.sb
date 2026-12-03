@@ -1,0 +1,177 @@
+module ZipEncryptionTests
+
+// Zip entries encrypted with a password: what 7-Zip wrote (WinZip's AES and
+// ZipCrypto) is read with the right one and refused with another; what is
+// written is read back, whole and in parts; what is damaged is found.
+
+import ArchiveData
+import Sable.IO
+import Sable.IO.Archives
+import Sable.Testing
+import Sable.Text
+
+/// What 7-Zip 24 wrote with the password "sable": a.txt deflated and
+/// empty.txt stored, by AES-256, by AES-128 (a.txt alone, stored) and by
+/// ZipCrypto.
+let sevenZipAes256: String = [
+    "504b0304330001006300c830835d00000000550000003b00000005000b00612e7478740199070002004145030800cee1",
+    "bd2c8af9e0def522531ce5d91f22ee55e59b81de233776d36e8c89ebfba14e6d01a9dbe30e41ddeea98653031fbaddb0",
+    "99c11066600f936bdc35cee553637c16cf53d17261d25ba54ea2fb414c6c8d0550b358504b0304330001006300c83083",
+    "5d000000001c0000000000000009000b00656d7074792e7478740199070002004145030000ec01d88f88e8b9d0d00ea0",
+    "71c3ef12c499498be60efbe435036af59c504b01023f00330001006300c830835d00000000550000003b00000005002f",
+    "000000000000002000000000000000612e7478740a0020000000000001001800622c1f06e482dd010000000000000000",
+    "00000000000000000199070002004145030800504b01023f00330001006300c830835d000000001c0000000000000009",
+    "002f000000000000002000000083000000656d7074792e7478740a00200000000000010018006d531f06e482dd010000",
+    "00000000000000000000000000000199070002004145030000504b05060000000002000200c8000000d10000000000"
+].joined(separator: "")
+
+let sevenZipAes128: String = [
+    "504b0304330001006300c830835d000000004f0000003b00000005000b00612e74787401990700020041450100008dbe",
+    "6c0476e2310c9cd035213d6bb08340bdf604f35ea5c308ba64ada7ad53dadcd1e2c90235ea0c36326a95af2762efb87e",
+    "a1ff165896100bf041d3dfd939bd1a3c630c4ac72ce39d92ef4b712e8b504b01023f00330001006300c830835d000000",
+    "004f0000003b00000005002f000000000000002000000000000000612e7478740a0020000000000001001800622c1f06",
+    "e482dd01000000000000000000000000000000000199070002004145010000504b05060000000001000100620000007d",
+    "0000000000"
+].joined(separator: "")
+
+let sevenZipZipCrypto: String = [
+    "504b0304140001000800c830835d05052cf4450000003b00000005000000612e747874429536d3a907c3fd561103ccbd",
+    "601e1b8d2eb76ad6e34c2edef6b4ddb19cc1b62352953aa21048e3d53caa54cf6c966b39b4a6b50391c1730dcb30c630",
+    "c9b1ab63743da5a4504b0304140001000000c830835d000000000c0000000000000009000000656d7074792e747874ec",
+    "10a293a9df904c32e8c58a504b01023f00140001000800c830835d05052cf4450000003b000000050024000000000000",
+    "002000000000000000612e7478740a0020000000000001001800622c1f06e482dd010000000000000000000000000000",
+    "0000504b01023f00140001000000c830835d000000000c00000000000000090024000000000000002000000068000000",
+    "656d7074792e7478740a00200000000000010018006d531f06e482dd0100000000000000000000000000000000504b05",
+    "060000000002000200b20000009b0000000000"
+].joined(separator: "")
+
+let text: U8[>..] = "Sable reads what 7-Zip encrypts, and 7-Zip what Sable does.".utf8Bytes()
+
+fn hex(_ text: String) -> U8[>..] {
+    return try! Hex.decode(text)
+}
+
+@test(arguments: [0, 1, 2])
+fn whatSevenZipEncryptedIsRead(_ which: Int) throws {
+    let archive = try ZipArchive(hex([sevenZipAes256, sevenZipAes128, sevenZipZipCrypto][which]))
+    let expected = [ZipEncryption.Aes256, .Aes128, .ZipCrypto][which]
+    let entry = archive.entry(named: "a.txt")!
+    expect(entry.isEncrypted && entry.encryption == expected)
+    expect(entry.method == (which == 1 ? ZipMethod.Store : .Deflate))
+    expect((try archive.read(entry, password: "sable")) == text)
+    expectThrows(saying: "'\("a.txt")' may not be used so") { _ = try archive.read(entry, password: "Sable") }
+    expectThrows(saying: "'\("a.txt")' may not be used so") { _ = try archive.read(entry) }
+    if let empty = archive.entry(named: "empty.txt") {
+        expect((try archive.read(empty, password: "sable")).isEmpty)
+    }
+}
+
+@test(arguments: [ZipEncryption.Aes128, .Aes192, .Aes256])
+fn whatIsEncryptedIsReadBack(_ encryption: ZipEncryption) throws {
+    var options = ZipOptions()
+    options.password = "pässword"
+    options.encryption = encryption
+    let writer = ZipWriter(MemoryStream())
+    for method in [ZipMethod.Store, .Deflate, .Zstd] {
+        options.method = method
+        try writer.add("whole \(method)", bytes(50_000), options: options)
+        try writer.add("small \(method)", [1, 2, 3], options: options)
+        try writer.add("none \(method)", [], options: options)
+        try writer.begin("parts \(method)", options: options)
+        try writer.write(bytes(50_000)[..<20_000])
+        try writer.write(bytes(50_000)[20_000...])
+        try writer.end()
+    }
+
+    options.password = none
+    try writer.add("plain", [7], options: options)
+    try writer.finish()
+    let archive = try ZipArchive(writer.inner.bytes)
+    for entry in archive.entries {
+        if entry.name == "plain" {
+            expect(!entry.isEncrypted && (try archive.read(entry)) == [7])
+            continue
+        }
+
+        expect(entry.encryption == encryption, entry.name)
+        let expected: U8[>..] = entry.name.hasPrefix("small") ? [1, 2, 3] : (entry.name.hasPrefix("none") ? [] : bytes(50_000))
+        expect((try archive.read(entry, password: "pässword")) == expected, entry.name)
+        expectThrows(saying: "'\(entry.name)' may not be used so") { _ = try archive.read(entry, password: "password") }
+    }
+
+    // The bytes are not to be seen in what is written.
+    let all = writer.inner.bytes
+    var found = false
+    var i = 0
+    let piece = bytes(50_000)[1000..<1016].toArray()
+    while i + 16 <= all.count && !found {
+        found = all[i..<(i + 16)].toArray() == piece
+        i += 1
+    }
+
+    expect(!found)
+}
+
+@test
+fn encryptedEntriesAreCopiedAsTheyAre() throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("aes.zip")
+    try File.writeBytes(path, hex(sevenZipAes256))
+    try Zip.update(path) { $0.remove("empty.txt") }
+    let copied = try ZipArchive.open(path)
+    expect(copied.entries.count == 1 && copied.entries[0].encryption == .Aes256)
+    expect((try copied.read(copied.entries[0], password: "sable")) == text)
+}
+
+@test
+fn damageIsFound() throws {
+    var bytes = hex(sevenZipAes256)
+    // A byte of a.txt's encrypted bytes, then of its authentication code.
+    bytes[80] = bytes[80] ^ 1
+    var archive = try ZipArchive(bytes)
+    _ = expectThrows(IoError.self) { _ = try archive.read(archive.entry(named: "a.txt")!, password: "sable") }
+    bytes = hex(sevenZipAes256)
+    bytes[125] = bytes[125] ^ 1
+    archive = try ZipArchive(bytes)
+    expectThrows(saying: "'a.txt' is not what was encrypted: its authentication code is wrong") { _ = try archive.read(archive.entry(named: "a.txt")!, password: "sable") }
+}
+
+@test
+fn zipCryptoIsNotWritten() {
+    var options = ZipOptions()
+    options.password = "sable"
+    options.encryption = .ZipCrypto
+    let writer = ZipWriter(MemoryStream())
+    expectThrows(saying: "'a zip entry encrypted by ZipCrypto, which is broken and not written' is not supported here") { try writer.add("a", [1], options: options) }
+}
+
+@test
+fn encryptedEntriesAreExtracted() throws {
+    let temp = try Temp.directory()
+    try ZipArchive(hex(sevenZipZipCrypto)).extract(to: temp.path, password: "sable")
+    expect((try File.readBytes(temp.path.appending("a.txt"))) == text)
+}
+
+@test(tags: ["slow"], timeout: .minutes(2))
+fn sevenZipReadsOurs() async throws {
+    let there = await has7z()
+    try skip(if: !there, "there is no 7z command")
+    let temp = try Temp.directory()
+    var options = ZipOptions()
+    options.password = "sable"
+    let writer = ZipWriter(MemoryStream())
+    try writer.add("a.txt", text, options: options)
+    options.encryption = .Aes128
+    try writer.begin("b.txt", options: options)
+    try writer.write(text)
+    try writer.end()
+    try writer.finish()
+    try File.writeBytes(temp.path.appending("ours.zip"), writer.inner.bytes)
+    let listed = await run("7z", ["t", "-psable", "ours.zip"], in: temp.path)
+    expect((listed ?? "").contains("Everything is Ok"))
+}
+
+fn has7z() async -> Bool {
+    let temp = try! Temp.directory()
+    return await run("7z", ["i"], in: temp.path) != none
+}

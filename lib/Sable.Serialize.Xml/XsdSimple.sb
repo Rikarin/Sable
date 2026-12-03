@@ -1,0 +1,1061 @@
+module Sable.Serialize.Xml
+
+import Sable.Text
+
+let xsdNamespace = "http://www.w3.org/2001/XMLSchema"
+
+// The primitive types (XML Schema Part 2, §3.2) whose values a simple
+// type's are.
+const xsdAnySimple = 0
+const xsdString = 1
+const xsdBoolean = 2
+const xsdDecimal = 3
+const xsdFloat = 4
+const xsdDouble = 5
+const xsdDuration = 6
+const xsdDateTime = 7
+const xsdTime = 8
+const xsdDate = 9
+const xsdGYearMonth = 10
+const xsdGYear = 11
+const xsdGMonthDay = 12
+const xsdGDay = 13
+const xsdGMonth = 14
+const xsdHexBinary = 15
+const xsdBase64Binary = 16
+const xsdAnyUri = 17
+const xsdQName = 18
+const xsdNotation = 19
+
+// What a built-in type checks of its text past its primitive's form.
+const xsdLexical = 0
+const xsdLexicalInteger = 1
+const xsdLexicalLanguage = 2
+const xsdLexicalName = 3
+const xsdLexicalNCName = 4
+const xsdLexicalNmtoken = 5
+
+// Whether a type's values are IDs, or refer to them.
+const xsdIdNone = 0
+const xsdIdId = 1
+const xsdIdRef = 2
+
+// A simple type: atomic, a list of an item type, or a union of members,
+// and its facets, those of the types it restricts with it.
+final class XsdSimple {
+    let name: String
+    let namespace: String
+
+    // What it is called in a message: its name, or its base's.
+    var described: String
+
+    // 0 atomic, 1 a list, 2 a union.
+    var variety: Int = 0
+    var primitive: Int = xsdAnySimple
+    var lexical: Int = xsdLexical
+    var identity: Int = xsdIdNone
+    var base: XsdSimple? = none
+    var item: XsdSimple? = none
+    var members: XsdSimple[>..] = []
+
+    // 0 preserve, 1 replace, 2 collapse.
+    var whiteSpace: Int = 0
+
+    var enumerations: String[>..]? = none
+
+    // For each restriction that has any, its patterns: a value matches one
+    // of each.
+    var patterns: Regex[>..][>..] = []
+    var length: Int = -1
+    var minLength: Int = -1
+    var maxLength: Int = -1
+    var minInclusive: String? = none
+    var maxInclusive: String? = none
+    var minExclusive: String? = none
+    var maxExclusive: String? = none
+    var totalDigits: Int = -1
+    var fractionDigits: Int = -1
+
+    init(_ name: String, _ namespace: String) {
+        self.name = name
+        self.namespace = namespace
+        self.described = name
+    }
+
+    // Made a restriction of the base: its facets, to be narrowed.
+    fn restrict(_ base: XsdSimple) {
+        self.base = base
+        if name.isEmpty {
+            described = base.described
+        }
+
+        variety = base.variety
+        primitive = base.primitive
+        lexical = base.lexical
+        identity = base.identity
+        item = base.item
+        members = base.members
+        whiteSpace = base.whiteSpace
+        enumerations = base.enumerations
+        patterns = base.patterns
+        length = base.length
+        minLength = base.minLength
+        maxLength = base.maxLength
+        minInclusive = base.minInclusive
+        maxInclusive = base.maxInclusive
+        minExclusive = base.minExclusive
+        maxExclusive = base.maxExclusive
+        totalDigits = base.totalDigits
+        fractionDigits = base.fractionDigits
+    }
+
+    // Whether it is the type or restricts it, however far.
+    fn derives(from other: XsdSimple) -> Bool {
+        var at: XsdSimple? = self
+        while let type = at {
+            if type === other {
+                return true
+            }
+
+            at = type.base
+        }
+
+        return other.name == "anySimpleType" && other.namespace == xsdNamespace
+    }
+
+    // Why the text is not a value of the type, or none if it is one. A
+    // QName's prefix is looked up where the element is.
+    fn check(_ text: String, _ scope: XmlElement?) -> String? {
+        let value = xsdWhiteSpace(text, whiteSpace)
+        if variety == 1 {
+            let items = xsdItems(value)
+            for each in items {
+                if let why = item!.check(each, scope) {
+                    return why
+                }
+            }
+
+            if let why = checkLength(value, items.count) {
+                return why
+            }
+
+            return checkPatterns(value) ?? checkEnumerations(value)
+        }
+
+        if variety == 2 {
+            var matched = false
+            for member in members {
+                if member.check(value, scope) == none {
+                    matched = true
+                    break
+                }
+            }
+
+            if !matched {
+                return "'\(value)' is not \(xsdArticle(described))"
+            }
+
+            return checkPatterns(value) ?? checkEnumerations(value)
+        }
+
+        if !isLexical(value, scope) {
+            return "'\(value)' is not \(xsdArticle(described))"
+        }
+
+        if let why = checkPatterns(value) ?? checkEnumerations(value) {
+            return why
+        }
+
+        if length >= 0 || minLength >= 0 || maxLength >= 0 {
+            if let why = checkLength(value, measure(value)) {
+                return why
+            }
+        }
+
+        return checkRange(value) ?? checkDigits(value)
+    }
+
+    fn checkPatterns(_ value: String) -> String? {
+        for step in patterns {
+            var matched = false
+            for pattern in step {
+                matched = matched || pattern.wholeMatch(value) != none
+            }
+
+            if !matched {
+                return "'\(value)' does not match the pattern of \(described)"
+            }
+        }
+
+        return none
+    }
+
+    fn checkEnumerations(_ value: String) -> String? {
+        if let all = enumerations {
+            for each in all {
+                if xsdSame(value, each, variety == 0 ? primitive : xsdString) {
+                    return none
+                }
+            }
+
+            return "'\(value)' is not one of " + all.map({ "'\($0)'" }).joined(separator: ", ")
+        }
+
+        return none
+    }
+
+    fn checkLength(_ value: String, _ count: Int) -> String? {
+        if length >= 0 && count != length {
+            return "'\(value)' is not of length \(length)"
+        }
+
+        if minLength >= 0 && count < minLength {
+            return "'\(value)' is shorter than \(minLength)"
+        }
+
+        if maxLength >= 0 && count > maxLength {
+            return "'\(value)' is longer than \(maxLength)"
+        }
+
+        return none
+    }
+
+    // The length a length facet counts: characters, or bytes of binary.
+    fn measure(_ value: String) -> Int {
+        if primitive == xsdHexBinary {
+            return value.utf8Count / 2
+        }
+
+        if primitive == xsdBase64Binary {
+            return (try? Base64.decode(value.replacing(" ", with: "")))?.count ?? 0
+        }
+
+        var count = 0
+        for byte in value.utf8 {
+            if (byte & 0xC0) != 0x80 {
+                count += 1
+            }
+        }
+
+        return count
+    }
+
+    fn checkRange(_ value: String) -> String? {
+        if let bound = minInclusive {
+            if let order = xsdCompare(value, bound, primitive) {
+                if order < 0 {
+                    return "'\(value)' is less than \(bound)"
+                }
+            }
+        }
+
+        if let bound = maxInclusive {
+            if let order = xsdCompare(value, bound, primitive) {
+                if order > 0 {
+                    return "'\(value)' is more than \(bound)"
+                }
+            }
+        }
+
+        if let bound = minExclusive {
+            if let order = xsdCompare(value, bound, primitive) {
+                if order <= 0 {
+                    return "'\(value)' is not more than \(bound)"
+                }
+            }
+        }
+
+        if let bound = maxExclusive {
+            if let order = xsdCompare(value, bound, primitive) {
+                if order >= 0 {
+                    return "'\(value)' is not less than \(bound)"
+                }
+            }
+        }
+
+        return none
+    }
+
+    fn checkDigits(_ value: String) -> String? {
+        if primitive != xsdDecimal || totalDigits < 0 && fractionDigits < 0 {
+            return none
+        }
+
+        let (whole, fraction) = xsdDecimalDigits(value)
+        if totalDigits >= 0 && whole.utf8Count + fraction.utf8Count > totalDigits {
+            return "'\(value)' has more than \(totalDigits) digits"
+        }
+
+        if fractionDigits >= 0 && fraction.utf8Count > fractionDigits {
+            return "'\(value)' has more than \(fractionDigits) digits after the point"
+        }
+
+        return none
+    }
+
+    // Whether the text is of the form of the type's primitive, and of the
+    // built-in type's it restricts.
+    fn isLexical(_ value: String, _ scope: XmlElement?) -> Bool {
+        var form = true
+        if primitive == xsdBoolean {
+            form = value == "true" || value == "false" || value == "1" || value == "0"
+        } else if primitive == xsdDecimal {
+            form = xsdIsDecimal(value, integer: lexical == xsdLexicalInteger)
+        } else if primitive == xsdFloat || primitive == xsdDouble {
+            form = xsdIsFloat(value)
+        } else if primitive == xsdDuration {
+            form = xsdDuration(value) != none
+        } else if primitive >= xsdDateTime && primitive <= xsdGMonth {
+            form = xsdMoment(value, primitive) != none
+        } else if primitive == xsdHexBinary {
+            form = value.utf8Count % 2 == 0 && (try? Hex.decode(value)) != none
+        } else if primitive == xsdBase64Binary {
+            form = (try? Base64.decode(value.replacing(" ", with: ""))) != none
+        } else if primitive == xsdQName || primitive == xsdNotation {
+            form = xmlIsQName(value)
+            let p = xmlPrefix(value)
+            if form && !p.isEmpty {
+                if let scope = scope {
+                    form = scope.namespace(forPrefix: p) != none
+                }
+            }
+        }
+
+        if !form {
+            return false
+        }
+
+        if lexical == xsdLexicalLanguage {
+            return xsdIsLanguage(value)
+        }
+
+        if lexical == xsdLexicalName {
+            return xmlIsName(value, colons: true)
+        }
+
+        if lexical == xsdLexicalNCName {
+            return xmlIsName(value, colons: false)
+        }
+
+        if lexical == xsdLexicalNmtoken {
+            return xsdIsNmtoken(value)
+        }
+
+        return true
+    }
+}
+
+// ---- The built-in types ----------------------------------------------------
+
+// The types XML Schema has built in, by local name.
+fn xsdBuiltins() -> [String: XsdSimple] {
+    var all: [String: XsdSimple] = [:]
+    let anySimple = XsdSimple("anySimpleType", xsdNamespace)
+    all["anySimpleType"] = anySimple
+    let primitives = [
+        "string", "boolean", "decimal", "float", "double", "duration", "dateTime", "time", "date", "gYearMonth", "gYear", "gMonthDay",
+        "gDay", "gMonth", "hexBinary", "base64Binary", "anyURI", "QName", "NOTATION",
+    ]
+    var number = 1
+    for name in primitives {
+        let type = XsdSimple(name, xsdNamespace)
+        type.base = anySimple
+        type.primitive = number
+        type.whiteSpace = number == xsdString ? 0 : 2
+        all[name] = type
+        number += 1
+    }
+
+    let normalized = xsdBuiltin(&all, "normalizedString", "string")
+    normalized.whiteSpace = 1
+    xsdBuiltin(&all, "token", "normalizedString").whiteSpace = 2
+    xsdBuiltin(&all, "language", "token").lexical = xsdLexicalLanguage
+    xsdBuiltin(&all, "Name", "token").lexical = xsdLexicalName
+    xsdBuiltin(&all, "NCName", "Name").lexical = xsdLexicalNCName
+    xsdBuiltin(&all, "ID", "NCName").identity = xsdIdId
+    xsdBuiltin(&all, "IDREF", "NCName").identity = xsdIdRef
+    _ = xsdBuiltin(&all, "ENTITY", "NCName")
+    xsdBuiltin(&all, "NMTOKEN", "token").lexical = xsdLexicalNmtoken
+    xsdList(&all, "NMTOKENS", "NMTOKEN")
+    xsdList(&all, "IDREFS", "IDREF")
+    xsdList(&all, "ENTITIES", "ENTITY")
+    let integer = xsdBuiltin(&all, "integer", "decimal")
+    integer.lexical = xsdLexicalInteger
+    integer.fractionDigits = 0
+    xsdBuiltin(&all, "nonPositiveInteger", "integer").maxInclusive = "0"
+    xsdBuiltin(&all, "negativeInteger", "nonPositiveInteger").maxInclusive = "-1"
+    xsdRange(&all, "long", "integer", "-9223372036854775808", "9223372036854775807")
+    xsdRange(&all, "int", "long", "-2147483648", "2147483647")
+    xsdRange(&all, "short", "int", "-32768", "32767")
+    xsdRange(&all, "byte", "short", "-128", "127")
+    xsdBuiltin(&all, "nonNegativeInteger", "integer").minInclusive = "0"
+    xsdRange(&all, "unsignedLong", "nonNegativeInteger", "0", "18446744073709551615")
+    xsdRange(&all, "unsignedInt", "unsignedLong", "0", "4294967295")
+    xsdRange(&all, "unsignedShort", "unsignedInt", "0", "65535")
+    xsdRange(&all, "unsignedByte", "unsignedShort", "0", "255")
+    xsdBuiltin(&all, "positiveInteger", "nonNegativeInteger").minInclusive = "1"
+    return all
+}
+
+// A built-in type that restricts another.
+fn xsdBuiltin(_ all: inout [String: XsdSimple], _ name: String, _ base: String) -> XsdSimple {
+    let type = XsdSimple(name, xsdNamespace)
+    type.restrict(all[base]!)
+    all[name] = type
+    return type
+}
+
+fn xsdRange(_ all: inout [String: XsdSimple], _ name: String, _ base: String, _ least: String, _ most: String) {
+    let type = xsdBuiltin(&all, name, base)
+    type.minInclusive = least
+    type.maxInclusive = most
+}
+
+// A built-in list of at least one item.
+fn xsdList(_ all: inout [String: XsdSimple], _ name: String, _ item: String) {
+    let type = XsdSimple(name, xsdNamespace)
+    type.base = all["anySimpleType"]
+    type.variety = 1
+    type.item = all[item]
+    type.whiteSpace = 2
+    type.minLength = 1
+    all[name] = type
+}
+
+// ---- Forms and values ------------------------------------------------------
+
+// The name after 'a' or 'an', as it is said: an int, a union, an
+// NCName, a QName.
+fn xsdArticle(_ name: String) -> String {
+    let count = name.utf8Count
+    let first = count > 0 ? name.utf8[0] : 0
+    let second = count > 1 ? name.utf8[1] : 0
+    var vowel = false
+    if second >= 0x41 && second <= 0x5A {
+        // Letters said one by one.
+        vowel = "AEFHILMNORSX".utf8.contains(first)
+    } else {
+        vowel = "aeiouAEIOU".utf8.contains(first) && !name.hasPrefix("uni")
+    }
+
+    return (vowel ? "an " : "a ") + name
+}
+
+// The text as the whiteSpace facet has it: kept, its white space made
+// spaces, or those runs of spaces made one and none at either end.
+fn xsdWhiteSpace(_ text: String, _ mode: Int) -> String {
+    if mode == 0 {
+        return text
+    }
+
+    var plain = true
+    var last: U8 = 0x20
+    for byte in text.utf8 {
+        let space = byte == 0x09 || byte == 0x0A || byte == 0x0D
+        plain = plain && !space && !(mode == 2 && byte == 0x20 && last == 0x20)
+        last = byte
+    }
+
+    if plain && (mode == 1 || last != 0x20) {
+        return text
+    }
+
+    var made: U8[>..] = []
+    for byte in text.utf8 {
+        let b = byte == 0x09 || byte == 0x0A || byte == 0x0D ? 0x20 : byte
+        if mode == 2 && b == 0x20 && (made.isEmpty || made[made.count - 1] == 0x20) {
+            continue
+        }
+
+        made.append(b)
+    }
+
+    if mode == 2 && !made.isEmpty && made[made.count - 1] == 0x20 {
+        _ = made.removeLast()
+    }
+
+    return xmlString(made)
+}
+
+// The items of a collapsed list.
+fn xsdItems(_ value: String) -> String[>..] {
+    var items: String[>..] = []
+    var start = 0
+    var i = 0
+    let count = value.utf8Count
+    for byte in value.utf8 {
+        if byte == 0x20 {
+            items.append(xmlSlice(value, start, i))
+            start = i + 1
+        }
+
+        i += 1
+    }
+
+    if count > start {
+        items.append(xmlSlice(value, start, count))
+    }
+
+    return items
+}
+
+fn xsdIsDigit(_ b: U8) -> Bool {
+    return b >= 0x30 && b <= 0x39
+}
+
+// [+-]? digits, with a point among or around them unless an integer.
+fn xsdIsDecimal(_ value: String, integer: Bool) -> Bool {
+    var digits = 0
+    var point = false
+    var i = 0
+    for b in value.utf8 {
+        if i == 0 && (b == 0x2B || b == 0x2D) { } else if xsdIsDigit(b) {
+            digits += 1
+        } else if b == 0x2E && !point && !integer {
+            point = true
+        } else {
+            return false
+        }
+
+        i += 1
+    }
+
+    return digits > 0
+}
+
+fn xsdIsFloat(_ value: String) -> Bool {
+    if value == "INF" || value == "-INF" || value == "NaN" {
+        return true
+    }
+
+    var mantissa = 0
+    var exponent = -1
+    var point = false
+    var i = 0
+    var last: U8 = 0
+    for b in value.utf8 {
+        if (b == 0x2B || b == 0x2D) && (i == 0 || last == 0x45 || last == 0x65) { } else if xsdIsDigit(b) {
+            if exponent >= 0 {
+                exponent += 1
+            } else {
+                mantissa += 1
+            }
+        } else if b == 0x2E && !point && exponent < 0 {
+            point = true
+        } else if (b == 0x45 || b == 0x65) && exponent < 0 && mantissa > 0 {
+            exponent = 0
+        } else {
+            return false
+        }
+
+        last = b
+        i += 1
+    }
+
+    return mantissa > 0 && exponent != 0
+}
+
+fn xsdIsLanguage(_ value: String) -> Bool {
+    var part = 0
+    var first = true
+    for b in value.utf8 {
+        if b == 0x2D {
+            if part == 0 {
+                return false
+            }
+
+            part = 0
+            first = false
+        } else if b >= 0x61 && b <= 0x7A || b >= 0x41 && b <= 0x5A || !first && xsdIsDigit(b) {
+            part += 1
+            if part > 8 {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+
+    return part > 0
+}
+
+fn xsdIsNmtoken(_ value: String) -> Bool {
+    var bytes: U8[>..] = []
+    bytes.append(utf8: value)
+    var at = 0
+    while at < bytes.count {
+        if !xmlIsNameChar(xmlCode(bytes, at)) {
+            return false
+        }
+
+        at += xmlWidth(bytes[at])
+    }
+
+    return !bytes.isEmpty
+}
+
+// The decimal's digits before the point, no zeros before them, and after
+// it, no zeros after them.
+fn xsdDecimalDigits(_ value: String) -> (String, String) {
+    var whole: U8[>..] = []
+    var fraction: U8[>..] = []
+    var point = false
+    for b in value.utf8 {
+        if b == 0x2E {
+            point = true
+        } else if xsdIsDigit(b) {
+            if point {
+                fraction.append(b)
+            } else if !(whole.isEmpty && b == 0x30) {
+                whole.append(b)
+            }
+        }
+    }
+
+    while !fraction.isEmpty && fraction[fraction.count - 1] == 0x30 {
+        _ = fraction.removeLast()
+    }
+
+    return (xmlString(whole), xmlString(fraction))
+}
+
+// How two decimals compare.
+fn xsdCompareDecimal(_ a: String, _ b: String) -> Int {
+    let negativeA = a.hasPrefix("-")
+    let negativeB = b.hasPrefix("-")
+    let (wholeA, fractionA) = xsdDecimalDigits(a)
+    let (wholeB, fractionB) = xsdDecimalDigits(b)
+    let zeroA = wholeA.isEmpty && fractionA.isEmpty
+    let zeroB = wholeB.isEmpty && fractionB.isEmpty
+    let signA = zeroA ? 0 : negativeA ? -1 : 1
+    let signB = zeroB ? 0 : negativeB ? -1 : 1
+    if signA != signB {
+        return signA < signB ? -1 : 1
+    }
+
+    var order = 0
+    if wholeA.utf8Count != wholeB.utf8Count {
+        order = wholeA.utf8Count < wholeB.utf8Count ? -1 : 1
+    } else if wholeA != wholeB {
+        order = wholeA < wholeB ? -1 : 1
+    } else if fractionA != fractionB {
+        order = fractionA < fractionB ? -1 : 1
+    }
+
+    return signA < 0 ? -order : order
+}
+
+// How two values of the primitive compare, or none where they cannot be.
+fn xsdCompare(_ a: String, _ b: String, _ primitive: Int) -> Int? {
+    if primitive == xsdDecimal {
+        return xsdCompareDecimal(a, b)
+    }
+
+    if primitive == xsdFloat || primitive == xsdDouble {
+        let x = xsdFloatValue(a)
+        let y = xsdFloatValue(b)
+        if x.isNaN || y.isNaN {
+            return x.isNaN && y.isNaN ? 0 : none
+        }
+
+        return x < y ? -1 : x > y ? 1 : 0
+    }
+
+    if primitive == xsdDuration {
+        guard let x = xsdDuration(a) else {
+            return none
+        }
+
+        guard let y = xsdDuration(b) else {
+            return none
+        }
+
+        return x < y ? -1 : x > y ? 1 : 0
+    }
+
+    if primitive >= xsdDateTime && primitive <= xsdGMonth {
+        guard let x = xsdMoment(a, primitive) else {
+            return none
+        }
+
+        guard let y = xsdMoment(b, primitive) else {
+            return none
+        }
+
+        return x < y ? -1 : x > y ? 1 : 0
+    }
+
+    if primitive == xsdBoolean {
+        let x = a == "true" || a == "1"
+        let y = b == "true" || b == "1"
+        return x == y ? 0 : none
+    }
+
+    return a == b ? 0 : none
+}
+
+// Whether two texts are the same value of the primitive.
+fn xsdSame(_ a: String, _ b: String, _ primitive: Int) -> Bool {
+    return xsdCompare(a, b, primitive) == 0
+}
+
+fn xsdFloatValue(_ text: String) -> F64 {
+    if text == "INF" {
+        return F64.infinity
+    }
+
+    if text == "-INF" {
+        return -F64.infinity
+    }
+
+    return (try? F64.parse(text)) ?? F64.nan
+}
+
+// ---- Durations and moments ---------------------------------------------------
+
+// A duration, in seconds, a month taken as 30.436875 days; none if the text
+// is not one.
+fn xsdDuration(_ text: String) -> F64? {
+    var bytes: U8[>..] = []
+    bytes.append(utf8: text)
+    var at = 0
+    let negative = at < bytes.count && bytes[at] == 0x2D
+    if negative {
+        at += 1
+    }
+
+    if at >= bytes.count || bytes[at] != 0x50 {
+        return none
+    }
+
+    at += 1
+    var total = 0.0
+    var anyPart = false
+    var time = false
+    var anyTime = false
+    var order = 0
+    while at < bytes.count {
+        if bytes[at] == 0x54 {
+            if time {
+                return none
+            }
+
+            time = true
+            order = 4
+            at += 1
+            continue
+        }
+
+        let start = at
+        while at < bytes.count && (xsdIsDigit(bytes[at]) || bytes[at] == 0x2E) {
+            at += 1
+        }
+
+        if at == start || at >= bytes.count {
+            return none
+        }
+
+        guard let number = try? F64.parse(xmlString(bytes[start..<at])) else {
+            return none
+        }
+
+        let unit = bytes[at]
+        var place = 0
+        var seconds = 0.0
+        if !time && unit == 0x59 {
+            place = 1
+            seconds = 31556952.0
+        } else if !time && unit == 0x4D {
+            place = 2
+            seconds = 2629746.0
+        } else if !time && unit == 0x44 {
+            place = 3
+            seconds = 86400.0
+        } else if time && unit == 0x48 {
+            place = 5
+            seconds = 3600.0
+        } else if time && unit == 0x4D {
+            place = 6
+            seconds = 60.0
+        } else if time && unit == 0x53 {
+            place = 7
+            seconds = 1.0
+        } else {
+            return none
+        }
+
+        let fractional = xmlString(bytes[start..<at]).contains(".")
+        if place <= order || fractional && place != 7 {
+            return none
+        }
+
+        order = place
+        total += number * seconds
+        anyPart = true
+        anyTime = anyTime || time
+        at += 1
+    }
+
+    if !anyPart || time && !anyTime {
+        return none
+    }
+
+    return negative ? -total : total
+}
+
+// Reads exactly 'count' digits (at least, where 'least'), or none.
+fn xsdDigitsAt(_ bytes: U8[>..], _ at: inout Int, _ count: Int, least: Bool = false) -> Int? {
+    var value = 0
+    var read = 0
+    while at < bytes.count && xsdIsDigit(bytes[at]) && (least || read < count) {
+        value = value * 10 + Int(bytes[at]) - 0x30
+        read += 1
+        at += 1
+    }
+
+    return read == count || least && read >= count ? value : none
+}
+
+fn xsdExpect(_ bytes: U8[>..], _ at: inout Int, _ byte: U8) -> Bool {
+    if at < bytes.count && bytes[at] == byte {
+        at += 1
+        return true
+    }
+
+    return false
+}
+
+fn xsdDaysIn(_ year: Int, _ month: Int) -> Int {
+    if month == 2 {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        return leap ? 29 : 28
+    }
+
+    return month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31
+}
+
+// Days from 1970-01-01 to the date, in the proleptic Gregorian calendar.
+fn xsdDays(_ year: Int, _ month: Int, _ day: Int) -> Int {
+    let y = month <= 2 ? year - 1 : year
+    let era = (y >= 0 ? y : y - 399) / 400
+    let yearOfEra = y - era * 400
+    let shifted = month > 2 ? month - 3 : month + 9
+    let dayOfYear = (153 * shifted + 2) / 5 + day - 1
+    let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+    return era * 146097 + dayOfEra - 719468
+}
+
+// A date, time or part of one as the primitive has it, in seconds from
+// 1970 at UTC (a time zone taken off, where it has one); none if the text
+// is not of the form.
+fn xsdMoment(_ text: String, _ primitive: Int) -> F64? {
+    var bytes: U8[>..] = []
+    bytes.append(utf8: text)
+    var at = 0
+    var year = 1972
+    var month = 1
+    var day = 1
+    var hour = 0
+    var minute = 0
+    var second = 0.0
+    let hasYear = primitive == xsdDateTime || primitive == xsdDate || primitive == xsdGYearMonth || primitive == xsdGYear
+    if hasYear {
+        let negative = xsdExpect(bytes, &at, 0x2D)
+        let start = at
+        guard let read = xsdDigitsAt(bytes, &at, 4, least: true) else {
+            return none
+        }
+
+        if at - start > 4 && bytes[start] == 0x30 || read == 0 {
+            return none
+        }
+
+        year = negative ? -read : read
+        if primitive != xsdGYear {
+            if !xsdExpect(bytes, &at, 0x2D) {
+                return none
+            }
+
+            guard let m = xsdDigitsAt(bytes, &at, 2) else {
+                return none
+            }
+
+            month = m
+            if primitive != xsdGYearMonth {
+                if !xsdExpect(bytes, &at, 0x2D) {
+                    return none
+                }
+
+                guard let d = xsdDigitsAt(bytes, &at, 2) else {
+                    return none
+                }
+
+                day = d
+            }
+        }
+    } else if primitive == xsdGMonthDay || primitive == xsdGMonth {
+        if !(xsdExpect(bytes, &at, 0x2D) && xsdExpect(bytes, &at, 0x2D)) {
+            return none
+        }
+
+        guard let m = xsdDigitsAt(bytes, &at, 2) else {
+            return none
+        }
+
+        month = m
+        if primitive == xsdGMonthDay {
+            if !xsdExpect(bytes, &at, 0x2D) {
+                return none
+            }
+
+            guard let d = xsdDigitsAt(bytes, &at, 2) else {
+                return none
+            }
+
+            day = d
+        }
+    } else if primitive == xsdGDay {
+        if !(xsdExpect(bytes, &at, 0x2D) && xsdExpect(bytes, &at, 0x2D) && xsdExpect(bytes, &at, 0x2D)) {
+            return none
+        }
+
+        guard let d = xsdDigitsAt(bytes, &at, 2) else {
+            return none
+        }
+
+        day = d
+    }
+
+    if month < 1 || month > 12 || day < 1 || day > (primitive == xsdGMonthDay || primitive == xsdGDay ? 31 : xsdDaysIn(year, month)) {
+        return none
+    }
+
+    if primitive == xsdGMonthDay && day > xsdDaysIn(2000, month) {
+        return none
+    }
+
+    if primitive == xsdDateTime && !xsdExpect(bytes, &at, 0x54) {
+        return none
+    }
+
+    if primitive == xsdDateTime || primitive == xsdTime {
+        guard let h = xsdDigitsAt(bytes, &at, 2) else {
+            return none
+        }
+
+        if !xsdExpect(bytes, &at, 0x3A) {
+            return none
+        }
+
+        guard let m = xsdDigitsAt(bytes, &at, 2) else {
+            return none
+        }
+
+        if !xsdExpect(bytes, &at, 0x3A) {
+            return none
+        }
+
+        let start = at
+        guard let s = xsdDigitsAt(bytes, &at, 2) else {
+            return none
+        }
+
+        if xsdExpect(bytes, &at, 0x2E) {
+            if xsdDigitsAt(bytes, &at, 1, least: true) == none {
+                return none
+            }
+        }
+
+        second = (try? F64.parse(xmlString(bytes[start..<at]))) ?? 0.0
+        if h > 24 || m > 59 || s > 59 || h == 24 && (m != 0 || second != 0.0) {
+            return none
+        }
+
+        hour = h
+        minute = m
+    }
+
+    // The time zone.
+    var offset = 0
+    if xsdExpect(bytes, &at, 0x5A) { } else if at < bytes.count && (bytes[at] == 0x2B || bytes[at] == 0x2D) {
+        let sign = bytes[at] == 0x2D ? -1 : 1
+        at += 1
+        guard let h = xsdDigitsAt(bytes, &at, 2) else {
+            return none
+        }
+
+        if !xsdExpect(bytes, &at, 0x3A) {
+            return none
+        }
+
+        guard let m = xsdDigitsAt(bytes, &at, 2) else {
+            return none
+        }
+
+        if h > 14 || m > 59 || h == 14 && m != 0 {
+            return none
+        }
+
+        offset = sign * (h * 60 + m)
+    }
+
+    if at != bytes.count {
+        return none
+    }
+
+    let days = xsdDays(year, month, day)
+    return F64(days) * 86400.0 + F64(hour * 3600 + minute * 60 - offset * 60) + second
+}
+
+// ---- Patterns ----------------------------------------------------------------
+
+// The pattern an XML Schema pattern is in the Regex syntax: '^' and '$'
+// are themselves, '.' is no line end, '\i' and '\c' the characters names
+// start with and are made of, and a class less another, '[a-z-[aeiou]]',
+// a difference. It is matched against the whole value.
+fn xsdRegex(_ pattern: String) throws(RegexError) -> Regex {
+    var made = ""
+    var bytes: U8[>..] = []
+    bytes.append(utf8: pattern)
+    var at = 0
+    var depth = 0
+    while at < bytes.count {
+        let b = bytes[at]
+        if b == 0x5C && at + 1 < bytes.count {
+            let next = bytes[at + 1]
+            if next == 0x69 {
+                made += depth > 0 ? "_:\\p{L}" : "[_:\\p{L}]"
+            } else if next == 0x49 {
+                made += "[^_:\\p{L}]"
+            } else if next == 0x63 {
+                made += depth > 0 ? "\\-._:\\p{L}\\p{N}\\p{M}" : "[\\-._:\\p{L}\\p{N}\\p{M}]"
+            } else if next == 0x43 {
+                made += "[^\\-._:\\p{L}\\p{N}\\p{M}]"
+            } else {
+                made += xmlString(bytes[at..<(at + 2)])
+            }
+
+            at += 2
+            continue
+        }
+
+        if b == 0x5B {
+            depth += 1
+        } else if b == 0x5D && depth > 0 {
+            depth -= 1
+        } else if depth > 0 && b == 0x2D && at + 1 < bytes.count && bytes[at + 1] == 0x5B {
+            made += "-"
+        } else if depth == 0 && (b == 0x5E || b == 0x24) {
+            made += "\\"
+        } else if depth == 0 && b == 0x2E {
+            made += "[^\\n\\r]"
+            at += 1
+            continue
+        }
+
+        made += xmlString(bytes[at..<(at + 1)])
+        at += 1
+    }
+
+    return try Regex(made)
+}

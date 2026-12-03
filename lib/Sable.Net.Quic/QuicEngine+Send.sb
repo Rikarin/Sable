@@ -123,9 +123,7 @@ extension QuicEngine {
         }
 
         let keys = packet.isEarly ? earlyKeys! : spaces[packet.space].writeKeys!
-        let bytes = keys.protect(header: header, numberLength: packet.numberLength, packetNumber: packet.number, payload: payload)
-        datagram.append(contentsOf: bytes)
-        return bytes.count
+        return keys.protect(header: header, numberLength: packet.numberLength, packetNumber: packet.number, payload: payload, appendingTo: &datagram)
     }
 
     /// A packet sent: kept in flight, if it counts, till it is
@@ -228,6 +226,7 @@ extension QuicEngine {
         }
 
         var payload: U8[>..] = []
+        payload.reserveCapacity(left)
         var frames: SentFrame[>..] = []
         var eliciting = false
         if spaces[index].ackPending && !early && (ackDue || wantsToSend || isProbe) {
@@ -315,12 +314,12 @@ extension QuicEngine {
         // CRYPTO first: the handshake comes before all else.
         while limit - payload.count > 16 {
             let most = limit - payload.count - 1 - 8 - 4
-            guard let (offset, data, _) = spaces[index].cryptoOut.take(most: most, limit: Int.max) else {
+            guard let (offset, count, _) = spaces[index].cryptoOut.take(most: most, limit: Int.max) else {
                 break
             }
 
-            QuicFrame.Crypto(offset: offset, data).encode(into: &payload)
-            frames.append(SentFrame.Crypto(offset, data.count))
+            QuicFrame.Crypto(offset: offset, spaces[index].cryptoOut.bytes(at: offset, count: count).toArray()).encode(into: &payload)
+            frames.append(SentFrame.Crypto(offset, count))
             eliciting = true
         }
 
@@ -496,15 +495,15 @@ extension QuicEngine {
 
                 let head = QuicFrame.streamHeadLength(id, stream.send!.pending.first ?? stream.send!.written, limit)
                 let most = limit - payload.count - head
-                guard let (offset, data, fin) = stream.send!.take(most: most, limit: streamLimit) else {
+                guard let (offset, count, fin) = stream.send!.take(most: most, limit: streamLimit) else {
                     streams[id] = stream
                     break
                 }
 
-                QuicFrame.appendStreamHead(&payload, id, offset, data.count, fin)
-                payload.append(contentsOf: data)
-                frames.append(SentFrame.Stream(id, offset, data.count, fin))
-                let end = offset + data.count
+                QuicFrame.appendStreamHead(&payload, id, offset, count, fin)
+                payload.append(contentsOf: stream.send!.bytes(at: offset, count: count))
+                frames.append(SentFrame.Stream(id, offset, count, fin))
+                let end = offset + count
                 if end > stream.sentHighest {
                     sentTotal += end - stream.sentHighest
                     stream.sentHighest = end

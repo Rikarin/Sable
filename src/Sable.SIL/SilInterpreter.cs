@@ -326,6 +326,9 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
         /// <summary>Made in a frame (docs/04 §3.7), as native code would.</summary>
         public bool OnStack;
         public bool Freed;
+
+        /// <summary>Its count reached zero past <see cref="ReleaseNesting" /> nested releases: it waits to be destroyed.</summary>
+        public bool Deferred;
     }
 
     sealed class HeapString(string value) : Counted {
@@ -448,7 +451,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
     ///     natively reading it is undefined.
     /// </summary>
     object? UnsafeUnowned(SilType type, object? held) {
-        if ((held is EnumValue optional ? optional.Payload : held) is HeapObject target && (target.Deinited || target.Freed)) {
+        if ((held is EnumValue optional ? optional.Payload : held) is HeapObject target && (target.Deinited || target.Freed || target.Deferred)) {
             throw new SilTrap("read an unowned(unsafe) reference to an object that is gone");
         }
 
@@ -651,9 +654,55 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
         }
     }
 
+    /// <summary>
+    ///     How deep last releases nest before an object whose count reaches
+    ///     zero waits on <see cref="_releaseDeferred" /> for the outermost to
+    ///     destroy it, as natively (runtime/memory.c's release_defer, #510): a
+    ///     chain a million objects long is let go of without a million frames.
+    /// </summary>
+    const int ReleaseNesting = 64;
+
+    int _releaseNesting;
+    readonly Stack<Counted> _releaseDeferred = new();
+
     void Free(Counted counted, int depth) {
+        // Weak references to one that waits read as none, and unowned ones trap.
+        if (_releaseNesting >= ReleaseNesting && !counted.OnStack) {
+            if (counted is HeapObject { Side: { } side } waiting) {
+                side.Target = null;
+                waiting.Side = null;
+            }
+
+            counted.Deferred = true;
+            _releaseDeferred.Push(counted);
+            return;
+        }
+
+        _releaseNesting++;
+        try {
+            Destroy(counted, depth);
+            if (_releaseNesting == 1) {
+                while (_releaseDeferred.TryPop(out var waiting)) {
+                    waiting.Deferred = false;
+                    Destroy(waiting, depth);
+                }
+            }
+        } finally {
+            _releaseNesting--;
+        }
+    }
+
+    void Destroy(Counted counted, int depth) {
         switch (counted) {
             case HeapObject instance:
+                // Weak references read as none from the last release on, as
+                // natively (sable_weak_object_died): in its deinit, and in
+                // those of what it held.
+                if (instance.Side is { } side) {
+                    side.Target = null;
+                    instance.Side = null;
+                }
+
                 // The deinits, the class's own and then its superclasses',
                 // see the object alive; they may not keep it.
                 for (var type = instance.Unmade ? null : instance.Type; type is not null; type = type.Superclass) {
@@ -674,13 +723,8 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                     Release(instance.Type.Fields[i].Type, instance.Fields[i], depth);
                 }
 
-                // Weak references now read as none; unowned ones hold the
-                // memory, but not the object, until they go.
+                // Unowned references hold the memory, but not the object, until they go.
                 instance.Deinited = true;
-                if (instance.Side is { } side) {
-                    side.Target = null;
-                    instance.Side = null;
-                }
 
                 if (instance.Unowned > 0) {
                     return;
@@ -1239,7 +1283,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
                     case StrongCopyUnownedValueInst unowned: {
                         var held = (HeapObject)Get(unowned.Value)!;
-                        if (held.Deinited) {
+                        if (held.Deinited || held.Deferred) {
                             throw new SilTrap("read an unowned reference to an object that is gone");
                         }
 
@@ -1250,7 +1294,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
                     case LoadUnownedInst unowned: {
                         var held = (HeapObject)((IReference)Get(unowned.Address)!).Get()!;
-                        if (held.Deinited) {
+                        if (held.Deinited || held.Deferred) {
                             throw new SilTrap("read an unowned reference to an object that is gone");
                         }
 

@@ -710,6 +710,83 @@ __attribute__((noinline)) static void release_rest(SableObject *object) {
     }
 }
 
+// The end of an object whose fields are destroyed: its count goes to zero
+// and its memory goes when no unowned reference holds it.
+static inline void release_freed(SableObject *object) {
+    object->strong = 0;
+    // Most objects' end: nothing has the object and nothing can come to, so
+    // that it is deinited need not be said, which would be an atomic
+    // operation each, and its block goes back to the thread's. What is
+    // tested with it is what only some objects have.
+    uint32_t flags = __atomic_load_n(&object->flags, __ATOMIC_ACQUIRE);
+    unsigned class = (flags & SABLE_CLASS_MASK) >> SABLE_CLASS_SHIFT;
+    SableThread *thread = this_thread_get();
+    bool plain = flags < SABLE_UNOWNED_ONE && (flags & (SABLE_HAS_SIDE | SABLE_STACK)) == 0 && class != 0;
+    if (__builtin_expect(!plain || thread == NULL || tracking, 0)) {
+        release_rest(object);
+        return;
+    }
+
+    if (object->type == &sable_string_metadata) {
+        forget_string(object);
+    }
+
+    thread_count(&thread->gone_objects, 1);
+    small_release(thread, object, class);
+}
+
+// The deinit, and the destruction of the fields, which see the object alive.
+static inline void release_destroyed(SableObject *object) {
+    object->strong = 1;
+    object->type->destroy(object);
+    if (__builtin_expect(object->strong != 1, 0)) {
+        sable_trap("an object outlived its deinit");
+    }
+
+    release_freed(object);
+}
+
+// A last release destroys the object's fields, and the last release of
+// what they hold is made inside it: a chain of objects a million long,
+// let go of from its head, would nest a million releases and overflow the
+// stack (#510). So releases nest at most RELEASE_NESTING deep on a thread:
+// past that an object whose count reaches zero is put on the thread's list
+// (CPython's "trashcan"), and the outermost release destroys what is on it,
+// the latest first, each at the nesting of one. A structure no deeper than
+// the limit never sees the list; one deeper is destroyed in the same order
+// along each chain, but a subtree past the limit after its siblings.
+// Weak references to an object on the list already read as none, and an
+// unowned one traps, as its count is zero (sable_unowned_load).
+enum { RELEASE_NESTING = 64 };
+static _Thread_local int32_t release_nesting;
+static _Thread_local SableObject **release_deferred;
+static _Thread_local int64_t release_deferred_count, release_deferred_capacity;
+
+__attribute__((noinline, cold)) static void release_defer(SableObject *object) {
+    if (release_deferred_count == release_deferred_capacity) {
+        int64_t capacity = release_deferred_capacity == 0 ? 64 : release_deferred_capacity * 2;
+        SableObject **grown = realloc(release_deferred, (size_t)capacity * sizeof(SableObject *));
+        if (grown == NULL) {
+            sable_trap("out of memory");
+        }
+
+        release_deferred = grown;
+        release_deferred_capacity = capacity;
+    }
+
+    release_deferred[release_deferred_count++] = object;
+}
+
+__attribute__((noinline, cold)) static void release_deferred_destroy(void) {
+    while (release_deferred_count > 0) {
+        release_destroyed(release_deferred[--release_deferred_count]);
+    }
+
+    free(release_deferred);
+    release_deferred = NULL;
+    release_deferred_capacity = 0;
+}
+
 // The last strong reference gone: its count is zero, and it is counted.
 // The deinit runs, the fields are destroyed, and the memory goes when no
 // unowned reference holds it. No other thread can reach it now but through
@@ -745,35 +822,26 @@ void sable_release_last(void *pointer) {
         flags_set(object, SABLE_SHARED);
     }
 
-    // The deinit, and the destruction of the fields, see the object alive.
-    object->strong = 1;
-    if (object->type->destroy != NULL) {
-        object->type->destroy(object);
-        if (__builtin_expect(object->strong != 1, 0)) {
-            sable_trap("an object outlived its deinit");
-        }
-    }
-
-    object->strong = 0;
-    // Most objects' end: nothing has the object and nothing can come to, so
-    // that it is deinited need not be said, which would be an atomic
-    // operation each, and its block goes back to the thread's. What is
-    // tested with it is what only some objects have.
-    uint32_t flags = __atomic_load_n(&object->flags, __ATOMIC_ACQUIRE);
-    unsigned class = (flags & SABLE_CLASS_MASK) >> SABLE_CLASS_SHIFT;
-    SableThread *thread = this_thread_get();
-    bool plain = flags < SABLE_UNOWNED_ONE && (flags & (SABLE_HAS_SIDE | SABLE_STACK)) == 0 && class != 0;
-    if (__builtin_expect(!plain || thread == NULL || tracking, 0)) {
-        release_rest(object);
+    if (object->type->destroy == NULL) {
+        release_freed(object);
         return;
     }
 
-    if (object->type == &sable_string_metadata) {
-        forget_string(object);
+    // Past RELEASE_NESTING releases inside one another, the object waits on
+    // the thread's list, its count zero, for the outermost to destroy it.
+    // An object made in a frame is not put off: its frame may be gone by then.
+    if (__builtin_expect(release_nesting >= RELEASE_NESTING, 0) && !(object_flags(object) & SABLE_STACK)) {
+        release_defer(object);
+        return;
     }
 
-    thread_count(&thread->gone_objects, 1);
-    small_release(thread, object, class);
+    release_nesting++;
+    release_destroyed(object);
+    if (__builtin_expect(release_nesting == 1 && release_deferred_count > 0, 0)) {
+        release_deferred_destroy();
+    }
+
+    release_nesting--;
 }
 
 // ---- Raw memory ----------------------------------------------------------

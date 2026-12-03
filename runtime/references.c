@@ -315,10 +315,13 @@ void sable_unowned_release(void *pointer) {
     }
 }
 
-// Reading an unowned reference: the object, retained — or a trap, if it is gone.
+// Reading an unowned reference: the object, retained — or a trap, if it is
+// gone: deinited, or waiting with its count zero to be (memory.c's
+// release_defer).
 void sable_unowned_load(void *pointer) {
     SableObject *object = pointer;
-    if (object_flags(object) & SABLE_DEINITED) {
+    uint32_t flags = object_flags(object);
+    if ((flags & SABLE_DEINITED) || (!(flags & SABLE_IMMORTAL) && __atomic_load_n(&object->strong, __ATOMIC_RELAXED) == 0)) {
         trap_here("read an unowned reference to an object that is gone");
     }
 

@@ -74,7 +74,7 @@ fn piecesOfAnySizeRoundTrip(_ seed: Int) throws {
 }
 
 @test
-fn whatIsWrongIsSaid() {
+fn whatIsWrongIsSaid() throws {
     expectThrows(CompressionError.Corrupt("LZMA properties of no known kind")) { _ = try Lzma.decompress(hex("e1000010000000000000000000")) }
     expectThrows(CompressionError.Corrupt("no lzip member")) { _ = try Lzma.decompress([0x4C, 0x5A, 0x49, 0x51], format: .Lzip) }
     expectThrows(CompressionError.Corrupt("an lzip member of version 2")) { _ = try Lzma.decompress([0x4C, 0x5A, 0x49, 0x50, 0x02], format: .Lzip) }
@@ -85,7 +85,7 @@ fn whatIsWrongIsSaid() {
     // A length the stream is not: shorter, longer.
     var known = hex(goldenKnown)
     known[5] = 60
-    expectThrows(CompressionError.Corrupt("bytes follow the end of the stream")) { _ = try Lzma.decompress(known) }
+    _ = expectThrows(CompressionError.self) { _ = try Lzma.decompress(known) }
     known[5] = 62
     expectThrows(CompressionError.Truncated) { _ = try Lzma.decompress(known) }
     var crc = hex(lzipEmpty)
@@ -97,7 +97,11 @@ fn whatIsWrongIsSaid() {
     var size = hex(lzipEmpty)
     size[28] = 1
     expectThrows(CompressionError.Corrupt("the member's size is not what its trailer says")) { _ = try Lzma.decompress(size, format: .Lzip) }
-    expectThrows(CompressionError.Corrupt("bytes follow the end of the stream")) { _ = try Lzma.decompress(join(hex(lzipEmpty), [1, 2]), format: .Lzip) }
+    // After a member, bytes that start none are left, as lzip leaves them;
+    // not those that start as one does, nor a member of version 0.
+    expect((try Lzma.decompress(join(hex(lzipEmpty), [1, 2]), format: .Lzip)).isEmpty)
+    expectThrows(CompressionError.Corrupt("no lzip member")) { _ = try Lzma.decompress(join(hex(lzipEmpty), [0x4C, 0x5A, 0x49, 0x1]), format: .Lzip) }
+    expectThrows(CompressionError.Corrupt("an lzip member of version 0")) { _ = try Lzma.decompress(join(hex(lzipEmpty), [0x4C, 0x5A, 0x49, 0x50, 0]), format: .Lzip) }
     expectThrows(CompressionError.Corrupt("bytes follow the end of the stream")) { _ = try Lzma.decompress(join(hex(goldenLine), [0])) }
     expectThrows(CompressionError.Truncated) { _ = try Lzma.decompress([]) }
     let decoder = LzmaDecoder(format: .Alone, limits: DecompressionLimits(), maximumWindow: 4096)
@@ -224,11 +228,26 @@ fn lzmaAloneIsRead() throws {
     let packed = Lzma.compress(bytes, level: 2)
     var marked = LzmaDecoder(properties: packed[..<5], length: none)
     expect((try decompressInPieces(&marked, packed[13...].toArray(), seed: 4)) == bytes)
-    // Of a length known, it ends there: the marker after is not read.
+    // Of a length known, and its end marker after it, as xz since 5.2.6 reads.
     let known = LzmaDecoder(properties: packed[..<5], length: bytes.count)
     var whole = ByteBuffer()
     let step = try known.decompress(packed[13...], into: &whole)
-    expect(step.status == .Finished && whole.bytes == bytes && step.consumed < packed.count - 13)
+    expect(step.status == .Finished && whole.bytes == bytes && step.consumed == packed.count - 13)
+    var sized = packed
+    let length = U64(bytes.count).littleEndianBytes()
+    var i = 0
+    while i < 8 {
+        sized[5 + i] = length[i]
+        i += 1
+    }
+
+    expect((try Lzma.decompress(sized)) == bytes)
+    var piecewise = LzmaDecoder()
+    expect((try decompressInPieces(&piecewise, sized, seed: 6)) == bytes)
+    // A byte short: what follows is no end marker.
+    let short = LzmaDecoder(properties: packed[..<5], length: bytes.count - 1)
+    whole = ByteBuffer()
+    _ = expectThrows(CompressionError.self) { _ = try short.decompress(packed[13...], into: &whole) }
     var wrong = packed[..<5].toArray()
     wrong[0] = 225
     let refused = LzmaDecoder(properties: wrong, length: none)

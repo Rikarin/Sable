@@ -21,6 +21,15 @@ public union XzFilter: Sendable {
     /// AArch64's BL and ADRP.
     Arm64,
 
+    /// ARM Thumb's BL, of two halves.
+    ArmThumb,
+
+    /// PowerPC's B with its link bit, big-endian.
+    PowerPc,
+
+    /// SPARC's CALL.
+    Sparc,
+
     /// Each byte less the one 'distance' bytes before it, 1 to 256.
     Delta(distance: Int),
 
@@ -29,6 +38,9 @@ public union XzFilter: Sendable {
         case .X86      => 0x04
         case .Arm      => 0x07
         case .Arm64    => 0x0A
+        case .ArmThumb => 0x08
+        case .PowerPc  => 0x05
+        case .Sparc    => 0x09
         case .Delta(_) => 0x03
     }
 }
@@ -86,6 +98,9 @@ package final class XzFilterState {
             case .X86          => self.x86(address, count)
             case .Arm          => self.arm(address, count)
             case .Arm64        => self.arm64(address, count)
+            case .ArmThumb     => self.armThumb(address, count)
+            case .PowerPc      => self.powerPc(address, count)
+            case .Sparc        => self.sparc(address, count)
             case .Delta(let d) => self.delta(address, count, d)
         }
 
@@ -213,6 +228,66 @@ package final class XzFilterState {
         return i
     }
 
+    unsafe fn armThumb(_ address: Int, _ count: Int) -> Int {
+        var i = 0
+        while i &+ 4 <= count {
+            let b1 = load8(address &+ i &+ 1)
+            let b3 = load8(address &+ i &+ 3)
+            if (b1 & 0xF8) != 0xF0 || (b3 & 0xF8) != 0xF8 {
+                i = i &+ 2
+                continue
+            }
+
+            let low = ((b1 & 7) << 19) | (load8(address &+ i) << 11) | ((b3 & 7) << 8) | load8(address &+ i &+ 2)
+            let source = (low unchecked as U32) << 1
+            let here = position &+ (i unchecked as U32) &+ 4
+            let target = (isEncoding ? here &+ source : source &- here) >> 1
+            store8((0xF0 | ((target >> 19) & 7)) unchecked as Int, address &+ i &+ 1)
+            store8(((target >> 11) & 0xFF) unchecked as Int, address &+ i)
+            store8((0xF8 | ((target >> 8) & 7)) unchecked as Int, address &+ i &+ 3)
+            store8((target & 0xFF) unchecked as Int, address &+ i &+ 2)
+            i = i &+ 4
+        }
+
+        return i
+    }
+
+    unsafe fn powerPc(_ address: Int, _ count: Int) -> Int {
+        var i = 0
+        while i &+ 4 <= count {
+            let instruction = loadBig32(address &+ i)
+            if (instruction & 0xFC00_0003) == 0x4800_0001 {
+                let source = instruction & 0x03FF_FFFC
+                let here = position &+ (i unchecked as U32)
+                let target = isEncoding ? here &+ source : source &- here
+                storeBig32(0x4800_0000 | (target & 0x03FF_FFFF) | (instruction & 3), address &+ i)
+            }
+
+            i = i &+ 4
+        }
+
+        return i
+    }
+
+    unsafe fn sparc(_ address: Int, _ count: Int) -> Int {
+        var i = 0
+        while i &+ 4 <= count {
+            let instruction = loadBig32(address &+ i)
+            let top = instruction >> 22
+            if top == 0x100 || top == 0x1FF {
+                let source = instruction << 2
+                let here = position &+ (i unchecked as U32)
+                var target = (isEncoding ? here &+ source : source &- here) >> 2
+                target = (((0 &- ((target >> 22) & 1)) << 22) & 0x3FFF_FFFF) | (target & 0x003F_FFFF) | 0x4000_0000
+                storeBig32(target, address &+ i)
+            }
+
+            i = i &+ 4
+        }
+
+        return i
+    }
+
     unsafe fn delta(_ address: Int, _ count: Int, _ distance: Int) -> Int {
         let h = history.address
         var i = 0
@@ -247,4 +322,17 @@ fn x86Allowed(_ mask: U32) -> Bool {
 @inline(always)
 fn x86BitNumber(_ mask: U32) -> U32 {
     return mask == 0 ? 0 : (mask == 1 ? 1 : (mask < 4 ? 2 : 3))
+}
+
+/// Four bytes at an address, the first the most significant.
+unsafe fn loadBig32(_ address: Int) -> U32 {
+    let value = (load8(address) << 24) | (load8(address &+ 1) << 16) | (load8(address &+ 2) << 8) | load8(address &+ 3)
+    return value unchecked as U32
+}
+
+unsafe fn storeBig32(_ value: U32, _ address: Int) {
+    store8((value >> 24) unchecked as Int, address)
+    store8(((value >> 16) & 0xFF) unchecked as Int, address &+ 1)
+    store8(((value >> 8) & 0xFF) unchecked as Int, address &+ 2)
+    store8((value & 0xFF) unchecked as Int, address &+ 3)
 }

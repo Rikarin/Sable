@@ -60,7 +60,7 @@ fn everyCheckRoundTripsAndIsChecked(_ check: XzCheck) throws {
     }
 }
 
-@test(arguments: [0, 1, 2, 3, 4, 5])
+@test(arguments: [0, 1, 2, 3, 4, 5, 6, 7, 8])
 fn everyFilterRoundTrips(_ choice: Int) throws {
     let filters: XzFilter[>..] = match choice {
         case 0 => [.X86]
@@ -68,6 +68,9 @@ fn everyFilterRoundTrips(_ choice: Int) throws {
         case 2 => [.Arm64]
         case 3 => [.Delta(distance: 1)]
         case 4 => [.Delta(distance: 256), .X86]
+        case 6 => [.ArmThumb]
+        case 7 => [.PowerPc]
+        case 8 => [.Sparc]
         case _ => [.X86, .Arm, .Delta(distance: 7)]
     }
 
@@ -188,21 +191,31 @@ fn whatIsWrongIsSaid() {
     var index = hex(goldenLine)
     index[index.count - 12 - 7] = 2
     expectThrows(CompressionError.Corrupt("an index of another number of blocks than there are")) { _ = try Xz.decompress(index) }
-    // A filter Sable does not have: PowerPC's, its header's CRC made right.
-    var powerPc = hex(goldenFilters)
-    powerPc[16] = 0x05
-    let crc = Crc32.hash(powerPc[12..<28])
+    // A filter Sable does not have: IA-64's, its header's CRC made right.
+    var ia64 = hex(goldenFilters)
+    ia64[16] = 0x06
+    let crc = Crc32.hash(ia64[12..<28])
     let crcBytes = crc.littleEndianBytes()
     var i = 0
     while i < 4 {
-        powerPc[28 + i] = crcBytes[i]
+        ia64[28 + i] = crcBytes[i]
         i += 1
     }
 
-    expectThrows(CompressionError.Corrupt("a filter Sable does not have, of ID 5")) { _ = try Xz.decompress(powerPc) }
+    expectThrows(CompressionError.Corrupt("a filter Sable does not have, of ID 6")) { _ = try Xz.decompress(ia64) }
     expectThrows(CompressionError.Corrupt("bytes follow the end of the stream")) { _ = try Xz.decompress(join(hex(goldenEmpty), [1, 2, 3, 4])) }
     expectThrows(CompressionError.Truncated) { _ = try Xz.decompress(join(hex(goldenEmpty), [0, 0])) }
     expectThrows(CompressionError.Truncated) { _ = try Xz.decompress([]) }
+}
+
+/// xz's bad-3-index-uncomp-overflow.xz: records whose lengths add up past
+/// what an Int holds.
+@test
+fn anIndexThatOverflowsIsCorrupt() {
+    let packed = hex(
+        "fd377a585a0000016922de36020021010c0000008f98419c01000548656c6c6f0a00000016359631020021010c0000008f98419c010004576f726c6400000000473eb6fb020021010c0000008f98419c010001210a00000002ee932d00031affffffffffffffff7f19ffffffffffffffff7f16023289ce3428729c10060000000001595a"
+    )
+    expectThrows(CompressionError.Corrupt("an index of other blocks than there are")) { _ = try Xz.decompress(packed) }
 }
 
 @test
@@ -245,6 +258,20 @@ fn limitsAreKept() throws {
     let decoder = XzDecoder(limits: DecompressionLimits(), maximumWindow: 4096)
     var bytes = ByteBuffer()
     expectThrows(CompressionError.WindowTooLarge(bytes: 1 << 26)) { _ = try decoder.decompress(hex(goldenLine), into: &bytes) }
+}
+
+/// Each branch filter as xz has it: random words, of which some are the
+/// branches each filter changes.
+@test(arguments: [(XzFilter.X86, "--x86"), (.Arm, "--arm"), (.ArmThumb, "--armthumb"), (.Arm64, "--arm64"), (.PowerPc, "--powerpc"), (.Sparc, "--sparc")])
+fn xzFiltersAsWeDo(_ filter: XzFilter, _ option: String) async throws {
+    let there = await has("xz")
+    try skip(if: !there, "there is no xz command")
+    let bytes = sample(0, 200_000, seed: 3)
+    let read = await run("xz", ["-dc"], input: Xz.compress(bytes, level: 0, filters: [filter]))
+    expect(read == bytes, "xz reads \(option)")
+    if let packed = await run("xz", ["-c", option, "--lzma2=preset=0"], input: bytes) {
+        expect((try Xz.decompress(packed)) == bytes, "xz's \(option)")
+    }
 }
 
 @test(arguments: [0, 6, 9], tags: ["slow"], timeout: .minutes(5))

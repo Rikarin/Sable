@@ -5,7 +5,8 @@ import Sable.IO.Hashing
 /// LZMA decompressed as it comes, in `.lzma` (one stream, of the length its
 /// header says or to its end marker) or lzip's `.lz` (every member, each one's
 /// CRC-32 and lengths checked). Bytes after the end that start no member are
-/// left unread.
+/// left unread; those that start as one does ("LZI") but are none, and
+/// members of version 0, are corrupt, as lzip since 1.20 has them.
 ///
 /// ```sable
 /// let decoder = LzmaDecoder(format: .Lzip)
@@ -220,7 +221,10 @@ public final class LzmaDecoder: Decompressor {
             var i = 0
             while i < 5 && i < input.count {
                 if load8(p + i) != magic[i] {
-                    if hadMember {
+                    // After a member, other bytes are left, as lzip leaves
+                    // them; but not what begins as a member does, which
+                    // lzip since 1.20 takes for a damaged one.
+                    if hadMember && i < 3 {
                         stage = .Finished
                         return true
                     }
@@ -284,8 +288,7 @@ public final class LzmaDecoder: Decompressor {
             }
 
             if expected >= 0 && lzma.position == expected && lzma.remaining == 0 {
-                stage = .Finished
-                return true
+                return try self.endKnown()
             }
 
             window.makeRoom(for: 1 << 16)
@@ -326,11 +329,48 @@ public final class LzmaDecoder: Decompressor {
                 }
 
                 stage = format == .Lzip ? .Trailer : .Finished
-            } else if expected >= 0 && lzma.position == expected {
-                stage = .Finished
+            } else if expected >= 0 && lzma.position == expected && lzma.remaining == 0 {
+                return try self.endKnown()
             }
         }
 
+        return true
+    }
+
+    /// The end of a stream of a known length: where its range coder has not
+    /// ended there, an end marker may follow in `.lzma`, as the LZMA SDK and
+    /// xz since 5.2.6 allow. False where it needs input to tell.
+    fn endKnown() throws(CompressionError) -> Bool {
+        if lzma.sawEnd || lzma.code == 0 || format != .Alone {
+            stage = .Finished
+            return true
+        }
+
+        unsafe {
+            saved.copy(from: lzma)
+            window.makeRoom(for: 1)
+            let before = window.end
+            var at = input.position
+            lzma.isShort = false
+            let written = try lzma.decode(&at, input.end, isLast: true, window: &window, most: 1, isExact: true, allowsEnd: true)
+            if lzma.isShort {
+                lzma.copy(from: saved)
+                window.end = before
+                return false
+            }
+
+            if written != 0 || !lzma.sawEnd {
+                throw .Corrupt("an LZMA stream of another length than it says")
+            }
+
+            if lzma.code != 0 {
+                throw .Corrupt("an LZMA stream whose range coder does not end")
+            }
+
+            input.position = at
+        }
+
+        stage = .Finished
         return true
     }
 

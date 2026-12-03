@@ -53,6 +53,40 @@ fn aDatagramLongerThanAskedForIsCutShort() async throws {
 }
 
 @test
+fn datagramsAreReceivedIntoOneBuffer() async throws {
+    let a = try loopback()
+    let b = try loopback()
+    try await a.send([1, 2, 3], to: b.localAddress)
+    try await a.send([], to: b.localAddress)
+    try await a.send([4, 5, 6, 7, 8], to: b.localAddress)
+    var buffer = U8[>..](repeating: 0, count: 4)
+    let first = try await b.receive(into: &buffer)
+    assertEqual(first.count, 3)
+    assertEqual(buffer[0..<3].toArray(), [1, 2, 3])
+    assertEqual(first.source, a.localAddress)
+    expect(!first.isTruncated)
+    expect(first.segmentSize == none)
+    assertEqual((try await b.receive(into: &buffer)).count, 0)
+    let cut = try await b.receive(into: &buffer)
+    assertEqual(cut.count, 4)
+    assertEqual(buffer, [4, 5, 6, 7])
+    expect(cut.isTruncated)
+}
+
+@test
+fn aDatagramIsReceivedIntoPartOfABuffer() async throws {
+    let a = try loopback()
+    let b = try loopback()
+    try await a.send([9, 8], to: b.localAddress)
+    var buffer = U8[>..](repeating: 0, count: 6)
+    let got = try await b.receive(into: &buffer[2..<6])
+    assertEqual(got.count, 2)
+    assertEqual(buffer, [0, 0, 9, 8, 0, 0])
+    var empty: U8[>..] = []
+    await expectThrows(saying: "'an empty buffer' was given something the system does not take") { try await b.receive(into: &empty) }
+}
+
+@test
 fn aDatagramTooLongForOneIsRefused() async throws {
     let a = try loopback()
     let b = try loopback()
@@ -373,6 +407,25 @@ fn datagramsOfASizeAreSentAsOne(_ coalesce: Bool) async throws {
     try await sender.send([9, 9], to: receiver.localAddress, segmentSize: 1000)
     let one = try await receiver.receive()
     expect(one.bytes == [9, 9] && one.segmentSize == none && one.segments.count == 1)
+}
+
+/// Received into a buffer, datagrams that came as one say their size.
+@test
+fn datagramsCoalescedIntoABufferSayTheirSize() async throws {
+    let receiver = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let sender = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    try skip(if: (try? receiver.setCoalescing(true)) == none, "the system does not coalesce datagrams received (macOS, WebAssembly, the interpreter)")
+    try await sender.send(U8[>..](repeating: 7, count: 2500), to: receiver.localAddress, segmentSize: 1000)
+    var buffer = U8[>..](repeating: 0, count: 65535)
+    var total = 0
+    var sizes: Int[>..] = []
+    while total < 2500 {
+        let got = try await receiver.receive(into: &buffer)
+        total += got.count
+        sizes.append(got.segmentSize ?? got.count)
+    }
+
+    expect(total == 2500 && sizes.allSatisfy { $0 == 1000 || $0 == 500 })
 }
 
 @test(arguments: [(none, [5]), (2, [2, 2, 1]), (5, [5]), (1, [1, 1, 1, 1, 1])])

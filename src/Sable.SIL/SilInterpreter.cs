@@ -2770,13 +2770,13 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
             return Task(builtin.Name, operands, depth);
         }
 
-        if (builtin.Name == "bytes_net_read") {
+        if (builtin.Name is "bytes_net_read" or "bytes_net_receive") {
             var (_, _, most) = ElementsOf(((IReference)operands[0]!).Peek());
             if (most == 0) {
                 return 0L;
             }
 
-            var read = NetRead((long)operands[1]!, most);
+            var read = builtin.Name == "bytes_net_read" ? NetRead((long)operands[1]!, most) : NetReceive((long)operands[1]!, most);
             if (read is not { Length: > 0 } bytes) {
                 return 0L;
             }

@@ -188,6 +188,32 @@ public sealed partial class SilInterpreter {
         });
     }
 
+    /// <summary>A datagram of no more than so many bytes, as net_receive receives it, for it and bytes_net_receive.</summary>
+    byte[]? NetReceive(long handle, long most) {
+        if (Sandbox is not null) {
+            throw new SilTrap("a build script may not use the network");
+        }
+
+        _netStatus = 0;
+        return WithSocket<byte[]?>([handle], null, source => {
+            var buffer = new byte[Math.Clamp(most, 0, 65536)];
+            _netTruncated = false;
+            _netAddress = null;
+            int got;
+            if (source.AddressFamily == AddressFamily.Unix) {
+                got = source.Receive(buffer);
+            } else {
+                var flags = SocketFlags.None;
+                EndPoint from = new IPEndPoint(source.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0);
+                got = source.ReceiveMessageFrom(buffer, 0, buffer.Length, ref flags, ref from, out _);
+                _netTruncated = (flags & SocketFlags.Truncated) != 0;
+                _netAddress = from;
+            }
+
+            return buffer[..got];
+        });
+    }
+
     object? Net(string name, object?[] operands) {
         // A pipe to a child, or what is not a socket at all (SilInterpreter.Processes.cs).
         if (!_handleless.Contains(name) && SourceCall(name, operands, out var answer)) {
@@ -329,23 +355,7 @@ public sealed partial class SilInterpreter {
                 });
 
             case "net_receive":
-                return WithSocket<object?>(operands, null, source => {
-                    var buffer = new byte[Math.Clamp((long)operands[1]!, 0, 65536)];
-                    _netTruncated = false;
-                    _netAddress = null;
-                    int got;
-                    if (source.AddressFamily == AddressFamily.Unix) {
-                        got = source.Receive(buffer);
-                    } else {
-                        var flags = SocketFlags.None;
-                        EndPoint from = new IPEndPoint(source.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0);
-                        got = source.ReceiveMessageFrom(buffer, 0, buffer.Length, ref flags, ref from, out _);
-                        _netTruncated = (flags & SocketFlags.Truncated) != 0;
-                        _netAddress = from;
-                    }
-
-                    return ArrayOf(buffer.AsSpan(0, got));
-                });
+                return NetReceive((long)operands[0]!, (long)operands[1]!) is { } received ? ArrayOf(received) : null;
 
             case "net_name":
                 return WithSocket(operands, false, socket => {

@@ -348,6 +348,31 @@ SableArray *sable_net_receive(int64_t handle, int64_t most, const SableMetadata 
     return net_bytes(buffer, net_result(got), type);
 }
 
+// A datagram received to 'into', no more of it than 'most' bytes, how
+// many, and whom it is from, as sable_net_receive has it; or 0, with
+// net_status saying how it went. The caller has made the bytes its own to
+// write.
+int64_t sable_net_receive_into(int64_t handle, char *into, int64_t most) {
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 0, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    net_last_ecn = source->ecn;
+    net_last_segment = source->coalesce;
+    int64_t got = socket_receive(at, into, most < 0 ? 0 : most, &net_last_address, &net_last_truncated, &net_last_ecn, &net_last_segment);
+    if (got == IO_WOULD_BLOCK) {
+        io_would_block(source, 0, ticks);
+    }
+
+    io_end(source);
+    int64_t result = net_result(got);
+    return result > 0 ? result : 0;
+}
+
 // Its own address, or its peer's, kept for net_address.
 bool sable_net_name(int64_t handle, bool peer) {
     PlatformSocket at;

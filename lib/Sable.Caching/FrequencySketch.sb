@@ -1,0 +1,71 @@
+module Sable.Caching
+
+// How often each key has been asked for of late, roughly: a count-min sketch
+// of four-bit counters, four of them for each key, all halved once so many
+// have been counted that old counts should weigh less (TinyLFU's reset).
+struct FrequencySketch {
+    var table: U64[>..]
+    var mask: Int
+    var additions: Int = 0
+    var sampleSize: Int
+
+    init(capacity: Int) {
+        var width = 16
+        while width < capacity && width < (1 << 24) {
+            width *= 2
+        }
+
+        table = U64[>..](repeating: 0, count: width)
+        mask = width - 1
+        sampleSize = width * 10
+    }
+
+    // The four counters' places: a slot of the table and a nibble in it.
+    fn place(_ hash: Int, _ i: Int) -> (Int, Int) {
+        var h = U64.truncating(hash) &* 0x9E3779B97F4A7C15
+        h = h &+ U64(i) &* 0xC2B2AE3D27D4EB4F
+        h = (h ^ (h >> 31)) &* 0x94D049BB133111EB
+        h = h ^ (h >> 29)
+        let slot = Int.truncating(h >> 8) & mask
+        let nibble = Int.truncating(h & 15) * 4
+        return (slot, nibble)
+    }
+
+    fn frequency(_ hash: Int) -> Int {
+        var least = 15
+        for i in 0..<4 {
+            let (slot, nibble) = place(hash, i)
+            let count = Int.truncating((table[slot] >> U64(nibble)) & 15)
+            least = count < least ? count : least
+        }
+
+        return least
+    }
+
+    mutating fn increment(_ hash: Int) {
+        var added = false
+        for i in 0..<4 {
+            let (slot, nibble) = place(hash, i)
+            if ((table[slot] >> U64(nibble)) & 15) < 15 {
+                table[slot] = table[slot] &+ (U64(1) << U64(nibble))
+                added = true
+            }
+        }
+
+        if added {
+            additions += 1
+            if additions >= sampleSize {
+                halve()
+            }
+        }
+    }
+
+    // Every counter halved.
+    mutating fn halve() {
+        for i in 0..<table.count {
+            table[i] = (table[i] >> 1) & 0x7777777777777777
+        }
+
+        additions /= 2
+    }
+}

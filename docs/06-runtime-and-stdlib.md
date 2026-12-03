@@ -1491,6 +1491,10 @@ Sable.DependencyInjection
                     ServiceProvider, ServiceScope; Autofac's decorators,
                     @interceptable proxies, Owned, Factory, KeyedServices,
                     Meta, tagged scopes and scopes of their own registrations
+Sable.Caching       MemoryCache (capacity, LRU or W-TinyLFU, expirations,
+                    getOrCreate made once, statistics, metrics),
+                    DistributedCache, MemoryDistributedCache, HybridCache
+                    (two levels, CBOR, tags)
 Sable.Validation    Validator and Rules over key paths, FieldRules' built-in
                     and custom rules, rule sets, MessageCatalog,
                     @derive(Validatable), ValidationResult, ProblemDetails
@@ -1568,8 +1572,8 @@ Sable.Reflect       the reflection surface described above
 Each module is **core** or an **extension**, as `lib/package.sb` lists them
 (`modules: [.core("Sable.IO"), .extension("Sable.Hosting"), ...]`), the one
 list the compiler reads. The extensions are Sable.DependencyInjection,
-Hosting, Configuration, Validation, CommandLine, Serialize.Yaml, IO.Ports and
-Math.Tensors. A core module never imports an extension, directly or through
+Caching, Hosting, Configuration, Validation, CommandLine, Serialize.Yaml,
+IO.Ports and Math.Tensors. A core module never imports an extension, directly or through
 another (S3239), so a conformance joining the two lives in the extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
 
@@ -2855,6 +2859,38 @@ the collection's, as it runs. From Autofac's idioms:
 Over the fifty-service graph of `benchmarks/library/dependency-container`, the
 container takes 0.5 to 0.7 of .NET's time, and `dependency-injection`'s
 collection 2.3 times it: .NET compiles a graph's code as it runs.
+
+### Caching
+
+`Sable.Caching` (#84) is Microsoft.Extensions.Caching's three caches.
+
+- **`MemoryCache<Key, Value>`** keeps values by key, for a time
+  (`CacheEntryOptions`: `expiresAfter`, `sliding`, `size`), and as many as
+  its `capacity` holds, their sizes together. A full cache lets go of the
+  entry used least lately (`.Lru`), or, by `.WTinyLfu`, admits a new entry
+  past a small window only if a count-min sketch says it is asked for more
+  often than the one it would crowd out, so that a scan does not empty it.
+  `onEvicted` is told of each entry that leaves and why (`EvictionReason`),
+  outside the lock. `getOrCreate(key) { … }` makes what is missing once,
+  however many tasks ask at a time: they wait for one `Promise`, and what it
+  throws they all throw. Time is a `Clock`'s, so a `TestClock` expires
+  entries in a test. `statistics` are .NET's `MemoryCacheStatistics`; with a
+  `Meter`, `cache.requests` (hit, miss) and `cache.evictions` are counted.
+  A large cache is in parts, each of a share of the keys and the capacity,
+  a lock and its store in raw memory as `ConcurrentDictionary` has them.
+- **`DistributedCache`** is bytes by string keys, with the same options:
+  `MemoryDistributedCache` in the process, a network backend a package of
+  its own.
+- **`HybridCache`** reads memory, then the distributed cache, then makes,
+  once for all who ask; values are `Serializable` and go to the distributed
+  cache as CBOR (`Cbor`, Sable.Serialize), after their tags and the tags'
+  generations. `removeByTag` makes a tag's entries gone at once in memory
+  and for whoever reads the distributed cache next.
+- **`ServiceCollection`**: `addDistributedMemoryCache`, `addHybridCache`.
+
+Over `benchmarks/library/memory-cache` (four tasks, a million reads of
+8192 keys from a cache of 4096), it takes twice .NET's processor time, and a
+fiftieth of its memory.
 
 ### Validation
 

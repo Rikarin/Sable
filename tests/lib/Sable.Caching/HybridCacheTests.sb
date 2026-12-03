@@ -1,0 +1,203 @@
+module HybridCacheTests
+
+import Sable.Caching
+import Sable.Concurrency
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+// A distributed cache that counts what it is asked, over another.
+@immutable
+final class Counting: DistributedCache {
+    let inner: MemoryDistributedCache
+    let reads: Atomic<Int>
+    let writes: Atomic<Int>
+
+    init(_ inner: MemoryDistributedCache) {
+        self.inner = inner
+        reads = Atomic(0)
+        writes = Atomic(0)
+    }
+
+    async fn get(_ key: String) throws -> U8[>..]? {
+        _ = reads.add(1)
+        return try await inner.get(key)
+    }
+
+    async fn set(_ key: String, _ value: U8[>..], options: CacheEntryOptions) throws {
+        _ = writes.add(1)
+        try await inner.set(key, value, options: options)
+    }
+
+    async fn refresh(_ key: String) throws { try await inner.refresh(key) }
+    async fn remove(_ key: String) throws { try await inner.remove(key) }
+}
+
+@test
+async fn aValueIsMadeOnceAndReadFromMemoryAfter() {
+    let shared = Counting(MemoryDistributedCache())
+    let cache = HybridCache(distributed: shared)
+    let made = Atomic(0)
+    for _ in 0..<3 {
+        let value = try! await cache.getOrCreate("k") {
+            _ = made.add(1)
+            return "value"
+        }
+
+        assertEqual(value, "value")
+    }
+
+    assertEqual(made.load(), 1)
+    assertEqual(shared.writes.load(), 1)
+    assertEqual(shared.reads.load(), 1)
+}
+
+@test
+async fn anotherProcessReadsWhatOneMadeFromTheDistributedCache() {
+    let shared = MemoryDistributedCache()
+    let one = HybridCache(distributed: shared)
+    let other = HybridCache(distributed: shared)
+    let made = Atomic(0)
+    let numbers: Int[>..] = [1, 2, 3]
+    let nothing: Int[>..] = []
+    let first: Int[>..] = try! await one.getOrCreate("numbers", tags: ["n"]) {
+        _ = made.add(1)
+        return numbers
+    }
+
+    let read: Int[>..] = try! await other.getOrCreate("numbers") {
+        _ = made.add(1)
+        return nothing
+    }
+
+    assertEqual(first, numbers)
+
+    assertEqual(read, [1, 2, 3])
+    assertEqual(made.load(), 1)
+    assertEqual(other.local.get("numbers")!.tags, ["n"])
+
+    // Of another type, it is made again.
+    assertEqual(try! await HybridCache(distributed: shared).getOrCreate("numbers") { "text" }, "text")
+}
+
+@test
+async fn removingATagRemovesItsEntriesHereAndElsewhere() {
+    let shared = MemoryDistributedCache()
+    let one = HybridCache(distributed: shared)
+    let other = HybridCache(distributed: shared)
+    _ = try! await one.getOrCreate("a", tags: ["t", "u"]) { 1 }
+    _ = try! await one.getOrCreate("b", tags: ["u"]) { 2 }
+    try! await other.removeByTag("t")
+    assertEqual(try! await HybridCache(distributed: shared).getOrCreate("a") { 10 }, 10)
+    assertEqual(try! await HybridCache(distributed: shared).getOrCreate("b") { 20 }, 2)
+    try! await one.removeByTag("u")
+    assertEqual(try! await one.getOrCreate("b", tags: ["u"]) { 21 }, 21)
+    assertEqual(try! await one.getOrCreate("a") { 11 }, 10)
+    try! await one.removeByTag("u")
+    try! await other.removeByTag("u")
+    assertEqual(try! await HybridCache(distributed: shared).getOrCreate("b", tags: ["u"]) { 22 }, 22)
+}
+
+@test
+async fn aCacheWithNoDistributedOneIsInMemory() {
+    let cache = HybridCache(capacity: 10)
+    try! await cache.set("k", 5, tags: ["t"])
+    assertEqual(try! await cache.getOrCreate("k") { 0 }, 5)
+    try! await cache.removeByTag("t")
+    assertEqual(try! await cache.getOrCreate("k") { 6 }, 6)
+    try! await cache.remove("k")
+    assertEqual(try! await cache.getOrCreate("k") { 7 }, 7)
+    expect(cache.distributed == none)
+}
+
+@test
+async fn whatIsMadeIsMadeOnceForAllWhoAsk() {
+    let cache = HybridCache(distributed: MemoryDistributedCache())
+    let made = Atomic(0)
+    let gate = Promise<Int, Never>()
+    var tasks: Task<Int>[>..] = []
+    for _ in 0..<6 {
+        tasks.append(Task.spawn {
+            return try! await cache.getOrCreate("slow") {
+                _ = made.add(1)
+                return await gate.value()
+            }
+        })
+    }
+
+    await Task.settle()
+    _ = gate.succeed(9)
+    for task in tasks {
+        assertEqual(await task.value, 9)
+    }
+
+    assertEqual(made.load(), 1)
+}
+
+fn failing(_ gate: Promise<Int, Never>) async throws -> Int {
+    _ = await gate.value()
+    throw CancellationError()
+}
+
+@test
+async fn whatItMakesThrownIsThrownToAll() {
+    let cache = HybridCache()
+    let gate = Promise<Int, Never>()
+    let first = Task.spawn {
+        return (try? await cache.getOrCreate("k") { try await failing(gate) }) ?? -1
+    }
+
+    await Task.settle()
+    let second = Task.spawn {
+        return (try? await cache.getOrCreate("k") { 1 }) ?? -1
+    }
+
+    await Task.settle()
+    _ = gate.succeed(0)
+    assertEqual(await first.value, -1)
+    assertEqual(await second.value, -1)
+}
+
+@test
+async fn aWaiterOfAnotherTypeMakesItsOwn() {
+    let cache = HybridCache()
+    let gate = Promise<Int, Never>()
+    let first = Task.spawn {
+        return try! await cache.getOrCreate("k") { await gate.value() }
+    }
+
+    await Task.settle()
+    let second = Task.spawn {
+        return try! await cache.getOrCreate("k") { "text" }
+    }
+
+    await Task.settle()
+    _ = gate.succeed(1)
+    assertEqual(await first.value, 1)
+    assertEqual(await second.value, "text")
+}
+
+@test
+async fn entriesExpireInMemoryAndInTheDistributedCacheByTheirOptions() {
+    let clock = TestClock()
+    let shared = MemoryDistributedCache(clock: clock)
+    let cache = HybridCache(distributed: shared, entryOptions: CacheEntryOptions(expiresAfter: Duration.minutes(10)), localOptions: CacheEntryOptions(expiresAfter: Duration.minutes(1)), clock: clock)
+    _ = try! await cache.getOrCreate("k") { 1 }
+    _ = try! await cache.getOrCreate("short", options: CacheEntryOptions(expiresAfter: Duration.seconds(30), sliding: Duration.seconds(20))) { 1 }
+    await clock.advance(by: Duration.minutes(2))
+    expect(cache.local.get("k") == none)
+    assertEqual(try! await cache.getOrCreate("k") { 2 }, 1)
+    expect(try! await shared.get("short") == none)
+    await clock.advance(by: Duration.minutes(10))
+    assertEqual(try! await cache.getOrCreate("k") { 3 }, 3)
+}
+
+@test
+async fn bytesThatAreNotAnEntryAreMadeAgain() {
+    let shared = MemoryDistributedCache()
+    try! await shared.set("k", [1, 2, 3], options: CacheEntryOptions())
+    try! await shared.set("j", [0, 0, 0, 0, 0, 0, 0, 1, 0x80, 0, 0, 0, 0, 0, 0, 0, 99], options: CacheEntryOptions())
+    let cache = HybridCache(distributed: shared)
+    assertEqual(try! await cache.getOrCreate("k") { 4 }, 4)
+    assertEqual(try! await cache.getOrCreate("j") { 5 }, 5)
+}

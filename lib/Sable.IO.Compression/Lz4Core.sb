@@ -14,7 +14,8 @@ final class Lz4Matcher {
     let acceleration: Int
 
     /// Where each hash was last seen, as a place in the stream: an address
-    /// less the base that compress is given.
+    /// less the base that compress is given; at levels 1 and 2, its low 32
+    /// bits, how far back being the difference of those (as LZ4's own).
     let table: Block
 
     /// For each place modulo 65536, how far back the one before it with the
@@ -66,6 +67,22 @@ final class Lz4Matcher {
         return ((load32(address) &* 0x9E37_79B1) >> U32(32 - log)) unchecked as Int
     }
 
+    /// Five bytes hashed, for levels 1 and 2, as LZ4 does on 64-bit
+    /// machines: fewer of the places it finds fail to match.
+    @inline(always)
+    static unsafe fn hash5(_ address: Int) -> Int {
+        return ((load64(address) << 24) &* 889_523_592_379 >> U64(64 - Lz4Matcher.fastLog)) unchecked as Int
+    }
+
+    /// The place a slot of levels 1 and 2 holds, as an address, from 'ip'
+    /// whose place is 'here': one 4 GiB or more back seems nearer than it
+    /// is, which does no harm, as what is there is matched before it is
+    /// taken, and a distance of 1 to 65535 asked.
+    @inline(always)
+    static unsafe fn fastCandidate(_ slot: Int, _ ip: Int, _ here: U32) -> Int {
+        return ip &- ((here &- load32(slot)) unchecked as Int)
+    }
+
     /// The bytes from 'start' to 'end' remembered, as if compressed: a
     /// dictionary, which what follows them may match.
     unsafe fn prime(from start: Int, to end: Int, base: Int) {
@@ -80,8 +97,8 @@ final class Lz4Matcher {
         }
 
         var at = start
-        while at &+ 4 <= end {
-            store64((at &- base) unchecked as U64, table.address &+ 8 &* Lz4Matcher.hash4(at, Lz4Matcher.fastLog))
+        while at &+ 8 <= end {
+            store32((at &- base) unchecked as U32, table.address &+ 4 &* Lz4Matcher.hash5(at))
             at = at &+ 3
         }
     }
@@ -94,12 +111,11 @@ final class Lz4Matcher {
             return Lz4Matcher.lastLiterals(op, anchor, end)
         }
 
-        let log = Lz4Matcher.fastLog
         let table = self.table.address
         let mflimit = end &- 12
         let matchLimit = end &- 5
         var ip = start
-        store64((ip &- base) unchecked as U64, table &+ 8 &* Lz4Matcher.hash4(ip, log))
+        store32((ip &- base) unchecked as U32, table &+ 4 &* Lz4Matcher.hash5(ip))
         ip = ip &+ 1
         while true {
             // A match found, a step further each time none is.
@@ -116,10 +132,11 @@ final class Lz4Matcher {
                     return Lz4Matcher.lastLiterals(op, anchor, end)
                 }
 
-                let slot = table &+ 8 &* Lz4Matcher.hash4(ip, log)
-                candidate = (load64(slot) unchecked as Int) &+ base
-                store64((ip &- base) unchecked as U64, slot)
-                if candidate >= low && ip &- candidate <= Lz4Matcher.maxDistance && load32(candidate) == load32(ip) {
+                let slot = table &+ 4 &* Lz4Matcher.hash5(ip)
+                let here = (ip &- base) unchecked as U32
+                candidate = Lz4Matcher.fastCandidate(slot, ip, here)
+                store32(here, slot)
+                if ((ip &- candidate &- 1) unchecked as U64) < 65535 && candidate >= low && load32(candidate) == load32(ip) {
                     break
                 }
             }
@@ -139,11 +156,12 @@ final class Lz4Matcher {
                     return Lz4Matcher.lastLiterals(op, anchor, end)
                 }
 
-                store64((ip &- 2 &- base) unchecked as U64, table &+ 8 &* Lz4Matcher.hash4(ip &- 2, log))
-                let slot = table &+ 8 &* Lz4Matcher.hash4(ip, log)
-                candidate = (load64(slot) unchecked as Int) &+ base
-                store64((ip &- base) unchecked as U64, slot)
-                if !(candidate >= low && ip &- candidate <= Lz4Matcher.maxDistance && load32(candidate) == load32(ip)) {
+                store32((ip &- 2 &- base) unchecked as U32, table &+ 4 &* Lz4Matcher.hash5(ip &- 2))
+                let slot = table &+ 4 &* Lz4Matcher.hash5(ip)
+                let here = (ip &- base) unchecked as U32
+                candidate = Lz4Matcher.fastCandidate(slot, ip, here)
+                store32(here, slot)
+                if !(((ip &- candidate &- 1) unchecked as U64) < 65535 && candidate >= low && load32(candidate) == load32(ip)) {
                     break
                 }
             }
@@ -278,10 +296,15 @@ final class Lz4Matcher {
             op = Lz4Matcher.writeLength(op, literalCount &- 15)
         }
 
-        if literalCount <= 16 {
-            copy16(from: literals, to: op)
-        } else {
-            copyBytes(from: literals, to: op, literalCount)
+        // Sixteen at a time: what is read and written past them is in the
+        // room after the bytes and the block.
+        copy16(from: literals, to: op)
+        if literalCount > 16 {
+            var at = 16
+            while at < literalCount {
+                copy16(from: literals &+ at, to: op &+ at)
+                at = at &+ 16
+            }
         }
 
         op = op &+ literalCount

@@ -1337,6 +1337,19 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     text/event-stream, as an EventSource reads it). Not
                     yet: QPACK's dynamic table, HTTP/3 server push,
                     WebSocket over HTTP/3, a client's WebSocket over HTTP/2
+Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
+                    and its connections, or any HttpHandler, as a
+                    FakeHttpHandler in tests), GrpcCall (unary, a server's
+                    stream, a client's stream and both ways; its headers,
+                    trailers and status; cancelled, or ended at its
+                    deadline, which `grpc-timeout` tells the server),
+                    GrpcCallOptions (metadata, `-bin` keys as base64, gzip),
+                    GrpcClientInterceptor, GrpcStatus and GrpcStatusCode
+                    (`grpc-message` percent-encoded, rich details), the
+                    framing (GrpcFrame, GrpcFrameReader) and the health
+                    check's messages; the clients `@protobuf` generates
+                    call it. Not yet: gRPC-Web, reflection, retries by
+                    service config, load balancing, name resolution
 Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     QuicConnection with QuicStream (an AsyncReader and an
                     AsyncWriter; streams both ways or one, side by side,
@@ -1429,8 +1442,18 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     merged, packed or not, unknown fields kept) and written
                     canonically; ProtoJson, the JSON mapping with the
                     well-known types (Any, Timestamp, Duration, FieldMask,
-                    Struct, Value, ListValue, the wrappers, Empty). Not yet:
-                    code from `.proto` (#113)
+                    Struct, Value, ListValue, the wrappers, Empty);
+                    ProtoCodable, a message type's own code, which
+                    `@protobuf(file:)` (or `source:`) generates from a
+                    `.proto` file, proto2 or proto3: messages as
+                    Equatable structs (oneofs as unions, maps as
+                    dictionaries, packed fields as the syntax and
+                    `[packed]` say, unknown fields kept), enums, nested
+                    types, and a gRPC client of each service (a service
+                    protocol too with `server: true`). Not yet: imports of
+                    the well-known types' `.proto` files, groups,
+                    extensions, editions, a message holding itself not
+                    through a repeated field
 Sable.Serialize.Asn1 ASN.1 (X.690): AsnReader and AsnWriter by BER, CER
                     and DER, as .NET's, for every universal type (REAL, the
                     ISO 8601 times, RELATIVE-OID and the IRIs too), tagged
@@ -1592,6 +1615,15 @@ Sable.Web           WebApplication and its builder (a host and a server),
                     time): ControllerAction, ActionContext, ActionFilter,
                     ActionResult, AuthorizationPolicies, ResponseFormat
                     (JSON, XML), ApiVersion and ApiVersioning, conventions
+Sable.Web.Grpc      gRPC services on Sable.Web (below): GrpcService (the
+                    protocol `@protobuf(server: true)` generates a service's
+                    protocol from), `mapGrpcService`, GrpcMethod of each
+                    kind, GrpcContext (metadata, the response's headers
+                    and trailers, deadline, cancellation),
+                    GrpcRequests and GrpcResponseWriter,
+                    GrpcServerInterceptor, GrpcServiceOptions, and
+                    GrpcHealthService (grpc.health.v1's Check and Watch).
+                    Not yet: reflection, gRPC-Web
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Insecure.Md5 and Sha1; SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
@@ -1686,7 +1718,7 @@ Each module is **core** or an **extension**, as `lib/package.sb` lists them
 list the compiler reads. The extensions are Sable.DependencyInjection,
 Caching, Hosting, Configuration, Validation, CommandLine, Serialize.Yaml,
 IO.Ports, Math.Tensors, Drawing, Localization, RateLimiting, Resilience,
-Web.Server and Web. A core module never imports an extension, directly or
+Web.Server, Web, Collections.Archetypes, Audio and Web.Grpc. A core module never imports an extension, directly or
 through another (S3239), so a conformance joining the two lives in the
 extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
@@ -2917,7 +2949,7 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   with an `ActivityListener` and a `MeterListener` takes 422 ms and 672 ms
   of processor time, 1.3 KB more a request. Untraced, a request pays one
   load of each of two flags.
-- **Not yet:** OTLP over gRPC (#113).
+- **Not yet:** OTLP over gRPC (#113; Sable.Net.Grpc's client can carry it).
 
 #### Compliance
 
@@ -3688,6 +3720,17 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   given; a client that reconnects sends `Last-Event-ID`
   (`context.lastEventId`) for the handler to go on after.
   `HttpBody.serverSentEvents()` is a client's reading of them.
+- **gRPC.** `app.mapGrpcService(Greeter())` serves a type of the protocol
+  `@protobuf(file: "greeter.proto", server: true)` generates, each method at
+  "/package.Service/Method", over HTTP/2: a unary method returns its
+  response, a stream's reads `GrpcRequests` and writes to a
+  `GrpcResponseWriter`. A `GrpcStatus` thrown is the call's status (any
+  other error is `unknown`); the deadline the client sends, or the client
+  going away, cancels the method's task. The response's head is sent with
+  the first message, or with the status alone if there is none
+  (trailers-only). A request body of a stream has no minimum data rate
+  (`HttpServerRequest.minBodyDataRate`). The client is Sable.Net.Grpc's,
+  and the generated `<Service>Client` calls it.
 
 ### Middleware
 

@@ -1,0 +1,195 @@
+module Sable.Net.Grpc
+
+import Sable.IO
+import Sable.Net.Http
+import Sable.Serialize.Protobuf
+import Sable.Text
+
+/// How a call ended: its code, a message for a person, and the details a
+/// server may add (`grpc-status-details-bin`, a `google.rpc.Status`). What a
+/// failed call throws, and what a service throws to fail one.
+///
+/// ```sable
+/// let status = GrpcStatus(.notFound, "no user 7")
+/// assert(status.description() == "NOT_FOUND: no user 7")
+/// let fields = status.fields()
+/// assert(fields["grpc-status"] == "5" && fields["grpc-message"] == "no user 7")
+/// assert(GrpcStatus.of(fields: fields)! == status)
+/// ```
+@derive(Equatable, Debug)
+public struct GrpcStatus: Error {
+    public var code: GrpcStatusCode
+    public var message: String
+
+    /// A `google.rpc.Status` in protobuf's binary format, if the server
+    /// sent one; `richDetails` reads it.
+    public var details: U8[>..]
+
+    public init(_ code: GrpcStatusCode, _ message: String = "", details: U8[>..] = []) {
+        self.code = code
+        self.message = message
+        self.details = details
+    }
+
+    /// The status the trailer fields (or a trailers-only response's header
+    /// fields) give, if they give one.
+    public static fn of(fields: HttpHeaders) -> GrpcStatus? {
+        guard let text = fields["grpc-status"] else {
+            return none
+        }
+
+        guard let number = try? Int.parse(text) else {
+            return none
+        }
+
+        return GrpcStatus(GrpcStatusCode(rawValue: number), GrpcStatus.decodeMessage(fields["grpc-message"] ?? ""), details: fields.binary("grpc-status-details-bin") ?? [])
+    }
+
+    /// The trailer fields that say it: `grpc-status`, `grpc-message` and
+    /// `grpc-status-details-bin`, each only if it has something to say.
+    public fn fields() -> HttpHeaders {
+        var fields = HttpHeaders()
+        fields.add("grpc-status", "\(code.rawValue)")
+        if !message.isEmpty {
+            fields.add("grpc-message", GrpcStatus.encodeMessage(message))
+        }
+
+        if !details.isEmpty {
+            fields.addBinary("grpc-status-details-bin", details)
+        }
+
+        return fields
+    }
+
+    public fn description() -> String {
+        return message.isEmpty ? code.name : "\(code.name): \(message)"
+    }
+
+    /// The details' messages, each a `google.protobuf.Any`: its type's URL
+    /// ("type.googleapis.com/google.rpc.ErrorInfo") and its bytes. None if
+    /// the details are not a `google.rpc.Status`.
+    ///
+    /// ```sable
+    /// var entry = ProtoWriter()
+    /// entry.writeString(1, "type.googleapis.com/google.rpc.ErrorInfo")
+    /// entry.writeBytes(2, [0x0A, 0x01, 0x78])
+    /// var status = ProtoWriter()
+    /// status.writeInt32(1, 5)
+    /// status.writeBytes(3, entry.bytes)
+    /// let details = GrpcStatus(.notFound, details: status.bytes).richDetails()
+    /// assert(details.count == 1 && details[0].0 == "type.googleapis.com/google.rpc.ErrorInfo")
+    /// ```
+    public fn richDetails() -> (String, U8[>..])[>..] {
+        var found: (String, U8[>..])[>..] = []
+        var reader = ProtoReader(details)
+        do {
+            while let tag = try reader.next() {
+                if tag.field == 3 && tag.wire == .LengthDelimited {
+                    var entry = try reader.readMessage()
+                    var url = ""
+                    var value: U8[>..] = []
+                    while let inner = try entry.next() {
+                        if inner.field == 1 && inner.wire == .LengthDelimited {
+                            url = try entry.readString()
+                        } else if inner.field == 2 && inner.wire == .LengthDelimited {
+                            value = try entry.readBytes()
+                        } else {
+                            try entry.skip()
+                        }
+                    }
+
+                    found.append((url, value))
+                } else {
+                    try reader.skip()
+                }
+            }
+        } catch {
+            return []
+        }
+
+        return found
+    }
+
+    /// The message as `grpc-message` carries it: percent-encoded, but for
+    /// printable ASCII.
+    public static fn encodeMessage(_ text: String) -> String {
+        var built: U8[>..] = []
+        let hex = "0123456789ABCDEF".utf8Bytes()
+        for b in text.utf8Bytes() {
+            if b >= 0x20 && b <= 0x7E && b != 0x25 {
+                built.append(b)
+            } else {
+                built.append(0x25)
+                built.append(hex[Int(b >> 4)])
+                built.append(hex[Int(b & 15)])
+            }
+        }
+
+        return String.fromUtf8Lossy(built)
+    }
+
+    /// The message `grpc-message` carries, decoded; what is not well
+    /// percent-encoded is kept as it is.
+    public static fn decodeMessage(_ text: String) -> String {
+        let bytes = text.utf8Bytes()
+        var built: U8[>..] = []
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x25 && i + 2 < bytes.count {
+                if let high = hexValue(bytes[i + 1]) {
+                    if let low = hexValue(bytes[i + 2]) {
+                        built.append(high << 4 | low)
+                        i += 3
+                        continue
+                    }
+                }
+            }
+
+            built.append(bytes[i])
+            i += 1
+        }
+
+        return String.fromUtf8Lossy(built)
+    }
+}
+
+fn hexValue(_ b: U8) -> U8? {
+    if b >= 0x30 && b <= 0x39 {
+        return b - 0x30
+    }
+
+    if b >= 0x41 && b <= 0x46 {
+        return b - 0x41 + 10
+    }
+
+    if b >= 0x61 && b <= 0x66 {
+        return b - 0x61 + 10
+    }
+
+    return none
+}
+
+extension GrpcStatus {
+    /// The status of a call whose stream failed.
+    static fn of(_ error: IoError) -> GrpcStatus {
+        if case .Cancelled = error {
+            return GrpcStatus(.cancelled, "the call was cancelled")
+        }
+
+        return GrpcStatus(.unavailable, error.description())
+    }
+
+    /// The status of a call whose request could not be sent, or whose
+    /// response did not come.
+    static fn of(_ error: HttpError) -> GrpcStatus {
+        return match error {
+            case .Io(let io)            => GrpcStatus.of(io)
+            case .Cancelled             => GrpcStatus(.cancelled, "the call was cancelled")
+            case .Timeout(_)            => GrpcStatus(.deadlineExceeded, error.description())
+            case .Protocol(let code, _) => GrpcStatus(code == .cancel ? .cancelled : code == .refusedStream ? .unavailable : .internalError, error.description())
+            case .InvalidUrl(_)         => GrpcStatus(.invalidArgument, error.description())
+            case .InvalidRequest(_)     => GrpcStatus(.invalidArgument, error.description())
+            case _                      => GrpcStatus(.unavailable, error.description())
+        }
+    }
+}

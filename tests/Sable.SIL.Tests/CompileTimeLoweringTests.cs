@@ -169,6 +169,26 @@ public sealed class CompileTimeLoweringTests {
     }
 
     [Fact]
+    public void ACodeLoweredWithAConstantMayReadItWithoutBeingACycle() {
+        // Computing Limit makes a Box, so every method of Box is lowered
+        // with it, 'over' among them, which reads Limit: no cycle, as
+        // computing Limit does not call it.
+        var module = Lower(
+            """
+            final class Box {
+                let n: Int
+                const init(_ n: Int) { self.n = n }
+                fn over() -> Bool => n > Limit.n
+            }
+            const Limit = Box(3)
+            fn read() -> Bool => Box(5).over()
+            """
+        );
+
+        Assert.Single(module.Globals);
+    }
+
+    [Fact]
     public void ALoopThatNeverEndsStopsAtTheStepLimit() =>
         Assert.Contains("steps", Reports(ErrorCode.ERR_ConstantEvaluationFailed,
             """

@@ -86,6 +86,9 @@ public sealed partial class SilGen {
     sealed class Evaluation {
         public ConstantTable Table { get; } = new();
         public HashSet<FieldSymbol> InProgress { get; } = [];
+
+        /// <summary>Whether what is being lowered is a constant's initialiser itself, not what else is wanted with it.</summary>
+        public bool InInitialiser { get; set; }
         public HashSet<FieldSymbol> Failed { get; } = [];
         public HashSet<string> Demanded { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, FunctionSymbol> ByName { get; } = new(StringComparer.Ordinal);
@@ -205,10 +208,24 @@ public sealed partial class SilGen {
         var before = _diagnostics.Count;
         _lastLowered = model.SyntaxTree;
         var function = new SilFunction(name, new FunctionType([], SilType.Unit)) { SourceFile = model.SyntaxTree.Text.FileName };
-        new FunctionLowering(this, symbol, function, model.SyntaxTree.Text, TypeSubstitution.Empty).Lower(body);
+        var evaluation = _evaluation!;
+        var outer = evaluation.InInitialiser;
+        evaluation.InInitialiser = true;
+        try {
+            new FunctionLowering(this, symbol, function, model.SyntaxTree.Text, TypeSubstitution.Empty).Lower(body);
+        } finally {
+            evaluation.InInitialiser = outer;
+        }
+
         function.RemoveUnreachableBlocks();
         _module.Add(function);
-        LowerDemanded();
+        evaluation.InInitialiser = false;
+        try {
+            LowerDemanded();
+        } finally {
+            evaluation.InInitialiser = outer;
+        }
+
         return _diagnostics.Count == before;
     }
 
@@ -369,6 +386,14 @@ public sealed partial class SilGen {
             // that reads it too among it.
             if (FieldInitializer(field) is BoundLiteral literal) {
                 return literal;
+            }
+
+            // Being computed, and read by what else is lowered meanwhile
+            // (all that is wanted, not only what computes it): read from
+            // its global, as any later read is. An initialiser that reads
+            // it is the cycle EnsureEvaluated reports.
+            if (evaluation.InProgress.Contains(field) && !evaluation.InInitialiser) {
+                return null;
             }
 
             EnsureEvaluated(field);

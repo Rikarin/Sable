@@ -1,0 +1,224 @@
+module ProtoGeneratedTests
+
+// '@protobuf': messages generated from a `.proto` file's text, held to the
+// dynamic `ProtoMessage` of the same descriptors — what one writes, the
+// other reads — and to protobuf's rules for what is read: the last value
+// of a scalar, messages merged, packed or not, unknown fields kept.
+
+import Sable.Serialize.Protobuf
+import Sable.Testing
+
+@protobuf(source: """
+    syntax = "proto3";
+    package test.all;
+
+    enum Colour {
+      COLOUR_UNSPECIFIED = 0;
+      COLOUR_RED = 1;
+      COLOUR_DEEP_BLUE = 2;
+    }
+
+    message Inner {
+      int32 a = 1;
+      string note = 2;
+    }
+
+    message All {
+      double f_double = 1;
+      float f_float = 2;
+      int64 f_int64 = 3;
+      uint64 f_uint64 = 4;
+      int32 f_int32 = 5;
+      fixed64 f_fixed64 = 6;
+      fixed32 f_fixed32 = 7;
+      bool f_bool = 8;
+      string f_string = 9;
+      bytes f_bytes = 10;
+      uint32 f_uint32 = 11;
+      sfixed32 f_sfixed32 = 12;
+      sfixed64 f_sfixed64 = 13;
+      sint32 f_sint32 = 14;
+      sint64 f_sint64 = 15;
+      Colour colour = 16;
+      Inner inner = 17;
+      optional int32 maybe = 18;
+
+      repeated int32 r_int32 = 20;
+      repeated sint64 r_sint64 = 21 [packed = false];
+      repeated double r_double = 22;
+      repeated string r_string = 23;
+      repeated Inner r_inner = 24;
+      repeated Colour r_colour = 25;
+
+      map<string, int32> counts = 30;
+      map<int64, Inner> by_id = 31;
+
+      oneof choice {
+        string name = 40;
+        Inner detail = 41;
+        int64 number = 42;
+      }
+
+      message Nested {
+        enum Kind { KIND_ZERO = 0; KIND_MANY = 5; }
+        Kind kind = 1;
+      }
+
+      Nested nested = 50;
+      int32 default = 51;
+    }
+    """)
+enum Gen { }
+
+@protobuf(source: """
+    syntax = "proto2";
+    package test.two;
+
+    message Old {
+      optional int32 a = 1;
+      required string b = 2;
+      repeated int32 c = 3;
+      repeated int32 d = 4 [packed = true];
+    }
+    """)
+enum Two { }
+
+fn sample() -> Gen.All {
+    var all = Gen.All()
+    all.fDouble = -2.5
+    all.fFloat = 1.25
+    all.fInt64 = -9000000000
+    all.fUint64 = 18000000000000000000
+    all.fInt32 = -5
+    all.fFixed64 = 77
+    all.fFixed32 = 66
+    all.fBool = true
+    all.fString = "žluťoučký"
+    all.fBytes = [0, 1, 255]
+    all.fUint32 = 4000000000
+    all.fSfixed32 = -3
+    all.fSfixed64 = -4
+    all.fSint32 = -100
+    all.fSint64 = -200
+    all.colour = .deepBlue
+    var inner = Gen.Inner()
+    inner.a = 7
+    inner.note = "in"
+    all.inner = inner
+    all.maybe = 0
+    all.rInt32 = [1, -1, 300]
+    all.rSint64 = [-1, 2]
+    all.rDouble = [0.5]
+    all.rString = ["a", ""]
+    all.rInner = [inner, Gen.Inner()]
+    all.rColour = [.red, Gen.Colour(rawValue: 9)]
+    all.counts = ["x": 1]
+    all.byId = [5: inner]
+    all.choice = .Detail(inner)
+    var nested = Gen.All.Nested()
+    nested.kind = .many
+    all.nested = nested
+    all.`default` = 3
+    return all
+}
+
+@test
+fn aGeneratedMessageReadsBackWhatItWrites() throws {
+    let all = sample()
+    let bytes = all.serializedBytes()
+    expect(try Gen.All.parse(bytes) == all)
+}
+
+@test
+fn aGeneratedMessageAndADynamicOneAgree() throws {
+    let all = sample()
+    let dynamic = try ProtoMessage.parse(all.serializedBytes(), as: Gen.All.protoDescriptor, registry: Gen.protoRegistry())
+    expect(dynamic.unknownFields.isEmpty)
+    expect(try Gen.All.parse(dynamic.serialize()) == all)
+    expect(try Gen.All.parse(json: try all.jsonString()) == all)
+}
+
+@test
+fn anEmptyMessageWritesNothingAndAnOptionalZeroIsWritten() {
+    expect(Gen.All().serializedBytes().isEmpty)
+    var all = Gen.All()
+    all.maybe = 0
+    expect(all.serializedBytes() == [0x90, 0x01, 0x00])
+}
+
+@test
+fn unknownFieldsAreKeptAndWrittenBack() throws {
+    // Field 99, a varint 1, which Inner does not have.
+    let read = try Gen.Inner.parse([0x08, 0x02, 0x98, 0x06, 0x01])
+    expect(read.a == 2)
+    expect(read.unknownFields == [0x98, 0x06, 0x01])
+    expect(read.serializedBytes() == [0x08, 0x02, 0x98, 0x06, 0x01])
+}
+
+@test
+fn theLastScalarWinsAndMessagesMerge() throws {
+    var first = Gen.All()
+    var inner = Gen.Inner()
+    inner.a = 1
+    first.inner = inner
+    first.fInt32 = 1
+    var second = Gen.All()
+    var other = Gen.Inner()
+    other.note = "n"
+    second.inner = other
+    second.fInt32 = 2
+    var bytes = first.serializedBytes()
+    bytes.append(contentsOf: second.serializedBytes())
+    let merged = try Gen.All.parse(bytes)
+    expect(merged.fInt32 == 2)
+    expect(merged.inner!.a == 1 && merged.inner!.note == "n")
+}
+
+@test
+fn packedAndUnpackedAreBothRead() throws {
+    // r_int32 (20) unpacked: two varints; r_sint64 (21) packed.
+    let read = try Gen.All.parse([0xA0, 0x01, 0x01, 0xA0, 0x01, 0x02, 0xAA, 0x01, 0x02, 0x01, 0x04])
+    expect(read.rInt32 == [1, 2])
+    expect(read.rSint64 == [-1, 2])
+    var all = Gen.All()
+    all.rInt32 = [1, 2]
+    all.rSint64 = [3]
+    expect(all.serializedBytes() == [0xA2, 0x01, 0x02, 0x01, 0x02, 0xA8, 0x01, 0x06])
+}
+
+@test
+fn enumsKeepNumbersTheyDoNotName() {
+    expect(Gen.Colour.deepBlue.rawValue == 2)
+    expect(Gen.Colour.deepBlue.name == "COLOUR_DEEP_BLUE")
+    expect(Gen.Colour(rawValue: 9).name == none)
+    expect(Gen.Colour() == .unspecified)
+    expect(Gen.All.Nested.Kind.many.rawValue == 5)
+}
+
+@test
+fn theOneofHoldsTheLastOfItsFieldsRead() throws {
+    var first = Gen.All()
+    first.choice = .Name("x")
+    var second = Gen.All()
+    second.choice = .Number(4)
+    var bytes = first.serializedBytes()
+    bytes.append(contentsOf: second.serializedBytes())
+    expect(try Gen.All.parse(bytes).choice == Gen.All.Choice.Number(4))
+}
+
+@test
+fn proto2FieldsHavePresenceAndArePackedOnlyIfSaid() throws {
+    var old = Two.Old()
+    expect(old.a == none && old.b == none)
+    old.a = 0
+    old.b = ""
+    old.c = [1, 2]
+    old.d = [1, 2]
+    expect(old.serializedBytes() == [0x08, 0x00, 0x12, 0x00, 0x18, 0x01, 0x18, 0x02, 0x22, 0x02, 0x01, 0x02])
+    expect(try Two.Old.parse(old.serializedBytes()) == old)
+}
+
+@test
+fn aTruncatedMessageIsAnError() {
+    expectThrows(saying: "byte 1: the message ends inside a value") { _ = try Gen.Inner.parse([0x12, 0x05, 0x61]) }
+}

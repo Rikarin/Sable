@@ -1,0 +1,119 @@
+module Sable.Serialize.Protobuf
+
+/// A message type of its own: what `@protobuf` generates from a `.proto`
+/// file, a struct whose fields are the message's, written to protobuf's
+/// binary format and read from it without a descriptor. `ProtoMessage` is
+/// the same for a type known only as the program runs.
+///
+/// What it reads is what protobuf's runtimes read: a field's last value
+/// wins, and a message's are merged; numbers packed or not; fields it does
+/// not know kept as they were and written back after its own.
+///
+/// ```sable
+/// @derive(Equatable)
+/// struct Point: ProtoCodable {
+///     var x: Int = 0
+///     var unknownFields: U8[>..] = []
+///
+///     init() { }
+///
+///     static var protoDescriptor: ProtoMessageDescriptor => ProtoMessageDescriptor("geo.Point", fields: [ProtoField(number: 1, name: "x", type: .SInt64)])
+///
+///     static var protoRegistry: ProtoRegistry => ProtoRegistry()
+///
+///     fn serialize(into writer: inout ProtoWriter) {
+///         if x != 0 {
+///             writer.writeSInt64(1, x)
+///         }
+///
+///         writer.writeRaw(unknownFields)
+///     }
+///
+///     mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {
+///         while true {
+///             let start = reader.offset
+///             guard let tag = try reader.next() else {
+///                 return
+///             }
+///
+///             if tag.field == 1 && tag.wire == .Varint {
+///                 x = try reader.readSInt64()
+///             } else {
+///                 try reader.skip()
+///                 unknownFields.append(contentsOf: reader.raw(from: start))
+///             }
+///         }
+///     }
+/// }
+///
+/// var point = Point()
+/// point.x = -2
+/// assert(point.serializedBytes() == [0x08, 0x03])
+/// assert(try! Point.parse([0x08, 0x03, 0x10, 0x07]).unknownFields == [0x10, 0x07])
+/// assert(try! point.jsonString() == "{\"x\":\"-2\"}")
+/// assert(try! Point.parse(json: "{\"x\": 5}").x == 5)
+/// ```
+public protocol ProtoCodable {
+    /// A message with no field set.
+    init()
+
+    /// What its fields are, by name and number, under its full name
+    /// ("helloworld.HelloRequest"): what its JSON is written and read by.
+    static var protoDescriptor: ProtoMessageDescriptor { get }
+
+    /// The descriptors of the messages and enums its fields hold.
+    static var protoRegistry: ProtoRegistry { get }
+
+    /// Fields it read that its type does not have, as they were.
+    var unknownFields: U8[>..] { get set }
+
+    /// Its fields written to the writer, in protobuf's canonical form.
+    fn serialize(into writer: inout ProtoWriter)
+
+    /// The fields of the reader's message read into this one: scalars
+    /// replaced, repeated fields added to, messages merged.
+    mutating fn merge(from reader: inout ProtoReader) throws(ProtoError)
+}
+
+extension ProtoCodable {
+    /// The message read from protobuf's binary format.
+    public static fn parse(_ bytes: U8[>..], maximumDepth: Int = 100) throws(ProtoError) -> Self {
+        var message = Self()
+        var reader = ProtoReader(bytes, maximumDepth: maximumDepth)
+        try message.merge(from: &reader)
+        return message
+    }
+
+    /// The message in protobuf's binary format.
+    public fn serializedBytes() -> U8[>..] {
+        var writer = ProtoWriter()
+        serialize(into: &writer)
+        return writer.bytes
+    }
+
+    /// The message written as a field of another: its tag, its length,
+    /// itself.
+    public fn serialize(field: Int, into writer: inout ProtoWriter) {
+        writer.beginLengthDelimited(field)
+        serialize(into: &writer)
+        writer.endLengthDelimited()
+    }
+
+    /// The message in protobuf's JSON mapping.
+    public fn jsonString(options: ProtoJsonOptions = ProtoJsonOptions()) throws(ProtoError) -> String {
+        let message = try ProtoMessage.parse(serializedBytes(), as: Self.protoDescriptor, registry: Self.protoRegistry)
+        return try ProtoJson.write(message, options: options)
+    }
+
+    /// The message read from protobuf's JSON mapping.
+    public static fn parse(json text: String, options: ProtoJsonOptions = ProtoJsonOptions()) throws(ProtoError) -> Self {
+        let message = try ProtoJson.read(text, as: Self.protoDescriptor, registry: Self.protoRegistry, options: options)
+        return try Self.parse(message.serialize())
+    }
+
+    /// The length-delimited field just read merged into this message.
+    public mutating fn merge(field reader: inout ProtoReader) throws(ProtoError) {
+        var inner = try reader.readMessage()
+        try merge(from: &inner)
+    }
+}

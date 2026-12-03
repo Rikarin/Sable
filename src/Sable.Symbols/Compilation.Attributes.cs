@@ -598,6 +598,7 @@ public sealed partial class Compilation {
         ("Sable.DependencyInjection", ["injectable", "container", "interceptable"], ["keyed", "inject", "include", "singleton", "scoped", "transient"]),
         ("Sable.Diagnostics", ["events"], ["event"]),
         ("Sable.Localization", ["localizable"], []),
+        ("Sable.Serialize.Protobuf", ["protobuf"], []),
         ("Sable.Syntax", ["syntax"], ["base", "body", "category", "kinds", "text", "tokens", "trivia"]),
         ("Sable.Testing", ["mockable"], []),
         ("Sable.Web", ["controller"], ["allowAnonymous", "apiVersion", "authorize", "body", "consumes", "delete", "filter", "get", "header", "patch", "post", "produces", "put", "query", "route", "service"]),

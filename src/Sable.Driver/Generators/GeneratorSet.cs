@@ -162,6 +162,7 @@ public sealed class GeneratorSet {
         return names.Contains(null) ? null : [..names.OfType<string>()];
     }
 
+    /// <summary>The value of a string literal of any form, one-line, multi-line or raw, without interpolation.</summary>
     internal static string? StringValue(ExpressionSyntax expression) =>
-        expression is LiteralExpressionSyntax { Token: { Kind: SyntaxKind.StringLiteralToken, Value: string value } } ? value : null;
+        expression is LiteralExpressionSyntax { Token: { Kind: SyntaxKind.StringLiteralToken or SyntaxKind.MultilineStringLiteralToken or SyntaxKind.RawStringLiteralToken, Value: string value } } ? value : null;
 }

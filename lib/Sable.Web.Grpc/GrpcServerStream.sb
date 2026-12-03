@@ -1,0 +1,87 @@
+module Sable.Web.Grpc
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net.Grpc
+import Sable.Net.Http
+
+struct GrpcServerStreamState {
+    var started: Bool = false
+    var finished: Bool = false
+    var status: GrpcStatus? = none
+}
+
+/// A call's two streams on the server: the request's messages read, the
+/// response's written, the first of which sends the response's head.
+final class GrpcServerStream {
+    var frames: GrpcFrameReader
+    let writer: PipeWriter
+    let body: HttpBody
+    let compressed: Bool
+    let ready: Oneshot<Bool> = Oneshot<Bool>()
+    let state: Mutex<GrpcServerStreamState> = Mutex(GrpcServerStreamState())
+    let writing: AsyncMutex = AsyncMutex()
+
+    init(_ frames: GrpcFrameReader, _ writer: PipeWriter, _ body: HttpBody, compressed: Bool) {
+        self.frames = frames
+        self.writer = writer
+        self.body = body
+        self.compressed = compressed
+    }
+
+    fn receive() async throws(GrpcStatus) -> U8[>..]? {
+        return try await frames.next()
+    }
+
+    fn send(_ message: U8[:]) async throws(GrpcStatus) {
+        let first = try state.withLock { (all: inout GrpcServerStreamState) throws(GrpcStatus) -> Bool in
+            if all.finished {
+                throw all.status ?? GrpcStatus(.cancelled, "the call has ended")
+            }
+
+            let first = !all.started
+            all.started = true
+            return first
+        }
+
+        if first {
+            _ = ready.send(true)
+        }
+
+        let frame = GrpcFrame.encode(message, compressed: compressed)
+        await writing.lock()
+        do {
+            try await writer.write(frame)
+        } catch {
+            writing.unlock()
+            throw GrpcStatus(.cancelled, "the client has gone")
+        }
+
+        writing.unlock()
+    }
+
+    /// The call ended with the status: in the trailers, after the
+    /// responses, or (if none was sent) in the response's head.
+    fn finish(_ status: GrpcStatus, _ trailers: HttpHeaders) async {
+        let started = state.withLock { (all: inout GrpcServerStreamState) -> Bool in
+            all.finished = true
+            all.status = status
+            return all.started
+        }
+
+        if !started {
+            _ = ready.send(false)
+            return
+        }
+
+        var fields = trailers
+        for field in status.fields() {
+            fields.set(field.name, field.value)
+        }
+
+        body.trailers = fields
+        await writing.lock()
+        await writer.complete()
+        writing.unlock()
+    }
+}

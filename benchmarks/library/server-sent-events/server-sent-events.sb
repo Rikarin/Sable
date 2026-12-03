@@ -1,0 +1,80 @@
+module ServerSentEventsBench
+
+import Sable.Concurrency
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+import Sable.Web
+import Sable.Web.Server
+
+// Server-sent events over loopback (HTTP/1.1), a server of Sable.Web and
+// Sable.Net.Http's client in one process: a GET whose response is so many
+// events, each with an id, made as they are written, and read by the
+// client as events. What it comes to is how many were read and the bytes
+// of their data. Its .NET port is ASP.NET Core's
+// TypedResults.ServerSentEvents on Kestrel, read with HttpClient and
+// System.Net.ServerSentEvents' SseParser.
+
+/// The events 0 to count - 1, each made when it is asked for.
+struct Ticks: AsyncSequence, Sendable {
+    alias Element = ServerSentEvent
+    alias Iter = TicksIterator
+
+    let count: Int
+
+    fn makeAsyncIterator() -> TicksIterator {
+        return TicksIterator(count: count)
+    }
+}
+
+struct TicksIterator: AsyncIterator {
+    alias Element = ServerSentEvent
+
+    let count: Int
+    var at: Int = 0
+
+    mutating fn next() async -> ServerSentEvent? {
+        if at == count {
+            return none
+        }
+
+        let event = ServerSentEvent("tick number \(at)", id: "\(at)")
+        at += 1
+        return event
+    }
+}
+
+fn run(_ client: HttpClient, _ url: String) async throws -> String {
+    let response = try! await client.get(url)
+    var events = 0
+    var bytes = 0
+    for try await event in response.body.serverSentEvents() {
+        events += 1
+        bytes += event.data.utf8Count
+    }
+
+    return "\(events) \(bytes)"
+}
+
+@bench(arguments: [10000])
+fn measure(_ b: Bencher, _ count: Int) async {
+    let app = WebApplication()
+    app.get("/events") { (context: RequestContext) in
+        return TypedResults.serverSentEvents(Ticks(count: count))
+    }
+
+    let server = HttpServer(options: HttpServerOptions(endpoints: [.loopback(port: 0)]), app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
+    try! await server.start(cancellation: CancellationToken.never)
+    let stop = CancellationTokenSource()
+    let token = stop.token
+    let serving = Task.spawn { try! await server.run(cancellation: token) }
+    var connection = HttpConnectionOptions()
+    connection.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: connection)
+    let client = HttpClient(connections)
+    let url = "http://127.0.0.1:\(server.ports[0])/events"
+    b.check(await b.iterateAsync { try! await run(client, url) })
+    connections.closeConnections()
+    stop.cancel()
+    await serving.value
+}

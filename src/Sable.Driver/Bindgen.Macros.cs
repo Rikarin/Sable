@@ -147,10 +147,9 @@ public static partial class Bindgen {
     ///     macro's, and in an enum, the halves of its bits; one that is no
     ///     constant has no value, and one that is no expression is not there.
     /// </summary>
-    static Dictionary<string, Probed> Probe(List<Macro> macros, string unit, IReadOnlyList<string> arguments) {
+    static Dictionary<string, Probed> Probe(IReadOnlyList<string> names, string unit, IReadOnlyList<string> arguments) {
         var probed = new Dictionary<string, Probed>(StringComparer.Ordinal);
-        var candidates = macros.Where(static m => !IntegerLiteral().IsMatch(m.Body) && !StringLiterals().IsMatch(m.Body) && MayBeExpression(m.Body))
-            .DistinctBy(static m => m.Name).ToList();
+        var candidates = names.Distinct(StringComparer.Ordinal).ToList();
         if (candidates.Count == 0) {
             return probed;
         }
@@ -160,7 +159,7 @@ public static partial class Bindgen {
             var probe = new StringBuilder();
             probe.Append(CultureInfo.InvariantCulture, $"#include \"{Path.GetFullPath(unit).Replace('\\', '/')}\"\n");
             for (var i = 0; i < candidates.Count; i++) {
-                var name = candidates[i].Name;
+                var name = candidates[i];
                 var floating = $"_Generic(({name}), float: ({name}), double: ({name}), long double: ({name}), default: 0.0)";
                 probe.Append(CultureInfo.InvariantCulture, $"static __auto_type __sable_probe_{i} = ({name}); ");
                 probe.Append(CultureInfo.InvariantCulture, $"enum {{ __sable_probe_{i}_h = (int)(((unsigned long long)({name})) >> 32), __sable_probe_{i}_l = (int)(((unsigned long long)({name})) & 0xFFFFFFFFu), ");
@@ -191,13 +190,118 @@ public static partial class Bindgen {
                 ulong? bits = high is null || low is null
                     ? null
                     : ((ulong)(uint)int.Parse(high, CultureInfo.InvariantCulture) << 32) | (uint)int.Parse(low, CultureInfo.InvariantCulture);
-                probed[candidates[i].Name] = new(type, bits, Value("f") is { } floating ? int.Parse(floating, CultureInfo.InvariantCulture) : 0);
+                probed[candidates[i]] = new(type, bits, Value("f") is { } floating ? int.Parse(floating, CultureInfo.InvariantCulture) : 0);
             }
         } finally {
             directory.Delete(true);
         }
 
         return probed;
+    }
+
+    /// <summary>
+    ///     A macro that is a limit of a type, <c>stdint.h</c>'s, <c>limits.h</c>'s
+    ///     or <c>math.h</c>'s (<c>UINT32_MAX</c>, <c>SIZE_MAX</c>, <c>NAN</c>):
+    ///     Sable's own of the type, whose width each platform gives as C's does.
+    /// </summary>
+    static (string Type, string Value)? Limit(string body) {
+        var name = OtherName().Match(body) is { Success: true } named ? named.Groups[1].Value : null;
+        (string Type, string Member)? limit = name switch {
+            "INT8_MAX" => ("I8", "max"), "INT8_MIN" => ("I8", "min"), "UINT8_MAX" => ("U8", "max"),
+            "INT16_MAX" => ("I16", "max"), "INT16_MIN" => ("I16", "min"), "UINT16_MAX" => ("U16", "max"),
+            "INT32_MAX" => ("I32", "max"), "INT32_MIN" => ("I32", "min"), "UINT32_MAX" => ("U32", "max"),
+            "INT64_MAX" => ("I64", "max"), "INT64_MIN" => ("I64", "min"), "UINT64_MAX" => ("U64", "max"),
+            "SIZE_MAX" or "UINTPTR_MAX" => ("CSize", "max"),
+            "INTPTR_MAX" or "PTRDIFF_MAX" or "SSIZE_MAX" => ("CSignedSize", "max"), "INTPTR_MIN" or "PTRDIFF_MIN" => ("CSignedSize", "min"),
+            "SCHAR_MAX" => ("CSignedChar", "max"), "SCHAR_MIN" => ("CSignedChar", "min"), "UCHAR_MAX" => ("CUnsignedChar", "max"),
+            "SHRT_MAX" => ("CShort", "max"), "SHRT_MIN" => ("CShort", "min"), "USHRT_MAX" => ("CUnsignedShort", "max"),
+            "INT_MAX" => ("CInt", "max"), "INT_MIN" => ("CInt", "min"), "UINT_MAX" => ("CUnsignedInt", "max"),
+            "LONG_MAX" => ("CLong", "max"), "LONG_MIN" => ("CLong", "min"), "ULONG_MAX" => ("CUnsignedLong", "max"),
+            "LLONG_MAX" => ("CLongLong", "max"), "LLONG_MIN" => ("CLongLong", "min"), "ULLONG_MAX" => ("CUnsignedLongLong", "max"),
+            "NAN" => ("CFloat", "nan"), "INFINITY" or "HUGE_VALF" => ("CFloat", "infinity"), "HUGE_VAL" => ("CDouble", "infinity"),
+            "FLT_MAX" => ("CFloat", "greatestFiniteMagnitude"), "DBL_MAX" => ("CDouble", "greatestFiniteMagnitude"),
+            _ => null,
+        };
+        return limit is var (type, member) ? (type, $"{type}.{member}") : null;
+    }
+
+    [GeneratedRegex(@"^\(?\s*(-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?)[fFlL]?\s*\)?$")]
+    private static partial Regex FloatLiteral();
+
+    /// <summary>A float's constant: NaN, an infinity, or <paramref name="literal" /> written as Sable writes a float; null for another.</summary>
+    static string? FloatConstant(string type, int kind, string? literal) {
+        switch (kind) {
+            case 1:
+                return $"{type}.nan";
+            case 2 or -2:
+                return $"{(kind < 0 ? "-" : "")}{type}.infinity";
+        }
+
+        if (literal is null || FloatLiteral().Match(literal) is not { Success: true } match) {
+            return null;
+        }
+
+        // '1.f', '.5' and '1e5' are '1.0', '0.5' and '1.0e5'.
+        var text = match.Groups[1].Value;
+        var exponent = text.IndexOfAny(['e', 'E']);
+        var (mantissa, power) = exponent < 0 ? (text, "") : (text[..exponent], "e" + text[(exponent + 1)..]);
+        var negative = mantissa.StartsWith('-');
+        mantissa = negative ? mantissa[1..] : mantissa;
+        mantissa = mantissa.StartsWith('.') ? "0" + mantissa : mantissa;
+        mantissa = !mantissa.Contains('.') ? mantissa + ".0" : mantissa.EndsWith('.') ? mantissa + "0" : mantissa;
+        return (negative ? "-" : "") + mantissa + power;
+    }
+
+    /// <summary>
+    ///     A <c>static const</c> value that is not a flag: a constant of its
+    ///     type, as clang works its initialiser out; null, with why, for one
+    ///     Sable has no constant of.
+    /// </summary>
+    static (string Type, string Value)? StaticConstant(JsonObject node, Probed? probed, Context context, IReadOnlyDictionary<string, string> unbindable, out string? reason) {
+        reason = null;
+        var mapped = MapSpelling(Strip(node["type"]!["qualType"]!.GetValue<string>()), context, unbindable, 0);
+        if (mapped.Sable is not { } type) {
+            reason = $"its type is {mapped.Reason}";
+            return null;
+        }
+
+        if (type is "CFloat" or "CDouble" or "F32" or "F64") {
+            // The initialiser's literal, under the casts and the parentheses C puts around it.
+            var init = node["inner"]?.AsArray().OfType<JsonObject>().LastOrDefault();
+            while (init is not null && Kind(init) is "ImplicitCastExpr" or "ParenExpr" or "ConstantExpr") {
+                init = init["inner"]?.AsArray().OfType<JsonObject>().FirstOrDefault();
+            }
+
+            var literal = init is not null && Kind(init) is "FloatingLiteral" or "IntegerLiteral" ? init["value"]?.GetValue<string>() : null;
+            if (FloatConstant(type, probed?.Float ?? 0, literal) is { } value) {
+                return (type, value);
+            }
+
+            reason = "its value is not a float's literal";
+            return null;
+        }
+
+        if (probed?.Bits is not { } bits) {
+            reason = IsInteger(type) || type == "Bool" ? "its value is not a constant" : $"its value is a '{type}'";
+            return null;
+        }
+
+        var signed = Signed(Strip(probed.Type["desugaredQualType"]?.GetValue<string>() ?? probed.Type["qualType"]!.GetValue<string>())) ?? false;
+        var number = signed ? ((long)bits).ToString(CultureInfo.InvariantCulture) : bits.ToString(CultureInfo.InvariantCulture);
+        if (type == "Bool") {
+            return (type, bits != 0 ? "true" : "false");
+        }
+
+        if (IsInteger(type)) {
+            return (type, number);
+        }
+
+        if (context.Kinds.GetValueOrDefault(type) == Declared.Enum) {
+            return (type, $"{type}(rawValue: {number})");
+        }
+
+        reason = $"its value is a '{type}'";
+        return null;
     }
 
     /// <summary>C's integer types, as clang spells them: whether each is signed.</summary>
@@ -218,7 +322,7 @@ public static partial class Bindgen {
     ///     a reason where it is a constant Sable cannot have; null where it is
     ///     no constant at all (a function, a type, a variable).
     /// </summary>
-    static (string Type, string Value)? MacroConstant(Probed probed, Context context, IReadOnlyDictionary<string, string> unbindable, out string? reason) {
+    static (string Type, string Value)? MacroConstant(Probed probed, string body, Context context, IReadOnlyDictionary<string, string> unbindable, out string? reason) {
         reason = null;
         var named = Strip(probed.Type["qualType"]!.GetValue<string>());
         var spelled = Strip(probed.Type["desugaredQualType"]?.GetValue<string>() ?? named);
@@ -246,6 +350,17 @@ public static partial class Bindgen {
                     reason = $"it is the address {value} as a '{named}'";
                     return null;
             }
+        }
+
+        // A float: NaN, an infinity, or the literal the macro is.
+        if (spelled is "float" or "double") {
+            var type = spelled == "float" ? "CFloat" : "CDouble";
+            if (FloatConstant(type, probed.Float, body) is { } value) {
+                return (type, value);
+            }
+
+            reason = $"its value is a '{spelled}' that is not a literal";
+            return null;
         }
 
         if (Signed(spelled) is not { } signed) {

@@ -470,4 +470,94 @@ public sealed class BindgenTests {
                                """;
         Assert.Equal("false true\n103582\n3\n", CliTests.RunWithC(fixture, program, bound, "xr"));
     }
+
+    [Fact]
+    public void WebGpusStaticConstantsLimitsAndAUnionDeclaredInAField() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        // webgpu.h and wgpu.h trimmed: static consts written as expressions, macros of a type's limit, a union in a field.
+        using var fixture = new PackageFixture();
+        var bound = Bind(fixture, "gpu", """
+                                         #include <stdint.h>
+                                         #include <stddef.h>
+                                         #include <math.h>
+                                         typedef uint64_t WGPUFlags;
+                                         typedef WGPUFlags WGPUInstanceBackend;
+                                         static const WGPUInstanceBackend WGPUInstanceBackend_All = 0x0000000000000000;
+                                         static const WGPUInstanceBackend WGPUInstanceBackend_Vulkan = 1 << 0;
+                                         static const WGPUInstanceBackend WGPUInstanceBackend_Primary = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 5);
+                                         static const uint32_t WGPU_LIMIT = 4 * 1024;
+                                         static const float WGPU_HALF = 0.5f;
+                                         static const double WGPU_NOT_A_NUMBER = NAN;
+                                         static const int WGPU_NEGATIVE = -3;
+                                         #define WGPU_ARRAY_LAYER_COUNT_UNDEFINED (UINT32_MAX)
+                                         #define WGPU_DEPTH_CLEAR_VALUE_UNDEFINED (NAN)
+                                         #define WGPU_STRLEN (SIZE_MAX)
+                                         #define WGPU_WHOLE_SIZE (UINT64_MAX)
+                                         #define WGPU_TRUE (UINT32_C(1))
+                                         #define WGPU_SMALLEST (INT32_MIN)
+                                         #define WGPU_RATIO 1.5f
+                                         #define WGPU_SCALE (2.)
+                                         #define WGPU_FAR (-INFINITY)
+                                         typedef struct WGPUXlibDisplayHandle { void *display; } WGPUXlibDisplayHandle;
+                                         typedef struct WGPUNativeDisplayHandle {
+                                             uint32_t type;
+                                             union {
+                                                 WGPUXlibDisplayHandle xlib;
+                                                 uint64_t id;
+                                             } data;
+                                         } WGPUNativeDisplayHandle;
+                                         typedef struct WGPUInstanceExtras { WGPUInstanceBackend backends; WGPUNativeDisplayHandle display; } WGPUInstanceExtras;
+                                         typedef struct WithAnonymous { int kind; union { int a; float b; }; } WithAnonymous;
+                                         uint64_t inspect(WGPUInstanceExtras extras, size_t length, float clear, uint32_t layers);
+                                         """);
+        Assert.Contains("    WGPUInstanceBackend_Vulkan = 1\n    WGPUInstanceBackend_Primary = 45\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public let WGPU_LIMIT: U32 = 4096\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public let WGPU_HALF: CFloat = 0.5\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public let WGPU_NOT_A_NUMBER: CDouble = CDouble.nan\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public let WGPU_NEGATIVE: CInt = -3\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public let WGPU_ARRAY_LAYER_COUNT_UNDEFINED: U32 = U32.max\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public let WGPU_DEPTH_CLEAR_VALUE_UNDEFINED: CFloat = CFloat.nan\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public let WGPU_STRLEN: CSize = CSize.max\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public let WGPU_WHOLE_SIZE: U64 = U64.max\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public let WGPU_TRUE: Int = 1\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public let WGPU_SMALLEST: I32 = I32.min\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public let WGPU_RATIO: CFloat = 1.5\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public let WGPU_SCALE: CDouble = 2.0\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public let WGPU_FAR: CFloat = -CFloat.infinity\n", bound, StringComparison.Ordinal);
+        // The union declared in the field is a type of its own, named by the struct and the field.
+        Assert.Contains("public struct WGPUNativeDisplayHandle_data {\n    public var storage: U64[1]\n", bound, StringComparison.Ordinal);
+        Assert.Contains("    public var data: WGPUNativeDisplayHandle_data = WGPUNativeDisplayHandle_data()\n", bound, StringComparison.Ordinal);
+        Assert.Contains("public struct WGPUInstanceExtras {\n    public var backends: WGPUInstanceBackend = []\n    public var display: WGPUNativeDisplayHandle = WGPUNativeDisplayHandle()\n", bound, StringComparison.Ordinal);
+        // One with no field of its own, whose members are the struct's, is left out, and says so.
+        Assert.Contains("//   struct WithAnonymous: it has a struct or union of its own inside it that is no field's: its members are the struct's\n", bound, StringComparison.Ordinal);
+
+        fixture.Write("gpu.c", """
+                               #include "gpu.h"
+                               uint64_t inspect(WGPUInstanceExtras extras, size_t length, float clear, uint32_t layers) {
+                                   return extras.backends + extras.display.type * 10 + extras.display.data.id * 100 + (length == SIZE_MAX) * 100000
+                                          + (clear != clear) * 1000000 + (layers == UINT32_MAX) * 10000000ULL + sizeof(WGPUNativeDisplayHandle) * 100000000ULL;
+                               }
+                               """);
+        const string program = """
+                               module Main
+
+                               import Sable.Interop
+                               import Gpu
+
+                               fn main() {
+                                   var display = WGPUNativeDisplayHandle(type: 2)
+                                   display.data.id = 7
+                                   let extras = WGPUInstanceExtras(backends: [.WGPUInstanceBackend_Primary], display: display)
+                                   unsafe {
+                                       print(inspect(extras, WGPU_STRLEN, WGPU_DEPTH_CLEAR_VALUE_UNDEFINED, WGPU_ARRAY_LAYER_COUNT_UNDEFINED))
+                                   }
+                                   print("\(MemoryLayout<WGPUNativeDisplayHandle>.size) \(WGPU_LIMIT) \(WGPU_HALF) \(WGPU_NEGATIVE) \(WGPU_TRUE) \(WGPU_SMALLEST) \(WGPU_RATIO) \(WGPU_SCALE)")
+                                   print("\(WGPU_WHOLE_SIZE == U64.max) \(WGPU_NOT_A_NUMBER != WGPU_NOT_A_NUMBER) \(WGPU_FAR < 0.0)")
+                               }
+                               """;
+        Assert.Equal("1611100765\n16 4096 0.5 -3 1 -2147483648 1.5 2.0\ntrue true true\n", CliTests.RunWithC(fixture, program, bound, "gpu"));
+    }
 }

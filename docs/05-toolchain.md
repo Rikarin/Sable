@@ -327,7 +327,11 @@ through `objc_msgSend` declared of the message's C type (`objc_msgSend_stret`
 on x86-64 for a struct returned in memory). A `#define` is a constant: of an
 integer literal, of a string, of another constant's name, or of what clang
 works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`); a cast is of
-the type cast to (`EGL_CAST(EGLDisplay, 0)` a null `RawPtr<Opaque>`).
+the type cast to (`EGL_CAST(EGLDisplay, 0)` a null `RawPtr<Opaque>`), a
+limit of a type Sable's own (`UINT32_MAX` is `U32.max`, `SIZE_MAX`
+`CSize.max`, `NAN` `CFloat.nan`), and a `static const` value that is no flag
+a constant of its type. A struct or union declared in a field
+(`union { ... } data`) is a type of its own, `<Struct>_<field>`.
 `--bind-from <dir>` binds too what the headers include from a directory, so
 that an umbrella of nothing but includes (SDL's `SDL.h`) binds its library;
 `--dynamic <Table>`, for a library opened as the program runs, writes no

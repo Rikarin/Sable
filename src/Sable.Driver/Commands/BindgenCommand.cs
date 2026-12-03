@@ -30,7 +30,8 @@ public sealed class BindgenCommand : Command {
         typedef an alias of it; another enum is a struct of its integer. A typedef of a pointer
         to a struct the header never defines is a handle of its own. A #define is a constant: of
         an integer literal, of a string, or of what clang works out of it (SDL_UINT64_C(0x20)),
-        a cast of the type cast to (EGL_CAST(EGLDisplay, 0) is a null RawPtr<Opaque>). A struct starting with
+        a cast of the type cast to (EGL_CAST(EGLDisplay, 0) is a null RawPtr<Opaque>), a limit
+        Sable's own (UINT32_MAX is U32.max). A static const is a constant of its type. A struct starting with
         sType and pNext (or OpenXR's type and next) is Chainable. Each
         ...Get<Handle>ProcAddr(handle, name), or (handle, name, &function), has a
         <Handle>Dispatch table of the functions it loads. A typedef T of a pointer to a table of

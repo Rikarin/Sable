@@ -579,7 +579,8 @@ public sealed class CliTests {
         Assert.Contains("@flags\npublic enum WGPUBufferUsage: U64 {\n    WGPUBufferUsage_None = 0\n", bound, StringComparison.Ordinal);
         Assert.Contains("    WGPUBufferUsage_Huge = 9223372036854775808\n", bound, StringComparison.Ordinal);
         Assert.Contains("@flags\npublic enum TMode: U32 {\n    TMode_Read = 1\n    TMode_Write = 4\n}", bound, StringComparison.Ordinal);
-        Assert.DoesNotContain("not_flags", bound, StringComparison.Ordinal);
+        // Another 'static const' value is a constant of its type.
+        Assert.Contains("public let not_flags: CInt = 3\n", bound, StringComparison.Ordinal);
         Assert.Contains("public var usage: WGPUBufferUsage = []", bound, StringComparison.Ordinal);
         // A struct starting with the chain's header is held by a chain, its 'sType' the one its name says.
         Assert.Contains("public struct WGPUShaderSourceWGSL: Chainable {\n    public var chain: WGPUChainedStruct = WGPUChainedStruct(sType: .WGPUSType_ShaderSourceWGSL)", bound, StringComparison.Ordinal);

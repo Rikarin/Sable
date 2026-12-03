@@ -1,0 +1,127 @@
+module Sable.Audio
+
+/// The system's default input device, recorded from as a stream of float
+/// frames: WASAPI on Windows, Audio Queue Services on macOS and iOS, ALSA
+/// on Linux (libasound, loaded as the program runs). Under WASI, on
+/// Android, and in the interpreter there is none: opening one throws
+/// AudioError.Unsupported. A system that asks the user before a program may
+/// listen (macOS) may give silence until it is allowed.
+///
+/// The device's own thread puts frames into a ring the program reads from;
+/// that thread neither allocates nor locks, and what finds the ring full is
+/// dropped and counted. The system converts the device's rate and channels
+/// to those asked for.
+///
+/// ```sable
+/// do {
+///     let input = try AudioInput(sampleRate: 16000, channels: 1)
+///     let tenth = input.record(frames: 1600)
+///     assert(tenth.sampleRate == 16000 && tenth.frameCount <= 1600)
+///     input.close()
+/// } catch {
+///     // No device here, or no audio at all.
+/// }
+/// ```
+public final class AudioInput {
+    /// Frames a second.
+    public let sampleRate: Int
+
+    /// How many channels each frame has.
+    public let channels: Int
+
+    // The runtime's input; 0 once closed.
+    var handle: Int
+
+    /// Opens the default input for frames of so many channels at a rate,
+    /// with room in the ring for `bufferFrames` of them (a second unless
+    /// told).
+    public init(sampleRate: Int = 48000, channels: Int = 1, bufferFrames: Int = 0) throws(AudioError) {
+        precondition(sampleRate > 0 && channels > 0 && channels <= 8, "AudioInput: \(channels) channels at \(sampleRate)")
+        precondition(bufferFrames >= 0, "AudioInput: room for \(bufferFrames) frames")
+        let opened = audioInputOpen(sampleRate, channels, bufferFrames > 0 ? bufferFrames : sampleRate)
+        if opened == -1 {
+            throw AudioError.Unsupported("this system has no audio input this library drives")
+        } else if opened == -2 {
+            throw AudioError.NoDevice
+        } else if opened <= 0 {
+            throw AudioError.DeviceFailed("the system's status \(audioLastStatus())")
+        }
+
+        self.sampleRate = sampleRate
+        self.channels = channels
+        handle = opened
+    }
+
+    deinit {
+        close()
+    }
+
+    /// How many frames have been recorded and not yet read.
+    public var availableFrames: Int => handle == 0 ? 0 : audioInputAvailable(handle)
+
+    /// How many frames the device gave that found the ring full, ever.
+    public var droppedFrames: Int => handle == 0 ? 0 : audioInputDropped(handle)
+
+    /// Whether the device still records: false once closed, or once the
+    /// system stopped it (the device taken away).
+    public var isRecording: Bool => handle != 0 && audioRunning(handle)
+
+    /// As many recorded frames as there are and `samples` has room for,
+    /// without waiting: how many frames. The slice's count is a multiple of
+    /// the channels'.
+    public fn read(into samples: inout F32[:]) -> Int {
+        precondition(handle != 0, "AudioInput.read: the input is closed")
+        precondition(samples.count % channels == 0, "AudioInput.read: \(samples.count) samples are not frames of \(channels)")
+        if samples.count == 0 {
+            return 0
+        }
+
+        let input = handle
+        let frames = samples.count / channels
+        var got = 0
+        samples.withMutablePointer { (at: RawPtr<F32>) in
+            got = audioInputRead(input, at.address, frames)
+        }
+
+        return got
+    }
+
+    /// The next `frames` frames, waiting until they have been recorded; fewer
+    /// only where the device stops first.
+    public fn record(frames: Int) -> AudioBuffer {
+        precondition(handle != 0, "AudioInput.record: the input is closed")
+        precondition(frames >= 0, "AudioInput.record: \(frames) frames")
+        _ = audioInputWait(handle, frames)
+        var samples = F32[>..](repeating: 0, count: frames * channels)
+        let got = read(into: &samples[0..<samples.count])
+        samples.removeLast(samples.count - got * channels)
+        return AudioBuffer(samples: samples, channels: channels, sampleRate: sampleRate)
+    }
+
+    /// Stops the device, dropping what was not read. Closing again does
+    /// nothing.
+    public fn close() {
+        if handle != 0 {
+            audioOutputClose(handle)
+            handle = 0
+        }
+    }
+}
+
+@builtin("audio_input_open")
+fn audioInputOpen(_ rate: Int, _ channels: Int, _ frames: Int) -> Int
+
+@builtin("audio_input_read")
+fn audioInputRead(_ input: Int, _ samples: Int, _ frames: Int) -> Int
+
+@builtin("audio_input_available")
+fn audioInputAvailable(_ input: Int) -> Int
+
+@builtin("audio_input_dropped")
+fn audioInputDropped(_ input: Int) -> Int
+
+@builtin("audio_input_wait")
+fn audioInputWait(_ input: Int, _ frames: Int) -> Bool
+
+@builtin("audio_running")
+fn audioRunning(_ stream: Int) -> Bool

@@ -27,7 +27,8 @@ python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
-python3 -I tools/conformance/audio/run.py data/flac-test-files/subset
+python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
+python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server
 ```
 
@@ -520,3 +521,34 @@ frames, and whether the samples come back the same through a WAV file, all
 held to the STREAMINFO the script reads itself. The files of the subset over
 5 MB were not tried when the suite was written, nor the `uncommon/` and
 `faulty/` directories.
+
+`data/opus_newvectors/`, https://opus-codec.org/docs/opus_testvectors-rfc8251.tar.gz:
+the twelve test vectors of RFC 6716 with RFC 8251's outputs (BSD). Each
+`.bit` is a packet stream, each packet with the encoder's final range; the
+`.dec` and `m.dec` files are what the reference decoder made of it in stereo
+at 48 kHz, before and after RFC 8251's changes. Each vector is decoded in
+stereo and in mono: every packet's final range must match, and the output
+must score 0 or more in `opus_compare`, ported into the answer, against one of
+the two outputs. They cover CELT, SILK at 8, 12 and 16 kHz, hybrid, the
+transitions between them, redundancy and every packet framing.
+
+`--mp3 <dir>`: MP3 streams with reference decoders' outputs beside them,
+such as ISO/IEC 11172-4's compliance streams. Every stream of Layer III in
+it is decoded and held to the reference output of its name beside it, none
+more than one 16-bit step apart; a stream with no output beside it is
+skipped, saying so. Never run: at the user's choice the decoder was not
+checked against ISO's compliance streams (#517), and no other streams with
+published reference output were used.
+
+`data/vorbis-ogg/` and `data/vorbis-ref/`: Xiph's Vorbis test files and
+oggdec's 16-bit WAV decodings of them, `<name>.wav`; a chained file's WAV
+is all its streams. Each file is decoded and held to its WAV within one
+16-bit step. Not yet run: at the user's choice the decoder was not yet
+checked against them (#528).
+
+`mp3_tables.py` writes `lib/Sable.Audio/Mp3Tables.sb` from ISO's reference
+software, dist10 (http://www.mp3-tech.org/programmer/sources/dist10.tgz,
+unpacked), and checks every table against minimp3's (CC0,
+https://github.com/lieff/minimp3), failing on any difference it does not
+list as dist10's error, each printed. Both are read as text; nothing in them
+is built or run.

@@ -1,0 +1,132 @@
+module Sable.Audio
+
+/// An MP3 file: MPEG audio Layer III frames one after another, after any
+/// ID3v2 tags and before any ID3v1 tag, every frame of one rate and channel
+/// count. Free format, whose frames do not give their length, is found by
+/// where the next frame starts. A frame that only tells of the file (as
+/// LAME's and Xing's do) decodes as the silence it codes, and a CRC, where
+/// a frame has one, is checked.
+///
+/// ```sable
+/// fn decodeFile(_ bytes: U8[:]) throws(AudioError) -> AudioBuffer {
+///     let file = try Mp3File(parsing: bytes)
+///     _ = file.totalFrames
+///     return try file.decode()
+/// }
+/// ```
+public struct Mp3File {
+    /// Frames of samples a second.
+    public let sampleRate: Int
+
+    /// How many channels each frame has.
+    public let channels: Int
+
+    /// How many frames of samples the file decodes to.
+    public let totalFrames: Int
+
+    // The file, and where each MPEG frame starts and ends.
+    let bytes: U8[>..]
+    let starts: Int[>..]
+    let ends: Int[>..]
+
+    /// Finds the file's frames, checking each header.
+    public init(parsing bytes: U8[:]) throws(AudioError) {
+        self.bytes = U8[>..](bytes)
+        var at = 0
+        // ID3v2 tags: "ID3", a version, flags (a footer adds 10 bytes) and a
+        // length of four bytes of seven bits.
+        while at + 10 <= bytes.count && bytes[at] == 0x49 && bytes[at + 1] == 0x44 && bytes[at + 2] == 0x33 {
+            var length = 0
+            for i in 6..<10 {
+                length = length << 7 | Int(bytes[at + i] & 0x7F)
+            }
+
+            at += 10 + length + ((bytes[at + 5] & 0x10) != 0 ? 10 : 0)
+        }
+
+        var end = bytes.count
+        // An ID3v1 tag: "TAG" and 125 bytes, last.
+        if end - at >= 128 && bytes[end - 128] == 0x54 && bytes[end - 127] == 0x41 && bytes[end - 126] == 0x47 {
+            end -= 128
+        }
+
+        var starts: Int[>..] = []
+        var ends: Int[>..] = []
+        var first: Mp3FrameHeader? = none
+        var freeLength = 0
+        var frames = 0
+        while at < end {
+            guard let header = Mp3FrameHeader.read(bytes[at..<end]) else {
+                if end - at >= 2 && bytes[at] == 0xFF && (bytes[at + 1] & 0xE0) == 0xE0 && (bytes[at + 1] & 6) != 2 && (bytes[at + 1] & 6) != 0 {
+                    throw AudioError.Unsupported("MPEG audio of Layer I or II: only Layer III is decoded")
+                }
+
+                if starts.isEmpty {
+                    throw AudioError.Corrupt("no MPEG audio frame where the file should start")
+                }
+
+                throw AudioError.Corrupt("bytes between MPEG audio frames that are not one")
+            }
+
+            if let known = first {
+                if !known.matches(header) {
+                    throw AudioError.Unsupported("an MPEG audio stream changing its rate or channels")
+                }
+            } else {
+                first = header
+            }
+
+            var length = header.length
+            if length == 0 {
+                if freeLength == 0 {
+                    // Free format: as far as the next header of the stream.
+                    freeLength = end - at - (header.padding ? 1 : 0)
+                    var next = at + 4
+                    while next + 4 <= end {
+                        if let other = Mp3FrameHeader.read(bytes[next..<end]) {
+                            if header.matches(other) && other.bitrate == 0 {
+                                freeLength = next - at - (header.padding ? 1 : 0)
+                                break
+                            }
+                        }
+
+                        next += 1
+                    }
+                }
+
+                length = freeLength + (header.padding ? 1 : 0)
+            }
+
+            if at + length > end {
+                throw AudioError.Truncated
+            }
+
+            starts.append(at)
+            ends.append(at + length)
+            frames += header.samplesPerFrame
+            at += length
+        }
+
+        guard let header = first else {
+            throw AudioError.Corrupt("no MPEG audio frame where the file should start")
+        }
+
+        sampleRate = header.sampleRate
+        channels = header.channels
+        totalFrames = frames
+        self.starts = starts
+        self.ends = ends
+    }
+
+    /// Every frame decoded, one after another.
+    public fn decode() throws(AudioError) -> AudioBuffer {
+        var decoder = Mp3Decoder()
+        var samples: F32[>..] = []
+        samples.reserveCapacity(totalFrames * channels)
+        for i in 0..<starts.count {
+            _ = try decoder.decode(bytes[starts[i]..<ends[i]], into: &samples)
+        }
+
+        return AudioBuffer(samples: samples, channels: channels, sampleRate: sampleRate)
+    }
+}

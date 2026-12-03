@@ -1,0 +1,1208 @@
+module VorbisDecoderTests
+
+// VorbisDecoder and OggVorbisFile (Sable.Audio): streams written here, by
+// a small encoder of known spectra (floor 1 flat or sloped, residues 0, 1
+// and 2 of a lattice book, channels coupled or not, short and long blocks
+// side by side), decoded to what the specification's inverse MDCT,
+// windows and overlap make of them, worked out here directly; their
+// granule positions cutting the ends; and headers damaged one way after
+// another, each refused for what is wrong. Xiph's own vectors, held to
+// libvorbis's output, are tools/conformance/audio's.
+
+import Sable.Audio
+import Sable.Math
+import Sable.Testing
+
+// ---- Bits, the least significant first -------------------------------------------
+
+struct Bits {
+    var bytes: U8[>..] = []
+    var count = 0
+
+    mutating fn write(_ value: Int, _ bits: Int) {
+        for i in 0..<bits {
+            if count % 8 == 0 {
+                bytes.append(0)
+            }
+
+            if ((value >> i) & 1) != 0 {
+                bytes[count / 8] |= U8(1 << (count % 8))
+            }
+
+            count += 1
+        }
+    }
+
+    // A codeword, its first bit the highest.
+    mutating fn code(_ code: Int, _ length: Int) {
+        var i = length - 1
+        while i >= 0 {
+            write((code >> i) & 1, 1)
+            i -= 1
+        }
+    }
+
+    mutating fn text(_ s: String) {
+        for b in s.utf8Bytes() {
+            write(Int(b), 8)
+        }
+    }
+}
+
+fn ilog(_ x: Int) -> Int {
+    var v = 0
+    var y = x
+    while y > 0 {
+        v += 1
+        y >>= 1
+    }
+
+    return v
+}
+
+// The codewords of the lengths, as the specification assigns them.
+fn codewords(_ lengths: Int[>..]) -> Int[>..] {
+    var codes = Int[>..](repeating: 0, count: lengths.count)
+    // A tree filled from its left: each length's next free codeword.
+    var used: (Int, Int)[>..] = []
+    for (e, length) in lengths.enumerated() {
+        var candidate = 0
+        while true {
+            var clash = false
+            for (c, l) in used {
+                let shorter = l.min(other: length)
+                if (c >> (l - shorter)) == (candidate >> (length - shorter)) {
+                    clash = true
+                }
+            }
+
+            if !clash {
+                break
+            }
+
+            candidate += 1
+        }
+
+        codes[e] = candidate
+        used.append((candidate, length))
+    }
+
+    return codes
+}
+
+// ---- A stream ---------------------------------------------------------------------
+
+// The lattice book: entries of two values each from -1, 0 and 1.
+let latticeLengths: Int[>..] = [2, 3, 3, 3, 3, 4, 4, 4, 4]
+
+struct Setup {
+    var channels = 2
+    var residueType = 1
+    var coupled = false
+    var shortBits = 8
+    var longBits = 11
+    var begin = 0
+    var end = 1_048_576
+    var partitionSize = 16
+
+    // The lattice book written as its lengths' runs.
+    var orderedLattice = false
+
+    // Floor 1's points past its ends (one partition of them) and their
+    // values, coded with book 2 (a scalar book of codewords to 12 bits) or
+    // none; a master book choosing among 2 subclass books, the second none;
+    // its multiplier.
+    var floorX: Int[>..] = []
+    var floorY: Int[>..] = []
+    var floorBook = 2
+    var floorSubclasses = 0
+    var floorMultiplier = 1
+
+    // Floor 0 instead: its order, amplitude, offset and map, the lattice
+    // entries of its coefficients.
+    var floorType = 1
+    var floor0Order = 4
+    var floor0Amplitude = 40
+    var floor0Offset = 100
+    var floor0Map = 64
+    var floor0Entries: Int[>..] = [4, 2]
+
+    // A submap a channel; and what a mapping must not have.
+    var submaps = false
+    var mappingType = 0
+    var couplingSame = false
+    var mappingReserved = 0
+    var submapFloor = 0
+}
+
+// Book 2: thirteen entries of one value, codewords of 1 to 12 bits.
+let longLengths: Int[>..] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12]
+
+fn identification(_ setup: Setup, rate: Int = 44100) -> U8[>..] {
+    var bits = Bits()
+    bits.write(1, 8)
+    bits.text("vorbis")
+    bits.write(0, 32)
+    bits.write(setup.channels, 8)
+    bits.write(rate, 32)
+    bits.write(0, 32)
+    bits.write(128000, 32)
+    bits.write(0, 32)
+    bits.write(setup.shortBits, 4)
+    bits.write(setup.longBits, 4)
+    bits.write(1, 1)
+    return bits.bytes
+}
+
+fn commentHeader(_ vendor: String, _ comments: String[>..]) -> U8[>..] {
+    var bits = Bits()
+    bits.write(3, 8)
+    bits.text("vorbis")
+    bits.write(vendor.utf8Count, 32)
+    bits.text(vendor)
+    bits.write(comments.count, 32)
+    for c in comments {
+        bits.write(c.utf8Count, 32)
+        bits.text(c)
+    }
+
+    bits.write(1, 1)
+    return bits.bytes
+}
+
+// Vorbis's float: mantissa × 2^(exponent - 788).
+fn packFloat(_ mantissa: Int, _ exponent: Int) -> Int {
+    return (mantissa < 0 ? 0x8000_0000 : 0) | (exponent + 788) << 21 | (mantissa < 0 ? -mantissa : mantissa)
+}
+
+fn setupHeader(_ setup: Setup) -> U8[>..] {
+    var bits = Bits()
+    bits.write(5, 8)
+    bits.text("vorbis")
+    // Three books: 0 the classes' (one entry), 1 the lattice, 2 the long.
+    bits.write(2, 8)
+    bits.write(0x564342, 24)
+    bits.write(1, 16)
+    bits.write(1, 24)
+    bits.write(0, 1)
+    bits.write(0, 1)
+    bits.write(0, 5)
+    bits.write(0, 4)
+    bits.write(0x564342, 24)
+    bits.write(2, 16)
+    bits.write(9, 24)
+    if setup.orderedLattice {
+        // Runs: one of 2 bits, four of 3, four of 4.
+        bits.write(1, 1)
+        bits.write(1, 5)
+        bits.write(1, 4)
+        bits.write(4, 4)
+        bits.write(4, 3)
+    } else {
+        bits.write(0, 1)
+        bits.write(0, 1)
+        for l in latticeLengths {
+            bits.write(l - 1, 5)
+        }
+    }
+
+    bits.write(1, 4)
+    bits.write(packFloat(-1, 0), 32)
+    bits.write(packFloat(1, 0), 32)
+    bits.write(1, 4)
+    bits.write(0, 1)
+    for m in [0, 1, 2] as Int[>..] {
+        bits.write(m, 2)
+    }
+
+    bits.write(0x564342, 24)
+    bits.write(1, 16)
+    bits.write(longLengths.count, 24)
+    bits.write(0, 1)
+    bits.write(0, 1)
+    for l in longLengths {
+        bits.write(l - 1, 5)
+    }
+
+    bits.write(0, 4)
+
+    // No time transforms.
+    bits.write(0, 6)
+    bits.write(0, 16)
+    bits.write(0, 6)
+    if setup.floorType == 0 {
+        bits.write(0, 16)
+        bits.write(setup.floor0Order, 8)
+        bits.write(44100, 16)
+        bits.write(setup.floor0Map, 16)
+        bits.write(6, 6)
+        bits.write(setup.floor0Offset, 8)
+        bits.write(0, 4)
+        bits.write(1, 8)
+    } else {
+        // One floor 1: its two ends, at 0 and 2^12, and any points between in
+        // one partition.
+        bits.write(1, 16)
+        bits.write(setup.floorX.isEmpty ? 0 : 1, 5)
+        if !setup.floorX.isEmpty {
+            bits.write(0, 4)
+            bits.write(setup.floorX.count - 1, 3)
+            bits.write(setup.floorSubclasses, 2)
+            if setup.floorSubclasses > 0 {
+                bits.write(0, 8)
+            }
+
+            for j in 0..<(1 << setup.floorSubclasses) {
+                bits.write(j == 0 ? setup.floorBook + 1 : 0, 8)
+            }
+        }
+
+        bits.write(setup.floorMultiplier - 1, 2)
+        bits.write(12, 4)
+        for x in setup.floorX {
+            bits.write(x, 12)
+        }
+    }
+
+    // One residue.
+    bits.write(0, 6)
+    bits.write(setup.residueType, 16)
+    bits.write(setup.begin, 24)
+    bits.write(setup.end.min(other: (1 << 24) - 1), 24)
+    bits.write(setup.partitionSize - 1, 24)
+    bits.write(0, 6)
+    bits.write(0, 8)
+    bits.write(1, 3)
+    bits.write(0, 1)
+    bits.write(1, 8)
+    // One mapping.
+    bits.write(0, 6)
+    bits.write(setup.mappingType, 16)
+    if setup.submaps {
+        bits.write(1, 1)
+        bits.write(1, 4)
+    } else {
+        bits.write(0, 1)
+    }
+
+    if setup.coupled {
+        bits.write(1, 1)
+        bits.write(0, 8)
+        bits.write(0, ilog(setup.channels - 1))
+        bits.write(setup.couplingSame ? 0 : 1, ilog(setup.channels - 1))
+    } else {
+        bits.write(0, 1)
+    }
+
+    bits.write(setup.mappingReserved, 2)
+    if setup.submaps {
+        for c in 0..<setup.channels {
+            bits.write(c % 2, 4)
+        }
+    }
+
+    for _ in 0..<(setup.submaps ? 2 : 1) {
+        bits.write(0, 8)
+        bits.write(setup.submapFloor, 8)
+        bits.write(0, 8)
+    }
+
+    // Two modes: short, long.
+    bits.write(1, 6)
+    for long in [0, 1] as Int[>..] {
+        bits.write(long, 1)
+        bits.write(0, 16)
+        bits.write(0, 16)
+        bits.write(0, 8)
+    }
+
+    bits.write(1, 1)
+    return bits.bytes
+}
+
+// A block: whether long, its neighbours', each channel's floor ends (0 to
+// 255, or none for unused) and residue, -1, 0 or 1 a line, as coded.
+struct Block {
+    var long: Bool
+    var previousLong = true
+    var nextLong = true
+    var floors: (Int, Int)?[>..]
+    var residue: Int[>..][>..]
+}
+
+fn audioPacket(_ setup: Setup, _ block: Block) -> U8[>..] {
+    let codes = codewords(latticeLengths)
+    let longCodes = codewords(longLengths)
+    var bits = Bits()
+    bits.write(0, 1)
+    bits.write(block.long ? 1 : 0, 1)
+    if block.long {
+        bits.write(block.previousLong ? 1 : 0, 1)
+        bits.write(block.nextLong ? 1 : 0, 1)
+    }
+
+    for c in 0..<setup.channels {
+        if setup.floorType == 0 {
+            bits.write(block.floors[c] != none ? setup.floor0Amplitude : 0, 6)
+            if block.floors[c] != none {
+                bits.write(0, 1)
+                for e in setup.floor0Entries {
+                    bits.code(codes[e], latticeLengths[e])
+                }
+            }
+        } else if let (y0, y1) = block.floors[c] {
+            bits.write(1, 1)
+            let width = ilog([256, 128, 86, 64][setup.floorMultiplier - 1] - 1)
+            bits.write(y0, width)
+            bits.write(y1, width)
+            if !setup.floorX.isEmpty {
+                if setup.floorSubclasses > 0 {
+                    // The master book's one entry: subclass 0.
+                    bits.write(0, 1)
+                }
+
+                if setup.floorBook >= 0 {
+                    for y in setup.floorY {
+                        bits.code(longCodes[y], longLengths[y])
+                    }
+                }
+            }
+        } else {
+            bits.write(0, 1)
+        }
+    }
+
+    let n = 1 << (block.long ? setup.longBits : setup.shortBits)
+    let half = n / 2
+    var decoded = Bool[>..](repeating: false, count: setup.channels)
+    for c in 0..<setup.channels {
+        decoded[c] = block.floors[c] != none
+    }
+
+    if setup.coupled && (decoded[0] || decoded[1]) {
+        decoded[0] = true
+        decoded[1] = true
+    }
+
+    // Each submap's channels, coded one submap after another.
+    var groups: Int[>..][>..] = []
+    if setup.submaps {
+        groups = [[0], [1]]
+    } else {
+        var all: Int[>..] = []
+        for c in 0..<setup.channels {
+            all.append(c)
+        }
+
+        groups = [all]
+    }
+
+    for group in groups {
+        residuePart(setup, block, group, decoded, half, codes, &bits)
+    }
+
+    return bits.bytes
+}
+
+fn residuePart(_ setup: Setup, _ block: Block, _ group: Int[>..], _ decoded: Bool[>..], _ half: Int, _ codes: Int[>..], _ bits: inout Bits) {
+    // The vectors coded: each channel's, or for type 2 all interleaved.
+    var vectors: Int[>..][>..] = []
+    let width = group.count
+    if setup.residueType == 2 {
+        if group.contains(where: { decoded[$0] }) {
+            var v = Int[>..](repeating: 0, count: half * width)
+            for i in 0..<half {
+                for (k, c) in group.enumerated() {
+                    v[i * width + k] = block.residue[c][i]
+                }
+            }
+
+            vectors.append(v)
+        }
+    } else {
+        for c in group where decoded[c] {
+            vectors.append(block.residue[c])
+        }
+    }
+
+    let size = setup.residueType == 2 ? half * width : half
+    let begin = setup.begin.min(other: size)
+    let end = setup.end.min(other: size)
+    let partitions = (end - begin) / setup.partitionSize
+    for p in 0..<partitions {
+        for _ in vectors {
+            // The class, of a book of one entry: a bit.
+            bits.write(0, 1)
+        }
+
+        for v in vectors {
+            let at = begin + p * setup.partitionSize
+            if setup.residueType == 0 {
+                let step = setup.partitionSize / 2
+                for i in 0..<step {
+                    let e = (v[at + i] + 1) * 1 + (v[at + i + step] + 1) * 3
+                    bits.code(codes[e], latticeLengths[e])
+                }
+            } else {
+                var i = 0
+                while i < setup.partitionSize {
+                    let e = (v[at + i] + 1) + (v[at + i + 1] + 1) * 3
+                    bits.code(codes[e], latticeLengths[e])
+                    i += 2
+                }
+            }
+        }
+    }
+}
+
+// ---- What the specification makes of it -------------------------------------------
+
+// Floor 1's curve over n lines (§7.2.4): each point's value predicted
+// from its neighbours and corrected, then lines drawn between the points
+// whose values were coded.
+fn floor1Curve(_ setup: Setup, _ y0: Int, _ y1: Int, _ n: Int) -> F64[>..] {
+    let range = [256, 128, 86, 64][setup.floorMultiplier - 1]
+    var xs: Int[>..] = [0, 4096]
+    xs.append(contentsOf: setup.floorX)
+    var ys: Int[>..] = [y0, y1]
+    for j in 0..<setup.floorX.count {
+        ys.append(setup.floorBook >= 0 ? setup.floorY[j] : 0)
+    }
+
+    var finalY = ys
+    var step2 = Bool[>..](repeating: true, count: xs.count)
+    for i in 2..<xs.count {
+        var low = 0
+        var high = 1
+        for j in 0..<i {
+            if xs[j] < xs[i] && xs[j] > xs[low] {
+                low = j
+            }
+
+            if xs[j] > xs[i] && xs[j] < xs[high] {
+                high = j
+            }
+        }
+
+        let predicted = renderPoint(xs[low], finalY[low], xs[high], finalY[high], xs[i])
+        let value = ys[i]
+        let highRoom = range - predicted
+        let lowRoom = predicted
+        let room = highRoom.min(other: lowRoom) * 2
+        if value != 0 {
+            step2[low] = true
+            step2[high] = true
+            step2[i] = true
+            if value >= room {
+                finalY[i] = highRoom > lowRoom ? value - lowRoom + predicted : predicted - value + highRoom - 1
+            } else {
+                finalY[i] = (value & 1) != 0 ? predicted - (value + 1) / 2 : predicted + value / 2
+            }
+        } else {
+            step2[i] = false
+            finalY[i] = predicted
+        }
+    }
+
+    // Drawn in the order of x.
+    var order: Int[>..] = []
+    for i in 0..<xs.count {
+        order.append(i)
+    }
+
+    order.sort { xs[$0] < xs[$1] }
+    var curve = Int[>..](repeating: 0, count: n)
+    var lx = 0
+    var ly = finalY[0] * setup.floorMultiplier
+    var hx = 0
+    var hy = 0
+    for k in 1..<order.count {
+        let i = order[k]
+        if step2[i] {
+            hy = finalY[i] * setup.floorMultiplier
+            hx = xs[i]
+            drawLine(lx, ly, hx, hy, &curve)
+            lx = hx
+            ly = hy
+        }
+    }
+
+    if hx < n {
+        drawLine(hx, hy, n, hy, &curve)
+    }
+
+    var values = F64[>..](repeating: 0, count: n)
+    for i in 0..<n {
+        values[i] = inverseDb(curve[i])
+    }
+
+    return values
+}
+
+fn renderPoint(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int, _ x: Int) -> Int {
+    let dy = y1 - y0
+    let adx = x1 - x0
+    let ady = dy < 0 ? -dy : dy
+    let off = ady * (x - x0) / adx
+    return dy < 0 ? y0 - off : y0 + off
+}
+
+// render_line, its points past the curve's end left out.
+fn drawLine(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int, _ v: inout Int[>..]) {
+    let dy = y1 - y0
+    let adx = x1 - x0
+    let base = dy / adx
+    let sy = dy < 0 ? base - 1 : base + 1
+    let ady = (dy < 0 ? -dy : dy) - (base < 0 ? -base : base) * adx
+    var y = y0
+    var error = 0
+    if x0 < v.count {
+        v[x0] = y
+    }
+
+    var x = x0 + 1
+    while x < x1 {
+        error += ady
+        if error >= adx {
+            error -= adx
+            y += sy
+        } else {
+            y += base
+        }
+
+        if x < v.count {
+            v[x] = y
+        }
+
+        x += 1
+    }
+}
+
+fn bark(_ x: F64) -> F64 {
+    return 13.1 * F64.atan(0.00074 * x) + 2.24 * F64.atan(0.0000000185 * x * x) + 0.0001 * x
+}
+
+// Floor 0's curve over n lines (§6.2.3): its coefficients, the lattice
+// entries' values each added to the last vector's last, as line spectral
+// pairs over the bark scale.
+fn floor0Curve(_ setup: Setup, _ n: Int) -> F64[>..] {
+    var coefficients: F64[>..] = []
+    var last = 0.0
+    for e in setup.floor0Entries {
+        let a = F64(e % 3 - 1) + last
+        let b = F64(e / 3 - 1) + last
+        coefficients.append(a)
+        coefficients.append(b)
+        last = b
+    }
+
+    let order = setup.floor0Order
+    let mapSize = setup.floor0Map
+    var values = F64[>..](repeating: 0, count: n)
+    for i in 0..<n {
+        let map = (F64(mapSize) * bark(44100 * F64(i) / F64(2 * n)) / bark(0.5 * 44100)).floor()
+        let omega = F64.pi * map.min(other: F64(mapSize - 1)) / F64(mapSize)
+        let cosine = F64.cos(omega)
+        var p = 1.0
+        var q = 1.0
+        var j = 0
+        while j < order {
+            let a = F64.cos(coefficients[j]) - cosine
+            if j % 2 == 0 {
+                q *= 4 * a * a
+            } else {
+                p *= 4 * a * a
+            }
+
+            j += 1
+        }
+
+        if order % 2 == 1 {
+            p *= 1 - cosine * cosine
+            q *= 0.25
+        } else {
+            p *= (1 - cosine) / 2
+            q *= (1 + cosine) / 2
+        }
+
+        values[i] = F64.exp(0.11512925 * (F64(setup.floor0Amplitude) * F64(setup.floor0Offset) / (63 * (p + q).squareRoot()) - F64(setup.floor0Offset)))
+    }
+
+    return values
+}
+
+// floor1_inverse_dB_table: from 1.0649863e-07 at 0 to 1 at 255, a step
+// the same ratio.
+fn inverseDb(_ y: Int) -> F64 {
+    return 1.0649863e-07 * F64.pow(1.0 / 1.0649863e-07, F64(y) / 255)
+}
+
+// y[i] = Σ X[k] cos(2π/n (i + ½ + n/4)(k + ½)).
+fn imdct(_ x: F64[>..]) -> F64[>..] {
+    let n = 2 * x.count
+    var y = F64[>..](repeating: 0, count: n)
+    for i in 0..<n {
+        var sum: F64 = 0
+        for k in 0..<x.count {
+            sum += x[k] * F64.cos(2 * F64.pi / F64(n) * (F64(i) + 0.5 + F64(n) / 4) * (F64(k) + 0.5))
+        }
+
+        y[i] = sum
+    }
+
+    return y
+}
+
+fn windowAt(_ i: Int, n: Int, leftN: Int, rightN: Int) -> F64 {
+    let leftStart = n / 4 - leftN / 2
+    let rightStart = n * 3 / 4 - rightN / 2
+    if i < leftStart || i >= rightStart + rightN {
+        return 0
+    } else if i < leftStart + leftN {
+        let s = F64.sin((F64(i - leftStart) + 0.5) / F64(leftN) * F64.pi / 2)
+        return F64.sin(F64.pi / 2 * s * s)
+    } else if i < rightStart {
+        return 1
+    }
+
+    let s = F64.sin((F64(i - rightStart) + 0.5) / F64(rightN) * F64.pi / 2 + F64.pi / 2)
+    return F64.sin(F64.pi / 2 * s * s)
+}
+
+// The frames the blocks decode to, interleaved.
+fn expected(_ setup: Setup, _ blocks: Block[>..]) -> F64[>..] {
+    let shortN = 1 << setup.shortBits
+    var output: F64[>..] = []
+    var previous: F64[>..][>..] = []
+    var previousN = 0
+    for block in blocks {
+        let n = 1 << (block.long ? setup.longBits : setup.shortBits)
+        let half = n / 2
+        var spectra: F64[>..][>..] = []
+        for c in 0..<setup.channels {
+            var s = F64[>..](repeating: 0, count: half)
+            let size = setup.residueType == 2 ? half * setup.channels : half
+            let begin = setup.begin.min(other: size)
+            let end = begin + (setup.end.min(other: size) - begin) / setup.partitionSize * setup.partitionSize
+            for i in 0..<half {
+                let at = setup.residueType == 2 ? i * setup.channels + c : i
+                if at >= begin && at < end {
+                    s[i] = F64(block.residue[c][i])
+                }
+            }
+
+            spectra.append(s)
+        }
+
+        if setup.coupled {
+            for i in 0..<half {
+                let m = spectra[0][i]
+                let a = spectra[1][i]
+                if m > 0 {
+                    if a > 0 {
+                        spectra[1][i] = m - a
+                    } else {
+                        spectra[1][i] = m
+                        spectra[0][i] = m + a
+                    }
+                } else if a > 0 {
+                    spectra[1][i] = m + a
+                } else {
+                    spectra[1][i] = m
+                    spectra[0][i] = m - a
+                }
+            }
+        }
+
+        var blocksOut: F64[>..][>..] = []
+        for c in 0..<setup.channels {
+            if let (y0, y1) = block.floors[c] {
+                let curve = setup.floorType == 0 ? floor0Curve(setup, half) : floor1Curve(setup, y0, y1, half)
+                for i in 0..<half {
+                    spectra[c][i] *= curve[i]
+                }
+            } else {
+                for i in 0..<half {
+                    spectra[c][i] = 0
+                }
+            }
+
+            var y = imdct(spectra[c])
+            let leftN = block.long && !block.previousLong ? shortN / 2 : n / 2
+            let rightN = block.long && !block.nextLong ? shortN / 2 : n / 2
+            for i in 0..<n {
+                y[i] *= windowAt(i, n: n, leftN: leftN, rightN: rightN)
+            }
+
+            blocksOut.append(y)
+        }
+
+        if previousN > 0 {
+            let count = previousN / 4 + n / 4
+            for t in 0..<count {
+                for c in 0..<setup.channels {
+                    var v: F64 = 0
+                    if previousN / 2 + t < previousN {
+                        v = previous[c][previousN / 2 + t]
+                    }
+
+                    let q = t - previousN / 4 + n / 4
+                    if q >= 0 {
+                        v += blocksOut[c][q]
+                    }
+
+                    output.append(v)
+                }
+            }
+        }
+
+        previous = blocksOut
+        previousN = n
+    }
+
+    return output
+}
+
+// A random residue of -1, 0 and 1, from a seed.
+fn residue(_ seed: inout U64, _ count: Int) -> Int[>..] {
+    var r = Int[>..](repeating: 0, count: count)
+    for i in 0..<count {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        r[i] = Int((seed >> 40) % 3) - 1
+    }
+
+    return r
+}
+
+fn blocks(_ setup: Setup, _ shapes: (Bool, Bool, Bool)[>..], floors: ((Int, Int)?)[>..] = []) -> Block[>..] {
+    var seed: U64 = 7
+    var all: Block[>..] = []
+    for (k, (long, previousLong, nextLong)) in shapes.enumerated() {
+        let n = 1 << (long ? setup.longBits : setup.shortBits)
+        var floorList: (Int, Int)?[>..] = []
+        var residues: Int[>..][>..] = []
+        for c in 0..<setup.channels {
+            floorList.append(floors.count > 0 ? floors[(k + c) % floors.count] : (255, 255))
+            residues.append(residue(&seed, n / 2))
+        }
+
+        all.append(Block(long: long, previousLong: previousLong, nextLong: nextLong, floors: floorList, residue: residues))
+    }
+
+    return all
+}
+
+fn decoded(_ setup: Setup, _ blocks: Block[>..]) throws(AudioError) -> F32[>..] {
+    var decoder = try VorbisDecoder(identification: identification(setup), comments: commentHeader("test", []), setup: setupHeader(setup))
+    var samples: F32[>..] = []
+    for block in blocks {
+        _ = try decoder.decode(audioPacket(setup, block), into: &samples)
+    }
+
+    return samples
+}
+
+fn close(_ got: F32[>..], _ want: F64[>..]) -> Bool {
+    if got.count != want.count {
+        return false
+    }
+
+    for i in 0..<got.count {
+        if (F64(got[i]) - want[i]).abs() > 0.0005 * (1 + want[i].abs()) {
+            return false
+        }
+    }
+
+    return true
+}
+
+// ---- Decoding ----------------------------------------------------------------------
+
+@test(arguments: [0, 1, 2])
+fn aResidueOfEachTypeDecodesToItsInverseMdct(_ type: Int) throws(AudioError) {
+    var setup = Setup()
+    setup.residueType = type
+    setup.shortBits = 6
+    setup.longBits = 8
+    let all = blocks(setup, [(false, true, true), (false, true, true), (false, true, true)])
+    let got = try decoded(setup, all)
+    assertEqual(got.count, 2 * 2 * 32)
+    expect(close(got, expected(setup, all)))
+}
+
+@test
+fn shortAndLongBlocksOverlapByTheirWindows() throws(AudioError) {
+    var setup = Setup()
+    setup.shortBits = 6
+    setup.longBits = 9
+    // short, long after a short and before a long, long, long before a
+    // short, short, short.
+    let shapes: (Bool, Bool, Bool)[>..] = [(false, true, true), (true, false, true), (true, true, true), (true, true, false), (false, true, true), (false, true, true)]
+    let all = blocks(setup, shapes)
+    let got = try decoded(setup, all)
+    // 16 + 128, 128 + 128, 128 + 128, 128 + 16 and 16 + 16 frames.
+    assertEqual(got.count, 2 * 832)
+    expect(close(got, expected(setup, all)))
+}
+
+@test
+fn coupledChannelsAreUncoupled() throws(AudioError) {
+    var setup = Setup()
+    setup.coupled = true
+    setup.shortBits = 6
+    setup.longBits = 7
+    let all = blocks(setup, [(false, true, true), (true, false, false), (false, true, true)])
+    expect(close(try decoded(setup, all), expected(setup, all)))
+}
+
+@test
+fn aFloorShapesTheSpectrumAndAnUnusedOneSilencesIt() throws(AudioError) {
+    var setup = Setup()
+    setup.shortBits = 6
+    setup.longBits = 7
+    setup.residueType = 1
+    let floors: ((Int, Int)?)[>..] = [(200, 255), none, (255, 100), (180, 180)]
+    let all = blocks(setup, [(false, true, true), (false, true, true), (false, true, true), (false, true, true)], floors: floors)
+    expect(close(try decoded(setup, all), expected(setup, all)))
+}
+
+fn fourShort(_ setup: Setup, floors: ((Int, Int)?)[>..]) -> Block[>..] {
+    return blocks(setup, [(false, true, true), (false, true, true), (true, false, false), (false, true, true)], floors: floors)
+}
+
+fn smallSetup() -> Setup {
+    var setup = Setup()
+    setup.shortBits = 6
+    setup.longBits = 8
+    return setup
+}
+
+@test(arguments: [(0, 2, 1), (1, 2, 1), (0, -1, 1), (1, 2, 2)])
+fn floorOnesPointsArePredictedAndCorrected(_ subclasses: Int, _ book: Int, _ multiplier: Int) throws(AudioError) {
+    var setup = smallSetup()
+    // Out of order, past the short blocks' end; values near the top, so
+    // the room above them is small.
+    setup.floorX = [200, 30, 70, 9, 100]
+    setup.floorY = [3, 12, 0, 7, 1]
+    setup.floorSubclasses = subclasses
+    setup.floorBook = book
+    setup.floorMultiplier = multiplier
+    let top = [256, 128, 86, 64][multiplier - 1] - 6
+    let all = fourShort(setup, floors: [(top, top), none, (top - 40, top)])
+    expect(close(try decoded(setup, all), expected(setup, all)))
+}
+
+@test(arguments: [4, 3])
+fn floorZerosLineSpectralPairsShapeTheSpectrum(_ order: Int) throws(AudioError) {
+    var setup = smallSetup()
+    setup.floorType = 0
+    setup.floor0Order = order
+    let all = fourShort(setup, floors: [(0, 0), none])
+    let got = try decoded(setup, all)
+    expect(got.contains { $0 != 0 })
+    expect(close(got, expected(setup, all)))
+}
+
+@test
+fn anOrderedBookAndASubmapEachChannelDecodeAsThePlainForms() throws(AudioError) {
+    let plain = smallSetup()
+    let all = fourShort(plain, floors: [(250, 250)])
+    let want = expected(plain, all)
+    var ordered = plain
+    ordered.orderedLattice = true
+    expect(close(try decoded(ordered, all), want))
+    var submaps = plain
+    submaps.submaps = true
+    expect(close(try decoded(submaps, all), want))
+}
+
+@test
+fn mappingsAndFloorsNotToTheSpecificationAreRefused() {
+    let id = identification(Setup())
+    let comments = commentHeader("x", [])
+    var type1 = Setup()
+    type1.mappingType = 1
+    expectThrows(AudioError.Unsupported("a Vorbis mapping of a type not 0")) {
+        _ = try VorbisDecoder(identification: id, comments: comments, setup: setupHeader(type1))
+    }
+
+    var same = Setup()
+    same.coupled = true
+    same.couplingSame = true
+    expectThrows(AudioError.Corrupt("a Vorbis coupling of a channel with itself or one there is not")) {
+        _ = try VorbisDecoder(identification: id, comments: comments, setup: setupHeader(same))
+    }
+
+    var reserved = Setup()
+    reserved.mappingReserved = 1
+    expectThrows(AudioError.Corrupt("a Vorbis mapping's reserved bits set")) {
+        _ = try VorbisDecoder(identification: id, comments: comments, setup: setupHeader(reserved))
+    }
+
+    var submap = Setup()
+    submap.submapFloor = 3
+    expectThrows(AudioError.Corrupt("a Vorbis submap of a floor or residue there is not")) {
+        _ = try VorbisDecoder(identification: id, comments: comments, setup: setupHeader(submap))
+    }
+
+    var noOrder = Setup()
+    noOrder.floorType = 0
+    noOrder.floor0Order = 0
+    expectThrows(AudioError.Corrupt("a Vorbis floor 0 of no order, rate or map")) {
+        _ = try VorbisDecoder(identification: id, comments: comments, setup: setupHeader(noOrder))
+    }
+}
+
+@test
+fn onlyTheResiduesRangeIsCoded() throws(AudioError) {
+    var setup = Setup()
+    setup.shortBits = 6
+    setup.longBits = 7
+    setup.begin = 4
+    setup.end = 26
+    setup.partitionSize = 4
+    let all = blocks(setup, [(false, true, true), (false, true, true)])
+    expect(close(try decoded(setup, all), expected(setup, all)))
+}
+
+@test
+fn theHeadersAreRead() throws(AudioError) {
+    let setup = Setup()
+    let decoder = try VorbisDecoder(identification: identification(setup, rate: 22050), comments: commentHeader("Sable test", ["TITLE=tone", "ARTIST=nobody"]), setup: setupHeader(setup))
+    expect(decoder.sampleRate == 22050 && decoder.channels == 2)
+    expect(decoder.vendor == "Sable test")
+    expect(decoder.comments == ["TITLE=tone", "ARTIST=nobody"])
+}
+
+@test
+fn theFirstPacketPrimesAndPacketsNotAudioArePassedOver() throws(AudioError) {
+    var setup = Setup()
+    setup.shortBits = 6
+    var decoder = try VorbisDecoder(identification: identification(setup), comments: commentHeader("", []), setup: setupHeader(setup))
+    var samples: F32[>..] = []
+    let all = blocks(setup, [(false, true, true), (false, true, true)])
+    expect(try decoder.decode(audioPacket(setup, all[0]), into: &samples) == 0)
+    // A header again, an empty packet: nothing.
+    expect(try decoder.decode(identification(setup), into: &samples) == 0)
+    expect(try decoder.decode([], into: &samples) == 0)
+    expect(try decoder.decode(audioPacket(setup, all[1]), into: &samples) == 32)
+    decoder.reset()
+    expect(try decoder.decode(audioPacket(setup, all[1]), into: &samples) == 0)
+}
+
+@test
+fn aPacketCutShortDecodesWhatItHas() throws(AudioError) {
+    var setup = Setup()
+    setup.shortBits = 6
+    let all = blocks(setup, [(false, true, true), (false, true, true)])
+    var decoder = try VorbisDecoder(identification: identification(setup), comments: commentHeader("", []), setup: setupHeader(setup))
+    var samples: F32[>..] = []
+    _ = try decoder.decode(audioPacket(setup, all[0]), into: &samples)
+    let packet = audioPacket(setup, all[1])
+    for cut in [1, 3, packet.count / 2] as Int[>..] {
+        var copy = decoder
+        expect(try copy.decode(packet[0..<cut], into: &samples) >= 0)
+    }
+
+    expect(samples.allSatisfy { !$0.isNaN })
+}
+
+@test
+fn damagedHeadersAreRefusedForWhatIsWrong() {
+    let setup = Setup()
+    let good = setupHeader(setup)
+    let id = identification(setup)
+    let comments = commentHeader("x", [])
+    expectThrows(AudioError.Corrupt("not the Vorbis header expected")) { _ = try VorbisDecoder(identification: comments, comments: comments, setup: good) }
+    var notVorbis = id
+    notVorbis[1] = 0x56
+    expectThrows(AudioError.Corrupt("not a Vorbis header")) { _ = try VorbisDecoder(identification: notVorbis, comments: comments, setup: good) }
+    expectThrows(AudioError.Truncated) { _ = try VorbisDecoder(identification: id[0..<20], comments: comments, setup: good) }
+    var version = id
+    version[7] = 1
+    expectThrows(AudioError.Unsupported("Vorbis of version 1")) { _ = try VorbisDecoder(identification: version, comments: comments, setup: good) }
+    var noChannels = id
+    noChannels[11] = 0
+    expectThrows(AudioError.Corrupt("a Vorbis identification header out of its ranges")) { _ = try VorbisDecoder(identification: noChannels, comments: comments, setup: good) }
+    expectThrows(AudioError.Truncated) { _ = try VorbisDecoder(identification: id, comments: comments, setup: good[0..<good.count - 3]) }
+    var sync = good
+    sync[8] ^= 1
+    expectThrows(AudioError.Corrupt("a Vorbis codebook without its sync pattern")) { _ = try VorbisDecoder(identification: id, comments: comments, setup: sync) }
+    // The comments cut short end there, not the stream.
+    let cut = commentHeader("a vendor", ["A=1", "B=2"])
+    let decoder = try! VorbisDecoder(identification: id, comments: cut[0..<cut.count - 4], setup: good)
+    expect(decoder.vendor == "a vendor" && decoder.comments == ["A=1"])
+}
+
+// ---- Ogg Vorbis files ----------------------------------------------------------------
+
+fn oggCrc(_ page: U8[>..]) -> Int {
+    var crc = 0
+    for byte in page {
+        crc ^= Int(byte) << 24
+        for _ in 0..<8 {
+            crc = (crc & 0x8000_0000) != 0 ? ((crc << 1) ^ 0x04C1_1DB7) & 0xFFFF_FFFF : (crc << 1) & 0xFFFF_FFFF
+        }
+    }
+
+    return crc
+}
+
+// A page of whole packets.
+fn oggPage(_ packets: U8[>..][>..], type: Int, granule: Int, serial: Int, sequence: Int) -> U8[>..] {
+    var bytes: U8[>..] = [0x4F, 0x67, 0x67, 0x53, 0, U8(type)]
+    for i in 0..<8 {
+        bytes.append(U8((granule >> (8 * i)) & 0xFF))
+    }
+
+    for value in [serial, sequence, 0] {
+        for i in 0..<4 {
+            bytes.append(U8((value >> (8 * i)) & 0xFF))
+        }
+    }
+
+    var lacing: U8[>..] = []
+    var body: U8[>..] = []
+    for packet in packets {
+        var left = packet.count
+        while left >= 255 {
+            lacing.append(255)
+            left -= 255
+        }
+
+        lacing.append(U8(left))
+        body.append(contentsOf: packet)
+    }
+
+    bytes.append(U8(lacing.count))
+    bytes.append(contentsOf: lacing)
+    bytes.append(contentsOf: body)
+    let crc = oggCrc(bytes)
+    for i in 0..<4 {
+        bytes[22 + i] = U8((crc >> (8 * i)) & 0xFF)
+    }
+
+    return bytes
+}
+
+// A stream: its headers, then pages of the audio packets as `perPage`
+// groups them, each page's granule position given.
+fn oggStream(_ setup: Setup, rate: Int = 44100, _ audio: U8[>..][>..], perPage: Int[>..], granules: Int[>..], serial: Int) -> U8[>..] {
+    var bytes = oggPage([identification(setup, rate: rate)], type: 2, granule: 0, serial: serial, sequence: 0)
+    bytes.append(contentsOf: oggPage([commentHeader("test", ["A=b"]), setupHeader(setup)], type: 0, granule: 0, serial: serial, sequence: 1))
+    var at = 0
+    for (k, count) in perPage.enumerated() {
+        let last = k == perPage.count - 1
+        bytes.append(contentsOf: oggPage(U8[>..][>..](audio[at..<at + count]), type: last ? 4 : 0, granule: granules[k], serial: serial, sequence: 2 + k))
+        at += count
+    }
+
+    return bytes
+}
+
+fn shortSetup() -> Setup {
+    var setup = Setup()
+    setup.shortBits = 6
+    setup.longBits = 7
+    return setup
+}
+
+// Ten packets of short blocks: 32 frames each after the first's none.
+fn tenPackets(_ setup: Setup) -> U8[>..][>..] {
+    var shapes: (Bool, Bool, Bool)[>..] = []
+    for _ in 0..<10 {
+        shapes.append((false, true, true))
+    }
+
+    var packets: U8[>..][>..] = []
+    for block in blocks(setup, shapes) {
+        packets.append(audioPacket(setup, block))
+    }
+
+    return packets
+}
+
+fn directly(_ setup: Setup, _ packets: U8[>..][>..]) throws(AudioError) -> F32[>..] {
+    var decoder = try VorbisDecoder(identification: identification(setup), comments: commentHeader("test", []), setup: setupHeader(setup))
+    var samples: F32[>..] = []
+    for packet in packets {
+        _ = try decoder.decode(packet, into: &samples)
+    }
+
+    return samples
+}
+
+@test
+fn aFileIsItsPacketsDecoded() throws(AudioError) {
+    let setup = shortSetup()
+    let packets = tenPackets(setup)
+    let all = try directly(setup, packets)
+    var granules: Int[>..] = []
+    for k in 0..<10 {
+        granules.append(32 * k)
+    }
+
+    let file = try OggVorbisFile(parsing: oggStream(setup, packets, perPage: Int[>..](repeating: 1, count: 10), granules: granules, serial: 7))
+    expect(file.sampleRate == 44100 && file.channels == 2 && file.streamCount == 1)
+    expect(file.vendor == "test" && file.comments == ["A=b"])
+    let buffer = try file.decode()
+    assertEqual(buffer.frameCount, 288)
+    expect(buffer.samples == all)
+}
+
+@test
+fn theLastGranulePositionCutsTheEnd() throws(AudioError) {
+    let setup = shortSetup()
+    let packets = tenPackets(setup)
+    let all = try directly(setup, packets)
+    let file = oggStream(setup, packets, perPage: [4, 6], granules: [96, 278], serial: 7)
+    let buffer = try OggVorbisFile(parsing: file).decode()
+    assertEqual(buffer.frameCount, 278)
+    expect(buffer.samples == all[0..<2 * 278])
+}
+
+@test
+fn aFirstGranulePositionBelowWhatWasDecodedCutsTheBeginning() throws(AudioError) {
+    let setup = shortSetup()
+    let packets = tenPackets(setup)
+    let all = try directly(setup, packets)
+    // Three packets, 64 frames, on a page saying 44: the last packet's
+    // first 20 frames go.
+    let file = oggStream(setup, packets, perPage: [3, 7], granules: [44, 44 + 7 * 32], serial: 7)
+    let buffer = try OggVorbisFile(parsing: file).decode()
+    assertEqual(buffer.frameCount, 268)
+    expect(buffer.samples[0..<2 * 32] == all[0..<2 * 32])
+    expect(buffer.samples[2 * 32..<buffer.samples.count] == all[2 * 52..<all.count])
+}
+
+@test
+fn chainedStreamsAreDecodedOneAfterAnother() throws(AudioError) {
+    let setup = shortSetup()
+    let packets = tenPackets(setup)
+    let all = try directly(setup, packets)
+    var bytes = oggStream(setup, packets, perPage: [10], granules: [288], serial: 1)
+    bytes.append(contentsOf: oggStream(setup, packets, perPage: [5, 5], granules: [128, 270], serial: 2))
+    let file = try OggVorbisFile(parsing: bytes)
+    expect(file.streamCount == 2)
+    let buffer = try file.decode()
+    assertEqual(buffer.frameCount, 288 + 270)
+    expect(buffer.samples[0..<2 * 288] == all)
+    expect(buffer.samples[2 * 288..<buffer.samples.count] == all[0..<2 * 270])
+    // As libvorbis has it, the end is cut by the last packet's frames at
+    // most.
+    let short = oggStream(setup, packets, perPage: [10], granules: [200], serial: 1)
+    expect(try OggVorbisFile(parsing: short).decode().frameCount == 288 - 32)
+    var other = oggStream(setup, packets, perPage: [10], granules: [288], serial: 1)
+    other.append(contentsOf: oggStream(setup, rate: 48000, packets, perPage: [10], granules: [288], serial: 2))
+    expectThrows(AudioError.Unsupported("a chain of Vorbis streams of more than one rate or channel count")) {
+        _ = try OggVorbisFile(parsing: other).decode()
+    }
+}
+
+@test
+fn filesWithoutTheirHeadersAreRefused() {
+    let setup = shortSetup()
+    let headerOnly = oggPage([identification(setup)], type: 6, granule: 0, serial: 1, sequence: 0)
+    expectThrows(AudioError.Truncated) { _ = try OggVorbisFile(parsing: headerOnly) }
+    expectThrows(AudioError.Corrupt("no Ogg page where one should start")) { _ = try OggVorbisFile(parsing: U8[>..](repeating: 1, count: 30)) }
+}

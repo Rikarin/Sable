@@ -1,0 +1,220 @@
+module OpusDecoderTests
+
+// OpusDecoder (Sable.Audio): excerpts of RFC 6716's test vectors (opus/,
+// cut by tools/conformance/audio/opus_excerpts.py) decoded with every
+// packet's final range the encoder's, SILK alone to the reference's output
+// exactly; packets lost and concealed; the framing's limits; and damaged
+// packets refused or decoded, never more. The whole vectors, held to the
+// reference's output, are tools/conformance/audio's.
+
+import Sable.Audio
+import Sable.Crypto
+import Sable.IO
+import Sable.Testing
+
+// Where a file of the excerpts is, found from the directory the tests run
+// in, which is the repository's or one under it.
+fn excerpt(_ name: String) -> U8[>..] {
+    var up = ""
+    for _ in 0..<8 {
+        if File.exists("\(up)tests/lib/Sable.Audio/opus/celt.bit") {
+            break
+        }
+
+        up = up + "../"
+    }
+
+    return try! File.readBytes("\(up)tests/lib/Sable.Audio/opus/\(name).bit")
+}
+
+fn bigEndian(_ bytes: U8[>..], _ at: Int) -> Int {
+    return Int(bytes[at]) << 24 | Int(bytes[at + 1]) << 16 | Int(bytes[at + 2]) << 8 | Int(bytes[at + 3])
+}
+
+// The excerpt's packets, each with the encoder's final range.
+fn packets(_ name: String) -> (U8[>..], Int)[>..] {
+    let bytes = excerpt(name)
+    var all: (U8[>..], Int)[>..] = []
+    var at = 0
+    while at + 8 <= bytes.count {
+        let length = bigEndian(bytes, at)
+        all.append((U8[>..](bytes[at + 8..<at + 8 + length]), bigEndian(bytes, at + 4)))
+        at += 8 + length
+    }
+
+    return all
+}
+
+// As opus_demo writes it: 16-bit little-endian, rounded to the nearest.
+fn pcm16(_ samples: F32[>..]) -> U8[>..] {
+    var bytes = U8[>..](repeating: 0, count: 2 * samples.count)
+    for i in 0..<samples.count {
+        let v = Int((samples[i] * 32768).roundedToNearestOrEven().max(other: -32768).min(other: 32767))
+        bytes[2 * i] = U8(v & 0xFF)
+        bytes[2 * i + 1] = U8((v >> 8) & 0xFF)
+    }
+
+    return bytes
+}
+
+@test(arguments: [
+    ("celt", 48000, 2), ("celt", 16000, 1), ("silk-nb", 48000, 2), ("silk-nb", 8000, 1), ("silk-stereo", 48000, 2),
+    ("silk-stereo", 24000, 1), ("hybrid", 48000, 2), ("hybrid", 12000, 1), ("silk-to-celt", 48000, 2), ("silk-to-celt", 48000, 1),
+    ("celt-framing", 48000, 2), ("celt-framing", 8000, 2), ("silk-to-hybrid", 48000, 2), ("silk-to-hybrid", 16000, 1),
+])
+fn everyPacketEndsInTheEncodersFinalRange(_ name: String, _ rate: Int, _ channels: Int) throws(AudioError) {
+    var decoder = try OpusDecoder(sampleRate: rate, channels: channels)
+    var samples: F32[>..] = []
+    for (packet, range) in packets(name) {
+        let before = samples.count
+        let frames = try decoder.decode(packet, into: &samples)
+        expect(frames == try OpusDecoder.frameCount(of: packet, sampleRate: rate))
+        expect(samples.count - before == frames * channels)
+        expect(decoder.finalRange == range)
+    }
+
+    expect(samples.allSatisfy { $0 >= -2 && $0 <= 2 })
+}
+
+@test
+fn silkAloneIsTheReferencesOutputExactly() throws(AudioError) {
+    var decoder = try OpusDecoder()
+    var samples: F32[>..] = []
+    for (packet, _) in packets("silk-nb") {
+        _ = try decoder.decode(packet, into: &samples)
+    }
+
+    // The first 40 packets of testvector02.dec.
+    expect(samples.count == 40 * 2880 * 2)
+    expect("\(Insecure.Md5.hash(pcm16(samples)))" == "569443a7b832d25d7d21a0eefbea29bf")
+}
+
+@test(arguments: ["celt", "silk-nb", "silk-stereo", "hybrid", "silk-to-celt", "silk-to-hybrid"])
+fn packetsLostAreConcealedAndTheRestStillDecode(_ name: String) throws(AudioError) {
+    var decoder = try OpusDecoder()
+    var samples: F32[>..] = []
+    var i = 0
+    for (packet, range) in packets(name) {
+        let frames = try OpusDecoder.frameCount(of: packet)
+        if i % 4 == 2 {
+            // Lost: concealed by the size it would have had, or by an
+            // empty packet.
+            let before = samples.count
+            if i % 8 == 2 {
+                expect(decoder.conceal(frames: frames, into: &samples) == frames)
+            } else {
+                expect(try decoder.decode([], into: &samples) > 0)
+            }
+
+            expect(samples.count > before)
+        } else {
+            expect(try decoder.decode(packet, into: &samples) == frames)
+            expect(decoder.finalRange == range)
+        }
+
+        i += 1
+    }
+
+    expect(samples.allSatisfy { $0 >= -2 && $0 <= 2 })
+}
+
+@test
+fn aDecoderThatHasHadNoPacketConcealsWithSilence() throws(AudioError) {
+    var decoder = try OpusDecoder(sampleRate: 16000, channels: 1)
+    var samples: F32[>..] = [7]
+    expect(decoder.conceal(frames: 320, into: &samples) == 320)
+    expect(samples.count == 321 && samples[0] == 7)
+    expect(samples[1..<321].allSatisfy { $0 == 0 })
+    expect(decoder.conceal(frames: 0, into: &samples) == 0)
+}
+
+@test
+fn resetForgetsWhatWasDecoded() throws(AudioError) {
+    let all = packets("hybrid")
+    var fresh = try OpusDecoder()
+    var expected: F32[>..] = []
+    for (packet, _) in all[0..<10] {
+        _ = try fresh.decode(packet, into: &expected)
+    }
+
+    var decoder = try OpusDecoder()
+    var ignored: F32[>..] = []
+    for (packet, _) in all[20..<30] {
+        _ = try decoder.decode(packet, into: &ignored)
+    }
+
+    decoder.reset()
+    expect(decoder.finalRange == 0)
+    var samples: F32[>..] = []
+    for (packet, _) in all[0..<10] {
+        _ = try decoder.decode(packet, into: &samples)
+    }
+
+    expect(samples == expected)
+}
+
+@test
+fn theFramingIsReadAsRfc6716Has() throws(AudioError) {
+    // Code 0: one frame; 1: two of a size; 2: two of their own sizes; 3: a count.
+    expect(try OpusDecoder.frameCount(of: [0xFC, 0xFF]) == 960)
+    expect(try OpusDecoder.frameCount(of: [0xFD]) == 1920)
+    expect(try OpusDecoder.frameCount(of: [0xFE]) == 1920)
+    expect(try OpusDecoder.frameCount(of: [0xFF, 0x03]) == 2880)
+    expect(try OpusDecoder.frameCount(of: [0x18], sampleRate: 8000) == 480)
+    expect(try OpusDecoder.frameCount(of: [0x60], sampleRate: 16000) == 160)
+    expect(try OpusDecoder.frameCount(of: [0x80], sampleRate: 48000) == 120)
+    expect(try OpusDecoder.frameCount(of: [0xE3, 0x30]) == 48 * 120)
+    expectThrows(AudioError.Truncated) { _ = try OpusDecoder.frameCount(of: []) }
+    expectThrows(AudioError.Truncated) { _ = try OpusDecoder.frameCount(of: [0xFF]) }
+    expectThrows(AudioError.Corrupt("an Opus packet of more than 120 ms")) { _ = try OpusDecoder.frameCount(of: [0xFF, 0x07]) }
+}
+
+@test
+fn twoFramesOfOneSizeAndOfTheirOwn() throws(AudioError) {
+    var decoder = try OpusDecoder(sampleRate: 48000, channels: 1)
+    var samples: F32[>..] = []
+    // Code 1: two silent CELT frames of one byte each.
+    expect(try decoder.decode([0xFD, 0xFF, 0xFF], into: &samples) == 1920)
+    // Code 2: the first frame's size, then both.
+    expect(try decoder.decode([0xFE, 0x01, 0xFF, 0xFF], into: &samples) == 1920)
+    // Code 3: two frames of one size, padded by 2 bytes.
+    expect(try decoder.decode([0xFF, 0x42, 0x02, 0xFF, 0xFF, 0, 0], into: &samples) == 1920)
+    // Code 3 of their own sizes.
+    expect(try decoder.decode([0xFF, 0x82, 0x01, 0xFF, 0xFF], into: &samples) == 1920)
+    expect(samples.count == 4 * 1920 && samples.allSatisfy { $0 == 0 })
+}
+
+@test
+fn packetsThatBreakTheFramingAreRefused() throws(AudioError) {
+    var decoder = try OpusDecoder()
+    var samples: F32[>..] = []
+    expectThrows(AudioError.Truncated) { _ = try decoder.decode([0xFF], into: &samples) }
+    expectThrows(AudioError.Corrupt("an Opus packet of 0 frames")) { _ = try decoder.decode([0xFF, 0x00], into: &samples) }
+    expectThrows(AudioError.Corrupt("an Opus packet of 7 frames")) { _ = try decoder.decode([0xFF, 0x07], into: &samples) }
+    // Code 1's two frames must be of one size.
+    expectThrows(AudioError.Corrupt("an Opus packet of two equal frames in an odd count of bytes")) { _ = try decoder.decode([0xFD, 0xFF], into: &samples) }
+    // Code 2's first frame is longer than the packet.
+    expectThrows(AudioError.Corrupt("an Opus frame longer than its packet")) { _ = try decoder.decode([0xFE, 0x09, 0xFF], into: &samples) }
+    expect(samples.count == 0)
+}
+
+@test
+fn anUnsupportedRateOrChannelCountIsRefused() {
+    expectThrows(AudioError.Unsupported("Opus at 44100 Hz: 8000, 12000, 16000, 24000 or 48000")) { _ = try OpusDecoder(sampleRate: 44100) }
+    expectThrows(AudioError.Unsupported("Opus in 3 channels: 1 or 2")) { _ = try OpusDecoder(channels: 3) }
+}
+
+@test
+fn bytesAtRandomAreDecodedOrRefusedNeverMore() {
+    var decoder = try! OpusDecoder()
+    forAll(cases: 300) { (bytes: U8[>..]) in
+        var samples: F32[>..] = []
+        do {
+            let frames = try decoder.decode(bytes, into: &samples)
+            expect(samples.count == 2 * frames)
+            expect(samples.allSatisfy { !$0.isNaN })
+        } catch {
+            expect(samples.count == 0)
+        }
+    }
+}

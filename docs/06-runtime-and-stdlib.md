@@ -1167,9 +1167,12 @@ Sable.Collections.Archetypes
                     blocks), ColumnBlock (typed columns, versions, rows
                     moved between layouts), ColumnStore, CommandBuffer
 Sable.Audio         audio (below): WavFile, FlacFile (RFC 9639, checked
-                    by its CRCs and MD5), SampleBuffer AudioBuffer,
-                    resampling, AudioMixer, AudioOutput (WASAPI, Audio
-                    Queue Services, ALSA)
+                    by its CRCs and MD5), OpusDecoder (RFC 6716 and
+                    8251), OggOpusFile (RFC 7845), VorbisDecoder and
+                    OggVorbisFile (Vorbis I), Mp3Decoder, Mp3File and
+                    Mp3FrameHeader (MPEG audio Layer III), SampleBuffer
+                    AudioBuffer, resampling, AudioMixer, AudioOutput and
+                    AudioInput (WASAPI, Audio Queue Services, ALSA)
 Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     (UTF-8 sixteen bytes a step) and transcoded a chunk at
                     a time (OperationStatus, Utf8Decoder, Utf16Decoder);
@@ -2079,17 +2082,17 @@ module has the bytes.
 
 ### Audio
 
-`Sable.Audio` (issue #323) decodes lossless audio, mixes and resamples it,
-and plays it to the system's default device. It is an extension module, not
-a package: everything in it is the standard library's own, Sable and the
-runtime's C, with no codec library bound.
+`Sable.Audio` (issue #323) decodes lossless audio, Opus, Vorbis and MP3, mixes and
+resamples it, plays it to the system's default device and records from its
+default input. It is an extension module, not a package: everything in it is
+the standard library's own, Sable and the runtime's C, with no codec library
+bound.
 
-- **Decided: lossless here, the lossy codecs later.** The issue's owner
-  meant audio for a package binding libvorbis and libopus from C; the
-  library binds no third-party code, so this module has what needs none —
-  WAV and FLAC, the mixer, resampling and the device — and Vorbis, Opus and
-  MP3 are not decoded. Vorbis and Opus, written in Sable or bound in a
-  package of their own, are what is left of the issue; so is capture.
+- **Decided: the codecs are written in Sable.** The issue's owner meant
+  audio for a package binding libvorbis and libopus from C; the library
+  binds no third-party code, but nothing keeps it from having codecs of its
+  own: Opus is ported from RFC 6716's reference decoder, Vorbis written
+  from the Vorbis I specification and MP3 from ISO/IEC 11172-3 and 13818-3.
 - **WAV.** `WavFile(parsing:)` reads RIFF WAVE: integer PCM of 8, 16, 24 and
   32 bits and IEEE floats of 32 and 64, plain or WAVE_FORMAT_EXTENSIBLE,
   other chunks passed over, a `data` chunk longer than the file (as a
@@ -2103,6 +2106,55 @@ runtime's C, with no codec library bound.
   stream that decodes is bit-exact. The IETF CELLAR testbench's subset (54
   files, tools/conformance/audio) all decode with their MD5s matching.
   Ogg FLAC is not read; nothing is encoded but WAV.
+- **Opus.** `OpusDecoder` decodes packets (RFC 6716 with RFC 8251's
+  corrections) into floats at 8, 12, 16, 24 or 48 kHz, in one channel or
+  two whatever the packets were coded in: every framing code, SILK (in the
+  reference's fixed point: indices, pulses, LSFs to LPC, long-term and
+  short-term prediction, stereo, its resampler), CELT (in float: energies,
+  allocation, PVQ, the inverse MDCT by a mixed-radix FFT, the post-filter),
+  hybrid, the moves between them with redundant frames, and packets lost,
+  concealed by pitch or noise. `OggOpusFile(parsing:)` reads Ogg pages
+  (RFC 3533, each CRC checked) and OpusHead (RFC 7845), and decodes at
+  48 kHz less the pre-skip, cut at the last granule position, at the output
+  gain; one or two channels, the first logical stream. RFC 6716's twelve
+  test vectors (tools/conformance/audio) decode with every packet's final
+  range the encoder's, in stereo and in mono, and pass `opus_compare`
+  against RFC 8251's outputs; SILK alone matches them exactly. Nothing is
+  encoded.
+- **Vorbis.** `VorbisDecoder` reads the three headers (codebooks ordered,
+  sparse or not, of lookup types 1 and 2; floors 0 and 1; residues 0, 1 and
+  2; mappings with coupling and submaps) and decodes packets into floats,
+  the inverse MDCT by a complex FFT of a quarter of the block, short and
+  long blocks overlapped by their windows. `OggVorbisFile(parsing:)` reads
+  the pages, cuts the ends by the granule positions as libvorbis does (a
+  first page short of what was decoded loses the front of its last packet,
+  unless it is also the last; the last page cuts the end, by a packet's
+  frames at most), and decodes a chain of streams one after another, if
+  they are of one rate and channel count. Its tests hold it to the
+  specification's own formulas for streams written by a small encoder in
+  the tests; Xiph's test files are held to oggdec's decodings by
+  tools/conformance/audio when given them, and have not yet been, at the
+  user's choice (#528).
+- **MP3.** `Mp3Decoder` decodes MPEG audio Layer III frames: MPEG-1, MPEG-2
+  at half its rates and MPEG-2.5 at a quarter; one channel, stereo, dual
+  channel and joint stereo (middle and side, intensity, MPEG-2's intensity
+  scales); long, short, mixed, start and stop blocks; the bit reservoir;
+  each frame's CRC where it has one. It follows ISO's reference decoder
+  (dist10) in double precision, but takes the standard, not dist10, where
+  dist10 is known to be wrong for MPEG-2 (mixed blocks' long bands,
+  intensity stereo's illegal positions). Its tables are generated by
+  tools/conformance/audio/mp3_tables.py from dist10 and checked there
+  against minimp3's, every Huffman codeword decoded both ways; dist10 has
+  one band edge for MPEG-2 at 24 kHz that minimp3 has not (330 for 332),
+  taken as dist10's error. `Mp3File(parsing:)` passes over ID3v2 and ID3v1
+  tags, finds free format's frames by the next header, and refuses Layer I
+  and II. Its tests hold it to the filter bank's behaviour for frames
+  written by a small encoder in the tests (a line is a tone at its
+  frequency, gains and scale factors exact powers of two, joint stereo
+  its sums, the reservoir the same as data in place). It has not been
+  checked against ISO/IEC 11172-4's compliance streams, at the user's
+  choice (#517); tools/conformance/audio's `--mp3` holds any streams with
+  reference outputs beside them to those outputs.
 - **Buffers.** `SampleBuffer` is integer PCM as a lossless file holds it,
   `AudioBuffer` floats from -1 to 1, both interleaved; `toFloats()` and
   `toSamples(bitsPerSample:)` convert, rounding to even and holding to the
@@ -2125,6 +2177,11 @@ runtime's C, with no codec library bound.
   AudioToolbox loaded) and ALSA (Linux, libasound.so.2 loaded). WASI,
   Android and the interpreter have none: `AudioError.Unsupported`. A device
   test skips where the runner has no device.
+- **Input.** `AudioInput` opens the default input the same three ways, the
+  device's thread filling a ring without allocating or locking and counting
+  what found it full; `read` takes what there is, `record(frames:)` waits for
+  a stretch. A system that asks the user first (macOS) may give silence
+  until allowed.
 
 ### SIMD
 

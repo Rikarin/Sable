@@ -1,0 +1,514 @@
+module Sable.Audio
+
+/// A decoder of Opus packets (RFC 6716, with RFC 8251's corrections): SILK,
+/// CELT and hybrid frames, the moves between them, and concealment of
+/// packets lost. Samples come out as floats from -1 to 1, interleaved, at
+/// any of Opus's rates (8, 12, 16, 24 or 48 kHz) and in one or two channels,
+/// whatever the packets were coded at.
+///
+/// A packet is what one Ogg page's segment or one RTP payload carries;
+/// OggOpusFile reads them from a file. Each decoded is appended to the
+/// samples given.
+///
+/// ```sable
+/// var decoder = try! OpusDecoder(sampleRate: 48000, channels: 2)
+/// var samples: F32[>..] = []
+/// // A CELT packet of 20 ms that codes silence: its TOC, then one byte.
+/// let frames = try! decoder.decode([0xFC, 0xFF], into: &samples)
+/// assert(frames == 960 && samples.count == 1920)
+/// assert(samples.allSatisfy { $0 == 0 })
+/// ```
+public struct OpusDecoder {
+    /// Frames a second of what is decoded.
+    public let sampleRate: Int
+
+    /// How many channels each frame has.
+    public let channels: Int
+
+    var celt: OpusCelt
+    var silk: OpusSilk
+
+    // The packet being decoded: its mode (1 SILK, 2 hybrid, 3 CELT; 0
+    // before any), bandwidth (0 narrow to 4 full), samples a frame at the
+    // output's rate, and channels.
+    var mode: Int
+    var bandwidth: Int
+    var frameSize: Int
+    var streamChannels: Int
+    var previousMode: Int
+    var previousRedundancy: Bool
+
+    // Work: a frame's SILK samples, the transition's and the redundant
+    // frame's.
+    var silkSamples: I16[>..]
+    var transition: F32[>..]
+    var redundant: F32[>..]
+    var frame: F32[>..]
+
+    /// The range decoder's state after the last packet, xor that of any
+    /// redundant frame in it: what an encoder reports, to check a decoder
+    /// against.
+    public var finalRange: Int
+
+    /// A decoder for frames at `sampleRate` of `channels`.
+    public init(sampleRate: Int = 48000, channels: Int = 2) throws(AudioError) {
+        if sampleRate != 48000 && sampleRate != 24000 && sampleRate != 16000 && sampleRate != 12000 && sampleRate != 8000 {
+            throw AudioError.Unsupported("Opus at \(sampleRate) Hz: 8000, 12000, 16000, 24000 or 48000")
+        }
+
+        if channels != 1 && channels != 2 {
+            throw AudioError.Unsupported("Opus in \(channels) channels: 1 or 2")
+        }
+
+        self.sampleRate = sampleRate
+        self.channels = channels
+        celt = OpusCelt(sampleRate: sampleRate, channels: channels)
+        silk = OpusSilk(sampleRate: sampleRate, channels: channels)
+        mode = 0
+        bandwidth = 0
+        frameSize = sampleRate / 400
+        streamChannels = channels
+        previousMode = 0
+        previousRedundancy = false
+        silkSamples = I16[>..](repeating: 0, count: sampleRate * 6 / 50 * channels)
+        transition = F32[>..](repeating: 0, count: sampleRate / 200 * channels)
+        redundant = F32[>..](repeating: 0, count: sampleRate / 200 * channels)
+        frame = F32[>..](repeating: 0, count: sampleRate / 50 * channels)
+        finalRange = 0
+    }
+
+    /// Forgets every packet decoded, as if it were new.
+    public mutating fn reset() {
+        celt.reset()
+        silk.reset()
+        mode = 0
+        bandwidth = 0
+        frameSize = sampleRate / 400
+        streamChannels = channels
+        previousMode = 0
+        previousRedundancy = false
+        finalRange = 0
+    }
+
+    /// How many frames, at `sampleRate`, the packet holds.
+    public static fn frameCount(of packet: U8[:], sampleRate: Int = 48000) throws(AudioError) -> Int {
+        if packet.count == 0 {
+            throw AudioError.Truncated
+        }
+
+        let code = Int(packet[0]) & 3
+        var count = code == 0 ? 1 : 2
+        if code == 3 {
+            if packet.count < 2 {
+                throw AudioError.Truncated
+            }
+
+            count = Int(packet[1]) & 0x3F
+        }
+
+        let samples = count * OpusDecoder.samplesPerFrame(Int(packet[0]), sampleRate)
+        if samples * 25 > sampleRate * 3 {
+            throw AudioError.Corrupt("an Opus packet of more than 120 ms")
+        }
+
+        return samples
+    }
+
+    static fn samplesPerFrame(_ toc: Int, _ rate: Int) -> Int {
+        if (toc & 0x80) != 0 {
+            return (rate << ((toc >> 3) & 3)) / 400
+        } else if (toc & 0x60) == 0x60 {
+            return (toc & 0x08) != 0 ? rate / 50 : rate / 100
+        }
+
+        let size = (toc >> 3) & 3
+        return size == 3 ? rate * 60 / 1000 : (rate << size) / 100
+    }
+
+    /// Decodes a packet, appending its frames to `samples`: how many.
+    public mutating fn decode(_ packet: U8[:], into samples: inout F32[>..]) throws(AudioError) -> Int {
+        if packet.count == 0 {
+            return conceal(frames: frameSize, into: &samples)
+        }
+
+        let toc = Int(packet[0])
+
+        // The frames' sizes (opus_packet_parse).
+        var sizes: Int[48] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        var at = 1
+        var length = packet.count - 1
+        var lastSize = length
+        var count = 1
+        let code = toc & 3
+        if code == 1 {
+            count = 2
+            if (length & 1) != 0 {
+                throw AudioError.Corrupt("an Opus packet of two equal frames in an odd count of bytes")
+            }
+
+            lastSize = length / 2
+            sizes[0] = lastSize
+        } else if code == 2 {
+            count = 2
+            let (size, bytes) = try OpusDecoder.parseSize(packet, at, length)
+            length -= bytes
+            if size > length {
+                throw AudioError.Corrupt("an Opus frame longer than its packet")
+            }
+
+            sizes[0] = size
+            at += bytes
+            lastSize = length - size
+        } else if code == 3 {
+            if length < 1 {
+                throw AudioError.Truncated
+            }
+
+            let ch = Int(packet[at])
+            at += 1
+            count = ch & 0x3F
+            if count <= 0 || OpusDecoder.samplesPerFrame(toc, 48000) * count > 5760 {
+                throw AudioError.Corrupt("an Opus packet of \(count) frames")
+            }
+
+            length -= 1
+            if (ch & 0x40) != 0 {
+                var padding = 0
+                while true {
+                    if length <= 0 {
+                        throw AudioError.Truncated
+                    }
+
+                    let p = Int(packet[at])
+                    at += 1
+                    length -= 1
+                    padding += p == 255 ? 254 : p
+                    if p != 255 {
+                        break
+                    }
+                }
+
+                length -= padding
+            }
+
+            if length < 0 {
+                throw AudioError.Truncated
+            }
+
+            if (ch & 0x80) != 0 {
+                lastSize = length
+                for i in 0..<(count - 1) {
+                    let (size, bytes) = try OpusDecoder.parseSize(packet, at, length)
+                    length -= bytes
+                    if size > length {
+                        throw AudioError.Corrupt("an Opus frame longer than its packet")
+                    }
+
+                    sizes[i] = size
+                    at += bytes
+                    lastSize -= bytes + size
+                }
+
+                if lastSize < 0 {
+                    throw AudioError.Corrupt("Opus frames longer than their packet")
+                }
+            } else {
+                lastSize = length / count
+                if lastSize * count != length {
+                    throw AudioError.Corrupt("an Opus packet of equal frames that do not divide it")
+                }
+
+                for i in 0..<(count - 1) {
+                    sizes[i] = lastSize
+                }
+            }
+        }
+
+        if lastSize > 1275 {
+            throw AudioError.Corrupt("an Opus frame of more than 1275 bytes")
+        }
+
+        sizes[count - 1] = lastSize
+
+        // The packet is whole: what its TOC says is the decoder's.
+        mode = (toc & 0x80) != 0 ? 3 : ((toc & 0x60) == 0x60 ? 2 : 1)
+        if (toc & 0x80) != 0 {
+            bandwidth = 1 + ((toc >> 5) & 3)
+            if bandwidth == 1 {
+                bandwidth = 0
+            }
+        } else if (toc & 0x60) == 0x60 {
+            bandwidth = (toc & 0x10) != 0 ? 4 : 3
+        } else {
+            bandwidth = (toc >> 5) & 3
+        }
+
+        frameSize = OpusDecoder.samplesPerFrame(toc, sampleRate)
+        streamChannels = (toc & 4) != 0 ? 2 : 1
+        let first = samples.count
+        samples.append(repeating: 0, count: count * frameSize * channels)
+        var written = 0
+        do {
+            for i in 0..<count {
+                let got = try decodeFrame(packet[at..<at + sizes[i]], into: &samples, at: first + written * channels, frames: frameSize)
+                at += sizes[i]
+                written += got
+            }
+        } catch {
+            samples.removeLast(samples.count - first)
+            throw error
+        }
+
+        return written
+    }
+
+    static fn parseSize(_ packet: U8[:], _ at: Int, _ length: Int) throws(AudioError) -> (Int, Int) {
+        if length < 1 {
+            throw AudioError.Truncated
+        }
+
+        let first = Int(packet[at])
+        if first < 252 {
+            return (first, 1)
+        }
+
+        if length < 2 {
+            throw AudioError.Truncated
+        }
+
+        return (4 * Int(packet[at + 1]) + first, 2)
+    }
+
+    /// Conceals a packet lost, appending `frames` frames that carry on from
+    /// what came before: how many. A decoder that has had no packet gives
+    /// silence.
+    public mutating fn conceal(frames: Int, into samples: inout F32[>..]) -> Int {
+        precondition(frames >= 0 && frames % (sampleRate / 400) == 0, "OpusDecoder.conceal: \(frames) frames are not a multiple of 2.5 ms")
+        let first = samples.count
+        samples.append(repeating: 0, count: frames * channels)
+        var done = 0
+        while done < frames {
+            // 20 ms at most at a time, as the packets would have had.
+            let step = (frames - done).min(other: sampleRate / 50)
+            let got = try! decodeFrame(packet: none, into: &samples, at: first + done * channels, frames: step)
+            done += got
+        }
+
+        return frames
+    }
+
+    mutating fn decodeFrame(_ data: U8[:], into pcm: inout F32[>..], at: Int, frames: Int) throws(AudioError) -> Int {
+        if data.count <= 1 {
+            return try decodeFrame(packet: none, into: &pcm, at: at, frames: frames.min(other: frameSize))
+        }
+
+        return try decodeFrame(packet: data, into: &pcm, at: at, frames: frames)
+    }
+
+    // opus_decode_frame: a frame of the packet, or a lost one where there
+    // is none.
+    mutating fn decodeFrame(packet data: U8[:]?, into pcm: inout F32[>..], at: Int, frames frameSizeIn: Int) throws(AudioError) -> Int {
+        let f20 = sampleRate / 50
+        let f10 = f20 >> 1
+        let f5 = f10 >> 1
+        let f2_5 = f5 >> 1
+        var frameSize = frameSizeIn
+        var audioSize = 0
+        var frameMode = 0
+        var dec = OpusRangeDecoder(data ?? [])
+        var len = data?.count ?? 0
+        if data != none {
+            audioSize = self.frameSize
+            frameMode = mode
+        } else {
+            audioSize = frameSize
+            if previousMode == 0 {
+                for i in 0..<audioSize * channels {
+                    pcm[at + i] = 0
+                }
+
+                return audioSize
+            }
+
+            frameMode = previousMode
+        }
+
+        let lost = data == none
+        var isTransition = false
+        if !lost && previousMode > 0 && ((frameMode == 3 && previousMode != 3 && !previousRedundancy) || (frameMode != 3 && previousMode == 3)) {
+            isTransition = true
+            if frameMode == 3 {
+                try concealTransition(f5.min(other: audioSize))
+            }
+        }
+
+        if audioSize > frameSize {
+            throw AudioError.Corrupt("an Opus frame longer than the samples asked for")
+        }
+
+        frameSize = audioSize
+
+        // SILK.
+        if frameMode != 3 {
+            if previousMode == 3 {
+                silk.reset()
+            }
+
+            let payloadMs = 10.max(other: 1000 * audioSize / sampleRate)
+            var internalRate = 16000
+            if frameMode == 1 {
+                internalRate = bandwidth == 0 ? 8000 : (bandwidth == 1 ? 12000 : 16000)
+            }
+
+            var decoded = 0
+            while decoded < frameSize {
+                let got = silk.decode(&dec, lost: lost ? 1 : 0, firstFrame: decoded == 0, streamChannels: streamChannels, internalRate: internalRate, payloadMs: payloadMs, into: &silkSamples, at: decoded * channels)
+                if got < 0 {
+                    if !lost {
+                        throw AudioError.Corrupt("a SILK frame that cannot be decoded")
+                    }
+
+                    for i in 0..<frameSize * channels {
+                        silkSamples[decoded * channels + i] = 0
+                    }
+
+                    decoded += frameSize
+                } else {
+                    decoded += got
+                }
+            }
+        }
+
+        var startBand = 0
+        var redundancy = false
+        var redundancyBytes = 0
+        var celtToSilk = false
+        if !lost && frameMode != 3 && dec.tell + 17 + (mode == 2 ? 20 : 0) <= 8 * len {
+            redundancy = frameMode == 2 ? dec.bit(logp: 12) : true
+            if redundancy {
+                celtToSilk = dec.bit(logp: 1)
+                redundancyBytes = frameMode == 2 ? dec.uint(256) + 2 : len - ((dec.tell + 7) >> 3)
+                len -= redundancyBytes
+                if len * 8 < dec.tell {
+                    len = 0
+                    redundancyBytes = 0
+                    redundancy = false
+                }
+
+                dec.storage -= redundancyBytes
+            }
+        }
+
+        if frameMode != 3 {
+            startBand = 17
+        }
+
+        celt.end = bandwidth == 0 ? 13 : (bandwidth <= 2 ? 17 : (bandwidth == 3 ? 19 : 21))
+        celt.streamChannels = streamChannels
+        if redundancy {
+            isTransition = false
+        }
+
+        if isTransition && frameMode != 3 {
+            try concealTransition(f5.min(other: audioSize))
+        }
+
+        var redundantRange = 0
+        if redundancy && celtToSilk {
+            celt.start = 0
+            _ = celt.decode(data![len..<len + redundancyBytes], into: &redundant, at: 0, frameSize: f5)
+            redundantRange = celt.rng
+        }
+
+        celt.start = startBand
+        if frameMode != 1 {
+            let celtFrameSize = f20.min(other: frameSize)
+            if frameMode != previousMode && previousMode > 0 && !previousRedundancy {
+                celt.reset()
+            }
+
+            if lost || len <= 1 {
+                _ = celt.decodeLost(into: &pcm, at: at, frameSize: celtFrameSize)
+            } else {
+                _ = celt.decode(&dec, length: len, into: &pcm, at: at, frameSize: celtFrameSize)
+            }
+        } else {
+            for i in 0..<frameSize * channels {
+                pcm[at + i] = 0
+            }
+
+            // From hybrid to SILK, CELT's MDCT fades out on a frame of silence.
+            if previousMode == 2 && !(redundancy && celtToSilk && previousRedundancy) {
+                celt.start = 0
+                let silence: U8[2] = [0xFF, 0xFF]
+                _ = celt.decode(silence[0..<2], into: &pcm, at: at, frameSize: f2_5)
+            }
+        }
+
+        if frameMode != 3 {
+            for i in 0..<frameSize * channels {
+                pcm[at + i] = pcm[at + i] + (1.0 / 32768) * F32(silkSamples[i])
+            }
+        }
+
+        // SILK to CELT: the redundant frame faded in.
+        if redundancy && !celtToSilk {
+            celt.reset()
+            celt.start = 0
+            _ = celt.decode(data![len..<len + redundancyBytes], into: &redundant, at: 0, frameSize: f5)
+            redundantRange = celt.rng
+            smoothFade(&pcm, at + channels * (frameSize - f2_5), redundant, channels * f2_5, f2_5, fadingIn: false)
+        }
+
+        if redundancy && celtToSilk {
+            for c in 0..<channels {
+                for i in 0..<f2_5 {
+                    pcm[at + channels * i + c] = redundant[channels * i + c]
+                }
+            }
+
+            smoothFade(&pcm, at + channels * f2_5, redundant, channels * f2_5, f2_5, fadingIn: true)
+        }
+
+        if isTransition {
+            if audioSize >= f5 {
+                for i in 0..<channels * f2_5 {
+                    pcm[at + i] = transition[i]
+                }
+
+                smoothFade(&pcm, at + channels * f2_5, transition, channels * f2_5, f2_5, fadingIn: true)
+            } else {
+                smoothFade(&pcm, at, transition, 0, f2_5, fadingIn: true)
+            }
+        }
+
+        finalRange = len <= 1 ? 0 : dec.range ^ redundantRange
+        previousMode = frameMode
+        previousRedundancy = redundancy && !celtToSilk
+        return audioSize
+    }
+
+    // What the last mode would have gone on with, into `transition`.
+    mutating fn concealTransition(_ frames: Int) throws(AudioError) {
+        var work = transition
+        transition = []
+        _ = try decodeFrame(packet: none, into: &work, at: 0, frames: frames)
+        transition = work
+    }
+
+    // smooth_fade, in place over `overlap` frames of pcm from `at`: what
+    // fades out into what fades in, by the square of CELT's window. pcm
+    // fades in from `other` where `fadingIn`, else out into it.
+    fn smoothFade(_ pcm: inout F32[>..], _ at: Int, _ other: F32[>..], _ otherAt: Int, _ overlap: Int, fadingIn: Bool) {
+        let step = 48000 / sampleRate
+        for c in 0..<channels {
+            for i in 0..<overlap {
+                let w = celtWindow[i * step] * celtWindow[i * step]
+                let k = i * channels + c
+                let fadingOut = fadingIn ? other[otherAt + k] : pcm[at + k]
+                let coming = fadingIn ? pcm[at + k] : other[otherAt + k]
+                pcm[at + k] = w * coming + (1 - w) * fadingOut
+            }
+        }
+    }
+}

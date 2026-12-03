@@ -1,21 +1,24 @@
-// The Sable runtime: the system's default audio output, what Sable.Audio's
-// AudioOutput plays to. Part of sable_runtime.c, which includes every part in
-// order (see there).
+// The Sable runtime: the system's default audio output and input, what
+// Sable.Audio's AudioOutput plays to and AudioInput records from. Part of
+// sable_runtime.c, which includes every part in order (see there).
 //
-// Frames of 32-bit floats, interleaved, are written into a ring that the
-// device's side reads: a thread of the backend's own (WASAPI, ALSA) or the
-// system's (Audio Queue Services) that neither allocates nor locks, and
-// hands the device silence when the ring runs dry. One thread writes, one
-// reads; each moves only its own count, so the ring needs no lock.
+// Frames of 32-bit floats, interleaved, go through a ring between the
+// program and the device's side: a thread of the backend's own (WASAPI,
+// ALSA) or the system's (Audio Queue Services) that neither allocates nor
+// locks. Playing, the program writes and the device side reads, handing the
+// device silence when the ring runs dry; recording, the device side writes,
+// dropping what finds the ring full, and the program reads. One thread
+// writes, one reads; each moves only its own count, so the ring needs no
+// lock.
 //
 // The system's libraries are loaded as the program runs, so a program that
-// never opens an output links none of them: ole32 on Windows, AudioToolbox
+// never opens a stream links none of them: ole32 on Windows, AudioToolbox
 // on macOS and iOS, libasound on Linux. WASI and Android have none: open
 // reports unsupported.
 //
-// sable_audio_output_open gives an output's address, or -1 for unsupported,
-// -2 for no device and -3 for a device that would not open, the system's
-// status then kept for sable_audio_last_status.
+// sable_audio_output_open and sable_audio_input_open give a stream's
+// address, or -1 for unsupported, -2 for no device and -3 for a device that
+// would not open, the system's status then kept for sable_audio_last_status.
 
 #if defined(_WIN32)
 #define COBJMACROS
@@ -44,7 +47,7 @@ enum {
     AUDIO_STOPPED = 3,
 };
 
-typedef struct AudioOutput AudioOutput;
+typedef struct AudioStream AudioStream;
 
 // The system's status at the calling thread's last failure to open.
 static _Thread_local int64_t audio_status;
@@ -57,15 +60,21 @@ static _Thread_local int64_t audio_status;
 
 #if SABLE_AUDIO
 
-struct AudioOutput {
+struct AudioStream {
     float *ring;
     int64_t capacity;
     int channels;
     int rate;
 
+    // Recording rather than playing.
+    bool capture;
+
     // Frames written and frames read, ever: written - read are queued.
     uint64_t written;
     uint64_t read;
+
+    // Recording, frames the device gave that found the ring full.
+    uint64_t dropped;
 
     // AUDIO_OPENING to AUDIO_STOPPED; and, failing to open, why.
     int state;
@@ -76,7 +85,6 @@ struct AudioOutput {
     HANDLE wake;
 #elif defined(__APPLE__)
     void *queue;
-    void *buffers[3];
     int (*enqueue)(void *, void *, uint32_t, const void *);
 #else
     void *pcm;
@@ -85,7 +93,7 @@ struct AudioOutput {
 
 // Up to 'frames' queued frames into the device's buffer, silence after
 // them, every sample clipped to -1..1: the device side's one step.
-static void audio_pull(AudioOutput *out, float *into, int64_t frames) {
+static void audio_pull(AudioStream *out, float *into, int64_t frames) {
     uint64_t read = out->read;
     uint64_t written = __atomic_load_n(&out->written, __ATOMIC_ACQUIRE);
     int64_t queued = (int64_t)(written - read);
@@ -103,23 +111,48 @@ static void audio_pull(AudioOutput *out, float *into, int64_t frames) {
     __atomic_store_n(&out->read, read + (uint64_t)take, __ATOMIC_RELEASE);
 }
 
-static int audio_state(AudioOutput *out) {
+// The device's frames into the ring, as many as there is room for, the rest
+// counted as dropped; silence where 'from' is NULL: the device side's one
+// step, recording.
+static void audio_push(AudioStream *in, const float *from, int64_t frames) {
+    uint64_t written = in->written;
+    uint64_t read = __atomic_load_n(&in->read, __ATOMIC_ACQUIRE);
+    int64_t room = in->capacity - (int64_t)(written - read);
+    int64_t take = room < frames ? room : frames;
+    int channels = in->channels;
+    for (int64_t i = 0; i < take; i++) {
+        float *frame = in->ring + ((written + (uint64_t)i) % (uint64_t)in->capacity) * (uint64_t)channels;
+        if (from == NULL) {
+            memset(frame, 0, (size_t)channels * sizeof(float));
+        } else {
+            memcpy(frame, from + i * channels, (size_t)channels * sizeof(float));
+        }
+    }
+
+    if (take < frames) {
+        __atomic_fetch_add(&in->dropped, (uint64_t)(frames - take), __ATOMIC_RELAXED);
+    }
+
+    __atomic_store_n(&in->written, written + (uint64_t)take, __ATOMIC_RELEASE);
+}
+
+static int audio_state(AudioStream *out) {
     return __atomic_load_n(&out->state, __ATOMIC_ACQUIRE);
 }
 
-static void audio_set_state(AudioOutput *out, int state) {
+static void audio_set_state(AudioStream *out, int state) {
     __atomic_store_n(&out->state, state, __ATOMIC_RELEASE);
 }
 
 // The device side failed to open: why, for the opener.
-static void audio_fail(AudioOutput *out, int failure, int64_t status) {
+static void audio_fail(AudioStream *out, int failure, int64_t status) {
     out->failure = failure;
     out->status = status;
     audio_set_state(out, AUDIO_STOPPED);
 }
 
 // Until the device side has opened the device or failed to: whether it opened.
-static bool audio_wait_open(AudioOutput *out) {
+static bool audio_wait_open(AudioStream *out) {
     while (audio_state(out) == AUDIO_OPENING) {
         sable_time_sleep(1000000);
     }
@@ -128,7 +161,7 @@ static bool audio_wait_open(AudioOutput *out) {
 }
 
 // Until the device side's thread has finished.
-static void audio_wait_stopped(AudioOutput *out) {
+static void audio_wait_stopped(AudioStream *out) {
     while (audio_state(out) != AUDIO_STOPPED) {
         sable_time_sleep(1000000);
     }
@@ -144,6 +177,7 @@ static const GUID audio_clsid_enumerator = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0
 static const GUID audio_iid_enumerator = {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}};
 static const GUID audio_iid_client = {0x1CB9AD4C, 0xDBFA, 0x4C32, {0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}};
 static const GUID audio_iid_render = {0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2}};
+static const GUID audio_iid_capture = {0xC8ADBD64, 0xE71E, 0x48A0, {0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}};
 
 typedef struct {
     HRESULT (WINAPI *initialize)(LPVOID, DWORD);
@@ -164,9 +198,10 @@ static bool audio_com(AudioCom *com) {
 }
 
 // The device side: the device opened in the thread's own apartment, then
-// its buffer topped up each time it asks, until the output is closed.
+// its buffer topped up, or emptied when recording, each time it signals,
+// until the stream is closed.
 static void audio_run(void *argument) {
-    AudioOutput *out = argument;
+    AudioStream *out = argument;
     AudioCom com;
     if (!audio_com(&com)) {
         audio_fail(out, AUDIO_UNSUPPORTED, 0);
@@ -179,10 +214,11 @@ static void audio_run(void *argument) {
     IMMDevice *device = NULL;
     IAudioClient *client = NULL;
     IAudioRenderClient *render = NULL;
+    IAudioCaptureClient *capture = NULL;
     UINT32 size = 0;
     result = com.create(&audio_clsid_enumerator, NULL, CLSCTX_ALL, &audio_iid_enumerator, (void **)&enumerator);
     if (SUCCEEDED(result)) {
-        result = IMMDeviceEnumerator_GetDefaultAudioEndpoint(enumerator, eRender, eConsole, &device);
+        result = IMMDeviceEnumerator_GetDefaultAudioEndpoint(enumerator, out->capture ? eCapture : eRender, eConsole, &device);
     }
 
     int failure = result == (HRESULT)0x80070490 ? AUDIO_NO_DEVICE : AUDIO_FAILED;
@@ -213,7 +249,8 @@ static void audio_run(void *argument) {
     }
 
     if (SUCCEEDED(result)) {
-        result = IAudioClient_GetService(client, &audio_iid_render, (void **)&render);
+        result = out->capture ? IAudioClient_GetService(client, &audio_iid_capture, (void **)&capture)
+                              : IAudioClient_GetService(client, &audio_iid_render, (void **)&render);
     }
 
     if (SUCCEEDED(result)) {
@@ -223,6 +260,10 @@ static void audio_run(void *argument) {
     if (FAILED(result)) {
         if (render != NULL) {
             IAudioRenderClient_Release(render);
+        }
+
+        if (capture != NULL) {
+            IAudioCaptureClient_Release(capture);
         }
 
         if (client != NULL) {
@@ -252,7 +293,23 @@ static void audio_run(void *argument) {
     thread_set_name("sable audio");
     thread_set_priority(2);
     audio_set_state(out, AUDIO_RUNNING);
-    while (audio_state(out) == AUDIO_RUNNING) {
+    while (audio_state(out) == AUDIO_RUNNING && out->capture) {
+        WaitForSingleObject(out->wake, 100);
+        UINT32 packet = 0;
+        while (SUCCEEDED(IAudioCaptureClient_GetNextPacketSize(capture, &packet)) && packet > 0) {
+            BYTE *data = NULL;
+            UINT32 frames = 0;
+            DWORD flags = 0;
+            if (FAILED(IAudioCaptureClient_GetBuffer(capture, &data, &frames, &flags, NULL, NULL))) {
+                break;
+            }
+
+            audio_push(out, (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 ? NULL : (const float *)data, frames);
+            IAudioCaptureClient_ReleaseBuffer(capture, frames);
+        }
+    }
+
+    while (audio_state(out) == AUDIO_RUNNING && !out->capture) {
         WaitForSingleObject(out->wake, 100);
         UINT32 padding = 0;
         if (FAILED(IAudioClient_GetCurrentPadding(client, &padding))) {
@@ -268,7 +325,14 @@ static void audio_run(void *argument) {
     }
 
     IAudioClient_Stop(client);
-    IAudioRenderClient_Release(render);
+    if (render != NULL) {
+        IAudioRenderClient_Release(render);
+    }
+
+    if (capture != NULL) {
+        IAudioCaptureClient_Release(capture);
+    }
+
     IAudioClient_Release(client);
     IMMDevice_Release(device);
     IMMDeviceEnumerator_Release(enumerator);
@@ -280,7 +344,7 @@ static void audio_run(void *argument) {
     audio_set_state(out, AUDIO_STOPPED);
 }
 
-static bool audio_start(AudioOutput *out) {
+static bool audio_start(AudioStream *out) {
     if (!thread_start_sized(audio_run, out, 256 * 1024)) {
         audio_fail(out, AUDIO_FAILED, 0);
         return false;
@@ -289,7 +353,7 @@ static bool audio_start(AudioOutput *out) {
     return audio_wait_open(out);
 }
 
-static void audio_stop(AudioOutput *out) {
+static void audio_stop(AudioStream *out) {
     if (audio_state(out) == AUDIO_RUNNING) {
         audio_set_state(out, AUDIO_STOPPING);
         SetEvent(out->wake);
@@ -326,9 +390,11 @@ typedef struct {
 } AudioQueueBufferRecord;
 
 typedef void (*AudioQueueCallback)(void *, void *, AudioQueueBufferRecord *);
+typedef void (*AudioQueueInputCallback)(void *, void *, AudioQueueBufferRecord *, const void *, uint32_t, const void *);
 
 typedef struct {
     int (*create)(const AudioDescription *, AudioQueueCallback, void *, void *, void *, uint32_t, void **);
+    int (*create_input)(const AudioDescription *, AudioQueueInputCallback, void *, void *, void *, uint32_t, void **);
     int (*allocate)(void *, uint32_t, AudioQueueBufferRecord **);
     int (*enqueue)(void *, void *, uint32_t, const void *);
     int (*start)(void *, const void *);
@@ -345,18 +411,19 @@ static bool audio_queue_calls(AudioQueueCalls *calls) {
     }
 
     *(void **)&calls->create = dlsym(toolbox, "AudioQueueNewOutput");
+    *(void **)&calls->create_input = dlsym(toolbox, "AudioQueueNewInput");
     *(void **)&calls->allocate = dlsym(toolbox, "AudioQueueAllocateBuffer");
     *(void **)&calls->enqueue = dlsym(toolbox, "AudioQueueEnqueueBuffer");
     *(void **)&calls->start = dlsym(toolbox, "AudioQueueStart");
     *(void **)&calls->stop = dlsym(toolbox, "AudioQueueStop");
     *(void **)&calls->dispose = dlsym(toolbox, "AudioQueueDispose");
-    return calls->create != NULL && calls->allocate != NULL && calls->enqueue != NULL && calls->start != NULL
+    return calls->create != NULL && calls->create_input != NULL && calls->allocate != NULL && calls->enqueue != NULL && calls->start != NULL
         && calls->stop != NULL && calls->dispose != NULL;
 }
 
 // The device side, on the queue's own thread: a buffer played, filled again.
 static void audio_queue_fill(void *user, void *queue, AudioQueueBufferRecord *buffer) {
-    AudioOutput *out = user;
+    AudioStream *out = user;
     if (audio_state(out) != AUDIO_RUNNING && audio_state(out) != AUDIO_OPENING) {
         return;
     }
@@ -366,9 +433,22 @@ static void audio_queue_fill(void *user, void *queue, AudioQueueBufferRecord *bu
     out->enqueue(queue, buffer, 0, NULL);
 }
 
+// Recording, on the queue's own thread: a buffer filled, its frames taken
+// into the ring and the buffer given back.
+static void audio_queue_take(void *user, void *queue, AudioQueueBufferRecord *buffer, const void *start, uint32_t packets, const void *descriptions) {
+    (void)start, (void)packets, (void)descriptions;
+    AudioStream *in = user;
+    if (audio_state(in) != AUDIO_RUNNING && audio_state(in) != AUDIO_OPENING) {
+        return;
+    }
+
+    audio_push(in, buffer->data, (int64_t)(buffer->size / (uint32_t)(in->channels * (int)sizeof(float))));
+    in->enqueue(queue, buffer, 0, NULL);
+}
+
 static AudioQueueCalls audio_calls;
 
-static bool audio_start(AudioOutput *out) {
+static bool audio_start(AudioStream *out) {
     if (!audio_queue_calls(&audio_calls)) {
         audio_fail(out, AUDIO_UNSUPPORTED, 0);
         return false;
@@ -385,12 +465,14 @@ static bool audio_start(AudioOutput *out) {
         .bits = 32,
     };
     out->enqueue = audio_calls.enqueue;
-    int status = audio_calls.create(&description, audio_queue_fill, out, NULL, NULL, 0, &out->queue);
+    int status = out->capture ? audio_calls.create_input(&description, audio_queue_take, out, NULL, NULL, 0, &out->queue)
+                              : audio_calls.create(&description, audio_queue_fill, out, NULL, NULL, 0, &out->queue);
     for (int i = 0; status == 0 && i < 3; i++) {
         AudioQueueBufferRecord *buffer = NULL;
         status = audio_calls.allocate(out->queue, (uint32_t)(AUDIO_QUEUE_FRAMES * out->channels * sizeof(float)), &buffer);
-        if (status == 0) {
-            out->buffers[i] = buffer;
+        if (status == 0 && out->capture) {
+            status = audio_calls.enqueue(out->queue, buffer, 0, NULL);
+        } else if (status == 0) {
             audio_queue_fill(out, out->queue, buffer);
         }
     }
@@ -412,7 +494,7 @@ static bool audio_start(AudioOutput *out) {
     return true;
 }
 
-static void audio_stop(AudioOutput *out) {
+static void audio_stop(AudioStream *out) {
     if (audio_state(out) == AUDIO_RUNNING) {
         audio_set_state(out, AUDIO_STOPPING);
         audio_calls.stop(out->queue, 1);
@@ -428,6 +510,7 @@ typedef struct {
     int (*open)(void **, const char *, int, int);
     int (*set_params)(void *, int, int, unsigned int, unsigned int, int, unsigned int);
     long (*write)(void *, const void *, unsigned long);
+    long (*read)(void *, void *, unsigned long);
     int (*recover)(void *, int, int);
     int (*drop)(void *);
     int (*close)(void *);
@@ -446,24 +529,27 @@ static bool audio_alsa_calls(AudioAlsa *calls) {
     *(void **)&calls->open = dlsym(library, "snd_pcm_open");
     *(void **)&calls->set_params = dlsym(library, "snd_pcm_set_params");
     *(void **)&calls->write = dlsym(library, "snd_pcm_writei");
+    *(void **)&calls->read = dlsym(library, "snd_pcm_readi");
     *(void **)&calls->recover = dlsym(library, "snd_pcm_recover");
     *(void **)&calls->drop = dlsym(library, "snd_pcm_drop");
     *(void **)&calls->close = dlsym(library, "snd_pcm_close");
-    return calls->open != NULL && calls->set_params != NULL && calls->write != NULL && calls->recover != NULL
+    return calls->open != NULL && calls->set_params != NULL && calls->write != NULL && calls->read != NULL && calls->recover != NULL
         && calls->drop != NULL && calls->close != NULL;
 }
 
-// The device side: periods written as the device takes them, its writes
-// pacing the thread, until the output is closed or the device fails.
+// The device side: periods written as the device takes them, or read as it
+// gives them, the device pacing the thread, until the stream is closed or
+// the device fails.
 static void audio_run(void *argument) {
-    AudioOutput *out = argument;
+    AudioStream *out = argument;
     float *period = malloc((size_t)(AUDIO_ALSA_FRAMES * out->channels) * sizeof(float));
     if (period == NULL) {
         audio_fail(out, AUDIO_FAILED, 0);
         return;
     }
 
-    int status = audio_alsa.open(&out->pcm, "default", 0, 0);
+    // SND_PCM_STREAM_PLAYBACK is 0, SND_PCM_STREAM_CAPTURE 1.
+    int status = audio_alsa.open(&out->pcm, "default", out->capture ? 1 : 0, 0);
     if (status < 0) {
         free(period);
         audio_fail(out, AUDIO_NO_DEVICE, status);
@@ -483,7 +569,16 @@ static void audio_run(void *argument) {
     thread_set_name("sable audio");
     thread_set_priority(2);
     audio_set_state(out, AUDIO_RUNNING);
-    while (audio_state(out) == AUDIO_RUNNING) {
+    while (audio_state(out) == AUDIO_RUNNING && out->capture) {
+        long got = audio_alsa.read(out->pcm, period, AUDIO_ALSA_FRAMES);
+        if (got > 0) {
+            audio_push(out, period, got);
+        } else if (got < 0 && audio_alsa.recover(out->pcm, (int)got, 1) < 0) {
+            break;
+        }
+    }
+
+    while (audio_state(out) == AUDIO_RUNNING && !out->capture) {
         audio_pull(out, period, AUDIO_ALSA_FRAMES);
         long written = audio_alsa.write(out->pcm, period, AUDIO_ALSA_FRAMES);
         if (written < 0 && audio_alsa.recover(out->pcm, (int)written, 1) < 0) {
@@ -497,7 +592,7 @@ static void audio_run(void *argument) {
     audio_set_state(out, AUDIO_STOPPED);
 }
 
-static bool audio_start(AudioOutput *out) {
+static bool audio_start(AudioStream *out) {
     if (!audio_alsa_calls(&audio_alsa)) {
         audio_fail(out, AUDIO_UNSUPPORTED, 0);
         return false;
@@ -511,7 +606,7 @@ static bool audio_start(AudioOutput *out) {
     return audio_wait_open(out);
 }
 
-static void audio_stop(AudioOutput *out) {
+static void audio_stop(AudioStream *out) {
     if (audio_state(out) == AUDIO_RUNNING) {
         audio_set_state(out, AUDIO_STOPPING);
     }
@@ -522,8 +617,8 @@ static void audio_stop(AudioOutput *out) {
 
 #if SABLE_AUDIO
 
-int64_t sable_audio_output_open(int64_t rate, int64_t channels, int64_t frames) {
-    AudioOutput *out = calloc(1, sizeof(AudioOutput));
+static int64_t audio_open(int64_t rate, int64_t channels, int64_t frames, bool capture) {
+    AudioStream *out = calloc(1, sizeof(AudioStream));
     float *ring = out == NULL ? NULL : malloc((size_t)(frames * channels) * sizeof(float));
     if (ring == NULL) {
         free(out);
@@ -535,6 +630,7 @@ int64_t sable_audio_output_open(int64_t rate, int64_t channels, int64_t frames) 
     out->capacity = frames;
     out->channels = (int)channels;
     out->rate = (int)rate;
+    out->capture = capture;
     if (!audio_start(out)) {
         int failure = out->failure;
         audio_status = out->status;
@@ -546,10 +642,61 @@ int64_t sable_audio_output_open(int64_t rate, int64_t channels, int64_t frames) 
     return (int64_t)(intptr_t)out;
 }
 
+int64_t sable_audio_output_open(int64_t rate, int64_t channels, int64_t frames) {
+    return audio_open(rate, channels, frames, false);
+}
+
+int64_t sable_audio_input_open(int64_t rate, int64_t channels, int64_t frames) {
+    return audio_open(rate, channels, frames, true);
+}
+
+// Up to 'frames' recorded frames, as many as there are: how many.
+int64_t sable_audio_input_read(int64_t input, float *into, int64_t frames) {
+    AudioStream *in = (AudioStream *)(intptr_t)input;
+    uint64_t read = in->read;
+    uint64_t written = __atomic_load_n(&in->written, __ATOMIC_ACQUIRE);
+    int64_t queued = (int64_t)(written - read);
+    int64_t take = queued < frames ? queued : frames;
+    int channels = in->channels;
+    for (int64_t i = 0; i < take; i++) {
+        const float *frame = in->ring + ((read + (uint64_t)i) % (uint64_t)in->capacity) * (uint64_t)channels;
+        memcpy(into + i * channels, frame, (size_t)channels * sizeof(float));
+    }
+
+    __atomic_store_n(&in->read, read + (uint64_t)take, __ATOMIC_RELEASE);
+    return take;
+}
+
+int64_t sable_audio_input_available(int64_t input) {
+    AudioStream *in = (AudioStream *)(intptr_t)input;
+    return (int64_t)(__atomic_load_n(&in->written, __ATOMIC_ACQUIRE) - in->read);
+}
+
+int64_t sable_audio_input_dropped(int64_t input) {
+    AudioStream *in = (AudioStream *)(intptr_t)input;
+    return (int64_t)__atomic_load_n(&in->dropped, __ATOMIC_RELAXED);
+}
+
+// Until 'frames' recorded frames are there to read, or the device side has
+// stopped: whether they are.
+bool sable_audio_input_wait(int64_t input, int64_t frames) {
+    AudioStream *in = (AudioStream *)(intptr_t)input;
+    while (sable_audio_input_available(input) < frames && audio_state(in) == AUDIO_RUNNING) {
+        sable_time_sleep(1000000);
+    }
+
+    return sable_audio_input_available(input) >= frames;
+}
+
+// Whether the device side still runs.
+bool sable_audio_running(int64_t stream) {
+    return audio_state((AudioStream *)(intptr_t)stream) == AUDIO_RUNNING;
+}
+
 // Every frame queued, waiting while the ring is full; dropped if the
 // device side stops meanwhile.
 void sable_audio_output_write(int64_t output, const float *samples, int64_t frames) {
-    AudioOutput *out = (AudioOutput *)(intptr_t)output;
+    AudioStream *out = (AudioStream *)(intptr_t)output;
     uint64_t written = out->written;
     int channels = out->channels;
     while (frames > 0) {
@@ -578,24 +725,24 @@ void sable_audio_output_write(int64_t output, const float *samples, int64_t fram
 }
 
 int64_t sable_audio_output_queued(int64_t output) {
-    AudioOutput *out = (AudioOutput *)(intptr_t)output;
+    AudioStream *out = (AudioStream *)(intptr_t)output;
     return (int64_t)(out->written - __atomic_load_n(&out->read, __ATOMIC_ACQUIRE));
 }
 
 int64_t sable_audio_output_played(int64_t output) {
-    AudioOutput *out = (AudioOutput *)(intptr_t)output;
+    AudioStream *out = (AudioStream *)(intptr_t)output;
     return (int64_t)__atomic_load_n(&out->read, __ATOMIC_ACQUIRE);
 }
 
 void sable_audio_output_drain(int64_t output) {
-    AudioOutput *out = (AudioOutput *)(intptr_t)output;
+    AudioStream *out = (AudioStream *)(intptr_t)output;
     while (sable_audio_output_queued(output) > 0 && audio_state(out) == AUDIO_RUNNING) {
         sable_time_sleep(1000000);
     }
 }
 
 void sable_audio_output_close(int64_t output) {
-    AudioOutput *out = (AudioOutput *)(intptr_t)output;
+    AudioStream *out = (AudioStream *)(intptr_t)output;
     audio_stop(out);
     free(out->ring);
     free(out);
@@ -607,6 +754,37 @@ int64_t sable_audio_output_open(int64_t rate, int64_t channels, int64_t frames) 
     (void)rate, (void)channels, (void)frames;
     audio_status = 0;
     return AUDIO_UNSUPPORTED;
+}
+
+int64_t sable_audio_input_open(int64_t rate, int64_t channels, int64_t frames) {
+    (void)rate, (void)channels, (void)frames;
+    audio_status = 0;
+    return AUDIO_UNSUPPORTED;
+}
+
+int64_t sable_audio_input_read(int64_t input, float *into, int64_t frames) {
+    (void)input, (void)into, (void)frames;
+    return 0;
+}
+
+int64_t sable_audio_input_available(int64_t input) {
+    (void)input;
+    return 0;
+}
+
+int64_t sable_audio_input_dropped(int64_t input) {
+    (void)input;
+    return 0;
+}
+
+bool sable_audio_input_wait(int64_t input, int64_t frames) {
+    (void)input, (void)frames;
+    return false;
+}
+
+bool sable_audio_running(int64_t stream) {
+    (void)stream;
+    return false;
 }
 
 void sable_audio_output_write(int64_t output, const float *samples, int64_t frames) {

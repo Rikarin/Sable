@@ -1,0 +1,751 @@
+module Mp3DecoderTests
+
+// Mp3Decoder and Mp3File (Sable.Audio): frames written here, by a small
+// Layer III writer coding lines with Huffman tables 1 and B (11172-3 Table
+// B.7), decoded to what the standard's filter bank makes of them: a line to
+// a tone at its frequency, gains and scale factors to exact powers of two,
+// joint stereo to its sums, the bit reservoir to the same samples as data in
+// the frame itself; and frames damaged one way after another, each refused
+// for what is wrong. ISO 11172-4's compliance streams check the decoder
+// against the reference's output, in tools/conformance/audio/run.py.
+
+import Sable.Audio
+import Sable.Testing
+
+// ---- A Layer III writer --------------------------------------------------------
+
+// Bits, the first written the highest of its byte.
+struct Bits {
+    var bytes: U8[>..]
+    var count: Int
+
+    init() {
+        bytes = []
+        count = 0
+    }
+
+    mutating fn write(_ value: Int, _ width: Int) {
+        var i = width - 1
+        while i >= 0 {
+            if count % 8 == 0 {
+                bytes.append(0)
+            }
+
+            if ((value >> i) & 1) == 1 {
+                bytes[count / 8] |= U8(0x80 >> (count % 8))
+            }
+
+            count += 1
+            i -= 1
+        }
+    }
+
+    mutating fn append(_ other: Bits) {
+        for i in 0..<other.count {
+            write(Int(other.bytes[i / 8] >> U8(7 - i % 8)) & 1, 1)
+        }
+    }
+}
+
+// One channel's granule: its lines (each -1, 0 or 1), the first `big` coded
+// as big values with table 1, the rest as quadruples with table B.
+struct Granule {
+    var lines: Int[>..]
+    var big: Int
+    var gain: Int
+    var scalefacCompress: Int
+    var scalefactors: Int[>..]
+    var blockType: Int
+    var mixed: Bool
+    var preflag: Bool
+    var scalefacScale: Bool
+    var subblockGain: Int[>..]
+
+    // What the side information says, where it is not the truth: the
+    // tables, the length, a switch to blocks of type 0.
+    var table: Int
+    var claimedLength: Int
+    var switched: Bool
+
+    // Lines coded by hand, in place of `lines`.
+    var raw: Bits?
+
+    init(lines: Int[>..] = [], gain: Int = 200, blockType: Int = 0, mixed: Bool = false) {
+        self.lines = lines
+        var last = lines.count
+        while last > 0 && lines[last - 1] == 0 {
+            last -= 1
+        }
+
+        big = (last + 1) / 2 * 2
+        self.gain = gain
+        scalefacCompress = 0
+        scalefactors = []
+        self.blockType = blockType
+        self.mixed = mixed
+        preflag = false
+        scalefacScale = false
+        subblockGain = [0, 0, 0]
+        table = 1
+        claimedLength = -1
+        switched = false
+        raw = none
+    }
+}
+
+fn line(_ index: Int, _ value: Int = 1) -> Int[>..] {
+    var lines = Int[>..](repeating: 0, count: index + 1)
+    lines[index] = value
+    return lines
+}
+
+// MPEG-1's slen for each scalefac_compress (11172-3 §2.4.2.7).
+let slen1 = [0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
+let slen2 = [0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3]
+
+// A granule's main data: scale factors (MPEG-1's long blocks', or none),
+// then its lines.
+fn mainData(_ g: Granule) -> Bits {
+    if let raw = g.raw {
+        return raw
+    }
+
+    var bits = Bits()
+    for (i, value) in g.scalefactors.enumerated() {
+        bits.write(value, i < 11 ? slen1[g.scalefacCompress] : slen2[g.scalefacCompress])
+    }
+
+    var i = 0
+    while i < g.big {
+        let x = i < g.lines.count ? g.lines[i] : 0
+        let y = i + 1 < g.lines.count ? g.lines[i + 1] : 0
+        // Table 1: (0, 0) 1, (1, 0) 01, (0, 1) 001, (1, 1) 000.
+        if x == 0 && y == 0 {
+            bits.write(1, 1)
+        } else if y == 0 {
+            bits.write(1, 2)
+        } else if x == 0 {
+            bits.write(1, 3)
+        } else {
+            bits.write(0, 3)
+        }
+
+        if x != 0 {
+            bits.write(x < 0 ? 1 : 0, 1)
+        }
+
+        if y != 0 {
+            bits.write(y < 0 ? 1 : 0, 1)
+        }
+
+        i += 2
+    }
+
+    while i < g.lines.count {
+        // Table B: four bits, each a value's not being 1.
+        var code = 0
+        for j in 0..<4 {
+            let v = i + j < g.lines.count ? g.lines[i + j] : 0
+            code = code << 1 | (v != 0 ? 0 : 1)
+        }
+
+        bits.write(code, 4)
+        for j in 0..<4 {
+            let v = i + j < g.lines.count ? g.lines[i + j] : 0
+            if v != 0 {
+                bits.write(v < 0 ? 1 : 0, 1)
+            }
+        }
+
+        i += 4
+    }
+
+    return bits
+}
+
+// A granule's side information, for one channel.
+fn side(_ bits: inout Bits, _ g: Granule, length: Int, mpeg1: Bool) {
+    bits.write(g.claimedLength >= 0 ? g.claimedLength : length, 12)
+    bits.write(g.big / 2, 9)
+    bits.write(g.gain, 8)
+    bits.write(g.scalefacCompress, mpeg1 ? 4 : 9)
+    if g.blockType != 0 || g.switched {
+        bits.write(1, 1)
+        bits.write(g.blockType, 2)
+        bits.write(g.mixed ? 1 : 0, 1)
+        bits.write(g.table, 5)
+        bits.write(g.table, 5)
+        for i in 0..<3 {
+            bits.write(g.subblockGain[i], 3)
+        }
+    } else {
+        bits.write(0, 1)
+        bits.write(g.table, 5)
+        bits.write(g.table, 5)
+        bits.write(g.table, 5)
+        bits.write(15, 4)
+        bits.write(7, 3)
+    }
+
+    if mpeg1 {
+        bits.write(g.preflag ? 1 : 0, 1)
+    }
+
+    bits.write(g.scalefacScale ? 1 : 0, 1)
+    bits.write(1, 1)
+}
+
+// The four header bytes: version 1, 2 or 25 (2.5), the rate's and the
+// bitrate's indexes, the mode and its extension.
+fn header(version: Int, rate: Int, bitrate: Int, mode: Int, modeExtension: Int = 0, protected: Bool = false, padding: Bool = false) -> U8[>..] {
+    let v = version == 1 ? 3 : version == 2 ? 2 : 0
+    return [
+        0xFF,
+        U8(0xE0 | v << 3 | 1 << 1 | (protected ? 0 : 1)),
+        U8(bitrate << 4 | rate << 2 | (padding ? 2 : 0)),
+        U8(mode << 6 | modeExtension << 4),
+    ]
+}
+
+// A whole frame: its granules (granule * channels + channel), their main
+// data after `reachBack` bytes the frame before holds, and `trailing` after
+// them for a frame after; zeros to its length.
+fn frame(
+    version: Int = 1,
+    rate: Int = 0,
+    bitrate: Int = 14,
+    mode: Int = 3,
+    modeExtension: Int = 0,
+    protected: Bool = false,
+    granules: Granule[>..],
+    reachBack: Int = 0,
+    own: Bool = true,
+    trailing: U8[>..] = [],
+    scfsi: Int = 0,
+) -> U8[>..] {
+    let mpeg1 = version == 1
+    let channels = mode == 3 ? 1 : 2
+    var bytes = header(version: version, rate: rate, bitrate: bitrate, mode: mode, modeExtension: modeExtension, protected: protected)
+    let read = Mp3FrameHeader.read(bytes)!
+    var sideBits = Bits()
+    sideBits.write(reachBack, mpeg1 ? 9 : 8)
+    sideBits.write(0, mpeg1 ? (channels == 1 ? 5 : 3) : (channels == 1 ? 1 : 2))
+    if mpeg1 {
+        for _ in 0..<channels {
+            sideBits.write(scfsi, 4)
+        }
+    }
+
+    var main = Bits()
+    for g in granules {
+        let data = mainData(g)
+        side(&sideBits, g, length: data.count, mpeg1: mpeg1)
+        main.append(data)
+    }
+
+    if protected {
+        var crc = 0xFFFF
+        var covered: U8[>..] = [bytes[2], bytes[3]]
+        covered.append(contentsOf: sideBits.bytes)
+        for byte in covered {
+            for i in 0..<8 {
+                let bit = (Int(byte) >> (7 - i)) & 1
+                let top = (crc >> 15) & 1
+                crc = (crc << 1) & 0xFFFF
+                if bit != top {
+                    crc ^= 0x8005
+                }
+            }
+        }
+
+        bytes.append(U8(crc >> 8))
+        bytes.append(U8(crc & 0xFF))
+    }
+
+    bytes.append(contentsOf: sideBits.bytes)
+    if own {
+        bytes.append(contentsOf: main.bytes)
+    }
+
+    bytes.append(contentsOf: trailing)
+    require(bytes.count <= read.length)
+    while bytes.count < read.length {
+        bytes.append(0)
+    }
+
+    return bytes
+}
+
+// One granule (MPEG-2 and 2.5) or two (MPEG-1) of each channel, all alike.
+fn alike(_ g: Granule, version: Int = 1, channels: Int = 1) -> Granule[>..] {
+    var all: Granule[>..] = []
+    for _ in 0..<((version == 1 ? 2 : 1) * channels) {
+        all.append(g)
+    }
+
+    return all
+}
+
+fn decodeAll(_ frames: U8[>..][>..]) throws(AudioError) -> F32[>..] {
+    var decoder = Mp3Decoder()
+    var samples: F32[>..] = []
+    for f in frames {
+        _ = try decoder.decode(f, into: &samples)
+    }
+
+    return samples
+}
+
+fn repeated(_ f: U8[>..], _ count: Int) -> U8[>..][>..] {
+    var all: U8[>..][>..] = []
+    for _ in 0..<count {
+        all.append(f)
+    }
+
+    return all
+}
+
+// One channel of interleaved samples.
+fn channel(_ samples: F32[>..], _ ch: Int, of channels: Int) -> F32[>..] {
+    var one: F32[>..] = []
+    var i = ch
+    while i < samples.count {
+        one.append(samples[i])
+        i += channels
+    }
+
+    return one
+}
+
+// The share of the samples' energy at `frequency`.
+fn share(_ samples: F32[:], at frequency: F64, rate: Int) -> F64 {
+    var re = 0.0
+    var im = 0.0
+    var total = 0.0
+    for (i, s) in samples.enumerated() {
+        let angle = 2 * F64.pi * frequency * F64(i) / F64(rate)
+        re += F64(s) * F64.cos(angle)
+        im += F64(s) * F64.sin(angle)
+        total += F64(s) * F64(s)
+    }
+
+    return 2 * (re * re + im * im) / F64(samples.count) / total
+}
+
+// ---- Headers ---------------------------------------------------------------------
+
+@test(arguments: [
+    // MPEG-1 at 128 kbit/s and 44.1 kHz, joint stereo; padded, in one channel.
+    ([0xFF, 0xFB, 0x90, 0x64], 44100, 2, 128000, 417, 1152),
+    ([0xFF, 0xFB, 0x92, 0xC4], 44100, 1, 128000, 418, 1152),
+    // MPEG-1 at 320 kbit/s and 48 kHz; at 32 kbit/s and 32 kHz.
+    ([0xFF, 0xFA, 0xE4, 0x00], 48000, 2, 320000, 960, 1152),
+    ([0xFF, 0xFB, 0x18, 0x00], 32000, 2, 32000, 144, 1152),
+    // MPEG-2 at 64 kbit/s and 22.05 kHz; MPEG-2.5 at 8 kbit/s and 8 kHz.
+    ([0xFF, 0xF3, 0x80, 0x00], 22050, 2, 64000, 208, 576),
+    ([0xFF, 0xE3, 0x18, 0xC0], 8000, 1, 8000, 72, 576),
+    // Free format.
+    ([0xFF, 0xFB, 0x00, 0x00], 44100, 2, 0, 0, 1152),
+])
+fn aHeaderSaysTheFramesRateChannelsAndLength(_ bytes: U8[>..], _ rate: Int, _ channels: Int, _ bitrate: Int, _ length: Int, _ perFrame: Int) {
+    let read = Mp3FrameHeader.read(bytes)
+    require(read != none)
+    let header = read!
+    assertEqual(header.sampleRate, rate)
+    assertEqual(header.channels, channels)
+    assertEqual(header.bitrate, bitrate)
+    assertEqual(header.length, length)
+    assertEqual(header.samplesPerFrame, perFrame)
+}
+
+@test(arguments: [
+    // Layer II and Layer I; the reserved version; a bitrate index of 15; a
+    // rate index of 3; three bytes; no sync.
+    [0xFF, 0xFD, 0x90, 0x00],
+    [0xFF, 0xFF, 0x90, 0x00],
+    [0xFF, 0xEB, 0x90, 0x00],
+    [0xFF, 0xFB, 0xF0, 0x00],
+    [0xFF, 0xFB, 0x9C, 0x00],
+    [0xFF, 0xFB, 0x90],
+    [0xFE, 0xFB, 0x90, 0x00],
+])
+fn whatIsNotALayerThreeHeaderIsNone(_ bytes: U8[>..]) {
+    expect(Mp3FrameHeader.read(bytes) == none)
+}
+
+// ---- Decoding --------------------------------------------------------------------
+
+@test(arguments: [(1, 1), (1, 2), (2, 1), (2, 2), (25, 1), (25, 2)])
+fn framesCodingNothingAreSilence(_ version: Int, _ channels: Int) throws(AudioError) {
+    let f = frame(version: version, rate: 1, mode: channels == 1 ? 3 : 0, granules: alike(Granule(), version: version, channels: channels))
+    var decoder = Mp3Decoder()
+    var samples: F32[>..] = []
+    let frames = try decoder.decode(f, into: &samples)
+    assertEqual(frames, version == 1 ? 1152 : 576)
+    assertEqual(samples.count, frames * channels)
+    expect(samples.allSatisfy { $0 == 0 })
+    expect(decoder.channels == channels)
+    expect(decoder.sampleRate == (version == 1 ? 48000 : version == 2 ? 24000 : 12000))
+}
+
+@test(arguments: [(1, 0, 40), (1, 2, 300), (2, 0, 100), (25, 2, 20)])
+fn aLineIsATone(_ version: Int, _ rate: Int, _ index: Int) throws(AudioError) {
+    let f = frame(version: version, rate: rate, granules: alike(Granule(lines: line(index)), version: version))
+    let samples = try decodeAll(repeated(f, version == 1 ? 12 : 24))
+    let sampleRate = Mp3FrameHeader.read(f)!.sampleRate
+    // Past the first frame, the filter banks' delay: whole granules, so a
+    // line's coefficient, the same in each, is a signal of a granule's
+    // period, its harmonics those of the granule's rate.
+    let steady = samples[1152..<samples.count]
+    let granuleRate = F64(sampleRate) / 576
+    // The line is between two of them.
+    let below = F64((2 * index + 1) / 4)
+    let found = share(steady, at: below * granuleRate, rate: sampleRate) + share(steady, at: (below + 1) * granuleRate, rate: sampleRate)
+    expect(found > 0.8)
+    // And little five harmonics away.
+    expect(share(steady, at: (below + 6) * granuleRate, rate: sampleRate) < 0.01)
+    expect(share(steady, at: (below - 5) * granuleRate, rate: sampleRate) < 0.01)
+}
+
+@test
+fn theGlobalGainScalesByPowersOfTwo() throws(AudioError) {
+    let quiet = try decodeAll(repeated(frame(granules: alike(Granule(lines: line(50), gain: 196))), 3))
+    let loud = try decodeAll(repeated(frame(granules: alike(Granule(lines: line(50), gain: 200))), 3))
+    let negated = try decodeAll(repeated(frame(granules: alike(Granule(lines: line(50, -1), gain: 196))), 3))
+    expect(quiet.contains { $0 != 0 })
+    for i in 0..<quiet.count {
+        expect((loud[i] - 2 * quiet[i]).abs() < 1e-6)
+        expect(negated[i] == -quiet[i])
+    }
+}
+
+// Line 10 of `value`, the lines before it 0, coded with Huffman table 2,
+// 16 or 24 (11172-3 Table B.7, their codewords for x of 0, 2 and 15 with y
+// 0), escapes by the table's linbits (1 and 4).
+fn escaped(table: Int, value: Int) -> Granule {
+    var bits = Bits()
+    for _ in 0..<5 {
+        if table == 24 {
+            bits.write(0b1111, 4)
+        } else {
+            bits.write(1, 1)
+        }
+    }
+
+    if value == 2 {
+        bits.write(table == 2 ? 0b00011 : table == 16 ? 0b001111 : 0b101111, table == 2 ? 5 : 6)
+    } else {
+        bits.write(table == 16 ? 0b000001100 : 0b00101011, table == 16 ? 9 : 8)
+        bits.write(value - 15, table == 16 ? 1 : 4)
+    }
+
+    bits.write(0, 1)
+    var g = Granule(lines: line(10), gain: 180)
+    g.table = table
+    g.big = 12
+    g.raw = bits
+    return g
+}
+
+@test(arguments: [(2, 2), (16, 2), (16, 15), (16, 16), (24, 2), (24, 15), (24, 30)])
+fn escapedValuesAreTheirPowersOfFourThirds(_ table: Int, _ value: Int) throws(AudioError) {
+    let one = try decodeAll(repeated(frame(granules: alike(Granule(lines: line(10), gain: 180))), 2))
+    let got = try decodeAll(repeated(frame(granules: alike(escaped(table: table, value: value))), 2))
+    let scale = F32(F64.pow(F64(value), 4.0 / 3.0))
+    expect(one.contains { $0 != 0 })
+    for i in 0..<one.count {
+        expect((got[i] - scale * one[i]).abs() < 1e-5 * (1 + scale))
+    }
+}
+
+@test
+fn scaleFactorsAndPreflagLowerTheirBands() throws(AudioError) {
+    // Line 65 is in band 11 at 48 kHz (lines 60 to 71).
+    let plain = Granule(lines: line(65), gain: 204)
+    var scaled = plain
+    // slen 2 and 2: band 11's factor of 2, at a step of 2^-0.5.
+    scaled.scalefacCompress = 9
+    scaled.scalefactors = Int[>..](repeating: 0, count: 21)
+    scaled.scalefactors[11] = 2
+    var coarser = scaled
+    coarser.scalefacScale = true
+    var preflagged = plain
+    preflagged.preflag = true
+    let base = try decodeAll(repeated(frame(rate: 1, granules: alike(plain)), 3))
+    let half = try decodeAll(repeated(frame(rate: 1, granules: alike(scaled)), 3))
+    let quarter = try decodeAll(repeated(frame(rate: 1, granules: alike(coarser)), 3))
+    // pretab gives band 11 one step.
+    let root = try decodeAll(repeated(frame(rate: 1, granules: alike(preflagged)), 3))
+    for i in 0..<base.count {
+        expect((2 * half[i] - base[i]).abs() < 1e-6)
+        expect((4 * quarter[i] - base[i]).abs() < 1e-6)
+        expect((root[i] * F32(2.0).squareRoot() - base[i]).abs() < 1e-6)
+    }
+}
+
+@test
+fn granuleOneKeepsGranuleZerosScaleFactorsWhereScfsiSays() throws(AudioError) {
+    var first = Granule(lines: line(65), gain: 204)
+    first.scalefacCompress = 9
+    first.scalefactors = Int[>..](repeating: 0, count: 21)
+    first.scalefactors[11] = 2
+    // Granule 1 sends only bands 0 to 10 and 16 to 20; 11 to 15 are kept.
+    var kept = first
+    kept.scalefactors = Int[>..](repeating: 0, count: 16)
+    var sent = first
+    sent.scalefactors = Int[>..](repeating: 0, count: 21)
+    sent.scalefactors[11] = 2
+    let both = try decodeAll([frame(rate: 1, granules: [first, kept], scfsi: 0b0010)])
+    let again = try decodeAll([frame(rate: 1, granules: [first, sent], scfsi: 0)])
+    expect(both == again)
+}
+
+@test
+fn twoChannelsAlikeDecodeAsOne() throws(AudioError) {
+    let g = Granule(lines: line(70))
+    let mono = try decodeAll(repeated(frame(granules: alike(g)), 3))
+    let stereo = try decodeAll(repeated(frame(mode: 0, granules: alike(g, channels: 2)), 3))
+    let dual = try decodeAll(repeated(frame(mode: 2, granules: alike(g, channels: 2)), 3))
+    assertEqual(stereo.count, 2 * mono.count)
+    expect(channel(stereo, 0, of: 2) == mono && channel(stereo, 1, of: 2) == mono)
+    expect(dual == stereo)
+}
+
+@test
+fn middleAndSideAreLeftAndRight() throws(AudioError) {
+    let g = Granule(lines: line(70))
+    let mono = try decodeAll(repeated(frame(granules: alike(g)), 3))
+    // Middle only: both sides the middle over the square root of 2.
+    let middle = try decodeAll(repeated(frame(mode: 1, modeExtension: 2, granules: [g, Granule(), g, Granule()]), 3))
+    // Side only: the right the left negated.
+    let sideOnly = try decodeAll(repeated(frame(mode: 1, modeExtension: 2, granules: [Granule(), g, Granule(), g]), 3))
+    for i in 0..<mono.count {
+        let scaled = mono[i] / F32(2.0).squareRoot()
+        expect((middle[2 * i] - scaled).abs() < 1e-6 && (middle[2 * i + 1] - scaled).abs() < 1e-6)
+        expect((sideOnly[2 * i] - scaled).abs() < 1e-6 && (sideOnly[2 * i + 1] + scaled).abs() < 1e-6)
+    }
+}
+
+@test
+fn intensityStereoPansTheLeftChannel() throws(AudioError) {
+    let g = Granule(lines: line(70))
+    let mono = try decodeAll(repeated(frame(granules: alike(g)), 3))
+    // The right channel codes nothing, so every band is intensity coded,
+    // at position 0: all to the right.
+    let panned = try decodeAll(repeated(frame(mode: 1, modeExtension: 1, granules: [g, Granule(), g, Granule()]), 3))
+    expect(channel(panned, 0, of: 2).allSatisfy { $0.abs() < 1e-7 })
+    let right = channel(panned, 1, of: 2)
+    for i in 0..<mono.count {
+        expect((right[i] - mono[i]).abs() < 1e-6)
+    }
+
+    // MPEG-2: scale factors of no bits hold only the position that is not
+    // one, so nothing is intensity coded.
+    let lsf = try decodeAll(repeated(frame(version: 2, mode: 1, modeExtension: 1, granules: [g, Granule()]), 3))
+    let lsfMono = try decodeAll(repeated(frame(version: 2, granules: [g]), 3))
+    expect(channel(lsf, 0, of: 2) == lsfMono && channel(lsf, 1, of: 2).allSatisfy { $0 == 0 })
+}
+
+@test
+fn quadruplesDecodeAsBigValuesDo() throws(AudioError) {
+    var lines = Int[>..](repeating: 0, count: 40)
+    lines[3] = 1
+    lines[22] = -1
+    lines[39] = 1
+    let asBig = Granule(lines: lines)
+    var asQuads = asBig
+    asQuads.big = 0
+    var mixed = asBig
+    mixed.big = 20
+    let a = try decodeAll(repeated(frame(granules: alike(asBig)), 2))
+    expect(a.contains { $0 != 0 })
+    expect(try decodeAll(repeated(frame(granules: alike(asQuads)), 2)) == a)
+    expect(try decodeAll(repeated(frame(granules: alike(mixed)), 2)) == a)
+}
+
+@test
+fn mainDataMayComeFromTheFrameBefore() throws(AudioError) {
+    let g = Granule(lines: line(70))
+    let first = frame(bitrate: 9, granules: alike(Granule(lines: line(30))))
+    let own = frame(bitrate: 9, granules: alike(g))
+    // The same granules, their main data at the first frame's end.
+    var main = Bits()
+    for granule in alike(g) {
+        main.append(mainData(granule))
+    }
+
+    // Frames of 417 bytes: main_data_begin reaches back 511 at most.
+    let carrying = frame(bitrate: 9, granules: alike(Granule(lines: line(30))), trailing: main.bytes)
+    // Back from the frame's end, past the zeros after the data, to it.
+    var before = Bits()
+    for granule in alike(Granule(lines: line(30))) {
+        before.append(mainData(granule))
+    }
+
+    let reaching = frame(bitrate: 9, granules: alike(g), reachBack: carrying.count - 4 - 17 - before.bytes.count, own: false)
+    let direct = try decodeAll([first, own])
+    let reserved = try decodeAll([carrying, reaching])
+    expect(direct == reserved)
+    // Without the frame before, the reaching frame is silence.
+    let alone = try decodeAll([reaching])
+    expect(alone.count == 1152 && alone.allSatisfy { $0 == 0 })
+}
+
+@test(arguments: [(1, false), (2, false), (2, true), (3, false)])
+fn switchedBlocksDecode(_ blockType: Int, _ mixed: Bool) throws(AudioError) {
+    // Long to a start block, short (or mixed) blocks, a stop block, long.
+    let types = [0, 1, blockType == 2 ? 2 : blockType, 3, 0]
+    var frames: U8[>..][>..] = []
+    for t in types {
+        frames.append(frame(granules: alike(Granule(lines: line(60), blockType: t, mixed: t == 2 && mixed))))
+    }
+
+    let samples = try decodeAll(frames)
+    expect(samples.count == 5 * 1152)
+    expect(samples.allSatisfy { !$0.isNaN && $0.abs() <= 1 })
+    expect(samples.contains { $0 != 0 })
+    let silent = try decodeAll([frame(granules: alike(Granule(blockType: 2, mixed: mixed)))])
+    expect(silent.allSatisfy { $0 == 0 })
+}
+
+@test
+fn shortBlocksSubblockGainsLowerTheirWindows() throws(AudioError) {
+    let plain = Granule(lines: line(60), gain: 204, blockType: 2)
+    var lowered = plain
+    // Line 60 is in short band 4's last window at 48 kHz: each window's
+    // gain is a factor of 4.
+    lowered.subblockGain = [1, 1, 1]
+    let a = try decodeAll(repeated(frame(rate: 1, granules: alike(plain)), 2))
+    let b = try decodeAll(repeated(frame(rate: 1, granules: alike(lowered)), 2))
+    for i in 0..<a.count {
+        expect((4 * b[i] - a[i]).abs() < 1e-6)
+    }
+}
+
+@test
+fn aCrcIsChecked() throws(AudioError) {
+    let good = frame(protected: true, granules: alike(Granule(lines: line(30))))
+    let plain = frame(granules: alike(Granule(lines: line(30))))
+    expect(try decodeAll([good]) == (try decodeAll([plain])))
+    var bad = good
+    bad[8] ^= 0x10
+    expectThrows(AudioError.Corrupt("an MPEG audio frame whose CRC is not its own")) { _ = try decodeAll([bad]) }
+}
+
+@test
+fn resetForgetsWhatWasDecoded() throws(AudioError) {
+    let f = frame(granules: alike(Granule(lines: line(70))))
+    var decoder = Mp3Decoder()
+    var first: F32[>..] = []
+    _ = try decoder.decode(f, into: &first)
+    var ignored: F32[>..] = []
+    _ = try decoder.decode(f, into: &ignored)
+    decoder.reset()
+    var again: F32[>..] = []
+    _ = try decoder.decode(f, into: &again)
+    expect(first == again)
+}
+
+@test
+fn damagedFramesAreRefused() {
+    let good = frame(granules: alike(Granule(lines: line(30))))
+    expectThrows(AudioError.Corrupt("no MPEG audio Layer III frame header")) { _ = try decodeAll([[0, 1, 2, 3]]) }
+    expectThrows(AudioError.Truncated) { _ = try decodeAll([U8[>..](good[0..<100])]) }
+    expectThrows(AudioError.Truncated) { _ = try decodeAll([U8[>..](good[0..<10])]) }
+    var table4 = Granule()
+    table4.table = 4
+    expectThrows(AudioError.Corrupt("an MPEG audio granule coded with Huffman table 4, which is not one")) {
+        _ = try decodeAll([frame(granules: alike(table4))])
+    }
+
+    var tooBig = Granule()
+    tooBig.big = 2 * 289
+    expectThrows(AudioError.Corrupt("an MPEG audio granule of more than 576 big values")) {
+        _ = try decodeAll([frame(granules: alike(tooBig))])
+    }
+
+    var long = Granule()
+    long.claimedLength = 4000
+    expectThrows(AudioError.Corrupt("an MPEG audio granule longer than its main data")) { _ = try decodeAll([frame(bitrate: 1, granules: alike(long))]) }
+    var zero = Granule()
+    zero.switched = true
+    expectThrows(AudioError.Corrupt("an MPEG audio granule switching to blocks of type 0")) { _ = try decodeAll([frame(granules: alike(zero))]) }
+}
+
+@test
+fn bytesAtRandomAfterAHeaderAreDecodedOrRefusedNeverMore() {
+    var decoder = Mp3Decoder()
+    forAll(cases: 300) { (tail: U8[>..]) in
+        var bytes: U8[>..] = [0xFF, 0xFB, 0x14, 0xC0]
+        bytes.append(contentsOf: tail)
+        var samples: F32[>..] = []
+        do {
+            let frames = try decoder.decode(bytes, into: &samples)
+            expect(samples.count == frames)
+            expect(samples.allSatisfy { !$0.isNaN })
+        } catch {
+            expect(samples.count == 0)
+        }
+    }
+}
+
+// ---- Files -----------------------------------------------------------------------
+
+fn joined(_ frames: U8[>..][>..]) -> U8[>..] {
+    var all: U8[>..] = []
+    for f in frames {
+        all.append(contentsOf: f)
+    }
+
+    return all
+}
+
+@test
+fn aFileIsItsFramesDecoded() throws(AudioError) {
+    let frames: U8[>..][>..] = [frame(granules: alike(Granule(lines: line(30)))), frame(granules: alike(Granule(lines: line(70)))), frame(granules: alike(Granule()))]
+    // An ID3v2 tag of 20 bytes before, an ID3v1 tag after.
+    var bytes: U8[>..] = [0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 20]
+    bytes.append(contentsOf: U8[>..](repeating: 0, count: 20))
+    bytes.append(contentsOf: joined(frames))
+    bytes.append(contentsOf: [0x54, 0x41, 0x47])
+    bytes.append(contentsOf: U8[>..](repeating: 0x20, count: 125))
+    let file = try Mp3File(parsing: bytes)
+    expect(file.sampleRate == 44100 && file.channels == 1 && file.totalFrames == 3 * 1152)
+    let buffer = try file.decode()
+    expect(buffer.sampleRate == 44100 && buffer.channels == 1)
+    expect(buffer.samples == (try decodeAll(frames)))
+}
+
+@test
+fn freeFormatFramesEndWhereTheNextBegins() throws(AudioError) {
+    // Frames of 400 bytes whose headers say no bitrate.
+    var frames: U8[>..][>..] = []
+    for index in [30, 70] {
+        var f = frame(granules: alike(Granule(lines: line(index))))
+        f[2] &= 0x0F
+        f.removeLast(f.count - 400)
+        frames.append(f)
+    }
+
+    let file = try Mp3File(parsing: joined(frames))
+    expect(file.totalFrames == 2 * 1152)
+    expect(try file.decode().samples == (try decodeAll(frames)))
+}
+
+@test
+fn filesNotOfLayerThreeOrBrokenAreRefused() {
+    let one = frame(granules: alike(Granule(lines: line(30))))
+    expectThrows(AudioError.Corrupt("no MPEG audio frame where the file should start")) { _ = try Mp3File(parsing: []) }
+    expectThrows(AudioError.Corrupt("no MPEG audio frame where the file should start")) { _ = try Mp3File(parsing: [1, 2, 3, 4, 5]) }
+    expectThrows(AudioError.Unsupported("MPEG audio of Layer I or II: only Layer III is decoded")) {
+        _ = try Mp3File(parsing: [0xFF, 0xFD, 0x90, 0x00, 0, 0, 0, 0])
+    }
+
+    var junk = one
+    junk.append(contentsOf: [1, 2, 3, 4, 5, 6])
+    expectThrows(AudioError.Corrupt("bytes between MPEG audio frames that are not one")) { _ = try Mp3File(parsing: junk) }
+    var changing = one
+    changing.append(contentsOf: frame(rate: 1, granules: alike(Granule())))
+    expectThrows(AudioError.Unsupported("an MPEG audio stream changing its rate or channels")) { _ = try Mp3File(parsing: changing) }
+    expectThrows(AudioError.Truncated) { _ = try Mp3File(parsing: one[0..<one.count - 1]) }
+}

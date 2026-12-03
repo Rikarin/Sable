@@ -108,9 +108,10 @@ public sealed partial class SilInterpreter {
             case "diagnostics_tracing":
                 return false;
 
-            // No audio device is driven interpreted: an output opened is
+            // No audio device is driven interpreted: a stream opened is
             // unsupported, as under WASI.
             case "audio_output_open":
+            case "audio_input_open":
                 return -1L;
 
             case "audio_last_status":

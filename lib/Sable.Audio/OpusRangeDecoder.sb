@@ -1,0 +1,253 @@
+module Sable.Audio
+
+// Opus's range decoder (RFC 6716 §4.1): symbols read from the front of a
+// frame's bytes, raw bits from its back. Every quantity fits in 32 bits, as
+// the RFC has them; they are kept in Ints, where nothing wraps. A read past
+// the bytes reads zeros, as the RFC's decoder does: what that decodes is
+// for the frame's own checks to catch.
+struct OpusRangeDecoder {
+    let bytes: U8[:]
+
+    // The bytes' count: the frame's, less what redundancy takes from its end.
+    var storage: Int
+
+    // The next byte from the front, and how many have been read from the back.
+    var offset: Int
+    var endOffset: Int
+
+    // Raw bits read from the back and not yet taken, and how many.
+    var endWindow: Int
+    var endBits: Int
+
+    // Bits read, ever, for tell().
+    var totalBits: Int
+
+    var range: Int
+    var value: Int
+
+    // The last byte read from the front, part of which is still to be used.
+    var remainder: Int
+
+    // ext of the last decode(), for update().
+    var ext: Int
+
+    // A value past what could be coded was read.
+    var error: Bool
+
+    init(_ bytes: U8[:]) {
+        self.bytes = bytes
+        storage = bytes.count
+        offset = 0
+        endOffset = 0
+        endWindow = 0
+        endBits = 0
+        // 32 + 1 - 24: what normalising the first bytes adds back.
+        totalBits = 9
+        range = 128
+        remainder = 0
+        value = 0
+        ext = 0
+        error = false
+        remainder = readByte()
+        value = range - 1 - (remainder >> 1)
+        normalize()
+    }
+
+    @inline(always)
+    mutating fn readByte() -> Int {
+        if offset < storage {
+            offset += 1
+            return Int(bytes[offset - 1])
+        }
+
+        return 0
+    }
+
+    @inline(always)
+    mutating fn readByteFromEnd() -> Int {
+        if endOffset < storage {
+            endOffset += 1
+            return Int(bytes[storage - endOffset])
+        }
+
+        return 0
+    }
+
+    // While the range is 2^23 or less, a byte more of it.
+    @inline(always)
+    mutating fn normalize() {
+        while range <= 0x80_0000 {
+            totalBits += 8
+            range <<= 8
+            let previous = remainder
+            remainder = readByte()
+            let symbol = (previous << 8 | remainder) >> 1
+            value = ((value << 8) + (255 & ~symbol)) & 0x7FFF_FFFF
+        }
+    }
+
+    // The frequency the next symbol of a distribution totalling `total` has.
+    @inline(always)
+    mutating fn decode(_ total: Int) -> Int {
+        ext = range / total
+        let s = value / ext
+        return total - (s + 1).min(other: total)
+    }
+
+    // decode() of a total of 2^bits.
+    @inline(always)
+    mutating fn decodeBin(_ bits: Int) -> Int {
+        ext = range >> bits
+        let s = value / ext
+        return (1 << bits) - (s + 1).min(other: 1 << bits)
+    }
+
+    // The symbol decode() found was of frequencies low..<high of total.
+    @inline(always)
+    mutating fn update(_ low: Int, _ high: Int, _ total: Int) {
+        let s = ext * (total - high)
+        value -= s
+        range = low > 0 ? ext * (high - low) : range - s
+        normalize()
+    }
+
+    // A bit whose chance of being 1 is 1 / 2^logp.
+    @inline(always)
+    mutating fn bit(logp: Int) -> Bool {
+        let s = range >> logp
+        let one = value < s
+        if !one {
+            value -= s
+        }
+
+        range = one ? s : range - s
+        normalize()
+        return one
+    }
+
+    // A symbol of an inverse cumulative distribution of total 2^bits.
+    @inline(always)
+    mutating fn icdf(_ table: U8[:], bits: Int) -> Int {
+        var s = range
+        let r = s >> bits
+        var symbol = -1
+        var t = 0
+        while true {
+            t = s
+            symbol += 1
+            s = r * Int(table[symbol])
+            if value >= s {
+                break
+            }
+        }
+
+        value -= s
+        range = t - s
+        normalize()
+        return symbol
+    }
+
+    // A whole number below total, of which 8 bits at most are range coded.
+    mutating fn uint(_ total: Int) -> Int {
+        let top = total - 1
+        var bits = ilog(top)
+        if bits > 8 {
+            bits -= 8
+            let t = (top >> bits) + 1
+            let s = decode(t)
+            update(s, s + 1, t)
+            let v = s << bits | raw(bits)
+            if v <= top {
+                return v
+            }
+
+            error = true
+            return top
+        }
+
+        let s = decode(total)
+        update(s, s + 1, total)
+        return s
+    }
+
+    // `count` raw bits from the back, the first read the lowest.
+    mutating fn raw(_ count: Int) -> Int {
+        var window = endWindow
+        var available = endBits
+        if available < count {
+            while true {
+                window |= readByteFromEnd() << available
+                available += 8
+                if available > 24 {
+                    break
+                }
+            }
+        }
+
+        let v = window & ((1 << count) - 1)
+        endWindow = window >> count
+        endBits = available - count
+        totalBits += count
+        return v
+    }
+
+    // Bits used so far, rounded up.
+    var tell: Int => totalBits - ilog(range)
+
+    // Bits used so far, in eighths of a bit.
+    var tellFraction: Int {
+        get {
+            var l = ilog(range)
+            var r = range >> (l - 16)
+            for _ in 0..<3 {
+                r = r * r >> 15
+                let b = r >> 16
+                l = l << 1 | b
+                r >>= b
+            }
+
+            return (totalBits << 3) - l
+        }
+    }
+
+    // A Laplace-distributed value (RFC 6716 §4.3.2.1): CELT's coarse energy.
+    mutating fn laplace(_ startFrequency: Int, decay: Int) -> Int {
+        var fs = startFrequency
+        var v = 0
+        let fm = decodeBin(15)
+        var fl = 0
+        if fm >= fs {
+            v += 1
+            fl = fs
+            fs = ((32768 - 32 - fs) * (16384 - decay) >> 15) + 1
+            while fs > 1 && fm >= fl + 2 * fs {
+                fs *= 2
+                fl += fs
+                fs = ((fs - 2) * decay) >> 15
+                fs += 1
+                v += 1
+            }
+
+            if fs <= 1 {
+                let di = (fm - fl) >> 1
+                v += di
+                fl += 2 * di
+            }
+
+            if fm < fl + fs {
+                v = -v
+            } else {
+                fl += fs
+            }
+        }
+
+        update(fl, (fl + fs).min(other: 32768), 32768)
+        return v
+    }
+}
+
+// The bits a positive number takes: 0 of 0.
+@inline(always)
+fn ilog(_ x: Int) -> Int {
+    return x <= 0 ? 0 : 64 - x.leadingZeroCount
+}

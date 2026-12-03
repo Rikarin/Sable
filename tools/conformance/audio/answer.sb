@@ -1,14 +1,28 @@
 module AudioConformance
 
-// Answers what run.py asks of Sable.Audio: a FLAC file's path a line. The
-// answer is "ok", the rate, channels, bits a sample and frames decoded, the
-// MD5 of the samples as FLAC takes it (little-endian, in whole bytes,
-// interleaved), worked out here apart from the decoder, and "wav" if the
-// samples come back the same through a WAV file; or "error" and why.
+// Answers what run.py asks of Sable.Audio, a request a line.
+//
+// A FLAC file's path: "ok", the rate, channels, bits a sample and frames
+// decoded, the MD5 of the samples as FLAC takes it (little-endian, in whole
+// bytes, interleaved), worked out here apart from the decoder, and "wav" if
+// the samples come back the same through a WAV file; or "error" and why.
+//
+// "opus", a channel count and an Opus test vector's .bit, .dec and .m.dec
+// paths: the vector decoded at 48 kHz in those channels, "ok", how many
+// packets' final range differed from the encoder's, and the quality
+// opus_compare (RFC 6716 §A.4, ported here) gives against each of the two
+// reference decodings; or "error" and why.
+//
+// "mp3" or "vorbis", a file's path and an output path: the file decoded by
+// Mp3File or OggVorbisFile, its samples written to the output as 16-bit
+// little-endian PCM, each rounded half away from zero and clipped as the
+// reference decoders write them; "ok", the rate, channels and frames; or
+// "error" and why.
 
 import Sable.Audio
 import Sable.Crypto
 import Sable.IO
+import Sable.Math
 
 fn md5(_ buffer: SampleBuffer) -> String {
     let width = (buffer.bitsPerSample + 7) / 8
@@ -36,9 +50,269 @@ fn answer(_ path: String) -> String {
     }
 }
 
+fn opusAnswer(_ request: String) -> String {
+    let parts = request.split(separator: ' ').map { String($0) }
+    do {
+        let channels = try Int.parse(parts[1])
+        let bits = try File.readBytes(parts[2])
+        var decoder = try OpusDecoder(sampleRate: 48000, channels: channels)
+        var samples: F32[>..] = []
+        var at = 0
+        var packets = 0
+        var wrongRanges = 0
+        while at + 8 <= bits.count {
+            let length = bigEndian(bits, at)
+            let range = bigEndian(bits, at + 4)
+            at += 8
+            _ = try decoder.decode(bits[at..<at + length], into: &samples)
+            if decoder.finalRange != range {
+                wrongRanges += 1
+            }
+
+            at += length
+            packets += 1
+        }
+
+        var pcm = F32[>..](repeating: 0, count: samples.count)
+        for i in 0..<samples.count {
+            // FLOAT2INT16: rounded to the nearest, ties to even, and clamped.
+            pcm[i] = (samples[i] * 32768).roundedToNearestOrEven().max(other: -32768).min(other: 32767)
+        }
+
+        var answer = "ok \(packets) \(wrongRanges)"
+        for reference in [parts[3], parts[4]] {
+            let expected = readPcm16(try File.readBytes(reference))
+            answer += " \(opusQuality(expected, pcm, channels: channels))"
+        }
+
+        return answer
+    } catch {
+        return "error \(error)"
+    }
+}
+
+fn bigEndian(_ bytes: U8[>..], _ at: Int) -> Int {
+    return Int(bytes[at]) << 24 | Int(bytes[at + 1]) << 16 | Int(bytes[at + 2]) << 8 | Int(bytes[at + 3])
+}
+
+fn readPcm16(_ bytes: U8[>..]) -> F32[>..] {
+    var samples = F32[>..](repeating: 0, count: bytes.count / 2)
+    for i in 0..<samples.count {
+        let v = Int(bytes[2 * i]) | Int(bytes[2 * i + 1]) << 8
+        samples[i] = F32((v ^ 0x8000) - 0x8000)
+    }
+
+    return samples
+}
+
+let compareBands: Int[22] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 68, 80, 96, 120, 156, 200]
+
+// opus_compare's band_energy: each 480-sample window's power at 240
+// frequencies (into ps) and, where `bands`, each band's mean (into out).
+fn bandEnergy(_ input: F32[>..], channels: Int, frames: Int, means: inout F32[>..], ps: inout F32[>..], bands: Bool) {
+    let size = 480
+    var window = F32[>..](repeating: 0, count: size)
+    var c = F32[>..](repeating: 0, count: size)
+    var s = F32[>..](repeating: 0, count: size)
+    var x = F32[>..](repeating: 0, count: size * channels)
+    let pi: F32 = 3.14159265
+    for j in 0..<size {
+        window[j] = 0.5 - 0.5 * F32(F64.cos(F64((2 * pi / F32(size - 1)) * F32(j))))
+        c[j] = F32(F64.cos(F64((2 * pi / F32(size)) * F32(j))))
+        s[j] = F32(F64.sin(F64((2 * pi / F32(size)) * F32(j))))
+    }
+
+    for xi in 0..<frames {
+        for ci in 0..<channels {
+            for k in 0..<size {
+                x[ci * size + k] = window[k] * input[(xi * 120 + k) * channels + ci]
+            }
+        }
+
+        var xj = 0
+        for bi in 0..<21 {
+            var p: F32[2] = [0, 0]
+            while xj < compareBands[bi + 1] {
+                for ci in 0..<channels {
+                    var re: F32 = 0
+                    var im: F32 = 0
+                    var ti = 0
+                    for k in 0..<size {
+                        re += c[ti] * x[ci * size + k]
+                        im -= s[ti] * x[ci * size + k]
+                        ti += xj
+                        if ti >= size {
+                            ti -= size
+                        }
+                    }
+
+                    let power = re * re + im * im + 100000
+                    ps[(xi * 240 + xj) * channels + ci] = power
+                    p[ci] += power
+                }
+
+                xj += 1
+            }
+
+            if bands {
+                let width = F32(compareBands[bi + 1] - compareBands[bi])
+                for ci in 0..<channels {
+                    means[(xi * 21 + bi) * channels + ci] = p[ci] / width
+                }
+            }
+        }
+    }
+}
+
+// opus_compare at 48 kHz: the quality of `decoded` against the reference
+// decoding `stereo` (always two channels; mixed down where `channels` is 1),
+// as a percentage; below 0 fails.
+fn opusQuality(_ stereo: F32[>..], _ decoded: F32[>..], channels: Int) -> String {
+    var x = stereo
+    let length = stereo.count / 2
+    if channels == 1 {
+        for i in 0..<length {
+            x[i] = 0.5 * (stereo[2 * i] + stereo[2 * i + 1])
+        }
+
+        x.removeLast(length)
+    }
+
+    if decoded.count != length * channels {
+        return "length-\(decoded.count / channels)-not-\(length)"
+    }
+
+    let frames = (length - 480 + 120) / 120
+    var xb = F32[>..](repeating: 0, count: frames * 21 * channels)
+    var big = F32[>..](repeating: 0, count: frames * 240 * channels)
+    var small = F32[>..](repeating: 0, count: frames * 240 * channels)
+    var unused = F32[>..](repeating: 0, count: 0)
+    bandEnergy(x, channels: channels, frames: frames, means: &xb, ps: &big, bands: true)
+    bandEnergy(decoded, channels: channels, frames: frames, means: &unused, ps: &small, bands: false)
+    for xi in 0..<frames {
+        for bi in 1..<21 {
+            for ci in 0..<channels {
+                xb[(xi * 21 + bi) * channels + ci] += 0.1 * xb[(xi * 21 + bi - 1) * channels + ci]
+            }
+        }
+
+        var bi = 20
+        while bi > 0 {
+            bi -= 1
+            for ci in 0..<channels {
+                xb[(xi * 21 + bi) * channels + ci] += 0.03 * xb[(xi * 21 + bi + 1) * channels + ci]
+            }
+        }
+
+        if xi > 0 {
+            for b in 0..<21 {
+                for ci in 0..<channels {
+                    xb[(xi * 21 + b) * channels + ci] += 0.5 * xb[((xi - 1) * 21 + b) * channels + ci]
+                }
+            }
+        }
+
+        if channels == 2 {
+            for b in 0..<21 {
+                let l = xb[(xi * 21 + b) * 2]
+                let r = xb[(xi * 21 + b) * 2 + 1]
+                xb[(xi * 21 + b) * 2] += 0.01 * r
+                xb[(xi * 21 + b) * 2 + 1] += 0.01 * l
+            }
+        }
+
+        for b in 0..<21 {
+            for xj in compareBands[b]..<compareBands[b + 1] {
+                for ci in 0..<channels {
+                    big[(xi * 240 + xj) * channels + ci] += 0.1 * xb[(xi * 21 + b) * channels + ci]
+                    small[(xi * 240 + xj) * channels + ci] += 0.1 * xb[(xi * 21 + b) * channels + ci]
+                }
+            }
+        }
+    }
+
+    for b in 0..<21 {
+        for xj in compareBands[b]..<compareBands[b + 1] {
+            for ci in 0..<channels {
+                var xt = big[xj * channels + ci]
+                var yt = small[xj * channels + ci]
+                for xi in 1..<frames {
+                    let x2 = big[(xi * 240 + xj) * channels + ci]
+                    let y2 = small[(xi * 240 + xj) * channels + ci]
+                    big[(xi * 240 + xj) * channels + ci] += xt
+                    small[(xi * 240 + xj) * channels + ci] += yt
+                    xt = x2
+                    yt = y2
+                }
+            }
+        }
+    }
+
+    var err: F64 = 0
+    for xi in 0..<frames {
+        var ef: F64 = 0
+        for b in 0..<21 {
+            var eb: F64 = 0
+            for xj in compareBands[b]..<compareBands[b + 1] {
+                for ci in 0..<channels {
+                    let re = small[(xi * 240 + xj) * channels + ci] / big[(xi * 240 + xj) * channels + ci]
+                    var im = re - F32(F64.log(F64(re))) - 1
+                    if xj >= 79 && xj <= 81 {
+                        im *= 0.1
+                    }
+
+                    if xj == 80 {
+                        im *= 0.1
+                    }
+
+                    eb += F64(im)
+                }
+            }
+
+            eb /= F64((compareBands[b + 1] - compareBands[b]) * channels)
+            ef += eb * eb
+        }
+
+        ef /= 21
+        ef *= ef
+        err += ef * ef
+    }
+
+    err = F64.pow(err / F64(frames), 1.0 / 16)
+    let q = 100 * (1 - 0.5 * F64.log(1 + err) / F64.log(1.13))
+    return "\(F64(Int(q * 10)) / 10)"
+}
+
+fn pcmAnswer(_ request: String) -> String {
+    let parts = request.split(separator: ' ').map { String($0) }
+    do {
+        let bytes = try File.readBytes(parts[1])
+        let buffer = parts[0] == "mp3" ? try Mp3File(parsing: bytes).decode() : try OggVorbisFile(parsing: bytes).decode()
+        var pcm = U8[>..](repeating: 0, count: buffer.samples.count * 2)
+        for i in 0..<buffer.samples.count {
+            let scaled = F64(buffer.samples[i]) * 32768
+            var value = Int(scaled < 0 ? scaled - 0.5 : scaled + 0.5)
+            value = value.clamped(to: -32768...32767)
+            pcm[2 * i] = U8(value & 0xFF)
+            pcm[2 * i + 1] = U8((value >> 8) & 0xFF)
+        }
+
+        try File.writeBytes(parts[2], pcm)
+        return "ok \(buffer.sampleRate) \(buffer.channels) \(buffer.frameCount)"
+    } catch {
+        return "error \(error)"
+    }
+}
+
 @main
 fn main() {
     while let line = Console.readLine() {
-        print(answer(line))
+        if line.hasPrefix("opus ") {
+            print(opusAnswer(line))
+        } else if line.hasPrefix("mp3 ") || line.hasPrefix("vorbis ") {
+            print(pcmAnswer(line))
+        } else {
+            print(answer(line))
+        }
     }
 }

@@ -2490,6 +2490,12 @@ public static class SilBuiltins {
         ["audio_output_played"] = "i:i",
         ["audio_output_drain"] = "v:i",
         ["audio_output_close"] = "v:i",
+        ["audio_input_open"] = "i:iii",
+        ["audio_input_read"] = "i:ipi",
+        ["audio_input_available"] = "i:i",
+        ["audio_input_dropped"] = "i:i",
+        ["audio_input_wait"] = "b:ii",
+        ["audio_running"] = "b:i",
         // Sable.Net: raw sockets and ICMP, the system's ping, changes to its
         // interfaces, its connections and its protocols' counters.
         ["net_raw"] = "i:iib",

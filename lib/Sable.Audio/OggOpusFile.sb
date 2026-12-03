@@ -1,0 +1,337 @@
+module Sable.Audio
+
+import Sable.Math
+
+/// An Ogg Opus file (RFC 7845): its OpusHead read, and its packets decoded
+/// at 48 kHz with the encoder's pre-skip taken off the front, the last
+/// page's granule position cutting the end, and the output gain applied.
+/// Every page's CRC is checked. Only the first logical stream is read, and
+/// only of one or two channels (mapping family 0, or 1 of no more than two).
+///
+/// ```sable
+/// fn decodeFile(_ bytes: U8[:]) throws(AudioError) -> AudioBuffer {
+///     let file = try OggOpusFile(parsing: bytes)
+///     // What the encoder was given: what to resample to, to have it back.
+///     _ = file.inputSampleRate
+///     return try file.decode()
+/// }
+/// ```
+public struct OggOpusFile {
+    /// One or two.
+    public let channels: Int
+
+    /// Frames at 48 kHz the decoder is to give before the stream's start.
+    public let preSkip: Int
+
+    /// The rate the encoder was given, for information: 0 where unknown.
+    public let inputSampleRate: Int
+
+    /// Gain to apply, in 1/256 dB (Q7.8).
+    public let outputGain: Int
+
+    // The audio packets, and the last granule position (frames at 48 kHz,
+    // the pre-skip's included); -1 where no page gave one.
+    let packets: U8[>..][>..]
+    let lastGranule: Int
+
+    /// Reads the file's pages, checking each, and its headers.
+    public init(parsing bytes: U8[:]) throws(AudioError) {
+        var reader = OggReader(bytes)
+        let head = try reader.next() ?? []
+        if head.count < 19 || !OggOpusFile.starts(head, "OpusHead") {
+            throw AudioError.Corrupt("no OpusHead first")
+        }
+
+        if (Int(head[8]) >> 4) != 0 {
+            throw AudioError.Unsupported("Ogg Opus of version \(head[8])")
+        }
+
+        let count = Int(head[9])
+        let family = Int(head[18])
+        if count == 0 || count > 2 || family > 1 {
+            throw AudioError.Unsupported("Ogg Opus of \(count) channels in mapping family \(family)")
+        }
+
+        if family == 1 && (head.count < 21 + count || Int(head[19]) != 1 || Int(head[20]) != count - 1) {
+            throw AudioError.Unsupported("Ogg Opus of more than one stream")
+        }
+
+        channels = count
+        preSkip = Int(head[10]) | Int(head[11]) << 8
+        inputSampleRate = Int(head[12]) | Int(head[13]) << 8 | Int(head[14]) << 16 | Int(head[15]) << 24
+        outputGain = ((Int(head[16]) | Int(head[17]) << 8) ^ 0x8000) - 0x8000
+        let tags = try reader.next() ?? []
+        if !OggOpusFile.starts(tags, "OpusTags") {
+            throw AudioError.Corrupt("no OpusTags second")
+        }
+
+        var all: U8[>..][>..] = []
+        while let packet = try reader.next() {
+            all.append(packet)
+        }
+
+        packets = all
+        lastGranule = reader.granule
+    }
+
+    static fn starts(_ packet: U8[>..], _ magic: String) -> Bool {
+        let bytes = magic.utf8Bytes()
+        if packet.count < bytes.count {
+            return false
+        }
+
+        for i in 0..<bytes.count {
+            if packet[i] != bytes[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The stream decoded, at 48 kHz.
+    public fn decode() throws(AudioError) -> AudioBuffer {
+        var decoder = try OpusDecoder(sampleRate: 48000, channels: channels)
+        var samples: F32[>..] = []
+        for packet in packets {
+            _ = try decoder.decode(packet, into: &samples)
+        }
+
+        var frames = samples.count / channels - preSkip
+        if lastGranule >= 0 {
+            frames = frames.min(other: lastGranule - preSkip)
+        }
+
+        frames = frames.max(other: 0)
+        var output = F32[>..](repeating: 0, count: frames * channels)
+        let gain = outputGain == 0 ? 1 : F32(F64.pow(10, F64(outputGain) / (20 * 256)))
+        for i in 0..<output.count {
+            output[i] = samples[preSkip * channels + i] * gain
+        }
+
+        return AudioBuffer(samples: output, channels: channels, sampleRate: 48000)
+    }
+}
+
+// Ogg's pages (RFC 3533) read, the packets of the first logical stream put
+// back together from their segments; chained, the packets of each stream
+// that begins where the one before ended, one after another.
+struct OggReader {
+    let bytes: U8[:]
+    var at: Int
+    var serial: Int
+    let chained: Bool
+
+    // Whether the stream has ended, and a page has begun another, whose
+    // first packet is yet to be read.
+    var ended: Bool
+    var begun: Bool
+
+    // Of the packet last read: whether it was its stream's first after the
+    // first stream's; whether it was the last to end on its page, that
+    // page's granule position (-1 for none) and whether the page ended the
+    // stream.
+    var startsStream: Bool
+    var endsPage: Bool
+    var pageGranule: Int
+    var endsStream: Bool
+    var pageEndsStream: Bool
+    var pagePosition: Int
+
+    // A packet put back, to be read again first.
+    var pushed: U8[>..]?
+
+    // The page being read: its segment table's next entry and how many,
+    // and where its next segment's bytes are.
+    var lacing: Int
+    var lacingEnd: Int
+    var data: Int
+
+    // The last granule position a page of the stream gave; -1 before.
+    var granule: Int
+
+    init(_ bytes: U8[:], chained: Bool = false) {
+        self.bytes = bytes
+        self.chained = chained
+        at = 0
+        serial = -1
+        ended = false
+        begun = false
+        startsStream = false
+        endsPage = false
+        pageGranule = -1
+        endsStream = false
+        pageEndsStream = false
+        pagePosition = -1
+        pushed = none
+        lacing = 0
+        lacingEnd = 0
+        data = 0
+        granule = -1
+    }
+
+    // Puts a packet back, for next to give again.
+    mutating fn pushBack(_ packet: U8[>..]) {
+        pushed = packet
+    }
+
+    // The next packet, or none at the stream's end (chained, at the last
+    // stream's).
+    mutating fn next() throws(AudioError) -> U8[>..]? {
+        if let packet = pushed {
+            pushed = none
+            startsStream = false
+            return packet
+        }
+
+        var packet: U8[>..] = []
+        var started = false
+        while true {
+            if lacing == lacingEnd {
+                if !(try nextPage(continuing: started)) {
+                    if started {
+                        throw AudioError.Truncated
+                    }
+
+                    return none
+                }
+
+                continue
+            }
+
+            if !started {
+                startsStream = begun
+                begun = false
+            }
+
+            let size = Int(bytes[lacing])
+            lacing += 1
+            packet.append(contentsOf: bytes[data..<data + size])
+            data += size
+            started = true
+            if size < 255 {
+                // The page's last packet if none other ends on it.
+                endsPage = true
+                for i in lacing..<lacingEnd {
+                    if bytes[i] < 255 {
+                        endsPage = false
+                    }
+                }
+
+                pageGranule = pagePosition
+                endsStream = pageEndsStream
+                return packet
+            }
+        }
+    }
+
+    // The next page of the stream, checked: false at the end.
+    mutating fn nextPage(continuing: Bool) throws(AudioError) -> Bool {
+        while at < bytes.count {
+            if at + 27 > bytes.count {
+                throw AudioError.Truncated
+            }
+
+            if bytes[at] != 0x4F || bytes[at + 1] != 0x67 || bytes[at + 2] != 0x67 || bytes[at + 3] != 0x53 {
+                throw AudioError.Corrupt("no Ogg page where one should start")
+            }
+
+            if bytes[at + 4] != 0 {
+                throw AudioError.Unsupported("Ogg of version \(bytes[at + 4])")
+            }
+
+            let type = Int(bytes[at + 5])
+            let segments = Int(bytes[at + 26])
+            if at + 27 + segments > bytes.count {
+                throw AudioError.Truncated
+            }
+
+            var length = 27 + segments
+            for i in 0..<segments {
+                length += Int(bytes[at + 27 + i])
+            }
+
+            if at + length > bytes.count {
+                throw AudioError.Truncated
+            }
+
+            let expected = OggReader.little(bytes, at + 22, 4)
+            if OggReader.crc(bytes, at, length) != expected {
+                throw AudioError.Corrupt("an Ogg page whose CRC is not its own")
+            }
+
+            let pageSerial = OggReader.little(bytes, at + 14, 4)
+            let page = at
+            at += length
+            if serial < 0 {
+                if (type & 2) == 0 {
+                    throw AudioError.Corrupt("an Ogg stream that does not begin")
+                }
+
+                serial = pageSerial
+            } else if pageSerial != serial {
+                if chained && ended && (type & 2) != 0 {
+                    // The next stream of a chain.
+                    serial = pageSerial
+                    ended = false
+                    begun = true
+                    if continuing {
+                        throw AudioError.Truncated
+                    }
+                } else {
+                    // Another logical stream's.
+                    continue
+                }
+            } else if chained && ended {
+                throw AudioError.Corrupt("an Ogg stream carrying on past its end")
+            }
+
+            if ((type & 1) != 0) != continuing {
+                throw AudioError.Corrupt(continuing ? "an Ogg packet not carried on" : "an Ogg page carrying on a packet not begun")
+            }
+
+            let position = OggReader.little(bytes, page + 6, 8)
+            // -1, all ones, is no packet ending on the page.
+            if position != -1 {
+                granule = position
+            }
+
+            pagePosition = position
+            pageEndsStream = (type & 4) != 0
+            if pageEndsStream {
+                ended = true
+            }
+
+            lacing = page + 27
+            lacingEnd = page + 27 + segments
+            data = lacingEnd
+            return true
+        }
+
+        return false
+    }
+
+    static fn little(_ bytes: U8[:], _ at: Int, _ count: Int) -> Int {
+        var v = 0
+        for i in 0..<count {
+            v |= Int(bytes[at + i]) << (8 * i)
+        }
+
+        return v
+    }
+
+    // CRC-32 of polynomial 0x04C11DB7, not reflected, of the page with its
+    // CRC's bytes read as zeros.
+    static fn crc(_ bytes: U8[:], _ at: Int, _ length: Int) -> Int {
+        var crc = 0
+        for i in 0..<length {
+            let byte = i >= 22 && i < 26 ? 0 : Int(bytes[at + i])
+            crc ^= byte << 24
+            for _ in 0..<8 {
+                crc = (crc & 0x8000_0000) != 0 ? ((crc << 1) ^ 0x04C1_1DB7) & 0xFFFF_FFFF : (crc << 1) & 0xFFFF_FFFF
+            }
+        }
+
+        return crc
+    }
+}

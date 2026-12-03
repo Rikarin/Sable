@@ -1,0 +1,1634 @@
+module Sable.Audio
+
+import Sable.Math
+import Sable.Text
+
+/// A decoder of Vorbis I packets (the Xiph.Org Foundation's specification):
+/// its three header packets read, then each audio packet's floors (types 0
+/// and 1), residues (types 0, 1 and 2), channel coupling, inverse MDCT and
+/// windows overlapped. Samples come out as floats from -1 to 1,
+/// interleaved in Vorbis's channel order, at the stream's rate.
+///
+/// The first audio packet only primes the decoder; each one after gives
+/// a quarter of the previous block and a quarter of its own. OggVorbisFile
+/// reads the packets from a file and cuts the ends by granule position.
+///
+/// ```sable
+/// fn decodeAll(_ headers: U8[>..][>..], _ audio: U8[>..][>..]) throws(AudioError) -> F32[>..] {
+///     var decoder = try VorbisDecoder(identification: headers[0], comments: headers[1], setup: headers[2])
+///     var samples: F32[>..] = []
+///     for packet in audio {
+///         _ = try decoder.decode(packet, into: &samples)
+///     }
+///
+///     return samples
+/// }
+/// ```
+public struct VorbisDecoder {
+    /// Frames a second.
+    public let sampleRate: Int
+
+    /// How many channels each frame has, from 1 to 255.
+    public let channels: Int
+
+    /// The encoder's name, from the comment header.
+    public let vendor: String
+
+    /// The comment header's `NAME=value` comments, as written.
+    public let comments: String[>..]
+
+    // The short and long blocks' sizes.
+    let shortSize: Int
+    let longSize: Int
+
+    var books: VorbisCodebook[>..]
+    var floors: VorbisFloor[>..]
+    var residues: VorbisResidue[>..]
+    var mappings: VorbisMapping[>..]
+    var modeLong: Bool[>..]
+    var modeMapping: Int[>..]
+
+    var shortMdct: VorbisMdct
+    var longMdct: VorbisMdct
+
+    // Each half window's rising slope: of a short block's half, a long's.
+    var shortSlope: F32[>..]
+    var longSlope: F32[>..]
+
+    // The previous block's size, 0 before the first; and each channel's
+    // second half of it, windowed, to overlap the next with.
+    var previousSize: Int
+    var tail: F32[>..]
+
+    // Work: each channel's spectrum, a block, the floors' Y values and
+    // whether each channel's floor is used, and the residue's classes.
+    var spectrum: F32[>..]
+    var block: F32[>..]
+    var floorY: Int[>..]
+    var floorUsed: Bool[>..]
+    var doNotDecode: Bool[>..]
+    var classes: Int[>..]
+    var interleaved: F32[>..]
+    var noResidue: Bool[>..]
+
+    // Floor 0's coefficients, coefficientRoom a channel.
+    var coefficients: F32[>..]
+
+    /// A decoder of the stream the three header packets set up.
+    public init(identification: U8[:], comments commentPacket: U8[:], setup: U8[:]) throws(AudioError) {
+        var bits = VorbisBits(identification)
+        try VorbisDecoder.header(&bits, type: 1)
+        let version = bits.read(32)
+        let count = bits.read(8)
+        let rate = bits.read(32)
+        _ = bits.read(32)
+        _ = bits.read(32)
+        _ = bits.read(32)
+        let short = 1 << bits.read(4)
+        let long = 1 << bits.read(4)
+        let framing = bits.read(1)
+        if bits.ended {
+            throw AudioError.Truncated
+        }
+
+        if version != 0 {
+            throw AudioError.Unsupported("Vorbis of version \(version)")
+        }
+
+        if count == 0 || rate == 0 || short < 64 || long > 8192 || short > long || framing != 1 {
+            throw AudioError.Corrupt("a Vorbis identification header out of its ranges")
+        }
+
+        sampleRate = rate
+        channels = count
+        shortSize = short
+        longSize = long
+
+        // The comments: a vendor, then a count of comments, each a length
+        // and UTF-8. One cut short ends them, not the stream (§4.2).
+        var text = VorbisBits(commentPacket)
+        try VorbisDecoder.header(&text, type: 3)
+        var all: String[>..] = []
+        var name = ""
+        do {
+            name = try VorbisDecoder.string(&text)
+            let commentCount = text.read(32)
+            for _ in 0..<commentCount {
+                if text.ended {
+                    break
+                }
+
+                all.append(try VorbisDecoder.string(&text))
+            }
+        } catch { }
+
+        vendor = name
+        self.comments = all
+
+        var set = VorbisBits(setup)
+        try VorbisDecoder.header(&set, type: 5)
+        var codebooks: VorbisCodebook[>..] = []
+        let bookCount = set.read(8) + 1
+        for _ in 0..<bookCount {
+            codebooks.append(try VorbisCodebook(&set))
+        }
+
+        books = codebooks
+        let times = set.read(6) + 1
+        for _ in 0..<times {
+            if set.read(16) != 0 {
+                throw AudioError.Corrupt("a Vorbis time-domain transform that is not 0")
+            }
+        }
+
+        var floorList: VorbisFloor[>..] = []
+        let floorCount = set.read(6) + 1
+        for _ in 0..<floorCount {
+            floorList.append(try VorbisFloor(&set, books: bookCount))
+        }
+
+        for f in 0..<floorList.count {
+            floorList[f].prepare(shortSize: short, longSize: long)
+        }
+
+        floors = floorList
+        var residueList: VorbisResidue[>..] = []
+        let residueCount = set.read(6) + 1
+        for _ in 0..<residueCount {
+            residueList.append(try VorbisResidue(&set, books: codebooks))
+        }
+
+        residues = residueList
+        var mappingList: VorbisMapping[>..] = []
+        let mappingCount = set.read(6) + 1
+        for _ in 0..<mappingCount {
+            mappingList.append(try VorbisMapping(&set, channels: count, floors: floorCount, residues: residueCount))
+        }
+
+        mappings = mappingList
+        var isLong: Bool[>..] = []
+        var mapping: Int[>..] = []
+        let modeCount = set.read(6) + 1
+        for _ in 0..<modeCount {
+            isLong.append(set.read(1) == 1)
+            let window = set.read(16)
+            let transform = set.read(16)
+            let map = set.read(8)
+            if window != 0 || transform != 0 || map >= mappingCount {
+                throw AudioError.Corrupt("a Vorbis mode out of its ranges")
+            }
+
+            mapping.append(map)
+        }
+
+        modeLong = isLong
+        modeMapping = mapping
+        let setupFraming = set.read(1)
+        if set.ended {
+            throw AudioError.Truncated
+        }
+
+        if setupFraming != 1 {
+            throw AudioError.Corrupt("a Vorbis setup header without its framing bit")
+        }
+
+        shortMdct = VorbisMdct(short)
+        longMdct = VorbisMdct(long)
+        shortSlope = VorbisDecoder.slope(short / 2)
+        longSlope = VorbisDecoder.slope(long / 2)
+        previousSize = 0
+        tail = F32[>..](repeating: 0, count: count * long / 2)
+        spectrum = F32[>..](repeating: 0, count: count * long / 2)
+        block = F32[>..](repeating: 0, count: long)
+        floorY = Int[>..](repeating: 0, count: count * 65)
+        floorUsed = Bool[>..](repeating: false, count: count)
+        doNotDecode = Bool[>..](repeating: false, count: count)
+        classes = Int[>..](repeating: 0, count: count * (long / 2 + 1))
+        interleaved = F32[>..](repeating: 0, count: count * long / 2)
+        noResidue = Bool[>..](repeating: false, count: count)
+        coefficients = F32[>..](repeating: 0, count: count * VorbisFloor.coefficientRoom)
+    }
+
+    static fn header(_ bits: inout VorbisBits, type: Int) throws(AudioError) {
+        if bits.read(8) != type {
+            throw AudioError.Corrupt("not the Vorbis header expected")
+        }
+
+        // "vorbis"
+        let magic: U8[6] = [0x76, 0x6F, 0x72, 0x62, 0x69, 0x73]
+        for i in 0..<6 {
+            if bits.read(8) != Int(magic[i]) {
+                throw AudioError.Corrupt("not a Vorbis header")
+            }
+        }
+
+        if bits.ended {
+            throw AudioError.Truncated
+        }
+    }
+
+    static fn string(_ bits: inout VorbisBits) throws(AudioError) -> String {
+        let length = bits.read(32)
+        if bits.ended || length > bits.remaining / 8 {
+            throw AudioError.Truncated
+        }
+
+        var bytes = U8[>..](repeating: 0, count: length)
+        for i in 0..<length {
+            bytes[i] = U8(bits.read(8))
+        }
+
+        do {
+            return try String.fromUtf8(bytes)
+        } catch {
+            throw AudioError.Corrupt("a Vorbis comment that is not UTF-8")
+        }
+    }
+
+    // sin(π/2 · sin²((i + ½) / n · π/2)) for i below n.
+    static fn slope(_ n: Int) -> F32[>..] {
+        var s = F32[>..](repeating: 0, count: n)
+        for i in 0..<n {
+            let x = F64.sin((F64(i) + 0.5) / F64(n) * F64.pi / 2)
+            s[i] = F32(F64.sin(F64.pi / 2 * x * x))
+        }
+
+        return s
+    }
+
+    /// Forgets the blocks decoded, as after a seek: the next packet primes
+    /// the decoder again.
+    public mutating fn reset() {
+        previousSize = 0
+    }
+
+    /// Decodes an audio packet, appending its frames to `samples`: how
+    /// many. A packet that is not audio, or names a mode there is not, is
+    /// passed over, as the specification has it: no frames.
+    public mutating fn decode(_ packet: U8[:], into samples: inout F32[>..]) throws(AudioError) -> Int {
+        var bits = VorbisBits(packet)
+        if packet.count == 0 || bits.read(1) != 0 {
+            return 0
+        }
+
+        let mode = bits.read(ilog(modeLong.count - 1))
+        if bits.ended || mode >= modeLong.count {
+            return 0
+        }
+
+        let isLong = modeLong[mode]
+        let n = isLong ? longSize : shortSize
+        var previousLong = true
+        var nextLong = true
+        if isLong {
+            previousLong = bits.read(1) == 1
+            nextLong = bits.read(1) == 1
+            if bits.ended {
+                return 0
+            }
+        }
+
+        let half = n / 2
+        let map = modeMapping[mode]
+        decodeSpectra(&bits, mapping: map, n: n)
+        let mdctLong = isLong
+
+        // Each channel to a block, windowed, overlapped with the last.
+        let returned = previousSize == 0 ? 0 : previousSize / 4 + n / 4
+        let first = samples.count
+        samples.append(repeating: 0, count: returned * channels)
+        for c in 0..<channels {
+            if mdctLong {
+                longMdct.inverse(spectrum, c * longSize / 2, into: &block)
+            } else {
+                shortMdct.inverse(spectrum, c * longSize / 2, into: &block)
+            }
+
+            applyWindow(n: n, isLong: isLong, previousLong: previousLong, nextLong: nextLong)
+            if previousSize > 0 {
+                let p4 = previousSize / 4
+                let n4 = n / 4
+                let tailAt = c * longSize / 2
+                for t in 0..<returned {
+                    var v: F32 = 0
+                    // The previous block's index previousSize/2 + t.
+                    if t < previousSize / 2 {
+                        v = tail[tailAt + t]
+                    }
+
+                    let q = t - p4 + n4
+                    if q >= 0 {
+                        v += block[q]
+                    }
+
+                    samples[first + t * channels + c] = v
+                }
+            }
+
+            let tailAt = c * longSize / 2
+            for i in 0..<half {
+                tail[tailAt + i] = block[half + i]
+            }
+        }
+
+        previousSize = n
+        return returned
+    }
+
+    // The window of a block of `n` on block[0..<n], in place.
+    mutating fn applyWindow(n: Int, isLong: Bool, previousLong: Bool, nextLong: Bool) {
+        let leftN = isLong && !previousLong ? shortSize / 2 : n / 2
+        let rightN = isLong && !nextLong ? shortSize / 2 : n / 2
+        let leftStart = n / 4 - leftN / 2
+        let rightStart = n * 3 / 4 - rightN / 2
+        for i in 0..<leftStart {
+            block[i] = 0
+        }
+
+        for i in 0..<leftN {
+            block[leftStart + i] *= leftN == longSize / 2 ? longSlope[i] : shortSlope[i]
+        }
+
+        for i in 0..<rightN {
+            block[rightStart + i] *= rightN == longSize / 2 ? longSlope[rightN - 1 - i] : shortSlope[rightN - 1 - i]
+        }
+
+        for i in (rightStart + rightN)..<n {
+            block[i] = 0
+        }
+    }
+
+    // The floors, residues and coupling of a packet: each channel's
+    // spectrum of n/2, from c × longSize/2.
+    mutating fn decodeSpectra(_ bits: inout VorbisBits, mapping m: Int, n: Int) {
+        let half = n / 2
+        let stride = longSize / 2
+        for i in 0..<(channels * stride) {
+            spectrum[i] = 0
+        }
+
+        let mapping = mappings[m]
+        for c in 0..<channels {
+            let submap = mapping.mux[c]
+            let f = mapping.submapFloor[submap]
+            floorUsed[c] = floors[f].decode(&bits, books: books, into: &floorY, at: c * 65, coefficients: &coefficients, coefficientsAt: c * VorbisFloor.coefficientRoom)
+        }
+
+        // A channel coupled with one used is decoded too.
+        for c in 0..<channels {
+            noResidue[c] = !floorUsed[c]
+        }
+
+        for s in 0..<mapping.magnitude.count {
+            let a = mapping.magnitude[s]
+            let b = mapping.angle[s]
+            if !noResidue[a] || !noResidue[b] {
+                noResidue[a] = false
+                noResidue[b] = false
+            }
+        }
+
+        for submap in 0..<mapping.submapResidue.count {
+            var bundle: Int[>..] = []
+            for c in 0..<channels {
+                if mapping.mux[c] == submap {
+                    bundle.append(c)
+                }
+            }
+
+            for (k, c) in bundle.enumerated() {
+                doNotDecode[k] = noResidue[c]
+            }
+
+            let r = mapping.submapResidue[submap]
+            residues[r].decode(&bits, books: books, channels: bundle, doNotDecode: doNotDecode, half: half, stride: stride, into: &spectrum, classes: &classes, interleaved: &interleaved)
+        }
+
+        // Inverse coupling, last step first.
+        var s = mapping.magnitude.count - 1
+        while s >= 0 {
+            let mAt = mapping.magnitude[s] * stride
+            let aAt = mapping.angle[s] * stride
+            for i in 0..<half {
+                let m = spectrum[mAt + i]
+                let a = spectrum[aAt + i]
+                if m > 0 {
+                    if a > 0 {
+                        spectrum[aAt + i] = m - a
+                    } else {
+                        spectrum[aAt + i] = m
+                        spectrum[mAt + i] = m + a
+                    }
+                } else {
+                    if a > 0 {
+                        spectrum[aAt + i] = m + a
+                    } else {
+                        spectrum[aAt + i] = m
+                        spectrum[mAt + i] = m - a
+                    }
+                }
+            }
+
+            s -= 1
+        }
+
+        // Each spectrum times its floor; none where the floor is unused.
+        for c in 0..<channels {
+            let at = c * stride
+            if !floorUsed[c] {
+                for i in 0..<half {
+                    spectrum[at + i] = 0
+                }
+
+                continue
+            }
+
+            let f = mapping.submapFloor[mapping.mux[c]]
+            floors[f].apply(floorY, c * 65, coefficients: coefficients, coefficientsAt: c * VorbisFloor.coefficientRoom, n: n, longSize: longSize, to: &spectrum, at: at)
+        }
+    }
+}
+
+// ---- Bits, the least significant first (§2) -------------------------------------
+
+struct VorbisBits {
+    let bytes: U8[:]
+    var at: Int
+    var ended: Bool
+
+    init(_ bytes: U8[:]) {
+        self.bytes = bytes
+        at = 0
+        ended = false
+    }
+
+    var remaining: Int => bytes.count * 8 - at
+
+    // `count` bits, up to 32; 0 and ended where there are not so many.
+    mutating fn read(_ count: Int) -> Int {
+        if count == 0 {
+            return 0
+        }
+
+        if count > remaining {
+            at = bytes.count * 8
+            ended = true
+            return 0
+        }
+
+        let v = peek() & ((1 << count) - 1)
+        at += count
+        return v
+    }
+
+    // The next 32 bits, the first the lowest, zeros past the end.
+    fn peek() -> Int {
+        let byte = at >> 3
+        var v = 0
+        for i in 0..<5 {
+            if byte + i < bytes.count {
+                v |= Int(bytes[byte + i]) << (8 * i)
+            }
+        }
+
+        return (v >> (at & 7)) & 0xFFFF_FFFF
+    }
+}
+
+// ---- Codebooks (§3) ------------------------------------------------------------
+
+struct VorbisCodebook {
+    var dimensions: Int
+    var entries: Int
+
+    // Each entry's codeword's length, 0 where unused.
+    var lengths: U8[>..]
+
+    // The one used entry of a book of one, or -1.
+    var single: Int
+
+    // The used entries' codewords, the first bit the highest of 32, in
+    // order; and their entries.
+    var sortedCodes: Int[>..]
+    var sortedEntries: Int[>..]
+
+    // By the next 10 bits: the entry of a codeword of 10 bits or fewer, or -1.
+    var fast: Int[>..]
+
+    // The VQ vectors, `dimensions` floats an entry; empty without a lookup.
+    var values: F32[>..]
+
+    init(_ bits: inout VorbisBits) throws(AudioError) {
+        if bits.read(24) != 0x564342 {
+            throw AudioError.Corrupt("a Vorbis codebook without its sync pattern")
+        }
+
+        dimensions = bits.read(16)
+        entries = bits.read(24)
+        if bits.ended {
+            throw AudioError.Truncated
+        }
+
+        lengths = U8[>..](repeating: 0, count: entries)
+        if bits.read(1) == 1 {
+            // Ordered: runs of each length.
+            var current = 0
+            var length = bits.read(5) + 1
+            while current < entries {
+                let number = bits.read(ilog(entries - current))
+                if current + number > entries || length > 32 || bits.ended {
+                    throw AudioError.Corrupt("a Vorbis codebook of more lengths than entries")
+                }
+
+                for i in current..<(current + number) {
+                    lengths[i] = U8(length)
+                }
+
+                current += number
+                length += 1
+            }
+        } else {
+            let sparse = bits.read(1) == 1
+            for i in 0..<entries {
+                if !sparse || bits.read(1) == 1 {
+                    lengths[i] = U8(bits.read(5) + 1)
+                }
+
+                if bits.ended {
+                    throw AudioError.Truncated
+                }
+            }
+        }
+
+        single = -1
+        sortedCodes = []
+        sortedEntries = []
+        fast = Int[>..](repeating: -1, count: 1024)
+        values = []
+        try assignCodewords()
+        let lookup = bits.read(4)
+        if lookup == 1 || lookup == 2 {
+            let minimum = VorbisCodebook.unpackFloat(bits.read(32))
+            let delta = VorbisCodebook.unpackFloat(bits.read(32))
+            let valueBits = bits.read(4) + 1
+            let sequence = bits.read(1) == 1
+            let count = lookup == 1 ? VorbisCodebook.lookup1Values(entries, dimensions) : entries * dimensions
+            if count * valueBits > bits.remaining || entries * dimensions > 1 << 22 {
+                throw AudioError.Truncated
+            }
+
+            var multiplicands = Int[>..](repeating: 0, count: count)
+            for i in 0..<count {
+                multiplicands[i] = bits.read(valueBits)
+            }
+
+            values = F32[>..](repeating: 0, count: entries * dimensions)
+            for e in 0..<entries {
+                var last: F32 = 0
+                var divisor = 1
+                for i in 0..<dimensions {
+                    let offset = lookup == 1 ? (e / divisor) % count : e * dimensions + i
+                    let v = F32(multiplicands[offset]) * delta + minimum + last
+                    values[e * dimensions + i] = v
+                    if sequence {
+                        last = v
+                    }
+
+                    if lookup == 1 {
+                        divisor *= count
+                    }
+                }
+            }
+        } else if lookup != 0 {
+            throw AudioError.Unsupported("a Vorbis codebook of lookup type \(lookup)")
+        }
+
+        if bits.ended {
+            throw AudioError.Truncated
+        }
+    }
+
+    // Codewords given in entry order, each the lowest free of its length
+    // (§3.2.1): as a tree is filled from its left.
+    mutating fn assignCodewords() throws(AudioError) {
+        var used = 0
+        var only = -1
+        for e in 0..<entries {
+            if lengths[e] > 0 {
+                used += 1
+                only = e
+            }
+        }
+
+        if used == 0 {
+            return
+        }
+
+        if used == 1 {
+            if lengths[only] != 1 {
+                throw AudioError.Corrupt("a Vorbis codebook of one entry whose length is not 1")
+            }
+
+            single = only
+            return
+        }
+
+        var codes = Int[>..](repeating: 0, count: entries)
+        var available = Int[>..](repeating: 0, count: 33)
+        var started = false
+        for e in 0..<entries {
+            let length = Int(lengths[e])
+            if length == 0 {
+                continue
+            }
+
+            if !started {
+                started = true
+                codes[e] = 0
+                for i in 1...length {
+                    available[i] = 1 << (32 - i)
+                }
+
+                continue
+            }
+
+            var z = length
+            while z > 0 && available[z] == 0 {
+                z -= 1
+            }
+
+            if z == 0 {
+                throw AudioError.Corrupt("a Vorbis codebook of more codewords than its lengths allow")
+            }
+
+            let code = available[z]
+            available[z] = 0
+            codes[e] = code
+            var y = length
+            while y > z {
+                available[y] = code + (1 << (32 - y))
+                y -= 1
+            }
+        }
+
+        for i in 1...32 {
+            if available[i] != 0 {
+                throw AudioError.Corrupt("a Vorbis codebook whose codewords leave some unused")
+            }
+        }
+
+        var order: Int[>..] = []
+        for e in 0..<entries {
+            if lengths[e] > 0 {
+                order.append(e)
+            }
+        }
+
+        let all = codes
+        order = order.sorted { all[$0] < all[$1] }
+        sortedCodes = Int[>..](repeating: 0, count: order.count)
+        sortedEntries = order
+        for (i, e) in order.enumerated() {
+            sortedCodes[i] = codes[e]
+            let length = Int(lengths[e])
+            if length <= 10 {
+                // The codeword's bits as they arrive, first the lowest.
+                let reversed = Int(U32(codes[e]).bitReversed) & ((1 << length) - 1)
+                for fill in 0..<(1 << (10 - length)) {
+                    fast[reversed | fill << length] = e
+                }
+            }
+        }
+    }
+
+    // The next entry, or -1 at the packet's end.
+    fn decode(_ bits: inout VorbisBits) -> Int {
+        if single >= 0 {
+            _ = bits.read(1)
+            return bits.ended ? -1 : single
+        }
+
+        if sortedCodes.count == 0 {
+            bits.ended = true
+            return -1
+        }
+
+        let next = bits.peek()
+        var entry = fast[next & 1023]
+        if entry < 0 {
+            let x = Int(U32(next).bitReversed)
+            var low = 0
+            var high = sortedCodes.count - 1
+            while low < high {
+                let middle = (low + high + 1) >> 1
+                if sortedCodes[middle] <= x {
+                    low = middle
+                } else {
+                    high = middle - 1
+                }
+            }
+
+            entry = sortedEntries[low]
+        }
+
+        let length = Int(lengths[entry])
+        if length > bits.remaining {
+            bits.at = bits.bytes.count * 8
+            bits.ended = true
+            return -1
+        }
+
+        bits.at += length
+        return entry
+    }
+
+    // float32_unpack (§9.2.2).
+    static fn unpackFloat(_ x: Int) -> F32 {
+        var mantissa = F64(x & 0x1F_FFFF)
+        if (x & 0x8000_0000) != 0 {
+            mantissa = -mantissa
+        }
+
+        let exponent = (x & 0x7FE0_0000) >> 21
+        return F32(mantissa * F64.pow(2, F64(exponent - 788)))
+    }
+
+    // lookup1_values (§9.2.3): the greatest r with r^dimensions ≤ entries.
+    static fn lookup1Values(_ entries: Int, _ dimensions: Int) -> Int {
+        if dimensions == 0 {
+            return 0
+        }
+
+        var r = Int(F64.pow(F64(entries), 1 / F64(dimensions)))
+        while VorbisCodebook.power(r + 1, dimensions) <= entries {
+            r += 1
+        }
+
+        while r > 0 && VorbisCodebook.power(r, dimensions) > entries {
+            r -= 1
+        }
+
+        return r
+    }
+
+    static fn power(_ base: Int, _ exponent: Int) -> Int {
+        var v = 1
+        for _ in 0..<exponent {
+            v *= base
+            if v > 1 << 40 {
+                return v
+            }
+        }
+
+        return v
+    }
+}
+
+// ---- Floors (§6, §7) ---------------------------------------------------------------
+
+let vorbisRanges: Int[4] = [256, 128, 86, 64]
+
+struct VorbisFloor {
+    // Room for floor 0's coefficients, a channel: its order, 255 at most,
+    // and a vector past it.
+    static let coefficientRoom = 512
+
+    var type: Int
+
+    // Type 0.
+    var order: Int
+    var rate: Int
+    var barkMapSize: Int
+    var amplitudeBits: Int
+    var amplitudeOffset: Int
+    var bookList: Int[>..]
+
+    // Its Bark maps, of the short block's half and the long's.
+    var shortMap: Int[>..]
+    var longMap: Int[>..]
+
+    // Type 1.
+    var partitionClass: Int[>..]
+    var classDimensions: Int[>..]
+    var classSubclasses: Int[>..]
+    var classMasterBook: Int[>..]
+
+    // 8 a class, -1 where none.
+    var subclassBooks: Int[>..]
+    var multiplier: Int
+    var xList: Int[>..]
+
+    // The X values' order sorted, and each's low and high neighbours.
+    var sorted: Int[>..]
+    var lowNeighbor: Int[>..]
+    var highNeighbor: Int[>..]
+
+    init(_ bits: inout VorbisBits, books: Int) throws(AudioError) {
+        type = bits.read(16)
+        order = 0
+        rate = 0
+        barkMapSize = 0
+        amplitudeBits = 0
+        amplitudeOffset = 0
+        bookList = []
+        shortMap = []
+        longMap = []
+        partitionClass = []
+        classDimensions = []
+        classSubclasses = []
+        classMasterBook = []
+        subclassBooks = []
+        multiplier = 1
+        xList = []
+        sorted = []
+        lowNeighbor = []
+        highNeighbor = []
+        if type == 0 {
+            order = bits.read(8)
+            rate = bits.read(16)
+            barkMapSize = bits.read(16)
+            amplitudeBits = bits.read(6)
+            amplitudeOffset = bits.read(8)
+            let count = bits.read(4) + 1
+            for _ in 0..<count {
+                let book = bits.read(8)
+                if book >= books {
+                    throw AudioError.Corrupt("a Vorbis floor of a codebook there is not")
+                }
+
+                bookList.append(book)
+            }
+
+            if order < 1 || rate < 1 || barkMapSize < 1 {
+                throw AudioError.Corrupt("a Vorbis floor 0 of no order, rate or map")
+            }
+        } else if type == 1 {
+            let partitions = bits.read(5)
+            var maximumClass = -1
+            for _ in 0..<partitions {
+                let c = bits.read(4)
+                partitionClass.append(c)
+                maximumClass = maximumClass.max(other: c)
+            }
+
+            var c = 0
+            while c <= maximumClass {
+                classDimensions.append(bits.read(3) + 1)
+                let sub = bits.read(2)
+                classSubclasses.append(sub)
+                var master = -1
+                if sub != 0 {
+                    master = bits.read(8)
+                    if master >= books {
+                        throw AudioError.Corrupt("a Vorbis floor of a codebook there is not")
+                    }
+                }
+
+                classMasterBook.append(master)
+                for j in 0..<8 {
+                    if j < 1 << sub {
+                        let book = bits.read(8) - 1
+                        if book >= books {
+                            throw AudioError.Corrupt("a Vorbis floor of a codebook there is not")
+                        }
+
+                        subclassBooks.append(book)
+                    } else {
+                        subclassBooks.append(-1)
+                    }
+                }
+
+                c += 1
+            }
+
+            multiplier = bits.read(2) + 1
+            let rangeBits = bits.read(4)
+            xList.append(0)
+            xList.append(1 << rangeBits)
+            for p in 0..<partitions {
+                for _ in 0..<classDimensions[partitionClass[p]] {
+                    xList.append(bits.read(rangeBits))
+                }
+            }
+
+            if xList.count > 65 {
+                throw AudioError.Corrupt("a Vorbis floor 1 of more than 65 points")
+            }
+
+            let xs = xList
+            var indices = Int[>..](repeating: 0, count: xs.count)
+            for i in 0..<xs.count {
+                indices[i] = i
+            }
+
+            sorted = indices.sorted { xs[$0] < xs[$1] }
+            for i in 1..<sorted.count {
+                if xs[sorted[i]] == xs[sorted[i - 1]] {
+                    throw AudioError.Corrupt("a Vorbis floor 1 of a point twice")
+                }
+            }
+
+            lowNeighbor = Int[>..](repeating: 0, count: xs.count)
+            highNeighbor = Int[>..](repeating: 0, count: xs.count)
+            for i in 2..<xs.count {
+                var low = 0
+                var high = 1
+                for j in 0..<i {
+                    if xs[j] < xs[i] && xs[j] > xs[low] {
+                        low = j
+                    }
+
+                    if xs[j] > xs[i] && xs[j] < xs[high] {
+                        high = j
+                    }
+                }
+
+                lowNeighbor[i] = low
+                highNeighbor[i] = high
+            }
+        } else {
+            throw AudioError.Unsupported("a Vorbis floor of type \(type)")
+        }
+
+        if bits.ended {
+            throw AudioError.Truncated
+        }
+    }
+
+    // What depends on the block sizes: floor 0's Bark maps.
+    mutating fn prepare(shortSize: Int, longSize: Int) {
+        if type == 0 {
+            shortMap = barkMap(shortSize / 2)
+            longMap = barkMap(longSize / 2)
+        }
+    }
+
+    static fn bark(_ x: F64) -> F64 {
+        return 13.1 * F64.atan(0.00074 * x) + 2.24 * F64.atan(0.0000000185 * x * x) + 0.0001 * x
+    }
+
+    fn barkMap(_ n: Int) -> Int[>..] {
+        var map = Int[>..](repeating: 0, count: n + 1)
+        let scale = F64(barkMapSize) / VorbisFloor.bark(0.5 * F64(rate))
+        for i in 0..<n {
+            let v = Int(VorbisFloor.bark(F64(rate) * F64(i) / (2 * F64(n))) * scale)
+            map[i] = v.min(other: barkMapSize - 1)
+        }
+
+        map[n] = -1
+        return map
+    }
+
+    // The floor of a packet: false where it is unused. Type 1's Y values
+    // go to y from `at`; type 0's amplitude to y[at] and its coefficients
+    // to `coefficients`.
+    fn decode(_ bits: inout VorbisBits, books: VorbisCodebook[>..], into y: inout Int[>..], at: Int, coefficients: inout F32[>..], coefficientsAt: Int) -> Bool {
+        if type == 0 {
+            let amplitude = bits.read(amplitudeBits)
+            if amplitude == 0 || bits.ended {
+                return false
+            }
+
+            let number = bits.read(ilog(bookList.count))
+            if bits.ended || number >= bookList.count {
+                return false
+            }
+
+            let b = bookList[number]
+            let dimensions = books[b].dimensions
+            if books[b].values.count == 0 || dimensions == 0 {
+                return false
+            }
+
+            var count = 0
+            var last: F32 = 0
+            while count < order {
+                let entry = books[b].decode(&bits)
+                if entry < 0 {
+                    return false
+                }
+
+                for j in 0..<dimensions {
+                    if count + j < VorbisFloor.coefficientRoom {
+                        coefficients[coefficientsAt + count + j] = books[b].values[entry * dimensions + j] + last
+                    }
+                }
+
+                last = books[b].values[entry * dimensions + dimensions - 1] + last
+                count += dimensions
+            }
+
+            y[at] = amplitude
+            return true
+        }
+
+        if bits.read(1) == 0 {
+            return false
+        }
+
+        let range = vorbisRanges[multiplier - 1]
+        let width = ilog(range - 1)
+        y[at] = bits.read(width)
+        y[at + 1] = bits.read(width)
+        var offset = 2
+        for p in 0..<partitionClass.count {
+            let c = partitionClass[p]
+            let dimensions = classDimensions[c]
+            let subBits = classSubclasses[c]
+            let mask = (1 << subBits) - 1
+            var value = 0
+            if subBits > 0 {
+                value = books[classMasterBook[c]].decode(&bits)
+                if value < 0 {
+                    return false
+                }
+            }
+
+            for j in 0..<dimensions {
+                let book = subclassBooks[c * 8 + (value & mask)]
+                value >>= subBits
+                if book >= 0 {
+                    let v = books[book].decode(&bits)
+                    if v < 0 {
+                        return false
+                    }
+
+                    y[at + offset + j] = v
+                } else {
+                    y[at + offset + j] = 0
+                }
+            }
+
+            offset += dimensions
+        }
+
+        return !bits.ended
+    }
+
+    // The floor's curve times the spectrum of n/2 from `at`.
+    fn apply(_ y: Int[>..], _ yAt: Int, coefficients: F32[>..], coefficientsAt: Int, n: Int, longSize: Int, to spectrum: inout F32[>..], at: Int) {
+        let half = n / 2
+        if type == 0 {
+            let map = n == longSize ? longMap : shortMap
+            let amplitude = F64(y[yAt])
+            let maximum = F64((1 << amplitudeBits) - 1)
+            var i = 0
+            while i < half {
+                let omega = F64.pi * F64(map[i]) / F64(barkMapSize)
+                let cosine = F64.cos(omega)
+                var p: F64 = 1
+                var q: F64 = 1
+                var j = 0
+                while j + 1 < order {
+                    let a = F64.cos(F64(coefficients[coefficientsAt + j])) - cosine
+                    let b = F64.cos(F64(coefficients[coefficientsAt + j + 1])) - cosine
+                    q *= 4 * a * a
+                    p *= 4 * b * b
+                    j += 2
+                }
+
+                if order % 2 == 1 {
+                    let a = F64.cos(F64(coefficients[coefficientsAt + order - 1])) - cosine
+                    q *= 4 * a * a
+                    p *= 1 - cosine * cosine
+                    q *= 0.25
+                } else {
+                    p *= (1 - cosine) / 2
+                    q *= (1 + cosine) / 2
+                }
+
+                let value = F32(F64.exp(0.11512925 * (amplitude * F64(amplitudeOffset) / (maximum * (p + q).squareRoot()) - F64(amplitudeOffset))))
+                let condition = map[i]
+                while i < half && map[i] == condition {
+                    spectrum[at + i] *= value
+                    i += 1
+                }
+            }
+
+            return
+        }
+
+        // Step 1: the Y values from their predictions (§7.2.4).
+        let range = vorbisRanges[multiplier - 1]
+        let count = xList.count
+        var finalY = Int[>..](repeating: 0, count: count)
+        var step2 = Bool[>..](repeating: false, count: count)
+        finalY[0] = y[yAt]
+        finalY[1] = y[yAt + 1]
+        step2[0] = true
+        step2[1] = true
+        for i in 2..<count {
+            let low = lowNeighbor[i]
+            let high = highNeighbor[i]
+            let predicted = VorbisFloor.renderPoint(xList[low], finalY[low], xList[high], finalY[high], xList[i])
+            let value = y[yAt + i]
+            let highRoom = range - predicted
+            let lowRoom = predicted
+            let room = highRoom < lowRoom ? highRoom * 2 : lowRoom * 2
+            if value != 0 {
+                step2[low] = true
+                step2[high] = true
+                step2[i] = true
+                if value >= room {
+                    finalY[i] = highRoom > lowRoom ? value - lowRoom + predicted : predicted - value + highRoom - 1
+                } else {
+                    finalY[i] = (value & 1) != 0 ? predicted - (value + 1) / 2 : predicted + value / 2
+                }
+            } else {
+                finalY[i] = predicted
+            }
+
+            finalY[i] = finalY[i].max(other: 0).min(other: range - 1)
+        }
+
+        // Step 2: the lines, in X's order, through the dB table.
+        var lx = 0
+        var ly = finalY[sorted[0]] * multiplier
+        var hx = 0
+        var hy = ly
+        for k in 1..<count {
+            let i = sorted[k]
+            if step2[i] {
+                hy = finalY[i] * multiplier
+                hx = xList[i]
+                VorbisFloor.renderLine(lx, ly, hx, hy, half, &spectrum, at)
+                lx = hx
+                ly = hy
+            }
+        }
+
+        if hx < half {
+            VorbisFloor.renderLine(hx, hy, half, hy, half, &spectrum, at)
+        }
+    }
+
+    // render_point (§9.2.6).
+    static fn renderPoint(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int, _ x: Int) -> Int {
+        let dy = y1 - y0
+        let adx = x1 - x0
+        let offset = vorbisAbs(dy) * (x - x0) / adx
+        return dy < 0 ? y0 - offset : y0 + offset
+    }
+
+    // render_line (§9.2.7), each point's value through the dB table
+    // multiplying the spectrum, up to `n`.
+    static fn renderLine(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int, _ n: Int, _ spectrum: inout F32[>..], _ at: Int) {
+        let dy = y1 - y0
+        let adx = x1 - x0
+        // Division toward zero.
+        let base = dy / adx
+        let sy = dy < 0 ? base - 1 : base + 1
+        let ady = vorbisAbs(dy) - vorbisAbs(base) * adx
+        var y = y0
+        var error = 0
+        let end = x1.min(other: n)
+        if x0 < end {
+            spectrum[at + x0] *= vorbisInverseDb[y.max(other: 0).min(other: 255)]
+        }
+
+        var x = x0 + 1
+        while x < end {
+            error += ady
+            if error >= adx {
+                error -= adx
+                y += sy
+            } else {
+                y += base
+            }
+
+            spectrum[at + x] *= vorbisInverseDb[y.max(other: 0).min(other: 255)]
+            x += 1
+        }
+    }
+}
+
+@inline(always)
+fn vorbisAbs(_ v: Int) -> Int {
+    return v < 0 ? -v : v
+}
+
+// ---- Residues (§8) ----------------------------------------------------------------
+
+struct VorbisResidue {
+    var type: Int
+    var begin: Int
+    var end: Int
+    var partitionSize: Int
+    var classifications: Int
+    var classBook: Int
+
+    // 8 a class: the book of each pass, -1 where none.
+    var books: Int[>..]
+
+    init(_ bits: inout VorbisBits, books codebooks: VorbisCodebook[>..]) throws(AudioError) {
+        type = bits.read(16)
+        if type > 2 {
+            throw AudioError.Unsupported("a Vorbis residue of type \(type)")
+        }
+
+        begin = bits.read(24)
+        end = bits.read(24)
+        partitionSize = bits.read(24) + 1
+        classifications = bits.read(6) + 1
+        classBook = bits.read(8)
+        if classBook >= codebooks.count {
+            throw AudioError.Corrupt("a Vorbis residue of a codebook there is not")
+        }
+
+        var cascade = Int[>..](repeating: 0, count: classifications)
+        for i in 0..<classifications {
+            let low = bits.read(3)
+            let high = bits.read(1) == 1 ? bits.read(5) : 0
+            cascade[i] = high * 8 + low
+        }
+
+        books = Int[>..](repeating: -1, count: classifications * 8)
+        for i in 0..<classifications {
+            for j in 0..<8 {
+                if ((cascade[i] >> j) & 1) != 0 {
+                    let b = bits.read(8)
+                    if b >= codebooks.count || codebooks[b].values.count == 0 {
+                        throw AudioError.Corrupt("a Vorbis residue of a codebook without values")
+                    }
+
+                    books[i * 8 + j] = b
+                }
+            }
+        }
+
+        if codebooks[classBook].dimensions == 0 {
+            throw AudioError.Corrupt("a Vorbis residue's class book of no dimensions")
+        }
+
+        if bits.ended {
+            throw AudioError.Truncated
+        }
+    }
+
+    // The residue vectors of the channels `bundle`, each half long, added
+    // into spectrum from channel × stride.
+    fn decode(_ bits: inout VorbisBits, books codebooks: VorbisCodebook[>..], channels bundle: Int[>..], doNotDecode: Bool[>..], half: Int, stride: Int, into spectrum: inout F32[>..], classes: inout Int[>..], interleaved: inout F32[>..]) {
+        let ch = bundle.count
+        if type == 2 {
+            var coded = false
+            for k in 0..<ch {
+                if !doNotDecode[k] {
+                    coded = true
+                }
+            }
+
+            if !coded {
+                return
+            }
+
+            let size = half * ch
+            for i in 0..<size {
+                interleaved[i] = 0
+            }
+
+            decodeVectors(&bits, codebooks, vectors: 1, skip: [false], size: size, target: &interleaved, targets: [0], classes: &classes)
+            for i in 0..<half {
+                for k in 0..<ch {
+                    spectrum[bundle[k] * stride + i] = interleaved[i * ch + k]
+                }
+            }
+
+            return
+        }
+
+        var targets = Int[>..](repeating: 0, count: ch)
+        for k in 0..<ch {
+            targets[k] = bundle[k] * stride
+        }
+
+        decodeVectors(&bits, codebooks, vectors: ch, skip: doNotDecode, size: half, target: &spectrum, targets: targets, classes: &classes)
+    }
+
+    fn decodeVectors(_ bits: inout VorbisBits, _ codebooks: VorbisCodebook[>..], vectors: Int, skip: Bool[>..], size: Int, target: inout F32[>..], targets: Int[>..], classes: inout Int[>..]) {
+        let limitBegin = begin.min(other: size)
+        let limitEnd = end.min(other: size)
+        let toRead = limitEnd - limitBegin
+        if toRead <= 0 {
+            return
+        }
+
+        let perWord = codebooks[classBook].dimensions
+        let partitions = toRead / partitionSize
+        let stride = partitions + perWord
+        if classes.count < vectors * stride {
+            classes = Int[>..](repeating: 0, count: vectors * stride)
+        }
+
+        for pass in 0..<8 {
+            var partition = 0
+            while partition < partitions {
+                if pass == 0 {
+                    for j in 0..<vectors {
+                        if skip[j] {
+                            continue
+                        }
+
+                        var temp = codebooks[classBook].decode(&bits)
+                        if temp < 0 {
+                            return
+                        }
+
+                        var i = perWord - 1
+                        while i >= 0 {
+                            classes[j * stride + i + partition] = temp % classifications
+                            temp /= classifications
+                            i -= 1
+                        }
+                    }
+                }
+
+                var i = 0
+                while i < perWord && partition < partitions {
+                    for j in 0..<vectors {
+                        if skip[j] {
+                            continue
+                        }
+
+                        let book = books[classes[j * stride + partition] * 8 + pass]
+                        if book >= 0 {
+                            let offset = targets[j] + limitBegin + partition * partitionSize
+                            if !decodePartition(&bits, codebooks[book], target: &target, offset) {
+                                return
+                            }
+                        }
+                    }
+
+                    partition += 1
+                    i += 1
+                }
+            }
+        }
+    }
+
+    // A partition decoded into target from `offset`: false at the packet's end.
+    fn decodePartition(_ bits: inout VorbisBits, _ book: VorbisCodebook, target: inout F32[>..], _ offset: Int) -> Bool {
+        let dimensions = book.dimensions
+        if type == 0 {
+            let step = partitionSize / dimensions
+            for i in 0..<step {
+                let entry = book.decode(&bits)
+                if entry < 0 {
+                    return false
+                }
+
+                for j in 0..<dimensions {
+                    target[offset + i + j * step] += book.values[entry * dimensions + j]
+                }
+            }
+
+            return true
+        }
+
+        var i = 0
+        while i < partitionSize {
+            let entry = book.decode(&bits)
+            if entry < 0 {
+                return false
+            }
+
+            for j in 0..<dimensions {
+                if i < partitionSize {
+                    target[offset + i] += book.values[entry * dimensions + j]
+                }
+
+                i += 1
+            }
+        }
+
+        return true
+    }
+}
+
+// ---- Mappings (§4.2.4) ---------------------------------------------------------------
+
+struct VorbisMapping {
+    var magnitude: Int[>..]
+    var angle: Int[>..]
+    var mux: Int[>..]
+    var submapFloor: Int[>..]
+    var submapResidue: Int[>..]
+
+    init(_ bits: inout VorbisBits, channels: Int, floors: Int, residues: Int) throws(AudioError) {
+        if bits.read(16) != 0 {
+            throw AudioError.Unsupported("a Vorbis mapping of a type not 0")
+        }
+
+        let submaps = bits.read(1) == 1 ? bits.read(4) + 1 : 1
+        magnitude = []
+        angle = []
+        if bits.read(1) == 1 {
+            let steps = bits.read(8) + 1
+            let width = ilog(channels - 1)
+            for _ in 0..<steps {
+                let m = bits.read(width)
+                let a = bits.read(width)
+                if m == a || m >= channels || a >= channels {
+                    throw AudioError.Corrupt("a Vorbis coupling of a channel with itself or one there is not")
+                }
+
+                magnitude.append(m)
+                angle.append(a)
+            }
+        }
+
+        if bits.read(2) != 0 {
+            throw AudioError.Corrupt("a Vorbis mapping's reserved bits set")
+        }
+
+        mux = Int[>..](repeating: 0, count: channels)
+        if submaps > 1 {
+            for c in 0..<channels {
+                mux[c] = bits.read(4)
+                if mux[c] >= submaps {
+                    throw AudioError.Corrupt("a Vorbis channel of a submap there is not")
+                }
+            }
+        }
+
+        submapFloor = []
+        submapResidue = []
+        for _ in 0..<submaps {
+            _ = bits.read(8)
+            let f = bits.read(8)
+            let r = bits.read(8)
+            if f >= floors || r >= residues {
+                throw AudioError.Corrupt("a Vorbis submap of a floor or residue there is not")
+            }
+
+            submapFloor.append(f)
+            submapResidue.append(r)
+        }
+
+        if bits.ended {
+            throw AudioError.Truncated
+        }
+    }
+}
+
+// ---- The inverse MDCT ---------------------------------------------------------------
+
+// y[i] = Σ X[k] cos(2π/n (i + ½ + n/4)(k + ½)), unscaled, of n from 64 to
+// 8192: by a DCT-IV of n/2, itself a complex FFT of n/4 between two
+// rotations.
+struct VorbisMdct {
+    let n: Int
+
+    // The rotations' cosines and sines: e^(-iπ(j + ¼)/(n/2)), then
+    // e^(-iπ p/(n/2)); and the FFT's, e^(-2πi t/(n/4)).
+    var preCos: F32[>..]
+    var preSin: F32[>..]
+    var postCos: F32[>..]
+    var postSin: F32[>..]
+    var fftCos: F32[>..]
+    var fftSin: F32[>..]
+    var bitReverse: Int[>..]
+    var re: F32[>..]
+    var im: F32[>..]
+
+    init(_ n: Int) {
+        self.n = n
+        let m = n / 2
+        let q = n / 4
+        preCos = F32[>..](repeating: 0, count: q)
+        preSin = F32[>..](repeating: 0, count: q)
+        postCos = F32[>..](repeating: 0, count: q)
+        postSin = F32[>..](repeating: 0, count: q)
+        fftCos = F32[>..](repeating: 0, count: q / 2 + 1)
+        fftSin = F32[>..](repeating: 0, count: q / 2 + 1)
+        for j in 0..<q {
+            let a = F64.pi * (F64(j) + 0.25) / F64(m)
+            preCos[j] = F32(F64.cos(a))
+            preSin[j] = F32(-F64.sin(a))
+            let b = F64.pi * F64(j) / F64(m)
+            postCos[j] = F32(F64.cos(b))
+            postSin[j] = F32(-F64.sin(b))
+        }
+
+        for t in 0...(q / 2) {
+            let a = 2 * F64.pi * F64(t) / F64(q)
+            fftCos[t] = F32(F64.cos(a))
+            fftSin[t] = F32(-F64.sin(a))
+        }
+
+        bitReverse = Int[>..](repeating: 0, count: q)
+        let bits = ilog(q) - 1
+        for i in 0..<q {
+            var r = 0
+            for b in 0..<bits {
+                if ((i >> b) & 1) != 0 {
+                    r |= 1 << (bits - 1 - b)
+                }
+            }
+
+            bitReverse[i] = r
+        }
+
+        re = F32[>..](repeating: 0, count: q)
+        im = F32[>..](repeating: 0, count: q)
+    }
+
+    // The n/2 coefficients from `at` to n samples in `output`.
+    mutating fn inverse(_ x: F32[>..], _ at: Int, into output: inout F32[>..]) {
+        let m = n / 2
+        let q = n / 4
+        for j in 0..<q {
+            let a = x[at + 2 * j]
+            let b = x[at + m - 1 - 2 * j]
+            let k = bitReverse[j]
+            re[k] = a * preCos[j] - b * preSin[j]
+            im[k] = a * preSin[j] + b * preCos[j]
+        }
+
+        // Radix 2, in place, from bit-reversed order.
+        var size = 2
+        while size <= q {
+            let halfSize = size / 2
+            let step = q / size
+            var start = 0
+            while start < q {
+                for k in 0..<halfSize {
+                    let wr = fftCos[k * step]
+                    let wi = fftSin[k * step]
+                    let p = start + k
+                    let s = p + halfSize
+                    let tr = re[s] * wr - im[s] * wi
+                    let ti = re[s] * wi + im[s] * wr
+                    re[s] = re[p] - tr
+                    im[s] = im[p] - ti
+                    re[p] = re[p] + tr
+                    im[p] = im[p] + ti
+                }
+
+                start += size
+            }
+
+            size *= 2
+        }
+
+        // u[2p] = Re(d[p]), u[m-1-2p] = -Im(d[p]); then the DCT-IV
+        // unfolded to the MDCT's n.
+        for p in 0..<q {
+            let dr = re[p] * postCos[p] - im[p] * postSin[p]
+            let di = re[p] * postSin[p] + im[p] * postCos[p]
+            let even = 2 * p
+            let odd = m - 1 - 2 * p
+            VorbisMdct.place(&output, n, even, dr)
+            VorbisMdct.place(&output, n, odd, -di)
+        }
+    }
+
+    // u[k] of the DCT-IV to where the MDCT has it: y[k - n/4] = u[k],
+    // y[3n/4 - 1 - k] = -u[k] and, for k below n/4, y[3n/4 + k] = -u[k].
+    @inline(always)
+    static fn place(_ output: inout F32[>..], _ n: Int, _ k: Int, _ u: F32) {
+        let q = n / 4
+        if k >= q {
+            output[k - q] = u
+        } else {
+            output[3 * q + k] = -u
+        }
+
+        output[3 * q - 1 - k] = -u
+    }
+}
+
+// floor1_inverse_dB_table (§10.1).
+let vorbisInverseDb: F32[256] = [
+    1.0649863e-07, 1.1341951e-07, 1.2079015e-07, 1.2863978e-07, 1.3699951e-07, 1.4590251e-07, 1.5538408e-07, 1.6548181e-07,
+    1.7623575e-07, 1.8768855e-07, 1.9988561e-07, 2.1287530e-07, 2.2670913e-07, 2.4144197e-07, 2.5713223e-07, 2.7384213e-07,
+    2.9163793e-07, 3.1059021e-07, 3.3077411e-07, 3.5226968e-07, 3.7516214e-07, 3.9954229e-07, 4.2550680e-07, 4.5315863e-07,
+    4.8260743e-07, 5.1396998e-07, 5.4737065e-07, 5.8294187e-07, 6.2082472e-07, 6.6116941e-07, 7.0413592e-07, 7.4989464e-07,
+    7.9862701e-07, 8.5052630e-07, 9.0579828e-07, 9.6466216e-07, 1.0273513e-06, 1.0941144e-06, 1.1652161e-06, 1.2409384e-06,
+    1.3215816e-06, 1.4074654e-06, 1.4989305e-06, 1.5963394e-06, 1.7000785e-06, 1.8105592e-06, 1.9282195e-06, 2.0535261e-06,
+    2.1869758e-06, 2.3290978e-06, 2.4804557e-06, 2.6416497e-06, 2.8133190e-06, 2.9961443e-06, 3.1908506e-06, 3.3982101e-06,
+    3.6190449e-06, 3.8542308e-06, 4.1047004e-06, 4.3714470e-06, 4.6555282e-06, 4.9580707e-06, 5.2802740e-06, 5.6234160e-06,
+    5.9888572e-06, 6.3780469e-06, 6.7925283e-06, 7.2339451e-06, 7.7040476e-06, 8.2047000e-06, 8.7378876e-06, 9.3057248e-06,
+    9.9104632e-06, 1.0554501e-05, 1.1240392e-05, 1.1970856e-05, 1.2748789e-05, 1.3577278e-05, 1.4459606e-05, 1.5399272e-05,
+    1.6400004e-05, 1.7465768e-05, 1.8600792e-05, 1.9809576e-05, 2.1096914e-05, 2.2467911e-05, 2.3928002e-05, 2.5482978e-05,
+    2.7139006e-05, 2.8902651e-05, 3.0780908e-05, 3.2781225e-05, 3.4911534e-05, 3.7180282e-05, 3.9596466e-05, 4.2169667e-05,
+    4.4910090e-05, 4.7828601e-05, 5.0936773e-05, 5.4246931e-05, 5.7772202e-05, 6.1526565e-05, 6.5524908e-05, 6.9783085e-05,
+    7.4317983e-05, 7.9147585e-05, 8.4291040e-05, 8.9768747e-05, 9.5602426e-05, 0.00010181521, 0.00010843174, 0.00011547824,
+    0.00012298267, 0.00013097477, 0.00013948625, 0.00014855085, 0.00015820453, 0.00016848555, 0.00017943469, 0.00019109536,
+    0.00020351382, 0.00021673929, 0.00023082423, 0.00024582449, 0.00026179955, 0.00027881276, 0.00029693158, 0.00031622787,
+    0.00033677814, 0.00035866388, 0.00038197188, 0.00040679456, 0.00043323036, 0.00046138411, 0.00049136745, 0.00052329927,
+    0.00055730621, 0.00059352311, 0.00063209358, 0.00067317058, 0.00071691700, 0.00076350630, 0.00081312324, 0.00086596457,
+    0.00092223983, 0.00098217216, 0.0010459992, 0.0011139742, 0.0011863665, 0.0012634633, 0.0013455702, 0.0014330129,
+    0.0015261382, 0.0016253153, 0.0017309374, 0.0018434235, 0.0019632195, 0.0020908006, 0.0022266726, 0.0023713743,
+    0.0025254795, 0.0026895994, 0.0028643847, 0.0030505286, 0.0032487691, 0.0034598925, 0.0036847358, 0.0039241906,
+    0.0041792066, 0.0044507950, 0.0047400328, 0.0050480668, 0.0053761186, 0.0057254891, 0.0060975636, 0.0064938176,
+    0.0069158225, 0.0073652516, 0.0078438871, 0.0083536271, 0.0088964928, 0.009474637, 0.010090352, 0.010746080,
+    0.011444421, 0.012188144, 0.012980198, 0.013823725, 0.014722068, 0.015678791, 0.016697687, 0.017782797,
+    0.018938423, 0.020169149, 0.021479854, 0.022875735, 0.024362330, 0.025945531, 0.027631618, 0.029427276,
+    0.031339626, 0.033376252, 0.035545228, 0.037855157, 0.040315199, 0.042935108, 0.045725273, 0.048696758,
+    0.051861348, 0.055231591, 0.058820850, 0.062643361, 0.066714279, 0.071049749, 0.075666962, 0.080584227,
+    0.085821044, 0.091398179, 0.097337747, 0.10366330, 0.11039993, 0.11757434, 0.12521498, 0.13335215,
+    0.14201813, 0.15124727, 0.16107617, 0.17154380, 0.18269168, 0.19456402, 0.20720788, 0.22067342,
+    0.23501402, 0.25028656, 0.26655159, 0.28387361, 0.30232132, 0.32196786, 0.34289114, 0.36517414,
+    0.38890521, 0.41417847, 0.44109412, 0.46975890, 0.50028648, 0.53279791, 0.56742212, 0.60429640,
+    0.64356699, 0.68538959, 0.72993007, 0.77736504, 0.82788260, 0.88168307, 0.9389798, 1.0,
+]

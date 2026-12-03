@@ -1,0 +1,1113 @@
+module Sable.Audio
+
+import Sable.Math
+
+/// What an MPEG audio Layer III frame's four header bytes say (ISO/IEC
+/// 11172-3 §2.4.2.3; 13818-3 for the halved rates, and MPEG-2.5 for the
+/// quartered).
+///
+/// ```sable
+/// // MPEG-1 Layer III, 128 kbit/s at 44.1 kHz, joint stereo.
+/// let header = Mp3FrameHeader.read([0xFF, 0xFB, 0x90, 0x64])!
+/// assert(header.sampleRate == 44100 && header.channels == 2)
+/// assert(header.bitrate == 128000 && header.length == 417)
+/// assert(header.samplesPerFrame == 1152)
+/// ```
+public struct Mp3FrameHeader {
+    /// Frames of samples a second.
+    public let sampleRate: Int
+
+    /// 1, or 2 for stereo, joint stereo and two channels apart.
+    public let channels: Int
+
+    /// Bits a second; 0 in free format, where the stream does not say.
+    public let bitrate: Int
+
+    /// How many bytes the frame has, these four with them; 0 in free format,
+    /// where the next frame's header is what ends it.
+    public let length: Int
+
+    /// Frames of samples the frame decodes to: 1152 in MPEG-1, else 576.
+    public let samplesPerFrame: Int
+
+    // MPEG-1, the rate's index in Mp3Tables (MPEG-1's three, MPEG-2's,
+    // MPEG-2.5's), whether a CRC follows, padding, the mode (0 stereo, 1
+    // joint, 2 dual, 3 mono) and its extension.
+    let mpeg1: Bool
+    let rateIndex: Int
+    let protected: Bool
+    let padding: Bool
+    let mode: Int
+    let modeExtension: Int
+
+    /// The header at the start of `bytes`, or none where they do not begin
+    /// with a Layer III header (a frame of Layer I or II is not one).
+    public static fn read(_ bytes: U8[:]) -> Mp3FrameHeader? {
+        if bytes.count < 4 || bytes[0] != 0xFF || (bytes[1] & 0xE0) != 0xE0 {
+            return none
+        }
+
+        let version = Int(bytes[1] >> 3) & 3
+        let layer = Int(bytes[1] >> 1) & 3
+        let bitrateIndex = Int(bytes[2] >> 4)
+        let rate = Int(bytes[2] >> 2) & 3
+        if version == 1 || layer != 1 || bitrateIndex == 15 || rate == 3 {
+            return none
+        }
+
+        let mpeg1 = version == 3
+        let rateIndex = (version == 3 ? 0 : version == 2 ? 3 : 6) + rate
+        let sampleRate = mp3SampleRates[rateIndex]
+        let kbits = Int(mpeg1 ? mp3Bitrates[bitrateIndex] : mp3Bitrates[15 + bitrateIndex])
+        let padding = (bytes[2] & 2) != 0
+        let mode = Int(bytes[3] >> 6)
+        let perFrame = mpeg1 ? 1152 : 576
+        return Mp3FrameHeader(
+            sampleRate: sampleRate,
+            channels: mode == 3 ? 1 : 2,
+            bitrate: kbits * 1000,
+            length: kbits == 0 ? 0 : perFrame / 8 * kbits * 1000 / sampleRate + (padding ? 1 : 0),
+            samplesPerFrame: perFrame,
+            mpeg1: mpeg1,
+            rateIndex: rateIndex,
+            protected: (bytes[1] & 1) == 0,
+            padding: padding,
+            mode: mode,
+            modeExtension: Int(bytes[3] >> 4) & 3,
+        )
+    }
+
+    // Whether `other` is a frame of the same stream: version, rate and
+    // channels as this one's.
+    fn matches(_ other: Mp3FrameHeader) -> Bool {
+        return other.rateIndex == rateIndex && other.channels == channels
+    }
+
+    // How many bytes of side information follow the header and any CRC.
+    var sideLength: Int => mpeg1 ? (channels == 1 ? 17 : 32) : (channels == 1 ? 9 : 17)
+}
+
+// Kilobits a second for each bitrate index: MPEG-1's, then MPEG-2's and
+// MPEG-2.5's (11172-3 Table 2.4.2.3; 13818-3 Table 2.4.2.3).
+let mp3Bitrates: I16[30] = [
+    0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160,
+]
+
+let mp3SampleRates: Int[9] = [44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000]
+
+// A granule's side information for one channel (11172-3 §2.4.1.7).
+struct Mp3Granule {
+    var part23Length: Int
+    var bigValues: Int
+    var globalGain: Int
+    var scalefacCompress: Int
+    var blockType: Int
+    var mixed: Bool
+    var tables: Int[>..]
+    var subblockGain: Int[>..]
+    var region0: Int
+    var region1: Int
+    var preflag: Bool
+    var scalefacScale: Bool
+    var count1Table: Int
+
+    init() {
+        part23Length = 0
+        bigValues = 0
+        globalGain = 0
+        scalefacCompress = 0
+        blockType = 0
+        mixed = false
+        tables = [0, 0, 0]
+        subblockGain = [0, 0, 0]
+        region0 = 0
+        region1 = 0
+        preflag = false
+        scalefacScale = false
+        count1Table = 0
+    }
+
+    // Short blocks only, not mixed with long.
+    var short: Bool => blockType == 2 && !mixed
+}
+
+/// A decoder of MPEG audio Layer III frames: MPEG-1 (ISO/IEC 11172-3),
+/// MPEG-2 at half its rates (13818-3) and MPEG-2.5 at a quarter, in one
+/// channel or two. Samples come out as floats from -1 to 1, interleaved.
+///
+/// A frame may take its main data from those before it (the bit
+/// reservoir), so frames are given in order, each whole; Mp3File finds
+/// them in a file. Where a frame reaches back past what has been given
+/// (the first after a seek), it decodes as silence.
+///
+/// ```sable
+/// var decoder = Mp3Decoder()
+/// var samples: F32[>..] = []
+/// // A frame of MPEG-1 at 32 kbit/s and 48 kHz in one channel, whose
+/// // granules code nothing: silence.
+/// var frame = U8[>..](repeating: 0, count: 96)
+/// frame[0] = 0xFF
+/// frame[1] = 0xFB
+/// frame[2] = 0x14
+/// frame[3] = 0xC0
+/// let frames = try! decoder.decode(frame, into: &samples)
+/// assert(frames == 1152 && samples.count == 1152)
+/// assert(samples.allSatisfy { $0 == 0 })
+/// ```
+public struct Mp3Decoder {
+    /// Frames a second, and channels, of the last frame decoded; 0 before
+    /// any.
+    public var sampleRate: Int
+    public var channels: Int
+
+    // Main data of the frames before, for those after to reach back into.
+    var reservoir: U8[>..]
+
+    // The side information: two granules of two channels, gr * 2 + ch.
+    var granules: Mp3Granule[>..]
+    var scfsi: Bool[>..]
+
+    // Each channel's scale factors: 22 long bands, and 13 short of 3
+    // windows (band * 3 + window); and, for MPEG-2's intensity stereo, the
+    // largest each could hold, the position that is not one.
+    var longScale: Int[>..]
+    var shortScale: Int[>..]
+    var longLimit: Int[>..]
+    var shortLimit: Int[>..]
+
+    // A granule's quantized lines, then its spectrum, for each channel (ch
+    // * 576 + line); and the line past each channel's last not zero.
+    var quantized: Int[>..]
+    var spectrum: F64[>..]
+    var spectrumEnd: Int[>..]
+    var work: F64[>..]
+
+    // Each channel's last half of the inverse MDCT's output, per subband,
+    // and the hybrid's output for the synthesis (ch * 576 + sb * 18 + ss).
+    var overlap: F64[>..]
+    var hybrid: F64[>..]
+
+    // The synthesis's 1024 values of V for each channel and where they
+    // start.
+    var synthesis: F64[>..]
+    var synthesisAt: Int[>..]
+
+    // Intensity stereo: each line's position, whether it has one.
+    var intensity: Int[>..]
+    var isIntensity: Bool[>..]
+
+    // Tables worked out once: |x|^(4/3); the inverse MDCTs' cosines and
+    // windows; the synthesis's matrix and window.
+    let power: F64[>..]
+    let longCos: F64[>..]
+    let shortCos: F64[>..]
+    let windows: F64[>..]
+    let matrix: F64[>..]
+    let window: F64[>..]
+
+    /// A decoder with nothing yet decoded.
+    public init() {
+        sampleRate = 0
+        channels = 0
+        reservoir = []
+        granules = [Mp3Granule(), Mp3Granule(), Mp3Granule(), Mp3Granule()]
+        scfsi = Bool[>..](repeating: false, count: 8)
+        longScale = Int[>..](repeating: 0, count: 2 * 22)
+        shortScale = Int[>..](repeating: 0, count: 2 * 39)
+        longLimit = Int[>..](repeating: 7, count: 22)
+        shortLimit = Int[>..](repeating: 7, count: 39)
+        quantized = Int[>..](repeating: 0, count: 2 * 576)
+        spectrum = F64[>..](repeating: 0, count: 2 * 576)
+        spectrumEnd = [0, 0]
+        work = F64[>..](repeating: 0, count: 576)
+        overlap = F64[>..](repeating: 0, count: 2 * 576)
+        hybrid = F64[>..](repeating: 0, count: 2 * 576)
+        synthesis = F64[>..](repeating: 0, count: 2 * 1024)
+        synthesisAt = [64, 64]
+        intensity = Int[>..](repeating: 0, count: 576)
+        isIntensity = Bool[>..](repeating: false, count: 576)
+        var power = F64[>..](repeating: 0, count: 8207)
+        for i in 0..<8207 {
+            power[i] = F64.pow(F64(i), 4.0 / 3.0)
+        }
+
+        self.power = power
+        var longCos = F64[>..](repeating: 0, count: 36 * 18)
+        for p in 0..<36 {
+            for m in 0..<18 {
+                longCos[p * 18 + m] = F64.cos(F64.pi / 72 * F64((2 * p + 1 + 18) * (2 * m + 1)))
+            }
+        }
+
+        self.longCos = longCos
+        var shortCos = F64[>..](repeating: 0, count: 12 * 6)
+        for p in 0..<12 {
+            for m in 0..<6 {
+                shortCos[p * 6 + m] = F64.cos(F64.pi / 24 * F64((2 * p + 1 + 6) * (2 * m + 1)))
+            }
+        }
+
+        self.shortCos = shortCos
+        // The block types' windows (11172-3 §2.4.3.4.10.3).
+        var windows = F64[>..](repeating: 0, count: 4 * 36)
+        for i in 0..<36 {
+            windows[i] = F64.sin(F64.pi / 36 * (F64(i) + 0.5))
+        }
+
+        for i in 0..<18 {
+            windows[36 + i] = windows[i]
+            windows[3 * 36 + 18 + i] = windows[18 + i]
+        }
+
+        for i in 18..<24 {
+            windows[36 + i] = 1
+        }
+
+        for i in 24..<30 {
+            windows[36 + i] = F64.sin(F64.pi / 12 * (F64(i - 18) + 0.5))
+        }
+
+        for i in 6..<12 {
+            windows[3 * 36 + i] = F64.sin(F64.pi / 12 * (F64(i - 6) + 0.5))
+        }
+
+        for i in 12..<18 {
+            windows[3 * 36 + i] = 1
+        }
+
+        for i in 0..<12 {
+            windows[2 * 36 + i] = F64.sin(F64.pi / 12 * (F64(i) + 0.5))
+        }
+
+        self.windows = windows
+        var matrix = F64[>..](repeating: 0, count: 64 * 32)
+        for i in 0..<64 {
+            for k in 0..<32 {
+                matrix[i * 32 + k] = F64.cos(F64((16 + i) * (2 * k + 1)) * F64.pi / 64)
+            }
+        }
+
+        self.matrix = matrix
+        var window = F64[>..](repeating: 0, count: 512)
+        for i in 0..<512 {
+            window[i] = F64(mp3SynthesisWindow[i]) / 65536
+        }
+
+        self.window = window
+    }
+
+    /// Forgets every frame decoded, as if it were new.
+    public mutating fn reset() {
+        reservoir.removeAll(keepingCapacity: true)
+        for i in 0..<overlap.count {
+            overlap[i] = 0
+        }
+
+        for i in 0..<synthesis.count {
+            synthesis[i] = 0
+        }
+
+        synthesisAt[0] = 64
+        synthesisAt[1] = 64
+    }
+
+    /// Decodes one frame, `frame` from its header to its end, appending its
+    /// samples; returns how many frames of samples (1152 or 576).
+    public mutating fn decode(_ frame: U8[:], into samples: inout F32[>..]) throws(AudioError) -> Int {
+        guard let header = Mp3FrameHeader.read(frame) else {
+            throw AudioError.Corrupt("no MPEG audio Layer III frame header")
+        }
+
+        let length = header.length == 0 ? frame.count : header.length
+        let side = 4 + (header.protected ? 2 : 0)
+        if frame.count < length || length < side + header.sideLength {
+            throw AudioError.Truncated
+        }
+
+        if header.protected {
+            // CRC-16 (polynomial 0x8005) of the header's last two bytes and
+            // the side information.
+            var crc = 0xFFFF
+            for i in 0..<(side + header.sideLength) {
+                if i < 2 || i == 4 || i == 5 {
+                    continue
+                }
+
+                crc ^= Int(frame[i]) << 8
+                for _ in 0..<8 {
+                    crc = ((crc & 0x8000) != 0 ? crc << 1 ^ 0x8005 : crc << 1) & 0xFFFF
+                }
+            }
+
+            if crc != (Int(frame[4]) << 8 | Int(frame[5])) {
+                throw AudioError.Corrupt("an MPEG audio frame whose CRC is not its own")
+            }
+        }
+
+        var bits = FlacBits(frame, at: side)
+        let mainBegin = try readSideInformation(&bits, header)
+        let channels = header.channels
+        let granuleCount = header.mpeg1 ? 2 : 1
+        let first = samples.count
+        samples.append(contentsOf: F32[>..](repeating: 0, count: header.samplesPerFrame * channels))
+        if self.channels != channels || sampleRate != header.sampleRate {
+            if self.channels != 0 {
+                reset()
+            }
+
+            self.channels = channels
+            sampleRate = header.sampleRate
+        }
+
+        // The main data: what the frame reaches back for, then its own.
+        let own = frame[(side + header.sideLength)..<length]
+        if mainBegin > reservoir.count {
+            reservoir.append(contentsOf: own)
+            trimReservoir()
+            return header.samplesPerFrame
+        }
+
+        var main = U8[>..](reservoir[(reservoir.count - mainBegin)..<reservoir.count])
+        main.append(contentsOf: own)
+        reservoir.append(contentsOf: own)
+        trimReservoir()
+        let end = main.count * 8
+        // Padding for the Huffman decoder to read a little past the end.
+        main.append(contentsOf: U8[>..](repeating: 0, count: 8))
+        var data = FlacBits(main, at: 0)
+        do {
+            for gr in 0..<granuleCount {
+                try decodeGranule(&data, header, gr: gr, end: end, into: &samples, at: first + gr * 576 * channels)
+            }
+        } catch {
+            samples.removeLast(samples.count - first)
+            throw error
+        }
+
+        return header.samplesPerFrame
+    }
+
+    // One granule of each channel, its samples written from `first`.
+    mutating fn decodeGranule(_ data: inout FlacBits, _ header: Mp3FrameHeader, gr: Int, end: Int, into samples: inout F32[>..], at first: Int) throws(AudioError) {
+        let channels = header.channels
+        for ch in 0..<channels {
+            let start = data.at
+            let granule = granules[gr * 2 + ch]
+            if start + granule.part23Length > end {
+                throw AudioError.Corrupt("an MPEG audio granule longer than its main data")
+            }
+
+            if header.mpeg1 {
+                try readScaleFactors(&data, granule, gr: gr, ch: ch)
+            } else {
+                try readLsfScaleFactors(&data, granule, ch: ch, intensity: header.mode == 1 && (header.modeExtension & 1) != 0)
+            }
+
+            try readLines(&data, granule, ch: ch, end: start + granule.part23Length, rate: header.rateIndex)
+            data.at = start + granule.part23Length
+            requantize(granule, ch: ch, rate: header.rateIndex, mpeg1: header.mpeg1)
+        }
+
+        if channels == 2 && header.mode == 1 {
+            stereo(header, gr: gr)
+        }
+
+        for ch in 0..<channels {
+            let granule = granules[gr * 2 + ch]
+            reorder(granule, ch: ch, rate: header.rateIndex)
+            antialias(granule, ch: ch)
+            inverseMdct(granule, ch: ch)
+            synthesize(ch: ch, into: &samples, at: first + ch, stride: channels)
+        }
+    }
+
+    // Keeps the reservoir to what a frame can reach back for.
+    mutating fn trimReservoir() {
+        if reservoir.count > 1024 {
+            let keep = 511
+            for i in 0..<keep {
+                reservoir[i] = reservoir[reservoir.count - keep + i]
+            }
+
+            reservoir.removeLast(reservoir.count - keep)
+        }
+    }
+
+    // The side information (11172-3 §2.4.1.7; 13818-3 §2.4.1.7): returns
+    // main_data_begin.
+    mutating fn readSideInformation(_ bits: inout FlacBits, _ header: Mp3FrameHeader) throws(AudioError) -> Int {
+        let channels = header.channels
+        let mainBegin = Int(try bits.read(header.mpeg1 ? 9 : 8))
+        _ = try bits.read(header.mpeg1 ? (channels == 1 ? 5 : 3) : (channels == 1 ? 1 : 2))
+        if header.mpeg1 {
+            for ch in 0..<channels {
+                for i in 0..<4 {
+                    scfsi[ch * 4 + i] = try bits.read(1) == 1
+                }
+            }
+        }
+
+        for gr in 0..<(header.mpeg1 ? 2 : 1) {
+            for ch in 0..<channels {
+                var g = Mp3Granule()
+                g.part23Length = Int(try bits.read(12))
+                g.bigValues = Int(try bits.read(9))
+                if g.bigValues > 288 {
+                    throw AudioError.Corrupt("an MPEG audio granule of more than 576 big values")
+                }
+
+                g.globalGain = Int(try bits.read(8))
+                g.scalefacCompress = Int(try bits.read(header.mpeg1 ? 4 : 9))
+                if try bits.read(1) == 1 {
+                    g.blockType = Int(try bits.read(2))
+                    if g.blockType == 0 {
+                        throw AudioError.Corrupt("an MPEG audio granule switching to blocks of type 0")
+                    }
+
+                    g.mixed = try bits.read(1) == 1
+                    g.tables[0] = Int(try bits.read(5))
+                    g.tables[1] = Int(try bits.read(5))
+                    for i in 0..<3 {
+                        g.subblockGain[i] = Int(try bits.read(3))
+                    }
+
+                    g.region0 = g.short ? 8 : 7
+                    g.region1 = 20 - g.region0
+                } else {
+                    for i in 0..<3 {
+                        g.tables[i] = Int(try bits.read(5))
+                    }
+
+                    g.region0 = Int(try bits.read(4))
+                    g.region1 = Int(try bits.read(3))
+                }
+
+                for i in 0..<3 {
+                    if g.tables[i] == 4 || g.tables[i] == 14 {
+                        throw AudioError.Corrupt("an MPEG audio granule coded with Huffman table \(g.tables[i]), which is not one")
+                    }
+                }
+
+                if header.mpeg1 {
+                    g.preflag = try bits.read(1) == 1
+                }
+
+                g.scalefacScale = try bits.read(1) == 1
+                g.count1Table = Int(try bits.read(1))
+                granules[gr * 2 + ch] = g
+            }
+        }
+
+        return mainBegin
+    }
+
+    // MPEG-1's scale factors (11172-3 §2.4.1.7), granule 1 keeping
+    // granule 0's where scfsi says.
+    mutating fn readScaleFactors(_ bits: inout FlacBits, _ g: Mp3Granule, gr: Int, ch: Int) throws(AudioError) {
+        let slen1 = Int(mp3Slen[g.scalefacCompress])
+        let slen2 = Int(mp3Slen[16 + g.scalefacCompress])
+        let long = ch * 22
+        let short = ch * 39
+        if g.blockType == 2 {
+            if g.mixed {
+                for sfb in 0..<8 {
+                    longScale[long + sfb] = Int(try bits.read(slen1))
+                }
+
+                for sfb in 3..<12 {
+                    for w in 0..<3 {
+                        shortScale[short + sfb * 3 + w] = Int(try bits.read(sfb < 6 ? slen1 : slen2))
+                    }
+                }
+            } else {
+                for sfb in 0..<12 {
+                    for w in 0..<3 {
+                        shortScale[short + sfb * 3 + w] = Int(try bits.read(sfb < 6 ? slen1 : slen2))
+                    }
+                }
+            }
+
+            for w in 0..<3 {
+                shortScale[short + 36 + w] = 0
+            }
+        } else {
+            let groups = [0, 6, 11, 16, 21]
+            for i in 0..<4 {
+                if gr == 1 && scfsi[ch * 4 + i] {
+                    continue
+                }
+
+                for sfb in groups[i]..<groups[i + 1] {
+                    longScale[long + sfb] = Int(try bits.read(i < 2 ? slen1 : slen2))
+                }
+            }
+
+            longScale[long + 21] = 0
+        }
+    }
+
+    // MPEG-2's scale factors (13818-3 §2.4.3.2): four partitions of
+    // lengths scalefac_compress codes, differently for the right channel
+    // of intensity stereo.
+    mutating fn readLsfScaleFactors(_ bits: inout FlacBits, _ g: Mp3Granule, ch: Int, intensity: Bool) throws(AudioError) {
+        var slen = [0, 0, 0, 0]
+        var number = 0
+        var sfc = g.scalefacCompress
+        var preflag = false
+        if intensity && ch == 1 {
+            sfc >>= 1
+            if sfc < 180 {
+                slen = [sfc / 36, sfc % 36 / 6, sfc % 6, 0]
+                number = 3
+            } else if sfc < 244 {
+                sfc -= 180
+                slen = [sfc % 64 >> 4, sfc % 16 >> 2, sfc % 4, 0]
+                number = 4
+            } else {
+                sfc -= 244
+                slen = [sfc / 3, sfc % 3, 0, 0]
+                number = 5
+            }
+        } else if sfc < 400 {
+            slen = [(sfc >> 4) / 5, (sfc >> 4) % 5, sfc % 16 >> 2, sfc % 4]
+        } else if sfc < 500 {
+            sfc -= 400
+            slen = [(sfc >> 2) / 5, (sfc >> 2) % 5, sfc % 4, 0]
+            number = 1
+        } else {
+            sfc -= 500
+            slen = [sfc / 3, sfc % 3, 0, 0]
+            number = 2
+            preflag = true
+        }
+
+        granules[ch].preflag = preflag
+        let kind = g.blockType == 2 ? (g.mixed ? 2 : 1) : 0
+        var values = Int[>..](repeating: 0, count: 39)
+        var limits = Int[>..](repeating: 0, count: 39)
+        var k = 0
+        for i in 0..<4 {
+            let count = Int(mp3Partitions[number * 12 + kind * 4 + i])
+            for _ in 0..<count {
+                values[k] = Int(try bits.read(slen[i]))
+                limits[k] = (1 << slen[i]) - 1
+                k += 1
+            }
+        }
+
+        let long = ch * 22
+        let short = ch * 39
+        k = 0
+        if g.blockType == 2 {
+            if g.mixed {
+                for sfb in 0..<6 {
+                    longScale[long + sfb] = values[k]
+                    if ch == 1 {
+                        longLimit[sfb] = limits[k]
+                    }
+
+                    k += 1
+                }
+            }
+
+            for sfb in (g.mixed ? 3 : 0)..<12 {
+                for w in 0..<3 {
+                    shortScale[short + sfb * 3 + w] = values[k]
+                    if ch == 1 {
+                        shortLimit[sfb * 3 + w] = limits[k]
+                    }
+
+                    k += 1
+                }
+            }
+
+            for w in 0..<3 {
+                shortScale[short + 36 + w] = 0
+            }
+        } else {
+            for sfb in 0..<21 {
+                longScale[long + sfb] = values[k]
+                if ch == 1 {
+                    longLimit[sfb] = limits[k]
+                }
+
+                k += 1
+            }
+
+            longScale[long + 21] = 0
+        }
+    }
+
+    // The Huffman coded lines (11172-3 §2.4.2.7): big values in up to three
+    // regions, then quadruples of -1, 0 or 1 to the granule's end.
+    mutating fn readLines(_ bits: inout FlacBits, _ g: Mp3Granule, ch: Int, end: Int, rate: Int) throws(AudioError) {
+        let base = ch * 576
+        var region1 = 36
+        var region2 = 576
+        if g.blockType != 2 {
+            region1 = Int(mp3LongBands[rate * 23 + (g.region0 + 1).min(other: 22)])
+            region2 = Int(mp3LongBands[rate * 23 + (g.region0 + g.region1 + 2).min(other: 22)])
+        }
+
+        var i = 0
+        while i < g.bigValues * 2 {
+            let table = g.tables[i < region1 ? 0 : i < region2 ? 1 : 2]
+            var x = 0
+            var y = 0
+            if table != 0 {
+                let value = mp3Huffman(&bits, table: table)
+                x = value >> 4
+                y = value & 15
+                let linbits = Int(mp3HuffmanLinbits[table])
+                if linbits > 0 && x == 15 {
+                    x += Int(try bits.read(linbits))
+                }
+
+                if x != 0 && try bits.read(1) == 1 {
+                    x = -x
+                }
+
+                if linbits > 0 && y == 15 {
+                    y += Int(try bits.read(linbits))
+                }
+
+                if y != 0 && try bits.read(1) == 1 {
+                    y = -y
+                }
+            }
+
+            quantized[base + i] = x
+            quantized[base + i + 1] = y
+            i += 2
+        }
+
+        let table = 32 + g.count1Table
+        while bits.at < end && i < 576 {
+            let value = mp3Huffman(&bits, table: table)
+            for j in 0..<4 {
+                var v = value >> (3 - j) & 1
+                if v != 0 && try bits.read(1) == 1 {
+                    v = -v
+                }
+
+                if i + j < 576 {
+                    quantized[base + i + j] = v
+                }
+            }
+
+            i += 4
+        }
+
+        // A quadruple that ran past the granule's end is not one.
+        if bits.at > end {
+            i -= 4
+        }
+
+        let last = i.min(other: 576)
+        for line in last..<576 {
+            quantized[base + line] = 0
+        }
+
+        spectrumEnd[ch] = last
+    }
+
+    // The lines' values (11172-3 §2.4.3.4.7): |x|^(4/3) times the global
+    // gain, and each band's scale factor, or for short blocks each window's.
+    mutating fn requantize(_ g: Mp3Granule, ch: Int, rate: Int, mpeg1: Bool) {
+        let base = ch * 576
+        let global = F64.pow(2, 0.25 * F64(g.globalGain - 210))
+        let multiplier = g.scalefacScale ? -1.0 : -0.5
+        let preflag = mpeg1 ? g.preflag : granules[ch].preflag
+        var line = 0
+        if g.blockType != 2 || g.mixed {
+            // Long bands, of a mixed block those below line 36.
+            let bands = g.blockType == 2 ? mp3MixedLongBands(rate) : 22
+            for b in 0..<bands {
+                let from = Int(mp3LongBands[rate * 23 + b])
+                let to = Int(mp3LongBands[rate * 23 + b + 1])
+                let scale = longScale[ch * 22 + b] + (preflag ? Int(mp3Pretab[b]) : 0)
+                let factor = global * F64.pow(2, multiplier * F64(scale))
+                for i in from..<to {
+                    spectrum[base + i] = value(quantized[base + i]) * factor
+                }
+            }
+
+            line = Int(mp3LongBands[rate * 23 + bands])
+        }
+
+        if g.blockType == 2 {
+            for sfb in 0..<13 {
+                let from = Int(mp3ShortBands[rate * 14 + sfb])
+                let to = Int(mp3ShortBands[rate * 14 + sfb + 1])
+                // Of a mixed block, the short bands from line 36 (each
+                // window's 12th).
+                let start = from.max(other: line / 3)
+                if start >= to {
+                    continue
+                }
+
+                let width = to - start
+                for w in 0..<3 {
+                    let factor = global * F64.pow(2, -2 * F64(g.subblockGain[w]) + multiplier * F64(shortScale[ch * 39 + sfb * 3 + w]))
+                    let at = start * 3 + w * width
+                    for i in at..<(at + width) {
+                        spectrum[base + i] = value(quantized[base + i]) * factor
+                    }
+                }
+            }
+        }
+    }
+
+    // A quantized value's magnitude to the 4/3, its sign kept.
+    fn value(_ q: Int) -> F64 {
+        if q == 0 {
+            return 0
+        }
+
+        return q < 0 ? -power[-q] : power[q]
+    }
+
+    // Joint stereo (11172-3 §2.4.3.4.9; 13818-3 §2.4.3.4): middle and side
+    // to left and right, and above the right channel's last line not zero,
+    // intensity stereo from the left channel alone.
+    mutating fn stereo(_ header: Mp3FrameHeader, gr: Int) {
+        let ms = (header.modeExtension & 2) != 0
+        if (header.modeExtension & 1) != 0 {
+            findIntensity(header, gr: gr)
+        } else {
+            for i in 0..<576 {
+                isIntensity[i] = false
+            }
+        }
+
+        let right = granules[gr * 2 + 1]
+        // MPEG-2's two scales of intensity, by the right channel's
+        // scalefac_compress.
+        let io = (right.scalefacCompress & 1) == 1 ? 0.70710678118654752 : 0.84089641525371454
+        let half = 0.70710678118654752
+        for i in 0..<576 {
+            let l = spectrum[i]
+            let r = spectrum[576 + i]
+            if !isIntensity[i] {
+                if ms {
+                    spectrum[i] = (l + r) * half
+                    spectrum[576 + i] = (l - r) * half
+                }
+            } else if header.mpeg1 {
+                let p = intensity[i]
+                if p == 6 {
+                    spectrum[576 + i] = 0
+                } else {
+                    let ratio = F64.tan(F64(p) * F64.pi / 12)
+                    spectrum[i] = l * ratio / (1 + ratio)
+                    spectrum[576 + i] = l / (1 + ratio)
+                }
+            } else {
+                let p = intensity[i]
+                if p == 0 {
+                    spectrum[576 + i] = l
+                } else if (p & 1) == 1 {
+                    spectrum[i] = l * F64.pow(io, F64((p + 1) / 2))
+                    spectrum[576 + i] = l
+                } else {
+                    spectrum[576 + i] = l * F64.pow(io, F64(p / 2))
+                }
+            }
+        }
+
+        let end = spectrumEnd[0].max(other: spectrumEnd[1])
+        spectrumEnd[0] = end
+        spectrumEnd[1] = end
+    }
+
+    // Which lines are coded by intensity, and at what position: those of
+    // the bands above the right channel's last line not zero, each window
+    // apart for short blocks, whose scale factor is a legal position.
+    mutating fn findIntensity(_ header: Mp3FrameHeader, gr: Int) {
+        let rate = header.rateIndex
+        let g = granules[gr * 2 + 1]
+        for i in 0..<576 {
+            isIntensity[i] = false
+        }
+
+        var longEnd = 22
+        if g.blockType == 2 {
+            longEnd = 0
+            let longLines = g.mixed ? 36 : 0
+            var highest = 0
+            for w in 0..<3 {
+                // The window's last band with a line not zero.
+                var last = -1
+                var sfb = 12
+                while sfb >= 0 && last < 0 {
+                    let from = Int(mp3ShortBands[rate * 14 + sfb])
+                    let to = Int(mp3ShortBands[rate * 14 + sfb + 1])
+                    let start = from.max(other: longLines / 3)
+                    if start < to {
+                        let at = start * 3 + w * (to - start)
+                        for i in at..<(at + to - start) {
+                            if spectrum[576 + i] != 0 {
+                                last = sfb
+                            }
+                        }
+                    } else {
+                        // Below a mixed block's short bands: as if not zero.
+                        last = sfb
+                    }
+
+                    sfb -= 1
+                }
+
+                highest = highest.max(other: last + 1)
+                for band in (last + 1)..<13 {
+                    // The last band takes the position of the one below.
+                    let scaled = band == 12 ? 11 : band
+                    let from = Int(mp3ShortBands[rate * 14 + band])
+                    let to = Int(mp3ShortBands[rate * 14 + band + 1])
+                    let position = shortScale[39 + scaled * 3 + w]
+                    let limit = header.mpeg1 ? 7 : shortLimit[scaled * 3 + w]
+                    if position == limit {
+                        continue
+                    }
+
+                    let at = from * 3 + w * (to - from)
+                    for i in at..<(at + to - from) {
+                        isIntensity[i] = true
+                        intensity[i] = position
+                    }
+                }
+            }
+
+            if g.mixed && highest <= mp3ShortBandOfLine(rate, 12) {
+                longEnd = mp3MixedLongBands(rate)
+            }
+        }
+
+        if longEnd > 0 {
+            // Long bands: from the band above the right channel's last line
+            // not zero.
+            let lines = longEnd == 22 ? 576 : 36
+            var last = -1
+            for i in 0..<lines {
+                if spectrum[576 + i] != 0 {
+                    last = i
+                }
+            }
+
+            var band = 0
+            while Int(mp3LongBands[rate * 23 + band + 1]) <= last {
+                band += 1
+            }
+
+            if last < 0 {
+                band = 0
+            } else {
+                band += 1
+            }
+
+            for b in band..<longEnd {
+                // Above band 20, band 20's position.
+                let scaled = b == 21 ? 20 : b
+                let position = longScale[22 + scaled]
+                let limit = header.mpeg1 ? 7 : longLimit[scaled]
+                if position == limit {
+                    continue
+                }
+
+                for i in Int(mp3LongBands[rate * 23 + b])..<Int(mp3LongBands[rate * 23 + b + 1]) {
+                    isIntensity[i] = true
+                    intensity[i] = position
+                }
+            }
+        }
+    }
+
+    // Short blocks' lines from band order (each band's three windows one
+    // after another) to window order within each band, as the inverse MDCT
+    // reads them (11172-3 §2.4.3.4.8).
+    mutating fn reorder(_ g: Mp3Granule, ch: Int, rate: Int) {
+        if g.blockType != 2 {
+            return
+        }
+
+        let base = ch * 576
+        let longLines = g.mixed ? 36 : 0
+        for i in 0..<576 {
+            work[i] = spectrum[base + i]
+        }
+
+        for sfb in 0..<13 {
+            let from = Int(mp3ShortBands[rate * 14 + sfb])
+            let to = Int(mp3ShortBands[rate * 14 + sfb + 1])
+            let start = from.max(other: longLines / 3)
+            if start >= to {
+                continue
+            }
+
+            let width = to - start
+            for w in 0..<3 {
+                for f in 0..<width {
+                    spectrum[base + start * 3 + f * 3 + w] = work[start * 3 + w * width + f]
+                }
+            }
+        }
+
+        spectrumEnd[ch] = 576
+    }
+
+    // Alias reduction between subbands (11172-3 §2.4.3.4.10.1): none for
+    // short blocks, only between the first two for mixed.
+    mutating fn antialias(_ g: Mp3Granule, ch: Int) {
+        if g.short {
+            return
+        }
+
+        let base = ch * 576
+        let limit = g.blockType == 2 ? 1 : ((spectrumEnd[ch] + 17) / 18).min(other: 31)
+        for sb in 0..<limit {
+            for i in 0..<8 {
+                let up = base + sb * 18 + 17 - i
+                let down = base + (sb + 1) * 18 + i
+                let bu = spectrum[up]
+                let bd = spectrum[down]
+                let cs = F64(mp3AliasCs[i])
+                let ca = F64(mp3AliasCa[i])
+                spectrum[up] = bu * cs - bd * ca
+                spectrum[down] = bd * cs + bu * ca
+            }
+        }
+
+        if g.blockType != 2 {
+            spectrumEnd[ch] = (spectrumEnd[ch] + 18).min(other: 576)
+        }
+    }
+
+    // The inverse MDCT of each subband, windowed by its block type and
+    // overlapped with the last granule's (11172-3 §2.4.3.4.10.2), then
+    // every odd subband's odd samples negated.
+    mutating fn inverseMdct(_ g: Mp3Granule, ch: Int) {
+        let base = ch * 576
+        let used = (spectrumEnd[ch] + 17) / 18
+        var raw = F64[>..](repeating: 0, count: 36)
+        for sb in 0..<32 {
+            let at = base + sb * 18
+            if sb >= used {
+                // Nothing coded: the overlap alone.
+                for i in 0..<18 {
+                    hybrid[at + i] = overlap[at + i]
+                    overlap[at + i] = 0
+                }
+            } else {
+                let type = g.mixed && sb < 2 ? 0 : g.blockType
+                if type == 2 {
+                    for i in 0..<36 {
+                        raw[i] = 0
+                    }
+
+                    for w in 0..<3 {
+                        for p in 0..<12 {
+                            var sum = 0.0
+                            for m in 0..<6 {
+                                sum += spectrum[at + w + 3 * m] * shortCos[p * 6 + m]
+                            }
+
+                            raw[6 * w + p + 6] += sum * windows[2 * 36 + p]
+                        }
+                    }
+                } else {
+                    for p in 0..<36 {
+                        var sum = 0.0
+                        for m in 0..<18 {
+                            sum += spectrum[at + m] * longCos[p * 18 + m]
+                        }
+
+                        raw[p] = sum * windows[type * 36 + p]
+                    }
+                }
+
+                for i in 0..<18 {
+                    hybrid[at + i] = raw[i] + overlap[at + i]
+                    overlap[at + i] = raw[18 + i]
+                }
+            }
+
+            if (sb & 1) == 1 {
+                for i in 0..<9 {
+                    hybrid[at + 2 * i + 1] = -hybrid[at + 2 * i + 1]
+                }
+            }
+        }
+    }
+
+    // The polyphase synthesis (11172-3 §2.4.3.2.2, Figure A.2): each of the
+    // 18 sets of 32 subband samples to 32 samples.
+    mutating fn synthesize(ch: Int, into samples: inout F32[>..], at first: Int, stride: Int) {
+        let base = ch * 576
+        let v = ch * 1024
+        var at = first
+        for ss in 0..<18 {
+            let offset = (synthesisAt[ch] - 64) & 1023
+            synthesisAt[ch] = offset
+            for i in 0..<64 {
+                var sum = 0.0
+                for k in 0..<32 {
+                    sum += hybrid[base + k * 18 + ss] * matrix[i * 32 + k]
+                }
+
+                synthesis[v + offset + i] = sum
+            }
+
+            for j in 0..<32 {
+                var sum = 0.0
+                for i in 0..<16 {
+                    let k = j + 32 * i
+                    sum += window[k] * synthesis[v + ((k + ((i + 1) >> 1) * 64 + offset) & 1023)]
+                }
+
+                samples[at] = F32(sum.clamped(to: -1...1))
+                at += stride
+            }
+        }
+    }
+}
+
+// The first short band whose lines reach past a window's `line`th.
+fn mp3ShortBandOfLine(_ rate: Int, _ line: Int) -> Int {
+    var sfb = 0
+    while Int(mp3ShortBands[rate * 14 + sfb + 1]) <= line {
+        sfb += 1
+    }
+
+    return sfb
+}
+
+// One Huffman codeword of `table`, walked down its tree a bit at a time.
+fn mp3Huffman(_ bits: inout FlacBits, table: Int) -> Int {
+    let word = bits.peek()
+    var node = Int(mp3HuffmanRoot[table])
+    var used = 0
+    while true {
+        let children = Int(mp3HuffmanTree[node])
+        let bit = Int(word >> U64(63 - used)) & 1
+        // The low half's child, sign extended, or the high half's.
+        let next = bit == 0 ? ((children & 0xFFFF) ^ 0x8000) - 0x8000 : children >> 16
+        used += 1
+        if next < 0 {
+            bits.at += used
+            return -1 - next
+        }
+
+        node = next
+    }
+}
+
+// How many long bands a mixed block has: those below line 36.
+fn mp3MixedLongBands(_ rate: Int) -> Int {
+    var bands = 0
+    while Int(mp3LongBands[rate * 23 + bands + 1]) <= 36 {
+        bands += 1
+    }
+
+    return bands
+}

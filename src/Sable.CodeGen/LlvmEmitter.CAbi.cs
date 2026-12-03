@@ -127,10 +127,14 @@ public sealed partial class LlvmEmitter {
         return arguments;
     }
 
-    /// <summary>How C passes a value of the type as an argument, were the registers never to run out.</summary>
+    /// <summary>
+    ///     How C passes a value of the type as an argument, were the registers
+    ///     never to run out. A mask of more than 32 lanes, which C has no type
+    ///     for, is the integer of its bits, as Sable passes it (<see cref="MaskBits" />).
+    /// </summary>
     CType CArgument(SilType type) {
         if (type is not StructType structure) {
-            return new(CPassing.Direct, Type(type), Extension(type));
+            return new(CPassing.Direct, MaskBits(type) is { } bits ? $"i{bits}" : Type(type), Extension(type));
         }
 
         if (IsPointer(structure)) {
@@ -379,7 +383,7 @@ public sealed partial class LlvmEmitter {
             var placed = ReturnsInMemory(type);
             text.Append($"define internal {(placed ? "void" : Type(type.Result))} @{Global(name)}(")
                 .Append(string.Join(", ", (placed ? ["ptr noalias %result.place"] : Array.Empty<string>())
-                    .Concat(type.Parameters.Select((p, i) => $"{ValueType(p)} {(i < codeParameters ? "%code" : $"%a{i - codeParameters}")}"))))
+                    .Concat(type.Parameters.Select((p, i) => $"{ParameterType(p)} {(i < codeParameters ? "%code" : $"%a{i - codeParameters}")}"))))
                 .Append(") alwaysinline {\nentry:\n");
             if (indirect) {
                 text.Append("  %target = inttoptr i64 %code to ptr\n");
@@ -537,7 +541,7 @@ public sealed partial class LlvmEmitter {
                     text.Append($"  %a{i} = load {Type(parameter)}, ptr %s{i}\n");
                     break;
                 case CPassing.Direct:
-                    passed.Add($"{Type(parameter)} %c{i}");
+                    passed.Add($"{ParameterType(parameter)} %c{i}");
                     continue;
                 default:
                     if (inMemory) {

@@ -1149,7 +1149,9 @@ public static partial class NativeBuild {
     public static string WithHostAttributes(string llvmIr, string attributes) {
         const string group = "#9000";
         const string wideGroup = "#9001";
+        const string widestGroup = "#9002";
         var wide = false;
+        var widest = false;
         var lines = llvmIr.Split('\n');
         for (var i = 0; i < lines.Length; i++) {
             if (!lines[i].StartsWith("define ", StringComparison.Ordinal) || ParametersEnd(lines[i]) is not (> 0 and var end)) {
@@ -1164,15 +1166,24 @@ public static partial class NativeBuild {
                 continue;
             }
 
+            if (lines[i].Contains(LlvmEmitter.WidestAttributes, StringComparison.Ordinal)) {
+                lines[i] = lines[i][..(end + 1)] + " " + widestGroup + lines[i][(end + 1)..].Replace(LlvmEmitter.WidestAttributes, "noinline", StringComparison.Ordinal);
+                widest = true;
+                continue;
+            }
+
             lines[i] = lines[i][..(end + 1)] + " " + group + lines[i][(end + 1)..];
         }
 
         var text = string.Join('\n', lines) + $"\nattributes {group} = {{ {attributes} }}\n";
-        const string features = "\"target-features\"=\"";
-        return !wide ? text
-            : text + $"attributes {wideGroup} = {{ " + (attributes.Contains(features, StringComparison.Ordinal)
-                ? attributes.Replace(features, features + LlvmEmitter.WideFeatures + ",", StringComparison.Ordinal)
-                : $"{attributes} {features}{LlvmEmitter.WideFeatures}\"") + " }\n";
+        return text + (wide ? Group(wideGroup, LlvmEmitter.WideFeatures) : "") + (widest ? Group(widestGroup, LlvmEmitter.WidestFeatures) : "");
+
+        string Group(string name, string more) {
+            const string features = "\"target-features\"=\"";
+            return $"attributes {name} = {{ " + (attributes.Contains(features, StringComparison.Ordinal)
+                ? attributes.Replace(features, features + more + ",", StringComparison.Ordinal)
+                : $"{attributes} {features}{more}\"") + " }\n";
+        }
 
         // The ')' closing the parameter list: after the name, which may be quoted.
         static int ParametersEnd(string line) {

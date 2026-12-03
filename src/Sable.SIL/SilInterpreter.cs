@@ -1667,6 +1667,9 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
             case "crc_available":
                 return false;
 
+            case "vector_bytes":
+                return 16L;
+
             // The library reads the system's files, as where the runtime has nothing.
             case "trust_load":
                 return 0L;

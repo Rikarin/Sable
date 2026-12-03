@@ -3504,6 +3504,10 @@ public static class SilBuiltins {
         // instructions, where the processor has them: whether it has, and of a
         // kind, from a state, the state after the bytes at an address.
         Add("crc_available", SilType.Bool);
+        // The size of the vector registers the function is compiled for: 16,
+        // and in a '@vectorised' function's builds for AVX2 and AVX-512, 32
+        // and 64 (LlvmEmitter.Vectorised.cs).
+        Add("vector_bytes", SilType.Int);
         Add("crc_update", SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int);
         // Sable.Math's kernels over arrays of floats, where the processor has
         // more than the target's baseline: whether it has, a reduction of one

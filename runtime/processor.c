@@ -4,7 +4,7 @@
 
 enum {
     PROCESSOR_AVX2 = 1,     // AVX2, BMI1, BMI2 and POPCNT, and a system that keeps the registers
-    PROCESSOR_AVX512 = 2,   // those, and AVX-512's F and VL, and its registers kept as well
+    PROCESSOR_AVX512 = 2,   // those, and AVX-512's F, VL, BW and DQ, and its registers kept as well
     PROCESSOR_ASKED = 128,
 };
 
@@ -15,7 +15,7 @@ enum {
 
 #define SABLE_X64 1
 #define SABLE_TARGET_AVX2 __attribute__((target("avx2,bmi,bmi2")))
-#define SABLE_TARGET_AVX512 __attribute__((target("avx2,bmi,bmi2,avx512f,avx512vl")))
+#define SABLE_TARGET_AVX512 __attribute__((target("avx2,bmi,bmi2,avx512f,avx512vl,avx512bw,avx512dq")))
 
 static int processor_features(void) {
     unsigned int a, b, c, d;
@@ -34,7 +34,8 @@ static int processor_features(void) {
         return 0;
     }
 
-    return PROCESSOR_AVX2 | ((low & 0xE6) == 0xE6 && (b >> 16 & 1) && (b >> 31 & 1) ? PROCESSOR_AVX512 : 0);
+    // F, DQ, BW and VL: every processor with VL has the other two.
+    return PROCESSOR_AVX2 | ((low & 0xE6) == 0xE6 && (b >> 16 & 1) && (b >> 17 & 1) && (b >> 30 & 1) && (b >> 31 & 1) ? PROCESSOR_AVX512 : 0);
 }
 
 #endif
@@ -45,13 +46,19 @@ int32_t sable_processor_known;
 
 // Two threads that look at once find the same. SABLE_PORTABLE=1 says the
 // processor has nothing more, so that the tests can run the portable code
-// where the kernels would.
+// where the kernels would; SABLE_PORTABLE=avx2, that it has no more than AVX2,
+// so that they can run the AVX2 code on a processor with AVX-512.
 static inline int processor_known(void) {
 #if defined(SABLE_X64)
     int features = __atomic_load_n(&sable_processor_known, __ATOMIC_RELAXED);
     if (features == 0) {
         const char *portable = getenv("SABLE_PORTABLE");
-        features = PROCESSOR_ASKED | (portable != NULL && strcmp(portable, "1") == 0 ? 0 : processor_features());
+        features = portable != NULL && strcmp(portable, "1") == 0 ? 0 : processor_features();
+        if (portable != NULL && strcmp(portable, "avx2") == 0) {
+            features &= PROCESSOR_AVX2;
+        }
+
+        features |= PROCESSOR_ASKED;
         __atomic_store_n(&sable_processor_known, features, __ATOMIC_RELAXED);
     }
 

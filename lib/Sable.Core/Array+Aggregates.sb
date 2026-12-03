@@ -69,27 +69,31 @@ extension U32[:] {
 // total with all of one fits, and with all of the other, so does every sum
 // along the way.
 @vectorised
-fn narrowSum(_ xs: I32[:]) -> I32 {
+fn narrowSum(_ xs: I32[:]) -> I32 => buildVectorBytes() == 64 ? narrowSum(xs, SIMD<I32, 16>()) : narrowSum(xs, SIMD<I32, 8>())
+
+// Of 'N' lanes: 8, or a register's 16 in the build for AVX-512.
+@inline(always)
+fn narrowSum<N: Int>(_ xs: I32[:], _ _zero: SIMD<I32, N>) -> I32 {
     let count = xs.count
     var total: I32 = 0
     var i = 0
-    while count - i >= 16 {
-        let end = count - i > 4096 ? i + 4096 : count - (count - i) % 8
-        var lanes = SIMD<I32, 8>()
-        var bits = SIMD<I32, 8>()
-        let sign = SIMD<I32, 8>(repeating: 31)
+    while count - i >= 2 * N {
+        let end = count - i > 4096 ? i + 4096 : count - (count - i) % N
+        var lanes = SIMD<I32, N>()
+        var bits = SIMD<I32, N>()
+        let sign = SIMD<I32, N>(repeating: 31)
         var j = i
         while j < end {
-            let v = SIMD<I32, 8>.load(from: xs, at: j)
+            let v = SIMD<I32, N>.load(from: xs, at: j)
             lanes = lanes &+ v
             bits = bits | (v ^ (v >> sign))
-            j += 8
+            j += N
         }
 
         if bits.reduceOr() >> 18 == 0 && total >= -0x4000_0000 && total <= 0x4000_0000 {
             total = total &+ lanes.reduceAdd()
         } else {
-            total = signedSum(xs, from: i, to: end, total)
+            total = signedSum(xs, from: i, to: end, total, SIMD<Int, N>())
         }
 
         i = end
@@ -99,15 +103,15 @@ fn narrowSum(_ xs: I32[:]) -> I32 {
 }
 
 @inline(always)
-fn signedSum(_ xs: I32[:], from: Int, to end: Int, _ total: I32) -> I32 {
-    var above = SIMD<Int, 8>()
-    var below = SIMD<Int, 8>()
+fn signedSum<N: Int>(_ xs: I32[:], from: Int, to end: Int, _ total: I32, _ _zero: SIMD<Int, N>) -> I32 {
+    var above = SIMD<Int, N>()
+    var below = SIMD<Int, N>()
     var j = from
     while j < end {
-        let v = SIMD<I32, 8>.load(from: xs, at: j)
-        above = above &+ SIMD<Int, 8>.converting(v.max(SIMD<I32, 8>()))
-        below = below &+ SIMD<Int, 8>.converting(v.min(SIMD<I32, 8>()))
-        j += 8
+        let v = SIMD<I32, N>.load(from: xs, at: j)
+        above = above &+ SIMD<Int, N>.converting(v.max(SIMD<I32, N>()))
+        below = below &+ SIMD<Int, N>.converting(v.min(SIMD<I32, N>()))
+        j += N
     }
 
     let most = Int(total) + above.reduceAdd()
@@ -120,17 +124,20 @@ fn signedSum(_ xs: I32[:], from: Int, to end: Int, _ total: I32) -> I32 {
 }
 
 @vectorised
-fn narrowSum(_ xs: U32[:]) -> U32 {
+fn narrowSum(_ xs: U32[:]) -> U32 => buildVectorBytes() == 64 ? narrowSum(xs, SIMD<U32, 16>()) : narrowSum(xs, SIMD<U32, 8>())
+
+@inline(always)
+fn narrowSum<N: Int>(_ xs: U32[:], _ _zero: SIMD<U32, N>) -> U32 {
     let count = xs.count
     var total: U32 = 0
     var i = 0
-    while count - i >= 16 {
-        let end = count - i > 4096 ? i + 4096 : count - (count - i) % 8
-        var lanes = SIMD<U64, 8>()
+    while count - i >= 2 * N {
+        let end = count - i > 4096 ? i + 4096 : count - (count - i) % N
+        var lanes = SIMD<U64, N>()
         var j = i
         while j < end {
-            lanes = lanes &+ SIMD<U64, 8>.converting(SIMD<U32, 8>.load(from: xs, at: j))
-            j += 8
+            lanes = lanes &+ SIMD<U64, N>.converting(SIMD<U32, N>.load(from: xs, at: j))
+            j += N
         }
 
         let sum = U64(total) + lanes.reduceAdd()
@@ -143,7 +150,8 @@ fn narrowSum(_ xs: U32[:]) -> U32 {
 
 // The least or the greatest. Four registers a step, as the longest wait is
 // for the step before's; two, the last time over the last elements again,
-// for what is left and for the arrays too short for more.
+// for what is left and for the arrays too short for more. In the build for
+// AVX-512, one or two of 64 bytes.
 @vectorised
 fn extreme<T: SIMDScalar & FixedWidthInteger>(_ xs: T[:], least: Bool) -> T? {
     if xs.count == 0 {
@@ -151,6 +159,13 @@ fn extreme<T: SIMDScalar & FixedWidthInteger>(_ xs: T[:], least: Bool) -> T? {
     }
 
     let width = T.preferredVectorWidth
+    if widest(xs.count, width) {
+        return width == 16 ? extreme(xs, least: least, SIMD<T, 64>(), SIMD<T, 64>())
+            : width == 8 ? extreme(xs, least: least, SIMD<T, 32>(), SIMD<T, 64>())
+            : width == 4 ? extreme(xs, least: least, SIMD<T, 16>(), SIMD<T, 32>())
+            : extreme(xs, least: least, SIMD<T, 8>(), SIMD<T, 16>())
+    }
+
     if width == 16 {
         return xs.count < 32 ? extreme(xs, least: least, SIMD<T, 16>(), SIMD<T, 16>()) : extreme(xs, least: least, SIMD<T, 32>(), SIMD<T, 64>())
     }

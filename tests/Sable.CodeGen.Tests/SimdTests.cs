@@ -457,6 +457,51 @@ public sealed class SimdTests {
             ).Stdout
         );
 
+    /// <summary>
+    ///     A mask of more than 32 lanes is a parameter as the integer of its
+    ///     bits: AArch64's SelectionDAG, which Apple arm64 builds use at -O0,
+    ///     crashes on a function with a <c>&lt;64 x i1&gt;</c> parameter. Passed
+    ///     directly, through a closure and to a function of another unit, it
+    ///     is the same mask.
+    /// </summary>
+    [Fact]
+    public void AWideMaskIsPassedAsItsBits() {
+        var source = Program(
+            """
+            @inline(never)
+            fn trueLanes(_ mask: SIMDMask<64>, _ also: SIMDMask<32>) -> Int {
+                return mask.trueCount * 100 + also.trueCount
+            }
+
+            @inline(never)
+            fn widened(_ mask: SIMDMask<64>) -> SIMDMask<64> {
+                var wider = mask
+                wider[63] = true
+                return wider
+            }
+            """,
+            """
+                let low = SIMD<U8, 64>.sequence(start: 0, step: 1).lanesLess(than: SIMD<U8, 64>(repeating: 10))
+                let extra = 7
+                let counted: (SIMDMask<64>) -> Int = { mask in trueLanes(mask, SIMDMask<32>()) + extra }
+                print("\(trueLanes(low, SIMDMask<32>(repeating: true))) \(counted(widened(low))) \(widened(low).lastTrue)")
+            """
+        );
+        var result = Pipeline.Compile(new SourceText(source, "test.sb"));
+        Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+        var wide = result.LlvmIr!.Split('\n')
+            .Where(static line => line.StartsWith("define ", StringComparison.Ordinal))
+            .Where(static line => System.Text.RegularExpressions.Regex.Matches(line, @"<(\d+) x i1> %").Any(static m => int.Parse(m.Groups[1].Value) > 32))
+            .ToList();
+        Assert.True(wide.Count == 0, string.Join("\n", wide));
+        Assert.Matches(@"define [^\n]*@""sable\.Test\.trueLanes""\(i64 %p0, <32 x i1> %p1\)", result.LlvmIr);
+
+        Assert.Equal("1032 1107 63\n", AssertAgree(source).Stdout);
+        if (CanBuild) {
+            Assert.Equal("1032 1107 63\n", BuildSeparatelyAndRun(source).Stdout);
+        }
+    }
+
     [Fact]
     public void ByteIndicesPickLanes() =>
         Assert.Equal(

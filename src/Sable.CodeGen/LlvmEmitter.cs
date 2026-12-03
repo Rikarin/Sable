@@ -1258,6 +1258,28 @@ public sealed partial class LlvmEmitter {
     /// <summary>What a value of the type is in LLVM: the address of its storage for one held in memory.</summary>
     static string ValueType(SilType type) => Held(type) ? "ptr" : Type(type);
 
+    /// <summary>
+    ///     A parameter's type, in every signature a Sable function is defined,
+    ///     declared or called by: Unit — a generic function's T where T is
+    ///     Void, or Never — as the empty struct, since LLVM has no parameters
+    ///     of type void; a mask of more than 32 lanes as the integer of its
+    ///     bits (<see cref="MaskBits" />); anything else as its value.
+    /// </summary>
+    static string ParameterType(SilType type) =>
+        type == SilType.Unit ? "{}" : MaskBits(type) is { } bits ? $"i{bits}" : ValueType(type);
+
+    /// <summary>
+    ///     The lanes of a mask passed as an integer: one of more than 32
+    ///     (<c>SIMDMask&lt;64&gt;</c>). AArch64's SelectionDAG, which Apple
+    ///     arm64 builds use at -O0 (<see cref="NativeTarget.IrFlags" />),
+    ///     crashes lowering a function with a <c>&lt;64 x i1&gt;</c>
+    ///     parameter — one returned, or passed to a call, it lowers. The
+    ///     callee takes the bits and casts them back where it starts; a caller
+    ///     casts the mask to its bits. Optimised, both casts go.
+    /// </summary>
+    static int? MaskBits(SilType type) =>
+        type is VectorType { Count: > 32 and var count, Element: var element } && element == SilType.Bool ? count : null;
+
     /// <summary>A function whose result is held in memory (<see cref="Held" />): given where to write it, first.</summary>
     static bool ReturnsInMemory(FunctionType type) => type.Result != SilType.Unit && SilType.IsInMemory(type.Result);
 
@@ -1927,7 +1949,7 @@ public sealed partial class LlvmEmitter {
 
             var name = symbol[SymbolPrefix.Length..];
             declarations.Append(unit.External.TryGetValue(name, out var type)
-                ? $"declare hidden {ReturnType(type)} @{Global(name)}({string.Join(", ", ResultPlaces(type).Concat(type.Parameters.Select(static p => p is AddressType ? "ptr noalias" : p == SilType.Unit ? "{}" : ValueType(p))))})\n"
+                ? $"declare hidden {ReturnType(type)} @{Global(name)}({string.Join(", ", ResultPlaces(type).Concat(type.Parameters.Select(static p => p is AddressType ? "ptr noalias" : ParameterType(p))))})\n"
                 : $"declare hidden void @{Global(name)}()\n");
         }
 
@@ -3277,7 +3299,13 @@ public sealed partial class LlvmEmitter {
                 // §2.3): nothing else the callee can reach is the same storage.
                 // That is LLVM's noalias, and what lets it keep an array's
                 // buffer and count in registers across writes to elements.
-                parameters.Add(argument.Type is AddressType ? $"ptr noalias{Dereferenceable(argument)} %p{i}" : $"{ArgumentType(argument.Type)}{Dereferenceable(argument)} %p{i}");
+                parameters.Add(argument.Type is AddressType ? $"ptr noalias{Dereferenceable(argument)} %p{i}" : $"{ParameterType(argument.Type)}{Dereferenceable(argument)} %p{i}");
+
+                // A wide mask comes as its bits (MaskBits): its lanes again, first.
+                if (MaskBits(argument.Type) is { } bits) {
+                    _names[argument] = $"%p{i}.lanes";
+                    _entryAllocas.Append($"  %p{i}.lanes = bitcast i{bits} %p{i} to <{bits} x i1>\n");
+                }
             }
 
             // Unspecialised code's metadata (#297): what its opaque values are
@@ -3346,6 +3374,7 @@ public sealed partial class LlvmEmitter {
                 .Append('(').Append(string.Join(", ", parameters)).Append(") nounwind")
                 .Append(suffix == BaselineSuffix ? " alwaysinline"
                     : suffix == WideSuffix ? " " + WideAttributes
+                    : suffix == WidestSuffix ? " " + WidestAttributes
                     : function.Inline switch {
                         SilInline.Always => " alwaysinline",
                         SilInline.Never => " noinline",
@@ -3441,7 +3470,7 @@ public sealed partial class LlvmEmitter {
                     }
 
                     _entryAllocas.Append(SilType.IsInMemory(argument.Type) ? $"  {slot} = alloca ptr\n" : $"  {slot} = alloca {Type(argument.Type)}{StorageAlign(argument.Type)}\n")
-                        .Append($"  store {ArgumentType(argument.Type)} {_names[argument]}, ptr {slot}\n");
+                        .Append($"  store {ValueType(argument.Type)} {_names[argument]}, ptr {slot}\n");
                     foreach (var (variable, expression) in declarations) {
                         _entryAllocas.Append($"  call void @llvm.dbg.declare(metadata ptr {slot}, metadata {variable}, metadata !DIExpression({expression})){EntryLocation}\n");
                     }
@@ -5155,17 +5184,10 @@ public sealed partial class LlvmEmitter {
         ///     What a call calls, and with what: a function as it is; a closure
         ///     by its code, with its context passed after the arguments.
         /// </summary>
-        /// <summary>
-        ///     A parameter's or an argument's type: Unit — a generic
-        ///     function's T where T is Void, or Never — is passed as the empty
-        ///     struct, since LLVM has no parameters of type void.
-        /// </summary>
-        string ArgumentType(SilType type) => type == SilType.Unit ? "{}" : ValueType(type);
-
         /// <param name="places">Where what the callee gives back held in memory goes: its result's place, then its error's.</param>
         (string Target, string Arguments) Callee(SilValue callee, IEnumerable<SilValue> arguments, IEnumerable<string>? places = null) {
             var passed = (places ?? []).Select(static p => $"ptr {p}")
-                .Concat(arguments.Select(a => $"{ArgumentType(a.Type)} {(a.Type == SilType.Unit ? "zeroinitializer" : Aligned(a))}")).ToList();
+                .Concat(arguments.Select(a => $"{ParameterType(a.Type)} {Passed(a)}")).ToList();
             if (callee.Type is not ThickFunctionType) {
                 return (Name(callee), string.Join(", ", passed));
             }
@@ -5176,6 +5198,21 @@ public sealed partial class LlvmEmitter {
             Line($"{context} = extractvalue {{ ptr, ptr }} {Name(callee)}, 1");
             passed.Add($"ptr {context}");
             return (code, string.Join(", ", passed));
+        }
+
+        /// <summary>An argument as its parameter takes it (<see cref="ParameterType" />).</summary>
+        string Passed(SilValue argument) {
+            if (argument.Type == SilType.Unit) {
+                return "zeroinitializer";
+            }
+
+            if (MaskBits(argument.Type) is not { } bits) {
+                return Aligned(argument);
+            }
+
+            var cast = Fresh();
+            Line($"{cast} = bitcast <{bits} x i1> {Name(argument)} to i{bits}");
+            return cast;
         }
 
         /// <summary>
@@ -6411,6 +6448,11 @@ public sealed partial class LlvmEmitter {
 
                 case "crc_available":
                     Line($"{Result()} = call zeroext i1 @sable_crc_available()");
+                    return;
+
+                // Each build of a '@vectorised' function its own registers' size.
+                case "vector_bytes":
+                    Line($"{Result()} = add i64 0, {VectorBytes(suffix)}");
                     return;
 
                 case "crypto_blocks_raw":

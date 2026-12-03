@@ -405,8 +405,12 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
         public ArrayType Type { get; } = type;
         public List<object?> Elements { get; } = elements;
 
-        /// <summary>Lent with a range of it for a call ('array_lend_range'): its last release keeps it for the array.</summary>
-        public bool Lent;
+        /// <summary>
+        ///     How many lend a range of it for a call ('array_lend_range',
+        ///     'slice_lend_range'): while any does, its last release keeps it
+        ///     for the lender.
+        /// </summary>
+        public int Lenders;
 
         /// <summary>Let go of by everything while lent: kept, its elements and all, for the array to take back.</summary>
         public bool Orphaned;
@@ -606,7 +610,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                     return;
                 }
 
-                if (counted is HeapArray { Lent: true } kept) {
+                if (counted is HeapArray { Lenders: > 0 } kept) {
                     kept.Orphaned = true;
                     return;
                 }
@@ -2596,7 +2600,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                 }
 
                 var lent = Unique(builtin.Operands[0], address);
-                lent.Lent = true;
+                lent.Lenders++;
                 return new SliceValue(lent, (int)from, (int)(to - from));
             }
 
@@ -2607,7 +2611,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                 var (from, to) = ((long)operands[1]!, (long)operands[2]!);
                 var back = (SliceValue)operands[3]!;
                 if (address.Peek() is HeapArray lent) {
-                    lent.Lent = false;
+                    lent.Lenders--;
                     if (ReferenceEquals(back.Buffer, lent) && back.Start == from && back.Count == to - from) {
                         return null;
                     }
@@ -2622,6 +2626,52 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
                 StoreSlice(builtin.Operands[0], address, from, to, back, depth);
                 Release(builtin.Operands[3].Type, back, depth);
+                return null;
+            }
+
+            // 'f(&slice[1..<3])': the same, of a slice in a place, made the
+            // only reference to its buffer first; the lenders before it are
+            // kept for the return, as the runtime keeps them.
+            case "slice_lend_range": {
+                var address = (IReference)operands[0]!;
+                var marks = (IReference)operands[3]!;
+                var (from, to) = ((long)operands[1]!, (long)operands[2]!);
+                var whole = (SliceValue)address.Peek()!;
+                if (from < 0 || to > whole.Count || from > to) {
+                    throw new SilTrap("array slice out of range");
+                }
+
+                marks.Set(0L);
+                if (whole.Buffer is null) {
+                    return SliceValue.Empty;
+                }
+
+                var unique = UniqueSlice(builtin.Operands[0], address);
+                marks.Set((long)unique.Buffer!.Lenders);
+                unique.Buffer.Lenders++;
+                return new SliceValue(unique.Buffer, unique.Start + (int)from, (int)(to - from));
+            }
+
+            case "slice_return_range": {
+                var address = (IReference)operands[0]!;
+                var (from, to) = ((long)operands[1]!, (long)operands[2]!);
+                var back = (SliceValue)operands[4]!;
+                if (address.Peek() is SliceValue { Buffer: { } lent } whole) {
+                    lent.Lenders--;
+                    if (ReferenceEquals(back.Buffer, lent) && back.Start == whole.Start + from && back.Count == to - from) {
+                        return null;
+                    }
+
+                    if (lent.Orphaned) {
+                        lent.Orphaned = false;
+                        lent.Strong = 1;
+                    } else {
+                        lent.Strong++;
+                    }
+                }
+
+                StoreSlice(builtin.Operands[0], address, from, to, back, depth);
+                Release(builtin.Operands[4].Type, back, depth);
                 return null;
             }
 

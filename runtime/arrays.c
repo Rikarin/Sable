@@ -1196,7 +1196,11 @@ static bool array_kept_for_lender(SableObject *object) {
 
 // The lent buffer the array's again: a reference to it taken while
 // anything still holds it, else the one its last release kept for it.
-static void take_back_lent(SableArray *array) {
+//
+// 'others' is how many lenders the buffer had before this one (a range of
+// a slice lent while the slice was itself a lent view): the last release
+// hands back one mark, and only the others' are left.
+static void take_back_lent(SableArray *array, uint32_t others) {
     SableObject *object = &array->header;
     uint32_t strong = strong_count(object);
     while (strong != 0) {
@@ -1208,7 +1212,7 @@ static void take_back_lent(SableArray *array) {
 
     // Let go of by everything: the last release, which may be another
     // thread's, hands the mark back before it is done with the buffer.
-    while (object_flags(object) >= SABLE_UNOWNED_ONE) {
+    while ((object_flags(object) >> SABLE_UNOWNED_SHIFT) > others) {
     }
 
     object->strong = 1;
@@ -1227,10 +1231,62 @@ void sable_array_return_range(SableArray **slot, const SableMetadata *type, int6
     }
 
     if (array != NULL) {
-        take_back_lent(array);
+        take_back_lent(array, 0);
     }
 
     sable_array_store_slice(slot, type, from, to, buffer, start, count);
+    sable_release(buffer);
+}
+
+// 'f(&slice[a..<b])': the same, of a slice in a place, itself perhaps a
+// view an array lent: the slice made the only reference to its buffer
+// (a copy of its run alone, if shared), and that reference the view's for
+// the call. '*lenders' is how many marks the buffer had before, for
+// sable_slice_return_range to tell its own from theirs.
+void sable_slice_lend_range(SableSlice *slice, const SableMetadata *type, int64_t from, int64_t to, int64_t *lenders) {
+    if (from < 0 || to > slice->count || from > to) {
+        trap_here("array slice out of range");
+    }
+
+    *lenders = 0;
+    if (slice->buffer == NULL) {
+        return;
+    }
+
+    sable_slice_make_unique(slice, type);
+    // An inline array's elements lent as a view (fixed_lend_mut): a header
+    // in a frame, never freed, which takes no mark; -1 says so.
+    if (slice->buffer->header.type == &sable_lent_array_metadata) {
+        *lenders = -1;
+        return;
+    }
+
+    uint32_t before = __atomic_fetch_add(&slice->buffer->header.flags, SABLE_UNOWNED_ONE, __ATOMIC_RELAXED);
+    *lenders = (int64_t)(before >> SABLE_UNOWNED_SHIFT);
+}
+
+// After the call: the slice that came back given back to the slice at
+// '*slice' whose range [from, to) was lent, as sable_array_return_range
+// gives one back to an array.
+void sable_slice_return_range(SableSlice *slice, const SableMetadata *type, int64_t from, int64_t to, int64_t lenders, SableArray *buffer, int64_t start, int64_t count) {
+    SableArray *lent = slice->buffer;
+    if (lent != NULL && buffer == lent && start == slice->start + from && count == to - from) {
+        if (lenders >= 0) {
+            __atomic_fetch_sub(&lent->header.flags, SABLE_UNOWNED_ONE, __ATOMIC_RELAXED);
+        }
+
+        return;
+    }
+
+    if (lent != NULL && lenders >= 0) {
+        take_back_lent(lent, (uint32_t)lenders);
+    } else if (lent != NULL) {
+        // The frame's header, let go of or not: the slice's reference again.
+        uint32_t strong = strong_count(&lent->header);
+        lent->header.strong = strong + 1;
+    }
+
+    sable_slice_store_slice(slice, type, from, to, buffer, start, count);
     sable_release(buffer);
 }
 

@@ -433,6 +433,90 @@ public sealed class SliceLoweringTests {
     }
 
     /// <summary>
+    ///     A range of a slice passed inout is lent as a range of an array is
+    ///     (<c>slice_lend_range</c>, <c>slice_return_range</c>): of a slice
+    ///     an array lent, nothing is copied, however deep the lends go; a
+    ///     callee that keeps a copy and lets it go, or puts another slice in
+    ///     the view's place, leaves the slice whole; a slice that shares its
+    ///     buffer with an array copies its run once, the array's kept.
+    /// </summary>
+    [Fact]
+    public void ARangeOfASlicePassedInoutIsLentAndGivenBack() {
+        var module = Lower(
+            """
+            fn touch(_ bytes: inout Int[:]) { bytes[0] = 1 }
+
+            fn inner(_ bytes: inout Int[:]) { touch(&bytes[1..<2]) }
+
+            fn outer(_ bytes: inout Int[:]) { inner(&bytes[1..<3]) }
+
+            fn copyTouchDrop(_ bytes: inout Int[:]) -> Int {
+                let kept = bytes
+                bytes[0] = 9
+                return kept[0]
+            }
+
+            fn replace(_ bytes: inout Int[:]) {
+                let other: Int[>..] = [5, 6]
+                bytes = other[0...]
+            }
+
+            fn both(_ bytes: inout Int[:]) -> Int {
+                let old = copyTouchDrop(&bytes[1..<3])
+                replace(&bytes[0..<2])
+                return old
+            }
+
+            fn inPlace() -> Int {
+                var xs: Int[>..] = [0, 0, 0, 0]
+                var k = 0
+                while k < 5 {
+                    outer(&xs[0..<4])
+                    k = k + 1
+                }
+                return xs[1] * 10 + xs[2]
+            }
+
+            fn kept() -> Int {
+                var xs: Int[>..] = [1, 2, 3, 4]
+                let old = both(&xs[1..<4])
+                return old * 10000 + xs[0] * 1000 + xs[1] * 100 + xs[2] * 10 + xs[3]
+            }
+
+            fn shared() -> Int {
+                let xs: Int[>..] = [1, 2, 3, 4]
+                var view = xs[0...]
+                touch(&view[2..<4])
+                return view[2] * 10 + xs[2]
+            }
+            """
+        );
+
+        var text = SilPrinter.Print(module.Functions.Single(static f => f.Name == "M.inner"));
+        Assert.Contains("builtin \"slice_lend_range\"", text, StringComparison.Ordinal);
+        Assert.Contains("builtin \"slice_return_range\"", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("builtin \"array_slice\"", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("builtin \"array_store_slice\"", text, StringComparison.Ordinal);
+
+        var interpreter = new SilInterpreter(module);
+        Assert.Equal(1L, interpreter.Run("M.inPlace"));
+        Assert.Equal(1, interpreter.Allocations);
+        Assert.Equal(0, interpreter.LiveObjects);
+
+        // [1, 2, 3, 4]: 'both' gets [2, 3, 4]; copyTouchDrop sees 3 and
+        // writes 9 over it, then replace puts [5, 6] over [2, 9].
+        interpreter = new SilInterpreter(module);
+        Assert.Equal(31564L, interpreter.Run("M.kept"));
+        Assert.Equal(3, interpreter.Allocations);
+        Assert.Equal(0, interpreter.LiveObjects);
+
+        interpreter = new SilInterpreter(module);
+        Assert.Equal(13L, interpreter.Run("M.shared"));
+        Assert.Equal(2, interpreter.Allocations);
+        Assert.Equal(0, interpreter.LiveObjects);
+    }
+
+    /// <summary>
     ///     A range of an inline array passed inout is lent where it is
     ///     (<c>fixed_lend_mut</c> of the range, #355), as the whole is; a
     ///     view of one given to a callee that slices its parameter, or

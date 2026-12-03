@@ -1578,7 +1578,7 @@ public static class SharedStorage {
             LoadUnownedInst unowned => (unowned.Address, false),
             StoreUnownedInst unowned => (unowned.Address, true),
             // An array changed where it is: its count, its buffer, an element.
-            BuiltinInst { Name: "array_append" or "array_set" or "array_set_unique" or "array_make_unique" or "array_remove_last" or "array_clear" or "array_truncate" or "array_reserve" or "array_rotate" or "array_store_slice" or "array_lend_range" or "array_return_range" or "fixed_lend_mut" or "fixed_lend_mut_copy" or "fixed_restore" or "array_append_utf8" or "array_append_repeating" or "array_append_holes" or "array_take" or "array_append_all" or "array_element_addr" or "array_element_addr_unique" } array
+            BuiltinInst { Name: "array_append" or "array_set" or "array_set_unique" or "array_make_unique" or "array_remove_last" or "array_clear" or "array_truncate" or "array_reserve" or "array_rotate" or "array_store_slice" or "array_lend_range" or "array_return_range" or "slice_lend_range" or "slice_return_range" or "fixed_lend_mut" or "fixed_lend_mut_copy" or "fixed_restore" or "array_append_utf8" or "array_append_repeating" or "array_append_holes" or "array_take" or "array_append_all" or "array_element_addr" or "array_element_addr_unique" } array
                 => (array.Operands[0], true),
             BuiltinInst { Name: var name } stored when name.StartsWith("bytes_store_array_", StringComparison.Ordinal) => (stored.Operands[0], true),
             _ => null,
@@ -2543,7 +2543,7 @@ public static class SilBuiltins {
     ///     count work on an array alone.
     /// </summary>
     public static readonly ImmutableArray<string> ArrayOperations =
-        ["array_empty", "array_count", "array_get", "array_get_borrowed", "array_get_in_bounds", "array_append", "array_set_unique", "array_element_addr", "array_element_addr_unique", "array_make_unique", "array_set", "array_remove_last", "array_clear", "array_truncate", "array_slice", "array_slice_borrowed", "slice_of", "slice_of_borrowed", "array_of_slice", "slice_of_take", "array_of_slice_take", "array_capacity", "array_reserve", "array_rotate", "array_store_slice", "array_lend_range", "array_return_range", "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_append_all", "array_mismatch", "array_shares", "array_init_once", "region_alloc", "fixed_repeating", "fixed_lend", "fixed_lend_slice", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore"];
+        ["array_empty", "array_count", "array_get", "array_get_borrowed", "array_get_in_bounds", "array_append", "array_set_unique", "array_element_addr", "array_element_addr_unique", "array_make_unique", "array_set", "array_remove_last", "array_clear", "array_truncate", "array_slice", "array_slice_borrowed", "slice_of", "slice_of_borrowed", "array_of_slice", "slice_of_take", "array_of_slice_take", "array_capacity", "array_reserve", "array_rotate", "array_store_slice", "array_lend_range", "array_return_range", "slice_lend_range", "slice_return_range", "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_append_all", "array_mismatch", "array_shares", "array_init_once", "region_alloc", "fixed_repeating", "fixed_lend", "fixed_lend_slice", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore"];
 
     /// <summary>
     ///     The prefix of the wrapping forms of integer arithmetic
@@ -2993,6 +2993,16 @@ public static class SilBuiltins {
 
             case "array_return_range" when Element(0, true, arrayOnly: true) is { } element:
                 return new([operands[0], SilType.Int, SilType.Int, new SliceType(element)], SilType.Unit) { Consumed = [3] };
+
+            // 'f(&slice[1..<3])': the same, of a slice in a place — the
+            // slice made the only reference to its buffer, and lent — the
+            // lenders the buffer had before kept in the Int slot of the last
+            // operand, which the return is given.
+            case "slice_lend_range" when operands.Count > 0 && operands[0] is AddressType { Pointee: SliceType lentSlice }:
+                return new([operands[0], SilType.Int, SilType.Int, SilType.Address(SilType.Int)], lentSlice);
+
+            case "slice_return_range" when operands.Count > 0 && operands[0] is AddressType { Pointee: SliceType returnedSlice }:
+                return new([operands[0], SilType.Int, SilType.Int, SilType.Int, returnedSlice], SilType.Unit) { Consumed = [4] };
 
             // Elements [from, to) of an array or a slice, as a slice: a view
             // that shares the buffer, the range checked against the count.

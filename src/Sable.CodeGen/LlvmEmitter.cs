@@ -821,6 +821,8 @@ public sealed partial class LlvmEmitter {
                                 declare void @sable_array_store_slice(ptr nocapture, ptr, i64, i64, ptr, i64, i64)
                                 declare void @sable_array_lend_range(ptr nocapture, ptr, i64, i64)
                                 declare void @sable_array_return_range(ptr nocapture, ptr, i64, i64, ptr, i64, i64)
+                                declare void @sable_slice_lend_range(ptr nocapture, ptr, i64, i64, ptr nocapture)
+                                declare void @sable_slice_return_range(ptr nocapture, ptr, i64, i64, i64, ptr, i64, i64)
                                 declare void @sable_slice_store_slice(ptr nocapture, ptr, i64, i64, ptr, i64, i64)
                                 declare ptr @sable_slice_mutable_element(ptr nocapture, ptr, i64)
                                 declare void @sable_slice_make_unique(ptr nocapture, ptr)
@@ -7619,6 +7621,33 @@ public sealed partial class LlvmEmitter {
                     var (buffer, start, count) = (SlicePart(operands[3], source, 0), SlicePart(operands[3], source, 1), SlicePart(operands[3], source, 2));
                     SiteForRuntime();
                     Line($"call void @sable_array_return_range(ptr {operands[0]}, ptr {ArrayMetadataOf(arrayType)}, i64 {operands[1]}, i64 {operands[2]}, ptr {buffer}, i64 {start}, i64 {count})");
+                    return;
+                }
+
+                // 'f(&slice[1..<3])': the same, of a slice in a place
+                // (sable_slice_lend_range), the lenders before it kept in
+                // the slot at operand 3 for the return.
+                case "slice_lend_range": {
+                    var sliceType = (SliceType)((AddressType)builtin.Operands[0].Type).Pointee;
+                    SiteForRuntime();
+                    Line($"call void @sable_slice_lend_range(ptr {operands[0]}, ptr {ArrayMetadataOf(new ArrayType(sliceType.Element))}, i64 {operands[1]}, i64 {operands[2]}, ptr {operands[3]})");
+                    var whole = Fresh();
+                    var start = Fresh();
+                    var length = Fresh();
+                    Line($"{whole} = load {Type(sliceType)}, ptr {operands[0]}");
+                    var buffer = SlicePart(whole, sliceType, 0);
+                    Line($"{start} = add i64 {SlicePart(whole, sliceType, 1)}, {operands[1]}");
+                    Line($"{length} = sub i64 {operands[2]}, {operands[1]}");
+                    _names[builtin] = MakeSlice((SliceType)builtin.Type, buffer, start, length);
+                    return;
+                }
+
+                case "slice_return_range": {
+                    var sliceType = (SliceType)((AddressType)builtin.Operands[0].Type).Pointee;
+                    var source = (SliceType)builtin.Operands[4].Type;
+                    var (buffer, start, count) = (SlicePart(operands[4], source, 0), SlicePart(operands[4], source, 1), SlicePart(operands[4], source, 2));
+                    SiteForRuntime();
+                    Line($"call void @sable_slice_return_range(ptr {operands[0]}, ptr {ArrayMetadataOf(new ArrayType(sliceType.Element))}, i64 {operands[1]}, i64 {operands[2]}, i64 {operands[3]}, ptr {buffer}, i64 {start}, i64 {count})");
                     return;
                 }
 

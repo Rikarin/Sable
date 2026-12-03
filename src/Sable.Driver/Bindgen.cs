@@ -330,6 +330,21 @@ public static partial class Bindgen {
         /// <summary>Those records, by the id of the struct they are in, in order.</summary>
         public readonly Dictionary<string, List<JsonObject>> Nested = new(StringComparer.Ordinal);
 
+        /// <summary>
+        ///     The header's records by id, as C spells their type for a probe:
+        ///     <c>struct point</c>, the typedef naming an anonymous one, or the
+        ///     type of the field one is declared in.
+        /// </summary>
+        public readonly Dictionary<string, string> CSpelling = new(StringComparer.Ordinal);
+
+        /// <summary>
+        ///     The records packed, or aligned, their own way that are bound, by id:
+        ///     the size and alignment clang lays each out with, and the attribute
+        ///     that lays it out so in Sable (<c>@packed</c>, <c>@align(16)</c>), or
+        ///     none where it is laid out as any struct is.
+        /// </summary>
+        public readonly Dictionary<string, (int Size, int Align, string? Attribute)> OwnLayouts = new(StringComparer.Ordinal);
+
         /// <summary>The header's named enums, by clang's id and by their C spelling, with their Sable names.</summary>
         public readonly Dictionary<string, string> Enums = new(StringComparer.Ordinal);
 
@@ -430,6 +445,7 @@ public static partial class Bindgen {
             }
 
             context.Structs[id] = Identifier(name);
+            context.CSpelling[id] = node["name"]?.GetValue<string>() is { Length: > 0 } ? node["tagUsed"]!.GetValue<string>() + " " + name : name;
             context.StructByName[node["tagUsed"]!.GetValue<string>() + " " + name] = Identifier(name);
             context.Kinds[Identifier(name)] = node["tagUsed"]!.GetValue<string>() == "union" ? Declared.Union : Declared.Struct;
             NestedRecords(node, Identifier(name), context);
@@ -560,6 +576,11 @@ public static partial class Bindgen {
 
         var structs = own.Where(n => Kind(n) == "RecordDecl" && n["id"] is { } id && context.Structs.ContainsKey(id.GetValue<string>())).SelectMany(WithNested).ToList();
         var unbindable = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        // Packed, or aligned, its own way: '#pragma pack(8)' marks every record declared under it, though
+        // it changes none whose fields are aligned to 8 at most. What clang lays each out as says.
+        OwnLayouts(structs.Where(OwnLayout).ToList(), context, probe, unbindable);
+
         bool changed;
         do {
             changed = false;
@@ -570,11 +591,6 @@ public static partial class Bindgen {
                 }
 
                 var parts = node["inner"]?.AsArray().OfType<JsonObject>().ToList() ?? [];
-                if (parts.Exists(static p => Kind(p) is "PackedAttr" or "MaxFieldAlignmentAttr" or "AlignedAttr")) {
-                    unbindable[id] = "it is packed, or aligned, its own way";
-                    changed = true;
-                    continue;
-                }
 
                 // A field's 'struct wl_display *' that first names the struct declares it, incomplete, at
                 // file scope (C11 6.7.2.3): clang puts it here, with no body, and it is no struct of this one's.
@@ -788,7 +804,8 @@ public static partial class Bindgen {
                     .Select(f => ((string Field, string Header)?)(Identifier(f["name"]!.GetValue<string>()), MapField(f, context, unbindable).Sable!))
                     .FirstOrDefault(f => f!.Value.Header.StartsWith("RawPtr<", StringComparison.Ordinal) && headers.ContainsKey(f.Value.Header[7..^1]));
             chained |= chainable || starts is not null;
-            body.Append(CultureInfo.InvariantCulture, $"\npublic struct {name}{(chainable ? ": Chainable" : "")} {{\n");
+            var attribute = context.OwnLayouts.TryGetValue(id, out var laidOut) && laidOut.Attribute is { } layout ? layout + "\n" : "";
+            body.Append(CultureInfo.InvariantCulture, $"\n{attribute}public struct {name}{(chainable ? ": Chainable" : "")} {{\n");
             var accessors = new StringBuilder();
             var units = 0;
             for (var f = 0; f < fields.Count; f++) {
@@ -1109,6 +1126,14 @@ public static partial class Bindgen {
             context.Records[id] = parts[p];
             context.RecordBySpelling[spelled] = parts[p];
             var outerId = record["id"]!.GetValue<string>();
+            if (parts[p]["name"]?.GetValue<string>() is { Length: > 0 } tagged) {
+                context.CSpelling[id] = tag + " " + tagged;
+            } else if (context.CSpelling.TryGetValue(outerId, out var outerSpelling)) {
+                // An element of the field's type, through each of its array's dimensions.
+                var dimensions = Regex.Matches(field["type"]!["qualType"]!.GetValue<string>(), @"\[\d*\]").Count;
+                context.CSpelling[id] = $"__typeof__((({outerSpelling} *)0)->{fieldName}{string.Concat(Enumerable.Repeat("[0]", dimensions))})";
+            }
+
             if (!context.Nested.TryGetValue(outerId, out var list)) {
                 context.Nested[outerId] = list = [];
             }
@@ -1257,7 +1282,8 @@ public static partial class Bindgen {
         };
         var count = Math.Max(1, layout.Size / size);
         var zero = "[" + string.Join(", ", Enumerable.Repeat(element is "F32" or "F64" ? "0.0" : "0", count)) + "]";
-        body.Append(CultureInfo.InvariantCulture, $"\n/// C's union '{name}': its storage, and each member's view of it.\npublic struct {name} {{\n");
+        var attribute = context.OwnLayouts.TryGetValue(node["id"]!.GetValue<string>(), out var own) && own.Attribute is { } given ? given + "\n" : "";
+        body.Append(CultureInfo.InvariantCulture, $"\n/// C's union '{name}': its storage, and each member's view of it.\n{attribute}public struct {name} {{\n");
         body.Append(CultureInfo.InvariantCulture, $"    public var storage: {element}[{count}]\n\n    public init() {{\n        storage = {zero}\n    }}\n");
         foreach (var field in node["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl") ?? []) {
             var member = Identifier(field["name"]!.GetValue<string>());
@@ -2177,6 +2203,10 @@ public static partial class Bindgen {
     /// <summary>A struct's or union's layout as C makes it: fields in order, each at its alignment; a union's members over each other.</summary>
     static CLayout RecordLayout(JsonObject record, Context context, int depth) {
         var union = record["tagUsed"]?.GetValue<string>() == "union";
+        if (context.OwnLayouts.TryGetValue(record["id"]!.GetValue<string>(), out var laidOut) && laidOut.Attribute is not null) {
+            return new(laidOut.Size, laidOut.Align, "mixed");
+        }
+
         var fields = record["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl").ToList() ?? [];
         var (size, align) = (0, 1);
         string? scalars = null;

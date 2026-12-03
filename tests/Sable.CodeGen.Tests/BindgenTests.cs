@@ -560,4 +560,76 @@ public sealed class BindgenTests {
                                """;
         Assert.Equal("1611100765\n16 4096 0.5 -3 1 -2147483648 1.5 2.0\ntrue true true\n", CliTests.RunWithC(fixture, program, bound, "gpu"));
     }
+
+    /// <summary>
+    ///     A record under '#pragma pack', or aligned its own way, as clang lays
+    ///     it out (#508): SDL 3's 'pack(8)' changes none, and is bound as any
+    ///     struct is; 'pack(1)' is '@packed', 'aligned(16)' '@align(16)'; one
+    ///     Sable cannot lay out so, 'pack(2)' or a field's alignment, is left out.
+    /// </summary>
+    [Fact]
+    public void ARecordPackedOrAlignedItsOwnWayIsBoundAsClangLaysItOut() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        using var fixture = new PackageFixture();
+        var bound = Bind(fixture, "packs", """
+                                           #include <stdint.h>
+                                           #include <stddef.h>
+                                           #pragma pack(push, 8)
+                                           typedef struct Eight { uint8_t tag; double value; uint16_t small; } Eight;
+                                           typedef union EightUnion { uint32_t word; double value; } EightUnion;
+                                           #pragma pack(pop)
+                                           #pragma pack(push, 1)
+                                           typedef struct One { uint8_t tag; uint32_t length; uint16_t flags; } One;
+                                           #pragma pack(pop)
+                                           #pragma pack(push, 2)
+                                           typedef struct Two { uint8_t tag; uint32_t length; } Two;
+                                           #pragma pack(pop)
+                                           typedef struct __attribute__((aligned(16))) Sixteen { float x; float y; } Sixteen;
+                                           typedef struct Fielded { uint8_t tag; uint32_t __attribute__((aligned(8))) value; } Fielded;
+                                           typedef struct Holder { uint8_t a; Sixteen v; One h; Eight e; EightUnion u; } Holder;
+                                           Holder roundtrip(Holder h);
+                                           int64_t layout(void);
+                                           """);
+        Assert.Contains("\npublic struct Eight {\n", bound, StringComparison.Ordinal);
+        Assert.Contains("\npublic struct EightUnion {\n", bound, StringComparison.Ordinal);
+        Assert.Contains("\n@packed\npublic struct One {\n", bound, StringComparison.Ordinal);
+        Assert.Contains("\n@align(16)\npublic struct Sixteen {\n", bound, StringComparison.Ordinal);
+        Assert.Contains("//   struct Two: C lays it out its own way ('#pragma pack', or an alignment): 6 bytes aligned to 2, its fields at 0, 2, "
+                        + "which is neither as a struct is, '@packed' nor '@align(n)'\n", bound, StringComparison.Ordinal);
+        Assert.Contains("//   struct Fielded: C lays it out its own way ('#pragma pack', or an alignment): 16 bytes aligned to 8, its fields at 0, 8, ", bound, StringComparison.Ordinal);
+        Assert.Contains("public fn roundtrip(_ h: Holder) -> Holder", bound, StringComparison.Ordinal);
+
+        fixture.Write("packs.c", """
+                                 #include "packs.h"
+                                 Holder roundtrip(Holder h) {
+                                     h.a += 1; h.v.y += 1; h.h.length += 1000; h.h.flags += 2; h.e.value *= 2; h.e.small += 3; h.u.word += 4;
+                                     return h;
+                                 }
+                                 int64_t layout(void) {
+                                     return (int64_t)(sizeof(Holder) * 1000000 + offsetof(Holder, h) * 10000 + offsetof(Holder, e) * 100 + sizeof(One));
+                                 }
+                                 """);
+        const string program = """
+                               module Main
+
+                               import Sable.Interop
+                               import Packs
+
+                               fn main() {
+                                   var held = Holder()
+                                   held.a = 1
+                                   held.v = Sixteen(x: 2.5, y: 3.5)
+                                   held.h = One(tag: 9, length: 70000, flags: 40000)
+                                   held.e = Eight(tag: 4, value: 1.25, small: 5)
+                                   held.u = EightUnion(word: 6)
+                                   let back = roundtrip(held)
+                                   print("\(back.a) \(back.v.x) \(back.v.y) \(back.h.tag) \(back.h.length) \(back.h.flags) \(back.e.tag) \(back.e.value) \(back.e.small) \(back.u.word)")
+                                   print("\(layout()) \(MemoryLayout<Holder>.size) \(MemoryLayout<One>.size) \(MemoryLayout<Sixteen>.alignment) \(MemoryLayout<Eight>.size)")
+                               }
+                               """;
+        Assert.Equal("2 2.5 4.5 9 71000 40002 4 2.5 8 10\n80324007 80 7 16 24\n", CliTests.RunWithC(fixture, program, bound, "packs"));
+    }
 }

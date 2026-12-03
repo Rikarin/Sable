@@ -26,7 +26,8 @@ public sealed class BindgenCommand : Command {
         C's types are Sable.Interop's: CInt, CLong, RawPtr, CFunction. A function that takes a
         pointer is 'unsafe'. An array in a struct is an inline array (CFloat[4]); a union is
         its storage with a property for each member; bit-fields are the units C packs them in,
-        with a property each. An enum named ...FlagBits... is a @flags enum, and its ...Flags
+        with a property each. A struct under #pragma pack, or aligned its own way, is as clang
+        lays it out: as any struct, @packed or @align(n), else not bound. An enum named ...FlagBits... is a @flags enum, and its ...Flags
         typedef an alias of it; another enum is a struct of its integer. A typedef of a pointer
         to a struct the header never defines is a handle of its own. A #define is a constant: of
         an integer literal, of a string, or of what clang works out of it (SDL_UINT64_C(0x20)),

@@ -1161,6 +1161,11 @@ Sable.Collections   List Dictionary Set Deque OrderedDictionary
                     FrozenDictionary FrozenSet, ImmutableList
                     ImmutableDictionary ImmutableSet
                     ImmutableSortedDictionary ImmutableSortedSet (below)
+Sable.Collections.Archetypes
+                    an entity component system's storage (below):
+                    ColumnLayout (columns of run-time types in 16 KB
+                    blocks), ColumnBlock (typed columns, versions, rows
+                    moved between layouts), ColumnStore, CommandBuffer
 Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     (UTF-8 sixteen bytes a step) and transcoded a chunk at
                     a time (OperationStatus, Utf8Decoder, Utf16Decoder);
@@ -1981,6 +1986,47 @@ the few nodes on the way to it.
 - **`ImmutableSortedDictionary`** and **`ImmutableSortedSet`** are such a list
   in order of the keys, searched by the last element of each node: a range of
   keys is cut out of it, sharing the nodes.
+
+### Archetype storage
+
+`Sable.Collections.Archetypes` keeps an entity component system's
+components (issue #313): the rows of one archetype, a set of component
+types, in blocks of typed columns, as Vixen, Unity's DOTS and Arch do. What
+an entity, a query, a system or a schedule is stays the engine's; the
+module has the bytes.
+
+- **Layouts from metadata.** `ColumnLayout` is made of `Type`s, the run-time
+  metadata of #297, so an engine adds a component to an archetype without a
+  generic of every combination: a column a type, `capacity` rows in a block
+  of 16 KB (`budget`). A type with references, of no bytes (a tag, which is
+  the engine's signature's) or aligned to more than 16 has no column.
+- **Typed columns.** A `ColumnBlock` keeps a `U8` array a column, so that a
+  loop can change one column while it reads others. `withColumn` lends a
+  column as `T[:]` of the block's own bytes (`reinterpreted(as:)`), for a
+  loop of the program's own; `column` reads one; `forEach(A, B) { (inout A,
+  B) in }` (and of one and three columns) goes through a block over slices
+  of its columns, allocating nothing, the body inlined into a loop the
+  optimiser vectorises where the columns are plain numbers. Each value is
+  copied out to the body and back: an element of a slice lent to a closure
+  where it is keeps the loop from vectorising, as raw pointers' loads do
+  (`RawPtr` is an address, which LLVM's alias analysis cannot follow).
+  `ColumnStore.parallelForEach` gives blocks to the pool's threads (#57).
+- **Versions.** Each column of a block carries the version of the last
+  access that could change it (`ColumnStore.version`, which the engine moves
+  on), and `hasChanged(_:since:)` is a system's change filter.
+- **Rows move by the last.** A row taken out is filled by the last, of the
+  block or of the store's last block, so blocks stay packed; `remove` and
+  `move(at:to:)` say which row moved, for the engine to note where its
+  entity is. `move` copies the columns two layouts share — how an entity's
+  components follow it as one is added or removed.
+- **Commands.** `CommandBuffer` records creating and destroying entities
+  and adding, setting and removing components while blocks are gone
+  through, values as their bytes, and plays them back in order once nothing
+  is; entities a buffer creates are named before they exist, and threads'
+  buffers are joined in order.
+- **As fast as Vixen's.** `benchmarks/library/archetype-iterate` moves a
+  million entities' positions by their velocities, `(inout Position,
+  Velocity)`, in the time of Vixen's span loop over its chunks in .NET.
 
 ### SIMD
 

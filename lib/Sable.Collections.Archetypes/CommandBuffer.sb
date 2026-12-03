@@ -1,0 +1,245 @@
+module Sable.Collections.Archetypes
+
+/// What a recorded command does.
+@derive(Equatable, Hashable, Debug)
+public enum CommandKind {
+    /// Makes an entity, which later commands of the buffer may name.
+    Create
+
+    /// Destroys an entity.
+    Destroy
+
+    /// Adds a component, with its value.
+    Add
+
+    /// Sets the value of a component the entity has.
+    Set
+
+    /// Removes a component.
+    Remove
+}
+
+/// What a command is for: an entity the engine has, by its id (whatever the
+/// engine makes of 64 bits), or one that an earlier `create` of the same
+/// buffer makes, by the order it was recorded in.
+public union CommandTarget: Equatable, Debug {
+    Entity(U64)
+    Created(Int)
+
+    public operator == (lhs: CommandTarget, rhs: CommandTarget) -> Bool {
+        return match (lhs, rhs) {
+            case (.Entity(let a), .Entity(let b))   => a == b
+            case (.Created(let a), .Created(let b)) => a == b
+            case _                                  => false
+        }
+    }
+
+    public fn debugDescription() -> String {
+        return match self {
+            case .Entity(let id)     => "Entity(\(id))"
+            case .Created(let index) => "Created(\(index))"
+        }
+    }
+}
+
+/// One command as it is played back: what it does, to which entity (one a
+/// `create` of the buffer made is its id by now), and for `Add` and `Set`
+/// the component's type and value.
+public struct Command {
+    /// What the command does.
+    public let kind: CommandKind
+
+    /// The entity it is for.
+    public let entity: U64
+
+    /// The component's type: none for `Create` and `Destroy`.
+    public let component: Type?
+
+    /// The component's value as its bytes, a stride of its type: empty but
+    /// for `Add` and `Set`. What `ColumnBlock.setBytes` stores.
+    public let bytes: U8[:]
+
+    /// Whether the command is for a component of the type.
+    public fn isFor(_ type: Type) -> Bool {
+        if let mine = component {
+            return mine == type
+        }
+
+        return false
+    }
+
+    /// The component's value, as the type it was recorded as. Traps for
+    /// another type, or a command with no value.
+    public fn value<T: PlainData>(as type: T.Type) -> T {
+        let wanted: Type = type
+        precondition(isFor(wanted) && bytes.count == MemoryLayout<T>.stride, "Command.value: a \(component?.name ?? "command of no value") is not a \(wanted.name)")
+        return bytes.reinterpreted(as: T.self)[0]
+    }
+}
+
+struct CommandEntry {
+    var kind: CommandKind
+    var target: CommandTarget
+    var component: Type?
+    var offset: Int
+    var length: Int
+}
+
+/// Structural changes recorded while blocks are gone through, and played
+/// back once nothing is: adding or removing a component moves an entity's
+/// row to another store, which would pull the rows out from under a loop
+/// over them. Entities stay the engine's: a command names one by the
+/// engine's id, or by a `create` recorded before it.
+///
+/// A value: components' values are copied into it, as their bytes, so
+/// recording allocates only as the buffer grows. Recording is one thread's;
+/// threads each record into a buffer of their own and the buffers are
+/// joined in the order wanted (`append(contentsOf:)`).
+///
+/// ```sable
+/// struct Health { var points: I32 }
+///
+/// var commands = CommandBuffer()
+/// let made = commands.create()
+/// commands.add(Health(points: 10), to: made)
+/// commands.remove(Health.self, from: .Entity(7))
+/// commands.destroy(.Entity(3))
+///
+/// var log: String[>..] = []
+/// commands.playback(create: { 100 }) { (command: Command) in
+///     log.append("\(command.kind) \(command.entity)")
+///     if command.kind == .Add {
+///         assert(command.value(as: Health.self).points == 10)
+///     }
+/// }
+///
+/// assert(log == ["Create 100", "Add 100", "Remove 7", "Destroy 3"] && commands.isEmpty)
+/// ```
+public struct CommandBuffer {
+    var entries: CommandEntry[>..] = []
+    var payload: U8[>..] = []
+    var made: Int = 0
+
+    /// An empty buffer.
+    public init() { }
+
+    /// How many commands are recorded.
+    public var count: Int => entries.count
+
+    /// Whether none is.
+    public var isEmpty: Bool => entries.isEmpty
+
+    /// How many entities the recorded commands create.
+    public var createdCount: Int => made
+
+    /// Records making an entity, and gives what later commands name it by.
+    public mutating fn create() -> CommandTarget {
+        let target = CommandTarget.Created(made)
+        made += 1
+        entries.append(CommandEntry { kind: .Create, target: target, component: none, offset: 0, length: 0 })
+        return target
+    }
+
+    /// Records destroying an entity.
+    public mutating fn destroy(_ target: CommandTarget) {
+        check(target)
+        entries.append(CommandEntry { kind: .Destroy, target: target, component: none, offset: 0, length: 0 })
+    }
+
+    /// Records adding a component, with its value.
+    public mutating fn add<T: PlainData>(_ value: T, to target: CommandTarget) {
+        record(.Add, target, value)
+    }
+
+    /// Records setting a component's value.
+    public mutating fn set<T: PlainData>(_ value: T, on target: CommandTarget) {
+        record(.Set, target, value)
+    }
+
+    /// Records removing a component.
+    public mutating fn remove(_ type: Type, from target: CommandTarget) {
+        check(target)
+        entries.append(CommandEntry { kind: .Remove, target: target, component: type, offset: 0, length: 0 })
+    }
+
+    /// Adds another buffer's commands after these, its entities to create
+    /// after these's: what threads that recorded apart are joined by.
+    ///
+    /// ```sable
+    /// var first = CommandBuffer()
+    /// _ = first.create()
+    /// var second = CommandBuffer()
+    /// second.set(F32(2), on: second.create())
+    /// first.append(contentsOf: second)
+    /// var ids: U64[>..] = []
+    /// var next: U64 = 10
+    /// first.playback(create: { next += 1; return next }) { ids.append($0.entity) }
+    /// assert(ids == [11, 12, 12])
+    /// ```
+    public mutating fn append(contentsOf other: CommandBuffer) {
+        let base = payload.count
+        let shift = made
+        payload.append(contentsOf: other.payload)
+        for entry in other.entries {
+            var moved = entry
+            if entry.length > 0 {
+                moved.offset += base
+            }
+
+            if case .Created(let index) = entry.target {
+                moved.target = .Created(index + shift)
+            }
+
+            entries.append(moved)
+        }
+
+        made += other.made
+    }
+
+    /// Forgets every command, keeping the room they took.
+    public mutating fn removeAll() {
+        entries.removeAll(keepingCapacity: true)
+        payload.removeAll(keepingCapacity: true)
+        made = 0
+    }
+
+    /// Hands the commands to `apply`, in the order they were recorded, and
+    /// forgets them. `create` is called for each `Create`, and gives the
+    /// entity's id, which the `Create` command and those that name it carry.
+    public mutating fn playback(create: () -> U64, _ apply: (Command) -> Void) {
+        var ids: U64[>..] = []
+        for entry in entries {
+            var entity: U64 = 0
+            if case .Entity(let id) = entry.target {
+                entity = id
+            } else if case .Created(let index) = entry.target {
+                if entry.kind == .Create {
+                    ids.append(create())
+                }
+
+                entity = ids[index]
+            }
+
+            apply(Command { kind: entry.kind, entity: entity, component: entry.component, bytes: payload[entry.offset..<entry.offset + entry.length] })
+        }
+
+        removeAll()
+    }
+
+    // A value's bytes put after the others, at a multiple of its stride so
+    // that they can be seen as one again.
+    mutating fn record<T: PlainData>(_ kind: CommandKind, _ target: CommandTarget, _ value: T) {
+        check(target)
+        let stride = MemoryLayout<T>.stride
+        let at = (payload.count + stride - 1) / stride * stride
+        payload.append(repeating: 0, count: at + stride - payload.count)
+        payload[at..<at + stride].reinterpreted(as: T.self)[0] = value
+        entries.append(CommandEntry { kind: kind, target: target, component: T.self, offset: at, length: stride })
+    }
+
+    fn check(_ target: CommandTarget) {
+        if case .Created(let index) = target {
+            precondition(index >= 0 && index < made, "CommandBuffer: entity \(index) to create is not recorded yet")
+        }
+    }
+}

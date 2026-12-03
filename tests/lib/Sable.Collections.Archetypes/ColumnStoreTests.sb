@@ -1,0 +1,262 @@
+module ColumnStoreTests
+
+// ColumnStore (Sable.Collections.Archetypes): rows kept packed in blocks as
+// they come and go and move between stores, checked against a model of
+// where each entity should be; iteration in order and on several threads.
+
+import Sable.Collections.Archetypes
+import Sable.Testing
+
+struct Position {
+    var x: F32
+    var y: F32
+}
+
+struct Velocity {
+    var x: F32
+    var y: F32
+}
+
+// A store of small blocks, so that a few dozen rows span several.
+fn small(_ types: Type[:]) -> ColumnStore {
+    return ColumnStore(ColumnLayout(types, budget: 96))
+}
+
+// Every block but the last is full, and the rows add up.
+fn expectPacked(_ store: ColumnStore) {
+    var total = 0
+    for b in 0..<store.blockCount {
+        let block = store.block(at: b)
+        if b < store.blockCount - 1 {
+            expect(block.isFull, "block \(b) of \(store.blockCount) has \(block.count) rows")
+        }
+
+        total += block.count
+    }
+
+    assertEqual(total, store.count)
+}
+
+final class Model {
+    let stores: ColumnStore[>..]
+    var places: [U64: (store: Int, at: RowLocation)] = [:]
+    var values: [U64: I64] = [:]
+    var live: U64[>..<] = []
+    var next: U64 = 1
+
+    init() {
+        stores = [small([U64.self, I64.self]), small([I64.self, F32.self, U64.self])]
+    }
+
+    // The entity whose row filled a place where another was taken out.
+    fn refill(_ store: Int, _ place: RowLocation, _ moved: RowLocation?) {
+        if moved != none {
+            let id = stores[store].read(U64.self, at: place)
+            places[id] = (store: store, at: place)
+        }
+    }
+
+    fn create(_ value: I64) {
+        let id = next
+        next += 1
+        let at = stores[0].append()
+        stores[0].write(id, at: at)
+        stores[0].write(value, at: at)
+        places[id] = (store: 0, at: at)
+        values[id] = value
+        live.append(id)
+    }
+
+    fn destroy(_ pick: Int) {
+        let index = pick % live.count
+        let id = live.remove(at: index)
+        let place = places[id]!
+        refill(place.store, place.at, stores[place.store].remove(at: place.at))
+        places[id] = none
+        values[id] = none
+    }
+
+    fn move(_ pick: Int) {
+        let id = live[pick % live.count]
+        let place = places[id]!
+        let other = 1 - place.store
+        let (now, moved) = stores[place.store].move(at: place.at, to: stores[other])
+        refill(place.store, place.at, moved)
+        places[id] = (store: other, at: now)
+        expect(stores[other].read(I64.self, at: now) == values[id]!)
+    }
+
+    fn set(_ pick: Int, _ value: I64) {
+        let id = live[pick % live.count]
+        stores[places[id]!.store].write(value, at: places[id]!.at)
+        values[id] = value
+    }
+
+    fn check() {
+        assertEqual(stores[0].count + stores[1].count, live.count)
+        for id in live {
+            let place = places[id]!
+            assertEqual(stores[place.store].read(U64.self, at: place.at), id)
+            assertEqual(stores[place.store].read(I64.self, at: place.at), values[id]!)
+        }
+
+        expectPacked(stores[0])
+        expectPacked(stores[1])
+    }
+}
+
+@test
+fn rowsStayPackedAndFoundAsTheyComeGoAndMove() {
+    forAll { (steps: U8[>..]) in
+        let model = Model()
+        for step in steps {
+            let pick = Int(step / 5)
+            let kind = step % 5
+            if kind == 0 || kind == 4 || model.live.isEmpty {
+                model.create(kind == 0 ? I64(step) : -I64(step))
+            } else if kind == 1 {
+                model.destroy(pick)
+            } else if kind == 2 {
+                model.move(pick)
+            } else {
+                model.set(pick, I64(pick) - 20)
+            }
+        }
+
+        model.check()
+    }
+}
+
+@test
+fn aFixedRunOfChangesEndsWhereTheModelSays() {
+    let model = Model()
+    for i in 0..<60 {
+        model.create(I64(i))
+    }
+
+    for i in 0..<25 {
+        model.move(i * 7)
+    }
+
+    for i in 0..<20 {
+        model.destroy(i * 3)
+    }
+
+    for i in 0..<10 {
+        model.set(i * 5, I64(-i))
+        model.move(i)
+    }
+
+    model.check()
+    expect(model.stores[0].blockCount > 1 && model.stores[1].blockCount > 1)
+}
+
+@test
+fn takingEveryRowOutKeepsOneBlock() {
+    let store = small([U64.self])
+    for i in 0..<40 {
+        store.write(U64(i), at: store.append())
+    }
+
+    expect(store.blockCount > 1)
+    store.removeAll()
+    expect(store.isEmpty && store.blockCount == 1 && store.block(at: 0).isEmpty)
+    // Emptied from the end, it keeps its first block.
+    let at = store.append()
+    expect(store.remove(at: at) == none)
+    assertEqual(store.blockCount, 1)
+    store.removeAll()
+    let fresh = small([U64.self])
+    fresh.removeAll()
+    assertEqual(fresh.blockCount, 0)
+}
+
+@test
+fn iteratingGoesThroughEveryBlockAndMarksTheStoresVersion() {
+    let store = small([Position.self, Velocity.self, U32.self])
+    for i in 0..<30 {
+        let at = store.append()
+        store.write(Velocity(x: F32(i), y: 1), at: at)
+        store.write(U32(i), at: at)
+    }
+
+    store.version = 7
+    store.forEach(Position.self) { (p: inout Position) in
+        p.y = 10
+    }
+
+    store.forEach(Position.self, Velocity.self) { (p: inout Position, v: Velocity) in
+        p.x += v.x
+    }
+
+    store.version = 8
+    store.forEach(Position.self, Velocity.self, U32.self) { (p: inout Position, v: Velocity, n: U32) in
+        p.y += v.y * F32(n)
+    }
+
+    var xs: F32 = 0
+    var ys: F32 = 0
+    for b in 0..<store.blockCount {
+        for p in store.block(at: b).column(Position.self) {
+            xs += p.x
+            ys += p.y
+        }
+    }
+
+    assertEqual(xs, 435)
+    assertEqual(ys, 300 + 435)
+    expect(store.hasChanged(Position.self, since: 7))
+    expect(!store.hasChanged(Velocity.self, since: 0))
+}
+
+@test
+fn blocksAreGoneThroughOnSeveralThreads() {
+    let store = ColumnStore(ColumnLayout([Position.self, Velocity.self], budget: 1024))
+    for i in 0..<5000 {
+        store.write(Velocity(x: 1, y: F32(i % 4)), at: store.append())
+    }
+
+    store.version = 3
+    store.parallelForEach(Position.self, Velocity.self, degree: 4) { (p: inout Position, v: Velocity) in
+        p.x = v.x * 2
+        p.y = v.y
+    }
+
+    var xs: F32 = 0
+    var ys: F32 = 0
+    store.forEach(Position.self) { (p: inout Position) in
+        xs += p.x
+        ys += p.y
+    }
+
+    assertEqual(xs, 10000)
+    assertEqual(ys, 7500)
+    for b in 0..<store.blockCount {
+        assertEqual(store.block(at: b).version(of: Position.self), 3)
+    }
+}
+
+@test
+fn aRowLocationIsAValue() {
+    let a = RowLocation(block: 1, row: 2)
+    var b = a
+    expect(a == b)
+    b.row = 3
+    expect(a != b)
+    var seen: [RowLocation: Int] = [:]
+    seen[a] = 1
+    seen[b] = 2
+    assertEqual(seen[RowLocation(block: 1, row: 2)] ?? 0, 1)
+    assertEqual(a.debugDescription(), "RowLocation(block: 1, row: 2)")
+}
+
+@test(traps: "ColumnStore.remove: block 3 is out of range for a store of 0")
+fn removingFromABlockThatIsNotThereTraps() {
+    _ = small([U64.self]).remove(at: RowLocation(block: 3, row: 0))
+}
+
+@test(traps: "a row moved into its own store")
+fn movingARowIntoItsOwnStoreTraps() {
+    let store = small([U64.self])
+    _ = store.move(at: store.append(), to: store)
+}

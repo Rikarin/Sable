@@ -132,15 +132,35 @@ public sealed class ProtobufGeneratorTests {
     [InlineData("message A { int32 a = 1; int32 b = 1; }", "the number 1 is given to two fields of 'A'")]
     [InlineData("message A { int32 a = 0; }", "0 is not a field's number")]
     [InlineData("message A { map<double, int32> m = 1; }", "a map's key is an integer, a bool or a string, not 'double'")]
-    [InlineData("message A { A a = 1; }", "the message 'shop.A' holds itself through a field that is not repeated")]
     [InlineData("message A { int32 a = 1 }", "expected ';' but found '}'")]
     [InlineData("import \"missing.proto\";", "the import 'missing.proto' is not among the package's inputs")]
-    [InlineData("import \"google/protobuf/timestamp.proto\";", "the well-known types' files")]
-    [InlineData("message A { optional group G = 1 { } }", "groups are not supported")]
+    [InlineData("import \"google/protobuf/nothing.proto\";", "'google/protobuf/nothing.proto' is not one of the well-known types' files")]
+    [InlineData("import \"google/protobuf/descriptor.proto\"; message A { google.protobuf.FieldOptions o = 1; }", "the messages of google/protobuf/descriptor.proto are not generated")]
+    [InlineData("message A { optional group G = 1 { } }", "groups are of proto2")]
+    [InlineData("message A { required int32 a = 1; }", "a field of proto3 is not 'required'")]
+    [InlineData("message A { int32 a = 1 [features.field_presence = IMPLICIT]; }", "features are given in a file of editions, not of proto3")]
+    [InlineData("message A { } extend A { int32 x = 5; }", "5 is not among the numbers of the extensions of 'shop.A'")]
+    [InlineData("extend Missing { int32 x = 5; }", "there is no message 'Missing' to extend")]
+    [InlineData("enum E { X = 0; } extend E { int32 x = 5; }", "'E' is an enum, not a message to extend")]
     [InlineData("enum E { }", "the enum 'E' has no values")]
     public void WhatIsWrongWithAFileIsAnError(string body, string expected) {
         var (messages, _, _) = Build(Source("    print(1)"), ("protos/shop.proto", "syntax = \"proto3\";\npackage shop;\n" + body));
         Assert.Contains(messages, m => m.Contains(expected, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("edition = \"2023\"; message A { optional int32 a = 1; }", "a field of editions is not 'optional'")]
+    [InlineData("edition = \"2023\"; message A { repeated int32 a = 1 [packed = true]; }", "packed by the feature 'repeated_field_encoding'")]
+    [InlineData("edition = \"2022\";", "the edition '2022' is not 2023 or 2024")]
+    [InlineData("edition = \"2024\"; export message A { int32 a = 1; } local enum E { X = 0; }", "")]
+    public void AFileOfEditionsSaysPresenceByFeatures(string text, string expected) {
+        var (messages, compiled, generated) = Build(Source("    print(1)"), ("protos/shop.proto", text));
+        if (expected.Length == 0) {
+            Assert.Empty(messages);
+            Assert.True(compiled!.Succeeded, string.Join('\n', compiled.Errors) + generated);
+        } else {
+            Assert.Contains(messages, m => m.Contains(expected, StringComparison.Ordinal));
+        }
     }
 
     [Fact]

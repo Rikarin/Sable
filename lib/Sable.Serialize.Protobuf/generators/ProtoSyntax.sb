@@ -3,10 +3,11 @@ module ProtobufGenerators
 import Sable.Text
 
 // A `.proto` file read: its tokens, and what they declare — messages with
-// their fields, oneofs, maps and nested types, enums, and services with
-// their methods. proto2 and proto3; options are read and passed over but
-// for `packed` and `json_name`. Groups, extensions and editions are
-// reported as not supported.
+// their fields, oneofs, maps, groups and nested types, enums, extensions,
+// and services with their methods. proto2, proto3 and editions (2023 and
+// 2024): each field's presence and encoding are found as its syntax, its
+// label and the features around it say. Options are read and passed over
+// but for `packed`, `json_name` and `features`.
 
 /// A token of a `.proto` file.
 struct ProtoToken {
@@ -177,8 +178,22 @@ struct ProtoFieldSyntax {
     var valueType: String = ""
 
     var oneof: String = ""
-    var packed: String = ""
     var json: String = ""
+
+    /// "explicit", "implicit" or "required": whether a field not repeated
+    /// has presence, as its syntax, its label and its features say.
+    var presence: String = "explicit"
+
+    /// Whether a repeated scalar is written packed, where its type can be.
+    var packedWanted: Bool = false
+
+    /// Whether a message field is written as a group: proto2's groups, and
+    /// editions' `DELIMITED`.
+    var delimited: Bool = false
+
+    /// Whether it is held through an array, as the message it holds holds
+    /// the message it is in.
+    var boxed: Bool = false
 
     /// Its type found: "scalar", "message" or "enum", with the full name
     /// and the Sable type of a message or an enum (a map's value's).
@@ -203,6 +218,58 @@ struct ProtoMessageSyntax {
     var oneofs: String[>..] = []
     var messages: ProtoMessageSyntax[>..] = []
     var enums: ProtoEnumSyntax[>..] = []
+
+    /// The numbers its extensions may have: (first, last).
+    var extensionRanges: (Int, Int)[>..] = []
+}
+
+/// A field `extend` adds to a message, and where it is declared.
+struct ProtoExtensionSyntax {
+    var extendee: String
+    var field: ProtoFieldSyntax
+
+    /// The message it is declared in, or the package.
+    var scope: String
+
+    /// The message's name it is declared in, or empty at the file's level.
+    var scopeName: String
+
+    /// The extended message found: its full name and its Sable type, empty
+    /// for an option of google/protobuf/descriptor.proto, passed over.
+    var extendeeFull: String = ""
+    var extendeeSable: String = ""
+}
+
+/// What editions' features say of the fields in a scope: protobuf's
+/// `field_presence`, `repeated_field_encoding` and `message_encoding`.
+struct ProtoFeatures {
+    var presence: String
+    var repeated: String
+    var messageEncoding: String = "LENGTH_PREFIXED"
+
+    /// The values of a syntax or an edition, before any option.
+    static fn of(_ syntax: String) -> ProtoFeatures {
+        return match syntax {
+            case "proto2" => ProtoFeatures(presence: "EXPLICIT", repeated: "EXPANDED")
+            case "proto3" => ProtoFeatures(presence: "IMPLICIT", repeated: "PACKED")
+            case _        => ProtoFeatures(presence: "EXPLICIT", repeated: "PACKED")
+        }
+    }
+
+    /// The feature set if it is one of these, or whether it is not.
+    mutating fn set(_ name: String, _ value: String) -> Bool {
+        if name == "features.field_presence" {
+            presence = value
+        } else if name == "features.repeated_field_encoding" {
+            repeated = value
+        } else if name == "features.message_encoding" {
+            messageEncoding = value
+        } else {
+            return name.hasPrefix("features.")
+        }
+
+        return true
+    }
 }
 
 struct ProtoMethodSyntax {
@@ -226,12 +293,22 @@ struct ProtoServiceSyntax {
 
 struct ProtoFileSyntax {
     var path: String
+
+    /// "proto2", "proto3" or "editions".
     var syntax: String = "proto2"
+
+    /// The edition of a file of editions: "2023" or "2024".
+    var edition: String = ""
     var protoPackage: String = ""
     var imports: String[>..] = []
     var messages: ProtoMessageSyntax[>..] = []
     var enums: ProtoEnumSyntax[>..] = []
     var services: ProtoServiceSyntax[>..] = []
+    var extensions: ProtoExtensionSyntax[>..] = []
+
+    /// Whether it is one of the well-known types' files, whose types the
+    /// library has.
+    var isLibrary: Bool = false
 }
 
 /// Reads a file's tokens into what it declares.
@@ -240,6 +317,9 @@ struct ProtoParser {
     var at: Int = 0
     var problem: String? = none
     var file: ProtoFileSyntax
+
+    /// The features of the file: its syntax's, and its options'.
+    var features: ProtoFeatures = ProtoFeatures.of("proto2")
 
     init(_ tokens: ProtoToken[>..], path: String) {
         self.tokens = tokens
@@ -384,11 +464,28 @@ struct ProtoParser {
         }
     }
 
-    /// `option name = value;`, passed over.
-    mutating fn option() {
-        _ = optionName()
-        expect("=")
+    /// An option's value after its `=`: a feature's kept in the features,
+    /// any other passed over.
+    mutating fn optionValue(_ name: String, _ features: inout ProtoFeatures) {
+        if name.hasPrefix("features.") {
+            if file.syntax != "editions" {
+                fail("features are given in a file of editions, not of \(file.syntax)")
+                return
+            }
+
+            let value = ident()
+            _ = features.set(name, value)
+            return
+        }
+
         skipConstant()
+    }
+
+    /// `option name = value;`.
+    mutating fn option(_ features: inout ProtoFeatures) {
+        let name = optionName()
+        expect("=")
+        optionValue(name, &features)
         expect(";")
     }
 
@@ -405,28 +502,48 @@ struct ProtoParser {
                 if file.syntax != "proto2" && file.syntax != "proto3" {
                     fail("the syntax '\(file.syntax)' is not proto2 or proto3")
                 }
-            } else if isAt("edition") {
-                fail("editions are not supported: the file is proto2 or proto3")
+
+                features = ProtoFeatures.of(file.syntax)
+            } else if take("edition") {
+                expect("=")
+                file.edition = string()
+                expect(";")
+                file.syntax = "editions"
+                if file.edition != "2023" && file.edition != "2024" {
+                    fail("the edition '\(file.edition)' is not 2023 or 2024")
+                }
+
+                features = ProtoFeatures.of("editions")
             } else if take("package") {
                 file.protoPackage = ident()
                 expect(";")
             } else if take("import") {
-                _ = take("public") || take("weak")
+                _ = take("public") || take("weak") || take("option")
                 file.imports.append(string())
                 expect(";")
             } else if take("option") {
-                option()
+                var changed = features
+                option(&changed)
+                features = changed
             } else if take("message") {
-                let message = parseMessage(file.protoPackage, "")
+                let message = parseMessage(file.protoPackage, "", features)
                 file.messages.append(message)
             } else if take("enum") {
                 let enumeration = parseEnum(file.protoPackage, "")
                 file.enums.append(enumeration)
             } else if take("service") {
                 parseService()
-            } else if isAt("extend") {
-                fail("extensions are not supported")
+            } else if take("extend") {
+                var groups: ProtoMessageSyntax[>..] = []
+                parseExtend(file.protoPackage, "", "", features, &groups)
+                file.messages.append(contentsOf: groups)
             } else {
+                // Editions 2024's `export` and `local` before a type are
+                // its visibility, which changes nothing generated.
+                if file.syntax == "editions" && (take("export") || take("local")) {
+                    continue
+                }
+
                 fail("expected a declaration but found '\(current.text)'")
             }
         }
@@ -436,10 +553,37 @@ struct ProtoParser {
         return scope.isEmpty ? name : scope + "." + name
     }
 
-    mutating fn parseMessage(_ scope: String, _ sableScope: String) -> ProtoMessageSyntax {
+    mutating fn parseMessage(_ scope: String, _ sableScope: String, _ outer: ProtoFeatures) -> ProtoMessageSyntax {
         let name = ident()
+        return parseMessageBody(name, scope, sableScope, outer)
+    }
+
+    mutating fn parseMessageBody(_ name: String, _ scope: String, _ sableScope: String, _ outer: ProtoFeatures) -> ProtoMessageSyntax {
         var message = ProtoMessageSyntax(name: name, fullName: qualified(scope, name), sablePath: qualified(sableScope, name))
+        var features = outer
         expect("{")
+
+        // Options come first in a message, but may come anywhere: its
+        // features are read before its fields'.
+        var look = at
+        var depth = 0
+        while look < tokens.count - 1 {
+            let token = tokens[look]
+            if token.kind == "symbol" && token.text == "{" {
+                depth += 1
+            } else if token.kind == "symbol" && token.text == "}" {
+                if depth == 0 {
+                    break
+                }
+
+                depth -= 1
+            } else if depth == 0 && token.kind == "ident" && token.text == "option" && look + 3 < tokens.count && tokens[look + 2].text == "=" {
+                _ = features.set(tokens[look + 1].text, tokens[look + 3].text)
+            }
+
+            look += 1
+        }
+
         while !take("}") && problem == none {
             if current.kind == "end" {
                 fail("the message '\(name)' is not ended")
@@ -451,9 +595,10 @@ struct ProtoParser {
             }
 
             if take("option") {
-                option()
+                var ignored = ProtoFeatures.of(file.syntax)
+                option(&ignored)
             } else if take("message") {
-                let inner = parseMessage(message.fullName, message.sablePath)
+                let inner = parseMessage(message.fullName, message.sablePath, features)
                 message.messages.append(inner)
             } else if take("enum") {
                 let inner = parseEnum(message.fullName, message.sablePath)
@@ -464,7 +609,8 @@ struct ProtoParser {
                 expect("{")
                 while !take("}") && problem == none {
                     if take("option") {
-                        option()
+                        var ignored = ProtoFeatures.of(file.syntax)
+                        option(&ignored)
                         continue
                     }
 
@@ -472,16 +618,19 @@ struct ProtoParser {
                         continue
                     }
 
-                    var field = parseField("")
+                    var field = isAt("group") ? parseGroup("", &message, features) : parseField("", features)
                     field.oneof = oneof
+                    field.presence = "explicit"
                     message.fields.append(field)
                 }
-            } else if take("reserved") || take("extensions") {
+            } else if take("reserved") {
                 while !take(";") && current.kind != "end" {
                     at += 1
                 }
-            } else if isAt("extend") {
-                fail("extensions are not supported")
+            } else if take("extensions") {
+                parseExtensionRanges(&message)
+            } else if take("extend") {
+                parseExtend(message.fullName, message.sablePath, message.name, features, &message.messages)
             } else if take("map") {
                 let line = current.line
                 expect("<")
@@ -489,26 +638,16 @@ struct ProtoParser {
                 expect(",")
                 let value = ident()
                 expect(">")
-                var field = parseFieldRest("repeated", "map", line)
+                var field = parseFieldRest("repeated", "map", line, features)
                 field.keyType = key
                 field.valueType = value
+                field.delimited = false
                 message.fields.append(field)
+            } else if file.syntax == "editions" && (take("export") || take("local")) {
+                continue
             } else {
-                var label = ""
-                if take("optional") {
-                    label = "optional"
-                } else if take("repeated") {
-                    label = "repeated"
-                } else if take("required") {
-                    label = "required"
-                }
-
-                if isAt("group") {
-                    fail("groups are not supported")
-                    break
-                }
-
-                let field = parseField(label)
+                let label = parseLabel()
+                let field = isAt("group") ? parseGroup(label, &message, features) : parseField(label, features)
                 message.fields.append(field)
             }
         }
@@ -516,29 +655,164 @@ struct ProtoParser {
         return message
     }
 
-    mutating fn parseField(_ label: String) -> ProtoFieldSyntax {
-        let line = current.line
-        let type = ident()
-        return parseFieldRest(label, type, line)
+    /// A field's label, which editions take only as `repeated`.
+    mutating fn parseLabel() -> String {
+        var label = ""
+        if take("optional") {
+            label = "optional"
+        } else if take("repeated") {
+            label = "repeated"
+        } else if take("required") {
+            label = "required"
+        }
+
+        if file.syntax == "editions" && (label == "optional" || label == "required") {
+            fail("a field of editions is not '\(label)': its presence is the feature 'field_presence'")
+        }
+
+        if file.syntax == "proto3" && label == "required" {
+            fail("a field of proto3 is not 'required'")
+        }
+
+        return label
     }
 
-    mutating fn parseFieldRest(_ label: String, _ type: String, _ line: Int) -> ProtoFieldSyntax {
+    /// `group Name = 1 { ... }` (proto2): a message nested in the one it is
+    /// in, and a field of it, its name the group's in lower case, written
+    /// as a group.
+    mutating fn parseGroup(_ label: String, _ message: inout ProtoMessageSyntax, _ features: ProtoFeatures) -> ProtoFieldSyntax {
+        let line = current.line
+        expect("group")
+        if file.syntax != "proto2" {
+            fail("groups are of proto2; editions write a message field as one with the feature 'message_encoding = DELIMITED'")
+            return ProtoFieldSyntax(name: "", number: 0, label: label, type: "")
+        }
+
+        let name = ident()
+        var lower: U8[>..] = []
+        for b in name.utf8Bytes() {
+            lower.append(b >= 0x41 && b <= 0x5A ? b + 32 : b)
+        }
+
+        expect("=")
+        let number = integer()
+        var field = ProtoFieldSyntax(name: String.fromUtf8Lossy(lower), number: number, label: label, type: name)
+        field.line = line
+        parseFieldOptions(&field, features)
+        let inner = parseMessageBody(name, message.fullName, message.sablePath, features)
+        message.messages.append(inner)
+        field.delimited = true
+        return field
+    }
+
+    /// `extensions 100 to 199, 500, 1000 to max;`.
+    mutating fn parseExtensionRanges(_ message: inout ProtoMessageSyntax) {
+        while problem == none {
+            let first = integer()
+            var last = first
+            if take("to") {
+                last = take("max") ? 536870911 : integer()
+            }
+
+            message.extensionRanges.append((first, last))
+            if !take(",") {
+                break
+            }
+        }
+
+        if take("[") {
+            while !take("]") && current.kind != "end" {
+                at += 1
+            }
+        }
+
+        expect(";")
+    }
+
+    /// `extend Message { fields }`: each field an extension of the message,
+    /// declared in the scope.
+    mutating fn parseExtend(_ scope: String, _ sableScope: String, _ scopeName: String, _ features: ProtoFeatures, _ nested: inout ProtoMessageSyntax[>..]) {
+        let extendee = ident()
+        expect("{")
+        while !take("}") && problem == none {
+            if current.kind == "end" {
+                fail("the extension of '\(extendee)' is not ended")
+                break
+            }
+
+            if take(";") {
+                continue
+            }
+
+            if take("option") {
+                var ignored = ProtoFeatures.of(file.syntax)
+                option(&ignored)
+                continue
+            }
+
+            let label = parseLabel()
+            var field: ProtoFieldSyntax
+            if isAt("group") {
+                // The group's message is the scope's.
+                var holder = ProtoMessageSyntax(name: "", fullName: scope, sablePath: sableScope)
+                field = parseGroup(label, &holder, features)
+                nested.append(contentsOf: holder.messages)
+            } else {
+                field = parseField(label, features)
+            }
+
+            if label == "required" {
+                fail("an extension is not 'required'")
+            }
+
+            file.extensions.append(ProtoExtensionSyntax(extendee: extendee, field: field, scope: scope, scopeName: scopeName))
+        }
+    }
+
+    mutating fn parseField(_ label: String, _ features: ProtoFeatures) -> ProtoFieldSyntax {
+        let line = current.line
+        let type = ident()
+        return parseFieldRest(label, type, line, features)
+    }
+
+    mutating fn parseFieldRest(_ label: String, _ type: String, _ line: Int, _ features: ProtoFeatures) -> ProtoFieldSyntax {
         let name = ident()
         expect("=")
         let number = integer()
         var field = ProtoFieldSyntax(name: name, number: number, label: label, type: type)
         field.line = line
+        parseFieldOptions(&field, features)
+        expect(";")
+        return field
+    }
+
+    /// A field's options in brackets, if it has them, and what its label,
+    /// its syntax and its features make of its presence and encoding.
+    mutating fn parseFieldOptions(_ field: inout ProtoFieldSyntax, _ outer: ProtoFeatures) {
+        var features = outer
+        if file.syntax == "proto3" && field.label == "optional" {
+            features.presence = "EXPLICIT"
+        } else if file.syntax == "proto2" && field.label == "required" {
+            features.presence = "LEGACY_REQUIRED"
+        }
+
+        var packed = ""
         if take("[") {
             while problem == none {
                 let option = optionName()
                 expect("=")
                 if option == "packed" {
-                    field.packed = current.text
+                    if file.syntax == "editions" {
+                        fail("a field of editions is packed by the feature 'repeated_field_encoding'")
+                        return
+                    }
+
+                    packed = current.text
                     at += 1
                 } else if option == "json_name" {
                     field.json = string()
                 } else {
-                    skipConstant()
+                    optionValue(option, &features)
                 }
 
                 if !take(",") {
@@ -549,8 +823,14 @@ struct ProtoParser {
             expect("]")
         }
 
-        expect(";")
-        return field
+        field.presence = match features.presence {
+            case "IMPLICIT"        => "implicit"
+            case "LEGACY_REQUIRED" => "required"
+            case _                 => "explicit"
+        }
+
+        field.packedWanted = packed.isEmpty ? features.repeated == "PACKED" : packed == "true"
+        field.delimited = features.messageEncoding == "DELIMITED"
     }
 
     mutating fn parseEnum(_ scope: String, _ sableScope: String) -> ProtoEnumSyntax {
@@ -568,7 +848,8 @@ struct ProtoParser {
             }
 
             if take("option") {
-                option()
+                var ignored = ProtoFeatures.of(file.syntax)
+                option(&ignored)
             } else if take("reserved") {
                 while !take(";") && current.kind != "end" {
                     at += 1
@@ -610,7 +891,8 @@ struct ProtoParser {
             }
 
             if take("option") {
-                option()
+                var ignored = ProtoFeatures.of(file.syntax)
+                option(&ignored)
                 continue
             }
 
@@ -629,7 +911,8 @@ struct ProtoParser {
             if take("{") {
                 while !take("}") && problem == none {
                     if take("option") {
-                        option()
+                        var ignored = ProtoFeatures.of(file.syntax)
+                        option(&ignored)
                     } else if !take(";") {
                         fail("expected an option but found '\(current.text)'")
                     }

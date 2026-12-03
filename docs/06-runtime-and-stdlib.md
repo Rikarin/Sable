@@ -1453,15 +1453,19 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     Struct, Value, ListValue, the wrappers, Empty);
                     ProtoCodable, a message type's own code, which
                     `@protobuf(file:)` (or `source:`) generates from a
-                    `.proto` file, proto2 or proto3: messages as
-                    Equatable structs (oneofs as unions, maps as
-                    dictionaries, packed fields as the syntax and
-                    `[packed]` say, unknown fields kept), enums, nested
-                    types, and a gRPC client of each service (a service
-                    protocol too with `server: true`). Not yet: imports of
-                    the well-known types' `.proto` files, groups,
-                    extensions, editions, a message holding itself not
-                    through a repeated field
+                    `.proto` file, proto2, proto3 or editions 2023 and
+                    2024: messages as Equatable structs (oneofs as unions,
+                    maps as dictionaries, presence and packing as the
+                    syntax, the label and the features say, groups and
+                    delimited fields, a field through which a message holds
+                    itself kept in an array, unknown fields kept), enums,
+                    nested types, extensions as properties kept in the
+                    unknown fields, and a gRPC client of each service (a
+                    service protocol too with `server: true`). The
+                    well-known types are the library's (ProtoTimestamp,
+                    ProtoDuration, ProtoAny, ProtoStruct and
+                    ProtoStructValue, the wrappers…), which an import of
+                    their file names; custom options are passed over
 Sable.Serialize.Asn1 ASN.1 (X.690): AsnReader and AsnWriter by BER, CER
                     and DER, as .NET's, for every universal type (REAL, the
                     ISO 8601 times, RELATIVE-OID and the IRIs too), tagged

@@ -1334,9 +1334,10 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     client that moves to another address of its own and a
                     peer that moves followed once its path answers, path
                     MTU discovery (RFC 8899's DPLPMTUD, black holes found),
-                    ECN where the system marks datagrams. QuicEngine is the
-                    same with no I/O, driven by hand with a clock of its
-                    own. Not yet: 0-RTT, GSO
+                    ECN where the system marks datagrams, 0-RTT (early data
+                    of a resumed session; the server's TlsReplayCache takes
+                    none twice). QuicEngine is the same with no I/O, driven
+                    by hand with a clock of its own. Not yet: GSO
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
                     dictionaries, Duration, UtcDateTime and JsonValue;

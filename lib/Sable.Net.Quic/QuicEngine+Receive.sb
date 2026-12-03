@@ -99,7 +99,15 @@ extension QuicEngine {
             return false
         }
 
-        if header.version != 1 || header.kind == QuicPacketHeader.zeroRtt {
+        if header.version != 1 {
+            return false
+        }
+
+        // A client's 0-RTT packet, taken while a server has the keys of
+        // early data it accepted (RFC 9001 §4.6), in the application's
+        // space; dropped otherwise.
+        let early = header.kind == QuicPacketHeader.zeroRtt
+        if early && (isClient || earlyKeys == none) {
             return false
         }
 
@@ -117,7 +125,7 @@ extension QuicEngine {
             return false
         }
 
-        guard let keys = spaces[space].readKeys else {
+        guard let keys = early ? earlyKeys : spaces[space].readKeys else {
             return false
         }
 
@@ -135,7 +143,7 @@ extension QuicEngine {
         let body = packet[plainHeader.count..<packet.count]
         var opened: U8[>..]? = none
         var updatesKeys = false
-        if space == 2 && ((plainHeader[0] & 0x04) != 0) != keyPhase {
+        if space == 2 && !early && ((plainHeader[0] & 0x04) != 0) != keyPhase {
             // The other phase: the next keys, or the last ones for a packet
             // that came late, or that the peer sent before it saw this
             // end's update.
@@ -168,7 +176,7 @@ extension QuicEngine {
 
         if updatesKeys {
             updateKeys(firstNumber: number)
-        } else if space == 2 && number >= keyPhaseStart {
+        } else if space == 2 && !early && number >= keyPhaseStart {
             keyUpdateAnswered = true
         }
 
@@ -204,6 +212,10 @@ extension QuicEngine {
 
             if frame.isAckEliciting {
                 eliciting = true
+            }
+
+            if early && !frame.isAllowedInEarlyData {
+                throw QuicError.Transport(.protocolViolation, reason: "a frame a 0-RTT packet may not carry", byPeer: false)
             }
 
             match frame {
@@ -491,6 +503,20 @@ extension QuicEngine {
         }
 
         for secret in tls.takeSecrets() {
+            if secret.level == .EarlyData {
+                earlyKeys = QuicPacketKeys(tls.earlyDataCipherSuite!, secret: secret.secret)
+                if isClient {
+                    earlyState = .Offered
+                    if let bytes = tls.earlyTransportParameters {
+                        try rememberPeerParameters(bytes)
+                    }
+                } else {
+                    earlyState = .Accepted
+                }
+
+                continue
+            }
+
             let space = secret.level == .Handshake ? 1 : 2
             let keys = QuicPacketKeys(tls.cipherSuite!, secret: secret.secret)
             if secret.isOwn {
@@ -500,12 +526,18 @@ extension QuicEngine {
             }
         }
 
-        if peerParameters == none, let bytes = tls.peerTransportParameters {
+        if peerParameters == none || peerParametersRemembered, let bytes = tls.peerTransportParameters {
+            let remembered = peerParametersRemembered ? peerParameters : none
+            peerParametersRemembered = false
             try takePeerParameters(bytes)
+            if earlyState == .Offered {
+                try earlyDataAnswered(remembered!, now)
+            }
         }
 
         if phase == .Handshaking && tls.isHandshakeComplete {
             phase = .Established
+            earlyKeys = none
             originalDestinationAlias = isClient ? originalDestinationAlias : none
             if !isClient {
                 // The server's handshake is confirmed once complete (RFC

@@ -78,6 +78,16 @@ public struct TlsClientConnection: Sendable {
     /// was made.
     public private(set) var isResumed = false
 
+    /// Whether early data is offered (RFC 8446 §4.2.10): the options ask
+    /// for it, QUIC carries the handshake, and the session offered is of a
+    /// server that takes it, of a protocol the options offer. Its secret,
+    /// of level EarlyData, is the first `takeSecrets` gives.
+    public private(set) var offersEarlyData = false
+
+    /// Whether the server took the early data, as its EncryptedExtensions
+    /// said; false until then, and if it did not.
+    public private(set) var isEarlyDataAccepted = false
+
     /// Whether the server has finished writing.
     public var isPeerClosed: Bool => records.isPeerClosed
 
@@ -113,9 +123,30 @@ public struct TlsClientConnection: Sendable {
         let shares: TlsKeyShare[>..] = [TlsKeyShare.generate(TlsClientConnection.groups(options)[0])]
         let time = options.time ?? UtcDateTime.now()
         let session = options.sessionCache?.take(host: host, at: time)
-        let hello = TlsClientConnection.clientHello(host: host, options: options, keyShares: shares, session: session, at: time, quicParameters: quic?.localParameters)
+        var early = false
+        if let offered = session, quic != none && options.earlyData && offered.maxEarlyData > 0, let name = offered.applicationProtocol {
+            early = options.applicationProtocols.contains(name)
+        }
+
+        let hello = TlsClientConnection.clientHello(host: host, options: options, keyShares: shares, session: session, at: time, quicParameters: quic?.localParameters, earlyData: early)
         self.init(host: host, options: options, clientHello: hello, keyShares: shares, session: session, quic: quic)
+        if early {
+            // The client_early_traffic_secret, of the ClientHello alone.
+            let suite = session!.cipherSuite
+            let schedule = TlsKeySchedule(suite, preSharedKey: session!.resumptionKey)
+            let secret = schedule.deriveSecret("c e traffic", transcriptHash: suite.hashAlgorithm.digest(of: hello).bytes)
+            records.quic!.secrets.append(TlsLevelSecret(level: .EarlyData, isOwn: true, secret: secret))
+            offersEarlyData = true
+        }
     }
+
+    /// The suite early data is sealed with, the session's, when it is
+    /// offered.
+    public var earlyDataCipherSuite: TlsCipherSuite? => offersEarlyData ? offeredSession?.cipherSuite : none
+
+    /// The server's QUIC transport parameters of the session whose early
+    /// data is offered, which hold for it till the server's own come.
+    public var earlyTransportParameters: U8[>..]? => offersEarlyData ? offeredSession?.quicTransportParameters : none
 
     /// A client that sends a ClientHello of the caller's own — a handshake
     /// message, with the ephemeral keys of its key shares, and the session
@@ -476,7 +507,8 @@ public struct TlsClientConnection: Sendable {
         while !extensions.isAtEnd {
             let type = try extensions.number(2)
             let data = try extensions.vector(2)
-            if type == 41 || type == 45 {
+            // Nor early data, after a HelloRetryRequest (§4.2.10).
+            if type == 41 || type == 45 || type == 42 {
                 continue
             }
 
@@ -542,8 +574,25 @@ public struct TlsClientConnection: Sendable {
         let ageAdd = try body.number(4)
         let nonce = try body.vector(1)
         let ticket = try body.vector(2)
-        _ = try body.vector(2)
+        var extensions = try body.reader(2, "NewSessionTicket's extensions")
         try body.finish()
+        var maxEarlyData = 0
+        while !extensions.isAtEnd {
+            let type = try extensions.number(2)
+            var data = try extensions.reader(2, "a NewSessionTicket extension")
+            if type == 42 {
+                maxEarlyData = try data.number(4)
+                // Over QUIC, all or none (RFC 9001 §4.6.1).
+                if records.quic != none && maxEarlyData != 0xFFFF_FFFF {
+                    throw TlsError.Failed(.illegalParameter, reason: "a ticket's max_early_data_size other than 0xffffffff over QUIC")
+                }
+            } else {
+                try data.skip(data.remaining)
+            }
+
+            try data.finish()
+        }
+
         if lifetime > 604800 {
             throw TlsError.Failed(.illegalParameter, reason: "a ticket of a lifetime longer than seven days")
         }
@@ -558,7 +607,8 @@ public struct TlsClientConnection: Sendable {
 
         let suite = cipherSuite!
         let key = TlsKeySchedule.expandLabel(suite, resumptionSecret!, "resumption", context: nonce, byteCount: suite.hashAlgorithm.digestByteCount)
-        cache.add(TlsSession(ticket: ticket, resumptionKey: key, cipherSuite: suite, received: time, lifetime: Duration.seconds(lifetime), ageAdd: ageAdd), host: host)
+        let session = TlsSession(ticket: ticket, resumptionKey: key, cipherSuite: suite, received: time, lifetime: Duration.seconds(lifetime), ageAdd: ageAdd, maxEarlyData: maxEarlyData, applicationProtocol: applicationProtocol, quicTransportParameters: records.quic?.peerParameters)
+        cache.add(session, host: host)
     }
 
     mutating fn startHandshakeKeys() throws(TlsError) {
@@ -589,11 +639,22 @@ public struct TlsClientConnection: Sendable {
                 applicationProtocol = text
             } else if type == 43 || type == 51 {
                 throw TlsError.Failed(.illegalParameter, reason: "an extension \(type) that belongs in the ServerHello")
+            } else if type == 42 {
+                if !offersEarlyData || retriedSuite != none || !isResumed {
+                    throw TlsError.Failed(.unsupportedExtension, reason: "early data taken that was not offered")
+                }
+
+                isEarlyDataAccepted = true
             } else {
                 try data.skip(data.remaining)
             }
 
             try data.finish()
+        }
+
+        // Early data is of the session's protocol (RFC 8446 §4.2.10).
+        if isEarlyDataAccepted && applicationProtocol != offeredSession!.applicationProtocol {
+            throw TlsError.Failed(.illegalParameter, reason: "early data taken in another application protocol than the session's")
         }
 
         // RFC 9001 §8.1–8.2.
@@ -767,7 +828,7 @@ public struct TlsClientConnection: Sendable {
     /// The groups the options offer: X25519 alone where they name none.
     static fn groups(_ options: TlsClientOptions) -> TlsGroup[>..] => options.groups.isEmpty ? [.X25519] : options.groups
 
-    static fn clientHello(host: String, options: TlsClientOptions, keyShares: TlsKeyShare[:], session: TlsSession?, at time: UtcDateTime, quicParameters: U8[>..]? = none) -> U8[>..] {
+    static fn clientHello(host: String, options: TlsClientOptions, keyShares: TlsKeyShare[:], session: TlsSession?, at time: UtcDateTime, quicParameters: U8[>..]? = none, earlyData: Bool = false) -> U8[>..] {
         var body: U8[>..] = [3, 3]
         body.append(contentsOf: SecureRandom.bytes(32))
         body.append(0)
@@ -819,6 +880,10 @@ public struct TlsClientConnection: Sendable {
 
         if let parameters = quicParameters {
             appendExtension(&extensions, 57, parameters)
+        }
+
+        if earlyData {
+            appendExtension(&extensions, 42, [])
         }
 
         if let session {

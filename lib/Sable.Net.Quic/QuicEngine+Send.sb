@@ -15,6 +15,9 @@ struct PlainPacket {
     var payload: U8[>..]
     let frames: SentFrame[>..]
     let isAckEliciting: Bool
+
+    /// Whether it is a 0-RTT packet, under the keys of early data.
+    let isEarly: Bool
 }
 
 extension QuicEngine {
@@ -119,7 +122,7 @@ extension QuicEngine {
             header[packet.lengthAt + 1] = U8(length & 0xFF)
         }
 
-        let keys = spaces[packet.space].writeKeys!
+        let keys = packet.isEarly ? earlyKeys! : spaces[packet.space].writeKeys!
         let bytes = keys.protect(header: header, numberLength: packet.numberLength, packetNumber: packet.number, payload: payload)
         datagram.append(contentsOf: bytes)
         return bytes.count
@@ -132,7 +135,7 @@ extension QuicEngine {
         var space = spaces[packet.space]
         space.nextPacketNumber += 1
         if packet.isAckEliciting || inFlight {
-            space.sent.append(SentPacket(number: packet.number, time: now, size: size, isAckEliciting: packet.isAckEliciting, isInFlight: inFlight, frames: packet.frames, isEcnMarked: ecnCodepoint == .Ect0))
+            space.sent.append(SentPacket(number: packet.number, time: now, size: size, isAckEliciting: packet.isAckEliciting, isInFlight: inFlight, frames: packet.frames, isEcnMarked: ecnCodepoint == .Ect0, isEarly: packet.isEarly))
         }
 
         if packet.isAckEliciting {
@@ -145,7 +148,7 @@ extension QuicEngine {
 
         spaces[packet.space] = space
         packetsSent += 1
-        if packet.space == 2 {
+        if packet.space == 2 && !packet.isEarly {
             // Well below AES-GCM's confidentiality limit of 2^23 packets
             // (RFC 9001 §6.6).
             packetsInPhase += 1
@@ -166,17 +169,17 @@ extension QuicEngine {
 
     /// The header of a packet of the space, its Length left to fill:
     /// (header, where the Length is).
-    fn packetHeader(_ index: Int, _ number: Int, _ numberLength: Int) -> (U8[>..], Int) {
+    fn packetHeader(_ index: Int, _ number: Int, _ numberLength: Int, early: Bool = false) -> (U8[>..], Int) {
         let destination = destinationId
         var header: U8[>..] = []
-        if index == 2 {
+        if index == 2 && !early {
             header.append(U8(0x40 | (keyPhase ? 0x04 : 0) | (numberLength - 1)))
             header.append(contentsOf: destination)
             appendNumber(&header, number, numberLength)
             return (header, -1)
         }
 
-        let type = index == 0 ? 0 : 2
+        let type = index == 0 ? 0 : index == 1 ? 2 : QuicPacketHeader.zeroRtt
         header.append(U8(0xC0 | type << 4 | (numberLength - 1)))
         header.append(contentsOf: [0, 0, 0, 1])
         header.append(U8(destination.count))
@@ -198,19 +201,21 @@ extension QuicEngine {
     /// The next packet of the space, in so many bytes at most, if it has
     /// anything to send.
     mutating fn buildPacket(_ index: Int, room: Int, _ now: Instant) -> PlainPacket? {
-        if spaces[index].isDiscarded || spaces[index].writeKeys == none {
-            return none
-        }
-
         // 1-RTT packets go once the handshake has keys for them and, for a
-        // client, once it is complete.
-        if index == 2 && isClient && phase == .Handshaking {
+        // client, once it is complete; till then, a client's 0-RTT packets,
+        // if it offered early data and has its session's limits.
+        let early = index == 2 && isClient && phase == .Handshaking
+        if early {
+            if earlyKeys == none || earlyState != .Offered || peerParameters == none {
+                return none
+            }
+        } else if spaces[index].isDiscarded || spaces[index].writeKeys == none {
             return none
         }
 
         let number = spaces[index].nextPacketNumber
         let numberLength = QuicPacketHeader.numberLength(number, largestAcked: spaces[index].largestAcked)
-        let (header, lengthAt) = packetHeader(index, number, numberLength)
+        let (header, lengthAt) = packetHeader(index, number, numberLength, early: early)
         var left = room - header.count - 16
         if left < 24 {
             return none
@@ -227,7 +232,7 @@ extension QuicEngine {
         var payload: U8[>..] = []
         var frames: SentFrame[>..] = []
         var eliciting = false
-        if spaces[index].ackPending && (ackDue || wantsToSend || isProbe) {
+        if spaces[index].ackPending && !early && (ackDue || wantsToSend || isProbe) {
             let before = payload.count
             appendAck(index, &payload, now)
             frames.append(SentFrame.Ack(spaces[index].largestReceived))
@@ -247,7 +252,7 @@ extension QuicEngine {
             return none
         }
 
-        return PlainPacket(space: index, header: header, lengthAt: lengthAt, numberLength: numberLength, number: number, payload: payload, frames: frames, isAckEliciting: eliciting)
+        return PlainPacket(space: index, header: header, lengthAt: lengthAt, numberLength: numberLength, number: number, payload: payload, frames: frames, isAckEliciting: eliciting, isEarly: early)
     }
 
     /// The space's ACK frame, of every packet received from its floor on.
@@ -549,7 +554,7 @@ extension QuicEngine {
             spaces[index].nextPacketNumber += 1
             let (header, lengthAt) = packetHeader(index, number, 4)
             used += header.count + payload.count + 16
-            packets.append(PlainPacket(space: index, header: header, lengthAt: lengthAt, numberLength: 4, number: number, payload: payload, frames: [], isAckEliciting: false))
+            packets.append(PlainPacket(space: index, header: header, lengthAt: lengthAt, numberLength: 4, number: number, payload: payload, frames: [], isAckEliciting: false, isEarly: false))
         }
 
         if packets.isEmpty {

@@ -1,0 +1,153 @@
+module Sable.Syntax
+
+extension SyntaxNode {
+    /// It laid out as the language's layout says: the white space between
+    /// its tokens replaced by what `spacing` gives, lines indented by
+    /// `depth`, and comments kept where they are. A tree built with `make`,
+    /// which has no white space, prints sensibly so. With `elasticOnly`, only
+    /// the gaps with elastic trivia (or with no white space but an elastic
+    /// piece taken out) are laid out, and what a person wrote stays. It is
+    /// made again in its tree, as an edit is.
+    ///
+    /// ```sable
+    /// struct Spaced: SyntaxLayout {
+    ///     var spaceKind: U16 => 9
+    ///     var lineBreakKind: U16 => 9
+    ///     fn isWhitespace(_ kind: U16) -> Bool => kind == 9
+    ///     fn spacing(between previous: SyntaxToken, and next: SyntaxToken) -> SyntaxSpacing => .Space
+    /// }
+    /// let elastic = GreenNode.trivia(9, "", elastic: true)
+    /// let root = SyntaxNode(GreenNode.node(20, [GreenNode.token(1, "a", trailing: [elastic]), GreenNode.token(1, "b", trailing: [GreenNode.trivia(9, "   ")]), GreenNode.token(1, "c")]))
+    /// assert(root.normalizingWhitespace(Spaced()).fullText == "a b c")
+    /// assert(root.normalizingWhitespace(Spaced(), elasticOnly: true).fullText == "a b   c")
+    /// ```
+    public fn normalizingWhitespace<Layout: SyntaxLayout>(_ layout: Layout, elasticOnly: Bool = false) -> SyntaxNode {
+        var normalizer = WhitespaceNormalizer(layout: layout, elasticOnly: elasticOnly)
+        return normalizer.rewritten(self)
+    }
+}
+
+// The rewriter of normalizingWhitespace: each token's white space taken out
+// and what goes before it put in its leading trivia.
+struct WhitespaceNormalizer<Layout: SyntaxLayout>: SyntaxRewriter {
+    let layout: Layout
+    let elasticOnly: Bool
+    var previous: SyntaxToken? = none
+
+    // Of the gap after the token before: whether an elastic piece was taken
+    // out of it, whether white space was left in it, and whether it ended
+    // with trivia that runs to the end of its line.
+    var gapElastic: Bool = false
+    var gapKept: Bool = false
+    var lineEnded: Bool = false
+
+    init(layout: Layout, elasticOnly: Bool) {
+        self.layout = layout
+        self.elasticOnly = elasticOnly
+    }
+
+    mutating fn rewrite(_ node: SyntaxNode) -> GreenNode? {
+        return rewriteChildren(node)
+    }
+
+    mutating fn rewrite(trivia: SyntaxTrivia) -> GreenNode? {
+        return trivia.green
+    }
+
+    // Whether a piece goes.
+    fn drops(_ piece: GreenNode) -> Bool {
+        return layout.isWhitespace(piece.kind) && (!elasticOnly || piece.isElastic)
+    }
+
+    // The trivia of the spacing before the token.
+    fn separation(_ spacing: SyntaxSpacing, before token: SyntaxToken) -> GreenNode[>..] {
+        return match spacing {
+            case .Tight => []
+            case .Space => [GreenNode.trivia(layout.spaceKind, " ")]
+            case .Line  => indented(token)
+        }
+    }
+
+    fn indented(_ token: SyntaxToken) -> GreenNode[>..] {
+        var pieces: GreenNode[>..] = [GreenNode.trivia(layout.lineBreakKind, layout.lineBreak)]
+        let depth = layout.depth(of: token)
+        if depth > 0 {
+            pieces.append(GreenNode.trivia(layout.spaceKind, layout.indentation.repeated(depth)))
+        }
+
+        return pieces
+    }
+
+    mutating fn rewrite(token: SyntaxToken) -> GreenNode? {
+        let green = token.green
+        if green.isMissing {
+            return green
+        }
+
+        var elastic = gapElastic
+        var kept = gapKept
+        var comments: GreenNode[>..] = []
+        for piece in green.leadingTrivia {
+            if drops(piece) {
+                elastic = elastic || piece.isElastic
+                continue
+            }
+
+            if layout.isWhitespace(piece.kind) {
+                kept = true
+            } else {
+                comments.append(piece)
+            }
+        }
+
+        // What goes before it.
+        let layOut = !elasticOnly || (elastic && !kept)
+        var made: GreenNode[>..] = []
+        if layOut {
+            if let before = previous {
+                let spacing = lineEnded ? SyntaxSpacing.Line : layout.spacing(between: before, and: token)
+                made.append(contentsOf: separation(spacing, before: token))
+            }
+
+            for comment in comments {
+                made.append(comment)
+                made.append(contentsOf: layout.endsLine(comment.kind) ? indented(token) : [GreenNode.trivia(layout.spaceKind, " ")])
+            }
+        } else {
+            // As it was, but the white space that went.
+            for piece in green.leadingTrivia {
+                if !drops(piece) {
+                    made.append(piece)
+                }
+            }
+        }
+
+        // After it: its comments kept, a space before each, its white space
+        // taken out for the next token's gap.
+        var trailing: GreenNode[>..] = []
+        gapElastic = false
+        gapKept = false
+        lineEnded = false
+        for piece in green.trailingTrivia {
+            if drops(piece) {
+                gapElastic = gapElastic || piece.isElastic
+                continue
+            }
+
+            if layout.isWhitespace(piece.kind) {
+                gapKept = true
+                trailing.append(piece)
+            } else {
+                if !elasticOnly {
+                    trailing.append(GreenNode.trivia(layout.spaceKind, " "))
+                }
+
+                trailing.append(piece)
+                lineEnded = layout.endsLine(piece.kind)
+            }
+        }
+
+        previous = token
+        return green.withTrivia(leading: made, trailing: trailing)
+    }
+}

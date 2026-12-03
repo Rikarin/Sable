@@ -1426,9 +1426,15 @@ Sable.Syntax        Lossless syntax trees for languages parsed by hand
                     incremental reparses (reach and a lexing check);
                     diagnostics: DiagnosticDescriptor, Diagnostic,
                     SourceLocation, DiagnosticBag, DiagnosticFormatter;
-                    '@syntax' on a
+                    lazy descendant queries and finding by position;
+                    SyntaxRewriter, batch edits (replace, insert,
+                    remove), SyntaxAnnotation and tracking; structured
+                    and elastic trivia, normalizingWhitespace over a
+                    SyntaxLayout; withChangedText and the changes between
+                    trees; SyntaxReference; '@syntax' on a
                     union writes a language's kinds, typed views, green
-                    factories and a visitor
+                    factories with fixed tokens, 'with's, a visitor and a
+                    rewriter
 Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     a full mode: wait — the sender's backpressure — or
                     drop oldest, newest or the write; close(error:);
@@ -2231,14 +2237,44 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   and the new ones, so that a node is kept only if its text and the tokens up
   to the next one the parser sees lex as they did.
   `GreenNode.isEquivalent(to:ignoringTrivia:)` compares two trees, with or
-  without their trivia.
+  without their trivia, and `isEquivalent(to:topLevel:)` without looking into
+  what the language marks as bodies. `SyntaxTree.withChangedText` reparses a
+  new text with what it may keep, and `changes(since:)`/`changedSpans(since:)`
+  are what changed between two trees, found by passing over what they share.
+- **Queries.** `descendantNodes`, `descendantTokens`, `descendantTrivia` and
+  `descendants` are lazy (only the path down is kept), with a span to stay in,
+  a predicate for which nodes to go into, and `intoTrivia` for the trees of
+  structured trivia; `token(at:insideTrivia:)`, `trivia(at:)`,
+  `node(covering:innermost:)` (by width) and `firstAncestor` find by place. A
+  node of `GreenNode.indexedSlots` slots or more keeps its slots' offsets, so
+  a long list is indexed in constant time. Red nodes are still made per step,
+  not kept by their parent: a cache needs a parent that holds its children
+  without the cycle ARC would leak.
+- **Changing trees.** A `SyntaxRewriter` makes a tree again, the nodes on a
+  path to a change only; `@syntax` writes `<Language>Rewriter`, a `visit` per
+  kind giving the green node to put in its place (none takes it out of a
+  list, a separated list's separator with it). Each view has a `with<Slot>`.
+  `replacing(nodes:)`, `replacing(tokens:)`, `replacing(trivia:)`,
+  `inserting(_:before:)`/`after:` and `removing(_:keeping:)` make many changes
+  in one rebuild. A `SyntaxAnnotation` on a green node survives rewrites,
+  edits and reuse; `tracking` marks nodes and `currentNode(of:)` finds one
+  again in a later tree. `SyntaxReference` is a tree and a path of slots that
+  finds its node on demand.
+- **Trivia.** `GreenNode.trivia(_:structure:)` is trivia with a tree of its
+  own (a doc comment, a directive), and `trivia(_:_:elastic:)` white space a
+  formatter may replace: `normalizingWhitespace` lays a tree out as a
+  `SyntaxLayout` says, or only its elastic gaps.
 - **`@syntax`** on a union describes a language: a case with no payload is a
   kind of token (`@trivia`: of trivia), one with a payload a kind of node,
   each labelled value a slot, `@category("...")` the categories it is in. For
   a union `L` it writes `LKind`, a `<Case>Syntax` view for each kind of node
   and a `<Category>Syntax` for each category, with an accessor per slot and a
   `make` that builds the green node, and `LVisitor`, whose `walk` calls each
-  kind's `visit`. `tests/lib/Sable.Syntax/Calc.sb` is a language described
+  kind's `visit`, and `LRewriter`. `@text("(")` on a kind of token is its one
+  text (`LKind.text`); `@tokens(open: "OpenParen", op: "Plus|Star")` on a
+  node names the kinds a token slot holds, which `make` checks and, for one
+  kind with a text, fills in by default; `@body("block")` names the slots
+  top-level equivalence passes over (`LKind.isBody`). `tests/lib/Sable.Syntax/Calc.sb` is a language described
   this way, with a parser that reparses incrementally.
 - **Shared views and shared slots.** `@kinds("UnaryPlus", "UnaryMinus")` on a
   node case gives several kinds one view, whose `make` takes the kind. `@base`

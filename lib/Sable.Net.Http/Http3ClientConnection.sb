@@ -12,8 +12,16 @@ import Sable.Time
 // stream — and its response comes back on it, so that requests go side by
 // side and a loss holds up only the stream it is of. Each end opens a
 // control stream and sends its SETTINGS first on it; the server's GOAWAY
-// comes on its own. QPACK is used with its static table alone, so neither
-// end needs QPACK's own streams (RFC 9204 §4.2).
+// comes on its own. Each end's QPACK encoder builds a dynamic table in the
+// other's decoder by its encoder stream, as the decoder's settings allow,
+// and the decoder tells it what it has on its decoder stream (RFC 9204
+// §4.2). This end's encoder refers only to what the server has told it it
+// has; a response that needs entries not yet come waits for them.
+
+/// The most bytes of dynamic table the server's encoder may use, and how
+/// many responses may wait for its entries at once.
+let http3TableCapacity: Int = 4096
+let http3BlockedStreams: Int = 16
 
 /// What the connection's tasks share.
 struct Http3State {
@@ -26,6 +34,89 @@ struct Http3State {
 
     /// Why the connection ended, once it has.
     var failure: HttpError? = none
+
+    /// Tasks that wait for the server's settings.
+    var settingsWaiters: Oneshot<Bool>[>..] = []
+
+    /// Wakes the tasks that wait for the server's settings.
+    mutating fn wakeSettingsWaiters() {
+        for waiter in settingsWaiters {
+            _ = waiter.send(true)
+        }
+
+        settingsWaiters = []
+    }
+}
+
+/// QPACK's state, the connection's: its encoder and decoder, and the
+/// responses that wait for entries of the server's, with the Required
+/// Insert Count each needs.
+struct Http3Qpack {
+    var encoder: QpackEncoder = QpackEncoder()
+    var decoder: QpackDecoder
+    var blocked: (Int, Oneshot<Bool>)[>..] = []
+
+    /// Wakes the responses whose entries have come, or all of them.
+    mutating fn wake(all: Bool) {
+        var waiting: (Int, Oneshot<Bool>)[>..] = []
+        for (needed, waiter) in blocked {
+            if all || needed <= decoder.insertCount {
+                _ = waiter.send(true)
+            } else {
+                waiting.append((needed, waiter))
+            }
+        }
+
+        blocked = waiting
+    }
+}
+
+/// A stream of this end's that instructions are written to as they come,
+/// in order, by whichever task has some while none is writing.
+@immutable
+final class Http3InstructionStream {
+    let stream: QuicStream
+    let pending: Mutex<(U8[>..], Bool)> = Mutex((U8[>..](), false))
+
+    init(_ stream: QuicStream) {
+        self.stream = stream
+    }
+
+    /// The bytes written after those before them; a failed write is the
+    /// connection's end, which the reads find.
+    fn send(_ bytes: U8[>..]) async {
+        if bytes.isEmpty {
+            return
+        }
+
+        var writing = pending.withLock { all in
+            all.0.append(contentsOf: bytes)
+            if all.1 {
+                return false
+            }
+
+            all.1 = true
+            return true
+        }
+
+        while writing {
+            let next = pending.withLock { all in
+                let taken = all.0
+                all.0 = []
+                if taken.isEmpty {
+                    all.1 = false
+                }
+
+                return taken
+            }
+
+            if next.isEmpty {
+                writing = false
+            } else {
+                try? await stream.write(next)
+            }
+        }
+    }
 }
 
 /// An HTTP/3 connection of a client, shared by the requests to its origin.
@@ -33,14 +124,19 @@ struct Http3State {
 final class Http3ClientConnection {
     let quic: QuicConnection
     let control: QuicStream
-    let encoder: QpackEncoder = QpackEncoder()
-    let decoder: QpackDecoder
+    let encoderStream: Http3InstructionStream
+    let decoderStream: Http3InstructionStream
+    let qpack: Mutex<Http3Qpack>
+    let maxFieldSectionSize: Int
     let state: Mutex<Http3State> = Mutex(Http3State())
 
-    init(_ quic: QuicConnection, control: QuicStream, maxFieldSectionSize: Int) {
+    init(_ quic: QuicConnection, control: QuicStream, encoder: QuicStream, decoder: QuicStream, maxFieldSectionSize: Int) {
         self.quic = quic
         self.control = control
-        decoder = QpackDecoder(maxFieldSectionSize: maxFieldSectionSize)
+        encoderStream = Http3InstructionStream(encoder)
+        decoderStream = Http3InstructionStream(decoder)
+        qpack = Mutex(Http3Qpack(decoder: QpackDecoder(maxFieldSectionSize: maxFieldSectionSize, maxTableCapacity: http3TableCapacity)))
+        self.maxFieldSectionSize = maxFieldSectionSize
     }
 
     /// A connection to the host at the port over QUIC, "h3" agreed, its
@@ -61,19 +157,29 @@ final class Http3ClientConnection {
         let connection = quic!
         var settings = Http3Settings()
         settings.maxFieldSectionSize = options.maxResponseHeadersLength
-        var control: QuicStream? = none
+        settings.qpackMaxTableCapacity = http3TableCapacity
+        settings.qpackBlockedStreams = http3BlockedStreams
+        var streams: QuicStream[>..] = []
         do {
-            control = try await connection.openStream(bidirectional: false)
-            var bytes: U8[>..] = []
-            QuicVarint.append(Http3Frame.controlStream, to: &bytes)
-            bytes.append(contentsOf: settings.frame().encoded())
-            try await control!.write(bytes)
+            // The control stream, with the settings, then QPACK's encoder
+            // and decoder streams, each its type first.
+            for type in [Http3Frame.controlStream, Http3Frame.qpackEncoderStream, Http3Frame.qpackDecoderStream] {
+                let stream = try await connection.openStream(bidirectional: false)
+                var bytes: U8[>..] = []
+                QuicVarint.append(type, to: &bytes)
+                if type == Http3Frame.controlStream {
+                    bytes.append(contentsOf: settings.frame().encoded())
+                }
+
+                try await stream.write(bytes)
+                streams.append(stream)
+            }
         } catch {
             await connection.close(errorCode: Http3ErrorCode.internalError.code)
             throw HttpError.Io(IoError.Disconnected)
         }
 
-        let client = Http3ClientConnection(connection, control: control!, maxFieldSectionSize: options.maxResponseHeadersLength)
+        let client = Http3ClientConnection(connection, control: streams[0], encoder: streams[1], decoder: streams[2], maxFieldSectionSize: options.maxResponseHeadersLength)
         unsafe {
             _ = Task.detached { await client.acceptStreams() }
         }
@@ -103,8 +209,11 @@ final class Http3ClientConnection {
             if all.failure == none {
                 all.failure = HttpError.Http3(code, why)
             }
+
+            all.wakeSettingsWaiters()
         }
 
+        qpack.withLock { $0.wake(all: true) }
         await quic.close(errorCode: code.code, reason: why)
     }
 
@@ -123,8 +232,11 @@ final class Http3ClientConnection {
                     if all.failure == none {
                         all.failure = HttpError.of(error)
                     }
+
+                    all.wakeSettingsWaiters()
                 }
 
+                qpack.withLock { $0.wake(all: true) }
                 return
             }
 
@@ -136,7 +248,7 @@ final class Http3ClientConnection {
     }
 
     /// A stream of the server's read as its type says: the control stream,
-    /// QPACK's (with no dynamic table, passed over), and any other let go.
+    /// QPACK's, and any other let go.
     fn serve(_ stream: QuicStream) async {
         let reader = Http3FrameReader(stream)
         var type: Int? = none
@@ -156,22 +268,60 @@ final class Http3ClientConnection {
         }
 
         if kind == Http3Frame.qpackEncoderStream || kind == Http3Frame.qpackDecoderStream {
-            // A peer told that this end keeps no dynamic table has nothing
-            // to say on these but that its capacity is 0: they are read
-            // and let be.
-            while true {
-                do {
-                    if (try await stream.read(upTo: 4096)).isEmpty {
-                        return
-                    }
-                } catch {
-                    return
-                }
-            }
+            await readQpack(reader, encoder: kind == Http3Frame.qpackEncoderStream)
+            return
         }
 
         // A push this end never allowed, or a stream of an extension.
         stream.abortRead(errorCode: kind == Http3Frame.pushStream ? Http3ErrorCode.idError.code : Http3ErrorCode.streamCreationError.code)
+    }
+
+    /// One of the server's QPACK streams, read as its bytes come: its
+    /// encoder's instructions go to this end's decoder, whose own are sent
+    /// back, and responses that waited for them are woken; its decoder's go
+    /// to this end's encoder. Its end is the connection's
+    /// (H3_CLOSED_CRITICAL_STREAM).
+    fn readQpack(_ reader: Http3FrameReader, encoder: Bool) async {
+        while true {
+            var bytes: U8[>..] = []
+            do {
+                bytes = try await reader.readRaw()
+            } catch {
+                return
+            }
+
+            if bytes.isEmpty {
+                await fail(.closedCriticalStream, "the server's QPACK \(encoder ? "encoder" : "decoder") stream ended")
+                return
+            }
+
+            var failure: HttpError? = none
+            let reply = qpack.withLock { all in
+                do {
+                    if encoder {
+                        try all.decoder.receive(instructions: bytes)
+                        all.wake(all: false)
+                        return all.decoder.takeInstructions()
+                    }
+
+                    try all.encoder.receive(instructions: bytes)
+                } catch {
+                    failure = error
+                }
+
+                return U8[>..]()
+            }
+
+            if let error = failure {
+                if case .Http3(let code, let why) = error {
+                    await fail(code, why)
+                }
+
+                return
+            }
+
+            await decoderStream.send(reply)
+        }
     }
 
     /// The server's control stream: SETTINGS first, then GOAWAY and the
@@ -205,7 +355,17 @@ final class Http3ClientConnection {
 
                 do {
                     let settings = try Http3Settings.parse(got.payload)
-                    state.withLock { $0.peer = settings }
+                    state.withLock { all in
+                        all.peer = settings
+                        all.wakeSettingsWaiters()
+                    }
+
+                    let instructions = qpack.withLock { all in
+                        all.encoder.useDynamicTable(capacity: http3TableCapacity, maximum: settings.qpackMaxTableCapacity)
+                        return all.encoder.takeInstructions()
+                    }
+
+                    await encoderStream.send(instructions)
                 } catch {
                     if case .Http3(let code, let why) = error {
                         await fail(code, why)
@@ -261,7 +421,13 @@ final class Http3ClientConnection {
 
         let fields = Http2ClientConnection.requestFields(request)
         var head: U8[>..] = []
-        let section = encoder.encode(fields)
+        let id = requestStream.id
+        let (section, instructions) = qpack.withLock { all in
+            let section = all.encoder.encode(fields, stream: id)
+            return (section, all.encoder.takeInstructions())
+        }
+
+        await encoderStream.send(instructions)
         Http3Frame.appendHead(&head, Http3Frame.headers, section.count)
         head.append(contentsOf: section)
         do {
@@ -282,7 +448,7 @@ final class Http3ClientConnection {
 
         // The response's head: informational ones are passed over.
         let reader = Http3FrameReader(requestStream)
-        reader.maxFrameSize = decoder.maxFieldSectionSize
+        reader.maxFrameSize = maxFieldSectionSize
         while true {
             var frame: Http3Frame? = none
             do {
@@ -309,16 +475,7 @@ final class Http3ClientConnection {
                 continue
             }
 
-            var headers = HttpHeaders()
-            do {
-                headers = try decoder.decode(got.payload)
-            } catch {
-                if case .Http3(let code, let why) = error {
-                    await fail(code, why)
-                }
-
-                throw error
-            }
+            let headers = try await decode(got.payload, requestStream)
 
             let code = try? Int.parse(headers[":status"] ?? "")
             guard let status = code else {
@@ -351,13 +508,194 @@ final class Http3ClientConnection {
             responseBody.onEnd = {
                 if !body.ended {
                     body.ended = true
-                    requestStream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
+                    self.abandon(requestStream)
                 }
             }
 
             var response = HttpResponse(HttpStatus(code: status), headers: kept, body: responseBody)
             response.version = .Http3
             return response
+        }
+    }
+
+    /// The fields of a section of the stream's, once the entries of the
+    /// server's dynamic table it needs have come; the server told it was
+    /// decoded. A section QPACK cannot decode ends the connection.
+    fn decode(_ section: U8[>..], _ stream: QuicStream) async throws(HttpError) -> HttpHeaders {
+        let id = stream.id
+        while true {
+            if let failure = state.withLock({ $0.failure }) {
+                throw failure
+            }
+
+            let waiter = Oneshot<Bool>()
+            var failure: HttpError? = none
+            let (decoded, instructions) = qpack.withLock { (all: inout Http3Qpack) -> (HttpHeaders?, U8[>..]) in
+                do {
+                    let needed = try all.decoder.requiredInsertCount(section)
+                    if needed > all.decoder.insertCount {
+                        if all.blocked.count >= http3BlockedStreams {
+                            throw qpackError("more than \(http3BlockedStreams) streams wait for the dynamic table")
+                        }
+
+                        all.blocked.append((needed, waiter))
+                        return (none, [])
+                    }
+
+                    let fields = try all.decoder.decode(section, stream: id)
+                    return (fields, all.decoder.takeInstructions())
+                } catch {
+                    failure = error
+                    return (none, [])
+                }
+            }
+
+            if let error = failure {
+                if case .Http3(let code, let why) = error {
+                    await fail(code, why)
+                }
+
+                throw error
+            }
+
+            if let fields = decoded {
+                await decoderStream.send(instructions)
+                return fields
+            }
+
+            _ = await waiter.receive()
+        }
+    }
+
+    /// A response no longer read: the server asked to stop sending it, and
+    /// QPACK's encoder told that its sections are given up.
+    fn abandon(_ stream: QuicStream) {
+        stream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
+        let id = stream.id
+        let instructions = qpack.withLock { all in
+            all.decoder.cancel(stream: id)
+            return all.decoder.takeInstructions()
+        }
+
+        let sender = decoderStream
+        unsafe {
+            _ = Task.detached { await sender.send(instructions) }
+        }
+    }
+
+    /// A tunnel of the protocol to the URL's resource (RFC 9220's extended
+    /// CONNECT): a request stream of `:method` CONNECT and `:protocol` the
+    /// protocol, once the server's settings say it takes them, and the
+    /// server's answer to it. Where that is 2xx, the stream's DATA frames
+    /// carry the tunnel's bytes each way; else the stream is let go.
+    fn connectTunnel(_ url: Url, protocol name: String, headers: HttpHeaders) async throws(HttpError) -> (HttpStatus, HttpHeaders, Http3Tunnel?) {
+        while true {
+            let waiter = Oneshot<Bool>()
+            let (peer, failure) = state.withLock { all in
+                if all.peer == none && all.failure == none {
+                    all.settingsWaiters.append(waiter)
+                }
+
+                return (all.peer, all.failure)
+            }
+
+            if let error = failure {
+                throw error
+            }
+
+            if let settings = peer {
+                if !settings.enableConnectProtocol {
+                    throw HttpError.InvalidRequest("the server does not take extended CONNECT (SETTINGS_ENABLE_CONNECT_PROTOCOL)")
+                }
+
+                break
+            }
+
+            _ = await waiter.receive()
+        }
+
+        var stream: QuicStream? = none
+        do {
+            stream = try await quic.openStream(bidirectional: true)
+        } catch {
+            throw HttpError.Http3(.requestRejected, "the connection ended before the request was sent: \(error.description())")
+        }
+
+        let tunnelStream = stream!
+        var fields = HttpHeaders()
+        fields.add(":method", "CONNECT")
+        fields.add(":protocol", name)
+        fields.add(":scheme", "https")
+        let target = HttpRequest(.get, url)
+        fields.add(":authority", target.authority)
+        fields.add(":path", target.target)
+        for field in headers {
+            fields.add(field.name.asciiLowercased(), field.value)
+        }
+
+        let id = tunnelStream.id
+        let (section, instructions) = qpack.withLock { all in
+            let section = all.encoder.encode(fields, stream: id)
+            return (section, all.encoder.takeInstructions())
+        }
+
+        await encoderStream.send(instructions)
+        var head: U8[>..] = []
+        Http3Frame.appendHead(&head, Http3Frame.headers, section.count)
+        head.append(contentsOf: section)
+        do {
+            try await tunnelStream.write(head)
+        } catch {
+            throw streamError(tunnelStream, error)
+        }
+
+        let reader = Http3FrameReader(tunnelStream)
+        reader.maxFrameSize = maxFieldSectionSize
+        while true {
+            var frame: Http3Frame? = none
+            do {
+                frame = try await reader.next()
+            } catch {
+                throw failed(tunnelStream, error)
+            }
+
+            guard let got = frame else {
+                throw HttpError.Http3(.requestIncomplete, "the stream ended before an answer came")
+            }
+
+            if got.type != Http3Frame.headers {
+                if !Http3Frame.isAllowedOnRequest(got.type) || got.type == Http3Frame.data {
+                    abandon(tunnelStream)
+                    throw HttpError.InvalidResponse("frame \(got.type) before the answer's header fields")
+                }
+
+                continue
+            }
+
+            let answer = try await decode(got.payload, tunnelStream)
+            guard let status = try? Int.parse(answer[":status"] ?? "") else {
+                abandon(tunnelStream)
+                throw HttpError.InvalidResponse("an answer has no :status")
+            }
+
+            if status >= 100 && status < 200 {
+                continue
+            }
+
+            var kept = HttpHeaders()
+            for field in answer {
+                if !field.name.hasPrefix(":") {
+                    kept.add(field.name, field.value)
+                }
+            }
+
+            if status < 200 || status >= 300 {
+                abandon(tunnelStream)
+                tunnelStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+                return (HttpStatus(code: status), kept, none)
+            }
+
+            return (HttpStatus(code: status), kept, Http3Tunnel(Http3BodyStream(self, tunnelStream, reader)))
         }
     }
 
@@ -473,7 +811,7 @@ final class Http3BodyStream: AsyncReader {
                         section.append(contentsOf: part)
                     }
 
-                    trailers.headers = try connection.decoder.decode(section)
+                    trailers.headers = try await connection.decode(section, stream)
                     ended = true
                     return []
                 }
@@ -485,6 +823,41 @@ final class Http3BodyStream: AsyncReader {
         } catch {
             ended = true
             throw connection.failed(stream, error).asIoError
+        }
+    }
+}
+
+/// The bytes of a tunnel of extended CONNECT (RFC 9220), each way as its
+/// stream's DATA frames: read as they come, written a frame a write, and
+/// ended with the stream's end.
+final class Http3Tunnel: AsyncReader, AsyncWriter {
+    let body: Http3BodyStream
+
+    init(_ body: Http3BodyStream) {
+        self.body = body
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        return try await body.read(upTo: count)
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        if bytes.isEmpty {
+            return
+        }
+
+        var frame: U8[>..] = []
+        Http3Frame.appendHead(&frame, Http3Frame.data, bytes.count)
+        frame.append(contentsOf: bytes)
+        try await body.stream.write(frame)
+    }
+
+    /// Nothing more written, and nothing more read.
+    fn close() {
+        body.stream.finishWriting()
+        if !body.ended {
+            body.ended = true
+            body.connection.abandon(body.stream)
         }
     }
 }

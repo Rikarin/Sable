@@ -30,9 +30,12 @@ fn fieldsGoThroughQpackAsTheyCame() throws {
     fields.add("x-raw", "{}")
     fields.add("authorization", "Bearer token")
     fields.add("x-secret-of-this-test", "\u{1}")
-    let section = QpackEncoder().encode(fields)
+    var encoder = QpackEncoder()
+    let section = encoder.encode(fields)
     expect(section[0] == 0 && section[1] == 0)
-    expect(try QpackDecoder().decode(section) == fields)
+    var decoder = QpackDecoder()
+    expect(try decoder.decode(section) == fields)
+    expect(encoder.takeInstructions().isEmpty && decoder.takeInstructions().isEmpty)
 }
 
 @test
@@ -40,7 +43,8 @@ fn qpackDecodesTheRfcsSection() throws {
     // RFC 9204 B.1: a request's :path, its name the static table's entry 1,
     // its value a literal; then :method GET, entry 17, indexed.
     let section: U8[>..] = [0x00, 0x00, 0x51, 0x0B, 0x2F, 0x69, 0x6E, 0x64, 0x65, 0x78, 0x2E, 0x68, 0x74, 0x6D, 0x6C, 0xD1]
-    let fields = try QpackDecoder().decode(section)
+    var decoder = QpackDecoder()
+    let fields = try decoder.decode(section)
     expect(fields[":path"] == "/index.html")
     expect(fields[":method"] == "GET")
     expect(fields.count == 2)
@@ -62,16 +66,19 @@ fn qpackDecodesTheRfcsSection() throws {
 ])
 fn brokenQpackSectionsThrow(_ text: String) {
     let section = hex(text)
-    expectThrows { _ = try QpackDecoder().decode(section) }
+    var decoder = QpackDecoder()
+    expectThrows { _ = try decoder.decode(section) }
 }
 
 @test
 fn aSectionPastItsLimitThrows() {
     var fields = HttpHeaders()
     fields.add("x-long", String.fromUtf8Lossy(U8[>..](repeating: 0x61, count: 200)))
-    let section = QpackEncoder().encode(fields)
+    var encoder = QpackEncoder()
+    let section = encoder.encode(fields)
     do {
-        _ = try QpackDecoder(maxFieldSectionSize: 100).decode(section)
+        var decoder = QpackDecoder(maxFieldSectionSize: 100)
+        _ = try decoder.decode(section)
         expect(false)
     } catch {
         if case .Http3(let code, _) = error {
@@ -80,6 +87,163 @@ fn aSectionPastItsLimitThrows() {
             expect(false)
         }
     }
+}
+
+/// The fields of the pairs, in order.
+fn fieldsOf(_ pairs: (String, String)[>..]) -> HttpHeaders {
+    var fields = HttpHeaders()
+    for (name, value) in pairs {
+        fields.add(name, value)
+    }
+
+    return fields
+}
+
+@test
+fn qpacksDynamicTableIsBuiltAsTheRfcBuildsIt() throws {
+    // RFC 9204 B.2 to B.5, a decoder of a table of 220 bytes.
+    var decoder = QpackDecoder(maxTableCapacity: 220)
+
+    // B.2: the capacity set, two entries inserted with names of the static
+    // table, and a section that refers to them after its base.
+    try decoder.receive(instructions: hex("3fbd01 c00f7777772e6578616d706c652e636f6d c10c2f73616d706c652f70617468"))
+    expect(decoder.insertCount == 2)
+    let section = hex("0381 10 11")
+    expect(try decoder.requiredInsertCount(section) == 2)
+    expect(try decoder.decode(section, stream: 4) == fieldsOf([(":authority", "www.example.com"), (":path", "/sample/path")]))
+    // The section acknowledged, which counts the inserts it needed.
+    expect(decoder.takeInstructions() == [0x84])
+
+    // B.3: an entry of a literal name, cut in two on its way; its insert
+    // counted.
+    let insert = hex("4a637573746f6d2d6b65790c637573746f6d2d76616c7565")
+    try decoder.receive(instructions: insert[0..<7])
+    expect(decoder.insertCount == 2)
+    try decoder.receive(instructions: insert[7..<insert.count])
+    expect(decoder.insertCount == 3)
+    expect(decoder.takeInstructions() == [0x01])
+
+    // B.4: an entry duplicated; a section of entries before its base.
+    try decoder.receive(instructions: hex("02"))
+    expect(try decoder.decode(hex("0500 80 c1 81"), stream: 8) == fieldsOf([(":authority", "www.example.com"), (":path", "/"), ("custom-key", "custom-value")]))
+    expect(decoder.takeInstructions() == [0x88])
+    decoder.cancel(stream: 8)
+    expect(decoder.takeInstructions() == [0x48])
+
+    // B.5: an entry named by one of the table's; the oldest evicted to
+    // make room for it.
+    try decoder.receive(instructions: hex("810d637573746f6d2d76616c756532"))
+    expect(decoder.insertCount == 5)
+    expect(decoder.takeInstructions() == [0x01])
+    expect(try decoder.decode(hex("0600 80 81"), stream: 12) == fieldsOf([("custom-key", "custom-value2"), (":authority", "www.example.com")]))
+    // The entry evicted is referred to no more.
+    expectThrows { _ = try decoder.decode(hex("0600 84"), stream: 16) }
+}
+
+@test
+fn anEncodersTableIsUsedOnceTheDecoderHasIt() throws {
+    var encoder = QpackEncoder()
+    var decoder = QpackDecoder(maxTableCapacity: 4096)
+    encoder.useDynamicTable(capacity: 1024, maximum: 4096)
+    var fields = HttpHeaders()
+    fields.add(":method", "GET")
+    fields.add(":path", "/an/api/of/some/length")
+    fields.add("user-agent", "sable-test-agent/1.0")
+    fields.add("x-request-kind", "repeated")
+    fields.add("authorization", "Bearer never-inserted")
+
+    // The first section refers to the static table alone; the fields it
+    // has not are inserted for those after.
+    let first = encoder.encode(fields, stream: 0)
+    expect(first[0] == 0)
+    try decoder.receive(instructions: encoder.takeInstructions())
+    expect(decoder.insertCount == 3)
+    expect(try decoder.decode(first, stream: 0) == fields)
+
+    // Until the decoder says it has them, they are not referred to.
+    let second = encoder.encode(fields, stream: 4)
+    expect(second == first)
+    expect(encoder.takeInstructions().isEmpty)
+    try encoder.receive(instructions: decoder.takeInstructions())
+    let third = encoder.encode(fields, stream: 8)
+    expect(third.count < first.count - 40, "\(third.count) \(first.count)")
+    expect(try decoder.decode(third, stream: 8) == fields)
+    try encoder.receive(instructions: decoder.takeInstructions())
+
+    // Entries are evicted, oldest first, for new ones, but for those a
+    // section not acknowledged refers to.
+    for i in 0..<40 {
+        var more = HttpHeaders()
+        more.add("x-n", "a value long enough of its own, \(i)")
+        let section = encoder.encode(more, stream: 12 + 4 * i)
+        try decoder.receive(instructions: encoder.takeInstructions())
+        expect(try decoder.decode(section, stream: 12 + 4 * i) == more)
+        try encoder.receive(instructions: decoder.takeInstructions())
+    }
+
+    let outstanding = encoder.encode(fields, stream: 400)
+    for i in 0..<40 {
+        var more = HttpHeaders()
+        more.add("x-m", "another value long enough of its own, \(i)")
+        _ = encoder.encode(more, stream: 404 + 4 * i)
+        try decoder.receive(instructions: encoder.takeInstructions())
+    }
+
+    expect(try decoder.decode(outstanding, stream: 400) == fields)
+}
+
+@test(arguments: [
+    ("3fbd01 3f", "an integer cut short is waited for"),
+    ("3fe11f", "a capacity past the maximum"),
+    ("ff3f 00", "a name past the static table"),
+    ("3fbd01 00", "a duplicate of an entry not in the table"),
+    ("3fbd01 80 01 61", "a name reference to an entry not in the table"),
+    ("21 41 61 00", "an entry longer than the table"),
+])
+fn brokenEncoderInstructionsThrow(_ text: String, _ what: String) {
+    var decoder = QpackDecoder(maxTableCapacity: 220)
+    do {
+        try decoder.receive(instructions: hex(text))
+        expect(what.hasSuffix("waited for"), what)
+    } catch {
+        if case .Http3(let code, _) = error {
+            expect(code == .qpackEncoderStreamError, what)
+        } else {
+            expect(false, what)
+        }
+    }
+}
+
+@test(arguments: ["84", "01", "00", "ff"])
+fn brokenDecoderInstructionsThrow(_ text: String) {
+    var encoder = QpackEncoder()
+    do {
+        try encoder.receive(instructions: hex(text))
+        expect(text == "ff")
+    } catch {
+        if case .Http3(let code, _) = error {
+            expect(code == .qpackDecoderStreamError)
+        } else {
+            expect(false)
+        }
+    }
+}
+
+@test(arguments: ["0200", "ff00", "0381 12", "0200 81", "0280 50 00", "0280 11", "0201"])
+fn sectionsThatReferToTheTableWronglyThrow(_ text: String) throws {
+    var decoder = QpackDecoder(maxTableCapacity: 220)
+    try decoder.receive(instructions: hex("3fbd01 c00f7777772e6578616d706c652e636f6d"))
+    expectThrows { _ = try decoder.decode(hex(text)) }
+}
+
+@test
+fn aSectionThatNeedsEntriesNotYetComeSaysSo() throws {
+    var decoder = QpackDecoder(maxTableCapacity: 220)
+    let section = hex("0381 10 11")
+    expect(try decoder.requiredInsertCount(section) == 2)
+    expectThrows { _ = try decoder.decode(section) }
+    try decoder.receive(instructions: hex("3fbd01 c00f7777772e6578616d706c652e636f6d c10c2f73616d706c652f70617468"))
+    expect(try decoder.decode(section, stream: 4).count == 2)
 }
 
 // ---- Frames and settings ------------------------------------------------------
@@ -225,6 +389,21 @@ struct Http3Script: Sendable {
     /// Whether requests are left unanswered.
     var hold: Bool = false
 
+    /// Whether both ends' QPACK may use a dynamic table of 4096 bytes.
+    var dynamic: Bool = false
+
+    /// Whether the first response's head refers to an entry of the dynamic
+    /// table sent after it, so that the client waits for it.
+    var ahead: Bool = false
+
+    /// Whether the server takes extended CONNECT (RFC 9220): a
+    /// WebSocket's, whose text messages it echoes.
+    var connectProtocol: Bool = false
+
+    /// Where the sizes of the sections each way are kept, for a test to
+    /// look at.
+    var sizes: Http3Sizes = Http3Sizes()
+
     init() { }
 }
 
@@ -249,9 +428,8 @@ fn http3Request(_ method: HttpMethod, _ url: String, body: HttpBody? = none) -> 
 }
 
 /// A request read from its stream: its fields, body and trailers.
-fn readRequest(_ stream: QuicStream) async -> Http3Incoming? {
+fn readRequest(_ stream: QuicStream, _ qpack: Http3ServerQpack) async -> Http3Incoming? {
     let reader = Http3FrameReader(stream)
-    let decoder = QpackDecoder()
     var fields: HttpHeaders? = none
     var body: U8[>..] = []
     var trailers = HttpHeaders()
@@ -265,11 +443,16 @@ fn readRequest(_ stream: QuicStream) async -> Http3Incoming? {
         }
 
         if got.type == Http3Frame.headers {
-            guard let section = try? decoder.decode(got.payload) else {
+            guard let section = await qpack.decode(got.payload, stream.id) else {
                 return none
             }
 
             if fields == none {
+                if section[":method"] == "CONNECT" {
+                    await echoWebSocket(stream, reader, section, qpack)
+                    return none
+                }
+
                 fields = section
             } else {
                 trailers = section
@@ -286,18 +469,90 @@ fn readRequest(_ stream: QuicStream) async -> Http3Incoming? {
     return Http3Incoming(fields: head, body: body, trailers: trailers, stream: stream)
 }
 
+/// A WebSocket's extended CONNECT answered by the library's server end
+/// (`WebSocket.agree`, `WebSocket.over`): 200 and the first subprotocol it
+/// offers of "chat" and "chat.v2" (400 for one of /refused), its text
+/// messages echoed, and its close answered.
+fn echoWebSocket(_ stream: QuicStream, _ reader: Http3FrameReader, _ request: HttpHeaders, _ qpack: Http3ServerQpack) async {
+    var answer = HttpHeaders()
+    let valid = request[":protocol"] == "websocket" && request["sec-websocket-version"] == "13" && request[":path"] != "/refused"
+    let agreed = WebSocket.agree(request, subprotocols: ["chat", "chat.v2"])
+    answer.add(":status", valid ? "200" : "400")
+    if valid {
+        for field in agreed.headers {
+            answer.add(field.name.asciiLowercased(), field.value)
+        }
+    }
+
+    let section = qpack.encode(answer, stream.id)
+    await qpack.flush()
+    _ = try? await stream.write(Http3Frame(Http3Frame.headers, payload: section).encoded())
+    if !valid {
+        stream.finishWriting()
+        return
+    }
+
+    let data = Http3DataStream(stream, reader)
+    let socket = WebSocket.over(data, writer: data, agreed, ending: { stream.finishWriting() })
+    while true {
+        guard let message = try? await socket.receive(), let got = message else {
+            return
+        }
+
+        if case .Text(let text) = got {
+            _ = try? await socket.send(text: "echo: \(text)")
+        }
+    }
+}
+
+/// A request stream's DATA frames as bytes, read and written: what a
+/// server's WebSocket over HTTP/3 goes through.
+final class Http3DataStream: AsyncReader, AsyncWriter {
+    let stream: QuicStream
+    let frames: Http3FrameReader
+    var inData = false
+
+    init(_ stream: QuicStream, _ frames: Http3FrameReader) {
+        self.stream = stream
+        self.frames = frames
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        do {
+            while !inData || frames.remaining == 0 {
+                guard let (type, _) = try await frames.nextHead() else {
+                    return []
+                }
+
+                inData = type == Http3Frame.data
+            }
+
+            return try await frames.readPayload(upTo: count < frames.remaining ? count : frames.remaining)
+        } catch {
+            throw error.asIoError
+        }
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        var frame: U8[>..] = []
+        Http3Frame.appendHead(&frame, Http3Frame.data, bytes.count)
+        frame.append(contentsOf: bytes)
+        try await stream.write(frame)
+    }
+}
+
 /// The reply written on the request's stream: a frame of an extension
 /// first, to be passed over, then the head, the body a DATA frame at a
 /// time, and the trailers.
-fn writeReply(_ request: Http3Incoming, _ reply: Reply, hints: Bool) async {
-    let encoder = QpackEncoder()
+fn writeReply(_ request: Http3Incoming, _ reply: Reply, hints: Bool, _ qpack: Http3ServerQpack) async {
+    let id = request.stream.id
     var bytes: U8[>..] = []
     bytes.append(contentsOf: Http3Frame(0x21, payload: [7]).encoded())
     if hints {
         var early = HttpHeaders()
         early.add(":status", "103")
         early.add("link", "</style.css>; rel=preload")
-        bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: encoder.encode(early)).encoded())
+        bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: qpack.encode(early, id)).encoded())
     }
 
     var fields = HttpHeaders()
@@ -306,7 +561,18 @@ fn writeReply(_ request: Http3Incoming, _ reply: Reply, hints: Bool) async {
         fields.add(field.name.asciiLowercased(), field.value)
     }
 
-    bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded())
+    let ahead = qpack.ahead.withLock { all in
+        let was = all
+        all = false
+        return was
+    }
+
+    // Where the script asks, the head's one field refers to an entry sent
+    // after the response: :status 200, Required Insert Count 1, base 0, a
+    // post-base index of 0.
+    let waiting: U8[>..] = [0x02, 0x80, 0x10]
+    let section = ahead ? waiting : qpack.encode(fields, id)
+    bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: section).encoded())
     var at = 0
     while at < reply.body.count {
         let end = at + 16384 < reply.body.count ? at + 16384 : reply.body.count
@@ -315,12 +581,123 @@ fn writeReply(_ request: Http3Incoming, _ reply: Reply, hints: Bool) async {
     }
 
     if !reply.trailers.isEmpty {
-        bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: encoder.encode(reply.trailers)).encoded())
+        bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: qpack.encode(reply.trailers, id)).encoded())
     }
 
+    await qpack.flush()
     _ = try? await request.stream.write(bytes)
     request.stream.finishWriting()
     _ = try? await request.stream.flush()
+    if ahead {
+        // The entry, once the response has come: the table's capacity set
+        // to 4096, and :status 200 inserted by the static table's name.
+        await qpack.write([0x3F, 0xE1, 0x1F, 0xD9, 0x03, 0x32, 0x30, 0x30])
+    }
+}
+
+/// The sizes of the sections of the client's, and of the server's, in
+/// order.
+@immutable
+final class Http3Sizes {
+    let all: Mutex<(Int[>..], Int[>..])> = Mutex((Int[>..](), Int[>..]()))
+
+    init() { }
+}
+
+/// The HTTP/3 server's QPACK: its encoder and decoder, with a dynamic
+/// table of 4096 bytes each way where the script asks, their instructions
+/// written on its encoder and decoder streams.
+@immutable
+final class Http3ServerQpack {
+    let state: Mutex<(QpackEncoder, QpackDecoder)>
+    let encoderStream: QuicStream?
+    let decoderStream: QuicStream?
+
+    /// Whether the first response's head is one that waits for its entry.
+    let ahead: Mutex<Bool>
+
+    /// Whether a head is made by hand, which this end's encoder does not
+    /// know of when the client acknowledges it.
+    let handMade: Bool
+    let sizes: Http3Sizes
+
+    init(dynamic: Bool, ahead: Bool, encoder: QuicStream?, decoder: QuicStream?, sizes: Http3Sizes) {
+        var encoding = QpackEncoder()
+        if dynamic {
+            encoding.useDynamicTable(capacity: 4096, maximum: 4096)
+        }
+
+        state = Mutex((encoding, QpackDecoder(maxTableCapacity: dynamic || ahead ? 4096 : 0)))
+        encoderStream = encoder
+        decoderStream = decoder
+        self.ahead = Mutex(ahead)
+        handMade = ahead
+        self.sizes = sizes
+    }
+
+    fn encode(_ fields: HttpHeaders, _ stream: Int) -> U8[>..] {
+        let section = state.withLock { $0.0.encode(fields, stream: stream) }
+        sizes.all.withLock { $0.1.append(section.count) }
+        return section
+    }
+
+    fn decode(_ section: U8[>..], _ stream: Int) async -> HttpHeaders? {
+        sizes.all.withLock { $0.0.append(section.count) }
+        let (fields, reply) = state.withLock { (all: inout (QpackEncoder, QpackDecoder)) -> (HttpHeaders?, U8[>..]) in
+            let fields = try? all.1.decode(section, stream: stream)
+            return (fields, all.1.takeInstructions())
+        }
+
+        if let stream = decoderStream {
+            _ = try? await stream.write(reply)
+        }
+
+        return fields
+    }
+
+    /// The encoder's instructions written.
+    fn flush() async {
+        await write(state.withLock { $0.0.takeInstructions() })
+    }
+
+    fn write(_ bytes: U8[>..]) async {
+        if let stream = encoderStream, !bytes.isEmpty {
+            _ = try? await stream.write(bytes)
+        }
+    }
+
+    /// One of the client's QPACK streams read to its end: its encoder's
+    /// instructions to this end's decoder, whose own are sent back, its
+    /// decoder's to this end's encoder.
+    fn read(_ stream: QuicStream, encoder: Bool, _ first: U8[>..]) async {
+        var bytes = first
+        while true {
+            let reply = state.withLock { (all: inout (QpackEncoder, QpackDecoder)) -> U8[>..] in
+                if encoder {
+                    try! all.1.receive(instructions: bytes)
+                    return all.1.takeInstructions()
+                }
+
+                if handMade {
+                    _ = try? all.0.receive(instructions: bytes)
+                } else {
+                    try! all.0.receive(instructions: bytes)
+                }
+
+                return []
+            }
+
+            if let framed = decoderStream, !reply.isEmpty {
+                _ = try? await framed.write(reply)
+            }
+
+            guard let more = try? await stream.read(upTo: 4096), !more.isEmpty else {
+                return
+            }
+
+            bytes = more
+        }
+    }
 }
 
 /// A server of HTTP/3 that takes one connection and answers its requests by
@@ -335,8 +712,21 @@ fn serveHttp3(_ listener: QuicListener, _ script: Http3Script = Http3Script(), _
         return 0
     }
 
+    var settings = Http3Settings()
+    settings.enableConnectProtocol = script.connectProtocol
+    var qpackStreams: QuicStream?[>..] = [none, none]
+    if script.dynamic || script.ahead {
+        settings.qpackMaxTableCapacity = 4096
+        settings.qpackBlockedStreams = 16
+        for i in 0..<2 {
+            qpackStreams[i] = try? await connection.openStream(bidirectional: false)
+            _ = try? await qpackStreams[i]!.write([U8(Http3Frame.qpackEncoderStream + i)])
+        }
+    }
+
+    let qpack = Http3ServerQpack(dynamic: script.dynamic, ahead: script.ahead, encoder: qpackStreams[0], decoder: qpackStreams[1], sizes: script.sizes)
     var head: U8[>..] = [0x00]
-    head.append(contentsOf: script.control ?? Http3Settings().frame().encoded())
+    head.append(contentsOf: script.control ?? settings.frame().encoded())
     _ = try? await control.write(head)
     if script.endControl {
         control.finishWriting()
@@ -347,7 +737,11 @@ fn serveHttp3(_ listener: QuicListener, _ script: Http3Script = Http3Script(), _
         if let stream = try? await connection.openStream(bidirectional: false) {
             var bytes: U8[>..] = []
             QuicVarint.append(type, to: &bytes)
-            bytes.append(contentsOf: [0x3F, 0xE1, 0x1F])
+            if type != Http3Frame.qpackDecoderStream {
+                // Of an encoder stream, the table's capacity set to 4096.
+                bytes.append(contentsOf: [0x3F, 0xE1, 0x1F])
+            }
+
             _ = try? await stream.write(bytes)
             others.append(stream)
         }
@@ -363,12 +757,19 @@ fn serveHttp3(_ listener: QuicListener, _ script: Http3Script = Http3Script(), _
 
             _ = Task.spawn {
                 if !stream.isBidirectional {
-                    // The client's control stream: read until it ends.
+                    // The client's control stream read until it ends; its
+                    // QPACK streams taken.
+                    let first = (try? await stream.read(upTo: 4096)) ?? []
+                    if !first.isEmpty && (first[0] == 0x02 || first[0] == 0x03) {
+                        await qpack.read(stream, encoder: first[0] == 0x02, first[1..<first.count].toArray())
+                        return
+                    }
+
                     _ = try? await stream.readAll()
                     return
                 }
 
-                if let request = await readRequest(stream) {
+                if let request = await readRequest(stream, qpack) {
                     _ = await ready.send(request)
                 }
             }
@@ -405,7 +806,7 @@ fn serveHttp3(_ listener: QuicListener, _ script: Http3Script = Http3Script(), _
         }
 
         for one in pending.reversed() {
-            await writeReply(one, answer(one), hints: script.hints)
+            await writeReply(one, answer(one), hints: script.hints, qpack)
             answered += 1
         }
 
@@ -455,6 +856,157 @@ fn aRequestIsSentAndAnsweredOverHttp3() async throws {
     expect(try await response.body.text() == "over h3 to localhost:\(listener.localAddress.port)")
     connections.closeConnections()
     expect(await server.value == 1)
+    listener.close()
+}
+
+@test
+fn bothEndsUseQpacksDynamicTable() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    var script = Http3Script()
+    script.dynamic = true
+    let sizes = script.sizes
+    let scripted = script
+    let server = Task.spawn {
+        await serveHttp3(listener, scripted) { request in
+            var headers = HttpHeaders()
+            headers.add("Content-Type", "text/plain")
+            headers.add("X-Served-By", "the test server of Sable.Net.Http")
+            return Reply(.ok, text: request.fields["x-request-kind"] ?? "", headers: headers)
+        }
+    }
+
+    let connections = http3Handler(pki)
+    let client = HttpClient(connections)
+    // Each end refers to an entry once the other says it has it: requests
+    // go until both have, a bounded number of them.
+    var sent = 0
+    var smaller = false
+    while sent < 50 && !smaller {
+        var request = http3Request(.get, "https://localhost:\(listener.localAddress.port)/a/path/of/the/api")
+        request.headers.add("X-Request-Kind", "one of many alike")
+        let response = try await client.send(request)
+        expect(response.headers["x-served-by"] == "the test server of Sable.Net.Http")
+        expect(try await response.body.text() == "one of many alike")
+        sent += 1
+        let (requests, responses) = sizes.all.withLock { $0 }
+        smaller = requests.count == sent && requests.last! < requests[0] - 20 && responses.last! < responses[0] - 20
+    }
+
+    expect(smaller)
+    connections.closeConnections()
+    expect(await server.value == sent)
+    listener.close()
+}
+
+@test
+fn aResponseThatNeedsAnEntryNotYetComeWaitsForIt() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    var script = Http3Script()
+    script.ahead = true
+    let scripted = script
+    let server = Task.spawn {
+        await serveHttp3(listener, scripted) { _ in Reply(.ok, text: "waited") }
+    }
+
+    let connections = http3Handler(pki)
+    let client = HttpClient(connections)
+    let response = try await client.send(http3Request(.get, "https://localhost:\(listener.localAddress.port)/"))
+    expect(response.status == .ok)
+    expect(try await response.body.text() == "waited")
+    let again = try await client.send(http3Request(.get, "https://localhost:\(listener.localAddress.port)/"))
+    expect(again.status == .ok)
+    connections.closeConnections()
+    expect(await server.value == 2)
+    listener.close()
+}
+
+/// WebSocket options of HTTP/3 that trust the PKI.
+fn http3WebSocket(_ pki: TestPki) -> WebSocketOptions {
+    var options = WebSocketOptions()
+    options.version = .Http3
+    options.connection.tls = pki.clientOptions()
+    options.connection.useEnvironmentProxy = false
+    return options
+}
+
+@test
+fn aWebSocketGoesOverHttp3() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    var script = Http3Script()
+    script.connectProtocol = true
+    script.dynamic = true
+    let scripted = script
+    let server = Task.spawn {
+        await serveHttp3(listener, scripted) { _ in Reply(.ok, text: "") }
+    }
+
+    var options = http3WebSocket(pki)
+    options.subprotocols = ["chat", "chat.v2"]
+    let socket = try await WebSocket.connect("wss://localhost:\(listener.localAddress.port)/chat?room=1", options: options)
+    expect(socket.subprotocol == "chat")
+    try await socket.send(text: "hello")
+    expect(try await socket.receive() == .Text("echo: hello"))
+    try await socket.send(text: "over h3")
+    expect(try await socket.receive() == .Text("echo: over h3"))
+    try await socket.close()
+    expect(socket.closeStatus == .normalClosure)
+    _ = await server.value
+    listener.close()
+}
+
+@test
+fn aWebSocketOverHttp3NeedsTheServersLeave() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let server = Task.spawn {
+        await serveHttp3(listener) { _ in Reply(.ok, text: "") }
+    }
+
+    do {
+        _ = try await WebSocket.connect("wss://localhost:\(listener.localAddress.port)/", options: http3WebSocket(pki))
+        expect(false)
+    } catch {
+        if case .InvalidRequest(_) = error { } else {
+            expect(false, "\(error)")
+        }
+    }
+
+    _ = await server.value
+    listener.close()
+
+    // Nor over plain ws, or a version it is not.
+    var plain = http3WebSocket(pki)
+    await expectThrows { _ = try await WebSocket.connect("ws://localhost:1/", options: plain) }
+    plain.version = .Http2
+    await expectThrows { _ = try await WebSocket.connect("wss://localhost:1/", options: plain) }
+}
+
+@test
+fn theServersRefusalOfATunnelIsItsStatus() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    var script = Http3Script()
+    script.connectProtocol = true
+    let scripted = script
+    let server = Task.spawn {
+        await serveHttp3(listener, scripted) { _ in Reply(.ok, text: "") }
+    }
+
+    do {
+        _ = try await WebSocket.connect("wss://localhost:\(listener.localAddress.port)/refused", options: http3WebSocket(pki))
+        expect(false)
+    } catch {
+        if case .Status(let status) = error {
+            expect(status.code == 400)
+        } else {
+            expect(false, "\(error)")
+        }
+    }
+
+    _ = await server.value
     listener.close()
 }
 
@@ -654,8 +1206,9 @@ fn anOriginsAltSvcTakesARequestThatMayGoHigherToHttp3(_ offer: String) async thr
 fn failure(_ script: Http3Script, method: HttpMethod = .get) async -> HttpError? {
     let pki = TestPki()
     let listener = listenHttp3(pki)
+    let scripted = script
     let server = Task.spawn {
-        await serveHttp3(listener, script) { _ in Reply(.ok, text: "fine") }
+        await serveHttp3(listener, scripted) { _ in Reply(.ok, text: "fine") }
     }
 
     let connections = http3Handler(pki)
@@ -705,7 +1258,8 @@ fn statusSection(_ status: String, _ more: String[>..] = []) -> U8[>..] {
         i += 2
     }
 
-    return QpackEncoder().encode(fields)
+    var encoder = QpackEncoder()
+    return encoder.encode(fields)
 }
 
 @test

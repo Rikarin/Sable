@@ -3,102 +3,439 @@ module Sable.Net.Http
 import Sable.Text
 
 // QPACK (RFC 9204): HTTP/3's header fields compressed. Fields are taken
-// from the static table, or sent as literals, Huffman-coded where that is
-// shorter (HPACK's code). This end keeps no dynamic table: it says so in
-// SETTINGS_QPACK_MAX_TABLE_CAPACITY 0, so the peer's field sections refer
-// to none, and its own refer to none of the peer's, so that no stream
-// waits on another and neither encoder nor decoder stream is needed.
+// from the static table, from the dynamic table the encoder builds in the
+// decoder by the instructions of its encoder stream, or sent as literals,
+// Huffman-coded where that is shorter (HPACK's code). The decoder tells the
+// encoder what it has (its decoder stream): the sections it decoded, and
+// the entries it took. This end's encoder refers only to entries the
+// decoder has told it it has, so a stream of its never waits on another;
+// its decoder lets a section wait for the entries it needs.
 
 /// Why a field section cannot be decoded: QPACK_DECOMPRESSION_FAILED.
 fn qpackError(_ why: String) -> HttpError {
     return HttpError.Http3(.qpackDecompressionFailed, why)
 }
 
-/// QPACK's encoder of field sections, with the static table alone: each
-/// field indexed where the table has it whole, its name referred to where
-/// the table has that, else a literal. Names are sent as they are: HTTP/3's
-/// must be in lower case.
-///
-/// ```sable
-/// let encoder = QpackEncoder()
-/// var fields = HttpHeaders()
-/// fields.add(":method", "GET")
-/// fields.add(":path", "/index.html")
-/// let section = encoder.encode(fields)
-/// // RFC 9204 B.1's :path, after :method GET, the table's entry 17.
-/// assert(section[0..<3].toArray() == [0x00, 0x00, 0xD1])
-/// assert(try! QpackDecoder().decode(section) == fields)
-/// ```
-public struct QpackEncoder: Sendable {
-    public init() { }
-
-    /// The fields as a field section: its prefix, which refers to no
-    /// dynamic table, then a line each.
-    public fn encode(_ fields: HttpHeaders) -> U8[>..] {
-        var sink: U8[>..] = [0x00, 0x00]
-        for field in fields {
-            encodeField(&sink, field)
-        }
-
-        return sink
+/// An integer of the prefix of so many bits (RFC 7541 §5.1), from the
+/// index on: none, the index where it was, if the bytes end first.
+fn qpackInteger(_ bytes: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) -> Int? {
+    if at >= bytes.count {
+        return none
     }
 
-    fn encodeField(_ sink: inout U8[>..], _ field: HttpField) {
+    let limit = (1 << bits) - 1
+    var end = at
+    var value = Int(bytes[end]) & limit
+    end += 1
+    if value == limit {
+        var shift = 0
+        while true {
+            if end >= bytes.count {
+                return none
+            }
+
+            let b = Int(bytes[end])
+            end += 1
+            if shift > 49 {
+                throw qpackError("an integer is too large")
+            }
+
+            value += (b & 127) << shift
+            shift += 7
+            if (b & 128) == 0 {
+                break
+            }
+        }
+    }
+
+    at = end
+    return value
+}
+
+/// A string whose length has a prefix of so many bits, the Huffman bit
+/// just above them: none, the index where it was, if the bytes end first.
+fn qpackString(_ bytes: U8[:], _ at: inout Int, _ bits: Int, _ tree: Int[:]) throws(HttpError) -> String? {
+    var end = at
+    if end >= bytes.count {
+        return none
+    }
+
+    let huffman = (Int(bytes[end]) & (1 << bits)) != 0
+    guard let length = try qpackInteger(bytes, &end, bits) else {
+        return none
+    }
+
+    if length > bytes.count - end {
+        return none
+    }
+
+    let raw = bytes[end..<end + length]
+    at = end + length
+    if huffman {
+        do {
+            return String.fromUtf8Lossy(try Hpack.huffmanDecode(raw, tree))
+        } catch {
+            throw qpackError("a Huffman-coded string is not one")
+        }
+    }
+
+    return String.fromUtf8Lossy(raw)
+}
+
+/// A string appended, its length with a prefix of so many bits, the
+/// Huffman bit just above them, Huffman-coded where that is shorter.
+fn qpackAppendString(_ sink: inout U8[>..], _ text: String, bits: Int, first: U8) {
+    let bytes = text.utf8Bytes()
+    let coded = Hpack.huffmanLength(bytes)
+    if coded < bytes.count {
+        hpackAppendInteger(&sink, coded, bits: bits, first: first | U8(1 << bits))
+        sink.append(contentsOf: Hpack.huffmanEncode(bytes))
+    } else {
+        hpackAppendInteger(&sink, bytes.count, bits: bits, first: first)
+        sink.append(contentsOf: bytes)
+    }
+}
+
+/// The index in the static table of the field, whole, and of its name;
+/// -1 where it has neither.
+fn qpackStaticIndex(_ name: String, _ value: String) -> (Int, Int) {
+    var nameIndex = -1
+    for i in 0..<qpackStaticNames.count {
+        if qpackStaticNames[i] == name {
+            if qpackStaticValues[i] == value {
+                return (i, i)
+            }
+
+            if nameIndex < 0 {
+                nameIndex = i
+            }
+        }
+    }
+
+    return (-1, nameIndex)
+}
+
+/// QPACK's dynamic table (RFC 9204 §3.2): entries in the order they were
+/// inserted, each named by its absolute index, the oldest evicted to make
+/// room, each counted as its name's and value's bytes and 32.
+struct QpackTable: Sendable {
+    var names: String[>..] = []
+    var values: String[>..] = []
+
+    /// The absolute index of the oldest entry kept.
+    var dropped: Int = 0
+    var size: Int = 0
+    var capacity: Int = 0
+
+    init() { }
+
+    /// How many entries were ever inserted.
+    var inserted: Int => dropped + names.count
+
+    static fn entrySize(_ name: String, _ value: String) -> Int {
+        return name.utf8Count + value.utf8Count + 32
+    }
+
+    /// Whether the entry of the absolute index is kept.
+    fn has(_ absolute: Int) -> Bool {
+        return absolute >= dropped && absolute < inserted
+    }
+
+    /// The oldest entries evicted until the table comes to the size at
+    /// most, none of the absolute index 'keep' or after: whether it does.
+    mutating fn evict(to limit: Int, keeping keep: Int = Int.max) -> Bool {
+        while size > limit {
+            if names.isEmpty || dropped >= keep {
+                return false
+            }
+
+            size -= QpackTable.entrySize(names[0], values[0])
+            _ = names.remove(at: 0)
+            _ = values.remove(at: 0)
+            dropped += 1
+        }
+
+        return true
+    }
+
+    /// The entry added, as the newest, where there is room for it.
+    mutating fn insert(_ name: String, _ value: String) {
+        names.append(name)
+        values.append(value)
+        size += QpackTable.entrySize(name, value)
+    }
+
+    /// The newest entry of the field, whole, below the absolute index, and
+    /// of its name: -1 where there is none.
+    fn find(_ name: String, _ value: String, below end: Int) -> (Int, Int) {
         var nameIndex = -1
-        for i in 0..<qpackStaticNames.count {
-            if qpackStaticNames[i] == field.name {
-                if qpackStaticValues[i] == field.value {
-                    // Indexed field line, of the static table.
-                    hpackAppendInteger(&sink, i, bits: 6, first: 0xC0)
-                    return
+        var i = (end < inserted ? end : inserted) - 1
+        while i >= dropped {
+            if names[i - dropped] == name {
+                if values[i - dropped] == value {
+                    return (i, nameIndex < 0 ? i : nameIndex)
                 }
 
                 if nameIndex < 0 {
                     nameIndex = i
                 }
             }
+
+            i -= 1
         }
 
-        // What a proxy must not compress, marked so (the N bit).
-        let sensitive = field.name == "authorization" || field.name == "cookie" || field.name == "set-cookie" || field.name == "proxy-authorization"
-        if nameIndex >= 0 {
-            // Literal field line with a name reference, of the static table.
-            hpackAppendInteger(&sink, nameIndex, bits: 4, first: sensitive ? 0x70 : 0x50)
-        } else {
-            // Literal field line with a literal name: its length has a
-            // 3-bit prefix, after the Huffman bit.
-            let name = field.name.utf8Bytes()
-            let coded = Hpack.huffmanLength(name)
-            let first: U8 = sensitive ? 0x30 : 0x20
-            if coded < name.count {
-                hpackAppendInteger(&sink, coded, bits: 3, first: first | 0x08)
-                sink.append(contentsOf: Hpack.huffmanEncode(name))
-            } else {
-                hpackAppendInteger(&sink, name.count, bits: 3, first: first)
-                sink.append(contentsOf: name)
-            }
-        }
-
-        let value = field.value.utf8Bytes()
-        let coded = Hpack.huffmanLength(value)
-        if coded < value.count {
-            hpackAppendInteger(&sink, coded, bits: 7, first: 0x80)
-            sink.append(contentsOf: Hpack.huffmanEncode(value))
-        } else {
-            hpackAppendInteger(&sink, value.count, bits: 7, first: 0x00)
-            sink.append(contentsOf: value)
-        }
+        return (-1, nameIndex)
     }
 }
 
-/// QPACK's decoder of field sections, with no dynamic table: a section
-/// that refers to one, or breaks QPACK, throws QPACK_DECOMPRESSION_FAILED,
-/// which ends the connection.
+/// QPACK's encoder of field sections. With no dynamic table, as it begins,
+/// each field is indexed where the static table has it whole, its name
+/// referred to where the table has that, else a literal. Once the
+/// decoder's settings allow a dynamic table (`useDynamicTable`), the
+/// fields it has not are inserted, by instructions for the encoder stream
+/// (`takeInstructions`), and referred to once the decoder says it has them
+/// (`receive(instructions:)`), so that no section waits for an insert.
+/// Names are sent as they are: HTTP/3's must be in lower case.
+///
+/// ```sable
+/// var encoder = QpackEncoder()
+/// var fields = HttpHeaders()
+/// fields.add(":method", "GET")
+/// fields.add(":path", "/index.html")
+/// let section = encoder.encode(fields)
+/// // RFC 9204 B.1's :path, after :method GET, the table's entry 17.
+/// assert(section[0..<3].toArray() == [0x00, 0x00, 0xD1])
+/// var decoder = QpackDecoder()
+/// assert(try! decoder.decode(section) == fields)
+/// ```
+public struct QpackEncoder: Sendable {
+    var table: QpackTable = QpackTable()
+
+    /// The decoder's SETTINGS_QPACK_MAX_TABLE_CAPACITY, which the
+    /// Required Insert Count is encoded by.
+    var maxTableCapacity: Int = 0
+
+    /// How many entries the decoder has told it has.
+    var knownReceived: Int = 0
+
+    /// The sections that refer to the dynamic table and are not yet
+    /// acknowledged: the stream, the Required Insert Count, and the
+    /// least absolute index referred to, which may not be evicted.
+    var outstanding: (Int, Int, Int)[>..] = []
+
+    /// The encoder stream's instructions not yet taken.
+    var instructions: U8[>..] = []
+
+    /// The decoder stream's bytes of an instruction not yet whole.
+    var partial: U8[>..] = []
+
+    public init() { }
+
+    /// The dynamic table used, of the capacity, at most what the decoder
+    /// allows ('maximum', its SETTINGS_QPACK_MAX_TABLE_CAPACITY).
+    public mutating fn useDynamicTable(capacity: Int, maximum: Int) {
+        let size = capacity < maximum ? capacity : maximum
+        maxTableCapacity = maximum
+        if size <= 0 {
+            return
+        }
+
+        table.capacity = size
+        hpackAppendInteger(&instructions, size, bits: 5, first: 0x20)
+    }
+
+    /// The instructions for the encoder stream since the last taken.
+    public mutating fn takeInstructions() -> U8[>..] {
+        let taken = instructions
+        instructions = []
+        return taken
+    }
+
+    /// The decoder stream's bytes (RFC 9204 §4.4): sections acknowledged,
+    /// streams cancelled, inserts counted. An instruction cut short waits
+    /// for the rest; one that is not right throws
+    /// QPACK_DECODER_STREAM_ERROR.
+    public mutating fn receive(instructions bytes: U8[:]) throws(HttpError) {
+        partial.append(contentsOf: bytes)
+        var at = 0
+        do {
+            while at < partial.count {
+                let b = partial[at]
+                var next = at
+                if (b & 0x80) != 0 {
+                    guard let stream = try qpackInteger(partial, &next, 7) else {
+                        break
+                    }
+
+                    var found = -1
+                    for i in 0..<outstanding.count {
+                        if outstanding[i].0 == stream {
+                            found = i
+                            break
+                        }
+                    }
+
+                    if found < 0 {
+                        throw qpackError("a section of stream \(stream) acknowledged that is not outstanding")
+                    }
+
+                    if outstanding[found].1 > knownReceived {
+                        knownReceived = outstanding[found].1
+                    }
+
+                    _ = outstanding.remove(at: found)
+                } else if (b & 0x40) != 0 {
+                    guard let stream = try qpackInteger(partial, &next, 6) else {
+                        break
+                    }
+
+                    var kept: (Int, Int, Int)[>..] = []
+                    for entry in outstanding {
+                        if entry.0 != stream {
+                            kept.append(entry)
+                        }
+                    }
+
+                    outstanding = kept
+                } else {
+                    guard let increment = try qpackInteger(partial, &next, 6) else {
+                        break
+                    }
+
+                    if increment == 0 || knownReceived + increment > table.inserted {
+                        throw qpackError("an Insert Count Increment of \(increment) past the entries inserted")
+                    }
+
+                    knownReceived += increment
+                }
+
+                at = next
+            }
+        } catch {
+            if case .Http3(_, let why) = error {
+                throw HttpError.Http3(.qpackDecoderStreamError, why)
+            }
+
+            throw error
+        }
+
+        if at > 0 {
+            partial = partial[at..<partial.count].toArray()
+        }
+    }
+
+    /// The fields as a field section of the stream's: a line each, referring
+    /// to the entries of the dynamic table the decoder has, and those it has
+    /// not inserted for the sections after.
+    public mutating fn encode(_ fields: HttpHeaders, stream: Int = 0) -> U8[>..] {
+        let base = knownReceived
+        var lines: U8[>..] = []
+        var least = Int.max
+        var largest = -1
+        var inserts: HttpField[>..] = []
+        for field in fields {
+            let (whole, name) = qpackStaticIndex(field.name, field.value)
+            if whole >= 0 {
+                // Indexed field line, of the static table.
+                hpackAppendInteger(&lines, whole, bits: 6, first: 0xC0)
+                continue
+            }
+
+            let sensitive = field.name == "authorization" || field.name == "cookie" || field.name == "set-cookie" || field.name == "proxy-authorization"
+            let (dynamicWhole, dynamicName) = table.capacity > 0 ? table.find(field.name, field.value, below: base) : (-1, -1)
+            if dynamicWhole >= 0 && !sensitive {
+                // Indexed field line, of the dynamic table, relative to the
+                // base.
+                hpackAppendInteger(&lines, base - 1 - dynamicWhole, bits: 6, first: 0x80)
+                least = dynamicWhole < least ? dynamicWhole : least
+                largest = dynamicWhole > largest ? dynamicWhole : largest
+                continue
+            }
+
+            if !sensitive && table.capacity > 0 && QpackTable.entrySize(field.name, field.value) * 4 <= table.capacity && table.find(field.name, field.value, below: Int.max).0 < 0 {
+                inserts.append(field)
+            }
+
+            // What a proxy must not compress is marked so (the N bit).
+            if name >= 0 {
+                // Literal field line with a name reference, of the static
+                // table.
+                hpackAppendInteger(&lines, name, bits: 4, first: sensitive ? 0x70 : 0x50)
+            } else if dynamicName >= 0 {
+                // Of the dynamic table.
+                hpackAppendInteger(&lines, base - 1 - dynamicName, bits: 4, first: sensitive ? 0x60 : 0x40)
+                least = dynamicName < least ? dynamicName : least
+                largest = dynamicName > largest ? dynamicName : largest
+            } else {
+                // Literal field line with a literal name: its length has a
+                // 3-bit prefix, after the Huffman bit.
+                qpackAppendString(&lines, field.name, bits: 3, first: sensitive ? 0x30 : 0x20)
+            }
+
+            qpackAppendString(&lines, field.value, bits: 7, first: 0x00)
+        }
+
+        var section: U8[>..] = []
+        if largest < 0 {
+            section = [0x00, 0x00]
+        } else {
+            // Required Insert Count, encoded (RFC 9204 §4.5.1.1), and the
+            // base after it, never below it.
+            let needed = largest + 1
+            hpackAppendInteger(&section, needed % (2 * (maxTableCapacity / 32)) + 1, bits: 8, first: 0x00)
+            hpackAppendInteger(&section, base - needed, bits: 7, first: 0x00)
+            outstanding.append((stream, needed, least))
+        }
+
+        section.append(contentsOf: lines)
+        for field in inserts {
+            insert(field.name, field.value)
+        }
+
+        return section
+    }
+
+    /// The field inserted in the dynamic table, if room can be made for it
+    /// with no entry evicted that the decoder may not have or a section
+    /// outstanding refers to: an instruction of the encoder stream.
+    mutating fn insert(_ name: String, _ value: String) {
+        var keep = knownReceived
+        for (_, _, least) in outstanding {
+            keep = least < keep ? least : keep
+        }
+
+        if !table.evict(to: table.capacity - QpackTable.entrySize(name, value), keeping: keep) {
+            return
+        }
+
+        let (_, staticName) = qpackStaticIndex(name, value)
+        if staticName >= 0 {
+            // Insert with a name reference, of the static table.
+            hpackAppendInteger(&instructions, staticName, bits: 6, first: 0xC0)
+        } else {
+            // Insert with a literal name.
+            qpackAppendString(&instructions, name, bits: 5, first: 0x40)
+        }
+
+        qpackAppendString(&instructions, value, bits: 7, first: 0x00)
+        table.insert(name, value)
+    }
+}
+
+/// QPACK's decoder of field sections: the static table's, and a dynamic
+/// table of the capacity at most that this end's settings allow
+/// (SETTINGS_QPACK_MAX_TABLE_CAPACITY), built by the encoder stream's
+/// instructions (`receive(instructions:)`). A section that needs entries
+/// not yet inserted waits (`requiredInsertCount`, `insertCount`); one that
+/// breaks QPACK throws QPACK_DECOMPRESSION_FAILED, which ends the
+/// connection. What the encoder is told back, for the decoder stream,
+/// is in `takeInstructions`.
 ///
 /// ```sable
 /// // RFC 9204 B.1: :path /index.html, its name the static table's 1.
 /// let section: U8[>..] = [0x00, 0x00, 0x51, 0x0B, 0x2F, 0x69, 0x6E, 0x64, 0x65, 0x78, 0x2E, 0x68, 0x74, 0x6D, 0x6C]
-/// let fields = try! QpackDecoder().decode(section)
+/// var decoder = QpackDecoder()
+/// let fields = try! decoder.decode(section)
 /// assert(fields[":path"] == "/index.html" && fields.count == 1)
 /// ```
 public struct QpackDecoder: Sendable {
@@ -108,127 +445,304 @@ public struct QpackDecoder: Sendable {
     /// §4.2.2 does: what this end's SETTINGS_MAX_FIELD_SECTION_SIZE says.
     public var maxFieldSectionSize: Int
 
-    public init(maxFieldSectionSize: Int = 262144) {
+    /// The largest dynamic table the encoder may use: what this end's
+    /// SETTINGS_QPACK_MAX_TABLE_CAPACITY says.
+    public let maxTableCapacity: Int
+
+    var table: QpackTable = QpackTable()
+
+    /// How many inserts the encoder has been told of.
+    var acknowledged: Int = 0
+
+    /// The decoder stream's instructions not yet taken, but the Insert
+    /// Count Increment, which is counted as they are taken.
+    var instructions: U8[>..] = []
+
+    /// The encoder stream's bytes of an instruction not yet whole.
+    var partial: U8[>..] = []
+
+    public init(maxFieldSectionSize: Int = 262144, maxTableCapacity: Int = 0) {
         tree = hpackHuffmanTree()
         self.maxFieldSectionSize = maxFieldSectionSize
+        self.maxTableCapacity = maxTableCapacity
     }
 
-    /// The fields of the section, in order.
-    public fn decode(_ section: U8[:]) throws(HttpError) -> HttpHeaders {
+    /// How many entries were inserted in the dynamic table.
+    public var insertCount: Int => table.inserted
+
+    /// The encoder stream's bytes (RFC 9204 §4.3): the table's capacity
+    /// set, and entries inserted. An instruction cut short waits for the
+    /// rest; one that is not right throws QPACK_ENCODER_STREAM_ERROR.
+    public mutating fn receive(instructions bytes: U8[:]) throws(HttpError) {
+        partial.append(contentsOf: bytes)
         var at = 0
-        if section.count < 2 {
+        do {
+            while at < partial.count {
+                let b = partial[at]
+                var next = at
+                var name = ""
+                var value = ""
+                if (b & 0x80) != 0 {
+                    // Insert with a name reference.
+                    guard let index = try qpackInteger(partial, &next, 6), let got = try qpackString(partial, &next, 7, tree) else {
+                        break
+                    }
+
+                    if (b & 0x40) != 0 {
+                        if index >= qpackStaticNames.count {
+                            throw qpackError("index \(index) is not in the static table")
+                        }
+
+                        name = qpackStaticNames[index]
+                    } else {
+                        let absolute = table.inserted - 1 - index
+                        if !table.has(absolute) {
+                            throw qpackError("an insert refers to entry \(absolute), which the table has not")
+                        }
+
+                        name = table.names[absolute - table.dropped]
+                    }
+
+                    value = got
+                } else if (b & 0x40) != 0 {
+                    // Insert with a literal name.
+                    guard let named = try qpackString(partial, &next, 5, tree), let got = try qpackString(partial, &next, 7, tree) else {
+                        break
+                    }
+
+                    name = named
+                    value = got
+                } else if (b & 0x20) != 0 {
+                    guard let capacity = try qpackInteger(partial, &next, 5) else {
+                        break
+                    }
+
+                    if capacity > maxTableCapacity {
+                        throw qpackError("a capacity of \(capacity), past the \(maxTableCapacity) allowed")
+                    }
+
+                    _ = table.evict(to: capacity)
+                    table.capacity = capacity
+                    at = next
+                    continue
+                } else {
+                    // Duplicate.
+                    guard let index = try qpackInteger(partial, &next, 5) else {
+                        break
+                    }
+
+                    let absolute = table.inserted - 1 - index
+                    if !table.has(absolute) {
+                        throw qpackError("a duplicate of entry \(absolute), which the table has not")
+                    }
+
+                    name = table.names[absolute - table.dropped]
+                    value = table.values[absolute - table.dropped]
+                }
+
+                let size = QpackTable.entrySize(name, value)
+                if size > table.capacity {
+                    throw qpackError("an entry of \(size) bytes in a table of \(table.capacity)")
+                }
+
+                _ = table.evict(to: table.capacity - size)
+                table.insert(name, value)
+                at = next
+            }
+        } catch {
+            if case .Http3(_, let why) = error {
+                throw HttpError.Http3(.qpackEncoderStreamError, why)
+            }
+
+            throw error
+        }
+
+        if at > 0 {
+            partial = partial[at..<partial.count].toArray()
+        }
+    }
+
+    /// The instructions for the decoder stream since the last taken: the
+    /// sections decoded and streams cancelled, then how many entries were
+    /// inserted since the encoder was told.
+    public mutating fn takeInstructions() -> U8[>..] {
+        var taken = instructions
+        instructions = []
+        if table.inserted > acknowledged {
+            hpackAppendInteger(&taken, table.inserted - acknowledged, bits: 6, first: 0x00)
+            acknowledged = table.inserted
+        }
+
+        return taken
+    }
+
+    /// The stream's sections given up before they were decoded: the
+    /// encoder told, so that it may let go of what they refer to.
+    public mutating fn cancel(stream: Int) {
+        if maxTableCapacity > 0 {
+            hpackAppendInteger(&instructions, stream, bits: 6, first: 0x40)
+        }
+    }
+
+    /// How many entries the section needs inserted before it can be
+    /// decoded (RFC 9204 §4.5.1.1).
+    public fn requiredInsertCount(_ section: U8[:]) throws(HttpError) -> Int {
+        var at = 0
+        guard let encoded = try qpackInteger(section, &at, 8) else {
             throw qpackError("a field section is cut short")
         }
 
-        let requiredInsertCount = try integer(section, &at, 8)
-        if requiredInsertCount != 0 {
-            throw qpackError("a field section refers to a dynamic table, which this end does not keep")
+        if encoded == 0 {
+            return 0
         }
 
+        let maxEntries = maxTableCapacity / 32
+        let fullRange = 2 * maxEntries
+        if encoded > fullRange {
+            throw qpackError("a field section refers to more of the dynamic table than it may have")
+        }
+
+        let maxValue = table.inserted + maxEntries
+        var needed = maxValue / fullRange * fullRange + encoded - 1
+        if needed > maxValue {
+            if needed <= fullRange {
+                throw qpackError("a Required Insert Count that is not one")
+            }
+
+            needed -= fullRange
+        }
+
+        if needed == 0 {
+            throw qpackError("a Required Insert Count that is not one")
+        }
+
+        return needed
+    }
+
+    /// The fields of the stream's section, in order, the entries it
+    /// refers to inserted (`requiredInsertCount`): the encoder told,
+    /// where it refers to the dynamic table.
+    public mutating fn decode(_ section: U8[:], stream: Int = 0) throws(HttpError) -> HttpHeaders {
+        let needed = try requiredInsertCount(section)
+        if needed > table.inserted {
+            throw qpackError("a field section refers to entries not yet inserted")
+        }
+
+        var at = 0
+        _ = try qpackInteger(section, &at, 8)
         if at >= section.count {
             throw qpackError("a field section is cut short")
         }
 
-        _ = try integer(section, &at, 7)
+        let negative = (section[at] & 0x80) != 0
+        let delta = try qpackInteger(section, &at, 7)!
+        let base = negative ? needed - delta - 1 : needed + delta
+        if base < 0 {
+            throw qpackError("a field section's base is below 0")
+        }
+
         var fields = HttpHeaders()
         var size = 0
+        var largest = -1
         while at < section.count {
             let b = section[at]
             var name = ""
-            var value = ""
+            var value: String? = none
+            var dynamic = true
+            var whole = false
+            var absolute = 0
             if (b & 0x80) != 0 {
-                if (b & 0x40) == 0 {
-                    throw qpackError("a field refers to the dynamic table")
+                // Indexed field line.
+                let index = try line(section, &at, 6)
+                whole = true
+                if (b & 0x40) != 0 {
+                    let entry = try staticEntry(index)
+                    name = entry.0
+                    value = entry.1
+                    dynamic = false
+                } else {
+                    absolute = base - 1 - index
                 }
-
-                let index = try integer(section, &at, 6)
-                if index >= qpackStaticNames.count {
-                    throw qpackError("index \(index) is not in the static table")
-                }
-
-                name = qpackStaticNames[index]
-                value = qpackStaticValues[index]
             } else if (b & 0x40) != 0 {
-                if (b & 0x10) == 0 {
-                    throw qpackError("a field's name refers to the dynamic table")
+                // Literal field line with a name reference.
+                let index = try line(section, &at, 4)
+                if (b & 0x10) != 0 {
+                    name = try staticEntry(index).0
+                    dynamic = false
+                } else {
+                    absolute = base - 1 - index
                 }
-
-                let index = try integer(section, &at, 4)
-                if index >= qpackStaticNames.count {
-                    throw qpackError("index \(index) is not in the static table")
-                }
-
-                name = qpackStaticNames[index]
-                value = try string(section, &at, 7)
             } else if (b & 0x20) != 0 {
-                name = try string(section, &at, 3)
-                value = try string(section, &at, 7)
+                // Literal field line with a literal name.
+                name = try text(section, &at, 3)
+                dynamic = false
+            } else if (b & 0x10) != 0 {
+                // Indexed field line with a post-base index.
+                absolute = base + (try line(section, &at, 4))
+                whole = true
             } else {
-                throw qpackError("a field refers to the dynamic table after the base")
+                // Literal field line with a post-base name reference.
+                absolute = base + (try line(section, &at, 3))
             }
 
-            fields.add(name, value)
-            size += name.utf8Count + value.utf8Count + 32
+            if dynamic {
+                if absolute < 0 || absolute >= needed || !table.has(absolute) {
+                    throw qpackError("a field refers to dynamic entry \(absolute), which it may not")
+                }
+
+                largest = absolute > largest ? absolute : largest
+                name = table.names[absolute - table.dropped]
+                if whole {
+                    value = table.values[absolute - table.dropped]
+                }
+            }
+
+            if value == none {
+                value = try text(section, &at, 7)
+            }
+
+            fields.add(name, value!)
+            size += name.utf8Count + value!.utf8Count + 32
             if size > maxFieldSectionSize {
                 throw HttpError.Http3(.excessiveLoad, "the header fields are longer than \(maxFieldSectionSize) bytes")
+            }
+        }
+
+        if needed > 0 {
+            if largest + 1 != needed {
+                throw qpackError("a Required Insert Count of \(needed) past the entries the section refers to")
+            }
+
+            hpackAppendInteger(&instructions, stream, bits: 7, first: 0x80)
+            if needed > acknowledged {
+                acknowledged = needed
             }
         }
 
         return fields
     }
 
-    /// An integer of the prefix of so many bits (RFC 7541 §5.1).
-    fn integer(_ section: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) -> Int {
-        let limit = (1 << bits) - 1
-        var value = Int(section[at]) & limit
-        at += 1
-        if value < limit {
-            return value
+    fn line(_ section: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) -> Int {
+        guard let value = try qpackInteger(section, &at, bits) else {
+            throw qpackError("an integer is cut short")
         }
 
-        var shift = 0
-        while true {
-            if at >= section.count {
-                throw qpackError("an integer is cut short")
-            }
-
-            let b = Int(section[at])
-            at += 1
-            if shift > 49 {
-                throw qpackError("an integer is too large")
-            }
-
-            value += (b & 127) << shift
-            shift += 7
-            if (b & 128) == 0 {
-                return value
-            }
-        }
+        return value
     }
 
-    /// A string whose length has a prefix of so many bits, the Huffman bit
-    /// just above them.
-    fn string(_ section: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) -> String {
-        if at >= section.count {
+    fn text(_ section: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) -> String {
+        guard let value = try qpackString(section, &at, bits, tree) else {
             throw qpackError("a string is cut short")
         }
 
-        let huffman = (Int(section[at]) & (1 << bits)) != 0
-        let length = try integer(section, &at, bits)
-        if length > section.count - at {
-            throw qpackError("a string is cut short")
+        return value
+    }
+
+    fn staticEntry(_ index: Int) throws(HttpError) -> (String, String) {
+        if index >= qpackStaticNames.count {
+            throw qpackError("index \(index) is not in the static table")
         }
 
-        let raw = section[at..<at + length]
-        at += length
-        if huffman {
-            do {
-                return String.fromUtf8Lossy(try Hpack.huffmanDecode(raw, tree))
-            } catch {
-                throw qpackError("a Huffman-coded string is not one")
-            }
-        }
-
-        return String.fromUtf8Lossy(raw)
+        return (qpackStaticNames[index], qpackStaticValues[index])
     }
 }

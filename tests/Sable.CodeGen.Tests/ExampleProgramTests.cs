@@ -167,6 +167,22 @@ public sealed class ExampleProgramTests {
     public void TheEchoServerTalksToItself() =>
         Assert.Equal("hello\n100 of 100 heard themselves\nechoed 995 bytes\n", Run("05-echo-server.sb"));
 
+    [Fact]
+    public void TheTodoApiAnswersItsOwnRequests() =>
+        Assert.Equal(
+            """
+            201 {"id":1,"title":"write the server","done":false}
+            201 {"id":2,"title":"route the requests","done":false}
+            400 {"title":"Bad Request","status":400,"detail":"a todo has a title"}
+            200 {"id":1,"title":"write the server","done":true}
+            200 [{"id":1,"title":"write the server","done":true},{"id":2,"title":"route the requests","done":false}]
+            404 {"title":"Not Found","status":404,"detail":"there is no todo 7"}
+            405 {"title":"Method Not Allowed","status":405}
+
+            """,
+            Run("09-todo-api.sb")
+        );
+
     /// <summary>Run with no pool, for the service: which of its workers serves which request depends on how they interleave.</summary>
     static string Run(string example, IReadOnlyDictionary<string, string>? environment = null) =>
         AssertAgree(File.ReadAllText(Path.Combine(Root, "examples", example)), stepLimit: 50_000_000, environment: environment).Stdout;

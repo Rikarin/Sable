@@ -1,0 +1,384 @@
+module ApplicationTests
+
+// Sable.Web's applications: middleware, binding, results, groups and
+// filters, forms, services, and an application served over loopback.
+// Tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Testing
+import Sable.Validation
+import Sable.Web
+import Sable.Web.Server
+
+@derive(Serializable, Equatable, Debug)
+struct Todo: Sendable {
+    var id: Int
+    var title: String
+    var done: Bool
+}
+
+@derive(Serializable)
+struct NewTodo {
+    var title: String
+}
+
+/// The todos a test's application keeps.
+@immutable
+final class TodoStore {
+    let todos: Mutex<Todo[>..]> = Mutex([])
+
+    init() { }
+
+    fn add(_ title: String) -> Todo {
+        return todos.withLock { all in
+            let todo = Todo(id: all.count + 1, title: title, done: false)
+            all.append(todo)
+            return todo
+        }
+    }
+
+    fn find(_ id: Int) -> Todo? {
+        return todos.withLock { all in
+            for todo in all {
+                if todo.id == id {
+                    return todo
+                }
+            }
+
+            return none
+        }
+    }
+}
+
+fn request(_ method: HttpMethod, _ target: String, json: String? = none, headers: HttpHeaders = HttpHeaders()) -> HttpServerRequest {
+    var fields = headers
+    if let text = json {
+        fields.add("Content-Type", "application/json")
+        return HttpServerRequest(method, target, headers: fields, body: HttpBody(text: text))
+    }
+
+    return HttpServerRequest(method, target, headers: fields)
+}
+
+fn todoApp(_ store: TodoStore) -> WebApplication {
+    let app = WebApplication()
+    let todos = app.group("/todos")
+    todos.get("/") { () in
+        JsonBody(store.todos.withLock { $0 })
+    }
+
+    todos.get("/{id:int}") { (id: RouteValue<Int>) -> Results<JsonBody<Todo>, ProblemDetails> in
+        guard let todo = store.find(id.value) else {
+            return .Second(TypedResults.notFound("no todo \(id.value)"))
+        }
+
+        return .First(JsonBody(todo))
+    }.named("todo")
+
+    todos.post("/") { (body: JsonBody<NewTodo>, context: RequestContext) -> HttpResponse in
+        let todo = store.add(body.value.title)
+        return TypedResults.created(context.url(name: "todo", ["id": "\(todo.id)"]) ?? "", JsonBody(todo))
+    }
+
+    return app
+}
+
+@test
+fn aTodoApiAnswersAsItsRoutesSay() async throws {
+    let app = todoApp(TodoStore())
+    let created = await app.handle(request(.post, "/todos", json: "{\"title\":\"write tests\"}"))
+    expect(created.status == .created && created.headers["Location"] == "/todos/1")
+    expect(try await created.body.json(Todo.self) == Todo(id: 1, title: "write tests", done: false))
+    let found = await app.handle(request(.get, "/todos/1"))
+    expect(try await found.body.json(Todo.self).title == "write tests")
+    let all = await app.handle(request(.get, "/todos"))
+    expect(try await all.body.text() == "[{\"id\":1,\"title\":\"write tests\",\"done\":false}]")
+    let missing = await app.handle(request(.get, "/todos/9"))
+    expect(missing.status == .notFound && missing.contentType == "application/problem+json")
+    expect(try await missing.body.text() == "{\"title\":\"Not Found\",\"status\":404,\"detail\":\"no todo 9\"}")
+}
+
+@test
+fn aBodyThatCannotBeBoundIsAProblem() async throws {
+    let app = todoApp(TodoStore())
+    let broken = await app.handle(request(.post, "/todos", json: "{\"name\":1}"))
+    expect(broken.status == .badRequest && broken.contentType == "application/problem+json")
+    let plain = await app.handle(HttpServerRequest(.post, "/todos", headers: HttpHeaders([HttpField("Content-Type", "text/plain")]), body: HttpBody(text: "x")))
+    expect(plain.status == .unsupportedMediaType)
+    let notJson = await app.handle(request(.get, "/todos/1", headers: HttpHeaders([HttpField("Accept", "text/html")])))
+    expect(notJson.status == .notFound)
+}
+
+@test
+fn middlewareRunsInOrderAndMayAnswerItself() async throws {
+    let app = WebApplication()
+    let order = Mutex<String[>..]>([])
+    app.use { context, next in
+        order.withLock { $0.append("first") }
+        var response = try await next.run(context)
+        response.headers.add("X-First", "1")
+        return response
+    }
+
+    app.use { context, next in
+        order.withLock { $0.append("second \(context.endpoint?.template.text ?? "none")") }
+        if context.header("X-Block") != none {
+            return try HttpStatus.forbidden.response(in: context)
+        }
+
+        context.responseHeaders.add("X-Second", "2")
+        return try await next.run(context)
+    }
+
+    app.get("/x") { () in "x" }
+    let response = await app.handle(request(.get, "/x"))
+    expect(response.headers["X-First"] == "1" && response.headers["X-Second"] == "2")
+    expect(order.withLock { $0 } == ["first", "second /x"])
+    let blocked = await app.handle(request(.get, "/x", headers: HttpHeaders([HttpField("X-Block", "1")])))
+    expect(blocked.status == .forbidden && blocked.headers["X-First"] == "1")
+}
+
+@test
+fn filtersOfGroupsRunBeforeAnEndpointsOwn() async throws {
+    let app = WebApplication()
+    let api = app.group("/api").with("area", "api")
+    api.filter { context, next in
+        var response = try await next.run(context)
+        response.headers.add("X-Trail", "group")
+        return response
+    }
+
+    api.get("/x") { (context: RequestContext) in context.endpoint!.metadata["area"] ?? "" }.filter { context, next in
+        var response = try await next.run(context)
+        response.headers.add("X-Trail", "endpoint")
+        return response
+    }.with("area", "own")
+
+    let response = await app.handle(request(.get, "/api/x"))
+    expect(try await response.body.text() == "own")
+    expect(response.headers.values(for: "X-Trail") == ["endpoint", "group"])
+}
+
+@test
+fn extractorsBindTheRequestsParts() async throws {
+    let app = WebApplication()
+    app.get("/a/{x:int}/{y}") { (path: RouteValues<Int, String>, query: Query, headers: HttpHeaders) in
+        "\(path.first + 1) \(path.second) \(query["q"] ?? "") \(headers["X-H"] ?? "")"
+    }
+
+    app.post("/b") { (body: Body, token: CancellationToken) in "\(body.text) \(token.isCancellationRequested)" }
+    app.get("/c") { (request: HttpServerRequest) in request.target }
+    app.get("/d/{n}") { (n: RouteValue<Int>) in "\(n.value)" }
+    let response = await app.handle(request(.get, "/a/41/b%20c?q=z", headers: HttpHeaders([HttpField("X-H", "h")])))
+    expect(try await response.body.text() == "42 b c z h")
+    let posted = await app.handle(HttpServerRequest(.post, "/b", body: HttpBody(text: "sent")))
+    expect(try await posted.body.text() == "sent false")
+    expect(try await (await app.handle(request(.get, "/c?k"))).body.text() == "/c?k")
+    let wrong = await app.handle(request(.get, "/d/x"))
+    expect(wrong.status == .badRequest)
+    expect(try await wrong.body.text() == "{\"title\":\"Bad Request\",\"status\":400,\"detail\":\"the route value 'n' is not valid: x\"}")
+}
+
+@test
+fn aHandlerThatThrowsIsAnswered500WithNothingOfWhy() async {
+    let app = WebApplication()
+    app.get("/fail") { () -> String in
+        throw IoError.InvalidData(what: "secret")
+    }
+
+    let response = await app.handle(request(.get, "/fail"))
+    expect(response.status == .internalServerError)
+    expect(!(try! await response.body.text()).contains("secret"))
+}
+
+@test
+fn anAmbiguousOrBrokenRouteIsReportedAtStart() async {
+    let app = WebApplication()
+    app.get("/a/{x}") { () in "1" }
+    app.get("/a/{y}") { () in "2" }
+    expectThrows(RouteError.Ambiguous("/a/{x}", "/a/{y}")) { _ = try app.routes() }
+    expect((await app.handle(request(.get, "/a/1"))).status == .internalServerError)
+    let broken = WebApplication()
+    broken.get("/{x") { () in "1" }
+    expect((try? broken.routes()) == none)
+    expect((try? await broken.run()) == none)
+}
+
+@test
+fn eachRequestHasAScopeOfTheServices() async throws {
+    var services = ServiceCollection()
+    services.addSingleton(TodoStore.self, value: TodoStore())
+    let provider = try services.build()
+    let app = WebApplication(services: provider)
+    app.post("/todos") { (store: Service<TodoStore>, body: JsonBody<NewTodo>) in JsonBody(store.value.add(body.value.title)) }
+    app.get("/missing") { (context: RequestContext) in try context.service(String.self) }
+    let response = await app.handle(request(.post, "/todos", json: "{\"title\":\"a\"}"))
+    expect(try await response.body.json(Todo.self).id == 1)
+    expect((await app.handle(request(.get, "/missing"))).status == .badRequest)
+    let bare = WebApplication()
+    bare.get("/s") { (store: Service<TodoStore>) in
+        "\(store.value.todos.withLock { $0.count })"
+    }
+
+    expect((await bare.handle(request(.get, "/s"))).status == .badRequest)
+}
+
+@test
+fn formsAreReadUrlencodedAndMultipart() async throws {
+    let app = WebApplication()
+    app.post("/form") { (form: FormData) in
+        let file = form.file("upload")
+        return "\(form["a"] ?? "") \(form["b"] ?? "") \(file?.fileName ?? "") \(String.fromUtf8Lossy(file?.bytes ?? []))"
+    }
+
+    let encoded = HttpServerRequest(.post, "/form", headers: HttpHeaders([HttpField("Content-Type", "application/x-www-form-urlencoded")]), body: HttpBody(text: "a=1&b=x+y"))
+    expect(try await (await app.handle(encoded)).body.text() == "1 x y  ")
+    let body = "preamble\r\n--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nfirst\r\n--XyZ\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\nline one\r\nline two\r\n--XyZ--\r\nepilogue"
+    let multipart = HttpServerRequest(.post, "/form", headers: HttpHeaders([HttpField("Content-Type", "multipart/form-data; boundary=XyZ")]), body: HttpBody(text: body))
+    expect(try await (await app.handle(multipart)).body.text() == "first  notes.txt line one\r\nline two")
+    let other = HttpServerRequest(.post, "/form", headers: HttpHeaders([HttpField("Content-Type", "text/plain")]), body: HttpBody(text: "x"))
+    expect((await app.handle(other)).status == .unsupportedMediaType)
+}
+
+/// A reader that gives its bytes a few at a time, as a slow client sends.
+final class Trickle: AsyncReader {
+    let bytes: U8[>..]
+    var at: Int = 0
+
+    init(_ text: String) {
+        bytes = text.utf8Bytes()
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        let end = at + 3 < bytes.count ? at + 3 : bytes.count
+        let most = end - at < count ? end : at + count
+        let taken = bytes[at..<most].toArray()
+        at = most
+        return taken
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let got = try await read(upTo: bytes.count)
+        bytes[0..<got.count] = got
+        return got.count
+    }
+}
+
+@test
+fn aMultipartBodyIsReadAsItComesInPieces() async throws {
+    let text = "--b\r\nContent-Disposition: form-data; name=\"one\"\r\n\r\n0123456789\r\n--b\r\nContent-Disposition: form-data; name=\"two\"\r\n\r\n\r\n--bx\r\n--b--"
+    let reader = MultipartReader(Trickle(text), boundary: "b")
+    let first = try await reader.nextPart()!
+    expect(first.name == "one")
+    // The next part reads past what is left of this one.
+    let second = try await reader.nextPart()!
+    expect(second.name == "two" && try await second.bytes() == "\r\n--bx".utf8Bytes())
+    expect(try await reader.nextPart()?.headers == none)
+}
+
+@test(arguments: [
+    "no boundary at all",
+    "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nnever ends",
+    "--b\r\nBroken header\r\n\r\nx\r\n--b--",
+])
+fn aBrokenMultipartBodyThrows(_ text: String) async {
+    let reader = MultipartReader(HttpBody(text: text), boundary: "b")
+    await expectThrows {
+        while let part = try await reader.nextPart() {
+            _ = try await part.bytes()
+        }
+    }
+}
+
+@test
+fn partsPastTheLimitsThrow() async {
+    var options = FormOptions()
+    options.maxParts = 1
+    let reader = MultipartReader(HttpBody(text: "--b\r\n\r\nx\r\n--b\r\n\r\ny\r\n--b--"), boundary: "b", options: options)
+    await expectThrows {
+        while let _ = try await reader.nextPart() { }
+    }
+
+    options = FormOptions()
+    options.maxFileSize = 2
+    let limited = options
+    let app = WebApplication()
+    app.post("/f") { (context: RequestContext) in "\((try await context.form(limited)).files.count)" }
+    let upload = HttpServerRequest(.post, "/f", headers: HttpHeaders([HttpField("Content-Type", "multipart/form-data; boundary=b")]), body: HttpBody(text: "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\nabc\r\n--b--"))
+    expect((await app.handle(upload)).status == .badRequest)
+}
+
+@test
+fn jsonIsSentOnlyToAClientThatTakesIt() async throws {
+    let app = WebApplication()
+    app.get("/n") { () in JsonBody(7) }
+    let refused = await app.handle(request(.get, "/n", headers: HttpHeaders([HttpField("Accept", "text/html")])))
+    expect(refused.status == .notAcceptable)
+    let taken = await app.handle(request(.get, "/n", headers: HttpHeaders([HttpField("Accept", "*/*;q=0.1")])))
+    expect(try await taken.body.text() == "7")
+}
+
+@test
+fn typedResultsAnswerWithTheirStatuses() async throws {
+    let context = RequestContext(HttpServerRequest(.get, "/"))
+    expect(try TypedResults.noContent().response(in: context).status == .noContent)
+    expect(try TypedResults.badRequest("b").response(in: context).status == .badRequest)
+    expect(try TypedResults.conflict().response(in: context).status == .conflict)
+    expect(try TypedResults.problem(.tooManyRequests, detail: "slow").response(in: context).status == .tooManyRequests)
+    expect(try TypedResults.redirect("/x", permanent: true).response(in: context).status == .movedPermanently)
+    let typed = try TypedResults.text("<p>", contentType: "text/html").response(in: context)
+    expect(typed.contentType == "text/html")
+    expect(try TypedResults.bytes([1, 2]).response(in: context).body.length == 2)
+    expect(try TypedResults.ok(3).response(in: context).status == .ok)
+    let three: Results3<String, HttpStatus, JsonBody<Int>> = .Third(JsonBody(1))
+    expect(try three.response(in: context).contentType == "application/json")
+    let first: Results3<String, HttpStatus, JsonBody<Int>> = .First("a")
+    expect(try first.response(in: context).status == .ok)
+    let second: Results3<String, HttpStatus, JsonBody<Int>> = .Second(.accepted)
+    expect(try second.response(in: context).status == .accepted)
+    let messages: String[>..] = ["Too short."]
+    let problem = ProblemDetails(status: 422, errors: ["name": messages])
+    let unprocessable = try problem.response(in: context)
+    expect(unprocessable.status == HttpStatus.unprocessableContent)
+    expect(try await unprocessable.body.text() == "{\"status\":422,\"errors\":{\"name\":[\"Too short.\"]}}")
+    expect(try ProblemDetails().response(in: context).status == .internalServerError)
+}
+
+@test
+fn anApplicationIsServedByItsHost() async throws {
+    let builder = WebApplication.builder()
+    builder.host.options.handleSignals = false
+    builder.server.endpoints = [.loopback(port: 0)]
+    builder.services.addSingleton(String.self, value: "from services")
+    let app = try await builder.build()
+    app.get("/hello/{name}") { (name: RouteValue<String>, context: RequestContext) in "hello \(name.value), \(try context.service(String.self))" }
+    let answered = Promise<String, Never>()
+    _ = app.host!.lifetime.started.register {
+        _ = Task.detached {
+            var options = HttpConnectionOptions()
+            options.useEnvironmentProxy = false
+            let connections = HttpClientHandler(options: options)
+            let text = (try? await HttpClient(connections).getText("http://127.0.0.1:\(app.ports[0])/hello/ada")) ?? "failed"
+            connections.closeConnections()
+            _ = answered.succeed(text)
+            app.stop()
+        }
+    }
+
+    try await app.run()
+    expect(await answered.value() == "hello ada, from services")
+}
+
+@test
+fn urlsOfConfigurationAreEndpoints() {
+    let endpoints = WebApplicationBuilder.endpoints("http://localhost:8080;https://*:8443;http://bad host;http://10.0.0.1")
+    expect(endpoints.count == 3)
+    expect("\(endpoints[0].address)" == "127.0.0.1:8080" && "\(endpoints[1].address)" == "[::]:8443")
+    expect("\(endpoints[2].address)" == "10.0.0.1:80")
+}

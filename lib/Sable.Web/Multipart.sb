@@ -1,0 +1,470 @@
+module Sable.Web
+
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Web.Server
+
+/// The limits a form is read within.
+///
+/// ```sable
+/// var options = FormOptions()
+/// options.maxFileSize = 1 << 20
+/// assert(options.maxParts == 100)
+/// ```
+@derive(Equatable, Debug)
+public struct FormOptions: Sendable {
+    /// The most parts (fields and files) a multipart body may have.
+    public var maxParts: Int = 100
+
+    /// The most bytes of a part's header fields.
+    public var maxPartHeadSize: Int = 16384
+
+    /// The most bytes of a field's value.
+    public var maxFieldSize: Int = 4 << 20
+
+    /// The most bytes of a file.
+    public var maxFileSize: Int = 128 << 20
+
+    public init() { }
+}
+
+/// A file of a multipart form, read whole.
+@derive(Equatable, Debug)
+public struct FormFile: Sendable {
+    /// The name of the form's field.
+    public var name: String
+
+    /// The file's name as the client gave it; not a path to trust.
+    public var fileName: String
+    public var contentType: String
+    public var bytes: U8[>..]
+}
+
+/// A form's fields and files: of `application/x-www-form-urlencoded` or
+/// `multipart/form-data`.
+///
+/// ```sable
+/// let form = FormData(fields: [QueryItem("a", "1")], files: [])
+/// assert(form["a"] == "1" && form["b"] == none && form.files.isEmpty)
+/// ```
+public struct FormData: Sendable {
+    public var fields: QueryItem[>..]
+    public var files: FormFile[>..]
+
+    public init(fields: QueryItem[:], files: FormFile[:]) {
+        self.fields = fields.toArray()
+        self.files = files.toArray()
+    }
+
+    /// The first value of the field.
+    public subscript(name: String) -> String? {
+        get {
+            for field in fields {
+                if field.name == name {
+                    return field.value
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// The first file of the field.
+    public fn file(_ name: String) -> FormFile? {
+        for file in files {
+            if file.name == name {
+                return file
+            }
+        }
+
+        return none
+    }
+
+    /// The request's form, read whole within the limits.
+    static fn read(_ request: HttpServerRequest, _ options: FormOptions) async throws(BindingError) -> FormData {
+        let type = request.headers["Content-Type"] ?? ""
+        let lower = type.asciiLowercased()
+        if lower.hasPrefix("application/x-www-form-urlencoded") {
+            var text = ""
+            do {
+                text = try await request.body.text(limit: options.maxFieldSize)
+            } catch {
+                throw BindingError.Body(error.description())
+            }
+
+            return FormData(fields: QueryItem.parse(text), files: [])
+        }
+
+        guard let boundary = MultipartReader.boundary(of: type) else {
+            throw BindingError.UnsupportedMediaType(type)
+        }
+
+        let reader = MultipartReader(request.body, boundary: boundary, options: options)
+        var fields: QueryItem[>..] = []
+        var files: FormFile[>..] = []
+        do {
+            while let part = try await reader.nextPart() {
+                if let fileName = part.fileName {
+                    let bytes = try await part.bytes(limit: options.maxFileSize)
+                    files.append(FormFile(name: part.name ?? "", fileName: fileName, contentType: part.contentType ?? "application/octet-stream", bytes: bytes))
+                } else {
+                    let bytes = try await part.bytes(limit: options.maxFieldSize)
+                    fields.append(QueryItem(part.name ?? "", String.fromUtf8Lossy(bytes)))
+                }
+            }
+        } catch {
+            throw BindingError.Body(error.description())
+        }
+
+        return FormData(fields: fields, files: files)
+    }
+}
+
+/// A part of a multipart body: its header fields, and its bytes as they
+/// are read, up to the next boundary.
+public final class MultipartPart: AsyncReader {
+    public let headers: HttpHeaders
+    let reader: MultipartReader
+
+    /// Which part of the body it is, the first 1: once the reader is past
+    /// it, it reads nothing more.
+    let number: Int
+
+    init(_ headers: HttpHeaders, _ reader: MultipartReader, _ number: Int) {
+        self.headers = headers
+        self.reader = reader
+        self.number = number
+    }
+
+    /// Its `Content-Disposition`'s parameter of the name.
+    fn disposition(_ parameter: String) -> String? {
+        guard let value = headers["Content-Disposition"] else {
+            return none
+        }
+
+        for part in value.split(';') {
+            let text = part.trimmed().toString()
+            if let equals = text.firstIndex(of: '=') {
+                if text[..<equals].toString().asciiLowercased() == parameter {
+                    var given = text[text.index(after: equals)...].toString()
+                    if given.hasPrefix("\"") && given.hasSuffix("\"") && given.utf8Count >= 2 {
+                        let bytes = given.utf8Bytes()
+                        given = String.fromUtf8Lossy(bytes[1..<bytes.count - 1])
+                    }
+
+                    return given
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The form's field it is of.
+    public var name: String? => disposition("name")
+
+    /// The file's name, if it is a file.
+    public var fileName: String? => disposition("filename")
+
+    public var contentType: String? => headers["Content-Type"]
+
+    public fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if count <= 0 || !reader.inPart || reader.parts != number {
+            return []
+        }
+
+        return try await reader.readPart(count)
+    }
+
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let got = try await read(upTo: bytes.count)
+        bytes[0..<got.count] = got
+        return got.count
+    }
+
+    /// Every byte of it: InvalidData past the limit.
+    public fn bytes(limit: Int = Int.max) async throws(IoError) -> U8[>..] {
+        var all: U8[>..] = []
+        while true {
+            let step = try await read(upTo: 65536)
+            if step.isEmpty {
+                return all
+            }
+
+            if all.count + step.count > limit {
+                throw IoError.InvalidData(what: "a part longer than \(limit) bytes")
+            }
+
+            all.append(contentsOf: step)
+        }
+    }
+}
+
+/// A multipart body (RFC 2046 §5.1, RFC 7578) read part by part as it
+/// comes: a part's bytes are not held, but read as the part is.
+///
+/// ```sable
+/// let text = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.txt\"\r\n\r\ntwo\r\n--b--\r\n"
+/// let reader = MultipartReader(HttpBody(text: text), boundary: "b")
+/// let first = try! await reader.nextPart()!
+/// assert(first.name == "a" && try! await first.bytes() == "one".utf8Bytes())
+/// let second = try! await reader.nextPart()!
+/// assert(second.fileName == "x.txt" && try! await second.bytes() == "two".utf8Bytes())
+/// assert(try! await reader.nextPart()?.headers == none)
+/// ```
+public final class MultipartReader {
+    let source: any AsyncReader
+    let delimiter: U8[>..]
+    let options: FormOptions
+    var buffer: U8[>..] = []
+    var start: Int = 0
+    var ended: Bool = false
+    var finished: Bool = false
+    var parts: Int = 0
+
+    /// Whether a part's bytes are being read.
+    var inPart: Bool = false
+
+    /// Whether the bytes before the first part (the preamble) were read.
+    var begun: Bool = false
+
+    public init(_ source: any AsyncReader, boundary: String, options: FormOptions = FormOptions()) {
+        self.source = source
+        var delimiter = "\r\n--".utf8Bytes()
+        delimiter.append(contentsOf: boundary.utf8Bytes())
+        self.delimiter = delimiter
+        self.options = options
+    }
+
+    /// The boundary of a `multipart/…` media type; none if it is not one.
+    ///
+    /// ```sable
+    /// assert(MultipartReader.boundary(of: "multipart/form-data; boundary=\"x y\"") == "x y")
+    /// assert(MultipartReader.boundary(of: "text/plain") == none)
+    /// ```
+    public static fn boundary(of contentType: String) -> String? {
+        let parts = contentType.split(';')
+        if parts.isEmpty || !parts[0].trimmed().toString().asciiLowercased().hasPrefix("multipart/") {
+            return none
+        }
+
+        for part in parts {
+            let text = part.trimmed().toString()
+            if text.asciiLowercased().hasPrefix("boundary=") {
+                var value = String.fromUtf8Lossy(text.utf8Bytes()[9...])
+                if value.hasPrefix("\"") && value.hasSuffix("\"") && value.utf8Count >= 2 {
+                    let bytes = value.utf8Bytes()
+                    value = String.fromUtf8Lossy(bytes[1..<bytes.count - 1])
+                }
+
+                return value.isEmpty ? none : value
+            }
+        }
+
+        return none
+    }
+
+    /// More read into the buffer: false if the source has ended.
+    fn fill() async throws(IoError) -> Bool {
+        if ended {
+            return false
+        }
+
+        if start > 0 && start >= buffer.count / 2 {
+            buffer = buffer[start...].toArray()
+            start = 0
+        }
+
+        let more = try await source.read(upTo: 16384)
+        if more.isEmpty {
+            ended = true
+            return false
+        }
+
+        buffer.append(contentsOf: more)
+        return true
+    }
+
+    /// Where the delimiter is in the buffer from 'from', if it is there:
+    /// the boundary followed by "--" or the end of its line, as text that
+    /// only begins with it is not one; -1 if one may be at the buffer's end
+    /// and more must be read to tell.
+    fn find(_ from: Int) -> Int? {
+        var i = from
+        let last = buffer.count - delimiter.count
+        while i <= last {
+            if buffer[i] == delimiter[0] && buffer[i..<i + delimiter.count] == delimiter[0..<delimiter.count] {
+                let after = i + delimiter.count
+                if after + 1 >= buffer.count {
+                    return ended ? i : -1
+                }
+
+                let a = buffer[after]
+                if (a == 0x2D && buffer[after + 1] == 0x2D) || a == 13 || a == 10 || a == 0x20 || a == 0x09 {
+                    return i
+                }
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    /// The next part, the one before read past: none after the last.
+    public fn nextPart() async throws(IoError) -> MultipartPart? {
+        while inPart {
+            _ = try await readPart(65536)
+        }
+
+        if finished {
+            return none
+        }
+
+        if !begun {
+            // The first delimiter has no CRLF before it, unless a preamble
+            // came first.
+            begun = true
+            var withLineEnd: U8[>..] = [13, 10]
+            withLineEnd.append(contentsOf: buffer[start...])
+            buffer = withLineEnd
+            start = 0
+            try await skipPast()
+        }
+
+        // After a delimiter: "--" ends the body, else CRLF and a part.
+        while buffer.count - start < 2 {
+            if !(try await fill()) {
+                throw IoError.InvalidData(what: "the multipart body ended within a delimiter")
+            }
+        }
+
+        if buffer[start] == 0x2D && buffer[start + 1] == 0x2D {
+            finished = true
+            return none
+        }
+
+        parts += 1
+        if parts > options.maxParts {
+            throw IoError.InvalidData(what: "more than \(options.maxParts) parts")
+        }
+
+        let headers = try await readHead()
+        inPart = true
+        return MultipartPart(headers, self, parts)
+    }
+
+    /// The bytes read past up to and through the next delimiter.
+    fn skipPast() async throws(IoError) {
+        while true {
+            if let at = find(start) {
+                if at >= 0 {
+                    start = at + delimiter.count
+                    return
+                }
+
+                _ = try await fill()
+                continue
+            }
+
+            if buffer.count - start > delimiter.count {
+                start = buffer.count - delimiter.count
+            }
+
+            if !(try await fill()) {
+                throw IoError.InvalidData(what: "the multipart body has no boundary")
+            }
+        }
+    }
+
+    /// A part's header fields: past the line's end after the delimiter, up
+    /// to an empty line.
+    fn readHead() async throws(IoError) -> HttpHeaders {
+        while true {
+            // The rest of the delimiter's line, then the fields.
+            var i = start
+            while i + 3 < buffer.count {
+                if buffer[i] == 13 && buffer[i + 1] == 10 && buffer[i + 2] == 13 && buffer[i + 3] == 10 {
+                    let head = String.fromUtf8Lossy(buffer[start..<i])
+                    start = i + 4
+                    return try MultipartReader.fields(head)
+                }
+
+                i += 1
+            }
+
+            if buffer.count - start > options.maxPartHeadSize {
+                throw IoError.InvalidData(what: "a part's header fields are longer than \(options.maxPartHeadSize) bytes")
+            }
+
+            if !(try await fill()) {
+                throw IoError.InvalidData(what: "the multipart body ended within a part's header fields")
+            }
+        }
+    }
+
+    /// The header fields of a part's head: the first line is what is left
+    /// of the delimiter's (transport padding), the rest "Name: value".
+    static fn fields(_ head: String) throws(IoError) -> HttpHeaders {
+        var headers = HttpHeaders()
+        var first = true
+        for line in head.split('\n') {
+            let text = line.trimmed().toString()
+            if first {
+                first = false
+                continue
+            }
+
+            if text.isEmpty {
+                continue
+            }
+
+            guard let colon = text.firstIndex(of: ':') else {
+                throw IoError.InvalidData(what: "a part's header field has no ':'")
+            }
+
+            headers.add(text[..<colon].trimmed().toString(), text[text.index(after: colon)...].trimmed().toString())
+        }
+
+        return headers
+    }
+
+    /// Up to so many bytes of the current part; none at its end, past which
+    /// the delimiter is read.
+    fn readPart(_ count: Int) async throws(IoError) -> U8[>..] {
+        while true {
+            if let candidate = find(start) {
+                if candidate < 0 {
+                    _ = try await fill()
+                    continue
+                }
+
+                let at = candidate
+                if at == start {
+                    start = at + delimiter.count
+                    inPart = false
+                    return []
+                }
+
+                let end = at - start < count ? at : start + count
+                let taken = buffer[start..<end].toArray()
+                start = end
+                return taken
+            }
+
+            // What cannot be the start of a delimiter may be given.
+            let safe = buffer.count - start - (delimiter.count - 1)
+            if safe > 0 {
+                let end = start + (safe < count ? safe : count)
+                let taken = buffer[start..<end].toArray()
+                start = end
+                return taken
+            }
+
+            if !(try await fill()) {
+                throw IoError.InvalidData(what: "the multipart body ended within a part")
+            }
+        }
+    }
+}

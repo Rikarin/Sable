@@ -746,11 +746,12 @@ public sealed partial class Binder {
     ///     calls. What it does not do is let the error leave silently — that is
     ///     checked where the <c>try</c> itself is bound.
     /// </remarks>
-    /// <summary>The union of two error types, either of which may be absent.</summary>
-    static TypeSymbol? Union(TypeSymbol? left, TypeSymbol? right) =>
-        left is null ? right
-        : right is null ? left
-        : StructuralUnionTypeSymbol.Create([left, right]);
+    /// <summary>
+    ///     The union of two error types, either of which may be absent:
+    ///     <c>any Error</c> takes in every other, and Never adds nothing
+    ///     (<see cref="TypeBinder.ErrorUnion" />).
+    /// </summary>
+    static TypeSymbol? Union(TypeSymbol? left, TypeSymbol? right) => TypeBinder.ErrorUnion(left, right);
 
     void MarkThrows(
         TextSpan span,

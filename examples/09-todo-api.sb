@@ -1,0 +1,159 @@
+module Examples.Todos
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Validation
+import Sable.Web
+import Sable.Web.Server
+
+// ---------------------------------------------------------------------------
+// A todo API of minimal routes: a group under /todos, handlers whose
+// parameters are bound by their types, typed results, a middleware that
+// stamps each response, and the todos kept by a service of the
+// application. With an address it serves there until it is ended:
+//
+//     sable run examples/09-todo-api.sb -- 127.0.0.1:8080
+//
+// With none it serves a free port of loopback, is its own client for a
+// while, and stops.
+// ---------------------------------------------------------------------------
+
+@derive(Serializable)
+struct Todo: Sendable {
+    var id: Int
+    var title: String
+    var done: Bool
+}
+
+@derive(Serializable)
+struct NewTodo {
+    var title: String
+}
+
+/// The todos, kept for as long as the application runs.
+@immutable
+final class TodoStore {
+    let todos: Mutex<Todo[>..]> = Mutex([])
+
+    init() { }
+
+    fn all() -> Todo[>..] {
+        return todos.withLock { $0 }
+    }
+
+    fn add(_ title: String) -> Todo {
+        return todos.withLock { all in
+            let todo = Todo(id: all.count + 1, title: title, done: false)
+            all.append(todo)
+            return todo
+        }
+    }
+
+    fn find(_ id: Int) -> Todo? {
+        return todos.withLock { all in
+            for todo in all {
+                if todo.id == id {
+                    return todo
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// The todo marked done; none if there is no such todo.
+    fn complete(_ id: Int) -> Todo? {
+        return todos.withLock { all in
+            for i in 0..<all.count {
+                if all[i].id == id {
+                    all[i].done = true
+                    return all[i]
+                }
+            }
+
+            return none
+        }
+    }
+}
+
+/// The application's routes.
+fn routes(_ app: WebApplication) {
+    app.use { context, next in
+        var response = try await next.run(context)
+        response.headers.add("X-Served-By", "Sable")
+        return response
+    }
+
+    let todos = app.group("/todos")
+    todos.get("/") { (store: Service<TodoStore>) in JsonBody(store.value.all()) }
+    todos.get("/{id:int}") { (id: RouteValue<Int>, store: Service<TodoStore>) -> Results<JsonBody<Todo>, ProblemDetails> in
+        guard let todo = store.value.find(id.value) else {
+            return .Second(TypedResults.notFound("there is no todo \(id.value)"))
+        }
+
+        return .First(JsonBody(todo))
+    }.named("todo")
+
+    todos.post("/") { (body: JsonBody<NewTodo>, store: Service<TodoStore>, context: RequestContext) -> HttpResponse in
+        if body.value.title.isEmpty {
+            return try TypedResults.badRequest("a todo has a title").response(in: context)
+        }
+
+        let todo = store.value.add(body.value.title)
+        return TypedResults.created(context.url(name: "todo", ["id": "\(todo.id)"]) ?? "/todos", JsonBody(todo))
+    }
+
+    todos.put("/{id:int}/done") { (id: RouteValue<Int>, store: Service<TodoStore>) -> Results<JsonBody<Todo>, ProblemDetails> in
+        guard let todo = store.value.complete(id.value) else {
+            return .Second(TypedResults.notFound("there is no todo \(id.value)"))
+        }
+
+        return .First(JsonBody(todo))
+    }
+}
+
+/// The client's side: a request and what came back.
+fn ask(_ client: HttpClient, _ method: HttpMethod, _ url: String, _ json: String? = none) async throws -> String {
+    var request = HttpRequest(method, try Url.parse(url))
+    if let text = json {
+        request.body = HttpBody(text: text, contentType: "application/json")
+    }
+
+    let response = try await client.send(request)
+    return "\(response.status.code) \(try await response.body.text())"
+}
+
+fn main() async throws {
+    let builder = WebApplication.builder()
+    builder.host.options.handleSignals = false
+    builder.services.addSingleton(TodoStore.self, value: TodoStore())
+    let wanted = Environment.arguments().first
+    builder.server.endpoints = [ServerEndpoint(wanted == none ? SocketAddress(.v4Loopback, port: 0) : try SocketAddress.parse(wanted!))]
+    let app = try await builder.build()
+    routes(app)
+    if wanted != none {
+        try await app.run()
+        return
+    }
+
+    let running = Task.spawn { try! await app.run() }
+    _ = await app.host!.lifetime.started.cancellationRequested()
+    let base = "http://127.0.0.1:\(app.ports[0])/todos"
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: options)
+    let client = HttpClient(connections)
+    print(try await ask(client, .post, base, "{\"title\":\"write the server\"}"))
+    print(try await ask(client, .post, base, "{\"title\":\"route the requests\"}"))
+    print(try await ask(client, .post, base, "{\"title\":\"\"}"))
+    print(try await ask(client, .put, base + "/1/done"))
+    print(try await ask(client, .get, base))
+    print(try await ask(client, .get, base + "/7"))
+    print(try await ask(client, .delete, base + "/1"))
+    connections.closeConnections()
+    app.stop()
+    await running.value
+}

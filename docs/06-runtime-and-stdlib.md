@@ -1540,6 +1540,17 @@ Sable.Web.Server    HttpServer (Kestrel): endpoints of TCP or Unix sockets
                     that drains its connections as the host stops; the
                     client's codecs (Sable.Net.Http). Not yet: HTTP/3
                     (QUIC, #478), sendfile, systemd's sockets (below)
+Sable.Web           WebApplication and its builder (a host and a server),
+                    Router (a trie of RouteTemplates: constraints, optional
+                    and catch-all parameters, names and URLs, ambiguity
+                    found at start), Middleware, EndpointFilter, RouteGroup,
+                    RequestContext (route values, query, cookies, services
+                    of a scope per request, items), handlers bound by their
+                    parameters' types (FromRequest: RouteValue, Query,
+                    JsonBody, FormData, Body, Service, …), WebResult and
+                    TypedResults, Results, ProblemDetails (Sable.Validation's)
+                    and content negotiation, MultipartReader (streamed parts,
+                    limits)
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Insecure.Md5 and Sha1; SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
@@ -1617,9 +1628,10 @@ Each module is **core** or an **extension**, as `lib/package.sb` lists them
 (`modules: [.core("Sable.IO"), .extension("Sable.Hosting"), ...]`), the one
 list the compiler reads. The extensions are Sable.DependencyInjection,
 Caching, Hosting, Configuration, Validation, CommandLine, Serialize.Yaml,
-IO.Ports, Math.Tensors, Drawing, Localization, RateLimiting, Resilience and
-Web.Server. A core module never imports an extension, directly or through
-another (S3239), so a conformance joining the two lives in the extension:
+IO.Ports, Math.Tensors, Drawing, Localization, RateLimiting, Resilience,
+Web.Server and Web. A core module never imports an extension, directly or
+through another (S3239), so a conformance joining the two lives in the
+extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
 
 ### Benchmarks
@@ -3182,7 +3194,7 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
 `Sable.Web.Server` is Kestrel over what the library has: `Sable.Net`'s
 sockets, `Sable.Net.Tls`'s server, and the HTTP client's codecs (`Http1`,
 `Http1Reader`, `Http2Frame`, `Http2FrameReader`, HPACK), which it shares
-rather than repeats.
+rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
 
 - **Connections.** Each listener is accepted from by a task, and each
   connection served by one: TLS's handshake first if its endpoint has
@@ -3234,6 +3246,20 @@ rather than repeats.
   and written), systemd's socket activation (a listener of a descriptor it
   is given), and h2spec itself, a Go program that is not run here; the
   tests send its cases frame by frame.
+- **Applications.** A request is routed first, so that middleware sees its
+  endpoint (`context.endpoint`), then goes through the middleware in the
+  order they were added, each calling `next`; the last runs the endpoint —
+  its groups' filters, its own, its handler — or answers 404, or 405 with
+  `Allow`. Routes are a trie: a literal before a constrained parameter,
+  that before a free one, a catch-all last, going back when a branch leads
+  nowhere; two routes that match the same requests are an error when the
+  application starts. A handler's parameters are bound by their types:
+  each overload of `get`, `post`, … reads its parameters with their
+  `FromRequest` before calling it, which is decided as the program is
+  compiled, as axum's extractors are, and its result is a `WebResult`. A
+  binding that fails is a 400 (415 for a body of another type) of
+  `ProblemDetails`; a handler that throws, a 500 that says nothing of why.
+  Each request has a scope of the application's services.
 
 ### Command line
 

@@ -1,0 +1,235 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Net
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Web.Server
+
+/// A request as the application sees it: the request, the endpoint routing
+/// chose and its route's values, the request's scope of services, what
+/// middleware leaves for what follows, and fields to add to the response.
+/// ASP.NET Core's `HttpContext`.
+///
+/// ```sable
+/// let context = RequestContext(HttpServerRequest(.get, "/items/7?sort=name", headers: HttpHeaders([HttpField("Cookie", "theme=dark; lang=cs")])))
+/// context.routeValues["id"] = "7"
+/// assert(try! context.route("id", as: Int.self) == 7)
+/// assert(context.query("sort") == "name" && context.query("none") == none)
+/// assert(context.cookie("lang") == "cs")
+/// context.setItem("user", "ada")
+/// assert(context.item("user", as: String.self) == "ada")
+/// ```
+public final class RequestContext {
+    public let request: HttpServerRequest
+
+    /// The values of the route's parameters, by name.
+    public var routeValues: Dictionary<String, String> = Dictionary<String, String>()
+
+    /// The endpoint routing chose; none if no route has the request's path
+    /// and method.
+    public internal(set) var endpoint: Endpoint? = none
+
+    /// The request's scope of services; none for an application of none.
+    public let services: ServiceScope?
+
+    /// Fields added to whatever response the request gets.
+    public var responseHeaders: HttpHeaders = HttpHeaders()
+
+    var items: Dictionary<String, any Any> = Dictionary<String, any Any>()
+    var queryCache: QueryItem[>..]? = none
+    var formCache: FormData? = none
+
+    public init(_ request: HttpServerRequest, services: ServiceScope? = none) {
+        self.request = request
+        self.services = services
+    }
+
+    /// Cancelled when the client gives up on the request.
+    public var cancellation: CancellationToken => request.aborted
+
+    /// The value of the route's parameter; none if it has none.
+    public fn route(_ name: String) -> String? {
+        return routeValues[name]
+    }
+
+    /// The value of the route's parameter as the type: `Missing` or
+    /// `Invalid` if it has none, or one of another type.
+    public fn route<T: Parsable>(_ name: String, as type: T.Type) throws(BindingError) -> T {
+        guard let text = routeValues[name] else {
+            throw BindingError.Missing("route value '\(name)'")
+        }
+
+        guard let value = try? T.parse(text) else {
+            throw BindingError.Invalid("route value '\(name)'", text)
+        }
+
+        return value
+    }
+
+    /// The query's items.
+    public var queryItems: QueryItem[>..] {
+        get {
+            if let items = queryCache {
+                return items
+            }
+
+            let items = request.queryItems
+            queryCache = items
+            return items
+        }
+    }
+
+    /// The first value of the query's item of the name.
+    public fn query(_ name: String) -> String? {
+        for item in queryItems {
+            if item.name == name {
+                return item.value
+            }
+        }
+
+        return none
+    }
+
+    /// The query's item as the type: none if it is not there, `Invalid` if
+    /// it is not one.
+    public fn query<T: Parsable>(_ name: String, as type: T.Type) throws(BindingError) -> T? {
+        guard let text = query(name) else {
+            return none
+        }
+
+        guard let value = try? T.parse(text) else {
+            throw BindingError.Invalid("query item '\(name)'", text)
+        }
+
+        return value
+    }
+
+    /// The request's field of the name.
+    public fn header(_ name: String) -> String? {
+        return request.headers[name]
+    }
+
+    /// The value of the request's cookie of the name.
+    public fn cookie(_ name: String) -> String? {
+        for value in request.headers.values(for: "Cookie") {
+            for pair in value.split(';') {
+                let text = pair.trimmed().toString()
+                if let equals = text.firstIndex(of: '=') {
+                    if text[..<equals].toString() == name {
+                        return text[text.index(after: equals)...].toString()
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The service of the type from the request's scope: `Missing` if the
+    /// application has no services or not this one.
+    public fn service<T>(_ type: T.Type, key: String? = none) throws(BindingError) -> T {
+        guard let scope = services else {
+            throw BindingError.Missing("services")
+        }
+
+        do {
+            return try scope.resolve(type, key: key)
+        } catch {
+            throw BindingError.Missing("service: \(error.description())")
+        }
+    }
+
+    /// The body read as JSON of the type: `UnsupportedMediaType` if it is
+    /// not of `application/json` (or `+json`), `Invalid` if it is not JSON
+    /// of the type.
+    public fn json<T: Serializable>(_ type: T.Type) async throws(BindingError) -> T {
+        let contentType = (request.headers["Content-Type"] ?? "").asciiLowercased()
+        let media = contentType.split(';')
+        let base = media.isEmpty ? "" : media[0].trimmed().toString()
+        if base != "application/json" && !base.hasSuffix("+json") {
+            throw BindingError.UnsupportedMediaType(contentType)
+        }
+
+        var bytes: U8[>..] = []
+        do {
+            bytes = try await request.body.bytes()
+        } catch {
+            throw BindingError.Body(error.description())
+        }
+
+        do {
+            return try Json.decode(type, fromBytes: bytes)
+        } catch {
+            throw BindingError.Invalid("body", error.description())
+        }
+    }
+
+    /// The body's form: its fields, and its files if it is multipart, read
+    /// whole within the options' limits.
+    public fn form(_ options: FormOptions = FormOptions()) async throws(BindingError) -> FormData {
+        if let read = formCache {
+            return read
+        }
+
+        let read = try await FormData.read(request, options)
+        formCache = read
+        return read
+    }
+
+    /// What middleware left under the key, as the type.
+    public fn item<T>(_ key: String, as type: T.Type) -> T? {
+        guard let value = items[key] else {
+            return none
+        }
+
+        return value as? T
+    }
+
+    /// The value left under the key, for what follows.
+    public fn setItem<T>(_ key: String, _ value: T) {
+        items[key] = value
+    }
+
+    /// The path of the endpoint of the name, of the values.
+    public fn url(name: String, _ values: Dictionary<String, String> = Dictionary<String, String>()) -> String? {
+        guard let app = item("Sable.Web.Router", as: Router.self) else {
+            return none
+        }
+
+        return app.url(name: name, values)
+    }
+}
+
+/// Why a request could not be bound to its handler's parameters: answered
+/// 400 (415 for a body of another type) with a problem's details.
+@derive(Equatable, Debug)
+public union BindingError: Error {
+    /// What the handler needs is not there.
+    Missing(String)
+
+    /// What is there is not of the type: what, and the text.
+    Invalid(String, String)
+
+    /// The body is not of a type the handler reads.
+    UnsupportedMediaType(String)
+
+    /// The body could not be read.
+    Body(String)
+
+    public fn description() -> String {
+        return match self {
+            case .Missing(let what)              => "the request has no \(what)"
+            case .Invalid(let what, let text)    => "the \(what) is not valid: \(text)"
+            case .UnsupportedMediaType(let type) => "a body of '\(type)' is not read here"
+            case .Body(let why)                  => "the body could not be read: \(why)"
+        }
+    }
+
+    /// The status a request that fails so is answered with.
+    public var status: HttpStatus => match self {
+        case .UnsupportedMediaType(_) => .unsupportedMediaType
+        default                       => .badRequest
+    }
+}

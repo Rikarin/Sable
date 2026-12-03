@@ -1,0 +1,208 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.Net
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Web.Server
+
+// A handler's parameters are bound from the request by their types, as
+// axum's extractors are: each type that is `FromRequest` says how it is
+// read, and the routes' overloads (RouteBuilder) read each parameter so
+// before the handler is called. What is bound is decided as the program is
+// compiled, by the overload chosen; nothing is looked up as it runs.
+
+/// What a handler's parameter can be: a value read from the request's
+/// context. A binding that fails answers the request 400 (or 415) with
+/// the problem's details.
+///
+/// ```sable
+/// struct UserAgent: FromRequest {
+///     let text: String
+///
+///     static fn extract(from context: RequestContext) async throws -> UserAgent {
+///         return UserAgent(text: context.header("User-Agent") ?? "")
+///     }
+/// }
+/// ```
+public protocol FromRequest {
+    static fn extract(from context: RequestContext) async throws -> Self
+}
+
+extension RequestContext: FromRequest {
+    /// The context itself.
+    public static fn extract(from context: RequestContext) async throws -> RequestContext {
+        return context
+    }
+}
+
+extension HttpServerRequest: FromRequest {
+    public static fn extract(from context: RequestContext) async throws -> HttpServerRequest {
+        return context.request
+    }
+}
+
+extension CancellationToken: FromRequest {
+    /// Cancelled when the client gives up on the request.
+    public static fn extract(from context: RequestContext) async throws -> CancellationToken {
+        return context.cancellation
+    }
+}
+
+extension HttpHeaders: FromRequest {
+    /// The request's fields.
+    public static fn extract(from context: RequestContext) async throws -> HttpHeaders {
+        return context.request.headers
+    }
+}
+
+/// The value of the route's first parameter, as the type: `RouteValue<Int>` of
+/// "/orders/{id:int}".
+///
+/// ```sable
+/// let context = RequestContext(HttpServerRequest(.get, "/orders/7"))
+/// context.routeValues["id"] = "7"
+/// assert(try! await RouteValue<Int>.extract(from: context).value == 7)
+/// ```
+public struct RouteValue<T: Parsable>: FromRequest {
+    public let value: T
+
+    public init(_ value: T) {
+        self.value = value
+    }
+
+    public static fn extract(from context: RequestContext) async throws -> RouteValue<T> {
+        let names = context.endpoint?.template.parameterNames ?? RouteValue<T>.names(context)
+        guard let first = names.first else {
+            throw BindingError.Missing("route value")
+        }
+
+        return RouteValue(try context.route(first, as: T.self))
+    }
+
+    static fn names(_ context: RequestContext) -> String[>..] {
+        var names: String[>..] = []
+        for (name, _) in context.routeValues {
+            names.append(name)
+        }
+
+        names.sort()
+        return names
+    }
+}
+
+/// The values of the route's first two parameters, as the types.
+public struct RouteValues<A: Parsable, B: Parsable>: FromRequest {
+    public let first: A
+    public let second: B
+
+    public static fn extract(from context: RequestContext) async throws -> RouteValues<A, B> {
+        let names = context.endpoint?.template.parameterNames ?? RouteValue<Int>.names(context)
+        if names.count < 2 {
+            throw BindingError.Missing("second route value")
+        }
+
+        return RouteValues(first: try context.route(names[0], as: A.self), second: try context.route(names[1], as: B.self))
+    }
+}
+
+/// The query's items.
+///
+/// ```sable
+/// let query = try! await Query.extract(from: RequestContext(HttpServerRequest(.get, "/?page=2&tag=a&tag=b")))
+/// assert(query["page"] == "2" && query.values("tag") == ["a", "b"])
+/// assert(try! query.value("page", as: Int.self) == 2 && try! query.value("size", as: Int.self) == none)
+/// ```
+public struct Query: FromRequest {
+    public let items: QueryItem[>..]
+
+    public init(_ items: QueryItem[:]) {
+        self.items = items.toArray()
+    }
+
+    public static fn extract(from context: RequestContext) async throws -> Query {
+        return Query(context.queryItems)
+    }
+
+    /// The first value of the name.
+    public subscript(name: String) -> String? {
+        get {
+            for item in items {
+                if item.name == name {
+                    return item.value
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// Every value of the name.
+    public fn values(_ name: String) -> String[>..] {
+        var all: String[>..] = []
+        for item in items {
+            if item.name == name {
+                all.append(item.value)
+            }
+        }
+
+        return all
+    }
+
+    /// The first value of the name as the type: none if there is none,
+    /// `Invalid` if it is not of the type.
+    public fn value<T: Parsable>(_ name: String, as type: T.Type) throws(BindingError) -> T? {
+        guard let text = self[name] else {
+            return none
+        }
+
+        guard let value = try? T.parse(text) else {
+            throw BindingError.Invalid("query item '\(name)'", text)
+        }
+
+        return value
+    }
+}
+
+extension JsonBody: FromRequest {
+    /// The body, JSON of the type.
+    public static fn extract(from context: RequestContext) async throws -> JsonBody<T> {
+        return JsonBody(try await context.json(T.self))
+    }
+}
+
+/// The body's bytes, whole.
+public struct Body: FromRequest {
+    public let bytes: U8[>..]
+
+    public static fn extract(from context: RequestContext) async throws -> Body {
+        do {
+            return Body(bytes: try await context.request.body.bytes())
+        } catch {
+            throw BindingError.Body(error.description())
+        }
+    }
+
+    /// The bytes as UTF-8 text.
+    public var text: String => String.fromUtf8Lossy(bytes)
+}
+
+extension FormData: FromRequest {
+    /// The body's form, within the default limits.
+    public static fn extract(from context: RequestContext) async throws -> FormData {
+        return try await context.form()
+    }
+}
+
+/// A service of the request's scope.
+///
+/// ```sable ignore
+/// app.get("/orders") { (orders: Service<OrderStore>) in JsonBody(orders.value.all()) }
+/// ```
+public struct Service<T>: FromRequest {
+    public let value: T
+
+    public static fn extract(from context: RequestContext) async throws -> Service<T> {
+        return Service(value: try context.service(T.self))
+    }
+}

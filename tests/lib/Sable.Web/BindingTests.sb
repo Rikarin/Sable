@@ -1,0 +1,122 @@
+module BindingTests
+
+// Sable.Web's binding of a request's parts — the context's accessors and
+// the extractors — and the routes of every verb, tested with '@test': run
+// with
+//     tools/stdlib-coverage.sh Sable.Web
+
+import Sable.Concurrency
+import Sable.Net
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Testing
+import Sable.Web
+import Sable.Web.Server
+
+fn context(_ target: String, _ fields: HttpField[:] = [], body: String = "") -> RequestContext {
+    return RequestContext(HttpServerRequest(.post, target, headers: HttpHeaders(fields), body: HttpBody(text: body)))
+}
+
+@test
+fn theContextsAccessorsSayWhatIsMissingOrWrong() async {
+    let given = context("/?n=4&bad=x", [HttpField("Cookie", "a=1;b"), HttpField("X-H", "h")])
+    expect(given.route("id") == none)
+    expectThrows(BindingError.Missing("route value 'id'")) { _ = try given.route("id", as: Int.self) }
+    given.routeValues["id"] = "x"
+    expectThrows(BindingError.Invalid("route value 'id'", "x")) { _ = try given.route("id", as: Int.self) }
+    expect(try! given.query("n", as: Int.self) == 4 && try! given.query("none", as: Int.self) == none)
+    expectThrows(BindingError.Invalid("query item 'bad'", "x")) { _ = try given.query("bad", as: Int.self) }
+    expect(given.queryItems.count == 2 && given.queryItems.count == 2)
+    expect(given.header("x-h") == "h" && given.cookie("b") == none && given.cookie("c") == none)
+    expectThrows(BindingError.Missing("services")) { _ = try given.service(String.self) }
+    expect(given.item("x", as: Int.self) == none)
+    given.setItem("x", "text")
+    expect(given.item("x", as: Int.self) == none)
+    expect(given.url(name: "anything") == none)
+    expect(!given.cancellation.isCancellationRequested)
+}
+
+@test
+fn aJsonBodyMustBeJsonOfTheType() async {
+    let wrongType = context("/", [HttpField("Content-Type", "text/plain")], body: "1")
+    await expectThrows(BindingError.UnsupportedMediaType("text/plain")) { _ = try await wrongType.json(Int.self) }
+    let problem = context("/", [HttpField("Content-Type", "application/problem+json; charset=utf-8")], body: "7")
+    expect(try! await problem.json(Int.self) == 7)
+    let broken = context("/", [HttpField("Content-Type", "application/json")], body: "{")
+    expect((await expectThrows(BindingError.self) { _ = try await broken.json(Int.self) }) != none)
+}
+
+@test
+fn aFormIsReadOnce() async throws {
+    let given = context("/", [HttpField("Content-Type", "application/x-www-form-urlencoded")], body: "a=1")
+    expect(try await given.form()["a"] == "1")
+    expect(try await given.form()["a"] == "1")
+    let blank = FormData(fields: [], files: [])
+    expect(blank.file("x") == none)
+}
+
+@test
+fn extractorsReadTheirParts() async throws {
+    let given = context("/a?x=1&x=2", [HttpField("X-H", "h")], body: "body")
+    given.routeValues["b"] = "2"
+    given.routeValues["a"] = "1"
+    expect(try await RouteValue<Int>.extract(from: given).value == 1)
+    let both = try await RouteValues<Int, Int>.extract(from: given)
+    expect(both.first == 1 && both.second == 2)
+    let query = try await Query.extract(from: given)
+    expect(query.values("x") == ["1", "2"] && query["y"] == none)
+    expectThrows(BindingError.Invalid("query item 'x'", "1")) { _ = try query.value("x", as: Bool.self) }
+    expect(try await HttpHeaders.extract(from: given)["x-h"] == "h")
+    expect(try await HttpServerRequest.extract(from: given).target == "/a?x=1&x=2")
+    expect(!(try await CancellationToken.extract(from: given)).isCancellationRequested)
+    expect(try await Body.extract(from: given).text == "body")
+    expect(try await RequestContext.extract(from: given).route("a") == "1")
+    let empty = context("/")
+    await expectThrows(BindingError.Missing("route value")) { _ = try await RouteValue<Int>.extract(from: empty) }
+    await expectThrows(BindingError.Missing("second route value")) { _ = try await RouteValues<Int, Int>.extract(from: empty) }
+    await expectThrows(BindingError.Missing("services")) { _ = try await Service<String>.extract(from: empty) }
+    expect(RouteValue(3).value == 3 && Query([QueryItem("q", "1")])["q"] == "1")
+}
+
+@test
+fn bindingErrorsSayWhatWentWrong() {
+    expect(BindingError.Missing("x").description() == "the request has no x" && BindingError.Missing("x").status == .badRequest)
+    expect(BindingError.UnsupportedMediaType("a/b").status == .unsupportedMediaType)
+    expect(BindingError.Body("cut").description() == "the body could not be read: cut")
+    expect(BindingError.UnsupportedMediaType("a/b").description() == "a body of 'a/b' is not read here")
+}
+
+@test
+fn everyVerbHasItsRoutesOfEachArity() async throws {
+    let app = WebApplication()
+    app.map([.get, .post], "/m0") { () in "m0" }
+    app.map([.get], "/m1") { (q: Query) in "m1" }
+    app.map([.get], "/m2") { (q: Query, h: HttpHeaders) in "m2" }
+    app.map([.get], "/m3") { (q: Query, h: HttpHeaders, b: Body) in "m3" }
+    app.get("/g2") { (q: Query, h: HttpHeaders) in "g2" }
+    app.get("/g3") { (q: Query, h: HttpHeaders, b: Body) in "g3" }
+    app.post("/p0") { () in "p0" }
+    app.post("/p2") { (q: Query, h: HttpHeaders) in "p2" }
+    app.post("/p3") { (q: Query, h: HttpHeaders, b: Body) in "p3" }
+    app.put("/u0") { () in "u0" }
+    app.put("/u1") { (q: Query) in "u1" }
+    app.put("/u2") { (q: Query, h: HttpHeaders) in "u2" }
+    app.put("/u3") { (q: Query, h: HttpHeaders, b: Body) in "u3" }
+    app.patch("/a0") { () in "a0" }
+    app.patch("/a1") { (q: Query) in "a1" }
+    app.patch("/a2") { (q: Query, h: HttpHeaders) in "a2" }
+    app.patch("/a3") { (q: Query, h: HttpHeaders, b: Body) in "a3" }
+    app.delete("/d0") { () in "d0" }
+    app.delete("/d1") { (q: Query) in "d1" }
+    app.delete("/d2") { (q: Query, h: HttpHeaders) in "d2" }
+    app.delete("/d3") { (q: Query, h: HttpHeaders, b: Body) in "d3" }
+    let cases: (HttpMethod, String)[>..] = [
+        (.post, "m0"), (.get, "m1"), (.get, "m2"), (.get, "m3"), (.get, "g2"), (.get, "g3"), (.post, "p0"), (.post, "p2"), (.post, "p3"),
+        (.put, "u0"), (.put, "u1"), (.put, "u2"), (.put, "u3"), (.patch, "a0"), (.patch, "a1"), (.patch, "a2"), (.patch, "a3"),
+        (.delete, "d0"), (.delete, "d1"), (.delete, "d2"), (.delete, "d3"),
+    ]
+    for (method, name) in cases {
+        let response = await app.handle(HttpServerRequest(method, "/" + name))
+        expect(try await response.body.text() == name, name)
+    }
+}

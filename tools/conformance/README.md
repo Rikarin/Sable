@@ -102,15 +102,24 @@ profile it is of: `rfc5280`, `crl`, `pathlen` and `pathological` by
 `online`, whose certificates are made by neither's rules, by `.Compatible`;
 `--profile` runs all by one.
 
-## compression: brotli's and zstd's own, and zlib
+## compression: brotli's, zstd's, xz's, bzip2's and snappy's own, zlib, and 7-Zip
 
 `data/compression/zstd/`, the archive of https://github.com/facebook/zstd v1.5.7
 unpacked (`v1.5.7.tar.gz`, SHA-256 `37d72845…012ee3`): its golden frames, files
 and dictionaries; BSD. `data/compression/brotli/tests/testdata/`, that directory
 of https://github.com/google/brotli v1.0.9, file by file, as its archives leave
-it out: MIT. Python's zlib is the third. Corpus files (Silesia's, say) are
-compressed at every level and read by the `gzip`, `zstd` and `brotli` commands
-that are there, and theirs here.
+it out: MIT. `data/compression/xz/tests/files/`, that directory of
+https://github.com/tukaani-project/xz/releases/download/v5.8.1/xz-5.8.1.tar.gz
+(SHA-256 `507825b5…795543`): its good, bad and unsupported xz, .lzma and lzip
+files; 0BSD. `data/compression/bzip2/`, `sample1.bz2` to `sample3.ref` of
+https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz (SHA-256
+`ab5a0317…4a2269`); bzip2's licence. `data/compression/snappy/`,
+`Isaac.Newton-Opticks.txt` and its `.rawsnappy` from
+https://github.com/golang/snappy/tree/master/testdata: BSD. Python's zlib is
+another. Corpus files (Silesia's, say) are compressed at every level and read by
+the `gzip`, `zstd`, `brotli`, `lz4`, `xz`, `bzip2` and `lzip` commands that are
+there, and theirs here; and 7-Zip's `7z` archives them by each method and
+filter, which are opened and extracted here.
 
 ## drawing: PngSuite, the APNG tests, the GIF test suite, libjpeg-turbo's, libwebp's and libtiff's images
 

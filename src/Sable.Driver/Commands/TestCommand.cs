@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Globalization;
+using Sable.Driver.Packages;
 using Sable.SIL;
 using Sable.Symbols;
 
@@ -18,8 +20,11 @@ public sealed class TestCommand : HarnessCommand {
         Without a file, tests the package in this directory or the nearest above it: its
         library with the files under tests/, and its dependencies. Its executables are built
         first, as 'sable build' builds them (with --release, the release profile's), for a test
-        to run: TestContext.executable("name") is the path of one. A directory stands for
+        to run: TestContext.executable("name") is the path of one. At the root of a workspace,
+        tests every member in turn, and says at the end how each did. A directory stands for
         every .sb file under it, built as one program.
+
+          -p, --package <n>  test this workspace member only
 
           filter             run the tests whose names (Module.function) contain it; a case of a
                              @test(arguments:) test is named Module.function(arguments)
@@ -72,6 +77,14 @@ public sealed class TestCommand : HarnessCommand {
     bool _events;
     List<TestReport> _reports = [];
 
+    // A run of every member of a workspace: what each one's tests came to,
+    // and the whole's, for the reports and the coverage written once at the end.
+    List<(LocalPackage Member, IReadOnlyList<TestRunner.Outcome>? Outcomes)>? _members;
+    DateTimeOffset _begun;
+    long _started;
+    SortedDictionary<string, SortedDictionary<int, long>> _lines = new(StringComparer.Ordinal);
+    SortedDictionary<string, IReadOnlyList<CoverageBranch>> _branches = new(StringComparer.Ordinal);
+
     protected override bool MeasureCoverage => _coverage;
 
     protected override Func<string, bool>? CoveredLibrary =>
@@ -88,6 +101,9 @@ public sealed class TestCommand : HarnessCommand {
         _attachments = null;
         _events = false;
         _reports = [];
+        _members = null;
+        _lines = new(StringComparer.Ordinal);
+        _branches = new(StringComparer.Ordinal);
         var rest = new List<string>();
         for (var i = 0; i < arguments.Count; i++) {
             switch (arguments[i]) {
@@ -230,9 +246,60 @@ public sealed class TestCommand : HarnessCommand {
 
     int Run(string executable, IReadOnlyList<string> arguments, IReadOnlyDictionary<string, string>? environment = null) =>
         TestRunner.Handles(arguments)
-            ? TestRunner.Run(executable, arguments, new TestRunner.Settings(_jobs, _timeout) { Environment = environment, Reports = _reports, Events = _events }, Console.Out, Console.Error)
+            ? TestRunner.Run(executable, arguments, new TestRunner.Settings(_jobs, _timeout) {
+                Environment = environment,
+                // A workspace's run writes its reports once, of every member's tests.
+                Reports = _members is null ? _reports : [],
+                Events = _events,
+                Ended = _members is null ? null : outcomes => _members[^1] = (_members[^1].Member, outcomes),
+            }, Console.Out, Console.Error)
             : _events && arguments.Contains("--list") ? TestRunner.List(executable, arguments, Console.Out, Console.Error)
             : Execute(executable, arguments, environment);
+
+    /// <summary>What is said besides the tests' results: on standard error when they are printed as JSON, which holds nothing else.</summary>
+    TextWriter Said => _events ? Console.Error : Console.Out;
+
+    protected override void StartingMember(LocalPackage member) {
+        if (_members is null) {
+            _members = [];
+            _begun = DateTimeOffset.Now;
+            _started = Stopwatch.GetTimestamp();
+        }
+
+        _members.Add((member, null));
+        Said.WriteLine($"{(_members.Count > 1 ? Environment.NewLine : "")}{member.Name} ({Path.GetRelativePath(Directory.GetCurrentDirectory(), member.Directory).Replace('\\', '/')}):");
+    }
+
+    /// <summary>
+    ///     A line for each member, what its tests came to, then the reports
+    ///     and the coverage of the whole.
+    /// </summary>
+    protected override int FinishedMembers(IReadOnlyList<(LocalPackage Member, int? Code)> ran) {
+        var members = _members!;
+        var outcomes = members.SelectMany(static m => m.Outcomes ?? []).ToList();
+        foreach (var report in _reports) {
+            report.Write(outcomes, _begun, Stopwatch.GetElapsedTime(_started));
+        }
+
+        Said.WriteLine();
+        Said.WriteLine($"workspace: {ran.Count(static r => r.Code is not null)} of {ran.Count} members tested");
+        foreach (var ((member, code), (_, tests)) in ran.Zip(members)) {
+            // One whose harness did not build, or was not run by the runner
+            // (a listing), has no tests' outcomes to count.
+            var failed = tests?.Count(static o => TestRunner.Verdict(o) is not null) ?? 0;
+            var skipped = tests?.Count(static o => o.Skipped is not null) ?? 0;
+            var said = code is null ? "nothing to test"
+                : tests is not null ? $"{(failed == 0 ? "ok" : "FAILED")}. {tests.Count - failed - skipped} passed; {failed} failed{(skipped == 0 ? "" : $"; {skipped} skipped")}"
+                : code == 0 ? "ok" : $"FAILED (exit code {code})";
+            Said.WriteLine($"  {member.Name}: {said}");
+        }
+
+        if (MeasureCoverage && _lines.Count > 0) {
+            Summarise(_lines, _branches, WriteCoverage(_lines, _branches), eachFile: false);
+        }
+
+        return base.FinishedMembers(ran);
+    }
 
     /// <summary>
     ///     The lines and branches of each measured file the tests ran: the
@@ -243,6 +310,25 @@ public sealed class TestCommand : HarnessCommand {
     void Report(CoverageMap counters, IReadOnlyDictionary<int, long> counts) {
         var files = counters.Lines(counts);
         var branches = counters.Branches(counts);
+        if (_members is null) {
+            Summarise(files, branches, WriteCoverage(files, branches), eachFile: true);
+            return;
+        }
+
+        // A member's own files: no two members' are the same.
+        foreach (var (file, lines) in files) {
+            _lines[file] = lines;
+        }
+
+        foreach (var (file, decisions) in branches) {
+            _branches[file] = decisions;
+        }
+
+        Summarise(files, branches, null, eachFile: true);
+    }
+
+    /// <summary>Writes the LCOV file, and Cobertura's if asked; returns the LCOV file's path.</summary>
+    string WriteCoverage(SortedDictionary<string, SortedDictionary<int, long>> files, SortedDictionary<string, IReadOnlyList<CoverageBranch>> branches) {
         var lcov = _lcov ?? Path.Combine(ProgramDirectory, "target", "coverage", "lcov.info");
         Directory.CreateDirectory(Path.GetDirectoryName(lcov)!);
         File.WriteAllText(lcov, Coverage.Lcov(files, branches));
@@ -252,8 +338,12 @@ public sealed class TestCommand : HarnessCommand {
             CoberturaReport.Write(xml, ProgramDirectory, files, branches);
         }
 
-        // A run printed as JSON holds nothing else.
-        var summary = _events ? Console.Error : Console.Out;
+        return lcov;
+    }
+
+    /// <summary>The share of lines and branches run, the whole's and (with <paramref name="eachFile" />) each file's; and where the LCOV file is, if written.</summary>
+    void Summarise(SortedDictionary<string, SortedDictionary<int, long>> files, SortedDictionary<string, IReadOnlyList<CoverageBranch>> branches, string? lcov, bool eachFile) {
+        var summary = Said;
 
         var total = files.Values.Sum(static f => f.Count);
         var hit = files.Values.Sum(static f => f.Values.Count(static c => c > 0));
@@ -261,8 +351,8 @@ public sealed class TestCommand : HarnessCommand {
         var happened = branches.Values.Sum(static f => f.Sum(static d => d.Outcomes.Count(static o => o.Count > 0)));
         summary.WriteLine();
         summary.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"coverage: {Percent(hit, total)} of lines ({hit} of {total}), {Percent(happened, outcomes)} of branches ({happened} of {outcomes}); {Path.GetRelativePath(Directory.GetCurrentDirectory(), lcov)}"));
-        foreach (var (file, lines) in files) {
+            $"coverage: {Percent(hit, total)} of lines ({hit} of {total}), {Percent(happened, outcomes)} of branches ({happened} of {outcomes}){(lcov is null ? "" : $"; {Path.GetRelativePath(Directory.GetCurrentDirectory(), lcov)}")}"));
+        foreach (var (file, lines) in eachFile ? files : []) {
             var ran = lines.Values.Count(static c => c > 0);
             var missed = Ranges([..lines.Where(static l => l.Value == 0).Select(static l => l.Key)]);
             var decisions = branches.GetValueOrDefault(file) ?? [];

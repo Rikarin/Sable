@@ -554,6 +554,24 @@ settings out, since a consumer has no workspace to take them from.)
 
 A package that is also its workspace's root has both files in one directory.
 
+A command run in a member's directory works on that member. At the root
+(when the root is not itself a package), and with `-p <member>` to name one
+instead:
+
+- `sable build` and `sable check` take every member; `sable fmt` and
+  `sable lint` every member's files.
+- `sable run` runs the one binary there is among the members, or the one
+  `--bin` names.
+- `sable test` tests every member in turn, each with its own harness, and
+  ends with a line per member: what passed and failed, or that it has
+  nothing to test (no library and no `tests/`). It exits 1 if any member's
+  tests failed. `--coverage` counts each member's own files, says each member's share as it goes, and
+  writes one LCOV (and Cobertura) file of the whole, as `--junit`, `--trx`
+  and `--json <path>` write one file of every member's tests.
+- `sable bench` and `sable fuzz` are of one package: at the root of several
+  they say which there are. `sable bench -p <member>` names one; `sable fuzz`
+  is run in the member's directory.
+
 `sable new` and `init` inside a workspace add the new package to its
 `members`, unless a glob already covers it or `exclude` names it; where
 `members` is computed rather than a literal list, they say what to add

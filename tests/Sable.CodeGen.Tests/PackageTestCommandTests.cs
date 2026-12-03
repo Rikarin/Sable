@@ -216,4 +216,75 @@ public sealed class PackageTestCommandTests {
         Assert.True(release.ExitCode == 0, release.Output + release.Errors);
         Assert.True(File.Exists(Path.Combine(app, "target", "release", "greeter" + (OperatingSystem.IsWindows() ? ".exe" : ""))));
     }
+
+    /// <summary>
+    ///     At a workspace's root, <c>sable test</c> tests every member in turn
+    ///     — not the first alone — and says how each did; one with nothing to
+    ///     test is passed over, and <c>-p</c> names one (#488).
+    /// </summary>
+    [Fact]
+    public void AtAWorkspacesRootEveryMemberIsTested() {
+        if (!CanBuild) {
+            return;
+        }
+
+        using var fixture = new PackageFixture();
+        fixture.Write("sable.toml", "[workspace]\nmembers = [\"packages/*\"]\n");
+        fixture.Package("packages/a", "a", "0.1.0", "",
+            ("src/lib.sb", "module A\n\npublic fn one() -> Int {\n    return 1\n}\n"),
+            ("tests/OneTests.sb", """
+                module A
+
+                import Sable.Testing
+
+                @test
+                fn oneIsOne() {
+                    expect(one() == 1)
+                }
+                """));
+        fixture.Package("packages/b", "b", "0.1.0", "",
+            ("src/lib.sb", "module B\n\npublic fn two() -> Int {\n    return 2\n}\n"),
+            ("tests/TwoTests.sb", """
+                module B
+
+                import Sable.Testing
+
+                @test
+                fn twoIsTwo() {
+                    expect(two() == 2)
+                }
+
+                @test
+                fn twoIsOne() {
+                    expect(two() == 1)
+                }
+                """));
+        fixture.Package("packages/c", "c", "0.1.0", "",
+            ("src/main.sb", "module Main\n\nfn main() {\n    print(\"c\")\n}\n"));
+
+        var listed = Sable(fixture, fixture.Root, "test", "--list");
+        Assert.True(listed.ExitCode == 0, listed.Output + listed.Errors);
+        Assert.Contains("A.oneIsOne", listed.Output, StringComparison.Ordinal);
+        Assert.Contains("B.twoIsOne", listed.Output, StringComparison.Ordinal);
+
+        var run = Sable(fixture, fixture.Root, "test");
+        Assert.True(run.ExitCode == 1, run.Output + run.Errors);
+        Assert.Contains("A.oneIsOne ... ok", run.Output, StringComparison.Ordinal);
+        Assert.Contains("B.twoIsOne ... FAILED", run.Output, StringComparison.Ordinal);
+        Assert.Contains("workspace: 2 of 3 members tested", run.Output, StringComparison.Ordinal);
+        Assert.Contains("  a: ok. 1 passed; 0 failed", run.Output, StringComparison.Ordinal);
+        Assert.Contains("  b: FAILED. 1 passed; 1 failed", run.Output, StringComparison.Ordinal);
+        Assert.Contains("  c: nothing to test", run.Output, StringComparison.Ordinal);
+
+        // One member, named.
+        var one = Sable(fixture, fixture.Root, "test", "-p", "a");
+        Assert.True(one.ExitCode == 0, one.Output + one.Errors);
+        Assert.DoesNotContain("B.", one.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("workspace:", one.Output, StringComparison.Ordinal);
+
+        // A benchmark is of one package: at the root, it says which there are.
+        var bench = Sable(fixture, fixture.Root, "bench");
+        Assert.Equal(1, bench.ExitCode);
+        Assert.Contains("several packages (a, b, c): say which with -p", bench.Errors, StringComparison.Ordinal);
+    }
 }

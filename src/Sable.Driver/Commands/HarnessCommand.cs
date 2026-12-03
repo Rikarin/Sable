@@ -95,6 +95,9 @@ public abstract class HarnessCommand : Command {
         /// </summary>
         public NativeTarget? Target { get; init; }
 
+        /// <summary>'-p &lt;name&gt;': the workspace member to test, in place of the one this is run in, or every one at the root.</summary>
+        public string? Package { get; init; }
+
         /// <summary>What clang is asked for.</summary>
         public NativeOptions Native => (OptLevel is { } level ? new() { OptLevel = level, DebugInfo = Debug } : NativeOptions.Of(Optimise, Debug)) with { Target = Target };
     }
@@ -111,6 +114,7 @@ public abstract class HarnessCommand : Command {
         string? level = null;
         var report = false;
         NativeTarget? target = null;
+        string? package = null;
         for (var i = 0; i < args.Count; i++) {
             var argument = args[i];
             switch (argument) {
@@ -134,6 +138,13 @@ public abstract class HarnessCommand : Command {
                     optimise = true;
                     break;
                 case "-g": debug = true; break;
+                case "-p" or "--package":
+                    if (i + 1 >= args.Count) {
+                        return null;
+                    }
+
+                    package = args[++i];
+                    break;
                 case "--exclusivity=checked": exclusivity = true; break;
                 case "--exclusivity=unchecked": exclusivity = false; break;
                 case "--harness-out":
@@ -188,7 +199,7 @@ public abstract class HarnessCommand : Command {
 
         // A benchmark is of the code 'sable build' makes: every pass of its level.
         level ??= Kind != TestKind.Bench ? null : optimise && !debug ? "2" : "0";
-        return new(files, harness, doc, optimise, debug, exclusivity, bless) { Output = output, OptLevel = level, VectorizeReport = report, Target = target };
+        return new(files, harness, doc, optimise, debug, exclusivity, bless) { Output = output, OptLevel = level, VectorizeReport = report, Target = target, Package = package };
     }
 
     public override int Run(IReadOnlyList<string> arguments) {
@@ -196,9 +207,70 @@ public abstract class HarnessCommand : Command {
             return BadUsage();
         }
 
+        if (options.Files.Count > 0) {
+            return Run(options, null) ?? 0;
+        }
+
+        // At a workspace's root, the tests of every member, one after another
+        // (docs/05 §5.2.3), as 'sable build' and 'sable check' there take
+        // every member; a benchmark or a fuzz target is of one package, and
+        // so is a harness built to be kept.
+        IReadOnlyList<LocalPackage> members;
+        try {
+            var workspace = Workspace.Load(Directory.GetCurrentDirectory());
+            members = PackageBuilder.Selected(workspace, options.Package);
+            if (members.Count > 1 && (Kind != TestKind.Test || options.Output is not null || options.VectorizeReport)) {
+                throw new PackageException(SeveralMembers(workspace));
+            }
+        } catch (Exception e) when (e is PackageException or ManifestException) {
+            Console.Error.WriteLine($"error: {e.Message}");
+            return 1;
+        }
+
+        if (members.Count == 1) {
+            return Run(options, members[0]) ?? 0;
+        }
+
+        // A member with nothing to test — a binary alone — is passed over.
+        var ran = new List<(LocalPackage Member, int? Code)>();
+        foreach (var member in members) {
+            StartingMember(member);
+            ran.Add((member, Run(options, member, passOverEmpty: true)));
+        }
+
+        return FinishedMembers(ran);
+    }
+
+    /// <summary>Whether a package has a library or <c>tests/</c> or <c>benches/</c> files: something a harness can be built of.</summary>
+    static bool HasFilesToTest(LocalPackage member) =>
+        member.LibrarySources().Count > 0
+        || new[] { "tests", "benches" }.Select(d => Path.Combine(member.Directory, d))
+            .Any(static d => Directory.Exists(d) && Directory.EnumerateFiles(d, "*.sb", SearchOption.AllDirectories).Any());
+
+    /// <summary>What a command that takes one package says at the root of a workspace of several.</summary>
+    static string SeveralMembers(Workspace workspace) =>
+        $"this is a workspace of several packages ({string.Join(", ", workspace.Members.Select(static m => m.Name))}): say which with -p <package>, or run it in the member's directory";
+
+    /// <summary>Said before a member's tests are built, in a run of every member's.</summary>
+    protected virtual void StartingMember(LocalPackage member) {
+    }
+
+    /// <summary>
+    ///     Said once every member's tests have run, each with its exit code
+    ///     (null for one with nothing to test); returns the run's: the worst
+    ///     of theirs.
+    /// </summary>
+    protected virtual int FinishedMembers(IReadOnlyList<(LocalPackage Member, int? Code)> ran) => ran.Max(static r => r.Code ?? 0);
+
+    /// <summary>
+    ///     Builds and runs the harness of the files named (<paramref name="member" />
+    ///     null) or of one package; returns the exit code, or null for a package
+    ///     with nothing to test when <paramref name="passOverEmpty" />.
+    /// </summary>
+    int? Run(Options options, LocalPackage? member, bool passOverEmpty = false) {
         // A package's generator snapshots run first (docs/08 §8.8); a package
         // of generators alone has nothing else to test.
-        var snapshots = Kind == TestKind.Test && options.Files.Count == 0 ? Snapshots(options.Bless) : null;
+        var snapshots = Kind == TestKind.Test && member is not null ? Snapshots(member, options.Bless) : null;
         if (snapshots is { HasSources: false } only) {
             return only.Outcome.Failed == 0 ? 0 : 1;
         }
@@ -208,13 +280,17 @@ public abstract class HarnessCommand : Command {
             return 1;
         }
 
-        if (Program(options) is not { } program) {
+        if (passOverEmpty && member is not null && !HasFilesToTest(member)) {
+            return null;
+        }
+
+        if (Program(options, member) is not { } program) {
             return 1;
         }
 
         Executables = [];
         if (BuildsExecutables && options is { Files.Count: 0, Output: null, VectorizeReport: false } && !options.HarnessArguments.Contains("--list")) {
-            if (PackageExecutables(options.Optimise) is not { } built) {
+            if (PackageExecutables(member!, options.Optimise) is not { } built) {
                 return 1;
             }
 
@@ -228,7 +304,7 @@ public abstract class HarnessCommand : Command {
         TargetDirectory = program.TargetDirectory;
         Bless = options.Bless;
         try {
-            var code = Build(program.Trees, program.Directory, options, executable, program.Cache, program.Link, program.LinkInputs)
+            var code = Build(program.Trees, program.Directory, options, executable, program.Cache, program.Link, program.LinkInputs, program.Own)
                 ?? (options.Output is not null ? 0
                     : options.Target is { RunsOnDevice: true } device ? ExecuteOnDevice(device, executable, options.HarnessArguments)
                     : Execute(executable, options.HarnessArguments));
@@ -263,34 +339,63 @@ public abstract class HarnessCommand : Command {
     ///     The generator snapshot cases of the package in this directory, run;
     ///     null when it has none (or there is no package here).
     /// </summary>
-    static (SnapshotOutcome Outcome, bool HasSources)? Snapshots(bool bless) {
+    static (SnapshotOutcome Outcome, bool HasSources)? Snapshots(LocalPackage member, bool bless) {
         try {
-            var workspace = Workspace.Load(Directory.GetCurrentDirectory());
-            var member = workspace.Current ?? workspace.Members[0];
             if (GeneratorSnapshots.Run(member.Name, member.Directory, bless, Console.Out) is not { } outcome) {
                 return null;
             }
 
-            var hasSources = member.LibrarySources().Count > 0
-                || new[] { "tests", "benches" }.Any(d => Directory.Exists(Path.Combine(member.Directory, d)));
-            return (outcome, hasSources);
+            return (outcome, HasFilesToTest(member));
         } catch (Exception e) when (e is PackageException or ManifestException or IOException) {
             return null;
         }
     }
 
+    /// <summary>What a harness is built from (<see cref="Program(Options)" />).</summary>
+    /// <param name="Own">
+    ///     The names of the files that are the package's own, its tests' among
+    ///     them: those whose coverage is counted, not its dependencies'. Every
+    ///     file, for files named.
+    /// </param>
+    protected sealed record HarnessProgram(
+        IReadOnlyList<SyntaxTree> Trees,
+        string Directory,
+        string? Cache,
+        IReadOnlyList<string> Link,
+        string LinkInputs,
+        string TargetDirectory,
+        IReadOnlySet<string> Own);
+
     /// <summary>
     ///     What to build: the files named on the command line or, with none,
-    ///     the package in this directory or the nearest one above it — its
-    ///     library with its <c>tests/</c> and <c>benches/</c> files, and its
-    ///     dependencies'. Null, having said why, when there is nothing to build.
+    ///     the package in this directory or the nearest one above it (or
+    ///     '-p''s) — its library with its <c>tests/</c> and <c>benches/</c>
+    ///     files, and its dependencies'. Null, having said why, when there is
+    ///     nothing to build, or this is the root of a workspace of several
+    ///     packages and none was named.
     /// </summary>
+    protected static HarnessProgram? Program(Options options) {
+        if (options.Files.Count > 0) {
+            return Program(options, null);
+        }
+
+        try {
+            var workspace = Workspace.Load(Directory.GetCurrentDirectory());
+            var members = PackageBuilder.Selected(workspace, options.Package);
+            return members.Count == 1 ? Program(options, members[0]) : throw new PackageException(SeveralMembers(workspace));
+        } catch (Exception e) when (e is PackageException or ManifestException) {
+            Console.Error.WriteLine($"error: {e.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>The same, for the files named (<paramref name="member" /> null) or one package.</summary>
     /// <remarks>
     ///     A package's harness is kept in <c>target/harness/</c> (<see cref="Build" />); files named on the command line have no cache.
-    ///     <c>TargetDirectory</c> is the package's <c>target/</c>, or one beside the files.
+    ///     <c>TargetDirectory</c> is the workspace's <c>target/</c>, or one beside the files.
     /// </remarks>
-    protected static (IReadOnlyList<SyntaxTree> Trees, string Directory, string? Cache, IReadOnlyList<string> Link, string LinkInputs, string TargetDirectory)? Program(Options options) {
-        if (options.Files.Count > 0) {
+    static HarnessProgram? Program(Options options, LocalPackage? member) {
+        if (member is null) {
             foreach (var file in options.Files.Where(static f => !File.Exists(f))) {
                 Console.Error.WriteLine($"sable: no such file '{file}'");
                 return null;
@@ -300,14 +405,13 @@ public abstract class HarnessCommand : Command {
             var directory = Path.GetDirectoryName(Path.GetFullPath(options.Files[0]))!;
             // Each file by its name, from the first one's directory: those
             // under it or beside it are told apart.
-            return ([..options.Files.Select(f => SyntaxTree.Parse(new SourceText(File.ReadAllText(f), Path.GetRelativePath(directory, Path.GetFullPath(f)).Replace('\\', '/')), parseOptions))],
-                directory, null, [], "", Path.Combine(directory, "target"));
+            List<SyntaxTree> named = [..options.Files.Select(f => SyntaxTree.Parse(new SourceText(File.ReadAllText(f), Path.GetRelativePath(directory, Path.GetFullPath(f)).Replace('\\', '/')), parseOptions))];
+            return new(named, directory, null, [], "", Path.Combine(directory, "target"), named.Select(static t => t.Text.FileName).ToHashSet(StringComparer.Ordinal));
         }
 
         try {
-            var workspace = Workspace.Load(Directory.GetCurrentDirectory());
+            var workspace = Workspace.Load(member.Directory);
             var environment = PackageEnvironment.FromProcess();
-            var member = workspace.Current ?? workspace.Members[0];
             var graph = PackageBuilder.Resolve(workspace, environment, new BuildRequest(Package: member.Name));
             // The tests' generators too: those of the dev-dependencies (docs/08 §8.2).
             var generated = PackageGenerators.Run(graph, member.Name, dev: true, options.Optimise);
@@ -327,11 +431,14 @@ public abstract class HarnessCommand : Command {
                 return null;
             }
 
+            // Its own files are parsed as its package's; a dependency's, as
+            // that one's — a path dependency in the workspace, a git one.
+            var own = trees.Where(t => t.Options.Package == member.Name).Select(static t => t.Text.FileName).ToHashSet(StringComparer.Ordinal);
             // What the package's build scripts found for the link: the harness links it too.
-            return (trees, workspace.Root, Path.Combine(workspace.TargetDirectory, "harness", ResultCache.FileName(member.Name)),
-                graph.LinkArguments(member.Name), graph.LinkInputs(member.Name), workspace.TargetDirectory);
-        } catch (PackageException failure) {
-            Console.Error.WriteLine($"error: {failure.Message}");
+            return new(trees, workspace.Root, Path.Combine(workspace.TargetDirectory, "harness", ResultCache.FileName(member.Name)),
+                graph.LinkArguments(member.Name), graph.LinkInputs(member.Name), workspace.TargetDirectory, own);
+        } catch (Exception e) when (e is PackageException or ManifestException) {
+            Console.Error.WriteLine($"error: {e.Message}");
             return null;
         }
     }
@@ -342,14 +449,13 @@ public abstract class HarnessCommand : Command {
     ///     <c>target/&lt;profile&gt;/</c>): none for a package without one,
     ///     and null, having said why, when one does not build.
     /// </summary>
-    static IReadOnlyList<BuiltBinary>? PackageExecutables(bool optimise) {
+    static IReadOnlyList<BuiltBinary>? PackageExecutables(LocalPackage member, bool optimise) {
         try {
-            var workspace = Workspace.Load(Directory.GetCurrentDirectory());
-            var member = workspace.Current ?? workspace.Members[0];
             if (member.Bins.Count == 0) {
                 return [];
             }
 
+            var workspace = Workspace.Load(member.Directory);
             var request = new BuildRequest(Profile: optimise ? "release" : "dev", Package: member.Name) { BinariesOnly = true };
             return PackageBuilder.Build(workspace, PackageEnvironment.FromProcess(), request);
         } catch (Exception e) when (e is PackageException or ManifestException or IOException) {
@@ -366,8 +472,9 @@ public abstract class HarnessCommand : Command {
     ///     debug information, which names the executable's own path.)
     /// </param>
     /// <param name="link">More for the link, from build scripts; <paramref name="linkInputs" /> hashes what it brings in.</param>
+    /// <param name="own">The files that are the program's own (<see cref="HarnessProgram.Own" />); every file when null.</param>
     protected int? Build(IReadOnlyList<SyntaxTree> trees, string directory, Options options, string executable, string? cache = null,
-        IReadOnlyList<string>? link = null, string linkInputs = "") {
+        IReadOnlyList<string>? link = null, string linkInputs = "", IReadOnlySet<string>? own = null) {
         link ??= [];
         string? kept = null, record = null, key = null;
 
@@ -394,7 +501,8 @@ public abstract class HarnessCommand : Command {
             options.DocExamples,
             options.Debug || options.VectorizeReport ? directory : null,
             options.Exclusivity ?? (options.Debug || !options.Optimise),
-            MeasureCoverage && CoveredLibrary is null ? file => IsUnder(file, directory) : null,
+            // What the compiler wrote ('<...>') is no one's to measure.
+            MeasureCoverage && CoveredLibrary is null ? file => !file.StartsWith('<') && (own?.Contains(file) ?? true) : null,
             MeasureCoverage ? CoveredLibrary : null,
             options.OptLevel,
             !KeepsHarness,
@@ -456,21 +564,6 @@ public abstract class HarnessCommand : Command {
         }
 
         return null;
-    }
-
-    /// <summary>
-    ///     Whether a file is the program's own, to measure: under its
-    ///     directory but not its build's output, or a file named on the
-    ///     command line (whose name has no directory).
-    /// </summary>
-    static bool IsUnder(string file, string directory) {
-        if (!Path.IsPathRooted(file)) {
-            return !file.StartsWith('<');
-        }
-
-        var relative = Path.GetRelativePath(directory, file).Replace('\\', '/');
-        return !relative.StartsWith("../", StringComparison.Ordinal) && !relative.StartsWith("target/", StringComparison.Ordinal)
-            && !relative.StartsWith("vendor/", StringComparison.Ordinal) && !Path.IsPathRooted(relative);
     }
 
     /// <summary>Runs the built harness with the arguments meant for it; returns its exit code.</summary>

@@ -19,9 +19,11 @@ public sealed class BenchCommand : HarnessCommand {
     public override string Usage => """
         usage: sable bench [<file.sb>|<directory>...] [filter...] [--filter <expression>] [options]
 
-        Without a file, benchmarks the package in this directory or the nearest above it: its
-        library with the files under benches/, and its dependencies. A directory stands for
-        every .sb file under it, built as one program.
+        Without a file, benchmarks the package in this directory or the nearest above it (at the
+        root of a workspace, the member -p names): its library with the files under benches/,
+        and its dependencies. A directory stands for every .sb file under it, built as one program.
+
+          -p, --package <name>    the workspace member to benchmark
 
           filter                  run the benchmarks whose names (Module.function) contain it; a case
                                   of a @bench(arguments:) one is named Module.function(arguments)

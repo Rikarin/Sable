@@ -76,6 +76,9 @@ internal static partial class TestRunner {
 
         /// <summary>Whether to print the run as JSON, a line as each thing happens (<see cref="TestEvents" />), in place of text.</summary>
         public bool Events { get; init; }
+
+        /// <summary>Told each test's outcome once all have run: a run of several harnesses' (a workspace's members') sums them.</summary>
+        public Action<IReadOnlyList<Outcome>>? Ended { get; init; }
     }
 
     /// <summary>The markers a failed assertion's and a failed expectation's reports start with (Sable.Testing's <c>failureMarker</c> and <c>expectationMarker</c>).</summary>
@@ -193,6 +196,7 @@ internal static partial class TestRunner {
         }
 
         var took = Stopwatch.GetElapsedTime(started);
+        settings.Ended?.Invoke(ended);
         foreach (var report in settings.Reports) {
             report.Write(ended, begun, took);
         }

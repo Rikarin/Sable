@@ -19,6 +19,7 @@ python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/jsonpath/run.py data/jsonpath-compliance-test-suite
 python3 -I -X utf8 tools/conformance/jsonschema/run.py data/JSON-Schema-Test-Suite [--optional]
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
+python3 -I tools/conformance/compression/throughput.py [--rounds N] [--codec lz4:1,9] corpus file ...
 python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif --jpeg data/libjpeg-turbo --webp data/libwebp-test-data --tiff data/libtiff/test/images
 python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check]
 python3 -I tools/conformance/drawing/font.py check data/fonts/*.ttf data/fonts/*.otf
@@ -121,6 +122,13 @@ another. Corpus files (Silesia's, say) are compressed at every level and read by
 the `gzip`, `zstd`, `brotli`, `lz4`, `xz`, `bzip2` and `lzip` commands that are
 there, and theirs here; and 7-Zip's `7z` archives them by each method and
 filter, which are opened and extracted here.
+
+`throughput.py` times the same codecs against those commands, which are the C
+libraries (liblz4, zlib, libzstd, brotli, liblzma, libbzip2): each corpus file
+compressed and decompressed on one thread, at the levels it is given, the
+fewest nanoseconds of some rounds of each, a command's less what it takes on an
+empty file; with the sizes each makes. Nothing is checked: it says how far the
+library is from the reference, on the machine it runs on.
 
 ## drawing: PngSuite, the APNG tests, the GIF test suite, libjpeg-turbo's, libwebp's and libtiff's images
 

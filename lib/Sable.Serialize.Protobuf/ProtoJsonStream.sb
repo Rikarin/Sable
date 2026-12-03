@@ -1,0 +1,479 @@
+module Sable.Serialize.Protobuf
+
+import Sable.Serialize
+import Sable.Text
+
+// Protobuf's JSON mapping as the messages '@protobuf' generates write and
+// read it, a field at a time, with no ProtoMessage between: ProtoJsonOut
+// writes, ProtoJsonIn reads a stream of tokens. What they write and take is
+// what ProtoJson does of the same message.
+
+/// Where a message's JSON is written, a field at a time: what a generated
+/// message's `writeJson(into:)` writes to.
+///
+/// ```sable
+/// var json = ProtoJsonOut()
+/// json.beginObject()
+/// json.key("orderId", "order_id")
+/// json.wide(7)
+/// json.endObject()
+/// assert(json.text() == "{\"orderId\":\"7\"}")
+/// ```
+public struct ProtoJsonOut {
+    var writer: JsonWriter = JsonWriter()
+    public let options: ProtoJsonOptions
+
+    public init(options: ProtoJsonOptions = ProtoJsonOptions()) {
+        self.options = options
+    }
+
+    /// What has been written.
+    public fn text() -> String {
+        return writer.toString()
+    }
+
+    /// Whether a field at its default is written too.
+    public var emitDefaults: Bool => options.emitDefaults
+
+    public mutating fn beginObject() {
+        writer.writeBeginObject()
+    }
+
+    public mutating fn endObject() {
+        writer.writeEndObject()
+    }
+
+    public mutating fn beginArray() {
+        writer.writeBeginArray()
+    }
+
+    public mutating fn endArray() {
+        writer.writeEndArray()
+    }
+
+    /// A field's key: its JSON name, or its own where the options say.
+    public mutating fn key(_ json: String, _ proto: String) {
+        writer.writeKey(options.preserveNames ? proto : json)
+    }
+
+    /// A map's key, as its text.
+    public mutating fn mapKey(_ key: String) {
+        writer.writeKey(key)
+    }
+
+    public mutating fn string(_ value: String) {
+        writer.writeString(value)
+    }
+
+    /// Bytes, as base64.
+    public mutating fn bytes(_ value: U8[:]) {
+        writer.writeString(Base64.encode(value))
+    }
+
+    public mutating fn bool(_ value: Bool) {
+        writer.writeBool(value)
+    }
+
+    /// An integer of 32 bits, as a number.
+    public mutating fn int(_ value: Int) {
+        writer.writeInt(value)
+    }
+
+    /// An integer of 64 bits, as a string.
+    public mutating fn wide(_ value: Int) {
+        writer.writeString("\(value)")
+    }
+
+    /// An unsigned integer of 64 bits, as a string.
+    public mutating fn wide(unsigned value: U64) {
+        writer.writeString("\(value)")
+    }
+
+    public mutating fn double(_ value: F64) {
+        if value.isNaN {
+            writer.writeString("NaN")
+        } else if value.isInfinite {
+            writer.writeString(value > 0 ? "Infinity" : "-Infinity")
+        } else {
+            try? writer.writeFloat(value)
+        }
+    }
+
+    public mutating fn float(_ value: F32) {
+        if value.isNaN || value.isInfinite {
+            double(F64(value))
+        } else {
+            writer.writeRaw("\(value)")
+        }
+    }
+
+    /// An enum's value: its name, or its number where it has none.
+    public mutating fn enumeration(_ name: String?, _ number: I32) {
+        if let name = name {
+            writer.writeString(name)
+        } else {
+            writer.writeInt(Int(number))
+        }
+    }
+
+    public mutating fn null() {
+        writer.writeNull()
+    }
+
+    /// The message, as its type writes its JSON.
+    public mutating fn message<M: ProtoCodable>(_ message: M) throws(ProtoError) {
+        try message.writeJson(into: &self)
+    }
+}
+
+/// Where a message's JSON is read from, a token at a time: what a
+/// generated message's `mergeJson(from:)` reads.
+///
+/// ```sable
+/// var input = ProtoJsonIn("{\"n\": \"12\", \"tags\": [1, 2]}")
+/// try! input.beginObject()
+/// assert(try! input.nextKey() == "n" && try! input.int64() == 12)
+/// assert(try! input.nextKey() == "tags")
+/// try! input.beginArray()
+/// var tags: I32[>..] = []
+/// while try! input.nextElement() {
+///     tags.append(try! input.int32())
+/// }
+///
+/// assert(tags == [1, 2] && try! input.nextKey() == none)
+/// try! input.end()
+/// ```
+public struct ProtoJsonIn {
+    var reader: JsonReader
+    let parser: ProtoJsonParser
+    public let options: ProtoJsonOptions
+
+    /// The keys of the fields being read, for where an error is.
+    var keys: String[>..] = []
+
+    /// A token read and not taken yet.
+    var peeked: JsonToken? = none
+
+    public init(_ text: String, options: ProtoJsonOptions = ProtoJsonOptions()) {
+        reader = JsonReader(text, options: ParseOptions(maxDepth: 128))
+        parser = ProtoJsonParser(options: options, registry: ProtoRegistry())
+        self.options = options
+    }
+
+    /// Where the reader is, as an error says it: "$.orders[].items".
+    public var path: String {
+        get {
+            var built = "$"
+            for key in keys {
+                built += key.hasPrefix("[") ? key : "." + key
+            }
+
+            return built
+        }
+    }
+
+    /// An error at where the reader is.
+    public fn fault(_ reason: String) -> ProtoError {
+        return ProtoError.Json(path: path, reason: reason)
+    }
+
+    mutating fn take() throws(ProtoError) -> JsonToken {
+        if let token = peeked {
+            peeked = none
+            return token
+        }
+
+        do {
+            if let token = try reader.next() {
+                return token
+            }
+        } catch {
+            throw fault(error.description())
+        }
+
+        throw fault("the JSON ends before the value does")
+    }
+
+    mutating fn peek() throws(ProtoError) -> JsonToken {
+        let token = try take()
+        peeked = token
+        return token
+    }
+
+    /// The field's key the values read now are of, until `leave`.
+    public mutating fn enter(_ key: String) {
+        keys.append(key)
+    }
+
+    public mutating fn leave() {
+        _ = keys.removeLast()
+    }
+
+    /// The `{` a message's object begins with.
+    public mutating fn beginObject() throws(ProtoError) {
+        if try take() != .BeginObject {
+            throw fault("expected an object")
+        }
+    }
+
+    /// The next member's key; none at the object's end.
+    public mutating fn nextKey() throws(ProtoError) -> String? {
+        let token = try take()
+        if token == .EndObject {
+            return none
+        }
+
+        do {
+            return try reader.string()
+        } catch {
+            throw fault(error.description())
+        }
+    }
+
+    /// Whether the value is null, which is then gone past.
+    public mutating fn isNull() throws(ProtoError) -> Bool {
+        if try peek() == .Null {
+            peeked = none
+            return true
+        }
+
+        return false
+    }
+
+    /// The `[` a repeated field begins with.
+    public mutating fn beginArray() throws(ProtoError) {
+        if try take() != .BeginArray {
+            throw fault("expected an array")
+        }
+    }
+
+    /// Whether another element follows; false at the array's end, which is
+    /// then gone past. An element is not null.
+    public mutating fn nextElement() throws(ProtoError) -> Bool {
+        let token = try peek()
+        if token == .EndArray {
+            peeked = none
+            return false
+        }
+
+        if token == .Null {
+            throw fault("a repeated field's value cannot be null")
+        }
+
+        return true
+    }
+
+    /// A member whose key the message does not have: an error, unless the
+    /// options ignore them, when its value is gone past.
+    public mutating fn unknown(_ key: String, of message: String) throws(ProtoError) {
+        if !options.ignoreUnknownFields {
+            throw fault("\(message) has no field '\(key)'")
+        }
+
+        _ = try node()
+    }
+
+    /// The value of a map's entry next, which is not null.
+    public mutating fn mapValue() throws(ProtoError) {
+        if try peek() == .Null {
+            throw fault("a map's value cannot be null")
+        }
+    }
+
+    /// Nothing after the value.
+    public mutating fn end() throws(ProtoError) {
+        if peeked != none {
+            throw fault("more follows the value")
+        }
+
+        var more = false
+        do {
+            more = try reader.next() != none
+        } catch {
+            throw fault(error.description())
+        }
+
+        if more {
+            throw fault("more follows the value")
+        }
+    }
+
+    // ---- Values ----------------------------------------------------------------
+
+    public mutating fn string() throws(ProtoError) -> String {
+        if try take() != .String {
+            throw fault("expected a string")
+        }
+
+        return try! reader.string()
+    }
+
+    /// Bytes from base64, of either alphabet.
+    public mutating fn bytes() throws(ProtoError) -> U8[>..] {
+        let value = try parser.scalar(ProtoField(number: 1, name: "b", type: .Bytes), .Text(value: try string()), path)
+        return value.bytes
+    }
+
+    public mutating fn bool() throws(ProtoError) -> Bool {
+        let token = try take()
+        if token == .True || token == .False {
+            return token == .True
+        }
+
+        throw fault("expected true or false")
+    }
+
+    mutating fn integer(_ type: ProtoFieldType) throws(ProtoError) -> ProtoValue {
+        let token = try take()
+        if token == .Number {
+            return try parser.integer(type, String.fromUtf8Lossy(reader.rawValue), path)
+        }
+
+        if token == .String {
+            return try parser.integer(type, try! reader.string(), path)
+        }
+
+        throw fault("expected an integer")
+    }
+
+    /// An integer of the field's type, as a number or a string.
+    mutating fn small(_ type: ProtoFieldType) throws(ProtoError) -> Int {
+        if try peek() == .Number {
+            peeked = none
+            if let value = try? reader.int() {
+                let fits = match type {
+                    case .UInt32   => value >= 0 && value <= 4294967295
+                    case .Fixed32  => value >= 0 && value <= 4294967295
+                    case .Int64    => true
+                    case .SInt64   => true
+                    case .SFixed64 => true
+                    case _         => value >= -2147483648 && value <= 2147483647
+                }
+
+                if fits {
+                    return value
+                }
+            }
+
+            return try parser.integer(type, String.fromUtf8Lossy(reader.rawValue), path).int
+        }
+
+        return try integer(type).int
+    }
+
+    public mutating fn int32() throws(ProtoError) -> I32 {
+        return I32.truncating(try small(.Int32))
+    }
+
+    public mutating fn uint32() throws(ProtoError) -> U32 {
+        return U32.truncating(try small(.UInt32))
+    }
+
+    public mutating fn int64() throws(ProtoError) -> Int {
+        return try small(.Int64)
+    }
+
+    public mutating fn uint64() throws(ProtoError) -> U64 {
+        return try integer(.UInt64).uint
+    }
+
+    public mutating fn double() throws(ProtoError) -> F64 {
+        let token = try take()
+        if token == .Number {
+            if let value = try? reader.float() {
+                return value
+            }
+
+            return try parser.floating(.Number(text: String.fromUtf8Lossy(reader.rawValue)), false, path)
+        }
+
+        if token == .String {
+            return try parser.floating(.Text(value: try! reader.string()), false, path)
+        }
+
+        throw fault("expected a number")
+    }
+
+    public mutating fn float() throws(ProtoError) -> F32 {
+        let token = try take()
+        if token == .Number {
+            return F32(try parser.floating(.Number(text: String.fromUtf8Lossy(reader.rawValue)), true, path))
+        }
+
+        if token == .String {
+            return F32(try parser.floating(.Text(value: try! reader.string()), true, path))
+        }
+
+        throw fault("expected a number")
+    }
+
+    /// An enum's value, by its name in the descriptor or its number; none
+    /// for a name it has not, where the options ignore unknown names.
+    public mutating fn enumeration(_ descriptor: ProtoEnumDescriptor) throws(ProtoError) -> I32? {
+        let token = try take()
+        if token == .String {
+            let name = try! reader.string()
+            guard let number = descriptor.number(of: name) else {
+                if options.ignoreUnknownFields {
+                    return none
+                }
+
+                throw fault("the enum \(descriptor.fullName) has no value '\(name)'")
+            }
+
+            return I32.truncating(number)
+        }
+
+        if token == .Number {
+            return I32.truncating(try parser.integer(.Int32, String.fromUtf8Lossy(reader.rawValue), path).int)
+        }
+
+        throw fault("expected an enum's name or number")
+    }
+
+    /// A map's key, of the type its text is.
+    public fn key(_ text: String, as type: ProtoFieldType) throws(ProtoError) -> ProtoValue {
+        return try parser.mapKey(type, text, path)
+    }
+
+    /// The message, as its type reads its JSON.
+    public mutating fn message<M: ProtoCodable>(into message: inout M) throws(ProtoError) {
+        try message.mergeJson(from: &self)
+    }
+
+    /// The value next, as a tree: what a message read through its
+    /// descriptor reads.
+    mutating fn node() throws(ProtoError) -> ProtoJsonNode {
+        let token = try take()
+        do {
+            return try protoJsonNode(&reader, token)
+        } catch {
+            throw fault(error.description())
+        }
+    }
+}
+
+extension ProtoCodable {
+    /// The message written as protobuf's JSON mapping has it, through its
+    /// descriptor: what a type that does not write its own fields writes.
+    public fn writeJson(into json: inout ProtoJsonOut) throws(ProtoError) {
+        let message = try ProtoMessage.parse(serializedBytes(), as: Self.protoDescriptor, registry: Self.protoRegistry)
+        var printer = ProtoJsonPrinter(options: json.options)
+        printer.writer = json.writer
+        // The printer's writer the only one, so that it is not copied.
+        json.writer = JsonWriter()
+        try printer.message(message, "$")
+        json.writer = printer.writer
+    }
+
+    /// The JSON's value read into the message through its descriptor:
+    /// what a type that does not read its own fields reads.
+    public mutating fn mergeJson(from input: inout ProtoJsonIn) throws(ProtoError) {
+        let node = try input.node()
+        let message = ProtoMessage(Self.protoDescriptor, registry: Self.protoRegistry)
+        let reading = ProtoJsonParser(options: input.options, registry: Self.protoRegistry)
+        try reading.merge(message, node, input.path)
+        var reader = ProtoReader(message.serialize())
+        try merge(from: &reader)
+    }
+}

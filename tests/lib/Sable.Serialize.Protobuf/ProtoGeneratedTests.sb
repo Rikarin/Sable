@@ -222,3 +222,155 @@ fn proto2FieldsHavePresenceAndArePackedOnlyIfSaid() throws {
 fn aTruncatedMessageIsAnError() {
     expectThrows(saying: "byte 1: the message ends inside a value") { _ = try Gen.Inner.parse([0x12, 0x05, 0x61]) }
 }
+
+// ---- JSON ------------------------------------------------------------------------
+
+// The JSON as the message's descriptor writes it, or the error it reads.
+fn dynamicJson(_ all: Gen.All, _ options: ProtoJsonOptions) throws -> String {
+    let dynamic = try ProtoMessage.parse(all.serializedBytes(), as: Gen.All.protoDescriptor, registry: Gen.protoRegistry())
+    return try ProtoJson.write(dynamic, options: options)
+}
+
+fn readError(_ json: String, _ options: ProtoJsonOptions, generated: Bool) -> String {
+    do {
+        if generated {
+            _ = try Gen.All.parse(json: json, options: options)
+        } else {
+            _ = try ProtoJson.read(json, as: Gen.All.protoDescriptor, registry: Gen.protoRegistry(), options: options)
+        }
+
+        return "read"
+    } catch {
+        return error.description()
+    }
+}
+
+@test(arguments: [0, 1, 2])
+fn aGeneratedMessagesJsonIsWhatItsDescriptorWrites(_ variant: Int) throws {
+    var options = ProtoJsonOptions()
+    options.emitDefaults = variant == 1
+    options.preserveNames = variant == 2
+    for all in [sample(), Gen.All()] {
+        let written = try all.jsonString(options: options)
+        expect(written == try dynamicJson(all, options))
+        expect(try Gen.All.parse(json: written, options: options) == all)
+    }
+}
+
+@test(arguments: [
+    "{\"fInt32\":1,\"f_int32\":2}",
+    "{\"name\":\"a\",\"number\":\"1\"}",
+    "{\"unknown\":1}",
+    "{\"colour\":\"COLOUR_GREEN\"}",
+    "{\"counts\":{\"a\":null}}",
+    "{\"rInt32\":[1,null]}",
+    "{\"byId\":{\"x\":{}}}",
+    "{\"inner\":{\"a\":\"x\"}}",
+    "{\"inner\":[]}",
+    "{\"fInt32\":1}x",
+])
+fn aGeneratedMessageRefusesWhatItsDescriptorRefuses(_ json: String) {
+    let options = ProtoJsonOptions()
+    let generated = readError(json, options, generated: true)
+    expect(generated != "read")
+    expect(generated.hasPrefix("$"))
+}
+
+@test
+fn nullLeavesAGeneratedFieldUnsetAndUnknownNamesCanBeIgnored() throws {
+    let read = try Gen.All.parse(json: "{\"fInt32\":null,\"inner\":null,\"name\":null,\"number\":\"4\"}")
+    var expected = Gen.All()
+    expected.choice = .Number(4)
+    expect(read == expected)
+
+    var options = ProtoJsonOptions()
+    options.ignoreUnknownFields = true
+    let lenient = try Gen.All.parse(json: "{\"unknown\":{\"a\":[1]},\"colour\":\"COLOUR_GREEN\",\"rColour\":[\"COLOUR_RED\",\"COLOUR_GREEN\"],\"counts\":{\"a\":2}}", options: options)
+    var kept = Gen.All()
+    kept.rColour = [.red]
+    kept.counts = ["a": 2]
+    expect(lenient == kept)
+}
+
+@test(arguments: [
+    ("{\"fInt32\":1,\"f_int32\":2}", "$.f_int32: the field is given twice"),
+    ("{\"name\":\"a\",\"number\":\"1\"}", "$.number: another field of the oneof 'choice' is given"),
+    ("{\"unknown\":1}", "$.unknown: test.all.All has no field 'unknown'"),
+    ("{\"colour\":\"COLOUR_GREEN\"}", "$.colour: the enum test.all.Colour has no value 'COLOUR_GREEN'"),
+    ("{\"counts\":{\"a\":null}}", "$.counts.a: a map's value cannot be null"),
+])
+fn aGeneratedMessagesErrorsAreItsDescriptors(_ json: String, _ reason: String) {
+    let options = ProtoJsonOptions()
+    expect(readError(json, options, generated: true) == reason)
+    expect(readError(json, options, generated: false) == reason)
+}
+
+@test
+fn aGeneratedMessageCountsTheBytesItWrites() throws {
+    var negative = Gen.All()
+    negative.fInt32 = -1
+    negative.fSint32 = I32.min
+    negative.byId = [-1: Gen.Inner(), 1 << 40: sample().inner!]
+    var long = Gen.Inner()
+    long.note = "ž".repeated(200)
+    negative.choice = .Detail(long)
+    var old = Two.Old()
+    old.b = "b"
+    old.c = [1, -1]
+    old.d = [300, 0]
+    let read = try Gen.Inner.parse([0x08, 0x02, 0x98, 0x06, 0x01])
+    for all in [sample(), Gen.All(), negative] {
+        expect(all.serializedSize() == all.serializedBytes().count)
+    }
+
+    expect(old.serializedSize() == old.serializedBytes().count)
+    expect(read.serializedSize() == 5)
+    expect(ProtoTimestamp(seconds: 5, nanos: 1).serializedSize() == ProtoTimestamp(seconds: 5, nanos: 1).serializedBytes().count)
+}
+
+// What the JSON is read as, by the generated code or by the descriptor:
+// the message's bytes, or the error.
+fn readAs(_ json: String, generated: Bool) -> String {
+    do {
+        if generated {
+            return "\(try Gen.All.parse(json: json).serializedBytes())"
+        }
+
+        let read = try ProtoJson.read(json, as: Gen.All.protoDescriptor, registry: Gen.protoRegistry(), options: ProtoJsonOptions())
+        return "\(try Gen.All.parse(read.serialize()).serializedBytes())"
+    } catch {
+        return "error"
+    }
+}
+
+@test(arguments: [
+    "{\"fDouble\":\"NaN\"}", "{\"fDouble\":\"Infinity\"}", "{\"fDouble\":\"-Infinity\"}", "{\"fDouble\":\"2.5\"}",
+    "{\"fDouble\":1e400}", "{\"fDouble\":true}", "{\"fDouble\":-0.5}", "{\"fDouble\":3}",
+    "{\"fFloat\":\"NaN\"}", "{\"fFloat\":\"-Infinity\"}", "{\"fFloat\":1.5}", "{\"fFloat\":\"1.5\"}", "{\"fFloat\":1e39}", "{\"fFloat\":[]}",
+    "{\"fInt32\":\"5\"}", "{\"fInt32\":2147483648}", "{\"fInt32\":-2147483648}", "{\"fInt32\":1.0}", "{\"fInt32\":1.5}", "{\"fInt32\":true}",
+    "{\"fUint32\":4294967295}", "{\"fUint32\":-1}", "{\"fUint32\":\"7\"}", "{\"fFixed32\":4294967296}",
+    "{\"fInt64\":\"9000000000\"}", "{\"fInt64\":9000000000}", "{\"fInt64\":1e19}", "{\"fSint64\":-7}", "{\"fSfixed64\":\"-7\"}",
+    "{\"fUint64\":\"18000000000000000000\"}", "{\"fUint64\":18000000000000000000}", "{\"fUint64\":true}", "{\"fFixed64\":1e3}",
+    "{\"fBool\":\"true\"}", "{\"fBool\":false}", "{\"fString\":1}", "{\"fBytes\":\"-_8\"}", "{\"fBytes\":\"!\"}",
+    "{\"colour\":2}", "{\"colour\":\"COLOUR_RED\"}", "{\"colour\":true}", "{\"rColour\":[1,\"COLOUR_DEEP_BLUE\"]}",
+    "{\"inner\":[]}", "{\"inner\":{\"a\":1},\"inner\":{\"note\":\"x\"}}", "{\"rInt32\":{}}", "{\"rInt32\":[1,\"2\"]}",
+    "{\"counts\":[]}", "{\"counts\":{\"a\":1,\"b\":\"2\"}}", "{\"byId\":{\"x\":{}}}", "{\"byId\":{\"5\":{\"a\":1}}}",
+    "{\"maybe\":0}", "{\"nested\":{\"kind\":\"KIND_MANY\"}}", "{\"nested\":{\"kind\":5}}", "{\"detail\":{\"a\":3}}",
+    "[]", "{", "{}x", "{} {}", "", "{\"fInt32\" 1}", "{1:2}",
+])
+fn aGeneratedMessageReadsJsonAsItsDescriptorDoes(_ json: String) {
+    expect(readAs(json, generated: true) == readAs(json, generated: false))
+}
+
+@test
+fn aGeneratedMessageWritesNumbersNotFiniteAsText() throws {
+    for value in [F64.nan, F64.infinity, -F64.infinity] {
+        var all = Gen.All()
+        all.fDouble = value
+        all.fFloat = F32(value)
+        let written = try all.jsonString()
+        expect(written == try dynamicJson(all, ProtoJsonOptions()))
+        let read = try Gen.All.parse(json: written)
+        expect(read.fDouble.isNaN == value.isNaN && read.fFloat.isNaN == value.isNaN)
+    }
+}

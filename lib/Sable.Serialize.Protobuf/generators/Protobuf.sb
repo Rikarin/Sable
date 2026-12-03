@@ -803,7 +803,17 @@ fn writeMessage(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ indent: Strin
     t.appendLine()
     writeSerialize(t, message, i + "    ", access)
     t.appendLine()
+    writeSize(t, message, i + "    ", access)
+    t.appendLine()
     writeMerge(t, message, i + "    ", access)
+    // A message with extensions, or one of protobuf's own (whose JSON may
+    // be its own form), is written and read through its descriptor.
+    if message.extensionRanges.isEmpty && !message.fullName.hasPrefix("google.protobuf.") {
+        t.appendLine()
+        writeJsonWriting(t, message, i + "    ", access)
+        t.appendLine()
+        writeJsonReading(t, message, i + "    ", access)
+    }
 
     for oneof in message.oneofs {
         t.appendLine()
@@ -926,6 +936,122 @@ fn writeValue(_ field: ProtoFieldSyntax, _ number: Int, _ v: String) -> String {
     }
 
     return "\(v).serialize(field: \(number), into: &writer)"
+}
+
+/// How many bytes a tag of the field's number takes.
+fn tagSize(_ number: Int) -> Int {
+    var size = 1
+    var rest = (number << 3) >> 7
+    while rest != 0 {
+        size += 1
+        rest >>= 7
+    }
+
+    return size
+}
+
+/// The expression for how many bytes one value `v` of the type (a map's
+/// value's for a map) takes, its tag not.
+fn valueSize(_ field: ProtoFieldSyntax, _ v: String) -> String {
+    let type = field.type == "map" ? field.valueType : field.type
+    if let s = scalar(type) {
+        if s.method == "String" {
+            return "ProtoWriter.lengthDelimitedSize(\(v).utf8Count)"
+        }
+
+        if s.method == "Bytes" {
+            return "ProtoWriter.lengthDelimitedSize(\(v).count)"
+        }
+
+        if s.wire == "Fixed32" {
+            return "4"
+        }
+
+        if s.wire == "Fixed64" {
+            return "8"
+        }
+
+        return match s.proto {
+            case "bool"   => "1"
+            case "uint64" => "ProtoWriter.varintSize(\(v))"
+            case "uint32" => "ProtoWriter.varintSize(U64(\(v)))"
+            case "sint32" => "ProtoWriter.varintSize(protoZigZag(Int(\(v))))"
+            case "sint64" => "ProtoWriter.varintSize(protoZigZag(\(v)))"
+            case "int32"  => "ProtoWriter.varintSize(U64.truncating(Int(\(v))))"
+            case _        => "ProtoWriter.varintSize(U64.truncating(\(v)))"
+        }
+    }
+
+    if field.kind == "enum" {
+        return "ProtoWriter.varintSize(U64.truncating(Int(\(v).rawValue)))"
+    }
+
+    if field.delimited {
+        return "\(v).serializedSize()"
+    }
+
+    return "ProtoWriter.lengthDelimitedSize(\(v).serializedSize())"
+}
+
+fn writeSize(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+    t.appendLine("\(i)\(access)fn serializedSize() -> Int {")
+    t.appendLine("\(i)    var size = unknownFields.count")
+    var doneOneofs: String[>..] = []
+    for field in message.fields {
+        let name = "self." + propertyName(field)
+        // A group's end tag is its start's size.
+        let tag = field.delimited && field.type != "map" ? 2 * tagSize(field.number) : tagSize(field.number)
+        if !field.oneof.isEmpty {
+            if doneOneofs.contains(field.oneof) {
+                continue
+            }
+
+            doneOneofs.append(field.oneof)
+            t.appendLine("\(i)    if let set = self.\(escaped(lowerCamel(field.oneof))) {")
+            t.appendLine("\(i)        match set {")
+            for member in message.fields {
+                if member.oneof == field.oneof {
+                    let memberTag = member.delimited ? 2 * tagSize(member.number) : tagSize(member.number)
+                    t.appendLine("\(i)            case .\(upperCamel(member.name))(let v) => { size += \(memberTag) + \(valueSize(member, "v")) }")
+                }
+            }
+
+            t.appendLine("\(i)        }")
+            t.appendLine("\(i)    }")
+        } else if field.type == "map" {
+            var keyField = field
+            keyField.type = field.keyType
+            keyField.kind = "scalar"
+            t.appendLine("\(i)    for (k, v) in \(name) {")
+            t.appendLine("\(i)        size += \(tag) + ProtoWriter.lengthDelimitedSize(1 + \(valueSize(keyField, "k")) + 1 + \(valueSize(field, "v")))")
+            t.appendLine("\(i)    }")
+        } else if isPacked(field) {
+            t.appendLine("\(i)    if !\(name).isEmpty {")
+            t.appendLine("\(i)        var length = 0")
+            t.appendLine("\(i)        for v in \(name) {")
+            t.appendLine("\(i)            length += \(valueSize(field, "v"))")
+            t.appendLine("\(i)        }")
+            t.appendLine()
+            t.appendLine("\(i)        size += \(tag) + ProtoWriter.lengthDelimitedSize(length)")
+            t.appendLine("\(i)    }")
+        } else if field.label == "repeated" {
+            t.appendLine("\(i)    for v in \(name) {")
+            t.appendLine("\(i)        size += \(tag) + \(valueSize(field, "v"))")
+            t.appendLine("\(i)    }")
+        } else if hasPresence(field) {
+            t.appendLine("\(i)    if let v = \(name) {")
+            t.appendLine("\(i)        size += \(tag) + \(valueSize(field, "v"))")
+            t.appendLine("\(i)    }")
+        } else {
+            t.appendLine("\(i)    if \(isSet(field, name)) {")
+            t.appendLine("\(i)        size += \(tag) + \(valueSize(field, name))")
+            t.appendLine("\(i)    }")
+        }
+    }
+
+    t.appendLine()
+    t.appendLine("\(i)    return size")
+    t.appendLine("\(i)}")
 }
 
 /// The condition under which a proto3 field without presence is written.
@@ -1144,6 +1270,278 @@ fn writeMerge(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ ac
         t.appendLine("\(j)}")
     }
 
+    t.appendLine("\(i)    }")
+    t.appendLine("\(i)}")
+}
+
+// ---- JSON ----------------------------------------------------------------------
+
+/// A field's name in JSON: its `json_name`, or protoc's lowerCamelCase.
+fn jsonName(_ field: ProtoFieldSyntax) -> String {
+    return field.json.isEmpty ? lowerCamel(field.name) : field.json
+}
+
+/// The statement that writes one value `v` of the type (a map's value's
+/// for a map) to `json`.
+fn jsonWrite(_ field: ProtoFieldSyntax, _ v: String) -> String {
+    let type = field.type == "map" ? field.valueType : field.type
+    if let s = scalar(type) {
+        return match s.proto {
+            case "double"                      => "json.double(\(v))"
+            case "float"                       => "json.float(\(v))"
+            case "int64", "sint64", "sfixed64" => "json.wide(\(v))"
+            case "uint64", "fixed64"           => "json.wide(unsigned: \(v))"
+            case "bool"                        => "json.bool(\(v))"
+            case "string"                      => "json.string(\(v))"
+            case "bytes"                       => "json.bytes(\(v))"
+            case _                             => "json.int(Int(\(v)))"
+        }
+    }
+
+    if field.kind == "enum" {
+        return field.fullType == "google.protobuf.NullValue" ? "json.null()" : "json.enumeration(\(v).name, \(v).rawValue)"
+    }
+
+    return "try json.message(\(v))"
+}
+
+fn writeJsonWriting(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+    t.appendLine("\(i)\(access)fn writeJson(into json: inout ProtoJsonOut) throws(ProtoError) {")
+    t.appendLine("\(i)    json.beginObject()")
+    var doneOneofs: String[>..] = []
+    for field in message.fields {
+        let name = "self." + propertyName(field)
+        let key = "json.key(\(literal(jsonName(field))), \(literal(field.name)))"
+        if !field.oneof.isEmpty {
+            if doneOneofs.contains(field.oneof) {
+                continue
+            }
+
+            doneOneofs.append(field.oneof)
+            t.appendLine("\(i)    if let set = self.\(escaped(lowerCamel(field.oneof))) {")
+            t.appendLine("\(i)        match set {")
+            for member in message.fields {
+                if member.oneof == field.oneof {
+                    let memberKey = "json.key(\(literal(jsonName(member))), \(literal(member.name)))"
+                    t.appendLine("\(i)            case .\(upperCamel(member.name))(let v) => {")
+                    t.appendLine("\(i)                \(memberKey)")
+                    t.appendLine("\(i)                \(jsonWrite(member, "v"))")
+                    t.appendLine("\(i)            }")
+                }
+            }
+
+            t.appendLine("\(i)        }")
+            t.appendLine("\(i)    }")
+        } else if field.type == "map" {
+            t.appendLine("\(i)    if json.emitDefaults || !\(name).isEmpty {")
+            t.appendLine("\(i)        \(key)")
+            t.appendLine("\(i)        json.beginObject()")
+            t.appendLine("\(i)        for (k, v) in \(name) {")
+            t.appendLine("\(i)            json.mapKey(\"\\(k)\")")
+            t.appendLine("\(i)            \(jsonWrite(field, "v"))")
+            t.appendLine("\(i)        }")
+            t.appendLine()
+            t.appendLine("\(i)        json.endObject()")
+            t.appendLine("\(i)    }")
+        } else if field.label == "repeated" {
+            t.appendLine("\(i)    if json.emitDefaults || !\(name).isEmpty {")
+            t.appendLine("\(i)        \(key)")
+            t.appendLine("\(i)        json.beginArray()")
+            t.appendLine("\(i)        for v in \(name) {")
+            t.appendLine("\(i)            \(jsonWrite(field, "v"))")
+            t.appendLine("\(i)        }")
+            t.appendLine()
+            t.appendLine("\(i)        json.endArray()")
+            t.appendLine("\(i)    }")
+        } else if hasPresence(field) {
+            t.appendLine("\(i)    if let v = \(name) {")
+            t.appendLine("\(i)        \(key)")
+            t.appendLine("\(i)        \(jsonWrite(field, "v"))")
+            t.appendLine("\(i)    }")
+        } else {
+            t.appendLine("\(i)    if json.emitDefaults || \(isSet(field, name)) {")
+            t.appendLine("\(i)        \(key)")
+            t.appendLine("\(i)        \(jsonWrite(field, name))")
+            t.appendLine("\(i)    }")
+        }
+
+        t.appendLine()
+    }
+
+    t.appendLine("\(i)    json.endObject()")
+    t.appendLine("\(i)}")
+}
+
+/// The expression that reads one value of the type (a map's value's for a
+/// map) from `input`; a message's is read by `jsonReadMessage`.
+fn jsonRead(_ field: ProtoFieldSyntax) -> String {
+    let type = field.type == "map" ? field.valueType : field.type
+    if let s = scalar(type) {
+        return match s.proto {
+            case "double"                      => "try input.double()"
+            case "float"                       => "try input.float()"
+            case "int64", "sint64", "sfixed64" => "try input.int64()"
+            case "uint64", "fixed64"           => "try input.uint64()"
+            case "uint32", "fixed32"           => "try input.uint32()"
+            case "bool"                        => "try input.bool()"
+            case "string"                      => "try input.string()"
+            case "bytes"                       => "try input.bytes()"
+            case _                             => "try input.int32()"
+        }
+    }
+
+    return "try input.enumeration(\(field.sableType).protoDescriptor)"
+}
+
+/// A map's key, of the type its text `k` is.
+fn jsonMapKey(_ field: ProtoFieldSyntax) -> String {
+    return match field.keyType {
+        case "string"                      => "k"
+        case "bool"                        => "try input.key(k, as: .Bool).bool"
+        case "int64", "sint64", "sfixed64" => "try input.key(k, as: .Int64).int"
+        case "uint64", "fixed64"           => "try input.key(k, as: .UInt64).uint"
+        case "uint32", "fixed32"           => "U32.truncating(try input.key(k, as: .UInt32).uint)"
+        case _                             => "I32.truncating(try input.key(k, as: .Int32).int)"
+    }
+}
+
+/// The statements that read the field's one value into `value`, declared
+/// by them.
+fn jsonReadInto(_ t: TextBuilder, _ field: ProtoFieldSyntax, _ j: String, _ start: String, _ use: String) {
+    if field.kind == "message" {
+        t.appendLine("\(j)var value = \(start)")
+        t.appendLine("\(j)try input.message(into: &value)")
+        t.appendLine("\(j)\(use)")
+    } else if field.kind == "enum" {
+        // None for a name it has not, where unknown names are ignored.
+        t.appendLine("\(j)if let number = \(jsonRead(field)) {")
+        t.appendLine("\(j)    let value = \(field.sableType)(rawValue: number)")
+        t.appendLine("\(j)    \(use)")
+        t.appendLine("\(j)}")
+    } else {
+        t.appendLine("\(j)let value = \(jsonRead(field))")
+        t.appendLine("\(j)\(use)")
+    }
+}
+
+fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+    t.appendLine("\(i)\(access)mutating fn mergeJson(from input: inout ProtoJsonIn) throws(ProtoError) {")
+    t.appendLine("\(i)    try input.beginObject()")
+    // A bit for each field given, and for each oneof one of whose fields
+    // is: a field given twice, or two of a oneof, is an error.
+    t.appendLine("\(i)    var seen: U64 = 0")
+    if !message.oneofs.isEmpty {
+        t.appendLine("\(i)    var oneofs: U64 = 0")
+    }
+
+    t.appendLine("\(i)    while let key = try input.nextKey() {")
+    t.appendLine("\(i)        input.enter(key)")
+    let j = i + "        "
+    var keyword = "if"
+    var index = 0
+    for field in message.fields {
+        let bit = index
+        index += 1
+        let name = "self." + propertyName(field)
+        let json = jsonName(field)
+        var test = "key == \(literal(json))"
+        if json != field.name {
+            test += " || key == \(literal(field.name))"
+        }
+
+        t.appendLine("\(j)\(keyword) \(test) {")
+        if bit < 64 {
+            t.appendLine("\(j)    if (seen & \(1 << bit)) != 0 {")
+            t.appendLine("\(j)        throw input.fault(\"the field is given twice\")")
+            t.appendLine("\(j)    }")
+            t.appendLine()
+            t.appendLine("\(j)    seen |= \(1 << bit)")
+        }
+
+        let keepsNull = field.fullType == "google.protobuf.Value" && field.label != "repeated"
+        let nullEnum = field.fullType == "google.protobuf.NullValue" && field.label != "repeated"
+        let k = j + "    "
+        if nullEnum {
+            t.appendLine("\(k)if try input.isNull() {")
+            if field.oneof.isEmpty {
+                t.appendLine("\(k)    \(name) = \(field.sableType)(rawValue: 0)")
+            } else {
+                t.appendLine("\(k)    self.\(escaped(lowerCamel(field.oneof))) = .\(upperCamel(field.name))(\(field.sableType)(rawValue: 0))")
+            }
+
+            t.appendLine("\(k)} else {")
+        } else if !keepsNull {
+            t.appendLine("\(k)if !(try input.isNull()) {")
+        } else {
+            t.appendLine("\(k)do {")
+        }
+
+        let m = k + "    "
+        if !field.oneof.isEmpty {
+            let o = message.oneofs.firstIndex(of: field.oneof)!
+            if o < 64 {
+                t.appendLine("\(m)if (oneofs & \(1 << o)) != 0 {")
+                t.appendLine("\(m)    throw input.fault(\"another field of the oneof '\(field.oneof)' is given\")")
+                t.appendLine("\(m)}")
+                t.appendLine()
+                t.appendLine("\(m)oneofs |= \(1 << o)")
+            }
+        }
+
+        if field.type == "map" {
+            t.appendLine("\(m)var map = \(name)")
+            t.appendLine("\(m)try input.beginObject()")
+            t.appendLine("\(m)while let k = try input.nextKey() {")
+            t.appendLine("\(m)    input.enter(k)")
+            t.appendLine("\(m)    let entryKey = \(jsonMapKey(field))")
+            t.appendLine("\(m)    try input.mapValue()")
+            jsonReadInto(t, field, m + "    ", "\(field.sableType)()", "map[entryKey] = value")
+            t.appendLine("\(m)    input.leave()")
+            t.appendLine("\(m)}")
+            t.appendLine()
+            t.appendLine("\(m)\(name) = map")
+        } else if field.label == "repeated" {
+            t.appendLine("\(m)var items: \(valueType(field))[>..] = []")
+            t.appendLine("\(m)try input.beginArray()")
+            t.appendLine("\(m)while try input.nextElement() {")
+            jsonReadInto(t, field, m + "    ", "\(field.sableType)()", "items.append(value)")
+            t.appendLine("\(m)}")
+            t.appendLine()
+            t.appendLine("\(m)\(name) = items")
+        } else if !field.oneof.isEmpty {
+            let oneof = "self." + escaped(lowerCamel(field.oneof))
+            let member = upperCamel(field.name)
+            if field.kind == "message" {
+                t.appendLine("\(m)var start = \(field.sableType)()")
+                t.appendLine("\(m)if let set = \(oneof) {")
+                t.appendLine("\(m)    if case .\(member)(let old) = set {")
+                t.appendLine("\(m)        start = old")
+                t.appendLine("\(m)    }")
+                t.appendLine("\(m)}")
+                t.appendLine()
+            }
+
+            jsonReadInto(t, field, m, "start", "\(oneof) = .\(member)(value)")
+        } else if field.kind == "message" {
+            jsonReadInto(t, field, m, "\(name) ?? \(field.sableType)()", "\(name) = value")
+        } else {
+            jsonReadInto(t, field, m, "", "\(name) = value")
+        }
+
+        t.appendLine("\(k)}")
+        keyword = "} else if"
+    }
+
+    if message.fields.isEmpty {
+        t.appendLine("\(j)try input.unknown(key, of: \(literal(message.fullName)))")
+    } else {
+        t.appendLine("\(j)} else {")
+        t.appendLine("\(j)    try input.unknown(key, of: \(literal(message.fullName)))")
+        t.appendLine("\(j)}")
+    }
+
+    t.appendLine()
+    t.appendLine("\(j)input.leave()")
     t.appendLine("\(i)    }")
     t.appendLine("\(i)}")
 }

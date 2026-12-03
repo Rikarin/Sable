@@ -1467,7 +1467,10 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     maps as dictionaries, presence and packing as the
                     syntax, the label and the features say, groups and
                     delimited fields, a field through which a message holds
-                    itself kept in an array, unknown fields kept), enums,
+                    itself kept in an array, unknown fields kept), each
+                    writing and reading its own fields, its size counted
+                    first, and its JSON through ProtoJsonOut and ProtoJsonIn
+                    (one with extensions through its descriptor), enums,
                     nested types, extensions as properties kept in the
                     unknown fields, and a gRPC client of each service (a
                     service protocol too with `server: true`). The

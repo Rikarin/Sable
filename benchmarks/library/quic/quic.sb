@@ -1,0 +1,102 @@
+module QuicBench
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Net.Tls
+import Sable.Testing
+
+// QuicConnection over loopback UDP, a client and a server of the library's
+// in one process, the server's certificate of P-256 and pinned by the
+// client: "handshakes" makes so many connections one after another, each a
+// full handshake (X25519, ECDSA, AES-128-GCM) and a byte each way on a
+// stream; "bulk" sends so many bytes on one stream, in writes of 16 KiB;
+// the server reads them all and answers with how many came. What it comes
+// to is the bytes the server read and the client was answered.
+
+fn serve(_ listener: QuicListener, _ connections: Int) async -> Int {
+    var total = 0
+    for _ in 0..<connections {
+        var got = 0
+        do {
+            let connection = try await listener.accept()
+            let stream = try await connection.acceptStream()
+            while true {
+                let bytes = try await stream.read(upTo: 65536)
+                if bytes.isEmpty {
+                    break
+                }
+
+                got += bytes.count
+            }
+
+            total += got
+            try await stream.write("\(got)".utf8Bytes())
+            stream.finishWriting()
+            // The client closes once it has the answer, which may be before
+            // its acknowledgement of it has come: a flush that fails then is
+            // not a connection lost.
+            _ = try? await stream.flush()
+        } catch {
+            return total
+        }
+    }
+
+    return total
+}
+
+fn ask(_ address: SocketAddress, _ options: QuicClientOptions, _ count: Int) async -> Int {
+    do {
+        let connection = try await QuicConnection.connect(to: address, host: "localhost", options: options)
+        let stream = try await connection.openStream(bidirectional: true)
+        let chunk = U8[>..](repeating: 1, count: 16384)
+        var sent = 0
+        while sent < count {
+            let n = count - sent < chunk.count ? count - sent : chunk.count
+            try await stream.write(chunk[0..<n])
+            sent += n
+        }
+
+        stream.finishWriting()
+        let answer = try await stream.readAll()
+        await connection.close(errorCode: 0)
+        return (try? Int.parse(String.fromUtf8Lossy(answer))) ?? -1
+    } catch {
+        return -1
+    }
+}
+
+fn run(_ server: QuicListenerOptions, _ client: QuicClientOptions, _ connections: Int, _ bytes: Int) async -> String {
+    let listener = try! QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: server)
+    let address = listener.localAddress
+    let serving = Task.spawn { await serve(listener, connections) }
+    var answered = 0
+    for _ in 0..<connections {
+        answered += await ask(address, client, bytes)
+    }
+
+    let read = await serving.value
+    listener.close()
+    return "\(read + answered)"
+}
+
+@bench(arguments: [("handshakes", 20), ("bulk", 4_194_304)])
+fn measure(_ b: Bencher, _ mode: String, _ count: Int) async {
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "localhost"), host: "localhost").selfSigned(with: key)
+    var tls = TlsServerOptions(certificateChain: [certificate], privateKey: key)
+    tls.cipherSuites = [.Aes128GcmSha256]
+    tls.applicationProtocols = ["bench"]
+    var server = QuicListenerOptions(tls: tls)
+    server.issuesTokens = false
+    var client = QuicClientOptions(tls: TlsClientOptions(trust: .Pinned([certificate])))
+    client.tls.applicationProtocols = ["bench"]
+    let connections = mode == "handshakes" ? count : 1
+    let bytes = mode == "handshakes" ? 1 : count
+    if mode == "bulk" {
+        b.bytesPerIteration = count
+    }
+
+    b.check(await b.iterateAsync { await run(server, client, connections, bytes) })
+}

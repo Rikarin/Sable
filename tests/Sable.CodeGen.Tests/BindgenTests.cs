@@ -7,12 +7,12 @@ namespace Sable.CodeGen.Tests;
 /// </summary>
 public sealed class BindgenTests {
     /// <summary>
-    ///     What <paramref name="program" /> prints, built with the binding
+    ///     What <paramref name="program" /> prints, built with the bindings
     ///     <paramref name="bound" /> and nothing else: the C of
     ///     '<paramref name="name" />.c' is a shared library it opens, whose
     ///     path is where the program says <c>$LIBRARY</c>.
     /// </summary>
-    static string RunWithLibrary(PackageFixture fixture, string program, string bound, string name) {
+    static string RunWithLibrary(PackageFixture fixture, string program, string name, params string[] bound) {
         var library = Path.Combine(fixture.Root, OperatingSystem.IsWindows() ? name + ".dll" : OperatingSystem.IsMacOS() ? $"lib{name}.dylib" : $"lib{name}.so");
         using (var compile = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(NativeBuild.CompilerPath, ["-shared", ..OperatingSystem.IsWindows() ? (string[])[] : ["-fPIC"], Path.Combine(fixture.Root, name + ".c"), "-o", library]) { RedirectStandardError = true })!) {
             var errors = compile.StandardError.ReadToEnd();
@@ -21,7 +21,7 @@ public sealed class BindgenTests {
         }
 
         var source = program.Replace("$LIBRARY", library.Replace('\\', '/'), StringComparison.Ordinal);
-        var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "main.sb")), SyntaxTree.Parse(new SourceText(bound, name + ".sb"))], null, false);
+        var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "main.sb")), ..bound.Select((b, i) => SyntaxTree.Parse(new SourceText(b, $"{name}{i}.sb")))], null, false);
         Assert.True(result.Succeeded, string.Join("\n", result.Errors));
         var objectFile = Path.Combine(fixture.Root, "main.o");
         Assert.True(NativeObjects.CompileIr(result.LlvmIr!, objectFile, false, false).Succeeded);
@@ -255,7 +255,7 @@ public sealed class BindgenTests {
                                    }
                                }
                                """;
-        Assert.Equal("5 42 1\ntrue MY_NAME C:\\dir\\\"x\"\t\n", RunWithLibrary(fixture, program, bound, "mylib"));
+        Assert.Equal("5 42 1\ntrue MY_NAME C:\\dir\\\"x\"\t\n", RunWithLibrary(fixture, program, "mylib", bound));
     }
 
     [Fact]
@@ -277,5 +277,108 @@ public sealed class BindgenTests {
 
         // Not for C++.
         Assert.Equal(2, SableProcess.Run(fixture.Root, fixture.Home, "bindgen", "--cpp", "include/mylib/mylib.h", "--internal").ExitCode);
+    }
+
+    [Fact]
+    public void GlFoundByItsContextsLoaderAndEglsCastMacros() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        // glcorearb.h and egl.h trimmed: both include khrplatform.h, from a directory of its own.
+        using var fixture = new PackageFixture();
+        fixture.Write("include/KHR/khr.h", """
+                                           #pragma once
+                                           #include <stdint.h>
+                                           typedef int32_t khronos_int32_t;
+                                           typedef uint32_t khronos_uint32_t;
+                                           typedef enum { KHRONOS_FALSE = 0, KHRONOS_TRUE = 1 } khronos_boolean_enum_t;
+                                           """);
+        var gl = fixture.Write("include/GL/gl.h", """
+                                                  #include "../KHR/khr.h"
+                                                  typedef khronos_int32_t GLint;
+                                                  typedef unsigned int GLenum;
+                                                  #define GL_NO_ERROR 0
+                                                  void glClear(GLint mask);
+                                                  GLenum glGetError(void);
+                                                  void glMissing(void);
+                                                  """);
+        var egl = fixture.Write("include/EGL/egl.h", """
+                                                     #include "../KHR/khr.h"
+                                                     #ifdef _WIN32
+                                                     #define EGLAPI __declspec(dllexport)
+                                                     #else
+                                                     #define EGLAPI
+                                                     #endif
+                                                     typedef khronos_int32_t EGLint;
+                                                     typedef khronos_uint32_t EGLenum;
+                                                     typedef void *EGLDisplay;
+                                                     typedef struct EGLImage_T *EGLImageX;
+                                                     typedef enum EGLKind { EGL_KIND_NONE, EGL_KIND_ONE } EGLKind;
+                                                     typedef void (*__eglMustCastToProperFunctionPointerType)(void);
+                                                     #define EGL_CAST(type, value) ((type) (value))
+                                                     #define EGL_NO_DISPLAY EGL_CAST(EGLDisplay,0)
+                                                     #define EGL_SPECIAL_DISPLAY EGL_CAST(EGLDisplay,16)
+                                                     #define EGL_NO_IMAGE_X EGL_CAST(EGLImageX,0)
+                                                     #define EGL_SOME_IMAGE_X EGL_CAST(EGLImageX,32)
+                                                     #define EGL_NO_PROC EGL_CAST(__eglMustCastToProperFunctionPointerType,0)
+                                                     #define EGL_DONT_CARE EGL_CAST(EGLint,-1)
+                                                     #define EGL_UNKNOWN EGL_CAST(EGLenum,0xFFFFFFFF)
+                                                     #define EGL_KIND EGL_CAST(EGLKind,1)
+                                                     #define EGL_STRUCT_PROC EGL_CAST(struct egl_undefined *, 8)
+                                                     EGLAPI __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *procname);
+                                                     EGLAPI EGLDisplay eglGetDisplay(EGLint which);
+                                                     """);
+        // GL binds what it includes from KHR, EGL only its own: neither declares what the other does.
+        var glBound = Bindgen.Generate([gl], "Gl", [], objc: false, new() { BindFrom = [Path.Combine(fixture.Root, "include", "KHR")], Dynamic = "GL" });
+        var eglBound = Bindgen.Generate([egl], "Egl", [], objc: false, new() { Dynamic = "EGL" });
+        Assert.Contains("public struct khronos_boolean_enum_t: Equatable {", glBound, StringComparison.Ordinal);
+        Assert.DoesNotContain("khronos", eglBound, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("    public unsafe init(loader: (String) -> RawPtr<Opaque>) {\n        PFN_glClear = GL.find(loader, \"glClear\")\n", glBound, StringComparison.Ordinal);
+
+        // A cast macro is a constant of the type cast to.
+        Assert.Contains("public let EGL_NO_DISPLAY: RawPtr<Opaque> = RawPtr<Opaque>.null\n", eglBound, StringComparison.Ordinal);
+        Assert.Contains("public let EGL_SPECIAL_DISPLAY: RawPtr<Opaque> = RawPtr<Opaque>(address: 16)\n", eglBound, StringComparison.Ordinal);
+        Assert.Contains("public let EGL_NO_IMAGE_X: EGLImageX = EGLImageX.null\n", eglBound, StringComparison.Ordinal);
+        Assert.Contains("public let EGL_SOME_IMAGE_X: EGLImageX = EGLImageX(raw: RawPtr<Opaque>(address: 32))\n", eglBound, StringComparison.Ordinal);
+        Assert.Contains("public let EGL_NO_PROC: __eglMustCastToProperFunctionPointerType = __eglMustCastToProperFunctionPointerType.null\n", eglBound, StringComparison.Ordinal);
+        Assert.Contains("public let EGL_DONT_CARE: CInt = -1\n", eglBound, StringComparison.Ordinal);
+        Assert.Contains("public let EGL_UNKNOWN: CUnsignedInt = 4294967295\n", eglBound, StringComparison.Ordinal);
+        Assert.Contains("public let EGL_KIND: EGLKind = EGLKind(rawValue: 1)\n", eglBound, StringComparison.Ordinal);
+        Assert.Contains("public let EGL_STRUCT_PROC: RawPtr<egl_undefined> = RawPtr<egl_undefined>(address: 8)\n", eglBound, StringComparison.Ordinal);
+
+        fixture.Write("egl.c", """
+                               #include <string.h>
+                               #include "include/GL/gl.h"
+                               #include "include/EGL/egl.h"
+                               static GLint cleared;
+                               void glClear(GLint mask) { cleared = mask; }
+                               GLenum glGetError(void) { return (GLenum)cleared * 2; }
+                               EGLAPI __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *procname) {
+                                   return strcmp(procname, "glClear") == 0 ? (__eglMustCastToProperFunctionPointerType)glClear
+                                        : strcmp(procname, "glGetError") == 0 ? (__eglMustCastToProperFunctionPointerType)glGetError : 0;
+                               }
+                               EGLAPI EGLDisplay eglGetDisplay(EGLint which) { return which == EGL_DONT_CARE ? EGL_NO_DISPLAY : EGL_SPECIAL_DISPLAY; }
+                               """);
+        const string program = """
+                               module Main
+
+                               import Sable.Interop
+                               import Gl
+                               import Egl
+
+                               fn main() {
+                                   unsafe {
+                                       let egl = EGL(try! DynamicLibrary.open("$LIBRARY"))
+                                       let gl = GL(loader: { (name: String) -> RawPtr<Opaque> in
+                                           return name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return egl.eglGetProcAddress(text.pointer).pointer } }
+                                       })
+                                       gl.glClear(21)
+                                       print("\(gl.glGetError()) \(gl.PFN_glMissing == none) \(khronos_boolean_enum_t.KHRONOS_TRUE.rawValue)")
+                                       print("\(egl.eglGetDisplay(EGL_DONT_CARE) == EGL_NO_DISPLAY) \(egl.eglGetDisplay(0) == EGL_SPECIAL_DISPLAY) \(EGL_NO_IMAGE_X.isNull)")
+                                   }
+                               }
+                               """;
+        Assert.Equal("42 true 1\ntrue true true\n", RunWithLibrary(fixture, program, "egl", glBound, eglBound));
     }
 }

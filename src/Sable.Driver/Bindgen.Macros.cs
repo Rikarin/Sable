@@ -208,14 +208,46 @@ public static partial class Bindgen {
         _ => null,
     };
 
+    /// <summary>Sable's integers that C's are, as <see cref="Map" /> gives them.</summary>
+    static bool IsInteger(string sable) => sable is "I8" or "U8" or "I16" or "U16" or "I32" or "U32" or "I64" or "U64" or "Int" or "UInt"
+        or "CChar" or "CSignedChar" or "CUnsignedChar" or "CShort" or "CUnsignedShort" or "CInt" or "CUnsignedInt" or "CLong" or "CUnsignedLong"
+        or "CLongLong" or "CUnsignedLongLong" or "CSize" or "CSignedSize" or "CWChar";
+
     /// <summary>
     ///     The constant of a macro clang worked out: its Sable type and value;
     ///     a reason where it is a constant Sable cannot have; null where it is
-    ///     no constant at all (a function, a type).
+    ///     no constant at all (a function, a type, a variable).
     /// </summary>
-    static (string Type, string Value)? MacroConstant(Probed probed, out string? reason) {
+    static (string Type, string Value)? MacroConstant(Probed probed, Context context, IReadOnlyDictionary<string, string> unbindable, out string? reason) {
         reason = null;
-        var spelled = Strip(probed.Type["desugaredQualType"]?.GetValue<string>() ?? probed.Type["qualType"]!.GetValue<string>());
+        var named = Strip(probed.Type["qualType"]!.GetValue<string>());
+        var spelled = Strip(probed.Type["desugaredQualType"]?.GetValue<string>() ?? named);
+
+        // A pointer, of a cast ('EGL_CAST(EGLDisplay, 0)'): null, or the address, of the type cast to.
+        if (spelled.EndsWith('*') || spelled.Contains("(*", StringComparison.Ordinal)) {
+            if (probed.Bits is not { } address) {
+                return null; // a function's other name, or a variable's address
+            }
+
+            var pointer = MapSpelling(named, context, unbindable, 0);
+            var value = ((long)address).ToString(CultureInfo.InvariantCulture);
+            switch (pointer.Sable) {
+                case null:
+                    reason = $"its type is {pointer.Reason}";
+                    return null;
+                case { } type when address == 0 && (type.StartsWith("RawPtr<", StringComparison.Ordinal) || type.StartsWith("CFunction<", StringComparison.Ordinal)
+                                                    || context.Kinds.GetValueOrDefault(type) == Declared.Handle || context.Named.GetValueOrDefault(named).Pointer):
+                    return (type, $"{type}.null");
+                case { } type when type.StartsWith("RawPtr<", StringComparison.Ordinal):
+                    return (type, $"{type}(address: {value})");
+                case { } type when context.Named.TryGetValue(named, out var handle) && handle.Pointer && context.Kinds.GetValueOrDefault(type) == Declared.Handle && !context.Interfaces.ContainsKey(named):
+                    return (type, $"{type}(raw: RawPtr<Opaque>(address: {value}))");
+                default:
+                    reason = $"it is the address {value} as a '{named}'";
+                    return null;
+            }
+        }
+
         if (Signed(spelled) is not { } signed) {
             if (spelled.Contains('(')) {
                 return null; // a function
@@ -228,6 +260,18 @@ public static partial class Bindgen {
         if (probed.Bits is not { } bits) {
             reason = "its value is not a constant";
             return null;
+        }
+
+        // Of a cast to a type the header names ('EGL_CAST(EGLint, -1)'): of that type.
+        var number = signed ? ((long)bits).ToString(CultureInfo.InvariantCulture) : bits.ToString(CultureInfo.InvariantCulture);
+        if (named != spelled && MapSpelling(named, context, unbindable, 0).Sable is { } typed) {
+            if (IsInteger(typed)) {
+                return (typed, number);
+            }
+
+            if (context.Kinds.GetValueOrDefault(typed) == Declared.Enum) {
+                return (typed, $"{typed}(rawValue: {number})");
+            }
         }
 
         // An integer is Int, as a literal's is, where it fits; past that, unsigned long long's own type.

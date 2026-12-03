@@ -18,7 +18,8 @@ public sealed class BindgenCommand : Command {
           --bind-from <dir>  bind too what the headers include from there: an umbrella header's
                              (SDL3/SDL.h, with --bind-from <include>/SDL3)
           --dynamic <Table>  for a library opened as the program runs: no @extern function, but a
-                             struct Table of every function, made from a DynamicLibrary
+                             struct Table of every function, made from a DynamicLibrary, or from
+                             a loader of a name alone (Table(loader:), GL's eglGetProcAddress)
           --internal         the declarations are the module's own, not public
           what follows '--' is passed to clang as it reads the header: -I <dir>, -D <name>=<value>
 
@@ -28,7 +29,8 @@ public sealed class BindgenCommand : Command {
         with a property each. An enum named ...FlagBits... is a @flags enum, and its ...Flags
         typedef an alias of it; another enum is a struct of its integer. A typedef of a pointer
         to a struct the header never defines is a handle of its own. A #define is a constant: of
-        an integer literal, of a string, or of what clang works out of it (SDL_UINT64_C(0x20)). A struct starting with
+        an integer literal, of a string, or of what clang works out of it (SDL_UINT64_C(0x20)),
+        a cast of the type cast to (EGL_CAST(EGLDisplay, 0) is a null RawPtr<Opaque>). A struct starting with
         sType and pNext is Chainable. Each ...Get<Handle>ProcAddr(handle, name) has a
         <Handle>Dispatch table of the functions it loads. A typedef T of a pointer to a table of
         functions each given 'T *' first (JNI's JNIEnv) makes 'T *' a type T with a method of

@@ -105,11 +105,12 @@ public sealed record BindgenOptions {
 ///         A <c>#define</c> is a constant: of an integer literal, of a string,
 ///         of another constant's name, or of what clang works out of an
 ///         expression, each macro put in a declaration of its own
-///         (<c>SDL_UINT64_C(0x20)</c>). <see cref="BindgenOptions" /> binds
+///         (<c>SDL_UINT64_C(0x20)</c>), a cast of the type cast to.
+///         <see cref="BindgenOptions" /> binds
 ///         too what the headers include from a directory (an umbrella's), a
 ///         library opened as the program runs as a table of its functions
-///         made from a <c>DynamicLibrary</c>, and the declarations as the
-///         module's own.
+///         made from a <c>DynamicLibrary</c> or a loader of a name alone, and
+///         the declarations as the module's own.
 ///     </para>
 ///     <para>
 ///         Several headers are bound as one module, their types shared: the
@@ -842,7 +843,7 @@ public static partial class Bindgen {
                 constantTypes[macro.Name] = otherType;
             } else if (probed.TryGetValue(macro.Name, out var value)) {
                 bound.Add(macro.Name);
-                if (MacroConstant(value, out var reason) is var (type, expression)) {
+                if (MacroConstant(value, context, unbindable, out var reason) is var (type, expression)) {
                     constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(macro.Name)}: {type} = {expression}\n");
                     constantTypes[macro.Name] = type;
                 } else if (reason is not null) {
@@ -1241,7 +1242,29 @@ public static partial class Bindgen {
             body.Append(CultureInfo.InvariantCulture, $"        PFN_{function.Name} = library.symbol(\"{function.Name}\")\n");
         }
 
-        body.Append("    }\n");
+        body.Append("    }\n\n");
+
+        // GL's are found by a context's loader, of a name alone: eglGetProcAddress, SDL_GL_GetProcAddress.
+        body.Append("    /// Each function 'loader' gives the address of, by its name alone: a context's\n    /// getProcAddress (eglGetProcAddress, SDL_GL_GetProcAddress).\n");
+        body.Append("    public unsafe init(loader: (String) -> RawPtr<Opaque>) {\n");
+        foreach (var function in functions) {
+            body.Append(CultureInfo.InvariantCulture, $"        PFN_{function.Name} = {table}.find(loader, \"{function.Name}\")\n");
+        }
+
+        body.Append(CultureInfo.InvariantCulture, $$"""
+                }
+
+                unsafe static fn find<F: CSignature>(_ loader: (String) -> RawPtr<Opaque>, _ name: String) -> F? {
+                    let found = loader(name)
+                    if found.isNull {
+                        return none
+                    }
+                    unsafe {
+                        return CFunction<F>(pointer: found).function()
+                    }
+                }
+
+            """);
         Methods(body, functions);
         body.Append("}\n");
     }

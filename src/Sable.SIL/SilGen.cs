@@ -4639,6 +4639,27 @@ public sealed partial class SilGen {
             }
         }
 
+        // To an optional, 'x as! Int?': a box holding no Int? but an Int
+        // gives that Int, as some (#509). The optional itself is asked first.
+        if (target is OptionalTypeSymbol { UnderlyingType: var underlying } && wanted is EnumType
+            && ExistentialCast(underlying, at) is var (heldName, heldType) && heldType.Result is EnumType heldOptional && heldOptional.Equals(wanted)) {
+            var held = block.Append(new ApplyInst(block.Append(new FunctionRefInst(heldName, heldType)), heldOptional, [box]));
+            var one = cast.AddBlock();
+            var other = cast.AddBlock();
+            var heldSome = heldOptional.CaseIndex("Some");
+            if (heldOptional.Cases[heldSome].Payload is { } payload) {
+                one.AddArgument(payload, !payload.IsTrivial);
+            }
+
+            block.Append(new SwitchEnumInst(held, [(heldSome, one)], other));
+            one.Append(new BranchInst(joined, [one.Append(new EnumInst(optional, some, held))]));
+            if (!held.Type.IsTrivial) {
+                other.Append(new DestroyValueInst(held));
+            }
+
+            block = other;
+        }
+
         block.Append(new BranchInst(joined, [block.Append(new EnumInst(optional, none, null))]));
         _module.Add(cast);
         return (name, type);

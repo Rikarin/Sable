@@ -743,4 +743,98 @@ public sealed class OptionalAndUnionTests {
         Assert.Equal("4\ntrue\n4\n4\ntrue\n-1\n4\ntrue\n", run.Stdout);
         Assert.Contains("cast to 'String?' failed", run.Stderr, StringComparison.Ordinal);
     }
+
+    const string BoxOfAny = """
+        final class Box<T> {
+            var stored: any Any
+
+            init(_ value: T) {
+                stored = value
+            }
+
+            fn keep(_ value: any Any) {
+                stored = value
+            }
+
+            fn read() -> T => stored as! T
+        }
+
+        class Animal {
+            let name: String
+
+            init(_ name: String) {
+                self.name = name
+            }
+        }
+
+        class Dog: Animal { }
+        """;
+
+    /// <summary>
+    ///     #509: an optional kept in an 'any Any' and cast back with 'as! T?',
+    ///     in a generic class as Anbu's ElementProperty does and directly, is
+    ///     what was kept; and an 'any Any' holding the value itself, not an
+    ///     optional of it, cast 'as! Int?' gives that value, as some. Natively,
+    ///     in the interpreter and in both generics modes. One holding something
+    ///     else still traps.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AnOptionalKeptInAnAnyIsCastBack(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        var run = AssertAgree(Program(BoxOfAny, """
+                print("generic: \(Box<Int?>(5).read())")
+                print("generic none: \(Box<Int?>(none).read())")
+                print("generic text: \(Box<String?>("a").read() ?? "-")")
+                print("generic object: \(Box<Animal?>(Dog("rex")).read()?.name ?? "-")")
+                let value: Int? = 5
+                let boxed: any Any = value
+                print("direct: \(boxed as! Int?)")
+                let plain: any Any = 6
+                print("direct flat: \(plain as! Int?)")
+                let word: any Any = "w"
+                print("direct text: \((word as! String?) ?? "-")")
+                let pet: any Any = Dog("max")
+                print("direct object: \((pet as! Animal?)?.name ?? "-")")
+                print("asked: \(plain as? Int ?? -1)")
+                _ = plain as! String?
+            """));
+        Assert.NotEqual(0, run.ExitCode);
+        Assert.Equal(
+            """
+            generic: 5
+            generic none: none
+            generic text: a
+            generic object: rex
+            direct: 5
+            direct flat: 6
+            direct text: w
+            direct object: max
+            asked: 6
+
+            """,
+            run.Stdout);
+        Assert.Contains("cast to 'String?' failed", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    ///     #509, specialised: a generic class's 'any Any' given the value
+    ///     itself, not an optional of it, read back 'as! T' with T an
+    ///     optional, is that value, as some. Unspecialised code asks the
+    ///     runtime, which cannot yet make an optional of a type it is given.
+    /// </summary>
+    [Fact]
+    public void AValueKeptInAnAnyIsReadBackAsAnOptional() =>
+        Assert.Equal(
+            "7 b rex\n",
+            AssertAgree(Program(BoxOfAny, """
+                let box = Box<Int?>(5)
+                box.keep(7)
+                let text = Box<String?>(none)
+                text.keep("b")
+                let pet = Box<Animal?>(none)
+                pet.keep(Dog("rex"))
+                print("\(box.read()!) \(text.read() ?? "-") \(pet.read()?.name ?? "-")")
+            """)).Stdout);
 }

@@ -2092,16 +2092,20 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
 - **CRCs.** Where the processor multiplies without carries (x86-64's
   PCLMULQDQ with SSE4.2, AArch64's PMULL with CRC32) `runtime/checksums.c`
   does them: sixty-four bytes a step folded into four lanes, by constants
-  for each polynomial, reflected or not (one kernel); the sixteen bytes that
-  stand for the folded ones, and what is short of sixty-four, by the CRC
-  instructions where the polynomial has them (AArch64's CRC-32 and CRC-32C,
-  SSE4.2's CRC-32C) and by tables eight bytes a step where not.
+  for each polynomial, reflected or not (one kernel), and sixteen a step in
+  one lane under sixty-four; the bytes after the last sixteen shifted in,
+  and the sixteen that stand for the whole reduced to the register by a
+  Barrett reduction (two products more). Where the polynomial has CRC
+  instructions (AArch64's CRC-32 and CRC-32C, SSE4.2's CRC-32C), they do the
+  sixteen and what is short of sixty-four instead; tables eight bytes a step
+  do what is short of sixteen of the others.
   Elsewhere, under `SABLE_PORTABLE=1` and in the interpreter, the same tables
   in Sable. `tools/conformance/hashing/` holds every CRC, and Adler-32, to one
   computed a bit at a time from the catalogue's parameters at each length to
   4160, and the xxHashes to xxHash's sanity vectors (`README`).
 - **Adler-32** keeps 32 lanes of sums a vector at a time, and reduces them
-  modulo 65521 every 5536 bytes.
+  modulo 65521 every 5536 bytes; fewer than 32 bytes are summed a byte at a
+  time, a shorter chain than a vector's widening and horizontal sums.
 - **XXH3** accumulates eight 64-bit lanes as one `SIMD<U64, 8>`, 64 bytes a
   stripe: on NEON, four `umlal`s and an `ext` a stripe. A seed other than zero
   makes a secret of 192 bytes for an input past 240 (allocated, where .NET

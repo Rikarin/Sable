@@ -1,0 +1,395 @@
+module Sable.IO.Compression
+
+import Sable.IO.Hashing
+
+/// LZ4's frames decompressed as they come: every frame of them, legacy ones
+/// (what `lz4 -l` writes) too, each block's checksum and the content's
+/// checked where they have them, skippable frames passed over. K4os's
+/// `LZ4DecoderStream`, LZ4F's `LZ4F_decompress`.
+///
+/// ```sable
+/// let decoder = Lz4Decoder()
+/// var bytes = ByteBuffer()
+/// let step = try! decoder.decompress(Lz4.compress([1, 2, 3]), into: &bytes)
+/// assert(step.status == .Finished && bytes.bytes == [1, 2, 3])
+/// ```
+public final class Lz4Decoder: Decompressor {
+    @derive(Equatable)
+    enum Stage {
+        /// Before a frame, and in its header.
+        Start
+
+        /// Before a block's length.
+        BlockHeader
+
+        /// In a block of 'blockSize' bytes, stored if 'isStored'.
+        Block
+        Checksum
+
+        /// In a skippable frame, of which 'blockSize' bytes are left.
+        Skipping
+
+        /// Before a legacy frame's block, or the end of it.
+        LegacyHeader
+
+        /// After bytes that start no frame.
+        Finished
+    }
+
+    let limits: DecompressionLimits
+    let dictionary: U8[>..]?
+    var input: InputBuffer
+    var window: OutputWindow
+    var stage: Stage
+    var blockSize: Int
+    var isStored: Bool
+
+    /// This frame's most bytes a block may have; whether its blocks match
+    /// those before them, and what checksums it has.
+    var maximumBlock: Int
+    var isIndependent: Bool
+    var hasBlockChecksum: Bool
+    var hasContentChecksum: Bool
+    var isLegacy: Bool
+    var contentSize: Int
+    var frameLength: Int
+    var hash: XxHash32
+    var hadFrame: Bool
+    var totalRead: Int
+    var totalWritten: Int
+
+    /// Of frames of any length, and no dictionary.
+    public convenience init() {
+        self.init(limits: DecompressionLimits(), dictionary: none)
+    }
+
+    /// Decompressing no more than the limits; with the dictionary the frames
+    /// were compressed with, if with one: the last 64 KiB of it.
+    public init(limits: DecompressionLimits, dictionary: U8[:]? = none) {
+        self.limits = limits
+        if let given = dictionary {
+            self.dictionary = (given.count < 65536 ? given : given[given.count - 65536...]).toArray()
+        } else {
+            self.dictionary = none
+        }
+
+        input = InputBuffer(capacity: 65536 + 16)
+        window = OutputWindow(history: 65536, room: 65536)
+        stage = .Start
+        blockSize = 0
+        isStored = false
+        maximumBlock = 0
+        isIndependent = false
+        hasBlockChecksum = false
+        hasContentChecksum = false
+        isLegacy = false
+        contentSize = -1
+        frameLength = 0
+        hash = XxHash32()
+        hadFrame = false
+        totalRead = 0
+        totalWritten = 0
+    }
+
+    public static var isConcatenable: Bool => true
+
+    public var isFinished: Bool => ((stage == .Start && hadFrame || stage == .LegacyHeader) && input.count == 0 || stage == .Finished) && window.pending == 0
+
+    public fn decompress(_ source: U8[:], into output: inout ByteBuffer, limit: Int) throws(CompressionError) -> CompressionProgress {
+        precondition(limit >= 0, "a limit of \(limit) bytes")
+        var consumed = 0
+        var produced = 0
+        while true {
+            produced += window.drain(into: &output, limit: limit - produced)
+            if window.pending > 0 {
+                let back = input.giveBack()
+                totalRead -= back
+                return CompressionProgress(consumed: consumed - back, produced: produced, status: .NeedsOutput)
+            }
+
+            if try self.step() {
+                if stage == .Finished {
+                    let back = input.giveBack()
+                    totalRead -= back
+                    return CompressionProgress(consumed: consumed - back, produced: produced, status: .Finished)
+                }
+
+                continue
+            }
+
+            let taken = consumed < source.count ? input.fill(source, from: consumed) : 0
+            if taken == 0 {
+                let status = isFinished ? CompressionStatus.Finished : CompressionStatus.NeedsInput
+                return CompressionProgress(consumed: consumed, produced: produced, status: status)
+            }
+
+            consumed += taken
+            totalRead += taken
+        }
+    }
+
+    /// One thing done, with nothing pending: false where it needs input.
+    fn step() throws(CompressionError) -> Bool {
+        match stage {
+            case .Start        => { return try self.startFrame() }
+            case .BlockHeader  => { return try self.startBlock() }
+            case .Block        => { return try self.decodeBlock() }
+            case .LegacyHeader => { return try self.startLegacyBlock() }
+            case .Checksum => {
+                if input.count < 4 {
+                    return false
+                }
+
+                unsafe {
+                    if load32(input.position) != hash.value {
+                        throw .Corrupt("the content's checksum is wrong")
+                    }
+                }
+
+                input.position += 4
+                stage = .Start
+                return true
+            }
+            case .Skipping => {
+                let skipped = blockSize < input.count ? blockSize : input.count
+                input.position += skipped
+                blockSize -= skipped
+                if blockSize > 0 {
+                    return false
+                }
+
+                stage = .Start
+                return true
+            }
+            case .Finished => { return true }
+        }
+    }
+
+    static fn isMagic(_ word: Int) -> Bool {
+        return word == 0x184D_2204 || word == 0x184C_2102 || (word & ~0xF) == 0x184D_2A50
+    }
+
+    fn startFrame() throws(CompressionError) -> Bool {
+        let at = input.position
+        let count = input.count
+        if count == 0 {
+            return false
+        }
+
+        unsafe {
+            // As much of a magic number as there is, and more than that only
+            // where it is one.
+            let have = count < 4 ? count : 4
+            let mask = have == 4 ? 0xFFFF_FFFF : (1 << (8 * have)) - 1
+            let word = (load32(at) unchecked as Int) & mask
+            let isFrame = word == (0x184D_2204 & mask)
+            let isLegacyFrame = word == (0x184C_2102 & mask)
+            let isSkippable = (word & ~0xF) == (0x184D_2A50 & mask & ~0xF)
+            if !isFrame && !isLegacyFrame && !isSkippable {
+                if hadFrame {
+                    stage = .Finished
+                    return true
+                }
+
+                throw .Corrupt("no LZ4 frame")
+            }
+
+            if count < 4 {
+                return false
+            }
+
+            if isSkippable {
+                if count < 8 {
+                    return false
+                }
+
+                blockSize = load32(at + 4) unchecked as Int
+                input.position = at + 8
+                stage = .Skipping
+                hadFrame = true
+                return true
+            }
+
+            if isLegacyFrame {
+                input.position = at + 4
+                hadFrame = true
+                isLegacy = true
+                isIndependent = true
+                hasBlockChecksum = false
+                hasContentChecksum = false
+                contentSize = -1
+                maximumBlock = 8 << 20
+                input.reserve(lz4Bound(maximumBlock) + 4)
+                window.forget()
+                stage = .LegacyHeader
+                return true
+            }
+
+            if count < 7 {
+                return false
+            }
+
+            let flags = load8(at + 4)
+            let header = 7 + ((flags & 8) != 0 ? 8 : 0) + ((flags & 1) != 0 ? 4 : 0)
+            if count < header {
+                return false
+            }
+
+            let code = load8(at + 5) >> 4 & 7
+            if (flags >> 6) != 1 || (flags & 2) != 0 || (load8(at + 5) & 0x8F) != 0 || code < 4 {
+                throw .Corrupt("a frame header of no known kind")
+            }
+
+            if (XxHash32.hash(at: at + 4, count: header - 5) >> 8 & 0xFF) unchecked as Int != load8(at + header - 1) {
+                throw .Corrupt("the frame header's checksum is wrong")
+            }
+
+            isIndependent = (flags & 0x20) != 0
+            hasBlockChecksum = (flags & 0x10) != 0
+            hasContentChecksum = (flags & 4) != 0
+            contentSize = (flags & 8) != 0 ? load64(at + 6) unchecked as Int : -1
+            if (flags & 8) != 0 && contentSize < 0 {
+                throw .Corrupt("a frame of more bytes than there are")
+            }
+
+            if (flags & 1) != 0 && dictionary == none {
+                throw .DictionaryNeeded(id: load32(at + header - 5))
+            }
+
+            if contentSize > limits.maximumLength - totalWritten {
+                throw .LimitExceeded
+            }
+
+            maximumBlock = 1 << (8 + 2 * code)
+            isLegacy = false
+            frameLength = 0
+            hash = XxHash32()
+            hadFrame = true
+            input.position = at + header
+            input.reserve(maximumBlock + 8)
+            window.forget()
+            self.addDictionary()
+            stage = .BlockHeader
+        }
+
+        return true
+    }
+
+    /// The dictionary as what came before, if there is one.
+    fn addDictionary() {
+        if let known = dictionary {
+            window.makeRoom(for: known.count + maximumBlock)
+            window.addDictionary(known)
+        }
+    }
+
+    fn startBlock() throws(CompressionError) -> Bool {
+        if input.count < 4 {
+            return false
+        }
+
+        var word = 0
+        unsafe {
+            word = load32(input.position) unchecked as Int
+        }
+
+        input.position += 4
+        if word == 0 {
+            if contentSize >= 0 && frameLength != contentSize {
+                throw .Corrupt("a frame of another length than it says")
+            }
+
+            stage = hasContentChecksum ? .Checksum : .Start
+            return true
+        }
+
+        isStored = (word & 0x8000_0000) != 0
+        blockSize = word & 0x7FFF_FFFF
+        if blockSize > maximumBlock {
+            throw .Corrupt("a block larger than the frame allows")
+        }
+
+        stage = .Block
+        return true
+    }
+
+    fn startLegacyBlock() throws(CompressionError) -> Bool {
+        if input.count < 4 {
+            return false
+        }
+
+        var word = 0
+        unsafe {
+            word = load32(input.position) unchecked as Int
+        }
+
+        if Lz4Decoder.isMagic(word) {
+            stage = .Start
+            return true
+        }
+
+        if word > lz4Bound(maximumBlock) {
+            throw .Corrupt("a block larger than the frame allows")
+        }
+
+        input.position += 4
+        isStored = false
+        blockSize = word
+        stage = .Block
+        return true
+    }
+
+    fn decodeBlock() throws(CompressionError) -> Bool {
+        let checked = hasBlockChecksum ? 4 : 0
+        if input.count < blockSize + checked {
+            return false
+        }
+
+        if isIndependent {
+            window.forget()
+            if !isLegacy {
+                self.addDictionary()
+            }
+        }
+
+        window.makeRoom(for: maximumBlock)
+        let before = window.end
+        unsafe {
+            if hasBlockChecksum && XxHash32.hash(at: input.position, count: blockSize) != load32(input.position + blockSize) {
+                throw .Corrupt("a block's checksum is wrong")
+            }
+
+            if isStored {
+                copyBytes(from: input.position, to: before, blockSize)
+                window.end = before + blockSize
+            } else {
+                let end = lz4DecodeBlock(input.position, blockSize, into: before, low: window.start, limit: before + maximumBlock)
+                if end < 0 {
+                    throw lz4Problem(end)
+                }
+
+                window.end = end
+            }
+
+            let written = window.end - before
+            if hasContentChecksum {
+                hash.update(at: before, count: written)
+            }
+
+            frameLength += written
+            totalWritten += written
+        }
+
+        input.position += blockSize + checked
+        if !limits.allows(written: totalWritten, read: totalRead - input.count) {
+            throw .LimitExceeded
+        }
+
+        if contentSize >= 0 && frameLength > contentSize {
+            throw .Corrupt("a frame longer than it says")
+        }
+
+        stage = isLegacy ? .LegacyHeader : .BlockHeader
+        return true
+    }
+}

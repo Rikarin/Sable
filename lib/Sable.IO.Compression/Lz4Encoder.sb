@@ -1,0 +1,212 @@
+module Sable.IO.Compression
+
+import Sable.IO.Hashing
+
+/// Bytes compressed to an LZ4 frame as they come: K4os's `LZ4EncoderStream`,
+/// LZ4F's `LZ4F_compressUpdate`.
+///
+/// ```sable
+/// let encoder = Lz4Encoder(level: 9, blockChecksum: true)
+/// var packed = ByteBuffer()
+/// encoder.compress([1, 2, 3], into: &packed)
+/// encoder.finish(into: &packed)
+/// assert(try! Lz4.decompress(packed.bytes) == [1, 2, 3])
+/// ```
+public final class Lz4Encoder: Compressor {
+    let matcher: Lz4Matcher
+    let blockSize: Int
+    let isIndependent: Bool
+    let hasBlockChecksum: Bool
+    let hasContentChecksum: Bool
+    let dictionaryId: U32?
+
+    /// How many bytes there are to be in all, or -1.
+    let contentSize: Int
+
+    /// The last 64 KiB compressed, then what is not yet: from 'next' to
+    /// 'end'. A place in the stream is an address less 'base'.
+    let window: Block
+    var next: Int
+    var end: Int
+    var base: Int
+    let room: Block
+    var hash: XxHash32
+    var hasBegun: Bool
+    var isFinished: Bool
+    var length: Int
+
+    /// At level 1, in linked blocks of 64 KiB, with the content's checksum.
+    public convenience init() {
+        self.init(level: 1, acceleration: 1, blockSize: 65536, independentBlocks: false, blockChecksum: false, contentChecksum: true, dictionary: none, dictionaryId: none, contentSize: -1)
+    }
+
+    /// At a level from 1 to 12, the smallest, and at levels 1 and 2 faster
+    /// and larger the higher the acceleration; in blocks of at most 64 KiB,
+    /// 256 KiB, 1 MiB or 4 MiB, each matching those before it or not; with
+    /// each block's checksum and the content's, or not; matching the last 64
+    /// KiB of a dictionary that the decoder is given too, if with one, which
+    /// the frame names by an id if with one.
+    public convenience init(level: Int, acceleration: Int = 1, blockSize: Int = 65536, independentBlocks: Bool = false, blockChecksum: Bool = false,
+        contentChecksum: Bool = true, dictionary: U8[:]? = none, dictionaryId: U32? = none) {
+        self.init(level: level, acceleration: acceleration, blockSize: blockSize, independentBlocks: independentBlocks, blockChecksum: blockChecksum,
+            contentChecksum: contentChecksum, dictionary: dictionary, dictionaryId: dictionaryId, contentSize: -1)
+    }
+
+    init(level: Int, acceleration: Int, blockSize: Int, independentBlocks: Bool, blockChecksum: Bool, contentChecksum: Bool, dictionary: U8[:]?,
+        dictionaryId: U32?, contentSize: Int) {
+        precondition(blockSize == 65536 || blockSize == 262144 || blockSize == 1 << 20 || blockSize == 1 << 22, "an LZ4 block of \(blockSize) bytes")
+        matcher = Lz4Matcher(level: level, acceleration: acceleration)
+        self.blockSize = blockSize
+        isIndependent = independentBlocks
+        hasBlockChecksum = blockChecksum
+        hasContentChecksum = contentChecksum
+        self.dictionaryId = dictionaryId
+        self.contentSize = contentSize
+        // Room for the history and a few blocks, so that it is not moved
+        // often, or for the whole of a frame whose length is known and less.
+        let span = blockSize < 262144 ? 262144 : blockSize
+        let whole = contentSize >= 0 && contentSize < span ? contentSize : span
+        window = Block(count: 65536 + whole + 64)
+        next = window.address
+        end = next
+        base = next
+        room = Block(count: lz4Bound(blockSize) + 64)
+        hash = XxHash32()
+        hasBegun = false
+        isFinished = false
+        length = 0
+        if let given = dictionary {
+            let kept = given.count < 65536 ? given : given[given.count - 65536...]
+            unsafe {
+                NativeMemory.copy(from: kept, to: RawPtr<U8>(address: end))
+                end = end &+ kept.count
+                next = end
+                clearAfter(end)
+                matcher.prime(from: window.address, to: end, base: base)
+            }
+        }
+    }
+
+    var limit: Int => window.address + window.count - 64
+
+    public fn compress(_ source: U8[:], into output: inout ByteBuffer) {
+        precondition(!isFinished, "compressing after the end of the stream")
+        var at = 0
+        while at < source.count {
+            if end - next == blockSize {
+                self.writeBlock(into: &output)
+            }
+
+            if end == limit {
+                self.slide()
+            }
+
+            let room = least(limit - end, blockSize - (end - next))
+            let taken = least(source.count - at, room)
+            unsafe {
+                NativeMemory.copy(from: source[at..<at + taken], to: RawPtr<U8>(address: end))
+                if hasContentChecksum {
+                    hash.update(at: end, count: taken)
+                }
+
+                end = end + taken
+                clearAfter(end)
+            }
+
+            at += taken
+            length += taken
+        }
+    }
+
+    fn least(_ a: Int, _ b: Int) -> Int {
+        return a < b ? a : b
+    }
+
+    public fn flush(into output: inout ByteBuffer) {
+        precondition(!isFinished, "flushing after the end of the stream")
+        if end > next {
+            self.writeBlock(into: &output)
+        }
+    }
+
+    public fn finish(into output: inout ByteBuffer) {
+        precondition(!isFinished, "the stream is finished already")
+        precondition(contentSize < 0 || length == contentSize, "a frame of another length than was said")
+        if end > next || !hasBegun {
+            self.writeBlock(into: &output)
+        }
+
+        isFinished = true
+        output.writeU32(0)
+        if hasContentChecksum {
+            output.writeU32(hash.value)
+        }
+    }
+
+    /// The last 64 KiB moved to the start, after what is compressed.
+    fn slide() {
+        let keep = least(next - window.address, 65536)
+        let from = next - keep
+        let by = from - window.address
+        unsafe {
+            copyBytes(from: from, to: window.address, end - from)
+        }
+
+        next -= by
+        end -= by
+        base -= by
+    }
+
+    /// The frame's header.
+    fn begin(into output: inout ByteBuffer) {
+        hasBegun = true
+        output.writeU32(0x184D_2204)
+        var descriptor = ByteBuffer()
+        let flags = 0x40 | (isIndependent ? 0x20 : 0) | (hasBlockChecksum ? 0x10 : 0) | (contentSize >= 0 ? 8 : 0) | (hasContentChecksum ? 4 : 0) | (dictionaryId == none ? 0 : 1)
+        descriptor.writeU8(U8(flags))
+        let code = blockSize == 65536 ? 4 : (blockSize == 262144 ? 5 : (blockSize == 1 << 20 ? 6 : 7))
+        descriptor.writeU8(U8(code << 4))
+        if contentSize >= 0 {
+            descriptor.writeU64(U64(contentSize))
+        }
+
+        if let id = dictionaryId {
+            descriptor.writeU32(id)
+        }
+
+        output.write(bytes: descriptor.bytes)
+        output.writeU8(U8(XxHash32.hash(descriptor.bytes) >> 8 & 0xFF))
+    }
+
+    /// What is held compressed to a block, or stored where that is no
+    /// smaller.
+    fn writeBlock(into output: inout ByteBuffer) {
+        if !hasBegun {
+            self.begin(into: &output)
+        }
+
+        let count = end - next
+        if count == 0 {
+            return
+        }
+
+        unsafe {
+            let low = isIndependent ? next : (next - 65536 > window.address ? next - 65536 : window.address)
+            if isIndependent {
+                matcher.reset()
+            }
+
+            let packed = matcher.compress(from: next, to: end, low: low, base: base, into: room.address)
+            let isStored = packed >= count
+            let from = isStored ? next : room.address
+            let size = isStored ? count : packed
+            output.writeU32(U32(size) | (isStored ? 0x8000_0000 : 0))
+            output.append(from: RawPtr<U8>(address: from), byteCount: size)
+            if hasBlockChecksum {
+                output.writeU32(XxHash32.hash(at: from, count: size))
+            }
+        }
+
+        next = end
+    }
+}

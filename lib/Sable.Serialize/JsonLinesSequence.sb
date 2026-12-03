@@ -32,6 +32,9 @@ public struct JsonLinesIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
     let options: ParseOptions
     var buffer: U8[>..] = []
 
+    // What each line is read with.
+    let input = JsonInput([], comments: false)
+
     // Where the line begins, and how far a line feed has been looked for.
     var start = 0
     var scanned = 0
@@ -57,7 +60,7 @@ public struct JsonLinesIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
                 scanned += 1
                 start = scanned
                 line += 1
-                if let value = try jsonLine(T.self, buffer, from, end, line, options) {
+                if let value = try jsonLine(T.self, buffer, from, end, line, options, input) {
                     return value
                 }
             }
@@ -67,33 +70,50 @@ public struct JsonLinesIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
                     let from = start
                     start = buffer.count
                     line += 1
-                    return try jsonLine(T.self, buffer, from, buffer.count, line, options)
+                    return try jsonLine(T.self, buffer, from, buffer.count, line, options, input)
                 }
 
                 return none
             }
 
             if start > 0 {
-                buffer = buffer[start..<buffer.count].toArray()
+                jsonDropFront(&buffer, start)
                 scanned -= start
                 start = 0
             }
 
-            let chunk = try await readChunk(source)
-            if chunk.isEmpty {
+            if !(try await jsonReadMore(source, &buffer)) {
                 ended = true
-            } else {
-                buffer.append(contentsOf: chunk)
             }
         }
     }
 }
 
-// A chunk of what the source reads, its failure the stream's.
-fn readChunk<R: AsyncReader>(_ source: R) async throws(JsonStreamError) -> U8[>..] {
+// The bytes from 'start' on moved to the array's front, its room kept.
+fn jsonDropFront(_ buffer: inout U8[>..], _ start: Int) {
+    var i = start
+    while i < buffer.count {
+        buffer[i - start] = buffer[i]
+        i += 1
+    }
+
+    buffer.removeLast(start)
+}
+
+// Up to 64 KiB more of what the source reads added to the bytes, read into
+// the array's own room, kept from one read to the next: whether any came.
+// The source's failure is the stream's.
+fn jsonReadMore<R: AsyncReader>(_ source: R, _ buffer: inout U8[>..]) async throws(JsonStreamError) -> Bool {
+    let had = buffer.count
+    buffer.append(repeating: 0, count: 65536)
+    var got = 0
     do {
-        return try await source.read(upTo: 65536)
+        got = try await source.read(into: &buffer[had..<buffer.count])
     } catch {
+        buffer.removeLast(65536)
         throw JsonStreamError.Read(error: error)
     }
+
+    buffer.removeLast(65536 - got)
+    return got > 0
 }

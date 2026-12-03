@@ -1843,6 +1843,13 @@ public sealed class SilFunction(string name, FunctionType type) {
     public int Line { get; set; }
 
     /// <summary>
+    ///     Whether the compiler made it rather than its file's author: a
+    ///     member <c>@derive</c> made, whose code is at the attribute. Its
+    ///     lines are not the file's to count for coverage.
+    /// </summary>
+    public bool Derived { get; set; }
+
+    /// <summary>
     ///     For a thunk that only forwards to another function — an
     ///     existential's witness — that function's name: a debugger steps
     ///     through the thunk into it, rather than over the call.

@@ -237,6 +237,39 @@ public sealed class CoverageTests {
         Assert.Equal([6, 7], lines.Keys);
     }
 
+    /// <summary>
+    ///     What <c>@derive</c> made is the compiler's code, not the file's: a
+    ///     type whose tests never compare, hash or print it has no line of it
+    ///     not run, at the attribute (#506).
+    /// </summary>
+    [Fact]
+    public void ADerivedMemberIsNotALineOfItsFile() {
+        const string source = """
+            module Shapes
+
+            import Sable.Testing
+
+            @derive(Equatable, Hashable, Debug)
+            public struct Descriptor: Sendable {
+                public var size: Int
+
+                public var label: String = ""
+            }
+
+            @test
+            fn constructs() {
+                let made = Descriptor(size: 4)
+                expect(made.size == 4)
+                expect(made.label == "")
+            }
+            """;
+        var result = TestHarness.Compile([SyntaxTree.Parse(new SourceText(source, "shapes.sb"))], TestKind.Test, out _, coverage: static _ => true);
+        Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+        var lines = result.Coverage!.Lines(new Dictionary<int, long>())["shapes.sb"];
+        Assert.DoesNotContain(5, lines.Keys);
+        Assert.Contains(14, lines.Keys);
+    }
+
     [Fact]
     public void ACounterCoversTheLinesOfItsBlock() {
         var map = new CoverageMap([new("a.sb", [3, 4]), new("a.sb", [4, 7]), new("b.sb", [1])]);

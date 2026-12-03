@@ -104,13 +104,16 @@ public static class Coverage {
     /// <summary>
     ///     Puts a counter at the start of each block, and of each block
     ///     standing for a decision's outcome, of the functions whose file
-    ///     <paramref name="measured" /> takes.
+    ///     <paramref name="measured" /> takes — but those <c>@derive</c>
+    ///     made, which are the compiler's code, not the file's: a type's
+    ///     derived <c>==</c> or <c>hash</c> no test calls is not a line of it
+    ///     never run.
     /// </summary>
     public static CoverageMap Instrument(SilModule module, Func<string, bool> measured) {
         var counters = new List<CoverageCounter>();
         var decisions = new List<CoverageDecision>();
         foreach (var function in module.Functions) {
-            if (function.SourceFile is not { } file || !measured(file)) {
+            if (function.SourceFile is not { } file || !measured(file) || function.Derived) {
                 continue;
             }
 

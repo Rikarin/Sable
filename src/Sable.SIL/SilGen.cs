@@ -1344,6 +1344,7 @@ public sealed partial class SilGen {
             Line = source.GetLinePosition(syntax.Span.Start).Line,
             Inline = InlineOf(symbol),
             Vectorised = symbol.GetAttribute("vectorised") is not null,
+            Derived = _compilation.GetDerivation(symbol) is not null,
         };
 
         if (HasSelf(symbol)) {

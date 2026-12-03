@@ -1,0 +1,130 @@
+module Sable.Hosting
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Net
+import Sable.Text
+
+/// A sink writing each record to systemd's journal, by its native protocol:
+/// a datagram of fields to the journal's socket, the message as MESSAGE,
+/// the level as PRIORITY, the category as LOGGER, and each field of the
+/// record as one of the journal's (`journalctl TRACE_ID=...` finds it), so
+/// that nothing is parsed from a line. .NET's `SystemdConsoleFormatter`
+/// writes lines the journal reads a level from; this keeps the fields
+/// apart too (sd_journal_send(3)). Linux only: elsewhere, and where no
+/// journal listens, a record is not written and is counted.
+///
+/// A write never waits: while the journal is behind, the record is dropped
+/// and counted (`dropped`).
+///
+/// ```sable
+/// let record = LogRecord(level: .Warning, name: "orders", message: "slow", fields: [field("order-id", 7)])
+/// let datagram = JournalLogSink.encode(record, identifier: "shop")
+/// assert(datagram == "PRIORITY=4\nSYSLOG_IDENTIFIER=shop\nLOGGER=orders\nMESSAGE=slow\nORDER_ID=7\n".utf8Bytes())
+/// ```
+@immutable
+public final class JournalLogSink: LogSink {
+    /// The journal's socket: /run/systemd/journal/socket unless given.
+    public let socket: String
+
+    /// SYSLOG_IDENTIFIER, the program's name in the journal; none for what
+    /// the journal reads of the process.
+    public let identifier: String?
+
+    let sender: UnixDatagramSocket?
+    let lost: Atomic<Int> = Atomic<Int>(0)
+
+    public init(socket: String = "/run/systemd/journal/socket", identifier: String? = none) {
+        self.socket = socket
+        self.identifier = identifier
+        sender = try? UnixDatagramSocket.unbound()
+    }
+
+    /// How many records were not written: the journal was behind, or not
+    /// there.
+    public var dropped: Int => lost.load()
+
+    public fn write(_ record: LogRecord) {
+        guard let sender = sender else {
+            _ = lost.add(1)
+            return
+        }
+
+        let sent = (try? sender.trySend(JournalLogSink.encode(record, identifier: identifier), to: socket)) ?? false
+        if !sent {
+            _ = lost.add(1)
+        }
+    }
+
+    /// The datagram the journal is sent for the record: a field a line,
+    /// NAME=value, or, where the value has a line break, the name, its
+    /// length as 8 bytes, little-endian, and the value.
+    public static fn encode(_ record: LogRecord, identifier: String? = none) -> U8[>..] {
+        var bytes: U8[>..] = []
+        JournalLogSink.put(&bytes, "PRIORITY", "\(SystemdLogFormatter.priority(record.level))")
+        if let identifier = identifier {
+            JournalLogSink.put(&bytes, "SYSLOG_IDENTIFIER", identifier)
+        }
+
+        JournalLogSink.put(&bytes, "LOGGER", record.name)
+        JournalLogSink.put(&bytes, "MESSAGE", record.message)
+        for f in record.fields {
+            JournalLogSink.put(&bytes, JournalLogSink.fieldName(f.key), f.value)
+        }
+
+        return bytes
+    }
+
+    /// The journal's name for a field's key: its letters in uppercase,
+    /// anything but a letter, digit or '_' as '_', and an 'F' in front of
+    /// one that would start with a digit or '_' (which are the journal's
+    /// own), at most 64 bytes.
+    ///
+    /// ```sable
+    /// assert(JournalLogSink.fieldName("http.route") == "HTTP_ROUTE")
+    /// assert(JournalLogSink.fieldName("_pid") == "F_PID")
+    /// ```
+    public static fn fieldName(_ key: String) -> String {
+        var name: U8[>..] = []
+        for b in key.utf8Bytes() {
+            if b >= 0x61 && b <= 0x7A {
+                name.append(b - 0x20)
+            } else if (b >= 0x41 && b <= 0x5A) || (b >= 0x30 && b <= 0x39) || b == 0x5F {
+                name.append(b)
+            } else {
+                name.append(0x5F)
+            }
+        }
+
+        if name.isEmpty || name[0] == 0x5F || (name[0] >= 0x30 && name[0] <= 0x39) {
+            name.insert(0x46, at: 0)
+        }
+
+        if name.count > 64 {
+            name = name[0..<64].toArray()
+        }
+
+        return String.fromUtf8Lossy(name)
+    }
+
+    static fn put(_ bytes: inout U8[>..], _ name: String, _ value: String) {
+        let data = value.utf8Bytes()
+        bytes.append(contentsOf: name.utf8Bytes())
+        if !data.contains(0x0A) {
+            bytes.append(0x3D)
+            bytes.append(contentsOf: data)
+            bytes.append(0x0A)
+            return
+        }
+
+        bytes.append(0x0A)
+        var length = data.count
+        for _ in 0..<8 {
+            bytes.append(U8(length & 0xFF))
+            length = length >> 8
+        }
+
+        bytes.append(contentsOf: data)
+        bytes.append(0x0A)
+    }
+}

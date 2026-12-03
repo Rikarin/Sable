@@ -1,0 +1,75 @@
+module JournalLogSinkTests
+
+// JournalLogSink (Sable.Hosting), tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Hosting
+// The journal is a socket of this test's own, in a directory of its own.
+
+import Sable.Diagnostics
+import Sable.Hosting
+import Sable.IO
+import Sable.Net
+import Sable.Process
+import Sable.Testing
+import Sable.Text
+
+fn text(_ bytes: U8[:]) -> String {
+    return String.fromUtf8Lossy(bytes)
+}
+
+@test
+fn aRecordIsAFieldALine() {
+    let record = LogRecord(level: .Error, name: "db", message: "lost", fields: [field("try", 2), field("http.route", "/a b")])
+    expect(text(JournalLogSink.encode(record)) == "PRIORITY=3\nLOGGER=db\nMESSAGE=lost\nTRY=2\nHTTP_ROUTE=/a b\n")
+}
+
+@test(arguments: [(Level.Trace, 7), (Level.Debug, 7), (Level.Info, 6), (Level.Warning, 4), (Level.Error, 3), (Level.Critical, 2)])
+fn theLevelIsThePriority(_ level: Level, _ priority: Int) {
+    let record = LogRecord(level: level, name: "n", message: "m", fields: [])
+    expect(text(JournalLogSink.encode(record)).hasPrefix("PRIORITY=\(priority)\n"))
+}
+
+@test
+fn aValueWithALineBreakIsWrittenWithItsLength() {
+    let record = LogRecord(level: .Info, name: "n", message: "two\nlines", fields: [])
+    let bytes = JournalLogSink.encode(record)
+    let head = "PRIORITY=6\nLOGGER=n\nMESSAGE\n".utf8Bytes()
+    expect(bytes[0..<head.count].toArray() == head)
+    expect(bytes[head.count..<(head.count + 8)].toArray() == [9, 0, 0, 0, 0, 0, 0, 0])
+    expect(bytes[(head.count + 8)...].toArray() == "two\nlines\n".utf8Bytes())
+}
+
+@test(arguments: [
+    ("http.route", "HTTP_ROUTE"), ("trace_id", "TRACE_ID"), ("_pid", "F_PID"), ("9lives", "F9LIVES"), ("", "F"),
+    ("Ünï", "F__N__"), ("a@[`{/:Z0", "A______Z0"), ("UPPER_9", "UPPER_9"), ("~", "F_"),
+])
+fn aKeyIsMadeAName(_ key: String, _ name: String) {
+    expect(JournalLogSink.fieldName(key) == name)
+}
+
+@test
+fn aLongKeyIsCutTo64Bytes() {
+    expect(JournalLogSink.fieldName("k".repeated(80)) == "K".repeated(64))
+}
+
+@test
+fn whereNoJournalListensTheRecordIsDropped() {
+    let sink = JournalLogSink(socket: "/nowhere/to/be/found/journal", identifier: "tests")
+    expect(sink.socket == "/nowhere/to/be/found/journal" && sink.identifier == "tests")
+    sink.write(LogRecord(level: .Info, name: "n", message: "m", fields: []))
+    sink.flush()
+    expect(sink.dropped == 1)
+}
+
+#if !os(windows)
+@test
+fn theJournalIsSentTheRecord() async throws {
+    try skip(if: Platform.os == "wasi", "WASI has no Unix datagram sockets")
+    let path = "/tmp/sable-journal-\(Process.id())-\(Int.random(in: 0..<1 << 32))"
+    let journal = try UnixDatagramSocket.bind(path)
+    let log = Logger("orders", sinks: [JournalLogSink(socket: path, identifier: "shop")])
+    log.warning("slow", [field("order-id", 7)])
+    let datagram = try await journal.receive()
+    _ = try? File.remove(path)
+    expect(text(datagram) == "PRIORITY=4\nSYSLOG_IDENTIFIER=shop\nLOGGER=orders\nMESSAGE=slow\nORDER_ID=7\n")
+}
+#endif

@@ -5,27 +5,40 @@ import Sable.Logging
 import Sable.Testing
 import Sable.Time
 
-// A structured pipeline (Sable.Logging) to a file: 100,000 events of a
+// A structured pipeline (Sable.Logging) to a file: a million events of a
 // template with two values, captured, queued, formatted by the file sink's
-// output template and appended a batch of 1,000 at a time, then flushed —
-// an operation, the file removed before each. Memory is bounded by the
-// queue (100,000 events), which none of them overflows. The target of
-// #285 is a million events a second: an operation in 100 ms (86 ms on a
-// loaded Windows machine, one allocation an event). No port: .NET's own
-// library has no structured file sink (Serilog is not its own).
+// output template and appended a batch of 1,000 at a time — an operation,
+// the file removed before each. The queue (100,000 events) is drained each
+// 100,000 events, so that none is dropped; the objects alive, taken at
+// each, must stay within what the queue holds (two an event, and the
+// sink's own), which the result says: memory is bounded by the queue
+// however many events go through. The target of #285 is a million events
+// a second: an operation in a second. No port: .NET's own library has no
+// structured file sink (Serilog is not its own).
 
 let directory: FilePath = (try! Temp.directory(startingWith: "sable-bench-log-")).keep()
 let path: String = directory.appending("app.log").string!
 
+let events: Int = 1_000_000
+let drained: Int = 100_000
+
 fn run() -> String {
     _ = try? File.remove(path)
     let log: LogPipeline = LoggerConfiguration().writeTo(FileEventSink(path, retain: none), batching: LogBatching.size(1000, every: Duration.milliseconds(50))).create()
-    for i in 0..<100_000 {
+    let before = MemoryStatistics.current().liveObjects
+    var most = 0
+    for i in 0..<events {
         log.info("Order {OrderId} shipped in {Elapsed}ms", i, i & 7)
+        if (i + 1) % drained == 0 {
+            let alive = MemoryStatistics.current().liveObjects - before
+            most = alive > most ? alive : most
+            log.flushNow()
+        }
     }
 
     log.flushNow()
-    return "\(log.deliveries[0].emitted) \(log.deliveries[0].dropped)"
+    let bounded = most <= 2 * drained + 10_000
+    return "\(log.deliveries[0].emitted) \(log.deliveries[0].dropped) \(bounded ? "bounded" : "grew by \(most)")"
 }
 
 @bench

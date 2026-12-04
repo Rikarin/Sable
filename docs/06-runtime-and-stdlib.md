@@ -3204,10 +3204,15 @@ $row
   enrichers it knows. A host's `useLogPipeline()` makes the pipeline from
   its configuration, follows `MinimumLevel` on reload, and closes it once
   stopped; `RequestLoggingMiddleware` logs one event a request.
-- **What it costs** (`benchmarks/library/log-pipeline-file`, 100,000 events
-  of two values through a batched file sink): 86 ms on a loaded 24-core
-  Windows machine, over a million events a second, one allocation an event
-  (the event itself; the batch's text and arrays besides). A sink's task is
+- **What it costs** (`benchmarks/library/log-pipeline-file`, a million
+  events of two values through a file sink batching 1,000 at a time):
+  638 ms on a loaded 24-core Windows machine, about 1.6 million events a
+  second against #285's target of one million, one allocation an event (the
+  event itself; the batch's text and arrays besides), and the objects alive
+  never more than the queue holds however many events go through (the
+  benchmark's result says so). A call below the pipeline's level
+  (`benchmarks/library/log-pipeline-disabled`) costs 0.64 ns and allocates
+  nothing, within #83's target of about a nanosecond. A sink's task is
   woken by a batch's worth of events, not by each, and takes them from a
   stage under a lock; a template's parts are one shared object, and a
   message is written into the batch's text by index, so that the logging

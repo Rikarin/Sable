@@ -1744,7 +1744,10 @@ internal sealed class Parser {
                     );
                     continue;
 
-                case SyntaxKind.BangToken:
+                // A '!' or '[' that starts a statement begins that
+                // statement ('!flag', '[1, 2].forEach'), as for an
+                // expression's postfix operators: none is this type's suffix.
+                case SyntaxKind.BangToken when !AtStatementStart:
                     type = new ImplicitlyUnwrappedTypeGreen(type, EatToken());
                     continue;
 
@@ -1758,7 +1761,7 @@ internal sealed class Parser {
                     continue;
                 }
 
-                case SyntaxKind.OpenBracketToken:
+                case SyntaxKind.OpenBracketToken when !AtStatementStart:
                     type = ParseArraySuffix(type);
                     continue;
 

@@ -545,6 +545,12 @@ static void reactor_wake(void) {
     reactor_woken = true;
 }
 
+static void reactor_arm(PlatformSocket socket, void *key, int events) {
+    (void)socket;
+    (void)key;
+    (void)events;
+}
+
 // ---- Sockets -----------------------------------------------------------------
 
 // TCP and UDP over IPv4 and IPv6; never Unix domain sockets, multicast,
@@ -1047,6 +1053,12 @@ static int reactor_wait(ReactorEvent *events, int capacity, int64_t until) {
 }
 
 static void reactor_wake(void) {
+}
+
+static void reactor_arm(PlatformSocket socket, void *key, int events) {
+    (void)socket;
+    (void)key;
+    (void)events;
 }
 
 // WASI preview 1 can only accept on a socket the engine opened for the

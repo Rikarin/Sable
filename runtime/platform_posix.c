@@ -1896,6 +1896,12 @@ static void reactor_wake(void) {
 }
 #endif
 
+static void reactor_arm(PlatformSocket socket, void *key, int events) {
+    (void)socket;
+    (void)key;
+    (void)events;
+}
+
 // ---- Sockets -----------------------------------------------------------------
 
 // What the system said of the last call that failed, as the library tells

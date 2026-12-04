@@ -309,6 +309,12 @@ static void reactor_remove(PlatformSocket socket);
 static int reactor_wait(ReactorEvent *events, int capacity, int64_t until);
 // The thread in reactor_wait, or the next to call it, returns at once.
 static void reactor_wake(void);
+// Tasks wait for the socket, added with 'key', to be ready these ways
+// (REACTOR_*), not 0: called, under the lock of what the socket is to the
+// scheduler, as one begins to wait, and after a report while some still
+// do. A reactor whose reports go on (epoll, kqueue) has nothing to do; one
+// that reports once (Windows') is to report them, at once if it is ready.
+static void reactor_arm(PlatformSocket socket, void *key, int events);
 
 // ---- Sockets -----------------------------------------------------------------
 

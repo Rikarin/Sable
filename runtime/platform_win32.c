@@ -818,9 +818,15 @@ static bool library_bounds(void *library, const void *inside, uintptr_t *low, ui
 // ---- The I/O reactor -------------------------------------------------------
 
 // An I/O completion port. A socket's readiness comes to it as a completion
-// through ProcessSocketNotifications (Windows 10 21H1 and later), edge-
-// triggered and persistent, as kqueue's and epoll's come; a wake is a
-// completion posted with no key.
+// through ProcessSocketNotifications (Windows 10 21H1 and later): level-
+// triggered and once, armed again for the ways tasks wait each time one
+// begins to (reactor_arm), as wepoll and mio arm AFD's polls. Its edge-
+// triggered, persistent notifications, kept as epoll's are, were seen to
+// lose readiness: a task that found a socket would block waited for good
+// with bytes to read (an HTTP/2 client never read the WINDOW_UPDATEs its
+// server sent, about one run in six), where a level asked for as it waits
+// cannot have come and gone unseen. A wake is a completion posted with no
+// key.
 static HANDLE reactor_port;
 
 // Winsock, started once, before the first socket call of any kind: a
@@ -849,49 +855,34 @@ static bool reactor_open(void) {
     return reactor_port != NULL;
 }
 
-static bool reactor_notify(PlatformSocket socket, void *key, UINT8 operation) {
+static bool reactor_notify(PlatformSocket socket, void *key, UINT8 operation, int events) {
     SOCK_NOTIFY_REGISTRATION registration = { 0 };
     registration.socket = (SOCKET)socket;
     registration.completionKey = key;
-    registration.eventFilter = SOCK_NOTIFY_REGISTER_EVENT_IN | SOCK_NOTIFY_REGISTER_EVENT_OUT | SOCK_NOTIFY_REGISTER_EVENT_HANGUP;
+    // A hang-up stays: a writer told of it, with its buffer full, would be
+    // told again and again. A reader reads the end, and waits no more.
+    registration.eventFilter = (UINT16)(events & REACTOR_READABLE ? SOCK_NOTIFY_REGISTER_EVENT_IN | SOCK_NOTIFY_REGISTER_EVENT_HANGUP : 0)
+                               | (UINT16)(events & REACTOR_WRITABLE ? SOCK_NOTIFY_REGISTER_EVENT_OUT : 0);
     registration.operation = operation;
-    registration.triggerFlags = SOCK_NOTIFY_TRIGGER_EDGE | SOCK_NOTIFY_TRIGGER_PERSISTENT;
+    registration.triggerFlags = SOCK_NOTIFY_TRIGGER_LEVEL | SOCK_NOTIFY_TRIGGER_ONESHOT;
     return ProcessSocketNotifications(reactor_port, 1, &registration, 0, 0, NULL, NULL) == ERROR_SUCCESS
            && registration.registrationResult == ERROR_SUCCESS;
 }
 
-// What reactor_add posts for a socket ready as it is added, told from the
-// notifications ProcessSocketNotifications posts by this OVERLAPPED: its
-// events are REACTOR_*, in the bytes transferred.
-static OVERLAPPED reactor_already_ready;
-
-// epoll and kqueue report a socket that is ready already as it is added;
-// an edge-triggered registration here is not documented to, and reports
-// the socket's changes from when it is made. A connection to loopback is
-// made before connect's caller has registered the socket, so its task —
-// waiting to be told it is writable, with no call of its own to try first —
-// would wait for an edge that has been and gone. So it is asked here, after
-// the registration, what the socket is ready for already; an edge between
-// the two is reported twice, which costs a call that finds it would block.
+// Armed for both ways at first: what the socket is ready for already is
+// reported, as epoll and kqueue report it as a socket is added — a
+// connection to loopback is made before its task waits to be told it is
+// writable, with no call of its own to try first.
 static bool reactor_add(PlatformSocket socket, void *key) {
-    if (!reactor_notify(socket, key, SOCK_NOTIFY_OP_ENABLE)) {
-        return false;
-    }
+    return reactor_notify(socket, key, SOCK_NOTIFY_OP_ENABLE, REACTOR_READABLE | REACTOR_WRITABLE);
+}
 
-    WSAPOLLFD now = { .fd = (SOCKET)socket, .events = POLLRDNORM | POLLWRNORM };
-    if (WSAPoll(&now, 1, 0) == 1) {
-        DWORD events = (now.revents & (POLLRDNORM | POLLHUP | POLLERR) ? REACTOR_READABLE : 0)
-                       | (now.revents & (POLLWRNORM | POLLHUP | POLLERR) ? REACTOR_WRITABLE : 0);
-        if (events != 0) {
-            PostQueuedCompletionStatus(reactor_port, events, (ULONG_PTR)key, &reactor_already_ready);
-        }
-    }
-
-    return true;
+static void reactor_arm(PlatformSocket socket, void *key, int events) {
+    reactor_notify(socket, key, SOCK_NOTIFY_OP_ENABLE, events);
 }
 
 static void reactor_remove(PlatformSocket socket) {
-    reactor_notify(socket, NULL, SOCK_NOTIFY_OP_REMOVE);
+    reactor_notify(socket, NULL, SOCK_NOTIFY_OP_REMOVE, 0);
 }
 
 static int reactor_wait(ReactorEvent *events, int capacity, int64_t until) {
@@ -914,13 +905,6 @@ static int reactor_wait(ReactorEvent *events, int capacity, int64_t until) {
     int n = 0;
     for (ULONG i = 0; i < count; i++) {
         if (ready[i].lpCompletionKey == 0) {
-            continue;
-        }
-
-        if (ready[i].lpOverlapped == &reactor_already_ready) {
-            events[n].key = (void *)ready[i].lpCompletionKey;
-            events[n].events = (int)ready[i].dwNumberOfBytesTransferred;
-            n++;
             continue;
         }
 

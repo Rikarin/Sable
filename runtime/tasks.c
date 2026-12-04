@@ -1871,6 +1871,15 @@ static void io_would_block(IoSource *source, int direction, uint64_t ticks) {
     spin_unlock(&source->lock);
 }
 
+// Under the source's lock: the reactor asked to report what its tasks
+// wait for, if it is one that reports once (reactor_arm).
+static void io_arm(IoSource *source) {
+    int waiting = (source->waiter[0] != NULL ? REACTOR_READABLE : 0) | (source->waiter[1] != NULL ? REACTOR_WRITABLE : 0);
+    if (waiting != 0 && source->socket != -1 && (source->kind == SOURCE_SOCKET || source->kind == SOURCE_WATCH)) {
+        reactor_arm(source->socket, source, waiting);
+    }
+}
+
 // The reactor says the socket is ready: noted, and the tasks waiting for it woken.
 static void io_ready(IoSource *source, int events) {
     SableTask *woken[2] = { NULL, NULL };
@@ -1883,6 +1892,9 @@ static void io_ready(IoSource *source, int events) {
                 woken[direction] = io_take_waiters(source, direction);
             }
         }
+
+        // Those that wait the other way still are to be told.
+        io_arm(source);
     }
 
     spin_unlock(&source->lock);
@@ -2008,6 +2020,8 @@ static void io_wait_after_suspend(SableTask *task, IoSource *source) {
         if (__atomic_load_n(&task->cancelled, __ATOMIC_SEQ_CST)) {
             io_remove_waiter(source, task);
             go_on = true;
+        } else {
+            io_arm(source);
         }
     }
 

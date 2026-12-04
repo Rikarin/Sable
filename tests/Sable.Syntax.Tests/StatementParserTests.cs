@@ -234,6 +234,43 @@ public sealed class StatementParserTests {
         Assert.Null(doStatement.Catches[1].Pattern);
     }
 
+    // #543: the brace after 'catch e' or 'catch E.Case' is the catch's body;
+    // a record pattern there, or where a brace opens a body elsewhere, is
+    // known by what follows its closing brace.
+    [Theory]
+    [InlineData(
+        "do { } catch e { print(e) }",
+        "(BindingPattern e)"
+    )]
+    [InlineData(
+        "do { } catch Bad.Oops { }",
+        "(UnionCasePattern (SimpleNameType Bad) . Oops)"
+    )]
+    [InlineData(
+        "do { } catch e {\n    print(e)\n} catch Bad.Oops where x { }",
+        "(BindingPattern e)"
+    )]
+    [InlineData(
+        "do { } catch Bad { code } { print(code) }",
+        "(RecordPattern (SimpleNameType Bad) (FieldPattern code))"
+    )]
+    [InlineData(
+        "do { } catch Bad { code } where code > 1 { }",
+        "(RecordPattern (SimpleNameType Bad) (FieldPattern code))"
+    )]
+    public void ABraceAfterACatchPatternIsTheBody(string source, string pattern) {
+        var doStatement = Assert.IsType<DoStatementSyntax>(ParseRoot(source));
+        Assert.Equal(pattern, TreeDump.Dump(doStatement.Catches[0].Pattern!));
+        Assert.NotNull(doStatement.Catches[0].Body);
+    }
+
+    [Theory]
+    [InlineData("if case Point { x: 0 } = p { }", "(RecordPattern (SimpleNameType Point) (FieldPattern x (LiteralPattern 0)))")]
+    [InlineData("while case Point { x } = next() { }", "(RecordPattern (SimpleNameType Point) (FieldPattern x))")]
+    [InlineData("let n = match p { case Point { x } => x\n default => 0 }", "(RecordPattern (SimpleNameType Point) (FieldPattern x))")]
+    public void ARecordPatternBeforeABodyIsStillOne(string source, string pattern) =>
+        Assert.Contains(pattern, Parse(source), StringComparison.Ordinal);
+
     [Fact]
     public void ParsesSwitchWithFallthrough() {
         var root = ParseRoot("switch code { case 200, 201: ok(); case 301: fallthrough; default: fail() }");

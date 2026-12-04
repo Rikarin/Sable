@@ -2798,7 +2798,7 @@ internal sealed class Parser {
     GreenNode ParseNamedPattern() {
         var segments = CountNameSegments();
 
-        if (Peek(segments * 2 - 1).Kind == SyntaxKind.OpenBraceToken) {
+        if (IsRecordPatternBrace(segments * 2 - 1)) {
             return ParseRecordPattern(ParseTypeNameSegments(segments));
         }
 
@@ -2812,6 +2812,56 @@ internal sealed class Parser {
         var name = EatMemberName();
         var arguments = At(SyntaxKind.OpenParenToken) ? ParsePatternArgumentList() : null;
         return new UnionCasePatternGreen(qualifier, dot, name, arguments);
+    }
+
+    /// <summary>
+    ///     Whether the brace <paramref name="offset" /> tokens ahead, after a
+    ///     name, opens a record pattern.
+    /// </summary>
+    /// <remarks>
+    ///     Where a brace opens the statement's body, as after <c>catch e</c>,
+    ///     it is a record pattern only if what follows its closing brace can
+    ///     follow a pattern there: the body after <c>catch P { x }</c>, the
+    ///     <c>=</c> of <c>if case</c>, the <c>in</c> of <c>for</c>, the
+    ///     <c>=&gt;</c> of a match arm, and so on. Otherwise it is the body.
+    /// </remarks>
+    bool IsRecordPatternBrace(int offset) {
+        if (Peek(offset).Kind != SyntaxKind.OpenBraceToken) {
+            return false;
+        }
+
+        if (!_noBrace) {
+            return true;
+        }
+
+        var depth = 0;
+        for (var at = offset;; at++) {
+            var token = Peek(at);
+            switch (token.Kind) {
+                case SyntaxKind.EndOfFile:
+                    return false;
+
+                case SyntaxKind.OpenBraceToken:
+                    depth++;
+                    continue;
+
+                case SyntaxKind.CloseBraceToken:
+                    depth--;
+                    if (depth > 0) {
+                        continue;
+                    }
+
+                    return !token.TerminatesStatement
+                           && Peek(at + 1).Kind is SyntaxKind.OpenBraceToken
+                               or SyntaxKind.WhereKeyword
+                               or SyntaxKind.EqualsToken
+                               or SyntaxKind.InKeyword
+                               or SyntaxKind.CommaToken
+                               or SyntaxKind.FatArrowToken
+                               or SyntaxKind.ColonToken
+                               or SyntaxKind.QuestionToken;
+            }
+        }
     }
 
     /// <summary>Counts the identifiers in an <c>ident ('.' ident)*</c> run.</summary>

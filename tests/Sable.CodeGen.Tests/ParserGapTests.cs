@@ -46,4 +46,51 @@ public sealed class ParserGapTests {
         var error = Assert.Single(errors);
         Assert.Equal(ErrorCode.ERR_UnexpectedTrailingTokens, error.Code);
     }
+
+    /// <summary>
+    ///     The brace after 'catch e' or 'catch E.Case' is the catch's body,
+    ///     not a record pattern (#543).
+    /// </summary>
+    [Fact]
+    public void ACatchOfANameOrACaseRunsItsBody() =>
+        Assert.Equal(
+            "caught Bad.Oops\nthe case Oops\nother 7\n",
+            Programs.AssertAgree("""
+            module Gaps.Catch
+
+            union Bad {
+                Oops
+                Code(Int)
+            }
+
+            fn boom(_ code: Int) throws(Bad) {
+                if code == 0 {
+                    throw .Oops
+                }
+                throw .Code(code)
+            }
+
+            @main
+            fn main() {
+                do {
+                    try boom(0)
+                } catch e {
+                    print("caught \(e)")
+                }
+                do {
+                    try boom(0)
+                } catch Bad.Oops {
+                    print("the case Oops")
+                } catch {
+                    print("other")
+                }
+                do {
+                    try boom(7)
+                } catch Bad.Oops {
+                    print("wrong")
+                } catch .Code(let code) {
+                    print("other \(code)")
+                }
+            }
+            """).Stdout);
 }

@@ -729,6 +729,85 @@ public sealed class ReportedGapTests {
     }
 
     /// <summary>
+    ///     A throwing closure an async function gives Mutex.withLock is on the stack too: called by a
+    ///     try_apply, it is let go in the blocks the call goes on to, where it returns and where it
+    ///     throws, with no suspension between. One kept across an await is still made on the heap,
+    ///     and works.
+    /// </summary>
+    [Fact]
+    public void AThrowingClosureGoneInTheBlocksAfterItsCallIsOnTheStack() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        using var _ = SilGen.UseGenerics(GenericsMode.Specialised);
+        Assert.Equal("allocations: 0, failed: 1, kept: 5 5\n", Programs.BuildAndRun("""
+            module ThrowingLockCapture
+
+            import Sable.Concurrency
+
+            union Refused: Error {
+                Full
+            }
+
+            @immutable
+            final class Holder {
+                let state: Mutex<Int[>..]> = Mutex([])
+
+                fn hold(_ bytes: Int[:]) throws(Refused) -> Bool {
+                    return try state.withLock { (all: inout Int[>..]) throws(Refused) -> Bool in
+                        if bytes.count > 100 {
+                            throw .Full
+                        }
+
+                        all.append(contentsOf: bytes)
+                        if all.count > 1000 {
+                            all.removeAll(keepingCapacity: true)
+                        }
+
+                        return all.isEmpty
+                    }
+                }
+
+                fn send(_ bytes: Int[:]) async throws(Refused) {
+                    if try hold(bytes) {
+                        await Task.yield()
+                    }
+                }
+
+                fn later(_ bytes: Int[:]) async -> Int {
+                    let count = { () -> Int in bytes.count }
+                    await Task.yield()
+                    return count()
+                }
+            }
+
+            @main
+            fn main() async {
+                let holder = Holder()
+                let bytes: Int[>..] = [1, 2, 3, 4, 5]
+                holder.state.withLock { $0.reserveCapacity(2000) }
+                try! await holder.send(bytes[0..<5])
+                let before = MemoryStatistics.current().allocations
+                for _ in 0..<10_000 {
+                    try! await holder.send(bytes[0..<5])
+                }
+
+                let allocations = MemoryStatistics.current().allocations - before
+                let many = Int[>..](repeating: 0, count: 200)
+                var failed = 0
+                do {
+                    try await holder.send(many[0..<200])
+                } catch {
+                    failed += 1
+                }
+
+                print("allocations: \(allocations), failed: \(failed), kept: \(await holder.later(bytes[0..<5])) \(await holder.later(bytes[1..<5]) + 1)")
+            }
+            """).Stdout);
+    }
+
+    /// <summary>
     ///     An array of move-only values (#345): appended to, walked by borrowing, its elements read and
     ///     changed in place, taken out, emptied, moved whole; each element destroyed as the array goes.
     /// </summary>

@@ -5792,7 +5792,7 @@ public sealed partial class SilGen {
             }
 
             // A narrowed read is the payload, taken out, or the object cast: a value of its own.
-            if (NarrowedUnion(expression) is not null || NarrowedClass(expression) is not null) {
+            if (NarrowedUnion(expression) is not null || NarrowedClass(expression) is not null || NarrowedExistential(expression) is not null) {
                 return Expression(expression) is { } payload ? Hold(payload) : null;
             }
 
@@ -7841,6 +7841,12 @@ public sealed partial class SilGen {
             // One a test narrowed to a subclass: the object, as that class.
             if (NarrowedClass(expression) is { } narrowedFrom) {
                 return NarrowedObject(expression, narrowedFrom);
+            }
+
+            // One a test narrowed from an existential to a type: the value
+            // its box holds, as that type.
+            if (NarrowedExistential(expression) is { } narrowedHeld) {
+                return NarrowedHeld(expression, narrowedHeld);
             }
 
             switch (expression) {

@@ -3097,21 +3097,27 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   "traced" samples every server span, batched as the SDK does, with both
   its metrics; "unsampled" is the same SDK sampling none, as
   OTEL_TRACES_SAMPLER_ARG=0): on Windows, wall-clock medians of three
-  launches, 36.8 ms off, 41.5 ms unsampled and 45.6 ms traced; 9 and 20
-  more allocations a request. Of unsampled's 12 %, about 5 % is common to
-  spans and metrics (the context and baggage read from the headers, the
-  handler called through the telemetry), 4 % the metrics (three series
-  looked up by their attributes) and 4 % the span (its sampling, ids and
-  the task-local that makes it current). .NET's port (Kestrel, an
-  `ActivityListener` and a `MeterListener`) takes 344 ms of processor
-  time off and 406 ms unsampled (18 %). A span no listener samples is
-  given no attributes (none is worked out: no sampler is shown them), its
-  ids are drawn from a generator of the thread seeded from the system,
-  and the server adds nothing to it once it is known not to record; the
-  request's clock is read only where metrics are collected. Off, a
-  request pays one load of each of two flags.
+  launches, 36.6 ms off, 40.3 ms unsampled and 45.3 ms traced; 5 and 16
+  more allocations a request. Of unsampled's 10 %, the metrics are about
+  4 % (two series of the thread's, found without hashing, and two
+  atomics; a series handle, `Counter.series`, `UpDownCounter.series`,
+  `Histogram.series`, records with no attributes looked up), the span about
+  4 % (its sampling, about 110 ns and 7 retains: the listeners' lock, ids
+  and the sampler; and the task-local that makes it current, about 70 ns
+  and 2 allocations) and the rest the handler called through the
+  telemetry. A request of no `traceparent`, `tracestate` or `baggage`
+  header, under W3C's propagator, has nothing extracted. .NET's port
+  (Kestrel, an `ActivityListener` and a `MeterListener`) takes 344 ms of
+  processor time off and 406 ms unsampled (18 %). A span no listener
+  samples is given no attributes (none is worked out: no sampler is shown
+  them), its ids are drawn from a generator of the thread seeded from the
+  system, and the server adds nothing to it once it is known not to
+  record; the request's clock is read only where metrics are collected.
+  Off, a request pays one load of each of two flags.
 - **Not yet:** #249's target of an unsampled server within 3 % of an
-  uninstrumented one: it is about 12 % on this benchmark.
+  uninstrumented one: it is about 10 % on this benchmark, most of it the
+  span's sampling and the task-local that makes it current, which the
+  measurement of an unsampled span includes.
 
 #### Compliance
 

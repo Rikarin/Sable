@@ -26,6 +26,13 @@ public struct Instrumentation {
     static let suppression: TaskLocal<Bool> = TaskLocal(false)
     static let chosen: Mutex<(any TextMapPropagator)?> = Mutex(none)
 
+    // Whether one was chosen: one relaxed load as a request is read, and
+    // the lock only then.
+    static let custom: Atomic<Bool> = Atomic<Bool>(false)
+
+    // W3C's, boxed once: what is read unless another was chosen.
+    static let standard: any TextMapPropagator = TraceContextPropagator()
+
     /// Whether instrumentation is off here, inside `suppressed`.
     public static var isSuppressed: Bool => Instrumentation.suppression.value
 
@@ -43,14 +50,21 @@ public struct Instrumentation {
     /// The propagator requests carry span contexts by.
     public static var propagator: any TextMapPropagator {
         get {
-            return Instrumentation.chosen.withLock { $0 } ?? TraceContextPropagator()
+            if !Instrumentation.custom.load() {
+                return Instrumentation.standard
+            }
+
+            return Instrumentation.chosen.withLock { $0 } ?? Instrumentation.standard
         }
     }
 
     /// The propagator requests carry span contexts by from now on; none
     /// for W3C's.
     public static fn setPropagator(_ propagator: (any TextMapPropagator)?) {
-        Instrumentation.chosen.withLock { $0 = propagator }
+        Instrumentation.chosen.withLock { held in
+            held = propagator
+            Instrumentation.custom.store(propagator != none)
+        }
     }
 
     /// The buckets of a duration in seconds that OpenTelemetry's HTTP

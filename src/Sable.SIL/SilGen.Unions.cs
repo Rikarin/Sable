@@ -72,6 +72,30 @@ public sealed partial class SilGen {
                 : null;
         }
 
+        /// <summary>
+        ///     A read of a binding of an existential that a test has narrowed
+        ///     to a concrete type, <c>if shape is Square { shape.side }</c>:
+        ///     the binding as declared.
+        /// </summary>
+        BoundExpression? NarrowedExistential(BoundExpression expression) {
+            var (whole, declared) = expression switch {
+                BoundLocalAccess { IsNarrowed: true } local =>
+                    ((BoundExpression)new BoundLocalAccess(local.Syntax, local.Local), local.Local.Type),
+                BoundParameterAccess { IsNarrowed: true } parameter =>
+                    (new BoundParameterAccess(parameter.Syntax, parameter.Parameter), parameter.Parameter.Type),
+                _ => (null, null),
+            };
+
+            return whole is not null && Sub(declared!) is ExistentialTypeSymbol
+                   && Sub(expression.Type) is not (ExistentialTypeSymbol or NamedTypeSymbol { TypeKind: TypeKind.Protocol } or CompositionTypeSymbol)
+                ? whole
+                : null;
+        }
+
+        /// <summary>The narrowed existential's value, as the type the test said it holds.</summary>
+        SilValue? NarrowedHeld(BoundExpression expression, BoundExpression whole) =>
+            Expression(whole) is { } existential ? Unbox(existential, Sub(expression.Type), expression) : null;
+
         /// <summary>The narrowed object: the binding's, as the subclass the test said it is.</summary>
         SilValue? NarrowedObject(BoundExpression expression, BoundExpression whole) {
             if (Expression(whole) is not { Type: ClassType } value || LowerType(expression.Type) is not ClassType narrowed) {

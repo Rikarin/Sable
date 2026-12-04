@@ -15,6 +15,50 @@ public sealed class ExistentialTests {
     static void Prints(string expected, string declarations, string body) =>
         Assert.Equal(expected, AssertAgree(Program(declarations, body)).Stdout);
 
+    /// <summary>
+    ///     An existential a test narrowed to a concrete type, a struct's or a
+    ///     class's, is read as the value its box holds: in an 'if', after
+    ///     '&amp;&amp;', and after '||' where the left side said it is not.
+    /// </summary>
+    [Fact]
+    public void AnExistentialNarrowedByIsIsReadAsTheTypeItHolds() =>
+        Prints(
+            "1\ntrue\ntrue\n1 2 30\n",
+            """
+            protocol Named { var names: String[>..] { get } }
+            struct A: Named { var names: String[>..] => ["a"] }
+            struct B: Named { var names: String[>..] => ["b", "c"] }
+            final class C: Named { var names: String[>..] => ["x", "y", "z"] }
+
+            fn pick(_ i: Int) -> any Named {
+                if i == 0 {
+                    return A()
+                }
+                if i == 1 {
+                    return B()
+                }
+                return C()
+            }
+
+            fn count(_ p: any Named) -> Int {
+                if p is C {
+                    return p.names.count * 10
+                }
+                return !(p is A) || p.names.count == 1 ? p.names.count : -1
+            }
+            """,
+            """
+            let p = pick(0)
+            if p is A {
+                print(p.names.count)
+            }
+            print(p is A && p.names.count == 1)
+            let q = pick(1)
+            print(!(q is A) || q.names.count == 1)
+            print("\(count(pick(0))) \(count(pick(1))) \(count(pick(2)))")
+            """
+        );
+
     [Fact]
     public void ExistentialsOfStructsAndClasses() =>
         Prints(

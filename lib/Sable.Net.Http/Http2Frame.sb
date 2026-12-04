@@ -332,30 +332,50 @@ public final class Http2FrameReader {
     }
 
     /// So many bytes, at least, in the buffer: false if the stream ended
-    /// before any of them came.
+    /// before any of them came. Read into the buffer's own room: what was
+    /// taken is let go of where it is, and what is kept moved to the
+    /// start, in place.
     fn fill(_ count: Int) async throws(HttpError) -> Bool {
         while buffer.count - start < count {
-            if start > 0 {
-                buffer = buffer[start...].toArray()
+            if start == buffer.count {
+                buffer.removeAll(keepingCapacity: true)
+                start = 0
+            } else if start > 0 {
+                let kept = buffer.count - start
+                for i in 0..<kept {
+                    buffer[i] = buffer[start + i]
+                }
+
+                buffer.removeLast(start)
                 start = 0
             }
 
-            var more: U8[>..] = []
+            let at = buffer.count
+            // As much as a read took before (64 KiB): read less, and more of
+            // what a peer sent before a GOAWAY is left unread at the close,
+            // which then resets the connection and can lose the GOAWAY.
+            var room = count - at
+            if room < 65536 {
+                room = 65536
+            }
+
+            buffer.append(repeating: 0, count: room)
+            var got = 0
             do {
-                more = try await source.read(upTo: 65536)
+                got = try await source.read(into: &buffer[at..<at + room])
             } catch {
+                buffer.removeLast(room)
                 throw HttpError.of(error)
             }
 
-            if more.isEmpty {
-                if buffer.count == start {
+            buffer.removeLast(room - got)
+            if got == 0 {
+                if buffer.isEmpty {
                     return false
                 }
 
                 throw HttpError.Protocol(.protocolError, "the connection ended within a frame")
             }
-
-            buffer.append(contentsOf: more)
         }
 
         return true

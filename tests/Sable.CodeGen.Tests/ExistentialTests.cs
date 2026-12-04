@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
 using static Sable.CodeGen.Tests.Programs;
 
 namespace Sable.CodeGen.Tests;
@@ -842,4 +844,63 @@ public sealed class ComputedPropertyTests {
                 """
             ).Stdout
         );
+
+    /// <summary>
+    ///     What the generic code an opened existential runs calls with types
+    ///     it knows — <c>sortUnstable()</c> of an <c>Int[>..]</c> — is
+    ///     specialised as anywhere else, not compiled once; and where generic
+    ///     code is compiled once, its default comparator, a closure of the
+    ///     element's metadata given to a 'rethrows' parameter, is made in the
+    ///     frame with the box that converts it: no allocation per call (#519).
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AnOpenedFunctionSortsItsIntegersWithoutAllocating(GenericsMode mode) {
+        var source = Program(
+            """
+            protocol Named {
+                fn name() -> String
+            }
+
+            struct Label: Named {
+                var text: String
+                fn name() -> String => text
+            }
+
+            fn fill<T: Named>(_ value: T, _ into: inout Int[>..], _ round: Int) {
+                into.removeAll(keepingCapacity: true)
+                into.append(round % 7)
+                into.append(value.name().count)
+                into.append(round % 3)
+                into.sortUnstable()
+                into.sort()
+            }
+            """,
+            """
+                let held: any Named = Label(text: "four")
+                var into: Int[>..] = []
+                var total = 0
+                for round in 0..<1000 {
+                    fill(held, &into, round)
+                    total = total + into[0] * 100 + into[1] * 10 + into[2]
+                }
+                print(total)
+            """
+        );
+        using var _ = SilGen.UseGenerics(mode);
+        Assert.Equal("112927\n", AssertAgree(source).Stdout);
+
+        if (mode == GenericsMode.Specialised) {
+            var compiled = Pipeline.Compile(new SourceText(source, "test.sb"));
+            Assert.True(compiled.Succeeded, string.Join("\n", compiled.Errors));
+            Assert.Contains(compiled.Sil!.Functions, static f => f.Name == "Test.fill$generic");
+            Assert.DoesNotContain(compiled.Sil!.Functions, static f => f.Name.Contains("sort", StringComparison.Ordinal) && f.Name.EndsWith("$generic", StringComparison.Ordinal));
+        }
+
+        if (CanBuild) {
+            var stats = BuildAndRun(source, optimise: false, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" }).Stderr;
+            Assert.True(int.Parse(Regex.Match(stats, @"allocations (\d+),").Groups[1].Value, CultureInfo.InvariantCulture) < 50, stats);
+        }
+    }
 }

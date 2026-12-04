@@ -4502,12 +4502,19 @@ public sealed partial class LlvmEmitter {
 
                     // A generic class of types only metadata knows (#297): its
                     // metadata made at run time, which says how large it is.
-                    if (alloc.ClassType.IsGenericInstance && SilType.MentionsOpaque(alloc.ClassType)) {
+                    // One in the frame is laid out as any is (PromoteToStack).
+                    var madeAtRunTime = alloc.ClassType.IsGenericInstance && SilType.MentionsOpaque(alloc.ClassType);
+                    string RunTimeMetadata() {
                         var classMetadata = OpaqueMetadata(alloc.ClassType);
                         var objectField = Fresh();
                         Line($"{objectField} = getelementptr inbounds %SableTypeMetadata, ptr {classMetadata}, i32 0, i32 13");
                         var objectMetadata = Fresh();
                         Raw(module.LoadRef(objectMetadata, objectField));
+                        return objectMetadata;
+                    }
+
+                    if (madeAtRunTime && !alloc.OnStack) {
+                        var objectMetadata = RunTimeMetadata();
                         var sizeField = Fresh();
                         Line($"{sizeField} = getelementptr inbounds %SableMetadata, ptr {objectMetadata}, i32 0, i32 5");
                         var objectSize = Fresh();
@@ -4542,7 +4549,8 @@ public sealed partial class LlvmEmitter {
                         // In the frame: the header made there, freed with it.
                         // Aligned as the heap's blocks are, which the layout assumes.
                         var memory = Scratch(ObjectType(alloc.ClassType), HeapAlign);
-                        Line($"{name} = call ptr @sable_stack_object(ptr {memory}, ptr {module.ClassMetadata(alloc.ClassType)}, i64 {size})");
+                        var metadata = madeAtRunTime ? RunTimeMetadata() : module.ClassMetadata(alloc.ClassType);
+                        Line($"{name} = call ptr @sable_stack_object(ptr {memory}, ptr {metadata}, i64 {size})");
                         return;
                     }
 

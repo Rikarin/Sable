@@ -27,7 +27,10 @@ public sealed class InitFields : ISilPass {
     public void Run(SilFunction function) {
         foreach (var block in function.Blocks) {
             for (var i = 0; i < block.Instructions.Count; i++) {
-                if (block.Instructions[i] is AllocRefInst { ClassType.IsCoroutineFrame: false } alloc && !SilType.MentionsOpaque(alloc.ClassType)) {
+                // Not one whose field holds a type parameter's value where it
+                // is, as unspecialised code lays it out at run time; a box of
+                // a closure that takes such values is laid out as any is (#519).
+                if (block.Instructions[i] is AllocRefInst { ClassType.IsCoroutineFrame: false } alloc && !alloc.ClassType.Fields.Exists(static f => SilType.IsIndirect(f.Type))) {
                     Initialise(block, i, alloc);
                 }
             }

@@ -61,7 +61,7 @@ public sealed class PromoteToStack : ISilPass {
             var inLoop = InLoop(block);
             foreach (var instruction in block.Instructions) {
                 switch (instruction) {
-                    case AllocRefInst { OnStack: false, ClassType.IsCoroutineFrame: false } alloc when !(alloc.ClassType.IsGenericInstance && SilType.MentionsOpaque(alloc.ClassType)) && Promotable(alloc, inLoop, uses, summaries, Dominators, out var holders):
+                    case AllocRefInst { OnStack: false, ClassType.IsCoroutineFrame: false, ClassType.IsLaidOutAtRunTime: false } alloc when Promotable(alloc, inLoop, uses, summaries, Dominators, out var holders):
                         alloc.OnStack = true;
                         promoted.Add((alloc, holders));
                         break;

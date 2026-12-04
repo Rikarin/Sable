@@ -3983,11 +3983,14 @@ public sealed partial class SilGen {
         bool CallsUnspecialised(FunctionSymbol callee, TypeSubstitution bound, SyntaxNode at, out GenericShape? shape) {
             shape = null;
 
-            // A specialised build calls generic code compiled once only from
-            // code that knows a type by its metadata alone: what a call that
-            // opens a Type runs, and the call itself.
-            if (generator._generics != GenericsMode.Unspecialised && !_genericMetadata.Keys.Any(static k => k.OpenedFrom is null)
-                && !bound.Parameters.Any(p => bound.Lookup(p) is TypeParameterSymbol { OpenedFrom: not null })) {
+            // A specialised build calls generic code compiled once only for a
+            // type known by its metadata alone: one a call that opens a Type
+            // binds, or one the code it runs is compiled once for. Whatever
+            // such code binds to known types — 'sortUnstable()' of an 'Int[]'
+            // — is specialised as anywhere else (#519).
+            if (generator._generics != GenericsMode.Unspecialised
+                && !bound.Parameters.Any(p => bound.Lookup(p) is { } given
+                                              && (given is TypeParameterSymbol { OpenedFrom: not null } || IsOpaqueHere(given) || Mentions(given, [.._genericMetadata.Keys])))) {
                 return false;
             }
 

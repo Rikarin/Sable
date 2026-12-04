@@ -222,6 +222,23 @@ public sealed class LanguageServerTests : IDisposable {
         Assert.Contains(errors.EnumerateArray(), static d => d.GetString("message")!.Contains("String", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("abc")]
+    [InlineData("99999999999")]
+    [InlineData("-1")]
+    public async Task ABadContentLengthIsAParseErrorAndTheServerGoesOn(string length) {
+        // #535: it threw FormatException (or OverflowException) and the
+        // server died. Its body, ending with a line break, is passed over.
+        await using var client = new TestClient();
+        await client.InitializeAsync();
+        await client.WriteRawAsync($"Content-Length: {length}\r\n\r\n{{}}\r\n");
+
+        Assert.Equal(0, await client.ShutdownAsync());
+        var error = Assert.Single(client.Unanswerable()).Get("error")!.Value;
+        Assert.Equal(-32700, error.GetInt("code"));
+        Assert.Contains(length, error.GetString("message"), StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task AParseErrorIsPublished() {
         await using var client = new TestClient();

@@ -31,13 +31,7 @@ public sealed class ExistentialTests {
             final class C: Named { var names: String[>..] => ["x", "y", "z"] }
 
             fn pick(_ i: Int) -> any Named {
-                if i == 0 {
-                    return A()
-                }
-                if i == 1 {
-                    return B()
-                }
-                return C()
+                return i == 0 ? A() : i == 1 ? B() : C()
             }
 
             fn count(_ p: any Named) -> Int {
@@ -56,6 +50,35 @@ public sealed class ExistentialTests {
             let q = pick(1)
             print(!(q is A) || q.names.count == 1)
             print("\(count(pick(0))) \(count(pick(1))) \(count(pick(2)))")
+            """
+        );
+
+    [Fact]
+    public void AConditionalOfTwoTypesIsTheProtocolWanted() =>
+        Prints(
+            "a b\nb a\nab\nbase sub\n",
+            """
+            protocol Named { fn name() -> String }
+            struct A: Named { fn name() -> String { return "a" } }
+            final class B: Named { fn name() -> String { return "b" } }
+            class Base { fn name() -> String { return "base" } }
+            final class Sub: Base { override fn name() -> String { return "sub" } }
+
+            fn both(_ first: Bool) -> String {
+                let one: any Named = first ? A() : B()
+                let other: any Named = !first ? A() : B()
+                return one.name() + " " + other.name()
+            }
+
+            fn show(_ n: any Named) -> String { return n.name() }
+            """,
+            """
+            print(both(true))
+            print(both(false))
+            print(show(true ? A() : B()) + show(false ? A() : B()))
+            let x: Base = true ? Base() : Sub()
+            let y: Base = false ? Base() : Sub()
+            print(x.name() + " " + y.name())
             """
         );
 

@@ -7125,7 +7125,7 @@ public sealed partial class Binder {
                     ? Combine(array.Elements.Select(e => ClassifyPart(e, element)))
                     : null;
 
-            case ConditionalExpressionSyntax conditional when IsTypedByContext(conditional):
+            case ConditionalExpressionSyntax conditional when IsTypedByContext(conditional) || GetBound(conditional) is BoundExpression { Type.IsError: true }:
                 return Combine([ClassifyPart(conditional.WhenTrue, wanted), ClassifyPart(conditional.WhenFalse, wanted)]);
 
             default:
@@ -7871,6 +7871,9 @@ public sealed partial class Binder {
             // '[1, 2]' is typed by its conversion already, as a bare literal
             // is; '[[1, 2]]' and '[c ? 1 : 2]' are not.
             ArrayExpressionSyntax array => array.Elements.Any(static e => Unparenthesised(e) is not LiteralExpressionSyntax && IsTypedByContext(e)),
+            // 'c ? A() : B()' for an 'any Named': neither branch is the
+            // other's type, but each is the parameter's.
+            ConditionalExpressionSyntax => true,
             _ => IsTypedByContext(syntax),
         };
 
@@ -10131,6 +10134,14 @@ public sealed partial class Binder {
             } else if (_conversions.HasImplicitConversion(type, whenFalse.Type, IsLiteral(whenTrue))) {
                 type = whenFalse.Type;
                 whenTrue = Convert(whenTrue, type, syntax.WhenTrue);
+            } else if (expectedType is { IsError: false } wanted
+                       && _conversions.HasImplicitConversion(whenTrue.Type, wanted, IsLiteral(whenTrue))
+                       && _conversions.HasImplicitConversion(whenFalse.Type, wanted, IsLiteral(whenFalse))) {
+                // 'c ? A() : B()' where an 'any Named' is wanted: neither is
+                // the other, but each is what is wanted.
+                type = wanted;
+                whenTrue = Convert(whenTrue, type, syntax.WhenTrue);
+                whenFalse = Convert(whenFalse, type, syntax.WhenFalse);
             } else {
                 _diagnostics.Error(
                     ErrorCode.ERR_BranchTypesDiffer,

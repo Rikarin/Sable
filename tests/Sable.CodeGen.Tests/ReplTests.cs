@@ -108,7 +108,32 @@ public sealed class ReplTests {
     [InlineData("fn f() {\n}", true)]
     [InlineData("let s = \"{\"", true)]
     [InlineData("foo(1,", false)]
+    // As the compiler lexes it (#530): a char literal, a block comment (nested)
+    // or a raw string holding a bracket or a quote, and what is left open.
+    [InlineData("let q = '\"'", true)]
+    [InlineData("let p = '('", true)]
+    [InlineData("let c = '\\''", true)]
+    [InlineData("/* ( */ let a = 1", true)]
+    [InlineData("/* /* */ ( */ let a = 1", true)]
+    [InlineData("/* unfinished", false)]
+    [InlineData("/* unfinished\nstill */", true)]
+    [InlineData("let r = #\"a\\\"#", true)]
+    [InlineData("let s = #\"open", false)]
+    [InlineData("let s = \"open", false)]
+    [InlineData("let s = \"\"\"\n    open", false)]
+    [InlineData("let s = \"\"\"\n    (\n    \"\"\"", true)]
+    [InlineData("let s = \"\\(f(1)) {\"", true)]
+    [InlineData("// (\nlet a = 1", true)]
     public void KnowsWhenAnEntryIsComplete(string text, bool complete) => Assert.Equal(complete, ReplSession.IsComplete(text));
+
+    /// <summary>Lines read from redirected input after a char literal holding a bracket all run (#530).</summary>
+    [Fact]
+    public void AnEntryHoldingABracketInACharRunsFromRedirectedInput() {
+        using var fixture = new PackageFixture();
+        var result = SableProcess.RunWithInput(fixture.Root, fixture.Home, null, "let p = '('\nprint(p)\nprint(42)\n", "repl", "--no-package");
+        Assert.True(result.ExitCode == 0, result.Output + result.Errors);
+        Assert.Equal("(\n42\n", result.Output.Replace("\r\n", "\n", StringComparison.Ordinal));
+    }
 
     /// <summary>An earlier statement's effects are not carried out again: the clock read stays read.</summary>
     [Fact]

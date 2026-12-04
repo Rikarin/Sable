@@ -656,14 +656,11 @@ public sealed class Lexer {
         var intDigits = TextBetween(digitsStart, _position);
 
         var isFloat = false;
-        var fracDigits = string.Empty;
 
         if (Current == '.' && IsRadixDigit(Next, 16)) {
             isFloat = true;
             _position++;
-            var fracStart = _position;
             ScanDigitRun(16);
-            fracDigits = TextBetween(fracStart, _position);
         }
 
         if (Current is 'p' or 'P') {
@@ -694,7 +691,10 @@ public sealed class Lexer {
         var text = TextBetween(start, _position);
         CheckUnderscores(text, span);
 
-        if (intDigits.Length == 0 && fracDigits.Length == 0) {
+        // A hexadecimal float needs a digit before its point as well as
+        // after it (spec/grammar.ebnf HexFloatLit), so '0x.8p1' is not one;
+        // underscores alone ('0x_.8p1') are not digits either.
+        if (!intDigits.Any(static c => c != '_')) {
             _diagnostics.Error(
                 ErrorCode.ERR_NumericLiteralNoDigits,
                 span,

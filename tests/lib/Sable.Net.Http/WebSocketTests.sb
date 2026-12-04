@@ -535,3 +535,78 @@ fn framesOfEveryLengthOneAfterAnotherGoBothWays() async throws {
 fn messageTypesAreTold() {
     expect(WebSocketMessageType.text != .binary)
 }
+
+/// An HTTP/2 server of prior knowledge that writes `first` after the
+/// client's preface, `then` once the client's request (a HEADERS frame) has
+/// come, so the client knows the stream answered, and reads what the client
+/// sends until it closes.
+fn http2AtOnce(_ listener: TcpListener, _ first: U8[>..], _ then: U8[>..]) async {
+    guard let tcp = try? await listener.accept() else {
+        return
+    }
+
+    let frames = Http2FrameReader(tcp)
+    do {
+        if try await frames.readPreface() {
+            try await tcp.write(first)
+            var answered = false
+            while let frame = try await frames.next() {
+                if !answered && frame.type == .headers {
+                    answered = true
+                    try await tcp.write(then)
+                }
+            }
+        }
+    } catch { }
+
+    tcp.close()
+}
+
+fn http2Frames(_ list: Http2Frame[:]) -> U8[>..] {
+    var bytes: U8[>..] = []
+    for frame in list {
+        bytes.append(contentsOf: frame.encoded())
+    }
+
+    return bytes
+}
+
+fn overHttp2() -> WebSocketOptions {
+    var options = plain()
+    options.version = .Http2
+    return options
+}
+
+@test(arguments: ["tunnel", "no extended connect", "refused", "no settings"])
+fn aWebSocketGoesOverAnHttp2Tunnel(_ what: String) async throws {
+    let listener = listen()
+    var settings = Http2Settings()
+    settings.enableConnectProtocol = what != "no extended connect"
+    let first = what == "no settings" ? http2Frames([Http2Frame(.goaway, payload: [0, 0, 0, 0, 0, 0, 0, 0])]) : http2Frames([settings.frame()])
+    let then = what == "refused"
+        ? http2Frames([Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: 1, payload: block([":status", "404"]))])
+        : http2Frames([
+            Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "200"])),
+            Http2Frame(.data, streamId: 1, payload: [0x81, 0x02, 0x68, 0x69]),
+            Http2Frame(.data, streamId: 1, payload: [0x88, 0x02, 0x03, 0xE8]),
+        ])
+    let server = Task.spawn { await http2AtOnce(listener, first, then) }
+    do {
+        let socket = try await WebSocket.connect(url(listener), options: overHttp2())
+        expect(what == "tunnel")
+        expect(try await socket.receive() == .Text("hi"))
+        expect(try await socket.receive() == none)
+        expect(socket.closeStatus == .normalClosure)
+        try await socket.close()
+    } catch {
+        let text = "\(error)"
+        match what {
+            case "no extended connect" => expect(text.contains("SETTINGS_ENABLE_CONNECT_PROTOCOL"), text)
+            case "refused"             => expect(text.contains("404"), text)
+            default                    => expect(what == "no settings", text)
+        }
+    }
+
+    listener.close()
+    await server.value
+}

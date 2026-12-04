@@ -400,6 +400,10 @@ struct Http3Script: Sendable {
     /// WebSocket's, whose text messages it echoes.
     var connectProtocol: Bool = false
 
+    /// Whether the first response pushes "/pushed" (push 0): 1 with its
+    /// promise before its push stream, 2 with the stream first.
+    var push: Int = 0
+
     /// Where the sizes of the sections each way are kept, for a test to
     /// look at.
     var sizes: Http3Sizes = Http3Sizes()
@@ -806,7 +810,19 @@ fn serveHttp3(_ listener: QuicListener, _ script: Http3Script = Http3Script(), _
         }
 
         for one in pending.reversed() {
+            if script.push == 2 && answered == 0 {
+                await pushStream(connection)
+            }
+
+            if script.push != 0 && answered == 0 {
+                _ = try? await one.stream.write(promise(0, authority: one.fields[":authority"] ?? "").encoded())
+            }
+
             await writeReply(one, answer(one), hints: script.hints, qpack)
+            if script.push == 1 && answered == 0 {
+                await pushStream(connection)
+            }
+
             answered += 1
         }
 
@@ -817,6 +833,20 @@ fn serveHttp3(_ listener: QuicListener, _ script: Http3Script = Http3Script(), _
     _ = control.id
     _ = others.count
     return answered
+}
+
+/// The stream of push 0: its response, "pushed".
+fn pushStream(_ connection: QuicConnection) async {
+    guard let stream = try? await connection.openStream(bidirectional: false) else {
+        return
+    }
+
+    var bytes: U8[>..] = [U8(Http3Frame.pushStream), 0]
+    bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: statusSection("200", ["content-length", "6"])).encoded())
+    bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: "pushed".utf8Bytes()).encoded())
+    _ = try? await stream.write(bytes)
+    stream.finishWriting()
+    _ = try? await stream.flush()
 }
 
 fn hex(_ text: String) -> U8[>..] {
@@ -1203,7 +1233,7 @@ fn anOriginsAltSvcTakesARequestThatMayGoHigherToHttp3(_ offer: String) async thr
 
 /// What a GET to a server of the script throws, its body read; none if
 /// nothing does.
-fn failure(_ script: Http3Script, method: HttpMethod = .get) async -> HttpError? {
+fn failure(_ script: Http3Script, method: HttpMethod = .get, maxPushes: Int = 0) async -> HttpError? {
     let pki = TestPki()
     let listener = listenHttp3(pki)
     let scripted = script
@@ -1211,7 +1241,11 @@ fn failure(_ script: Http3Script, method: HttpMethod = .get) async -> HttpError?
         await serveHttp3(listener, scripted) { _ in Reply(.ok, text: "fine") }
     }
 
-    let connections = http3Handler(pki)
+    let connections = directHandler { options in
+        options.tls = pki.clientOptions()
+        options.maxPushes = maxPushes
+    }
+
     var thrown: HttpError? = none
     do {
         let response = try await HttpClient(connections).send(http3Request(method, "https://localhost:\(listener.localAddress.port)/"))
@@ -1265,7 +1299,7 @@ fn statusSection(_ status: String, _ more: String[>..] = []) -> U8[>..] {
 @test
 fn theServersOtherStreamsAreTakenOrRefused() async {
     var script = Http3Script()
-    script.streams = [Http3Frame.qpackEncoderStream, Http3Frame.qpackDecoderStream, Http3Frame.pushStream, 0x21]
+    script.streams = [Http3Frame.qpackEncoderStream, Http3Frame.qpackDecoderStream, 0x21]
     var settings = Http3Settings()
     settings.maxFieldSectionSize = 1 << 16
     script.control = frames([settings.frame(), Http3Frame(0x21, payload: [1]), Http3Frame.goaway(id: 1 << 30)])
@@ -1442,4 +1476,118 @@ fn everyErrorCodeHasItsName() {
     }
 
     expect(Http3ErrorCode(code: 0x21).name == "error 0x21")
+}
+
+/// A PUSH_PROMISE of the push ID, of a request of the method for the path
+/// at the authority.
+fn promise(_ id: Int, _ method: String = "GET", _ path: String = "/pushed", authority: String = "localhost") -> Http3Frame {
+    var fields = HttpHeaders()
+    fields.add(":method", method)
+    fields.add(":scheme", "https")
+    fields.add(":authority", authority)
+    fields.add(":path", path)
+    var encoder = QpackEncoder()
+    var payload: U8[>..] = []
+    QuicVarint.append(id, to: &payload)
+    payload.append(contentsOf: encoder.encode(fields))
+    return Http3Frame(Http3Frame.pushPromise, payload: payload)
+}
+
+@test(arguments: [
+    ("a promise never allowed", 0, 0x108),
+    ("a promise past those allowed", 1, 0x108),
+    ("a promise cut short", 1, 0x106),
+    ("a push stream never allowed", 0, 0x108),
+    ("max push id from the server", 1, 0x105),
+    ("cancel push never allowed", 1, 0x108),
+    ("cancel push cut short", 1, 0x106),
+])
+fn aPushThatBreaksTheRulesEndsTheConnection(_ what: String, _ maxPushes: Int, _ expected: Int) async {
+    var script = Http3Script()
+    let settings = Http3Settings().frame()
+    let answer = Http3Frame(Http3Frame.headers, payload: statusSection("200"))
+    match what {
+        case "a promise never allowed" => {
+            script.raw = frames([promise(0), answer])
+        }
+        case "a promise past those allowed" => {
+            script.raw = frames([promise(1), answer])
+        }
+        case "a promise cut short" => {
+            script.raw = frames([Http3Frame(Http3Frame.pushPromise), answer])
+        }
+        case "a push stream never allowed" => {
+            script.hold = true
+            script.streams = [Http3Frame.pushStream]
+        }
+        case "max push id from the server" => {
+            script.hold = true
+            script.control = frames([settings, Http3Frame.pushIdFrame(Http3Frame.maxPushId, 3)])
+        }
+        case "cancel push never allowed" => {
+            script.hold = true
+            script.control = frames([settings, Http3Frame.pushIdFrame(Http3Frame.cancelPush, 1)])
+        }
+        default => {
+            script.hold = true
+            script.control = frames([settings, Http3Frame(Http3Frame.cancelPush)])
+        }
+    }
+
+    let got = code(await failure(script, maxPushes: maxPushes))
+    expect(got?.code == expected, "\(what): \(got)")
+}
+
+@test
+fn pushesThisEndCannotTakeOrTheServerCancelsAreLetGo() async {
+    let answer = Http3Frame(Http3Frame.headers, payload: statusSection("200"))
+    let body = Http3Frame(Http3Frame.data, payload: "fine".utf8Bytes())
+
+    // A promise of a POST, then the same push promised again, then the
+    // response; a promise among its DATA.
+    var script = Http3Script()
+    script.raw = frames([promise(0, "POST"), promise(0), answer, body, promise(1), body])
+    expect(await failure(script, maxPushes: 2) == none)
+
+    // A push the server cancels, and one it cancels twice.
+    script = Http3Script()
+    let settings = Http3Settings().frame()
+    let cancel = Http3Frame.pushIdFrame(Http3Frame.cancelPush, 0)
+    script.control = frames([settings, cancel, cancel, Http3Frame.pushIdFrame(Http3Frame.cancelPush, 1)])
+    expect(await failure(script, maxPushes: 2) == none)
+
+    // A promise after the body, before the trailers.
+    script = Http3Script()
+    script.raw = frames([answer, body, promise(0, "GET", "/x"), Http3Frame(Http3Frame.headers, payload: statusSection("", ["x-t", "1"]))])
+    expect(await failure(script, maxPushes: 1) == none)
+}
+
+@test(arguments: [1, 2])
+fn aPushedResponseIsTakenForTheRequestOfIt(_ order: Int) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    var script = Http3Script()
+    script.push = order
+    let scripted = script
+    let server = Task.spawn {
+        await serveHttp3(listener, scripted) { _ in Reply(.ok, text: "fine") }
+    }
+
+    let connections = directHandler { options in
+        options.tls = pki.clientOptions()
+        options.maxPushes = 1
+    }
+
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.localAddress.port)"
+    expect(try await client.send(http3Request(.get, "\(url)/")).body.text() == "fine")
+    let pushed = try await client.send(http3Request(.get, "\(url)/pushed"))
+    expect(pushed.version == .Http3)
+    expect(try await pushed.body.text() == "pushed")
+
+    // Taken once: the next goes to the server.
+    expect(try await client.send(http3Request(.get, "\(url)/pushed")).body.text() == "fine")
+    connections.closeConnections()
+    expect(await server.value == 2)
+    listener.close()
 }

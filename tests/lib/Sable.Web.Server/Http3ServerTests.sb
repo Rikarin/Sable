@@ -191,7 +191,7 @@ fn isEnded(_ quic: QuicConnection) async -> Bool {
     return false
 }
 
-@test(arguments: ["no settings", "a push stream", "data on control", "settings twice"])
+@test(arguments: ["no settings", "a push stream", "data on control", "settings twice", "max push id down", "cancel push never allowed", "max push id cut short"])
 fn aFaultOfAControlStreamEndsTheConnection(_ name: String) async throws {
     let pki = TestPki()
     let running = await start(http3Options(pki, .http3Only)) { _ in text("ok") }
@@ -206,7 +206,23 @@ fn aFaultOfAControlStreamEndsTheConnection(_ name: String) async throws {
         case "a push stream"   => _ = try await openControl(quic, [0], type: 0x01)
         case "data on control" => _ = try await openControl(quic, data)
         case "settings twice"  => _ = try await openControl(quic, twice)
-        default                => { }
+        case "max push id down" => {
+            var lower = settings
+            lower.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.maxPushId, 5).encoded())
+            lower.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.maxPushId, 2).encoded())
+            _ = try await openControl(quic, lower)
+        }
+        case "cancel push never allowed" => {
+            var cancel = settings
+            cancel.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.cancelPush, 0).encoded())
+            _ = try await openControl(quic, cancel)
+        }
+        case "max push id cut short" => {
+            var cut = settings
+            cut.append(contentsOf: Http3Frame(Http3Frame.maxPushId).encoded())
+            _ = try await openControl(quic, cut)
+        }
+        default => { }
     }
 
     expect(await isEnded(quic), name)
@@ -265,7 +281,7 @@ fn qpackAndUnknownStreamsAreReadPastAndRequestsGoOn() async throws {
     await running.stop()
 }
 
-@test(arguments: ["data first", "a broken section", "a section too long"])
+@test(arguments: ["data first", "a broken section", "a section too long", "a promise"])
 fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String) async throws {
     let pki = TestPki()
     var options = http3Options(pki, .http3Only)
@@ -277,6 +293,7 @@ fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String) async throw
     let bytes = match name {
         case "data first"       => Http3Frame(Http3Frame.data, payload: [1]).encoded()
         case "a broken section" => Http3Frame(Http3Frame.headers, payload: [0xFF, 0xFF, 0xFF]).encoded()
+        case "a promise"        => Http3Frame(Http3Frame.pushPromise, payload: [0, 0, 0]).encoded()
         default                 => Http3Frame(Http3Frame.headers, payload: U8[>..](repeating: 0x20, count: 300)).encoded()
     }
 
@@ -366,5 +383,152 @@ fn aRequestsUnreadBodyIsLetGo() async throws {
     let response = try await client.send(http3Request(.post, "https://localhost:\(running.port)/", body: HttpBody(bytes: U8[>..](repeating: 1, count: 200000))))
     expect(try await response.body.text() == "not read")
     connections.closeConnections()
+    await running.stop()
+}
+
+/// A server whose page pushes its style sheet, and counts the requests it
+/// answers for each: what its pushes came to.
+fn pushingServer(_ pki: TestPki, _ pushed: Mutex<Bool[>..]>, _ styles: Atomic<Int>, extra: Int = 0) async -> Running {
+    return await start(http3Options(pki, .http3Only)) { request in
+        if request.path == "/style.css" || request.path == "/extra" {
+            if request.path == "/style.css" {
+                _ = styles.add(1)
+            }
+
+            return text("css of \(request.headers["x-for"] ?? "")")
+        }
+
+        let first = await request.push("/style.css", headers: HttpHeaders([HttpField("X-For", "page"), HttpField("Connection", "close")]))
+        var results: Bool[>..] = [first]
+        for _ in 0..<extra {
+            results.append(await request.push("/extra"))
+        }
+
+        results.append(await request.push("style.css"))
+        pushed.withLock { $0.append(contentsOf: results) }
+        return text("page")
+    }
+}
+
+@test
+fn aPushedResponseAnswersTheRequestForIt() async throws {
+    let pki = TestPki()
+    let pushed = Mutex(Bool[>..]())
+    let styles = Atomic(0)
+    let running = await pushingServer(pki, pushed, styles)
+    let connections = pki.trustingHandler(maxPushes: 4)
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(running.port)"
+    expect(try await client.send(http3Request(.get, "\(url)/")).body.text() == "page")
+    let style = try await client.send(http3Request(.get, "\(url)/style.css"))
+    expect(style.version == .Http3)
+    expect(try await style.body.text() == "css of page")
+
+    // The push answered it: the server was not asked again. A target not a
+    // path is not pushed.
+    expect(styles.load() == 1)
+    expect(pushed.withLock { $0 } == [true, false])
+
+    // A second asks the server.
+    expect(try await client.send(http3Request(.get, "\(url)/style.css")).body.text() == "css of ")
+    expect(styles.load() == 2)
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn aClientThatAllowsNoPushesIsPushedNothing() async throws {
+    let pki = TestPki()
+    let pushed = Mutex(Bool[>..]())
+    let styles = Atomic(0)
+    let running = await pushingServer(pki, pushed, styles)
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(running.port)"
+    expect(try await client.send(http3Request(.get, "\(url)/")).body.text() == "page")
+    expect(try await client.send(http3Request(.get, "\(url)/style.css")).body.text() == "css of ")
+    expect(pushed.withLock { $0 } == [false, false])
+    expect(styles.load() == 1)
+
+    // Nor is one over HTTP/1.1, or of a request made by hand.
+    expect(!(await HttpServerRequest(.get, "/").push("/style.css")))
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn pushesGoAsFarAsTheClientAllows() async throws {
+    let pki = TestPki()
+    let pushed = Mutex(Bool[>..]())
+    let styles = Atomic(0)
+    let running = await pushingServer(pki, pushed, styles, extra: 2)
+    let connections = pki.trustingHandler(maxPushes: 2)
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(running.port)"
+    expect(try await client.send(http3Request(.get, "\(url)/")).body.text() == "page")
+    expect(pushed.withLock { $0 } == [true, true, false, false])
+    expect(try await client.send(http3Request(.get, "\(url)/extra")).body.text() == "css of ")
+    expect(try await client.send(http3Request(.get, "\(url)/style.css")).body.text() == "css of page")
+    expect(styles.load() == 1)
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn aPushTheClientCancelsIsNotSentOrIsReset() async throws {
+    let pki = TestPki()
+    let gate = Gate()
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        if request.path == "/a" {
+            await gate.pass()
+            return text("a")
+        }
+
+        _ = await request.push("/a")
+        _ = await request.push("/a?again")
+        return text("page")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    var control = Http3Settings().frame().encoded()
+    control.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.maxPushId, 1).encoded())
+    let controlStream = try await openControl(quic, control)
+    let request = try await quic.openStream(bidirectional: true)
+    var fields = HttpHeaders()
+    fields.add(":method", "GET")
+    fields.add(":scheme", "https")
+    fields.add(":authority", "localhost")
+    fields.add(":path", "/")
+    var encoder = QpackEncoder()
+    try await request.write(Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded())
+    request.finishWriting()
+    let reader = Http3FrameReader(request)
+    var promises: Int[>..] = []
+    var status = ""
+    while let frame = try await reader.next() {
+        if frame.type == Http3Frame.pushPromise {
+            var at = 0
+            promises.append(QuicVarint.read(frame.payload, at: &at)!)
+        } else if frame.type == Http3Frame.headers {
+            var decoder = QpackDecoder()
+            status = (try decoder.decode(frame.payload))[":status"] ?? ""
+        }
+    }
+
+    expect(promises == [0, 1])
+    expect(status == "200")
+
+    // Both cancelled while their handler waits: neither is sent.
+    var cancels: U8[>..] = []
+    cancels.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.cancelPush, 0).encoded())
+    cancels.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.cancelPush, 1).encoded())
+    try await controlStream.write(cancels)
+    try await controlStream.flush()
+    gate.open()
+    // The server's control stream, then no push stream: the connection
+    // stays up until the client closes it.
+    let serverControl = try await quic.acceptStream()
+    expect(!serverControl.isBidirectional)
+    await quic.close(errorCode: 0)
     await running.stop()
 }

@@ -17,6 +17,9 @@ import Sable.Time
 // and the decoder tells it what it has on its decoder stream (RFC 9204
 // §4.2). This end's encoder refers only to what the server has told it it
 // has; a response that needs entries not yet come waits for them.
+// Where the options allow pushes, the server may promise responses
+// (PUSH_PROMISE on a request's stream) and send them on push streams; a
+// GET of what was promised is answered by the push.
 
 /// The most bytes of dynamic table the server's encoder may use, and how
 /// many responses may wait for its entries at once.
@@ -38,6 +41,36 @@ struct Http3State {
     /// Tasks that wait for the server's settings.
     var settingsWaiters: Oneshot<Bool>[>..] = []
 
+    /// The pushes promised or begun and not yet taken, and the highest push
+    /// ID this end allows (MAX_PUSH_ID), -1 for none.
+    var pushes: Http3Push[>..] = []
+    var maxPushId: Int = -1
+
+    /// How many pushes were taken or cancelled: each lets the server have
+    /// another.
+    var pushesLetGo: Int = 0
+
+    /// The push of the ID, made if it is not yet known.
+    mutating fn push(_ id: Int) -> Int {
+        if let index = pushes.firstIndex(where: { $0.id == id }) {
+            return index
+        }
+
+        pushes.append(Http3Push(id: id))
+        return pushes.count - 1
+    }
+
+    /// Wakes the tasks that wait for pushes.
+    mutating fn wakePushWaiters() {
+        for index in 0..<pushes.count {
+            for waiter in pushes[index].waiters {
+                _ = waiter.send(true)
+            }
+
+            pushes[index].waiters = []
+        }
+    }
+
     /// Wakes the tasks that wait for the server's settings.
     mutating fn wakeSettingsWaiters() {
         for waiter in settingsWaiters {
@@ -46,6 +79,20 @@ struct Http3State {
 
         settingsWaiters = []
     }
+}
+
+/// A push of the server's: what it promised, once its PUSH_PROMISE has
+/// come, and its stream, once that has.
+struct Http3Push {
+    let id: Int
+    var authority: String? = none
+    var target: String? = none
+    var stream: QuicStream? = none
+    var reader: Http3FrameReader? = none
+    var cancelled: Bool = false
+
+    /// Requests that wait for its stream.
+    var waiters: Oneshot<Bool>[>..] = []
 }
 
 /// QPACK's state, the connection's: its encoder and decoder, and the
@@ -123,20 +170,25 @@ final class Http3InstructionStream {
 @immutable
 final class Http3ClientConnection {
     let quic: QuicConnection
-    let control: QuicStream
+    let control: Http3InstructionStream
     let encoderStream: Http3InstructionStream
     let decoderStream: Http3InstructionStream
     let qpack: Mutex<Http3Qpack>
     let maxFieldSectionSize: Int
-    let state: Mutex<Http3State> = Mutex(Http3State())
+    let maxPushes: Int
+    let state: Mutex<Http3State>
 
-    init(_ quic: QuicConnection, control: QuicStream, encoder: QuicStream, decoder: QuicStream, maxFieldSectionSize: Int) {
+    init(_ quic: QuicConnection, control: QuicStream, encoder: QuicStream, decoder: QuicStream, maxFieldSectionSize: Int, maxPushes: Int) {
         self.quic = quic
-        self.control = control
+        self.control = Http3InstructionStream(control)
         encoderStream = Http3InstructionStream(encoder)
         decoderStream = Http3InstructionStream(decoder)
         qpack = Mutex(Http3Qpack(decoder: QpackDecoder(maxFieldSectionSize: maxFieldSectionSize, maxTableCapacity: http3TableCapacity)))
         self.maxFieldSectionSize = maxFieldSectionSize
+        self.maxPushes = maxPushes > 0 ? maxPushes : 0
+        var initial = Http3State()
+        initial.maxPushId = self.maxPushes - 1
+        state = Mutex(initial)
     }
 
     /// A connection to the host at the port over QUIC, "h3" agreed, its
@@ -169,6 +221,9 @@ final class Http3ClientConnection {
                 QuicVarint.append(type, to: &bytes)
                 if type == Http3Frame.controlStream {
                     bytes.append(contentsOf: settings.frame().encoded())
+                    if options.maxPushes > 0 {
+                        bytes.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.maxPushId, options.maxPushes - 1).encoded())
+                    }
                 }
 
                 try await stream.write(bytes)
@@ -179,7 +234,7 @@ final class Http3ClientConnection {
             throw HttpError.Io(IoError.Disconnected)
         }
 
-        let client = Http3ClientConnection(connection, control: streams[0], encoder: streams[1], decoder: streams[2], maxFieldSectionSize: options.maxResponseHeadersLength)
+        let client = Http3ClientConnection(connection, control: streams[0], encoder: streams[1], decoder: streams[2], maxFieldSectionSize: options.maxResponseHeadersLength, maxPushes: options.maxPushes)
         unsafe {
             _ = Task.detached { await client.acceptStreams() }
         }
@@ -211,6 +266,7 @@ final class Http3ClientConnection {
             }
 
             all.wakeSettingsWaiters()
+            all.wakePushWaiters()
         }
 
         qpack.withLock { $0.wake(all: true) }
@@ -234,6 +290,7 @@ final class Http3ClientConnection {
                     }
 
                     all.wakeSettingsWaiters()
+                    all.wakePushWaiters()
                 }
 
                 qpack.withLock { $0.wake(all: true) }
@@ -248,7 +305,7 @@ final class Http3ClientConnection {
     }
 
     /// A stream of the server's read as its type says: the control stream,
-    /// QPACK's, and any other let go.
+    /// QPACK's, a push's, and any other let go.
     fn serve(_ stream: QuicStream) async {
         let reader = Http3FrameReader(stream)
         var type: Int? = none
@@ -272,8 +329,174 @@ final class Http3ClientConnection {
             return
         }
 
-        // A push this end never allowed, or a stream of an extension.
-        stream.abortRead(errorCode: kind == Http3Frame.pushStream ? Http3ErrorCode.idError.code : Http3ErrorCode.streamCreationError.code)
+        if kind == Http3Frame.pushStream {
+            await pushArrived(reader, stream)
+            return
+        }
+
+        // A stream of an extension.
+        stream.abortRead(errorCode: Http3ErrorCode.streamCreationError.code)
+    }
+
+    // ---- Pushes -----------------------------------------------------------------
+
+    /// A push stream of the server's, its push ID read: kept for the
+    /// request that takes it, or let go if the push was cancelled. An ID
+    /// this end never allowed, or one whose stream came already, ends the
+    /// connection (H3_ID_ERROR).
+    fn pushArrived(_ reader: Http3FrameReader, _ stream: QuicStream) async {
+        guard let read = try? await reader.varint(atStart: false), let id = read else {
+            stream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
+            return
+        }
+
+        let why = state.withLock { (all: inout Http3State) -> String? in
+            if id > all.maxPushId {
+                return "a push stream of push \(id), which was never allowed"
+            }
+
+            let index = all.push(id)
+            if all.pushes[index].stream != none {
+                return "a second push stream of push \(id)"
+            }
+
+            all.pushes[index].stream = stream
+            all.pushes[index].reader = reader
+            if !all.pushes[index].cancelled {
+                for waiter in all.pushes[index].waiters {
+                    _ = waiter.send(true)
+                }
+
+                all.pushes[index].waiters = []
+            }
+
+            return none
+        }
+
+        if let error = why {
+            await fail(.idError, error)
+            return
+        }
+
+        if state.withLock({ all in
+            all.pushes.contains(where: { $0.id == id && $0.cancelled })
+        }) {
+            stream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
+        }
+    }
+
+    /// A PUSH_PROMISE that came on the stream: the request promised kept
+    /// for a GET of it to take. One of an ID this end never allowed ends
+    /// the connection (H3_ID_ERROR); one this end cannot take (not a GET of
+    /// https) is cancelled; one promised before, on another stream, is as
+    /// it was.
+    fn promised(_ payload: U8[>..], _ stream: QuicStream) async throws(HttpError) {
+        var at = 0
+        guard let id = QuicVarint.read(payload, at: &at) else {
+            await fail(.frameError, "a PUSH_PROMISE frame is cut short")
+            throw HttpError.Http3(.frameError, "a PUSH_PROMISE frame is cut short")
+        }
+
+        if id > state.withLock({ $0.maxPushId }) {
+            await fail(.idError, "a promise of push \(id), which was never allowed")
+            throw HttpError.Http3(.idError, "a promise of push \(id), which was never allowed")
+        }
+
+        let fields = try await decode(payload[at..<payload.count].toArray(), stream)
+        let usable = fields[":method"] == "GET" && fields[":scheme"] == "https" && fields[":path"] != none && fields[":authority"] != none
+        let cancel = state.withLock { (all: inout Http3State) -> Bool in
+            let index = all.push(id)
+            if all.pushes[index].target != none || all.pushes[index].cancelled {
+                return false
+            }
+
+            if !usable {
+                all.pushes[index].cancelled = true
+                return true
+            }
+
+            all.pushes[index].authority = Http3ClientConnection.origin(fields[":authority"]!)
+            all.pushes[index].target = fields[":path"]
+            return false
+        }
+
+        if cancel {
+            await cancelPush(id)
+        }
+    }
+
+    /// An authority as an https origin's: of port 443 or none alike.
+    static fn origin(_ authority: String) -> String {
+        return authority.hasSuffix(":443") ? String(authority.dropLast(4)) : authority
+    }
+
+    /// The push cancelled by this end: the server told (CANCEL_PUSH), its
+    /// stream let go if it has come, and another push allowed.
+    fn cancelPush(_ id: Int) async {
+        let stream = state.withLock { all in
+            all.pushes.first(where: { $0.id == id })?.stream
+        }
+
+        stream?.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
+        await control.send(Http3Frame.pushIdFrame(Http3Frame.cancelPush, id).encoded())
+        await letGo()
+    }
+
+    /// A push taken or cancelled: the server allowed another, as many as
+    /// the options say ahead of those let go.
+    fn letGo() async {
+        let raised = state.withLock { (all: inout Http3State) -> Int? in
+            all.pushesLetGo += 1
+            let most = all.pushesLetGo + maxPushes - 1
+            if most > all.maxPushId {
+                all.maxPushId = most
+                return most
+            }
+
+            return none
+        }
+
+        if let most = raised {
+            await control.send(Http3Frame.pushIdFrame(Http3Frame.maxPushId, most).encoded())
+        }
+    }
+
+    /// The stream of a push that promised a GET of the target at the
+    /// authority, once it has come, taken; none if none was promised, or it
+    /// was cancelled while this waited.
+    fn takePush(_ requested: String, _ target: String) async -> (QuicStream, Http3FrameReader)? {
+        let authority = Http3ClientConnection.origin(requested)
+        while true {
+            let waiter = Oneshot<Bool>()
+            let (found, waiting) = state.withLock { (all: inout Http3State) -> ((QuicStream, Http3FrameReader)?, Bool) in
+                if all.failure != none {
+                    return (none, false)
+                }
+
+                guard let index = all.pushes.firstIndex(where: { !$0.cancelled && $0.target == target && $0.authority == authority }) else {
+                    return (none, false)
+                }
+
+                if let stream = all.pushes[index].stream, let reader = all.pushes[index].reader {
+                    all.pushes.remove(at: index)
+                    return ((stream, reader), false)
+                }
+
+                all.pushes[index].waiters.append(waiter)
+                return (none, true)
+            }
+
+            if let taken = found {
+                await letGo()
+                return taken
+            }
+
+            if !waiting {
+                return none
+            }
+
+            _ = await waiter.receive()
+        }
     }
 
     /// One of the server's QPACK streams, read as its bytes come: its
@@ -377,9 +600,47 @@ final class Http3ClientConnection {
                 continue
             }
 
-            if got.type == Http3Frame.settings || got.type == Http3Frame.data || got.type == Http3Frame.headers || got.type == Http3Frame.pushPromise {
+            if got.type == Http3Frame.settings || got.type == Http3Frame.data || got.type == Http3Frame.headers || got.type == Http3Frame.pushPromise || got.type == Http3Frame.maxPushId {
                 await fail(.frameUnexpected, "frame \(got.type) on the control stream")
                 return
+            }
+
+            if got.type == Http3Frame.cancelPush {
+                var at = 0
+                guard let id = QuicVarint.read(got.payload, at: &at) else {
+                    await fail(.frameError, "a CANCEL_PUSH frame is cut short")
+                    return
+                }
+
+                // The server will not send it: a request that waits for it
+                // asks for itself.
+                let (allowed, first) = state.withLock { (all: inout Http3State) -> (Bool, Bool) in
+                    if id > all.maxPushId {
+                        return (false, false)
+                    }
+
+                    let index = all.push(id)
+                    if all.pushes[index].cancelled {
+                        return (true, false)
+                    }
+
+                    all.pushes[index].cancelled = true
+                    for waiter in all.pushes[index].waiters {
+                        _ = waiter.send(true)
+                    }
+
+                    all.pushes[index].waiters = []
+                    return (true, true)
+                }
+
+                if !allowed {
+                    await fail(.idError, "CANCEL_PUSH of push \(id), which was never allowed")
+                    return
+                }
+
+                if first {
+                    await letGo()
+                }
             }
 
             if got.type == Http3Frame.goaway {
@@ -404,6 +665,13 @@ final class Http3ClientConnection {
     fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
         if let failure = state.withLock({ $0.failure }) {
             throw failure
+        }
+
+        if maxPushes > 0 && request.method == .get && request.body == none {
+            if let (pushStream, pushReader) = await takePush(request.authority, request.target) {
+                pushReader.maxFrameSize = maxFieldSectionSize
+                return try await response(request, pushStream, pushReader, pushed: true)
+            }
         }
 
         var stream: QuicStream? = none
@@ -446,9 +714,15 @@ final class Http3ClientConnection {
             throw HttpError.Io(IoError.Failed(path: "\(error)"))
         }
 
-        // The response's head: informational ones are passed over.
         let reader = Http3FrameReader(requestStream)
         reader.maxFrameSize = maxFieldSectionSize
+        return try await response(request, requestStream, reader, pushed: false)
+    }
+
+    /// The response to the request read off its stream, a request's or a
+    /// push's, once its head has come: informational ones are passed over,
+    /// and promises of pushes on a request's kept.
+    fn response(_ request: HttpRequest, _ requestStream: QuicStream, _ reader: Http3FrameReader, pushed: Bool) async throws(HttpError) -> HttpResponse {
         while true {
             var frame: Http3Frame? = none
             do {
@@ -466,9 +740,14 @@ final class Http3ClientConnection {
                 throw HttpError.InvalidResponse("DATA came before the response's header fields")
             }
 
-            if !Http3Frame.isAllowedOnRequest(got.type) {
+            if !Http3Frame.isAllowedOnRequest(got.type) || (pushed && got.type == Http3Frame.pushPromise) {
                 await fail(.frameUnexpected, "frame \(got.type) on a request's stream")
                 throw HttpError.Http3(.frameUnexpected, "frame \(got.type) on a request's stream")
+            }
+
+            if got.type == Http3Frame.pushPromise {
+                try await promised(got.payload, requestStream)
+                continue
             }
 
             if got.type != Http3Frame.headers {
@@ -504,6 +783,7 @@ final class Http3ClientConnection {
             }
 
             let body = Http3BodyStream(self, requestStream, reader)
+            body.pushed = pushed
             let responseBody = HttpBody(source: .Stream(body), length: length, contentType: kept["content-type"], trailerBox: body.trailers)
             responseBody.onEnd = {
                 if !body.ended {
@@ -760,6 +1040,9 @@ final class Http3BodyStream: AsyncReader {
     /// Whether the current frame is DATA, whose payload is being read.
     var inData: Bool = false
 
+    /// Whether it is a push's stream, on which no push may be promised.
+    var pushed: Bool = false
+
     init(_ connection: Http3ClientConnection, _ stream: QuicStream, _ reader: Http3FrameReader) {
         self.connection = connection
         self.stream = stream
@@ -796,9 +1079,9 @@ final class Http3BodyStream: AsyncReader {
                     continue
                 }
 
-                if type == Http3Frame.headers {
+                if type == Http3Frame.headers || (type == Http3Frame.pushPromise && !pushed) {
                     if length > reader.maxFrameSize {
-                        throw HttpError.Http3(.excessiveLoad, "trailers of \(length) bytes")
+                        throw HttpError.Http3(.excessiveLoad, "a section of \(length) bytes")
                     }
 
                     var section: U8[>..] = []
@@ -811,12 +1094,17 @@ final class Http3BodyStream: AsyncReader {
                         section.append(contentsOf: part)
                     }
 
+                    if type == Http3Frame.pushPromise {
+                        try await connection.promised(section, stream)
+                        continue
+                    }
+
                     trailers.headers = try await connection.decode(section, stream)
                     ended = true
                     return []
                 }
 
-                if !Http3Frame.isAllowedOnRequest(type) {
+                if !Http3Frame.isAllowedOnRequest(type) || type == Http3Frame.pushPromise {
                     throw HttpError.Http3(.frameUnexpected, "frame \(type) on a request's stream")
                 }
             }

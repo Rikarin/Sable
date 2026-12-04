@@ -401,7 +401,6 @@ final class Http1ServerConnection: ServerConnection {
         try await transport.write(bytes)
         if chunked {
             try await writeChunks(body)
-            try await transport.write(Http1ServerConnection.lastChunk(body.trailers))
             return !close
         }
 
@@ -417,30 +416,48 @@ final class Http1ServerConnection: ServerConnection {
         return !close
     }
 
-    /// The body written in chunks: each read into the one buffer after the
-    /// room for its size, which is written before it, and its CRLF after.
+    /// The body written in chunks, and the last chunk with its trailers:
+    /// each read into the one buffer after the room for its size, which is
+    /// put before it, and its CRLF after; and given to a sender of its own
+    /// (Http1BodySender), which writes what came while it last wrote with
+    /// what comes next.
     fn writeChunks(_ body: HttpBody) async throws(IoError) {
-        var buffer = U8[>..](repeating: 0, count: 10 + 65536 + 2)
-        buffer[8] = 13
-        buffer[9] = 10
-        while true {
-            let got = try await body.read(into: &buffer[10..<10 + 65536])
-            if got == 0 {
-                return
+        let sender = Http1BodySender(transport)
+        let sending = Task.spawn { await sender.run() }
+        var failed: IoError? = none
+        do {
+            var buffer = U8[>..](repeating: 0, count: 10 + 65536 + 2)
+            buffer[8] = 13
+            buffer[9] = 10
+            while true {
+                let got = try await body.read(into: &buffer[10..<10 + 65536])
+                if got == 0 {
+                    break
+                }
+
+                var start = 8
+                var size = got
+                while size > 0 {
+                    start -= 1
+                    let digit = size & 15
+                    buffer[start] = U8(digit < 10 ? 48 + digit : 87 + digit)
+                    size >>= 4
+                }
+
+                buffer[10 + got] = 13
+                buffer[11 + got] = 10
+                try await sender.send(buffer[start..<12 + got])
             }
 
-            var start = 8
-            var size = got
-            while size > 0 {
-                start -= 1
-                let digit = size & 15
-                buffer[start] = U8(digit < 10 ? 48 + digit : 87 + digit)
-                size >>= 4
-            }
+            try await sender.send(Http1ServerConnection.lastChunk(body.trailers))
+        } catch {
+            failed = error
+        }
 
-            buffer[10 + got] = 13
-            buffer[11 + got] = 10
-            try await transport.write(buffer[start..<12 + got])
+        sender.finish()
+        await sending.value
+        if let error = failed ?? sender.failure {
+            throw error
         }
     }
 

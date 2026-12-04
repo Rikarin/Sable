@@ -389,3 +389,100 @@ fn aRequestReplacedKeepsWhatIsNotGiven() async throws {
     expect(changed.scheme == "https" && changed.authority == "example.org" && changed.connection.id == 9)
     expect(try await changed.body.text() == "new")
 }
+
+/// A body of `count` bytes, byte i being i % 251, given `piece` bytes at a
+/// time and then `rest` at a time: many small chunks, then chunks past what
+/// the sender holds before the body waits.
+@immutable
+final class Counted: AsyncReader {
+    let state: Mutex<Int> = Mutex(0)
+    let count: Int
+    let small: Int
+    let piece: Int
+    let rest: Int
+
+    init(count: Int, small: Int, piece: Int, rest: Int) {
+        self.count = count
+        self.small = small
+        self.piece = piece
+        self.rest = rest
+    }
+
+    fn read(upTo most: Int) async throws(IoError) -> U8[>..] {
+        return state.withLock { (at: inout Int) -> U8[>..] in
+            var size = at < small ? piece : rest
+            if size > most {
+                size = most
+            }
+
+            if size > count - at {
+                size = count - at
+            }
+
+            var bytes = U8[>..](repeating: 0, count: size)
+            for i in 0..<size {
+                bytes[i] = U8((at + i) % 251)
+            }
+
+            at += size
+            return bytes
+        }
+    }
+}
+
+@test
+fn manySmallChunksAndChunksPastTheSendersRoomComeInOrder() async {
+    let total = 14000 + 300000
+    let running = await start { _ in
+        let response = HttpResponse(.ok, body: HttpBody(stream: Counted(count: total, small: 14000, piece: 7, rest: 100000)))
+        response.body.trailers = HttpHeaders([HttpField("X-Done", "yes")])
+        return response
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    let head = try! await raw.reader.readResponseHead()
+    expect(head.headers["Transfer-Encoding"] == "chunked")
+    let body = raw.reader.body(try! Http1.responseFraming(head, method: .get))
+    let bytes = try! await body.bytes()
+    require(bytes.count == total)
+    var wrong = 0
+    for i in 0..<total where bytes[i] != U8(i % 251) {
+        wrong += 1
+    }
+
+    expect(wrong == 0)
+    expect(body.trailers["x-done"] == "yes")
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    let again = try! await raw.reader.readResponseHead()
+    let second = raw.reader.body(try! Http1.responseFraming(again, method: .get))
+    expect(try! await second.bytes() == bytes)
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aStreamToAClientThatHasGoneEndsItsConnection() async {
+    let running = await start { request in
+        if request.path == "/small" {
+            return text("small")
+        }
+
+        return HttpResponse(.ok, body: HttpBody(stream: Counted(count: 64 << 20, small: 0, piece: 0, rest: 65536)))
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    _ = try! await raw.reader.readResponseHead()
+    raw.close()
+    var served = false
+    let other = await RawClient.connect(running.port)
+    await other.send("GET /small HTTP/1.1\r\nHost: a\r\n\r\n")
+    if let answered = await other.response() {
+        served = answered.1 == "small"
+    }
+
+    expect(served)
+    other.close()
+    await running.stop()
+}

@@ -1,0 +1,140 @@
+module Sable.Web.Server
+
+import Sable.Concurrency
+import Sable.IO
+
+/// What a streamed body's bytes are sent by: a task of their own, which
+/// sends in one write whatever was given it while its last write was under
+/// way, as Kestrel's socket sender does. An event a stream makes at a time
+/// goes out as soon as the sender is free, and events made faster than the
+/// connection takes them share writes. Its two buffers are kept, one taking
+/// bytes while the other is written; the bytes it holds are bounded, the
+/// body waiting for room past them.
+@immutable
+final class Http1BodySender {
+    let transport: any AsyncWriter
+    let state: Mutex<Http1BodySenderState> = Mutex(Http1BodySenderState())
+
+    /// Given when there is something to send, or the body has ended, to a
+    /// sender that waits for it.
+    let ready: AsyncSemaphore = AsyncSemaphore(permits: 0)
+
+    /// Given when what was held has been taken, to a body that waits for room.
+    let room: AsyncSemaphore = AsyncSemaphore(permits: 0)
+
+    /// The most bytes held before the body waits.
+    static var most: Int => 65536
+
+    init(_ transport: any AsyncWriter) {
+        self.transport = transport
+    }
+
+    /// The bytes held to be sent; what a send that failed threw, if one has.
+    fn send(_ bytes: U8[:]) async throws(IoError) {
+        let (wake, full) = try hold(bytes)
+        if wake {
+            ready.release()
+        }
+
+        if full {
+            await room.acquire()
+        }
+    }
+
+    /// The bytes held, under the lock: whether the sender is to be woken,
+    /// and whether the body is to wait for room. Not async, so that the
+    /// lock's closure is not made on the heap at each call.
+    fn hold(_ bytes: U8[:]) throws(IoError) -> (Bool, Bool) {
+        return try state.withLock { (all: inout Http1BodySenderState) throws(IoError) -> (Bool, Bool) in
+            if let failed = all.failed {
+                throw failed
+            }
+
+            all.pending.append(contentsOf: bytes)
+            let wake = all.idle
+            all.idle = false
+            let full = all.pending.count >= Http1BodySender.most
+            all.waitingForRoom = full
+            return (wake, full)
+        }
+    }
+
+    /// What the sender does until the body ends: takes what is held and
+    /// writes it, until nothing is and the body has ended, or a write fails.
+    fn run() async {
+        while true {
+            await ready.acquire()
+            while true {
+                var batch = state.withLock { (all: inout Http1BodySenderState) -> U8[>..] in
+                    let taken = all.pending
+                    all.pending = all.spare
+                    all.spare = []
+                    if all.waitingForRoom {
+                        all.waitingForRoom = false
+                        room.release()
+                    }
+
+                    if taken.isEmpty {
+                        all.idle = true
+                    }
+
+                    return taken
+                }
+
+                if batch.isEmpty {
+                    if state.withLock({ $0.ended }) {
+                        return
+                    }
+
+                    break
+                }
+
+                do {
+                    try await transport.write(batch)
+                } catch {
+                    state.withLock { all in
+                        all.failed = error
+                        all.idle = false
+                        if all.waitingForRoom {
+                            all.waitingForRoom = false
+                            room.release()
+                        }
+                    }
+
+                    return
+                }
+
+                batch.removeAll(keepingCapacity: true)
+                state.withLock { $0.spare = batch }
+            }
+        }
+    }
+
+    /// The body ended: the sender let go once it has sent what is held.
+    fn finish() {
+        let wake = state.withLock { (all: inout Http1BodySenderState) -> Bool in
+            all.ended = true
+            let wake = all.idle
+            all.idle = false
+            return wake
+        }
+
+        if wake {
+            ready.release()
+        }
+    }
+
+    /// What the last write threw, if one did.
+    var failure: IoError? => state.withLock { $0.failed }
+}
+
+struct Http1BodySenderState {
+    var pending: U8[>..] = []
+    var spare: U8[>..] = []
+
+    /// Whether the sender waits for something to send.
+    var idle: Bool = true
+    var waitingForRoom: Bool = false
+    var ended: Bool = false
+    var failed: IoError? = none
+}

@@ -188,3 +188,66 @@ fn grpcListensOnItsOwnPortUnlessTold() {
     let options = OpenTelemetryOptions.fromEnvironment(["OTEL_EXPORTER_OTLP_PROTOCOL": "grpc", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": " http://m:4317 ", "OTEL_EXPORTER_OTLP_ENDPOINT": ""])
     expect(options.exportProtocol == .Grpc && options.endpoint == none && options.metricsEndpoint == "http://m:4317")
 }
+
+// ---- Jaeger's SamplingManager -------------------------------------------------
+
+fn sampled(_ sampler: JaegerRemoteSampler, _ name: String, _ low: U64) -> SamplingDecision {
+    return sampler.shouldSample(traceId: TraceId(high: 0, low: low), parent: none, name: name, kind: .Server)
+}
+
+@test
+fn theRemoteSamplerAsksJaegersSamplingManager() async throws {
+    var operation = OtlpProto.OperationSamplingStrategy()
+    operation.operation = "GET /"
+    var always = OtlpProto.ProbabilisticSamplingStrategy()
+    always.samplingRate = 1.0
+    operation.probabilisticSampling = always
+    var operations = OtlpProto.PerOperationSamplingStrategies()
+    operations.perOperationStrategies = [operation]
+    var answer = OtlpProto.SamplingStrategyResponse()
+    answer.operationSampling = operations
+    let collector = await GrpcCollector.start(statuses: [GrpcStatus(.unavailable)], sampling: answer)
+    let channel = try GrpcChannel(collector.endpoint, over: directHandler())
+    let sampler = JaegerRemoteSampler(serviceName: "web shop", channel: channel, initialSampler: AlwaysOnSampler(), now: { 0 })
+    // A failed call keeps what it was told.
+    expect(!(await sampler.poll()))
+    expect(sampler.description == "JaegerRemoteSampler{AlwaysOnSampler}")
+    expect(await sampler.poll())
+    await collector.stop()
+    expect(sampler.description == "JaegerRemoteSampler{PerOperationSampler{1 operations}}")
+    expect(sampled(sampler, "GET /", 5) == .RecordAndSample && sampled(sampler, "POST /", 5) == .Drop)
+    let asked = collector.calls
+    require(asked.count == 2 && asked[1].method == "sampling")
+    expect(try OtlpProto.SamplingStrategyParameters.parse(asked[1].request).serviceName == "web shop")
+}
+
+// What a sampler makes of the SamplingManager's answer.
+fn told(_ answer: OtlpProto.SamplingStrategyResponse) async throws -> JaegerRemoteSampler {
+    let collector = await GrpcCollector.start(sampling: answer)
+    let sampler = JaegerRemoteSampler(serviceName: "orders", channel: try GrpcChannel(collector.endpoint, over: directHandler()), initialSampler: AlwaysOnSampler(), now: { 0 })
+    _ = await sampler.poll()
+    await collector.stop()
+    return sampler
+}
+
+@test
+fn eachKindOfSamplingManagerAnswerIsTaken() async throws {
+    var answer = OtlpProto.SamplingStrategyResponse()
+    expect(try await told(answer).description == "JaegerRemoteSampler{AlwaysOnSampler}")
+    var limiting = OtlpProto.RateLimitingSamplingStrategy()
+    limiting.maxTracesPerSecond = 2
+    answer.rateLimitingSampling = limiting
+    // A rate limit is taken only where the answer says it is one.
+    expect(try await told(answer).description == "JaegerRemoteSampler{AlwaysOnSampler}")
+    answer.strategyType = OtlpProto.SamplingStrategyType.rateLimiting
+    let limited = try await told(answer)
+    expect(limited.description == "JaegerRemoteSampler{RateLimitingSampler{2.0}}")
+    expect(sampled(limited, "a", 1) == .RecordAndSample && sampled(limited, "a", 2) == .RecordAndSample && sampled(limited, "a", 3) == .Drop)
+    answer.rateLimitingSampling = none
+    expect(try await told(answer).description == "JaegerRemoteSampler{AlwaysOnSampler}")
+    answer.strategyType = OtlpProto.SamplingStrategyType.probabilistic
+    var half = OtlpProto.ProbabilisticSamplingStrategy()
+    half.samplingRate = 0.5
+    answer.probabilisticSampling = half
+    expect(try await told(answer).description == "JaegerRemoteSampler{TraceIdRatioBased{0.5}}")
+}

@@ -45,24 +45,27 @@ final class HttpServerTelemetry {
     static fn respond(_ request: HttpServerRequest, _ body: async () -> HttpResponse) async -> HttpResponse {
         let telemetry = HttpServerTelemetry.shared()
         let method = HttpServerTelemetry.method(request.method)
-        let base: KeyValue[>..] = [KeyValue("http.request.method", method), KeyValue("url.scheme", request.scheme)]
         let started = Runtime.monotonicNanoseconds()
-        if Metrics.isCollecting {
+        let measuring = Metrics.isCollecting
+        var base: KeyValue[>..] = []
+        if measuring {
+            base = [KeyValue("http.request.method", method), KeyValue("url.scheme", request.scheme)]
             telemetry.active.add(1, base)
         }
 
         let headers = request.headers
         let parent = Instrumentation.propagator.extract { name in headers[name] }
         let baggage = Baggage.extract { name in headers[name] }
-        let response = await baggage.withValue {
-            guard let remote = parent else {
-                return await HttpServerTelemetry.traced(telemetry, request, method, body)
-            }
-
-            return await Tracing.withContext(remote) { await HttpServerTelemetry.traced(telemetry, request, method, body) }
+        // A request of no baggage, where there is none, is answered with
+        // no scope made for it.
+        var response: HttpResponse
+        if baggage.isEmpty && Baggage.current.isEmpty {
+            response = await HttpServerTelemetry.within(parent, telemetry, request, method, body)
+        } else {
+            response = await baggage.withValue { await HttpServerTelemetry.within(parent, telemetry, request, method, body) }
         }
 
-        if Metrics.isCollecting {
+        if measuring {
             telemetry.active.add(-1, base)
             var measured = base
             measured.append(KeyValue("http.response.status_code", response.status.code))
@@ -81,9 +84,25 @@ final class HttpServerTelemetry {
         return response
     }
 
+    // The request answered in its span, the child of the remote context
+    // it carried, if any.
+    static fn within(
+        _ parent: SpanContext?, _ telemetry: HttpServerTelemetry, _ request: HttpServerRequest, _ method: String, _ body: async () -> HttpResponse
+    ) async -> HttpResponse {
+        guard let remote = parent else {
+            return await HttpServerTelemetry.traced(telemetry, request, method, body)
+        }
+
+        return await Tracing.withContext(remote) { await HttpServerTelemetry.traced(telemetry, request, method, body) }
+    }
+
     static fn traced(_ telemetry: HttpServerTelemetry, _ request: HttpServerRequest, _ method: String, _ body: async () -> HttpResponse) async -> HttpResponse {
         return await telemetry.tracer.withSpan(method == "_OTHER" ? "HTTP" : method, kind: .Server, attributes: HttpServerTelemetry.attributes(request, method)) { span in
             let response = await body()
+            if !span.isRecording {
+                return response
+            }
+
             let code = response.status.code
             span.setAttribute(KeyValue("http.response.status_code", code))
             if let route = request.route {

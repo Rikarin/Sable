@@ -16,21 +16,30 @@ using Microsoft.Extensions.Logging;
 // OpenTelemetry SDK hooks into: an ActivityListener sampling ASP.NET Core's
 // request activities, each stopped activity queued as a batch processor
 // queues it and the batch given to nothing, and a MeterListener measuring
-// ASP.NET Core's http.server.request.duration and active requests. The
+// ASP.NET Core's http.server.request.duration and active requests;
+// "unsampled" the same sampling none (as OpenTelemetry .NET's parent-based
+// sampler of ratio 0 does: the activity propagates, nothing is recorded). The
 // OpenTelemetry packages themselves are not used: the ports use .NET's own
 // libraries only.
 [Benchmark("library/web-server-telemetry", "off", 4096)]
 [Benchmark("library/web-server-telemetry", "traced", 4096)]
+[Benchmark("library/web-server-telemetry", "unsampled", 4096)]
 static class LibraryWebServerTelemetry {
     static readonly object Gate = new();
     static readonly List<Activity> Queue = new(2048);
 
     public static Func<string> Setup(string mode, int requests) {
-        if (mode == "traced") {
+        if (mode != "off") {
+            var result = mode == "traced" ? ActivitySamplingResult.AllDataAndRecorded : ActivitySamplingResult.PropagationData;
             var activities = new ActivityListener {
                 ShouldListenTo = source => source.Name == "Microsoft.AspNetCore",
-                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => result,
                 ActivityStopped = activity => {
+                    // The SDK's processors take only what was recorded.
+                    if (!activity.Recorded) {
+                        return;
+                    }
+
                     lock (Gate) {
                         Queue.Add(activity);
                         if (Queue.Count >= 512) {

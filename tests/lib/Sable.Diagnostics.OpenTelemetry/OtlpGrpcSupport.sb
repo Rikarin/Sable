@@ -3,7 +3,8 @@ module OtlpGrpcSupport
 // A collector of OTLP over gRPC on loopback, for the tests: Sable.Web.Grpc
 // serving the three export services, which read each request into
 // OtlpProto's generated messages and keep it with its metadata, and answer
-// with the statuses and partial successes a test gives, then success.
+// with the statuses and partial successes a test gives, then success; and
+// Jaeger's SamplingManager, answering with the strategy a test gives.
 
 import Sable.Concurrency
 import Sable.Diagnostics.OpenTelemetry
@@ -29,10 +30,12 @@ public final class GrpcCollectorState: Sendable {
     let kept: Mutex<GrpcCollected[>..]> = Mutex([])
     let statuses: Mutex<GrpcStatus[>..]>
     public let rejected: Int
+    let sampling: OtlpProto.SamplingStrategyResponse
 
-    init(_ statuses: GrpcStatus[>..], _ rejected: Int) {
+    init(_ statuses: GrpcStatus[>..], _ rejected: Int, _ sampling: OtlpProto.SamplingStrategyResponse) {
         self.statuses = Mutex(statuses)
         self.rejected = rejected
+        self.sampling = sampling
     }
 
     // The call kept; the status it is to fail with, if one is left.
@@ -92,6 +95,13 @@ struct OtlpServices: GrpcService {
 
                     return reply
                 }),
+                GrpcMethod.unary("/jaeger.api_v2.SamplingManager/GetSamplingStrategy", { (request: OtlpProto.SamplingStrategyParameters, context: GrpcContext) throws -> OtlpProto.SamplingStrategyResponse in
+                    if let failed = state.take("sampling", context, request.serializedBytes()) {
+                        throw failed
+                    }
+
+                    return state.sampling
+                }),
             ]
         }
     }
@@ -114,9 +124,10 @@ public final class GrpcCollector {
     }
 
     /// The collector started: the first calls ended with these statuses,
-    /// and each call answered with so many items rejected.
-    public static fn start(statuses: GrpcStatus[>..] = [], rejected: Int = 0) async -> GrpcCollector {
-        let state = GrpcCollectorState(statuses, rejected)
+    /// and each call answered with so many items rejected, or with the
+    /// sampling strategy.
+    public static fn start(statuses: GrpcStatus[>..] = [], rejected: Int = 0, sampling: OtlpProto.SamplingStrategyResponse = OtlpProto.SamplingStrategyResponse()) async -> GrpcCollector {
+        let state = GrpcCollectorState(statuses, rejected, sampling)
         let app = WebApplication()
         app.mapGrpcService(OtlpServices(state: state))
         var options = HttpServerOptions()

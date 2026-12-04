@@ -42,6 +42,41 @@ fn everySignalIsSentByFlushAndShutdown() async {
     expect(!Tracing.isListening)
 }
 
+// Traces with headers of their own and logs as JSON: each by an exporter
+// of its own, metrics by the one of the general settings.
+@test
+fn aSignalSetApartIsSentByAnExporterOfItsOwn() async {
+    let collector = TestCollector()
+    let serving = collector.serve(connections: 3)
+    var set = OpenTelemetryOptions(resource: Resource([KeyValue("service.name", "tests")]))
+    set.endpoint = collector.endpoint
+    set.headers.add("X-All", "1")
+    set.tracesOtlp.headers = HttpHeaders([HttpField("X-Traces", "1")])
+    set.logsOtlp.exportProtocol = .HttpJson
+    set.spanInterval = Duration.seconds(3600)
+    set.metricInterval = Duration.seconds(3600)
+    set.runtimeMetrics = false
+    let otel = OpenTelemetry(set)
+    expect(otel.exporter !== otel.metricsExporter && otel.exporter !== otel.logsExporter && otel.metricsExporter !== otel.logsExporter)
+    let counter = Meter("otel-apart").counter("otel.apart.done")
+    let log = LoggerFactory(sinks: [otel.logSink]).logger("otel")
+    Tracer("otel-apart").withSpan("work") { _ in
+        counter.add(1)
+        log.info("inside")
+    }
+
+    await otel.shutdown()
+    await serving.value
+    let traces = collector.requests.filter { $0.path == "/v1/traces" }
+    let metrics = collector.requests.filter { $0.path == "/v1/metrics" }
+    let logs = collector.requests.filter { $0.path == "/v1/logs" }
+    require(traces.count == 1 && metrics.count >= 1 && logs.count == 1, "\(collector.requests.map { $0.path })")
+    expect(traces[0].headers["X-Traces"] == "1" && traces[0].headers["X-All"] == none)
+    expect(traces[0].headers["Content-Type"] == "application/x-protobuf")
+    expect(metrics[0].headers["X-All"] == "1" && metrics[0].headers["Content-Type"] == "application/x-protobuf")
+    expect(logs[0].headers["X-All"] == "1" && logs[0].headers["Content-Type"] == "application/json")
+}
+
 @test
 fn aDisabledSdkDoesNothing() async {
     let fake = FakeHttpHandler()

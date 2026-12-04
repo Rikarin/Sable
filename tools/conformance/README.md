@@ -32,6 +32,8 @@ python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus dat
 python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server
 python3 -I tools/conformance/grpc/run.py self | server <interop_client> | client <interop_server>
+python3 -I tools/conformance/otel/run.py path/to/otelcol-contrib [--bless]
+python3 -I tools/conformance/clef/run.py clef path/to/clef | seq http://127.0.0.1:5341
 ```
 
 A script builds the Sable program beside it (`answer.sb`, `stream.sb`), which
@@ -589,3 +591,29 @@ unpacked), and checks every table against minimp3's (CC0,
 https://github.com/lieff/minimp3), failing on any difference it does not
 list as dist10's error, each printed. Both are read as text; nothing in them
 is built or run.
+
+## otel: OpenTelemetry's Collector
+
+No data to download: the collector is the data. `otel/sample.sb` exports
+the spans, metrics and log records of
+`tests/lib/Sable.Diagnostics.OpenTelemetry/CollectorGoldenTests.sb` to an
+`otelcol-contrib` of
+https://github.com/open-telemetry/opentelemetry-collector-releases (Apache-2.0;
+the contrib distribution, for its file exporter) on loopback, over
+http/protobuf, http/json and gRPC. What its file exporter writes must be
+that test's snapshots; what its debug exporter writes must be
+`otel/debug/<signal>.txt`, which `--bless` writes from a run (the collector's
+own reading of what it was sent: look it over before it is committed).
+`.github/workflows/telemetry.yml` runs it nightly with the release it names.
+
+## clef: Seq and clef-tool
+
+No data to download. `clef/events.sb` writes CLEF (Sable.Logging's
+`ClefFormatter`) of every kind of template hole, destructured values, the
+levels, an error and a trace. Datalust's clef-tool
+(https://github.com/datalust/clef-tool, Apache-2.0; `dotnet tool install
+Datalust.ClefTool`) reads the file and writes each event's level and message
+as Serilog renders it from `@mt`; Seq (https://datalust.co/seq, its Docker
+image `datalust/seq`, whose terms are accepted to run it) is sent the events
+by `SeqSink` and asked for them back. Each must be of its level and message.
+`.github/workflows/telemetry.yml` runs both nightly.

@@ -38,8 +38,12 @@ public final class OpenTelemetry {
 
     public let options: OpenTelemetryOptions
 
-    /// Where everything is sent; none where the SDK is disabled.
+    /// Where everything is sent; none where the SDK is disabled. A signal
+    /// whose `OtlpSignalOptions` set it apart is sent by an exporter of its
+    /// own: `metricsExporter`, `logsExporter` (traces' is this one).
     public let exporter: OtlpExporter?
+    public let metricsExporter: OtlpExporter?
+    public let logsExporter: OtlpExporter?
 
     /// What batches the spans, and what collects the metrics; none where
     /// they are not exported.
@@ -72,11 +76,38 @@ public final class OpenTelemetry {
         return HttpClientHandler(options: options)
     }
 
+    // An exporter of the options, a signal's set apart where it says.
+    static fn exporter(_ options: OpenTelemetryOptions, _ signal: OtlpSignalOptions) -> OtlpExporter {
+        return OtlpExporter(
+            endpoint: options.endpoint, headers: signal.headers ?? options.headers, compression: signal.compression ?? options.compression,
+            exportProtocol: signal.exportProtocol ?? options.exportProtocol, resource: options.resource, temporality: options.temporality,
+            views: options.views, timeout: signal.timeout ?? options.timeout, tracesEndpoint: options.tracesEndpoint,
+            metricsEndpoint: options.metricsEndpoint, logsEndpoint: options.logsEndpoint, logLimits: options.logLimits,
+            pipeline: OpenTelemetry.connections(signal.tls ?? options.tls),
+        )
+    }
+
+    // The exporters, each once.
+    fn exporters() -> OtlpExporter[>..] {
+        var all: OtlpExporter[>..] = []
+        for made in [exporter, metricsExporter, logsExporter] {
+            if let one = made {
+                if !all.contains(where: { $0 === one }) {
+                    all.append(one)
+                }
+            }
+        }
+
+        return all
+    }
+
     /// The SDK set up as the options say.
     public init(_ options: OpenTelemetryOptions) {
         self.options = options
         if options.disabled {
             exporter = none
+            metricsExporter = none
+            logsExporter = none
             spanProcessor = none
             metricReader = none
             listening = none
@@ -84,13 +115,23 @@ public final class OpenTelemetry {
             return
         }
 
-        let exporter = options.exporter ?? OtlpExporter(
-            endpoint: options.endpoint, headers: options.headers, compression: options.compression, exportProtocol: options.exportProtocol,
-            resource: options.resource, temporality: options.temporality, views: options.views, timeout: options.timeout,
-            tracesEndpoint: options.tracesEndpoint, metricsEndpoint: options.metricsEndpoint, logsEndpoint: options.logsEndpoint,
-            logLimits: options.logLimits, pipeline: OpenTelemetry.connections(options.tls),
-        )
+        // One exporter for the signals not set apart, one for each that is.
+        var shared = options.exporter
+        let signals = [options.tracesOtlp, options.metricsOtlp, options.logsOtlp]
+        var made: OtlpExporter[>..] = []
+        for signal in signals {
+            if shared == none && (options.exporter != none || signal.isEmpty) {
+                shared = OpenTelemetry.exporter(options, OtlpSignalOptions())
+            }
+
+            made.append(options.exporter != none || signal.isEmpty ? shared! : OpenTelemetry.exporter(options, signal))
+        }
+
+        let exporter = made[0]
         self.exporter = exporter
+        let metricsExporter = made[1]
+        self.metricsExporter = metricsExporter
+        logsExporter = made[2]
         Instrumentation.setPropagator(options.propagator)
         if let ids = options.idGenerator {
             Tracing.setIdGenerator(ids)
@@ -129,7 +170,7 @@ public final class OpenTelemetry {
 
             let reader = MetricReader()
             metricReader = reader
-            tasks.append(reader.exportPeriodically(to: exporter, every: options.metricInterval))
+            tasks.append(reader.exportPeriodically(to: metricsExporter, every: options.metricInterval))
         } else {
             metricReader = none
         }
@@ -143,7 +184,7 @@ public final class OpenTelemetry {
     public var logSink: any LogSink {
         get {
             if options.logs {
-                if let exporter = exporter {
+                if let exporter = logsExporter {
                     return exporter
                 }
             }
@@ -158,16 +199,18 @@ public final class OpenTelemetry {
     /// Everything so far sent now: the spans queued, the metrics as they
     /// are, the log records held.
     public fn flush() async {
-        guard let exporter = exporter else {
+        guard let metricsExporter = metricsExporter else {
             return
         }
 
         spanProcessor?.flush()
         if let reader = metricReader {
-            reader.export(to: exporter)
+            reader.export(to: metricsExporter)
         }
 
-        _ = await exporter.forceFlush()
+        for exporter in exporters() {
+            _ = await exporter.forceFlush()
+        }
     }
 
     /// Everything sent, and the SDK stopped: no more spans listened for,
@@ -190,7 +233,10 @@ public final class OpenTelemetry {
         await flush()
         spanProcessor?.shutdown()
         metricReader?.shutdown()
-        await exporter?.shutdown()
+        for exporter in exporters() {
+            await exporter.shutdown()
+        }
+
         if exporter != none {
             Instrumentation.setPropagator(none)
             Metrics.setExemplarFilter(.AlwaysOff)

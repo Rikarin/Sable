@@ -3078,19 +3078,29 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   spans, metrics and records of fixed ids and times, as protobuf, as JSON,
   and over gRPC to a Sable.Web.Grpc server that reads them into the
   generated messages, and all three must be the snapshots in
-  `tests/lib/Sable.Diagnostics.OpenTelemetry/__snapshots__/`. An
-  OpenTelemetry Collector itself has not been run against it.
+  `tests/lib/Sable.Diagnostics.OpenTelemetry/__snapshots__/`.
+  `tools/conformance/otel/run.py` sends the same to an OpenTelemetry
+  Collector (`otelcol-contrib`) over each protocol and compares its file
+  exporter's OTLP/JSON with those snapshots and its debug exporter's text
+  with `tools/conformance/otel/debug/`; `.github/workflows/telemetry.yml`
+  runs it nightly.
 - **What it costs** (`benchmarks/library/web-server-telemetry`, 4096
-  pipelined plaintext requests on loopback, every one a sampled server span
-  batched as the SDK does, and both its metrics): on Windows, 57 ms
-  untraced and 72 ms traced (cycles 188 M and 334 M, with the batch
-  processor's thread), 34 more allocations and 2.7 KiB a request; Kestrel
-  with an `ActivityListener` and a `MeterListener` takes 422 ms and 672 ms
-  of processor time, 1.3 KB more a request. Untraced, a request pays one
+  pipelined plaintext requests on loopback, the cheapest request there is;
+  "traced" samples every server span, batched as the SDK does, with both
+  its metrics; "unsampled" is the same SDK sampling none, as
+  OTEL_TRACES_SAMPLER_ARG=0): on a loaded Windows machine, wall-clock
+  medians of 40.4 ms off, 48.3 ms unsampled and 53.4 ms traced, 9 and 23
+  more allocations a request. .NET's port (Kestrel, an `ActivityListener`
+  and a `MeterListener`) takes 344 ms of processor time off and 406 ms
+  unsampled. A span no listener samples is given no attributes (none is
+  worked out: no sampler is shown them), its ids are drawn from a
+  generator of the thread seeded from the system, and the server adds
+  nothing to it once it is known not to record. Off, a request pays one
   load of each of two flags.
-- **Not yet:** a run against the OpenTelemetry Collector in CI, and the
-  overhead of an instrumented server sampling 0 % measured against an
-  uninstrumented one.
+- **Not yet:** #249's target of an unsampled server within 3 % of an
+  uninstrumented one: on this benchmark it is about 20 % (.NET's, 18 %),
+  the metrics' two series looked up a request and the span's ids, context
+  and scope.
 
 #### Compliance
 
@@ -3102,7 +3112,7 @@ parts; "No" is not done, and "—" does not apply.
 | Traces | Tracers by name and version; spans' attributes, events, status, kind | Yes |
 | Traces | Span links (`SpanLink`, at the start and `addLink`), link limits | Yes |
 | Traces | Samplers: AlwaysOn, AlwaysOff, TraceIdRatioBased, ParentBased (each parent kind its own) | Yes |
-| Traces | Jaeger's remote sampler (its HTTP sampling API; per-operation, rate-limiting) | Yes |
+| Traces | Jaeger's remote sampler (its HTTP sampling API, and gRPC SamplingManager; per-operation, rate-limiting) | Yes |
 | Traces | Span limits: attribute count, value length, event count, event attributes | Yes |
 | Traces | Simple and batching processors; force flush, shutdown | Yes |
 | Traces | Custom id generator (`IdGenerator`) | Yes |
@@ -3128,6 +3138,7 @@ parts; "No" is not done, and "—" does not apply.
 | OTLP | gRPC | Yes |
 | OTLP | Headers, gzip, timeout, retry with backoff, partial success | Yes |
 | OTLP | Per-signal endpoints (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, ...) | Yes |
+$row
 | OTLP | TLS: the collector's authority and a client certificate (`OTEL_EXPORTER_OTLP_CERTIFICATE`, ...) | Yes |
 | SDK | `OTEL_SDK_DISABLED`; `OTEL_*_EXPORTER` otlp or none | Yes |
 | SDK | Console exporter | Yes (`ConsoleExporter`) |
@@ -3135,8 +3146,6 @@ parts; "No" is not done, and "—" does not apply.
 | Instrumentation | Sockets and DNS; the runtime's memory and tasks | Yes |
 | Instrumentation | Databases | — (the library has no database client) |
 | Instrumentation | Suppression of the SDK's own requests | Yes |
-| OTLP | Per-signal headers, compression, timeout, protocol and certificates (`OTEL_EXPORTER_OTLP_TRACES_HEADERS`, ...) | No |
-| Traces | Jaeger's remote sampler over gRPC (SamplingManager) | No |
 
 ### The structured logging pipeline
 

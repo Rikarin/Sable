@@ -135,4 +135,51 @@ public sealed class ParserGapTests {
                 print("\(f<Int??>(3)) \(try! g(1))")
             }
             """).Stdout);
+
+    /// <summary>
+    ///     A long chain of assignments is S1009, as deep brackets are, rather
+    ///     than a tree too deep for the binder or SilGen (#550).
+    /// </summary>
+    [Theory]
+    [InlineData("x = ", "x")]
+    [InlineData("c ? 1 : ", "1")]
+    [InlineData("o ?? ", "0")]
+    public void ALongChainIsNestedTooDeeply(string link, string last) {
+        var chain = string.Concat(Enumerable.Repeat(link, 1_000)) + last;
+        var errors = Errors($$"""
+            module Gaps.Chain
+
+            fn main() {
+                var x = 0
+                let c = true
+                let o: Int? = none
+                x = {{chain}}
+                print(x)
+            }
+            """);
+        Assert.Contains(errors, static d => d.Code == ErrorCode.ERR_NestedTooDeeply);
+    }
+
+    /// <remarks>
+    ///     Not 200: SilGen recurses through about seven frames for each
+    ///     assignment, and a test thread's stack on Windows runs out at about
+    ///     150 of them, below the parser's limit.
+    /// </remarks>
+    [Fact]
+    public void AChainWithinTheLimitRuns() {
+        var chain = string.Concat(Enumerable.Repeat("x = ", 100)) + "7";
+        Assert.Equal(
+            "7\n",
+            Programs.AssertAgree($$"""
+            module Gaps.Chain
+
+            @main
+            fn main() {
+                var x = 0
+                {{chain}}
+                print(x)
+            }
+            """).Stdout
+        );
+    }
 }

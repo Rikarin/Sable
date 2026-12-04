@@ -615,9 +615,19 @@ internal sealed class Parser {
             return left;
         }
 
+        // Right-associative: each operand to the right is a level deeper in
+        // the tree, so the nesting limit counts it as it counts brackets.
         var op = EatToken();
-        var right = ParseAssignment(); // right-associative
-        return new AssignmentExpressionGreen(left, op, right);
+        if (TooDeep()) {
+            return new AssignmentExpressionGreen(left, op, MissingExpression());
+        }
+
+        _nesting++;
+        try {
+            return new AssignmentExpressionGreen(left, op, ParseAssignment());
+        } finally {
+            _nesting--;
+        }
     }
 
     GreenNode ParseTernary() {
@@ -626,11 +636,28 @@ internal sealed class Parser {
             return condition;
         }
 
+        // Both branches nest, 'c ? c ? x : y : z' and 'c ? x : c ? y : z',
+        // and the limit counts them as it counts brackets.
         var question = EatToken();
-        var whenTrue = ParseExpression();
-        var colon = EatToken(SyntaxKind.ColonToken);
-        var whenFalse = ParseTernary();
-        return new ConditionalExpressionGreen(condition, question, whenTrue, colon, whenFalse);
+        if (TooDeep()) {
+            return new ConditionalExpressionGreen(
+                condition,
+                question,
+                MissingExpression(),
+                CreateMissing(SyntaxKind.ColonToken),
+                MissingExpression()
+            );
+        }
+
+        _nesting++;
+        try {
+            var whenTrue = ParseExpression();
+            var colon = EatToken(SyntaxKind.ColonToken);
+            var whenFalse = ParseTernary();
+            return new ConditionalExpressionGreen(condition, question, whenTrue, colon, whenFalse);
+        } finally {
+            _nesting--;
+        }
     }
 
     GreenNode ParseCoalesce() {
@@ -639,9 +666,19 @@ internal sealed class Parser {
             return left;
         }
 
+        // Right-associative, and counted against the nesting limit as
+        // ParseAssignment's operands are.
         var op = EatToken();
-        var right = ParseCoalesce(); // right-associative
-        return new BinaryExpressionGreen(left, op, right);
+        if (TooDeep()) {
+            return new BinaryExpressionGreen(left, op, MissingExpression());
+        }
+
+        _nesting++;
+        try {
+            return new BinaryExpressionGreen(left, op, ParseCoalesce());
+        } finally {
+            _nesting--;
+        }
     }
 
     /// <summary>

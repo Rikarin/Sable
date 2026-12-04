@@ -59,6 +59,28 @@ public sealed class NestingTests {
         AssertSurvives(SyntaxTree.Parse(source), source);
     }
 
+    /// <summary>A right-associative chain nests as deep as it is long (#550).</summary>
+    [Theory]
+    [InlineData("x = ", "x")]
+    [InlineData("c ? 1 : ", "1")]
+    [InlineData("c ? ", "1 : 1")]
+    [InlineData("a ?? ", "a")]
+    public void RightAssociativeChains(string link, string last) {
+        var source = $"module M\nfn main() {{\n    {string.Concat(Enumerable.Repeat(link, 100_000))}{last}\n}}\n";
+        AssertSurvives(SyntaxTree.Parse(source), source);
+    }
+
+    [Theory]
+    [InlineData("x = ", "x")]
+    [InlineData("c ? 1 : ", "1")]
+    [InlineData("a ?? ", "a")]
+    public void AShortChainIsUntouched(string link, string last) {
+        var source = string.Concat(Enumerable.Repeat(link, 200)) + last;
+        var tree = SyntaxTree.ParseExpression(source);
+        Assert.Equal(source, tree.ToFullString());
+        Assert.Empty(tree.Diagnostics);
+    }
+
     [Fact]
     public void RealisticNestingIsUntouched() {
         var source = Nest("(", "1", ")")[(Deep - 100)..^(Deep - 100)];

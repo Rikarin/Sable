@@ -43,7 +43,10 @@ struct GrpcCallState {
 public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// The method called: "/helloworld.Greeter/SayHello".
     public let method: String
-    let writer: PipeWriter
+
+    /// What later requests are written to; none for a call whose one
+    /// request went with its head (unary and server-streaming).
+    let writer: PipeWriter?
     let compressed: Bool
     let maxReceive: Int
     let web: GrpcWebMode?
@@ -52,7 +55,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     let reading: AsyncMutex = AsyncMutex()
     let writing: AsyncMutex = AsyncMutex()
 
-    init(_ method: String, _ writer: PipeWriter, _ compressed: Bool, _ maxReceive: Int, _ web: GrpcWebMode?) {
+    init(_ method: String, _ writer: PipeWriter?, _ compressed: Bool, _ maxReceive: Int, _ web: GrpcWebMode?) {
         self.method = method
         self.writer = writer
         self.compressed = compressed
@@ -63,6 +66,12 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// A call of the method begun: its request's head sent, with the
     /// options' metadata after the channel's interceptors have had it.
     public static fn start(_ channel: GrpcChannel, _ method: String, options: GrpcCallOptions = GrpcCallOptions()) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+        return try await begin(channel, method, options, none)
+    }
+
+    /// A call begun, as `start`; with its one request, if it is given, sent
+    /// as the request's body, so that no stream is kept for more.
+    static fn begin(_ channel: GrpcChannel, _ method: String, _ options: GrpcCallOptions, _ single: Request?) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
         var headers = options.metadata
         for interceptor in channel.options.interceptors {
             try await interceptor.intercept(method, &headers)
@@ -89,14 +98,29 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             headers.set("grpc-timeout", timeout)
         }
 
-        let pipe = Pipe()
-        var request = HttpRequest(.post, try channel.url(method), headers: headers, body: HttpBody(stream: pipe.reader, contentType: web?.contentType ?? "application/grpc"))
+        let contentType = web?.contentType ?? "application/grpc"
+        var writer: PipeWriter? = none
+        var body: HttpBody
+        if let message = single {
+            var frame = GrpcFrame.encode(message: message, compressed: options.compressed)
+            if web == .Text {
+                frame = grpcWebText(frame)
+            }
+
+            body = HttpBody(bytes: frame, contentType: contentType)
+        } else {
+            let pipe = Pipe()
+            writer = pipe.writer
+            body = HttpBody(stream: pipe.reader, contentType: contentType)
+        }
+
+        var request = HttpRequest(.post, try channel.url(method), headers: headers, body: body)
         if web == none {
             request.version = .Http2
             request.versionPolicy = .Exact
         }
 
-        let call = GrpcCall<Request, Response>(method, pipe.writer, options.compressed, channel.options.maxReceiveMessageSize, web)
+        let call = GrpcCall<Request, Response>(method, writer, options.compressed, channel.options.maxReceiveMessageSize, web)
         let sender = channel.sender
         unsafe {
             _ = Task.detached {
@@ -165,10 +189,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         }
 
         guard let policy = config?.retryPolicy else {
-            let call = try await start(channel, method, options: options)
-            try await call.send(request)
-            await call.complete()
-            return call
+            return try await begin(channel, method, options, request)
         }
 
         let clock = MonotonicClock()
@@ -185,14 +206,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
                 tried.timeout = left > .zero ? left : .nanoseconds(1)
             }
 
-            let call = try await start(channel, method, options: tried)
-            do {
-                try await call.send(request)
-            } catch {
-                // What failed is the call's status, read below.
-            }
-
-            await call.complete()
+            let call = try await begin(channel, method, tried, request)
             await call.awaitHead()
             guard let failed = call.uncommitted() else {
                 _ = channel.throttle(failed: false)
@@ -305,9 +319,10 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
         timer?.cancel()
         _ = head.send(true)
-        let writer = self.writer
-        unsafe {
-            _ = Task.detached { await writer.complete() }
+        if let writer = self.writer {
+            unsafe {
+                _ = Task.detached { await writer.complete() }
+            }
         }
 
         if status.code != .ok {
@@ -316,7 +331,8 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     }
 
     /// The message sent; once the call has ended, its status is thrown
-    /// unless it is `ok`.
+    /// unless it is `ok`. A call whose one request went with its head
+    /// (unary, server-streaming) takes no more: `failedPrecondition`.
     public fn send(_ message: Request) async throws(GrpcStatus) {
         if let ended = state.withLock({ $0.status }) {
             if ended.code == .ok {
@@ -324,6 +340,10 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             }
 
             throw ended
+        }
+
+        guard let writer = self.writer else {
+            throw GrpcStatus(.failedPrecondition, "the call's one request has been sent")
         }
 
         var frame = GrpcFrame.encode(message: message, compressed: compressed)
@@ -344,6 +364,10 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
     /// No more requests: the server is told the stream has ended.
     public fn complete() async {
+        guard let writer = self.writer else {
+            return
+        }
+
         await writing.lock()
         await writer.complete()
         writing.unlock()

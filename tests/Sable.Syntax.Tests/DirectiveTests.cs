@@ -209,6 +209,46 @@ public sealed class DirectiveTests {
         Assert.Empty(MemberNames(tree));
     }
 
+    // A comment after a condition is trivia, as it is after '#else' (#549).
+    const string CommentedConditions = """
+                                       #if DEBUG // note
+                                       fn debugOnly() { }
+                                       #elseif X /* c */
+                                       fn xOnly() { }
+                                       #elseif Y /* a /* nested */ b */ // and more
+                                       fn yOnly() { }
+                                       #else // otherwise
+                                       fn neither() { }
+                                       #endif
+                                       fn always() { }
+                                       """;
+
+    [Theory]
+    [InlineData("DEBUG", "debugOnly")]
+    [InlineData("X", "xOnly")]
+    [InlineData("Y", "yOnly")]
+    [InlineData(null, "neither")]
+    public void ACommentAfterAConditionIsTrivia(string? symbol, string taken) {
+        var tree = symbol is null ? Parse(CommentedConditions) : Parse(CommentedConditions, symbol);
+        Assert.Empty(tree.Diagnostics);
+        Assert.Equal([taken, "always"], MemberNames(tree));
+        Assert.Equal(CommentedConditions, tree.ToFullString());
+    }
+
+    [Theory]
+    [InlineData("#if")]
+    [InlineData("#if // note")]
+    [InlineData("#if /* note */")]
+    [InlineData("#if A /* open")]
+    [InlineData("#if A /* /* nested */")]
+    public void AConditionMadeOfCommentsOrLeftInOneIsReported(string directive) {
+        var source = directive + "\nfn f() { }\n#endif";
+        var tree = Parse(source, "A");
+        Assert.Single(tree.Diagnostics, static d => d.Code == ErrorCode.ERR_BadDirectiveCondition);
+        Assert.Empty(MemberNames(tree));
+        Assert.Equal(source, tree.ToFullString());
+    }
+
     [Fact]
     public void UserErrorAndWarningFireOnlyWhenActive() {
         var active = Parse("#if A\n#error(\"nope\")\n#endif", "A");

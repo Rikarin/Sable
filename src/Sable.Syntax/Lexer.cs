@@ -1994,15 +1994,6 @@ public sealed class Lexer {
     }
 
     bool EvaluateCondition(string condition, TextSpan span) {
-        if (condition.Length == 0) {
-            _diagnostics.Error(
-                ErrorCode.ERR_BadDirectiveCondition,
-                span,
-                "expected a condition after the directive"
-            );
-            return false;
-        }
-
         var value = DirectiveCondition.Evaluate(condition, _options, out var error);
         if (error is not null) {
             _diagnostics.Error(ErrorCode.ERR_BadDirectiveCondition, span, error);

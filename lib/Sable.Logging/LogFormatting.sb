@@ -355,7 +355,7 @@ public struct ClefFormatter: LogEventFormatter {
         writer.writeKey("@t")
         writer.writeString(event.timestamp.toString())
         writer.writeKey("@mt")
-        writer.writeString(event.template.text)
+        writer.writeString(ClefFormatter.dotNetTemplate(event))
         writer.writeKey("@m")
         writer.writeString(event.template.render(event.properties, format: "l"))
         writer.writeKey("@i")
@@ -431,6 +431,7 @@ public struct ClefFormatter: LogEventFormatter {
         var trace: TraceId? = none
         var span: SpanId? = none
         var properties: LogProperty[>..] = []
+        var renderings: String[>..] = []
         for member in members {
             let text: String? = match member.value {
                 case .Text(let t) => t
@@ -459,7 +460,18 @@ public struct ClefFormatter: LogEventFormatter {
                 case "@sp" => {
                     span = text == none ? none : SpanId.parse(hex: text!)
                 }
-                case "@i", "@r" => { }
+                case "@r" => {
+                    if case .Array(let items) = member.value {
+                        for item in items {
+                            if case .Text(let t) = item {
+                                renderings.append(t)
+                            } else {
+                                renderings.append("")
+                            }
+                        }
+                    }
+                }
+                case "@i" => { }
                 default => {
                     let name = member.key.hasPrefix("@@") ? member.key.slice(from: 1, to: member.key.count) : member.key
                     properties.append(LogProperty(name, LogValue.from(json: member.value)))
@@ -472,11 +484,186 @@ public struct ClefFormatter: LogEventFormatter {
         }
 
         // A message alone is a template of no holes: its braces doubled.
-        let made = template ?? (message ?? "").replacing("{", with: "{{").replacing("}", with: "}}")
+        let made = template == none ? (message ?? "").replacing("{", with: "{{").replacing("}", with: "}}") : ClefFormatter.sableTemplate(template!, properties, renderings)
         var event = LogEvent(level: level, template: made, properties: properties, error: error, timestamp: at)
         event.traceId = trace
         event.spanId = span
         return event
+    }
+
+    /// The event's template with each hole's number format written as
+    /// .NET's where .NET's says the same of the value ("{N:03}" of 7 is
+    /// "{N:D3}", "{F:.2}" of a float "{F:F2}"): Serilog's readers, as
+    /// clef-tool's, format a hole by .NET's rules and do not read "@r",
+    /// which Seq reads. Another format is left as it is; `parse` reads them
+    /// back as Sable's.
+    ///
+    /// ```sable
+    /// let event = LogEvent(level: .Info, template: "{N:03} {F:.2} {G:>5}", properties: [LogProperty("N", .Int(7)), LogProperty("F", .Float(3.14159)), LogProperty("G", .Int(1))],
+    ///     timestamp: UtcDateTime.fromUnix(0))
+    /// assert(ClefFormatter.dotNetTemplate(event) == "{N:D3} {F:F2} {G:>5}")
+    /// assert(ClefFormatter.parse(ClefFormatter().format(event))!.template.text == "{N:03} {F:.2} {G:>5}")
+    /// ```
+    public static fn dotNetTemplate(_ event: LogEvent) -> String {
+        let template = event.template
+        var changed = false
+        var formats: String[>..] = []
+        for hole in template.holes {
+            let format = hole.format.isEmpty ? none : ClefFormatter.dotNetFormat(hole.format, event.property(hole.name))
+            changed = changed || format != none
+            formats.append(format ?? hole.format)
+        }
+
+        return changed ? ClefFormatter.rewritten(template, formats) : template.text
+    }
+
+    // A template read from CLEF with the .NET formats `dotNetTemplate`
+    // writes made Sable's again: each only where it is what that writes of
+    // the value, and the value so formatted is its rendering in "@r".
+    static fn sableTemplate(_ text: String, _ properties: LogProperty[>..], _ renderings: String[>..]) -> String {
+        let template = MessageTemplate.parse(text)
+        var changed = false
+        var formats: String[>..] = []
+        var k = 0
+        for hole in template.holes {
+            if hole.format.isEmpty {
+                formats.append("")
+                continue
+            }
+
+            var format = hole.format
+            if let sable = ClefFormatter.sableFormat(hole.format), k < renderings.count {
+                for property in properties {
+                    if property.name == hole.name && ClefFormatter.dotNetFormat(sable, property.value) == hole.format
+                        && hole.aligned(property.value.render(format: sable)) == renderings[k] {
+                        format = sable
+                        changed = true
+                        break
+                    }
+                }
+            }
+
+            formats.append(format)
+            k += 1
+        }
+
+        return changed ? ClefFormatter.rewritten(template, formats) : text
+    }
+
+    // The template's text with its holes' formats these.
+    static fn rewritten(_ template: MessageTemplate, _ formats: String[>..]) -> String {
+        let text = TextBuilder()
+        var i = 0
+        for token in template.tokens {
+            match token {
+                case .Text(let piece) => {
+                    text.append(piece.replacing("{", with: "{{").replacing("}", with: "}}"))
+                }
+                case .Hole(let hole) => {
+                    text.append("{")
+                    text.append(match hole.capture {
+                        case .Destructure => "@"
+                        case .Stringify   => "$"
+                        default           => ""
+                    })
+
+                    text.append(hole.name)
+                    if let width = hole.alignment {
+                        text.append(",\(width)")
+                    }
+
+                    if !formats[i].isEmpty {
+                        text.append(":")
+                        text.append(formats[i])
+                    }
+
+                    text.append("}")
+                    i += 1
+                }
+            }
+        }
+
+        return text.build()
+    }
+
+    // The .NET format that writes the value as the spec does, or none: an
+    // integer zero-padded ("D3"), grouped ("N0") or in hexadecimal ("x4"),
+    // a float's digits after its point ("F2", "N2").
+    static fn dotNetFormat(_ format: String, _ value: LogValue?) -> String? {
+        guard let held = value, let spec = try? FormatSpec.parse(format) else {
+            return none
+        }
+
+        if spec.fill != ' ' || spec.alignment != .Automatic || spec.sign != .Negative || spec.alternate {
+            return none
+        }
+
+        let padded = spec.width == 0 || spec.zeroPadded
+        let digits = spec.width == 0 ? "" : "\(spec.width)"
+        if case .Int(let n) = held {
+            // .NET counts the digits, Sable the sign too.
+            if spec.precision != none || (n < 0 && spec.width > 0) || !padded {
+                return none
+            }
+
+            if spec.kind == .Automatic || spec.kind == .Decimal {
+                if spec.separator == none {
+                    return spec.width == 0 ? none : "D" + digits
+                }
+
+                return spec.separator == ',' && spec.width == 0 ? "N0" : none
+            }
+
+            if spec.separator != none || n < 0 {
+                return none
+            }
+
+            return spec.kind == .Hex ? "x" + digits : spec.kind == .UpperHex ? "X" + digits : none
+        }
+
+        if case .Float(let x) = held {
+            guard let places = spec.precision else {
+                return none
+            }
+
+            if spec.width != 0 || x.isNaN || x.isInfinite || !(spec.kind == .Automatic || spec.kind == .Fixed) {
+                return none
+            }
+
+            if spec.separator == none {
+                return "F\(places)"
+            }
+
+            return spec.separator == ',' ? "N\(places)" : none
+        }
+
+        return none
+    }
+
+    // The spec of a .NET format `dotNetFormat` writes, or none.
+    static fn sableFormat(_ format: String) -> String? {
+        if format.count < 2 {
+            return none
+        }
+
+        let kind = format.at(0)
+        let rest = format.slice(from: 1, to: format.count)
+        guard let n = try? Int.parse(rest) else {
+            return none
+        }
+
+        if n < 0 || rest.hasPrefix("+") || rest.hasPrefix("-") {
+            return none
+        }
+
+        return match kind {
+            case 'D' => "0\(n)"
+            case 'x' => "0\(n)x"
+            case 'X' => "0\(n)X"
+            case 'F' => ".\(n)"
+            case 'N' => n == 0 ? "," : ",.\(n)"
+            default  => none
+        }
     }
 
     /// The event id of a template: Jenkins' one-at-a-time hash of its text's

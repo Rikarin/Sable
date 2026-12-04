@@ -3188,8 +3188,14 @@ parts; "No" is not done, and "—" does not apply.
   enrichers (context, properties, sources, one of a program's own) as CLEF
   and through output templates.
 - **CLEF** is held to the format's rules by a test (`ClefSpecTests`: one
-  object a line, `@t`, the levels, `@r`'s renderings, escaped names); Seq
-  and `clef-tool` themselves were not run.
+  object a line, `@t`, the levels, `@r`'s renderings, escaped names), and
+  read by Seq (2026.2) and `clef-tool` (2.0.64) as Sable renders it
+  (`tools/conformance/clef/run.py`, nightly in `telemetry.yml`). A hole's
+  number format goes in `@mt` as .NET's where .NET's says the same of the
+  value (`{N:03}` of 7 as `{N:D3}`, `{F:.2}` as `{F:F2}`): Serilog's
+  readers, clef-tool's, format by `@mt` and do not read `@r`; `parse` reads
+  them back as Sable's. clef-tool writes a destructured value in a message
+  as JSON, Seq as Serilog's text.
 - **Not yet:** `@sensitive` fields masked in destructuring (masking is by
   name), syslog over TLS, templates checked as the program is compiled
   (#77), and level overrides followed on reload.

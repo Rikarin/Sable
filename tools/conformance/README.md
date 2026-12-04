@@ -405,7 +405,15 @@ sable run tools/conformance/websocket/server.sb -- 9001
 -v "$PWD/reports:/reports" crossbario/autobahn-testsuite wstest -m
 fuzzingclient -s /config/fuzzingclient.json`, which writes to `reports/server`),
 and gives `report.py` the directory of its report, which reads `index.json`
-alone and tallies each case by its section.
+alone and tallies each case by its section. Where Docker has no host
+network (Docker Desktop with it turned off), the configuration's url is
+`ws://host.docker.internal:9001` instead, and the run goes without
+`--network host`: Docker Desktop brings the connections to the host's
+loopback.
+
+At this writing (Windows x64, Docker Desktop 29.8, the image
+`crossbario/autobahn-testsuite:latest`, Autobahn Testsuite 25.10.1), all 517
+cases pass, sections 1 to 7, 9, 10, 12 and 13.
 
 ## grpc: gRPC's interoperability tests
 
@@ -421,6 +429,11 @@ their own copy of gRPC (C++'s `bins/opt/interop_client`, grpc-go's
 `interop/client`...), without TLS, and are not run here. Loopback only. The
 cases are the fourteen the script lists: those of TLS, compression, OAuth and
 other credentials are not among them.
+
+At this writing (Windows x64; grpc-go v1.85.0's `interop/client` and
+`interop/server`, built with Go 1.27.4): `self`, `server` (Go's client
+against interop.sb) and `client` (interop.sb against Go's server) each pass
+all 14 cases.
 
 ## http: h2spec and REDbot
 

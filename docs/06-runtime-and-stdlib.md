@@ -2325,10 +2325,13 @@ function that calls the widest one this processor can run, which the runtime
 has asked it once (`sable_processor_known`). Array searches, sums and
 extremes are, a bit set's count, `softmax`, Adler-32, and XXH3's and XXH128's
 inputs of over 240 bytes. The builds differ in one thing, the builtin
-`vector_bytes` (16, 32 or 64), by which the array searches and sums take a
-64-byte register a step in the build for AVX-512 and two of 16 in the others;
+`vector_bytes` (16, 32 or 64), by which the array searches take 64 bytes a
+step in the builds for AVX2 (two registers) and AVX-512 (one), and 32 in the
+baseline's, and the sums a 64-byte register a step in the build for AVX-512;
 what LLVM makes of a vector of 64 bytes there is one register too, Adler-32's
-and XXH3's. SSE2 has no byte shuffle, and the runtime's C is
+and XXH3's. Choosing costs a call: an array search of fewer than 256 bytes
+(of elements narrower than 64 bits, which SSE2 cannot compare at once) and
+Adler-32 of fewer than 512 are done where they are called, at the baseline. SSE2 has no byte shuffle, and the runtime's C is
 dispatched too where that is what the work is: Base64 and Hex in blocks (`runtime/codecs.c`: SSSE3
 or AVX2, or NEON's table lookups) and the check that UTF-8 is well-formed
 (SSSE3), each asked for as the program runs. So are the kernels of
@@ -2336,7 +2339,8 @@ or AVX2, or NEON's table lookups) and the check that UTF-8 is well-formed
 have forms for AVX2 that give the same bits; `SABLE_PORTABLE=1` says the
 processor has no more than the baseline, and `SABLE_PORTABLE=avx2` no more
 than AVX2, so that each build can be tested on a processor with more (CI runs
-the library's tests at the baseline on Linux x64). UTF-8 and UTF-16 are put in each
+the tests of the libraries with vectorised code at the baseline, at AVX2 and
+at the widest the runner has on Linux x64, and on Linux arm64; #229). UTF-8 and UTF-16 are put in each
 other there too. What those leave, and the interpreter, WebAssembly and an
 older processor, is the Sable code's, which comes to the same.
 

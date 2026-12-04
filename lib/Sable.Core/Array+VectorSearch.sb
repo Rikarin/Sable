@@ -3,16 +3,17 @@ module Sable.Core
 // Searching arrays of the types a SIMD lane can be, a vector at a time:
 // the searches every array of Equatable elements has (Array+Search.sb,
 // Collection+Algorithms.sb), chosen over those where the element is an
-// integer or a float. A step is two of the target's vector registers,
-// whatever the element: 32 I8s, 4 F64s. An array of at least a step ends
-// with a step over its last elements again, some of them already seen, so
-// the scalar loop is only for an array shorter than one. In the build for
-// AVX-512 a step is one register of 64 bytes, where the array has one. A
-// lane's comparison is the scalar's '==': a NaN is never found.
+// integer or a float. A step is 32 bytes, whatever the element: 32 I8s,
+// 4 F64s. An array of at least a step ends with a step over its last
+// elements again, some of them already seen, so the scalar loop is only for
+// an array shorter than one. In the builds for AVX2 and AVX-512 a step is 64
+// bytes, two registers or one, where the array has four steps of 16. An
+// array of fewer than 256 bytes is searched where it is, without choosing
+// a build, unless its elements are of 64 bits. A lane's comparison is the scalar's '==': a NaN is never found.
 
 extension<Element: SIMDScalar> Element[:] {
     /// Whether an element equal to this one is in the array.
-    public fn contains(element: Element) -> Bool => firstEqual(self, element) >= 0
+    public fn contains(element: Element) -> Bool => firstEqualAnyLength(self, element) >= 0
 
     /// Where the first element equal to this one is, or none.
     ///
@@ -22,7 +23,7 @@ extension<Element: SIMDScalar> Element[:] {
     /// assert(xs.firstIndex(of: 5) == none)
     /// ```
     public fn firstIndex(of element: Element) -> Int? {
-        let at = firstEqual(self, element)
+        let at = firstEqualAnyLength(self, element)
         return at < 0 ? none : at
     }
 
@@ -33,7 +34,7 @@ extension<Element: SIMDScalar> Element[:] {
     /// assert(xs.lastIndex(of: 7) == 2)
     /// ```
     public fn lastIndex(of element: Element) -> Int? {
-        let at = lastEqual(self, element)
+        let at = few(self) ? lastEqualNarrow(self, element) : lastEqual(self, element)
         return at < 0 ? none : at
     }
 
@@ -44,7 +45,7 @@ extension<Element: SIMDScalar> Element[:] {
     /// assert(xs.count(of: 1) == 2)
     /// ```
     public fn count(of element: Element) -> Int {
-        return countEqual(self, element)
+        return few(self) ? countEqualNarrow(self, element) : countEqual(self, element)
     }
 
     /// Where the first element equal to any of the candidates is, or none
@@ -61,7 +62,16 @@ extension<Element: SIMDScalar> Element[:] {
     }
 }
 
+// Fewer than 256 bytes: searched where they are, without choosing the
+// build, which costs more than wider registers save; but not 64-bit
+// elements, which the baseline (SSE2) cannot compare a register at a time.
+@inline(always)
+fn few<T: SIMDScalar>(_ xs: T[:]) -> Bool => T.preferredVectorWidth > 2 && xs.count < 16 * T.preferredVectorWidth
+
 // Where the first element equal to the value is, or -1.
+@inline(always)
+fn firstEqualAnyLength<T: SIMDScalar>(_ xs: T[:], _ value: T) -> Int => few(xs) ? firstEqualNarrow(xs, value) : firstEqual(xs, value)
+
 @vectorised
 fn firstEqual<T: SIMDScalar>(_ xs: T[:], _ value: T) -> Int {
     let width = T.preferredVectorWidth
@@ -72,6 +82,13 @@ fn firstEqual<T: SIMDScalar>(_ xs: T[:], _ value: T) -> Int {
             : firstEqual(xs, value, SIMD<T, 8>(repeating: value))
     }
 
+    return firstEqualNarrow(xs, value)
+}
+
+// The same in steps of 32 bytes at most.
+@inline(always)
+fn firstEqualNarrow<T: SIMDScalar>(_ xs: T[:], _ value: T) -> Int {
+    let width = T.preferredVectorWidth
     if width == 16 {
         return xs.count < 32
             ? firstEqual(xs, value, SIMD<T, 16>(repeating: value))
@@ -132,6 +149,13 @@ fn lastEqual<T: SIMDScalar>(_ xs: T[:], _ value: T) -> Int {
             : lastEqual(xs, value, SIMD<T, 8>(repeating: value))
     }
 
+    return lastEqualNarrow(xs, value)
+}
+
+// The same in steps of 32 bytes at most.
+@inline(always)
+fn lastEqualNarrow<T: SIMDScalar>(_ xs: T[:], _ value: T) -> Int {
+    let width = T.preferredVectorWidth
     if width == 16 {
         return xs.count < 32
             ? lastEqual(xs, value, SIMD<T, 16>(repeating: value))
@@ -189,6 +213,13 @@ fn countEqual<T: SIMDScalar>(_ xs: T[:], _ value: T) -> Int {
             : countEqual(xs, value, SIMD<T, 8>(repeating: value), SIMD<U64, 8>(repeating: 1))
     }
 
+    return countEqualNarrow(xs, value)
+}
+
+// The same in steps of 32 bytes.
+@inline(always)
+fn countEqualNarrow<T: SIMDScalar>(_ xs: T[:], _ value: T) -> Int {
+    let width = T.preferredVectorWidth
     if width == 16 {
         return countEqual(xs, value, SIMD<T, 32>(repeating: value), SIMD<U8, 32>(repeating: 1))
     }
@@ -261,23 +292,25 @@ fn firstEqualToAny<T: SIMDScalar>(_ xs: T[:], _ candidates: T[:]) -> Int {
             : firstEqualToAny(xs, candidates, SIMD<T, 8>())
     }
 
+    // Two registers a step where there are two.
     if width == 16 {
-        return firstEqualToAny(xs, candidates, SIMD<T, 16>())
+        return xs.count < 32 ? firstEqualToAny(xs, candidates, SIMD<T, 16>()) : firstEqualToAny(xs, candidates, SIMD<T, 32>())
     }
 
     if width == 8 {
-        return firstEqualToAny(xs, candidates, SIMD<T, 8>())
+        return xs.count < 16 ? firstEqualToAny(xs, candidates, SIMD<T, 8>()) : firstEqualToAny(xs, candidates, SIMD<T, 16>())
     }
 
     if width == 4 {
-        return firstEqualToAny(xs, candidates, SIMD<T, 4>())
+        return xs.count < 8 ? firstEqualToAny(xs, candidates, SIMD<T, 4>()) : firstEqualToAny(xs, candidates, SIMD<T, 8>())
     }
 
-    return firstEqualToAny(xs, candidates, SIMD<T, 2>())
+    return xs.count < 4 ? firstEqualToAny(xs, candidates, SIMD<T, 2>()) : firstEqualToAny(xs, candidates, SIMD<T, 4>())
 }
 
-// Of one to five candidates in at least a step's elements: the fifth, or
-// whichever there are, compared again in place of those there are not.
+// Of one to five candidates in at least a step's elements: as few compared
+// a step as there are, two at the least (one compared twice), three, or
+// five (one compared again in place of a fifth).
 @inline(always)
 fn firstEqualToAny<T: SIMDScalar, N: Int>(_ xs: T[:], _ candidates: T[:], _ _zero: SIMD<T, N>) -> Int {
     let most = candidates.count - 1
@@ -286,11 +319,28 @@ fn firstEqualToAny<T: SIMDScalar, N: Int>(_ xs: T[:], _ candidates: T[:], _ _zer
     let c = SIMD<T, N>(repeating: candidates[most < 2 ? most : 2])
     let d = SIMD<T, N>(repeating: candidates[most < 3 ? most : 3])
     let e = SIMD<T, N>(repeating: candidates[most])
+    return most < 2 ? firstEqualToAny(xs, a, b, a, a, a, 2)
+        : most == 2 ? firstEqualToAny(xs, a, b, c, c, c, 3)
+        : firstEqualToAny(xs, a, b, c, d, e, 5)
+}
+
+// The loop, for how many of the five are compared: a constant where it is
+// called, so that the rest are not.
+@inline(always)
+fn firstEqualToAny<T: SIMDScalar, N: Int>(_ xs: T[:], _ a: SIMD<T, N>, _ b: SIMD<T, N>, _ c: SIMD<T, N>, _ d: SIMD<T, N>, _ e: SIMD<T, N>, _ compared: Int) -> Int {
     let last = xs.count - N
     var i = 0
     while true {
         let v = SIMD<T, N>.load(from: xs, at: i)
-        let found = v.lanesEqual(a) | v.lanesEqual(b) | v.lanesEqual(c) | v.lanesEqual(d) | v.lanesEqual(e)
+        var found = v.lanesEqual(a) | v.lanesEqual(b)
+        if compared > 2 {
+            found = found | v.lanesEqual(c)
+        }
+
+        if compared > 3 {
+            found = found | v.lanesEqual(d) | v.lanesEqual(e)
+        }
+
         if found.anyTrue {
             return i + found.firstTrue
         }
@@ -303,11 +353,11 @@ fn firstEqualToAny<T: SIMDScalar, N: Int>(_ xs: T[:], _ candidates: T[:], _ _zer
     }
 }
 
-// Whether to take steps of 64 bytes: in the build of a '@vectorised' function
-// for AVX-512, of an array of at least that many bytes ('width' is how many
-// elements 16 bytes hold).
+// Whether to take steps of 64 bytes: in the builds of a '@vectorised'
+// function for AVX2 (two registers) and AVX-512 (one), of an array of at
+// least that many bytes ('width' is how many elements 16 bytes hold).
 @inline(always)
-fn widest(_ count: Int, _ width: Int) -> Bool => buildVectorBytes() == 64 && count >= 4 * width
+fn widest(_ count: Int, _ width: Int) -> Bool => buildVectorBytes() >= 32 && count >= 4 * width
 
 /// The size of the vector registers the function is compiled for: 16, and in
 /// a '@vectorised' function's builds for AVX2 and AVX-512, 32 and 64.

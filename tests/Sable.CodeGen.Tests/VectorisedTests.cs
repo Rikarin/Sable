@@ -104,11 +104,12 @@ public sealed class VectorisedTests {
     }
 
     /// <summary>
-    ///     The library's array searches take a step of a 64-byte register in
-    ///     the build for AVX-512 alone: <c>vector_bytes</c> is each build's own.
+    ///     <c>vector_bytes</c> is each build's own: 64 in the build for
+    ///     AVX-512, 32 in AVX2's and 16 in the baseline's, by which the
+    ///     library's array searches choose their steps.
     /// </summary>
     [Fact]
-    public void OnlyTheBuildForAvx512TakesStepsOf64Bytes() {
+    public void EachBuildHasItsOwnVectorBytes() {
         const string source = """
             module W
 

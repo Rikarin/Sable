@@ -1433,6 +1433,16 @@ static int64_t first_difference(const uint8_t *a, const uint8_t *b, int64_t leng
         i += 64;
     }
 
+    // What is left of an array of 64 bytes or more past its whole blocks,
+    // as its last 64: where they are equal, as they are for '==' most
+    // often, that is the end.
+    if (i < length && i + 64 > length && length >= 64) {
+        const char *x = (const char *)a + length - 64, *y = (const char *)b + length - 64;
+        if (!any16((sable_mask16)((load16(x) ^ load16(y)) | (load16(x + 16) ^ load16(y + 16)) | (load16(x + 32) ^ load16(y + 32)) | (load16(x + 48) ^ load16(y + 48))))) {
+            return length;
+        }
+    }
+
     while (i + 16 <= length) {
         sable_mask16 differs = (sable_mask16)(load16((const char *)a + i) != load16((const char *)b + i));
         if (any16(differs)) {
@@ -1474,7 +1484,11 @@ int64_t sable_array_mismatch(const SableArray *a, int64_t aStart, int64_t aCount
         return 0;
     }
 
-    return first_difference((const uint8_t *)a->elements + aStart * size, (const uint8_t *)b->elements + bStart * size, shorter * size) / size;
+    int64_t length = shorter * size;
+    int64_t at = first_difference((const uint8_t *)a->elements + aStart * size, (const uint8_t *)b->elements + bStart * size, length);
+    // No division where they are equal, nor where an element's size is a
+    // power of two, as a scalar's is: a division is most of a short one.
+    return at == length ? shorter : (size & (size - 1)) == 0 ? at >> __builtin_ctzll((uint64_t)size) : at / size;
 }
 
 // The same of a type known only by its metadata: -1 unless it is one whose

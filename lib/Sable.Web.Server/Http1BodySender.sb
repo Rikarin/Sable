@@ -8,8 +8,8 @@ import Sable.IO
 /// way, as Kestrel's socket sender does. An event a stream makes at a time
 /// goes out as soon as the sender is free, and events made faster than the
 /// connection takes them share writes. Its two buffers are kept, one taking
-/// bytes while the other is written; the bytes it holds are bounded, the
-/// body waiting for room past them.
+/// bytes while the other is written, and exchanged; the bytes it holds are
+/// bounded, the body waiting for room past them.
 @immutable
 final class Http1BodySender {
     let transport: any AsyncWriter
@@ -62,25 +62,14 @@ final class Http1BodySender {
     /// What the sender does until the body ends: takes what is held and
     /// writes it, until nothing is and the body has ended, or a write fails.
     fn run() async {
+        // The buffer written; cleared, it is exchanged for the one held, so
+        // that each is only ever the sender's or the body's, never both's
+        // (a copy of it would make the next append copy the bytes).
+        var batch: U8[>..] = []
         while true {
             await ready.acquire()
             while true {
-                var batch = state.withLock { (all: inout Http1BodySenderState) -> U8[>..] in
-                    let taken = all.pending
-                    all.pending = all.spare
-                    all.spare = []
-                    if all.waitingForRoom {
-                        all.waitingForRoom = false
-                        room.release()
-                    }
-
-                    if taken.isEmpty {
-                        all.idle = true
-                    }
-
-                    return taken
-                }
-
+                take(&batch)
                 if batch.isEmpty {
                     if state.withLock({ $0.ended }) {
                         return
@@ -105,7 +94,22 @@ final class Http1BodySender {
                 }
 
                 batch.removeAll(keepingCapacity: true)
-                state.withLock { $0.spare = batch }
+            }
+        }
+    }
+
+    /// What is held, exchanged for the empty batch; the sender is idle if
+    /// there was nothing, and a body waiting for room is let go.
+    fn take(_ batch: inout U8[>..]) {
+        state.withLock { (all: inout Http1BodySenderState) in
+            Memory.swap(&batch, &all.pending)
+            if all.waitingForRoom {
+                all.waitingForRoom = false
+                room.release()
+            }
+
+            if batch.isEmpty {
+                all.idle = true
             }
         }
     }
@@ -130,7 +134,6 @@ final class Http1BodySender {
 
 struct Http1BodySenderState {
     var pending: U8[>..] = []
-    var spare: U8[>..] = []
 
     /// Whether the sender waits for something to send.
     var idle: Bool = true

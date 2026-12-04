@@ -190,8 +190,11 @@ public sealed class StackPromotionTests {
     /// <summary>
     ///     An inline value in the frame that nothing copies is its block's only
     ///     reference all its life, in the frame or, once it outgrew it, on the
-    ///     heap: each write reaches its bytes with no read of the header to
-    ///     know it is unique, and no call to make it so (#188).
+    ///     heap: made with no call and nothing for the leak check to count,
+    ///     each write reaches its bytes with no read of the header to know it
+    ///     is unique and no call to make it so, and its destroy passes over
+    ///     it while it is in the frame (#188). Lent to a callee, it is read
+    ///     there as any block is.
     /// </summary>
     [Fact]
     public void AnInlineValueInTheFrameIsWrittenWithNoTestOfItsHeader() {
@@ -233,7 +236,8 @@ public sealed class StackPromotionTests {
         var start = ir.IndexOf("@\"sable.Test.count\"(", StringComparison.Ordinal);
         Assert.True(start >= 0, "count is emitted");
         var body = ir[start..ir.IndexOf("\n}", start, StringComparison.Ordinal)];
-        Assert.Contains("@sable_inline_new_stack(", body, StringComparison.Ordinal);
+        Assert.Contains("store ptr @sable_frame_block_metadata", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("@sable_inline_new_stack(", body, StringComparison.Ordinal);
         Assert.DoesNotContain("@sable_inline_unique(", body, StringComparison.Ordinal);
     }
 
@@ -492,8 +496,9 @@ public sealed class StackPromotionTests {
     ///     written in place, of elements with nothing to release, is its
     ///     elements alone (#188): no header, the count the literal's, no call
     ///     to make or destroy it, an index out of range still caught; so is
-    ///     one iterated, which the loop borrows. One grown, handed to a
-    ///     callee, or built with debug information keeps its header.
+    ///     one iterated, which the loop borrows, and one lent to a callee that
+    ///     only reads it has its header written in the frame. One grown, or
+    ///     built with debug information, keeps the runtime's header.
     /// </summary>
     [Fact]
     public void AnArrayLiteralOnlyReadAndWrittenInPlaceIsItsElementsAlone() {
@@ -595,9 +600,8 @@ public sealed class StackPromotionTests {
             Assert.DoesNotContain("@sable_destroy_uncounted(", Body(ir, function), StringComparison.Ordinal);
         }
 
-        foreach (var function in new[] { "grown", "lent" }) {
-            Assert.Contains("@sable_stack_array(", Body(ir, function), StringComparison.Ordinal);
-        }
+        Assert.Contains("@sable_stack_array(", Body(ir, "grown"), StringComparison.Ordinal);
+        Assert.DoesNotContain("@sable_stack_array(", Body(ir, "lent"), StringComparison.Ordinal);
 
         Assert.Contains("@sable_stack_array(", Body(LlvmEmitter.EmitWithDebugInfo(compiled.Sil!, "."), "written"), StringComparison.Ordinal);
     }
@@ -657,6 +661,129 @@ public sealed class StackPromotionTests {
             Assert.DoesNotContain("@sable_stack_array(", body, StringComparison.Ordinal);
             Assert.DoesNotContain("@sable_destroy_uncounted(", body, StringComparison.Ordinal);
         }
+    }
+
+    /// <summary>
+    ///     A loop over an array literal holds it in the loop's own slot,
+    ///     emptied as the loop ends: still the literal's only holder, so its
+    ///     elements alone, released as the loop ends and not again.
+    /// </summary>
+    [Fact]
+    public void ALoopOverAnArrayLiteralHasItsElementsAlone() {
+        var source = Program(
+            """
+            enum Level {
+                Low
+                High
+            }
+
+            class Noisy {
+                let name: String
+                init(_ name: String) {
+                    self.name = name
+                }
+                deinit {
+                    print("bye \(name)")
+                }
+            }
+
+            @inline(never)
+            fn levels(_ n: Int) -> Int {
+                var total = 0
+                for level in [Level.Low, Level.High, Level.High] {
+                    total = total + (level == Level.High ? n : 1)
+                }
+                return total
+            }
+
+            @inline(never)
+            fn objects(_ i: Int) -> Int {
+                var n = 0
+                for o in [Noisy("a\(i)"), Noisy("b")] {
+                    n = n + o.name.count
+                }
+                print("after")
+                return n
+            }
+            """,
+            """
+                print(levels(5))
+                print(objects(7))
+                print(objects(12))
+            """
+        );
+        var run = AssertAgree(source);
+        Assert.Equal("11\nbye a7\nbye b\nafter\n3\nbye a12\nbye b\nafter\n4\n", run.Stdout);
+
+        var ir = Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).LlvmIr!;
+        foreach (var function in new[] { "levels", "objects" }) {
+            var start = ir.LastIndexOf("define", ir.IndexOf($"@\"sable.Test.{function}\"(", StringComparison.Ordinal), StringComparison.Ordinal);
+            var body = ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+            Assert.DoesNotContain("@sable_stack_array(", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("@sable_destroy_uncounted(", body, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
+    ///     An array literal lent to a function that only counts and reads it —
+    ///     directly or through another such — is made with no runtime call:
+    ///     of its header, the count, the capacity and the elements' address,
+    ///     which is all that function reads. Lent to one that copies it, it is
+    ///     made by the runtime, with its whole header.
+    /// </summary>
+    [Fact]
+    public void AnArrayLiteralLentToAReaderIsMadeWithNoCall() {
+        var source = Program(
+            """
+            @inline(never)
+            fn width(_ parts: String[>..]) -> Int {
+                var n = parts.count
+                for part in parts {
+                    n = n + part.count
+                }
+                return n
+            }
+
+            @inline(never)
+            fn widthOfFirst(_ parts: String[>..]) -> Int {
+                return width(parts) + parts[0].count
+            }
+
+            @inline(never)
+            fn grown(_ parts: String[>..]) -> Int {
+                var more = parts
+                more.append("z")
+                return more.count + more[2].count
+            }
+
+            @inline(never)
+            fn lent(_ s: String) -> Int {
+                return widthOfFirst([s, s + "!", "c"])
+            }
+
+            @inline(never)
+            fn copied(_ s: String) -> Int {
+                return grown([s, "d"])
+            }
+            """,
+            """
+                print(lent("ab"))
+                print(lent("xyz"))
+                print(copied("e"))
+            """
+        );
+        var run = AssertAgree(source);
+        Assert.Equal("11\n14\n4\n", run.Stdout);
+
+        var ir = Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).LlvmIr!;
+        string Body(string function) {
+            var start = ir.LastIndexOf("define", ir.IndexOf($"@\"sable.Test.{function}\"(", StringComparison.Ordinal), StringComparison.Ordinal);
+            return ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+        }
+
+        Assert.DoesNotContain("@sable_stack_array(", Body("lent"), StringComparison.Ordinal);
+        Assert.DoesNotContain("@sable_destroy_uncounted(", Body("lent"), StringComparison.Ordinal);
+        Assert.Contains("@sable_stack_array(", Body("copied"), StringComparison.Ordinal);
     }
 
     /// <summary>

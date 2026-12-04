@@ -224,23 +224,25 @@ public sealed class StackHeadersTests {
     /// <summary>
     ///     An array literal in the frame that is only counted, read and
     ///     written in place, or iterated (the loop borrows it), is its
-    ///     elements alone, though they be strings; one grown or handed to a
-    ///     callee keeps its header.
+    ///     elements alone, though they be strings; one grown keeps its
+    ///     header, and one lent to a callee that only reads it has a header
+    ///     written in the frame with no call.
     /// </summary>
     [Theory]
-    [InlineData("M.read", true)]
-    [InlineData("M.written", true)]
-    [InlineData("M.iterated", true)]
-    [InlineData("M.grown", false)]
-    [InlineData("M.lent", false)]
-    [InlineData("M.names", true)]
-    public void AnArrayLiteralOnlyReadAndWrittenInPlaceHasNoHeader(string function, bool headerless) {
+    [InlineData("M.read", true, false)]
+    [InlineData("M.written", true, false)]
+    [InlineData("M.iterated", true, false)]
+    [InlineData("M.grown", false, false)]
+    [InlineData("M.lent", true, true)]
+    [InlineData("M.names", true, false)]
+    public void AnArrayLiteralOnlyReadAndWrittenInPlaceHasNoHeader(string function, bool headerless, bool lent) {
         var module = Lowered(Arrays, SilPassManager.Default);
         var literals = module.Find(function)!.Blocks.SelectMany(static b => b.Instructions.OfType<BuiltinInst>())
             .Where(static b => b.Name is "array_literal_stack")
             .ToList();
         Assert.NotEmpty(literals);
-        var arrays = StackHeaders.FindArrays(module.Find(function)!);
+        var arrays = StackHeaders.FindArrays(module.Find(function)!, () => StackHeaders.Summarise(module));
         Assert.All(literals, l => Assert.Equal(headerless, arrays.Arrays.Contains(l)));
+        Assert.All(literals, l => Assert.Equal(lent, arrays.Lent.Contains(l)));
     }
 }

@@ -853,16 +853,28 @@ over released where it is, and its destroy releases its elements in order,
 inline (nothing, for elements with nothing to release). A loop over a
 local array borrows it rather than copying it (`BorrowLets`: the loop lets
 go of its slot before the array is destroyed), so one iterated is its
-elements alone too. One appended to, sliced, changed while a loop goes
-over it, handed to a callee or the runtime, of elements of a size known
-only at run time, or built with debug information keeps its header, which
-the runtime's operations read for the count, the capacity, the elements'
-address and whether they are still in the frame. Inline blocks
-keep theirs, which the runtime's operations on one read. But a block that
-nothing copies, kept in a slot destroyed uncounted, is its only reference
-all its life, in the frame or on the heap once it outgrew it, and never
-immortal: each write reaches its bytes with no test of the header for
-uniqueness and no call to make it unique (orders 5% faster, 9% fewer cycles). The JSON program loses
+elements alone too, though the loop's slot is emptied after it (a store
+of the empty array, which destroys the literal in place). One lent to a
+callee that only counts, reads or iterates its parameter (the summary of
+`StackHeaders.Summarise`, extended to arrays) is written in the frame with
+its header and elements together, the header's count, capacity and
+elements' address stored inline, with no call to the runtime and no
+destroy of the header. One appended to, sliced, changed while a loop goes
+over it, handed to the runtime or to a callee that may keep or grow it, of
+elements of a size known only at run time, or built with debug
+information keeps the runtime's header: it is the array's growing state,
+which the runtime's append reads and writes, and a literal's capacity is
+its count, so growing it moves the elements to the heap anyway. An
+inline block that nothing copies, kept in a slot destroyed uncounted, is
+its only reference all its life, in the frame or on the heap once it
+outgrew it, and never immortal: each write reaches its bytes with no test
+of the header for uniqueness and no call to make it unique. Made in the
+frame, it is written there with no call (its header's type the runtime's
+`sable_frame_block_metadata`, its count one, flagged as in the frame), no
+leak bookkeeping, and its destroy a test of that type, with no call while
+it stays in the frame. The header's 16 bytes stay: the block's bytes are
+at a fixed offset from its address, and the runtime's growth of it reads
+the count and the flags. The JSON program loses
 187 allocations; the order record of §3.8 loses all of them. A loop of
 100,000 turns that calls a closure capturing its counter, makes an object,
 and reads an array literal made 500,001 allocations and makes 1. Orders' four
@@ -1667,8 +1679,9 @@ in the frame. Not yet: hoisting a release out of a loop when the value it
 releases is not a `let` the loop borrows (the general case of docs/02
 §2.2's release hoisting and sinking); updating an entry in place rather
 than copying it out and back (words' remaining 400,000); the header of an
-array in the frame that is grown, sliced or lent, and of an inline block in
-the frame, which the runtime's operations on them read (a block nothing copies is no longer tested for uniqueness, §3.7); a copy of an upcast of an object made
+array in the frame that is grown, sliced or lent to the runtime, which the
+runtime's operations on it read (one lent to a callee that only reads it,
+and an inline block in the frame, are made with no call, §3.7); a copy of an upcast of an object made
 in the function (shapes' boxes); and devirtualising a speculative call by
 profile rather than by class shape.
 

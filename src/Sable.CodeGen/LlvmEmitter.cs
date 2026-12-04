@@ -1019,6 +1019,7 @@ public sealed partial class LlvmEmitter {
                                 declare ptr @sable_access_state_here() nounwind
                                 declare void @sable_access_end(ptr, ptr)
                                 declare ptr @sable_inline_new_stack(ptr, ptr, i64)
+                                @sable_frame_block_metadata = external constant [80 x i8]
                                 declare ptr @sable_stack_object(ptr, ptr, i64)
                                 declare ptr @sable_stack_array(ptr, ptr, i64)
                                 declare ptr @sable_inline_unique(ptr)
@@ -2459,7 +2460,7 @@ public sealed partial class LlvmEmitter {
         HeaderlessObjects? _headerless;
 
         /// <summary>The array literals this function makes in its frame with no header, which a debugger, too, would read.</summary>
-        HeaderlessArrays FrameArrays => _frameArrays ??= module._debug is null ? StackHeaders.FindArrays(function) : HeaderlessArrays.None;
+        HeaderlessArrays FrameArrays => _frameArrays ??= module._debug is null ? StackHeaders.FindArrays(function, () => module.HeaderReaders) : HeaderlessArrays.None;
 
         HeaderlessArrays? _frameArrays;
 
@@ -2479,12 +2480,86 @@ public sealed partial class LlvmEmitter {
 
         HashSet<SilValue>? _soleBlockSlots;
 
+        /// <summary>
+        ///     The blocks made in the frame that go only into such slots: made
+        ///     by the code here as a frame block (the runtime's
+        ///     sable_frame_block_metadata), with no call and nothing for the
+        ///     leak check to count, as the slot's uncounted destroy passes over it.
+        /// </summary>
+        HashSet<SilInstruction> SoleBlocks => _soleBlocks ??= SoleBlocksOf();
+
+        HashSet<SilInstruction>? _soleBlocks;
+
+        HashSet<SilInstruction> SoleBlocksOf() {
+            var made = function.Blocks.SelectMany(static b => b.Instructions)
+                .Where(static i => i is BuiltinInst { Name: "inline_new_stack" })
+                .ToHashSet<SilInstruction>(ReferenceEqualityComparer.Instance);
+            if (made.Count == 0) {
+                return made;
+            }
+
+            foreach (var user in function.Blocks.SelectMany(static b => b.Instructions)) {
+                foreach (var operand in user.Operands) {
+                    if (operand is SilInstruction block && made.Contains(block)
+                        && !(user is StoreInst store && ReferenceEquals(store.Value, block) && SoleBlockSlots.Contains(store.Address))) {
+                        made.Remove(block);
+                    }
+                }
+            }
+
+            return made;
+        }
+
+        /// <summary>
+        ///     The uncounted destroy of an object made in the frame: an inline
+        ///     block made as a frame block (<see cref="SoleBlocks" />) is passed
+        ///     over, with no call; any other, the runtime's.
+        /// </summary>
+        void DestroyUncounted(SilType type, string pointer) {
+            if (type is not StructType { IsInline: true }) {
+                Line($"call void @sable_destroy_uncounted(ptr {pointer})");
+                return;
+            }
+
+            var check = NewLabel("blockframe");
+            var destroy = NewLabel("blockdestroy");
+            var done = NewLabel("blockdone");
+            var none = Fresh();
+            Line($"{none} = icmp eq ptr {pointer}, null");
+            Line($"br i1 {none}, label %{done}, label %{check}");
+            Continue(check);
+            var metadata = Fresh();
+            var inFrame = Fresh();
+            Line($"{metadata} = load ptr, ptr {pointer}");
+            Line($"{inFrame} = icmp eq ptr {metadata}, @sable_frame_block_metadata");
+            Line($"br i1 {inFrame}, label %{done}, label %{destroy}");
+            Continue(destroy);
+            Line($"call void @sable_destroy_uncounted(ptr {pointer})");
+            Line($"br label %{done}");
+            Continue(done);
+        }
+
         /// <summary>The headerless array literal a value is, or a slot holds: its elements alone, as many as its operands.</summary>
         BuiltinInst? FrameArray(SilValue value) => FrameArrays.Holders.GetValueOrDefault(value);
 
+        /// <summary>The layout of a headerless array lent to a function: a header, of which that function reads the count and the elements' address, and the elements.</summary>
+        string LentArrayType(BuiltinInst literal) => $"{{ %SableArrayHeader, [{literal.Operands.Count} x {Type(((ArrayType)literal.Type).Element)}] }}";
+
+        /// <summary>The elements of a headerless array, where the value or a slot holding it points: past its header, for one lent.</summary>
+        string FrameElements(BuiltinInst literal, string array) {
+            if (!FrameArrays.Lent.Contains(literal)) {
+                return array;
+            }
+
+            var elements = Fresh();
+            Line($"{elements} = getelementptr inbounds {LentArrayType(literal)}, ptr {array}, i32 0, i32 1");
+            return elements;
+        }
+
         /// <summary>An element's address in a headerless array: its index checked against the literal's count, unless proved in range.</summary>
-        string FrameElement(BuiltinInst literal, string elements, string index, bool check) {
+        string FrameElement(BuiltinInst literal, string array, string index, bool check) {
             var element = ((ArrayType)literal.Type).Element;
+            var elements = FrameElements(literal, array);
             if (check) {
                 IndexTraps(index, literal.Operands.Count.ToString(CultureInfo.InvariantCulture), 1);
             }
@@ -2502,7 +2577,7 @@ public sealed partial class LlvmEmitter {
         }
 
         /// <summary>The elements of a headerless array released, each where it is.</summary>
-        void DestroyFrameArray(BuiltinInst literal, string elements, bool mayBeNull) {
+        void DestroyFrameArray(BuiltinInst literal, string array, bool mayBeNull) {
             var element = ((ArrayType)literal.Type).Element;
             if (element.IsTrivial) {
                 return;
@@ -2512,11 +2587,12 @@ public sealed partial class LlvmEmitter {
             if (done is not null) {
                 var empty = Fresh();
                 var release = NewLabel("arrayrelease");
-                Line($"{empty} = icmp eq ptr {elements}, null");
+                Line($"{empty} = icmp eq ptr {array}, null");
                 Line($"br i1 {empty}, label %{done}, label %{release}");
                 Continue(release);
             }
 
+            var elements = FrameElements(literal, array);
             for (var i = 0; i < literal.Operands.Count; i++) {
                 var at = Fresh();
                 var value = Fresh();
@@ -4262,6 +4338,15 @@ public sealed partial class LlvmEmitter {
                     return;
                 }
 
+                // A headerless array's slot emptied (StackHeaders.FindArrays): its elements released where they are.
+                case StoreInst emptying when FrameArrays.Destroys.TryGetValue(emptying, out var emptied): {
+                    var old = Fresh();
+                    Line($"{old} = load ptr, ptr {Name(emptying.Address)}, !tbaa {TbaaReference}");
+                    Line($"store ptr null, ptr {Name(emptying.Address)}, !tbaa {TbaaReference}");
+                    DestroyFrameArray(emptied, old, mayBeNull: true);
+                    return;
+                }
+
                 case StoreInst store: {
                     // Assigning destroys what was there, after the new value is in.
                     string? old = null;
@@ -4415,7 +4500,7 @@ public sealed partial class LlvmEmitter {
                 // The only reference to an object made in the frame: destroyed where it is, uncounted.
                 case DestroyValueInst { Uncounted: true } destroy when Type(destroy.Value.Type) == "ptr":
                     if (!DestroyHeaderless(destroy, Name(destroy.Value))) {
-                        Line($"call void @sable_destroy_uncounted(ptr {Name(destroy.Value)})");
+                        DestroyUncounted(destroy.Value.Type, Name(destroy.Value));
                     }
 
                     return;
@@ -4442,7 +4527,7 @@ public sealed partial class LlvmEmitter {
                         DestroyContext(destroy, old);
                     } else if (destroy.Uncounted && Type(type) == "ptr") {
                         if (!DestroyHeaderless(destroy, old)) {
-                            Line($"call void @sable_destroy_uncounted(ptr {old})");
+                            DestroyUncounted(type, old);
                         }
                     } else {
                         Own(false, type, old);
@@ -7380,8 +7465,30 @@ public sealed partial class LlvmEmitter {
                 // One nothing reads the header of (StackHeaders.FindArrays): its elements alone.
                 case "array_literal_stack" when FrameArrays.Arrays.Contains(builtin): {
                     var element = ((ArrayType)builtin.Type).Element;
-                    var memory = Scratch($"[{operands.Length} x {Type(element)}]", HeapAlign);
-                    _names[builtin] = memory;
+                    string memory;
+
+                    // One lent to a function that only counts and reads it:
+                    // of its header, what that function reads, and the
+                    // capacity, as the runtime's would be; nothing counted.
+                    if (FrameArrays.Lent.Contains(builtin)) {
+                        var lent = Scratch(LentArrayType(builtin), HeapAlign);
+                        var countField = Fresh();
+                        var capacityField = Fresh();
+                        var elementsField = Fresh();
+                        memory = Fresh();
+                        Line($"{memory} = getelementptr inbounds {LentArrayType(builtin)}, ptr {lent}, i32 0, i32 1");
+                        Line($"{countField} = getelementptr inbounds %SableArrayHeader, ptr {lent}, i32 0, i32 1");
+                        Line($"store i64 {operands.Length}, ptr {countField}, !tbaa {TbaaHeader}");
+                        Line($"{capacityField} = getelementptr inbounds %SableArrayHeader, ptr {lent}, i32 0, i32 2");
+                        Line($"store i64 {operands.Length}, ptr {capacityField}, !tbaa {TbaaHeader}");
+                        Line($"{elementsField} = getelementptr inbounds %SableArrayHeader, ptr {lent}, i32 0, i32 3");
+                        Line($"store ptr {memory}, ptr {elementsField}, !tbaa {TbaaHeader}");
+                        _names[builtin] = lent;
+                    } else {
+                        memory = Scratch($"[{operands.Length} x {Type(element)}]", HeapAlign);
+                        _names[builtin] = memory;
+                    }
+
                     for (var i = 0; i < operands.Length; i++) {
                         var at = Fresh();
                         Line($"{at} = getelementptr inbounds [{operands.Length} x {Type(element)}], ptr {memory}, i64 0, i64 {i}");
@@ -8148,6 +8255,42 @@ public sealed partial class LlvmEmitter {
                 // than the count, and an array of bytes is aligned to 1.
                 case "inline_new_stack": {
                     const int Room = 96;
+                    var layout = InlineLayout.Of((StructType)builtin.Type);
+
+                    // One only its slot holds (SoleBlocks): its header, length
+                    // and empty value written here, as the runtime would, but
+                    // with the frame block's type, which nothing counts. One
+                    // whose empty value does not fit starts on the heap.
+                    if (SoleBlocks.Contains(builtin)) {
+                        if (layout.EmptySize > Room) {
+                            Line($"{Result()} = call ptr @sable_inline_new(ptr {module.InlineLayoutGlobal((StructType)builtin.Type)})");
+                            return;
+                        }
+
+                        var frame = Scratch($"[{BytesOffset + Room} x i8]", 16);
+                        var strong = Fresh();
+                        var flags = Fresh();
+                        var length = Fresh();
+                        var capacity = Fresh();
+                        Line($"store ptr @sable_frame_block_metadata, ptr {frame}, align 16");
+                        Line($"{strong} = getelementptr inbounds i8, ptr {frame}, i64 8");
+                        Line($"store i32 1, ptr {strong}, align 8");
+                        Line($"{flags} = getelementptr inbounds i8, ptr {frame}, i64 12");
+                        Line($"store i32 8, ptr {flags}, align 4"); // SABLE_STACK
+                        Line($"{length} = getelementptr inbounds i8, ptr {frame}, i64 16");
+                        Line($"store i64 {layout.EmptySize}, ptr {length}, align 16");
+                        Line($"{capacity} = getelementptr inbounds i8, ptr {frame}, i64 24");
+                        Line($"store i64 {Room}, ptr {capacity}, align 8");
+                        if (layout.EmptySize > 0) {
+                            var bytes = Fresh();
+                            Line($"{bytes} = getelementptr inbounds i8, ptr {frame}, i64 {BytesOffset}");
+                            Line($"call void @llvm.memset.p0.i64(ptr align 16 {bytes}, i8 0, i64 {layout.EmptySize}, i1 false)");
+                        }
+
+                        _names[builtin] = frame;
+                        return;
+                    }
+
                     var memory = Scratch($"[{BytesOffset + Room} x i8]", 16);
                     Line($"{Result()} = call ptr @sable_inline_new_stack(ptr {memory}, ptr {module.InlineLayoutGlobal((StructType)builtin.Type)}, i64 {Room})");
                     return;

@@ -253,6 +253,9 @@ typedef struct SableMetadata {
     const SableTypeMetadata *type; // a class's; null for an array and the runtime's own objects
 } SableMetadata;
 
+// An inline block in a frame that one slot holds all its life (inline_layout.c).
+extern const SableMetadata sable_frame_block_metadata;
+
 // The records' pointers, read (SableRef).
 static inline const char *type_name_of(const SableTypeMetadata *type) {
     return SABLE_REF(type->name);

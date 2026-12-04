@@ -120,7 +120,7 @@ public sealed class PromoteToStack : ISilPass {
             changed = false;
             foreach (var holder in holders) {
                 if (holder is AllocStackInst { Unmanaged: false } slot && !slots.Contains(slot)
-                    && uses.Of(slot).All(u => u is not StoreInst store || ReferenceEquals(store.Address, slot) && only.Contains(store.Value))) {
+                    && uses.Of(slot).All(u => u is not StoreInst store || ReferenceEquals(store.Address, slot) && (only.Contains(store.Value) || Emptying(store)))) {
                     slots.Add(slot);
                     only.Add(slot);
                     changed = true;
@@ -146,6 +146,13 @@ public sealed class PromoteToStack : ISilPass {
             }
         }
     }
+
+    /// <summary>
+    ///     The empty array stored over a slot's (a loop's array let go as the
+    ///     loop ends): no buffer, nothing counted, so the slot still holds
+    ///     nothing but the object or nothing at all.
+    /// </summary>
+    internal static bool Emptying(StoreInst store) => store is { Kind: StoreKind.Assign, Value: BuiltinInst { Name: "array_empty", Type: ArrayType } };
 
     /// <summary>Whether what an instruction makes may live in the frame: it does not escape, and in a loop, it is gone before the loop comes round.</summary>
     static bool Promotable(

@@ -667,6 +667,11 @@ void sable_destroy_uncounted(void *pointer) {
         return;
     }
 
+    // Never born, so never gone: nothing to do (sable_frame_block_metadata).
+    if (object->type == &sable_frame_block_metadata) {
+        return;
+    }
+
     if (object->strong != 1) {
         sable_trap("an uncounted object was shared");
     }

@@ -3917,6 +3917,34 @@ public sealed partial class SilGen {
     }
 
     /// <summary>
+    ///     A <c>@builtin</c> function, or a type's static one, as a function
+    ///     of its own: a body that applies the builtin to its parameters, so
+    ///     that it can be named as a value. Null when it cannot be lowered.
+    /// </summary>
+    internal string? BuiltinShim(FunctionSymbol builtin, string name, FunctionType type, SyntaxNode at) {
+        var shim = $"{name}$builtin";
+        if (_module.Find(shim) is not null) {
+            return shim;
+        }
+
+        var syntax = builtin.DeclaringSyntax.FirstOrDefault() ?? at;
+        if (SourceOf(syntax) is not { } source) {
+            return null;
+        }
+
+        var function = new SilFunction(shim, type) { SourceFile = source.FileName };
+        BoundExpression? receiver = Owner(builtin) is { } owner && builtin.IsStatic ? new BoundTypeExpression(syntax, SelfOf(owner)) : null;
+        var call = new BoundCall(syntax, receiver, builtin, [..builtin.Parameters.Select(p => (BoundExpression)new BoundParameterAccess(syntax, p))], builtin.ReturnType);
+        BoundStatement[] statements = builtin.ReturnType.Equals(Core.Void)
+            ? [new BoundExpressionStatement(syntax, call), new BoundReturn(syntax, null)]
+            : [new BoundReturn(syntax, call)];
+        new FunctionLowering(this, builtin, function, source, TypeSubstitution.Empty).Lower(new BoundBlock(syntax, [], [..statements]));
+        function.RemoveUnreachableBlocks();
+        _module.Add(function);
+        return shim;
+    }
+
+    /// <summary>
     ///     A named function as a closure's code: a thunk that takes the
     ///     context it does not need, and calls the function.
     /// </summary>
@@ -13593,6 +13621,16 @@ public sealed partial class SilGen {
 
             if (type != thick.Signature || !type.Owned.IsEmpty) {
                 return Missing(reference, $"'{callee.Name}' as a value");
+            }
+
+            // A '@builtin' has no function of its own to call: one that
+            // applies it is made, as a call of it would.
+            if (callee.Builtin is not null) {
+                if (generator.BuiltinShim(callee, name, type, reference.Syntax) is not { } shim) {
+                    return Missing(reference, $"'{callee.Name}' as a value");
+                }
+
+                name = shim;
             }
 
             var thunk = generator.Thunk(name, type);

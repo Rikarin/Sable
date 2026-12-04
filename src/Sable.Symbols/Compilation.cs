@@ -1428,12 +1428,11 @@ public sealed partial class Compilation {
             return;
         }
 
-        ReportDeclaration(
-            ErrorCode.ERR_MissingBody,
-            at,
-            $"{what} needs a body: only a protocol's requirements, 'abstract' methods and '@builtin', '@extern' or '@logMessage' declarations go without"
-        );
+        ReportDeclaration(ErrorCode.ERR_MissingBody, at, MissingBodyMessage(what));
     }
+
+    internal static string MissingBodyMessage(string what) =>
+        $"{what} needs a body: only a protocol's requirements, 'abstract' methods and '@builtin', '@extern' or '@logMessage' declarations go without";
 
     /// <summary>
     ///     <c>lazy var report: Report = build()</c>: storage of <c>Report?</c>,

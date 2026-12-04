@@ -1612,6 +1612,12 @@ public sealed partial class Binder {
             body = BindExpressionBody(function, expression);
         } else if (LogMessageOf(declaration) is { } logMessage) {
             body = BindLogMessage(function, declaration, logMessage);
+        } else if (!declaration.DescendantTokens().Any(static t => t.IsMissing)
+                   && !declaration.Attributes.Any(static a => a.Name.ToString().Trim() is "extern")) {
+            // A local function is no requirement: it has a body, or it is
+            // '@logMessage' (above). '@extern' is reported above; a declaration
+            // the parser could not make sense of had its error there.
+            _diagnostics.Error(ErrorCode.ERR_MissingBody, declaration.Identifier.Span, Compilation.MissingBodyMessage($"'{function.Name}'"));
         }
 
         if ((declaration.Body is not null || declaration.ExpressionBody is not null) && LogMessageOf(declaration) is { } written) {

@@ -22,11 +22,14 @@ public static class Installer {
     /// <param name="bin">Only this binary; by default, all of them.</param>
     /// <param name="force">Replace binaries of the same names.</param>
     public static InstalledPackage Install(PackageEnvironment environment, IRegistry registry, string specification, string? bin, bool force) {
-        var at = specification.IndexOf('@', 1);
-        var name = at < 0 ? specification : specification[..at];
+        var (name, requirementText) = Manifest.SplitSpecification(specification);
+        if (!Manifest.IsValidPackageName(name)) {
+            throw new PackageException($"'{name}' is not a package name");
+        }
+
         VersionReq? requirement = null;
-        if (at >= 0) {
-            requirement = VersionReq.TryParse(specification[(at + 1)..], out var parsed, out var error) ? parsed : throw new PackageException($"'{specification[(at + 1)..]}': {error}");
+        if (requirementText is not null) {
+            requirement = VersionReq.TryParse(requirementText, out var parsed, out var error) ? parsed : throw new PackageException($"'{requirementText}': {error}");
         }
 
         if (!registry.IsAvailable) {

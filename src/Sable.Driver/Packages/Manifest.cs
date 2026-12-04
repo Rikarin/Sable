@@ -379,6 +379,16 @@ public sealed partial class Manifest {
     /// <summary>Whether <paramref name="name" /> is a package name: lower-case, <c>org/name</c> allowed.</summary>
     public static bool IsValidPackageName(string name) => PackageName().IsMatch(name);
 
+    /// <summary>
+    ///     Splits a command line's <c>name[@version]</c> at its <c>@</c>: the
+    ///     name, and what follows the <c>@</c> (null without one). An <c>@</c>
+    ///     that begins it is the name's; neither part is checked here.
+    /// </summary>
+    public static (string Name, string? Version) SplitSpecification(string specification) =>
+        specification is [_, ..] && specification.IndexOf('@', 1) is > 0 and var at
+            ? (specification[..at], specification[(at + 1)..])
+            : (specification, null);
+
     /// <summary>Reads the manifest at <paramref name="path" />.</summary>
     /// <exception cref="ManifestException">It is not a valid manifest.</exception>
     public static Manifest Load(string path) => Parse(System.IO.File.ReadAllText(path), path);

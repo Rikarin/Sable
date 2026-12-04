@@ -29,6 +29,41 @@ public sealed class CliTests {
         Assert.Equal(2, SableProcess.Run(fixture.Root, fixture.Home, "help", "nothing").ExitCode);
     }
 
+    /// <summary>
+    ///     An empty <c>name[@version]</c> is a usage error for <c>yank</c>,
+    ///     and not a package name for <c>add</c> and <c>install</c>, not a
+    ///     crash (#538).
+    /// </summary>
+    [Fact]
+    public void AnEmptyPackageSpecificationIsRefused() {
+        using var fixture = new PackageFixture();
+        var yank = SableProcess.Run(fixture.Root, fixture.Home, "yank", "");
+        Assert.True(yank.ExitCode == 2, yank.Output + yank.Errors);
+        Assert.Contains("usage: sable yank", yank.Errors, StringComparison.Ordinal);
+        Assert.DoesNotContain("Unhandled exception", yank.Errors, StringComparison.Ordinal);
+
+        var package = fixture.Package("app", "app", "0.1.0", "", ("src/main.sb", "module Main\n\nfn main() {\n}\n"));
+        var add = SableProcess.Run(package, fixture.Home, "add", "");
+        Assert.True(add.ExitCode == 1, add.Output + add.Errors);
+        Assert.Contains("'' is not a package name", add.Errors, StringComparison.Ordinal);
+        Assert.DoesNotContain("Unhandled exception", add.Errors, StringComparison.Ordinal);
+
+        var install = SableProcess.Run(fixture.Root, fixture.Home, "install", "");
+        Assert.True(install.ExitCode == 1, install.Output + install.Errors);
+        Assert.Contains("'' is not a package name", install.Errors, StringComparison.Ordinal);
+        Assert.DoesNotContain("Unhandled exception", install.Errors, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("", "", null)]
+    [InlineData("mathx", "mathx", null)]
+    [InlineData("mathx@1.2", "mathx", "1.2")]
+    [InlineData("alice/mathx@", "alice/mathx", "")]
+    [InlineData("@x", "@x", null)]
+    [InlineData("a@b@c", "a", "b@c")]
+    public void APackageSpecificationIsSplitAtItsAt(string specification, string name, string? version) =>
+        Assert.Equal((name, version), Manifest.SplitSpecification(specification));
+
     [Fact]
     public void TestAndBenchSayAFileIsOptional() {
         Assert.Contains("usage: sable test [<file.sb>|<directory>...]", new TestCommand().Usage, StringComparison.Ordinal);

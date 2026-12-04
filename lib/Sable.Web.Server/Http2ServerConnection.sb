@@ -46,9 +46,14 @@ struct ServerStream {
 struct Http2ServerState {
     var streams: Dictionary<Int, ServerStream> = Dictionary<Int, ServerStream>()
 
-    /// The streams closed lately, to tell a frame of a closed stream from
-    /// one of a stream never opened.
+    /// The streams closed lately, both ends done, to tell a frame of a
+    /// closed stream from one of a stream never opened.
     var closed: Int[>..] = []
+
+    /// The streams let go lately while the client could still send on them
+    /// (reset, or answered before its request ended): what it had sent
+    /// already is ignored (RFC 9113 §5.1), not an error.
+    var abandoned: Int[>..] = []
 
     /// The highest stream the client opened.
     var lastStreamId: Int = 0
@@ -88,10 +93,20 @@ struct Http2ServerState {
     }
 
     mutating fn forget(_ id: Int) {
+        let ended = streams[id]?.remoteClosed ?? true
         streams[id] = none
-        closed.append(id)
-        if closed.count > 256 {
-            closed = closed[128...].toArray()
+        if ended {
+            Http2ServerState.remember(&closed, id)
+        } else {
+            Http2ServerState.remember(&abandoned, id)
+        }
+    }
+
+    /// The stream added to the latest few.
+    static fn remember(_ ids: inout Int[>..], _ id: Int) {
+        ids.append(id)
+        if ids.count > 256 {
+            ids = ids[128...].toArray()
         }
     }
 }
@@ -428,6 +443,11 @@ final class Http2ServerConnection: ServerConnection {
                     throw HttpError.Protocol(.streamClosed, "DATA on closed stream \(id)")
                 }
 
+                // Sent before the client knew the stream was let go: dropped.
+                if all.abandoned.contains(id) {
+                    return Http2ErrorCode.noError
+                }
+
                 return Http2ErrorCode.streamClosed
             }
 
@@ -462,7 +482,10 @@ final class Http2ServerConnection: ServerConnection {
 
         if let code = outcome {
             await credit(none, connectionCount: length, streamCount: 0)
-            try await reset(id, code)
+            if code != .noError {
+                try await reset(id, code)
+            }
+
             return
         }
 
@@ -538,6 +561,10 @@ final class Http2ServerConnection: ServerConnection {
                 return 1
             }
 
+            if all.abandoned.contains(id) {
+                return 3
+            }
+
             if id <= all.lastStreamId {
                 return 2
             }
@@ -548,6 +575,11 @@ final class Http2ServerConnection: ServerConnection {
 
         if known == 1 {
             throw HttpError.Protocol(.streamClosed, "HEADERS on closed stream \(id)")
+        }
+
+        // Trailers of a stream let go before they came: dropped.
+        if known == 3 {
+            return
         }
 
         if known == 2 {

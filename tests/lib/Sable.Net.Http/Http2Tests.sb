@@ -294,6 +294,51 @@ fn dataPastTheStreamsWindowResetsIt() async throws {
     await server.value
 }
 
+/// A server that answers each request at once, its stream ended, and takes
+/// none of its body past the window it begins with.
+fn answeringAtOnce(_ listener: TcpListener) async {
+    guard let tcp = try? await listener.accept() else {
+        return
+    }
+
+    let frames = Http2FrameReader(tcp)
+    do {
+        if try await frames.readPreface() {
+            try await tcp.write(Http2Settings().frame().encoded())
+            while let frame = try await frames.next() {
+                if frame.type == .headers {
+                    let flags = Http2Frame.endHeaders | Http2Frame.endStream
+                    try await tcp.write(Http2Frame(.headers, flags: flags, streamId: frame.streamId, payload: block([":status", "200"])).encoded())
+                }
+            }
+        }
+    } catch { }
+
+    tcp.close()
+}
+
+@test
+fn aBodyTheServerAnsweredBeforeTakingLetsItsWriterGo() async throws {
+    let listener = listen()
+    let server = Task.spawn { await answeringAtOnce(listener) }
+    let connections = directHandler()
+    let pipe = Pipe()
+    let response = try await HttpClient(connections).send(priorKnowledge(.post, base(listener) + "/", body: HttpBody(stream: pipe.reader)))
+    expect(response.status == .ok)
+    // Past the stream's 64 KiB, nothing more is taken: what writes the
+    // body is told so, not kept waiting.
+    let thrown = await expectThrows(IoError.self) {
+        for _ in 0..<64 {
+            try await pipe.writer.write(U8[>..](repeating: 1, count: 16384))
+        }
+    }
+
+    expect(thrown != none)
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}
+
 @test
 fn trailersAndCompressedBodiesComeOverHttp2() async throws {
     let listener = listen()

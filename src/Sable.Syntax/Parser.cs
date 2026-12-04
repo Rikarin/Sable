@@ -2185,15 +2185,47 @@ internal sealed class Parser {
                         break;
 
                     case SyntaxKind.CloseParenToken:
-                        if (parens.Count == 0 || !parens.Pop().IsType && Peek(1).Kind is not SyntaxKind.ArrowToken) {
+                        if (parens.Count == 0
+                            || !parens.Pop().IsType
+                            && Peek(1).Kind is not (SyntaxKind.ArrowToken or SyntaxKind.ThrowsKeyword or SyntaxKind.RethrowsKeyword)) {
                             return false;
                         }
 
                         break;
 
                     // What is in parentheses with an arrow in it is a type: '((Int) -> Bool)?'.
-                    case SyntaxKind.ArrowToken when Peek(-1).Kind is SyntaxKind.CloseParenToken:
+                    case SyntaxKind.ArrowToken
+                        when Peek(-1).Kind is SyntaxKind.CloseParenToken or SyntaxKind.ThrowsKeyword or SyntaxKind.RethrowsKeyword:
                         Holds();
+                        break;
+
+                    // A throwing function type, '(Int) throws -> Int', or one
+                    // that names its error, 'throws(E) -> Int'.
+                    case SyntaxKind.ThrowsKeyword or SyntaxKind.RethrowsKeyword
+                        when Peek(-1).Kind is SyntaxKind.CloseParenToken
+                             && Peek(1).Kind is SyntaxKind.ArrowToken or SyntaxKind.OpenParenToken:
+                        Holds();
+                        break;
+
+                    // An async function type, 'async (Int) -> Int': no
+                    // expression has 'async' before a parenthesis.
+                    case SyntaxKind.AsyncKeyword when Peek(1).Kind is SyntaxKind.OpenParenToken:
+                        Holds();
+                        break;
+
+                    // 'Int??', an optional of an optional, written against
+                    // its type and followed by what may follow a type: with a
+                    // space before it, or an operand after it, it is '??'
+                    // between two values, as in 'a < b ?? c > (d)'.
+                    case SyntaxKind.QuestionQuestionToken
+                        when !HasSpaceBeforeCurrent
+                             && Peek(1).Kind is SyntaxKind.GreaterToken
+                                 or SyntaxKind.GreaterGreaterToken
+                                 or SyntaxKind.CommaToken
+                                 or SyntaxKind.CloseParenToken
+                                 or SyntaxKind.CloseBracketToken
+                                 or SyntaxKind.QuestionToken
+                                 or SyntaxKind.AmpersandToken:
                         break;
 
                     // 'Buf<Int, 4>': a value given to a value generic parameter.

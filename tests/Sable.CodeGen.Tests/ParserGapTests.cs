@@ -114,4 +114,25 @@ public sealed class ParserGapTests {
                 print("\(f(3)) \(f(none)) \(count([1, 2]))")
             }
             """).Stdout);
+
+    /// <summary>'Int??' and a throwing function type are type arguments (#546).</summary>
+    [Fact]
+    public void ThrowingAndDoublyOptionalTypesAreTypeArguments() =>
+        Assert.Equal(
+            "1 2\n",
+            Programs.AssertAgree("""
+            module Gaps.TypeArguments
+
+            fn f<T>(_ v: T) -> Int => 1
+
+            fn make<T>(_ v: T) -> T => v
+
+            fn h(_ x: Int) throws -> Int => x + 1
+
+            @main
+            fn main() {
+                let g = make<(Int) throws -> Int>(h)
+                print("\(f<Int??>(3)) \(try! g(1))")
+            }
+            """).Stdout);
 }

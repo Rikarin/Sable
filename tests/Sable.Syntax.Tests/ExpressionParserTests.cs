@@ -333,6 +333,25 @@ public sealed class ExpressionParserTests {
     public void AClosureBodyWithTheseOperatorsHasNoHeader(string source) =>
         Assert.DoesNotContain("(ClosureHeader", Parse(source), StringComparison.Ordinal);
 
+    /// <summary>'Int??' and a throwing or async function type are type arguments (#546).</summary>
+    [Theory]
+    [InlineData("f<Int??>(none)", "(GenericName f (TypeArgumentList < (OptionalType (OptionalType")]
+    [InlineData("Gen<Int??, String?>()", "(GenericName Gen (TypeArgumentList < (OptionalType (OptionalType")]
+    [InlineData("make<(Int) throws -> Int>(h)", "(GenericName make (TypeArgumentList < (FunctionType")]
+    [InlineData("make<(Int) rethrows -> Int>(h)", "(GenericName make (TypeArgumentList < (FunctionType")]
+    [InlineData("make<(Int) throws(E) -> Int>(h)", "(GenericName make (TypeArgumentList < (FunctionType")]
+    [InlineData("Box<async (Int) -> Int>(v: 1)", "(GenericName Box (TypeArgumentList < (FunctionType")]
+    [InlineData("Box<(async (Int) throws -> Int)?>()", "(GenericName Box (TypeArgumentList < (OptionalType")]
+    public void ThrowingAndDoublyOptionalTypesAreTypeArguments(string source, string expected) =>
+        Assert.Contains(expected, Parse(source), StringComparison.Ordinal);
+
+    [Theory]
+    [InlineData("a < b ?? c > (d)")]
+    [InlineData("f(a < b ?? c, d > (e))")]
+    [InlineData("a < b??c > (d)")]
+    public void ACoalescingAfterLessThanIsAnOperand(string source) =>
+        Assert.DoesNotContain("TypeArgumentList", Parse(source), StringComparison.Ordinal);
+
     [Theory]
     [InlineData("a < (b)")]
     [InlineData("f(a < (b), c > (d))")]

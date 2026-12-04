@@ -28,6 +28,10 @@ struct StreamState {
     /// How many more bytes of DATA may be sent on it.
     var sendWindow: Int
 
+    /// How many more bytes of DATA the server may send on it before this
+    /// end opens its window again.
+    var receiveWindow: Int = Http2ClientConnection.streamWindow
+
     /// Whether its final header fields have come: fields after are trailers.
     var hasHeaders: Bool = false
 }
@@ -50,6 +54,10 @@ struct Http2State {
 
     /// Bytes of DATA read and not yet credited to the connection's window.
     var uncredited: Int = 0
+
+    /// How many more bytes of DATA the server may send on the connection
+    /// before this end opens its window again.
+    var receiveWindow: Int = Http2ClientConnection.connectionWindow
 
     /// Whether the server's first SETTINGS has come.
     var hasPeerSettings: Bool = false
@@ -171,9 +179,19 @@ final class Http2ClientConnection {
         var bytes: U8[>..] = []
         let connectionDue = state.withLock { all in
             all.uncredited += count
+            if let id = streamId {
+                if streamUsed > 0 {
+                    if var stream = all.streams[id] {
+                        stream.receiveWindow += streamUsed
+                        all.streams[id] = stream
+                    }
+                }
+            }
+
             if all.uncredited >= Http2ClientConnection.connectionWindow / 2 {
                 let due = all.uncredited
                 all.uncredited = 0
+                all.receiveWindow += due
                 return due
             }
 
@@ -484,6 +502,7 @@ final class Http2ClientConnection {
                 }
 
                 var frame: U8[>..] = []
+                frame.reserveCapacity(9 + granted)
                 Http2Frame.appendHead(&frame, .data, 0, streamId, granted)
                 frame.append(contentsOf: chunk[at..<at + granted])
                 try await write(frame)
@@ -623,14 +642,39 @@ final class Http2ClientConnection {
     fn received(data frame: Http2Frame) async throws(HttpError) {
         let bytes = try frame.unpadded()
         let end = frame.has(Http2Frame.endStream)
-        let stream = state.withLock { all in
-            let found = all.streams[frame.streamId]
-            if end && found != none {
-                all.streams[frame.streamId] = none
-                all.wake()
+        // What the server sends past a window this end gave is not kept: it
+        // ends the connection, or the stream (RFC 9113 §6.9).
+        let (stream, overrun) = try state.withLock { (all: inout Http2State) throws(HttpError) -> (StreamState?, Bool) in
+            all.receiveWindow -= frame.payload.count
+            if all.receiveWindow < 0 {
+                throw HttpError.Protocol(.flowControlError, "DATA past the connection's window")
             }
 
-            return found
+            guard var found = all.streams[frame.streamId] else {
+                return (none, false)
+            }
+
+            found.receiveWindow -= frame.payload.count
+            if found.receiveWindow < 0 {
+                return (found, true)
+            }
+
+            if end {
+                all.streams[frame.streamId] = none
+                all.wake()
+            } else {
+                all.streams[frame.streamId] = found
+            }
+
+            return (found, false)
+        }
+
+        if overrun {
+            // Its body fails, rather than ending as if it were whole.
+            stream?.events.close(error: HttpError.Protocol(.flowControlError, "the server sent DATA past the stream's window"))
+            await credit(none, streamUsed: 0, frame.payload.count)
+            await reset(frame.streamId, .flowControlError)
+            return
         }
 
         if let live = stream {
@@ -865,6 +909,7 @@ final class Http2Tunnel: AsyncReader, AsyncWriter {
                 granted = try await connection.reserve(body.streamId, bytes.count - at)
                 if granted > 0 {
                     var frame: U8[>..] = []
+                    frame.reserveCapacity(9 + granted)
                     Http2Frame.appendHead(&frame, .data, 0, body.streamId, granted)
                     frame.append(contentsOf: bytes[at..<at + granted])
                     try await connection.write(frame)

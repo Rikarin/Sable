@@ -246,6 +246,54 @@ fn largeBodiesGoBothWaysOverHttp2() async throws {
     _ = await server.value
 }
 
+/// A server that answers the first request with more DATA than the
+/// stream's window lets it send, and tells the code the client resets the
+/// stream with.
+fn overrunning(_ listener: TcpListener, _ reset: Oneshot<Http2ErrorCode>) async {
+    guard let tcp = try? await listener.accept() else {
+        return
+    }
+
+    let frames = Http2FrameReader(tcp)
+    do {
+        if try await frames.readPreface() {
+            try await tcp.write(Http2Settings().frame().encoded())
+            while let frame = try await frames.next() {
+                if frame.type == .headers {
+                    var bytes = Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "200"])).encoded()
+                    let data = Http2Frame(.data, streamId: 1, payload: U8[>..](repeating: 7, count: 16384)).encoded()
+                    // 4 MiB is the window; one frame more is past it.
+                    for _ in 0..<(4 << 20) / 16384 + 1 {
+                        bytes.append(contentsOf: data)
+                    }
+
+                    try await tcp.write(bytes)
+                } else if frame.type == .rstStream {
+                    _ = reset.send(frame.errorCode)
+                }
+            }
+        }
+    } catch { }
+
+    tcp.close()
+}
+
+@test
+fn dataPastTheStreamsWindowResetsIt() async throws {
+    let listener = listen()
+    let reset = Oneshot<Http2ErrorCode>()
+    let server = Task.spawn { await overrunning(listener, reset) }
+    let connections = directHandler()
+    let response = try await HttpClient(connections).send(priorKnowledge(.get, base(listener) + "/"))
+    // The body is read only once the stream is reset: reading it sooner
+    // would open the window, and nothing would be past it.
+    expect(await reset.receive() == .flowControlError)
+    _ = await expectThrows(HttpError.self) { _ = try await response.body.bytes() }
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}
+
 @test
 fn trailersAndCompressedBodiesComeOverHttp2() async throws {
     let listener = listen()

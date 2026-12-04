@@ -143,6 +143,35 @@ public sealed partial class SilInterpreter {
                 return new SimdValue(lanes);
             }
 
+            // Two neighbours' products added: I16s' sum wraps in 32 bits, the
+            // bytes' saturates in 16, as pmaddwd and pmaddubsw do.
+            case "multiply_add_adjacent": {
+                var (a, b) = (Lanes(operands[0]), Lanes(operands[1]));
+                var wide = ((VectorType)builtin.Type).Element == SilType.I32;
+                var lanes = new object?[a.Length / 2];
+                for (var i = 0; i < lanes.Length; i++) {
+                    var sum = (long)a[2 * i]! * (long)b[2 * i]! + (long)a[2 * i + 1]! * (long)b[2 * i + 1]!;
+                    lanes[i] = wide ? (long)unchecked((int)sum) : Math.Clamp(sum, short.MinValue, short.MaxValue);
+                }
+
+                return new SimdValue(lanes);
+            }
+
+            case "sum_absolute_differences": {
+                var (a, b) = (Lanes(operands[0]), Lanes(operands[1]));
+                var lanes = new object?[a.Length / 8];
+                for (var i = 0; i < lanes.Length; i++) {
+                    var sum = 0ul;
+                    for (var j = 8 * i; j < 8 * i + 8; j++) {
+                        sum += (ulong)Math.Abs((long)a[j]! - (long)b[j]!);
+                    }
+
+                    lanes[i] = sum;
+                }
+
+                return new SimdValue(lanes);
+            }
+
             case "convert": {
                 var (from, to) = (((VectorType)builtin.Operands[0].Type).Element, ((VectorType)builtin.Type).Element);
                 return new SimdValue([..Lanes(operands[0]).Select(lane => WrapNumber(lane, from, to))]);

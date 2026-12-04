@@ -210,3 +210,68 @@ fn eachScalarFillsTheTargetsVectorRegister() {
     assertEqual(F32.preferredVectorWidth, bytes / 4)
     assertEqual(F64.preferredVectorWidth, bytes / 8)
 }
+
+// Neighbours' products added, against the scalar definition: every byte by
+// a spread of signed bytes, and words from both ends, where the sums
+// saturate or wrap; at 16, 32 and 64 bytes. (CodeGen's SimdTests hold each
+// build, AVX2's and AVX-512's, to the interpreter.)
+@test
+fn neighboursProductsAreAddedAsTheirDefinitionSays() {
+    for shift in 0..<16 {
+        var unsigned = SIMD<U8, 32>()
+        var signed = SIMD<I8, 32>()
+        var words = SIMD<I16, 32>()
+        var other = SIMD<I16, 32>()
+        for i in 0..<32 {
+            let k = i &* 8 &+ shift
+            unsigned[i] = U8.truncating(k &* 37 &+ 255)
+            signed[i] = I8.truncating(k &* 91 &- 128)
+            words[i] = I16.truncating(k &* 4099 &- 32768)
+            other[i] = I16.truncating(k &* 7919 &+ 32767)
+        }
+
+        let bytes = SIMD<I16, 16>.multiplyAddAdjacent(unsigned, signed)
+        let pairs = SIMD<I32, 16>.multiplyAddAdjacent(words, other)
+        for i in 0..<16 {
+            let sum = Int(unsigned[2 * i]) * Int(signed[2 * i]) + Int(unsigned[2 * i + 1]) * Int(signed[2 * i + 1])
+            expect(Int(bytes[i]) == (sum < -32768 ? -32768 : sum > 32767 ? 32767 : sum))
+            let wide = Int(words[2 * i]) * Int(other[2 * i]) + Int(words[2 * i + 1]) * Int(other[2 * i + 1])
+            expect(pairs[i] == I32.truncating(wide))
+        }
+
+        expect(SIMD<I16, 8>.multiplyAddAdjacent(SIMD<U8, 16>.lowHalf(of: unsigned), SIMD<I8, 16>.lowHalf(of: signed)) == SIMD<I16, 8>.lowHalf(of: bytes))
+        expect(SIMD<I32, 8>.multiplyAddAdjacent(SIMD<I16, 16>.lowHalf(of: words), SIMD<I16, 16>.lowHalf(of: other)) == SIMD<I32, 8>.lowHalf(of: pairs))
+        let doubled = SIMD<I16, 32>.multiplyAddAdjacent(SIMD<U8, 64>.concat(unsigned, unsigned), SIMD<I8, 64>.concat(signed, signed))
+        expect(doubled == SIMD<I16, 32>.concat(bytes, bytes))
+    }
+
+    expect(SIMD<I32, 2>.multiplyAddAdjacent(SIMD<I16, 4>(repeating: -32768), SIMD<I16, 4>(repeating: -32768)) == SIMD<I32, 2>(repeating: I32.min))
+}
+
+// Each eight bytes' absolute differences summed, against the definition.
+@test
+fn bytesAbsoluteDifferencesAreSummedByEights() {
+    for shift in 0..<32 {
+        var a = SIMD<U8, 64>()
+        var b = SIMD<U8, 64>()
+        for i in 0..<64 {
+            a[i] = U8.truncating((i &+ shift) &* 53)
+            b[i] = U8.truncating((i &* shift) &+ 200)
+        }
+
+        let sums = SIMD<U64, 8>.sumsOfAbsoluteDifferences(a, b)
+        for group in 0..<8 {
+            var sum = 0
+            for i in group * 8..<group * 8 + 8 {
+                let d = Int(a[i]) - Int(b[i])
+                sum += d < 0 ? -d : d
+            }
+
+            expect(sums[group] == U64(sum))
+        }
+
+        expect(SIMD<U64, 2>.sumsOfAbsoluteDifferences(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.lowHalf(of: a)), SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.lowHalf(of: b)))
+            == SIMD<U64, 2>.lowHalf(of: SIMD<U64, 4>.lowHalf(of: sums)))
+        expect(SIMD<U64, 4>.sumsOfAbsoluteDifferences(SIMD<U8, 32>.highHalf(of: a), SIMD<U8, 32>.highHalf(of: b)) == SIMD<U64, 4>.highHalf(of: sums))
+    }
+}

@@ -2276,6 +2276,12 @@ give a mask as bits (`mask.bits`, x86's movemask, with `firstTrue`,
 `lastTrue` and `trueCount` over them),
 look bytes up in a table of them (`table.lookup(indices)`, NEON's tbl;
 where `Platform.hasByteLookup` is false, a lane at a time),
+add neighbouring lanes' products into lanes twice as wide
+(`multiplyAddAdjacent`: I16 by I16 to I32, wrapping, x86's pmaddwd; U8 by
+I8 to I16, saturating, pmaddubsw, which the baseline has not and the builds
+for AVX2 and AVX-512 have) and sum each eight bytes' absolute differences
+(`sumsOfAbsoluteDifferences`, psadbw) — on x86-64 the instruction a
+register at a time, elsewhere the lanes multiplied, widened and added,
 see their bits as other lanes (`reinterpreting`),
 convert them as `unchecked as` does (never trapping: wrapped, saturated,
 rounded), and reduce them: an integer's sum wraps, and a float's is added
@@ -2331,7 +2337,7 @@ baseline's, and the sums a 64-byte register a step in the build for AVX-512;
 what LLVM makes of a vector of 64 bytes there is one register too, Adler-32's
 and XXH3's. Choosing costs a call: an array search of fewer than 256 bytes
 (of elements narrower than 64 bits, which SSE2 cannot compare at once) and
-Adler-32 of fewer than 512 are done where they are called, at the baseline. SSE2 has no byte shuffle, and the runtime's C is
+Adler-32 of fewer than 256 are done where they are called, at the baseline. SSE2 has no byte shuffle, and the runtime's C is
 dispatched too where that is what the work is: Base64 and Hex in blocks (`runtime/codecs.c`: SSSE3
 or AVX2, or NEON's table lookups) and the check that UTF-8 is well-formed
 (SSSE3), each asked for as the program runs. So are the kernels of
@@ -2395,9 +2401,11 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
   in Sable. `tools/conformance/hashing/` holds every CRC, and Adler-32, to one
   computed a bit at a time from the catalogue's parameters at each length to
   4160, and the xxHashes to xxHash's sanity vectors (`README`).
-- **Adler-32** keeps 32 lanes of sums a vector at a time, and reduces them
-  modulo 65521 every 5536 bytes; fewer than 32 bytes are summed a byte at a
-  time, a shorter chain than a vector's widening and horizontal sums.
+- **Adler-32** takes 32 bytes a step: their sum by `sumsOfAbsoluteDifferences`
+  against zero, and their weights by `multiplyAddAdjacent` (bytes by bytes
+  then pairs, or the bytes widened at the baseline), reduced modulo 65521
+  every 5536 bytes; fewer than 32 bytes are summed a byte at a time, a
+  shorter chain than a vector's widening and horizontal sums.
 - **XXH3** accumulates eight 64-bit lanes as one `SIMD<U64, 8>`, 64 bytes a
   stripe: on NEON, four `umlal`s and an `ext` a stripe. A seed other than zero
   makes a secret of 192 bytes for an input past 240 (allocated, where .NET

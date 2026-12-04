@@ -4,7 +4,7 @@ Each of the library's vectorised functions (#229), the benchmark it is
 measured by, and Sable's time against .NET 11's on one machine. Made with
 
 ```bash
-PYTHONUTF8=1 tools/bench/compare.py --sample-ms 300 --samples 9 \
+tools/bench/compare.py --sample-ms 300 --samples 9 \
   array-search array-aggregates array-contains byte-search bit-set base64 hex \
   utf8-validate utf16 string-case text-search json-read json-write csv-read \
   csv-write tensor-primitives hashing
@@ -17,8 +17,9 @@ faster; #229 asks for 1.25 or under. The Benchmarks workflow's nightly table
 is the same on Linux x64, on whatever processor the runner has.
 
 **Machine:** Intel Core i7-13700K (Raptor Lake: AVX2, no AVX-512), Windows 11,
-.NET SDK 11.0.100, clang 23.1.6; 3 December 2026, on the commit that added
-this file. The builds for AVX-512 were not run here.
+.NET SDK 11.0.100, clang 23.1.6; 3 December 2026, and the hashing rows on 4
+December, after Adler-32 took `multiplyAddAdjacent` and
+`sumsOfAbsoluteDifferences`. The builds for AVX-512 were not run here.
 
 | Vectorised | Benchmark | Sable | .NET | vs .NET |
 |:--|:--|--:|--:|--:|
@@ -38,28 +39,28 @@ this file. The builds for AVX-512 were not run here.
 | CSV's scans of fields (`CsvReader.sb`, `CsvWriter.sb`) | csv-read | 93.8 ms | 75 ms | 1.25× |
 | | csv-write | 161 ms | 156 ms | 1.03× |
 | `TensorPrimitives` (`VectorKernels.sb`, `runtime/vectors.c`) | tensor-primitives | 29.9 ms | 32.7 ms | 0.92× |
-| CRC-32 (folding, Barrett's reduction: `runtime/checksums.c`) | hashing(crc32, 1 MiB) | 5.82 ms | 6.18 ms | 0.94× |
-| | hashing(crc32, 256 B) | 1.47 ms | 1.27 ms | 1.16× |
-| | hashing(crc32, 16 B) | 919 µs | 986 µs | 0.93× |
-| CRC-32C | hashing(crc32c, 1 MiB) | 5.82 ms | 6.75 ms | 0.86× |
-| CRC-64 (ECMA-182) | hashing(crc64, 1 MiB) | 5.79 ms | 6.18 ms | 0.94× |
-| | hashing(crc64, 256 B) | 1.33 ms | 1.1 ms | 1.20× |
-| | hashing(crc64, 16 B) | 953 µs | 781 µs | 1.22× |
-| CRC-64 (NVMe) | hashing(crc64nvme, 1 MiB) | 5.6 ms | 6.38 ms | 0.88× |
-| Adler-32 (`adlerUpdate`) | hashing(adler32, 1 MiB) | 4.58 ms | 4.98 ms | 0.92× |
-| | hashing(adler32, 256 B) | 1.73 ms | 1.34 ms | **1.29×** |
-| | hashing(adler32, 16 B) | 698 µs | 717 µs | 0.97× |
-| XXH3 (`xxh3Long64`) | hashing(xxh3, 1 MiB) | 3.09 ms | 5.13 ms | 0.60× |
-| | hashing(xxh3, 256 B) | 1.16 ms | 1.52 ms | 0.76× |
-| | hashing(xxh3, 16 B) | 675 µs | 740 µs | 0.91× |
-| XXH128 (`xxh3Long128`) | hashing(xxh128, 1 MiB) | 3.59 ms | 4.53 ms | 0.79× |
-| | hashing(xxh128, 256 B) | 1.21 ms | 1.64 ms | 0.74× |
-| | hashing(xxh128, 16 B) | 811 µs | 839 µs | 0.97× |
+| CRC-32 (folding, Barrett's reduction: `runtime/checksums.c`) | hashing(crc32, 1 MiB) | 5.6 ms | 5.71 ms | 0.98× |
+| | hashing(crc32, 256 B) | 1.32 ms | 1.24 ms | 1.06× |
+| | hashing(crc32, 16 B) | 945 µs | 878 µs | 1.08× |
+| CRC-32C | hashing(crc32c, 1 MiB) | 5.48 ms | 5.41 ms | 1.01× |
+| CRC-64 (ECMA-182) | hashing(crc64, 1 MiB) | 5.41 ms | 5.79 ms | 0.93× |
+| | hashing(crc64, 256 B) | 1.34 ms | 1.08 ms | 1.23× |
+| | hashing(crc64, 16 B) | 956 µs | 786 µs | 1.22× |
+| CRC-64 (NVMe) | hashing(crc64nvme, 1 MiB) | 5.71 ms | 5.62 ms | 1.01× |
+| Adler-32 (`adlerUpdate`: `SIMD`'s `sumsOfAbsoluteDifferences`, `multiplyAddAdjacent`) | hashing(adler32, 1 MiB) | 3.08 ms | 4.12 ms | 0.75× |
+| | hashing(adler32, 256 B) | 1.3 ms | 1.27 ms | 1.02× |
+| | hashing(adler32, 16 B) | 689 µs | 690 µs | 1.00× |
+| XXH3 (`xxh3Long64`) | hashing(xxh3, 1 MiB) | 3.12 ms | 3.74 ms | 0.84× |
+| | hashing(xxh3, 256 B) | 1.16 ms | 1.43 ms | 0.81× |
+| | hashing(xxh3, 16 B) | 669 µs | 683 µs | 0.98× |
+| XXH128 (`xxh3Long128`) | hashing(xxh128, 1 MiB) | 2.96 ms | 3.81 ms | 0.78× |
+| | hashing(xxh128, 256 B) | 1.22 ms | 1.57 ms | 0.77× |
+| | hashing(xxh128, 16 B) | 825 µs | 816 µs | 1.01× |
 
-Over 1.25 here: Adler-32 of 256 bytes. .NET's sums a step's bytes and their
-weights with `MultiplyAddAdjacent` and `SumAbsoluteDifferences` (PMADDUBSW,
-PSADBW), which `SIMD` has no operation for; Sable's widens the bytes to 16
-bits and adds.
+Every row is within 1.25 here. Adler-32 of 256 bytes was 1.29 until it summed
+a step's bytes and weighed them as .NET does, with x86's psadbw, pmaddubsw
+and pmaddwd (`SIMD`'s `sumsOfAbsoluteDifferences` and `multiplyAddAdjacent`),
+and chose the build for AVX2 from 256 bytes rather than 512.
 
 Without a benchmark of their own: `reverse` (`Array+VectorReorder.sb`),
 `commonPrefixLength`, `starts(with:)` and `<` of arrays, and

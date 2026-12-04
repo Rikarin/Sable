@@ -706,4 +706,94 @@ public sealed class SimdTests {
                 )
             ).Stdout
         );
+
+    /// <summary>
+    ///     Neighbours' products added and bytes' absolute differences summed
+    ///     (pmaddwd, pmaddubsw and psadbw on x86-64): at every width, in a
+    ///     function of the baseline and in one compiled for wider registers,
+    ///     at the edges where the sums wrap or saturate, as the interpreter
+    ///     computes them lane by lane.
+    /// </summary>
+    [Fact]
+    public void NeighboursProductsAndBytesDifferencesAreSummed() =>
+        AssertAgree(
+            Program(
+                """
+                @inline(always)
+                fn words<N: Int>(_ start: I16, _ step: I16) -> SIMD<I16, N> {
+                    var v = SIMD<I16, N>()
+                    var x = start
+                    for i in 0..<N {
+                        v[i] = x
+                        x = x &* 31 &+ step
+                    }
+                    return v
+                }
+
+                @inline(always)
+                fn bytes<N: Int>(_ start: U8, _ step: U8) -> SIMD<U8, N> {
+                    var v = SIMD<U8, N>()
+                    var x = start
+                    for i in 0..<N {
+                        v[i] = x
+                        x = x &* 13 &+ step
+                    }
+                    return v
+                }
+
+                @inline(always)
+                fn keep<T: SIMDScalar & BinaryInteger, N: Int>(_ v: SIMD<T, N>, _ kept: inout Int[>..]) {
+                    for i in 0..<N {
+                        kept.append(Int.truncating(v[i]))
+                    }
+                }
+
+                @inline(always)
+                fn products<N: Int, H: Int>(_ n: SIMD<U8, N>, _ h: SIMD<I32, H>, _ kept: inout Int[>..]) {
+                    let w = SIMD<I16, N>.converting(n) &- SIMD<I16, N>(repeating: 128)
+                    let m: SIMD<I16, N> = words(-32768, 7)
+                    keep(SIMD<I32, H>.multiplyAddAdjacent(w, m) &+ h, &kept)
+                    let signed: SIMD<U8, N> = bytes(200, 91)
+                    keep(SIMD<I16, H>.multiplyAddAdjacent(n, SIMD<I8, N>.reinterpreting(signed)), &kept)
+                }
+
+                @inline(always)
+                fn differences<N: Int, E: Int>(_ n: SIMD<U8, N>, _ e: SIMD<U64, E>, _ kept: inout Int[>..]) {
+                    let other: SIMD<U8, N> = bytes(3, 77)
+                    keep(SIMD<U64, E>.sumsOfAbsoluteDifferences(n, other) &+ e, &kept)
+                }
+
+                @inline(always)
+                fn all() -> Int[>..] {
+                    var kept: Int[>..] = []
+                    let four: SIMD<U8, 4> = bytes(1, 5)
+                    let sixteen: SIMD<U8, 16> = bytes(1, 5)
+                    let thirtyTwo: SIMD<U8, 32> = bytes(250, 3)
+                    let sixtyFour: SIMD<U8, 64> = bytes(255, 255)
+                    products(four, SIMD<I32, 2>(), &kept)
+                    products(sixteen, SIMD<I32, 8>(), &kept)
+                    products(thirtyTwo, SIMD<I32, 16>(), &kept)
+                    products(sixtyFour, SIMD<I32, 32>(), &kept)
+                    differences(sixteen, SIMD<U64, 2>(), &kept)
+                    differences(thirtyTwo, SIMD<U64, 4>(), &kept)
+                    differences(sixtyFour, SIMD<U64, 8>(), &kept)
+                    // The edges: -32768 squared twice wraps; 255 by 127 twice saturates, by -128 too.
+                    let least = SIMD<I16, 8>(repeating: -32768)
+                    keep(SIMD<I32, 4>.multiplyAddAdjacent(least, least), &kept)
+                    keep(SIMD<I16, 8>.multiplyAddAdjacent(SIMD<U8, 16>(repeating: 255), SIMD<I8, 16>(repeating: 127)), &kept)
+                    keep(SIMD<I16, 8>.multiplyAddAdjacent(SIMD<U8, 16>(repeating: 255), SIMD<I8, 16>(repeating: -128)), &kept)
+                    keep(SIMD<U64, 8>.sumsOfAbsoluteDifferences(SIMD<U8, 64>(repeating: 255), SIMD<U8, 64>()), &kept)
+                    return kept
+                }
+
+                @vectorised
+                fn wide() -> Int[>..] => all()
+                """,
+                """
+                    let baseline = all()
+                    print(baseline)
+                    print(wide() == baseline)
+                """
+            )
+        );
 }

@@ -111,7 +111,7 @@ def build_dotnet(project, directory, name):
 
 
 def run_command(command, **options):
-    return subprocess.run([str(part) for part in command], check=True, capture_output=True, text=True, **options)
+    return subprocess.run([str(part) for part in command], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", **options)
 
 
 class Failure(Exception):
@@ -148,14 +148,14 @@ class Benchmark:
 
 
 def version(command, line=0):
-    result = subprocess.run(command, capture_output=True, text=True)
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
     return result.stdout.splitlines()[line].strip() if result.returncode == 0 and result.stdout else "?"
 
 
 def machine():
     name = platform.processor() or platform.machine()
     try:
-        with open("/proc/cpuinfo") as cpus:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as cpus:
             name = next((line.split(":", 1)[1].strip() for line in cpus if line.startswith("model name")), name)
     except OSError:
         if sys.platform == "darwin":
@@ -187,7 +187,7 @@ class Runner:
     def sable(self, benchmark):
         out = self.scratch / "sable.json"
         run_command([benchmark.harness, "--exact", benchmark.harness_name, "--json", out, "--metric", "processor", *self.options], cwd=self.scratch)
-        (result,) = json.loads(out.read_text())["benchmarks"]
+        (result,) = json.loads(out.read_text(encoding="utf-8"))["benchmarks"]
         # Raw memory (NativeMemory) is counted apart by the harness, and is in Sable's bytes and count here.
         allocated = result["allocatedBytes"] + result.get("nativeBytes", 0), result["allocations"] + result.get("nativeAllocations", 0)
         return result["processor"], result["wall"], allocated, result["check"]
@@ -373,6 +373,10 @@ def markdown(rows, best):
 
 
 def main():
+    # Text is UTF-8 throughout (the sources, the programs' output, the
+    # tables' '×' and 'µ'), whatever the locale says: Windows' is a code page.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser()
     parser.add_argument("--samples", type=int, default=15)
     parser.add_argument("--warm-up-ms", type=int, default=1000, help="of each benchmark: .NET's JIT needs most of it")
@@ -427,7 +431,7 @@ def main():
             tools["dotnet"] = build_dotnet(DOTNET, scratch / "dotnet", "Benchmarks")
 
         runner = Runner(tools, scratch, arguments)
-        measured = [f for f in folders if "@bench" in (f / f"{f.name}.sb").read_text()]
+        measured = [f for f in folders if "@bench" in (f / f"{f.name}.sb").read_text(encoding="utf-8")]
         # What has no @bench is a program measured whole; in the library, one
         # from before there was a harness, whose main prints what it computed.
         unmeasured = [f for f in folders if f not in measured]
@@ -514,7 +518,7 @@ def main():
         page += [f"- `{b.key}` ({LANGUAGES.get(language, 'Sable')}): {what}; see the job's log" for b, language, what in failures]
         print(f"\n{len(failures)} failed; see above", file=sys.stderr)
     if arguments.markdown:
-        with arguments.markdown.open("a") as out:
+        with arguments.markdown.open("a", encoding="utf-8") as out:
             out.write("\n".join(page) + "\n")
     return 1 if failures else 0
 

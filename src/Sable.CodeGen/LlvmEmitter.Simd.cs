@@ -102,6 +102,14 @@ public sealed partial class LlvmEmitter {
                     return;
                 }
 
+                case "multiply_add_adjacent":
+                    _names[builtin] = MultiplyAddAdjacent(first!, (VectorType)builtin.Operands[1].Type, (VectorType)builtin.Type, operands[0], operands[1]);
+                    return;
+
+                case "sum_absolute_differences":
+                    _names[builtin] = SumAbsoluteDifferences(first!, (VectorType)builtin.Type, operands[0], operands[1]);
+                    return;
+
                 case "lookup":
                     _names[builtin] = Lookup(first!, (VectorType)builtin.Type, operands[0], operands[1]);
                     return;
@@ -162,6 +170,148 @@ public sealed partial class LlvmEmitter {
             }
 
             _names[builtin] = LaneWise(op, first!, operands);
+        }
+
+        /// <summary>
+        ///     Two neighbours' products added (<see cref="SimdBuiltins" />):
+        ///     on x86-64 pmaddwd, which SSE2 has, or pmaddubsw, which the
+        ///     baseline lacks (it is SSSE3's) and the AVX2 and AVX-512 builds
+        ///     have, a register at a time; elsewhere the lanes multiplied,
+        ///     widened, and added.
+        /// </summary>
+        string MultiplyAddAdjacent(VectorType left, VectorType right, VectorType result, string a, string b) {
+            var words = left.Element == SilType.I16;
+            if (OnRegisters(left.Count * SimdBuiltins.LaneBits(left.Element) / 8, words ? 16 : 32) is { } bytes) {
+                var name = (bytes, words) switch {
+                    (16, true) => "llvm.x86.sse2.pmadd.wd",
+                    (32, true) => "llvm.x86.avx2.pmadd.wd",
+                    (64, true) => "llvm.x86.avx512.pmaddw.d.512",
+                    (16, false) => "llvm.x86.ssse3.pmadd.ub.sw.128",
+                    (32, false) => "llvm.x86.avx2.pmadd.ub.sw",
+                    _ => "llvm.x86.avx512.pmaddubs.w.512",
+                };
+
+                return ByRegisters(left, right, result, a, b, bytes, name);
+            }
+
+            var wide = new VectorType(result.Element, result.Count);
+            string Half(VectorType of, string value, int parity, bool signed) {
+                var (picked, widened) = (Fresh(), Fresh());
+                Line($"{picked} = {Shuffle(of, value, "poison", Enumerable.Range(0, result.Count).Select(i => 2 * i + parity))}");
+                Line($"{widened} = {(signed ? "sext" : "zext")} {Type(new VectorType(of.Element, result.Count))} {picked} to {Type(wide)}");
+                return widened;
+            }
+
+            var (even, odd) = (Fresh(), Fresh());
+            Line($"{even} = mul {Type(wide)} {Half(left, a, 0, words)}, {Half(right, b, 0, true)}");
+            Line($"{odd} = mul {Type(wide)} {Half(left, a, 1, words)}, {Half(right, b, 1, true)}");
+            if (!words) {
+                // A byte's product is within sixteen bits; the two's sum saturates.
+                return CallLanes("llvm.sadd.sat", wide, even, odd);
+            }
+
+            var sum = Fresh();
+            Line($"{sum} = add {Type(wide)} {even}, {odd}");
+            return sum;
+        }
+
+        /// <summary>
+        ///     Of each eight bytes the sum of their absolute differences:
+        ///     psadbw a register at a time on x86-64; elsewhere the
+        ///     differences, widened, added eight by eight.
+        /// </summary>
+        string SumAbsoluteDifferences(VectorType bytes, VectorType result, string a, string b) {
+            if (OnRegisters(bytes.Count, 16) is { } size) {
+                var name = size switch {
+                    16 => "llvm.x86.sse2.psad.bw",
+                    32 => "llvm.x86.avx2.psad.bw",
+                    _ => "llvm.x86.avx512.psad.bw.512",
+                };
+
+                return ByRegisters(bytes, bytes, result, a, b, size, name);
+            }
+
+            var (words, longs) = (new VectorType(SilType.I16, bytes.Count), new VectorType(SilType.U64, bytes.Count));
+            var (x, y, difference, wide) = (Fresh(), Fresh(), Fresh(), Fresh());
+            Line($"{x} = zext {Type(bytes)} {a} to {Type(words)}");
+            Line($"{y} = zext {Type(bytes)} {b} to {Type(words)}");
+            Line($"{difference} = sub {Type(words)} {x}, {y}");
+            var absolute = Fresh();
+            Line($"{absolute} = call {Type(words)} {Intrinsic($"llvm.abs.{Suffix(words)}", Type(words), Type(words), "i1")}({Type(words)} {difference}, i1 false)");
+            Line($"{wide} = zext {Type(words)} {absolute} to {Type(longs)}");
+            var sum = "";
+            for (var k = 0; k < 8; k++) {
+                var part = Fresh();
+                Line($"{part} = {Shuffle(longs, wide, "poison", Enumerable.Range(0, result.Count).Select(i => 8 * i + k))}");
+                if (k == 0) {
+                    sum = part;
+                    continue;
+                }
+
+                var next = Fresh();
+                Line($"{next} = add {Type(result)} {sum}, {part}");
+                sum = next;
+            }
+
+            return sum;
+        }
+
+        /// <summary>
+        ///     The size of the x86-64 registers an operation of this many bytes
+        ///     is done in, a register at a time, or null where it is not: off
+        ///     x86-64, under 16 bytes, or under what the instruction needs
+        ///     ('least' — 32 where it is not in SSE2).
+        /// </summary>
+        int? OnRegisters(int total, int least) {
+            if (module._arch != "x86_64" || total < 16) {
+                return null;
+            }
+
+            var registers = VectorBytes(suffix);
+            if (registers < least && least > 16) {
+                return null;
+            }
+
+            var size = Math.Min(registers, total);
+            return total % size == 0 ? size : null;
+        }
+
+        /// <summary>An x86 intrinsic of two operands applied a register's worth of bytes at a time, the results put side by side.</summary>
+        string ByRegisters(VectorType left, VectorType right, VectorType result, string a, string b, int bytes, string intrinsic) {
+            var leftBits = SimdBuiltins.LaneBits(left.Element);
+            var parts = left.Count * leftBits / 8 / bytes;
+            var (inLeft, inRight, outPart) = (bytes * 8 / leftBits, bytes * 8 / SimdBuiltins.LaneBits(right.Element), result.Count / parts);
+            var (leftPart, rightPart, resultPart) = (new VectorType(left.Element, inLeft), new VectorType(right.Element, inRight), new VectorType(result.Element, outPart));
+            var callee = Intrinsic(intrinsic, Type(resultPart), Type(leftPart), Type(rightPart));
+            var results = new List<string>();
+            for (var p = 0; p < parts; p++) {
+                var (x, y) = (a, b);
+                if (parts > 1) {
+                    (x, y) = (Fresh(), Fresh());
+                    Line($"{x} = {Shuffle(left, a, "poison", Enumerable.Range(p * inLeft, inLeft))}");
+                    Line($"{y} = {Shuffle(right, b, "poison", Enumerable.Range(p * inRight, inRight))}");
+                }
+
+                var r = Fresh();
+                Line($"{r} = call {Type(resultPart)} {callee}({Type(leftPart)} {x}, {Type(rightPart)} {y})");
+                results.Add(r);
+            }
+
+            // Side by side, two at a time.
+            var type = resultPart;
+            while (results.Count > 1) {
+                var joined = new List<string>();
+                for (var i = 0; i < results.Count; i += 2) {
+                    var j = Fresh();
+                    Line($"{j} = {Shuffle(type, results[i], results[i + 1], Enumerable.Range(0, type.Count * 2))}");
+                    joined.Add(j);
+                }
+
+                results = joined;
+                type = new VectorType(type.Element, type.Count * 2);
+            }
+
+            return results[0];
         }
 
         /// <summary>

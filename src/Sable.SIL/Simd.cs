@@ -78,6 +78,7 @@ public static class SimdBuiltins {
     public static bool IsPure(string name, IReadOnlyList<SilType> operands) {
         var op = Op(name);
         if (op is "splat" or "select" or "concat" or "low_half" or "high_half" or "zip_low" or "zip_high" or "unzip_even" or "unzip_odd" or "convert" or "reinterpret" or "lookup" or "mask_bits"
+            or "multiply_add_adjacent" or "sum_absolute_differences"
             || Reductions.Contains(op)) {
             return true;
         }
@@ -135,6 +136,21 @@ public static class SimdBuiltins {
             case "lookup" when operands is [VectorType { Element: var entry } table, VectorType { Element: var byWhich } indices]
                                && entry == SilType.U8 && byWhich == SilType.U8 && (table.Count & (table.Count - 1)) == 0:
                 return new([table, indices], new VectorType(SilType.U8, indices.Count));
+
+            // Each two neighbouring lanes' products added, in lanes twice as
+            // wide and half as many (x86's pmaddwd and pmaddubsw): I16 by I16
+            // to I32, its sum wrapping (only -32768 times itself, twice,
+            // overflows), or U8 by I8 to I16, its sum saturating.
+            case "multiply_add_adjacent" when operands is [VectorType { Element: var left, Count: var count } first, VectorType { Element: var right } second]
+                                              && second.Count == count && count % 2 == 0 && count >= 4
+                                              && ((left == SilType.I16 && right == SilType.I16) || (left == SilType.U8 && right == SilType.I8)):
+                return new([first, second], new VectorType(left == SilType.I16 ? SilType.I32 : SilType.I16, count / 2));
+
+            // Of each eight bytes, the sum of their absolute differences, a
+            // U64 lane each (x86's psadbw).
+            case "sum_absolute_differences" when operands is [VectorType { Element: var left, Count: var count } first, var second]
+                                                 && second == first && left == SilType.U8 && count % 8 == 0 && count >= 16:
+                return new([first, first], new VectorType(SilType.U64, count / 8));
 
             // A mask's lanes as bits, lane i's at bit i, the rest zero.
             case "mask_bits" when operands is [VectorType { Element: var maskLane } mask] && maskLane == SilType.Bool:

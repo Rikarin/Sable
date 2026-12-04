@@ -2520,12 +2520,18 @@ internal sealed class Parser {
                 case SyntaxKind.GreaterToken:
                 case SyntaxKind.GreaterGreaterToken:
                 case SyntaxKind.QuestionToken:
+                // 'Int??', an optional of an optional.
+                case SyntaxKind.QuestionQuestionToken:
                 case SyntaxKind.BangToken:
                 case SyntaxKind.AmpersandToken:
                 case SyntaxKind.PipeToken:
                 case SyntaxKind.OpenBracketToken:
                 case SyntaxKind.CloseBracketToken:
                 case SyntaxKind.DotDotToken:
+                // 'Int[>..<]'.
+                case SyntaxKind.DotDotLessToken:
+                // 'async (Int) -> Int'.
+                case SyntaxKind.AsyncKeyword:
                 case SyntaxKind.SomeKeyword:
                 case SyntaxKind.AnyKeyword:
                 case SyntaxKind.RefKeyword:

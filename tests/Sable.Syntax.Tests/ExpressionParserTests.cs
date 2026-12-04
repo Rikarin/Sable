@@ -318,6 +318,21 @@ public sealed class ExpressionParserTests {
     public void AClosuresParameterMayBeOfALength(string source) =>
         Assert.Contains("(ClosureHeader", Parse(source), StringComparison.Ordinal);
 
+    /// <summary>'??', '..&lt;' and 'async' may be in a closure parameter's type (#547).</summary>
+    [Theory]
+    [InlineData("{ (x: Int??) -> Int in\n    x ?? 0 ?? 0\n}")]
+    [InlineData("{ (xs: Int[>..<]) -> Int in xs.count }")]
+    [InlineData("{ (g: async (Int) -> Int) -> Int in 1 }")]
+    public void AClosuresParameterTypeMayHoldMoreOperators(string source) =>
+        Assert.Contains("(ClosureHeader", Parse(source), StringComparison.Ordinal);
+
+    [Theory]
+    [InlineData("{ a ?? b }")]
+    [InlineData("{ for x in xs { } }")]
+    [InlineData("{ a..<b }")]
+    public void AClosureBodyWithTheseOperatorsHasNoHeader(string source) =>
+        Assert.DoesNotContain("(ClosureHeader", Parse(source), StringComparison.Ordinal);
+
     [Theory]
     [InlineData("a < (b)")]
     [InlineData("f(a < (b), c > (d))")]

@@ -93,4 +93,25 @@ public sealed class ParserGapTests {
                 }
             }
             """).Stdout);
+
+    /// <summary>A closure's parameter type may hold '??' or '..&lt;' (#547).</summary>
+    [Fact]
+    public void AClosureHeaderMayHoldMoreOperators() =>
+        Assert.Equal(
+            "3 -1 2\n",
+            Programs.AssertAgree("""
+            module Gaps.ClosureHeader
+
+            @main
+            fn main() {
+                let f = { (x: Int??) -> Int in
+                    if let inner = x {
+                        return inner ?? 0
+                    }
+                    return -1
+                }
+                let count = { (xs: Int[>..<]) -> Int in xs.count }
+                print("\(f(3)) \(f(none)) \(count([1, 2]))")
+            }
+            """).Stdout);
 }

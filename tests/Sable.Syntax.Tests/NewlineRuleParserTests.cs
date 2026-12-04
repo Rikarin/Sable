@@ -40,6 +40,22 @@ public sealed class NewlineRuleParserTests {
     [Fact]
     public void AMinusOnTheNextLineContinues() => AssertStatements(1, "let x = a\n    - b");
 
+    [Theory]
+    [InlineData(">")]
+    [InlineData("<")]
+    [InlineData(">=")]
+    [InlineData("<=")]
+    [InlineData(">>")]
+    [InlineData("==")]
+    public void AComparisonOnTheNextLineContinues(string op) {
+        // '>' was missing from the operators that continue a line (#548).
+        var block = Block($"let c = a\n    {op} b", out var tree);
+        Assert.Empty(tree.Diagnostics);
+        Assert.Single(block.Statements);
+        var binary = Assert.Single(block.DescendantNodes().OfType<BinaryExpressionSyntax>());
+        Assert.Equal(op, binary.OperatorToken.Text);
+    }
+
     [Fact]
     public void ADotOnTheNextLineContinues() => AssertStatements(1, "let x = items\n    .filter(f)\n    .count");
 

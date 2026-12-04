@@ -78,6 +78,27 @@ public sealed class WorkspaceTests : IDisposable {
     }
 
     [Fact]
+    public async Task AChangeToADocumentNeverOpenedIsRefused() {
+        // #531: a file read from disk but not opened is held closed; an edit
+        // to it would be lost on the next reload, so it is not taken.
+        var folder = Folder("app");
+        var uri = Write(folder, "a.sb", Broken);
+
+        await using var client = new TestClient();
+        await client.InitializeAsync(folder);
+        await client.NotifyAsync("initialized", new { });
+        await client.DiagnosticsAsync(uri, static d => d.GetArrayLength() > 0);
+
+        await client.NotifyAsync("textDocument/didChange", new {
+            textDocument = new { uri, version = 2 },
+            contentChanges = new[] { new { text = "module App\n\nfn edited() {\n}\n" } }
+        });
+        var symbols = await client.RequestAsync("textDocument/documentSymbol", new { textDocument = new { uri } });
+        Assert.Equal(["broken"], symbols.EnumerateArray().Select(static s => s.GetString("name")));
+        Assert.Contains("is not open", client.Logged, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task FoldersAreAddedAndRemoved() {
         var first = Folder("first");
         var second = Folder("second");

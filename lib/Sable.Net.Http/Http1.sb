@@ -879,33 +879,19 @@ public final class Http1Reader: AsyncReader {
     /// The size of the next chunk, read off its line as bytes: none if
     /// the stream ended first. Its extensions are passed over.
     fn readChunkSize() async throws(IoError) -> Int? {
-        var searched = 0
-        while true {
-            var i = start + searched
-            while i < buffer.count {
-                if buffer[i] == 10 {
-                    let size = Http1Reader.chunkSize(buffer[start..<i])
-                    let line = start
-                    start = i + 1
-                    guard let known = size else {
-                        throw IoError.InvalidData(what: "'\(String.fromUtf8Lossy(buffer[line..<(i > line && buffer[i - 1] == 13 ? i - 1 : i)]))' is not a chunk's size")
-                    }
-
-                    return known
-                }
-
-                i += 1
-            }
-
-            searched = buffer.count - start
-            if buffer.count - start > 4096 {
-                throw IoError.InvalidData(what: "a chunk's line is longer than 4096 bytes")
-            }
-
-            if !(try await fill()) {
-                return none
-            }
+        guard let lf = try await lineFeed(limit: 4096) else {
+            return none
         }
+
+        let end = lineEnd(lf)
+        let size = Http1Reader.chunkSize(buffer[start..<end])
+        let line = start
+        start = lf + 1
+        guard let known = size else {
+            throw IoError.InvalidData(what: "'\(String.fromUtf8Lossy(buffer[line..<end]))' is not a chunk's size")
+        }
+
+        return known
     }
 
     /// A chunk's size, of hexadecimal digits with blanks around them, up
@@ -954,19 +940,36 @@ public final class Http1Reader: AsyncReader {
     /// A line up to its LF, without its line end: none if the stream ended
     /// first.
     fn readLine(limit: Int) async throws(IoError) -> String? {
+        guard let lf = try await lineFeed(limit: limit) else {
+            return none
+        }
+
+        let line = String.fromUtf8Lossy(buffer[start..<lineEnd(lf)])
+        start = lf + 1
+        return line
+    }
+
+    /// How long the next line is, without its line end, passed over
+    /// without being made text: none if the stream ended first.
+    fn skipLine(limit: Int) async throws(IoError) -> Int? {
+        guard let lf = try await lineFeed(limit: limit) else {
+            return none
+        }
+
+        let count = lineEnd(lf) - start
+        start = lf + 1
+        return count
+    }
+
+    /// Where the next line's LF is in the buffer, read until it comes:
+    /// none if the stream ended first.
+    fn lineFeed(limit: Int) async throws(IoError) -> Int? {
         var searched = 0
         while true {
             var i = start + searched
             while i < buffer.count {
                 if buffer[i] == 10 {
-                    var end = i
-                    if end > start && buffer[end - 1] == 13 {
-                        end -= 1
-                    }
-
-                    let line = String.fromUtf8Lossy(buffer[start..<end])
-                    start = i + 1
-                    return line
+                    return i
                 }
 
                 i += 1
@@ -981,6 +984,11 @@ public final class Http1Reader: AsyncReader {
                 return none
             }
         }
+    }
+
+    /// Where the line of the LF ends: before its CR if it has one.
+    fn lineEnd(_ lf: Int) -> Int {
+        return lf > start && buffer[lf - 1] == 13 ? lf - 1 : lf
     }
 }
 
@@ -1109,11 +1117,11 @@ final class Http1BodyStream: AsyncReader {
 
         if remaining == 0 {
             // The CRLF after a chunk's data.
-            guard let end = try await reader.readLine(limit: 2) else {
+            guard let count = try await reader.skipLine(limit: 2) else {
                 throw IoError.UnexpectedEof
             }
 
-            if !end.isEmpty {
+            if count != 0 {
                 throw IoError.InvalidData(what: "a chunk is longer than its size")
             }
         }

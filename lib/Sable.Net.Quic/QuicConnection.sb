@@ -510,29 +510,50 @@ public final class QuicConnection {
         // The datagrams the engine has to send, one after another, and the
         // size of each: the task's own, kept from one turn to the next, so
         // that sending allocates nothing. (Handed out of the lock, a field's
-        // would be shared when it is next emptied, and copied.)
+        // would be shared when it is next emptied, and copied.) They are
+        // sent as many at a time as one call of the system's sends takes,
+        // and the turn goes on sending while the engine has more: a
+        // window's worth at once would grow the buffer to the window, for
+        // each connection anew.
         var outgoing: U8[>..] = []
         var sizes: Int[>..] = []
         // The buffers whose datagrams were taken, to be handed back.
         var spent: U8[>..][>..] = []
         while true {
             let now = Instant.now()
-            outgoing.removeAll(keepingCapacity: true)
-            sizes.removeAll(keepingCapacity: true)
-            let (address, deadline, closed, ecn) = shared.withLock { (state: inout QuicShared) -> (SocketAddress, Instant?, Bool, EcnCodepoint) in
-                while let size = state.engine.poll(now: now, appendingTo: &outgoing) {
-                    sizes.append(size)
+            var deadline: Instant? = none
+            var closed = false
+            var more = true
+            while more {
+                outgoing.removeAll(keepingCapacity: true)
+                sizes.removeAll(keepingCapacity: true)
+                let (address, next, ended, ecn) = shared.withLock { (state: inout QuicShared) -> (SocketAddress, Instant?, Bool, EcnCodepoint) in
+                    while sizes.count < QuicConnection.sendBatch {
+                        guard let size = state.engine.poll(now: now, appendingTo: &outgoing) else {
+                            break
+                        }
+
+                        sizes.append(size)
+                    }
+
+                    state.wake()
+
+                    return (state.engine.remoteAddress, state.engine.nextTimeout, state.engine.isClosed, state.engine.ecnCodepoint)
                 }
 
-                state.wake()
-                return (state.engine.remoteAddress, state.engine.nextTimeout, state.engine.isClosed, state.engine.ecnCodepoint)
-            }
+                deadline = next
+                closed = ended
+                more = sizes.count == QuicConnection.sendBatch
+                if sizes.isEmpty {
+                    break
+                }
 
-            if !sizes.isEmpty && !mark(ecn) {
-                shared.withLock { $0.engine.ecnUnavailable() }
-            }
+                if !mark(ecn) {
+                    shared.withLock { $0.engine.ecnUnavailable() }
+                }
 
-            await send(outgoing[0..<outgoing.count], sizes[0..<sizes.count], to: address)
+                await send(outgoing[0..<outgoing.count], sizes[0..<sizes.count], to: address)
+            }
 
             if let listener = listener {
                 listener.update(self)
@@ -578,6 +599,15 @@ public final class QuicConnection {
             }
         }
     }
+
+    /// The most datagrams polled and sent at a time: two of sendmmsg's
+    /// calls, or of GSO's buffers (64 each). Fewer leave more of a window
+    /// to go out in more sends, each with its own waits; more let more go
+    /// out before the peer's ACKs are taken, and hold more memory while
+    /// they do (bulk's 4 MiB: 64 a time, 0.9 MB allocated and 7.6k objects;
+    /// 128, 1.2 MB and 6.7k; 256, 1.9 MB and 6.3k; all of it, 1.9-3.1 MB
+    /// and 6.9k).
+    static let sendBatch: Int = 128
 
     /// A datagram taken by the engine, its buffer kept to be handed back if
     /// it is one of those kept.

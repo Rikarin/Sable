@@ -17,7 +17,7 @@ struct PlainPacket {
     let numberLength: Int
     let number: Int
     var payloadCount: Int
-    let frames: SentFrame[>..]
+    let frames: SentFrames
     let isAckEliciting: Bool
 
     /// Whether it is a 0-RTT packet, under the keys of early data.
@@ -175,7 +175,7 @@ extension QuicEngine {
         let inFlight = packet.isAckEliciting || padded
         spaces[packet.space].nextPacketNumber += 1
         if packet.isAckEliciting || inFlight {
-            spaces[packet.space].sent.append(SentPacket(number: packet.number, time: now, size: size, isAckEliciting: packet.isAckEliciting, isInFlight: inFlight, frames: packet.frames, isEcnMarked: ecnCodepoint == .Ect0, isEarly: packet.isEarly))
+            spaces[packet.space].sent.append(SentPacket(number: packet.number, time: now, size: size, frames: packet.frames, isAckEliciting: packet.isAckEliciting, isInFlight: inFlight, isEcnMarked: ecnCodepoint == .Ect0, isEarly: packet.isEarly))
         }
 
         if packet.isAckEliciting {
@@ -188,7 +188,7 @@ extension QuicEngine {
 
         packetsSent += 1
         if let trace = qlog {
-            trace.event(now, "transport:packet_sent", "{\"header\":\(QuicQlogTrace.header(packet.space, early: packet.isEarly, packet.number)),\"raw\":{\"length\":\(size)},\"frames\":\(QuicQlogTrace.frames(packet.frames))}")
+            trace.event(now, "transport:packet_sent", "{\"header\":\(QuicQlogTrace.header(packet.space, early: packet.isEarly, packet.number)),\"raw\":{\"length\":\(size)},\"frames\":\(QuicQlogTrace.frames(packet.frames.toArray()))}")
         }
 
         if packet.space == 2 && !packet.isEarly {
@@ -275,8 +275,7 @@ extension QuicEngine {
         }
 
         let payloadStart = datagram.count
-        var frames = spareFrames.isEmpty ? SentFrame[>..]() : spareFrames.removeLast()
-        frames.removeAll(keepingCapacity: true)
+        var frames = SentFrames()
         var eliciting = false
         if spaces[index].ackPending && !early && (ackDue || wantsToSend || isProbe) {
             let before = datagram.count
@@ -359,7 +358,7 @@ extension QuicEngine {
 
     /// The frames of the space put in the payload, as many as fit in so
     /// many more bytes: whether any elicits an ACK.
-    mutating fn fill(_ index: Int, _ payload: inout U8[>..], _ frames: inout SentFrame[>..], left room: Int, _ now: Instant) -> Bool {
+    mutating fn fill(_ index: Int, _ payload: inout U8[>..], _ frames: inout SentFrames, left room: Int, _ now: Instant) -> Bool {
         let limit = payload.count + room
         var eliciting = false
         // CRYPTO first: the handshake comes before all else.
@@ -476,7 +475,7 @@ extension QuicEngine {
 
     /// RESET_STREAM, STOP_SENDING and MAX_STREAM_DATA of the streams that
     /// owe them.
-    mutating fn fillStreamControl(_ payload: inout U8[>..], _ frames: inout SentFrame[>..], _ limit: Int) -> Bool {
+    mutating fn fillStreamControl(_ payload: inout U8[>..], _ frames: inout SentFrames, _ limit: Int) -> Bool {
         var owing: Int[>..] = []
         for (id, stream) in streams {
             if stream.resetPending || stream.stopSendingPending || stream.receiveLimitPending {
@@ -520,7 +519,7 @@ extension QuicEngine {
 
     /// STREAM frames of the streams with data to send, those of the highest
     /// priority first, and of the lowest number among them.
-    mutating fn fillStreams(_ payload: inout U8[>..], _ frames: inout SentFrame[>..], _ limit: Int) -> Bool {
+    mutating fn fillStreams(_ payload: inout U8[>..], _ frames: inout SentFrames, _ limit: Int) -> Bool {
         var ready = readyStreams
         readyStreams = []
         ready.removeAll(keepingCapacity: true)
@@ -562,7 +561,7 @@ extension QuicEngine {
 
                 QuicFrame.appendStreamHead(&payload, id, offset, count, fin)
                 stream.send!.append(at: offset, count: count, to: &payload)
-                frames.append(SentFrame.Stream(id, offset, count, fin))
+                frames.append(SentFrame.Stream(id, offset, I32(count), fin))
                 let end = offset + count
                 if end > stream.sentHighest {
                     sentTotal += end - stream.sentHighest
@@ -609,7 +608,7 @@ extension QuicEngine {
             }
 
             let payloadCount = QuicEngine.endPayload(&datagram, start + headerCount, 4)
-            packets.append(PlainPacket(space: index, start: start, headerCount: headerCount, lengthAt: lengthAt, numberLength: 4, number: number, payloadCount: payloadCount, frames: [], isAckEliciting: false, isEarly: false))
+            packets.append(PlainPacket(space: index, start: start, headerCount: headerCount, lengthAt: lengthAt, numberLength: 4, number: number, payloadCount: payloadCount, frames: SentFrames(), isAckEliciting: false, isEarly: false))
         }
 
         if packets.isEmpty {

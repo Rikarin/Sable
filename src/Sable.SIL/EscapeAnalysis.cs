@@ -71,8 +71,10 @@ public sealed class PromoteToStack : ISilPass {
                         promoted.Add((made, holders));
                         break;
 
-                    // An array literal: its header and its elements together.
-                    case BuiltinInst { Name: "array_literal", Type: ArrayType } literal when !SilBuiltins.IsConstantArray(literal) && Promotable(literal, inLoop, uses, summaries, Dominators, out var holders):
+                    // An array literal: its header and its elements together. A
+                    // slice of it is followed as a copy is: a counted reference
+                    // to the header in the frame, which may not outlive it.
+                    case BuiltinInst { Name: "array_literal", Type: ArrayType } literal when !SilBuiltins.IsConstantArray(literal) && Promotable(literal, inLoop, uses, summaries, Dominators, out var holders, followViews: true):
                         literal.Rename("array_literal_stack");
                         promoted.Add((literal, holders));
                         break;
@@ -98,7 +100,7 @@ public sealed class PromoteToStack : ISilPass {
         var holders = new HashSet<SilValue>();
         var only = new HashSet<SilValue>();
         foreach (var (made, held) in promoted) {
-            if (!held.Any(static h => h is CopyValueInst or LoadInst { Kind: LoadKind.Copy })) {
+            if (!held.Any(static h => h is CopyValueInst or LoadInst { Kind: LoadKind.Copy } || IsView(h))) {
                 only.Add(made);
                 holders.UnionWith(held);
             }
@@ -147,6 +149,9 @@ public sealed class PromoteToStack : ISilPass {
         }
     }
 
+    /// <summary>A slice of what it is made of: a reference to its buffer, counted apart from it.</summary>
+    static bool IsView(SilValue value) => value is BuiltinInst { Name: "slice_of" or "slice_of_borrowed" or "array_slice" or "slice_reinterpret" };
+
     /// <summary>
     ///     The empty array stored over a slot's (a loop's array let go as the
     ///     loop ends): no buffer, nothing counted, so the slot still holds
@@ -161,10 +166,11 @@ public sealed class PromoteToStack : ISilPass {
         Uses uses,
         Dictionary<string, bool[]> summaries,
         Func<Dictionary<SilBlock, HashSet<SilBlock>>> dominators,
-        out HashSet<SilValue> holders
+        out HashSet<SilValue> holders,
+        bool followViews = false
     ) {
         holders = [];
-        return !Escapes(made, uses, summaries, holders) && (!inLoop || GoneBeforeItComesRound(made, holders, uses, dominators()));
+        return !Escapes(made, uses, summaries, holders, followViews) && (!inLoop || GoneBeforeItComesRound(made, holders, uses, dominators()));
     }
 
     /// <summary>

@@ -787,6 +787,88 @@ public sealed class StackPromotionTests {
     }
 
     /// <summary>
+    ///     An array literal sliced, the slice going nowhere, is made in the
+    ///     frame (#188): the slice is a counted reference to its header there,
+    ///     so its destroys stay counted, and a write through the slice copies
+    ///     the run first. One appended to a counted number of times, none in
+    ///     a loop, has room for them in the frame and appends there; one
+    ///     appended to in a loop grows onto the heap as before.
+    /// </summary>
+    [Fact]
+    public void ASlicedOrBoundedlyGrownArrayLiteralStaysInTheFrame() {
+        var source = Program(
+            """
+            @inline(never)
+            fn sliced(_ s: String) -> Int {
+                let d: String[>..] = [s, s + "!", "c", "dd"]
+                let part = d[1..<3]
+                return part.count + part[0].count + part[1].count
+            }
+
+            @inline(never)
+            fn replaced(_ s: String) -> Int {
+                var d: String[>..] = [s, s + "?", "e"]
+                let part = d[1..<3]
+                d = [s + s]
+                return part[0].count + d[0].count
+            }
+
+            @inline(never)
+            fn writtenThrough(_ i: Int) -> Int {
+                let d: Int[>..] = [i, 2, 3, 4]
+                var part = d[1..<3]
+                part[0] = 9
+                return part[0] + d[1]
+            }
+
+            @inline(never)
+            fn grown(_ s: String, _ more: Bool) -> Int {
+                var c: String[>..] = [s, "b"]
+                c.append(s + "c")
+                if more {
+                    c.append("d")
+                }
+                return c.count * 10 + c[2].count
+            }
+
+            @inline(never)
+            fn grownInALoop(_ n: Int) -> Int {
+                var c: Int[>..] = [n, 2]
+                for i in 0..<n {
+                    c.append(i)
+                }
+                return c.count + c[c.count - 1]
+            }
+            """,
+            """
+                print(sliced("ab"))
+                print(replaced("xy"))
+                print(writtenThrough(5))
+                print(grown("a", false))
+                print(grown("bb", true))
+                print(grownInALoop(5))
+            """
+        );
+        var run = AssertAgree(source);
+        Assert.Equal("6\n7\n11\n32\n43\n11\n", run.Stdout);
+
+        var ir = Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).LlvmIr!;
+        string Body(string function) {
+            var start = ir.LastIndexOf("define", ir.IndexOf($"@\"sable.Test.{function}\"(", StringComparison.Ordinal), StringComparison.Ordinal);
+            return ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+        }
+
+        foreach (var function in new[] { "sliced", "replaced", "writtenThrough" }) {
+            Assert.Contains("@sable_stack_array(", Body(function), StringComparison.Ordinal);
+            Assert.DoesNotContain("@sable_destroy_uncounted(", Body(function), StringComparison.Ordinal);
+        }
+
+        Assert.Contains("[4 x ", Body("grown"), StringComparison.Ordinal);
+        Assert.Contains("store i64 4, ptr", Body("grown"), StringComparison.Ordinal);
+        Assert.Contains("{ [48 x i8], [2 x i64] }", Body("grownInALoop"), StringComparison.Ordinal);
+    }
+
+    /// <summary>
     ///     A local function captures a 'let' that has its value where the
     ///     function is declared by value, as a closure does, with no box
     ///     (#188); its context, made each turn, is then in the frame.

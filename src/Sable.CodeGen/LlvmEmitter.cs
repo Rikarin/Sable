@@ -7541,11 +7541,22 @@ public sealed partial class LlvmEmitter {
 
                 // An array literal that does not escape its frame: made there,
                 // header and elements, each element stored where it goes.
+                // Room is left for the appends it is proved to have
+                // (StackHeaders.Room): its capacity is theirs too, so that
+                // they append where it is and nothing moves to the heap.
                 case "array_literal_stack" when !Held(((ArrayType)builtin.Type).Element): {
                     var arrayType = (ArrayType)builtin.Type;
-                    var layout = $"{{ [48 x i8], [{operands.Length} x {Type(arrayType.Element)}] }}";
+                    var room = StackHeaders.Room(builtin, Size(arrayType.Element));
+                    var layout = $"{{ [48 x i8], [{operands.Length + room} x {Type(arrayType.Element)}] }}";
                     var memory = Scratch(layout, HeapAlign);
-                    Line($"{Result()} = call ptr @sable_stack_array(ptr {memory}, ptr {module.ArrayMetadata(arrayType)}, i64 {operands.Length})");
+                    var made = Result();
+                    Line($"{made} = call ptr @sable_stack_array(ptr {memory}, ptr {module.ArrayMetadata(arrayType)}, i64 {operands.Length})");
+                    if (room > 0) {
+                        var capacity = Fresh();
+                        Line($"{capacity} = getelementptr inbounds %SableArrayHeader, ptr {made}, i32 0, i32 2");
+                        Line($"store i64 {operands.Length + room}, ptr {capacity}, !tbaa {TbaaHeader}");
+                    }
+
                     for (var i = 0; i < operands.Length; i++) {
                         var element = Fresh();
                         Line($"{element} = getelementptr inbounds {layout}, ptr {memory}, i32 0, i32 1, i64 {i}");

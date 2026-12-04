@@ -115,6 +115,59 @@ public static class StackHeaders {
     }
 
     /// <summary>
+    ///     How many elements past its own an array literal in the frame,
+    ///     which keeps its header, is given room for: one for each append to
+    ///     a slot it is stored in, when none of them is in a loop and so they
+    ///     are counted, within <paramref name="bytes" /> in all. Grown so, it
+    ///     appends where it is, with no call and nothing moved to the heap;
+    ///     grown past them, the runtime moves its elements as before.
+    /// </summary>
+    public static int Room(BuiltinInst literal, int elementSize, int bytes = 256) {
+        if (literal.Block?.Function is not { } function || elementSize <= 0) {
+            return 0;
+        }
+
+        var uses = new Uses(function);
+        var appends = 0;
+        foreach (var user in uses.Of(literal)) {
+            if (user is not StoreInst { Address: AllocStackInst slot } store || !ReferenceEquals(store.Value, literal)) {
+                continue;
+            }
+
+            foreach (var use in uses.Of(slot)) {
+                if (use is BuiltinInst { Name: "array_append" } append && ReferenceEquals(append.Operands[0], slot)) {
+                    if (Cycles(append.Block)) {
+                        return 0;
+                    }
+
+                    appends++;
+                }
+            }
+        }
+
+        return appends * elementSize <= bytes ? appends : 0;
+    }
+
+    /// <summary>Whether a block can be reached again from itself.</summary>
+    static bool Cycles(SilBlock block) {
+        var seen = new HashSet<SilBlock>();
+        var pending = new Stack<SilBlock>(block.Successors);
+        while (pending.TryPop(out var next)) {
+            if (next == block) {
+                return true;
+            }
+
+            if (seen.Add(next)) {
+                foreach (var successor in next.Successors) {
+                    pending.Push(successor);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     ///     The array literals a function makes in its frame with no header:
     ///     its elements alone, the count a constant. An array's header — its
     ///     metadata, count, capacity, the address of its elements, and the

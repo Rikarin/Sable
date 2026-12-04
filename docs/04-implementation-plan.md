@@ -862,9 +862,17 @@ elements' address stored inline, with no call to the runtime and no
 destroy of the header. One appended to, sliced, changed while a loop goes
 over it, handed to the runtime or to a callee that may keep or grow it, of
 elements of a size known only at run time, or built with debug
-information keeps the runtime's header: it is the array's growing state,
-which the runtime's append reads and writes, and a literal's capacity is
-its count, so growing it moves the elements to the heap anyway. An
+information keeps the runtime's header. Appended to, its count is no
+longer the literal's but state the inline append and every read find in
+the header (its count, capacity and elements' address), and the runtime's
+growth rewrites; so it is given room in the frame for each append to its
+slot when none is in a loop (`StackHeaders.Room`), its capacity theirs
+too, and appends there, inline, nothing moved to the heap. Sliced, it is
+made in the frame when no slice outlives the function (a slice followed
+as a copy is): a slice is a counted reference to the header, through
+which it reads the elements' address, so its destroys stay counted and a
+write through the slice copies the run first; before, a slice kept the
+literal on the heap. An
 inline block that nothing copies, kept in a slot destroyed uncounted, is
 its only reference all its life, in the frame or on the heap once it
 outgrew it, and never immortal: each write reaches its bytes with no test
@@ -1681,7 +1689,8 @@ releases is not a `let` the loop borrows (the general case of docs/02
 than copying it out and back (words' remaining 400,000); the header of an
 array in the frame that is grown, sliced or lent to the runtime, which the
 runtime's operations on it read (one lent to a callee that only reads it,
-and an inline block in the frame, are made with no call, §3.7); a copy of an upcast of an object made
+and an inline block in the frame, are made with no call; one sliced is in
+the frame and one grown a counted number of times grows there, §3.7); a copy of an upcast of an object made
 in the function (shapes' boxes); and devirtualising a speculative call by
 profile rather than by class shape.
 

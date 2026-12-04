@@ -186,6 +186,7 @@ public enum ErrorCode {
     ERR_ConvenienceMustDelegate = 3141,
     ERR_EnumCaseValue = 3142,
     ERR_MissingSuperInit = 3143,
+    ERR_UnionStoredProperty = 3144,
     ERR_OpenExistentialInUnion = 3150,
     ERR_ConstGenericPredicate = 3160,
     ERR_CircularConstraint = 3170,

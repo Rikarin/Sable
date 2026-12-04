@@ -797,7 +797,9 @@ public union Tree<T> {
 ```
 
 Unions may have methods, computed properties, static members, and protocol
-conformances, exactly like structs.
+conformances, exactly like structs, but no stored properties (S3144): a
+union's value is a case and its payload, and there is nowhere beside them to
+keep a field.
 
 ---
 

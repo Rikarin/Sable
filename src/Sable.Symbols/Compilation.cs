@@ -1284,6 +1284,19 @@ public sealed partial class Compilation {
         }
 
         var keptInField = field.IsComputed && declaration.Accessors is { } accessorList && accessorList.Accessors.Any(SaysField);
+
+        // A union's value is one of its cases and that case's payload
+        // (SYNTAX.md §9): there is nowhere to keep a field beside them. A
+        // lazy one has had its S3113 (DeclareLazy).
+        if (container is NamedTypeSymbol { TypeKind: TypeKind.Union } && !field.IsStatic && !declaration.Modifiers.Any(SyntaxKind.LazyKeyword) && (!field.IsComputed || keptInField)) {
+            ReportDeclaration(
+                ErrorCode.ERR_UnionStoredProperty,
+                binding.Identifier.Span,
+                keptInField
+                    ? $"'{name}' keeps its value in 'field', which is storage, and a union has no stored properties: only its cases' payloads"
+                    : $"'{name}' is stored, and a union has no stored properties: only its cases' payloads; make it computed or static"
+            );
+        }
         if (keptInField && container is ExtensionSymbol) {
             ReportDeclaration(
                 ErrorCode.ERR_ExtensionStoredProperty,

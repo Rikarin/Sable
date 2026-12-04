@@ -182,4 +182,28 @@ public sealed class ParserGapTests {
             """).Stdout
         );
     }
+
+    /// <summary>
+    ///     'convenience', 'unchecked', 'associatedtype' and 'comptime' may
+    ///     name a value and be read in an expression (#544).
+    /// </summary>
+    [Fact]
+    public void AContextualKeywordIsAName() =>
+        Assert.Equal(
+            "2 3 4 5\n",
+            Programs.AssertAgree("""
+            module Gaps.Words
+
+            fn id(_ x: Int) -> Int => x
+
+            @main
+            fn main() {
+                let convenience = 1
+                let unchecked = 2
+                let associatedtype = 3
+                var comptime = 3
+                comptime = comptime + 1
+                print("\(convenience + 1) \(id(unchecked) + 1) \(associatedtype + 1) \(comptime + 1)")
+            }
+            """).Stdout);
 }

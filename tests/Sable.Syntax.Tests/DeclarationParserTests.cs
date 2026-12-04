@@ -19,6 +19,21 @@ public sealed class DeclarationParserTests {
         Assert.Equal(["open", "any"], function.Parameters.Parameters.Select(static p => p.Identifier.Text));
     }
 
+    // #544: a contextual keyword declared as a name is read as one, and
+    // 'comptime { }' among declarations is still a block.
+    [Fact]
+    public void AContextualKeywordDeclaredAsANameIsReadAsOne() {
+        var function = ParseMember<FunctionDeclarationSyntax>(
+            "fn f(_ comptime: Int) -> Int {\n    let convenience = comptime + 1\n    let unchecked = convenience + 0\n    return g(unchecked, associatedtype)\n}"
+        );
+        Assert.Equal(["comptime"], function.Parameters.Parameters.Select(static p => p.Identifier.Text));
+        Assert.Equal(
+            ["comptime", "convenience", "g", "unchecked", "associatedtype"],
+            function.DescendantNodes().OfType<IdentifierNameSyntax>().Select(static n => n.Identifier.Text)
+        );
+        ParseMember<ComptimeDeclarationSyntax>("comptime {\n    check()\n}");
+    }
+
     [Fact]
     public void ASetterThatNamesItsParameterIsStillOne() {
         var unit = Parse("struct S {\n    var x: Int {\n        get { 0 }\n        set(value) { }\n    }\n}");

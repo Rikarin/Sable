@@ -2394,8 +2394,21 @@ internal sealed class Parser {
     ///     wanted the word is a name: an accessor's (<c>set(0)</c> calls a
     ///     method), <c>open</c> and <c>any</c>.
     /// </summary>
+    /// <summary>
+    ///     A contextual keyword that begins no expression, so is a name where
+    ///     an expression is wanted: <c>set(0)</c>, <c>convenience + 1</c>.
+    ///     <c>unchecked</c> is a keyword only after an operand
+    ///     (<c>x unchecked as T</c>), and <c>comptime</c> only before the
+    ///     brace of a statement or declaration.
+    /// </summary>
     static bool IsSoftKeyword(SyntaxKind kind) =>
-        IsAccessorKeyword(kind) || kind is SyntaxKind.OpenKeyword or SyntaxKind.AnyKeyword;
+        IsAccessorKeyword(kind)
+        || kind is SyntaxKind.OpenKeyword
+            or SyntaxKind.AnyKeyword
+            or SyntaxKind.ConvenienceKeyword
+            or SyntaxKind.AssociatedtypeKeyword
+            or SyntaxKind.UncheckedKeyword
+            or SyntaxKind.ComptimeKeyword;
 
     /// <summary>
     ///     True for a closure capture list: <c>[weak self] { ... }</c>.
@@ -3233,7 +3246,8 @@ internal sealed class Parser {
             case SyntaxKind.UnsafeKeyword:
                 return new UnsafeStatementGreen(EatToken(), ParseBlock());
 
-            case SyntaxKind.ComptimeKeyword:
+            // Otherwise 'comptime' is a name: 'comptime + 1'.
+            case SyntaxKind.ComptimeKeyword when Peek(1).Kind == SyntaxKind.OpenBraceToken:
                 return new ComptimeStatementGreen(EatToken(), ParseBlock());
 
             case SyntaxKind.ReturnKeyword: {

@@ -32,6 +32,34 @@ public sealed class StatementParserTests {
     public void AWordThatBeginsNoExpressionIsAName(string source, string expected) =>
         Assert.Equal(expected, Parse(source));
 
+    // #544: so are 'convenience', 'associatedtype', 'unchecked', and
+    // 'comptime' where no brace follows it.
+    [Theory]
+    [InlineData("convenience")]
+    [InlineData("associatedtype")]
+    [InlineData("unchecked")]
+    [InlineData("comptime")]
+    public void AContextualKeywordIsANameInAnExpression(string word) {
+        Assert.Equal(
+            $"(LocalDeclarationStatement let (VariableDeclarator (BindingPattern n) (EqualsValueClause = (Binary (IdentifierName {word}) + (Literal 1)))))",
+            Parse($"let n = {word} + 1")
+        );
+        Assert.Equal(
+            $"(ExpressionStatement (Invocation (IdentifierName f) (ArgumentList (Argument (IdentifierName {word})))))",
+            Parse($"f({word})")
+        );
+        Assert.Equal(
+            $"(ExpressionStatement (Assignment (IdentifierName {word}) = (Literal 2)))",
+            Parse($"{word} = 2")
+        );
+    }
+
+    [Fact]
+    public void ComptimeBeforeABraceIsStillABlock() {
+        Assert.StartsWith("(ComptimeStatement comptime (Block", Parse("comptime { let x = 1 }"), StringComparison.Ordinal);
+        Assert.Contains("(Cast (IdentifierName x) unchecked as", Parse("let y = x unchecked as U8"), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ParsesLocalBinding() =>
         Assert.Equal(

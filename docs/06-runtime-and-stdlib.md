@@ -3097,27 +3097,34 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   "traced" samples every server span, batched as the SDK does, with both
   its metrics; "unsampled" is the same SDK sampling none, as
   OTEL_TRACES_SAMPLER_ARG=0): on Windows, wall-clock medians of three
-  launches, 36.6 ms off, 40.3 ms unsampled and 45.3 ms traced; 5 and 16
+  launches, 36.6 ms off, 40.3 ms unsampled and 45.3 ms traced; 4 and 15
   more allocations a request. Of unsampled's 10 %, the metrics are about
   4 % (two series of the thread's, found without hashing, and two
   atomics; a series handle, `Counter.series`, `UpDownCounter.series`,
   `Histogram.series`, records with no attributes looked up), the span about
-  4 % (its sampling, about 110 ns and 7 retains: the listeners' lock, ids
-  and the sampler; and the task-local that makes it current, about 70 ns
-  and 2 allocations) and the rest the handler called through the
-  telemetry. A request of no `traceparent`, `tracestate` or `baggage`
-  header, under W3C's propagator, has nothing extracted. .NET's port
-  (Kestrel, an `ActivityListener` and a `MeterListener`) takes 344 ms of
-  processor time off and 406 ms unsampled (18 %). A span no listener
-  samples is given no attributes (none is worked out: no sampler is shown
-  them), its ids are drawn from a generator of the thread seeded from the
-  system, and the server adds nothing to it once it is known not to
-  record; the request's clock is read only where metrics are collected.
-  Off, a request pays one load of each of two flags.
+  4 % and the rest the handler called through the telemetry. An unsampled
+  span is deciding and being current: its sampling reads the listeners
+  published for readers with one acquiring load, no lock and no count
+  (about 110 cycles, nothing allocated, through a parent-based sampler's
+  `any Sampler` with no retain), and the task-local that makes it current
+  is one object, the span in its one field, which the binding holds and
+  reads where the field is (`Runtime.pushTaskLocal(_:keeping:)`: no
+  closure, nothing native and nothing run as it ends). A request of no
+  `traceparent`, `tracestate` or `baggage` header, under W3C's propagator,
+  has nothing extracted. .NET's port (Kestrel, an `ActivityListener` and a
+  `MeterListener`) takes 344 ms of processor time off and 406 ms unsampled
+  (18 %). A span no listener samples is given no attributes (none is
+  worked out: no sampler is shown them), its ids are drawn from a
+  generator of the thread seeded from the system, and the server adds
+  nothing to it once it is known not to record; the request's clock is
+  read only where metrics are collected. Off, a request pays one load of
+  each of two flags.
 - **Not yet:** #249's target of an unsampled server within 3 % of an
-  uninstrumented one: it is about 10 % on this benchmark, most of it the
-  span's sampling and the task-local that makes it current, which the
-  measurement of an unsampled span includes.
+  uninstrumented one: it was about 10 % on this benchmark before the
+  sampling and the binding were made cheap, and has not been measured
+  since on a quiet machine. An unsampled span is a value with no state
+  (its context alone, its trace id its parent's): what it still costs a
+  request is the binding's one object, its ids and its sampling.
 
 #### Compliance
 

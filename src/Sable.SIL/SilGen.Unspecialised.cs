@@ -3562,9 +3562,9 @@ public sealed partial class SilGen {
 
         /// <summary>
         ///     In a bridged function, what arrived as a type parameter's value
-        ///     is seen as the type it is: a parameter, or a <c>self</c> only
-        ///     read, copied out of the caller's storage into a slot of its own;
-        ///     a <c>self</c> to change, changed where the caller has it.
+        ///     is seen as the type it is: a parameter, copied out of the
+        ///     caller's storage into a slot of its own; a <c>self</c>, read or
+        ///     changed where the caller has it.
         /// </summary>
         void BridgeArguments() {
             if (Bridged is null) {
@@ -3575,9 +3575,11 @@ public sealed partial class SilGen {
                 if (given.Type is AddressType) {
                     _selfAddress = Emit(new BuiltinInst("opaque_cast", SilType.Address(self), given));
                 } else {
-                    var slot = NewSlot(self, "self");
-                    Emit(new StoreInst(Emit(new LoadInst(Emit(new BuiltinInst("opaque_address", SilType.Address(self), given)))), slot, StoreKind.Init));
-                    _selfAddress = slot;
+                    // A 'self' only read is read where the caller has it (an
+                    // existential's box, borrowed for the call): not copied
+                    // into a slot, each of its references retained, to be
+                    // destroyed again as the witness returns.
+                    _selfAddress = Emit(new BuiltinInst("opaque_address", SilType.Address(self), given));
                 }
             }
 

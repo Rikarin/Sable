@@ -80,6 +80,30 @@ public sealed partial class SilInterpreter {
         return at;
     }
 
+    /// <summary>
+    ///     A block holding a value it does not own, as a field does: its
+    ///     address, for a place that has none of its own here. Freed, it
+    ///     lets go of nothing.
+    /// </summary>
+    long Mirror(SilType type, object? value) {
+        var element = Concrete(type);
+        var at = (_rawNext + 15) / 16 * 16;
+        var size = Math.Max(TypeLayout.Stride(element), 1);
+        _rawNext = at + size + 16;
+        var block = new RawBlock(at, size);
+        _rawBlocks.Add(at, block);
+        if (value is not null) {
+            if (Encode(element, value) is { } bytes) {
+                bytes.CopyTo(block.Bytes, 0);
+                Array.Fill(block.Written, true, 0, bytes.Length);
+            } else {
+                block.Values[0] = (element, value);
+            }
+        }
+
+        return at;
+    }
+
     void EndLoan() {
         if (!_loans.TryPop(out var loan) || loan.Block is not { } block) {
             return;

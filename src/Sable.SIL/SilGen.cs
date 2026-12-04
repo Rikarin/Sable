@@ -5719,6 +5719,17 @@ public sealed partial class SilGen {
         ///     <c>self</c>, or a field of one, as it is; anything else evaluated
         ///     and held as a temporary, to be <see cref="End" />ed after the use.
         /// </summary>
+        /// <summary>
+        ///     Whether the function's <c>self</c>, where it is at an address,
+        ///     stays as it is while the function runs: a method that does not
+        ///     change it, and no initialiser.
+        /// </summary>
+        bool SelfIsUnchanging => symbol is { IsMutating: false } && symbol.FunctionKind != FunctionKind.Initializer;
+
+        /// <summary>The self at the address, lent: borrowed until the statement ends, or loaded if trivial.</summary>
+        SilValue LendSelf(SilValue address) =>
+            address.Type is AddressType { Pointee.IsTrivial: true } ? Emit(new LoadInst(address, LoadKind.Trivial)) : Hold(Emit(new LoadBorrowInst(address)));
+
         SilValue? Borrow(BoundExpression expression) {
             if (_evaluated.Count > 0 && _evaluated.TryGetValue(expression, out var once)) {
                 return once.Type.IsTrivial ? once : Hold(Emit(new CopyValueInst(once)));
@@ -5817,6 +5828,11 @@ public sealed partial class SilGen {
 
                 case BoundSelfAccess when _selfValue is not null:
                     return _selfValue;
+
+                // One at an address that nothing here can change (a witness's,
+                // read where its caller has it): lent where it is, not copied.
+                case BoundSelfAccess when _selfAddress is { } selfAt && SelfIsUnchanging:
+                    return LendSelf(selfAt);
 
                 // 'super': this object, seen as its superclass.
                 case BoundSuperAccess super when _selfValue is not null && LowerType(super.Type) is ClassType superclass:
@@ -12285,6 +12301,11 @@ public sealed partial class SilGen {
                 }
 
                 // What runs a closure somewhere else, or later (SilGen.Tasks.cs).
+                if (owner is { Name: "Runtime", ContainingSymbol: ModuleSymbol { Name: "Sable.Core" } } && callee.Name == "pushTaskLocal"
+                    && callee.Parameters is [_, { Name: "holder" }]) {
+                    return KeepTaskLocal(call);
+                }
+
                 if (owner is { Name: "Runtime", ContainingSymbol: ModuleSymbol { Name: "Sable.Core" } }
                     && callee.Name is "startThread" or "runLoop" or "setThreadLocal" or "pushTaskLocal") {
                     return HandOver(call, callee.Name switch {
@@ -12530,7 +12551,9 @@ public sealed partial class SilGen {
                         self = AsMutableSliceReceiver(call, self, type.Parameters[0], borrows);
                     }
                 } else if (call.Receiver is null) {
-                    self = _selfValue ?? (_selfAddress is { } address ? Hold(Emit(new LoadInst(address))) : null)
+                    // A self nothing here can change is lent to the call, not copied.
+                    var lends = SelfIsUnchanging && !type.IsOwned(0);
+                    self = _selfValue ?? (_selfAddress is { } address ? lends ? LendSelf(address) : Hold(Emit(new LoadInst(address))) : null)
                         ?? (CapturedSelf() is { } captured ? Hold(captured) : null);
                     if (self is not null && IsOwned(self)) {
                         borrows.Add(self);

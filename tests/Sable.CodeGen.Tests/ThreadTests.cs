@@ -126,6 +126,44 @@ public sealed class ThreadTests {
         Assert.Equal("ends\ngone second\ngone first\n", run.Stdout);
     }
 
+    // A task-local binding keeps its value for as long as it lasts, nested,
+    // in the tasks it starts and across a throw, and lets it go as it ends.
+    [Fact]
+    public void ABindingKeepsItsValueUntilItEnds() {
+        var run = AssertAgree("""
+            module P
+            import Sable.Concurrency
+
+            struct Refused: Error {}
+
+            @immutable
+            final class Marked: Sendable {
+                let name: String
+                init(_ name: String) { self.name = name }
+                deinit { print("gone \(name)") }
+            }
+
+            fn named(_ local: TaskLocal<Marked?>) -> String => local.value?.name ?? "-"
+
+            @main
+            fn main() async {
+                let local: TaskLocal<Marked?> = TaskLocal(none)
+                await local.withValue(Marked("outer")) {
+                    print(named(local))
+                    local.withValue(Marked("inner")) { print(named(local)) }
+                    print(await Task.spawn { named(local) }.value)
+                    do {
+                        try local.withValue(Marked("thrown")) { () throws(Refused) -> Void in throw Refused {} }
+                    } catch {
+                        print("caught \(named(local))")
+                    }
+                }
+                print(named(local))
+            }
+            """);
+        Assert.Equal("outer\ninner\ngone inner\nouter\ngone thrown\ncaught outer\ngone outer\n-\n", run.Stdout);
+    }
+
     // A program ends once the threads it started have: with no pool, too.
     [Theory]
     [InlineData("0")]

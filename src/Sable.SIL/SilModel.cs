@@ -1464,6 +1464,16 @@ public sealed class AllocRefInst(ClassType type) : SilInstruction {
 
     /// <summary><c>alloc_ref [stack]</c>: made in the frame, which it does not outlive (docs/04 §3.7).</summary>
     public bool OnStack { get; set; }
+
+    /// <summary>
+    ///     <c>alloc_ref [unassigned]</c>: the box of a local declared without
+    ///     a value, made where it is declared and kept in its slot before its
+    ///     first assignment. Its field stays zero until then, as an unassigned
+    ///     local's slot does, and is destroyed as one is: definite assignment
+    ///     keeps it from being read.
+    /// </summary>
+    public bool Unassigned { get; set; }
+
     public override SilType Type => ClassType;
     public override string Opcode => "alloc_ref";
 }

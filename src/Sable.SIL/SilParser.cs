@@ -1388,14 +1388,21 @@ public sealed class SilParser {
             }
 
             case "alloc_ref": {
-                var onStack = Accept("[");
-                if (onStack) {
-                    Expect("stack");
+                var onStack = false;
+                var unassigned = false;
+                while (Accept("[")) {
+                    if (Accept("stack")) {
+                        onStack = true;
+                    } else {
+                        Expect("unassigned");
+                        unassigned = true;
+                    }
+
                     Expect("]");
                 }
 
                 instruction = new AllocRefInst(ParseType() as ClassType
-                    ?? throw new SilParseException("alloc_ref needs a class type", line)) { OnStack = onStack };
+                    ?? throw new SilParseException("alloc_ref needs a class type", line)) { OnStack = onStack, Unassigned = unassigned };
                 break;
             }
 

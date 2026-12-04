@@ -5425,7 +5425,7 @@ public sealed partial class SilGen {
             EndsWithScope(slot);
 
             if (_boxed.Contains(local)) {
-                var box = Emit(new AllocRefInst((ClassType)slot.ElementType));
+                var box = Emit(new AllocRefInst((ClassType)slot.ElementType) { Unassigned = value is null });
                 if (value is not null) {
                     Emit(new StoreInst(Owned(value), Emit(new RefElementAddrInst(box, 0)), StoreKind.Assign));
                 }

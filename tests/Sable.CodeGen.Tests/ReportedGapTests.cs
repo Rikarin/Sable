@@ -1350,4 +1350,65 @@ public sealed class ReportedGapTests {
                 print("done")
             }
             """).Stdout);
+
+    /// <summary>
+    ///     A local a closure captures, declared without a value and assigned
+    ///     on each branch after: its box is made where it is declared, its
+    ///     field zero until the assignment. The verifier took the box kept in
+    ///     the local's slot for an object used before its field was stored
+    ///     (#113's gRPC client, a request body). A path that leaves before the
+    ///     assignment destroys the zero field, as an unassigned slot is.
+    /// </summary>
+    [Fact]
+    public void ACapturedLocalAssignedAfterItsDeclarationIsBoxedUnassigned() =>
+        Assert.Equal(
+            "1\n2\nrex\n0\n3\n",
+            Programs.AssertAgree("""
+            module Gaps.UnassignedBox
+
+            final class Thing {
+                var n: Int = 0
+            }
+
+            protocol Named {
+                fn name() -> String
+            }
+
+            struct Dog: Named {
+                fn name() -> String => "rex"
+            }
+
+            fn make(_ flag: Bool) -> () -> Int {
+                var thing: Thing
+                if flag {
+                    thing = Thing()
+                    thing.n = 1
+                } else {
+                    thing = Thing()
+                    thing.n = 2
+                }
+
+                return { thing.n }
+            }
+
+            fn named(_ flag: Bool) -> String {
+                var it: any Named
+                if !flag {
+                    return "0"
+                }
+
+                it = Dog()
+                let read = { it.name() }
+                return read()
+            }
+
+            @main
+            fn main() {
+                print(make(true)())
+                print(make(false)())
+                print(named(true))
+                print(named(false))
+                print(named(true).utf8Count)
+            }
+            """).Stdout);
 }

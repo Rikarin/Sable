@@ -562,7 +562,7 @@ public static class SilPrinter {
                         break;
 
                     case AllocRefInst alloc:
-                        builder.Append(alloc.OnStack ? " [stack]" : "").Append(" $").Append(alloc.ClassType);
+                        builder.Append(alloc.OnStack ? " [stack]" : "").Append(alloc.Unassigned ? " [unassigned]" : "").Append(" $").Append(alloc.ClassType);
                         break;
 
                     case RefElementAddrInst element:

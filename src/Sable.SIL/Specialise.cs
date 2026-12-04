@@ -1382,7 +1382,7 @@ sealed partial class SpecialisedCopy(Specialiser specialiser, Specialiser.Plan p
                 return;
 
             case AllocRefInst alloc:
-                Map(instruction, Emit(new AllocRefInst(AsClass(Substitute(alloc.ClassType))) { OnStack = alloc.OnStack }, instruction));
+                Map(instruction, Emit(new AllocRefInst(AsClass(Substitute(alloc.ClassType))) { OnStack = alloc.OnStack, Unassigned = alloc.Unassigned }, instruction));
                 return;
 
             case PartialApplyInst partial: {

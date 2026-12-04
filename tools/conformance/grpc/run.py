@@ -1,18 +1,24 @@
 """gRPC's interoperability tests (grpc/doc/interop-test-descriptions.md),
 with Sable at one end or both.
 
-    python3 -I tools/conformance/grpc/run.py self
-    python3 -I tools/conformance/grpc/run.py server path/to/interop_client
-    python3 -I tools/conformance/grpc/run.py client path/to/interop_server
+    python3 -I tools/conformance/grpc/run.py self [--tls DIR]
+    python3 -I tools/conformance/grpc/run.py server path/to/interop_client [--tls DIR] [--compression]
+    python3 -I tools/conformance/grpc/run.py client path/to/interop_server [--tls DIR] [--compression]
 
-`self` runs interop.sb's client against its own server. `server` runs
-another implementation's interop_client against interop.sb's server, a test
-case at a time; `client` runs interop.sb's client against another's
-interop_server. The other end is a program of gRPC's own (C++'s
+`self` runs interop.sb's client against its own server, every case.
+`server` runs another implementation's interop_client against interop.sb's
+server, a test case at a time; `client` runs interop.sb's client against
+another's interop_server. The other end is a program of gRPC's own (C++'s
 bins/opt/interop_client, Go's interop/client, grpc-java's
-run-test-client.sh...): built by whoever runs this, from their own copy,
-and given without TLS ('--use_tls=false'). Loopback only. It prints a line
-a case, how many passed and failed, and exits with 1 if any failed."""
+run-test-client.sh...), built by whoever runs this from their own copy.
+
+`--tls DIR` runs over TLS with the certificates of gRPC's testdata in DIR
+(server1.pem, server1.key, ca.pem; the server's name foo.test.google.fr),
+the other end given '--use_tls=true' and its own copy of them; without it,
+'--use_tls=false'. `--compression` adds the four compression cases, which
+only some implementations' programs have (C++'s, Java's; not Go's). Loopback
+only. It prints a line a case, how many passed and failed, and exits with 1
+if any failed."""
 
 import pathlib
 import socket
@@ -31,6 +37,13 @@ CASES = [
     "status_code_and_message", "special_status_message", "custom_metadata", "unimplemented_method",
     "unimplemented_service", "cancel_after_begin", "cancel_after_first_response", "timeout_on_sleeping_server",
 ]
+
+# The cases of per-message compression, which not every implementation's
+# programs have.
+COMPRESSION = ["client_compressed_unary", "server_compressed_unary", "client_compressed_streaming", "server_compressed_streaming"]
+
+# The name server1.pem is of.
+TLS_NAME = "foo.test.google.fr"
 
 
 def free_port():
@@ -77,36 +90,66 @@ def tally(lines):
     return 1 if failed else 0
 
 
-def run_client(port):
+def run_client(port, tls, cases):
     """interop.sb's client against the server on the port: its lines."""
-    done = subprocess.run([str(INTEROP), "client", "127.0.0.1", str(port)] + CASES, stdout=subprocess.PIPE)
+    secured = ["--tls", str(tls / "ca.pem"), TLS_NAME] if tls else []
+    done = subprocess.run([str(INTEROP), "client", "127.0.0.1", str(port)] + secured + cases, stdout=subprocess.PIPE)
     return done.stdout.decode().splitlines()
+
+
+def option(name):
+    """Whether the flag is among the arguments, taken out of them."""
+    if name in sys.argv:
+        sys.argv.remove(name)
+        return True
+    return False
+
+
+def option_value(name):
+    """The value after the option, both taken out of the arguments; none if
+    it is not there."""
+    if name not in sys.argv:
+        return None
+    at = sys.argv.index(name)
+    if at + 1 >= len(sys.argv):
+        sys.exit(__doc__)
+    value = sys.argv[at + 1]
+    del sys.argv[at:at + 2]
+    return value
 
 
 def main():
     global INTEROP
+    tls_dir = option_value("--tls")
+    tls = pathlib.Path(tls_dir).resolve() if tls_dir else None
+    compression = option("--compression")
     if len(sys.argv) < 2 or sys.argv[1] not in ("self", "server", "client") or (sys.argv[1] != "self" and len(sys.argv) < 3):
         sys.exit(__doc__)
 
     INTEROP = common.build(HERE / "interop.sb")
     port = free_port()
     mode = sys.argv[1]
+    cases = CASES + COMPRESSION if mode == "self" or compression else CASES
+    other_tls = ["--use_tls=true"] if tls else ["--use_tls=false"]
     if mode == "client":
-        server = start([sys.argv[2], f"--port={port}", "--use_tls=false"], port)
+        server = start([sys.argv[2], f"--port={port}"] + other_tls, port)
         try:
-            return tally(run_client(port))
+            return tally(run_client(port, tls, cases))
         finally:
             stop(server)
 
-    server = start([str(INTEROP), "server", str(port)], port)
+    secured = ["--tls", str(tls / "server1.pem"), str(tls / "server1.key")] if tls else []
+    server = start([str(INTEROP), "server", str(port)] + secured, port)
     try:
         if mode == "self":
-            return tally(run_client(port))
+            return tally(run_client(port, tls, cases))
 
+        if tls:
+            other_tls += ["--use_test_ca=true", f"--server_host_override={TLS_NAME}"]
         lines = []
-        for case in CASES:
+        for case in cases:
             done = subprocess.run(
-                [sys.argv[2], "--server_host=127.0.0.1", f"--server_port={port}", f"--test_case={case}", "--use_tls=false"],
+                [sys.argv[2], "--server_host=127.0.0.1", f"--server_port={port}", f"--test_case={case}"] + other_tls,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
             if done.returncode == 0:
                 lines.append(f"ok {case}")

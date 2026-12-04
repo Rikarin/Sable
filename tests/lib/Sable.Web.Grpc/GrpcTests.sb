@@ -58,8 +58,14 @@ struct Calculator: CalculatorService {
     }
 
     fn count(_ request: Demo.Number, _ responses: GrpcResponseWriter<Demo.Number>, _ context: GrpcContext) async throws {
+        // 'x-each' asks for every other response compressed, the first so.
+        let each = context.metadata["x-each"] != none
         var n = 1
         while n <= request.value {
+            if each {
+                context.compressResponses = n % 2 == 1
+            }
+
             var number = Demo.Number()
             number.value = n
             try await responses.send(number)
@@ -68,8 +74,14 @@ struct Calculator: CalculatorService {
     }
 
     fn sum(_ requests: GrpcRequests<Demo.Number>, _ context: GrpcContext) async throws -> Demo.Total {
+        // 'x-each' asks for only the numbers that came compressed.
+        let each = context.metadata["x-each"] != none
         var total = Demo.Total()
         for try await number in requests {
+            if each && !context.lastMessageCompressed {
+                continue
+            }
+
             total.sum += number.value
             total.count += 1
         }
@@ -292,6 +304,45 @@ fn messagesAreCompressedBothWays() async throws {
     expect(try await client.echo(number(1 << 40)) == number(1 << 40))
     let call = try await client.count(number(3))
     expect(try await call.headers()["grpc-encoding"] == "gzip")
+    channel.close()
+    await served.stop()
+}
+
+@test
+fn compressionIsChosenForEachMessage() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    var options = GrpcCallOptions(compressed: true)
+    options.metadata.add("x-each", "yes")
+    let sum = try await GrpcCall<Demo.Number, Demo.Total>.start(channel, "/demo.Calculator/Sum", options: options)
+    try await sum.send(number(1))
+    try await sum.send(number(2), compressed: false)
+    try await sum.send(number(4), compressed: true)
+    await sum.complete()
+    expect(try await sum.receive()!.sum == 5)
+    // A call begun uncompressed named no encoding: none of its are.
+    var plain = options
+    plain.compressed = false
+    let uncompressed = try await GrpcCall<Demo.Number, Demo.Total>.start(channel, "/demo.Calculator/Sum", options: plain)
+    try await uncompressed.send(number(8), compressed: true)
+    await uncompressed.complete()
+    expect(try await uncompressed.receive()!.sum == 0)
+    // The server's choice, a response at a time; the first named gzip.
+    let count = try await GrpcCall<Demo.Number, Demo.Number>.start(channel, "/demo.Calculator/Count", options: options)
+    try await count.send(number(4))
+    await count.complete()
+    expect(try await count.headers()["grpc-encoding"] == "gzip")
+    var came: Bool[>..] = []
+    while let _ = try await count.receive() {
+        came.append(count.lastMessageCompressed)
+    }
+
+    expect(came == [true, false, true, false])
+    // Without 'x-each' and the service's compression, none is.
+    let unasked = try await Demo.CalculatorClient(channel).count(number(1))
+    expect(try await unasked.receive()!.value == 1)
+    expect(!unasked.lastMessageCompressed)
+    expect(try await unasked.headers()["grpc-encoding"] == none)
     channel.close()
     await served.stop()
 }

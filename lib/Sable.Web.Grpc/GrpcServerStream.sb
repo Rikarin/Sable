@@ -12,6 +12,10 @@ struct GrpcServerStreamState {
     var finished: Bool = false
     var status: GrpcStatus? = none
 
+    /// Whether the response's head names gzip: decided by the first
+    /// message, which sends it.
+    var gzip: Bool = false
+
     /// The frames of a call of one response, held to be sent with its
     /// trailers once the method ends.
     var held: U8[>..] = []
@@ -25,17 +29,19 @@ final class GrpcServerStream {
     var frames: GrpcFrameReader
     let writer: PipeWriter?
     let body: HttpBody?
-    let compressed: Bool
+    let context: GrpcContext
+    let acceptsGzip: Bool
     let web: GrpcWebMode?
     let ready: Oneshot<Bool> = Oneshot<Bool>()
     let state: Mutex<GrpcServerStreamState> = Mutex(GrpcServerStreamState())
     let writing: AsyncMutex = AsyncMutex()
 
-    init(_ frames: GrpcFrameReader, _ writer: PipeWriter?, _ body: HttpBody?, compressed: Bool, web: GrpcWebMode? = none) {
+    init(_ frames: GrpcFrameReader, _ writer: PipeWriter?, _ body: HttpBody?, _ context: GrpcContext, acceptsGzip: Bool, web: GrpcWebMode? = none) {
         self.frames = frames
         self.writer = writer
         self.body = body
-        self.compressed = compressed
+        self.context = context
+        self.acceptsGzip = acceptsGzip
         self.web = web
     }
 
@@ -45,34 +51,56 @@ final class GrpcServerStream {
     }
 
     fn receive() async throws(GrpcStatus) -> U8[>..]? {
-        return try await frames.next()
+        let message = try await frames.next()
+        if message != none {
+            context.receivedCompressed = frames.lastMessageCompressed
+        }
+
+        return message
     }
 
     fn send(_ message: U8[:]) async throws(GrpcStatus) {
+        let compressed = try begin()
         try await sendFrame(GrpcFrame.encode(message, compressed: compressed))
     }
 
     /// The message serialized into its frame and sent.
     fn send<M: ProtoCodable>(message: M) async throws(GrpcStatus) {
+        let compressed = try begin()
         try await sendFrame(GrpcFrame.encode(message: message, compressed: compressed))
     }
 
-    /// A frame of a message sent, the first to come ready the call.
-    fn sendFrame(_ framed: U8[>..]) async throws(GrpcStatus) {
-        let first = try state.withLock { (all: inout GrpcServerStreamState) throws(GrpcStatus) -> Bool in
+    /// A message begun, the first to come ready the call: whether it is
+    /// compressed. The first decides whether the head names gzip.
+    fn begin() throws(GrpcStatus) -> Bool {
+        let context = self.context
+        let accepts = acceptsGzip
+        let (first, compressed) = try state.withLock { (all: inout GrpcServerStreamState) throws(GrpcStatus) -> (Bool, Bool) in
             if all.finished {
                 throw all.status ?? GrpcStatus(.cancelled, "the call has ended")
             }
 
             let first = !all.started
-            all.started = true
-            return first
+            if first {
+                all.started = true
+                all.gzip = accepts && context.compressResponses
+            }
+
+            return (first, all.gzip && context.compressResponses)
         }
 
         if first {
             _ = ready.send(true)
         }
 
+        return compressed
+    }
+
+    /// Whether the response's head names gzip.
+    var gzip: Bool => state.withLock { $0.gzip }
+
+    /// A frame of a begun message sent.
+    fn sendFrame(_ framed: U8[>..]) async throws(GrpcStatus) {
         let frame = encoded(framed)
         guard let writer = self.writer else {
             state.withLock { $0.held.append(contentsOf: frame) }

@@ -121,6 +121,13 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         }
 
         let call = GrpcCall<Request, Response>(method, writer, options.compressed, channel.options.maxReceiveMessageSize, web)
+        // The deadline runs from before the request is sent: the server's
+        // reset at its own may come before this task runs again.
+        if let timeout = options.timeout {
+            let expires = MonotonicClock().now().saturatingAdding(timeout)
+            call.state.withLock { $0.expires = (expires, timeout) }
+        }
+
         let sender = channel.sender
         unsafe {
             _ = Task.detached {
@@ -129,13 +136,14 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
                     call.arrived(response)
                 } catch {
                     call.end(GrpcStatus.of(error))
+                    // What the request's body was to send is not read: what
+                    // writes to it is let go.
+                    body.close()
                 }
             }
         }
 
         if let timeout = options.timeout {
-            let expires = MonotonicClock().now().saturatingAdding(timeout)
-            call.state.withLock { $0.expires = (expires, timeout) }
             unsafe {
                 let timer = Task.detached {
                     do {
@@ -333,7 +341,10 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// The message sent; once the call has ended, its status is thrown
     /// unless it is `ok`. A call whose one request went with its head
     /// (unary, server-streaming) takes no more: `failedPrecondition`.
-    public fn send(_ message: Request) async throws(GrpcStatus) {
+    /// `compressed` says for this message whether it is compressed; none
+    /// takes the call's options. A call begun uncompressed named no
+    /// encoding, so its messages are never compressed.
+    public fn send(_ message: Request, compressed: Bool? = none) async throws(GrpcStatus) {
         if let ended = state.withLock({ $0.status }) {
             if ended.code == .ok {
                 return
@@ -346,7 +357,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             throw GrpcStatus(.failedPrecondition, "the call's one request has been sent")
         }
 
-        var frame = GrpcFrame.encode(message: message, compressed: compressed)
+        var frame = GrpcFrame.encode(message: message, compressed: self.compressed && (compressed ?? true))
         if web == .Text {
             frame = grpcWebText(frame)
         }
@@ -356,7 +367,24 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             try await writer.write(frame)
         } catch {
             writing.unlock()
-            throw state.withLock { $0.status } ?? GrpcStatus(.unavailable, "the call's stream is closed")
+            // The head, or the failure that ended the call, comes after.
+            await awaitHead()
+            let (status, answered) = state.withLock { ($0.status, $0.response != none) }
+            if let ended = status {
+                if ended.code == .ok {
+                    return
+                }
+
+                throw ended
+            }
+
+            // The server answered before it took every message: its status
+            // is the response's, which `receive` reads.
+            if answered {
+                return
+            }
+
+            throw GrpcStatus(.unavailable, "the call's stream is closed")
         }
 
         writing.unlock()
@@ -380,6 +408,9 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
     /// How the call ended, once it has.
     public var status: GrpcStatus? => state.withLock { $0.status }
+
+    /// Whether the response message read last came compressed.
+    public var lastMessageCompressed: Bool => state.withLock { $0.frames?.lastMessageCompressed ?? false }
 
     /// The response's trailer fields, once it has ended (a trailers-only
     /// response's are its header fields).

@@ -32,7 +32,7 @@ python3 -I tools/conformance/text/run.py data/bidi
 python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
 python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server
-python3 -I tools/conformance/grpc/run.py self | server <interop_client> | client <interop_server>
+python3 -I tools/conformance/grpc/run.py self | server <interop_client> | client <interop_server> [--tls <grpc testdata>] [--compression]
 python3 -I tools/conformance/otel/run.py path/to/otelcol-contrib [--bless]
 python3 -I tools/conformance/clef/run.py clef path/to/clef | seq http://127.0.0.1:5341
 ```
@@ -426,14 +426,35 @@ runs another implementation's interop client against interop.sb's server, a
 case at a time, and `run.py client <interop_server>` interop.sb's client
 against another's server: those programs are built by whoever runs this from
 their own copy of gRPC (C++'s `bins/opt/interop_client`, grpc-go's
-`interop/client`...), without TLS, and are not run here. Loopback only. The
-cases are the fourteen the script lists: those of TLS, compression, OAuth and
-other credentials are not among them.
+`interop/client`...), and are not run here. Loopback only.
+
+`--tls <dir>` runs every case over TLS, with the certificates of gRPC's own
+test data in the directory (`server1.pem`, `server1.key`, `ca.pem`, the
+server named `foo.test.google.fr`): grpc-go's are in its module,
+`google.golang.org/grpc@<version>/testdata`. The other end is given
+`--use_tls=true`, and a client `--use_test_ca` and the name.
+
+The cases: the fourteen every implementation's programs have, and with
+`self` or `--compression` the four of compression (`client_compressed_unary`,
+`server_compressed_unary`, `client_compressed_streaming`,
+`server_compressed_streaming`), which C++'s and Java's programs have and Go's
+do not (grpc-go's interop client has no such cases, and its server no gzip
+codec: it answers a compressed call `UNIMPLEMENTED`). Not run, as they do not
+apply: the cases of Google's credentials and ALTS (`compute_engine_creds`,
+`jwt_token_creds`, `oauth2_auth_token`, `per_rpc_creds`,
+`google_default_credentials`, `service_account_creds`, ALTS), which need
+Google Cloud; `cacheable_unary`, which needs a caching proxy;
+`pick_first_unary`, `orca_per_rpc`, `orca_oob`, `rpc_soak`, `channel_soak` and
+the xDS cases, which test a client's load balancing and metrics against
+servers of their own, not the protocol.
 
 At this writing (Windows x64; grpc-go v1.85.0's `interop/client` and
-`interop/server`, built with Go 1.27.4): `self`, `server` (Go's client
-against interop.sb) and `client` (interop.sb against Go's server) each pass
-all 14 cases.
+`interop/server`, built with Go 1.27.4): `self` passes all 18 cases, with and
+without TLS; `server` (Go's client against interop.sb) and `client`
+(interop.sb against Go's server) each pass all 14, with and without TLS.
+`self` was run fifteen times each way in a row without a failure (before the
+HTTP/2 server dropped what came on a stream it had answered early, a run in
+two failed).
 
 ## http: h2spec and REDbot
 

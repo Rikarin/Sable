@@ -15,7 +15,7 @@ import Sable.Net.Http
 // is needed.
 @immutable
 final class HttpServerTelemetry {
-    static let made: Mutex<HttpServerTelemetry?> = Mutex(none)
+    static let made: OnceCell<HttpServerTelemetry> = OnceCell()
 
     let tracer: Tracer
     let duration: Histogram<F64>
@@ -29,15 +29,7 @@ final class HttpServerTelemetry {
     }
 
     static fn shared() -> HttpServerTelemetry {
-        return HttpServerTelemetry.made.withLock { made in
-            if let telemetry = made {
-                return telemetry
-            }
-
-            let telemetry = HttpServerTelemetry()
-            made = telemetry
-            return telemetry
-        }
+        return HttpServerTelemetry.made.getOrInit { HttpServerTelemetry() }
     }
 
     // The response the body gives the request, recorded.
@@ -45,10 +37,11 @@ final class HttpServerTelemetry {
     static fn respond(_ request: HttpServerRequest, _ body: async () -> HttpResponse) async -> HttpResponse {
         let telemetry = HttpServerTelemetry.shared()
         let method = HttpServerTelemetry.method(request.method)
-        let started = Runtime.monotonicNanoseconds()
         let measuring = Metrics.isCollecting
         var base: KeyValue[>..] = []
+        var started = 0
         if measuring {
+            started = Runtime.monotonicNanoseconds()
             base = [KeyValue("http.request.method", method), KeyValue("url.scheme", request.scheme)]
             telemetry.active.add(1, base)
         }
@@ -67,7 +60,9 @@ final class HttpServerTelemetry {
 
         if measuring {
             telemetry.active.add(-1, base)
-            var measured = base
+            var measured: KeyValue[>..] = []
+            measured.reserveCapacity(base.count + 4)
+            measured.append(contentsOf: base)
             measured.append(KeyValue("http.response.status_code", response.status.code))
             measured.append(KeyValue("network.protocol.version", HttpServerTelemetry.version(request.version)))
             if let route = request.route {
@@ -172,8 +167,10 @@ final class HttpServerTelemetry {
 
     static fn method(_ method: HttpMethod) -> String {
         let name = method.name
-        let known = ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH", "QUERY"]
-        return known.contains(name) ? name : "_OTHER"
+        return match name {
+            case "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH", "QUERY" => name
+            default                                                                                      => "_OTHER"
+        }
     }
 
     static fn version(_ version: HttpVersion) -> String {

@@ -604,7 +604,9 @@ http/protobuf, http/json and gRPC. What its file exporter writes must be
 that test's snapshots; what its debug exporter writes must be
 `otel/debug/<signal>.txt`, which `--bless` writes from a run (the collector's
 own reading of what it was sent: look it over before it is committed).
-`.github/workflows/telemetry.yml` runs it nightly with the release it names.
+`.github/workflows/telemetry.yml` runs it nightly with the release it names;
+while `otel/debug/` is not committed, that run blesses it, warns that it
+did, and uploads it (the artifact `otel-debug-goldens`) to be committed.
 
 ## clef: Seq and clef-tool
 

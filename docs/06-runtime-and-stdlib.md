@@ -3088,19 +3088,22 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   pipelined plaintext requests on loopback, the cheapest request there is;
   "traced" samples every server span, batched as the SDK does, with both
   its metrics; "unsampled" is the same SDK sampling none, as
-  OTEL_TRACES_SAMPLER_ARG=0): on a loaded Windows machine, wall-clock
-  medians of 40.4 ms off, 48.3 ms unsampled and 53.4 ms traced, 9 and 23
-  more allocations a request. .NET's port (Kestrel, an `ActivityListener`
-  and a `MeterListener`) takes 344 ms of processor time off and 406 ms
-  unsampled. A span no listener samples is given no attributes (none is
-  worked out: no sampler is shown them), its ids are drawn from a
-  generator of the thread seeded from the system, and the server adds
-  nothing to it once it is known not to record. Off, a request pays one
-  load of each of two flags.
+  OTEL_TRACES_SAMPLER_ARG=0): on Windows, wall-clock medians of three
+  launches, 36.8 ms off, 41.5 ms unsampled and 45.6 ms traced; 9 and 20
+  more allocations a request. Of unsampled's 12 %, about 5 % is common to
+  spans and metrics (the context and baggage read from the headers, the
+  handler called through the telemetry), 4 % the metrics (three series
+  looked up by their attributes) and 4 % the span (its sampling, ids and
+  the task-local that makes it current). .NET's port (Kestrel, an
+  `ActivityListener` and a `MeterListener`) takes 344 ms of processor
+  time off and 406 ms unsampled (18 %). A span no listener samples is
+  given no attributes (none is worked out: no sampler is shown them), its
+  ids are drawn from a generator of the thread seeded from the system,
+  and the server adds nothing to it once it is known not to record; the
+  request's clock is read only where metrics are collected. Off, a
+  request pays one load of each of two flags.
 - **Not yet:** #249's target of an unsampled server within 3 % of an
-  uninstrumented one: on this benchmark it is about 20 % (.NET's, 18 %),
-  the metrics' two series looked up a request and the span's ids, context
-  and scope.
+  uninstrumented one: it is about 12 % on this benchmark.
 
 #### Compliance
 

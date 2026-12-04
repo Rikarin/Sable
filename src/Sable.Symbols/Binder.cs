@@ -10093,6 +10093,11 @@ public sealed partial class Binder {
             // 'c ? .Red : colour': the leading dot's owner is the other branch's type.
             whenFalse = BindExpression(syntax.WhenFalse);
             whenTrue = BindExpression(syntax.WhenTrue, whenFalse.Type);
+        } else if (expectedType is null && IsEmptyCollection(syntax.WhenTrue) && !IsEmptyCollection(syntax.WhenFalse)) {
+            // 'c ? [] : items()': the empty array, or '[:]', is of the other
+            // branch's type, as it is the other way round.
+            whenFalse = BindExpression(syntax.WhenFalse);
+            whenTrue = BindExpression(syntax.WhenTrue, whenFalse.Type);
         } else if (IsNoneLiteral(syntax.WhenTrue) && !IsNoneLiteral(syntax.WhenFalse)
                    || MayBeNone(syntax.WhenTrue) && !MayBeNone(syntax.WhenFalse)) {
             // 'c ? none : x', and 'c ? (d ? none : y) : x': the other branch says what it is optional of.
@@ -10176,6 +10181,14 @@ public sealed partial class Binder {
 
     static bool IsImplicitMember(ExpressionSyntax expression) =>
         Unparenthesised(expression) is ImplicitMemberAccessExpressionSyntax or InvocationExpressionSyntax { Expression: ImplicitMemberAccessExpressionSyntax };
+
+    static bool IsEmptyCollection(ExpressionSyntax expression) =>
+        expression switch {
+            ArrayExpressionSyntax { Elements.Count: 0 } => true,
+            DictionaryExpressionSyntax { Entries.Count: 0 } => true,
+            ParenthesizedExpressionSyntax parenthesized => IsEmptyCollection(parenthesized.Expression),
+            _ => false,
+        };
 
     static bool IsNoneLiteral(ExpressionSyntax expression) =>
         expression switch {

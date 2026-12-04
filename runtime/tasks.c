@@ -2284,12 +2284,33 @@ typedef struct TaskLocalValue {
     struct TaskLocalValue *outer;
 } TaskLocalValue;
 
+// A binding's node, from the size classes (memory.c) as a task's memory is:
+// one is made and let go of for every 'withValue' and every span.
+static TaskLocalValue *task_local_alloc(void) {
+    unsigned class = small_class(sizeof(TaskLocalValue));
+    TaskLocalValue *value = class != 0 ? small_alloc(current_thread(), class) : malloc(sizeof(TaskLocalValue));
+    if (value == NULL) {
+        sable_trap("out of memory");
+    }
+
+    return value;
+}
+
+static void task_local_free(TaskLocalValue *value) {
+    unsigned class = small_class(sizeof(TaskLocalValue));
+    if (class != 0) {
+        small_release(current_thread(), value, class);
+    } else {
+        free(value);
+    }
+}
+
 static void task_locals_release(TaskLocalValue *value) {
     while (value != NULL && __atomic_sub_fetch(&value->references, 1, __ATOMIC_ACQ_REL) == 0) {
         TaskLocalValue *outer = value->outer;
         value->destroy(value->holder);
         sable_release(value->holder);
-        free(value);
+        task_local_free(value);
         value = outer;
     }
 }
@@ -2298,10 +2319,7 @@ static void task_locals_release(TaskLocalValue *value) {
 // and 'destroy(holder)' destroys it, once the binding has ended and no task
 // spawned meanwhile has it any more.
 void sable_task_local_push(void (*destroy)(void *), void *holder, int64_t key, int64_t cell) {
-    TaskLocalValue *value = malloc(sizeof *value);
-    if (value == NULL) {
-        sable_trap("out of memory");
-    }
+    TaskLocalValue *value = task_local_alloc();
 
     // The last task to have it may be another thread's.
     sable_share(holder);

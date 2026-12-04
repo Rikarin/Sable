@@ -348,4 +348,32 @@ public sealed class PackageTestCommandTests {
         Assert.Contains("Base.doc_twice_1 ... ok", own.Output, StringComparison.Ordinal);
         Assert.Contains("Base.doc_fixture_1 ... ok", own.Output, StringComparison.Ordinal);
     }
+
+    /// <summary>
+    ///     A malformed <c>sable.toml</c> or a dependency that cannot be resolved
+    ///     is reported by <c>sable test</c> and <c>sable bench</c> as by
+    ///     <c>sable build</c>: the message, and exit code 1, not a crash (#532).
+    /// </summary>
+    [Theory]
+    [InlineData("test")]
+    [InlineData("bench")]
+    public void ABadManifestOrAnUnresolvableDependencyIsReportedNotThrown(string command) {
+        using var fixture = new PackageFixture();
+        var malformed = fixture.Package("malformed", "malformed", "0.1.0", "bogus = = 3\n",
+            ("src/lib.sb", "module Malformed\n"));
+        var unresolvable = fixture.Package("unresolvable", "unresolvable", "0.1.0", "[dependencies]\nnosuchpkg = \"1.0\"\n",
+            ("src/lib.sb", "module Unresolvable\n"));
+
+        var bad = Sable(fixture, malformed, command);
+        Assert.True(bad.ExitCode == 1, bad.Output + bad.Errors);
+        Assert.Contains("sable.toml:4: (syntax):", bad.Errors, StringComparison.Ordinal);
+        Assert.StartsWith("error: ", bad.Errors, StringComparison.Ordinal);
+        Assert.DoesNotContain("error: error:", bad.Errors, StringComparison.Ordinal);
+        Assert.DoesNotContain("Unhandled exception", bad.Errors, StringComparison.Ordinal);
+
+        var missing = Sable(fixture, unresolvable, command);
+        Assert.True(missing.ExitCode == 1, missing.Output + missing.Errors);
+        Assert.Contains("cannot resolve dependencies", missing.Errors, StringComparison.Ordinal);
+        Assert.DoesNotContain("Unhandled exception", missing.Errors, StringComparison.Ordinal);
+    }
 }

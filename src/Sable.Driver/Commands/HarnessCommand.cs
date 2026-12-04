@@ -222,8 +222,8 @@ public abstract class HarnessCommand : Command {
             if (members.Count > 1 && (Kind != TestKind.Test || options.Output is not null || options.VectorizeReport)) {
                 throw new PackageException(SeveralMembers(workspace));
             }
-        } catch (Exception e) when (e is PackageException or ManifestException) {
-            Console.Error.WriteLine($"error: {e.Message}");
+        } catch (Exception e) when (PackageCommand.IsPackageError(e)) {
+            PackageCommand.Report(e);
             return 1;
         }
 
@@ -346,7 +346,8 @@ public abstract class HarnessCommand : Command {
             }
 
             return (outcome, HasFilesToTest(member));
-        } catch (Exception e) when (e is PackageException or ManifestException or IOException) {
+        } catch (Exception e) when (PackageCommand.IsPackageError(e)) {
+            // Said by the harness's build, which meets it too.
             return null;
         }
     }
@@ -383,8 +384,8 @@ public abstract class HarnessCommand : Command {
             var workspace = Workspace.Load(Directory.GetCurrentDirectory());
             var members = PackageBuilder.Selected(workspace, options.Package);
             return members.Count == 1 ? Program(options, members[0]) : throw new PackageException(SeveralMembers(workspace));
-        } catch (Exception e) when (e is PackageException or ManifestException) {
-            Console.Error.WriteLine($"error: {e.Message}");
+        } catch (Exception e) when (PackageCommand.IsPackageError(e)) {
+            PackageCommand.Report(e);
             return null;
         }
     }
@@ -437,8 +438,8 @@ public abstract class HarnessCommand : Command {
             // What the package's build scripts found for the link: the harness links it too.
             return new(trees, workspace.Root, Path.Combine(workspace.TargetDirectory, "harness", ResultCache.FileName(member.Name)),
                 graph.LinkArguments(member.Name), graph.LinkInputs(member.Name), workspace.TargetDirectory, own);
-        } catch (Exception e) when (e is PackageException or ManifestException) {
-            Console.Error.WriteLine($"error: {e.Message}");
+        } catch (Exception e) when (PackageCommand.IsPackageError(e)) {
+            PackageCommand.Report(e);
             return null;
         }
     }
@@ -458,8 +459,8 @@ public abstract class HarnessCommand : Command {
             var workspace = Workspace.Load(member.Directory);
             var request = new BuildRequest(Profile: optimise ? "release" : "dev", Package: member.Name) { BinariesOnly = true };
             return PackageBuilder.Build(workspace, PackageEnvironment.FromProcess(), request);
-        } catch (Exception e) when (e is PackageException or ManifestException or IOException) {
-            Console.Error.WriteLine($"error: {e.Message}");
+        } catch (Exception e) when (PackageCommand.IsPackageError(e)) {
+            PackageCommand.Report(e);
             return null;
         }
     }

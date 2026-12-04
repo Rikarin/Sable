@@ -705,6 +705,27 @@ public sealed class LanguageServerTests : IDisposable {
     }
 
     [Fact]
+    public async Task AnOutlineSelectsTheNameNotAKeywordItEndsWith() {
+        // #536: the keyword is a suffix of each name, and was selected.
+        await using var client = new TestClient();
+        await client.InitializeAsync();
+        const string uri = "file:///tmp/suffixes.sb";
+        const string text = "module P\n\nstruct Mystruct {\n    var avar: Int\n\n    fn mfn() {\n    }\n}\n\nfn xfn() {\n}\n\nvar gvar = 1\n";
+        await client.OpenAsync(uri, text);
+        var symbols = await client.RequestAsync("textDocument/documentSymbol", new { textDocument = new { uri } });
+
+        var all = symbols.EnumerateArray().SelectMany(static s => s.Get("children") is { } children ? children.EnumerateArray().Prepend(s) : [s]).ToList();
+        Assert.Equal(["Mystruct", "avar", "mfn", "xfn", "gvar"], all.Select(static s => s.GetString("name")));
+        foreach (var symbol in all) {
+            var name = symbol.GetString("name")!;
+            var at = text.IndexOf(" " + name, StringComparison.Ordinal) + 1;
+            var range = symbol.Get("selectionRange")!.Value;
+            Assert.Equal(TestClient.Position(text, at).ToString(), Shape(range.Get("start")!.Value));
+            Assert.Equal(TestClient.Position(text, at + name.Length).ToString(), Shape(range.Get("end")!.Value));
+        }
+    }
+
+    [Fact]
     public async Task InlayHintsShowInferredTypes() {
         var (client, _, main) = await OpenWorkspaceAsync();
         await using var _ = client;

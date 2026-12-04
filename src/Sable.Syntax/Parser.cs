@@ -4755,6 +4755,15 @@ internal sealed class Parser {
             covered = inner.Length;
         }
 
+        // Anything else after the expression, '\(a b)', is an error, as two
+        // expressions with nothing between them are anywhere else.
+        if (covered < inner.Length && inner_parser.Current.Kind != SyntaxKind.EndOfFile) {
+            inner_parser.ReportUnexpected(
+                ErrorCode.ERR_UnexpectedTrailingTokens,
+                $"unexpected '{inner_parser.DescribeCurrent()}' after the end of the interpolated expression"
+            );
+        }
+
         // An unterminated hole is already reported, and what it swallowed up
         // to the end of the line is rarely an expression; its own complaints
         // would only repeat the one that matters. Nor is the lexer's opinion

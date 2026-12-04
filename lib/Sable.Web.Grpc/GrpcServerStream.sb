@@ -11,21 +11,27 @@ struct GrpcServerStreamState {
     var started: Bool = false
     var finished: Bool = false
     var status: GrpcStatus? = none
+
+    /// The frames of a call of one response, held to be sent with its
+    /// trailers once the method ends.
+    var held: U8[>..] = []
 }
 
 /// A call's two streams on the server: the request's messages read, the
-/// response's written, the first of which sends the response's head.
+/// response's written, the first of which sends the response's head. A
+/// call of one response (unary, a client's stream) has no writer: its
+/// frame is held, and sent with the status once the method ends.
 final class GrpcServerStream {
     var frames: GrpcFrameReader
-    let writer: PipeWriter
-    let body: HttpBody
+    let writer: PipeWriter?
+    let body: HttpBody?
     let compressed: Bool
     let web: GrpcWebMode?
     let ready: Oneshot<Bool> = Oneshot<Bool>()
     let state: Mutex<GrpcServerStreamState> = Mutex(GrpcServerStreamState())
     let writing: AsyncMutex = AsyncMutex()
 
-    init(_ frames: GrpcFrameReader, _ writer: PipeWriter, _ body: HttpBody, compressed: Bool, web: GrpcWebMode? = none) {
+    init(_ frames: GrpcFrameReader, _ writer: PipeWriter?, _ body: HttpBody?, compressed: Bool, web: GrpcWebMode? = none) {
         self.frames = frames
         self.writer = writer
         self.body = body
@@ -68,6 +74,11 @@ final class GrpcServerStream {
         }
 
         let frame = encoded(framed)
+        guard let writer = self.writer else {
+            state.withLock { $0.held.append(contentsOf: frame) }
+            return
+        }
+
         await writing.lock()
         do {
             try await writer.write(frame)
@@ -82,6 +93,10 @@ final class GrpcServerStream {
     /// The call ended with the status: in the trailers, after the
     /// responses, or (if none was sent) in the response's head.
     fn finish(_ status: GrpcStatus, _ trailers: HttpHeaders) async {
+        guard let writer = self.writer, let body = self.body else {
+            return
+        }
+
         let started = state.withLock { (all: inout GrpcServerStreamState) -> Bool in
             all.finished = true
             all.status = status
@@ -111,5 +126,21 @@ final class GrpcServerStream {
 
         await writer.complete()
         writing.unlock()
+    }
+
+    /// The call of one response ended with the status: the frames it
+    /// sent, none if it sent none.
+    fn end(_ status: GrpcStatus) -> U8[>..]? {
+        return state.withLock { (all: inout GrpcServerStreamState) -> U8[>..]? in
+            all.finished = true
+            all.status = status
+            if !all.started {
+                return none
+            }
+
+            var frames: U8[>..] = []
+            Memory.swap(&frames, &all.held)
+            return frames
+        }
     }
 }

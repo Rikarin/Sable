@@ -1,7 +1,18 @@
 module Sable.Serialize
 
-// Equal as JSON: numbers by value, strings by content, arrays in order, and
-// objects by their members whatever their order.
+/// Whether two documents are equal as JSON: numbers by value, strings by
+/// content, arrays in order, and objects by their members whatever their
+/// order. A key an object repeats (the parser keeps them unless
+/// 'rejectDuplicateKeys' is set) is matched in turn: the first member with
+/// it against the other's first with it, the second against the second,
+/// so each object must have it as many times, with the same values in the
+/// same order. Symmetric: 'same(a, b) == same(b, a)'.
+///
+/// ```sable
+/// assert(same(try! parse("{\"a\":1,\"b\":[2]}"), try! parse("{\"b\":[2.0],\"a\":1}")))
+/// assert(!same(try! parse("{\"a\":1,\"a\":1}"), try! parse("{\"a\":1,\"b\":2}")))
+/// assert(!same(try! parse("{\"a\":1,\"a\":2}"), try! parse("{\"a\":2,\"a\":1}")))
+/// ```
 public fn same(_ a: JsonValue, _ b: JsonValue) -> Bool {
     match a {
         case .Null => {
@@ -63,12 +74,12 @@ public fn same(_ a: JsonValue, _ b: JsonValue) -> Bool {
                 return false
             }
 
-            for m in xs {
-                guard let other = field(b, m.key) else {
+            for i in 0..<xs.count {
+                guard let other = pairOf(xs, i, in: ys) else {
                     return false
                 }
 
-                if !same(m.value, other) {
+                if !same(xs[i].value, other) {
                     return false
                 }
             }
@@ -78,7 +89,42 @@ public fn same(_ a: JsonValue, _ b: JsonValue) -> Bool {
     }
 }
 
-// The pointers at which two documents differ, in document order.
+// The value of the member of 'ys' that the member of 'xs' at 'i' is paired
+// with: the one with its key that has as many before it with that key, or
+// none. With the counts equal, it pairs every member of each with one of the
+// other, so that 'same' answers the same either way round.
+fn pairOf(_ xs: Member[>..], _ i: Int, in ys: Member[>..]) -> JsonValue? {
+    let key = xs[i].key
+    var earlier = 0
+    for j in 0..<i {
+        if xs[j].key == key {
+            earlier += 1
+        }
+    }
+
+    for m in ys {
+        if m.key == key {
+            if earlier == 0 {
+                return m.value
+            }
+
+            earlier -= 1
+        }
+    }
+
+    return none
+}
+
+/// The JSON Pointers at which two documents differ, in document order: a
+/// member of either object that the other lacks, an element past the end of
+/// either array, or a value 'same' does not hold of. A key an object repeats
+/// is paired in turn, as 'same' pairs it. Empty exactly when 'same' holds.
+///
+/// ```sable
+/// let a = try! parse("{\"a\":1,\"b\":[1,2]}")
+/// let b = try! parse("{\"a\":1,\"b\":[1,3],\"c\":null}")
+/// assert(differences(a, b) == ["/b/1", "/c"])
+/// ```
 public fn differences(_ a: JsonValue, _ b: JsonValue) -> String[>..] {
     var found: String[>..] = []
     collectDifferences(a, b, "", &found)
@@ -108,18 +154,19 @@ fn collectDifferences(_ a: JsonValue, _ b: JsonValue, _ at: String, _ found: ino
             }
         }
         case .Object(let xs) => {
-            for m in xs {
-                let path = at + "/" + escapePointerToken(m.key)
-                if let other = field(b, m.key) {
-                    collectDifferences(m.value, other, path, &found)
+            let ys = membersOf(b)
+            for i in 0..<xs.count {
+                let path = at + "/" + escapePointerToken(xs[i].key)
+                if let other = pairOf(xs, i, in: ys) {
+                    collectDifferences(xs[i].value, other, path, &found)
                 } else {
                     found.append(path)
                 }
             }
 
-            for m in membersOf(b) {
-                if field(a, m.key) == none {
-                    found.append(at + "/" + escapePointerToken(m.key))
+            for i in 0..<ys.count {
+                if pairOf(ys, i, in: xs) == none {
+                    found.append(at + "/" + escapePointerToken(ys[i].key))
                 }
             }
         }
@@ -131,6 +178,12 @@ fn collectDifferences(_ a: JsonValue, _ b: JsonValue, _ at: String, _ found: ino
     }
 }
 
+/// A key as a JSON Pointer token (RFC 6901): "~" written "~0" and "/"
+/// written "~1".
+///
+/// ```sable
+/// assert(escapePointerToken("a/b~c") == "a~1b~0c")
+/// ```
 public fn escapePointerToken(_ token: String) -> String {
     var builder = newBuilder()
     var i = 0

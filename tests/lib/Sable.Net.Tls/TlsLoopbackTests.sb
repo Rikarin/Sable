@@ -99,3 +99,69 @@ fn aClientThatDistrustsTheServerFailsBothEnds() async throws {
     let heard = await server.value
     expect(heard.contains("unknown_ca"), heard)
 }
+
+/// So many messages of the byte written, while what the other end writes
+/// is read: all it wrote, the byte it writes being 'peer'.
+fn writeWhileReading<S: AsyncReader & AsyncWriter>(_ tls: TlsStream<S>, own: U8, peer: U8, messages: Int) async throws -> Bool {
+    // A stream is read from one task and written from another at once,
+    // as its reader and its writer vouch.
+    var writing: Task<Bool>? = none
+    unsafe {
+        writing = Task.spawn { () -> Bool in
+            let message = U8[>..](repeating: own, count: 100)
+            for _ in 0..<messages {
+                if (try? await tls.write(message)) == none {
+                    return false
+                }
+            }
+
+            return true
+        }
+    }
+
+    var read = 0
+    var whole = true
+    while read < messages * 100 {
+        let bytes = try await tls.read(upTo: 65536)
+        if bytes.isEmpty {
+            break
+        }
+
+        for b in bytes {
+            whole = whole && b == peer
+        }
+
+        read += bytes.count
+    }
+
+    let wrote = await writing!.value
+    return wrote && whole && read == messages * 100
+}
+
+@test
+fn aReadAndAWriteTogetherKeepEachRecordWhole() async throws {
+    // Each end's read sends what it queued while its write seals more
+    // records into the same bytes: neither may take the other's half.
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let options = pki.serverOptions()
+    let server = Task.spawn { () -> Bool in
+        guard let tcp = try? await listener.accept() else {
+            return false
+        }
+
+        guard let tls = try? await TlsStream.accept(tcp, options: options) else {
+            return false
+        }
+
+        let ok = (try? await writeWhileReading(tls, own: 2, peer: 1, messages: 2000)) ?? false
+        tcp.close()
+        return ok
+    }
+
+    let tcp = try await TcpStream.connect(host: "127.0.0.1", port: listener.port)
+    let tls = try await TlsStream.connect(tcp, host: "localhost", options: pki.clientOptions())
+    expect(try await writeWhileReading(tls, own: 1, peer: 2, messages: 2000))
+    expect(await server.value)
+    tcp.close()
+}

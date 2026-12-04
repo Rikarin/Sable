@@ -18,9 +18,13 @@ struct Http1Flags {
 
 /// What is known of a request's body as it is read.
 final class BodyEnd {
-    var finished: Bool = false
+    var finished: Bool
     var ended: Bool = false
     var continueSent: Bool = false
+
+    init(finished: Bool = false) {
+        self.finished = finished
+    }
 }
 
 /// An HTTP/1.1 connection of the server.
@@ -32,6 +36,10 @@ final class Http1ServerConnection: ServerConnection {
     let info: ConnectionInfo
     let flags: Mutex<Http1Flags> = Mutex(Http1Flags())
     let aborted: CancellationTokenSource = CancellationTokenSource()
+
+    /// What every request without a body is told of its end, which nothing
+    /// changes: one, not one a request.
+    let bodiless: BodyEnd = BodyEnd(finished: true)
 
     /// The Alt-Svc its responses offer HTTP/3 by, if its endpoint has it.
     var altSvc: String? = none
@@ -234,7 +242,6 @@ final class Http1ServerConnection: ServerConnection {
             return false
         }
 
-        let end = BodyEnd()
         let state = BodyState(limit: limits.maxRequestBodySize, rate: limits.minRequestBodyDataRate)
         if case .Length(let length) = framing {
             state.declared = length
@@ -242,10 +249,10 @@ final class Http1ServerConnection: ServerConnection {
 
         if framing == .None {
             // No body: nothing to read it through.
-            end.finished = true
-            return await answer(head, body: HttpBody.empty, state, end, expects: false, closing: closing)
+            return await answer(head, body: HttpBody.empty, state, bodiless, expects: false, closing: closing)
         }
 
+        let end = BodyEnd()
         let inner = reader.body(framing, contentType: head.headers["Content-Type"], onEnd: { finished in
             end.ended = true
             end.finished = finished
@@ -317,52 +324,106 @@ final class Http1ServerConnection: ServerConnection {
 
     /// The response written: whether the connection may be kept after it.
     fn write(_ response: HttpResponse, _ request: Http1RequestHead, keep: Bool) async throws(IoError) -> Bool {
-        var headers = response.headers
-        headers.fields.reserveCapacity(headers.count + 4)
+        // The head is written straight from the handler's fields and the
+        // server's, with no copy of them made: Transfer-Encoding and
+        // Connection are the server's to say, and Content-Length is the
+        // body's where it knows it, in the place of the handler's.
+        let headers = response.headers
         let status = response.status
         let body = response.body
         let code = status.code
         let noBody = request.method == .head || code < 200 || code == 204 || code == 304
         var close = !keep || headers.hasToken("close", in: "Connection")
         var chunked = false
-        _ = headers.remove("Transfer-Encoding")
-        _ = headers.remove("Connection")
-        if code < 200 || code == 204 {
-            _ = headers.remove("Content-Length")
-        } else if let length = body.length {
-            if code != 304 || length > 0 {
-                headers.set("Content-Length", "\(length)")
+        var length: Int? = none
+        let dropLength = code < 200 || code == 204
+        if dropLength {
+            // A 1xx or 204 has no length to say.
+        } else if let count = body.length {
+            if code != 304 || count > 0 {
+                length = count
             }
         } else if headers.contains("Content-Length") || noBody {
             // The handler's own length, or none to send.
         } else if request.version == .Http11 {
             chunked = true
-            headers.set("Transfer-Encoding", "chunked")
         } else {
             close = true
         }
 
-        if !headers.contains("Content-Type") && !noBody {
+        var size = 256
+        for field in headers {
+            size += field.name.utf8Count + field.value.utf8Count + 4
+        }
+
+        if let count = body.length {
+            if count <= 65536 && !noBody {
+                size += count
+            }
+        }
+
+        var bytes: U8[>..] = []
+        bytes.reserveCapacity(size)
+        Http1.appendStatusLine(status, to: &bytes)
+        var lengthWritten = false
+        for field in headers {
+            let name = field.name
+            if HttpHeaders.sameName(name, "Transfer-Encoding") || HttpHeaders.sameName(name, "Connection") {
+                continue
+            }
+
+            if HttpHeaders.sameName(name, "Content-Length") {
+                if dropLength || lengthWritten {
+                    continue
+                }
+
+                if let count = length {
+                    Http1ServerConnection.appendLength(name, count, &bytes)
+                    lengthWritten = true
+                    continue
+                }
+            }
+
+            Http1.appendField(name, field.value, to: &bytes)
+        }
+
+        if let count = length {
+            if !lengthWritten {
+                Http1ServerConnection.appendLength("Content-Length", count, &bytes)
+            }
+        }
+
+        if chunked {
+            Http1.appendField("Transfer-Encoding", "chunked", to: &bytes)
+        }
+
+        if !noBody && !headers.contains("Content-Type") {
             if let type = body.contentType {
-                headers.add("Content-Type", type)
+                Http1.appendField("Content-Type", type, to: &bytes)
             }
         }
 
         if close {
-            headers.add("Connection", "close")
+            Http1.appendField("Connection", "close", to: &bytes)
         } else if request.version == .Http10 {
-            headers.add("Connection", "keep-alive")
+            Http1.appendField("Connection", "keep-alive", to: &bytes)
         }
 
-        server.addServerFields(&headers, altSvc: altSvc)
-        var bytes: U8[>..] = []
-        if let length = body.length {
-            if length <= 65536 && !noBody {
-                bytes.reserveCapacity(length + 256)
-            }
+        let (offer, date, name) = server.serverFields(headers, altSvc: altSvc)
+        if let value = offer {
+            Http1.appendField("Alt-Svc", value, to: &bytes)
         }
 
-        Http1.appendResponseHead(Http1ResponseHead(status, headers: headers), to: &bytes)
+        if let value = date {
+            Http1.appendField("Date", value, to: &bytes)
+        }
+
+        if let value = name {
+            Http1.appendField("Server", value, to: &bytes)
+        }
+
+        bytes.append(13)
+        bytes.append(10)
         if noBody {
             body.close()
             try await transport.write(bytes)
@@ -459,6 +520,16 @@ final class Http1ServerConnection: ServerConnection {
         if let error = failed ?? sender.failure {
             throw error
         }
+    }
+
+    /// A Content-Length field's line of the name and the length.
+    static fn appendLength(_ name: String, _ length: Int, _ bytes: inout U8[>..]) {
+        bytes.append(utf8: name)
+        bytes.append(0x3A)
+        bytes.append(0x20)
+        bytes.append(decimal: length)
+        bytes.append(13)
+        bytes.append(10)
     }
 
     /// The last chunk, of no bytes, and the trailer fields after it.

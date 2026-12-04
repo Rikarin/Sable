@@ -56,6 +56,69 @@ fn aRequestHeadIsParsedAndWritten() throws {
     expect((try? Http1.parseRequestHead("\r\n".utf8Bytes())) == none)
 }
 
+/// The fields of a head as text: "name=value;" each.
+fn fieldsText(_ headers: HttpHeaders) -> String {
+    var text = ""
+    for field in headers {
+        text += "\(field.name)=\(field.value);"
+    }
+
+    return text
+}
+
+// A reader's heads reuse the strings of the one before where their bytes
+// are the same: what a head reads as must not change for it.
+@test(arguments: [
+    ("the same", "GET /a HTTP/1.1\r\nHost: h\r\nAccept: */*\r\n\r\n", "/a", "Host=h;Accept=*/*;"),
+    ("a value changed", "GET /a HTTP/1.1\r\nHost: h\r\nAccept: text/html\r\n\r\n", "/a", "Host=h;Accept=text/html;"),
+    ("a name's case changed", "GET /a HTTP/1.1\r\nhost: h\r\nAccept: */*\r\n\r\n", "/a", "host=h;Accept=*/*;"),
+    ("a field more", "GET /a HTTP/1.1\r\nHost: h\r\nAccept: */*\r\nX-One: 1\r\n\r\n", "/a", "Host=h;Accept=*/*;X-One=1;"),
+    ("a field fewer", "GET /a HTTP/1.1\r\nHost: h\r\n\r\n", "/a", "Host=h;"),
+    ("no fields", "GET /a HTTP/1.1\r\n\r\n", "/a", ""),
+    ("the first field changed", "GET /b HTTP/1.1\r\nHost: g\r\nAccept: */*\r\n\r\n", "/b", "Host=g;Accept=*/*;"),
+    ("a bare LF and spaces", "GET /a HTTP/1.1\nHost:   h \t\nAccept:*/*\n\n", "/a", "Host=h;Accept=*/*;")
+])
+fn aHeadLikeTheOneBeforeReadsAsItsOwnBytes(_ what: String, _ second: String, _ target: String, _ fields: String) async throws {
+    let pipe = Pipe()
+    try await pipe.writer.write(("GET /a HTTP/1.1\r\nHost: h\r\nAccept: */*\r\n\r\n" + second).utf8Bytes())
+    await pipe.writer.complete()
+    let reader = Http1Reader(pipe.reader)
+    let first = (try await reader.readRequestHead())!
+    expect(fieldsText(first.headers) == "Host=h;Accept=*/*;", what)
+    let head = (try await reader.readRequestHead())!
+    expect(head.method == .get && head.target == target, what)
+    expect(fieldsText(head.headers) == fields, "\(what): \(fieldsText(head.headers))")
+}
+
+@test
+fn responseHeadsLikeTheOneBeforeReadAsTheirOwnBytes() async throws {
+    let pipe = Pipe()
+    let one = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nServer: s\r\n\r\n"
+    try await pipe.writer.write((one + one + "HTTP/1.1 404 Gone Away\r\nContent-Length: 0\r\n\r\n").utf8Bytes())
+    await pipe.writer.complete()
+    let reader = Http1Reader(pipe.reader)
+    for _ in 0..<2 {
+        let head = try await reader.readResponseHead()
+        expect(head.status == .ok && head.reason == "OK" && fieldsText(head.headers) == "Content-Length=0;Server=s;")
+    }
+
+    let last = try await reader.readResponseHead()
+    expect(last.status == .notFound && last.reason == "Gone Away" && fieldsText(last.headers) == "Content-Length=0;")
+}
+
+@test(arguments: [
+    ("PATCH /p HTTP/1.1\r\n\r\n", "PATCH"), ("OPTIONS * HTTP/1.1\r\n\r\n", "OPTIONS"), ("PURGE /x HTTP/1.1\r\n\r\n", "PURGE"),
+    ("get / HTTP/1.1\r\n\r\n", "get")
+])
+fn aRequestsMethodIsReadAsSent(_ text: String, _ method: String) throws {
+    expect(try Http1.parseRequestHead(text.utf8Bytes()).method.name == method, method)
+}
+
+@test(arguments: ["GET  / HTTP/1.1\r\n\r\n", "GET / HTTP/1.1 \r\n\r\n", "GET /\tHTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\n: x\r\n\r\n", "GET / HTTP/1.1\r\nA b: x\r\n\r\n", "GET / HTTP/1.1"])
+fn aBrokenRequestHeadThrows(_ text: String) {
+    expect((try? Http1.parseRequestHead(text.utf8Bytes())) == none, text)
+}
+
 @test
 fn aResponseHeadIsWritten() {
     var headers = HttpHeaders()

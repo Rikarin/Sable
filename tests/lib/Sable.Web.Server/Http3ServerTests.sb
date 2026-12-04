@@ -13,6 +13,7 @@ import Sable.Net.Http
 import Sable.Net.Quic
 import Sable.Net.Tls
 import Sable.Testing
+import Sable.Time
 import Sable.Web.Server
 
 fn http3Options(_ pki: TestPki, _ protocols: HttpProtocols = .all) -> HttpServerOptions {
@@ -144,6 +145,9 @@ fn http3NeedsCertificates() async {
 fn rawHttp3(_ port: Int, _ pki: TestPki) async throws -> QuicConnection {
     var options = QuicClientOptions(tls: pki.clientOptions(["h3"]))
     options.connection.maxInboundUnidirectionalStreams = 10
+    // A server's close that comes late is not waited for the default 30 s:
+    // `isEnded` tells the server's close from the idle timeout's.
+    options.connection.idleTimeout = Duration.seconds(5)
     return try await QuicConnection.connect(to: SocketAddress(.v4Loopback, port: port), host: "localhost", options: options)
 }
 
@@ -160,15 +164,19 @@ fn aMalformedRequestIsResetAndAControlStreamWithoutSettingsEndsTheConnection() a
     try await request.write(Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded())
     request.finishWriting()
     expect((try? await request.readAll()) == none)
-    _ = try await openControl(quic, Http3Frame(Http3Frame.goaway, payload: [0]).encoded())
+    let control = try await openControl(quic, Http3Frame(Http3Frame.goaway, payload: [0]).encoded())
     expect(await isEnded(quic))
+    _ = control.id
     await quic.close(errorCode: 0)
     await running.stop()
 }
 
 /// A raw client's control stream, its type and the frames given written.
 /// Writing is not checked: a server that ends the connection over the
-/// frames may end it before they are acknowledged.
+/// frames may end it before they are acknowledged. The test keeps the
+/// stream till it is done with the connection, as a client keeps its
+/// control stream: a stream let go is reset, and the server ends the
+/// connection for a control stream reset.
 fn openControl(_ quic: QuicConnection, _ frames: U8[:], type: Int = 0x00) async throws -> QuicStream {
     let stream = try await quic.openStream(bidirectional: false)
     var bytes: U8[>..] = []
@@ -179,19 +187,38 @@ fn openControl(_ quic: QuicConnection, _ frames: U8[:], type: Int = 0x00) async 
     return stream
 }
 
-/// Whether the server ends the connection: the streams it opens (its
-/// control stream first) are taken until taking one fails.
+/// A raw client's control stream, SETTINGS sent on it, then ended. (A
+/// reset is not tested so: it may come before the stream's type, and a
+/// stream reset before its type is passed over, RFC 9114 §6.2.)
+fn endedControl(_ quic: QuicConnection, _ settings: U8[:]) async throws -> QuicStream {
+    let stream = try await openControl(quic, settings)
+    stream.finishWriting()
+    return stream
+}
+
+/// Whether the server ends the connection with an HTTP/3 code: the
+/// streams it opens (its control stream first) are taken until taking one
+/// fails, and the connection must have been closed by the server, not by
+/// the idle timeout.
 fn isEnded(_ quic: QuicConnection) async -> Bool {
     for _ in 0..<10 {
         if (try? await quic.acceptStream()) == none {
-            return true
+            guard let error = quic.error else {
+                return false
+            }
+
+            if case .Application(_, _, let byPeer) = error {
+                return byPeer
+            }
+
+            return false
         }
     }
 
     return false
 }
 
-@test(arguments: ["no settings", "a push stream", "data on control", "settings twice", "max push id down", "cancel push never allowed", "max push id cut short"])
+@test(arguments: ["no settings", "a push stream", "data on control", "settings twice", "control ended", "max push id down", "cancel push never allowed", "max push id cut short"])
 fn aFaultOfAControlStreamEndsTheConnection(_ name: String) async throws {
     let pki = TestPki()
     let running = await start(http3Options(pki, .http3Only)) { _ in text("ok") }
@@ -201,31 +228,27 @@ fn aFaultOfAControlStreamEndsTheConnection(_ name: String) async throws {
     data.append(contentsOf: Http3Frame(Http3Frame.data, payload: [1]).encoded())
     var twice = settings
     twice.append(contentsOf: settings)
-    match name {
-        case "no settings"     => _ = try await openControl(quic, Http3Frame(0x21, payload: [1]).encoded())
-        case "a push stream"   => _ = try await openControl(quic, [0], type: 0x01)
-        case "data on control" => _ = try await openControl(quic, data)
-        case "settings twice"  => _ = try await openControl(quic, twice)
-        case "max push id down" => {
-            var lower = settings
-            lower.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.maxPushId, 5).encoded())
-            lower.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.maxPushId, 2).encoded())
-            _ = try await openControl(quic, lower)
-        }
-        case "cancel push never allowed" => {
-            var cancel = settings
-            cancel.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.cancelPush, 0).encoded())
-            _ = try await openControl(quic, cancel)
-        }
-        case "max push id cut short" => {
-            var cut = settings
-            cut.append(contentsOf: Http3Frame(Http3Frame.maxPushId).encoded())
-            _ = try await openControl(quic, cut)
-        }
-        default => { }
+    var lower = settings
+    lower.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.maxPushId, 5).encoded())
+    lower.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.maxPushId, 2).encoded())
+    var cancel = settings
+    cancel.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.cancelPush, 0).encoded())
+    var cut = settings
+    cut.append(contentsOf: Http3Frame(Http3Frame.maxPushId).encoded())
+    let control: QuicStream? = match name {
+        case "no settings"               => try await openControl(quic, Http3Frame(0x21, payload: [1]).encoded())
+        case "a push stream"             => try await openControl(quic, [0], type: 0x01)
+        case "data on control"           => try await openControl(quic, data)
+        case "settings twice"            => try await openControl(quic, twice)
+        case "control ended"             => try await endedControl(quic, settings)
+        case "max push id down"          => try await openControl(quic, lower)
+        case "cancel push never allowed" => try await openControl(quic, cancel)
+        case "max push id cut short"     => try await openControl(quic, cut)
+        default                          => none
     }
 
     expect(await isEnded(quic), name)
+    _ = control?.id
     await quic.close(errorCode: 0)
     await running.stop()
 }
@@ -242,10 +265,10 @@ fn qpackAndUnknownStreamsAreReadPastAndRequestsGoOn() async throws {
     }
 
     let quic = try await rawHttp3(running.port, pki)
-    _ = try await openControl(quic, Http3Settings().frame().encoded())
-    _ = try await openControl(quic, [], type: 0x02)
-    _ = try await openControl(quic, [], type: 0x03)
-    _ = try await openControl(quic, [9, 9], type: 0x2F)
+    let streams = [
+        try await openControl(quic, Http3Settings().frame().encoded()), try await openControl(quic, [], type: 0x02),
+        try await openControl(quic, [], type: 0x03), try await openControl(quic, [9, 9], type: 0x2F)
+    ]
     var encoder = QpackEncoder()
     for (method, path) in [("GET", "/a"), ("HEAD", "/b"), ("GET", "/empty")] {
         let stream = try await quic.openStream(bidirectional: true)
@@ -277,6 +300,7 @@ fn qpackAndUnknownStreamsAreReadPastAndRequestsGoOn() async throws {
         }
     }
 
+    _ = streams.count
     await quic.close(errorCode: 0)
     await running.stop()
 }
@@ -288,7 +312,7 @@ fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String) async throw
     options.limits.maxRequestHeadSize = 100
     let running = await start(options) { _ in text("ok") }
     let quic = try await rawHttp3(running.port, pki)
-    _ = try await openControl(quic, Http3Settings().frame().encoded())
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
     let stream = try await quic.openStream(bidirectional: true)
     let bytes = match name {
         case "data first"       => Http3Frame(Http3Frame.data, payload: [1]).encoded()
@@ -301,6 +325,7 @@ fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String) async throw
     _ = try? await stream.write(bytes)
     stream.finishWriting()
     expect(await isEnded(quic), name)
+    _ = control.id
     await quic.close(errorCode: 0)
     await running.stop()
 }
@@ -348,7 +373,7 @@ fn aRequestsBodyIsReadFromItsFrames(_ name: String, _ expected: String) async th
     }
 
     let quic = try await rawHttp3(running.port, pki)
-    _ = try await openControl(quic, Http3Settings().frame().encoded())
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
     let stream = try await quic.openStream(bidirectional: true)
     var fields = HttpHeaders()
     fields.add(":method", "POST")
@@ -370,6 +395,7 @@ fn aRequestsBodyIsReadFromItsFrames(_ name: String, _ expected: String) async th
     }
 
     expect(String.fromUtf8Lossy(body) == expected, name)
+    _ = control.id
     await quic.close(errorCode: 0)
     await running.stop()
 }

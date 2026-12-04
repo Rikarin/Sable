@@ -100,16 +100,41 @@ public struct Http1 {
     /// ```
     public static fn appendResponseHead(_ head: Http1ResponseHead, to bytes: inout U8[>..]) {
         bytes.reserveCapacity(bytes.count + Http1.fieldsLength(head.headers) + head.reason.utf8Count + 20)
-        bytes.append(utf8: head.version == .Http10 ? "HTTP/1.0 " : "HTTP/1.1 ")
-        let code = head.status.code
+        Http1.appendStatusLine(head.status, version: head.version, reason: head.reason, to: &bytes)
+        appendFields(&bytes, head.headers)
+    }
+
+    /// A response's status line appended, its reason the status's phrase
+    /// unless another is given: what a server writing its fields one by one
+    /// (`appendField`) begins with, and ends with an empty line.
+    ///
+    /// ```sable
+    /// var bytes: U8[>..] = []
+    /// Http1.appendStatusLine(.ok, to: &bytes)
+    /// Http1.appendField("Content-Length", "0", to: &bytes)
+    /// bytes.append(contentsOf: [13, 10])
+    /// assert(String.fromUtf8Lossy(bytes) == "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    /// ```
+    public static fn appendStatusLine(_ status: HttpStatus, version: HttpVersion = .Http11, reason: String? = none, to bytes: inout U8[>..]) {
+        bytes.append(utf8: version == .Http10 ? "HTTP/1.0 " : "HTTP/1.1 ")
+        let code = status.code
         bytes.append(U8(0x30 + code / 100 % 10))
         bytes.append(U8(0x30 + code / 10 % 10))
         bytes.append(U8(0x30 + code % 10))
         bytes.append(0x20)
-        bytes.append(utf8: head.reason)
+        bytes.append(utf8: reason ?? status.reasonPhrase)
         bytes.append(13)
         bytes.append(10)
-        appendFields(&bytes, head.headers)
+    }
+
+    /// A field's line appended: "name: value" and CRLF.
+    public static fn appendField(_ name: String, _ value: String, to bytes: inout U8[>..]) {
+        bytes.append(utf8: name)
+        bytes.append(0x3A)
+        bytes.append(0x20)
+        bytes.append(utf8: value)
+        bytes.append(13)
+        bytes.append(10)
     }
 
     /// How many bytes the fields' lines come to.
@@ -124,12 +149,7 @@ public struct Http1 {
 
     static fn appendFields(_ bytes: inout U8[>..], _ headers: HttpHeaders) {
         for field in headers {
-            bytes.append(utf8: field.name)
-            bytes.append(0x3A)
-            bytes.append(0x20)
-            bytes.append(utf8: field.value)
-            bytes.append(13)
-            bytes.append(10)
+            Http1.appendField(field.name, field.value, to: &bytes)
         }
 
         bytes.append(13)
@@ -158,55 +178,148 @@ public struct Http1 {
         return framed
     }
 
-    /// The head's lines: the start line first, then the fields' lines,
-    /// each without its line end. A bare LF ends a line as CRLF does.
-    static fn lines(_ bytes: U8[:]) -> String[>..] {
-        var lines: String[>..] = []
-        var start = 0
-        var i = 0
+    /// The line that begins at 'from': where its text ends (before its LF,
+    /// or CRLF) and where the next begins; none if no LF ends it. A bare LF
+    /// ends a line as CRLF does.
+    static fn line(_ bytes: U8[:], _ from: Int) -> (Int, Int)? {
+        var i = from
         while i < bytes.count {
             if bytes[i] == 10 {
                 var end = i
-                if end > start && bytes[end - 1] == 13 {
+                if end > from && bytes[end - 1] == 13 {
                     end -= 1
                 }
 
-                if end == start {
-                    break
-                }
-
-                lines.append(String.fromUtf8Lossy(bytes[start..<end]))
-                start = i + 1
+                return (end, i + 1)
             }
 
             i += 1
         }
 
-        return lines
+        return none
     }
 
-    /// The header fields of the lines after the start line.
-    static fn fields(_ lines: String[:], _ fail: (String) -> HttpError) throws(HttpError) -> HttpHeaders {
+    /// The text of the bytes from 'from' to 'to': the previous text if it
+    /// is the same bytes, so that a head like the one before it makes no
+    /// string.
+    static fn text(_ bytes: U8[:], _ from: Int, _ to: Int, reusing previous: String?) -> String {
+        if let known = previous {
+            if Http1.same(bytes, from, to, known) {
+                return known
+            }
+        }
+
+        return String.fromUtf8Lossy(bytes[from..<to])
+    }
+
+    /// Whether the bytes from 'from' to 'to' are the text's.
+    static fn same(_ bytes: U8[:], _ from: Int, _ to: Int, _ text: String) -> Bool {
+        let view = text.utf8
+        if view.count != to - from {
+            return false
+        }
+
+        var k = 0
+        while from + k < to {
+            if bytes[from + k] != view[k] {
+                return false
+            }
+
+            k += 1
+        }
+
+        return true
+    }
+
+    /// Whether the byte is white space at a value's ends: SP, HTAB, and
+    /// the other ASCII controls of white space.
+    static fn isSpace(_ b: U8) -> Bool {
+        return b == 0x20 || (b >= 0x09 && b <= 0x0D)
+    }
+
+    /// The header fields of the lines from 'from' to the empty line that
+    /// ends them (or the bytes' end); a field whose bytes are the previous
+    /// fields' at its place is theirs, and fields all the previous ones
+    /// are those, unchanged.
+    static fn fields(_ bytes: U8[:], from: Int, reusing previous: HttpHeaders?, _ fail: (String) -> HttpError) throws(HttpError) -> HttpHeaders {
         var headers = HttpHeaders()
-        var i = 1
-        while i < lines.count {
-            let line = lines[i]
-            if line.hasPrefix(" ") || line.hasPrefix("\t") {
+        var at = from
+        var index = 0
+        var allSame = previous != none
+        let before: HttpField[>..] = previous?.fields ?? []
+        while let (end, next) = Http1.line(bytes, at) {
+            if end == at {
+                break
+            }
+
+            if bytes[at] == 0x20 || bytes[at] == 0x09 {
                 throw fail("a header field is folded over lines")
             }
 
-            guard let colon = line.firstIndex(of: ':') else {
+            var colon = at
+            while colon < end && bytes[colon] != 0x3A {
+                colon += 1
+            }
+
+            if colon == end {
                 throw fail("a header field has no ':'")
             }
 
-            let name = line[..<colon].toString()
-            if name.isEmpty || !Http1.isToken(name) {
-                throw fail("'\(name)' is not a field name")
+            if !Http1.isToken(bytes, at, colon) {
+                throw fail("'\(String.fromUtf8Lossy(bytes[at..<colon]))' is not a field name")
             }
 
-            let value = line[line.index(after: colon)...].trimmed().toString()
-            headers.add(name, value)
-            i += 1
+            var valueStart = colon + 1
+            var valueEnd = end
+            while valueStart < valueEnd && Http1.isSpace(bytes[valueStart]) {
+                valueStart += 1
+            }
+
+            while valueEnd > valueStart && Http1.isSpace(bytes[valueEnd - 1]) {
+                valueEnd -= 1
+            }
+
+            var field: HttpField? = none
+            if index < before.count {
+                let old = before[index]
+                if Http1.same(bytes, at, colon, old.name) && Http1.same(bytes, valueStart, valueEnd, old.value) {
+                    field = old
+                }
+            }
+
+            if field == none {
+                allSame = false
+                field = HttpField(String.fromUtf8Lossy(bytes[at..<colon]), String.fromUtf8Lossy(bytes[valueStart..<valueEnd]))
+            }
+
+            if !allSame {
+                if headers.fields.isEmpty {
+                    headers.fields.reserveCapacity(index + 8)
+                    var k = 0
+                    while k < index {
+                        headers.fields.append(before[k])
+                        k += 1
+                    }
+                }
+
+                headers.fields.append(field!)
+            }
+
+            index += 1
+            at = next
+        }
+
+        if allSame && index == before.count {
+            return previous!
+        }
+
+        if allSame {
+            // Fewer fields than before, each the same: the first of them.
+            var k = 0
+            while k < index {
+                headers.fields.append(before[k])
+                k += 1
+            }
         }
 
         return headers
@@ -214,28 +327,72 @@ public struct Http1 {
 
     /// Whether the text is a token (RFC 9110 §5.6.2).
     public static fn isToken(_ text: String) -> Bool {
-        if text.isEmpty {
+        let view = text.utf8
+        if view.count == 0 {
             return false
         }
 
-        for b in text.utf8Bytes() {
-            let ok = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
-                || b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26 || b == 0x27 || b == 0x2A
-                || b == 0x2B || b == 0x2D || b == 0x2E || b == 0x5E || b == 0x5F || b == 0x60 || b == 0x7C || b == 0x7E
-            if !ok {
+        var i = 0
+        while i < view.count {
+            if !Http1.isTokenByte(view[i]) {
                 return false
             }
+
+            i += 1
         }
 
         return true
     }
 
-    static fn version(_ text: String) -> HttpVersion? {
-        return match text {
-            case "HTTP/1.1" => HttpVersion.Http11
-            case "HTTP/1.0" => HttpVersion.Http10
-            default         => none
+    /// Whether the bytes from 'from' to 'to' are a token.
+    static fn isToken(_ bytes: U8[:], _ from: Int, _ to: Int) -> Bool {
+        if from >= to {
+            return false
         }
+
+        var i = from
+        while i < to {
+            if !Http1.isTokenByte(bytes[i]) {
+                return false
+            }
+
+            i += 1
+        }
+
+        return true
+    }
+
+    static fn isTokenByte(_ b: U8) -> Bool {
+        return (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+            || b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26 || b == 0x27 || b == 0x2A
+            || b == 0x2B || b == 0x2D || b == 0x2E || b == 0x5E || b == 0x5F || b == 0x60 || b == 0x7C || b == 0x7E
+    }
+
+    /// The version the bytes from 'from' to 'to' name: HTTP/1.1 or
+    /// HTTP/1.0.
+    static fn version(_ bytes: U8[:], _ from: Int, _ to: Int) -> HttpVersion? {
+        if Http1.same(bytes, from, to, "HTTP/1.1") {
+            return HttpVersion.Http11
+        }
+
+        if Http1.same(bytes, from, to, "HTTP/1.0") {
+            return HttpVersion.Http10
+        }
+
+        return none
+    }
+
+    /// The method of the bytes from 'from' to 'to': one of RFC 9110's as
+    /// its own constant, so that none is made.
+    static fn method(_ bytes: U8[:], _ from: Int, _ to: Int) -> HttpMethod {
+        let known = [HttpMethod.get, HttpMethod.post, HttpMethod.head, HttpMethod.put, HttpMethod.delete, HttpMethod.options, HttpMethod.patch, HttpMethod.connect, HttpMethod.trace]
+        for method in known {
+            if Http1.same(bytes, from, to, method.name) {
+                return method
+            }
+        }
+
+        return HttpMethod(String.fromUtf8Lossy(bytes[from..<to]))
     }
 
     /// The response head of the bytes, up to the empty line that ends it.
@@ -245,28 +402,47 @@ public struct Http1 {
     /// assert(head.status == .notFound && head.reason == "Nope" && head.headers["a"] == "1")
     /// ```
     public static fn parseResponseHead(_ bytes: U8[:]) throws(HttpError) -> Http1ResponseHead {
-        let lines = Http1.lines(bytes)
-        if lines.isEmpty {
+        return try Http1.parseResponseHead(bytes, reusing: none)
+    }
+
+    /// The response head, its strings the previous head's where they are
+    /// the same bytes.
+    static fn parseResponseHead(_ bytes: U8[:], reusing previous: Http1ResponseHead?) throws(HttpError) -> Http1ResponseHead {
+        guard let (end, next) = Http1.line(bytes, 0), end > 0 else {
             throw HttpError.InvalidResponse("the status line is empty")
         }
 
-        let line = lines[0]
-        let parts = line.split(' ', maxSplits: 2)
-        if parts.count < 2 {
-            throw HttpError.InvalidResponse("'\(line)' is not a status line")
+        var space = 0
+        while space < end && bytes[space] != 0x20 {
+            space += 1
         }
 
-        guard let version = Http1.version(parts[0].toString()) else {
-            throw HttpError.InvalidResponse("'\(parts[0])' is not a version of HTTP/1")
+        if space == end {
+            throw HttpError.InvalidResponse("'\(String.fromUtf8Lossy(bytes[0..<end]))' is not a status line")
         }
 
-        let digits = parts[1].toString()
-        guard digits.utf8Count == 3, let code = try? Int.parse(digits), code >= 100 else {
-            throw HttpError.InvalidResponse("'\(digits)' is not a status code")
+        guard let version = Http1.version(bytes, 0, space) else {
+            throw HttpError.InvalidResponse("'\(String.fromUtf8Lossy(bytes[0..<space]))' is not a version of HTTP/1")
         }
 
-        let reason = parts.count > 2 ? parts[2].toString() : ""
-        let headers = try Http1.fields(lines, { HttpError.InvalidResponse($0) })
+        var codeEnd = space + 1
+        while codeEnd < end && bytes[codeEnd] != 0x20 {
+            codeEnd += 1
+        }
+
+        var code = 0
+        var k = space + 1
+        while k < codeEnd && bytes[k] >= 0x30 && bytes[k] <= 0x39 {
+            code = code * 10 + Int(bytes[k] - 0x30)
+            k += 1
+        }
+
+        if codeEnd - space - 1 != 3 || k != codeEnd || code < 100 {
+            throw HttpError.InvalidResponse("'\(String.fromUtf8Lossy(bytes[space + 1..<codeEnd]))' is not a status code")
+        }
+
+        let reason = codeEnd < end ? Http1.text(bytes, codeEnd + 1, end, reusing: previous?.reason) : ""
+        let headers = try Http1.fields(bytes, from: next, reusing: previous?.headers, { HttpError.InvalidResponse($0) })
         return Http1ResponseHead(HttpStatus(code: code), version: version, reason: reason, headers: headers)
     }
 
@@ -277,28 +453,50 @@ public struct Http1 {
     /// assert(head.method == .post && head.target == "/x?y" && head.headers["host"] == "h")
     /// ```
     public static fn parseRequestHead(_ bytes: U8[:]) throws(HttpError) -> Http1RequestHead {
-        let lines = Http1.lines(bytes)
-        if lines.isEmpty {
+        return try Http1.parseRequestHead(bytes, reusing: none)
+    }
+
+    /// The request head, its strings the previous head's where they are
+    /// the same bytes: a connection's requests mostly repeat their fields.
+    static fn parseRequestHead(_ bytes: U8[:], reusing previous: Http1RequestHead?) throws(HttpError) -> Http1RequestHead {
+        guard let (end, next) = Http1.line(bytes, 0), end > 0 else {
             throw HttpError.InvalidRequest("the request line is empty")
         }
 
-        let line = lines[0]
-        let parts = line.split(' ')
-        if parts.count != 3 {
-            throw HttpError.InvalidRequest("'\(line)' is not a request line")
+        // method SP request-target SP HTTP-version, of exactly two spaces.
+        var first = -1
+        var second = -1
+        var i = 0
+        while i < end {
+            if bytes[i] == 0x20 {
+                if first < 0 {
+                    first = i
+                } else if second < 0 {
+                    second = i
+                } else {
+                    second = -2
+                    break
+                }
+            }
+
+            i += 1
         }
 
-        let method = parts[0].toString()
-        if !Http1.isToken(method) {
-            throw HttpError.InvalidRequest("'\(method)' is not a method")
+        if first < 0 || second < 0 {
+            throw HttpError.InvalidRequest("'\(String.fromUtf8Lossy(bytes[0..<end]))' is not a request line")
         }
 
-        guard let version = Http1.version(parts[2].toString()) else {
-            throw HttpError.InvalidRequest("'\(parts[2])' is not a version of HTTP/1")
+        if !Http1.isToken(bytes, 0, first) {
+            throw HttpError.InvalidRequest("'\(String.fromUtf8Lossy(bytes[0..<first]))' is not a method")
         }
 
-        let headers = try Http1.fields(lines, { HttpError.InvalidRequest($0) })
-        return Http1RequestHead(HttpMethod(method), parts[1].toString(), version: version, headers: headers)
+        guard let version = Http1.version(bytes, second + 1, end) else {
+            throw HttpError.InvalidRequest("'\(String.fromUtf8Lossy(bytes[second + 1..<end]))' is not a version of HTTP/1")
+        }
+
+        let target = Http1.text(bytes, first + 1, second, reusing: previous?.target)
+        let headers = try Http1.fields(bytes, from: next, reusing: previous?.headers, { HttpError.InvalidRequest($0) })
+        return Http1RequestHead(Http1.method(bytes, 0, first), target, version: version, headers: headers)
     }
 
     /// How a request's body is framed: chunked, by its length, or none.
@@ -418,6 +616,11 @@ public final class Http1Reader: AsyncReader {
     var start: Int = 0
     var sourceEnded: Bool = false
 
+    /// The last heads read: the next one's strings are theirs where its
+    /// bytes are the same.
+    var lastRequest: Http1RequestHead? = none
+    var lastResponse: Http1ResponseHead? = none
+
     public init(_ source: any AsyncReader) {
         self.source = source
     }
@@ -506,9 +709,9 @@ public final class Http1Reader: AsyncReader {
         return none
     }
 
-    /// The bytes of the next head, past the empty line; none if the stream
-    /// ended before any byte of it came.
-    fn headBytes(limit: Int, _ fail: (String) -> HttpError) async throws(HttpError) -> U8[>..]? {
+    /// Where the next head's bytes are in the buffer, past the empty line,
+    /// taken; none if the stream ended before any byte of it came.
+    fn headRange(limit: Int, _ fail: (String) -> HttpError) async throws(HttpError) -> (Int, Int)? {
         // Empty lines before a head are passed over (RFC 9112 §2.2).
         // How far past 'start' was searched: a fill may move the bytes.
         var searched = 0
@@ -522,9 +725,9 @@ public final class Http1Reader: AsyncReader {
                     throw fail("the head is longer than \(limit) bytes")
                 }
 
-                let head = buffer[start..<end].toArray()
+                let from = start
                 start = end
-                return head
+                return (from, end)
             }
 
             searched = buffer.count - start
@@ -551,29 +754,33 @@ public final class Http1Reader: AsyncReader {
 
     /// The next request's head; none if the stream ended before it.
     public fn readRequestHead(limit: Int = 65536) async throws(HttpError) -> Http1RequestHead? {
-        guard let bytes = try await headBytes(limit: limit, { HttpError.InvalidRequest($0) }) else {
+        guard let (from, to) = try await headRange(limit: limit, { HttpError.InvalidRequest($0) }) else {
             return none
         }
 
-        return try Http1.parseRequestHead(bytes)
+        let head = try Http1.parseRequestHead(buffer[from..<to], reusing: lastRequest)
+        lastRequest = head
+        return head
     }
 
     /// The next response's head; none if the stream ended before any of it.
     fn readResponseHeadIfAny(limit: Int) async throws(HttpError) -> Http1ResponseHead? {
-        guard let bytes = try await headBytes(limit: limit, { HttpError.InvalidResponse($0) }) else {
+        guard let (from, to) = try await headRange(limit: limit, { HttpError.InvalidResponse($0) }) else {
             return none
         }
 
-        return try Http1.parseResponseHead(bytes)
+        let head = try Http1.parseResponseHead(buffer[from..<to], reusing: lastResponse)
+        lastResponse = head
+        return head
     }
 
     /// The next response's head.
     public fn readResponseHead(limit: Int = 65536) async throws(HttpError) -> Http1ResponseHead {
-        guard let bytes = try await headBytes(limit: limit, { HttpError.InvalidResponse($0) }) else {
+        guard let head = try await readResponseHeadIfAny(limit: limit) else {
             throw HttpError.InvalidResponse("the connection was closed before a response came")
         }
 
-        return try Http1.parseResponseHead(bytes)
+        return head
     }
 
     /// The body that follows, of the framing, read from here as it is read.
@@ -940,7 +1147,7 @@ final class Http1BodyStream: AsyncReader {
     }
 
     fn readTrailers() async throws(IoError) {
-        var lines: String[>..] = [""]
+        var bytes: U8[>..] = []
         var total = 0
         while true {
             guard let line = try await reader.readLine(limit: 65536) else {
@@ -956,11 +1163,12 @@ final class Http1BodyStream: AsyncReader {
                 throw IoError.InvalidData(what: "the trailer fields are longer than 65536 bytes")
             }
 
-            lines.append(line)
+            bytes.append(utf8: line)
+            bytes.append(10)
         }
 
         do {
-            trailers.headers = try Http1.fields(lines, { HttpError.InvalidResponse($0) })
+            trailers.headers = try Http1.fields(bytes, from: 0, reusing: none, { HttpError.InvalidResponse($0) })
         } catch {
             throw error.asIoError
         }

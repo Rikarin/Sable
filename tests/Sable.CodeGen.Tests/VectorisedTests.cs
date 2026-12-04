@@ -164,6 +164,150 @@ public sealed class VectorisedTests {
         }
     }
 
+    /// <summary>
+    ///     A build for AVX2 or AVX-512 never calls a function compiled without
+    ///     its features whose signature carries a vector of more than sixteen
+    ///     bytes (or a mask), directly or through a function LLVM inlines into
+    ///     it (<c>alwaysinline</c>): such a vector is in other registers on the
+    ///     two sides of the call. It calls its own copies of those, optimised
+    ///     or not (a debug build inlines the library's <c>@inline(always)</c>
+    ///     functions only in LLVM, where they once passed 32-byte vectors from
+    ///     AVX2 code to code without it, and LLVM 18 and 19 got Adler-32 wrong).
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NoBuildPassesAWideVectorToAFunctionWithoutItsFeatures(bool optimised) {
+        const string source = """
+            module C
+
+            @inline(never)
+            fn doubled(_ v: SIMD<I32, 8>) -> SIMD<I32, 8> => v &+ v
+
+            @inline(never)
+            fn masked(_ m: SIMDMask<4>, _ v: SIMD<I32, 4>, _ w: SIMD<I32, 4>) -> SIMD<I32, 4> => SIMD<I32, 4>.select(m, v, w)
+
+            @inline(always)
+            fn largest(_ xs: I32[:], _ at: Int) -> I32 => doubled(SIMD<I32, 8>.load(from: xs, at: at)).reduceMax()
+
+            @inline(always)
+            fn least(_ xs: I32[:]) -> I32 {
+                let v = SIMD<I32, 4>.load(from: xs, at: 0)
+                let w = SIMD<I32, 4>.load(from: xs, at: 4)
+                return masked(v.lanesLess(than: w), v, w).reduceMin()
+            }
+
+            @vectorised
+            fn summary(_ xs: I32[:]) -> I32 => largest(xs, 0) &+ largest(xs, 8) &+ least(xs)
+
+            @main
+            fn main() {
+                var xs: I32[>..] = []
+                for i in 0..<16 { xs.append(I32(i * 7 % 13)) }
+                print(summary(xs))
+            }
+            """;
+        var target = NativeTarget.Of("x86_64-unknown-linux-gnu");
+        var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "test.sb"), Pipeline.ParseOptionsFor(true, target))], optimised: optimised, target: target);
+        Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+        var ir = result.LlvmIr!;
+        // Optimised, the calls are summary's own, which gives a vector: it is built once.
+        Assert.Equal(!optimised, ir.Contains("C.summary$avx2", StringComparison.Ordinal));
+        var functions = Defined(ir);
+        var crossings = new List<string>();
+        foreach (var (name, function) in functions.Where(static f => f.Value.Features is not null)) {
+            var seen = new HashSet<string> { name };
+            var work = new Stack<string>([name]);
+            while (work.TryPop(out var caller)) {
+                foreach (var callee in functions[caller].Calls.Where(functions.ContainsKey)) {
+                    var called = functions[callee];
+                    if (called.Features != function.Features && called.WideSignature) {
+                        crossings.Add($"{name} -> {caller} -> {callee}");
+                    }
+
+                    if (called.AlwaysInline && seen.Add(callee)) {
+                        work.Push(callee);
+                    }
+                }
+            }
+        }
+
+        Assert.Empty(crossings);
+        if (CanBuild) {
+            var expected = AssertAgree(source).Stdout;
+            Assert.Equal(expected, BuildAndRun(source).Stdout);
+            Assert.Equal(expected, BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_PORTABLE"] = "avx2" }).Stdout);
+        }
+    }
+
+    /// <summary>
+    ///     Adler-32's builds for AVX2 and AVX-512 take a step of one 32-byte
+    ///     register, its bytes multiplied by their weights without being widened
+    ///     first (pmaddubsw), in a debug build as in an optimised one: the
+    ///     functions they inline are their own copies, in which
+    ///     <c>vector_bytes</c> is the build's. The build for the baseline widens.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AdlerTakesAStepOfOneRegisterWithAvx2(bool optimised) {
+        const string source = """
+            module A
+
+            import Sable.IO.Hashing
+
+            @main
+            fn main() {
+                let bytes = U8[>..](repeating: 7, count: 1000)
+                print(Adler32.hash(bytes))
+            }
+            """;
+        var target = NativeTarget.Of("x86_64-unknown-linux-gnu");
+        var result = Pipeline.Compile([SyntaxTree.Parse(new SourceText(source, "test.sb"), Pipeline.ParseOptionsFor(true, target))], optimised: optimised, target: target);
+        Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+        var functions = Defined(result.LlvmIr!);
+        string Reached(string root) {
+            var start = functions.Keys.Single(k => k.Contains("adlerUpdate", StringComparison.Ordinal) && k.EndsWith(root, StringComparison.Ordinal));
+            var seen = new HashSet<string> { start };
+            var work = new Stack<string>([start]);
+            var bodies = new System.Text.StringBuilder();
+            while (work.TryPop(out var caller)) {
+                bodies.Append(functions[caller].Body);
+                foreach (var callee in functions[caller].Calls.Where(c => functions.ContainsKey(c) && functions[c].AlwaysInline && seen.Add(c))) {
+                    work.Push(callee);
+                }
+            }
+
+            return bodies.ToString();
+        }
+
+        Assert.Contains("@llvm.x86.avx2.pmadd.ub.sw", Reached("$avx2"));
+        Assert.Contains("@llvm.x86.avx2.pmadd.ub.sw", Reached("$avx512"));
+        Assert.DoesNotContain("@llvm.x86.avx2.", Reached("$baseline"));
+    }
+
+    /// <summary>A function the IR defines: its features, whether it is always inlined, whether its signature has a vector of more than 16 bytes or a mask, whom it calls, its text.</summary>
+    sealed record DefinedFunction(string? Features, bool AlwaysInline, bool WideSignature, List<string> Calls, string Body);
+
+    static Dictionary<string, DefinedFunction> Defined(string ir) {
+        var functions = new Dictionary<string, DefinedFunction>();
+        foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(ir, @"^define ([^\n]*?)@(""[^""]+""|[\w.$]+)\(([^\n]*)\{\n((?:.*\n)*?)\}", System.Text.RegularExpressions.RegexOptions.Multiline)) {
+            var name = match.Groups[2].Value.Trim('"');
+            var rest = match.Groups[3].Value;
+            var features = System.Text.RegularExpressions.Regex.Match(rest, @"""target-features""=""([^""]*)""") is { Success: true } f ? f.Groups[1].Value : null;
+            var signature = match.Groups[1].Value + rest[..Math.Max(0, rest.LastIndexOf(')'))];
+            var wide = System.Text.RegularExpressions.Regex.Matches(signature, @"<(\d+) x (i1|i8|i16|i32|i64|half|bfloat|float|double)>")
+                .Any(static v => v.Groups[2].Value == "i1" || int.Parse(v.Groups[1].Value) * v.Groups[2].Value switch {
+                    "i8" => 1, "i16" or "half" or "bfloat" => 2, "i32" or "float" => 4, _ => 8,
+                } > 16);
+            var calls = System.Text.RegularExpressions.Regex.Matches(match.Groups[4].Value, @"call [^@\n]*@(""[^""]+""|[\w.$]+)\(")
+                .Select(static c => c.Groups[1].Value.Trim('"')).ToList();
+            functions[name] = new DefinedFunction(features, System.Text.RegularExpressions.Regex.IsMatch(rest, @"\balwaysinline\b"), wide, calls, match.Groups[4].Value);
+        }
+
+        return functions;
+    }
+
     [Fact]
     public void EachGivesTheSameHoweverItRuns() {
         var expected = AssertAgree(Source).Stdout;

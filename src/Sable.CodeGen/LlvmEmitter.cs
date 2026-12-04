@@ -2389,7 +2389,7 @@ public sealed partial class LlvmEmitter {
 
     // =======================================================================
 
-    sealed partial class FunctionEmitter(LlvmEmitter module, SilFunction function, string suffix = "") {
+    sealed partial class FunctionEmitter(LlvmEmitter module, SilFunction function, string suffix = "", bool copy = false) {
         /// <summary>What each SIL value is called, or its constant text.</summary>
         readonly Dictionary<SilValue, string> _names = [];
 
@@ -3565,7 +3565,12 @@ public sealed partial class LlvmEmitter {
             var symbol = Global(function.Name + suffix);
             text.Append("define ").Append(linkage).Append(ReturnType(function.Type)).Append(" @").Append(symbol)
                 .Append('(').Append(string.Join(", ", parameters)).Append(") nounwind")
-                .Append(suffix == BaselineSuffix ? " alwaysinline"
+                .Append(copy ? function.Inline switch {
+                            SilInline.Always => " alwaysinline",
+                            SilInline.Never => " noinline",
+                            _ => "",
+                        } + " " + (suffix == WidestSuffix ? WidestTarget : WideTarget)
+                    : suffix == BaselineSuffix ? " alwaysinline"
                     : suffix == WideSuffix ? " " + WideAttributes
                     : suffix == WidestSuffix ? " " + WidestAttributes
                     : function.Inline switch {
@@ -5473,6 +5478,10 @@ public sealed partial class LlvmEmitter {
         (string Target, string Arguments) Callee(SilValue callee, IEnumerable<SilValue> arguments, IEnumerable<string>? places = null) {
             var passed = (places ?? []).Select(static p => $"ptr {p}")
                 .Concat(arguments.Select(a => $"{ParameterType(a.Type)} {Passed(a)}")).ToList();
+            if (callee is FunctionRefInst reference && module.BuildCallee(reference.Function, suffix) is var target && target != reference.Function) {
+                return ("@" + Global(target), string.Join(", ", passed));
+            }
+
             if (callee.Type is not ThickFunctionType) {
                 return (Name(callee), string.Join(", ", passed));
             }

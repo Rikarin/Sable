@@ -1220,14 +1220,15 @@ public static partial class NativeBuild {
 
             // A function for wider vectors has features of its own, added to
             // the target's: one 'target-features' would be in place of the other.
-            if (lines[i].Contains(LlvmEmitter.WideAttributes, StringComparison.Ordinal)) {
-                lines[i] = lines[i][..(end + 1)] + " " + wideGroup + lines[i][(end + 1)..].Replace(LlvmEmitter.WideAttributes, "noinline", StringComparison.Ordinal);
+            // (A build's own copy of a function it calls has them too.)
+            if (lines[i].Contains(LlvmEmitter.WideTarget, StringComparison.Ordinal)) {
+                lines[i] = lines[i][..(end + 1)] + " " + wideGroup + lines[i][(end + 1)..].Replace(" " + LlvmEmitter.WideTarget, "", StringComparison.Ordinal);
                 wide = true;
                 continue;
             }
 
-            if (lines[i].Contains(LlvmEmitter.WidestAttributes, StringComparison.Ordinal)) {
-                lines[i] = lines[i][..(end + 1)] + " " + widestGroup + lines[i][(end + 1)..].Replace(LlvmEmitter.WidestAttributes, "noinline", StringComparison.Ordinal);
+            if (lines[i].Contains(LlvmEmitter.WidestTarget, StringComparison.Ordinal)) {
+                lines[i] = lines[i][..(end + 1)] + " " + widestGroup + lines[i][(end + 1)..].Replace(" " + LlvmEmitter.WidestTarget, "", StringComparison.Ordinal);
                 widest = true;
                 continue;
             }

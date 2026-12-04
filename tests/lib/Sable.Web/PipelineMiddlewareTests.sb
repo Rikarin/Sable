@@ -95,6 +95,31 @@ fn responsesThatAreNotForCompressionGoAsTheyAre() async throws {
     _ = expectThrows { _ = try ContentEncoding.decode([1], "compress") }
 }
 
+/// A 304 and a 206 have the Vary of the 200 they stand for (RFC 9110
+/// §15.4.5), once; a 304 to a client that has the coded representation has
+/// its weak ETag, as REDbot asks.
+@test
+fn notModifiedAndPartialAnswersVaryAsTheirFullAnswerDoes() async throws {
+    let files = InMemoryFileSystem(["wwwroot/notes.txt": longText()])
+    let app = WebApplication()
+    app.use(ResponseCompressionMiddleware())
+    app.use(StaticFileMiddleware(files, root: "wwwroot"))
+    let gzip = HttpField("Accept-Encoding", "gzip")
+    let full = await call(app, .get, "/notes.txt", [gzip])
+    let tag = full.headers["ETag"]!
+    require(tag.hasPrefix("W/\""))
+    let unchanged = await call(app, .get, "/notes.txt", [gzip, HttpField("If-None-Match", tag)])
+    expect(unchanged.status == .notModified && unchanged.headers["ETag"] == tag && unchanged.headers.values(for: "Vary") == ["Accept-Encoding"])
+    let plain = await call(app, .get, "/notes.txt", [HttpField("If-None-Match", tag.trimmingPrefix("W/"))])
+    expect(plain.status == .notModified && plain.headers["ETag"] == tag.trimmingPrefix("W/") && plain.headers["Vary"] == "Accept-Encoding")
+    let part = await call(app, .get, "/notes.txt", [gzip, HttpField("Range", "bytes=0-9")])
+    expect(part.status == .partialContent && part.headers["Content-Encoding"] == none && part.headers["Vary"] == "Accept-Encoding")
+    let assets = WebApplication()
+    assets.use(ResponseCompressionMiddleware())
+    assets.use(try StaticAssets.scan(files, root: "wwwroot"))
+    expect((await call(assets, .get, "/notes.txt")).headers.values(for: "Vary") == ["Accept-Encoding"])
+}
+
 fn decompressing(_ options: RequestDecompressionOptions = RequestDecompressionOptions()) -> WebApplication {
     let app = WebApplication()
     app.use(RequestDecompressionMiddleware(options))

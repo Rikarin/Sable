@@ -26,6 +26,7 @@ python3 -I tools/conformance/drawing/font.py check data/fonts/*.ttf data/fonts/*
 python3 -I tools/conformance/drawing/shape.py data/harfbuzz/test/shape/data
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
+python3 -I tools/conformance/http/run.py h2spec path/to/h2spec | redbot path/to/redbot
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
 python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
@@ -420,6 +421,32 @@ their own copy of gRPC (C++'s `bins/opt/interop_client`, grpc-go's
 `interop/client`...), without TLS, and are not run here. Loopback only. The
 cases are the fourteen the script lists: those of TLS, compression, OAuth and
 other credentials are not among them.
+
+## http: h2spec and REDbot
+
+Programs, not data: https://github.com/summerwind/h2spec (MIT; `go install
+github.com/summerwind/h2spec/cmd/h2spec@latest`) and https://redbot.org
+(https://github.com/mnot/redbot, MIT; `pip install redbot`, or an image of
+its own where it does not run, as on Windows). Whoever runs them installs
+them; they are not run here. `http/server.sb` serves HTTP/1.1 and HTTP/2 by
+prior knowledge, HTTP/2 alone, and both over TLS with a certificate it makes,
+on three ports; `run.py h2spec <h2spec>` runs h2spec's every case against
+each, and `run.py redbot <command>` REDbot against static files (validators,
+304, 412, 206, 416), compressed answers and a fingerprinted asset. A REDbot
+note of BAD fails, and one of WARN unless the script's `ALLOWED_WARNINGS` says
+why it is the server's choice.
+
+```bash
+python3 -I tools/conformance/http/run.py h2spec ~/go/bin/h2spec
+python3 -I tools/conformance/http/run.py redbot redbot
+python3 -I tools/conformance/http/run.py redbot --host host.docker.internal docker run --rm <redbot-image>
+```
+
+On a port of both HTTP/1.1 and HTTP/2, h2spec's http2/3.5 "Sends invalid
+connection preface" is an HTTP/1.1 request, answered with 400: the script
+counts it apart. With `--host`, the server listens on 0.0.0.0 for the
+container to reach it. TLS is h2spec's alone: REDbot would refuse the
+certificate the server makes.
 
 ## toml: toml-test
 

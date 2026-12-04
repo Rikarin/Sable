@@ -1,0 +1,88 @@
+module Conformance.Http
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Time
+import Sable.Web
+import Sable.Web.Server
+
+// The server h2spec and REDbot test: HTTP/1.1 and HTTP/2 by prior knowledge
+// on the first port, HTTP/2 alone on the second, and both over TLS, with a
+// certificate of its own made now, on the third. It serves, until it is
+// ended:
+//
+//     /                 the length of the request's body, once it has all come,
+//                       and a page (h2spec needs more than a few bytes)
+//     /static/...       files (StaticFileMiddleware): validators, 304, 412,
+//                       206 and 416 (index.html, site.css, notes.txt)
+//     /assets/...       the same files fingerprinted (StaticAssets), cached for
+//                       a year at the fingerprinted path, compressed once
+//     /compressed       a text compressed as the client takes it
+//                       (ResponseCompressionMiddleware, which compresses the
+//                       static files' answers too)
+//
+// and prints the fingerprinted path of /assets/site.css, a line, as it
+// starts. The address is 127.0.0.1 unless a fourth argument says otherwise
+// (0.0.0.0 for a client in a container).
+//
+//     sable run tools/conformance/http/server.sb -- 8080 8081 8443 [0.0.0.0]
+
+let page: String = "<!doctype html>\n<html lang=\"en\"><head><title>Sable</title><link rel=\"stylesheet\" href=\"site.css\"></head>"
+    + "<body><p>" + "A page of the conformance server. ".repeated(40) + "</p></body></html>\n"
+
+let style: String = "body { font-family: sans-serif; color: #222; }\n".repeated(40)
+
+fn files() -> InMemoryFileSystem {
+    let modified = UtcDateTime.now()
+    return InMemoryFileSystem(
+        [
+            "wwwroot/index.html": page,
+            "wwwroot/site.css": style,
+            "wwwroot/notes.txt": "Plain text, of no coding beside it.\n".repeated(100),
+        ],
+        now: { modified })
+}
+
+fn main() async throws {
+    let arguments = Environment.arguments()
+    var ports = [8080, 8081, 8443]
+    for i in 0..<(arguments.count < 3 ? arguments.count : 3) {
+        ports[i] = try Int.parse(arguments[i])
+    }
+
+    let host = arguments.count > 3 && arguments[3] == "0.0.0.0" ? IpAddress.v4Any : IpAddress.v4Loopback
+
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    let certificate = try CertificateBuilder(subject: DistinguishedName(commonName: "localhost"), host: "localhost").selfSigned(with: key)
+    let builder = WebApplication.builder()
+    builder.server.endpoints = [
+        ServerEndpoint(SocketAddress(host, port: ports[0])),
+        ServerEndpoint(SocketAddress(host, port: ports[1]), protocols: .http2Only),
+        ServerEndpoint(SocketAddress(host, port: ports[2])).tls(TlsServerOptions(certificateChain: [certificate], privateKey: key)),
+    ]
+    let app = try await builder.build()
+    let site = files()
+    let assets = try StaticAssets.scan(site, root: "wwwroot", requestPath: "/assets")
+    var compression = ResponseCompressionOptions()
+    compression.enableForHttps = true
+    app.use(ResponseCompressionMiddleware(compression))
+    app.use(assets)
+    var options = StaticFileOptions()
+    options.requestPath = "/static"
+    app.use(StaticFileMiddleware(site, root: "wwwroot", options: options))
+
+    // "/" reads the whole request before it answers. h2spec sends some
+    // cases' frames after a HEADERS that does not end the stream: answered
+    // at once, the stream would be reset (NO_ERROR, RFC 9113 §8.1) before
+    // they came, and the error they are to cause could not be told.
+    app.get("/") { (body: Body) in "\(body.bytes.count)\n" + page }
+    app.post("/") { (body: Body) in "\(body.bytes.count)\n" + page }
+    app.get("/compressed") { () in "Text that compresses well. ".repeated(200) }
+
+    print(assets.url("site.css")!)
+    try await app.run()
+}

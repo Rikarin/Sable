@@ -57,7 +57,7 @@ public sealed partial class LlvmEmitter {
     /// </param>
     public static string EmitWithDebugInfo(SilModule module, string directory, NativeTarget? target = null, bool optimised = false, IReadOnlyDictionary<string, string>? sources = null) =>
         new LlvmEmitter {
-            _debug = new DebugInfo(directory, codeView: (target ?? NativeTarget.Host).Platform == NativePlatform.Windows, optimised, sources), _target = target ?? NativeTarget.Host, _arch = (target ?? NativeTarget.Host).Arch, _windows = (target ?? NativeTarget.Host).Platform == NativePlatform.Windows,
+            _debug = new DebugInfo(directory, codeView: (target ?? NativeTarget.Host).Platform == NativePlatform.Windows, optimised, sources, gdbScripts: (target ?? NativeTarget.Host).Family == NativePlatform.Linux), _target = target ?? NativeTarget.Host, _arch = (target ?? NativeTarget.Host).Arch, _windows = (target ?? NativeTarget.Host).Platform == NativePlatform.Windows,
         }.EmitModule(module);
 
     DebugInfo? _debug;

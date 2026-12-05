@@ -89,7 +89,12 @@ public sealed partial class LlvmEmitter {
     /// </param>
     /// <param name="optimised">Whether the compile unit says it was optimised.</param>
     /// <param name="sources">The files whose text the line table carries, by name.</param>
-    sealed class DebugInfo(string directory, bool codeView = false, bool optimised = false, IReadOnlyDictionary<string, string>? sources = null) {
+    /// <param name="gdbScripts">
+    ///     Carry gdb's printers (<c>tools/gdb/sable_gdb.py</c>) in the
+    ///     program's <c>.debug_gdb_scripts</c> section, where gdb finds them
+    ///     once it trusts the program's directory: an ELF program's.
+    /// </param>
+    sealed class DebugInfo(string directory, bool codeView = false, bool optimised = false, IReadOnlyDictionary<string, string>? sources = null, bool gdbScripts = false) {
         readonly List<string> _nodes = [];
         readonly Dictionary<string, string> _unique = new(StringComparer.Ordinal);
         readonly Dictionary<string, string> _files = new(StringComparer.Ordinal);
@@ -163,9 +168,18 @@ public sealed partial class LlvmEmitter {
 
             // DWARF 5 can carry a file's text in the line table
             // (DW_LNCT_LLVM_source), where lldb reads it; CodeView has no
-            // place for it.
-            var source = !codeView && sources is not null && sources.TryGetValue(fileName, out var text) ? $", source: {Quote(text)}" : "";
-            file = Node($"!DIFile(filename: {Quote(fileName)}, directory: {Quote(directory)}{source})");
+            // place for it, and names the file written out instead.
+            var source = "";
+            var fileDirectory = directory;
+            if (sources is not null && sources.TryGetValue(fileName, out var text)) {
+                if (!codeView) {
+                    source = $", source: {Quote(text)}";
+                } else if (LibrarySourceFiles.Place(fileName, text) is { } written) {
+                    fileDirectory = written;
+                }
+            }
+
+            file = Node($"!DIFile(filename: {Quote(fileName)}, directory: {Quote(fileDirectory)}{source})");
             _files[fileName] = file;
             _firstFile ??= file;
             return file;
@@ -530,14 +544,23 @@ public sealed partial class LlvmEmitter {
 
                 // The block that holds its bytes (runtime/inline_layout.c),
                 // as '$inline' — which the plugin shows as its fields — the
-                // fixed-size ones at the start of the bytes.
+                // fixed-size ones at the start of the bytes, then the
+                // variable-size ones the plugin walks to (InlineVarying).
                 case StructType { IsInline: true } inline: {
-                    var block = Structure(DisplayName(inline) + "$block", 32 + InlineLayout.Of(inline).Prefix, [
+                    var prefix = InlineLayout.Of(inline).Prefix;
+                    List<string> blockMembers = [
                         Member("$header", ObjectHeader, 16, 0, artificial: true),
                         Member("length", Int64, 8, 16),
                         Member("capacity", Int64, 8, 24),
-                        Member("fields", InlineFields(inline), InlineLayout.Of(inline).Prefix, 32),
-                    ]);
+                        Member("fields", InlineFields(inline), prefix, 32),
+                    ];
+                    var blockBytes = 32 + prefix;
+                    if (InlineVarying(inline) is var (varying, varyingBytes)) {
+                        blockMembers.Add(Member("$varying", varying, varyingBytes, blockBytes, artificial: true));
+                        blockBytes += varyingBytes;
+                    }
+
+                    var block = Structure(DisplayName(inline) + "$block", blockBytes, blockMembers);
                     return Typedef(DisplayName(inline), Structure(DisplayName(inline) + "$inline", 8, [Member("$block", Pointer(block), 8, 0)]));
                 }
 
@@ -634,14 +657,17 @@ public sealed partial class LlvmEmitter {
 
                 case EnumType enumType: {
                     var tagBits = TagBytes(enumType) * 8;
+                    var (count, unit) = Area(enumType);
+                    // An enumeration that is the whole value is, in CodeView,
+                    // named as the enum is: no typedef of a variable's type is kept there.
+                    var tagName = DisplayName(enumType) + (codeView && count == 0 ? "" : "$tag");
                     var tag = Node(
-                        $"!DICompositeType(tag: DW_TAG_enumeration_type, name: {Quote(DisplayName(enumType) + "$tag")}, size: {tagBits}, "
+                        $"!DICompositeType(tag: DW_TAG_enumeration_type, name: {Quote(tagName)}, size: {tagBits}, "
                         + $"baseType: {Basic($"uint{tagBits}_t", tagBits, "DW_ATE_unsigned")}, "
                         + $"elements: !{{{string.Join(", ", enumType.Cases.Select((c, i) => Node($"!DIEnumerator(name: {Quote(c.Name)}, value: {i})")))}}})"
                     );
 
                     // Nothing but cases: the enumeration is the whole value.
-                    var (count, unit) = Area(enumType);
                     if (count == 0) {
                         return Typedef(DisplayName(enumType), tag);
                     }
@@ -683,7 +709,8 @@ public sealed partial class LlvmEmitter {
         ///     offsets <see cref="InlineLayout" /> packs them at, little-endian
         ///     as the target is: scalars as themselves, a nested struct as its
         ///     own fields, a relative reference as the signed offset it stores.
-        ///     A variable-size field has no offset known here, and is left out.
+        ///     A variable-size field has no offset known here: it is in
+        ///     <see cref="InlineVarying" />.
         /// </summary>
         string InlineFields(StructType type) {
             var layout = InlineLayout.Of(type);
@@ -699,6 +726,86 @@ public sealed partial class LlvmEmitter {
             }
 
             return Structure(DisplayName(type) + "$fields", layout.Prefix, members);
+        }
+
+        /// <summary>Each <c>@inline_layout</c> struct's <see cref="InlineValue" />, reserved before it is described: an array of it may be in it.</summary>
+        readonly Dictionary<StructType, (string Node, int Bytes)> _inlineValues = [];
+
+        /// <summary>
+        ///     An <c>@inline_layout</c> struct's variable-size fields, in the
+        ///     order they are stored after the fixed ones: a union, named
+        ///     <c>S$varying</c>, with a member for each, whose type says how to
+        ///     read it and walk past it (runtime/inline_layout.c). None has an
+        ///     offset known here; the plugin finds each where the one before
+        ///     it ends. Null when every field is of a fixed size.
+        /// </summary>
+        /// <remarks>
+        ///     <para>
+        ///         A member's type is a nested struct's <see cref="InlineValue" />,
+        ///         or an array's <c>S.f$inline_bounded&lt;w&gt;</c> — its count in
+        ///         the w bytes first — or <c>S.f$inline_grow</c> — its count a
+        ///         LEB128 varint — whose one member, <c>elements</c>, is of its
+        ///         element's type: a scalar, a fixed-size struct's fields, or a
+        ///         variable-size struct's value. Each is named for its field, so
+        ///         that a debugger merging types of one name merges no two of them.
+        ///     </para>
+        ///     <para>
+        ///         Each is given a size, one element's, and the union is a
+        ///         member after the fixed fields, as if it were that big: lldb
+        ///         reading a PDB leaves out a member of no size, and makes
+        ///         members that overlap an anonymous union.
+        ///     </para>
+        /// </remarks>
+        (string Node, int Bytes)? InlineVarying(StructType type) {
+            var members = new List<string>();
+            var largest = 0;
+            foreach (var slot in InlineLayout.Of(type).Slots.Where(static s => !s.IsFixed)) {
+                var (described, bytes) = slot.Kind == InlineLayout.StructKind ? InlineValue(slot.Layout!) : InlineArray(type, slot);
+                members.Add(Member(slot.Name, described, bytes, 0));
+                largest = Math.Max(largest, bytes);
+            }
+
+            return members.Count == 0 ? null : (Structure(DisplayName(type) + "$varying", largest, members, "DW_TAG_union_type"), largest);
+        }
+
+        /// <summary>A variable-size field's inline array, as <see cref="InlineVarying" /> describes it, and the bytes it is said to take: one element's.</summary>
+        (string Node, int Bytes) InlineArray(StructType owner, InlineLayout.Slot slot) {
+            var element = ((InlineArrayType)slot.Type).Element;
+            var (node, bytes) = element switch {
+                StructType { IsInline: true } nested when InlineLayout.Of(nested).FixedSize is null => InlineValue(nested),
+                StructType { IsInline: true } nested => (InlineFields(nested), Math.Max(1, InlineLayout.Of(nested).Prefix)),
+                _ => (Type(element), InlineLayout.FixedSizeOf(element) ?? 1),
+            };
+            var kind = slot.Kind == InlineLayout.BoundedKind ? $"bounded{slot.Width}" : "grow";
+            return (Structure($"{DisplayName(owner)}.{slot.Name}$inline_{kind}", bytes, [Member("elements", node, bytes, 0)]), bytes);
+        }
+
+        /// <summary>
+        ///     A variable-size <c>@inline_layout</c> struct where it is stored
+        ///     within another's bytes: <c>S$inline_value</c>, its fixed fields
+        ///     and then its <see cref="InlineVarying" /> ones; and the bytes it
+        ///     is said to take, enough for each of its members (never its size:
+        ///     the plugin walks its bytes).
+        /// </summary>
+        (string Node, int Bytes) InlineValue(StructType type) {
+            var prefix = InlineLayout.Of(type).Prefix;
+            if (_inlineValues.TryGetValue(type, out var known)) {
+                return known;
+            }
+
+            // Within its own description — an array of it in it — it is
+            // said to take its fixed fields' bytes.
+            var value = Reserve();
+            _inlineValues[type] = (value, Math.Max(1, prefix));
+            var members = new List<string> { Member("fields", InlineFields(type), prefix, 0) };
+            var bytes = Math.Max(1, prefix);
+            if (InlineVarying(type) is var (varying, varyingBytes)) {
+                members.Add(Member("$varying", varying, varyingBytes, prefix, artificial: true));
+                bytes = prefix + varyingBytes;
+            }
+
+            Define(value, $"!DICompositeType(tag: DW_TAG_structure_type, name: {Quote(DisplayName(type) + "$inline_value")}, size: {bytes * 8}, elements: !{{{string.Join(", ", members)}}})");
+            return _inlineValues[type] = (value, bytes);
         }
 
         string Subroutine(FunctionType function) {
@@ -770,8 +877,18 @@ public sealed partial class LlvmEmitter {
             );
             var expression = Node($"!DIGlobalVariableExpression(var: {variable}, expr: !DIExpression())");
             globals.Add(expression);
-            output.Append($"\n@\"sable.debug.types\" = internal constant [{_kept.Count + 1} x i64] zeroinitializer, !dbg {expression}\n")
-                .Append("@llvm.used = appending global [1 x ptr] [ptr @\"sable.debug.types\"], section \"llvm.metadata\"\n");
+            output.Append($"\n@\"sable.debug.types\" = internal constant [{_kept.Count + 1} x i64] zeroinitializer, !dbg {expression}\n");
+            if (gdbScripts) {
+                // gdb's inline script (SECTION_SCRIPT_ID_PYTHON_TEXT, 4): the
+                // line of its name, then its text, then a NUL; one copy in the
+                // program, however many of its units carry it.
+                var script = Encoding.UTF8.GetBytes("\u0004sable_gdb.py\n" + NativeBuild.GdbPluginSource + "\0");
+                output.Append("$\"sable.debug.gdb_scripts\" = comdat any\n")
+                    .Append($"@\"sable.debug.gdb_scripts\" = linkonce_odr constant [{script.Length} x i8] c\"{Escape(script)}\", section \".debug_gdb_scripts\", comdat, align 1\n")
+                    .Append("@llvm.used = appending global [2 x ptr] [ptr @\"sable.debug.types\", ptr @\"sable.debug.gdb_scripts\"], section \"llvm.metadata\"\n");
+            } else {
+                output.Append("@llvm.used = appending global [1 x ptr] [ptr @\"sable.debug.types\"], section \"llvm.metadata\"\n");
+            }
 
             // The unit is C's: lldb 18 and Xcode 16's give a unit of a
             // language they do not know, as one of DWARF's user range would

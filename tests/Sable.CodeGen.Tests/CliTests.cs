@@ -651,9 +651,13 @@ public sealed class CliTests {
     }
 
     /// <summary>What <paramref name="program" /> prints, built with the binding <paramref name="bound" /> and the C of '<paramref name="name" />.c'.</summary>
-    internal static string RunWithC(PackageFixture fixture, string program, string bound, string name, params string[] link) {
+    internal static string RunWithC(PackageFixture fixture, string program, string bound, string name, params string[] link) =>
+        RunWithC(fixture, program, [bound], name, link);
+
+    /// <summary>As above, with several bindings: one module importing another's types.</summary>
+    internal static string RunWithC(PackageFixture fixture, string program, string[] bound, string name, params string[] link) {
         var result = Pipeline.Compile(
-            [SyntaxTree.Parse(new SourceText(program, "main.sb")), SyntaxTree.Parse(new SourceText(bound, name + ".sb"))], null, false);
+            [SyntaxTree.Parse(new SourceText(program, "main.sb")), ..bound.Select((b, i) => SyntaxTree.Parse(new SourceText(b, $"{name}{i}.sb")))], null, false);
         Assert.True(result.Succeeded, string.Join("\n", result.Errors));
 
         var directory = fixture.Root;
@@ -897,10 +901,13 @@ public sealed class CliTests {
         Assert.Contains("public struct JavaVM: Equatable {", bound, StringComparison.Ordinal);
         // Each function of a table a method of its interface, its parameters named as the header names them.
         Assert.Contains("public unsafe fn GetMethodID(_ clazz: jclass, _ name: RawPtr<CChar>, _ sig: RawPtr<CChar>) -> jmethodID {", bound, StringComparison.Ordinal);
-        Assert.Contains("let call: (JNIEnv, jobject, jmethodID, RawPtr<jvalue>) -> CFloat = slot(6)", bound, StringComparison.Ordinal);
-        Assert.Contains("public unsafe fn GetJavaVM(_ vm: RawPtr<JavaVM>) -> CInt {", bound, StringComparison.Ordinal);
-        Assert.Contains("public unsafe fn GetEnv(_ penv: RawPtr<RawPtr<Opaque>>, _ version: CInt) -> CInt {", bound, StringComparison.Ordinal);
+        Assert.Contains("let call: (JNIEnv, jobject, jmethodID, RawPtr<jvalue>) -> jfloat = slot(6)", bound, StringComparison.Ordinal);
+        Assert.Contains("public unsafe fn GetJavaVM(_ vm: RawPtr<JavaVM>) -> jint {", bound, StringComparison.Ordinal);
+        Assert.Contains("public unsafe fn GetEnv(_ penv: RawPtr<RawPtr<Opaque>>, _ version: jint) -> jint {", bound, StringComparison.Ordinal);
         Assert.Contains("//   JNIEnv.CallFloatMethod: it takes variable arguments (...)", bound, StringComparison.Ordinal);
+        // jni.h's typedefs of a number keep their names.
+        Assert.Contains("\npublic alias jint = I32\n", bound, StringComparison.Ordinal);
+        Assert.Contains("\npublic alias jfloat = CFloat\n", bound, StringComparison.Ordinal);
         Assert.DoesNotContain("int32_t", bound, StringComparison.Ordinal);
         // __stdcall, which Windows' clang spells after the type and x64 does not have, is no convention of its own.
         Assert.Contains("public fn windows_convention(_ x: I32) -> I32\n", bound, StringComparison.Ordinal);

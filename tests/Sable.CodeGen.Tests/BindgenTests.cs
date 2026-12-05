@@ -258,6 +258,84 @@ public sealed class BindgenTests {
         Assert.Equal("5 42 1\ntrue MY_NAME C:\\dir\\\"x\"\t\n", RunWithLibrary(fixture, program, "mylib", bound));
     }
 
+    /// <summary>
+    ///     A header that includes another library's (openxr_platform.h, vulkan_core.h): with
+    ///     '--import Other=&lt;dir&gt;' what it takes from there is Other's, and nothing of it is
+    ///     declared again; Other keeps the names of its typedefs, a number's too (#583).
+    /// </summary>
+    [Fact]
+    public void ATypeOfAHeaderAnotherModuleBindsIsThatModules() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        using var fixture = new PackageFixture();
+        var other = fixture.Write("other/other.h", """
+                                                   #pragma once
+                                                   typedef struct OtherHandle_T* OtherHandle;
+                                                   typedef enum OtherResult { OTHER_OK = 0 } OtherResult;
+                                                   typedef unsigned int OtherFlags;
+                                                   """);
+        var lib = fixture.Write("lib/lib.h", """
+                                             #include <other.h>
+                                             typedef struct LibInfo { OtherHandle handle; OtherResult result; OtherFlags flags; } LibInfo;
+                                             void libUse(OtherHandle handle, OtherResult* result);
+                                             """);
+        var otherDirectory = Path.Combine(fixture.Root, "other");
+        var otherBound = Bindgen.Generate(other, "Other", []);
+        Assert.Contains("public struct OtherHandle: Equatable {", otherBound, StringComparison.Ordinal);
+        Assert.Contains("public struct OtherResult: Equatable {", otherBound, StringComparison.Ordinal);
+        Assert.Contains("\npublic alias OtherFlags = CUnsignedInt\n", otherBound, StringComparison.Ordinal);
+
+        var libBound = Bindgen.Generate([lib], "Lib", ["-I", otherDirectory], objc: false, new() { Imports = [new("Other", otherDirectory)] });
+        Assert.Contains("\nimport Sable.Interop\nimport Other\n", libBound, StringComparison.Ordinal);
+        Assert.Contains("""
+                        public struct LibInfo {
+                            public var handle: Other.OtherHandle = Other.OtherHandle.null
+                            public var result: Other.OtherResult = Other.OtherResult(rawValue: 0)
+                            public var flags: Other.OtherFlags = 0
+                        }
+                        """, libBound, StringComparison.Ordinal);
+        Assert.Contains("public unsafe fn libUse(_ handle: Other.OtherHandle, _ result: RawPtr<Other.OtherResult>)\n", libBound, StringComparison.Ordinal);
+        Assert.DoesNotContain("OtherHandle_T", libBound, StringComparison.Ordinal);
+        Assert.DoesNotContain("public struct Other", libBound, StringComparison.Ordinal);
+        Assert.DoesNotContain("alias Other", libBound, StringComparison.Ordinal);
+
+        // Without it the header's own are bound alone, what it includes taken as C has it: one module declares each type.
+        var alone = Bindgen.Generate([lib], "Lib", ["-I", otherDirectory], objc: false);
+        Assert.DoesNotContain("import Other", alone, StringComparison.Ordinal);
+        Assert.Contains("public var flags: CUnsignedInt = 0\n", alone, StringComparison.Ordinal);
+
+        // On the command line.
+        var command = SableProcess.Run(fixture.Root, fixture.Home, "bindgen", "lib/lib.h", "--module", "Lib", "--import", "Other=other", "-o", "lib.sb", "--", "-I", "other");
+        Assert.True(command.ExitCode == 0, command.Errors);
+        Assert.Equal(libBound, File.ReadAllText(Path.Combine(fixture.Root, "lib.sb")));
+        Assert.Equal(2, SableProcess.Run(fixture.Root, fixture.Home, "bindgen", "lib/lib.h", "--import", "other").ExitCode);
+
+        fixture.Write("lib.c", """
+                               #include "other/other.h"
+                               void libUse(OtherHandle handle, OtherResult* result) { *result = handle ? OTHER_OK : (OtherResult)7; }
+                               """);
+        const string program = """
+                               module Main
+
+                               import Sable.Interop
+                               import Other
+                               import Lib
+
+                               fn main() {
+                                   let info = LibInfo(handle: OtherHandle.null, result: OtherResult.OTHER_OK, flags: 3)
+                                   var result = OtherResult(rawValue: 1)
+                                   Memory.withPointer(to: &result) { (p: RawPtr<OtherResult>) in
+                                       unsafe { libUse(info.handle, p) }
+                                   }
+                                   let flags: OtherFlags = info.flags
+                                   print("\(result.rawValue) \(flags) \(info.result == OtherResult.OTHER_OK)")
+                               }
+                               """;
+        Assert.Equal("7 3 true\n", CliTests.RunWithC(fixture, program, [otherBound, libBound], "lib"));
+    }
+
     [Fact]
     public void BindgenTakesTheUmbrellasDirectoryATableAndInternalOnTheCommandLine() {
         if (!Programs.CanBuild) {
@@ -342,8 +420,11 @@ public sealed class BindgenTests {
         Assert.Contains("public let EGL_NO_IMAGE_X: EGLImageX = EGLImageX.null\n", eglBound, StringComparison.Ordinal);
         Assert.Contains("public let EGL_SOME_IMAGE_X: EGLImageX = EGLImageX(raw: RawPtr<Opaque>(address: 32))\n", eglBound, StringComparison.Ordinal);
         Assert.Contains("public let EGL_NO_PROC: __eglMustCastToProperFunctionPointerType = __eglMustCastToProperFunctionPointerType.null\n", eglBound, StringComparison.Ordinal);
-        Assert.Contains("public let EGL_DONT_CARE: CInt = -1\n", eglBound, StringComparison.Ordinal);
-        Assert.Contains("public let EGL_UNKNOWN: CUnsignedInt = 4294967295\n", eglBound, StringComparison.Ordinal);
+        // A typedef of a number is an alias of it, of the number an include's typedef names.
+        Assert.Contains("\npublic alias EGLint = CInt\n", eglBound, StringComparison.Ordinal);
+        Assert.Contains("\npublic alias GLint = khronos_int32_t\n", glBound, StringComparison.Ordinal);
+        Assert.Contains("public let EGL_DONT_CARE: EGLint = -1\n", eglBound, StringComparison.Ordinal);
+        Assert.Contains("public let EGL_UNKNOWN: EGLenum = 4294967295\n", eglBound, StringComparison.Ordinal);
         Assert.Contains("public let EGL_KIND: EGLKind = EGLKind(rawValue: 1)\n", eglBound, StringComparison.Ordinal);
         Assert.Contains("public let EGL_STRUCT_PROC: RawPtr<egl_undefined> = RawPtr<egl_undefined>(address: 8)\n", eglBound, StringComparison.Ordinal);
 

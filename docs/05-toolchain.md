@@ -314,7 +314,8 @@ clang lays it out, which a probe asks: as any struct (SDL 3's `pack(8)` on
 Windows), `@packed` or `@align(n)`, or left out where it is none of those. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
 `static const` values of a `…Flags` typedef), a typedef of a pointer to a
 struct C never defines a handle type of its own (and a typedef of one an
-alias), structs chained by `sType`/`pNext`, OpenXR's `type`/`next` or
+alias), a typedef of a number an alias of it (`typedef uint32_t VkBool32` is
+`alias VkBool32 = U32`), structs chained by `sType`/`pNext`, OpenXR's `type`/`next` or
 WebGPU's `nextInChain` `Chainable`, and each `…Get<Handle>ProcAddr` loads a
 table of that handle's functions, whether it returns the function or gives
 it through a pointer (OpenXR's `xrGetInstanceProcAddr`). An interface table, JNI's — a typedef `T` of a pointer to a struct
@@ -336,6 +337,11 @@ a constant of its type. A struct or union declared in a field
 (`union { ... } data`) is a type of its own, `<Struct>_<field>`.
 `--bind-from <dir>` binds too what the headers include from a directory, so
 that an umbrella of nothing but includes (SDL's `SDL.h`) binds its library;
+`--import <Module>=<dir>` says that what they include from a directory is
+another module's, which binds it: a type of it is that module's, by the name
+its binding gives it, and the binding imports the module and declares none
+of it again (`openxr_platform.h`, with `--import Vulkan=<include>/vulkan`,
+takes `Vulkan.VkInstance`; without it, `RawPtr<VkInstance_T>` of its own);
 `--dynamic <Table>`, for a library opened as the program runs, writes no
 `@extern` function but a struct `Table` of every function, looked up in a
 `DynamicLibrary` as it is made, or by a context's loader of a name alone

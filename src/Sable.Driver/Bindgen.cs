@@ -28,7 +28,17 @@ public sealed record BindgenOptions {
 
     /// <summary>The declarations are the module's own, not public (<c>--internal</c>).</summary>
     public bool Internal { get; init; }
+
+    /// <summary>
+    ///     Directories whose headers another module binds (<c>--import</c>):
+    ///     a type the headers take from one of them is that module's, by the
+    ///     name it binds it as (<c>Vulkan.VkInstance</c>), and is not declared again.
+    /// </summary>
+    public IReadOnlyList<BindgenImport> Imports { get; init; } = [];
 }
+
+/// <summary>A module that binds the headers of a directory: <c>--import Vulkan=include/vulkan</c>.</summary>
+public sealed record BindgenImport(string Module, string Directory);
 
 /// <summary>
 ///     <c>sable bindgen</c> (docs/05 §5.1): Sable declarations for what a C
@@ -113,8 +123,11 @@ public sealed record BindgenOptions {
 ///         <c>static const</c> value that is no flag is a constant of its
 ///         type, and a struct or union declared in a field a type of its own,
 ///         named by the struct and the field.
+///         A typedef of a number is an alias of it, so the name is kept
+///         (<c>typedef uint32_t VkBool32</c>).
 ///         <see cref="BindgenOptions" /> binds
-///         too what the headers include from a directory (an umbrella's), a
+///         too what the headers include from a directory (an umbrella's),
+///         takes what they include from another's as that module's types, a
 ///         library opened as the program runs as a table of its functions
 ///         made from a <c>DynamicLibrary</c> or a loader of a name alone, and
 ///         the declarations as the module's own.
@@ -382,7 +395,34 @@ public static partial class Bindgen {
 
         /// <summary>Those the binding declares a type for: the headers' own.</summary>
         public readonly HashSet<string> ObjCBound = new(StringComparer.Ordinal);
+
+        /// <summary>The aliases of a number, the module's and imported ones, by their Sable names: the number.</summary>
+        public readonly Dictionary<string, string> Scalars = new(StringComparer.Ordinal);
+
+        /// <summary>The typedefs of the headers another module binds (<c>--import</c>), by name: the module and the typedef.</summary>
+        public readonly Dictionary<string, (string Module, JsonObject Node)> ImportedTypedefs = new(StringComparer.Ordinal);
+
+        /// <summary>Their named structs, unions and enums, by C's spelling (<c>struct VkExtent2D</c>): the module and the declaration.</summary>
+        public readonly Dictionary<string, (string Module, JsonObject Node)> ImportedTags = new(StringComparer.Ordinal);
+
+        /// <summary>What each of those is, once asked: the other module's type, or null where it binds none.</summary>
+        public readonly Dictionary<string, Mapped?> ImportedTypes = new(StringComparer.Ordinal);
+
+        /// <summary>The modules whose types the binding names: each one it imports.</summary>
+        public readonly SortedSet<string> UsedModules = new(StringComparer.Ordinal);
+
+        /// <summary>Every struct and union clang saw with a body, and every enum, by C's spelling.</summary>
+        public readonly HashSet<string> DefinedTags = new(StringComparer.Ordinal);
+
+        /// <summary>Every enum clang saw, named or not, by id.</summary>
+        public readonly HashSet<string> EnumDecls = new(StringComparer.Ordinal);
     }
+
+    /// <summary>An alias's number, or the type itself.</summary>
+    static string Scalar(string type, Context context) => context.Scalars.GetValueOrDefault(type, type);
+
+    /// <summary>Whether a Sable type is a number or a Bool: what a typedef of one is an alias of.</summary>
+    static bool IsScalar(string sable) => IsInteger(sable) || sable is "Bool" or "CFloat" or "CDouble" or "F32" or "F64";
 
     /// <summary>A function bound: for the dispatch tables.</summary>
     sealed record BoundFunction(string Name, string SableName, List<(string Name, string Type)> Parameters, string? Result, string? FirstType);
@@ -398,6 +438,14 @@ public static partial class Bindgen {
 
         foreach (var node in all.Where(static n => Kind(n) == "RecordDecl" && n["completeDefinition"] is not null)) {
             context.Records[node["id"]!.GetValue<string>()] = node;
+        }
+
+        foreach (var node in all.Where(static n => (Kind(n) == "EnumDecl" || (Kind(n) == "RecordDecl" && n["completeDefinition"] is not null)) && n["name"]?.GetValue<string>() is { Length: > 0 })) {
+            context.DefinedTags.Add(TagSpelling(node));
+        }
+
+        foreach (var node in all.Where(static n => Kind(n) == "EnumDecl")) {
+            context.EnumDecls.Add(node["id"]!.GetValue<string>());
         }
 
         // The header's own declarations: clang marks those of an included
@@ -416,6 +464,23 @@ public static partial class Bindgen {
 
         var own = all.Where(n => n["isImplicit"] is null && sourceOf.ContainsKey(n)).ToList();
 
+        // What the headers take from those another module binds: its types, asked for as they are named.
+        if (options.Imports.Count > 0) {
+            var roots = options.Imports.Select(static i => (i.Module, Root: Path.TrimEndingDirectorySeparator(Path.GetFullPath(i.Directory)) + Path.DirectorySeparatorChar)).ToList();
+            for (var i = 0; i < all.Count; i++) {
+                if (sourceOf.ContainsKey(all[i]) || files[i] is not { Length: > 0 } file
+                    || roots.Find(r => FullPath(file).StartsWith(r.Root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)).Module is not { } importedFrom) {
+                    continue;
+                }
+
+                if (Kind(all[i]) == "TypedefDecl" && all[i]["name"]?.GetValue<string>() is { } typedefName) {
+                    context.ImportedTypedefs.TryAdd(typedefName, (importedFrom, all[i]));
+                } else if ((Kind(all[i]) == "EnumDecl" || (Kind(all[i]) == "RecordDecl" && all[i]["completeDefinition"] is not null)) && all[i]["name"]?.GetValue<string>() is { Length: > 0 }) {
+                    context.ImportedTags.TryAdd(TagSpelling(all[i]), (importedFrom, all[i]));
+                }
+            }
+        }
+
         // What clang works out: the macros that may be expressions, and the 'static const' values,
         // whose initialisers may be ('(1 << 0) | (1 << 2)').
         var statics = own.Where(static n => Kind(n) == "VarDecl" && n["storageClass"]?.GetValue<string>() == "static" && n["inner"] is not null
@@ -430,6 +495,7 @@ public static partial class Bindgen {
         output.Append(CultureInfo.InvariantCulture, $"// Generated by `sable bindgen` from {headerName}: what C declares there that Sable can call.\n");
         output.Append("// Regenerate rather than edit.\n");
         output.Append(CultureInfo.InvariantCulture, $"module {module}\n\nimport Sable.Interop\n");
+        var importsAt = output.Length;
 
         // Structs and unions first, naming the anonymous ones after the typedef that owns them.
         for (var i = 0; i < own.Count; i++) {
@@ -564,6 +630,24 @@ public static partial class Bindgen {
             }
         }
 
+        // A typedef of a number, the header's own: an alias of it, so the name is kept ('typedef unsigned int OtherFlags').
+        var scalarAliases = new List<(string Alias, string Of)>();
+        foreach (var node in own.Where(static n => Kind(n) == "TypedefDecl" && n["name"] is not null)) {
+            var name = node["name"]!.GetValue<string>();
+            var alias = Identifier(name);
+            if (context.Named.ContainsKey(name) || context.Kinds.ContainsKey(alias) || context.Interfaces.ContainsKey(name)
+                || context.Structs.ContainsValue(alias) || context.Enums.ContainsValue(alias)) {
+                continue;
+            }
+
+            var mapped = MapSpelling(Strip(node["type"]!["qualType"]!.GetValue<string>()), context, new Dictionary<string, string>(), 1);
+            if (mapped.Sable is { } of && !mapped.Pointer && of != alias && IsScalar(Scalar(of, context))) {
+                scalarAliases.Add((alias, of));
+                context.Named[name] = Mapped.Of(alias);
+                context.Scalars[alias] = Scalar(of, context);
+            }
+        }
+
         var body = new StringBuilder();
         var skipped = new List<string>();
         var bound = new HashSet<string>(StringComparer.Ordinal);
@@ -624,6 +708,7 @@ public static partial class Bindgen {
         // Which types pointers name is known once which structs are bound is: what is mapped from
         // here on, interfaces' and function pointers' typedefs too, names them.
         context.Opaque.Clear();
+        context.UsedModules.Clear();
 
         // The enums, whose constants chained structs' 'sType' defaults are.
         var constants = new StringBuilder();
@@ -693,6 +778,10 @@ public static partial class Bindgen {
         }
 
         foreach (var (alias, of) in flagAliases) {
+            body.Append(CultureInfo.InvariantCulture, $"\npublic alias {alias} = {of}\n");
+        }
+
+        foreach (var (alias, of) in scalarAliases) {
             body.Append(CultureInfo.InvariantCulture, $"\npublic alias {alias} = {of}\n");
         }
 
@@ -1022,6 +1111,7 @@ public static partial class Bindgen {
             output.Append(CultureInfo.InvariantCulture, $"\n/// C's '{opaque}', used through a pointer alone.\npublic enum {opaque} {{ }}\n");
         }
 
+        output.Insert(importsAt, string.Concat(context.UsedModules.Select(static m => $"import {m}\n")));
         output.Append(body);
         if (skipped.Count > 0) {
             output.Append("\n// Not bound: what C passes as Sable cannot.\n");
@@ -1253,6 +1343,8 @@ public static partial class Bindgen {
             return $"{type}.null";
         }
 
+        // An alias of a number starts as the number does.
+        type = Scalar(type, context);
         return type switch {
             "Bool" => "false",
             "CFloat" or "CDouble" or "F32" or "F64" => "0.0",
@@ -1349,7 +1441,7 @@ public static partial class Bindgen {
 
         var name = Identifier(given);
         var declared = Map(field["type"]!.AsObject(), context, unbindable).Sable ?? unit;
-        var type = context.Kinds.ContainsKey(declared) || context.Named.ContainsKey(declared) ? unit : declared;
+        var type = context.Kinds.ContainsKey(declared) || context.Named.ContainsKey(declared) || context.Scalars.ContainsKey(declared) ? unit : declared;
         var bits = int.Parse(unit[1..], CultureInfo.InvariantCulture);
         var all = bits == 64 ? ulong.MaxValue : (1UL << bits) - 1;
         var ones = width == 64 ? ulong.MaxValue : (1UL << width) - 1;
@@ -1956,6 +2048,10 @@ public static partial class Bindgen {
             return named;
         }
 
+        if (Imported(spelled, context, unbindable, depth) is { } imported) {
+            return imported;
+        }
+
         // A struct or union declared in a field: 'union (unnamed at webgpu.h:5:5)'.
         if (context.RecordBySpelling.TryGetValue(spelled, out var nestedRecord)) {
             var nestedId = nestedRecord["id"]!.GetValue<string>();
@@ -2046,6 +2142,102 @@ public static partial class Bindgen {
 
         return Mapped.No($"'{spelled}', which this header does not define");
     }
+
+    /// <summary>A struct's, union's or enum's C spelling: <c>struct VkExtent2D</c>.</summary>
+    static string TagSpelling(JsonObject node) =>
+        (Kind(node) == "EnumDecl" ? "enum" : node["tagUsed"]?.GetValue<string>() ?? "struct") + " " + node["name"]!.GetValue<string>();
+
+    /// <summary>
+    ///     A type of a header another module binds (<c>--import</c>): that
+    ///     module's, by the name its binding gives it — a handle, an enum, a
+    ///     struct, a function pointer's or a number's alias, or the
+    ///     <c>…Flags</c> alias of its flags — or null where it binds none,
+    ///     and the type is mapped to what it names.
+    /// </summary>
+    static Mapped? Imported(string spelled, Context context, IReadOnlyDictionary<string, string> unbindable, int depth) {
+        string module;
+        if (context.ImportedTypes.TryGetValue(spelled, out var known)) {
+            module = (context.ImportedTypedefs.TryGetValue(spelled, out var typedef) ? typedef : context.ImportedTags[spelled]).Module;
+        } else if (context.ImportedTags.TryGetValue(spelled, out var tag)) {
+            module = tag.Module;
+            var name = $"{module}.{Identifier(tag.Node["name"]!.GetValue<string>())}";
+            context.Kinds[name] = Kind(tag.Node) == "EnumDecl"
+                ? name.Contains("FlagBits", StringComparison.Ordinal) ? Declared.Flags : Declared.Enum
+                : tag.Node["tagUsed"]?.GetValue<string>() == "union" ? Declared.Union : Declared.Struct;
+            known = context.ImportedTypes[spelled] = Mapped.Of(name) with { Pointer = Kind(tag.Node) != "EnumDecl" && HasPointer(tag.Node, context, 0) };
+        } else if (context.ImportedTypedefs.TryGetValue(spelled, out var typedef)) {
+            module = typedef.Module;
+            context.ImportedTypes[spelled] = null; // a typedef that names itself ends
+            known = context.ImportedTypes[spelled] = ImportedTypedef(spelled, typedef.Module, typedef.Node, context, unbindable, depth);
+        } else {
+            return null;
+        }
+
+        if (known is not null) {
+            context.UsedModules.Add(module);
+        }
+
+        return known;
+    }
+
+    /// <summary>What another module binds a typedef of its headers as, by the rules this binding follows for its own.</summary>
+    static Mapped? ImportedTypedef(string typedefName, string module, JsonObject node, Context context, IReadOnlyDictionary<string, string> unbindable, int depth) {
+        var name = $"{module}.{Identifier(typedefName)}";
+        var spelled = Strip(node["type"]!["qualType"]!.GetValue<string>());
+
+        // A handle: a pointer to a struct nothing defines.
+        if (spelled.StartsWith("struct ", StringComparison.Ordinal) && spelled.EndsWith('*') && !spelled[..^1].Contains('*')
+            && !context.DefinedTags.Contains(spelled[..^1].Trim())) {
+            context.Kinds[name] = Declared.Handle;
+            return Mapped.Of(name) with { Pointer = true };
+        }
+
+        // A struct, union or enum, by the name of its typedef, which is the type's or an alias of it.
+        var declared = TaggedId(node);
+        if (declared is not null && context.Records.TryGetValue(declared, out var record)) {
+            context.Kinds[name] = record["tagUsed"]?.GetValue<string>() == "union" ? Declared.Union : Declared.Struct;
+            return Mapped.Of(name) with { Pointer = HasPointer(record, context, 0) };
+        }
+
+        if (declared is not null && context.EnumDecls.Contains(declared)) {
+            context.Kinds[name] = typedefName.Contains("FlagBits", StringComparison.Ordinal) ? Declared.Flags : Declared.Enum;
+            return Mapped.Of(name);
+        }
+
+        // A function pointer's type.
+        var underlying = MapSpelling(spelled, context, unbindable, depth + 1);
+        if (underlying.Sable?.StartsWith("CFunction<", StringComparison.Ordinal) == true) {
+            var function = Mapped.Of(name) with { Pointer = true };
+            context.Named[name] = function;
+            return function;
+        }
+
+        // The '…Flags' alias of its flags.
+        var bits = typedefName.Replace("Flags", "FlagBits", StringComparison.Ordinal);
+        if (bits != typedefName && !typedefName.Contains("FlagBits", StringComparison.Ordinal) && context.DefinedTags.Contains("enum " + bits)) {
+            context.Kinds[name] = Declared.Flags;
+            return Mapped.Of(name);
+        }
+
+        // A number's alias.
+        if (underlying.Sable is { } of && !underlying.Pointer && IsScalar(Scalar(of, context))) {
+            context.Scalars[name] = Scalar(of, context);
+            return Mapped.Of(name);
+        }
+
+        return null;
+    }
+
+    /// <summary>Whether a struct of another module's has a pointer in it, or one of its structs has: C's to follow.</summary>
+    static bool HasPointer(JsonObject record, Context context, int depth) =>
+        depth > 32 || (record["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl") ?? []).Any(f => {
+            var type = Strip(f["type"]!["desugaredQualType"]?.GetValue<string>() ?? f["type"]!["qualType"]!.GetValue<string>());
+            return type.Contains('*') || type.Contains('(')
+                   || context.Records.Values.FirstOrDefault(r => r["name"]?.GetValue<string>() is { Length: > 0 } && TagSpelling(r) == ArrayType().Match(type) switch {
+                       { Success: true } array => Strip(array.Groups[1].Value),
+                       _ => type,
+                   }) is { } inner && HasPointer(inner, context, depth + 1);
+        });
 
     [GeneratedRegex(@"^([^()]+?)\s*\(\*\s*\)\((.*)\)$")]
     private static partial Regex FunctionPointer();

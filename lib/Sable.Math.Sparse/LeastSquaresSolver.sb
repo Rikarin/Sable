@@ -1,0 +1,169 @@
+module Sable.Math.Sparse
+
+/// CGLS: the `x` that makes `‖b − Ax‖` least, for a matrix of any shape —
+/// conjugate gradients on the normal equations `AᵀAx = Aᵀb` without
+/// forming `AᵀA`, whose condition number is the square of `A`'s. `Aᵀ` is
+/// stored, built once, so that `Aᵀr` is a product of rows like `Ax` and as
+/// deterministic.
+///
+/// Preconditioned (the default) by Jacobi's scaling of the columns,
+/// `1/‖A_j‖²`, where a column's squared norm is above 1e-12 times the
+/// largest; others are left unscaled. As `ConjugateGradient`, a solve
+/// starts from what the solution holds, runs at most its budget, and stops
+/// early where `ρ` is not above a floor — `1e-30` times the sum of the
+/// scaled column energies times `bᵀb` — or `‖Ap‖²` is not above 0. A
+/// column with no entries keeps its unknown as the warm start had it. The
+/// report's residual is `‖b − Ax‖`.
+///
+/// ```sable
+/// // The line through (1, 1), (2, 2) and (3, 2) nearest them all.
+/// var builder = SparseMatrixBuilder<F64>(rowCount: 3, columnCount: 2)
+/// for row in 0..<3 {
+///     builder.add(row, 0, 1)
+///     builder.add(row, 1, F64(row + 1))
+/// }
+/// let solver = LeastSquaresSolver(builder.build())
+/// var x = F64[>..](repeating: 0, count: 2)
+/// _ = solver.solve([1, 2, 2], &x, iterations: 32)
+/// assert((x[0] - 2.0 / 3).abs() < 1e-10 && (x[1] - 0.5).abs() < 1e-10)
+/// ```
+public final class LeastSquaresSolver {
+    /// The matrix fitted.
+    public let matrix: SparseMatrix<F64>
+
+    /// Whether the columns are scaled by their norms.
+    public let preconditioned: Bool
+
+    let transpose: SparseMatrix<F64>
+    let inverseDiagonal: F64[>..]
+    let columnEnergy: F64
+    var residual: F64[>..]
+    var gradient: F64[>..]
+    var applied: F64[>..]
+    var direction: F64[>..]
+    var product: F64[>..]
+
+    /// A solver of the matrix, its transpose built.
+    public init(_ matrix: SparseMatrix<F64>, preconditioned: Bool = true) {
+        self.matrix = matrix
+        self.preconditioned = preconditioned
+        transpose = matrix.transposed()
+        // Both ways need the columns' norms: the floor is measured in them.
+        var scaling = zeros(matrix.columnCount)
+        var largest = 0.0
+        for column in 0..<matrix.columnCount {
+            var sum = 0.0
+            for index in transpose.rowStart[column]..<transpose.rowStart[column + 1] {
+                let v = transpose.value[index]
+                sum = sum + v * v
+            }
+
+            scaling[column] = sum
+            if sum > largest {
+                largest = sum
+            }
+        }
+
+        var total = 0.0
+        for column in 0..<scaling.count {
+            let squared = scaling[column]
+            scaling[column] = preconditioned && squared > relativeEpsilon * largest ? 1 / squared : 1
+            total = total + squared * scaling[column]
+        }
+
+        inverseDiagonal = scaling
+        columnEnergy = total
+        residual = zeros(matrix.rowCount)
+        product = zeros(matrix.rowCount)
+        gradient = zeros(matrix.columnCount)
+        applied = zeros(matrix.columnCount)
+        direction = zeros(matrix.columnCount)
+    }
+
+    /// Fits `x` from what `solution` holds, in at most `iterations`
+    /// iterations, stopping early once `tolerance` is met by the gradient's
+    /// norm `‖Aᵀr‖` relative to `‖Aᵀb‖` (the residual of a fit need not go
+    /// to 0). Products run as `SparseMatrix.multiply` does, and the answer
+    /// is the same bits for any `degree` and `grain`.
+    public fn solve(_ right: F64[:], _ solution: inout F64[:], iterations: Int, tolerance: SolveTolerance = SolveTolerance(), recordingHistory: Bool = false, degree: Int = 0, grain: Int = 0) -> SolveReport {
+        checkBudget(iterations, degree, grain)
+        let rows = matrix.rowCount
+        let columns = matrix.columnCount
+        precondition(right.count == rows, "a right-hand side of \(right.count) for \(rows) rows")
+        precondition(solution.count == columns, "a solution of \(solution.count) for \(columns) columns")
+        let kind = preconditioned ? PreconditionerKind.Jacobi : PreconditionerKind.None
+        if rows == 0 || columns == 0 {
+            return SolveReport(iterations: 0, preconditioner: kind, preconditionerFellBack: false, stoppedEarly: false, converged: tolerance.isSet, residual: 0)
+        }
+
+        let floor = ConjugateGradient.exhausted * columnEnergy * dot(right, right)
+        var threshold = 0.0
+        if tolerance.isSet {
+            transpose.multiply(right, into: &gradient, degree: degree, grain: grain)
+            threshold = tolerance.threshold(forRightHandSideNorm: norm(gradient))
+        }
+
+        matrix.multiply(solution, into: &product, degree: degree, grain: grain)
+        difference(right, product, into: &residual)
+
+        transpose.multiply(residual, into: &gradient, degree: degree, grain: grain)
+        scale()
+        copy(applied, into: &direction)
+
+        var rho = dot(gradient, applied)
+        var history: F64[>..] = []
+        if recordingHistory {
+            history.append(norm(residual))
+        }
+
+        var ran = 0
+        var stopped = false
+        var converged = false
+        while ran < iterations {
+            if tolerance.isSet && norm(gradient) <= threshold {
+                converged = true
+                break
+            }
+
+            if !(rho > floor) {
+                stopped = true
+                break
+            }
+
+            matrix.multiply(direction, into: &product, degree: degree, grain: grain)
+            // ‖Ap‖², which is pᵀAᵀAp with one product fewer. 0 is a
+            // direction A takes to nothing: a rank-deficient system.
+            let curvature = dot(product, product)
+            if !(curvature > 0) {
+                stopped = true
+                break
+            }
+
+            let step = rho / curvature
+            addScaled(&solution, step, direction)
+            addScaled(&residual, -step, product)
+
+            transpose.multiply(residual, into: &gradient, degree: degree, grain: grain)
+            scale()
+            let next = dot(gradient, applied)
+            let beta = next / rho
+            rho = next
+            scaleAndAdd(&direction, beta, applied)
+
+            ran += 1
+            if recordingHistory {
+                history.append(norm(residual))
+            }
+        }
+
+        if !converged && !stopped && tolerance.isSet && norm(gradient) <= threshold {
+            converged = true
+        }
+
+        return SolveReport(iterations: ran, preconditioner: kind, preconditionerFellBack: false, stoppedEarly: stopped, converged: converged, residual: norm(residual), residualHistory: history)
+    }
+
+    fn scale() {
+        multiplied(gradient, by: inverseDiagonal, into: &applied)
+    }
+}

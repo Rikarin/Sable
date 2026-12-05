@@ -1,0 +1,397 @@
+module ConjugateGradientTests
+
+// ConjugateGradient: Vixen's ConjugateGradientTests (8 + 1),
+// DegenerateSystemTests (4 + 4) and WarmStartTests' conjugate-gradient
+// three, then the bits of the C# oracle and the matrix-free path.
+
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+@test
+fn aTwoByTwoMatchesTheArithmetic() {
+    let a = SparseMatrix<F64>(rows: 2, columns: 2, dense: [4, 1, 1, 3])
+    var x = F64[>..](repeating: 0, count: 2)
+    let report = ConjugateGradient(a).solve([1, 2], &x, iterations: 16)
+    assertNear(x[0], 1.0 / 11, 1e-12)
+    assertNear(x[1], 7.0 / 11, 1e-12)
+    expect(!report.preconditionerFellBack)
+}
+
+@test
+fn aThreeByThreeLaplacianMatchesTheArithmetic() {
+    let a = SparseMatrix<F64>(rows: 3, columns: 3, dense: [2, -1, 0, -1, 2, -1, 0, -1, 2])
+    var x = F64[>..](repeating: 0, count: 3)
+    _ = ConjugateGradient(a).solve([1, 0, 1], &x, iterations: 24)
+    assertClose(x, [1, 1, 1], 1e-12)
+}
+
+@test(arguments: [PreconditionerKind.None, .Jacobi, .IncompleteCholesky])
+fn thePoissonGridRecoversItsOwnEigenvector(_ kind: PreconditionerKind) {
+    let extent = 16
+    let matrix = poisson(extent)
+    let expected = eigenvector(extent, 1, 1)
+    let right = times(expected, eigenvalue(extent, 1, 1))
+    var x = F64[>..](repeating: 0, count: matrix.rowCount)
+    let report = ConjugateGradient(matrix, kind: kind).solve(right, &x, iterations: matrix.rowCount)
+    assertEqual(report.preconditioner, kind)
+    assertClose(x, expected, 1e-10)
+}
+
+@test
+fn thePoissonGridRecoversAHigherMode() {
+    let extent = 12
+    let matrix = poisson(extent)
+    let expected = eigenvector(extent, 3, 2)
+    var x = F64[>..](repeating: 0, count: matrix.rowCount)
+    _ = ConjugateGradient(matrix).solve(times(expected, eigenvalue(extent, 3, 2)), &x, iterations: matrix.rowCount)
+    assertClose(x, expected, 1e-10)
+}
+
+fn agreesWithGaussianElimination(_ kind: PreconditionerKind) {
+    forAll(cases: 200) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 3 + Int(random.next(upperBound: U64(12)))
+        let dense = dominantSymmetric(&random, size)
+        let right = randomVector(&random, size, -5, 5)
+        let expected = solveDense(dense, right, size)
+        var x = F64[>..](repeating: 0, count: size)
+        let report = ConjugateGradient(SparseMatrix<F64>(rows: size, columns: size, dense: dense), kind: kind).solve(right, &x, iterations: size * 8)
+        expect(!report.residual.isNaN)
+        assertClose(x, expected, 1e-8)
+    }
+}
+
+@test
+fn itAgreesWithGaussianEliminationOnRandomSystems() {
+    agreesWithGaussianElimination(.IncompleteCholesky)
+}
+
+@test
+fn itAgreesWithGaussianEliminationUnpreconditioned() {
+    agreesWithGaussianElimination(.None)
+}
+
+@test
+fn aRectangularMatrixIsRefused() {
+    expectPanic("LeastSquaresSolver") { _ = ConjugateGradient(SparseMatrixBuilder<F64>(rowCount: 3, columnCount: 2).build()) }
+}
+
+@test
+fn aNegativeBudgetIsRefused() {
+    let solver = ConjugateGradient(poisson(3))
+    expectPanic("a budget of -1") {
+        var x = F64[>..](repeating: 0, count: 9)
+        _ = solver.solve(F64[>..](repeating: 0, count: 9), &x, iterations: -1)
+    }
+}
+
+@test
+fn aVectorOfTheWrongLengthIsRefused() {
+    let solver = ConjugateGradient(poisson(3))
+    expectPanic("a right-hand side of 8") {
+        var x = F64[>..](repeating: 0, count: 9)
+        _ = solver.solve(F64[>..](repeating: 0, count: 8), &x, iterations: 1)
+    }
+
+    expectPanic("a solution of 8") {
+        var x = F64[>..](repeating: 0, count: 8)
+        _ = solver.solve(F64[>..](repeating: 0, count: 9), &x, iterations: 1)
+    }
+}
+
+@test
+fn aBudgetOfZeroLeavesTheWarmStartAlone() {
+    let matrix = poisson(4)
+    var x = F64[>..](repeating: 0, count: matrix.rowCount)
+    for i in 0..<x.count {
+        x[i] = F64(i) * 0.25
+    }
+
+    let copy = x
+    let report = ConjugateGradient(matrix).solve(F64[>..](repeating: 0, count: matrix.rowCount), &x, iterations: 0)
+    assertEqual(report.iterations, 0)
+    assertEqual(x, copy)
+    expect(report.residual > 0)
+}
+
+// DegenerateSystemTests.
+
+@test
+fn aSystemWithNoRowsSolvesToNothing() {
+    var x: F64[>..] = []
+    let report = ConjugateGradient(SparseMatrixBuilder<F64>(rowCount: 0, columnCount: 0).build()).solve([], &x, iterations: 32)
+    assertEqual(report.iterations, 0)
+    assertEqual(report.residual, 0)
+}
+
+@test
+fn aZeroRightHandSideFromZeroReturnsZeroWithoutDividingByIt() {
+    let matrix = poisson(5)
+    var x = F64[>..](repeating: 0, count: matrix.rowCount)
+    let report = ConjugateGradient(matrix).solve(F64[>..](repeating: 0, count: matrix.rowCount), &x, iterations: 32)
+    assertEqual(report.iterations, 0)
+    expect(report.stoppedEarly)
+    assertEqual(x, F64[>..](repeating: 0, count: matrix.rowCount))
+}
+
+@test
+fn aZeroRightHandSideFromAWrongStartConvergesToZero() {
+    let matrix = poisson(6)
+    var x = F64[>..](repeating: 0, count: matrix.rowCount)
+    for i in 0..<x.count {
+        x[i] = 1 + F64(i % 5)
+    }
+
+    _ = ConjugateGradient(matrix).solve(F64[>..](repeating: 0, count: matrix.rowCount), &x, iterations: matrix.rowCount * 2)
+    assertClose(x, F64[>..](repeating: 0, count: matrix.rowCount), 1e-10)
+}
+
+fn twoOfThree() -> SparseMatrix<F64> {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 3, columnCount: 3)
+    builder.add(0, 0, 2)
+    builder.add(2, 2, 4)
+    return builder.build()
+}
+
+@test(arguments: [PreconditionerKind.Jacobi, .IncompleteCholesky, .None])
+fn anUnconstrainedUnknownIsLeftExactlyWhereItStarted(_ kind: PreconditionerKind) {
+    var x: F64[>..] = [0, 7.25, 0]
+    let report = ConjugateGradient(twoOfThree(), kind: kind).solve([2, 0, 8], &x, iterations: 16)
+    assertNear(x[0], 1, 1e-12)
+    assertEqual(x[1], 7.25)
+    assertNear(x[2], 2, 1e-12)
+    expect(!report.residual.isNaN)
+}
+
+@test(arguments: [PreconditionerKind.Jacobi, .IncompleteCholesky, .None])
+fn anUnsatisfiableRowStaysFinite(_ kind: PreconditionerKind) {
+    var x = F64[>..](repeating: 0, count: 3)
+    let report = ConjugateGradient(twoOfThree(), kind: kind).solve([2, 1, 8], &x, iterations: 16)
+    for v in x {
+        expect(v.isFinite)
+    }
+
+    expect(report.residual.isFinite)
+    // The true residual counts the row nothing can reach.
+    assertNear(report.residual, 1, 1e-12)
+}
+
+@test
+fn aMatrixOfZerosStopsRatherThanProducingANaN() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 4, columnCount: 4)
+    for row in 0..<4 {
+        builder.add(row, row, 0)
+    }
+
+    var x = F64[>..](repeating: 0, count: 4)
+    let report = ConjugateGradient(builder.build()).solve([1, 2, 3, 4], &x, iterations: 32)
+    expect(report.stoppedEarly)
+    for v in x {
+        expect(v.isFinite)
+    }
+}
+
+@test(arguments: [1e-3, 1.0, 1e3])
+fn theSolutionIsTheSameAtAnyScale(_ scale: F64) {
+    let extent = 10
+    let matrix = poisson(extent, scale: scale)
+    let expected = eigenvector(extent, 2, 1)
+    var x = F64[>..](repeating: 0, count: matrix.rowCount)
+    let report = ConjugateGradient(matrix).solve(times(expected, eigenvalue(extent, 2, 1) * scale), &x, iterations: matrix.rowCount)
+    expect(!report.preconditionerFellBack)
+    assertClose(x, expected, 1e-10)
+}
+
+@test(arguments: [1e-3, 1e3])
+fn scalingTheRightHandSideScalesTheAnswer(_ scale: F64) {
+    let matrix = poisson(8)
+    var right = F64[>..](repeating: 0, count: matrix.rowCount)
+    for i in 0..<right.count {
+        right[i] = F64.cos(F64(i) * 0.37)
+    }
+
+    var plain = F64[>..](repeating: 0, count: matrix.rowCount)
+    _ = ConjugateGradient(matrix).solve(right, &plain, iterations: matrix.rowCount)
+    var scaled = F64[>..](repeating: 0, count: matrix.rowCount)
+    _ = ConjugateGradient(matrix).solve(times(right, scale), &scaled, iterations: matrix.rowCount)
+    for i in 0..<plain.count {
+        assertNear(scaled[i], plain[i] * scale, (plain[i] * scale * 1e-8).abs() + 1e-12)
+    }
+}
+
+// The bits of Vixen's C#, run on the same systems (see
+// benchmarks/support/dotnet/VixenSolving.cs): iterations, the residual's
+// bits and an FNV-1a hash of the solution's.
+
+fn assertOracle(_ report: SolveReport, _ x: F64[:], iterations: Int, kind: PreconditionerKind, fellBack: Bool, stopped: Bool, residual: U64, hash: U64) {
+    assertEqual(report.iterations, iterations)
+    assertEqual(report.preconditioner, kind)
+    assertEqual(report.preconditionerFellBack, fellBack)
+    assertEqual(report.stoppedEarly, stopped)
+    assertEqual(report.residual.bits, residual)
+    assertEqual(bitHash(x), hash)
+}
+
+@test(arguments: [
+    (PreconditionerKind.None, 72, U64(0x3D17CC850A988266), U64(0x93278A3530028DDD)),
+    (.Jacobi, 72, U64(0x3D17CC850A988266), U64(0x93278A3530028DDD)),
+    (.IncompleteCholesky, 30, U64(0x3D2019A7A3F1A7D8), U64(0x056E6153E20E8131)),
+])
+fn aPoissonSolveIsTheBitsOfTheCSharp(_ kind: PreconditionerKind, _ iterations: Int, _ residual: U64, _ hash: U64) {
+    let matrix = poisson(16)
+    var x = F64[>..](repeating: 0, count: matrix.rowCount)
+    let report = ConjugateGradient(matrix, kind: kind).solve(exactRight(matrix.rowCount), &x, iterations: 256)
+    assertOracle(report, x, iterations: iterations, kind: kind, fellBack: false, stopped: true, residual: residual, hash: hash)
+}
+
+@test
+fn aLargePoissonSolveIsTheBitsOfTheCSharp() {
+    let matrix = poisson(96)
+    var x = F64[>..](repeating: 0, count: matrix.rowCount)
+    let report = ConjugateGradient(matrix).solve(exactRight(matrix.rowCount), &x, iterations: 24)
+    assertOracle(report, x, iterations: 24, kind: .IncompleteCholesky, fellBack: false, stopped: false, residual: 0x3FBBD4DEEEB79018, hash: 0x95AC75ED6F675052)
+}
+
+@test
+fn theKershawSolveIsTheBitsOfTheCSharp() {
+    var x = F64[>..](repeating: 0, count: 4)
+    let report = ConjugateGradient(SparseMatrix<F64>(rows: 4, columns: 4, dense: kershaw)).solve([1, 2, 3, 4], &x, iterations: 64)
+    assertOracle(report, x, iterations: 3, kind: .Jacobi, fellBack: true, stopped: true, residual: 0x3CB0DB948DF68FB4, hash: 0xDA0366906C8BC957)
+}
+
+// WarmStartTests' three of conjugate gradients.
+
+fn smallestBudget(_ solver: ConjugateGradient, _ right: F64[:], _ target: F64, _ start: F64[:]) -> Int {
+    for b in 0...right.count {
+        var x = start.toArray()
+        if solver.solve(right, &x, iterations: b).residual <= target {
+            return b
+        }
+    }
+
+    return Int.max
+}
+
+@test
+fn aWarmStartNeedsStrictlyFewerIterations() {
+    let matrix = poisson(24)
+    let solver = ConjugateGradient(matrix, kind: .Jacobi)
+    var converged = F64[>..](repeating: 0, count: matrix.rowCount)
+    _ = solver.solve(smoothRight(matrix.rowCount), &converged, iterations: matrix.rowCount * 2)
+    let second = smoothRight(matrix.rowCount, drift: 0.02)
+    let target = norm2(second) * 1e-9
+    let warm = smallestBudget(solver, second, target, converged)
+    let cold = smallestBudget(solver, second, target, F64[>..](repeating: 0, count: matrix.rowCount))
+    expect(cold > 0)
+    expect(warm < cold, "a warm start took \(warm) and a cold one \(cold)")
+}
+
+@test
+fn theCloserThePreviousSolveTheCheaperTheNextOne() {
+    let matrix = poisson(24)
+    let solver = ConjugateGradient(matrix, kind: .Jacobi)
+    var converged = F64[>..](repeating: 0, count: matrix.rowCount)
+    _ = solver.solve(smoothRight(matrix.rowCount), &converged, iterations: matrix.rowCount * 2)
+    var warm: Int[>..] = []
+    var coldest = Int.max
+    for drift in [0.1, 0.02, 0.001, 0.0001] {
+        let second = smoothRight(matrix.rowCount, drift: drift)
+        let target = norm2(second) * 1e-9
+        warm.append(smallestBudget(solver, second, target, converged))
+        let cold = smallestBudget(solver, second, target, F64[>..](repeating: 0, count: matrix.rowCount))
+        coldest = cold < coldest ? cold : coldest
+    }
+
+    for i in 1..<warm.count {
+        expect(warm[i] < warm[i - 1], "the budgets went \(warm)")
+    }
+
+    expect(warm[warm.count - 1] * 2 < coldest, "the closest warm start took \(warm[warm.count - 1]) against \(coldest)")
+}
+
+@test
+fn anUnchangedSystemCostsNoIterationsAtAll() {
+    let matrix = poisson(8)
+    let solver = ConjugateGradient(matrix)
+    let right = smoothRight(matrix.rowCount)
+    var x = F64[>..](repeating: 0, count: matrix.rowCount)
+    _ = solver.solve(right, &x, iterations: matrix.rowCount * 2)
+    let before = x
+    let again = solver.solve(right, &x, iterations: 32)
+    expect(again.iterations < 3, "a converged system took \(again.iterations)")
+    assertClose(x, before, 1e-12)
+}
+
+// Tolerances, and an operator of no matrix.
+
+@test
+fn aToleranceStopsTheSolveOnceItIsMet() {
+    let matrix = poisson(16)
+    let right = exactRight(matrix.rowCount)
+    var x = F64[>..](repeating: 0, count: matrix.rowCount)
+    let report = ConjugateGradient(matrix).solve(right, &x, iterations: 256, tolerance: SolveTolerance(relative: 1e-6))
+    expect(report.converged && !report.stoppedEarly)
+    expect(report.residual <= 1e-6 * norm2(right), "the residual is \(report.residual)")
+    expect(report.iterations < 30)
+    var y = F64[>..](repeating: 0, count: matrix.rowCount)
+    let loose = ConjugateGradient(matrix).solve(right, &y, iterations: 256, tolerance: SolveTolerance(absolute: 1e6))
+    expect(loose.converged && loose.iterations == 0)
+}
+
+@test
+fn aToleranceMetOnTheLastIterationCounts() {
+    let matrix = poisson(8)
+    let right = exactRight(matrix.rowCount)
+    var x = F64[>..](repeating: 0, count: matrix.rowCount)
+    let full = ConjugateGradient(matrix).solve(right, &x, iterations: 256, tolerance: SolveTolerance(relative: 1e-8))
+    var y = F64[>..](repeating: 0, count: matrix.rowCount)
+    let exact = ConjugateGradient(matrix).solve(right, &y, iterations: full.iterations, tolerance: SolveTolerance(relative: 1e-8))
+    expect(exact.converged)
+    assertEqual(exact.iterations, full.iterations)
+}
+
+@test
+fn anOperatorWithoutAMatrixSolvesAsTheMatrixDoes() {
+    let matrix = poisson(10)
+    let right = exactRight(matrix.rowCount)
+    var stored = F64[>..](repeating: 0, count: matrix.rowCount)
+    _ = ConjugateGradient(matrix, kind: .None).solve(right, &stored, iterations: 200)
+    let extent = 10
+    let stencil = MatrixFreeOperator(rowCount: 100, columnCount: 100) { (x, y) in
+        for row in 0..<100 {
+            let px = row % extent
+            let py = row / extent
+            // In column order, as a row of the stored matrix is summed.
+            var sum = 0.0
+            if py > 0 {
+                sum = sum - x[row - extent]
+            }
+
+            if px > 0 {
+                sum = sum - x[row - 1]
+            }
+
+            sum = sum + 4 * x[row]
+            if px < extent - 1 {
+                sum = sum - x[row + 1]
+            }
+
+            if py < extent - 1 {
+                sum = sum - x[row + extent]
+            }
+
+            y[row] = sum
+        }
+    }
+
+    var free = F64[>..](repeating: 0, count: 100)
+    let report = ConjugateGradient(stencil).solve(right, &free, iterations: 200)
+    assertEqual(report.preconditioner, .None)
+    assertSameBits(free, stored)
+    var custom = F64[>..](repeating: 0, count: 100)
+    let preconditioned = ConjugateGradient(stencil, preconditioner: Preconditioner(matrix, kind: .IncompleteCholesky)).solve(right, &custom, iterations: 200)
+    assertEqual(preconditioned.preconditioner, .IncompleteCholesky)
+    assertClose(custom, stored, 1e-10)
+    expectPanic("not square") { _ = ConjugateGradient(MatrixFreeOperator(rowCount: 2, columnCount: 3) { (_, _) in }) }
+}

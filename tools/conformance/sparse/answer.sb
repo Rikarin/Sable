@@ -1,0 +1,239 @@
+module SparseConformance
+
+// Answers what run.py asks of Sable.Math.Sparse: a request a line, a
+// solver's name and a Matrix Market file. The right-hand side is A·x for a
+// fixed x (plus a fixed perturbation where A is not square, so the fit is
+// not exact), solved by the solver and by dense Gaussian elimination with
+// partial pivoting (of AᵀA for a fit). The answer is four numbers: the
+// solver's relative residual (‖b − Ax‖/‖b‖, or ‖Aᵀ(b − Ax)‖/(‖A‖²‖x‖) for a
+// fit), its relative difference from the dense solution, its iterations,
+// and 1 or 0 for whether it said it converged. For `lobpcg`, the second
+// number is the largest relative difference of the three least eigenvalues
+// from those of dense Jacobi rotations.
+
+import Sable.IO
+import Sable.Math.Sparse
+
+fn norm(_ x: F64[:]) -> F64 {
+    var sum = 0.0
+    for v in x {
+        sum = sum + v * v
+    }
+
+    return sum.squareRoot()
+}
+
+fn difference(_ x: F64[:], _ y: F64[:]) -> F64 {
+    var d = F64[>..](repeating: 0, count: x.count)
+    for i in 0..<x.count {
+        d[i] = x[i] - y[i]
+    }
+
+    return norm(d) / norm(y)
+}
+
+fn exact(_ n: Int) -> F64[>..] {
+    var x = F64[>..](repeating: 0, count: n)
+    for i in 0..<n {
+        x[i] = (i % 2 == 0 ? 1.0 : -1.0) * (1 + F64(i % 7) / 7)
+    }
+
+    return x
+}
+
+// Gaussian elimination with partial pivoting of a dense row-major matrix.
+fn solveDense(_ matrix: F64[:], _ right: F64[:], _ n: Int) -> F64[>..] {
+    var a = matrix.toArray()
+    var b = right.toArray()
+    for k in 0..<n {
+        var best = k
+        for i in (k + 1)..<n {
+            if a[i * n + k].abs() > a[best * n + k].abs() {
+                best = i
+            }
+        }
+
+        if best != k {
+            for j in 0..<n {
+                let swap = a[k * n + j]
+                a[k * n + j] = a[best * n + j]
+                a[best * n + j] = swap
+            }
+
+            let swap = b[k]
+            b[k] = b[best]
+            b[best] = swap
+        }
+
+        let pivot = a[k * n + k]
+        for i in (k + 1)..<n {
+            let factor = a[i * n + k] / pivot
+            if factor != 0 {
+                for j in (k + 1)..<n {
+                    a[i * n + j] = a[i * n + j] - factor * a[k * n + j]
+                }
+
+                b[i] = b[i] - factor * b[k]
+            }
+        }
+    }
+
+    var x = F64[>..](repeating: 0, count: n)
+    var i = n - 1
+    while i >= 0 {
+        var sum = b[i]
+        for j in (i + 1)..<n {
+            sum = sum - a[i * n + j] * x[j]
+        }
+
+        x[i] = sum / a[i * n + i]
+        i -= 1
+    }
+
+    return x
+}
+
+// Eigenvalues of a dense symmetric matrix by cyclic Jacobi rotations,
+// ascending.
+fn denseEigenvalues(_ matrix: F64[:], _ n: Int) -> F64[>..] {
+    var a = matrix.toArray()
+    var total = 0.0
+    for v in a {
+        total = total + v * v
+    }
+
+    for _ in 0..<100 {
+        var off = 0.0
+        for p in 0..<n {
+            for q in (p + 1)..<n {
+                off = off + a[p * n + q] * a[p * n + q]
+            }
+        }
+
+        if !(off > 1e-30 * total) {
+            break
+        }
+
+        for p in 0..<n {
+            for q in (p + 1)..<n {
+                let apq = a[p * n + q]
+                if apq == 0 {
+                    continue
+                }
+
+                let theta = (a[q * n + q] - a[p * n + p]) / (2 * apq)
+                let t = (theta >= 0 ? 1.0 : -1.0) / (theta.abs() + (theta * theta + 1).squareRoot())
+                let c = 1 / (t * t + 1).squareRoot()
+                let s = t * c
+                for r in 0..<n {
+                    let x = a[r * n + p]
+                    let y = a[r * n + q]
+                    a[r * n + p] = c * x - s * y
+                    a[r * n + q] = s * x + c * y
+                }
+
+                for r in 0..<n {
+                    let x = a[p * n + r]
+                    let y = a[q * n + r]
+                    a[p * n + r] = c * x - s * y
+                    a[q * n + r] = s * x + c * y
+                }
+            }
+        }
+    }
+
+    var values = F64[>..](repeating: 0, count: n)
+    for i in 0..<n {
+        values[i] = a[i * n + i]
+    }
+
+    values.sort()
+    return values
+}
+
+fn product(_ a: SparseMatrix<F64>, _ x: F64[:]) -> F64[>..] {
+    var y = F64[>..](repeating: 0, count: a.rowCount)
+    a.multiply(x, into: &y)
+    return y
+}
+
+fn answer(_ solver: String, _ a: SparseMatrix<F64>) -> String {
+    let rows = a.rowCount
+    let columns = a.columnCount
+    if solver == "lobpcg" {
+        let report = Lobpcg.eigenpairs(of: a, count: 3, iterations: 2000, preconditioner: Preconditioner(a, kind: .IncompleteCholesky), tolerance: 1e-9)
+        let dense = denseEigenvalues(a.toDense(), rows)
+        var worst = 0.0
+        for t in 0..<3 {
+            let d = (report.values[t] - dense[t]).abs() / dense[rows - 1].abs()
+            worst = d > worst ? d : worst
+        }
+
+        return "\(report.residuals[0] / dense[rows - 1].abs()) \(worst) \(report.iterations) \(report.converged ? 1 : 0)"
+    }
+
+    var right = product(a, exact(columns))
+    if rows != columns {
+        for i in 0..<rows {
+            right[i] = right[i] + 0.01 * F64((i * 37) % 11 - 5)
+        }
+    }
+
+    var x = F64[>..](repeating: 0, count: columns)
+    var iterations = 0
+    var converged = true
+    let tolerance = SolveTolerance(relative: 1e-10)
+    let budget = 20 * columns
+    match solver {
+        case "cholesky" => SparseCholesky.factor(a, form: .LLT)!.solve(right, into: &x)
+        case "ldlt"     => SparseCholesky.factor(a)!.solve(right, into: &x)
+        case "lu"       => SparseLU.factor(a)!.solve(right, into: &x)
+        case _ => {
+            let report = match solver {
+                case "cg"       => ConjugateGradient(a).solve(right, &x, iterations: budget, tolerance: tolerance)
+                case "cg-amg"   => ConjugateGradient(a as any LinearOperator, preconditioner: AlgebraicMultigrid(a)).solve(right, &x, iterations: budget, tolerance: tolerance)
+                case "minres"   => Minres(a, preconditioner: Preconditioner(a, kind: .Jacobi)).solve(right, &x, iterations: budget, tolerance: tolerance)
+                case "gmres"    => Gmres(a, preconditioner: Preconditioner(a, kind: .IncompleteLUThreshold), restart: 60).solve(right, &x, iterations: budget, tolerance: tolerance)
+                case "bicgstab" => BiCgStab(a, preconditioner: Preconditioner(a, kind: .IncompleteLUThreshold)).solve(right, &x, iterations: budget, tolerance: tolerance)
+                case "lsqr"     => Lsqr(a).solve(right, &x, iterations: budget, tolerance: SolveTolerance(relative: 1e-14))
+                case "lsmr"     => Lsmr(a).solve(right, &x, iterations: budget, tolerance: SolveTolerance(relative: 1e-14))
+                case _          => LeastSquaresSolver(a).solve(right, &x, iterations: budget, tolerance: SolveTolerance(relative: 1e-14))
+            }
+
+            iterations = report.iterations
+            converged = report.converged
+        }
+    }
+
+    let r = product(a, x)
+    var residual = F64[>..](repeating: 0, count: rows)
+    for i in 0..<rows {
+        residual[i] = right[i] - r[i]
+    }
+
+    if rows == columns {
+        let reference = solveDense(a.toDense(), right, rows)
+        return "\(norm(residual) / norm(right)) \(difference(x, reference)) \(iterations) \(converged ? 1 : 0)"
+    }
+
+    // A fit: the normal equations, densely, and ‖Aᵀr‖ for the residual.
+    let at = a.transposed()
+    let gradient = product(at, residual)
+    let normal = (at * a).toDense()
+    let reference = solveDense(normal, product(at, right), columns)
+    var frobenius = 0.0
+    for v in a.value {
+        frobenius = frobenius + v * v
+    }
+
+    return "\(norm(gradient) / (frobenius * norm(x))) \(difference(x, reference)) \(iterations) \(converged ? 1 : 0)"
+}
+
+@main
+fn main() {
+    while let line = Console.readLine() {
+        let parts = line.split(separator: ' ').map { String($0) }
+        let text = try! File.read(parts[1])
+        print(answer(parts[0], try! SparseMatrix<F64>(matrixMarket: text)))
+    }
+}

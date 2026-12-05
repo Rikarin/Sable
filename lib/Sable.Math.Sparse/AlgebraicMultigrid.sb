@@ -1,0 +1,344 @@
+module Sable.Math.Sparse
+
+/// Smoothed-aggregation algebraic multigrid (Vaněk, Mandel and Brezina)
+/// for a symmetric positive-definite matrix — a mesh's or a grid's
+/// Laplacian, an elasticity system — built from the matrix alone: the
+/// solver whose cost grows with the size and not faster, as a solver of
+/// V-cycles (`solve`) and as a preconditioner for conjugate gradients
+/// (`apply`: one V-cycle from 0).
+///
+/// Each level groups strongly connected unknowns (`|aᵢⱼ| ≥ θ·√(aᵢᵢaⱼⱼ)`)
+/// into aggregates, in row order; the constant on each aggregate is the
+/// tentative prolongator, smoothed by one damped Jacobi step (ω = 4/(3ρ),
+/// ρ of `D⁻¹A` estimated by Lanczos); the coarse matrix is `PᵀAP`. The
+/// levels stop at `coarsestSize` unknowns, or where aggregation no longer
+/// shrinks the problem, and the coarsest is factored (`SparseCholesky`) —
+/// or, if it cannot be, smoothed hard.
+///
+/// A V-cycle relaxes with `smoother` before going down, and with its
+/// adjoint after (backward Gauss–Seidel after forward), so with Jacobi,
+/// Gauss–Seidel or symmetric Gauss–Seidel the cycle is symmetric and
+/// conjugate gradients may use it. Every step is the same bits however many
+/// threads take part.
+///
+/// ```sable
+/// // A 1-D Laplacian of 200 points.
+/// var builder = SparseMatrixBuilder<F64>(rowCount: 200, columnCount: 200)
+/// for i in 0..<200 {
+///     builder.add(i, i, 2)
+///     if i > 0 { builder.add(i, i - 1, -1) }
+///     if i < 199 { builder.add(i, i + 1, -1) }
+/// }
+/// let a = builder.build()
+/// let multigrid = AlgebraicMultigrid(a, coarsestSize: 10)
+/// assert(multigrid.levelCount > 1)
+/// var x = F64[>..](repeating: 0, count: 200)
+/// let report = ConjugateGradient(a as any LinearOperator, preconditioner: multigrid).solve(F64[>..](repeating: 1, count: 200), &x, iterations: 50, tolerance: SolveTolerance(relative: 1e-10))
+/// assert(report.converged && report.iterations < 15)
+/// ```
+public final class AlgebraicMultigrid: Preconditioning {
+    /// The matrix of the finest level.
+    public let matrix: SparseMatrix<F64>
+
+    /// How many threads a cycle's products and colours run on (0: as many
+    /// as there are workers), as `SparseMatrix.multiply` takes it.
+    public let degree: Int
+
+    /// How many rows each takes at a time (0: chosen).
+    public let grain: Int
+
+    let levels: AmgLevel[>..]
+    let coarseMatrix: SparseMatrix<F64>
+    let coarsest: SparseCholesky?
+    let coarseSmoother: Relaxation
+
+    /// The hierarchy of a square matrix: strong connections at `strength`
+    /// θ, `sweeps` sweeps of `smoother` each way at each level, down to
+    /// `coarsestSize` unknowns or `maximumLevels` levels.
+    public init(_ matrix: SparseMatrix<F64>, strength: F64 = 0.08, smoother: RelaxationMethod = .SymmetricGaussSeidel, sweeps: Int = 1, coarsestSize: Int = 64, maximumLevels: Int = 20, degree: Int = 0, grain: Int = 0) {
+        precondition(matrix.isSquare, "multigrid of a matrix of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        precondition(strength >= 0 && strength < 1, "a strength of \(strength)")
+        precondition(sweeps >= 1 && coarsestSize >= 1 && maximumLevels >= 1, "\(sweeps) sweeps to \(coarsestSize) unknowns in \(maximumLevels) levels")
+        precondition(degree >= 0 && grain >= 0, "a degree of \(degree) and a grain of \(grain)")
+        self.matrix = matrix
+        self.degree = degree
+        self.grain = grain
+        let adjoint = smoother == .GaussSeidel ? RelaxationMethod.BackwardGaussSeidel : smoother == .BackwardGaussSeidel ? RelaxationMethod.GaussSeidel : smoother
+        let weight = smoother == .Jacobi ? 2.0 / 3 : 1.0
+        var built: AmgLevel[>..] = []
+        var a = matrix
+        while built.count + 1 < maximumLevels && a.rowCount > coarsestSize {
+            let aggregates = aggregate(a, strength)
+            if aggregates.count == 0 || aggregates.count * 10 > a.rowCount * 9 {
+                break
+            }
+
+            let p = smoothedProlongator(a, aggregates)
+            let r = p.transposed()
+            let coarse = r * (a * p)
+            built.append(AmgLevel(a, p, r, Relaxation(a, method: smoother, weight: weight), Relaxation(a, method: adjoint, weight: weight), sweeps))
+            a = coarse
+        }
+
+        levels = built
+        coarsest = SparseCholesky.factor(a)
+        coarseSmoother = Relaxation(a, method: .SymmetricGaussSeidel)
+        coarseMatrix = a
+    }
+
+    /// How many levels there are, the coarsest among them.
+    public var levelCount: Int => levels.count + 1
+
+    /// The sizes of the levels' matrices, finest first.
+    public var levelSizes: Int[>..] {
+        get {
+            var sizes: Int[>..] = []
+            for level in levels {
+                sizes.append(level.matrix.rowCount)
+            }
+
+            sizes.append(coarseMatrix.rowCount)
+            return sizes
+        }
+    }
+
+    /// The entries of every level's matrix over the finest's: what a cycle
+    /// costs, in products of the finest matrix. Near 1 is cheap.
+    public var operatorComplexity: F64 {
+        get {
+            var total = coarseMatrix.nonZeroCount
+            for level in levels {
+                total += level.matrix.nonZeroCount
+            }
+
+            return matrix.nonZeroCount == 0 ? 1 : F64(total) / F64(matrix.nonZeroCount)
+        }
+    }
+
+    /// One V-cycle from 0: `z ≈ A⁻¹r`.
+    public fn apply(_ r: F64[:], into z: inout F64[:]) {
+        precondition(r.count == matrix.rowCount && z.count == matrix.rowCount, "a residual of \(r.count) into \(z.count)")
+        for i in 0..<z.count {
+            z[i] = 0
+        }
+
+        cycle(0, r, &z)
+    }
+
+    /// V-cycles from what `solution` holds until the tolerance is met (one
+    /// residual a cycle, only then), or `iterations` cycles have run.
+    public fn solve(_ right: F64[:], _ solution: inout F64[:], iterations: Int, tolerance: SolveTolerance = SolveTolerance(), recordingHistory: Bool = false) -> SolveReport {
+        precondition(iterations >= 0, "a budget of \(iterations) iterations")
+        let n = matrix.rowCount
+        precondition(right.count == n && solution.count == n, "vectors of \(right.count) and \(solution.count) for \(n) rows")
+        let threshold = tolerance.threshold(forRightHandSideNorm: norm(right))
+        var product = zeros(n)
+        var residual = zeros(n)
+        var history: F64[>..] = []
+        var ran = 0
+        var converged = false
+        while true {
+            if tolerance.isSet || recordingHistory {
+                residualOf(matrix, right, solution, &product, &residual, degree, grain)
+                let residualNorm = norm(residual)
+                if recordingHistory {
+                    history.append(residualNorm)
+                }
+
+                if tolerance.isSet && residualNorm <= threshold {
+                    converged = true
+                    break
+                }
+            }
+
+            if ran >= iterations {
+                break
+            }
+
+            cycle(0, right, &solution)
+            ran += 1
+        }
+
+        residualOf(matrix, right, solution, &product, &residual, degree, grain)
+        return SolveReport(iterations: ran, preconditioner: .None, preconditionerFellBack: false, stoppedEarly: false, converged: converged, residual: norm(residual), residualHistory: history)
+    }
+
+    fn cycle(_ depth: Int, _ right: F64[:], _ x: inout F64[:]) {
+        if depth == levels.count {
+            if let factor = coarsest {
+                factor.solve(right, into: &x)
+            } else {
+                coarseSmoother.smooth(right, &x, sweeps: 20, degree: degree, grain: grain)
+            }
+
+            return
+        }
+
+        let level = levels[depth]
+        level.pre.smooth(right, &x, sweeps: level.sweeps, degree: degree, grain: grain)
+        level.matrix.multiply(x, into: &level.product, degree: degree, grain: grain)
+        difference(right, level.product, into: &level.residual)
+        level.restriction.multiply(level.residual, into: &level.coarseRight, degree: degree, grain: grain)
+        fill(&level.coarseSolution, 0)
+        cycle(depth + 1, level.coarseRight, &level.coarseSolution)
+        level.prolongator.multiply(level.coarseSolution, into: &level.product, degree: degree, grain: grain)
+        addScaled(&x, 1, level.product)
+
+        level.post.smooth(right, &x, sweeps: level.sweeps, degree: degree, grain: grain)
+    }
+}
+
+final class AmgLevel {
+    let matrix: SparseMatrix<F64>
+    let prolongator: SparseMatrix<F64>
+    let restriction: SparseMatrix<F64>
+    let pre: Relaxation
+    let post: Relaxation
+    let sweeps: Int
+    var product: F64[>..]
+    var residual: F64[>..]
+    var coarseRight: F64[>..]
+    var coarseSolution: F64[>..]
+
+    init(_ matrix: SparseMatrix<F64>, _ prolongator: SparseMatrix<F64>, _ restriction: SparseMatrix<F64>, _ pre: Relaxation, _ post: Relaxation, _ sweeps: Int) {
+        self.matrix = matrix
+        self.prolongator = prolongator
+        self.restriction = restriction
+        self.pre = pre
+        self.post = post
+        self.sweeps = sweeps
+        product = zeros(matrix.rowCount)
+        residual = zeros(matrix.rowCount)
+        coarseRight = zeros(prolongator.columnCount)
+        coarseSolution = zeros(prolongator.columnCount)
+    }
+}
+
+struct Aggregates {
+    var of: Int[>..]
+    var count: Int
+}
+
+// Each row's aggregate: rows whose strong neighbours are all free start
+// one with them; a row left joins a neighbour's; what is still left starts
+// its own with its free neighbours. All in row order.
+fn aggregate(_ a: SparseMatrix<F64>, _ strength: F64) -> Aggregates {
+    let n = a.rowCount
+    let diagonal = a.diagonal()
+    // The strong neighbours of each row, as rows.
+    var strongStart = Int[>..](repeating: 0, count: n + 1)
+    var strong: Int[>..] = []
+    for i in 0..<n {
+        for index in a.rowStart[i]..<a.rowStart[i + 1] {
+            let j = a.columnIndex[index]
+            if j != i && a.value[index].abs() >= strength * (diagonal[i] * diagonal[j]).abs().squareRoot() && a.value[index] != 0 {
+                strong.append(j)
+            }
+        }
+
+        strongStart[i + 1] = strong.count
+    }
+
+    var of = Int[>..](repeating: -1, count: n)
+    var count = 0
+    for i in 0..<n {
+        if of[i] >= 0 || strongStart[i] == strongStart[i + 1] {
+            continue
+        }
+
+        var free = true
+        for k in strongStart[i]..<strongStart[i + 1] {
+            if of[strong[k]] >= 0 {
+                free = false
+                break
+            }
+        }
+
+        if free {
+            of[i] = count
+            for k in strongStart[i]..<strongStart[i + 1] {
+                of[strong[k]] = count
+            }
+
+            count += 1
+        }
+    }
+
+    let first = of
+    for i in 0..<n {
+        if of[i] >= 0 {
+            continue
+        }
+
+        for k in strongStart[i]..<strongStart[i + 1] {
+            if first[strong[k]] >= 0 {
+                of[i] = first[strong[k]]
+                break
+            }
+        }
+    }
+
+    for i in 0..<n {
+        if of[i] >= 0 {
+            continue
+        }
+
+        of[i] = count
+        for k in strongStart[i]..<strongStart[i + 1] {
+            if of[strong[k]] < 0 {
+                of[strong[k]] = count
+            }
+        }
+
+        count += 1
+    }
+
+    return Aggregates(of: of, count: count)
+}
+
+// (I − ωD⁻¹A)·T, T the aggregates' normalised indicators.
+fn smoothedProlongator(_ a: SparseMatrix<F64>, _ aggregates: Aggregates) -> SparseMatrix<F64> {
+    let n = a.rowCount
+    var sizes = zeros(aggregates.count)
+    for i in 0..<n {
+        sizes[aggregates.of[i]] = sizes[aggregates.of[i]] + 1
+    }
+
+    var starts = Int[>..](repeating: 0, count: n + 1)
+    var columns = Int[>..](repeating: 0, count: n)
+    var values = zeros(n)
+    for i in 0..<n {
+        starts[i + 1] = i + 1
+        columns[i] = aggregates.of[i]
+        values[i] = 1 / sizes[aggregates.of[i]].squareRoot()
+    }
+
+    let tentative = SparseMatrix<F64>(n, aggregates.count, starts, columns, values)
+    // ρ(D⁻¹A) is the greatest eigenvalue of D^-½AD^-½, which is symmetric.
+    var inverse = zeros(n)
+    var root = zeros(n)
+    for i in 0..<n {
+        let d = a.diagonal(i)
+        inverse[i] = d > 0 ? 1 / d : 0
+        root[i] = d > 0 ? 1 / d.squareRoot() : 0
+    }
+
+    var scaled = a.value
+    for row in 0..<n {
+        for index in a.rowStart[row]..<a.rowStart[row + 1] {
+            scaled[index] = scaled[index] * root[row] * root[a.columnIndex[index]]
+        }
+    }
+
+    let radius = Lanczos.bounds(of: SparseMatrix<F64>(n, n, a.rowStart, a.columnIndex, scaled), steps: 10).upper
+    let omega = radius > 0 ? 4 / (3 * radius) : 0.0
+    let smoothed = a * tentative
+    var damped = smoothed.value
+    for row in 0..<n {
+        for index in smoothed.rowStart[row]..<smoothed.rowStart[row + 1] {
+            damped[index] = damped[index] * omega * inverse[row]
+        }
+    }
+
+    return tentative - SparseMatrix<F64>(n, aggregates.count, smoothed.rowStart, smoothed.columnIndex, damped)
+}

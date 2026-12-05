@@ -1,0 +1,182 @@
+module PreconditionerTests
+
+// Preconditioner: Vixen's PreconditionerTests (8 + 2), then ILU(0).
+
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+@test
+fn incompleteCholeskyBreaksDownOnAMatrixItShouldAndSaysSo() {
+    require(isPositiveDefinite(kershaw, 4), "Kershaw's matrix is positive definite")
+    let p = Preconditioner(SparseMatrix<F64>(rows: 4, columns: 4, dense: kershaw), kind: .IncompleteCholesky)
+    expect(p.fellBack)
+    assertEqual(p.kind, .Jacobi)
+}
+
+@test
+fn theBreakdownReachesTheReportAndTheSolveStillLands() {
+    let matrix = SparseMatrix<F64>(rows: 4, columns: 4, dense: kershaw)
+    let right: F64[>..] = [1, 2, 3, 4]
+    let expected = solveDense(kershaw, right, 4)
+    var solution = F64[>..](repeating: 0, count: 4)
+    let report = ConjugateGradient(matrix).solve(right, &solution, iterations: 64)
+    expect(report.preconditionerFellBack)
+    assertEqual(report.preconditioner, .Jacobi)
+    assertClose(solution, expected, 1e-10)
+}
+
+@test(arguments: [1e-3, 1.0, 1e3, 1e6])
+fn theBreakdownIsDecidedTheSameWayAtAnyScale(_ scale: F64) {
+    let p = Preconditioner(SparseMatrix<F64>(rows: 4, columns: 4, dense: times(kershaw, scale)), kind: .IncompleteCholesky)
+    expect(p.fellBack)
+}
+
+@test(arguments: [1e-3, 1.0, 1e3])
+fn aHealthyFactorizationStaysHealthyAtAnyScale(_ scale: F64) {
+    let p = Preconditioner(poisson(8, scale: scale), kind: .IncompleteCholesky)
+    expect(!p.fellBack)
+    assertEqual(p.kind, .IncompleteCholesky)
+}
+
+@test
+fn aZeroDiagonalIsLeftUnscaledRatherThanDividedBy() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 3, columnCount: 3)
+    builder.add(0, 0, 4)
+    builder.add(2, 2, 0.5)
+    var z = F64[>..](repeating: 0, count: 3)
+    Preconditioner(builder.build(), kind: .Jacobi).apply([8, 7, 3], into: &z)
+    assertEqual(z, [2, 7, 6])
+}
+
+@test
+fn anExplicitlyZeroDiagonalIsLeftUnscaledToo() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 2, columnCount: 2)
+    builder.add(0, 0, 0)
+    builder.add(0, 1, 1)
+    builder.add(1, 0, 1)
+    builder.add(1, 1, 2)
+    var z = F64[>..](repeating: 0, count: 2)
+    Preconditioner(builder.build(), kind: .Jacobi).apply([5, 6], into: &z)
+    assertEqual(z, [5, 3])
+}
+
+@test
+fn incompleteCholeskyBreaksDownOnARowWithNoDiagonal() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 2, columnCount: 2)
+    builder.add(0, 0, 1)
+    builder.add(1, 0, 0)
+    expect(Preconditioner(builder.build(), kind: .IncompleteCholesky).fellBack)
+}
+
+@test
+fn onATridiagonalMatrixTheIncompleteFactorizationIsTheExactInverse() {
+    let size = 20
+    var builder = SparseMatrixBuilder<F64>(rowCount: size, columnCount: size)
+    for row in 0..<size {
+        builder.add(row, row, 2)
+        if row > 0 {
+            builder.add(row, row - 1, -1)
+        }
+
+        if row < size - 1 {
+            builder.add(row, row + 1, -1)
+        }
+    }
+
+    let matrix = builder.build()
+    for kind in [PreconditionerKind.IncompleteCholesky, .IncompleteLU] {
+        let p = Preconditioner(matrix, kind: kind)
+        expect(!p.fellBack)
+        var expected = F64[>..](repeating: 0, count: size)
+        for i in 0..<size {
+            expected[i] = F64.sin(F64(i) * 0.3)
+        }
+
+        var recovered = F64[>..](repeating: 0, count: size)
+        p.apply(product(matrix, expected), into: &recovered)
+        assertClose(recovered, expected, 1e-10)
+    }
+}
+
+fn budget(_ matrix: SparseMatrix<F64>, _ kind: PreconditionerKind, _ right: F64[:], _ target: F64) -> Int {
+    let solver = ConjugateGradient(matrix, kind: kind)
+    for b in 0...matrix.rowCount {
+        var x = F64[>..](repeating: 0, count: matrix.rowCount)
+        if solver.solve(right, &x, iterations: b).residual <= target {
+            return b
+        }
+    }
+
+    return Int.max
+}
+
+@test
+fn incompleteCholeskyConvergesInFewerIterationsThanJacobi() {
+    let matrix = poisson(20)
+    var right = F64[>..](repeating: 0, count: matrix.rowCount)
+    for i in 0..<right.count {
+        right[i] = F64.sin(F64(i) * 0.618)
+    }
+
+    let target = norm2(right) * 1e-9
+    let cholesky = budget(matrix, .IncompleteCholesky, right, target)
+    let jacobi = budget(matrix, .Jacobi, right, target)
+    let plain = budget(matrix, .None, right, target)
+    expect(cholesky < jacobi, "incomplete Cholesky took \(cholesky) and Jacobi \(jacobi)")
+    expect(jacobi <= plain, "Jacobi took \(jacobi) and none \(plain)")
+}
+
+@test(arguments: [PreconditionerKind.None, .Jacobi, .IncompleteCholesky, .IncompleteLU])
+fn applyingInPlaceIsTheSameAsApplyingOutOfPlace(_ kind: PreconditionerKind) {
+    let p = Preconditioner(poisson(6), kind: kind)
+    var input = F64[>..](repeating: 0, count: 36)
+    for i in 0..<36 {
+        input[i] = F64.sin(F64(i))
+    }
+
+    var outOfPlace = F64[>..](repeating: 0, count: 36)
+    p.apply(input, into: &outOfPlace)
+    var inPlace = input
+    p.apply(&inPlace)
+    assertSameBits(inPlace, outOfPlace)
+}
+
+@test
+fn incompleteLUOnAGeneralMatrixIsExactWhereThePatternIsFull() {
+    var random = SeededRandomNumberGenerator(seed: 7)
+    let dense = dominantGeneral(&random, 6)
+    var full: F64[>..] = dense
+    for i in 0..<full.count {
+        if full[i] == 0 {
+            full[i] = 1e-3
+        }
+    }
+
+    let p = Preconditioner(SparseMatrix<F64>(rows: 6, columns: 6, dense: full), kind: .IncompleteLU)
+    expect(!p.fellBack)
+    let right: F64[>..] = [1, 2, 3, 4, 5, 6]
+    var z = F64[>..](repeating: 0, count: 6)
+    p.apply(right, into: &z)
+    assertClose(z, solveDense(full, right, 6), 1e-10)
+}
+
+@test
+fn incompleteLUFallsBackOnAZeroPivot() {
+    let swap = SparseMatrix<F64>(rows: 2, columns: 2, dense: [0, 1, 1, 0])
+    let p = Preconditioner(swap, kind: .IncompleteLU)
+    expect(p.fellBack)
+    assertEqual(p.kind, .Jacobi)
+    // A row with no diagonal at all falls back too.
+    expect(Preconditioner(SparseMatrix<F64>(rows: 2, columns: 2, dense: [1, 0, 1, 0]), kind: .IncompleteLU).fellBack)
+}
+
+@test
+fn aRectangularMatrixOrACustomKindTraps() {
+    expectPanic("not square") { _ = Preconditioner(rectangular(3, 2), kind: .Jacobi) }
+    expectPanic("brought, not built") { _ = Preconditioner(poisson(2), kind: .Custom) }
+    expectPanic("a residual of") {
+        var z = F64[>..](repeating: 0, count: 3)
+        Preconditioner(poisson(2), kind: .Jacobi).apply(&z)
+    }
+}

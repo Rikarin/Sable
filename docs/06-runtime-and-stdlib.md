@@ -1272,6 +1272,17 @@ Sable.Math.Geometry Vector2, Vector3, Vector4, Matrix3x2, Matrix3x3, Matrix4x4,
                     Vector3D (F64); Ray, BoundingBox, BoundingSphere,
                     BoundingFrustum and their tests; Half2, Half4, UNorm8x4
                     and the like, PackedQuaternion (below)
+Sable.Math.Sparse   SparseMatrix<T> (CSR; F32, F64, Complex),
+                    SparseMatrixBuilder (COO), SparseColumnMatrix (CSC),
+                    SymmetricSparseMatrix (one triangle), Matrix Market
+                    files; LinearOperator (matrix-free, shifted, products,
+                    transposes); ConjugateGradient, Minres, BiCgStab, Gmres,
+                    CGLS (LeastSquaresSolver), Lsqr, Lsmr; Chebyshev,
+                    Lanczos, Lobpcg; Jacobi, block Jacobi, IC(0), ILU(0),
+                    ICT, ILUT, relaxation (Jacobi, Gauss–Seidel, SOR, SSOR,
+                    multicolour); smoothed-aggregation AlgebraicMultigrid;
+                    supernodal SparseCholesky (LLᵀ, LDLᵀ) and SparseLU, with
+                    AMD, COLAMD and reverse Cuthill–McKee (below)
 Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     OpenOptions (positional reads and writes, metadata,
                     setLength, sync), BufferedReader BufferedWriter
@@ -2687,6 +2698,55 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
   `benchmarks/library/{matrix-multiply,matrix-invert,transform-points,quaternion-blend,frustum-cull,vector-particles}`.
 - **Others' conformances.** Serializable is in Sable.Serialize and Arbitrary in
   Sable.Testing, so that a program of vectors has neither module.
+
+### Sparse linear algebra
+
+`Sable.Math.Sparse` solves the systems of meshes and grids: a Laplacian's
+(conjugate gradients, multigrid, Cholesky), a least-squares fit's (CGLS, LSQR,
+LSMR), and those that are neither symmetric nor definite (MINRES, BiCGSTAB,
+GMRES, LU); and finds a few eigenpairs of a symmetric operator (Lanczos,
+LOBPCG). The matrices are kept by rows (`SparseMatrix<T>`, of F32, F64 or
+Complex), by columns (`SparseColumnMatrix`) or as one triangle
+(`SymmetricSparseMatrix`), built from triplets (`SparseMatrixBuilder`) or read
+from a Matrix Market file; the solvers are of F64, and every iterative one
+takes a `LinearOperator`, so it also runs matrix-free.
+It began as the port of Vixen's solvers (`Vixen.Geometry.Uv/Solving`), whose
+contract it keeps: `tests/lib/Sable.Math.Sparse` has Vixen's tests, and the
+iterations and bits of its solves of the Poisson and Kershaw systems are the
+C#'s (`benchmarks/support/dotnet/VixenSolving.cs` is that C#).
+
+**Every result is the same bits at any degree of parallelism.** A reduction —
+a dot product, a norm, a row of a product — is summed by one thread in index
+order; threads split only work whose writes are apart: the rows of a product,
+and the rows of one colour of a multicolour Gauss–Seidel sweep. Sable does not
+contract `a * b + c` to a fused multiply-add on its own, which this relies on.
+`degree` and `grain` therefore change how long a solve takes and never its
+answer, on every target and with unspecialised generics;
+`SolverDeterminismTests` and each solver's tests hold every solver to it.
+
+A solve starts from what the solution vector holds (a warm start), runs at most
+its budget of iterations, stops early where its next step would divide by
+nothing (reported as `stoppedEarly`, not thrown), and reports the true
+residual; asked to, it records the residual of each iteration, and otherwise
+allocates nothing an iteration. Wrong shapes and negative budgets are a
+caller's bug and trap.
+
+The direct factorisations keep the analysis of a pattern apart from the
+arithmetic, so that one pattern is factored many times. `SparseCholesky` is
+supernodal and left-looking: columns that share a pattern (or nearly, by
+CHOLMOD's rules of relaxation) are factored as a dense block, four columns of
+each update at a time, in an AMD order postordered. `SparseLU` is Gilbert and
+Peierls's, with partial pivoting, its columns in COLAMD's order. Both are
+sequential, so both are the same bits on every run.
+
+`tools/conformance/sparse` solves matrices of the SuiteSparse Matrix
+Collection with each solver and with dense Gaussian elimination, every night
+(`sparse.yml`). The benchmarks `sparse-conjugate-gradient` and
+`sparse-least-squares` are Vixen's solves against its C#;
+`sparse-cholesky` (a 30 by 30 by 30 seven-point Poisson matrix) and
+`sparse-multigrid` (a million-unknown Poisson solve by multigrid-preconditioned
+CG) stand alone: no other language's standard library has an equal, and a
+third-party one (CHOLMOD) is neither built nor run here.
 
 ### Tensors
 

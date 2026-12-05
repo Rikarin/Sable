@@ -1,0 +1,102 @@
+module LinearOperatorTests
+
+// MatrixFreeOperator, ShiftedOperator, OperatorProduct and SolveTolerance.
+
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+@test
+fn aShiftedOperatorIsTheMatrixLessAMultipleOfTheIdentity() {
+    let a = poisson(4)
+    let shifted = ShiftedOperator(a, shift: 2.5)
+    assertEqual(shifted.rowCount, 16)
+    assertEqual(shifted.columnCount, 16)
+    var y = F64[>..](repeating: 0, count: 16)
+    let x = exactRight(16)
+    shifted.multiply(x, into: &y, degree: 1, grain: 0)
+    assertSameBits(y, product(a - SparseMatrix<F64>(diagonal: F64[>..](repeating: 2.5, count: 16)), x))
+    expectPanic("a shift of an operator") { _ = ShiftedOperator(rectangular(3, 2), shift: 1) }
+}
+
+@test
+fn minresSolvesAShiftedIndefiniteSystem() {
+    // Poisson less 4: eigenvalues of both signs.
+    let a = poisson(10)
+    let shifted = ShiftedOperator(a, shift: 4.05)
+    let right = exactRight(100)
+    var x = F64[>..](repeating: 0, count: 100)
+    let report = Minres(shifted).solve(right, &x, iterations: 300, tolerance: SolveTolerance(relative: 1e-10))
+    expect(report.converged, "\(report)")
+    let dense = (a - SparseMatrix<F64>(diagonal: F64[>..](repeating: 4.05, count: 100))).toDense()
+    assertClose(x, solveDense(dense, right, 100), 1e-7)
+}
+
+@test
+fn aProductOfOperatorsAppliesTheRightOneFirst() {
+    let a = rectangular(5, 3)
+    let product2 = OperatorProduct(a.transposed(), a)
+    assertEqual(product2.rowCount, 3)
+    assertEqual(product2.columnCount, 3)
+    var y = F64[>..](repeating: 0, count: 3)
+    product2.multiply([1, -2, 3], into: &y, degree: 1, grain: 0)
+    assertClose(y, product(a.transposed() * a, [1, -2, 3]), 1e-14)
+    expectPanic("a product of") { _ = OperatorProduct(a, a) }
+}
+
+@test
+fn aClosureOperatorChecksItsVectors() {
+    let twice = MatrixFreeOperator(rowCount: 2, columnCount: 3) { (x, y) in
+        y[0] = x[0] + x[1]
+        y[1] = x[2]
+    }
+
+    expectPanic("vectors of") {
+        var y = F64[>..](repeating: 0, count: 2)
+        twice.multiply([1, 2], into: &y)
+    }
+
+    expectPanic("an operator of") { _ = MatrixFreeOperator(rowCount: -1, columnCount: 0) { (_, _) in } }
+}
+
+@test
+fn toleranceThresholdsAreTheLargerBound() {
+    let both = SolveTolerance(relative: 1e-3, absolute: 1e-6)
+    assertEqual(both.threshold(forRightHandSideNorm: 1), 1e-3)
+    assertEqual(both.threshold(forRightHandSideNorm: 1e-6), 1e-6)
+    expect(both.isSet && SolveTolerance(absolute: 1).isSet && !SolveTolerance().isSet)
+    expectPanic("a tolerance of") { _ = SolveTolerance(relative: -1) }
+}
+
+@test
+fn aReportIsItsFields() {
+    let report = SolveReport(iterations: 3, preconditioner: .Jacobi, preconditionerFellBack: true, stoppedEarly: false, converged: true, residual: 0.5)
+    assertEqual(report.iterations, 3)
+    assertEqual(report.preconditioner, .Jacobi)
+    expect(report.preconditionerFellBack && report.converged && !report.stoppedEarly)
+    assertEqual(report.residual, 0.5)
+    expect(report != SolveReport(iterations: 3, preconditioner: .Jacobi, preconditionerFellBack: true, stoppedEarly: false, residual: 0.5))
+}
+
+// An operator of one's own that says nothing of a transpose.
+struct Doubling: LinearOperator {
+    var rowCount: Int => 3
+    var columnCount: Int => 3
+
+    fn multiply(_ x: F64[:], into y: inout F64[:], degree: Int, grain: Int) {
+        for i in 0..<3 {
+            y[i] = 2 * x[i]
+        }
+    }
+}
+
+@test
+fn anOperatorOfOnesOwnHasNoTransposeUnlessItSaysSo() {
+    let doubling = Doubling()
+    expect(doubling.transpose == none)
+    var x = F64[>..](repeating: 0, count: 3)
+    let report = ConjugateGradient(doubling as any LinearOperator).solve([2, 4, 6], &x, iterations: 3)
+    expect(report.converged || report.stoppedEarly)
+    assertEqual(x, [1, 2, 3])
+    expectPanic("with no transpose") { _ = Lsqr(doubling) }
+}

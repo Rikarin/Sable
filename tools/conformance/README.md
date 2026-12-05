@@ -36,6 +36,8 @@ python3 -I tools/conformance/websocket/report.py reports/server
 python3 -I tools/conformance/grpc/run.py self | server <interop_client> | client <interop_server> [--tls <grpc testdata>] [--compression]
 python3 -I tools/conformance/otel/run.py path/to/otelcol-contrib [--bless]
 python3 -I tools/conformance/clef/run.py clef path/to/clef | seq http://127.0.0.1:5341
+python3 -I tools/conformance/sparse/fetch.py data/suitesparse
+python3 -I tools/conformance/sparse/run.py data/suitesparse
 ```
 
 A script builds the Sable program beside it (`answer.sb`, `stream.sb`), which
@@ -43,6 +45,15 @@ only answers, and compares the answers with the data. It prints what failed and
 how many cases of each part passed, failed and were skipped, and why; it exits
 with 1 if any failed. Each suite's directory has only what this says of it, and
 nothing in it is run but PractRand.
+
+## sparse: the SuiteSparse Matrix Collection
+
+`sparse/fetch.py` downloads the matrices `sparse/matrices.py` lists from
+https://sparse.tamu.edu (each archive checked against its SHA-256, only its
+`.mtx` taken out) and `sparse/run.py` solves each with the solvers listed for
+it — direct, Krylov, least squares, LOBPCG — and with dense Gaussian
+elimination, and compares (its head says how closely). The `sparse.yml`
+workflow runs both every night.
 
 ## geometry: System.Numerics
 

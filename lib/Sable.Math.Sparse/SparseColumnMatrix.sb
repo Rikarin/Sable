@@ -1,0 +1,157 @@
+module Sable.Math.Sparse
+
+import Sable.Concurrency
+
+/// A matrix kept as its nonzeros one column after another (compressed sparse
+/// columns): `SparseMatrix`'s arrays with rows and columns exchanged. A
+/// column's entries are in ascending row order; `columnStart[j]` is where
+/// column `j`'s begin in `rowIndex` and `value`. It is what a column-by-column
+/// algorithm reads — sparse LU's — and `Aᵀ·x` is a product of its columns as
+/// `A·x` is of a `SparseMatrix`'s rows.
+///
+/// ```sable
+/// let a = SparseMatrix<F64>(rows: 2, columns: 3, dense: [1, 0, 2, 0, 3, 4])
+/// let columns = SparseColumnMatrix(a)
+/// assert(columns.columnStart == [0, 1, 2, 4] && columns.rowIndex == [0, 1, 0, 1])
+/// assert(columns[1, 2] == 4 && columns.toRows() == a)
+/// ```
+@derive(Equatable, Debug)
+public struct SparseColumnMatrix<T: SparseScalar>: Sendable {
+    /// How many rows it has.
+    public let rowCount: Int
+
+    /// How many columns it has.
+    public let columnCount: Int
+
+    /// Where each column's entries begin, and after the last, where the last
+    /// ends: `columnCount + 1` of them.
+    public let columnStart: Int[>..]
+
+    /// The row of each entry, ascending in a column.
+    public let rowIndex: Int[>..]
+
+    /// The value of each entry.
+    public let value: T[>..]
+
+    /// The columns of a matrix kept by rows.
+    public init(_ matrix: SparseMatrix<T>) {
+        let transpose = matrix.transposed()
+        self.init(matrix.rowCount, matrix.columnCount, transpose.rowStart, transpose.columnIndex, transpose.value)
+    }
+
+    init(_ rows: Int, _ columns: Int, _ starts: Int[>..], _ indices: Int[>..], _ values: T[>..]) {
+        rowCount = rows
+        columnCount = columns
+        columnStart = starts
+        rowIndex = indices
+        value = values
+    }
+
+    /// How many entries are kept.
+    public var nonZeroCount: Int => value.count
+
+    /// The entry of a row and a column, 0 where none is kept; out of the
+    /// matrix, it traps.
+    public subscript(row: Int, column: Int) -> T {
+        get {
+            precondition(row >= 0 && row < rowCount && column >= 0 && column < columnCount, "(\(row), \(column)) is outside a matrix of \(rowCount) by \(columnCount)")
+            var low = columnStart[column]
+            var high = columnStart[column + 1]
+            while low < high {
+                let middle = low + (high - low) / 2
+                if rowIndex[middle] == row {
+                    return value[middle]
+                }
+
+                if rowIndex[middle] < row {
+                    low = middle + 1
+                } else {
+                    high = middle
+                }
+            }
+
+            return T.zero
+        }
+    }
+
+    /// The rows and values of one column's entries.
+    ///
+    /// ```sable
+    /// let a = SparseColumnMatrix(SparseMatrix<F64>(rows: 3, columns: 1, dense: [5, 0, 7]))
+    /// let column = a.column(0)
+    /// assert(column.rows == [0, 2] && column.values == [5, 7])
+    /// ```
+    public fn column(_ j: Int) -> (rows: Int[>..], values: T[>..]) {
+        precondition(j >= 0 && j < columnCount, "column \(j) of \(columnCount)")
+        var rows: Int[>..] = []
+        var values: T[>..] = []
+        for index in columnStart[j]..<columnStart[j + 1] {
+            rows.append(rowIndex[index])
+            values.append(value[index])
+        }
+
+        return (rows: rows, values: values)
+    }
+
+    /// The same matrix kept by rows.
+    public fn toRows() -> SparseMatrix<T> {
+        let transpose = SparseMatrix<T>(columnCount, rowCount, columnStart, rowIndex, value)
+        return transpose.transposed()
+    }
+
+    /// Writes `A·x` into `y`, a column at a time on this thread: each
+    /// `y[i]` gathers its terms in column order, as `SparseMatrix.multiply`
+    /// sums a row, and is the same bits.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(rows: 2, columns: 2, dense: [2, 1, 0, 3])
+    /// var y = F64[>..](repeating: 9, count: 2)
+    /// SparseColumnMatrix(a).multiply([1, 2], into: &y)
+    /// assert(y == [4, 6])
+    /// ```
+    public fn multiply(_ x: T[:], into y: inout T[:]) {
+        multiplyColumns(x, &y)
+    }
+
+    fn multiplyColumns(_ x: T[:], _ y: inout T[:]) {
+        precondition(x.count == columnCount, "a vector of \(x.count) for \(columnCount) columns")
+        precondition(y.count == rowCount, "a destination of \(y.count) for \(rowCount) rows")
+        // Each sum starts at 0 and takes its terms in column order, as a
+        // row's does.
+        for i in 0..<rowCount {
+            y[i] = T.zero
+        }
+
+        for column in 0..<columnCount {
+            let xj = x[column]
+            for index in columnStart[column]..<columnStart[column + 1] {
+                let row = rowIndex[index]
+                y[row] = y[row] + value[index] * xj
+            }
+        }
+    }
+
+    /// Writes `Aᵀ·x` into `y`, each column's sum taken by one thread in row
+    /// order, so the same bits on any number of threads.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(rows: 2, columns: 2, dense: [2, 1, 0, 3])
+    /// var y = F64[>..](repeating: 0, count: 2)
+    /// SparseColumnMatrix(a).multiplyTransposed([1, 2], into: &y)
+    /// assert(y == [2, 7])
+    /// ```
+    public fn multiplyTransposed(_ x: T[:], into y: inout T[:], degree: Int = 0, grain: Int = 0) {
+        SparseMatrix<T>(columnCount, rowCount, columnStart, rowIndex, value).multiply(x, into: &y, degree: degree, grain: grain)
+    }
+}
+
+extension SparseColumnMatrix: LinearOperator where T == F64 {
+    // The generic product's name, for the protocol (see SparseMatrix's).
+    public fn multiply(_ x: F64[:], into y: inout F64[:], degree: Int, grain: Int) {
+        precondition(degree >= 0 && grain >= 0, "a degree of \(degree) and a grain of \(grain)")
+        multiplyColumns(x, &y)
+    }
+
+    /// The transpose, kept by rows: the same arrays.
+    public var transpose: (any LinearOperator)? => SparseMatrix<F64>(columnCount, rowCount, columnStart, rowIndex, value)
+}

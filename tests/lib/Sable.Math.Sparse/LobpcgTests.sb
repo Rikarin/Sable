@@ -1,0 +1,211 @@
+module LobpcgTests
+
+// LOBPCG against the Poisson grid's known spectrum and dense Jacobi, with and
+// without a preconditioner, a mass operator and constraints.
+
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+// The least `count` eigenvalues of the grid, ascending.
+fn gridSpectrum(_ extent: Int, _ count: Int) -> F64[>..] {
+    var all: F64[>..] = []
+    for i in 1...extent {
+        for j in 1...extent {
+            all.append(eigenvalue(extent, i, j))
+        }
+    }
+
+    all.sort()
+    return all[0..<count].toArray()
+}
+
+@test
+fn theLeastEigenvaluesOfTheGridAreFound() {
+    let extent = 16
+    let a = poisson(extent)
+    let report = Lobpcg.eigenpairs(of: a, count: 4, iterations: 300, tolerance: 1e-9)
+    expect(report.converged, "\(report.iterations) iterations, residuals \(report.residuals)")
+    assertClose(report.values, gridSpectrum(extent, 4), 1e-8)
+    // Each vector is an eigenvector, of unit length, orthogonal to the rest.
+    for t in 0..<4 {
+        let v = report.vectors[t]
+        let av = product(a, v)
+        var r = 0.0
+        for i in 0..<v.count {
+            r = r + (av[i] - report.values[t] * v[i]) * (av[i] - report.values[t] * v[i])
+        }
+
+        assertNear(r.squareRoot(), report.residuals[t], 1e-9)
+        assertNear(norm2(v), 1, 1e-12)
+        for u in 0..<t {
+            var d = 0.0
+            for i in 0..<v.count {
+                d = d + v[i] * report.vectors[u][i]
+            }
+
+            expect(d.abs() < 1e-8, "vectors \(u) and \(t): \(d)")
+        }
+    }
+}
+
+@test
+fn aPreconditionerTakesFewerIterations() {
+    let a = poisson(24)
+    let plain = Lobpcg.eigenpairs(of: a, count: 3, iterations: 500, tolerance: 1e-8)
+    let multigrid = Lobpcg.eigenpairs(of: a, count: 3, iterations: 500, preconditioner: AlgebraicMultigrid(a), tolerance: 1e-8)
+    let ic = Lobpcg.eigenpairs(of: a, count: 3, iterations: 500, preconditioner: Preconditioner(a, kind: .IncompleteCholesky), tolerance: 1e-8)
+    expect(plain.converged && multigrid.converged && ic.converged)
+    expect(multigrid.iterations * 2 < plain.iterations && ic.iterations < plain.iterations, "plain \(plain.iterations), AMG \(multigrid.iterations), IC \(ic.iterations)")
+    assertClose(multigrid.values, plain.values, 1e-7)
+    assertClose(ic.values, gridSpectrum(24, 3), 1e-7)
+}
+
+@test
+fn theLargestAndTheGeneralisedProblemAgreeWithDenseJacobi() {
+    forAll(cases: 40) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 8 + Int(random.next(upperBound: U64(20)))
+        let dense = dominantSymmetric(&random, size)
+        let a = SparseMatrix<F64>(rows: size, columns: size, dense: dense)
+        // A diagonal mass, B = diag(m): the problem is D^-½AD^-½ y = λy.
+        let m = randomVector(&random, size, 0.5, 2)
+        var scaled = dense
+        for i in 0..<size {
+            for j in 0..<size {
+                scaled[i * size + j] = dense[i * size + j] / (m[i] * m[j]).squareRoot()
+            }
+        }
+
+        let exact = denseEigenvalues(scaled, size)
+        let largest = Lobpcg.eigenpairs(of: a, count: 2, iterations: 400, mass: SparseMatrix<F64>(diagonal: m), largest: true, tolerance: 1e-10)
+        expect(largest.converged, "\(largest)")
+        assertNear(largest.values[0], exact[size - 1], 1e-7 * exact[size - 1])
+        assertNear(largest.values[1], exact[size - 2], 1e-7 * exact[size - 1])
+        // xᵀBx = 1.
+        var length = 0.0
+        for i in 0..<size {
+            length = length + largest.vectors[0][i] * m[i] * largest.vectors[0][i]
+        }
+
+        assertNear(length, 1, 1e-10)
+        let least = Lobpcg.eigenpairs(of: a, count: 1, iterations: 400, mass: SparseMatrix<F64>(diagonal: m), tolerance: 1e-10)
+        assertNear(least.values[0], exact[0], 1e-7 * exact[size - 1])
+    }
+}
+
+// Eigenvalues of a dense symmetric matrix by Jacobi rotations, ascending.
+fn denseEigenvalues(_ matrix: F64[:], _ n: Int) -> F64[>..] {
+    var a = matrix.toArray()
+    for _ in 0..<60 {
+        for p in 0..<n {
+            for q in (p + 1)..<n {
+                if a[p * n + q] != 0 {
+                    let theta = (a[q * n + q] - a[p * n + p]) / (2 * a[p * n + q])
+                    let t = (theta >= 0 ? 1.0 : -1.0) / (theta.abs() + (theta * theta + 1).squareRoot())
+                    let c = 1 / (t * t + 1).squareRoot()
+                    let s = t * c
+                    for r in 0..<n {
+                        let x = a[r * n + p]
+                        let y = a[r * n + q]
+                        a[r * n + p] = c * x - s * y
+                        a[r * n + q] = s * x + c * y
+                    }
+
+                    for r in 0..<n {
+                        let x = a[p * n + r]
+                        let y = a[q * n + r]
+                        a[p * n + r] = c * x - s * y
+                        a[q * n + r] = s * x + c * y
+                    }
+                }
+            }
+        }
+    }
+
+    var values = F64[>..](repeating: 0, count: n)
+    for i in 0..<n {
+        values[i] = a[i * n + i]
+    }
+
+    values.sort()
+    return values
+}
+
+@test
+fn theFiedlerVectorSplitsTwoClusters() {
+    // Two cliques of 10 joined by one edge: the Fiedler vector has one sign
+    // on each.
+    let n = 20
+    var builder = SparseMatrixBuilder<F64>(rowCount: n, columnCount: n)
+    var degree = F64[>..](repeating: 0, count: n)
+    fn edge(_ i: Int, _ j: Int) {
+        builder.add(i, j, -1)
+        builder.add(j, i, -1)
+        degree[i] = degree[i] + 1
+        degree[j] = degree[j] + 1
+    }
+
+    for i in 0..<10 {
+        for j in (i + 1)..<10 {
+            edge(i, j)
+            edge(i + 10, j + 10)
+        }
+    }
+
+    edge(4, 15)
+    for i in 0..<n {
+        builder.add(i, i, degree[i])
+    }
+
+    let laplacian = builder.build()
+    let constant = F64[>..](repeating: 1, count: n)
+    let report = Lobpcg.eigenpairs(of: laplacian, count: 1, iterations: 200, orthogonalTo: [constant], tolerance: 1e-10)
+    expect(report.converged)
+    let fiedler = report.vectors[0]
+    for i in 0..<10 {
+        expect(fiedler[i] * fiedler[0] > 0 && fiedler[i + 10] * fiedler[0] < 0, "\(fiedler)")
+    }
+
+    var sum = 0.0
+    for v in fiedler {
+        sum = sum + v
+    }
+
+    expect(sum.abs() < 1e-10)
+    // Unconstrained, the least is the constant's 0.
+    let free = Lobpcg.eigenpairs(of: laplacian, count: 2, iterations: 200, tolerance: 1e-10)
+    assertNear(free.values[0], 0, 1e-9)
+    assertNear(free.values[1], report.values[0], 1e-9)
+}
+
+@test
+fn aSmallOperatorIsSolvedWholeAndTheBudgetIsKept() {
+    // As many pairs as the size allows: the basis spans everything.
+    let a = SparseMatrix<F64>(diagonal: [4, 1, 3, 2])
+    let all = Lobpcg.eigenpairs(of: a, count: 3, iterations: 20, orthogonalTo: [[0, 0, 0, 1]])
+    expect(all.converged)
+    assertClose(all.values, [1, 3, 4], 1e-12)
+    let unrun = Lobpcg.eigenpairs(of: poisson(10), count: 2, iterations: 0)
+    expect(!unrun.converged && unrun.iterations == 0 && unrun.values.count == 2)
+    let short = Lobpcg.eigenpairs(of: poisson(20), count: 2, iterations: 3)
+    expect(!short.converged && short.iterations == 3)
+    expectPanic("2 eigenpairs and 3 constraints") { _ = Lobpcg.eigenpairs(of: a, count: 2, iterations: 1, orthogonalTo: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]) }
+    expectPanic("not square") { _ = Lobpcg.eigenpairs(of: rectangular(4, 3), count: 1, iterations: 1) }
+    expectPanic("a mass operator of 2 by 2") { _ = Lobpcg.eigenpairs(of: a, count: 1, iterations: 1, mass: SparseMatrix<F64>(diagonal: [1, 1])) }
+    expectPanic("a constraint of 2") { _ = Lobpcg.eigenpairs(of: a, count: 1, iterations: 1, orthogonalTo: [[1, 1]]) }
+    expectPanic("a budget of -1") { _ = Lobpcg.eigenpairs(of: a, count: 1, iterations: -1) }
+}
+
+@test
+fn lobpcgIsTheSameBitsAtAnyDegree() {
+    let a = poisson(70)
+    let reference = Lobpcg.eigenpairs(of: a, count: 2, iterations: 15, preconditioner: Preconditioner(a, kind: .Jacobi), degree: 1)
+    for degree in [2, 4, 16] {
+        for grain in [0, 1, 37, 512] {
+            let again = Lobpcg.eigenpairs(of: a, count: 2, iterations: 15, preconditioner: Preconditioner(a, kind: .Jacobi), degree: degree, grain: grain)
+            assertSameBits(again.values, reference.values)
+            assertSameBits(again.vectors[1], reference.vectors[1])
+        }
+    }
+}

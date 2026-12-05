@@ -1,0 +1,212 @@
+module Sable.Math.Sparse
+
+/// Restarted GMRES(m) (Saad and Schultz): `Ax = b` for any square,
+/// nonsingular `A`, the residual least over each Krylov space, restarted
+/// every `restart` iterations to bound its room (`restart + 1` vectors).
+/// Preconditioned on the right, if a preconditioner is given, so the
+/// residual it minimises is the true one. Orthogonalised by modified
+/// Gram–Schmidt, the Hessenberg matrix reduced by Givens rotations.
+///
+/// A solve starts from what the solution holds, runs at most its budget of
+/// inner iterations, and stops once its estimate of `‖b − Ax‖` meets the
+/// tolerance, or early where the Krylov space stops growing (a new vector's
+/// norm not above `1e-15` of the cycle's residual): which is the exact
+/// solution of the space, and no failure. The report's residual is the true
+/// one.
+///
+/// ```sable
+/// let a = SparseMatrix<F64>(rows: 3, columns: 3, dense: [1, 2, 0, 0, 1, 2, 2, 0, 1])
+/// var x = F64[>..](repeating: 0, count: 3)
+/// let report = Gmres(a, restart: 3).solve([3, 3, 3], &x, iterations: 30, tolerance: SolveTolerance(relative: 1e-12))
+/// assert(report.residual < 1e-10)
+/// assert((x[0] - 1).abs() < 1e-10 && (x[1] - 1).abs() < 1e-10 && (x[2] - 1).abs() < 1e-10)
+/// ```
+public final class Gmres {
+    /// The operator solved with.
+    public let matrix: any LinearOperator
+
+    /// How many iterations a cycle runs before it restarts.
+    public let restart: Int
+
+    let preconditioner: (any Preconditioning)?
+    let kind: PreconditionerKind
+    let fellBack: Bool
+
+    // The Krylov basis, restart + 1 vectors of n, one after another.
+    var basis: F64[>..]
+
+    // The Hessenberg matrix, (restart + 1) by restart, by columns.
+    var hessenberg: F64[>..]
+    var cosines: F64[>..]
+    var sines: F64[>..]
+    var g: F64[>..]
+    var r: F64[>..]
+    var w: F64[>..]
+    var z: F64[>..]
+
+    /// A solver of a square operator restarting every `restart`
+    /// iterations, preconditioned by what is given.
+    public init(_ matrix: any LinearOperator, preconditioner: (any Preconditioning)? = none, restart: Int = 30) {
+        precondition(matrix.rowCount == matrix.columnCount, "GMRES of an operator of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        precondition(restart >= 1, "a restart of \(restart)")
+        self.matrix = matrix
+        self.restart = restart
+        self.preconditioner = preconditioner
+        let described = describe(preconditioner)
+        kind = described.0
+        fellBack = described.1
+        let n = matrix.rowCount
+        basis = zeros((restart + 1) * n)
+        hessenberg = zeros((restart + 1) * restart)
+        cosines = zeros(restart)
+        sines = zeros(restart)
+        g = zeros(restart + 1)
+        r = zeros(n)
+        w = zeros(n)
+        z = zeros(n)
+    }
+
+    /// Solves `Ax = b` from what `solution` holds, in at most `iterations`
+    /// inner iterations, with the same bits for any `degree` and `grain`.
+    public fn solve(_ right: F64[:], _ solution: inout F64[:], iterations: Int, tolerance: SolveTolerance = SolveTolerance(), recordingHistory: Bool = false, degree: Int = 0, grain: Int = 0) -> SolveReport {
+        checkBudget(iterations, degree, grain)
+        let n = matrix.rowCount
+        let m = restart
+        precondition(right.count == n && solution.count == n, "vectors of \(right.count) and \(solution.count) for \(n) rows")
+        let threshold = tolerance.threshold(forRightHandSideNorm: norm(right))
+        var history: F64[>..] = []
+        var ran = 0
+        var stopped = false
+        var converged = false
+        while true {
+            residualOf(matrix, right, solution, &w, &r, degree, grain)
+            let beta = norm(r)
+            if recordingHistory && ran == 0 {
+                history.append(beta)
+            }
+
+            if tolerance.isSet && beta <= threshold {
+                converged = true
+                break
+            }
+
+            if ran >= iterations {
+                break
+            }
+
+            if !(beta > 0) {
+                stopped = true
+                break
+            }
+
+            for i in 0..<n {
+                basis[i] = r[i] / beta
+            }
+
+            for i in 0...m {
+                g[i] = 0
+            }
+
+            g[0] = beta
+            var k = 0
+            var exhausted = false
+            while k < m && ran < iterations {
+                for i in 0..<n {
+                    w[i] = basis[k * n + i]
+                }
+
+                preconditioned(preconditioner, w, &z)
+                matrix.multiply(z, into: &w, degree: degree, grain: grain)
+                for j in 0...k {
+                    var h = 0.0
+                    for i in 0..<n {
+                        h = h + w[i] * basis[j * n + i]
+                    }
+
+                    hessenberg[k * (m + 1) + j] = h
+                    for i in 0..<n {
+                        w[i] = w[i] - h * basis[j * n + i]
+                    }
+                }
+
+                let length = norm(w)
+                hessenberg[k * (m + 1) + k + 1] = length
+                for j in 0..<k {
+                    let a = hessenberg[k * (m + 1) + j]
+                    let b = hessenberg[k * (m + 1) + j + 1]
+                    hessenberg[k * (m + 1) + j] = cosines[j] * a + sines[j] * b
+                    hessenberg[k * (m + 1) + j + 1] = -sines[j] * a + cosines[j] * b
+                }
+
+                let a = hessenberg[k * (m + 1) + k]
+                let b = length
+                let radius = (a * a + b * b).squareRoot()
+                if !(radius > 0) {
+                    exhausted = true
+                    break
+                }
+
+                cosines[k] = a / radius
+                sines[k] = b / radius
+                hessenberg[k * (m + 1) + k] = radius
+                hessenberg[k * (m + 1) + k + 1] = 0
+                g[k + 1] = -sines[k] * g[k]
+                g[k] = cosines[k] * g[k]
+                k += 1
+                ran += 1
+                if recordingHistory {
+                    history.append(g[k].abs())
+                }
+
+                if !(length > 1e-15 * beta) {
+                    exhausted = true
+                    break
+                }
+
+                if tolerance.isSet && g[k].abs() <= threshold {
+                    break
+                }
+
+                for i in 0..<n {
+                    basis[k * n + i] = w[i] / length
+                }
+            }
+
+            // y = H⁻¹g, then x += M⁻¹(V·y).
+            var j = k - 1
+            while j >= 0 {
+                var sum = g[j]
+                for l in (j + 1)..<k {
+                    sum = sum - hessenberg[l * (m + 1) + j] * g[l]
+                }
+
+                g[j] = sum / hessenberg[j * (m + 1) + j]
+                j -= 1
+            }
+
+            for i in 0..<n {
+                var sum = 0.0
+                for l in 0..<k {
+                    sum = sum + basis[l * n + i] * g[l]
+                }
+
+                w[i] = sum
+            }
+
+            preconditioned(preconditioner, w, &z)
+            for i in 0..<n {
+                solution[i] = solution[i] + z[i]
+            }
+
+            if exhausted {
+                stopped = true
+                residualOf(matrix, right, solution, &w, &r, degree, grain)
+                converged = tolerance.isSet && norm(r) <= threshold
+                break
+            }
+        }
+
+        residualOf(matrix, right, solution, &w, &r, degree, grain)
+        return SolveReport(iterations: ran, preconditioner: kind, preconditionerFellBack: fellBack, stoppedEarly: stopped, converged: converged, residual: norm(r), residualHistory: history)
+    }
+}

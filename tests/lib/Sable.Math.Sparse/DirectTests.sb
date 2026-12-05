@@ -1,0 +1,153 @@
+module DirectTests
+
+// SparseCholesky (LDLᵀ), SymbolicFactorization and SparseOrdering, against
+// Gaussian elimination.
+
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+@test
+fn choleskyAgreesWithEliminationOnRandomSystems() {
+    forAll(cases: 150) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 2 + Int(random.next(upperBound: U64(14)))
+        let dense = seed % 2 == 0 ? dominantSymmetric(&random, size) : indefiniteSymmetric(&random, size)
+        let right = randomVector(&random, size, -5, 5)
+        let ordering = seed % 3 == 0 ? SparseOrdering.Natural : .ReverseCuthillMcKee
+        let factor = SparseCholesky.factor(SparseMatrix<F64>(rows: size, columns: size, dense: dense), ordering: ordering)
+        guard let cholesky = factor else {
+            // An indefinite matrix may meet a zero pivot without pivoting.
+            expect(seed % 2 == 1, "a definite matrix did not factor")
+            return
+        }
+
+        expect(cholesky.isPositiveDefinite == isPositiveDefinite(dense, size))
+        var x = F64[>..](repeating: 0, count: size)
+        cholesky.solve(right, into: &x)
+        assertClose(x, solveDense(dense, right, size), 1e-9)
+    }
+}
+
+@test
+fn aPoissonGridFactorsAndSolvesExactly() {
+    let a = poisson(30)
+    let cholesky = SparseCholesky.factor(a)!
+    expect(cholesky.isPositiveDefinite)
+    let expected = smoothRight(a.rowCount)
+    var x = F64[>..](repeating: 0, count: a.rowCount)
+    cholesky.solve(product(a, expected), into: &x)
+    assertClose(x, expected, 1e-11)
+}
+
+@test
+fn oneAnalysisServesEveryMatrixOfItsPattern() {
+    let symbolic = SymbolicFactorization(poisson(8))
+    for scale in [1e-3, 1.0, 1e3] {
+        let a = poisson(8, scale: scale)
+        let cholesky = SparseCholesky.factor(a, symbolic: symbolic)!
+        var x = F64[>..](repeating: 0, count: 64)
+        cholesky.solve(product(a, exactRight(64)), into: &x)
+        assertClose(x, exactRight(64), 1e-9)
+    }
+
+    expectPanic("was not analysed") { _ = SparseCholesky.factor(poisson(8) + SparseMatrix<F64>(rows: 64, columns: 64, dense: times(F64[>..](repeating: 1, count: 64 * 64), 0.01)), symbolic: symbolic) }
+}
+
+@test
+fn reverseCuthillMcKeeNarrowsTheBandAndTheFill() {
+    // A grid numbered column-major inside rows of blocks: a wide band.
+    let a = poisson(12)
+    var shuffled = Int[>..](0..<a.rowCount)
+    var random = SeededRandomNumberGenerator(seed: 9)
+    shuffled.shuffle(using: &random)
+    let scrambled = a.permuted(symmetric: shuffled)
+    let order = SparseOrdering.ReverseCuthillMcKee.permutation(of: scrambled)
+    let ordered = scrambled.permuted(symmetric: order)
+    expect(ordered.bandwidth <= 13, "a bandwidth of \(ordered.bandwidth)")
+    expect(scrambled.bandwidth > 100)
+    let natural = SymbolicFactorization(scrambled, ordering: .Natural).factorNonZeroCount
+    let narrowed = SymbolicFactorization(scrambled, ordering: .ReverseCuthillMcKee).factorNonZeroCount
+    let grid = SymbolicFactorization(a, ordering: .Natural).factorNonZeroCount
+    expect(narrowed * 2 < natural && narrowed <= grid, "RCM \(narrowed) against \(natural) scrambled and \(grid) as the grid is numbered")
+    var sorted = order
+    sorted.sort()
+    assertEqual(sorted, Int[>..](0..<a.rowCount))
+}
+
+@test
+fn everyComponentIsOrdered() {
+    // Two separate paths, and a row alone.
+    var builder = SparseMatrixBuilder<F64>(rowCount: 7, columnCount: 7)
+    for i in 0..<7 {
+        builder.add(i, i, 2)
+    }
+
+    for (i, j) in [(0, 2), (2, 4), (1, 3), (3, 5)] {
+        builder.add(i, j, -1)
+        builder.add(j, i, -1)
+    }
+
+    let a = builder.build()
+    let order = SparseOrdering.ReverseCuthillMcKee.permutation(of: a)
+    var sorted = order
+    sorted.sort()
+    assertEqual(sorted, Int[>..](0..<7))
+    expect(a.permuted(symmetric: order).bandwidth == 1)
+    assertEqual(SparseOrdering.Natural.permutation(of: a), Int[>..](0..<7))
+    expectPanic("not square") { _ = SparseOrdering.Natural.permutation(of: rectangular(3, 2)) }
+}
+
+@test
+fn aSingularMatrixDoesNotFactor() {
+    let singular = SparseMatrix<F64>(rows: 2, columns: 2, dense: [1, 1, 1, 1])
+    expect(SparseCholesky.factor(singular, ordering: .Natural) == none)
+    // A zero diagonal needs pivoting, which LDLᵀ does not do.
+    let saddle = SparseMatrix<F64>(rows: 2, columns: 2, dense: [0, 1, 1, 0])
+    expect(SparseCholesky.factor(saddle, ordering: .Natural) == none)
+}
+
+@test
+fn anIndefiniteQuasiDefiniteMatrixFactors() {
+    // [[A, B], [Bᵀ, −C]], A and C definite: LDLᵀ exists in any order.
+    let a = SparseMatrix<F64>(rows: 4, columns: 4, dense: [4, 1, 1, 0, 1, 3, 0, 1, 1, 0, -2, 0, 0, 1, 0, -1])
+    let cholesky = SparseCholesky.factor(a, ordering: .Natural)!
+    expect(!cholesky.isPositiveDefinite)
+    assertEqual(cholesky.diagonal.count, 4)
+    expect(cholesky.diagonal[0] > 0 && cholesky.diagonal[3] < 0)
+    var x = F64[>..](repeating: 0, count: 4)
+    cholesky.solve([1, 2, 3, 4], into: &x)
+    assertClose(x, solveDense(a.toDense(), [1, 2, 3, 4], 4), 1e-12)
+}
+
+@test
+fn oneTriangleIsReadAsTheWholeMatrix() {
+    let a = poisson(5)
+    var lower = F64[>..](repeating: 0, count: 25)
+    var upper = F64[>..](repeating: 0, count: 25)
+    let right = exactRight(25)
+    SparseCholesky.factor(a.lowerTriangle())!.solve(right, into: &lower)
+    SparseCholesky.factor(a.upperTriangle())!.solve(right, into: &upper)
+    var whole = F64[>..](repeating: 0, count: 25)
+    SparseCholesky.factor(a)!.solve(right, into: &whole)
+    assertSameBits(lower, whole)
+    assertSameBits(upper, whole)
+}
+
+@test
+fn anOrderOfOnesOwnIsUsed() {
+    let a = poisson(4)
+    var reversed = Int[>..](0..<16)
+    reversed.reverse()
+    let symbolic = SymbolicFactorization(a, order: reversed)
+    assertEqual(symbolic.order, reversed)
+    assertEqual(symbolic.size, 16)
+    var x = F64[>..](repeating: 0, count: 16)
+    SparseCholesky.factor(a, symbolic: symbolic)!.solve(product(a, exactRight(16)), into: &x)
+    assertClose(x, exactRight(16), 1e-12)
+    expectPanic("an order of 3 rows") { _ = SymbolicFactorization(a, order: [0, 1, 2]) }
+    expectPanic("vectors of") {
+        var y = F64[>..](repeating: 0, count: 3)
+        SparseCholesky.factor(a)!.solve(exactRight(16), into: &y)
+    }
+}

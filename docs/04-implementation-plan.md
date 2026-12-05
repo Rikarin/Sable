@@ -1785,8 +1785,14 @@ call and no trap in the body.
   `OneLatch` in `CanonicalLoops`): the loop has the shape of the hand-written
   one beside it, and is versioned as it is. Linq's chain: 1.02G instructions
   to 0.456G, its hand-written twin's count; `filter { $0 > k }.reduce`
-  vectorises, as the hand-written loop does. (A map's `$0 * 2` in one arm
-  does not, by hand or chained: the copy keeps early exits.) A closure with a
+  vectorises, as the hand-written loop does. A map's `$0 * 2` in the arm,
+  by hand or chained, leaves no early exit either (its overflow kept as a
+  running `or`); written out, it vectorises where the target compares
+  64-bit lanes, in the AVX2 and AVX-512 builds of a `@vectorised` function
+  (the chain's loop is `reduce`'s copy, which such a function does not
+  build again). At x86-64's baseline, SSE2, which has no 64-bit comparison,
+  and on NEON, LLVM's cost model keeps it scalar, as it keeps the same loop
+  in C; Linq's own `% m` divides, which no vector unit does. A closure with a
   context given as the argument itself (a sort's comparison) is not copied
   for: the copies cost FrozenCreate 1.5 %, Collate 0.4 % and OffsetAllocators
   0.3 % more instructions.

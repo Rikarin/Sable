@@ -880,6 +880,68 @@ public sealed class VectorizationTests {
         Assert.True(reduced.Any(static l => l.Vectorized), VectorizationReport.Format(loops));
     }
 
+    const string Doubled = """
+                           @vectorised
+                           fn doubled(_ a: Int[>..], _ k: Int) -> Int {
+                               var total = 0
+                               for x in a {
+                                   if x > k {
+                                       total = total + x * 2
+                                   }
+                               }
+                               return total
+                           }
+
+                           @vectorised
+                           fn doubledChained(_ a: Int[>..], _ k: Int) -> Int => a.lazy.filter { $0 > k }.map { $0 * 2 }.reduce(0) { $0 + $1 }
+
+                           // Zeros after: a loop of 16 turns or more runs as the copy whose overflow is checked after it.
+                           fn long(_ a: Int[>..]) -> Int[>..] {
+                               var b = a
+                               while b.count < 20 {
+                                   b.append(blackBox(0))
+                               }
+                               return b
+                           }
+                           """;
+
+    /// <summary>
+    ///     A filter's elements doubled and summed (Linq's chain written out,
+    ///     its filter a comparison): the product's overflow check and the
+    ///     total's are kept as running 'or's and checked after the loop, so
+    ///     the copy has no way out but its end, and vectorises where the
+    ///     target compares 64-bit lanes: in the builds of a '@vectorised'
+    ///     function for AVX2 and AVX-512. (At x86-64's baseline, SSE2, which
+    ///     has no 64-bit comparison, and on NEON LLVM's cost model keeps it
+    ///     scalar, as it keeps the same loop in C. The chain's loop is
+    ///     reduce's copy, which a '@vectorised' caller does not build again.)
+    /// </summary>
+    [Fact]
+    public void AFiltersDoubledTotalVectorizesWhereLanesOf64BitsCompare() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        using var specialised = SilGen.UseGenerics(GenericsMode.Specialised);
+        var x64 = NativeTarget.Parse("x86_64-unknown-linux-gnu", out var error) ?? throw new InvalidOperationException(error);
+        var loops = Report(Programs.Program(Doubled, "    let one = blackBox(1)\n    print(\"\\(doubled([one, -one, one + 1], 0)) \\(doubledChained([one, one + 1], 1))\")"), x64);
+        Assert.True(loops.Any(static l => l.File == "test.sb" && l.Line is >= 3 and <= 11 && l.Vectorized), VectorizationReport.Format(loops));
+    }
+
+    /// <summary>A filter's doubled total gives what the loop as written does, and traps where it does.</summary>
+    [Theory]
+    [InlineData("print(\"\\(doubled(long([5, -2, 7]), 0)) \\(doubledChained(long([5, -2, 7]), 0))\")", "24 24\n", null)]
+    [InlineData("print(doubled(long([1, 4611686018427387904, 3]), 0))", "", "test.sb:7:29")]
+    [InlineData("print(doubledChained(long([1, 4611686018427387904, 3]), 0))", "", "integer overflow")]
+    [InlineData("print(doubled(long([4611686018427387903, 4611686018427387903]), 0))", "", "test.sb:7:21")]
+    public void AFiltersDoubledTotalGivesWhatTheLoopAsWrittenDoes(string body, string output, string? trap) {
+        var execution = Programs.AssertAgree(Programs.Program(Doubled, "    " + body));
+        Assert.Equal(output, execution.Stdout);
+        if (trap is not null) {
+            Assert.Contains(trap, execution.Stderr, StringComparison.Ordinal);
+        }
+    }
+
     /// <summary>
     ///     Totals of a choice, and a remainder by a divisor the loop does not
     ///     change, checked once before the loop: they trap where the loop as

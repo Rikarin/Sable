@@ -592,6 +592,153 @@ public sealed class ArcTests {
     }
 
     /// <summary>
+    ///     #568's repro: <c>let style = tree.styles[i]</c> in a method of a
+    ///     struct that holds the tree in a <c>let</c>, and in a function that
+    ///     copies the tree out of the struct into a local first, is held where
+    ///     the array holds it across a call that touches no object — a style
+    ///     of references and one of plain data alike. Where the callee writes
+    ///     the array, through the struct's tree or a global, the copy stays,
+    ///     and what the array held is released, its deinit run, as before.
+    /// </summary>
+    [Fact]
+    public void AnElementOfAnObjectInAStructsLetIsBorrowedAcrossACallThatTouchesNoObject() {
+        var source = Program(
+            """
+            final class Tag {
+                let n: Int
+                init(_ n: Int) { self.n = n }
+                deinit { print("gone \(n)") }
+            }
+
+            struct Heavy {
+                var a: F32 = 0
+                var b: F32 = 0
+                var list: Int[>..] = []
+                var tag: Tag? = none
+            }
+
+            struct Plain {
+                var a: F32 = 0
+                var b: F32 = 0
+            }
+
+            final class Tree {
+                var styles: Heavy[>..] = []
+                var plains: Plain[>..] = []
+            }
+
+            var shared: Tree? = none
+
+            @inline(never)
+            fn opaque(_ x: F32) -> F32 { return x + 1 }
+
+            @inline(never)
+            fn restyle(_ tree: Tree, _ i: Int) -> F32 {
+                tree.styles[i] = Heavy()
+                return 0
+            }
+
+            @inline(never)
+            fn restyleShared(_ i: Int) -> F32 {
+                if let tree = shared {
+                    tree.styles[i] = Heavy()
+                }
+                return 0
+            }
+
+            struct Pass {
+                let tree: Tree
+
+                @inline(never)
+                fn viaPure(_ i: Int) -> F32 {
+                    let style = tree.styles[i]
+                    let x = opaque(style.a)
+                    return x + style.b
+                }
+
+                @inline(never)
+                fn plainPure(_ i: Int) -> F32 {
+                    let style = tree.plains[i]
+                    let x = opaque(style.a)
+                    return x + style.b
+                }
+
+                @inline(never)
+                fn viaWrite(_ i: Int) -> String {
+                    let style = tree.styles[i]
+                    _ = restyle(tree, i)
+                    return "\(style.b) \(style.list.count) \(style.tag?.n ?? 0)"
+                }
+
+                @inline(never)
+                fn viaGlobal(_ i: Int) -> String {
+                    let style = tree.styles[i]
+                    _ = restyleShared(i)
+                    return "\(style.b) \(style.list.count) \(style.tag?.n ?? 0)"
+                }
+            }
+
+            @inline(never)
+            fn viaLocal(_ p: Pass, _ i: Int) -> F32 {
+                let tree = p.tree
+                let style = tree.styles[i]
+                let x = opaque(style.a)
+                return x + style.b
+            }
+
+            @inline(never)
+            fn plainLocal(_ p: Pass, _ i: Int) -> F32 {
+                let tree = p.tree
+                let style = tree.plains[i]
+                let x = opaque(style.a)
+                return x + style.b
+            }
+            """,
+            """
+                let t = Tree()
+                t.styles.append(Heavy(a: 1, b: 2, list: [7, 8], tag: Tag(1)))
+                t.styles.append(Heavy(a: 3, b: 4, list: [9], tag: Tag(2)))
+                t.plains.append(Plain(a: 5, b: 6))
+                let p = Pass(tree: t)
+                print(p.viaPure(0) + viaLocal(p, 1))
+                print(p.plainPure(0) + plainLocal(p, 0))
+                print(p.viaWrite(0))
+                shared = t
+                print(p.viaGlobal(1))
+                print("\(t.styles[0].b) \(t.styles[1].b)")
+            """
+        );
+        Assert.Equal("12.0\n24.0\ngone 1\n2.0 2 1\ngone 2\n4.0 1 2\n0.0 0.0\n", AssertAgree(source).Stdout);
+
+        var compiled = Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true);
+        var sil = SilPrinter.Print(compiled.Sil!);
+        string Of(string function) => sil.Split($"sil @Test.{function} ")[1].Split("\n}")[0];
+        foreach (var function in new[] { "Pass.viaPure", "viaLocal" }) {
+            Assert.Contains("builtin \"array_get_borrowed\"", Of(function), StringComparison.Ordinal);
+            Assert.DoesNotContain("builtin \"array_get\"", Of(function), StringComparison.Ordinal);
+            Assert.DoesNotContain("destroy_addr", Of(function), StringComparison.Ordinal);
+        }
+
+        foreach (var function in new[] { "Pass.plainPure", "plainLocal" }) {
+            Assert.DoesNotContain("destroy_", Of(function), StringComparison.Ordinal);
+            Assert.DoesNotContain("copy_value", Of(function), StringComparison.Ordinal);
+        }
+
+        foreach (var function in new[] { "Pass.viaWrite", "Pass.viaGlobal" }) {
+            Assert.Contains("builtin \"array_get\"", Of(function), StringComparison.Ordinal);
+        }
+
+        // A plain element is two floats read where they are, not the struct moved whole.
+        var ir = compiled.LlvmIr!;
+        foreach (var function in new[] { "Test.Pass.plainPure", "Test.plainLocal" }) {
+            var body = ir[ir.IndexOf($"@\"sable.{function}\"(", StringComparison.Ordinal)..];
+            body = body[..body.IndexOf("\n}\n", StringComparison.Ordinal)];
+            Assert.DoesNotContain("llvm.memmove", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("llvm.memcpy", body, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
     ///     Part of an object's array element, read in an optimised build,
     ///     copies nothing whole (#486): an entry of an inline array in the
     ///     element is read where it is, a call between notwithstanding, and an

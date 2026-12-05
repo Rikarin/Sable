@@ -2384,6 +2384,164 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     <c>let style = tree.styles[i]</c>, the tree reached through a
+    ///     <c>let</c> of a struct (#568) — <c>self.tree</c> in a method, or a
+    ///     local copied out of a struct parameter — is held where the array
+    ///     holds it across a call that writes no object, as with the tree a
+    ///     parameter (#526); an element of plain data is read as a value.
+    ///     Copied where the callee may write the array: through the same
+    ///     object, through another parameter that may be it, or through a
+    ///     global; and where the local may hold an object the function made.
+    /// </summary>
+    [Fact]
+    public void AnElementOfAnObjectInAStructsLetStaysBorrowedAcrossACallThatCannotWriteItsArray() {
+        var module = Lowered(
+            """
+            struct Heavy {
+                var a: F32 = 0
+                var b: F32 = 0
+                var list: Int[>..] = []
+            }
+
+            struct Plain {
+                var a: F32 = 0
+                var b: F32 = 0
+            }
+
+            final class Tree {
+                var styles: Heavy[>..] = []
+                var plains: Plain[>..] = []
+            }
+
+            var shared: Tree? = none
+
+            @inline(never)
+            fn opaque(_ x: F32) -> F32 { return x + 1 }
+
+            @inline(never)
+            fn restyle(_ tree: Tree, _ i: Int) -> F32 {
+                tree.styles[i] = Heavy(a: 100, b: 200, list: [])
+                return 0
+            }
+
+            @inline(never)
+            fn restyleShared(_ i: Int) -> F32 {
+                if let tree = shared {
+                    tree.styles[i] = Heavy(a: 300, b: 400, list: [])
+                }
+                return 0
+            }
+
+            struct Pass {
+                let tree: Tree
+
+                @inline(never)
+                fn viaPure(_ i: Int) -> F32 {
+                    let style = tree.styles[i]
+                    let x = opaque(style.a)
+                    return x + style.b
+                }
+
+                @inline(never)
+                fn plainPure(_ i: Int) -> F32 {
+                    let style = tree.plains[i]
+                    let x = opaque(style.a)
+                    return x + style.b
+                }
+
+                @inline(never)
+                fn viaWrite(_ i: Int) -> F32 {
+                    let style = tree.styles[i]
+                    let x = restyle(tree, i)
+                    return x + style.b
+                }
+
+                @inline(never)
+                fn viaAlias(_ other: Tree, _ i: Int) -> F32 {
+                    let style = tree.styles[i]
+                    let x = restyle(other, i)
+                    return x + style.b
+                }
+
+                @inline(never)
+                fn viaGlobal(_ i: Int) -> F32 {
+                    let style = tree.styles[i]
+                    let x = restyleShared(i)
+                    return x + style.b
+                }
+            }
+
+            @inline(never)
+            fn viaLocal(_ p: Pass, _ i: Int) -> F32 {
+                let tree = p.tree
+                let style = tree.styles[i]
+                let x = opaque(style.a)
+                return x + style.b
+            }
+
+            @inline(never)
+            fn plainLocal(_ p: Pass, _ i: Int) -> F32 {
+                let tree = p.tree
+                let style = tree.plains[i]
+                let x = opaque(style.a)
+                return x + style.b
+            }
+
+            @inline(never)
+            fn viaMade(_ p: Pass, _ i: Int) -> F32 {
+                var tree = p.tree
+                if i > 0 {
+                    tree = Tree()
+                    tree.styles.append(Heavy(a: 50, b: 60, list: [1]))
+                }
+                let style = tree.styles[0]
+                let x = opaque(style.a)
+                return x + style.b
+            }
+
+            fn probe() -> F32 {
+                let t = Tree()
+                t.styles.append(Heavy(a: 1, b: 2, list: [7]))
+                t.plains.append(Plain(a: 3, b: 4))
+                let p = Pass(tree: t)
+                let issue = p.viaPure(0) + viaLocal(p, 0) + p.plainPure(0) + plainLocal(p, 0) + viaMade(p, 0) + viaMade(p, 1)
+                let w = p.viaWrite(0)
+                t.styles[0] = Heavy(a: 1, b: 2, list: [7])
+                let a = p.viaAlias(t, 0)
+                t.styles[0] = Heavy(a: 1, b: 2, list: [7])
+                shared = t
+                let g = p.viaGlobal(0)
+                return issue * 1000 + w + a * 10 + g * 100
+            }
+            """
+        );
+        SilPassManager.Run(module, SilPassManager.Optimising);
+        // Issue: 4 + 4 + 8 + 8 + 4 + 111; each write follows the read, so each reads b = 2.
+        Assert.Equal(139222f, new SilInterpreter(module).Run("M.probe"));
+
+        foreach (var name in new[] { "Pass.viaPure", "viaLocal" }) {
+            var function = module.Find($"M.{name}")!;
+            var body = Instructions(function);
+            var slot = Assert.Single(body.OfType<AllocStackInst>(), static s => s.VariableName == "style");
+            Assert.True(slot.Unmanaged, $"{name}: {SilPrinter.Print(function)}");
+            Assert.Contains(body, static i => i is BuiltinInst { Name: "array_get_borrowed" });
+            Assert.DoesNotContain(body, static i => i is BuiltinInst { Name: "array_get" } or DestroyAddrInst or CopyValueInst);
+        }
+
+        foreach (var name in new[] { "Pass.plainPure", "plainLocal" }) {
+            var function = module.Find($"M.{name}")!;
+            Assert.DoesNotContain(Instructions(function), static i => i is AllocStackInst { VariableName: "style" } or CopyValueInst or DestroyValueInst or DestroyAddrInst);
+        }
+
+        foreach (var name in new[] { "Pass.viaWrite", "Pass.viaAlias", "Pass.viaGlobal", "viaMade" }) {
+            var function = module.Find($"M.{name}")!;
+            var body = Instructions(function);
+            Assert.True(body.Any(static i => i is BuiltinInst { Name: "array_get" }), $"{name}: {SilPrinter.Print(function)}");
+            Assert.Contains(body, static i => i is DestroyAddrInst or DestroyValueInst);
+        }
+    }
+
+    /// <summary>
     ///     A <c>let</c> in a loop that borrows what stays put is held in an
     ///     unmanaged slot, stored each turn and never destroyed: the slot owns
     ///     nothing, so the store of the next turn, <c>[init]</c> as the slot

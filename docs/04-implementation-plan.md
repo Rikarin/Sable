@@ -1625,7 +1625,12 @@ loop versioning, simplification again (#179, #228).
   callee may write that field: `ObjectWrites` summarises, per function
   and over its calls, the fields of objects it may write, each named by
   the class that declares it — or anything, for a release that could run
-  a deinit or a call of what is not known (#526). The same holds an array's element bound by
+  a deinit or a call of what is not known (#526). The object is one the
+  caller keeps alive for the call: a parameter, an object a field of one
+  holds (`self.tree` in a method of `struct Pass { let tree: Tree }`, an
+  object's `let`), or a local every store of which is one of these
+  (`let tree = p.tree`, #568); which object it is does not matter, since a
+  field is named by its class. The same holds an array's element bound by
   `let p = items[i]` — a struct of any number of references, only read
   through its fields — where the array was: no copy and no destroy, as
   `for p in items` holds one, when the array is lent or its storage stays

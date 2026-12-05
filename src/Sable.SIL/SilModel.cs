@@ -1431,6 +1431,15 @@ public sealed class StrongCopyWeakValueInst(SilValue value) : SilInstruction(val
 /// <summary><c>strong_copy_unowned_value %0</c>: the object an unowned value holds, retained; a trap if it is gone.</summary>
 public sealed class StrongCopyUnownedValueInst(SilValue value) : SilInstruction(value) {
     public SilValue Value => Operands[0];
+
+    /// <summary>
+    ///     <c>strong_copy_unowned_value [borrowed]</c>, of an
+    ///     <c>unowned(unsafe)</c> value only: the object read without a retain,
+    ///     borrowed and never destroyed. What it is used for ends before
+    ///     anything could release the object (ForwardCopies), which the
+    ///     program promised was alive where it read it.
+    /// </summary>
+    public bool Borrowed { get; set; }
     public override SilType Type => (Value.Type as UnownedStorageType)?.Value ?? Value.Type;
     public override string Opcode => "strong_copy_unowned_value";
 }

@@ -554,7 +554,7 @@ public static class SilPrinter {
                         break;
 
                     case WeakCopyValueInst or UnownedCopyValueInst or StrongCopyWeakValueInst or StrongCopyUnownedValueInst:
-                        builder.Append(' ').Append(Name(instruction.Operands[0]));
+                        builder.Append(instruction is StrongCopyUnownedValueInst { Borrowed: true } ? " [borrowed] " : " ").Append(Name(instruction.Operands[0]));
                         break;
 
                     case DestroyValueInst destroy:

@@ -272,6 +272,9 @@ public static partial class SilVerifier {
             case StrongCopyUnownedValueInst unowned when unowned.Value.Type is not UnownedStorageType:
                 return $"strong_copy_unowned_value of {unowned.Value.Type}, which is not unowned";
 
+            case StrongCopyUnownedValueInst { Borrowed: true } unowned when unowned.Value.Type is not UnownedStorageType { IsUnsafe: true }:
+                return "strong_copy_unowned_value [borrowed] reads only unowned(unsafe) storage, which nothing counts";
+
             case LoadInst { Type: WeakStorageType or UnownedStorageType }:
                 return "weak and unowned storage is read with load_weak and load_unowned";
 
@@ -589,7 +592,7 @@ public static partial class SilVerifier {
             SilArgument argument when argument.Block == argument.Block.Function.Entry =>
                 argument.Block.Function.Type.IsOwned(argument.Block.Arguments.IndexOf(argument)) ? Ownership.Owned : Ownership.Guaranteed,
             SilArgument { IsGuaranteed: true } => Ownership.Guaranteed,
-            StructExtractInst or TupleExtractInst or UncheckedRefCastInst or UpcastInst or LoadBorrowInst or StructInst { Borrowed: true } => Ownership.Guaranteed,
+            StructExtractInst or TupleExtractInst or UncheckedRefCastInst or UpcastInst or LoadBorrowInst or StructInst { Borrowed: true } or StrongCopyUnownedValueInst { Borrowed: true } => Ownership.Guaranteed,
             BuiltinInst { Name: "array_get_borrowed" or "slice_of_borrowed" or "array_slice_borrowed" or "fixed_lend" or "fixed_lend_slice" or "no_context" or "closure_context_borrowed" or "opaque_borrow_as" or "box_project" or "union_case_payload" } => Ownership.Guaranteed,
             _ => Ownership.Owned,
         };

@@ -11,7 +11,8 @@ namespace Sable.SIL;
 /// </summary>
 /// <remarks>
 ///     Every case must be entered from the switch alone and destroy the enum
-///     exactly once; the default, if any, may stand only for cases that
+///     exactly once, or only trap, given nothing to destroy — the none case
+///     of <c>x!</c>; the default, if any, may stand only for cases that
 ///     carry nothing to destroy. The pass runs last of the ARC passes, so
 ///     that the ones before see every switch borrow its payload.
 /// </remarks>
@@ -65,7 +66,15 @@ public sealed class TakePayloads : ISilPass {
             }
         }
 
-        if (destroys.Count != targets.Count) {
+        // A case without a destroy only traps, and is given nothing to destroy.
+        foreach (var target in targets) {
+            if (!destroys.ContainsKey(target)
+                && (target.Terminator is not UnreachableInst || target.Arguments.Any(static a => !a.Type.IsTrivial))) {
+                return null;
+            }
+        }
+
+        if (destroys.Count == 0) {
             return null;
         }
 
@@ -78,11 +87,11 @@ public sealed class TakePayloads : ISilPass {
 
         // A borrowed payload is used only in its case's block, before the enum is destroyed.
         foreach (var (_, target) in switchEnum.Cases) {
-            if (target.Arguments is not [{ IsGuaranteed: true } payload]) {
+            if (target.Arguments is not [{ IsGuaranteed: true } payload] || !destroys.TryGetValue(target, out var destroy)) {
                 continue;
             }
 
-            var end = target.Instructions.IndexOf(destroys[target]);
+            var end = target.Instructions.IndexOf(destroy);
             if (uses.Of(payload).Any(u => u.Block != target || target.Instructions.IndexOf(u) > end)) {
                 return null;
             }

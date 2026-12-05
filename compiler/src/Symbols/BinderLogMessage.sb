@@ -1,0 +1,236 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.LogMessage.cs: '@logMessage(.Info, "Order {id}
+// shipped in {elapsed:.1}ms")' on a function written without a body (#431):
+// the compiler reads the template, checks each placeholder against the
+// parameters, and writes the body
+//
+//     if log.isEnabled(.Info) {
+//         LogMessage(.Info, "Order {id} shipped in {elapsed:.1}ms").log(log, id, elapsed)
+//     }
+//
+// with '.redacting("name")' for each placeholder whose value is
+// '@sensitive'. A 'LogMessage' made of a literal by hand is checked in
+// BinderBuiltins.sb (CheckLogTemplate).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Compilation {
+    /// '@sensitive': a property or a parameter whose value a log redacts.
+    static var sensitiveAttribute: String => "sensitive"
+
+    /// Whether a parameter is said to be sensitive, on itself or on its type.
+    static fn isSensitive(_ symbol: Symbol) -> Bool {
+        if symbol.hasAttribute(Compilation.sensitiveAttribute) {
+            return true
+        }
+
+        guard symbol.declaringSyntax.count == 1, let parameter = ParameterSyntax.cast(symbol.declaringSyntax[0]), let type = AttributedTypeSyntax.cast(parameter.type.node) else {
+            return false
+        }
+
+        return type.attributes.contains(where: { Compilation.attributeName($0) == Compilation.sensitiveAttribute })
+    }
+}
+
+extension Binder {
+    /// The most values a 'LogMessage.log' overload takes.
+    static var maxLoggedValues: Int => 4
+
+    /// The '@logMessage' written on a function, if one is.
+    static fn logMessageOf(_ declaration: FunctionDeclarationSyntax) -> AttributeSyntax? {
+        return Compilation.attributesOf(declaration.node).first(where: { Compilation.attributeName($0) == Compilation.logMessageAttribute })
+    }
+
+    /// A '@logMessage' function written with a body of its own.
+    static fn logMessageWithBody(_ attribute: AttributeSyntax) -> SableDiagnostic {
+        return SableDiagnostic.error(.ERR_AttributeDoesNotApply, attribute.node.span, "'@logMessage' writes the function's body, so the function is written without one")
+    }
+
+    /// The body of a '@logMessage' function, or none where what is wrong
+    /// with it has been reported.
+    public fn bindLogMessage(_ function: FunctionSymbol, _ declaration: FunctionDeclarationSyntax, _ attribute: AttributeSyntax) -> BoundBlock? {
+        // A malformed attribute has been reported where attributes are
+        // checked.
+        guard let list = attribute.argumentList, list.arguments.count == 2, let templateSyntax = LiteralExpressionSyntax.cast(list.arguments[1].expression.node),
+            let text = Compilation.stringLiteral(templateSyntax.node) else {
+            return none
+        }
+
+        let level = list.arguments[0]
+        let at = attribute.node
+        guard let type = compilation.logMessageType else {
+            error(.ERR_LogTemplate, attribute.name.node.span, "'@logMessage' logs through Sable.Diagnostics' 'LogMessage': import Sable.Diagnostics")
+            return none
+        }
+
+        let (read, why) = LogTemplate.read(text)
+        guard let template = read else {
+            error(.ERR_LogTemplate, templateSyntax.node.span, why)
+            return none
+        }
+
+        if function.parameters.isEmpty {
+            error(.ERR_LogTemplate, declaration.identifier.span, "a '@logMessage' function takes the logger it logs to first: '\(function.name)(_ log: Logger, …)'")
+            return none
+        }
+
+        if function.returnType !== compilation.core.void || function.isAsync || function.thrownType != none {
+            error(.ERR_LogTemplate, declaration.identifier.span, "a '@logMessage' function logs and gives nothing back: '\(function.name)' neither returns a value, waits nor throws")
+            return none
+        }
+
+        let logger = function.parameters[0]
+        var failed = false
+        var values: BoundExpression[>..] = []
+        var redacted: String[>..] = []
+        var named: ParameterSymbol[>..] = []
+        for placeholder in template.placeholders {
+            // '{order.email}': a parameter, and the properties read from it.
+            let path = placeholder.name.split(separator: '.').map { String($0) }
+            let first = path[0].trimmed()
+            var root: ParameterSymbol? = none
+            for k in 1..<function.parameters.count {
+                if function.parameters[k].name == first {
+                    root = function.parameters[k]
+                    break
+                }
+            }
+
+            guard let rootParameter = root else {
+                error(.ERR_LogTemplate, templateSyntax.node.span, "{\(placeholder.name)} names no parameter of '\(function.name)' after its logger: a placeholder is a parameter, or a property of one")
+                failed = true
+                continue
+            }
+
+            if !named.contains(where: { $0 === rootParameter }) {
+                named.append(rootParameter)
+            }
+
+            var value: BoundExpression = BoundParameterAccess(templateSyntax.node, rootParameter)
+            var sensitive = Compilation.isSensitive(rootParameter)
+            for k in 1..<path.count {
+                let name = path[k].trimmed()
+                var found: FieldSymbol? = none
+                let lookup = lookupMemberOfKind(value.type, name, instance: true)
+                if let members = lookup?.members {
+                    for member in members {
+                        if let candidate = member as? FieldSymbol, !candidate.isStatic, isAccessible(candidate) {
+                            found = candidate
+                            break
+                        }
+                    }
+                }
+
+                guard let field = found, let through = lookup else {
+                    error(.ERR_LogTemplate, templateSyntax.node.span, "'\(value.type.toDisplayString())' has no property '\(name)' to write in {\(placeholder.name)}")
+                    failed = true
+                    break
+                }
+
+                value = BoundFieldAccess(templateSyntax.node, value, field, type: through.substitution.apply(field.type))
+                sensitive = sensitive || Compilation.isSensitive(field)
+            }
+
+            values.append(value)
+            if sensitive && !redacted.contains(placeholder.name) {
+                redacted.append(placeholder.name)
+            }
+        }
+
+        for k in 1..<function.parameters.count {
+            let parameter = function.parameters[k]
+            if named.contains(where: { $0 === parameter }) {
+                continue
+            }
+
+            var span = declaration.identifier.span
+            if parameter.declaringSyntax.count == 1, let written = ParameterSyntax.cast(parameter.declaringSyntax[0]) {
+                span = written.identifier.span
+            }
+
+            error(.ERR_LogTemplate, span, "the parameter '\(parameter.name)' is in no placeholder of the template \"\(text)\": its value would not be logged")
+            failed = true
+        }
+
+        if values.count > Binder.maxLoggedValues {
+            error(.ERR_LogTemplate, templateSyntax.node.span, "the log template \"\(text)\" has \(values.count) placeholders: a '@logMessage' template has at most \(Binder.maxLoggedValues), the values 'LogMessage.log' takes")
+            failed = true
+        }
+
+        if failed {
+            return none
+        }
+
+        // LogMessage(level, template), redacting each sensitive placeholder.
+        // The level is bound as an argument of the type it is, so that
+        // '.Info' is one of Level's.
+        var levelType: TypeSymbol = ErrorTypeSymbol.instance
+        if let diagnostics = compilation.getModule("Sable.Diagnostics"), let found = diagnostics.type(named: "Level") {
+            levelType = found
+        }
+
+        var initializers: FunctionSymbol[>..] = []
+        for member in type.members(named: "init") {
+            if let initializer = member as? FunctionSymbol, isAccessible(initializer) {
+                initializers.append(initializer)
+            }
+        }
+
+        let templateText = BoundLiteral(templateSyntax.node, compilation.core.string, LiteralValue.Token(SyntaxValue.Text(text)))
+        var message = bindCallToGroup(
+            at,
+            BoundFunctionGroup(at, BoundTypeExpression(attribute.name.node, type), initializers),
+            [bindLevel(level.expression, levelType), templateText],
+            [none, none],
+            [],
+            type
+        )
+        for name in redacted {
+            message = callLogMember(attribute, message, "redacting", [BoundLiteral(templateSyntax.node, compilation.core.string, LiteralValue.Token(SyntaxValue.Text(name)))])
+        }
+
+        var logArguments: BoundExpression[>..] = [BoundParameterAccess(at, logger)]
+        logArguments.append(contentsOf: values)
+        let log = callLogMember(attribute, message, "log", logArguments)
+        let enabled = callLogMember(attribute, BoundParameterAccess(at, logger), "isEnabled", [bindLevel(level.expression, levelType)])
+        return BoundBlock(at, [], [
+            BoundIf(at, enabled, BoundBlock(at, [], [BoundExpressionStatement(at, log)]), none),
+        ])
+    }
+
+    /// A '@logMessage''s level, bound as an argument of Level.
+    fn bindLevel(_ expression: ExpressionSyntax, _ levelType: TypeSymbol) -> BoundExpression {
+        return convert(bindExpression(expression, expectedType: levelType), levelType, expression.node)
+    }
+
+    /// A call of an instance method the compiler names, for a '@logMessage'
+    /// function's body.
+    fn callLogMember(_ at: AttributeSyntax, _ receiver: BoundExpression, _ name: String, _ arguments: BoundExpression[>..]) -> BoundExpression {
+        var candidates: FunctionSymbol[>..] = []
+        let found = lookupMemberOfKind(receiver.type, name, instance: true)
+        if let lookup = found {
+            for member in lookup.members {
+                if let function = member as? FunctionSymbol, !function.isStatic, isAccessible(function) {
+                    candidates.append(function)
+                }
+            }
+        }
+
+        guard let lookup = found, !candidates.isEmpty else {
+            error(.ERR_LogTemplate, at.node.span, "'\(receiver.type.toDisplayString())' has no '\(name)' for '@logMessage' to call: the logger is a Logger or a Logger.Of")
+            return BoundError(at.node)
+        }
+
+        let group = BoundFunctionGroup(at.node, receiver, candidates)
+        group.substitution = lookup.substitution
+        var labels: String?[>..] = []
+        for _ in arguments {
+            labels.append(none)
+        }
+
+        return bindCallToGroup(at.node, group, arguments, labels, [], none)
+    }
+}

@@ -1,0 +1,210 @@
+module Main
+
+// The Sable compiler written in Sable (#496), as far as it is ported:
+//
+//     sable dump tokens|tree <file.sb|directory>... [-O]
+//
+// writes what 'sable dump' of the C# compiler writes, byte for byte, which
+// tools/selfhost/compare.py checks.
+//
+//     sable dump reparse <file.sb|directory>... [-O]
+//
+// makes edits all over each file and reparses it incrementally after each,
+// and says where the tree or the diagnostics differ from a full parse's.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+fn main() -> Int {
+    let arguments = Environment.arguments()
+    if arguments.count < 3 || arguments[0] != "dump" {
+        return usage()
+    }
+
+    let layer = arguments[1]
+    var inputs: String[>..] = []
+    var optimise = false
+    var i = 2
+    while i < arguments.count {
+        let argument = arguments[i]
+        if argument == "-O" || argument == "-O1" || argument == "-O2" || argument == "-O3" || argument == "-Os" || argument == "-Oz" {
+            optimise = true
+        } else if argument == "-O0" {
+            optimise = false
+        } else if argument.hasPrefix("-") {
+            return usage()
+        } else if Directory.exists(argument) {
+            // A directory: every file under it, in ordinal order.
+            var found: String[>..] = []
+            do {
+                for try entry in try Directory.glob(argument, "**/*.sb") {
+                    found.append((entry.path.string ?? "").replacing("\\", with: "/"))
+                }
+            } catch {
+                printFailure("sable: cannot read '\(argument)'")
+                return 1
+            }
+
+            found.sort()
+            inputs.append(contentsOf: found)
+        } else {
+            inputs.append(argument)
+        }
+
+        i += 1
+    }
+
+    for input in inputs {
+        if !File.exists(input) {
+            printFailure("sable: no such file '\(input)'")
+            return 1
+        }
+    }
+
+    let options = ParseOptions(targetOs: hostOs(), targetArch: hostArch(), symbols: Set<String>([optimise ? "RELEASE" : "DEBUG"]))
+    let output = TextBuilder()
+    if layer == "tokens" {
+        for input in inputs {
+            if inputs.count > 1 {
+                output.append("=== \(input.replacing("\\", with: "/"))\n")
+            }
+
+            let (tokens, diagnostics) = Lexer.tokenize(source(input), options)
+            output.append(SyntaxDump.tokens(tokens, diagnostics))
+        }
+    } else if layer == "tree" {
+        for input in inputs {
+            if inputs.count > 1 {
+                output.append("=== \(input.replacing("\\", with: "/"))\n")
+            }
+
+            let file = ParsedFile.parse(source(input), options)
+            output.append(SyntaxDump.tree(file.root, file.diagnostics))
+        }
+    } else if layer == "reparse" {
+        // A line as each file is done: a large corpus takes a while.
+        var failed = false
+        var stdout = StandardOutput()
+        for input in inputs {
+            let (edits, differing) = reparse(source(input), options)
+            var line = "\(input.replacing("\\", with: "/")): \(edits) edits"
+            if let first = differing {
+                line += ", differs after \(first)"
+                failed = true
+            }
+
+            stdout.write(line + "\n")
+        }
+
+        return failed ? 1 : 0
+    } else {
+        return usage()
+    }
+
+    var stdout = StandardOutput()
+    stdout.write(output.build())
+    return 0
+}
+
+/// Edits all over the text, each reparsed incrementally from the tree
+/// before it and from the text alone; how many, and the first whose two
+/// parses differ. Each edit is undone again, incrementally too.
+fn reparse(_ text: String, _ options: ParseOptions) -> (Int, String?) {
+    let bytes = text.utf8Bytes()
+    let original = ParsedFile.parse(text, options)
+    let insertions: String[:] = [" ", "\n", "{", "}", "(", "#", "\"", "/", "x", "let "]
+    var edits = 0
+    var at = 0
+    var round = 0
+    while at <= bytes.count {
+        // Only at a scalar's start.
+        if at < bytes.count && (bytes[at] & 0xC0) == 0x80 {
+            at += 1
+            continue
+        }
+
+        var end = at + 1
+        while end < bytes.count && (bytes[end] & 0xC0) == 0x80 {
+            end += 1
+        }
+
+        var changes: TextChange[>..] = [TextChange(TextSpan(start: at, length: 0), insertions[round % insertions.count])]
+        if at < bytes.count {
+            changes.append(TextChange(TextSpan(from: at, to: end), ""))
+        }
+
+        for change in changes {
+            let edited = original.withChange(change)
+            let full = ParsedFile.parse(edited.text, options)
+            edits += 1
+            if SyntaxDump.tree(edited.root, edited.diagnostics) != SyntaxDump.tree(full.root, full.diagnostics) {
+                return (edits, "replacing \(change.span.start)..\(change.span.start + change.span.length) with \"\(change.newText)\"")
+            }
+
+            // And back, from the edited tree.
+            let removed = Lexer.slice(text, change.span.start, change.span.start + change.span.length)
+            let undone = edited.withChange(TextChange(TextSpan(start: change.span.start, length: change.newText.utf8Count), removed))
+            edits += 1
+            if SyntaxDump.tree(undone.root, undone.diagnostics) != SyntaxDump.tree(original.root, original.diagnostics) {
+                return (edits, "undoing the replacement of \(change.span.start)..\(change.span.start + change.span.length) with \"\(change.newText)\"")
+            }
+        }
+
+        round += 1
+        at += 41
+    }
+
+    return (edits, none)
+}
+
+/// A file's text as .NET's File.ReadAllText gives it: a byte order mark
+/// left out, each ill-formed sequence U+FFFD.
+fn source(_ path: String) -> String {
+    do {
+        let bytes = try File.readBytes(path)
+        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            return String.fromUtf8Lossy(bytes[3...])
+        }
+
+        return String.fromUtf8Lossy(bytes)
+    } catch {
+        return ""
+    }
+}
+
+fn hostOs() -> String {
+    #if os(windows)
+    return "windows"
+    #elseif os(macos)
+    return "macos"
+    #elseif os(linux)
+    return "linux"
+    #else
+    return "unknown"
+    #endif
+}
+
+fn hostArch() -> String {
+    #if arch(arm64)
+    return "arm64"
+    #elseif arch(x86_64)
+    return "x86_64"
+    #elseif arch(wasm32)
+    return "wasm32"
+    #else
+    return "unknown"
+    #endif
+}
+
+fn usage() -> Int {
+    printFailure("usage: sable dump tokens|tree|reparse <file.sb|directory>... [-O]")
+    return 2
+}
+
+fn printFailure(_ message: String) {
+    var errors = StandardError()
+    errors.write(message + "\n")
+}

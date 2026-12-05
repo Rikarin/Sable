@@ -1,0 +1,1334 @@
+module Compiler.Syntax
+
+// Parser.cs's statements, declarations and interpolated strings.
+
+import Sable.Syntax
+
+/// What a list of members is the body of: a member parsed in one may be
+/// reused only in the same.
+@derive(Equatable, Hashable)
+enum MemberContext {
+    Declaration
+    Union
+    Enum
+}
+
+/// 'ref' or 'borrowing' skipped before a parameter or a type, and where it
+/// was with the whitespace after it.
+struct RemovedWord {
+    let kind: SableKind
+    let span: TextSpan
+}
+
+/// A type's declaration up to its '{'.
+struct TypeHeader {
+    let keyword: GreenNode
+    let identifier: GreenNode
+    let typeParameters: GreenNode?
+    let baseTypes: GreenNode?
+    let whereClause: GreenNode?
+    let openToken: GreenNode
+}
+
+extension Parser {
+    // ---- Statements -------------------------------------------------------
+
+    /// A statement's or a declaration's body. Its '{' must be on its
+    /// header's line (spec/lexical.md §4); one that is not is still taken.
+    public fn parseBlock() -> GreenNode {
+        if at(.OpenBraceToken) && atStatementStart {
+            reportUnexpected(.ERR_BraceOnNewLine, "'{' must be on the same line as what it belongs to")
+        }
+
+        return parseBlockCore()
+    }
+
+    fn parseBlockCore() -> GreenNode {
+        return withBracesAllowed({
+            let openToken = self.eatToken(.OpenBraceToken)
+            let statements = self.parseStatements([.CloseBraceToken])
+            let close = self.eatToken(.CloseBraceToken)
+            return Green.block(openToken, statements, close)
+        })
+    }
+
+    static fn isAny(_ kind: SableKind, _ kinds: SableKind[:]) -> Bool {
+        for k in kinds {
+            if k == kind {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Statements until one of the terminators, always making progress.
+    fn parseStatements(_ terminators: SableKind[:]) -> GreenNode {
+        var items: GreenNode[>..] = []
+        while !at(.EndOfFile) && !Parser.isAny(currentKind, terminators) {
+            let before = index
+            let reported = diagnostics.count
+            items.append(parseStatement())
+
+            // Nothing could start here: the rest of the line is skipped with it.
+            if index == before {
+                repeat {
+                    skipCurrentToken()
+                } while !atStatementStart && !at(.EndOfFile) && !at(.SemicolonToken) && !Parser.isAny(currentKind, terminators)
+
+                continue
+            }
+
+            // Two statements on one line need a ';' between them, unless the
+            // first ends on '}' or already said what was wrong.
+            if !atStatementStart && diagnostics.count == reported && !at(.BadToken) && !at(.EndOfFile) && !at(.SemicolonToken) && !Parser.isAny(currentKind, terminators) {
+                let last = tokenAt(index - 1).syntaxKind
+                if last != .CloseBraceToken && last != .SemicolonToken {
+                    reportUnexpected(.ERR_ExpectedStatementEnd, "expected a new line or ';' before '\(describeCurrent())'")
+                    statementEndReportedAt = index
+                }
+            }
+        }
+
+        return GreenNode.list(items)
+    }
+
+    public fn parseStatement() -> GreenNode {
+        if tooDeep() {
+            return Green.expressionStatement(Parser.missingExpression(), none)
+        }
+
+        nesting += 1
+        defer {
+            nesting -= 1
+        }
+
+        return parseStatementCore()
+    }
+
+    fn parseStatementCore() -> GreenNode {
+        let kind = currentKind
+        match kind {
+            // A block on its own is a statement, wherever it starts.
+            case .OpenBraceToken          => return parseBlockCore()
+            case .SemicolonToken          => return Green.emptyStatement(eatToken())
+            case .LetKeyword, .VarKeyword => return parseLocalDeclaration(none, none)
+            case .UsingKeyword => {
+                let usingKeyword = eatToken()
+                return parseLocalDeclaration(none, usingKeyword)
+            }
+            case .IfKeyword => return parseIfStatement()
+            case .GuardKeyword => {
+                let guardKeyword = eatToken()
+                let conditions = withBracesSuppressed({ self.parseConditionList() })
+                let elseKeyword = eatToken(.ElseKeyword)
+                return Green.guardStatement(guardKeyword, conditions, elseKeyword, parseBlock())
+            }
+            case .WhileKeyword => {
+                let whileKeyword = eatToken()
+                let conditions = withBracesSuppressed({ self.parseConditionList() })
+                return Green.whileStatement(whileKeyword, conditions, parseBlock())
+            }
+            case .RepeatKeyword => {
+                let repeatKeyword = eatToken()
+                let body = parseBlock()
+                let whileKeyword = eatToken(.WhileKeyword)
+                let condition = parseExpression()
+                return Green.repeatStatement(repeatKeyword, body, whileKeyword, condition, tryEatToken(.SemicolonToken))
+            }
+            case .ForKeyword    => return parseForStatement()
+            case .SwitchKeyword => return parseSwitchStatement()
+            case .DoKeyword     => return parseDoStatement()
+            case .RegionKeyword => return parseRegionStatement()
+            case .DeferKeyword => {
+                let deferKeyword = eatToken()
+                return Green.deferStatement(deferKeyword, parseBlock())
+            }
+            case .ReturnKeyword => {
+                let returnKeyword = eatToken()
+                // 'return ..<n' returns a range open at the start.
+                let value: GreenNode? = !returnKeyword.terminatesStatement && (Parser.canStartExpression(currentKind) || Parser.isRangeOperator(currentKind)) ? parseExpression() : none
+                return Green.returnStatement(returnKeyword, value, tryEatToken(.SemicolonToken))
+            }
+            case .ThrowKeyword => {
+                let throwKeyword = eatToken()
+                let value = parseExpression()
+                return Green.throwStatement(throwKeyword, value, tryEatToken(.SemicolonToken))
+            }
+            case .YieldKeyword => {
+                let yieldKeyword = eatToken()
+                let value = parseExpression()
+                return Green.yieldStatement(yieldKeyword, value, tryEatToken(.SemicolonToken))
+            }
+            case .BreakKeyword => {
+                let breakKeyword = eatToken()
+                let label: GreenNode? = !breakKeyword.terminatesStatement && at(.IdentifierToken) ? eatToken() : none
+                return Green.breakStatement(breakKeyword, label, tryEatToken(.SemicolonToken))
+            }
+            case .ContinueKeyword => {
+                let continueKeyword = eatToken()
+                let label: GreenNode? = !continueKeyword.terminatesStatement && at(.IdentifierToken) ? eatToken() : none
+                return Green.continueStatement(continueKeyword, label, tryEatToken(.SemicolonToken))
+            }
+            case .FallthroughKeyword => {
+                let fallthroughKeyword = eatToken()
+                return Green.fallthroughStatement(fallthroughKeyword, tryEatToken(.SemicolonToken))
+            }
+            // A declaration used as a statement: a nested function or type.
+            case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword, .AliasKeyword, .TypealiasKeyword, .ConstKeyword, .AtToken => {
+                return Green.declarationStatement(parseMemberDeclaration(GreenNode.list([])))
+            }
+            default => { }
+        }
+
+        // 'async let x = f()' starts a child task (spec/SYNTAX.md §19).
+        if kind == .AsyncKeyword && (peekKind(1) == .LetKeyword || peekKind(1) == .VarKeyword) {
+            let asyncKeyword = eatToken()
+            return parseLocalDeclaration(asyncKeyword, none)
+        }
+
+        // 'unsafe fn' in a body: a local function the caller must vouch for.
+        if kind == .UnsafeKeyword {
+            if isUnsafeFunctionModifier() {
+                return Green.declarationStatement(parseMemberDeclaration(GreenNode.list([])))
+            }
+
+            let unsafeKeyword = eatToken()
+            return Green.unsafeStatement(unsafeKeyword, parseBlock())
+        }
+
+        // Otherwise 'comptime' is a name: 'comptime + 1'.
+        if kind == .ComptimeKeyword && peekKind(1) == .OpenBraceToken {
+            let comptimeKeyword = eatToken()
+            return Green.comptimeStatement(comptimeKeyword, parseBlock())
+        }
+
+        if kind == .IdentifierToken && peekKind(1) == .ColonToken && Parser.isLabelTarget(peekKind(2)) {
+            let label = eatToken()
+            let colon = eatToken(.ColonToken)
+            return Green.labeledStatement(label, colon, parseStatement())
+        }
+
+        // What cannot start an expression cannot start a statement either;
+        // this consumes nothing, and the statement list skips the line.
+        if !canStartExpressionStatement() {
+            if statementEndReportedAt != index {
+                reportUnexpected(.ERR_ExpectedExpression, "expected an expression but found '\(describeCurrent())'")
+            }
+
+            return Green.expressionStatement(Parser.missingExpression(), none)
+        }
+
+        let expression = parseExpression()
+        return Green.expressionStatement(expression, tryEatToken(.SemicolonToken))
+    }
+
+    /// Whether an expression statement can begin here.
+    fn canStartExpressionStatement() -> Bool {
+        let kind = currentKind
+        return Parser.canStartExpression(kind) || (at(.UnderscoreToken) && peekKind(1) == .EqualsToken) || Parser.isPrefixOperator(kind) || Parser.isRangeOperator(kind) || atCompoundTypeExpression()
+    }
+
+    static fn isLabelTarget(_ kind: SableKind) -> Bool {
+        return kind == .ForKeyword || kind == .WhileKeyword || kind == .RepeatKeyword || kind == .OpenBraceToken
+    }
+
+    fn parseLocalDeclaration(_ asyncKeyword: GreenNode?, _ usingKeyword: GreenNode?) -> GreenNode {
+        let keyword = currentKind == .LetKeyword || currentKind == .VarKeyword ? eatToken() : eatToken(.LetKeyword)
+        let declarator = parseVariableDeclarator()
+        return Green.localDeclarationStatement(asyncKeyword, usingKeyword, keyword, declarator, tryEatToken(.SemicolonToken))
+    }
+
+    fn parseVariableDeclarator() -> GreenNode {
+        let pattern = parseBindingTarget()
+        var annotation: GreenNode? = none
+        if at(.ColonToken) {
+            let colon = eatToken()
+            annotation = Green.typeAnnotation(colon, parseType())
+        }
+
+        var initializer: GreenNode? = none
+        if at(.EqualsToken) {
+            let equals = eatToken()
+            initializer = Green.equalsValueClause(equals, parseExpression())
+        }
+
+        return Green.variableDeclarator(pattern, annotation, initializer)
+    }
+
+    /// The name side of a binding: an identifier, or a tuple or record pattern.
+    fn parseBindingTarget() -> GreenNode {
+        return match currentKind {
+            case .OpenParenToken  => parseTupleOrParenthesizedPattern()
+            case .OpenBraceToken  => parseRecordPattern(none)
+            case .UnderscoreToken => Green.wildcardPattern(eatToken())
+            default               => Green.bindingPattern(none, eatIdentifier())
+        }
+    }
+
+    fn parseIfStatement() -> GreenNode {
+        let ifKeyword = eatToken(.IfKeyword)
+        let conditions = withBracesSuppressed({ self.parseConditionList() })
+        let body = parseBlock()
+        var elseClause: GreenNode? = none
+        if at(.ElseKeyword) {
+            let elseKeyword = eatToken()
+            let elseBody = at(.IfKeyword) ? parseIfStatement() : parseBlock()
+            elseClause = Green.elseClause(elseKeyword, elseBody)
+        }
+
+        return Green.ifStatement(ifKeyword, conditions, body, elseClause)
+    }
+
+    fn parseConditionList() -> GreenNode {
+        var items: GreenNode[>..] = []
+        while true {
+            items.append(parseCondition())
+            guard let comma = tryEatToken(.CommaToken) else {
+                break
+            }
+
+            items.append(comma)
+            if at(.EndOfFile) || at(.OpenBraceToken) {
+                break
+            }
+        }
+
+        return GreenNode.list(items)
+    }
+
+    fn parseCondition() -> GreenNode {
+        match currentKind {
+            case .LetKeyword, .VarKeyword => {
+                let keyword = eatToken()
+                let pattern = at(.SelfKeyword) ? Green.bindingPattern(none, eatToken()) : parseBindingTarget()
+
+                // 'if let v? = o': said once, rather than as everything after it.
+                if at(.QuestionToken) {
+                    reportUnexpected(.ERR_ExpectedToken, "'if let' unwraps the optional already: write 'if let v = o', or 'if case let v? = o'")
+                    skipCurrentToken()
+                }
+
+                var annotation: GreenNode? = none
+                if at(.ColonToken) {
+                    let colon = eatToken()
+                    annotation = Green.typeAnnotation(colon, parseType())
+                }
+
+                var initializer: GreenNode? = none
+                if at(.EqualsToken) {
+                    let equals = eatToken()
+                    initializer = Green.equalsValueClause(equals, parseExpression())
+                }
+
+                return Green.optionalBindingCondition(keyword, Green.variableDeclarator(pattern, annotation, initializer))
+            }
+            case .CaseKeyword => {
+                let caseKeyword = eatToken()
+                let pattern = parsePattern()
+                let equals = eatToken(.EqualsToken)
+                return Green.casePatternCondition(caseKeyword, pattern, equals, parseExpression())
+            }
+            default => return Green.expressionCondition(parseExpression())
+        }
+    }
+
+    fn parseForStatement() -> GreenNode {
+        let forKeyword = eatToken(.ForKeyword)
+        let tryKeyword = tryEatToken(.TryKeyword)
+        let awaitKeyword = tryEatToken(.AwaitKeyword)
+        let pattern = withBracesSuppressed({ self.parseBindingTarget() })
+        let inKeyword = eatToken(.InKeyword)
+        let sequence = withBracesSuppressed({ self.parseExpression() })
+        var whereClause: GreenNode? = none
+        if at(.WhereKeyword) {
+            let whereKeyword = eatToken()
+            whereClause = Green.forWhereClause(whereKeyword, withBracesSuppressed({ self.parseExpression() }))
+        }
+
+        return Green.forStatement(forKeyword, tryKeyword, awaitKeyword, pattern, inKeyword, sequence, whereClause, parseBlock())
+    }
+
+    fn parseSwitchStatement() -> GreenNode {
+        let switchKeyword = eatToken(.SwitchKeyword)
+        let subject = withBracesSuppressed({ self.parseExpression() })
+        let openToken = eatToken(.OpenBraceToken)
+        var cases: GreenNode[>..] = []
+        while !at(.CloseBraceToken) && !at(.EndOfFile) {
+            let before = index
+            cases.append(parseSwitchCase())
+            if index == before {
+                skipCurrentToken()
+            }
+        }
+
+        let close = eatToken(.CloseBraceToken)
+        return Green.switchStatement(switchKeyword, subject, openToken, GreenNode.list(cases), close)
+    }
+
+    fn parseSwitchCase() -> GreenNode {
+        var keyword: GreenNode
+        var values = GreenNode.list([])
+        if at(.DefaultKeyword) {
+            keyword = eatToken()
+        } else {
+            keyword = eatToken(.CaseKeyword)
+            var items: GreenNode[>..] = []
+            while true {
+                items.append(withBracesSuppressed({ self.parseExpression() }))
+                guard let comma = tryEatToken(.CommaToken) else {
+                    break
+                }
+
+                items.append(comma)
+                if at(.EndOfFile) {
+                    break
+                }
+            }
+
+            values = GreenNode.list(items)
+        }
+
+        let colon = eatToken(.ColonToken)
+        let statements = parseStatements([.CaseKeyword, .DefaultKeyword, .CloseBraceToken])
+        return Green.switchCase(keyword, values, colon, statements)
+    }
+
+    fn parseDoStatement() -> GreenNode {
+        let doKeyword = eatToken(.DoKeyword)
+        let body = parseBlock()
+        var catches: GreenNode[>..] = []
+        while at(.CatchKeyword) {
+            let catchKeyword = eatToken()
+            let pattern: GreenNode? = at(.OpenBraceToken) ? none : withBracesSuppressed({ self.parsePattern() })
+            var whereClause: GreenNode? = none
+            if at(.WhereKeyword) {
+                let whereKeyword = eatToken()
+                whereClause = Green.patternWhereClause(whereKeyword, withBracesSuppressed({ self.parseExpression() }))
+            }
+
+            catches.append(Green.catchClause(catchKeyword, pattern, whereClause, parseBlock()))
+        }
+
+        return Green.doStatement(doKeyword, body, GreenNode.list(catches))
+    }
+
+    fn parseRegionStatement() -> GreenNode {
+        let regionKeyword = eatToken(.RegionKeyword)
+        let identifier: GreenNode? = at(.IdentifierToken) ? eatToken() : none
+        var equals: GreenNode? = none
+        var source: GreenNode? = none
+        if at(.EqualsToken) {
+            equals = eatToken()
+            source = withBracesSuppressed({ self.parseExpression() })
+        }
+
+        return Green.regionStatement(regionKeyword, identifier, equals, source, parseBlock())
+    }
+
+    // ---- Declarations -----------------------------------------------------
+
+    /// A whole source file.
+    public fn parseCompilationUnit() -> GreenNode {
+        var attributes = parseAttributes()
+        var moduleDeclaration: GreenNode? = none
+        if at(.ModuleKeyword) {
+            let moduleKeyword = eatToken()
+            moduleDeclaration = Green.moduleDeclaration(attributes, moduleKeyword, parseTypeName())
+            attributes = GreenNode.list([])
+        }
+
+        var imports: GreenNode[>..] = []
+        while attributes.slotCount == 0 && atImportDeclaration() {
+            imports.append(parseImportDeclaration())
+        }
+
+        let members = parseMembers(attributes, { (pending: GreenNode) -> GreenNode in self.parseMemberDeclaration(pending) }, .EndOfFile, .Declaration)
+        let eof = eatToken()
+        return Green.compilationUnit(moduleDeclaration, GreenNode.list(imports), members, eof)
+    }
+
+    fn atImportDeclaration() -> Bool {
+        return at(.ImportKeyword) || (at(.PublicKeyword) && peekKind(1) == .ImportKeyword)
+    }
+
+    fn parseImportDeclaration() -> GreenNode {
+        let publicKeyword = tryEatToken(.PublicKeyword)
+        let importKeyword = eatToken(.ImportKeyword)
+        let name = parseTypeName()
+        var items: GreenNode? = none
+        if at(.DotToken) && peekKind(1) == .OpenBraceToken {
+            let dot = eatToken()
+            let openToken = eatToken(.OpenBraceToken)
+            let list = parseSeparatedList(.CloseBraceToken, { self.parseImportItem() })
+            let close = eatToken(.CloseBraceToken)
+            items = Green.importItemList(dot, openToken, list, close)
+        }
+
+        var asKeyword: GreenNode? = none
+        var aliasName: GreenNode? = none
+        if items == none && at(.AsKeyword) {
+            asKeyword = eatToken()
+            aliasName = eatIdentifier()
+        }
+
+        return Green.importDeclaration(publicKeyword, importKeyword, name, asKeyword, aliasName, items)
+    }
+
+    fn parseImportItem() -> GreenNode {
+        let name = at(.StarToken) ? eatToken() : eatIdentifier()
+        let asKeyword = tryEatToken(.AsKeyword)
+        let aliasName: GreenNode? = asKeyword == none ? none : eatIdentifier()
+        return Green.importItem(name, asKeyword, aliasName)
+    }
+
+    /// Attributes; written on a type ('@escaping () -> Int') they take no
+    /// arguments: the parenthesis after one is the type's.
+    fn parseAttributes(_ onType: Bool = false) -> GreenNode {
+        if !at(.AtToken) {
+            return GreenNode.list([])
+        }
+
+        var items: GreenNode[>..] = []
+        while at(.AtToken) {
+            let (attribute, _) = parseAttribute(onType)
+            items.append(attribute)
+        }
+
+        return GreenNode.list(items)
+    }
+
+    /// An attribute, and its name.
+    fn parseAttribute(_ onType: Bool) -> (GreenNode, String) {
+        let atToken = eatToken()
+        let typeName = parseTypeName()
+        let name = Lexer.trimmed(typeName.fullText)
+        var arguments: GreenNode? = none
+        if at(.OpenParenToken) && !onType {
+            arguments = name == "available" ? parseAvailabilityArguments() : parseArgumentList(.OpenParenToken, .CloseParenToken)
+        }
+
+        return (Green.attribute(atToken, typeName, arguments), name)
+    }
+
+    /// The arguments of '@available' and '#available', where '*' is one.
+    fn parseAvailabilityArguments() -> GreenNode {
+        let was = availabilityArguments
+        availabilityArguments = true
+        defer {
+            availabilityArguments = was
+        }
+
+        return parseArgumentList(.OpenParenToken, .CloseParenToken)
+    }
+
+    /// The attributes written on a closure parameter's type, as Swift has them.
+    static fn isTypeAttribute(_ name: String) -> Bool {
+        return name == "escaping" || name == "autoclosure" || name == "Sendable"
+    }
+
+    fn atModifier() -> Bool {
+        return Parser.isModifier(currentKind) || isConstFunctionModifier() || isUnsafeFunctionModifier()
+    }
+
+    fn parseModifiers() -> GreenNode {
+        if !atModifier() {
+            return GreenNode.list([])
+        }
+
+        var items: GreenNode[>..] = []
+        while atModifier() {
+            items.append(eatToken())
+            // 'private(set)' and 'unowned(safe)' carry a parenthesised argument.
+            if at(.OpenParenToken) && peekKind(2) == .CloseParenToken {
+                items.append(eatToken())
+                items.append(eatToken())
+                items.append(eatToken())
+            }
+        }
+
+        return GreenNode.list(items)
+    }
+
+    /// 'const fn' and 'const init'.
+    fn isConstFunctionModifier() -> Bool {
+        return at(.ConstKeyword) && (peekKind(1) == .FnKeyword || peekKind(1) == .InitKeyword)
+    }
+
+    /// 'unsafe fn', 'unsafe static fn', 'unsafe init': where a function, an
+    /// initialiser or another modifier follows it, not a brace.
+    fn isUnsafeFunctionModifier() -> Bool {
+        if !at(.UnsafeKeyword) {
+            return false
+        }
+
+        let next = peekKind(1)
+        return next == .FnKeyword || next == .InitKeyword || Parser.isModifier(next) || (next == .ConstKeyword && peekKind(2) == .FnKeyword)
+    }
+
+    static fn isModifier(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .PublicKeyword, .PackageKeyword, .InternalKeyword, .PrivateKeyword                                                                     => true
+            case .StaticKeyword, .OpenKeyword, .SealedKeyword, .AbstractKeyword, .FinalKeyword, .OverrideKeyword, .RequiredKeyword, .ConvenienceKeyword => true
+            case .MutatingKeyword, .NonmutatingKeyword, .LazyKeyword, .NonisolatedKeyword                                                               => true
+            case .WeakKeyword, .UnownedKeyword                                                                                                          => true
+            case .AsyncKeyword                                                                                                                          => true
+            default                                                                                                                                     => false
+        }
+    }
+
+    /// Members until the terminator, always making progress; 'leading'
+    /// carries attributes already read.
+    fn parseMembers(_ leading: GreenNode, _ parseMember: (GreenNode) -> GreenNode, _ terminator: SableKind, _ context: MemberContext) -> GreenNode {
+        var items: GreenNode[>..] = []
+        var pending = leading
+        while !at(terminator) && !at(.EndOfFile) {
+            // Whether this member's parse starts from nothing but tokens: not
+            // from attributes already read, text skipped after a member that
+            // made no progress, or half of a split token.
+            let clean = pending.slotCount == 0 && skipped.isEmpty && split[index] == none
+
+            // An untouched member of the previous tree is dropped straight
+            // in, if it was parsed from the same clean start at this nesting.
+            if clean {
+                if let reuse = reuse {
+                    if let found = reuse.get(index, context, nesting) {
+                        if index + found.tokenCount < tokens.count {
+                            // The old parse read these tokens, so this one would have.
+                            let translated = TokenExtent(lowest: index - found.behind, highest: index + found.ahead, nesting: nesting)
+                            noteRead(translated.lowest)
+                            noteRead(translated.highest)
+                            memberExtents[index] = translated
+                            items.append(found.node)
+                            index += found.tokenCount
+                            tokenPosition += found.node.width
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // What a member's parse reads is noted member by member (the
+            // enclosing member's include its members'), and kept for the
+            // next incremental parse; one that did not start clean, or met
+            // the nesting limit, has no note and is never reused.
+            let tooDeepBefore = tooDeepCount
+            let outerLowest = lowestRead
+            let outerHighest = highestRead
+            let outerStatementEnd = statementEndReportedAt
+            lowestRead = Int.max
+            highestRead = -1
+            statementEndReportedAt = -1
+
+            let before = index
+            let outerMember = member
+            memberCount += 1
+            member = memberCount
+            items.append(parseMember(pending))
+            member = outerMember
+            // One that took no token has no width, and is never reused.
+            if clean && tooDeepCount == tooDeepBefore && highestRead >= 0 && index > before {
+                memberExtents[before] = TokenExtent(lowest: lowestRead, highest: highestRead, nesting: nesting)
+            }
+
+            lowestRead = outerLowest < lowestRead ? outerLowest : lowestRead
+            highestRead = outerHighest > highestRead ? outerHighest : highestRead
+            statementEndReportedAt = outerStatementEnd
+
+            pending = GreenNode.list([])
+            if index == before {
+                skipCurrentToken()
+            }
+        }
+
+        if pending.slotCount > 0 {
+            items.append(Green.incompleteDeclaration(pending, GreenNode.list([])))
+        }
+
+        return GreenNode.list(items)
+    }
+
+    fn parseMemberDeclaration(_ leadingAttributes: GreenNode) -> GreenNode {
+        let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
+        let modifiers = parseModifiers()
+        match currentKind {
+            case .FnKeyword                                                     => return parseFunctionDeclaration(attributes, modifiers)
+            case .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword => return parseTypeDeclaration(attributes, modifiers)
+            case .UnionKeyword                                                  => return parseUnionDeclaration(attributes, modifiers)
+            case .EnumKeyword                                                   => return parseEnumDeclaration(attributes, modifiers)
+            case .ExtensionKeyword                                              => return parseExtensionDeclaration(attributes, modifiers)
+            case .AliasKeyword => {
+                let aliasKeyword = eatToken()
+                let identifier = eatIdentifier()
+                let typeParameters: GreenNode? = at(.LessToken) ? parseGenericParameterList() : none
+                let equals = eatToken(.EqualsToken)
+                return Green.aliasDeclaration(attributes, modifiers, aliasKeyword, identifier, typeParameters, equals, parseType())
+            }
+            // Swift's 'typealias' is Sable's 'alias'.
+            case .TypealiasKeyword => {
+                reportUnexpected(.ERR_TypealiasIsAlias, "Sable writes 'typealias' as 'alias': 'alias Element = Int'")
+                let keyword = eatToken()
+                let identifier = eatIdentifier()
+                let typeParameters: GreenNode? = at(.LessToken) ? parseGenericParameterList() : none
+                let equals = eatToken(.EqualsToken)
+                return Green.aliasDeclaration(attributes, modifiers, keyword, identifier, typeParameters, equals, parseType())
+            }
+            case .AssociatedtypeKeyword => {
+                let keyword = eatToken()
+                let identifier = eatIdentifier()
+                let baseTypes: GreenNode? = at(.ColonToken) ? parseBaseTypeList() : none
+                let equals = tryEatToken(.EqualsToken)
+                let defaultType: GreenNode? = equals == none ? none : parseType()
+                let whereClause: GreenNode? = at(.WhereKeyword) ? parseWhereClause() : none
+                return Green.associatedTypeDeclaration(attributes, modifiers, keyword, identifier, baseTypes, equals, defaultType, whereClause)
+            }
+            // 'comptime { ... }' among declarations.
+            case .ComptimeKeyword => {
+                let keyword = eatToken()
+                return Green.comptimeDeclaration(attributes, modifiers, keyword, parseBlock())
+            }
+            case .ConstKeyword => {
+                let keyword = eatToken()
+                let identifier = eatIdentifier()
+                var annotation: GreenNode? = none
+                if at(.ColonToken) {
+                    let colon = eatToken()
+                    annotation = Green.typeAnnotation(colon, parseType())
+                }
+
+                let equals = eatToken(.EqualsToken)
+                return Green.constDeclaration(attributes, modifiers, keyword, identifier, annotation, Green.equalsValueClause(equals, parseExpression()))
+            }
+            case .LetKeyword, .VarKeyword => {
+                let keyword = eatToken()
+                return parseFieldDeclaration(attributes, modifiers, keyword)
+            }
+            case .InitKeyword => {
+                let keyword = eatToken()
+                let question = tryEatToken(.QuestionToken)
+                let typeParameters: GreenNode? = at(.LessToken) ? parseGenericParameterList() : none
+                let parameters = parseParameterList()
+                let throwsSpec = parseThrowsSpecOrNone()
+                let whereClause: GreenNode? = at(.WhereKeyword) ? parseWhereClause() : none
+                let body: GreenNode? = at(.OpenBraceToken) ? parseBlock() : none
+                return Green.initDeclaration(attributes, modifiers, keyword, question, typeParameters, parameters, throwsSpec, whereClause, body)
+            }
+            case .DeinitKeyword => {
+                let keyword = eatToken()
+                return Green.deinitDeclaration(attributes, modifiers, keyword, parseBlock())
+            }
+            case .SubscriptKeyword                                 => return parseSubscriptDeclaration(attributes, modifiers)
+            case .OperatorKeyword, .PrefixKeyword, .PostfixKeyword => return parseOperatorDeclaration(attributes, modifiers)
+            default                                                => { }
+        }
+
+        // The terse field form inside a type body: 'x: F32'.
+        if at(.IdentifierToken) && peekKind(1) == .ColonToken {
+            return parseFieldDeclaration(attributes, modifiers, none)
+        }
+
+        if attributes.slotCount > 0 || modifiers.slotCount > 0 {
+            return Green.incompleteDeclaration(attributes, modifiers)
+        }
+
+        diagnostics.error(.ERR_ExpectedDeclaration, currentSpan, "expected a declaration but found '\(describeCurrent())'")
+        return Green.incompleteDeclaration(GreenNode.list([]), GreenNode.list([]))
+    }
+
+    fn parseFieldDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode, _ keyword: GreenNode?) -> GreenNode {
+        let declarator = parseVariableDeclarator()
+        var accessors: GreenNode? = none
+        if at(.OpenBraceToken) {
+            accessors = parseAccessorList()
+        } else if at(.FatArrowToken) {
+            accessors = parseExpressionBodiedProperty()
+        }
+
+        // One-line type bodies separate their fields with commas.
+        let separator: GreenNode? = currentKind == .CommaToken || currentKind == .SemicolonToken ? eatToken() : none
+        return Green.fieldDeclaration(attributes, modifiers, keyword, declarator, accessors, separator)
+    }
+
+    fn parseFunctionDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
+        let fnKeyword = eatToken(.FnKeyword)
+        var explicitProtocol: GreenNode? = none
+        var dot: GreenNode? = none
+        if at(.IdentifierToken) && peekKind(1) == .DotToken {
+            explicitProtocol = parseTypeNameSegments(countNameSegments() - 1)
+            dot = eatToken(.DotToken)
+        }
+
+        let identifier = eatMemberName()
+        let typeParameters: GreenNode? = at(.LessToken) ? parseGenericParameterList() : none
+        let parameters = parseParameterList()
+        let asyncKeyword = tryEatToken(.AsyncKeyword)
+        let throwsSpec = parseThrowsSpecOrNone()
+
+        // 'throws async': the late 'async' is kept as skipped text.
+        if throwsSpec != none && at(.AsyncKeyword) && !hasNewLineBeforeCurrent {
+            reportUnexpected(.ERR_ExpectedToken, "'async' goes before 'throws', not after it")
+            skipCurrentToken()
+        }
+
+        let returnClause: GreenNode? = at(.ArrowToken) ? parseReturnClause() : none
+        let whereClause: GreenNode? = at(.WhereKeyword) ? parseWhereClause() : none
+        var body: GreenNode? = none
+        var arrow: GreenNode? = none
+        var expressionBody: GreenNode? = none
+        if at(.OpenBraceToken) {
+            body = parseBlock()
+        } else if at(.FatArrowToken) {
+            arrow = eatToken()
+            expressionBody = parseExpression()
+        }
+
+        return Green.functionDeclaration(attributes, modifiers, fnKeyword, explicitProtocol, dot, identifier, typeParameters, parameters, asyncKeyword, throwsSpec, returnClause, whereClause, body, arrow, expressionBody)
+    }
+
+    fn parseReturnClause() -> GreenNode {
+        let arrow = eatToken(.ArrowToken)
+        return Green.returnClause(arrow, parseType())
+    }
+
+    fn parseParameterList(_ openKind: SableKind = .OpenParenToken, _ closeKind: SableKind = .CloseParenToken) -> GreenNode {
+        return withBracesAllowed({
+            let openToken = self.eatToken(openKind)
+            let parameters = self.parseSeparatedList(closeKind, { self.parseParameter() })
+            let close = self.eatToken(closeKind)
+            return Green.parameterList(openToken, parameters, close)
+        })
+    }
+
+    fn parseParameter() -> GreenNode {
+        // '@escaping f: () -> Int' is not Sable: it is read as written, with
+        // the error and the fix that moves it onto the type.
+        var attributeItems: GreenNode[>..] = []
+        var misplaced: (String, TextSpan)[>..] = []
+        while at(.AtToken) {
+            let start = currentSpan.start
+            let (attribute, name) = parseAttribute(false)
+            attributeItems.append(attribute)
+            if Parser.isTypeAttribute(name) {
+                misplaced.append((name, TextSpan(from: start, to: tokenPosition)))
+            }
+        }
+
+        let attributes = GreenNode.list(attributeItems)
+
+        // 'ref a: Node' and 'borrowing h: FileHandle' are not Sable: the words
+        // are skipped, the first named by the error, all deleted by its fix.
+        var modifierItems: GreenNode[>..] = []
+        var removed: RemovedWord[>..] = []
+        while true {
+            if Parser.isRemovedParameterModifier(currentKind) {
+                removed.append(removedKeyword())
+            } else if Parser.isParameterModifier(currentKind) && !isInLabel() {
+                modifierItems.append(eatToken())
+            } else {
+                break
+            }
+        }
+
+        let modifiers = GreenNode.list(modifierItems)
+
+        // 'from source: T' has an external label; it may be a keyword.
+        var label: GreenNode? = none
+        if (currentKind == .IdentifierToken || currentKind == .UnderscoreToken || current.isKeywordToken) && (peekKind(1) == .IdentifierToken || (Parser.isSoftKeyword(peekKind(1)) && peekKind(2) == .ColonToken)) {
+            label = eatToken()
+        }
+
+        let identifier = at(.UnderscoreToken) || Parser.isSoftKeyword(currentKind) ? eatToken() : eatIdentifier()
+        let colon = eatToken(.ColonToken)
+
+        // 'h: borrowing FileHandle' is not Sable either.
+        while at(.BorrowingKeyword) {
+            removed.append(removedKeyword())
+        }
+
+        let typeModifier: GreenNode? = Parser.isParameterModifier(currentKind) ? eatToken() : none
+        let typeStart = currentSpan.start
+        var type: GreenNode
+        if at(.AtToken) {
+            let typeAttributes = parseAttributes(true)
+            type = Green.attributedType(typeAttributes, parseType())
+        } else {
+            type = parseType()
+        }
+
+        if !misplaced.isEmpty {
+            var written = ""
+            for (name, _) in misplaced {
+                written += "@\(name) "
+            }
+
+            let typeText = Parser.textOf(type)
+            let (firstName, firstSpan) = misplaced[0]
+            var diagnostic = SableDiagnostic.error(.ERR_AttributeOnParameterType, TextSpan(start: firstSpan.start, length: firstName.utf8Count + 1), "'@\(firstName)' is part of the parameter's type, and written on it: '\(identifier.text): \(written)\(typeText)'")
+            var changes: TextChange[>..] = []
+            for (_, span) in misplaced {
+                changes.append(TextChange(span, ""))
+            }
+
+            changes.append(TextChange(TextSpan(start: typeStart, length: 0), written))
+            diagnostic.fixes = [DiagnosticFix("Write '\(identifier.text): \(written)\(typeText)'", changes)]
+            diagnostics.add(diagnostic)
+        }
+
+        if !removed.isEmpty {
+            let keyword = removed[0]
+            let why = keyword.kind == .BorrowingKeyword ? "a parameter taken by reference says so in its type (a class or @noncopy one is, without it)" : "a parameter that refers to its argument says so in its type"
+            var others: TextSpan[>..] = []
+            for i in 1..<removed.count {
+                others.append(removed[i].span)
+            }
+
+            type = readAsReference(type, keyword, why, "\(identifier.text): ", others)
+        }
+
+        let ellipsis = tryEatToken(.DotDotDotToken)
+        var defaultValue: GreenNode? = none
+        if at(.EqualsToken) {
+            let equals = eatToken()
+            defaultValue = Green.equalsValueClause(equals, parseExpression())
+        }
+
+        return Green.parameter(attributes, modifiers, label, identifier, colon, typeModifier, type, ellipsis, defaultValue)
+    }
+
+    /// A node's text without its outer trivia.
+    static fn textOf(_ node: GreenNode) -> String {
+        let full = node.fullText
+        return Lexer.slice(full, node.leadingWidth, full.utf8Count - node.trailingWidth)
+    }
+
+    /// Whether a parameter starts 'in name:', where 'in' is the label.
+    fn isInLabel() -> Bool {
+        return at(.InKeyword) && peekKind(1) == .IdentifierToken && peekKind(2) == .ColonToken
+    }
+
+    static fn isParameterModifier(_ kind: SableKind) -> Bool {
+        return kind == .InoutKeyword || kind == .OutKeyword || kind == .ConsumingKeyword || kind == .InKeyword
+    }
+
+    /// 'ref' and 'borrowing' before a parameter: reserved, to say what Sable
+    /// writes instead.
+    static fn isRemovedParameterModifier(_ kind: SableKind) -> Bool {
+        return kind == .RefKeyword || kind == .BorrowingKeyword
+    }
+
+    /// Skips 'ref' or 'borrowing', and says where it was with the whitespace
+    /// after it, which the fix deletes with it.
+    fn removedKeyword() -> RemovedWord {
+        let kind = currentKind
+        let span = TextSpan(start: currentSpan.start, length: current.text.utf8Count + current.trailingTriviaWidth)
+        skipCurrentToken()
+        return RemovedWord(kind: kind, span: span)
+    }
+
+    /// A type written with 'ref' or 'borrowing' before it, read as the
+    /// reference it meant, with the error that says so and the fix.
+    fn readAsReference(_ type: GreenNode, _ keyword: RemovedWord, _ why: String, _ parameter: String = "", _ others: TextSpan[>..] = []) -> GreenNode {
+        let text = Parser.textOf(type)
+        let end = tokenPosition - type.trailingWidth
+        let word = keyword.kind == .RefKeyword ? "ref" : "borrowing"
+        var diagnostic = SableDiagnostic.error(.ERR_RefIsReferenceType, TextSpan(start: keyword.span.start, length: word.utf8Count), "'\(word)' is not Sable: \(why), '\(parameter)\(text)&'")
+        var changes: TextChange[>..] = [TextChange(keyword.span, "")]
+        for span in others {
+            changes.append(TextChange(span, ""))
+        }
+
+        changes.append(TextChange(TextSpan(start: end, length: 0), "&"))
+        diagnostic.fixes = [DiagnosticFix("Write '\(text)&'", changes)]
+        diagnostics.add(diagnostic)
+        if type.isKind(.ReferenceType) || type.width == 0 {
+            return type
+        }
+
+        return Green.referenceType(type, Tokens.missing(.AmpersandToken), none, none)
+    }
+
+    fn parseGenericParameterList() -> GreenNode {
+        return withBracesAllowed({
+            let less = self.eatToken(.LessToken)
+            var items: GreenNode[>..] = []
+            while !self.isTypeArgumentListEnd() && !self.at(.EndOfFile) {
+                items.append(self.parseGenericParameter())
+                guard let comma = self.tryEatToken(.CommaToken) else {
+                    break
+                }
+
+                items.append(comma)
+            }
+
+            let greater = self.eatGreaterThan()
+            return Green.genericParameterList(less, GreenNode.list(items), greater)
+        })
+    }
+
+    fn parseGenericParameter() -> GreenNode {
+        let attributes = parseAttributes()
+        let variance: GreenNode? = currentKind == .OutKeyword || currentKind == .InKeyword ? eatToken() : none
+        let identifier = eatIdentifier()
+        let colon = tryEatToken(.ColonToken)
+        let constraint: GreenNode? = colon == none ? none : parseIntersectionType()
+        let equals = tryEatToken(.EqualsToken)
+        let defaultType: GreenNode? = equals == none ? none : parseType()
+        return Green.genericParameter(attributes, variance, identifier, colon, constraint, equals, defaultType)
+    }
+
+    fn parseWhereClause() -> GreenNode {
+        let whereKeyword = eatToken(.WhereKeyword)
+        var items: GreenNode[>..] = []
+        while true {
+            items.append(parseWhereItem())
+            guard let comma = tryEatToken(.CommaToken) else {
+                break
+            }
+
+            items.append(comma)
+            if at(.EndOfFile) || at(.OpenBraceToken) {
+                break
+            }
+        }
+
+        return Green.whereClause(whereKeyword, GreenNode.list(items))
+    }
+
+    /// 'T: P', 'S.Element == T', or a predicate such as 'N > 0': a type
+    /// followed by ':' or '==' is a constraint, anything else an expression.
+    fn parseWhereItem() -> GreenNode {
+        let isConstraint = lookahead(.WhereConstraint, { (parser: Parser) -> Bool in
+            _ = parser.withBracesSuppressed({ parser.parsePostfixType() })
+            return parser.currentKind == .ColonToken || parser.currentKind == .EqualsEqualsToken
+        })
+
+        if isConstraint {
+            return parseWhereConstraint()
+        }
+
+        return Green.wherePredicate(withBracesSuppressed({ self.parseExpression() }))
+    }
+
+    fn parseWhereConstraint() -> GreenNode {
+        let left = withBracesSuppressed({ self.parsePostfixType() })
+        let op = currentKind == .ColonToken || currentKind == .EqualsEqualsToken ? eatToken() : eatToken(.ColonToken)
+        let right = withBracesSuppressed({ self.parseIntersectionType() })
+        return Green.whereConstraint(left, op, right)
+    }
+
+    fn parseBaseTypeList() -> GreenNode {
+        let colon = eatToken(.ColonToken)
+        var items: GreenNode[>..] = []
+        while true {
+            items.append(withBracesSuppressed({ self.parseIntersectionType() }))
+            guard let comma = tryEatToken(.CommaToken) else {
+                break
+            }
+
+            items.append(comma)
+            if at(.EndOfFile) || at(.OpenBraceToken) {
+                break
+            }
+        }
+
+        return Green.baseTypeList(colon, GreenNode.list(items))
+    }
+
+    fn parseTypeHeader() -> TypeHeader {
+        let keyword = eatToken()
+        let identifier = eatIdentifier()
+        let typeParameters: GreenNode? = at(.LessToken) ? parseGenericParameterList() : none
+        let baseTypes: GreenNode? = at(.ColonToken) ? parseBaseTypeList() : none
+        let whereClause: GreenNode? = at(.WhereKeyword) ? parseWhereClause() : none
+        let openToken = eatToken(.OpenBraceToken)
+        return TypeHeader(keyword: keyword, identifier: identifier, typeParameters: typeParameters, baseTypes: baseTypes, whereClause: whereClause, openToken: openToken)
+    }
+
+    fn parseTypeDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
+        let kind = currentKind
+        let h = parseTypeHeader()
+        let members = parseMembers(GreenNode.list([]), { (pending: GreenNode) -> GreenNode in self.parseMemberDeclaration(pending) }, .CloseBraceToken, .Declaration)
+        let close = eatToken(.CloseBraceToken)
+        return match kind {
+            case .StructKeyword => Green.structDeclaration(attributes, modifiers, h.keyword, h.identifier, h.typeParameters, h.baseTypes, h.whereClause, h.openToken, members, close)
+            case .ClassKeyword  => Green.classDeclaration(attributes, modifiers, h.keyword, h.identifier, h.typeParameters, h.baseTypes, h.whereClause, h.openToken, members, close)
+            case .ActorKeyword  => Green.actorDeclaration(attributes, modifiers, h.keyword, h.identifier, h.typeParameters, h.baseTypes, h.whereClause, h.openToken, members, close)
+            default             => Green.protocolDeclaration(attributes, modifiers, h.keyword, h.identifier, h.typeParameters, h.baseTypes, h.whereClause, h.openToken, members, close)
+        }
+    }
+
+    fn parseUnionDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
+        let keyword = eatToken(.UnionKeyword)
+        let identifier = eatIdentifier()
+        // 'union Node..' marks a variant-sized union.
+        let variableSize = tryEatToken(.DotDotToken)
+        let typeParameters: GreenNode? = at(.LessToken) ? parseGenericParameterList() : none
+        let baseTypes: GreenNode? = at(.ColonToken) ? parseBaseTypeList() : none
+        let whereClause: GreenNode? = at(.WhereKeyword) ? parseWhereClause() : none
+        let openToken = eatToken(.OpenBraceToken)
+        let members = parseMembers(GreenNode.list([]), { (pending: GreenNode) -> GreenNode in self.parseUnionMember(pending) }, .CloseBraceToken, .Union)
+        let close = eatToken(.CloseBraceToken)
+        return Green.unionDeclaration(attributes, modifiers, keyword, identifier, variableSize, typeParameters, baseTypes, whereClause, openToken, members, close)
+    }
+
+    /// A union body holds cases first, then ordinary members.
+    fn parseUnionMember(_ leadingAttributes: GreenNode) -> GreenNode {
+        let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
+        if at(.IdentifierToken) {
+            let identifier = eatToken()
+            var payload: GreenNode? = none
+            if at(.OpenParenToken) {
+                let openToken = eatToken()
+                let fields = parseSeparatedList(.CloseParenToken, { self.parseUnionCaseField() })
+                let close = eatToken(.CloseParenToken)
+                payload = Green.unionCasePayloadList(openToken, fields, close)
+            }
+
+            let comma = tryEatToken(.CommaToken)
+            return Green.unionCaseDeclaration(attributes, identifier, payload, comma)
+        }
+
+        return parseMemberDeclaration(attributes)
+    }
+
+    fn parseUnionCaseField() -> GreenNode {
+        var name: GreenNode? = none
+        var colon: GreenNode? = none
+        if isArgumentLabel() {
+            name = eatToken()
+            colon = eatToken(.ColonToken)
+        }
+
+        return Green.unionCaseField(name, colon, parseType())
+    }
+
+    fn parseEnumDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
+        let keyword = eatToken(.EnumKeyword)
+        let identifier = eatIdentifier()
+        let baseTypes: GreenNode? = at(.ColonToken) ? parseBaseTypeList() : none
+        let openToken = eatToken(.OpenBraceToken)
+        let members = parseMembers(GreenNode.list([]), { (pending: GreenNode) -> GreenNode in self.parseEnumMember(pending) }, .CloseBraceToken, .Enum)
+        let close = eatToken(.CloseBraceToken)
+        return Green.enumDeclaration(attributes, modifiers, keyword, identifier, baseTypes, openToken, members, close)
+    }
+
+    fn parseEnumMember(_ leadingAttributes: GreenNode) -> GreenNode {
+        let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
+        if !at(.IdentifierToken) {
+            return parseMemberDeclaration(attributes)
+        }
+
+        let identifier = eatToken()
+        let equals = tryEatToken(.EqualsToken)
+        let value: GreenNode? = equals == none ? none : parseExpression()
+        let comma = tryEatToken(.CommaToken)
+        return Green.enumCaseDeclaration(attributes, identifier, equals, value, comma)
+    }
+
+    fn parseExtensionDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
+        let keyword = eatToken(.ExtensionKeyword)
+        // 'extension<Element> Element[>..]'.
+        let typeParameters: GreenNode? = at(.LessToken) ? parseGenericParameterList() : none
+        let type = withBracesSuppressed({ self.parsePostfixType() })
+        let baseTypes: GreenNode? = at(.ColonToken) ? parseBaseTypeList() : none
+        let whereClause: GreenNode? = at(.WhereKeyword) ? parseWhereClause() : none
+        let openToken = eatToken(.OpenBraceToken)
+        let members = parseMembers(GreenNode.list([]), { (pending: GreenNode) -> GreenNode in self.parseMemberDeclaration(pending) }, .CloseBraceToken, .Declaration)
+        let close = eatToken(.CloseBraceToken)
+        return Green.extensionDeclaration(attributes, modifiers, keyword, typeParameters, type, baseTypes, whereClause, openToken, members, close)
+    }
+
+    fn parseSubscriptDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
+        let keyword = eatToken(.SubscriptKeyword)
+        let typeParameters: GreenNode? = at(.LessToken) ? parseGenericParameterList() : none
+        let parameters = parseParameterList()
+        let returnClause = parseReturnClause()
+        let whereClause: GreenNode? = at(.WhereKeyword) ? parseWhereClause() : none
+        var accessors: GreenNode? = none
+        var arrow: GreenNode? = none
+        var expressionBody: GreenNode? = none
+        if at(.OpenBraceToken) {
+            accessors = parseAccessorList()
+        } else if at(.FatArrowToken) {
+            arrow = eatToken()
+            expressionBody = parseExpression()
+        }
+
+        return Green.subscriptDeclaration(attributes, modifiers, keyword, typeParameters, parameters, returnClause, whereClause, accessors, arrow, expressionBody)
+    }
+
+    fn parseOperatorDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
+        let fixity: GreenNode? = currentKind == .PrefixKeyword || currentKind == .PostfixKeyword ? eatToken() : none
+        let operatorKeyword = eatToken(.OperatorKeyword)
+
+        // Anything can be the operator, except what plainly ends the declaration.
+        var operatorToken: GreenNode
+        let kind = currentKind
+        if kind == .EndOfFile || kind == .OpenBraceToken || kind == .CloseBraceToken || kind == .SemicolonToken {
+            diagnostics.error(.ERR_ExpectedToken, currentSpan, "expected the operator being declared but found '\(describeCurrent())'")
+            operatorToken = Tokens.missing(.PlusToken)
+        } else {
+            operatorToken = eatToken()
+        }
+
+        // '[]' and '()' are written as two tokens.
+        var second: GreenNode? = none
+        if operatorToken.isKind(.OpenBracketToken) {
+            second = eatToken(.CloseBracketToken)
+        } else if operatorToken.isKind(.OpenParenToken) {
+            second = eatToken(.CloseParenToken)
+        }
+
+        let parameters = parseParameterList()
+        let returnClause = parseReturnClause()
+        var body: GreenNode? = none
+        var arrow: GreenNode? = none
+        var expressionBody: GreenNode? = none
+        if at(.OpenBraceToken) {
+            body = parseBlock()
+        } else if at(.FatArrowToken) {
+            arrow = eatToken()
+            expressionBody = parseExpression()
+        }
+
+        return Green.operatorDeclaration(attributes, modifiers, fixity, operatorKeyword, operatorToken, second, parameters, returnClause, body, arrow, expressionBody)
+    }
+
+    /// 'var area: F64 => width * height': parsed as '{ get => ... }' is, its
+    /// braces and keyword there but empty.
+    fn parseExpressionBodiedProperty() -> GreenNode {
+        let arrow = eatToken()
+        let expression = parseExpression()
+        let getter = Green.accessor(GreenNode.list([]), GreenNode.list([]), Tokens.missing(.GetKeyword), none, none, none, none, arrow, expression)
+        return Green.accessorList(Tokens.missing(.OpenBraceToken), GreenNode.list([getter]), Tokens.missing(.CloseBraceToken))
+    }
+
+    fn parseAccessorList() -> GreenNode {
+        return withBracesAllowed({
+            let openToken = self.eatToken(.OpenBraceToken)
+            var items: GreenNode[>..] = []
+            while !self.at(.CloseBraceToken) && !self.at(.EndOfFile) {
+                let before = self.index
+                items.append(self.parseAccessor())
+                if self.index == before {
+                    self.skipCurrentToken()
+                }
+            }
+
+            let close = self.eatToken(.CloseBraceToken)
+            return Green.accessorList(openToken, GreenNode.list(items), close)
+        })
+    }
+
+    fn parseAccessor() -> GreenNode {
+        let attributes = parseAttributes()
+        let modifiers = parseModifiers()
+        // 'modify' is a word only here, where it names an accessor.
+        let keyword = Parser.isAccessorKeyword(currentKind) || Parser.isModifyAccessor(current) ? eatToken() : eatToken(.GetKeyword)
+        var openToken: GreenNode? = none
+        var parameterName: GreenNode? = none
+        var close: GreenNode? = none
+        if at(.OpenParenToken) {
+            openToken = eatToken()
+            parameterName = eatIdentifier()
+            close = eatToken(.CloseParenToken)
+        }
+
+        var body: GreenNode? = none
+        var arrow: GreenNode? = none
+        var expressionBody: GreenNode? = none
+        if at(.OpenBraceToken) {
+            body = parseBlock()
+        } else if at(.FatArrowToken) {
+            arrow = eatToken()
+            expressionBody = parseExpression()
+        }
+
+        return Green.accessor(attributes, modifiers, keyword, openToken, parameterName, close, body, arrow, expressionBody)
+    }
+
+    // ---- Interpolated strings ---------------------------------------------
+
+    /// A string literal with '\(...)' holes, taken apart into a node whose
+    /// holes are expressions: the pieces tile the token exactly.
+    fn parseInterpolatedString() -> GreenNode {
+        let token = current
+        let tokenTextStart = tokenPosition + token.leadingTriviaWidth
+        let parts = token.parts
+        let text = token.text
+
+        // The eaten token, which has any skipped text in its leading trivia.
+        let eaten = eatToken()
+        let firstRaw = parts[0].span.start
+        let lastRaw = parts[parts.count - 1].span.end
+        let openToken = Tokens.make(.InterpolatedStringStartToken, Lexer.slice(text, 0, firstRaw), eaten.leadingTrivia, [])
+        var contents: GreenNode[>..] = []
+        for part in parts {
+            let raw = Lexer.slice(text, part.span.start, part.span.end)
+            if part.kind == .Literal {
+                contents.append(Green.interpolatedText(Tokens.make(.InterpolatedTextToken, raw, [], [], value: .Text(part.text))))
+                continue
+            }
+
+            contents.append(parseInterpolationHole(part, raw, tokenTextStart))
+        }
+
+        let close = Tokens.make(.InterpolatedStringEndToken, Lexer.slice(text, lastRaw, text.utf8Count), [], token.trailingTrivia, terminates: token.terminatesStatement)
+        return Green.interpolatedStringExpression(openToken, GreenNode.list(contents), close)
+    }
+
+    fn parseInterpolationHole(_ part: StringPart, _ raw: String, _ tokenTextStart: Int) -> GreenNode {
+        // raw is '\(' + inner + ')', but an unterminated hole has no ')'.
+        let rawCount = raw.utf8Count
+        let openCount = rawCount < 2 ? rawCount : 2
+        let openText = Lexer.slice(raw, 0, openCount)
+        let terminated = rawCount > openCount && raw.utf8[rawCount - 1] == 0x29
+        let inner = Lexer.slice(raw, openCount, terminated ? rawCount - 1 : rawCount)
+        let innerCount = inner.utf8Count
+        let holeStart = tokenTextStart + part.span.start + openCount
+
+        let innerParser = Parser.over(inner, options)
+        let expression = innerParser.parseExpression()
+
+        // A colon after the expression starts its format spec, '\(x:08x)',
+        // one token running to the closing paren.
+        var covered = expression.width
+        var format: GreenNode? = none
+        if covered < innerCount && inner.utf8[covered] == 0x3A {
+            let spec = Lexer.slice(inner, covered, innerCount)
+            format = Tokens.make(.InterpolationFormatToken, spec, [], [], value: .Text(Lexer.slice(spec, 1, spec.utf8Count)))
+            covered = innerCount
+        }
+
+        // Anything else after the expression, '\(a b)', is an error.
+        if covered < innerCount && !innerParser.at(.EndOfFile) {
+            innerParser.reportUnexpected(.ERR_UnexpectedTrailingTokens, "unexpected '\(innerParser.describeCurrent())' after the end of the interpolated expression")
+        }
+
+        // An unterminated hole is already reported; nor is the lexer's opinion
+        // of a format spec's text one.
+        if terminated {
+            for diagnostic in innerParser.diagnostics.items {
+                if format != none && diagnostic.span.start >= expression.width {
+                    continue
+                }
+
+                var shifted = diagnostic
+                shifted.span = TextSpan(start: diagnostic.span.start + holeStart, length: diagnostic.span.length)
+                diagnostics.add(shifted)
+            }
+        }
+
+        // Whatever the expression did not cover rides on the closing paren.
+        let leftover = covered < innerCount ? Lexer.slice(inner, covered, innerCount) : ""
+        var closeLeading: GreenNode[>..] = []
+        if leftover.utf8Count > 0 {
+            let kind: SableKind = Lexer.trimmed(leftover).utf8Count == 0 ? .WhitespaceTrivia : .SkippedTokensTrivia
+            closeLeading.append(GreenNode.trivia(kind.raw, leftover))
+        }
+
+        let openToken = Tokens.make(.InterpolationStartToken, openText, [], [])
+        let close = terminated ? Tokens.make(.InterpolationEndToken, ")", closeLeading, []) : Tokens.missing(.InterpolationEndToken, leading: closeLeading)
+        return Green.interpolation(openToken, expression, format, close)
+    }
+}

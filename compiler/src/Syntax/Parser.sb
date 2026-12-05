@@ -1,0 +1,1364 @@
+module Compiler.Syntax
+
+// src/Sable.Syntax/Parser.cs: the recursive-descent parser. Error recovery
+// never drops text: a token that cannot be used rides on the next one as
+// SkippedTokensTrivia, and one that is required but absent is a missing
+// token, so the tree gives back every byte of the file.
+//
+// The parser's parts are in the same order as the C#'s, and each method is
+// the C# method of the same name, so that the two can be read side by side.
+
+import Sable.Collections
+import Sable.Syntax
+
+/// What a parse holds back while a question is answered by parsing.
+final class DiagnosticBag {
+    var items: SableDiagnostic[>..] = []
+    var suppressed: Int = 0
+
+    /// How many errors were held back while suppressed.
+    var suppressedErrors: Int = 0
+
+    fn add(_ diagnostic: SableDiagnostic) {
+        if suppressed == 0 {
+            items.append(diagnostic)
+        } else if diagnostic.severity == .Error {
+            suppressedErrors += 1
+        }
+    }
+
+    var count: Int => items.count
+
+    fn error(_ code: ErrorCode, _ span: TextSpan, _ message: String) {
+        add(SableDiagnostic.error(code, span, message))
+    }
+}
+
+/// A question about the text ahead that is answered by parsing it.
+@derive(Equatable, Hashable)
+enum LookaheadKind {
+    /// Whether a compound type is written here; any error says no.
+    CompoundType
+
+    /// Whether a 'where' item is a constraint; errors do not matter.
+    WhereConstraint
+}
+
+/// What an answer depends on besides the tokens and the nesting limit.
+@derive(Equatable, Hashable)
+struct LookaheadKey {
+    let kind: LookaheadKind
+    let index: Int
+    let noBrace: Bool
+    let noArrow: Bool
+}
+
+/// A question's answer, and what it depends on.
+struct LookaheadAnswer {
+    let yes: Bool
+    let lowest: Int
+    let highest: Int
+    let nesting: Int
+    let deepest: Int
+    let tooDeep: Bool
+    let member: Int
+
+    /// Whether the answer stands at another nesting (Parser.cs).
+    fn holdsAt(_ nesting: Int, _ member: Int) -> Bool {
+        if tooDeep {
+            return nesting == self.nesting || member == self.member
+        }
+
+        return deepest + (nesting - self.nesting) < Parser.maxNesting
+    }
+}
+
+/// The left-associative binary precedence levels, loosest first
+/// (spec/SYNTAX.md §16).
+@derive(Equatable)
+enum BinaryLevel: U8 {
+    LogicalOr
+    LogicalAnd
+    BitOr
+    BitXor
+    BitAnd
+    Equality
+    Relational
+    Shift
+    Additive
+    Multiplicative
+    None
+}
+
+/// The parser of a file's tokens.
+public final class Parser {
+    let tokens: GreenNode[>..]
+
+    /// Tokens split in place, as the '>>' that closes two lists of generic
+    /// arguments.
+    var split: Dictionary<Int, GreenNode> = [:]
+
+    /// Where the token at 'index' starts.
+    var tokenPosition: Int = 0
+
+    let options: ParseOptions
+    let diagnostics: DiagnosticBag = DiagnosticBag()
+    var index: Int = 0
+
+    /// Tokens skipped by error recovery, not yet on a token.
+    var skipped: GreenNode[>..] = []
+
+    /// Whether a '{' ends the expression being parsed: an 'if' condition, a
+    /// 'for' sequence, a 'match' subject.
+    var noBrace: Bool = false
+
+    /// Whether '=>' ends the expression being parsed: a match arm's 'where'.
+    var noArrow: Bool = false
+
+    var lowestRead: Int = Int.max
+    var highestRead: Int = -1
+
+    /// Whether the end of file is in the tree.
+    var endOfFileEaten: Bool = false
+
+    /// How deeply expressions, types, patterns and statements may nest.
+    static let maxNesting: Int = 256
+
+    var nesting: Int = 0
+    var reportedTooDeep: Bool = false
+    var tooDeepCount: Int = 0
+
+    var answers: Dictionary<LookaheadKey, LookaheadAnswer> = [:]
+    var splitLog: (Int, GreenNode?)[>..] = []
+    var member: Int = 0
+    var memberCount: Int = 0
+    var lookahead: Int = 0
+    var deepest: Int = 0
+    var errorLimit: Int = -1
+    var gaveUp: Bool = false
+
+    /// Where the last missing statement end was reported, so that one is
+    /// reported once.
+    var statementEndReportedAt: Int = -1
+
+    /// Whether '*' is an argument: '#available(macos: "14", *)'.
+    var availabilityArguments: Bool = false
+
+    /// The old members an incremental parse may drop in.
+    let reuse: IncrementalReuse?
+
+    /// What each member's parse read, by the index of its first token, for
+    /// the next incremental parse.
+    var memberExtents: Dictionary<Int, TokenExtent> = [:]
+
+    init(_ options: ParseOptions, _ tokens: GreenNode[>..], _ diagnostics: SableDiagnostic[:], reuse: IncrementalReuse? = none) {
+        self.options = options
+        self.reuse = reuse
+        self.tokens = tokens
+        self.diagnostics.items.append(contentsOf: diagnostics)
+    }
+
+    /// A parser of the text's tokens, as lexed.
+    static fn over(_ text: String, _ options: ParseOptions) -> Parser {
+        let (tokens, diagnostics) = Lexer.tokenize(text, options)
+        return Parser(options, tokens, diagnostics)
+    }
+
+    // ---- Suppressions -----------------------------------------------------
+
+    /// Inside brackets both suppressions lift again.
+    fn withBracesAllowed(_ parse: () -> GreenNode) -> GreenNode {
+        let savedBrace = noBrace
+        let savedArrow = noArrow
+        noBrace = false
+        noArrow = false
+        defer {
+            noBrace = savedBrace
+            noArrow = savedArrow
+        }
+
+        return parse()
+    }
+
+    fn withArrowSuppressed(_ parse: () -> GreenNode) -> GreenNode {
+        let savedBrace = noBrace
+        let savedArrow = noArrow
+        noBrace = true
+        noArrow = true
+        defer {
+            noBrace = savedBrace
+            noArrow = savedArrow
+        }
+
+        return parse()
+    }
+
+    fn withBracesSuppressed(_ parse: () -> GreenNode) -> GreenNode {
+        let saved = noBrace
+        noBrace = true
+        defer {
+            noBrace = saved
+        }
+
+        return parse()
+    }
+
+    // ---- The token stream -------------------------------------------------
+
+    fn noteRead(_ at: Int) {
+        // A lookahead that has given up reads only its own way out.
+        if gaveUp {
+            return
+        }
+
+        if at < lowestRead {
+            lowestRead = at
+        }
+
+        if at > highestRead {
+            highestRead = at
+        }
+    }
+
+    /// The token as lexed, whatever was split, noted as read.
+    fn lexedTokenAt(_ at: Int) -> GreenNode {
+        noteRead(at)
+        return tokens[at]
+    }
+
+    fn tokenAt(_ at: Int) -> GreenNode {
+        noteRead(at)
+        if !split.isEmpty {
+            if let replaced = split[at] {
+                return replaced
+            }
+        }
+
+        return tokens[at]
+    }
+
+    var current: GreenNode => tokenAt(index)
+
+    fn peek(_ offset: Int) -> GreenNode {
+        let at = index + offset
+        return tokenAt(at < tokens.count - 1 ? at : tokens.count - 1)
+    }
+
+    var currentKind: SableKind => current.syntaxKind
+
+    fn peekKind(_ offset: Int) -> SableKind {
+        return peek(offset).syntaxKind
+    }
+
+    var currentSpan: TextSpan => TextSpan(start: tokenPosition + current.leadingTriviaWidth, length: current.text.utf8Count)
+
+    fn at(_ kind: SableKind) -> Bool {
+        return current.kind == kind.raw
+    }
+
+    fn eatToken() -> GreenNode {
+        let token = tokenAt(index)
+        if index < tokens.count - 1 {
+            index += 1
+            tokenPosition += token.width
+            return attachSkipped(token)
+        }
+
+        // The end of file cannot advance, so eating it twice would put its
+        // trivia in the tree twice: whoever eats it first gets it, anyone
+        // after a stand-in that takes no byte.
+        if endOfFileEaten {
+            return Tokens.missing(.EndOfFile)
+        }
+
+        endOfFileEaten = true
+        return attachSkipped(token)
+    }
+
+    static fn missingExpression() -> GreenNode {
+        return Green.identifierName(Tokens.missing(.IdentifierToken))
+    }
+
+    /// Whether the token before this one ends a statement (spec/lexical.md
+    /// §4), so this one starts a new one.
+    var atStatementStart: Bool => index > 0 && tokenAt(index - 1).terminatesStatement
+
+    /// At the nesting limit: skips this level's text and says so.
+    fn tooDeep() -> Bool {
+        giveUpIfWrong()
+        deepest = deepest > nesting ? deepest : nesting
+        if nesting < Parser.maxNesting {
+            return false
+        }
+
+        skipTooDeep()
+        return true
+    }
+
+    /// Past the nesting limit: reports it once, then skips to the bracket
+    /// that closes the group this level is in.
+    fn skipTooDeep() {
+        tooDeepCount += 1
+        if !reportedTooDeep {
+            reportedTooDeep = true
+            reportUnexpected(.ERR_NestedTooDeeply, "this is nested more than \(Parser.maxNesting) levels deep; the rest of it is not parsed")
+        }
+
+        var depth = 0
+        while !at(.EndOfFile) {
+            let kind = currentKind
+            if kind == .OpenParenToken || kind == .OpenBracketToken || kind == .OpenBraceToken {
+                depth += 1
+            } else if kind == .CloseParenToken || kind == .CloseBracketToken || kind == .CloseBraceToken {
+                if depth == 0 {
+                    return
+                }
+
+                depth -= 1
+            }
+
+            skipCurrentToken()
+        }
+    }
+
+    // ---- Lookahead by parsing ---------------------------------------------
+
+    /// Ends a lookahead an error has answered, by moving it to the end of
+    /// the file, where every production stops.
+    fn giveUpIfWrong() {
+        if errorLimit >= 0 && !gaveUp && diagnostics.suppressedErrors > errorLimit {
+            gaveUp = true
+            index = tokens.count - 1
+        }
+    }
+
+    /// Answers a question by parsing what is ahead, and puts everything back.
+    fn lookahead(_ kind: LookaheadKind, _ parse: (Parser) -> Bool) -> Bool {
+        // The second half of a split token is not what the stream says is here.
+        let remembered = !gaveUp && split[index] == none
+        let key = LookaheadKey(kind: kind, index: index, noBrace: noBrace, noArrow: noArrow)
+        if remembered {
+            if let known = answers[key] {
+                if known.holdsAt(nesting, member) {
+                    noteRead(known.lowest)
+                    noteRead(known.highest)
+                    let reached = known.deepest + (nesting - known.nesting)
+                    deepest = deepest > reached ? deepest : reached
+                    tooDeepCount += known.tooDeep ? 1 : 0
+                    return known.yes
+                }
+            }
+        }
+
+        let savedIndex = index
+        let savedPosition = tokenPosition
+        let splits = splitLog.count
+        let savedSkipped = skipped
+        let savedEndOfFile = endOfFileEaten
+        let savedStatementEnd = statementEndReportedAt
+        let savedReportedTooDeep = reportedTooDeep
+        let savedTooDeepCount = tooDeepCount
+        let errors = diagnostics.suppressedErrors
+        let savedErrorLimit = errorLimit
+        let savedGaveUp = gaveUp
+        let savedDeepest = deepest
+        let savedLowest = lowestRead
+        let savedHighest = highestRead
+
+        statementEndReportedAt = -1
+        reportedTooDeep = false
+        errorLimit = kind == .CompoundType ? errors : -1
+        deepest = nesting
+        lowestRead = Int.max
+        highestRead = -1
+        lookahead += 1
+
+        // The frames of a lookahead come on top of those of the levels it parses.
+        nesting += 1
+        diagnostics.suppressed += 1
+        let yes = parse(self) && (errorLimit < 0 || diagnostics.suppressedErrors == errors)
+        if remembered {
+            answers[key] = LookaheadAnswer(yes: yes, lowest: lowestRead < savedIndex ? lowestRead : savedIndex, highest: highestRead > savedIndex ? highestRead : savedIndex, nesting: nesting - 1, deepest: deepest, tooDeep: tooDeepCount != savedTooDeepCount, member: member)
+        }
+
+        diagnostics.suppressed -= 1
+        lookahead -= 1
+        nesting -= 1
+        index = savedIndex
+        tokenPosition = savedPosition
+        var i = splitLog.count - 1
+        while i >= splits {
+            let (at, before) = splitLog[i]
+            if let before = before {
+                split[at] = before
+            } else {
+                _ = split.remove(at)
+            }
+
+            i -= 1
+        }
+
+        splitLog.removeLast(splitLog.count - splits)
+        skipped = savedSkipped
+        endOfFileEaten = savedEndOfFile
+        statementEndReportedAt = savedStatementEnd
+        reportedTooDeep = savedReportedTooDeep
+        diagnostics.suppressedErrors = errors
+        errorLimit = savedErrorLimit
+        gaveUp = savedGaveUp
+        deepest = savedDeepest > deepest ? savedDeepest : deepest
+        lowestRead = savedLowest < lowestRead ? savedLowest : lowestRead
+        highestRead = savedHighest > highestRead ? savedHighest : highestRead
+        return yes
+    }
+
+    /// Consumes the expected token, or puts in a missing one.
+    fn eatToken(_ kind: SableKind) -> GreenNode {
+        if current.kind == kind.raw {
+            return eatToken()
+        }
+
+        let expected = kind.text ?? "\(kind)"
+        diagnostics.error(.ERR_ExpectedToken, currentSpan, "expected '\(expected)' but found '\(describeCurrent())'")
+        return Tokens.missing(kind)
+    }
+
+    fn tryEatToken(_ kind: SableKind) -> GreenNode? {
+        return current.kind == kind.raw ? eatToken() : none
+    }
+
+    fn describeCurrent() -> String {
+        return at(.EndOfFile) ? "end of file" : current.text
+    }
+
+    /// Moves the token's text into the skipped trivia waiting for a token.
+    fn skipCurrentToken() {
+        let token = tokenAt(index)
+        skipped.append(GreenNode.trivia(SableKind.SkippedTokensTrivia.raw, token.fullText))
+        if index < tokens.count - 1 {
+            index += 1
+            tokenPosition += token.width
+        }
+    }
+
+    /// Puts the skipped text before a token's leading trivia.
+    fn attachSkipped(_ token: GreenNode) -> GreenNode {
+        if skipped.isEmpty {
+            return token
+        }
+
+        var leading = skipped
+        leading.append(contentsOf: token.leadingTrivia)
+        skipped = []
+        return token.withTrivia(leading: leading, trailing: token.trailingTrivia)
+    }
+
+    fn reportUnexpected(_ code: ErrorCode, _ message: String) {
+        diagnostics.error(code, currentSpan, message)
+    }
+
+    /// Splits the token after its first character: the first half is
+    /// returned, the rest left in the stream. '>>' closing two lists of
+    /// generic arguments, and '??' after 'Int?', are two tokens.
+    fn splitLeadingCharacter(_ firstKind: SableKind, _ remainderKind: SableKind) -> GreenNode {
+        let token = tokenAt(index)
+        let text = token.text
+        let first = Tokens.make(firstKind, Lexer.slice(text, 0, 1), token.leadingTrivia, [])
+        let remainder = Tokens.make(remainderKind, Lexer.slice(text, 1, text.utf8Count), [], token.trailingTrivia, terminates: token.terminatesStatement)
+        if lookahead > 0 {
+            splitLog.append((index, split[index]))
+        }
+
+        split[index] = remainder
+        tokenPosition += token.leadingTriviaWidth + 1
+        return attachSkipped(first)
+    }
+
+    /// Consumes a '>', splitting '>>' where it must.
+    fn eatGreaterThan() -> GreenNode {
+        return match currentKind {
+            case .GreaterToken              => eatToken()
+            case .GreaterGreaterToken       => splitLeadingCharacter(.GreaterToken, .GreaterToken)
+            case .GreaterGreaterEqualsToken => splitLeadingCharacter(.GreaterToken, .GreaterEqualsToken)
+            // 'List<Int>=x' with no spaces lexes the close bracket into '>='.
+            case .GreaterEqualsToken => splitLeadingCharacter(.GreaterToken, .EqualsToken)
+            default                  => eatToken(.GreaterToken)
+        }
+    }
+
+    // ---- Expressions ------------------------------------------------------
+
+    /// An expression; precedence as spec/SYNTAX.md §16 has it.
+    public fn parseExpression() -> GreenNode {
+        return parseAssignment()
+    }
+
+    fn parseAssignment() -> GreenNode {
+        let left = parseTernary()
+        if !SyntaxFacts.isAssignmentOperator(currentKind) || atStatementStart {
+            return left
+        }
+
+        // Right-associative: each operand to the right is a level deeper.
+        let op = eatToken()
+        if tooDeep() {
+            return Green.assignmentExpression(left, op, Parser.missingExpression())
+        }
+
+        nesting += 1
+        defer {
+            nesting -= 1
+        }
+
+        return Green.assignmentExpression(left, op, parseAssignment())
+    }
+
+    fn parseTernary() -> GreenNode {
+        let condition = parseCoalesce()
+        if !at(.QuestionToken) || atStatementStart {
+            return condition
+        }
+
+        let question = eatToken()
+        if tooDeep() {
+            return Green.conditionalExpression(condition, question, Parser.missingExpression(), Tokens.missing(.ColonToken), Parser.missingExpression())
+        }
+
+        nesting += 1
+        defer {
+            nesting -= 1
+        }
+
+        let whenTrue = parseExpression()
+        let colon = eatToken(.ColonToken)
+        let whenFalse = parseTernary()
+        return Green.conditionalExpression(condition, question, whenTrue, colon, whenFalse)
+    }
+
+    fn parseCoalesce() -> GreenNode {
+        let left = parseLogicalOr()
+        if !at(.QuestionQuestionToken) || atStatementStart {
+            return left
+        }
+
+        let op = eatToken()
+        if tooDeep() {
+            return Green.binaryExpression(left, op, Parser.missingExpression())
+        }
+
+        nesting += 1
+        defer {
+            nesting -= 1
+        }
+
+        return Green.binaryExpression(left, op, parseCoalesce())
+    }
+
+    static fn levelOf(_ kind: SableKind) -> BinaryLevel {
+        return match kind {
+            case .PipePipeToken                                                                         => .LogicalOr
+            case .AmpersandAmpersandToken                                                               => .LogicalAnd
+            case .PipeToken                                                                             => .BitOr
+            case .CaretToken                                                                            => .BitXor
+            case .AmpersandToken                                                                        => .BitAnd
+            case .EqualsEqualsToken, .BangEqualsToken, .EqualsEqualsEqualsToken, .BangEqualsEqualsToken => .Equality
+            case .LessToken, .LessEqualsToken, .GreaterToken, .GreaterEqualsToken                       => .Relational
+            case .LessLessToken, .GreaterGreaterToken                                                   => .Shift
+            case .PlusToken, .MinusToken, .AmpersandPlusToken, .AmpersandMinusToken                     => .Additive
+            case .StarToken, .SlashToken, .PercentToken, .AmpersandStarToken                            => .Multiplicative
+            default                                                                                     => .None
+        }
+    }
+
+    fn parseLogicalOr() -> GreenNode {
+        return parseBinary(.LogicalOr)
+    }
+
+    fn parseShift() -> GreenNode {
+        return parseBinary(.Shift)
+    }
+
+    /// One left-associative level: operands of the next tighter level,
+    /// joined by this level's operators.
+    fn parseBinary(_ level: BinaryLevel) -> GreenNode {
+        var left = parseOperand(level)
+        while Parser.levelOf(currentKind) == level && !atStatementStart {
+            let op = eatToken()
+            let right = parseOperand(level)
+            left = Green.binaryExpression(left, op, right)
+        }
+
+        return left
+    }
+
+    fn parseOperand(_ level: BinaryLevel) -> GreenNode {
+        if level == .Relational {
+            return parseRange()
+        }
+
+        if level == .Multiplicative {
+            return parseUnary()
+        }
+
+        return parseBinary((level as U8 + 1) as BinaryLevel)
+    }
+
+    /// Ranges do not associate, and may leave out either operand.
+    fn parseRange() -> GreenNode {
+        if Parser.isRangeOperator(currentKind) {
+            let prefixOp = eatToken()
+            let prefixRight = parseShift()
+            return Green.rangeExpression(none, prefixOp, prefixRight)
+        }
+
+        let left = parseShift()
+        if !Parser.isRangeOperator(currentKind) || atStatementStart {
+            return left
+        }
+
+        // Where a brace opens the statement's body, 'for i in 3... {' is a
+        // range with no upper bound, not one bounded by a closure.
+        let op = eatToken()
+        let right: GreenNode? = Parser.canStartExpression(currentKind) && !atStatementStart && !(noBrace && at(.OpenBraceToken)) ? parseShift() : none
+        return Green.rangeExpression(left, op, right)
+    }
+
+    static fn isRangeOperator(_ kind: SableKind) -> Bool {
+        return kind == .DotDotLessToken || kind == .DotDotDotToken
+    }
+
+    fn parseUnary() -> GreenNode {
+        if tooDeep() {
+            return Parser.missingExpression()
+        }
+
+        nesting += 1
+        defer {
+            nesting -= 1
+        }
+
+        return parseUnaryCore()
+    }
+
+    fn parseUnaryCore() -> GreenNode {
+        if at(.TryKeyword) {
+            let tryKeyword = eatToken()
+            // 'try! f()' stops at an error; 'try !f()' negates what 'try f()'
+            // gives, so a '!' is the keyword's only against it.
+            let marker: GreenNode? = at(.QuestionToken) || (at(.BangToken) && !hasSpaceBeforeCurrent) ? eatToken() : none
+            // 'try' covers the whole expression, short of assignment.
+            let operand = parseTernary()
+            var catchKeyword: GreenNode? = none
+            var catchBody: GreenNode? = none
+            if at(.CatchKeyword) {
+                catchKeyword = eatToken()
+                catchBody = at(.OpenBraceToken) ? parseBlock() : parseExpression()
+            }
+
+            return Green.tryExpression(tryKeyword, marker, operand, catchKeyword, catchBody)
+        }
+
+        // 'move(x)' written against its '(' is a call of a function named
+        // 'move', which the binder makes the operator where none is in scope.
+        if isMoveCall() {
+            return parsePostfix(Green.identifierName(eatToken()))
+        }
+
+        if Parser.isPrefixOperator(currentKind) {
+            let op = eatToken()
+            return Green.prefixUnaryExpression(op, parseUnary())
+        }
+
+        return parsePostfix(parsePrimary())
+    }
+
+    /// At a 'move' written against a '(' (#511).
+    fn isMoveCall() -> Bool {
+        return at(.MoveKeyword) && peekKind(1) == .OpenParenToken && current.trailingTriviaWidth == 0 && peek(1).leadingTriviaWidth == 0
+    }
+
+    static fn isPrefixOperator(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .MinusToken, .PlusToken, .BangToken, .TildeToken, .CaretToken, .AmpersandToken => true
+            case .AwaitKeyword, .MoveKeyword                                                    => true
+            default                                                                             => false
+        }
+    }
+
+    fn parsePostfix(_ start: GreenNode) -> GreenNode {
+        var expression = start
+        while true {
+            // A new line that starts a statement: '(1, 2)' or '[0]' there is
+            // not a call or a subscript of what came before.
+            if atStatementStart {
+                return expression
+            }
+
+            let kind = currentKind
+            if kind == .DotToken || kind == .QuestionDotToken {
+                let op = eatToken()
+                // 'pair.0.1' lexes '0.1' as a float literal: here it is two
+                // indices, so the token is taken apart.
+                if Parser.isTupleIndexPath(current) {
+                    expression = parseTupleIndexPath(expression, op)
+                    continue
+                }
+
+                let name = parseSimpleName(true)
+                expression = Green.memberAccessExpression(expression, op, name)
+                continue
+            }
+
+            if kind == .OpenParenToken {
+                let arguments = parseArgumentList(.OpenParenToken, .CloseParenToken)
+                let trailing = tryParseTrailingClosure()
+                expression = Green.invocationExpression(expression, none, arguments, trailing, parseLabeledClosures(trailing))
+                continue
+            }
+
+            // 'items.filter { … }' is a call whose only argument is the closure.
+            if kind == .OpenBraceToken && canTakeTrailingClosure() {
+                let closure = parseBraceClosure(none)
+                expression = Green.invocationExpression(expression, none, none, closure, parseLabeledClosures(closure))
+                continue
+            }
+
+            if kind == .OpenBracketToken {
+                let arguments = parseArgumentList(.OpenBracketToken, .CloseBracketToken)
+                expression = Green.elementAccessExpression(expression, none, arguments)
+                continue
+            }
+
+            // '?(' and '?[' written against what they chain from are
+            // optional-chained calls and indexes; a '?' with space before it
+            // is the conditional operator.
+            if kind == .QuestionToken && peekKind(1) == .OpenParenToken && !hasSpaceBeforeCurrent {
+                let question = eatToken()
+                let arguments = parseArgumentList(.OpenParenToken, .CloseParenToken)
+                let trailing = tryParseTrailingClosure()
+                expression = Green.invocationExpression(expression, question, arguments, trailing, parseLabeledClosures(trailing))
+                continue
+            }
+
+            if kind == .QuestionToken && peekKind(1) == .OpenBracketToken && !hasSpaceBeforeCurrent {
+                let question = eatToken()
+                let arguments = parseArgumentList(.OpenBracketToken, .CloseBracketToken)
+                expression = Green.elementAccessExpression(expression, question, arguments)
+                continue
+            }
+
+            if kind == .BangToken {
+                let bang = eatToken()
+                expression = Green.postfixUnaryExpression(expression, bang)
+                continue
+            }
+
+            if kind == .AsKeyword {
+                let asKeyword = eatToken()
+                let marker: GreenNode? = at(.QuestionToken) || at(.BangToken) ? eatToken() : none
+                expression = Green.castExpression(expression, none, asKeyword, marker, parseType(true))
+                continue
+            }
+
+            if kind == .UncheckedKeyword && peekKind(1) == .AsKeyword {
+                let uncheckedKeyword = eatToken()
+                let asKeyword = eatToken()
+                expression = Green.castExpression(expression, uncheckedKeyword, asKeyword, none, parseType(true))
+                continue
+            }
+
+            if kind == .IsKeyword {
+                let isKeyword = eatToken()
+                expression = Green.typeTestExpression(expression, isKeyword, parseType(true))
+                continue
+            }
+
+            return expression
+        }
+    }
+
+    fn parseSimpleName(_ memberContext: Bool = false) -> GreenNode {
+        let identifier = memberContext ? eatMemberName() : eatIdentifier()
+        if at(.LessToken) && tryScanTypeArgumentList() {
+            return Green.genericName(identifier, parseTypeArgumentList())
+        }
+
+        return Green.identifierName(identifier)
+    }
+
+    /// A member name after '.' may be any keyword: 'super.init', 'Type.self'.
+    fn eatMemberName() -> GreenNode {
+        // 'pair.0' names a tuple element by position.
+        if at(.IntegerLiteralToken) {
+            return eatToken()
+        }
+
+        // A keyword that begins a statement, first on its line, is the next
+        // statement: 'p.' left unfinished above 'let b' must not take the 'let'.
+        if Parser.startsStatement(currentKind) && hasNewLineBeforeCurrent {
+            diagnostics.error(.ERR_ExpectedIdentifier, currentSpan, "expected a member name but found '\(describeCurrent())'")
+            return Tokens.missing(.IdentifierToken)
+        }
+
+        return current.isKeywordToken ? eatToken() : eatIdentifier()
+    }
+
+    var hasNewLineBeforeCurrent: Bool => GreenNode.hasNewLine(current.leadingTrivia) || (index > 0 && GreenNode.hasNewLine(lexedTokenAt(index - 1).trailingTrivia))
+
+    static fn startsStatement(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .LetKeyword, .VarKeyword, .IfKeyword, .GuardKeyword, .WhileKeyword, .RepeatKeyword, .ForKeyword, .ReturnKeyword, .ThrowKeyword, .YieldKeyword => true
+            case .BreakKeyword, .ContinueKeyword, .DoKeyword, .DeferKeyword, .FnKeyword                                                                        => true
+            default                                                                                                                                            => false
+        }
+    }
+
+    /// Whether a float literal is a path of indices.
+    static fn isTupleIndexPath(_ token: GreenNode) -> Bool {
+        if !token.isKind(.FloatLiteralToken) {
+            return false
+        }
+
+        var sawDigit = false
+        var sawDot = false
+        let bytes = token.text.utf8
+        for c in bytes {
+            if c >= 0x30 && c <= 0x39 {
+                sawDigit = true
+                continue
+            }
+
+            if c == 0x2E && sawDigit {
+                sawDot = true
+                continue
+            }
+
+            return false
+        }
+
+        return sawDot && bytes[bytes.count - 1] != 0x2E
+    }
+
+    /// A backslash outside a string starts a key path where a member, or the
+    /// root's type, comes after it.
+    fn keyPathFollows() -> Bool {
+        let kind = peekKind(1)
+        return kind == .DotToken || kind == .IdentifierToken
+    }
+
+    /// '\.address?.city', '\Customer.name': member accesses of the root.
+    fn parseKeyPath() -> GreenNode {
+        let backslash = eatToken()
+        var body = Green.keyPathRootExpression(backslash, at(.DotToken) ? none : parseSimpleNameType())
+        if !at(.DotToken) {
+            let dot = eatToken(.DotToken)
+            return Green.keyPathExpression(Green.memberAccessExpression(body, dot, parseSimpleName(true)))
+        }
+
+        while (at(.DotToken) || at(.QuestionDotToken)) && !atStatementStart {
+            let op = eatToken()
+            body = Parser.isTupleIndexPath(current) ? parseTupleIndexPath(body, op) : Green.memberAccessExpression(body, op, parseSimpleName(true))
+        }
+
+        return Green.keyPathExpression(body)
+    }
+
+    /// '.0.1' as two member accesses: the float's leading trivia on the
+    /// first index, its trailing on the last, dots that take no byte between.
+    fn parseTupleIndexPath(_ start: GreenNode, _ firstDot: GreenNode) -> GreenNode {
+        var expression = start
+        let token = eatToken()
+        let parts = token.text.split(separator: '.')
+        var dot = firstDot
+        for i in 0..<parts.count {
+            let leading = i == 0 ? token.leadingTrivia : []
+            let trailing = i == parts.count - 1 ? token.trailingTrivia : []
+            let index = Tokens.make(.IntegerLiteralToken, parts[i], leading, trailing)
+            expression = Green.memberAccessExpression(expression, dot, Green.identifierName(index))
+            if i + 1 < parts.count {
+                dot = Tokens.make(.DotToken, ".", [], [])
+            }
+        }
+
+        return expression
+    }
+
+    fn eatIdentifier() -> GreenNode {
+        if at(.IdentifierToken) {
+            return eatToken()
+        }
+
+        // A contextual keyword is a good name.
+        if current.isContextualKeywordToken {
+            return eatToken()
+        }
+
+        diagnostics.error(.ERR_ExpectedIdentifier, currentSpan, "expected an identifier but found '\(describeCurrent())'")
+        return Tokens.missing(.IdentifierToken)
+    }
+
+    /// Tokens a type may have in it: whether a speculative parse of one is
+    /// worth trying.
+    static fn canAppearInType(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .IdentifierToken, .CapitalSelfKeyword                                    => true
+            case .DotToken, .CommaToken, .ColonToken                                      => true
+            case .OpenParenToken, .CloseParenToken, .OpenBracketToken, .CloseBracketToken => true
+            case .LessToken, .GreaterToken, .QuestionToken, .QuestionQuestionToken        => true
+            // 'Int?.self' lexes the '?.' whole.
+            case .QuestionDotToken                               => true
+            case .PipeToken, .AmpersandToken, .BangToken         => true
+            case .ArrowToken, .DotDotToken, .DotDotLessToken     => true
+            case .GreaterGreaterToken, .DotDotDotToken           => true
+            case .UnderscoreToken, .StarToken                    => true
+            case .SomeKeyword, .AnyKeyword, .RefKeyword          => true
+            case .AsyncKeyword, .ThrowsKeyword, .RethrowsKeyword => true
+            case .SelfKeyword                                    => true
+            default                                              => false
+        }
+    }
+
+    /// How far ahead to look for the '.self' of a metatype.
+    static let metatypeScanLimit: Int = 64
+
+    /// Whether a compound type written where an expression goes starts here:
+    /// one followed by '.self', or a collection type called.
+    fn atCompoundTypeExpression() -> Bool {
+        if !Parser.canAppearInType(currentKind) {
+            return false
+        }
+
+        // 'T.self' and 'self.self' are member accesses.
+        if peekKind(1) == .DotToken && peekKind(2) == .SelfKeyword {
+            return false
+        }
+
+        var found = false
+        var growArray = false
+        for offset in 0..<Parser.metatypeScanLimit {
+            let kind = peekKind(offset)
+            if (kind == .DotToken || kind == .QuestionDotToken) && peekKind(offset + 1) == .SelfKeyword {
+                found = true
+                break
+            }
+
+            growArray = growArray || (kind == .OpenBracketToken && peekKind(offset + 1) == .GreaterToken)
+            if kind == .CloseBracketToken && peekKind(offset + 1) == .OpenParenToken && (growArray || at(.OpenBracketToken)) {
+                found = true
+                break
+            }
+
+            if !Parser.canAppearInType(kind) {
+                return false
+            }
+        }
+
+        if !found {
+            return false
+        }
+
+        // A type must be one as written: '[missing] (x: Int) => x' is a
+        // capture list, and '[Dog.self, Cat.self]' an array literal.
+        return lookahead(.CompoundType, { (parser: Parser) -> Bool in
+            let type = parser.parseType()
+            return (parser.at(.DotToken) && parser.peekKind(1) == .SelfKeyword) || (parser.at(.OpenParenToken) && (type.isKind(.DictionaryType) || type.isKind(.GrowArrayType)))
+        })
+    }
+
+    fn parsePrimary() -> GreenNode {
+        if atCompoundTypeExpression() {
+            return Green.typeExpression(parseType())
+        }
+
+        let kind = currentKind
+        if (kind == .StringLiteralToken || kind == .MultilineStringLiteralToken) && Parser.hasInterpolation(current) {
+            return parseInterpolatedString()
+        }
+
+        if SyntaxFacts.isLiteral(kind) {
+            return Green.literalExpression(eatToken())
+        }
+
+        // '_ = f()' drops what it is given; '_' is no expression elsewhere.
+        if kind == .UnderscoreToken && peekKind(1) == .EqualsToken {
+            return Green.discardExpression(eatToken())
+        }
+
+        if kind == .SelfKeyword || kind == .CapitalSelfKeyword {
+            return Green.selfExpression(eatToken())
+        }
+
+        if kind == .SuperKeyword {
+            return Green.superExpression(eatToken())
+        }
+
+        if kind == .HashToken {
+            let hash = eatToken()
+            // '#module' is a builtin though 'module' is a keyword.
+            let builtin = at(.ModuleKeyword) ? eatToken() : eatIdentifier()
+            var arguments: GreenNode? = none
+            if at(.OpenParenToken) {
+                if builtin.text == "available" {
+                    arguments = parseAvailabilityArguments()
+                } else if builtin.text == "embed" {
+                    arguments = parseArgumentList(.OpenParenToken, .CloseParenToken)
+                }
+            }
+
+            return Green.builtinExpression(hash, builtin, arguments)
+        }
+
+        if kind == .DotToken {
+            let dot = eatToken()
+            return Green.implicitMemberAccessExpression(dot, parseSimpleName(true))
+        }
+
+        if kind == .BackslashToken && keyPathFollows() {
+            return parseKeyPath()
+        }
+
+        if kind == .MatchKeyword {
+            return parseMatchExpression()
+        }
+
+        // Where a value is wanted, an 'if' gives one.
+        if kind == .IfKeyword {
+            return Green.ifExpression(parseIfStatement())
+        }
+
+        // Where a value is wanted, a 'throw' leaves instead.
+        if kind == .ThrowKeyword {
+            let throwKeyword = eatToken()
+            return Green.throwExpression(throwKeyword, parseExpression())
+        }
+
+        if kind == .OpenBraceToken && !noBrace {
+            return parseBraceClosure(none)
+        }
+
+        if kind == .DollarToken {
+            let dollar = eatToken()
+            // '$0.1' lexes '0.1' as a float literal: the first parameter, then
+            // its element 1.
+            if Parser.isTupleIndexPath(current) {
+                let path = eatToken()
+                let parts = path.text.split(separator: '.')
+                let first = Tokens.make(.IntegerLiteralToken, parts[0], path.leadingTrivia, parts.count == 1 ? path.trailingTrivia : [])
+                var expression = Green.implicitParameterExpression(dollar, first)
+                for i in 1..<parts.count {
+                    let index = Tokens.make(.IntegerLiteralToken, parts[i], [], i == parts.count - 1 ? path.trailingTrivia : [])
+                    let dot = Tokens.make(.DotToken, ".", [], [])
+                    expression = Green.memberAccessExpression(expression, dot, Green.identifierName(index))
+                }
+
+                return expression
+            }
+
+            return Green.implicitParameterExpression(dollar, eatToken(.IntegerLiteralToken))
+        }
+
+        if kind == .OpenBracketToken && looksLikeCaptureList() {
+            return parseCaptureListClosure()
+        }
+
+        if kind == .OpenParenToken && !noArrow && looksLikeArrowClosure() {
+            return parseArrowClosure(none)
+        }
+
+        if kind == .IdentifierToken && !noArrow && peekKind(1) == .FatArrowToken {
+            return parseArrowClosure(none)
+        }
+
+        if kind == .OpenParenToken {
+            return parseParenthesizedOrTuple()
+        }
+
+        if kind == .OpenBracketToken {
+            return parseArrayOrDictionary()
+        }
+
+        if kind == .IdentifierToken {
+            return parseIdentifierOrRecord()
+        }
+
+        // 'set(0)' calls a method named 'set': none of these words begins an
+        // expression, so where one is wanted the word is a name.
+        if Parser.isSoftKeyword(kind) {
+            return Green.identifierName(eatToken())
+        }
+
+        diagnostics.error(.ERR_ExpectedExpression, currentSpan, "expected an expression but found '\(describeCurrent())'")
+        return Green.identifierName(Tokens.missing(.IdentifierToken))
+    }
+
+    /// A record literal ('Point { x: 1 }'), or a name.
+    fn parseIdentifierOrRecord() -> GreenNode {
+        if !looksLikeRecordLiteral() {
+            return parseSimpleName()
+        }
+
+        let type = parseTypeName()
+        let openToken = eatToken(.OpenBraceToken)
+        let fields = parseSeparatedList(.CloseBraceToken, { self.parseFieldInitializer() })
+        let close = eatToken(.CloseBraceToken)
+        return Green.recordExpression(type, openToken, fields, close)
+    }
+
+    /// Whether 'ident ('.' ident)* '{'' is followed by what only a record
+    /// literal has: nothing, or 'ident :'.
+    fn looksLikeRecordLiteral() -> Bool {
+        if noBrace {
+            return false
+        }
+
+        var offset = 0
+        while true {
+            if peekKind(offset) != .IdentifierToken {
+                return false
+            }
+
+            offset += 1
+
+            // 'Box<Int> { … }' names a constructed type.
+            if peekKind(offset) == .LessToken {
+                let past = skipBalancedAngles(offset)
+                if past < 0 {
+                    return false
+                }
+
+                offset = past
+            }
+
+            if peekKind(offset) == .OpenBraceToken {
+                return peekKind(offset + 1) == .CloseBraceToken || (peekKind(offset + 1) == .IdentifierToken && peekKind(offset + 2) == .ColonToken)
+            }
+
+            if peekKind(offset) != .DotToken {
+                return false
+            }
+
+            offset += 1
+        }
+    }
+
+    /// The offset past a balanced group of angle brackets, or -1.
+    fn skipBalancedAngles(_ offset: Int) -> Int {
+        var depth = 0
+        for i in offset..<offset + 64 {
+            let kind = peekKind(i)
+            if kind == .LessToken {
+                depth += 1
+            } else if kind == .GreaterToken {
+                depth -= 1
+            } else if kind == .GreaterGreaterToken {
+                depth -= 2
+            } else if kind == .EndOfFile || kind == .OpenBraceToken || kind == .SemicolonToken {
+                return -1
+            }
+
+            if depth <= 0 {
+                return i + 1
+            }
+        }
+
+        return -1
+    }
+
+    fn parseFieldInitializer() -> GreenNode {
+        let name = eatIdentifier()
+        let colon = eatToken(.ColonToken)
+        return Green.fieldInitializer(name, colon, parseExpression())
+    }
+
+    fn parseParenthesizedOrTuple() -> GreenNode {
+        return withBracesAllowed({ self.parseParenthesizedOrTupleCore() })
+    }
+
+    fn parseParenthesizedOrTupleCore() -> GreenNode {
+        let openToken = eatToken()
+        var items: GreenNode[>..] = []
+        // '()' is the empty tuple.
+        var simple = !at(.CloseParenToken)
+        var onlyInner: GreenNode? = none
+        if !at(.CloseParenToken) {
+            while true {
+                let (node, labelled, inner) = parseTupleElement()
+                if labelled {
+                    simple = false
+                }
+
+                if onlyInner == none {
+                    onlyInner = inner
+                }
+
+                items.append(node)
+                guard let comma = tryEatToken(.CommaToken) else {
+                    break
+                }
+
+                items.append(comma)
+                simple = false
+                if at(.CloseParenToken) {
+                    break
+                }
+            }
+        }
+
+        let close = eatToken(.CloseParenToken)
+        if simple && items.count == 1 {
+            if let inner = onlyInner {
+                return Green.parenthesizedExpression(openToken, inner, close)
+            }
+        }
+
+        return Green.tupleExpression(openToken, GreenNode.list(items), close)
+    }
+
+    fn parseTupleElement() -> (GreenNode, Bool, GreenNode) {
+        var name: GreenNode? = none
+        var colon: GreenNode? = none
+        if isArgumentLabel() {
+            name = eatToken()
+            colon = eatToken(.ColonToken)
+        }
+
+        let expression = parseExpression()
+        return (Green.tupleElement(name, colon, expression), name != none, expression)
+    }
+
+    /// Whether a 'label:' starts here; keywords are labels too.
+    fn isArgumentLabel() -> Bool {
+        return (at(.IdentifierToken) || current.isKeywordToken) && peekKind(1) == .ColonToken
+    }
+
+    fn parseArrayOrDictionary() -> GreenNode {
+        return withBracesAllowed({ self.parseArrayOrDictionaryCore() })
+    }
+
+    fn parseArrayOrDictionaryCore() -> GreenNode {
+        let openToken = eatToken()
+        // '[:]' is the empty dictionary.
+        if at(.ColonToken) && peekKind(1) == .CloseBracketToken {
+            let emptyColon = eatToken()
+            return Green.dictionaryExpression(openToken, emptyColon, GreenNode.list([]), eatToken(.CloseBracketToken))
+        }
+
+        if at(.CloseBracketToken) {
+            return Green.arrayExpression(openToken, GreenNode.list([]), eatToken(.CloseBracketToken))
+        }
+
+        let first = parseExpression()
+        if at(.ColonToken) {
+            let colon = eatToken()
+            let value = parseExpression()
+            var entries: GreenNode[>..] = [Green.keyValuePair(first, colon, value)]
+            while let comma = tryEatToken(.CommaToken) {
+                entries.append(comma)
+                if at(.CloseBracketToken) {
+                    break
+                }
+
+                entries.append(parseKeyValuePair())
+            }
+
+            return Green.dictionaryExpression(openToken, none, GreenNode.list(entries), eatToken(.CloseBracketToken))
+        }
+
+        var elements: GreenNode[>..] = [first]
+        while let comma = tryEatToken(.CommaToken) {
+            elements.append(comma)
+            if at(.CloseBracketToken) {
+                break
+            }
+
+            elements.append(parseExpression())
+        }
+
+        return Green.arrayExpression(openToken, GreenNode.list(elements), eatToken(.CloseBracketToken))
+    }
+
+    fn parseKeyValuePair() -> GreenNode {
+        let key = parseExpression()
+        let colon = eatToken(.ColonToken)
+        return Green.keyValuePair(key, colon, parseExpression())
+    }
+
+    fn parseArgumentList(_ openKind: SableKind, _ closeKind: SableKind) -> GreenNode {
+        return withBracesAllowed({
+            let openToken = self.eatToken(openKind)
+            let arguments = self.parseSeparatedList(closeKind, { self.parseArgument() })
+            let close = self.eatToken(closeKind)
+            return Green.argumentList(openToken, arguments, close)
+        })
+    }
+
+    fn parseArgument() -> GreenNode {
+        if availabilityArguments && at(.StarToken) && (peekKind(1) == .CommaToken || peekKind(1) == .CloseParenToken) {
+            return Green.argument(none, none, none, Green.identifierName(eatToken()))
+        }
+
+        var name: GreenNode? = none
+        var colon: GreenNode? = none
+        if isArgumentLabel() {
+            name = eatToken()
+            colon = eatToken(.ColonToken)
+        }
+
+        let modifier: GreenNode? = at(.AmpersandToken) || at(.OutKeyword) || (at(.MoveKeyword) && !isMoveCall()) ? eatToken() : none
+        return Green.argument(name, colon, modifier, parseExpression())
+    }
+
+    /// A list separated by commas and ended by the kind, a trailing comma
+    /// allowed.
+    fn parseSeparatedList(_ closeKind: SableKind, _ parseItem: () -> GreenNode) -> GreenNode {
+        if at(closeKind) {
+            return GreenNode.list([])
+        }
+
+        var items: GreenNode[>..] = []
+        while true {
+            items.append(parseItem())
+            guard let comma = tryEatToken(.CommaToken) else {
+                break
+            }
+
+            items.append(comma)
+            if at(closeKind) {
+                break
+            }
+
+            // Nothing consumed and nothing to consume: stop rather than spin.
+            if at(.EndOfFile) {
+                break
+            }
+        }
+
+        return GreenNode.list(items)
+    }
+
+    static fn hasInterpolation(_ token: GreenNode) -> Bool {
+        for part in token.parts {
+            if part.kind == .Interpolation {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn canStartExpression(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .IdentifierToken                                                                                                                       => true
+            case .IntegerLiteralToken, .FloatLiteralToken, .CharLiteralToken, .StringLiteralToken, .MultilineStringLiteralToken, .RawStringLiteralToken => true
+            case .TrueKeyword, .FalseKeyword, .NoneKeyword                                                                                              => true
+            case .SelfKeyword, .CapitalSelfKeyword, .SuperKeyword                                                                                       => true
+            case .OpenParenToken, .OpenBracketToken                                                                                                     => true
+            case .DotToken, .HashToken                                                                                                                  => true
+            case .MinusToken, .PlusToken, .BangToken, .TildeToken, .CaretToken, .AmpersandToken                                                         => true
+            case .AwaitKeyword, .MoveKeyword, .TryKeyword                                                                                               => true
+            case .MatchKeyword, .IfKeyword                                                                                                              => true
+            case .OpenBraceToken, .DollarToken, .BackslashToken                                                                                         => true
+            default                                                                                                                                     => Parser.isSoftKeyword(kind)
+        }
+    }
+}

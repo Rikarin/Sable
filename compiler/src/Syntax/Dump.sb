@@ -1,0 +1,230 @@
+module Compiler.Syntax
+
+// src/Sable.Syntax/SyntaxDump.cs: a parse as text, written as the C#
+// compiler writes it, so that tools/selfhost/compare.py holds the two to
+// the same bytes. Offsets are UTF-8 bytes, as they are here already.
+
+import Sable.Diagnostics
+import Sable.Syntax
+import Sable.Text
+
+/// Writes trees, tokens and diagnostics as 'sable dump' does.
+public struct SyntaxDump {
+    /// The tokens of a lex, one a line, then its diagnostics.
+    public static fn tokens(_ tokens: GreenNode[:], _ diagnostics: SableDiagnostic[:]) -> String {
+        let builder = TextBuilder()
+        var position = 0
+        for token in tokens {
+            SyntaxDump.token(builder, token, position, token.value, token.parts, token.terminatesStatement)
+            position += token.width
+        }
+
+        for diagnostic in diagnostics {
+            builder.append(SyntaxDump.diagnostic(diagnostic))
+            builder.append('\n')
+        }
+
+        return builder.build()
+    }
+
+    /// A tree, a node a line with its slots indented under it, then its
+    /// diagnostics.
+    public static fn tree(_ root: GreenNode, _ diagnostics: SableDiagnostic[:]) -> String {
+        let builder = TextBuilder()
+        SyntaxDump.write(builder, root, 0, 0)
+        for diagnostic in diagnostics {
+            builder.append(SyntaxDump.diagnostic(diagnostic))
+            builder.append('\n')
+        }
+
+        return builder.build()
+    }
+
+    /// A node's line, its kind and span, and its slots', an empty one '-'.
+    static fn write(_ builder: TextBuilder, _ node: GreenNode?, _ position: Int, _ depth: Int) {
+        for _ in 0..<depth {
+            builder.append("  ")
+        }
+
+        guard let node = node else {
+            builder.append("-\n")
+            return
+        }
+
+        if node.isToken {
+            SyntaxDump.token(builder, node, position, node.value, node.parts, node.terminatesStatement)
+            return
+        }
+
+        builder.append(node.isList ? "List" : SyntaxDump.kindName(node.kind))
+        builder.append(" ")
+        SyntaxDump.span(builder, position, position + node.width)
+        builder.append('\n')
+        var at = position
+        for i in 0..<node.slotCount {
+            let slot = node.slot(i)
+            SyntaxDump.write(builder, slot, at, depth + 1)
+            at += slot?.width ?? 0
+        }
+    }
+
+    /// A diagnostic as a line: its severity, code, span and message, then
+    /// each related place.
+    public static fn diagnostic(_ diagnostic: SableDiagnostic) -> String {
+        let builder = TextBuilder()
+        builder.append(diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info")
+        builder.append(" ")
+        builder.append(diagnostic.id)
+        builder.append(" ")
+        SyntaxDump.span(builder, diagnostic.span.start, diagnostic.span.start + diagnostic.span.length)
+        builder.append(" ")
+        SyntaxDump.quote(builder, diagnostic.message)
+        for related in diagnostic.related {
+            builder.append("\n  related ")
+            SyntaxDump.span(builder, related.span.start, related.span.start + related.span.length)
+            builder.append(" ")
+            SyntaxDump.quote(builder, related.message)
+        }
+
+        return builder.build()
+    }
+
+    /// A token's line: kind, span, text, and what else it carries.
+    static fn token(_ builder: TextBuilder, _ green: GreenNode, _ position: Int, _ value: SyntaxValue?, _ parts: StringPart[:], _ terminates: Bool) {
+        var leadingWidth = 0
+        for piece in green.leadingTrivia {
+            leadingWidth += piece.width
+        }
+
+        let start = position + leadingWidth
+        builder.append(SyntaxDump.kindName(green.kind))
+        builder.append(" ")
+        SyntaxDump.span(builder, start, start + green.text.utf8Count)
+        builder.append(" ")
+        SyntaxDump.quote(builder, green.text)
+        if green.isMissing {
+            builder.append(" missing")
+        }
+
+        if terminates {
+            builder.append(" terminates")
+        }
+
+        if let value = value {
+            builder.append(" value=")
+            SyntaxDump.value(builder, value)
+        }
+
+        if !parts.isEmpty {
+            builder.append(" parts=[")
+            for (i, part) in parts.enumerated() {
+                builder.append(i == 0 ? "" : ", ")
+                builder.append(part.kind == .Literal ? "literal " : "hole ")
+                SyntaxDump.span(builder, start + part.span.start, start + part.span.start + part.span.length)
+                builder.append(" ")
+                SyntaxDump.quote(builder, part.text)
+            }
+
+            builder.append("]")
+        }
+
+        SyntaxDump.trivia(builder, " leading=", green.leadingTrivia, position)
+        SyntaxDump.trivia(builder, " trailing=", green.trailingTrivia, start + green.text.utf8Count)
+        builder.append('\n')
+    }
+
+    static fn trivia(_ builder: TextBuilder, _ label: String, _ pieces: GreenNode[:], _ position: Int) {
+        if pieces.isEmpty {
+            return
+        }
+
+        builder.append(label)
+        builder.append("[")
+        var at = position
+        for (i, piece) in pieces.enumerated() {
+            builder.append(i == 0 ? "" : ", ")
+            builder.append(SyntaxDump.kindName(piece.kind))
+            builder.append(" ")
+            SyntaxDump.span(builder, at, at + piece.width)
+            builder.append(" ")
+            SyntaxDump.quote(builder, piece.text)
+            at += piece.width
+        }
+
+        builder.append("]")
+    }
+
+    static fn value(_ builder: TextBuilder, _ value: SyntaxValue) {
+        match value {
+            case .Boolean(let b) => builder.append(b ? "true" : "false")
+            case .Text(let s)    => SyntaxDump.quote(builder, s)
+            case .Float(let d) => {
+                builder.append("double 0x")
+                builder.append(SyntaxDump.hex64(d.bits))
+            }
+            case .Integer(let n) => {
+                builder.append("integer ")
+                builder.append("\(n)")
+            }
+            case .Character(let c) => {
+                // C# writes a Rune by its type's name and its text.
+                builder.append("Rune ")
+                builder.append(c)
+            }
+        }
+    }
+
+    static fn hex64(_ bits: U64) -> String {
+        let alphabet = "0123456789abcdef".utf8Bytes()
+        var digits: U8[>..] = []
+        var v = bits
+        for _ in 0..<16 {
+            digits.append(alphabet[Int(v & 0xF)])
+            v = v >> 4
+        }
+
+        digits.reverse()
+        return String.fromUtf8Lossy(digits)
+    }
+
+    /// A kind's name: a list's is "List".
+    public static fn kindName(_ kind: U16) -> String {
+        guard let known = SableKind.of(kind) else {
+            return "List"
+        }
+
+        return "\(known)"
+    }
+
+    static fn span(_ builder: TextBuilder, _ start: Int, _ end: Int) {
+        builder.append("\(start)..\(end)")
+    }
+
+    /// Text quoted as the dump quotes it: '\\', '\"', '\n', '\r', '\t', and
+    /// '\u{X}' for any other control character.
+    public static fn quote(_ builder: TextBuilder, _ text: String) {
+        builder.append("\"")
+        for c in text {
+            let code = c.codePoint
+            if code == 0x5C {
+                builder.append("\\\\")
+            } else if code == 0x22 {
+                builder.append("\\\"")
+            } else if code == 0x0A {
+                builder.append("\\n")
+            } else if code == 0x0D {
+                builder.append("\\r")
+            } else if code == 0x09 {
+                builder.append("\\t")
+            } else if code < 0x20 || code == 0x7F {
+                builder.append("\\u{")
+                builder.append(Lexer.hex(code, 1))
+                builder.append("}")
+            } else {
+                builder.append(c)
+            }
+        }
+
+        builder.append("\"")
+    }
+}

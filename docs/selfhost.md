@@ -89,6 +89,60 @@ compiler that does not run at all (an exit code other than 0 or 1) is an
 error, never agreement. The fuzzers' corpora are generated, not committed:
 pass their directory to compare them.
 
+## The port
+
+The compiler in Sable is the package in `compiler/` (`sable build` there
+makes `target/dev/sable`). It answers `sable dump tokens|tree` as the C#
+driver does, so `compare.py` holds the two to the same bytes, and
+`sable dump reparse <file>…`, which edits each file all over (an insertion
+and a deletion every 41 scalars, each undone again) and requires every
+incremental reparse to give the tree and diagnostics a full parse gives.
+
+- `compiler/src/Syntax/Sable.g.sb`, `Green.g.sb` and `ErrorCode.g.sb` are
+  generated from `Syntax.xml`, `SyntaxKind.cs`, `SyntaxFacts.cs` and
+  `Diagnostics.cs` by `tools/Sable.Syntax.Generator`, with the C# files:
+  the kinds and node views as a `@syntax` union over Sable.Syntax's trees,
+  a constructor for each node in its slots' order, and the error codes.
+- `Lexer.sb`, `DirectiveCondition.sb`, `Parser*.sb` and `Incremental.sb`
+  are `Lexer.cs`, `DirectiveCondition.cs`, `Parser.cs`, `IncrementalLexer.cs`
+  and `IncrementalReuse.cs`, method for method. The text is UTF-8, so spans
+  are in bytes, as the dumps write them already.
+- A token's value and whether a statement ends after it are the green
+  token's (`GreenNode.value`, `isFlagged`); a string's parts are scanned
+  again from its text when asked for (`Lexer.partsOf`).
+- What a member's parse read is kept by the index of its first token, not by
+  its node: Sable has no hashing by identity (gap 3 below, #578).
+
+Where it stands (step 1): over the default corpus (6,028 files of lib/,
+tests/, examples/, benchmarks/ and tools/fuzz/), `tokens` and `tree` are
+identical to the C# compiler's at `-O0` and `-O2`, diagnostics included.
+`sable dump reparse` (the port built with `--release`) finds every
+incremental reparse equal to a full parse over tests/corpus, tests/negative,
+lib/Sable.Syntax and lib/Sable.Core: 405 files, 159,404 edits, 11 minutes.
+The rest of the corpus is left out for time alone: each edit costs a full
+parse of its file, so large files cost the square of their size.
+
+### Step 2: the binder
+
+`Sable.Symbols` is 41,000 lines, 12,400 of them `Binder.cs`, and every
+program binds against Sable.Core declared from source (`Compilation.cs`,
+`CoreLibrary.TreesFor`). The layers it is held to, each before the next:
+
+1. `sable dump symbols <file>…`: what declaring makes of the files and the
+   library: each module's symbols in `SymbolInterface`'s order (modules,
+   members, roots, foreign extensions), their signatures as
+   `ToDisplayString` writes types, then the declaration diagnostics
+   (`Compilation.GetDiagnostics`: `DeclareAll`, `ResolveImports`,
+   `TypeBinder` and its late checks). No bodies are bound.
+2. `sable dump bound <file>…`: each body's bound tree (`BoundTree.cs`,
+   through `BoundNode.Children`), after flow analysis.
+3. `diagnostics`, as now: everything `sable check` reports, which takes
+   generators, SIL checks and constant evaluation with it, so it is reached
+   with the SIL layer.
+
+Neither of the first two exists in the C# driver yet; each is added there
+first, as `tokens` was.
+
 ## The library inside the compiler
 
 The C# driver carries lib/, the runtime's C and the diagnostics' docs as .NET
@@ -213,11 +267,12 @@ casts: in Sable a `union` of value kinds.
    the diagnostics' docs. Closed by `#embed`, above.
 2. **A build identity** for cache keys: hashing the executable would do.
 3. **Hashing by identity**: ~170 `ReferenceEqualityComparer` uses key maps
-   and sets by object. Nothing in Sable hashes a class reference by address.
-4. **Weak-keyed caches** (`ConditionalWeakTable`, 15 files).
+   and sets by object. Nothing in Sable hashes a class reference by address
+   (#578).
+4. **Weak-keyed caches** (`ConditionalWeakTable`, 15 files; #578).
 5. **Surviving a crash**: 88 `catch (Exception)`, 16 in the language server,
    keep it alive after a bug in analysis. A Sable panic cannot be caught, and
-   `Task.catchingPanic` (spec/SYNTAX.md §18) is not in lib/.
+   `Task.catchingPanic` (spec/SYNTAX.md §18) is not in lib/ (#579).
 6. Smaller: regexes compiled at build time, an enum's cases listed,
    redirecting the console, socket readiness.
 

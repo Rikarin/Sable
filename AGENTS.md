@@ -34,7 +34,7 @@ dotnet build Sable.slnx -m:2
 dotnet test Sable.slnx --filter "Category!=Fuzz&Category!=Timing"
 src/Sable.Driver/bin/Debug/net11.0/sable test tests/lib/Sable.Core
 src/Sable.Driver/bin/Debug/net11.0/sable test --doc lib/Sable.Core
-src/Sable.Driver/bin/Debug/net11.0/sable fmt --check lib tests/lib examples tools/fuzz
+src/Sable.Driver/bin/Debug/net11.0/sable fmt --check lib tests/lib examples tools/fuzz compiler/src
 tools/stdlib-coverage.sh Sable.Core
 ```
 

@@ -119,7 +119,7 @@ public sealed class FormatterRepositoryTests {
     public static TheoryData<string> FormattedFiles {
         get {
             var data = new TheoryData<string>();
-            foreach (var root in (string[])["lib", "examples", "tests/corpus", "tests/programs"]) {
+            foreach (var root in (string[])["lib", "examples", "tests/corpus", "tests/programs", "compiler/src"]) {
                 foreach (var file in Directory.GetFiles(Path.Combine(TestHelpers.RepositoryRoot, root), "*.sb", SearchOption.AllDirectories).Order(StringComparer.Ordinal)) {
                     if (Parses(File.ReadAllText(file))) {
                         data.Add(Relative(file));
